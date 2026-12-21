@@ -6,18 +6,37 @@ import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 import "openmsp/v1/operations.proto";
 
-// CatalogService manages key-bound 2-layer `effect/Schema` + CEL Blueprints,
-// TMF651 SLA Policies, Maintenance Windows, 1024d `bge-m3` Knowledge RAG, and
-// conversational intake (maps to TMF633 / TMF651).
+// CatalogService manages typed CEL Blueprints & Layer-2 overrides, Business
+// Calendars, TMF651 SLA Policies, Maintenance Windows, and 1024d `bge-m3`
+// Knowledge lifecycle & conversational intake (maps to TMF633 / TMF634 / TMF651).
 service CatalogService {
   rpc ApplyBlueprint(ApplyBlueprintRequest) returns (ApplyBlueprintResponse);
   rpc GetBlueprint(GetBlueprintRequest) returns (GetBlueprintResponse);
   rpc ListBlueprints(ListBlueprintsRequest) returns (ListBlueprintsResponse);
+
   rpc ApplyTenantBlueprintOverride(ApplyTenantBlueprintOverrideRequest) returns (ApplyTenantBlueprintOverrideResponse);
+  rpc GetTenantBlueprintOverride(GetTenantBlueprintOverrideRequest) returns (GetTenantBlueprintOverrideResponse);
+  rpc ListTenantBlueprintOverrides(ListTenantBlueprintOverridesRequest) returns (ListTenantBlueprintOverridesResponse);
   rpc DeleteTenantBlueprintOverride(DeleteTenantBlueprintOverrideRequest) returns (DeleteTenantBlueprintOverrideResponse);
   rpc ResolveEffectiveCatalog(ResolveEffectiveCatalogRequest) returns (ResolveEffectiveCatalogResponse);
+
+  rpc UpsertBusinessCalendar(UpsertBusinessCalendarRequest) returns (UpsertBusinessCalendarResponse);
+  rpc ListBusinessCalendars(ListBusinessCalendarsRequest) returns (ListBusinessCalendarsResponse);
+  rpc DeleteBusinessCalendar(DeleteBusinessCalendarRequest) returns (DeleteBusinessCalendarResponse);
+
   rpc UpsertSlaPolicy(UpsertSlaPolicyRequest) returns (UpsertSlaPolicyResponse);
+  rpc GetSlaPolicy(GetSlaPolicyRequest) returns (GetSlaPolicyResponse);
+  rpc ListSlaPolicies(ListSlaPoliciesRequest) returns (ListSlaPoliciesResponse);
+  rpc DeleteSlaPolicy(DeleteSlaPolicyRequest) returns (DeleteSlaPolicyResponse);
+
   rpc UpsertMaintenanceWindow(UpsertMaintenanceWindowRequest) returns (UpsertMaintenanceWindowResponse);
+  rpc ListMaintenanceWindows(ListMaintenanceWindowsRequest) returns (ListMaintenanceWindowsResponse);
+  rpc DeleteMaintenanceWindow(DeleteMaintenanceWindowRequest) returns (DeleteMaintenanceWindowResponse);
+
+  rpc UpsertKnowledgeEntry(UpsertKnowledgeEntryRequest) returns (UpsertKnowledgeEntryResponse);
+  rpc GetKnowledgeEntry(GetKnowledgeEntryRequest) returns (GetKnowledgeEntryResponse);
+  rpc PromoteKnowledgeEntry(PromoteKnowledgeEntryRequest) returns (PromoteKnowledgeEntryResponse);
+  rpc DeleteKnowledgeEntry(DeleteKnowledgeEntryRequest) returns (DeleteKnowledgeEntryResponse);
   rpc SearchKnowledgeEntries(SearchKnowledgeEntriesRequest) returns (SearchKnowledgeEntriesResponse);
   rpc RouteConversationalIntent(RouteConversationalIntentRequest) returns (RouteConversationalIntentResponse);
 }
@@ -25,9 +44,10 @@ service CatalogService {
 enum BlueprintKind {
   BLUEPRINT_KIND_UNSPECIFIED = 0;
   BLUEPRINT_KIND_CATALOG_SPEC = 1;
-  BLUEPRINT_KIND_WORK_ITEM_EXTENSION = 2;
-  BLUEPRINT_KIND_GRAPH_NODE_CLASS = 3;
-  BLUEPRINT_KIND_RUNBOOK_WORKFLOW = 4;
+  BLUEPRINT_KIND_RESOURCE_SPEC = 2;
+  BLUEPRINT_KIND_WORK_ITEM_EXTENSION = 3;
+  BLUEPRINT_KIND_GRAPH_NODE_CLASS = 4;
+  BLUEPRINT_KIND_RUNBOOK_WORKFLOW = 5;
 }
 
 enum BlueprintStatus {
@@ -50,11 +70,90 @@ message Blueprint {
   string description = 10;
   string json_schema = 11;
   string ui_form_layout_json = 12;
-  string cel_expressions_json = 13;
+  BlueprintCelRules cel_rules = 13;
   string fulfillment_workflow_name = 14;
   AutonomyTier max_autonomy_tier = 15;
   string gitops_source_ref = 16;
   google.protobuf.Timestamp created_at = 17;
+}
+
+message TenantBlueprintOverride {
+  string id = 1;
+  string tenant_id = 2;
+  string provider_id = 3;
+  string blueprint_key = 4;
+  int32 compatible_major_version = 5;
+  int32 override_version = 6;
+  string schema_subtype_patch_json = 7;
+  BlueprintCelRules cel_guard_extensions = 8;
+  AutonomyTier autonomy_cap = 9;
+  bool enabled = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message BusinessCalendar {
+  string id = 1;
+  string tenant_id = 2;
+  string name = 3;
+  string iana_timezone = 4;
+  string weekly_windows_json = 5;
+  repeated string holiday_iso_dates = 6;
+}
+
+message SlaTargetRule {
+  WorkItemKind kind = 1;
+  int32 priority = 2;
+  int32 response_target_secs = 3;
+  int32 resolution_target_secs = 4;
+}
+
+message SlaPolicy {
+  string id = 1;
+  string tenant_id = 2;
+  string calendar_id = 3;
+  string name = 4;
+  string tier_code = 5;
+  google.protobuf.Timestamp valid_from = 6;
+  google.protobuf.Timestamp valid_until = 7;
+  repeated SlaTargetRule target_rules = 8;
+  repeated string pause_on_states = 9;
+  string breach_routing_spec_json = 10;
+  int64 version = 11;
+}
+
+message MaintenanceWindow {
+  string id = 1;
+  string tenant_id = 2;
+  string title = 3;
+  string window_kind = 4;
+  repeated string affected_sid_uris = 5;
+  google.protobuf.Timestamp starts_at = 6;
+  google.protobuf.Timestamp ends_at = 7;
+  string ical_rrule = 8;
+  string created_by_pseudonym_id = 9;
+}
+
+message KnowledgeEntry {
+  string id = 1;
+  string provider_id = 2;
+  string tenant_id = 3;
+  string entry_kind = 4;
+  VisibilityTier visibility = 5;
+  string title = 6;
+  string body_tokenized_markdown = 7;
+  string source_work_item_id = 8;
+  repeated string related_cfs_uris = 9;
+  int64 version = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message KnowledgeEntrySummary {
+  string id = 1;
+  string entry_kind = 2;
+  VisibilityTier visibility = 3;
+  string title = 4;
+  string snippet_md = 5;
+  double similarity_score = 6;
 }
 
 message ApplyBlueprintRequest {
@@ -70,7 +169,7 @@ message ApplyBlueprintRequest {
   string description = 10;
   string json_schema = 11;
   string ui_form_layout_json = 12;
-  string cel_expressions_json = 13;
+  BlueprintCelRules cel_rules = 13;
   string fulfillment_workflow_name = 14;
   AutonomyTier max_autonomy_tier = 15;
   string gitops_source_ref = 16;
@@ -93,25 +192,49 @@ message ListBlueprintsRequest {
   string provider_id = 1;
   string tenant_id = 2;
   BlueprintKind kind = 3;
+  PageRequest page = 4;
 }
 
 message ListBlueprintsResponse {
   repeated Blueprint blueprints = 1;
+  PageResponse page = 2;
 }
 
 message ApplyTenantBlueprintOverrideRequest {
-  string tenant_id = 1;
-  string blueprint_key = 2;
-  int32 compatible_major_version = 3;
-  string schema_subtype_patch_json = 4;
-  string cel_guard_extensions_json = 5;
-  optional AutonomyTier autonomy_cap = 6;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string blueprint_key = 3;
+  int32 compatible_major_version = 4;
+  optional int32 expected_override_version = 5;
+  string schema_subtype_patch_json = 6;
+  BlueprintCelRules cel_guard_extensions = 7;
+  optional AutonomyTier autonomy_cap = 8;
+  bool enabled = 9;
 }
 
 message ApplyTenantBlueprintOverrideResponse {
-  string override_id = 1;
-  int32 override_version = 2;
-  AuditSeal audit_seal = 3;
+  TenantBlueprintOverride override = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message GetTenantBlueprintOverrideRequest {
+  string tenant_id = 1;
+  string blueprint_key = 2;
+  int32 compatible_major_version = 3;
+}
+
+message GetTenantBlueprintOverrideResponse {
+  TenantBlueprintOverride override = 1;
+}
+
+message ListTenantBlueprintOverridesRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListTenantBlueprintOverridesResponse {
+  repeated TenantBlueprintOverride overrides = 1;
+  PageResponse page = 2;
 }
 
 message DeleteTenantBlueprintOverrideRequest {
@@ -126,50 +249,179 @@ message DeleteTenantBlueprintOverrideResponse {
 
 message ResolveEffectiveCatalogRequest {
   string tenant_id = 1;
-  ReadConsistency consistency = 2;
+  PageRequest page = 2;
+  ReadConsistency consistency = 3;
 }
 
 message ResolveEffectiveCatalogResponse {
   repeated Blueprint effective_catalog_specs = 1;
-  ConsistencyMetadata consistency = 2;
+  PageResponse page = 2;
+  ConsistencyMetadata consistency = 3;
+}
+
+message UpsertBusinessCalendarRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string name = 3;
+  string iana_timezone = 4;
+  string weekly_windows_json = 5;
+  repeated string holiday_iso_dates = 6;
+}
+
+message UpsertBusinessCalendarResponse {
+  BusinessCalendar calendar = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListBusinessCalendarsRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListBusinessCalendarsResponse {
+  repeated BusinessCalendar calendars = 1;
+  PageResponse page = 2;
+}
+
+message DeleteBusinessCalendarRequest {
+  string tenant_id = 1;
+  string calendar_id = 2;
+}
+
+message DeleteBusinessCalendarResponse {
+  AuditSeal audit_seal = 1;
 }
 
 message UpsertSlaPolicyRequest {
-  string tenant_id = 1;
-  string name = 2;
-  string tier_code = 3;
-  string calendar_id = 4;
-  string target_matrix_json = 5;
-  repeated string pause_on_states = 6;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  optional int64 expected_version = 3;
+  string name = 4;
+  string tier_code = 5;
+  string calendar_id = 6;
+  google.protobuf.Timestamp valid_from = 7;
+  google.protobuf.Timestamp valid_until = 8;
+  repeated SlaTargetRule target_rules = 9;
+  repeated string pause_on_states = 10;
+  string breach_routing_spec_json = 11;
 }
 
 message UpsertSlaPolicyResponse {
-  string sla_policy_id = 1;
+  SlaPolicy sla_policy = 1;
   AuditSeal audit_seal = 2;
+}
+
+message GetSlaPolicyRequest {
+  string tenant_id = 1;
+  string sla_policy_id = 2;
+}
+
+message GetSlaPolicyResponse {
+  SlaPolicy sla_policy = 1;
+}
+
+message ListSlaPoliciesRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListSlaPoliciesResponse {
+  repeated SlaPolicy sla_policies = 1;
+  PageResponse page = 2;
+}
+
+message DeleteSlaPolicyRequest {
+  string tenant_id = 1;
+  string sla_policy_id = 2;
+}
+
+message DeleteSlaPolicyResponse {
+  AuditSeal audit_seal = 1;
 }
 
 message UpsertMaintenanceWindowRequest {
-  string tenant_id = 1;
-  string title = 2;
-  string window_kind = 3; // "maintenance_suppress_alarms" | "change_freeze"
-  repeated string affected_sid_uris = 4;
-  google.protobuf.Timestamp starts_at = 5;
-  google.protobuf.Timestamp ends_at = 6;
-  string ical_rrule = 7;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  optional string maintenance_window_id = 3;
+  string title = 4;
+  string window_kind = 5;
+  repeated string affected_sid_uris = 6;
+  google.protobuf.Timestamp starts_at = 7;
+  google.protobuf.Timestamp ends_at = 8;
+  string ical_rrule = 9;
 }
 
 message UpsertMaintenanceWindowResponse {
-  string maintenance_window_id = 1;
+  MaintenanceWindow maintenance_window = 1;
   AuditSeal audit_seal = 2;
 }
 
-message KnowledgeEntrySummary {
-  string id = 1;
-  string entry_kind = 2;
-  VisibilityTier visibility = 3;
-  string title = 4;
-  string snippet_md = 5;
-  double similarity_score = 6;
+message ListMaintenanceWindowsRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListMaintenanceWindowsResponse {
+  repeated MaintenanceWindow windows = 1;
+  PageResponse page = 2;
+}
+
+message DeleteMaintenanceWindowRequest {
+  string tenant_id = 1;
+  string maintenance_window_id = 2;
+}
+
+message DeleteMaintenanceWindowResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message UpsertKnowledgeEntryRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  optional string knowledge_entry_id = 3;
+  optional int64 expected_version = 4;
+  string entry_kind = 5;
+  VisibilityTier visibility = 6;
+  string title = 7;
+  string body_markdown = 8;
+  string source_work_item_id = 9;
+  repeated string related_cfs_uris = 10;
+}
+
+message UpsertKnowledgeEntryResponse {
+  KnowledgeEntry entry = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message GetKnowledgeEntryRequest {
+  string tenant_id = 1;
+  string knowledge_entry_id = 2;
+}
+
+message GetKnowledgeEntryResponse {
+  KnowledgeEntry entry = 1;
+}
+
+// Sanitizes PII and promotes a tenant postmortem/runbook into a provider-shared runbook.
+message PromoteKnowledgeEntryRequest {
+  string idempotency_key = 1;
+  string source_tenant_id = 2;
+  string knowledge_entry_id = 3;
+  string sanitized_body_markdown = 4;
+}
+
+message PromoteKnowledgeEntryResponse {
+  KnowledgeEntry provider_entry = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message DeleteKnowledgeEntryRequest {
+  string tenant_id = 1;
+  string knowledge_entry_id = 2;
+}
+
+message DeleteKnowledgeEntryResponse {
+  AuditSeal audit_seal = 1;
 }
 
 message SearchKnowledgeEntriesRequest {

@@ -7,12 +7,13 @@ import "openmsp/v1/common.proto";
 import "openmsp/v1/intelligence.proto";
 import "openmsp/v1/operations.proto";
 
-// SyncService streams `xid8` MVCC-safe, SpiceDB-filtered Outbox deltas into
-// TanStack DB collections for `triage_operations` operators, using per-tenant
-// cursors (`tenant_cursors`), DR `store_epoch_id` checks, `RESET_REQUIRED`
-// compaction frames, and wall-clock JIT `TOMBSTONE_SCOPE` evictions.
+// SyncService streams NATS JetStream deltas (ordered by physical Postgres WAL
+// commit LSN) to both MSP Operators and `client_it_staff` (with 3-tier
+// visibility filtering & synthetic downscope tombstones), plus issues the
+// server-held RAM-only session key wrapping `IndexedDB` ciphertext.
 service SyncService {
-  rpc StreamDeltas(StreamDeltasRequest) returns (stream DeltaBatch);
+  rpc IssueBrowserCacheSessionKey(IssueBrowserCacheSessionKeyRequest) returns (IssueBrowserCacheSessionKeyResponse);
+  rpc StreamDeltas(StreamDeltasRequest) returns (stream StreamDeltasResponse);
 }
 
 enum SyncCollection {
@@ -32,45 +33,61 @@ enum DeltaKind {
   DELTA_KIND_HEARTBEAT = 5;
 }
 
+message IssueBrowserCacheSessionKeyRequest {
+  string browser_device_fingerprint = 1;
+}
+
+// Held strictly in JS heap RAM — never persisted in IndexedDB/localStorage!
+message IssueBrowserCacheSessionKeyResponse {
+  bytes aes256_gcm_key_material = 1;
+  google.protobuf.Timestamp lease_expires_at = 2;
+  string store_epoch_id = 3;
+}
+
+// Keyed by `(tenant_id, collection)` so single-collection views never skip
+// sequence numbers in unsubscribed collections!
+message ScopeCollectionCursor {
+  string tenant_id = 1;
+  SyncCollection collection = 2;
+  uint64 last_jetstream_seq = 3;
+}
+
 message CfsHealthSummary {
   string tenant_id = 1;
   string cfs_uri = 2;
   string cfs_name = 3;
-  string health_state = 4; // "healthy" | "degraded" | "outage" | "maintenance"
+  string health_state = 4;
   int32 active_alarm_count = 5;
   bool sla_at_risk = 6;
 }
 
 message StreamDeltasRequest {
   string expected_store_epoch_id = 1;
-  // Map of tenant_id -> last MVCC-safe sync_seq; newly JIT-granted tenants start at 0
-  // and receive an automatic windowed working-set backfill!
-  map<string, int64> tenant_cursors = 2;
+  repeated ScopeCollectionCursor cursors = 2;
   string last_spicedb_zed_token = 3;
   repeated SyncCollection subscribed_collections = 4;
 }
 
 message EntityDelta {
-  int64 sync_seq = 1;
+  uint64 jetstream_seq = 1;
   string tenant_id = 2;
   SyncCollection collection = 3;
   string entity_id = 4;
-  DeltaKind kind = 5;
-  // When true (JIT break-glass tenant), client MUST keep slice strictly in RAM
-  // and NEVER persist to IndexedDB!
-  bool ephemeral_ram_only = 6;
-  // Typed Protobuf oneof preserves 64-bit integer precision & TS types (Fixes A4.1)
+  int64 entity_version = 5;
+  DeltaKind kind = 6;
+  bool ephemeral_ram_only = 7;
   oneof payload {
-    WorkItem work_item = 7;
-    Alarm alarm = 8;
-    ApprovalRequestSummary approval = 9;
-    CfsHealthSummary cfs_health = 10;
+    WorkItem work_item = 8;
+    Alarm alarm = 9;
+    ApprovalRequestSummary approval = 10;
+    CfsHealthSummary cfs_health = 11;
   }
-  google.protobuf.Timestamp emitted_at = 11;
+  google.protobuf.Timestamp emitted_at = 12;
 }
 
-message DeltaBatch {
+// Buf STANDARD `RPC_RESPONSE_STANDARD_NAME` compliant response wrapper
+message StreamDeltasResponse {
   repeated EntityDelta deltas = 1;
-  map<string, int64> updated_tenant_cursors = 2;
+  repeated ScopeCollectionCursor updated_cursors = 2;
   ConsistencyMetadata consistency = 3;
 }

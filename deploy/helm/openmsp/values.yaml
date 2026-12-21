@@ -1,32 +1,43 @@
 # =============================================================================
-# OpenMSP Hardened Master Helm Values (v0.2)
-# 100% In-Cluster Kubernetes Execution across `k3d-dev` (Tilt/Skaffold) and
-# `production-ha` (CloudNativePG split clusters + Dual Active-Standby Neo4j).
+# OpenMSP Hardened Master Helm Values (v0.3)
+# Deploys a 100% self-contained in-cluster stack in `k3d-dev` and supports
+# external/operator HA endpoints + CloudNativePG split clusters in `production-ha`.
 # =============================================================================
 
 global:
-  profile: k3d-dev # "k3d-dev" | "production-ha"
+  profile: k3d-dev # Validated strictly: "k3d-dev" | "production-ha"
   domain: openmsp.local
+  imageRegistry: "ghcr.io/martinthommesen"
   iam:
     mode: bundled-zitadel # "bundled-zitadel" | "external-oda-canvas"
     externalIssuerUrl: ""
   odaCanvas:
-    emitComponentCRD: false # Enable when deploying into an ODA Canvas cluster
+    emitComponentCRD: false
+    componentName: openmsp-core-operations
+  gatewayApi:
+    enabled: true
+    gatewayClassName: traefik
+  networkPolicies:
+    enabled: true
   telemetry:
-    enabled: false # Optional in k3d-dev; enabled in production-ha
+    enabled: false
     otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4317"
     samplingRatio: 0.25
+
+secrets:
+  # In production-ha, override via pre-existing Kubernetes Secret names
+  existingSecretName: ""
 
 bootstrapJob:
   enabled: true
   image:
-    repository: ghcr.io/martinthommesen/openmsp-bootstrap
-    tag: "0.2.0"
+    name: openmsp-bootstrap
+    tag: "0.3.0"
 
 controlPlane:
   image:
-    repository: ghcr.io/martinthommesen/openmsp-control-plane
-    tag: "0.2.0"
+    name: openmsp-control-plane
+    tag: "0.3.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -39,6 +50,7 @@ controlPlane:
     enabled: true
     port: 8444
     k3dNodePort: 30443
+    exposureMode: gateway-tls-passthrough # "gateway-tls-passthrough" | "loadbalancer"
   resources:
     requests:
       cpu: 150m
@@ -49,8 +61,8 @@ controlPlane:
 
 workerTs:
   image:
-    repository: ghcr.io/martinthommesen/openmsp-worker-ts
-    tag: "0.2.0"
+    name: openmsp-worker-ts
+    tag: "0.3.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -69,11 +81,7 @@ workerTs:
       gitlab: true
       argocd: true
       opentofu: true
-  embeddings:
-    model: "BAAI/bge-m3"
-    dimensions: 1024
   llm:
-    # Sovereign default: external non-EU cloud providers require explicit per-tenant opt-in!
     k3dDevProvider: mock_or_host_ollama
     k3dDevEndpoint: "http://host.k3d.internal:11434/v1"
     productionProvider: local_vllm
@@ -81,15 +89,30 @@ workerTs:
   resources:
     requests:
       cpu: 150m
-      memory: 384Mi
+      memory: 256Mi
     limits:
       cpu: "1"
-      memory: 768Mi
+      memory: 512Mi
+
+embeddings:
+  deployInCluster: true
+  model: "BAAI/bge-m3"
+  dimensions: 1024
+  k3dDevImage: "ghcr.io/huggingface/text-embeddings-inference:cpu-1.6"
+  productionImage: "ghcr.io/huggingface/text-embeddings-inference:1.6"
+  externalEndpoint: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1536Mi
+    limits:
+      cpu: "2"
+      memory: 3072Mi
 
 web:
   image:
-    repository: ghcr.io/martinthommesen/openmsp-web
-    tag: "0.2.0"
+    name: openmsp-web
+    tag: "0.3.0"
   replicas:
     k3dDev: 1
     productionHa: 2
@@ -104,31 +127,29 @@ web:
       cpu: 500m
       memory: 512Mi
 
-# -----------------------------------------------------------------------------
-# PostgreSQL Topology:
-#   - `k3d-dev`: 1 lightweight pgvector:pg17 pod hosting logical DBs
-#   - `production-ha`: Two isolated CloudNativePG HA clusters (`pg-core` for
-#     OpenMSP RLS/Outbox/Audit + PgBouncer; `pg-platform` for Temporal, SpiceDB,
-#     and Zitadel so workflow WAL bursts never starve RLS or SpiceDB authz!)
-# -----------------------------------------------------------------------------
 postgresql:
+  # CloudNativePG official UID-26 operand image (bundles pgvector + Barman PITR!)
+  cnpgOperandImage: "ghcr.io/cloudnative-pg/postgresql:17.2"
+  devImage: "pgvector/pgvector:pg17"
+  devStorageSize: 10Gi
   cloudNativePg:
     coreInstances: 3
     platformInstances: 3
     storageSizeCore: 100Gi
     storageSizePlatform: 100Gi
     pgBouncerEnabled: true
-  devImage: pgvector/pgvector:pg17
+    maxPreparedStatements: "200"
+    backupBucketUri: "" # e.g. "s3://openmsp-cnpg-pitr/" in production-ha
 
-# -----------------------------------------------------------------------------
-# Active-Standby Neo4j 5.26 Community Read-Model Projectors
-#   - `k3d-dev`: 1 projector pod (`neo4j-projector-0`)
-#   - `production-ha`: 2 independent projector pods (`neo4j-projector-0`, `-1`)
-#     fed independently from Postgres `graph_snapshots` + `outbox_events` with
-#     sub-second Go `CypherGuard` read failover (zero GPLv3 clustering lock-in!).
-# -----------------------------------------------------------------------------
+nats:
+  deployInCluster: true
+  image: "nats:2.10.24-alpine"
+  storageSize: 10Gi
+  externalUrl: ""
+
 neo4j:
-  image: neo4j:5.26-community
+  image: "neo4j:5.26-community"
+  storageSize: 20Gi
   projectors:
     k3dDev: 1
     productionHa: 2
@@ -136,20 +157,42 @@ neo4j:
     heapInitial: 256m
     heapMax: 512m
     pagecache: 256m
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1024Mi
+    limits:
+      cpu: "2"
+      memory: 1536Mi
 
 temporal:
-  enabled: true
+  deployInCluster: true
+  image: "temporalio/server:1.26.2"
+  devImage: "temporalio/admin-tools:1.26.2"
   namespace: openmsp-system
-  openbaoPayloadCodecEnabled: true
+  externalAddress: ""
 
 spicedb:
-  enabled: true
+  deployInCluster: true
+  image: "authzed/spicedb:v1.39.1"
+  externalAddress: ""
+
+zitadel:
+  image: "ghcr.io/zitadel/zitadel:v2.66.0"
 
 openbao:
-  enabled: true
-  replicas:
-    k3dDev: 1
-    productionHa: 3
+  deployInCluster: true
+  image: "quay.io/openbao/openbao:2.1.0"
+  externalAddress: ""
   autoUnseal:
-    mode: transit # "dev-bootstrap" in k3d-dev | "transit" or "cloud-kms" in production-ha
+    productionMode: transit # "transit" | "cloud-kms"
     transitAddress: ""
+
+objectStore:
+  # Apache-2.0 SeaweedFS S3 + Object Lock WORM (zero AGPLv3 MinIO copyleft!)
+  deploySeaweedFsInCluster: true
+  image: "chrislusf/seaweedfs:3.80"
+  storageSize: 20Gi
+  externalS3Endpoint: ""
+  attachmentsBucket: "openmsp-attachments"
+  wormAuditBucket: "openmsp-audit-worm"

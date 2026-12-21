@@ -3,10 +3,11 @@ name: openmsp
 description: >-
   Kubernetes-native Helm chart for OpenMSP — open-source multi-tenant ServiceNow
   replacement built on Go, Effect-TS, TanStack, CloudNativePG (pgvector + RLS),
-  Active-Standby Neo4j, Temporal, SpiceDB, Zitadel, OpenBao, OPA, and TMF ODA.
+  NATS JetStream, Active-Standby Neo4j, Temporal, SpiceDB, Zitadel, OpenBao,
+  SeaweedFS S3 (WORM), OPA, and TM Forum ODA v1beta4.
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 keywords:
   - itsm
   - itom
@@ -16,6 +17,7 @@ keywords:
   - oda
   - temporal
   - spicedb
+  - nats-jetstream
   - effect-ts
 home: https://github.com/martinthommesen/openmsp
 sources:

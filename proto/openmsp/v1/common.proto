@@ -2,13 +2,14 @@ syntax = "proto3";
 
 package openmsp.v1;
 
+// Strictly Monotonic 4-Tier Autonomy Ladder (ADR 0008)
 enum AutonomyTier {
   AUTONOMY_TIER_UNSPECIFIED = 0;
   AUTONOMY_TIER_DISABLED = 1;
-  AUTONOMY_TIER_0_OBSERVE = 2;
-  AUTONOMY_TIER_1_CATALOG_AUTOPILOT = 3;
-  AUTONOMY_TIER_2_SUPERVISED = 4;
-  AUTONOMY_TIER_3_AUTONOMOUS = 5;
+  AUTONOMY_TIER_0_OBSERVE = 2;           // Read-only enrichment; zero mutating proposals
+  AUTONOMY_TIER_1_SUPERVISED = 3;        // 100% Human-Supervised Proposals (zero ALLOW_AUTO)
+  AUTONOMY_TIER_2_CATALOG_AUTOPILOT = 4; // Untainted low-risk catalog auto-exec
+  AUTONOMY_TIER_3_AUTONOMOUS = 5;        // Bounded auto-remediation within sliding budget
 }
 
 enum VisibilityTier {
@@ -25,7 +26,7 @@ enum SeverityLevel {
   SEVERITY_LEVEL_MINOR = 3;
   SEVERITY_LEVEL_WARNING = 4;
   SEVERITY_LEVEL_INDETERMINATE = 5;
-  SEVERITY_LEVEL_CLEARED = 6; // TMF642 mandatory cleared perceivedSeverity
+  SEVERITY_LEVEL_CLEARED = 6;
 }
 
 enum SidEntityLayer {
@@ -56,29 +57,85 @@ enum MutationClass {
   MUTATION_CLASS_DESTRUCTIVE = 4;
 }
 
-// ConsistencyMetadata returned on writes & streams, carrying store_epoch_id
-// so PITR Disaster Recovery automatically invalidates stale browser/graph caches.
+enum JitApprovalMode {
+  JIT_APPROVAL_MODE_UNSPECIFIED = 0;
+  JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED = 1;
+  JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL = 2;
+  JIT_APPROVAL_MODE_CLIENT_CUSTOMER_LOCKBOX = 3;
+}
+
+// Typed Kernel Governance Schemas (Coupled 1:1 to SQL & OPA Rego v0.3)
+message AutonomyGovernancePolicy {
+  repeated string denied_mcp_tools = 1;
+  repeated string protected_resource_uris = 2;
+  int32 tier2_max_impacted_cfs = 3;
+  int32 tier3_max_impacted_cfs_per_call = 4;
+  int32 tier3_hourly_cfs_blast_budget = 5;
+  double min_auto_confidence = 6;
+  double min_tier3_confidence = 7;
+  bool require_client_production_signoff = 8;
+  bool require_jit_for_msp = 9;
+  JitApprovalMode jit_approval_mode = 10;
+  int32 max_jit_duration_secs = 11;
+}
+
+message LlmRoutingPolicy {
+  repeated string allowed_providers = 1;
+  bool pii_redaction = 2;
+  string residency_region = 3;
+}
+
+message WhiteLabelConfig {
+  string brand_name = 1;
+  string custom_domain = 2;
+  string logo_url = 3;
+  string primary_color_hex = 4;
+}
+
+message BlueprintCelRules {
+  string ui_visibility_expr = 1;
+  string transition_guard_expr = 2;
+  string team_routing_expr = 3;
+  string priority_calc_expr = 4;
+}
+
+message PageRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+  int32 offset = 3; // Optional TMF v5 REST `?offset=` compatibility
+  bool include_total_count = 4;
+}
+
+message PageResponse {
+  string next_page_token = 1;
+  int64 total_count = 2;
+}
+
 message ConsistencyMetadata {
   string store_epoch_id = 1;
   string spicedb_zed_token = 2;
-  int64 outbox_sync_seq = 3;
+  uint64 jetstream_seq = 3;
   string trace_id = 4;
 }
 
-// ReadConsistency passed on reads to enforce read-your-writes after mutations or JIT.
 message ReadConsistency {
   string expected_store_epoch_id = 1;
   string min_spicedb_zed_token = 2;
-  int64 min_outbox_sync_seq = 3;
+  uint64 min_jetstream_seq = 3;
 }
 
-// AuditSeal matches length-prefixed RFC-8785 (JCS) SHA-256 `audit_ledger` rows 1:1.
 message AuditSeal {
   string tenant_id = 1;
   int64 tenant_seq = 2;
   string actor_pseudonym_id = 3;
-  string jcs_payload_sha256 = 4;
-  int64 occurred_epoch_us = 5;
-  string prev_hash = 6;
-  string entry_hash = 7;
+  string actor_kind = 4;
+  string action = 5;
+  string target_uri = 6;
+  string jcs_payload_sha256 = 7;
+  string stored_payload_sha256 = 8;
+  string openbao_transit_hmac = 9;
+  int64 occurred_epoch_us = 10;
+  string prev_hash = 11;
+  string entry_hash = 12;
+  string trace_id = 13;
 }

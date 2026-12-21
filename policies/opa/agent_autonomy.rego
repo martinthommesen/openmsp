@@ -1,23 +1,23 @@
 # =============================================================================
-# OpenMSP Hardened OPA Policy: Tier 0-3 AI Agent & Blast-Radius Governance (v0.2)
+# OpenMSP Hardened OPA Policy: Monotonic Tier 0-3 AI Agent Governance (v0.3)
 # Syntax: Rego v1
 #
-# Red-Team Hardening Applied:
-#   1. Fail-closed on empty `input.targets`, `unresolved_target_count > 0`, or
-#      `outbox_projector_lagging == true` (closes vacuous-truth `ALLOW_AUTO` bug!).
-#   2. Incorporates Privileged Anonymized Shared-MSP Blast-Radius counters
-#      (`redacted_summary.*`) and forbids tenant-scoped agents from mutating
-#      shared `is_provider_root_infra` resources.
-#   3. Prompt-injection taint cap: `input.agent.tainted_untrusted_input == true`
-#      caps state mutations at `REQUIRE_HUMAN_APPROVAL` regardless of LLM confidence.
-#   4. Sliding 1-hour Tier-3 cumulative CFS blast-radius budget + mandatory pause
-#      on VIP subscribers, Platinum/Gold SLAs, or stale outage topology hops.
-#   5. Change Freezes downgrade Tier-1/Tier-3 unattended mutations to Tier-2
-#      `REQUIRE_HUMAN_APPROVAL` (never blocking human-supervised emergency fixes,
-#      and never permitting unattended `ALLOW_AUTO` during a freeze!).
-#   6. Null-safe `effective_tier` factoring `tenant_override.autonomy_cap`, active
-#      tenant status verification, whitelisted destructive tool routing, and
-#      `ALL`-impacted-production-CFS four-eyes SpiceDB quorum output.
+# Round-2 Zero-Trust Audit Fixes Applied:
+#   1. Strictly Monotonic 4-Tier Ladder:
+#        - `disabled` (0): Hard deny
+#        - `tier_0_observe` (1): Read-only enrichment; mutating tools hard-denied
+#        - `tier_1_supervised` (2): 100% Human-Supervised Proposals (ZERO ALLOW_AUTO)
+#        - `tier_2_catalog_autopilot` (3): Untainted low-risk catalog auto-exec
+#        - `tier_3_autonomous` (4): Bounded auto-remediation within sliding budget
+#   2. Complete Taint Cap: `tainted_untrusted_input == true` pauses ALL mutating
+#      tools (including `low_risk_catalog`!) on `REQUIRE_HUMAN_APPROVAL`.
+#   3. Nested `input.tenant.autonomy_governance` validation (fails closed if missing).
+#   4. Zero-CFS Infinite Budget Fix: charges `max(1, total_impacted_cfs_count)`
+#      blast units per mutation against `tier3_hourly_cfs_blast_budget`.
+#   5. Case-insensitive environment/SLA checks (`"prod"`, `"production"`, `"live"`,
+#      `"unmapped"` prod SLA fails conservative), tenant-wide & per-target
+#      `in_change_freeze_window` pause, empty-target `read_only` guard, and
+#      `require_client_prod_cosign` + `provider_org#approve_shared_infra_escalation`.
 # =============================================================================
 
 package openmsp.autonomy
@@ -27,28 +27,32 @@ import rego.v1
 default decision := {
     "outcome": "DENY",
     "effective_tier": "disabled",
+    "blast_units_to_charge": 0,
     "required_quorum": {
         "all_production_cfs_uris": [],
         "cfs_permission": "",
-        "fallback_tenant_permission": "",
+        "require_client_prod_cosign": false,
+        "fallback_spicedb_relation": "",
         "enforce_four_eyes": true,
     },
     "deny_reasons": ["unhandled_policy_state"],
 }
 
 # -----------------------------------------------------------------------------
-# Null-Safe Tier Rank Resolution: min(tenant_tier, blueprint_max, override_cap)
+# Strictly Monotonic Tier Rank Resolution
 # -----------------------------------------------------------------------------
 
 tier_rank := {
     "disabled": 0,
     "tier_0_observe": 1,
-    "tier_1_catalog_autopilot": 2,
-    "tier_2_supervised": 3,
+    "tier_1_supervised": 2,
+    "tier_2_catalog_autopilot": 3,
     "tier_3_autonomous": 4,
 }
 
 rank_to_tier := {v: k | some k, v in tier_rank}
+
+gov := object.get(input.tenant, "autonomy_governance", null)
 
 tenant_tier_str := object.get(input.tenant, "autonomy_tier", "disabled")
 
@@ -80,18 +84,23 @@ is_mutating_tool if {
 # Hard Explicit Deny Guardrails (Apply Across ALL Tiers, Including Tier 3!)
 # -----------------------------------------------------------------------------
 
-# 1. Inactive / suspended / offboarding / shredded tenant
+deny_reasons contains "missing_tenant_autonomy_governance" if {
+    gov == null
+}
+
 deny_reasons contains "tenant_not_active" if {
     object.get(input.tenant, "status", "suspended") != "active"
 }
 
-# 2. Agent principal must match active tenant
 deny_reasons contains "agent_tenant_mismatch" if {
     input.agent.bound_tenant_id != input.tenant.id
 }
 
-# 3. Tenant-scoped agents may NEVER mutate shared Provider Root Infrastructure
-#    ( Tier-0 read_only correlation on authorized shared edges is governed separately )
+# Both read_only and mutating connector tools MUST resolve >= 1 scoped target URI
+deny_reasons contains "tool_missing_resolved_targets" if {
+    count(object.get(input, "targets", [])) == 0
+}
+
 deny_reasons contains "cross_tenant_target_forbidden" if {
     some target in input.targets
     target.tenant_id != input.tenant.id
@@ -103,45 +112,51 @@ deny_reasons contains "tenant_agent_cannot_mutate_shared_provider_infra" if {
     object.get(target, "is_provider_root_infra", false) == true
 }
 
-# 4. Vacuous-Truth Defense: Every mutating tool MUST resolve >= 1 concrete SID target
-deny_reasons contains "mutating_tool_missing_resolved_targets" if {
-    is_mutating_tool
-    count(object.get(input, "targets", [])) == 0
-}
-
-# 5. Autonomy disabled
 deny_reasons contains "autonomy_disabled" if {
     effective_tier_rank == 0
 }
 
-# 6. Tier-0 (Observe-Only) forbids all mutations
 deny_reasons contains "tier_0_forbids_mutations" if {
     effective_tier == "tier_0_observe"
     is_mutating_tool
 }
 
-# 7. Destructive tools blocked unless explicitly allowlisted on server manifest
 deny_reasons contains "destructive_tool_blocked_for_agents" if {
     input.tool.mutation_class == "destructive"
     not object.get(input.tool, "explicit_destructive_allowlist", false)
 }
 
-# 8. Explicit tenant tool & protected resource deny-lists (Tier-3 hard fence)
 deny_reasons contains sprintf("tool_explicitly_denied:%s", [input.tool.name]) if {
-    input.tool.name in object.get(input.tenant, "denied_mcp_tools", [])
+    gov != null
+    input.tool.name in object.get(gov, "denied_mcp_tools", [])
 }
 
 deny_reasons contains sprintf("protected_resource_denied:%s", [target.sid_uri]) if {
+    gov != null
     some target in input.targets
-    target.sid_uri in object.get(input.tenant, "protected_resource_uris", [])
+    target.sid_uri in object.get(gov, "protected_resource_uris", [])
 }
 
 # -----------------------------------------------------------------------------
-# Authorized + Anonymized Redacted Shared-Infra Blast-Radius Facts
+# Case-Normalized Blast-Radius & Change-Freeze Facts
 # -----------------------------------------------------------------------------
 
 redacted := object.get(input.blast_radius, "redacted_summary", {})
 authorized_services := object.get(input.blast_radius, "authorized_impacted_services", [])
+
+is_prod_env(env) if {
+    lower(env) in {"production", "prod", "live"}
+}
+
+is_high_sla(sla, env) if {
+    lower(sla) in {"platinum", "gold"}
+}
+
+# Unmapped SLA on a production CFS fails conservative as high-SLA!
+is_high_sla(sla, env) if {
+    is_prod_env(env)
+    lower(sla) in {"unmapped", ""}
+}
 
 unresolved_or_unprojected_targets if {
     object.get(input.blast_radius, "unresolved_target_count", 0) > 0
@@ -158,7 +173,7 @@ impacts_unauthorized_cross_tenant_cfs if {
 production_cfs_uris := sort({svc.cfs_uri |
     some svc in authorized_services
     svc.cfs_uri != null
-    svc.environment == "production"
+    is_prod_env(object.get(svc, "environment", "production"))
 })
 
 impacts_production_cfs if {
@@ -180,7 +195,7 @@ impacts_vip_subscriber if {
 
 impacts_platinum_or_gold_sla if {
     some svc in authorized_services
-    svc.sla_tier in {"platinum", "gold"}
+    is_high_sla(object.get(svc, "sla_tier", "unmapped"), object.get(svc, "environment", "production"))
 }
 
 impacts_platinum_or_gold_sla if {
@@ -196,6 +211,15 @@ has_stale_topology_hop if {
     object.get(svc, "has_stale_topology_hop", false) == true
 }
 
+in_active_change_freeze if {
+    object.get(input.tenant, "change_freeze_active", false) == true
+}
+
+in_active_change_freeze if {
+    some target in input.targets
+    object.get(target, "in_change_freeze_window", false) == true
+}
+
 authorized_cfs_count := count({svc.cfs_uri |
     some svc in authorized_services
     svc.cfs_uri != null
@@ -203,7 +227,15 @@ authorized_cfs_count := count({svc.cfs_uri |
 
 total_impacted_cfs_count := authorized_cfs_count + object.get(redacted, "redacted_total_cfs_count", 0)
 
-# Mandatory Escalation Reasons (Force REQUIRE_HUMAN_APPROVAL instead of ALLOW_AUTO!)
+# Minimum 1 blast unit charged even when 0 CFSs sit upstream (blocks 0-CFS infinite loops!)
+call_blast_units := max([1, total_impacted_cfs_count]) if {
+    is_mutating_tool
+} else := 0
+
+# -----------------------------------------------------------------------------
+# Mandatory Pause Conditions (Force `REQUIRE_HUMAN_APPROVAL` Across All Tiers!)
+# -----------------------------------------------------------------------------
+
 must_pause_for_human_approval if {
     unresolved_or_unprojected_targets
 }
@@ -217,34 +249,30 @@ must_pause_for_human_approval if {
 }
 
 must_pause_for_human_approval if {
-    object.get(input.tenant, "change_freeze_active", false) == true
-    impacts_production_cfs
+    in_active_change_freeze
 }
 
+# Complete Taint Cap: ANY mutating tool with untrusted external input taint pauses!
 must_pause_for_human_approval if {
+    is_mutating_tool
     object.get(input.agent, "tainted_untrusted_input", true) == true
-    input.tool.mutation_class != "low_risk_catalog"
 }
 
-must_pause_for_human_approval if {
-    object.get(input.agent, "tainted_untrusted_input", true) == true
+elevated_tier2_blast_radius if {
     impacts_production_cfs
 }
 
-elevated_tier1_blast_radius if {
-    impacts_production_cfs
-}
-
-elevated_tier1_blast_radius if {
+elevated_tier2_blast_radius if {
     impacts_vip_subscriber
 }
 
-elevated_tier1_blast_radius if {
+elevated_tier2_blast_radius if {
     impacts_platinum_or_gold_sla
 }
 
-elevated_tier1_blast_radius if {
-    total_impacted_cfs_count > object.get(input.tenant, "tier1_max_impacted_cfs", 1)
+elevated_tier2_blast_radius if {
+    gov != null
+    total_impacted_cfs_count > object.get(gov, "tier2_max_impacted_cfs", 1)
 }
 
 exceeds_tier3_safety_envelope if {
@@ -256,75 +284,104 @@ exceeds_tier3_safety_envelope if {
 }
 
 exceeds_tier3_safety_envelope if {
-    total_impacted_cfs_count > object.get(input.tenant, "tier3_max_impacted_cfs_per_call", 3)
+    gov != null
+    total_impacted_cfs_count > object.get(gov, "tier3_max_impacted_cfs_per_call", 3)
 }
 
 exceeds_tier3_safety_envelope if {
-    hourly_used := object.get(input.blast_radius, "tier3_hourly_cfs_used", 0)
-    hourly_budget := object.get(input.tenant, "tier3_hourly_cfs_blast_budget", 5)
-    (hourly_used + total_impacted_cfs_count) > hourly_budget
+    gov != null
+    hourly_used := object.get(input.blast_radius, "tier3_hourly_units_used", 0)
+    hourly_budget := object.get(gov, "tier3_hourly_cfs_blast_budget", 5)
+    (hourly_used + call_blast_units) > hourly_budget
 }
 
 # -----------------------------------------------------------------------------
-# Auto-Execution Eligibility (Tier 1 & Tier 3)
+# Unattended Auto-Execution Eligibility (Strictly Tier 2 Catalog & Tier 3 Auto;
+# Tier 1 `tier_1_supervised` NEVER qualifies for unattended `ALLOW_AUTO`!)
 # -----------------------------------------------------------------------------
 
 auto_execution_eligible if {
-    effective_tier_rank >= 2
+    gov != null
+    effective_tier_rank >= 3 # tier_2_catalog_autopilot or tier_3_autonomous
     input.tool.mutation_class == "low_risk_catalog"
     not must_pause_for_human_approval
-    not elevated_tier1_blast_radius
-    input.agent.confidence >= object.get(input.tenant, "min_auto_confidence", 0.85)
+    not elevated_tier2_blast_radius
+    input.agent.confidence >= object.get(gov, "min_auto_confidence", 0.85)
 }
 
 auto_execution_eligible if {
+    gov != null
     effective_tier == "tier_3_autonomous"
     input.tool.mutation_class in {"low_risk_catalog", "state_mutation"}
     not must_pause_for_human_approval
     not exceeds_tier3_safety_envelope
-    input.agent.confidence >= object.get(input.tenant, "min_tier3_confidence", 0.92)
+    input.agent.confidence >= object.get(gov, "min_tier3_confidence", 0.92)
 }
 
 # -----------------------------------------------------------------------------
-# Quorum Construction (`ALL` Impacted Prod CFSs + Four-Eyes `approver != requester`)
+# Quorum Construction (Per-CFS Co-Sign + Client Production Lockbox Support)
 # -----------------------------------------------------------------------------
+
+require_client_cosign if {
+    gov != null
+    impacts_production_cfs
+    object.get(gov, "require_client_production_signoff", false) == true
+}
+
+require_client_cosign if {
+    some svc in authorized_services
+    is_prod_env(object.get(svc, "environment", "production"))
+    object.get(svc, "require_client_prod_cosign", false) == true
+}
+
+cfs_perm_name := "approve_client_production_signoff" if {
+    require_client_cosign
+} else := "approve_production_mutation"
+
+fallback_spicedb_rel := "provider_org#approve_shared_infra_escalation" if {
+    impacts_unauthorized_cross_tenant_cfs
+} else := "tenant_org#approve_client_only_remediation" if {
+    require_client_cosign
+} else := "tenant_org#approve_tier2_remediation"
 
 empty_quorum := {
     "all_production_cfs_uris": [],
     "cfs_permission": "",
-    "fallback_tenant_permission": "",
+    "require_client_prod_cosign": false,
+    "fallback_spicedb_relation": "",
     "enforce_four_eyes": true,
 }
 
 supervised_quorum := {
     "all_production_cfs_uris": production_cfs_uris,
-    "cfs_permission": "approve_production_mutation",
-    "fallback_tenant_permission": fallback_perm,
+    "cfs_permission": cfs_perm_name,
+    "require_client_prod_cosign": has_client_cosign,
+    "fallback_spicedb_relation": fallback_spicedb_rel,
     "enforce_four_eyes": true,
 }
 
-fallback_perm := "provider_platform_admin" if {
-    impacts_unauthorized_cross_tenant_cfs
-} else := "approve_tier2_remediation"
+has_client_cosign := true if {
+    require_client_cosign
+} else := false
 
 # -----------------------------------------------------------------------------
 # Final Deterministic Decision Rules
 # -----------------------------------------------------------------------------
 
-# Case A: Any explicit deny guardrail -> Hard DENY
 decision := {
     "outcome": "DENY",
     "effective_tier": effective_tier,
+    "blast_units_to_charge": 0,
     "required_quorum": empty_quorum,
     "deny_reasons": sort([r | some r in deny_reasons]),
 } if {
     count(deny_reasons) > 0
 }
 
-# Case B: Read-only tools -> ALLOW_AUTO (Tier 0+)
 decision := {
     "outcome": "ALLOW_AUTO",
     "effective_tier": effective_tier,
+    "blast_units_to_charge": 0,
     "required_quorum": empty_quorum,
     "deny_reasons": [],
 } if {
@@ -333,10 +390,10 @@ decision := {
     input.tool.mutation_class == "read_only"
 }
 
-# Case C: Eligible Tier-1 Catalog or Tier-3 Autonomous mutation -> ALLOW_AUTO
 decision := {
     "outcome": "ALLOW_AUTO",
     "effective_tier": effective_tier,
+    "blast_units_to_charge": call_blast_units,
     "required_quorum": empty_quorum,
     "deny_reasons": [],
 } if {
@@ -344,17 +401,15 @@ decision := {
     auto_execution_eligible
 }
 
-# Case D: Supervised Human Approval Signal (Covers Tier-2 mutations, Change Freezes,
-#         tainted inputs, unresolved/stale graph hops, multi-CFS prod quorums,
-#         sliding Tier-3 budget exhaustion, and allowlisted destructive tools!)
 decision := {
     "outcome": "REQUIRE_HUMAN_APPROVAL",
     "effective_tier": effective_tier,
+    "blast_units_to_charge": 0,
     "required_quorum": supervised_quorum,
     "deny_reasons": [],
 } if {
     count(deny_reasons) == 0
-    effective_tier_rank >= 2
+    effective_tier_rank >= 2 # tier_1_supervised, tier_2_catalog_autopilot, tier_3_autonomous
     input.tool.mutation_class in {"low_risk_catalog", "state_mutation", "destructive"}
     not auto_execution_eligible
 }

@@ -1,5 +1,8 @@
+{{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $replicas := ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd -}}
+{{- $secretName := include "openmsp.secretName" . -}}
+{{- $pgCoreHost := ternary "openmsp-pg-core-pooler" "openmsp-pg-dev" $isProd -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,25 +21,86 @@ spec:
       labels:
         app.kubernetes.io/name: openmsp-control-plane
     spec:
+      serviceAccountName: openmsp-control-plane
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: control-plane
-          image: "{{ .Values.controlPlane.image.repository }}:{{ .Values.controlPlane.image.tag }}"
+          image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.controlPlane.image) | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: http-rpc
               containerPort: 8080
+            {{- if .Values.controlPlane.edgeGateway.enabled }}
             - name: edge-mtls
               containerPort: {{ .Values.controlPlane.edgeGateway.port }}
+            {{- end }}
             - name: metrics
               containerPort: 9090
           env:
             - name: OPENMSP_PROFILE
               value: {{ .Values.global.profile | quote }}
+            - name: OPENMSP_DOMAIN
+              value: {{ .Values.global.domain | quote }}
             - name: OPENMSP_IAM_MODE
               value: {{ .Values.global.iam.mode | quote }}
+            - name: OPENMSP_EXTERNAL_ISSUER_URL
+              value: {{ .Values.global.iam.externalIssuerUrl | quote }}
+            - name: OPENMSP_OPA_MODE
+              value: {{ .Values.controlPlane.opa.mode | quote }}
+            - name: OPENMSP_TMF_ENABLED
+              value: {{ .Values.controlPlane.tmfFacade.enabled | quote }}
+            - name: OPENMSP_TMF_BASE_PATH
+              value: {{ .Values.controlPlane.tmfFacade.basePath | quote }}
+            - name: OPENMSP_PG_HOST
+              value: {{ $pgCoreHost | quote }}
             - name: OPENMSP_PG_ROLE
-              value: "openmsp_app" # Strictly NOSUPERUSER NOBYPASSRLS
+              value: "openmsp_app"
+            - name: OPENMSP_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-app-password
+            - name: OPENMSP_NATS_URL
+              value: {{ coalesce .Values.nats.externalUrl "nats://openmsp-nats:4222" | quote }}
             - name: OPENMSP_NEO4J_PROJECTOR_COUNT
-              value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | quote }}
+              value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | toString | quote }}
+            - name: OPENMSP_NEO4J_HEADLESS_SVC
+              value: "openmsp-neo4j-projector"
+            - name: OPENMSP_TEMPORAL_ADDR
+              value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
+            - name: OPENMSP_SPICEDB_ADDR
+              value: {{ coalesce .Values.spicedb.externalAddress "openmsp-spicedb:50051" | quote }}
+            - name: OPENMSP_OPENBAO_ADDR
+              value: {{ coalesce .Values.openbao.externalAddress "http://openmsp-openbao:8200" | quote }}
+            - name: OPENMSP_S3_ENDPOINT
+              value: {{ coalesce .Values.objectStore.externalS3Endpoint "http://openmsp-seaweedfs:8333" | quote }}
+            - name: OPENMSP_EMBEDDING_ENDPOINT
+              value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
+            - name: OPENMSP_EDGE_TOKEN_AEAD_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: edge-token-aead-key
+            {{- if .Values.global.telemetry.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http-rpc
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http-rpc
+            initialDelaySeconds: 10
+            periodSeconds: 10
           resources:
             {{- toYaml .Values.controlPlane.resources | nindent 12 }}
 ---
@@ -56,7 +120,6 @@ spec:
       port: 9090
       targetPort: metrics
 ---
-# Service aliases required by TMF ODA Canvas v1beta4 Component (`eventNotification`)
 apiVersion: v1
 kind: Service
 metadata:
@@ -82,15 +145,21 @@ spec:
     - name: http
       port: 8080
       targetPort: http-rpc
+{{- if .Values.controlPlane.edgeGateway.enabled }}
 ---
-# Zero-Trust SPIFFE mTLS EdgeGateway (Temporal :7233 is NEVER exposed to Edge Workers!)
 apiVersion: v1
 kind: Service
 metadata:
   name: openmsp-edge-gateway
   namespace: {{ .Release.Namespace }}
 spec:
-  type: {{ ternary "ClusterIP" "NodePort" $isProd }}
+  {{- if not $isProd }}
+  type: NodePort
+  {{- else if eq .Values.controlPlane.edgeGateway.exposureMode "loadbalancer" }}
+  type: LoadBalancer
+  {{- else }}
+  type: ClusterIP # Exposed via Gateway API TLSRoute SNI Passthrough in gateway-and-networkpolicies.yaml
+  {{- end }}
   selector:
     app.kubernetes.io/name: openmsp-control-plane
   ports:
@@ -100,3 +169,4 @@ spec:
       {{- if not $isProd }}
       nodePort: {{ .Values.controlPlane.edgeGateway.k3dNodePort }}
       {{- end }}
+{{- end }}

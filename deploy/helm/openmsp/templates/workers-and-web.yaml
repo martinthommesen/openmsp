@@ -1,3 +1,4 @@
+{{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -17,18 +18,51 @@ spec:
       labels:
         app.kubernetes.io/name: openmsp-worker-ts
     spec:
+      serviceAccountName: openmsp-worker-ts
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: worker-ts
-          image: "{{ .Values.workerTs.image.repository }}:{{ .Values.workerTs.image.tag }}"
+          image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.workerTs.image) | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: health
+              containerPort: 8081
           env:
-            - name: OPENMSP_EMBEDDING_MODEL
-              value: {{ .Values.workerTs.embeddings.model | quote }}
+            - name: OPENMSP_TEMPORAL_ADDR
+              value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
+            - name: OPENMSP_TEMPORAL_NAMESPACE
+              value: {{ .Values.temporal.namespace | quote }}
+            - name: OPENMSP_TASK_QUEUES
+              value: {{ join "," .Values.workerTs.taskQueues | quote }}
+            - name: OPENMSP_CONTROL_PLANE_URL
+              value: "http://openmsp-control-plane:8080"
+            - name: OPENMSP_OPENBAO_ADDR
+              value: {{ coalesce .Values.openbao.externalAddress "http://openmsp-openbao:8200" | quote }}
+            - name: OPENMSP_EMBEDDING_ENDPOINT
+              value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
-              value: {{ .Values.workerTs.embeddings.dimensions | quote }}
+              value: {{ .Values.embeddings.dimensions | toString | quote }}
             - name: OPENMSP_LLM_PROVIDER
               value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
             - name: OPENMSP_LLM_ENDPOINT
               value: {{ ternary .Values.workerTs.llm.productionEndpoint .Values.workerTs.llm.k3dDevEndpoint $isProd | quote }}
+            {{- if .Values.global.telemetry.enabled }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: health
+            initialDelaySeconds: 10
           resources:
             {{- toYaml .Values.workerTs.resources | nindent 12 }}
 ---
@@ -50,12 +84,35 @@ spec:
       labels:
         app.kubernetes.io/name: openmsp-web
     spec:
+      serviceAccountName: openmsp-web
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: web
-          image: "{{ .Values.web.image.repository }}:{{ .Values.web.image.tag }}"
+          image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.web.image) | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: http
               containerPort: 3000
+          env:
+            - name: OPENMSP_API_BASE_URL
+              value: {{ printf "https://api.%s" .Values.global.domain | quote }}
+            - name: OPENMSP_OPERATOR_CONSOLE_ENABLED
+              value: {{ .Values.web.surfaces.operatorConsoleEnabled | toString | quote }}
+            - name: OPENMSP_CLIENT_PORTAL_ENABLED
+              value: {{ .Values.web.surfaces.clientPortalEnabled | toString | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
 ---

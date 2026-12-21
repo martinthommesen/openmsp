@@ -1,99 +1,96 @@
-# OpenMSP: System Architecture Overview (Hardened v0.2)
+# OpenMSP: System Architecture Overview (Hardened v0.3)
 
-> **First-Principles Thesis:** Legacy service management platforms (ServiceNow, BMC, legacy PSAs) put static web forms, database-stored imperative scripts, and stale manual CMDB tables at the center of operations. **OpenMSP** inverts this model: every operational signal or user intent is anchored to a **live, connector-fed Service & Resource Graph**, orchestrated by **durable Temporal workflows and taint-aware, policy-gated Tier 0–3 AI Agents**, authorized through **Zanzibar ReBAC + OPA**, and surfaced through **sub-50ms local-first interfaces**—while exposing CTK-grade **TM Forum Open Digital Architecture (ODA) / TMF Open API v5** boundaries.
+> **First-Principles Thesis:** Legacy service management platforms (ServiceNow, BMC, legacy PSAs) put static web forms, database-stored imperative scripts, and stale manual CMDB tables at the center of operations. **OpenMSP** inverts this model: every operational signal or user intent is anchored to a **live, connector-fed & human-attested Service & Resource Graph**, streamed in physical commit-LSN order over **NATS JetStream**, orchestrated by **durable Temporal workflows and taint-aware Tier 0–3 AI Agents**, authorized through **SpiceDB (Zanzibar) + OPA**, and surfaced through **sub-50ms local-first interfaces**—while exposing CTK-grade **TM Forum Open Digital Architecture (ODA) / TMF Open API v5** boundaries.
 
 ---
 
 ## 1. Core Architectural Pillars
 
-1. **Multi-Tenant-First Kernel (`Provider -> Client Org -> Sub-Unit`)**: Built from day zero for both Managed Service Providers (1 operator managing 1..N client organizations) and internal Enterprise IT (1 organization with business units/subsidiaries). Every tenant-scoped table enforces `FORCE ROW LEVEL SECURITY` under a dedicated `openmsp_app` (`NOSUPERUSER NOBYPASSRLS`) role with composite `(tenant_id, id)` foreign-key fences and requester-aware intra-tenant isolation.
-2. **Graph, Event & Agent-First Operations**: Tickets are a projection, not the center of the universe. Observability signals (`TMF642` Alarms), GitOps changes (`TMF655`), and multi-item service orders (`TMF641`) attach directly to a live **TMF SID topology graph** (`Party -> Agreement -> CFS -> RFS -> Resource`) with canonical `graph_entity_aliases` reconciliation, ranked source precedence (`IaC > GitOps > Runtime`), and stale-inclusive outage blast-radius safety.
-3. **Versioned Blueprints + Safe CEL Expressions**: Strongly-typed core tables extended via validated `effect/Schema` / JSON Schema blueprints and deterministic **Common Expression Language (CEL)** transition/UI/routing expressions, using key-bound (`blueprint_key` + semver subtype check) 2-layer `Provider -> Tenant` inheritance—eliminating ServiceNow's mutable database JavaScript (`Business Rules`).
+1. **Multi-Tenant-First Kernel (`Provider -> Client Org -> Sub-Unit`)**: Built from day zero for both Managed Service Providers (1 operator managing 1..N client organizations) and internal Enterprise IT (1 organization with business units/subsidiaries). Every table enforces explicit per-command (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) `FORCE ROW LEVEL SECURITY` under a dedicated `openmsp_app` (`NOSUPERUSER NOBYPASSRLS`) role with composite `(tenant_id, id)` foreign-key fences and 6 distinct least-privilege scope modes (`platform_admin`, `triage_operator`, `client_it`, `client_approver`, `client_requester`, `compliance_auditor`, plus background `system_projector`).
+2. **Physical Commit-LSN Streaming via Postgres Logical WAL -> NATS JetStream**: A Go WAL relay decodes PostgreSQL `pgoutput` / `pg_logical_emit_message` commits in exact WAL LSN order into **NATS JetStream** (`openmsp.<tenant_id>.<collection>`), feeding `TanStack DB` `StreamDeltas`, Active-Standby Neo4j projectors, Temporal workflow dispatches, and TMF `/hub` webhooks with zero `BIGSERIAL`/`xid8` inversion and zero cross-tenant `pg_snapshot_xmin` stalls.
+3. **Versioned Blueprints + Safe CEL Expressions**: Strongly-typed core tables extended via validated `effect/Schema` / JSON Schema blueprints and typed **CEL** rules (`ui_visibility_expr`, `transition_guard_expr`, `team_routing_expr`, `priority_calc_expr`) with key-bound (`blueprint_key` + `compatible_major_version`) Layer-2 overrides.
 4. **Hardened Cloud-Native Stack**:
-   - **Go Control Plane & mTLS `EdgeGateway`**: ConnectRPC/gRPC API, CTK-grade TMF Open API v5 facade + stateful `/hub` webhook engine, MVCC `xid8`-ordered outbox projector, mandatory `CypherGuard` (with privileged anonymized cross-tenant blast-radius rollups for shared MSP infra), embedded OPA + server-side taint/target pre-flight evaluator, and an isolated **Go mTLS `EdgeGateway`** so private-VPC Edge Workers never touch Temporal `:7233` directly.
-   - **CloudNativePG (`PostgreSQL 17 + pgvector`) + PgBouncer**: Split failure domains in `production-ha` (`pg-core` for RLS domain tables, `xid8` outbox, compacted `graph_snapshots`, 1024d `bge-m3` HNSW knowledge vectors with `hnsw.iterative_scan`, and RFC-8785 JCS SHA-256 hash-chained `audit_ledger`; `pg-platform` for Temporal, SpiceDB, and Zitadel).
-   - **Active-Standby openCypher Graph Projectors (`graph-a`, `graph-b`)**: Two or more independent Neo4j Community Edition pods fed in parallel from Postgres `outbox_events` + `graph_snapshots` with sub-second Go health-router failover—eliminating single-node CE SPOFs without paid Enterprise clustering lock-in.
-   - **Temporal + Per-Tenant OpenBao `PayloadCodec`**: Durable execution for multi-item `TMF641` fulfillment, pause/resume `TMF651` SLA stopwatches, Tier 0–3 AI agent loops, and human approval `Signal`s—dispatched transactionally via `outbox_events` (`topic = 'workflow.dispatch'`) with encrypted workflow histories.
-   - **Effect-TS Polyglot Workers & MCP Connector SDK**: Type-safe `Effect<A, E, R>` activities, `effect/Schema` codecs, `@effect/ai` sovereign-first LLM routing (in-cluster/EU default; external cloud APIs opt-in), and `@effect/opentelemetry` tracing.
-   - **Zitadel + SpiceDB + OPA + OpenBao Crypto-Shredding**: Multi-org OIDC/SAML/Passkey/SCIM federation (Zitadel or external ODA Canvas IdP), Zanzibar ReBAC with zero unaudited `platform_admin` JIT bypass and optional 4-eyes JIT co-signing (SpiceDB), taint-aware sliding-budget Tier 0–3 governance (OPA Rego v1), and **Envelope Crypto-Shredding** (1 OpenBao Transit KEK per Tenant wrapping per-subject DEKs + periodic WORM Merkle anchors) for GDPR Art. 17 compliance.
-   - **Full TanStack + Effect Surfaces**: Role-split local-first **Operator Command Console** (`TanStack DB` windowed active working set over WebCrypto-encrypted IndexedDB + RAM-only ephemeral JIT slices), **White-Label Client Portal** (SpiceDB-filtered `TanStack Query` RPCs), and Go **`openmsp` CLI**.
-5. **100% In-Cluster Kubernetes Parity (`k3d` + Tilt/Skaffold Dev & Helm + ODA Canvas `v1beta4` Prod)**: All containers always run inside Kubernetes across dev and prod, bootstrapped deterministically by an idempotent Go `openmsp-bootstrap` Kubernetes Job.
+   - **Go Control Plane, WAL Relay & Zero-Trust `EdgeGateway`**: ConnectRPC/gRPC API, CTK-grade TMF Open API v5 facade (reading `graph_snapshots` directly for instant TMF638/639 read-your-writes), Postgres-to-NATS WAL relay, `CypherGuard` (with anonymized cross-tenant shared-MSP blast-radius rollups), server-side taint/target pre-flight + embedded OPA, and an AEAD-token-sealing SPIFFE-mTLS **`EdgeGateway`** exposed via Kubernetes `Gateway API` `TLSRoute` passthrough / L4 LB.
+   - **CloudNativePG (`ghcr.io/cloudnative-pg/postgresql:17`) + PgBouncer**: Split HA clusters in production (`openmsp-pg-core` with `pgvector`, Barman WAL PITR archiving, `idempotency_records`, and OpenBao-HMAC-signed RFC-8785 JCS `audit_ledger`; `openmsp-pg-platform` with its own PgBouncer pooler for Temporal, SpiceDB, and Zitadel).
+   - **Active-Standby Neo4j 5.26 Projectors + Dual Freshness CMDB**: PVC-backed `openmsp-neo4j-projector-0/-1` pods consuming NATS JetStream independently (with NATS KV leader lock for `graph_snapshots` compaction and catch-up-gated `/readyz/projector` probes), distinguishing `connector_heartbeat_ttl` from `human_attested` (90d review cycle) business/non-IaC entities.
+   - **Dedicated `openmsp-embeddings` (`BAAI/bge-m3` 1024d) & SeaweedFS S3/WORM (Apache-2.0)**: Out-of-process 1024d embedding inference (HuggingFace TEI in prod; host Ollama / deterministic mock in `k3d-dev`) preventing Node.js `OOMKilled`, paired with Apache-2.0 **SeaweedFS** S3 + Object Lock WORM for attachments and Merkle audit anchors.
+   - **Strictly Monotonic Tier 0–3 Autonomy, Client Co-Sign & Customer Lockbox**:
+     - `Tier 0`: Observe & Enrich only
+     - `Tier 1`: 100% Human-Supervised Proposals (zero unattended mutations)
+     - `Tier 2`: Untainted Low-Risk Catalog Autopilot + Supervised State Mutations
+     - `Tier 3`: Bounded Autonomous Remediation (sliding 1-hour blast budget, pausing on taint, VIP/Platinum SLAs, or change freezes)
+     - Configurable `require_client_production_signoff` and `msp_peer_dual_control` vs. `client_customer_lockbox` JIT modes.
+   - **GDPR Art. 17 PII Tokenization + NIS2 Forensic Split**: Tenant-peppered `email_hmac_sha256` blind index + inline `{{pii:<pseudonym>:<jwe>}}` tokenization under Subject DEKs, while technical diffs and Temporal `PayloadCodec` histories use the **Tenant Transit KEK** with compliance hold windows.
+5. **100% In-Cluster Kubernetes Parity (`k3d` + `Tiltfile` Dev & Helm + Default-Deny `NetworkPolicy`s + ODA Canvas `v1beta4` Prod)**: All workloads run inside Kubernetes with strict east-west `NetworkPolicy` isolation and content-hashed idempotent bootstrap Jobs.
 
 ---
 
-## 2. Hardened System Topology
+## 2. Hardened v0.3 System Topology
 
 ```mermaid
 flowchart TB
     subgraph Surfaces["User, Developer & B2B Surfaces"]
-        OpUI["Operator Command Console\n(TanStack DB Windowed Sync + WebCrypto)"]
-        ClientUI["White-Label Client Portal\n(TanStack Query + Conversational Intake)"]
+        OpUI["Operator Command Console\n(MSP & Client IT — TanStack DB + Server-RAM Key)"]
+        ClientUI["White-Label Client Portal\n(Requesters/Approvers — TanStack Query)"]
         CLI["openmsp CLI & GitOps Sync\n(Go Binary)"]
         TMFClients["External OSS/BSS & ODA Canvas\n(TMF Open API v5 + /hub CloudEvents)"]
     end
 
-    subgraph ControlPlane["OpenMSP Go Control Plane (Kubernetes / ODA v1beta4 Component)"]
-        ConnectAPI["ConnectRPC Gateway\n(Typed RPC + xid8 StreamDeltas)"]
-        TMFFacade["TMF Open API v5 & /hub Engine\n(TMF621/632/633/634/638/639/641/642/651/655/656)"]
-        EdgeGW["Go mTLS EdgeGateway\n(SPIFFE SAN Pinning + Stream Ingest)"]
-        PolicyGate["Pre-Flight Taint, SpiceDB & OPA Gate\n(Indirect Target Resolver + Sliding Budget)"]
-        OutboxProj["xid8 Outbox, Workflow & Graph Projector"]
-        CypherGuard["CypherGuard + HA Graph Router\n(Tenant Guard + Anonymized Shared-Infra Rollup)"]
+    subgraph K8sGateway["Kubernetes Gateway API (North-South)"]
+        GW["Gateway: HTTPRoute / GRPCRoute / TLSRoute Passthrough"]
     end
 
-    subgraph DataAndSecurity["Stateful & Security Plane (CloudNativePG + OpenBao)"]
-        PGCore[("CloudNativePG: pg-core\nRLS, xid8 Outbox, Snapshots,\nbge-m3 1024d, JCS Audit Chain")]
-        PGPlat[("CloudNativePG: pg-platform\nTemporal + SpiceDB + Zitadel DBs")]
-        NeoA[("Neo4j Projector A\n(Active openCypher Pod)")]
-        NeoB[("Neo4j Projector B\n(Hot-Standby openCypher Pod)")]
-        Temp["Temporal Server\n(OpenBao Per-Tenant PayloadCodec)"]
-        Spice["SpiceDB\n(Zanzibar ReBAC + JIT Caveats)"]
-        Zit["Zitadel (or External Canvas IdP)\nMulti-Org OIDC / SAML / SCIM"]
-        Bao["OpenBao Raft HA\nConnector Leases + Transit KEKs + PKI"]
-        Obj[("S3 / MinIO Object Store\nAttachments + WORM Audit Merkle Roots")]
+    subgraph ControlPlane["OpenMSP Go Control Plane (Default-Deny NetworkPolicy)"]
+        ConnectAPI["ConnectRPC Gateway\n(Typed RPC + JetStream StreamDeltas)"]
+        TMFFacade["TMF Open API v5 & /hub Engine\n(Direct graph_snapshots Read-Your-Writes)"]
+        WALRelay["Postgres Logical WAL Relay\n(pgoutput Commit LSN -> NATS JetStream)"]
+        EdgeGW["Go SPIFFE mTLS EdgeGateway\n(AEAD Task Tokens + HeartbeatEdgeTask)"]
+        PolicyGate["Taint, SpiceDB & OPA Gate\n(Monotonic Tiers 0-3 + Single-Use JTI)"]
+        CypherGuard["CypherGuard + HA Graph Router"]
+    end
+
+    subgraph StreamingAndData["Stateful, Streaming & Security Plane"]
+        PGCore[("CloudNativePG: openmsp-pg-core\nPer-Command RLS, Snapshots,\nbge-m3 1024d, HMAC JCS Audit")]
+        PGPlat[("CloudNativePG: openmsp-pg-platform\nTemporal + SpiceDB + Zitadel DBs")]
+        NATS[["NATS JetStream (Raft HA)\nopenmsp.<tenant>.<collection> + KV Locks"]]
+        NeoA[("Neo4j Projector 0 (PVC)\nActive openCypher Pod")]
+        NeoB[("Neo4j Projector 1 (PVC)\nStandby openCypher Pod")]
+        Temp["Temporal Server\n(Tenant KEK PayloadCodec)"]
+        Spice["SpiceDB\n(Zanzibar + Lockbox Caveats)"]
+        Zit["Zitadel / Canvas IdP\nMulti-Org OIDC / SAML / SCIM"]
+        Bao["OpenBao Raft HA\nLeases + Transit KEKs/HMAC + PKI"]
+        Embed["openmsp-embeddings\n(TEI BAAI/bge-m3 1024d / Ollama)"]
+        S3[("SeaweedFS / Cloud S3 (WORM)\n2-Phase Attachments + Merkle Anchors")]
     end
 
     subgraph Workers["Effect-TS Polyglot Temporal Workers"]
-        CloudWorker["Cloud Connector Workers\n(SSRF-Guarded Egress + OpenBao Leases)"]
-        AgentWorker["Tier 0-3 AI Agent Workers\n(@effect/ai Sovereign-First BYO-LLM)"]
+        CloudWorker["Cloud Connector Workers"]
+        AgentWorker["Tier 0-3 AI Agent Workers"]
     end
 
     subgraph ClientVPC["Untrusted Client Private VPC"]
-        EdgeWorker["Outbound-Only mTLS Edge Worker\n(Edge-Local Secrets + Precondition Checks)"]
+        EdgeWorker["Outbound-Only mTLS Edge Worker"]
     end
 
-    OpUI <-->|"ConnectRPC + Per-Scope StreamDeltas"| ConnectAPI
-    ClientUI <-->|"ConnectRPC (Requester-Scoped)"| ConnectAPI
-    CLI <-->|"ConnectRPC / gRPC"| ConnectAPI
-    TMFClients <-->|"TMF v5 REST + /hub Webhooks"| TMFFacade
+    OpUI & ClientUI & CLI & TMFClients --> GW
+    EdgeWorker ==>|"TLSRoute SNI Passthrough (mTLS 1.3)"| GW
+    GW --> ConnectAPI & TMFFacade & EdgeGW & Zit
 
-    TMFFacade --> PolicyGate
-    ConnectAPI --> PolicyGate
-    PolicyGate --> Spice
-    PolicyGate --> Zit
-    PolicyGate --> PGCore
-    PolicyGate --> CypherGuard
+    ConnectAPI & TMFFacade --> PolicyGate
+    PolicyGate --> Spice & PGCore & CypherGuard & Bao
+    PGCore ==>|"Logical WAL LSN"| WALRelay
+    WALRelay ==> NATS
+
+    NATS --> ConnectAPI
+    NATS --> NeoA & NeoB
+    NATS --> Temp
+    NATS --> TMFFacade
 
     CypherGuard --> NeoA
-    CypherGuard -.->|"Sub-second Read Failover"| NeoB
+    CypherGuard -.->|"Catch-Up-Gated Failover"| NeoB
 
-    PGCore --> OutboxProj
-    OutboxProj --> NeoA
-    OutboxProj --> NeoB
-    OutboxProj --> Temp
-    OutboxProj --> ConnectAPI
-    OutboxProj --> Obj
-
-    Temp <--> PGPlat
-    Spice <--> PGPlat
-    Zit <--> PGPlat
-
-    Temp <--> CloudWorker
-    Temp <--> AgentWorker
-    EdgeWorker ==>|"Outbound mTLS 1.3 Only (No :7233 Access)"| EdgeGW
-    EdgeGW --> Temp
-    EdgeGW --> PGCore
-
-    CloudWorker --> Bao
-    Temp --> Bao
+    EdgeGW --> Temp & PGCore
+    Temp <--> CloudWorker & AgentWorker
+    AgentWorker --> Embed & ConnectAPI
+    CloudWorker --> Bao & S3
 ```

@@ -1,38 +1,22 @@
-# Surfaces, Role-Split Local-First Sync & Laptop Data Security
-
-OpenMSP delivers **three coordinated surfaces** while preventing intra-tenant requester data leaks, `BIGSERIAL` MVCC skipped-commit anomalies, and offline laptop `IndexedDB` exposure.
+# Surfaces, NATS JetStream Sync & Offline-Inert Browser Cache (v0.3)
 
 ---
 
-## 1. Role-Split Sync Architecture (Operators vs. Client Requesters)
+## 1. Role-Split Surfaces & Visibility-Scoped Local-First Sync
 
-Inside a client organization, an end-user `client_requester` must **only** see tickets they requested, watch, or manage—never sibling employees' HR/security tickets or `msp_internal` diagnostics.
-
-OpenMSP splits browser data delivery cleanly by role:
-
-1. **Operator Command Console (`triage_operations` holders -> `TanStack DB` Windowed Delta Sync)**:
-   - Syncs a **windowed active working set** (all open/active work items, active `TMF642` alarms, pending `approval_requests`, and `CFS` health, plus last 30 days of recently closed items; cold historical archives query Postgres/server search on demand).
-   - Uses **typed Protobuf `oneof` deltas** (preserving 64-bit integer precision and generated TypeScript types).
-   - **WebCrypto Disk Protection & Ephemeral JIT**: Persisted `IndexedDB` working sets are encrypted via non-extractable session-bound **WebCrypto `AES-GCM`** keys rotated against short-lived Zitadel session leases (auto-wiped on `401`/logout/lease expiry). Any **JIT Break-Glass** tenant slice is flagged `ephemeral_only = true` and held strictly in browser RAM (`TanStack DB` in-memory collection—never written to `IndexedDB`!).
-2. **White-Label Client Portal (`client_requester` / `client_approver` -> SpiceDB-Filtered `TanStack Query` RPCs)**:
-   - Uses standard ConnectRPC queries (`ListWorkItems`, `GetWorkItem`, `ResolveEffectiveCatalog`, `DecideApprovalRequest`) where Go intersects `SpiceDB LookupResources` (`work_item#view`) with requester-aware PostgreSQL RLS (`visibility IN ('public_requester', 'tenant_internal')`), guaranteeing zero cross-employee or `msp_internal` leakage.
-3. **Go `openmsp` CLI & In-Cluster Kubernetes Dev Loop**:
-   - `openmsp dev up` provisions the local `127.0.0.1`-bound `k3d` cluster, runs the idempotent Go `openmsp-bootstrap` Job, and launches Tilt/Skaffold live-container sync so Go, Effect-TS, and TanStack always run **100% in-cluster** with authentic Kubernetes & ODA Canvas parity.
+1. **Operator Command Console (`msp_operator` & `client_it_staff` -> `TanStack DB` via NATS JetStream)**:
+   - Serves both cross-tenant MSP technicians and single-tenant Enterprise / Client IT engineers (`client_it_staff`) with `<16ms` local-first triage over a 30-day windowed active working set.
+   - **3-Tier Visibility Enforcement & Synthetic Downscope Tombstones**: For `client_it_staff`, `SyncService.StreamDeltas` strips all `VISIBILITY_TIER_MSP_INTERNAL` entities and emits an immediate synthetic `DELTA_KIND_DELETE` tombstone whenever an item's visibility transitions from `tenant_internal`/`public_requester` to `msp_internal`.
+   - **Offline-Inert Encrypted `IndexedDB` Cache**: `IndexedDB` working-set slices are encrypted using a session key **fetched from the Go Control Plane over authenticated TLS and held strictly in JS heap RAM** (never persisted as a WebCrypto `CryptoKey` in `IndexedDB`!), plus Web Locks leader-tab coordination and entity `version` monotonicity checks. An offline stolen laptop has zero decryption key material on disk, and JIT break-glass tenant slices (`ephemeral_ram_only = true`) never touch `IndexedDB` at all.
+2. **White-Label Client Portal (`client_requester` & `client_approver` -> `TanStack Query` RPCs)**:
+   - Uses standard ConnectRPC methods backed by dedicated `'client_requester'` and `'client_approver'` PostgreSQL RLS scope modes, 2-phase verified S3 attachments (`CreateAttachmentUploadUrl` -> `ConfirmAttachmentUpload` -> `CreateAttachmentDownloadUrl`), and `PartyService.BatchResolveSubjects` for PII hydration.
+3. **Go `openmsp` CLI & Canonical `Tiltfile` In-Cluster Loop**:
+   - `openmsp dev up` creates the `127.0.0.1`-bound `k3d` cluster (preserving k3d's native Linux/macOS `host.k3d.internal` bridge routing) and invokes **`tilt up`** against the root [`Tiltfile`](../../Tiltfile) for `<1s` in-cluster live updates.
 
 ---
 
-## 2. Gapless `xid8` MVCC Outbox & Per-Scope Cursor Vectors
+## 2. Composite `(tenant_id, SyncCollection)` JetStream Cursors
 
-PostgreSQL `BIGSERIAL` allocates sequence numbers *before* commit, meaning concurrent transactions (`Tx 101` committing before `Tx 100`) cause naive `WHERE sync_seq > 101` queries to permanently skip `100`.
-
-OpenMSP guarantees **zero skipped events** across out-of-order commits, mid-session JIT elevations, caveat expirations, and Disaster Recovery:
-
-1. **MVCC Snapshot Frontier (`tx_xid xid8`)**:
-   - Every `outbox_events` row records `tx_xid xid8 NOT NULL DEFAULT pg_current_xact_id()` alongside `sync_seq`.
-   - `SyncService.StreamDeltas` only advances the high-water cursor up to `tx_xid < pg_snapshot_xmin(pg_current_snapshot())` (the lowest in-flight transaction ID), holding back out-of-order higher `sync_seq` rows until earlier in-flight transactions commit or abort.
-2. **Per-Scope Cursor Map (`map<string, ScopeCursor>`)**:
-   - Clients send `{ tenant_id -> last_safe_sync_seq }` plus `store_epoch_id`.
-   - When an operator activates JIT break-glass on Tenant C mid-stream, `scope_cursors["tenant-c"]` is absent (`0`), triggering an atomic initial working-set snapshot backfill for Tenant C followed seamlessly by live deltas.
-   - If `since_sync_seq` falls behind the 72-hour partitioned `outbox_events` retention watermark—or if `store_epoch_id` changes after a Postgres PITR restore—the server emits `DELTA_KIND_RESET_REQUIRED`, triggering clean local collection re-hydration.
-3. **Wall-Clock JIT Caveat Expiry Timers**:
-   - Because SpiceDB `jit_window_active(now, expires_at, ...)` expiry does not mutate tuples or advance `ZedToken`, Go `SyncService` registers exact deadline timers for every active JIT grant on the stream and pushes `DELTA_KIND_TOMBSTONE_SCOPE` at `expires_at` on the dot.
+- Clients pass `repeated ScopeCollectionCursor cursors` (`{ tenant_id, collection, last_jetstream_seq }`) plus `expected_store_epoch_id`.
+- Subscribing a panel solely to `SYNC_COLLECTION_ALARMS` advances only `(tenant_id, ALARMS)` without skipping `WORK_ITEMS` or `APPROVALS` sequences.
+- Newly granted JIT scopes omit cursors (`last_jetstream_seq = 0`), triggering an atomic Postgres working-set snapshot at the current NATS JetStream subject sequence followed seamlessly by live JetStream messages.

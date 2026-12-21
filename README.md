@@ -27,8 +27,8 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 - **Control Plane & CLI:** Go, Buf / Protobuf, ConnectRPC, TMF Open API v5 Facade, Embedded OPA
 - **Polyglot Workers & Connectors:** TypeScript with **Effect** (`effect`, `effect/Schema`, `@effect/ai`, `@effect/opentelemetry`), Model Context Protocol (MCP), Temporal SDK
 - **Web Surfaces (Operator Command Console & White-Label Client Portal):** Full **TanStack** (`TanStack Start/Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) + **Effect**
-- **Data, Workflow & Security Plane:** PostgreSQL 17 (`pgvector` + RLS), Neo4j (openCypher/Bolt, Memgraph-compatible), Temporal, SpiceDB, Zitadel, OpenBao, Open Policy Agent (OPA)
-- **Packaging:** Kubernetes-native first (`k3d` / `Kind` locally via `openmsp dev up`, Helm + **TMF ODA Canvas `Component` CRDs** in production)
+- **Data, Streaming, Workflow & Security Plane:** CloudNativePG / PostgreSQL 17 (`pgvector` 1024d `bge-m3` + per-command RLS), **NATS JetStream** (Logical WAL LSN relay), Active-Standby Neo4j 5.26 (openCypher), Temporal, SpiceDB, Zitadel, OpenBao, SeaweedFS S3 (Apache-2.0 WORM), Open Policy Agent (OPA)
+- **Packaging:** Kubernetes-native first (`k3d` + [`Tiltfile`](Tiltfile) in-cluster live reload locally, Helm + Default-Deny `NetworkPolicy`s + Kubernetes `Gateway API` + **TMF ODA Canvas `v1beta4` `Component` CRDs** in production)
 
 ---
 
@@ -48,14 +48,15 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 - [ADR 0005 — ConnectRPC + Full TanStack Local-First UI, TMF Open API v5 Edge & Kubernetes/ODA Packaging](docs/adr/0005-connectrpc-tanstack-db-and-tmf-oda-edge-facade.md)
 - [ADR 0006 — OpenBao Leases, Edge-Local Secret Residency & SHA-256 Hash-Chained Audit Ledger](docs/adr/0006-openbao-edge-secret-residency-and-hash-chained-audit.md)
 - [ADR 0007 — Zero-Trust Edge Gateway, Envelope Crypto-Shredding & Active-Standby Graph HA](docs/adr/0007-edge-gateway-crypto-shredding-and-active-standby-graph-ha.md)
+- [ADR 0008 — NATS JetStream WAL Relay, Monotonic Autonomy Tiers, NIS2/GDPR PII Split & Kubernetes Zero-Trust](docs/adr/0008-nats-jetstream-wal-relay-monotonic-tiers-and-k8s-zero-trust.md)
 
 ### Formal Schemas, Policies & Wire Contracts
-- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + RLS + `xid8` Outbox + Envelope Crypto-Shredding + JCS Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
-- **Neo4j openCypher SID Ontology, Active-Standby Projection & Anonymized Shared-Infra Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
-- **SpiceDB Zanzibar ReBAC, `ALL`-Prod-CFS Quorums & Zero-Bypass JIT Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
-- **OPA Rego v1 Taint-Aware Sliding-Budget Tier 0–3 Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
-- **Buf / ConnectRPC v1 Contracts (Typed Sync, EdgeGateway, TMF641 Items, EventHub):** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
-- **Kubernetes (`k3d` In-Cluster), Helm Templates, CloudNativePG & TMF ODA Canvas `v1beta4` CRD:** [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
+- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + Per-Command RLS + Logical WAL Relay + PII Tokenization + HMAC JCS Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
+- **Neo4j openCypher SID Ontology, Out-of-Order Edge Stubbing & Anonymized Shared-Infra Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
+- **SpiceDB Zanzibar ReBAC, Non-Vacuous `.any() & .all()` Quorums & Customer Lockbox Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
+- **OPA Rego v1 Monotonic Tier 0–3 Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
+- **Buf / ConnectRPC v1 Contracts (Complete CRUD, Typed Governance, AEAD EdgeGateway, Audit & EventHub):** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
+- **Kubernetes (`k3d` + `Tiltfile`), Helm Stack, `NetworkPolicy`s, `Gateway API` & TMF ODA Canvas `v1beta4` CRD:** [`Tiltfile`](Tiltfile) · [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
 
 ---
 

@@ -1,0 +1,297 @@
+{{- include "openmsp.validateProfile" . -}}
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- $secretName := include "openmsp.secretName" . -}}
+{{- $pgHost := ternary "openmsp-pg-platform-pooler" "openmsp-pg-dev" $isProd -}}
+
+{{- if .Values.spicedb.deployInCluster }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-spicedb
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-spicedb
+  ports:
+    - name: grpc
+      port: 50051
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-spicedb
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ ternary 2 1 $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-spicedb
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-spicedb
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: spicedb
+          image: {{ .Values.spicedb.image | quote }}
+          args: ["serve"]
+          ports:
+            - name: grpc
+              containerPort: 50051
+          env:
+            - name: SPICEDB_DATASTORE_ENGINE
+              value: "postgres"
+            - name: SPICEDB_PG_HOST
+              value: {{ $pgHost | quote }}
+            - name: SPICEDB_GRPC_PRESHARED_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: spicedb-preshared-key
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 5
+{{- end }}
+---
+{{- if .Values.openbao.deployInCluster }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-openbao
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-openbao
+  ports:
+    - name: http
+      port: 8200
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openmsp-openbao
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: openmsp-openbao
+  replicas: {{ ternary 3 1 $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-openbao
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-openbao
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: openbao
+          image: {{ .Values.openbao.image | quote }}
+          args: {{ ternary (list "server" "-config=/openbao/config") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
+          ports:
+            - name: http
+              containerPort: 8200
+          readinessProbe:
+            tcpSocket:
+              port: 8200
+            initialDelaySeconds: 3
+{{- end }}
+---
+{{- if .Values.temporal.deployInCluster }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-temporal
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-temporal
+  ports:
+    - name: grpc
+      port: 7233
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-temporal
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ ternary 2 1 $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-temporal
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-temporal
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: temporal
+          image: {{ .Values.temporal.image | quote }}
+          ports:
+            - name: grpc
+              containerPort: 7233
+          env:
+            - name: DB
+              value: "postgres12"
+            - name: POSTGRES_SEEDS
+              value: {{ $pgHost | quote }}
+          readinessProbe:
+            tcpSocket:
+              port: 7233
+            initialDelaySeconds: 10
+{{- end }}
+---
+{{- if eq .Values.global.iam.mode "bundled-zitadel" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-zitadel
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-zitadel
+  ports:
+    - name: http2
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-zitadel
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ ternary 2 1 $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-zitadel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-zitadel
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: zitadel
+          image: {{ .Values.zitadel.image | quote }}
+          args: ["start-from-init", "--masterkeyFromEnv", "--tlsMode", "disabled"]
+          ports:
+            - name: http2
+              containerPort: 8080
+          env:
+            - name: ZITADEL_DATABASE_POSTGRES_HOST
+              value: {{ $pgHost | quote }}
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 10
+{{- end }}
+---
+# Apache-2.0 SeaweedFS S3 + Object Lock WORM Store (Attachments & Audit Merkle Anchors)
+{{- if .Values.objectStore.deploySeaweedFsInCluster }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-seaweedfs
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-seaweedfs
+  ports:
+    - name: s3
+      port: 8333
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openmsp-seaweedfs
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: openmsp-seaweedfs
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-seaweedfs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-seaweedfs
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: seaweedfs
+          image: {{ .Values.objectStore.image | quote }}
+          args: ["server", "-dir=/data", "-s3", "-s3.port=8333"]
+          ports:
+            - name: s3
+              containerPort: 8333
+          readinessProbe:
+            tcpSocket:
+              port: 8333
+            initialDelaySeconds: 5
+          volumeMounts:
+            - name: s3-data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: s3-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ .Values.objectStore.storageSize }}
+{{- end }}
+---
+# Dedicated 1024d `BAAI/bge-m3` Embedding Inference Service (Prevents worker-ts OOMKilled!)
+{{- if .Values.embeddings.deployInCluster }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-embeddings
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-embeddings
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-embeddings
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-embeddings
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-embeddings
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      containers:
+        - name: tei
+          image: {{ ternary .Values.embeddings.productionImage .Values.embeddings.k3dDevImage $isProd | quote }}
+          args: ["--model-id", {{ .Values.embeddings.model | quote }}, "--port", "8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+          resources:
+            {{- toYaml .Values.embeddings.resources | nindent 12 }}
+{{- end }}

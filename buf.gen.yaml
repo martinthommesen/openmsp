@@ -5,7 +5,7 @@ managed:
     - file_option: go_package_prefix
       value: github.com/martinthommesen/openmsp/gen/go
 plugins:
-  # Pinned deterministic plugin versions for reproducible & air-gapped CI builds
+  # Pinned deterministic BSR plugin versions (override with `local: protoc-gen-*` in air-gapped CI)
   - remote: buf.build/protocolbuffers/go:v1.36.2
     out: gen/go
     opt:

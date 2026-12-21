@@ -1,13 +1,8 @@
 # =============================================================================
-# TM Forum Open Digital Architecture (ODA) Canvas Component Manifest (v1beta4)
-# Red-Team Hardening Applied:
-#   - Upgraded cleanly to `oda.tmforum.org/v1beta4` Component schema.
-#   - All OpenAPI v5 specifications served from offline, container-bundled
-#     in-cluster endpoints (zero external GitHub URL dependencies in air-gapped
-#     enterprise/telco ODA Canvas clusters!).
-#   - Includes TMF634 Resource Catalog v5 alongside TMF621/632/633/638/639/641/
-#     642/651/655/656/669, per-API `/hub` event bindings, valid `callback` keys,
-#     and matching Kubernetes Service targets emitted by `deploy/helm/openmsp`.
+# Standalone Reference TMF ODA Canvas Component Manifest (`v1beta4`)
+# Note: Also dynamically templated by Helm in `deploy/helm/openmsp/templates/oda-component.yaml`
+# when `global.odaCanvas.emitComponentCRD: true` (supporting custom release namespaces
+# and Canvas gateway path prefixes).
 # =============================================================================
 apiVersion: oda.tmforum.org/v1beta4
 kind: Component
@@ -21,7 +16,7 @@ metadata:
 spec:
   id: TMFC-OPENMSP-001
   name: OpenMSPAutonomousServiceOperations
-  version: 0.2.0
+  version: 0.3.0
   description: >-
     Open-source multi-tenant Service Management, SID Service/Resource Topology
     Inventory, Assurance, Multi-Item Catalog Fulfillment, and Tier 0-3 Autonomous
@@ -41,7 +36,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/partyManagement/v5
+        path: /openmsp-core-operations/tmf-api/partyManagement/v5
         port: 8080
       - name: service-catalog-management
         specification:
@@ -49,7 +44,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/serviceCatalogManagement/v5
+        path: /openmsp-core-operations/tmf-api/serviceCatalogManagement/v5
         port: 8080
       - name: resource-catalog-management
         specification:
@@ -57,7 +52,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/resourceCatalogManagement/v5
+        path: /openmsp-core-operations/tmf-api/resourceCatalogManagement/v5
         port: 8080
       - name: service-ordering-management
         specification:
@@ -65,7 +60,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/serviceOrdering/v5
+        path: /openmsp-core-operations/tmf-api/serviceOrdering/v5
         port: 8080
       - name: service-inventory-management
         specification:
@@ -73,7 +68,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/serviceInventory/v5
+        path: /openmsp-core-operations/tmf-api/serviceInventory/v5
         port: 8080
       - name: resource-inventory-management
         specification:
@@ -81,7 +76,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/resourceInventory/v5
+        path: /openmsp-core-operations/tmf-api/resourceInventory/v5
         port: 8080
       - name: alarm-management
         specification:
@@ -89,7 +84,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/alarmManagement/v5
+        path: /openmsp-core-operations/tmf-api/alarmManagement/v5
         port: 8080
       - name: trouble-ticket-management
         specification:
@@ -97,7 +92,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/troubleTicket/v5
+        path: /openmsp-core-operations/tmf-api/troubleTicket/v5
         port: 8080
       - name: agreement-management
         specification:
@@ -105,7 +100,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/agreementManagement/v5
+        path: /openmsp-core-operations/tmf-api/agreementManagement/v5
         port: 8080
       - name: change-management
         specification:
@@ -113,7 +108,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/changeManagement/v5
+        path: /openmsp-core-operations/tmf-api/changeManagement/v5
         port: 8080
       - name: service-problem-management
         specification:
@@ -121,7 +116,7 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/serviceProblemManagement/v5
+        path: /openmsp-core-operations/tmf-api/serviceProblemManagement/v5
         port: 8080
     dependentAPIs: []
 
@@ -131,15 +126,15 @@ spec:
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: /tmf-api/troubleTicket/v5/hub
+        hub: /openmsp-core-operations/tmf-api/troubleTicket/v5/hub
         resources:
           - TroubleTicketCreateEvent
-          - TroubleTicketStateChangeEvent
+          - TroubleTicketStatusChangeEvent
       - name: alarm-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: /tmf-api/alarmManagement/v5/hub
+        hub: /openmsp-core-operations/tmf-api/alarmManagement/v5/hub
         resources:
           - AlarmCreateEvent
           - AlarmStateChangeEvent
@@ -148,24 +143,40 @@ spec:
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: /tmf-api/serviceOrdering/v5/hub
+        hub: /openmsp-core-operations/tmf-api/serviceOrdering/v5/hub
         resources:
           - ServiceOrderCreateEvent
           - ServiceOrderStateChangeEvent
-      - name: change-and-inventory-events
+      - name: change-management-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: /tmf-api/serviceInventory/v5/hub
+        hub: /openmsp-core-operations/tmf-api/changeManagement/v5/hub
         resources:
-          - ChangeRequestStateChangeEvent
+          - ChangeRequestCreateEvent
+          - ChangeRequestStatusChangeEvent
+      - name: service-problem-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /openmsp-core-operations/tmf-api/serviceProblemManagement/v5/hub
+        resources:
+          - ServiceProblemCreateEvent
+          - ServiceProblemStatusChangeEvent
+      - name: service-inventory-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /openmsp-core-operations/tmf-api/serviceInventory/v5/hub
+        resources:
+          - ServiceCreateEvent
           - ServiceAttributeValueChangeEvent
     subscribedEvents:
       - name: observability-and-gitops-events
         implementation: openmsp-signal-ingestor
         apiType: cloudevents
         port: 8080
-        callback: /ingest/v1/cloudevents
+        callback: /openmsp-core-operations/ingest/v1/cloudevents
         resources:
           - AlarmCreateEvent
           - ResourceAttributeValueChangeEvent
@@ -187,5 +198,5 @@ spec:
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
-        path: /tmf-api/partyRoleManagement/v5
+        path: /openmsp-core-operations/tmf-api/partyRoleManagement/v5
         port: 8080

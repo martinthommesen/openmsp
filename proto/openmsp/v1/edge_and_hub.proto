@@ -6,24 +6,43 @@ import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 import "openmsp/v1/topology.proto";
 
-// EdgeGatewayService is the ONLY endpoint exposed to untrusted client-VPC
-// Edge Workers over SPIFFE X.509 mTLS (Temporal :7233 is NEVER exposed!).
-// Enforces single-(tenant_id, edge_zone) queue isolation, direct assertion
-// streaming past Temporal's 2MB payload limit, and target precondition hashes.
-service EdgeGatewayService {
+// ConnectorService runs ONLY on the authenticated Control Plane port (8080) —
+// NEVER on the untrusted EdgeGateway port (8444)!
+service ConnectorService {
   rpc RegisterConnectorBinding(RegisterConnectorBindingRequest) returns (RegisterConnectorBindingResponse);
+  rpc UpdateConnectorBinding(UpdateConnectorBindingRequest) returns (UpdateConnectorBindingResponse);
+  rpc GetConnectorBinding(GetConnectorBindingRequest) returns (GetConnectorBindingResponse);
   rpc ListConnectorBindings(ListConnectorBindingsRequest) returns (ListConnectorBindingsResponse);
-  rpc PollEdgeTasks(PollEdgeTasksRequest) returns (PollEdgeTasksResponse);
+  rpc DeleteConnectorBinding(DeleteConnectorBindingRequest) returns (DeleteConnectorBindingResponse);
+}
+
+// EdgeGatewayService is the ONLY service exposed on SPIFFE-mTLS port 8444 to
+// untrusted client-VPC Edge Workers. Uses single-task long-polling, AEAD-sealed
+// `(tenant_id, edge_zone, raw_task_token)` envelopes, and `HeartbeatEdgeTask`
+// with cancellation propagation.
+service EdgeGatewayService {
+  rpc PollEdgeTask(PollEdgeTaskRequest) returns (PollEdgeTaskResponse);
+  rpc HeartbeatEdgeTask(HeartbeatEdgeTaskRequest) returns (HeartbeatEdgeTaskResponse);
   rpc CompleteEdgeTask(CompleteEdgeTaskRequest) returns (CompleteEdgeTaskResponse);
   rpc StreamEdgeAssertions(stream StreamEdgeAssertionsRequest) returns (StreamEdgeAssertionsResponse);
 }
 
-// EventHubService implements stateful TMF Open API v5 `/hub` webhook listener
-// registration across all exposed TMF APIs.
+// EventHubService manages TMF Open API v5 `/hub` webhook subscriptions & DLQs.
 service EventHubService {
   rpc RegisterHubSubscription(RegisterHubSubscriptionRequest) returns (RegisterHubSubscriptionResponse);
+  rpc GetHubSubscription(GetHubSubscriptionRequest) returns (GetHubSubscriptionResponse);
   rpc UnregisterHubSubscription(UnregisterHubSubscriptionRequest) returns (UnregisterHubSubscriptionResponse);
   rpc ListHubSubscriptions(ListHubSubscriptionsRequest) returns (ListHubSubscriptionsResponse);
+  rpc ListWebhookDeliveries(ListWebhookDeliveriesRequest) returns (ListWebhookDeliveriesResponse);
+  rpc ReplayDeadLetterDeliveries(ReplayDeadLetterDeliveriesRequest) returns (ReplayDeadLetterDeliveriesResponse);
+}
+
+// AuditService exposes hash-chain & WORM Merkle verification (respecting
+// metadata-only `compliance_auditor` scope on JIT-restricted tenants).
+service AuditService {
+  rpc ListAuditEntries(ListAuditEntriesRequest) returns (ListAuditEntriesResponse);
+  rpc VerifyAuditChain(VerifyAuditChainRequest) returns (VerifyAuditChainResponse);
+  rpc ListMerkleAnchors(ListMerkleAnchorsRequest) returns (ListMerkleAnchorsResponse);
 }
 
 message ConnectorBinding {
@@ -31,12 +50,16 @@ message ConnectorBinding {
   string tenant_id = 2;
   string connector_type = 3;
   string name = 4;
-  string execution_plane = 5; // "cloud_shared" | "private_edge"
-  string edge_zone = 6;
-  string secret_ref_uri = 7;
-  string config_payload_json = 8;
-  bool enabled = 9;
-  int64 version = 10;
+  int32 max_source_prio = 5;
+  string execution_plane = 6;
+  string edge_zone = 7;
+  string secret_ref_uri = 8;
+  string inbound_hmac_ref = 9;
+  string config_payload_json = 10;
+  bool enabled = 11;
+  int64 version = 12;
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp updated_at = 14;
 }
 
 message RegisterConnectorBindingRequest {
@@ -47,7 +70,8 @@ message RegisterConnectorBindingRequest {
   string execution_plane = 5;
   string edge_zone = 6;
   string secret_ref_uri = 7;
-  string config_payload_json = 8;
+  string inbound_hmac_ref = 8;
+  string config_payload_json = 9;
 }
 
 message RegisterConnectorBindingResponse {
@@ -55,59 +79,110 @@ message RegisterConnectorBindingResponse {
   AuditSeal audit_seal = 2;
 }
 
+message UpdateConnectorBindingRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string connector_binding_id = 3;
+  int64 expected_version = 4;
+  optional string secret_ref_uri = 5;
+  optional string inbound_hmac_ref = 6;
+  optional string config_payload_json = 7;
+  optional bool enabled = 8;
+}
+
+message UpdateConnectorBindingResponse {
+  ConnectorBinding binding = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message GetConnectorBindingRequest {
+  string tenant_id = 1;
+  string connector_binding_id = 2;
+}
+
+message GetConnectorBindingResponse {
+  ConnectorBinding binding = 1;
+}
+
 message ListConnectorBindingsRequest {
   string tenant_id = 1;
+  PageRequest page = 2;
 }
 
 message ListConnectorBindingsResponse {
   repeated ConnectorBinding bindings = 1;
+  PageResponse page = 2;
+}
+
+message DeleteConnectorBindingRequest {
+  string tenant_id = 1;
+  string connector_binding_id = 2;
+}
+
+message DeleteConnectorBindingResponse {
+  AuditSeal audit_seal = 1;
 }
 
 message EdgeTaskEnvelope {
-  bytes task_token = 1;
+  // AES-256-GCM sealed `(spiffe_tenant_id, spiffe_edge_zone, raw_temporal_task_token)`
+  bytes aead_sealed_task_token = 1;
   string idempotency_key = 2;
-  string connector_binding_id = 3;
-  string mcp_tool_name = 4;
-  string secret_ref_uri = 5; // `edge-secret://<handle>` resolved locally inside client VPC
-  string tool_input_json = 6;
-  string expected_target_precondition_revision = 7;
-  google.protobuf.Timestamp expire_execution_at = 8;
+  string action_capability_token = 3;
+  string connector_binding_id = 4;
+  string mcp_tool_name = 5;
+  string secret_ref_uri = 6;
+  string tool_input_json = 7;
+  string expected_target_precondition_revision = 8;
+  google.protobuf.Timestamp expire_execution_at = 9;
 }
 
-message PollEdgeTasksRequest {
+message PollEdgeTaskRequest {
   string worker_instance_id = 1;
-  int32 max_tasks = 2;
 }
 
-message PollEdgeTasksResponse {
-  repeated EdgeTaskEnvelope tasks = 1;
+message PollEdgeTaskResponse {
+  bool has_task = 1;
+  EdgeTaskEnvelope task = 2;
+}
+
+message HeartbeatEdgeTaskRequest {
+  bytes aead_sealed_task_token = 1;
+  string progress_detail = 2;
+}
+
+message HeartbeatEdgeTaskResponse {
+  bool cancel_requested = 1;
 }
 
 enum EdgeTaskResultStatus {
   EDGE_TASK_RESULT_STATUS_UNSPECIFIED = 0;
   EDGE_TASK_RESULT_STATUS_SUCCEEDED = 1;
   EDGE_TASK_RESULT_STATUS_PRECONDITION_FAILED_STALE = 2;
-  EDGE_TASK_RESULT_STATUS_RETRYABLE_ERROR = 3;
-  EDGE_TASK_RESULT_STATUS_NON_RETRYABLE_ERROR = 4;
+  EDGE_TASK_RESULT_STATUS_CANCELLED = 3;
+  EDGE_TASK_RESULT_STATUS_RETRYABLE_ERROR = 4;
+  EDGE_TASK_RESULT_STATUS_NON_RETRYABLE_ERROR = 5;
 }
 
 message CompleteEdgeTaskRequest {
-  bytes task_token = 1;
+  bytes aead_sealed_task_token = 1;
   EdgeTaskResultStatus status = 2;
-  string output_summary_json = 3;
+  bytes output_summary = 3; // Binary-safe against raw CLI non-UTF-8 output
   string error_message = 4;
 }
 
 message CompleteEdgeTaskResponse {}
 
 message StreamEdgeAssertionsRequest {
-  string connector_binding_id = 1;
-  repeated GraphAssertionInput assertions = 2;
+  string idempotency_key = 1;
+  string connector_binding_id = 2;
+  int32 chunk_index = 3;
+  repeated GraphAssertionInput assertions = 4;
 }
 
 message StreamEdgeAssertionsResponse {
   int32 total_accepted = 1;
-  int64 latest_outbox_sync_seq = 2;
+  int32 last_acked_chunk_index = 2;
+  uint64 latest_jetstream_seq = 3;
 }
 
 message HubSubscription {
@@ -117,19 +192,40 @@ message HubSubscription {
   string callback_url = 4;
   string query_filter = 5;
   bool active = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message WebhookDeliveryRecord {
+  int64 id = 1;
+  string subscription_id = 2;
+  uint64 jetstream_seq = 3;
+  int32 attempt_count = 4;
+  string status = 5;
+  int32 last_http_status = 6;
+  google.protobuf.Timestamp next_attempt_at = 7;
 }
 
 message RegisterHubSubscriptionRequest {
-  string tenant_id = 1;
-  string tmf_api_code = 2;
-  string callback_url = 3;
-  string query_filter = 4;
-  string hmac_secret_ref_uri = 5;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string tmf_api_code = 3;
+  string callback_url = 4;
+  string query_filter = 5;
+  string hmac_secret_ref_uri = 6;
 }
 
 message RegisterHubSubscriptionResponse {
   HubSubscription subscription = 1;
   AuditSeal audit_seal = 2;
+}
+
+message GetHubSubscriptionRequest {
+  string tenant_id = 1;
+  string subscription_id = 2;
+}
+
+message GetHubSubscriptionResponse {
+  HubSubscription subscription = 1;
 }
 
 message UnregisterHubSubscriptionRequest {
@@ -144,8 +240,86 @@ message UnregisterHubSubscriptionResponse {
 message ListHubSubscriptionsRequest {
   string tenant_id = 1;
   string tmf_api_code = 2;
+  PageRequest page = 3;
 }
 
 message ListHubSubscriptionsResponse {
   repeated HubSubscription subscriptions = 1;
+  PageResponse page = 2;
+}
+
+message ListWebhookDeliveriesRequest {
+  string tenant_id = 1;
+  string subscription_id = 2;
+  string status = 3;
+  PageRequest page = 4;
+}
+
+message ListWebhookDeliveriesResponse {
+  repeated WebhookDeliveryRecord deliveries = 1;
+  PageResponse page = 2;
+}
+
+message ReplayDeadLetterDeliveriesRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string subscription_id = 3;
+}
+
+message ReplayDeadLetterDeliveriesResponse {
+  int32 requeued_count = 1;
+}
+
+message AuditEntryView {
+  AuditSeal seal = 1;
+  string spicedb_zed_token = 2;
+  string opa_decision_id = 3;
+  // Populated ONLY when caller holds `read_audit_ledger_full` (omitted for metadata-only auditor on JIT tenants!)
+  string decrypted_forensic_payload_json = 4;
+}
+
+message MerkleAnchorView {
+  int64 id = 1;
+  string tenant_id = 2;
+  int64 from_seq = 3;
+  int64 to_seq = 4;
+  string merkle_root_sha256 = 5;
+  string openbao_transit_sig = 6;
+  string worm_object_uri = 7;
+  google.protobuf.Timestamp anchored_at = 8;
+}
+
+message ListAuditEntriesRequest {
+  string tenant_id = 1;
+  int64 from_seq = 2;
+  int64 to_seq = 3;
+  PageRequest page = 4;
+}
+
+message ListAuditEntriesResponse {
+  repeated AuditEntryView entries = 1;
+  PageResponse page = 2;
+}
+
+message VerifyAuditChainRequest {
+  string tenant_id = 1;
+  int64 from_seq = 2;
+  int64 to_seq = 3;
+}
+
+message VerifyAuditChainResponse {
+  bool chain_intact = 1;
+  bool openbao_hmacs_verified = 2;
+  int64 verified_entry_count = 3;
+  int64 first_corrupted_seq = 4;
+}
+
+message ListMerkleAnchorsRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListMerkleAnchorsResponse {
+  repeated MerkleAnchorView anchors = 1;
+  PageResponse page = 2;
 }

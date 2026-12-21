@@ -5,20 +5,48 @@ package openmsp.v1;
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 
-// PartyService backs Provider -> Tenant Org -> Sub-Unit & Team hierarchy,
-// zero-bypass JIT break-glass (with optional 4-eyes co-sign), GDPR Art. 17
-// subject crypto-shredding, and tenant offboarding (maps to TMF632 / TMF669).
+// PartyService backs Provider, Tenant, SubUnit, Team, TMF669 PartyRole,
+// blind-indexed Subject PII hydration/erasure, and Customer Lockbox JIT
+// break-glass elevation (maps to TMF632 / TMF669).
 service PartyService {
+  rpc GetProvider(GetProviderRequest) returns (GetProviderResponse);
+  rpc UpdateProvider(UpdateProviderRequest) returns (UpdateProviderResponse);
+
   rpc GetTenant(GetTenantRequest) returns (GetTenantResponse);
   rpc ListAuthorizedTenants(ListAuthorizedTenantsRequest) returns (ListAuthorizedTenantsResponse);
   rpc CreateTenant(CreateTenantRequest) returns (CreateTenantResponse);
   rpc UpdateTenant(UpdateTenantRequest) returns (UpdateTenantResponse);
+  rpc InitiateTenantOffboarding(InitiateTenantOffboardingRequest) returns (InitiateTenantOffboardingResponse);
+
+  rpc UpsertSubUnit(UpsertSubUnitRequest) returns (UpsertSubUnitResponse);
+  rpc ListSubUnits(ListSubUnitsRequest) returns (ListSubUnitsResponse);
+  rpc DeleteSubUnit(DeleteSubUnitRequest) returns (DeleteSubUnitResponse);
+
   rpc UpsertTeam(UpsertTeamRequest) returns (UpsertTeamResponse);
   rpc ListTeams(ListTeamsRequest) returns (ListTeamsResponse);
+  rpc DeleteTeam(DeleteTeamRequest) returns (DeleteTeamResponse);
+  rpc SetTeamMember(SetTeamMemberRequest) returns (SetTeamMemberResponse);
+
+  rpc UpsertPartyRole(UpsertPartyRoleRequest) returns (UpsertPartyRoleResponse);
+  rpc ListPartyRoles(ListPartyRolesRequest) returns (ListPartyRolesResponse);
+  rpc RevokePartyRole(RevokePartyRoleRequest) returns (RevokePartyRoleResponse);
+
+  rpc UpsertSubject(UpsertSubjectRequest) returns (UpsertSubjectResponse);
+  rpc BatchResolveSubjects(BatchResolveSubjectsRequest) returns (BatchResolveSubjectsResponse);
+  rpc EraseSubjectPii(EraseSubjectPiiRequest) returns (EraseSubjectPiiResponse);
+
   rpc RequestJitElevation(RequestJitElevationRequest) returns (RequestJitElevationResponse);
   rpc RevokeJitElevation(RevokeJitElevationRequest) returns (RevokeJitElevationResponse);
-  rpc EraseSubjectPii(EraseSubjectPiiRequest) returns (EraseSubjectPiiResponse);
-  rpc InitiateTenantOffboarding(InitiateTenantOffboardingRequest) returns (InitiateTenantOffboardingResponse);
+}
+
+message Provider {
+  string id = 1;
+  string slug = 2;
+  string display_name = 3;
+  string zitadel_instance_id = 4;
+  string root_infra_tenant_id = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
 }
 
 message Tenant {
@@ -29,12 +57,23 @@ message Tenant {
   bool is_provider_root_infra = 5;
   TenantStatus status = 6;
   string zitadel_org_id = 7;
-  AutonomyTier default_autonomy_tier = 8;
-  string llm_routing_policy_json = 9;
-  string autonomy_governance_json = 10;
-  string white_label_config_json = 11;
-  int64 version = 12;
-  google.protobuf.Timestamp created_at = 13;
+  string openbao_transit_kek_name = 8;
+  AutonomyTier default_autonomy_tier = 9;
+  LlmRoutingPolicy llm_routing_policy = 10;
+  AutonomyGovernancePolicy autonomy_governance = 11;
+  WhiteLabelConfig white_label_config = 12;
+  int64 version = 13;
+  google.protobuf.Timestamp created_at = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+message SubUnit {
+  string id = 1;
+  string tenant_id = 2;
+  string slug = 3;
+  string name = 4;
+  string unit_kind = 5;
+  google.protobuf.Timestamp created_at = 6;
 }
 
 message Team {
@@ -43,6 +82,43 @@ message Team {
   string slug = 3;
   string display_name = 4;
   string paging_webhook = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message PartyRole {
+  string id = 1;
+  string tenant_id = 2;
+  string role_name = 3;
+  string engaged_subject_id = 4;
+  string spicedb_relation = 5;
+  string status = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message ResolvedSubject {
+  string subject_pseudonym_id = 1;
+  string display_name = 2;
+  string email = 3;
+  bool is_shredded = 4;
+  bool is_external_guest = 5;
+}
+
+message GetProviderRequest {
+  ReadConsistency consistency = 1;
+}
+
+message GetProviderResponse {
+  Provider provider = 1;
+}
+
+message UpdateProviderRequest {
+  string provider_id = 1;
+  string display_name = 2;
+  string root_infra_tenant_id = 3;
+}
+
+message UpdateProviderResponse {
+  Provider provider = 1;
 }
 
 message GetTenantRequest {
@@ -56,12 +132,14 @@ message GetTenantResponse {
 }
 
 message ListAuthorizedTenantsRequest {
-  ReadConsistency consistency = 1;
+  PageRequest page = 1;
+  ReadConsistency consistency = 2;
 }
 
 message ListAuthorizedTenantsResponse {
   repeated Tenant tenants = 1;
-  ConsistencyMetadata consistency = 2;
+  PageResponse page = 2;
+  ConsistencyMetadata consistency = 3;
 }
 
 message CreateTenantRequest {
@@ -69,8 +147,12 @@ message CreateTenantRequest {
   string provider_id = 2;
   string slug = 3;
   string display_name = 4;
-  AutonomyTier default_autonomy_tier = 5;
-  string white_label_config_json = 6;
+  bool is_provider_root_infra = 5;
+  string zitadel_org_id = 6;
+  AutonomyTier default_autonomy_tier = 7;
+  LlmRoutingPolicy llm_routing_policy = 8;
+  AutonomyGovernancePolicy autonomy_governance = 9;
+  WhiteLabelConfig white_label_config = 10;
 }
 
 message CreateTenantResponse {
@@ -80,13 +162,16 @@ message CreateTenantResponse {
 }
 
 message UpdateTenantRequest {
-  string tenant_id = 1;
-  int64 expected_version = 2;
-  optional string display_name = 3;
-  optional AutonomyTier default_autonomy_tier = 4;
-  optional string llm_routing_policy_json = 5;
-  optional string autonomy_governance_json = 6;
-  optional string white_label_config_json = 7;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  int64 expected_version = 3;
+  optional string display_name = 4;
+  optional TenantStatus status = 5; // Supports ACTIVE <-> SUSPENDED transitions
+  optional string zitadel_org_id = 6;
+  optional AutonomyTier default_autonomy_tier = 7;
+  optional LlmRoutingPolicy llm_routing_policy = 8;
+  optional AutonomyGovernancePolicy autonomy_governance = 9;
+  optional WhiteLabelConfig white_label_config = 10;
 }
 
 message UpdateTenantResponse {
@@ -95,11 +180,44 @@ message UpdateTenantResponse {
   AuditSeal audit_seal = 3;
 }
 
-message UpsertTeamRequest {
+message UpsertSubUnitRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string slug = 3;
+  string name = 4;
+  string unit_kind = 5;
+}
+
+message UpsertSubUnitResponse {
+  SubUnit sub_unit = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListSubUnitsRequest {
   string tenant_id = 1;
-  string slug = 2;
-  string display_name = 3;
-  string paging_webhook = 4;
+  PageRequest page = 2;
+}
+
+message ListSubUnitsResponse {
+  repeated SubUnit sub_units = 1;
+  PageResponse page = 2;
+}
+
+message DeleteSubUnitRequest {
+  string tenant_id = 1;
+  string sub_unit_id = 2;
+}
+
+message DeleteSubUnitResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message UpsertTeamRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string slug = 3;
+  string display_name = 4;
+  string paging_webhook = 5;
 }
 
 message UpsertTeamResponse {
@@ -109,17 +227,101 @@ message UpsertTeamResponse {
 
 message ListTeamsRequest {
   string tenant_id = 1;
-  ReadConsistency consistency = 2;
+  PageRequest page = 2;
 }
 
 message ListTeamsResponse {
   repeated Team teams = 1;
+  PageResponse page = 2;
+}
+
+message DeleteTeamRequest {
+  string tenant_id = 1;
+  string team_id = 2;
+}
+
+message DeleteTeamResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message SetTeamMemberRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string subject_pseudonym_id = 4;
+  bool is_lead = 5;
+  bool remove = 6;
+}
+
+message SetTeamMemberResponse {
+  ConsistencyMetadata consistency = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message UpsertPartyRoleRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string role_name = 3;
+  string engaged_subject_id = 4;
+  string spicedb_relation = 5;
+}
+
+message UpsertPartyRoleResponse {
+  PartyRole party_role = 1;
+  ConsistencyMetadata consistency = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message ListPartyRolesRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListPartyRolesResponse {
+  repeated PartyRole party_roles = 1;
+  PageResponse page = 2;
+}
+
+message RevokePartyRoleRequest {
+  string tenant_id = 1;
+  string party_role_id = 2;
+}
+
+message RevokePartyRoleResponse {
+  ConsistencyMetadata consistency = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message UpsertSubjectRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string external_idp_subject = 3;
+  string email = 4;
+  string display_name = 5;
+  bool is_external_guest = 6;
+  bool is_privileged_nis2_role = 7;
+}
+
+message UpsertSubjectResponse {
+  ResolvedSubject subject = 1;
+}
+
+// Resolves pseudonymous UUIDs OR exact email (via tenant-peppered HMAC blind index).
+message BatchResolveSubjectsRequest {
+  string tenant_id = 1;
+  repeated string subject_pseudonym_ids = 2;
+  string lookup_by_email = 3;
+}
+
+message BatchResolveSubjectsResponse {
+  repeated ResolvedSubject subjects = 1;
 }
 
 enum JitGrantState {
   JIT_GRANT_STATE_UNSPECIFIED = 0;
   JIT_GRANT_STATE_ACTIVE = 1;
-  JIT_GRANT_STATE_PENDING_DUAL_CONTROL = 2;
+  JIT_GRANT_STATE_PENDING_MSP_PEER_APPROVAL = 2;
+  JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX = 3;
 }
 
 message RequestJitElevationRequest {
@@ -148,8 +350,6 @@ message RevokeJitElevationResponse {
   AuditSeal audit_seal = 2;
 }
 
-// GDPR Art. 17: Destroys the subject's wrapped DEK in `subject_encryption_keys`
-// while keeping every SHA-256 link in `audit_ledger` intact.
 message EraseSubjectPiiRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
@@ -159,7 +359,9 @@ message EraseSubjectPiiRequest {
 
 message EraseSubjectPiiResponse {
   bool dek_shredded = 1;
-  AuditSeal audit_seal = 2;
+  bool deferred_by_nis2_forensic_hold = 2;
+  google.protobuf.Timestamp hold_expires_at = 3;
+  AuditSeal audit_seal = 4;
 }
 
 message InitiateTenantOffboardingRequest {

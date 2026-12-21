@@ -1,24 +1,18 @@
 // =============================================================================
-// OpenMSP Hardened SpiceDB (Zanzibar ReBAC) Schema (v0.2)
-// Red-Team Fixes Applied:
-//   1. Nested team lead inheritance (`member: user | team#membership`).
-//   2. Zero unaudited `platform_admin` operational bypass on JIT-restricted
-//      client tenants + explicit `eligible_jit_operator`, TTL cap, verified
-//      ticket requirement, and optional 4-eyes `approve_jit_dual_control`.
-//   3. `impacted_production_cfs.all(approve_production_mutation)` intersection
-//      arrow preventing a low-tier staging owner from approving a multi-CFS
-//      mutation affecting another team's production service!
-//   4. Fenced `connector_binding#acquire_activity_lease` via `&` intersection
-//      with `agent_principal#is_bound_to_tenant` (removing human raw lease pull).
-//   5. 3-tier timeline permissions (`msp_internal`, `tenant_internal`, `public`),
-//      team assignment on `work_item`, and `client_admin` Layer-2 override boundary.
+// OpenMSP Hardened SpiceDB (Zanzibar ReBAC) Schema (v0.3)
+// Round-2 Zero-Trust Audit Fixes Applied:
+//   1. Non-vacuous `.any(...) & .all(...)` intersection guard on
+//      `work_item#approve_all_production_cfs` (fixes empty-set vacuous `TRUE`!).
+//   2. Every object-level permission on `sub_unit`, `customer_facing_service`,
+//      and `work_item` intersects `& tenant->access_client_portal` so expired
+//      JIT caveats and SCIM-offboarded employees lose direct-tuple access instantly!
+//   3. Separate `approve_client_production_signoff` (excluding `msp_operator`
+//      when client production co-sign is required) and distinct JIT dual-control
+//      modes (`approve_jit_msp_peer` vs `approve_jit_customer_lockbox`).
+//   4. Explicit `provider_org#approve_shared_infra_escalation` and metadata-only
+//      `compliance_auditor` boundary on JIT-restricted tenants.
 // =============================================================================
 
-/**
- * Enforces time-bounded, ticket-attributed Just-In-Time (JIT) elevation.
- * Go `SyncService` also tracks `expires_at` wall-clock timers to push instant
- * `TOMBSTONE_SCOPE` evictions since time passage alone does not mutate ZedToken.
- */
 caveat jit_window_active(
     now timestamp,
     expires_at timestamp,
@@ -33,12 +27,8 @@ caveat jit_window_active(
 /** Human actor synchronized from Zitadel / external ODA Canvas IdP. */
 definition user {}
 
-/**
- * Non-human Temporal AI Agent principal bound strictly to a single tenant_org.
- */
-definition agent_principal {
-    relation bound_tenant: tenant_org
-}
+/** Non-human Temporal AI Agent principal. */
+definition agent_principal {}
 
 /** Reusable MSP operator pod or client engineering team. */
 definition team {
@@ -51,27 +41,27 @@ definition team {
 /** Top-level MSP Provider (or Enterprise IT Root Organization). */
 definition provider_org {
     relation platform_admin: user
+    relation shared_infra_approver: user | team#membership
     relation global_triage_operator: user | team#membership
     relation compliance_auditor: user | team#membership
 
     permission administer_platform = platform_admin
     permission publish_provider_blueprints = platform_admin
+    permission approve_shared_infra_escalation = platform_admin + shared_infra_approver
     permission global_triage = platform_admin + global_triage_operator
-    permission audit_metadata = platform_admin + compliance_auditor
+    permission audit_hash_chain_metadata = platform_admin + compliance_auditor
 }
 
 /**
  * Client Organization (TMF632 Party / Organization).
- * Note: `provider->administer_platform` is intentionally EXCLUDED from
- * `msp_operator` so regulated tenants omitting `provider_global_access_enabled`
- * force ALL MSP personnel (including platform admins) through audited JIT!
  */
 definition tenant_org {
     relation provider: provider_org
     relation provider_global_access_enabled: provider_org
     relation assigned_msp_pod: team#membership
     relation eligible_jit_operator: user | team#membership
-    relation jit_dual_control_approver: user | team#membership
+    relation msp_jit_peer_approver: user | team#membership
+    relation client_lockbox_approver: user | team#membership
     relation jit_operator: user with jit_window_active
 
     relation client_admin: user | team#membership
@@ -80,11 +70,15 @@ definition tenant_org {
     relation client_requester: user | team#membership
     relation active_agent: agent_principal
 
-    // Who may request and co-sign JIT break-glass elevation into this tenant
+    // JIT Break-Glass request & two distinct dual-control approval modes:
+    //   1. `approve_jit_msp_peer` (24/7 NOC peer shift-lead 4-eyes)
+    //   2. `approve_jit_customer_lockbox` (Sovereign Customer Lockbox — client only!)
     permission request_jit_elevation =
         eligible_jit_operator + assigned_msp_pod + provider->administer_platform
-    permission approve_jit_dual_control =
-        jit_dual_control_approver + client_admin
+    permission approve_jit_msp_peer =
+        msp_jit_peer_approver + client_admin + client_lockbox_approver
+    permission approve_jit_customer_lockbox =
+        client_admin + client_lockbox_approver
 
     // Active MSP operator access on this tenant's operational data plane
     permission msp_operator =
@@ -92,30 +86,29 @@ definition tenant_org {
         assigned_msp_pod +
         jit_operator
 
-    // Client IT operators + admins
     permission client_it_staff = client_admin + client_operator
 
-    // Portal entry
+    // Master tenant membership gate intersected across all child resources!
     permission access_client_portal =
         client_requester + client_approver + client_it_staff + msp_operator
 
-    // Operational triage queue & Neo4j topology traversal within this tenant
     permission triage_operations = msp_operator + client_it_staff
 
-    // Tenant-wide Tier-2 / CAB fallback approvers (Four-Eyes `approver != requester` enforced in Go & SQL)
     permission approve_tier2_remediation =
         msp_operator + client_admin + client_approver
 
-    // Client admins may manage Layer-2 overrides ONLY (never arbitrary workflow code!)
-    permission manage_layer2_blueprint_overrides = msp_operator + client_admin
+    permission approve_client_only_remediation =
+        client_admin + client_approver
 
-    // Connector secret binding & rotation
+    permission manage_layer2_blueprint_overrides = msp_operator + client_admin
     permission manage_connectors = client_admin + msp_operator
 
-    // Immutable hash-chained audit ledger inspection
-    permission read_audit_ledger = msp_operator + client_admin + provider->audit_metadata
+    // Full payload decryption requires active tenant/MSP data-plane membership;
+    // compliance_auditor without JIT only receives `read_audit_chain_metadata`!
+    permission read_audit_ledger_full = msp_operator + client_admin
+    permission read_audit_chain_metadata =
+        read_audit_ledger_full + provider->audit_hash_chain_metadata
 
-    // Confirms an AI agent principal belongs strictly to this tenant
     permission execute_as_tenant_agent = active_agent
 }
 
@@ -125,13 +118,18 @@ definition sub_unit {
     relation unit_manager: user | team#membership
     relation unit_member: user | team#membership
 
-    permission view = unit_member + unit_manager + tenant->triage_operations
-    permission manage_unit = unit_manager + tenant->client_it_staff + tenant->msp_operator
-    permission approve_unit_orders = unit_manager + tenant->approve_tier2_remediation
+    permission view =
+        (unit_member + unit_manager + tenant->triage_operations) & tenant->access_client_portal
+    permission manage_unit =
+        (unit_manager + tenant->client_it_staff + tenant->msp_operator) & tenant->access_client_portal
+    permission approve_unit_orders =
+        (unit_manager + tenant->approve_tier2_remediation) & tenant->access_client_portal
 }
 
 /**
  * TM Forum SID Customer-Facing Service (TMF638).
+ * Go evaluates `CheckPermission` per impacted production CFS so Team A's owner
+ * and Team B's owner can co-sign their respective services independently.
  */
 definition customer_facing_service {
     relation tenant: tenant_org
@@ -140,10 +138,16 @@ definition customer_facing_service {
     relation subscriber: user | team#membership
 
     permission view_status =
-        subscriber + service_owner + tenant->access_client_portal
+        (subscriber + service_owner + tenant->access_client_portal) & tenant->access_client_portal
 
+    // Delegated mode: service owners, release approvers, or active MSP/client approvers
     permission approve_production_mutation =
-        service_owner + release_approver + tenant->approve_tier2_remediation
+        (service_owner + release_approver + tenant->approve_tier2_remediation) & tenant->access_client_portal
+
+    // Client-Lockbox / Sovereign mode (`require_client_production_signoff = true`):
+    // excludes `msp_operator` so client service owners or client admins MUST sign off!
+    permission approve_client_production_signoff =
+        (service_owner + release_approver + tenant->approve_client_only_remediation) & tenant->access_client_portal
 }
 
 /**
@@ -160,34 +164,33 @@ definition work_item {
     relation assignee: user
     relation watcher: user | team#membership
 
-    // Base work item visibility & commenting (including sub_unit->unit_manager)
     permission view =
-        requester + assignee + assigned_team + watcher + sub_unit->unit_manager + tenant->triage_operations
+        (requester + assignee + assigned_team + watcher + sub_unit->unit_manager + tenant->triage_operations) &
+        tenant->access_client_portal
 
-    permission comment_public =
-        requester + assignee + assigned_team + watcher + sub_unit->unit_manager + tenant->triage_operations
+    permission comment_public = view
 
-    // 3-Tier Timeline Visibility Gates
     permission view_public_timeline = view
     permission view_tenant_internal_timeline = tenant->client_it_staff + tenant->msp_operator
     permission view_msp_internal_timeline = tenant->msp_operator
 
     permission transition_lifecycle =
-        assignee + assigned_team + tenant->triage_operations
+        (assignee + assigned_team + tenant->triage_operations) & tenant->access_client_portal
 
     permission approve_service_order =
-        sub_unit->approve_unit_orders + tenant->approve_tier2_remediation
+        (sub_unit->approve_unit_orders + tenant->approve_tier2_remediation) & tenant->access_client_portal
 
-    // Red-Team Fix A3.2: Intersection arrow `.all(...)` requires EVERY impacted
-    // production CFS's approver policy to be satisfied (never `ANY` 1 staging owner)!
-    permission approve_production_remediation =
-        impacted_production_cfs.all(approve_production_mutation) & tenant->access_client_portal
+    permission approve_nonprod_remediation = tenant->approve_tier2_remediation
+
+    // Red-Team Fix A2.9: `.any(...) & .all(...)` eliminates empty-set vacuous truth!
+    permission approve_single_actor_all_prod_cfs =
+        impacted_production_cfs.any(approve_production_mutation) &
+        impacted_production_cfs.all(approve_production_mutation) &
+        tenant->access_client_portal
 }
 
 /**
  * Connector Binding governing short-lived OpenBao activity leases.
- * Strictly restricted via `&` intersection to verified tenant-bound agent principals
- * (human operators cannot directly extract raw OpenBao connector tokens).
  */
 definition connector_binding {
     relation tenant: tenant_org

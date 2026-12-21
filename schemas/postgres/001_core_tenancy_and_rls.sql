@@ -1,17 +1,18 @@
 -- =============================================================================
--- OpenMSP Hardened Canonical PostgreSQL 17 + pgvector Schema (v0.2)
--- Addresses all 4-Agent Red-Team Security, Distributed-Systems, TMF ODA v5,
--- and GDPR Crypto-Shredding Requirements:
---   - Dedicated `openmsp_app` (NOSUPERUSER NOBYPASSRLS) runtime role
---   - Complete SELECT/INSERT/UPDATE/DELETE FORCE RLS + Composite (tenant_id, id) FKs
---   - Intra-tenant requester vs. operator visibility + 3-tier timeline & attachments
---   - Envelope Crypto-Shredding (1 OpenBao Transit KEK/tenant + per-subject DEKs)
---   - Gapless `xid8` MVCC Outbox (`pg_current_xact_id()` / `pg_snapshot_xmin()`)
---   - CTK-grade TMF641 `service_order_items`, TMF642 orthogonal `ack_state`,
---     TMF651 pause/resume SLA stopwatches & calendars, stateful TMF `/hub`
---   - Cross-tenant Major Incident swarming, unified 4-eyes `approval_requests`,
---     sliding Tier-3 blast-budget ledger, 1024d `bge-m3` embeddings, and
---     RFC-8785 (JCS) length-prefixed SHA-256 `audit_ledger` + Merkle anchors.
+-- OpenMSP Hardened Canonical PostgreSQL 17 + pgvector Schema (v0.3)
+-- Round-2 Zero-Trust Audit Hardening:
+--   - Zero `FOR ALL` + `FOR SELECT` RLS OR-collisions: explicit per-command
+--     SELECT / INSERT / UPDATE / DELETE policies across 7 least-privilege scopes
+--   - PostgreSQL Logical Replication (`PUBLICATION openmsp_wal_pub`) feeding
+--     NATS JetStream in true physical WAL commit-LSN order
+--   - Strictly monotonic `autonomy_tier` (Tier 1 = 100% Supervised, Tier 2 =
+--     Catalog Autopilot, Tier 3 = Bounded Autonomous)
+--   - Blind `email_hmac_sha256` index + NIS2/DORA insider forensic erasure hold
+--   - Dual CMDB freshness (`connector_heartbeat_ttl` vs `human_attested`) &
+--     cross-tenant `object_tenant_id` root-infra-only SQL trigger fence
+--   - `idempotency_records`, single-use `consumed_capability_tokens`, `party_roles`
+--     (TMF669), 2-phase verified attachments, payload-hash-bound 4-eyes quorums,
+--     and payload-bound + OpenBao-HMAC-ready RFC-8785 JCS `audit_ledger`.
 -- =============================================================================
 
 BEGIN;
@@ -22,7 +23,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE SCHEMA IF NOT EXISTS app;
 
 -- -----------------------------------------------------------------------------
--- 0. Dedicated Non-Superuser Runtime Role (Never BYPASSRLS!) & DR Epoch Metadata
+-- 0. Non-Superuser Runtime Role (`NOBYPASSRLS`) & DR Store Epoch Metadata
 -- -----------------------------------------------------------------------------
 
 DO $$
@@ -34,10 +35,11 @@ END;
 $$;
 
 CREATE TABLE store_metadata (
-    singleton_key   BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton_key = true),
-    store_epoch_id  UUID NOT NULL DEFAULT gen_random_uuid(), -- Rotated upon PITR DR restore
-    schema_version  TEXT NOT NULL DEFAULT '0.2.0',
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    singleton_key               BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton_key = true),
+    store_epoch_id              UUID NOT NULL DEFAULT gen_random_uuid(),
+    compacted_graph_wal_lsn     PG_LSN NOT NULL DEFAULT '0/0',
+    schema_version              TEXT NOT NULL DEFAULT '0.3.0',
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 INSERT INTO store_metadata (singleton_key) VALUES (true) ON CONFLICT DO NOTHING;
@@ -64,7 +66,8 @@ LANGUAGE sql STABLE AS $$
     );
 $$;
 
--- Scope mode computed from SpiceDB: 'platform_admin' | 'triage_operator' | 'client_it' | 'client_requester' | 'system_projector'
+-- Scope modes: 'platform_admin' | 'triage_operator' | 'client_it' | 'client_approver'
+--            | 'client_requester' | 'compliance_auditor' | 'system_projector'
 CREATE OR REPLACE FUNCTION app.current_scope_mode() RETURNS TEXT
 LANGUAGE sql STABLE AS $$
     SELECT COALESCE(NULLIF(current_setting('app.current_scope_mode', true), ''), 'deny');
@@ -83,7 +86,6 @@ BEGIN
 END;
 $$;
 
--- Populated via SpiceDB LookupResources(work_item#view) when scope_mode = 'client_requester'
 CREATE OR REPLACE FUNCTION app.requester_visible_work_item_ids() RETURNS UUID[]
 LANGUAGE sql STABLE AS $$
     SELECT COALESCE(
@@ -93,21 +95,21 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- -----------------------------------------------------------------------------
--- 2. Bounded Multi-Tenant Hierarchy (TMF632 Party / Organization)
+-- 2. Bounded Multi-Tenant Hierarchy & Monotonic Autonomy Ladder (TMF632)
 -- -----------------------------------------------------------------------------
 
 CREATE TYPE autonomy_tier AS ENUM (
     'disabled',
-    'tier_0_observe',
-    'tier_1_catalog_autopilot',
-    'tier_2_supervised',
-    'tier_3_autonomous'
+    'tier_0_observe',           -- Read-only enrichment, zero mutating proposals
+    'tier_1_supervised',        -- 100% Human-Supervised Proposals (zero ALLOW_AUTO)
+    'tier_2_catalog_autopilot', -- Untainted low-risk catalog auto-exec; supervised mutations
+    'tier_3_autonomous'         -- Bounded end-to-end auto-remediation within sliding budget
 );
 
 CREATE TYPE visibility_tier AS ENUM (
-    'msp_internal',      -- MSP technicians & AI diagnostic traces ONLY
-    'tenant_internal',   -- MSP technicians + Client IT operators/admins
-    'public_requester'   -- Visible to end-user requester / portal / email thread
+    'msp_internal',
+    'tenant_internal',
+    'public_requester'
 );
 
 CREATE TABLE providers (
@@ -115,7 +117,7 @@ CREATE TABLE providers (
     slug                  TEXT NOT NULL UNIQUE CHECK (slug ~ '^[a-z0-9][a-z0-9-]{1,62}$'),
     display_name          TEXT NOT NULL,
     zitadel_instance_id   TEXT,
-    root_infra_tenant_id  UUID, -- Dedicated provider-owned tenant housing shared MSP RFS/Resources
+    root_infra_tenant_id  UUID,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -128,26 +130,28 @@ CREATE TABLE tenants (
     is_provider_root_infra    BOOLEAN NOT NULL DEFAULT false,
     status                    TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'offboarding', 'shredded')),
     zitadel_org_id            TEXT UNIQUE,
-    openbao_transit_kek_name  TEXT NOT NULL, -- 1 OpenBao Transit KEK per tenant for envelope crypto-shredding
-    default_autonomy_tier     autonomy_tier NOT NULL DEFAULT 'tier_2_supervised',
-    -- Sovereign/EU-safe default: only local_vllm enabled until tenant explicitly opts into external cloud APIs
+    openbao_transit_kek_name  TEXT NOT NULL,
+    default_autonomy_tier     autonomy_tier NOT NULL DEFAULT 'tier_1_supervised',
     llm_routing_policy        JSONB NOT NULL DEFAULT '{"allowed_providers":["local_vllm"],"pii_redaction":true,"residency_region":"eu-north"}'::JSONB,
     autonomy_governance       JSONB NOT NULL DEFAULT '{
         "denied_mcp_tools": [],
         "protected_resource_uris": [],
-        "tier1_max_impacted_cfs": 1,
+        "tier2_max_impacted_cfs": 1,
         "tier3_max_impacted_cfs_per_call": 3,
         "tier3_hourly_cfs_blast_budget": 5,
         "min_auto_confidence": 0.85,
         "min_tier3_confidence": 0.92,
+        "require_client_production_signoff": false,
         "require_jit_for_msp": false,
-        "require_dual_control_jit": false,
+        "jit_approval_mode": "self_service_ticket_verified",
         "max_jit_duration_secs": 3600
     }'::JSONB,
     white_label_config        JSONB NOT NULL DEFAULT '{}'::JSONB,
     version                   BIGINT NOT NULL DEFAULT 1,
     created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Red-Team Fix: Tie OpenBao KEK strictly to this tenant's immutable UUID
+    CHECK (openbao_transit_kek_name = ('tenant-kek-' || id::TEXT)),
     UNIQUE (provider_id, slug),
     UNIQUE (provider_id, id)
 );
@@ -156,6 +160,29 @@ ALTER TABLE providers
     ADD CONSTRAINT fk_providers_root_infra_tenant
     FOREIGN KEY (id, root_infra_tenant_id) REFERENCES tenants(provider_id, id)
     DEFERRABLE INITIALLY DEFERRED;
+
+-- Enforces one-way terminal `'shredded'` lifecycle & blocks non-platform_admin privilege tampering
+CREATE OR REPLACE FUNCTION app.guard_tenant_lifecycle() RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status = 'shredded' THEN
+        RAISE EXCEPTION 'shredded tenant state is terminal and cannot be modified';
+    END IF;
+    IF app.current_scope_mode() <> 'platform_admin' THEN
+        IF NEW.status <> OLD.status
+           OR NEW.is_provider_root_infra <> OLD.is_provider_root_infra
+           OR NEW.zitadel_org_id IS DISTINCT FROM OLD.zitadel_org_id
+           OR NEW.openbao_transit_kek_name <> OLD.openbao_transit_kek_name THEN
+            RAISE EXCEPTION 'only platform_admin may modify tenant lifecycle or security anchors';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_guard_tenant_lifecycle
+    BEFORE UPDATE ON tenants
+    FOR EACH ROW EXECUTE FUNCTION app.guard_tenant_lifecycle();
 
 CREATE TABLE sub_units (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -169,21 +196,24 @@ CREATE TABLE sub_units (
 );
 
 -- -----------------------------------------------------------------------------
--- 3. Envelope Crypto-Shredding Keys, Pseudonymous Actors & Teams (GDPR Art. 17)
+-- 3. Envelope Crypto-Shredding, Blind Email Index, NIS2 Holds, Teams & TMF669 Roles
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE subject_encryption_keys (
     tenant_id               UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     subject_pseudonym_id    UUID NOT NULL DEFAULT gen_random_uuid(),
-    external_idp_subject    TEXT, -- NULLed immediately upon GDPR Art. 17 erasure
-    -- 32-byte AES-256-GCM DEK wrapped by `tenants.openbao_transit_kek_name`
-    wrapped_dek_ciphertext  TEXT, -- NULLed upon GDPR Art. 17 erasure (crypto-shreds PII everywhere!)
-    encrypted_profile_jwe   TEXT, -- Display name / email encrypted under this subject's DEK
+    external_idp_subject    TEXT, -- Wiped to NULL on GDPR Art. 17 erasure
+    email_hmac_sha256       TEXT, -- Tenant-peppered blind index for O(1) email/TMF632 lookup; wiped on erasure!
+    is_external_guest       BOOLEAN NOT NULL DEFAULT false,
+    erasure_hold_until      TIMESTAMPTZ, -- NIS2/DORA forensic hold window for privileged admins/operators
+    wrapped_dek_ciphertext  TEXT, -- Wiped to NULL on GDPR Art. 17 erasure (shreds personal PII tokens!)
+    encrypted_profile_jwe   TEXT,
     key_state               TEXT NOT NULL DEFAULT 'active' CHECK (key_state IN ('active', 'shredded')),
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     shredded_at             TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, subject_pseudonym_id),
-    UNIQUE (tenant_id, external_idp_subject)
+    UNIQUE (tenant_id, external_idp_subject),
+    UNIQUE (tenant_id, email_hmac_sha256)
 );
 
 CREATE TABLE teams (
@@ -191,14 +221,49 @@ CREATE TABLE teams (
     tenant_id       UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     slug            TEXT NOT NULL,
     display_name    TEXT NOT NULL,
-    paging_webhook  TEXT, -- External Grafana OnCall / PagerDuty / Alertmanager routing target
+    paging_webhook  TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, slug),
     UNIQUE (tenant_id, id)
 );
 
+-- TMF669 PartyRole persistence synchronized 1:1 with SpiceDB tuples for ODA Canvas `secon`
+CREATE TABLE party_roles (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id               UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    role_name               TEXT NOT NULL, -- e.g. 'OpenMSPPlatformAdmin', 'ClientAdmin', 'ServiceOwner'
+    engaged_subject_id      UUID NOT NULL,
+    spicedb_relation        TEXT NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'approved' CHECK (status IN ('approved', 'revoked')),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (tenant_id, engaged_subject_id) REFERENCES subject_encryption_keys(tenant_id, subject_pseudonym_id) ON DELETE CASCADE,
+    UNIQUE (tenant_id, id)
+);
+
+-- Transactional RPC Idempotency Ledger (24h-72h retention)
+CREATE TABLE idempotency_records (
+    tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    actor_pseudonym_id  UUID NOT NULL,
+    rpc_procedure       TEXT NOT NULL,
+    idempotency_key     TEXT NOT NULL,
+    request_sha256      TEXT NOT NULL,
+    response_protobuf   BYTEA NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at          TIMESTAMPTZ NOT NULL DEFAULT (now() + INTERVAL '48 hours'),
+    PRIMARY KEY (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key)
+);
+
+-- Single-Use JTI Replay Ledger for Signed Action Capability Tokens
+CREATE TABLE consumed_capability_tokens (
+    tenant_id   UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    jti         UUID NOT NULL,
+    consumed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, jti)
+);
+
 -- -----------------------------------------------------------------------------
--- 4. Connector Bindings (Strict Tenant-Namespaced OpenBao & VPC-Local Handles)
+-- 4. Connector Bindings (Strict Regex Preventing `..` and `%` Encoding Traversal)
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE connector_bindings (
@@ -206,16 +271,18 @@ CREATE TABLE connector_bindings (
     tenant_id         UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     connector_type    TEXT NOT NULL,
     name              TEXT NOT NULL,
+    max_source_prio   SMALLINT NOT NULL DEFAULT 70 CHECK (max_source_prio BETWEEN 1 AND 100),
     execution_plane   TEXT NOT NULL CHECK (execution_plane IN ('cloud_shared', 'private_edge')),
     edge_zone         TEXT,
     secret_ref_uri    TEXT NOT NULL,
+    inbound_hmac_ref  TEXT,
     config_payload    JSONB NOT NULL DEFAULT '{}'::JSONB,
     enabled           BOOLEAN NOT NULL DEFAULT true,
     version           BIGINT NOT NULL DEFAULT 1,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- Hard path-traversal & cross-tenant OpenBao mount fence (Red-Team Fix A1.4)
-    CHECK (secret_ref_uri NOT LIKE '%..%'),
+    CHECK (secret_ref_uri NOT LIKE '%..%' AND secret_ref_uri NOT LIKE '%\%%'),
+    CHECK (inbound_hmac_ref IS NULL OR (inbound_hmac_ref NOT LIKE '%..%' AND inbound_hmac_ref NOT LIKE '%\%%' AND inbound_hmac_ref LIKE ('openbao://tenants/' || tenant_id::TEXT || '/%'))),
     CHECK (
         (execution_plane = 'cloud_shared' AND secret_ref_uri LIKE ('openbao://tenants/' || tenant_id::TEXT || '/%'))
         OR
@@ -226,11 +293,12 @@ CREATE TABLE connector_bindings (
 );
 
 -- -----------------------------------------------------------------------------
--- 5. Key-Bound 2-Layer Versioned Blueprints + Safe CEL Expressions (TMF633)
+-- 5. Key-Bound 2-Layer Versioned Blueprints + Typed CEL Rules (TMF633 / TMF634)
 -- -----------------------------------------------------------------------------
 
 CREATE TYPE blueprint_kind AS ENUM (
     'catalog_spec',
+    'resource_spec',
     'work_item_extension',
     'graph_node_class',
     'runbook_workflow'
@@ -239,7 +307,7 @@ CREATE TYPE blueprint_kind AS ENUM (
 CREATE TABLE blueprints (
     id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     provider_id               UUID NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-    owner_tenant_id           UUID REFERENCES tenants(id) ON DELETE CASCADE, -- NULL = Provider template
+    owner_tenant_id           UUID,
     key                       TEXT NOT NULL CHECK (key ~ '^[a-z0-9][a-z0-9._-]{1,80}$'),
     major_version             INTEGER NOT NULL CHECK (major_version >= 1),
     minor_version             INTEGER NOT NULL CHECK (minor_version >= 0),
@@ -248,19 +316,17 @@ CREATE TABLE blueprints (
     description               TEXT NOT NULL DEFAULT '',
     json_schema               JSONB NOT NULL,
     ui_form_layout            JSONB NOT NULL DEFAULT '{}'::JSONB,
-    -- Side-effect-free CEL rules: ui_visibility, transition_guards, team_routing, priority_calc
+    -- Canonical keys: ui_visibility_expr, transition_guard_expr, team_routing_expr, priority_calc_expr
     cel_expressions           JSONB NOT NULL DEFAULT '{}'::JSONB,
     fulfillment_workflow_name TEXT,
-    max_autonomy_tier         autonomy_tier NOT NULL DEFAULT 'tier_2_supervised',
+    max_autonomy_tier         autonomy_tier NOT NULL DEFAULT 'tier_1_supervised',
     gitops_source_ref         TEXT,
     status                    TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published', 'deprecated')),
     created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- Red-Team Fix A1.2: NULLS NOT DISTINCT prevents duplicate provider-root templates!
+    FOREIGN KEY (provider_id, owner_tenant_id) REFERENCES tenants(provider_id, id) ON DELETE CASCADE,
     UNIQUE NULLS NOT DISTINCT (provider_id, owner_tenant_id, key, major_version, minor_version)
 );
 
--- Key-bound Layer-2 override survives minor v3.1 -> v3.2 provider upgrades automatically
--- and strictly forbids client_admin from injecting arbitrary `fulfillment_workflow_name`s!
 CREATE TABLE tenant_blueprint_overrides (
     id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id                 UUID NOT NULL,
@@ -300,7 +366,8 @@ CREATE TABLE sla_policies (
     calendar_id         UUID,
     name                TEXT NOT NULL,
     tier_code           TEXT NOT NULL CHECK (tier_code IN ('platinum', 'gold', 'silver', 'bronze')),
-    -- Keyed by (work_item_kind, priority 1..5) -> { response_secs, resolution_secs }
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until         TIMESTAMPTZ,
     target_matrix       JSONB NOT NULL,
     pause_on_states     TEXT[] NOT NULL DEFAULT ARRAY['held', 'pending'],
     breach_routing_spec JSONB NOT NULL DEFAULT '{}'::JSONB,
@@ -312,22 +379,23 @@ CREATE TABLE sla_policies (
 );
 
 CREATE TABLE maintenance_windows (
-    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    title               TEXT NOT NULL,
-    window_kind         TEXT NOT NULL CHECK (window_kind IN ('maintenance_suppress_alarms', 'change_freeze')),
-    affected_sid_uris   TEXT[] NOT NULL,
-    starts_at           TIMESTAMPTZ NOT NULL,
-    ends_at             TIMESTAMPTZ NOT NULL,
-    ical_rrule          TEXT,
+    id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id            UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    title                TEXT NOT NULL,
+    window_kind          TEXT NOT NULL CHECK (window_kind IN ('maintenance_suppress_alarms', 'change_freeze')),
+    affected_sid_uris    TEXT[] NOT NULL,
+    starts_at            TIMESTAMPTZ NOT NULL,
+    ends_at              TIMESTAMPTZ NOT NULL,
+    ical_rrule           TEXT,
     created_by_pseudonym UUID NOT NULL,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (ends_at > starts_at),
+    UNIQUE (tenant_id, title, starts_at),
     UNIQUE (tenant_id, id)
 );
 
 -- -----------------------------------------------------------------------------
--- 7. Canonical Entity Aliases, Temporal Graph Assertions & Active-Standby Snapshots
+-- 7. Dual-Freshness SID Graph Assertions, Cross-Tenant Root Fence & Snapshots
 -- -----------------------------------------------------------------------------
 
 CREATE TYPE sid_entity_layer AS ENUM (
@@ -343,68 +411,115 @@ CREATE TYPE sid_entity_layer AS ENUM (
 
 CREATE TABLE graph_entity_aliases (
     tenant_id         UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    alias_uri         TEXT NOT NULL, -- e.g. 'arn:aws:rds:...', 'k8s://prod-eu/payments/deploy/api'
-    canonical_sid_uri TEXT NOT NULL, -- e.g. 'sid:resource:acme:payments-api'
+    alias_uri         TEXT NOT NULL,
+    canonical_sid_uri TEXT NOT NULL,
     source_connector  TEXT NOT NULL,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, alias_uri)
 );
 
 CREATE TABLE graph_assertions (
-    assertion_id      BIGSERIAL PRIMARY KEY,
-    tenant_id         UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    assertion_kind    TEXT NOT NULL CHECK (assertion_kind IN ('node_upsert', 'node_retire', 'edge_upsert', 'edge_retire')),
-    subject_layer     sid_entity_layer NOT NULL,
-    subject_uri       TEXT NOT NULL,
-    subject_subtype   TEXT NOT NULL,
-    predicate         TEXT,
-    object_tenant_id  UUID REFERENCES tenants(id) ON DELETE CASCADE, -- Supports Provider RFS -> Client CFS!
-    object_layer      sid_entity_layer,
-    object_uri        TEXT,
-    attributes        JSONB NOT NULL DEFAULT '{}'::JSONB,
-    source_connector  TEXT NOT NULL,
-    source_priority   SMALLINT NOT NULL DEFAULT 70 CHECK (source_priority BETWEEN 1 AND 100), -- IaC=100, GitOps=80, Cloud=70, OTel=40
-    source_binding_id UUID,
-    confidence        NUMERIC(4,3) NOT NULL DEFAULT 1.000 CHECK (confidence BETWEEN 0 AND 1),
-    ttl_seconds       INTEGER NOT NULL DEFAULT 3600 CHECK (ttl_seconds > 0),
-    valid_from        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    valid_to          TIMESTAMPTZ,
-    trace_id          TEXT,
-    recorded_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    assertion_id        BIGSERIAL PRIMARY KEY,
+    tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    assertion_kind      TEXT NOT NULL CHECK (assertion_kind IN ('node_upsert', 'node_retire', 'edge_upsert', 'edge_retire')),
+    subject_layer       sid_entity_layer NOT NULL,
+    subject_uri         TEXT NOT NULL,
+    subject_subtype     TEXT NOT NULL,
+    predicate           TEXT,
+    object_tenant_id    UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    object_layer        sid_entity_layer,
+    object_uri          TEXT,
+    -- Inline PII tokenized as `{{pii:<subject_pseudonym_id>:<jwe>}}` before persistence
+    attributes          JSONB NOT NULL DEFAULT '{}'::JSONB,
+    source_connector    TEXT NOT NULL,
+    source_priority     SMALLINT NOT NULL DEFAULT 70 CHECK (source_priority BETWEEN 1 AND 110), -- ManualOverride=110, IaC=100, GitOps=80, Cloud=70, OTel=40
+    source_binding_id   UUID,
+    confidence          NUMERIC(4,3) NOT NULL DEFAULT 1.000 CHECK (confidence BETWEEN 0 AND 1),
+    -- Dual Freshness: short heartbeat TTL for discovered infra vs 90-day attestation window for business/manual nodes
+    freshness_policy    TEXT NOT NULL DEFAULT 'connector_heartbeat_ttl' CHECK (freshness_policy IN ('connector_heartbeat_ttl', 'human_attested')),
+    ttl_seconds         INTEGER NOT NULL DEFAULT 3600 CHECK (ttl_seconds > 0),
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_to            TIMESTAMPTZ,
+    trace_id            TEXT,
+    recorded_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (tenant_id, source_binding_id) REFERENCES connector_bindings(tenant_id, id) ON DELETE SET NULL
 );
 
 CREATE INDEX idx_graph_assertions_tenant_subject ON graph_assertions (tenant_id, subject_uri, assertion_id DESC);
 
--- Compacted node/edge state enabling fast cold boot of Active-Standby Neo4j CE pods
+-- Red-Team Fix A1.6 / A3.14: Forbids sibling-client-to-sibling-client cross-tenant
+-- graph poisoning! Cross-tenant edges may ONLY target the same provider's `root_infra_tenant_id`.
+CREATE OR REPLACE FUNCTION app.enforce_cross_tenant_graph_edge() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app AS $$
+DECLARE
+    v_src_provider UUID;
+    v_dst_provider UUID;
+    v_root_infra   UUID;
+BEGIN
+    IF NEW.object_tenant_id IS NULL OR NEW.object_tenant_id = NEW.tenant_id THEN
+        RETURN NEW;
+    END IF;
+
+    IF app.current_scope_mode() NOT IN ('platform_admin', 'triage_operator') THEN
+        RAISE EXCEPTION 'only MSP operators may assert shared-infrastructure cross-tenant edges';
+    END IF;
+
+    SELECT t.provider_id, p.root_infra_tenant_id
+      INTO v_src_provider, v_root_infra
+      FROM tenants t
+      JOIN providers p ON p.id = t.provider_id
+     WHERE t.id = NEW.tenant_id;
+
+    SELECT provider_id INTO v_dst_provider FROM tenants WHERE id = NEW.object_tenant_id;
+
+    IF v_src_provider IS DISTINCT FROM v_dst_provider
+       OR (NEW.tenant_id <> v_root_infra AND NEW.object_tenant_id <> v_root_infra) THEN
+        RAISE EXCEPTION 'cross-tenant graph edges are restricted strictly to provider root_infra_tenant_id';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_enforce_cross_tenant_graph_edge
+    BEFORE INSERT OR UPDATE ON graph_assertions
+    FOR EACH ROW EXECUTE FUNCTION app.enforce_cross_tenant_graph_edge();
+
+-- Authoritative single-entity TMF638/639 read store + cold-boot Neo4j snapshot
 CREATE TABLE graph_snapshots (
     tenant_id               UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    entity_key              TEXT NOT NULL, -- sid_uri (node) or 'src|pred|dst_tenant|dst' (edge)
+    entity_key_sha256       TEXT NOT NULL,
+    sid_uri                 TEXT NOT NULL,
     is_edge                 BOOLEAN NOT NULL DEFAULT false,
+    sid_layer               sid_entity_layer NOT NULL,
+    subtype                 TEXT NOT NULL,
+    require_client_prod_cosign BOOLEAN NOT NULL DEFAULT false,
     merged_state            JSONB NOT NULL,
-    active_sources          JSONB NOT NULL, -- Map of source_connector -> { assertion_id, priority, stale_after }
-    compacted_up_to_seq     BIGINT NOT NULL,
+    active_sources          JSONB NOT NULL,
+    compacted_jetstream_seq BIGINT NOT NULL,
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant_id, entity_key)
+    PRIMARY KEY (tenant_id, entity_key_sha256)
 );
 
+CREATE INDEX idx_graph_snapshots_uri ON graph_snapshots (tenant_id, sid_uri) WHERE is_edge = false;
+
 CREATE TABLE graph_projector_checkpoints (
-    projector_id        TEXT PRIMARY KEY, -- e.g. 'neo4j-projector-a', 'neo4j-projector-b'
-    store_epoch_id      UUID NOT NULL,
-    last_outbox_seq     BIGINT NOT NULL DEFAULT 0,
-    healthy             BOOLEAN NOT NULL DEFAULT true,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    projector_id            TEXT PRIMARY KEY,
+    store_epoch_id          UUID NOT NULL,
+    last_jetstream_seq      BIGINT NOT NULL DEFAULT 0,
+    healthy                 BOOLEAN NOT NULL DEFAULT true,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- -----------------------------------------------------------------------------
--- 8. Unified Work Items, TMF641 Multi-Item Orders, 3-Tier Timeline, Swarming & SLAs
+-- 8. Unified Work Items, TMF641 Items, 3-Tier Timeline, Swarming & Attachments
 -- -----------------------------------------------------------------------------
 
 CREATE TYPE work_item_kind AS ENUM (
-    'trouble_ticket', -- TMF621
-    'service_order',  -- TMF641
-    'change',         -- TMF655
-    'problem'         -- TMF656
+    'trouble_ticket',
+    'service_order',
+    'change',
+    'problem'
 );
 
 CREATE TYPE severity_level AS ENUM ('critical', 'major', 'minor', 'warning', 'indeterminate', 'cleared');
@@ -416,12 +531,17 @@ CREATE TABLE work_item_counters (
     PRIMARY KEY (tenant_id, kind)
 );
 
+-- Red-Team Fix A3.1: SECURITY DEFINER allows `client_requester` to allocate INC/ORD keys safely!
 CREATE OR REPLACE FUNCTION app.allocate_display_key(p_tenant_id UUID, p_kind work_item_kind) RETURNS TEXT
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app AS $$
 DECLARE
     v_seq    BIGINT;
     v_prefix TEXT;
 BEGIN
+    IF p_tenant_id IS DISTINCT FROM app.write_tenant_id() OR NOT (p_tenant_id = ANY(app.authorized_tenant_ids())) THEN
+        RAISE EXCEPTION 'unauthorized tenant_id for display_key allocation';
+    END IF;
+
     v_prefix := CASE p_kind
         WHEN 'trouble_ticket' THEN 'INC'
         WHEN 'service_order'  THEN 'ORD'
@@ -440,42 +560,40 @@ END;
 $$;
 
 CREATE TABLE work_items (
-    id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id                   UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    sub_unit_id                 UUID,
-    kind                        work_item_kind NOT NULL,
-    display_key                 TEXT NOT NULL,
-    title                       TEXT NOT NULL,
-    description_ciphertext_or_md TEXT NOT NULL DEFAULT '',
-    lifecycle_state             TEXT NOT NULL,
-    status_change_reason        TEXT NOT NULL DEFAULT '',
-    severity                    severity_level NOT NULL DEFAULT 'minor',
-    priority                    SMALLINT NOT NULL DEFAULT 3 CHECK (priority BETWEEN 1 AND 5),
-    visibility                  visibility_tier NOT NULL DEFAULT 'public_requester',
-    requester_pseudonym_id      UUID NOT NULL,
-    assigned_team_id            UUID,
-    assignee_pseudonym_id       UUID,
-    primary_resource_uri        TEXT,
-    impacted_cfs_uris           TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-    blueprint_id                UUID REFERENCES blueprints(id) ON DELETE SET NULL,
-    pinned_override_id          UUID,
-    pinned_override_version     INTEGER,
-    custom_fields               JSONB NOT NULL DEFAULT '{}'::JSONB,
-    -- TMF655 Change Management specific schedule & risk attributes
-    planned_start_at            TIMESTAMPTZ,
-    planned_end_at              TIMESTAMPTZ,
-    actual_start_at             TIMESTAMPTZ,
-    actual_end_at               TIMESTAMPTZ,
-    change_type                 TEXT CHECK (change_type IN ('standard', 'normal', 'emergency')),
-    risk_level                  TEXT CHECK (risk_level IN ('low', 'medium', 'high', 'critical')),
-    sla_policy_id               UUID,
-    temporal_workflow_id        TEXT,
-    version                     BIGINT NOT NULL DEFAULT 1,
-    created_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    resolved_at                 TIMESTAMPTZ,
-    closed_at                   TIMESTAMPTZ,
-    -- Enforce per-kind CTK-grade TMF Open API v5 canonical state machines!
+    id                           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id                    UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    sub_unit_id                  UUID,
+    kind                         work_item_kind NOT NULL,
+    display_key                  TEXT NOT NULL,
+    title                        TEXT NOT NULL,
+    description_tokenized_md     TEXT NOT NULL DEFAULT '',
+    lifecycle_state              TEXT NOT NULL,
+    status_change_reason         TEXT NOT NULL DEFAULT '',
+    severity                     severity_level NOT NULL DEFAULT 'minor',
+    priority                     SMALLINT NOT NULL DEFAULT 3 CHECK (priority BETWEEN 1 AND 5),
+    visibility                   visibility_tier NOT NULL DEFAULT 'public_requester',
+    requester_pseudonym_id       UUID NOT NULL,
+    assigned_team_id             UUID,
+    assignee_pseudonym_id        UUID,
+    primary_resource_uri         TEXT,
+    impacted_cfs_uris            TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    blueprint_id                 UUID REFERENCES blueprints(id) ON DELETE SET NULL,
+    pinned_override_id           UUID,
+    pinned_override_version      INTEGER,
+    custom_fields                JSONB NOT NULL DEFAULT '{}'::JSONB,
+    planned_start_at             TIMESTAMPTZ,
+    planned_end_at               TIMESTAMPTZ,
+    actual_start_at              TIMESTAMPTZ,
+    actual_end_at                TIMESTAMPTZ,
+    change_type                  TEXT CHECK (change_type IN ('standard', 'normal', 'emergency')),
+    risk_level                   TEXT CHECK (risk_level IN ('low', 'medium', 'high', 'critical')),
+    sla_policy_id                UUID,
+    temporal_workflow_id         TEXT,
+    version                      BIGINT NOT NULL DEFAULT 1,
+    created_at                   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at                  TIMESTAMPTZ,
+    closed_at                    TIMESTAMPTZ,
     CHECK (
         (kind IN ('trouble_ticket', 'problem') AND lifecycle_state IN ('acknowledged', 'rejected', 'inProgress', 'held', 'pending', 'resolved', 'closed', 'cancelled'))
         OR
@@ -496,16 +614,57 @@ CREATE INDEX idx_work_items_triage_active
 CREATE INDEX idx_work_items_cfs_gin
     ON work_items USING GIN (impacted_cfs_uris);
 
--- TMF641 v5 Multi-Item ServiceOrder Decomposition
+-- Prevents Tenant A from referencing Tenant B's private `owner_tenant_id` blueprint!
+CREATE OR REPLACE FUNCTION app.verify_blueprint_tenant_scope() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app AS $$
+DECLARE
+    v_bp_provider UUID;
+    v_bp_owner    UUID;
+    v_t_provider  UUID;
+BEGIN
+    IF NEW.blueprint_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    SELECT provider_id, owner_tenant_id INTO v_bp_provider, v_bp_owner FROM blueprints WHERE id = NEW.blueprint_id;
+    SELECT provider_id INTO v_t_provider FROM tenants WHERE id = NEW.tenant_id;
+    IF v_bp_provider IS DISTINCT FROM v_t_provider OR (v_bp_owner IS NOT NULL AND v_bp_owner <> NEW.tenant_id) THEN
+        RAISE EXCEPTION 'blueprint_id does not belong to caller provider or tenant';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_work_items_blueprint_scope
+    BEFORE INSERT OR UPDATE ON work_items
+    FOR EACH ROW EXECUTE FUNCTION app.verify_blueprint_tenant_scope();
+
+-- Pre-JIT Open WorkItem Verification (Solves pre-JIT RLS catch-22 without leaking fields!)
+CREATE OR REPLACE FUNCTION app.verify_open_work_item_for_jit(
+    p_provider_id  UUID,
+    p_tenant_id    UUID,
+    p_work_item_id UUID
+) RETURNS BOOLEAN
+LANGUAGE sql SECURITY DEFINER STABLE SET search_path = pg_catalog, public, app AS $$
+    SELECT EXISTS (
+        SELECT 1
+          FROM work_items w
+          JOIN tenants t ON t.id = w.tenant_id
+         WHERE t.provider_id = p_provider_id
+           AND w.tenant_id = p_tenant_id
+           AND w.id = p_work_item_id
+           AND w.lifecycle_state NOT IN ('closed', 'cancelled', 'rejected', 'completed')
+    );
+$$;
+
 CREATE TABLE service_order_items (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id               UUID NOT NULL,
     order_work_item_id      UUID NOT NULL,
-    item_code               TEXT NOT NULL, -- TMF641 `serviceOrderItem.id` within the order (e.g. "1", "2")
+    item_code               TEXT NOT NULL,
     order_action            TEXT NOT NULL CHECK (order_action IN ('add', 'modify', 'delete', 'noChange')),
     item_state              TEXT NOT NULL CHECK (item_state IN ('acknowledged', 'pending', 'held', 'inProgress', 'completed', 'failed', 'cancelled', 'assessingCancellation', 'pendingCancellation')),
-    blueprint_id            UUID REFERENCES blueprints(id) ON DELETE RESTRICT,
-    target_cfs_uri          TEXT,          -- Links directly to TMF638 Service Inventory CFS
+    blueprint_id            UUID REFERENCES blueprints(id) ON DELETE SET NULL,
+    target_cfs_uri          TEXT,
     service_characteristics JSONB NOT NULL DEFAULT '{}'::JSONB,
     relies_on_item_codes    TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     temporal_child_wf_id    TEXT,
@@ -515,7 +674,10 @@ CREATE TABLE service_order_items (
     UNIQUE (tenant_id, order_work_item_id, item_code)
 );
 
--- Pause/Resume SLA Stopwatches (TMF651)
+CREATE TRIGGER trg_order_items_blueprint_scope
+    BEFORE INSERT OR UPDATE ON service_order_items
+    FOR EACH ROW EXECUTE FUNCTION app.verify_blueprint_tenant_scope();
+
 CREATE TABLE work_item_sla_timers (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id               UUID NOT NULL,
@@ -535,26 +697,28 @@ CREATE TABLE work_item_sla_timers (
     UNIQUE (tenant_id, work_item_id, metric_kind)
 );
 
--- 3-Tier Timeline / Journal + Email & ChatOps Threading
 CREATE TABLE work_item_timeline_entries (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id               UUID NOT NULL,
     work_item_id            UUID NOT NULL,
     entry_type              TEXT NOT NULL CHECK (entry_type IN ('comment', 'state_transition', 'agent_diagnostic', 'swarm_broadcast', 'approval_event')),
     visibility              visibility_tier NOT NULL DEFAULT 'msp_internal',
-    author_pseudonym_id     UUID,
+    author_pseudonym_id     UUID NOT NULL,
     author_kind             TEXT NOT NULL CHECK (author_kind IN ('human', 'ai_agent', 'system')),
-    body_ciphertext_or_md   TEXT NOT NULL,
+    from_lifecycle_state    TEXT,
+    to_lifecycle_state      TEXT,
+    status_change_reason    TEXT,
+    body_tokenized_md       TEXT NOT NULL,
     email_message_id        TEXT,
     email_in_reply_to       TEXT,
     external_chat_thread_id TEXT,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
-    FOREIGN KEY (tenant_id, work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE
+    FOREIGN KEY (tenant_id, work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE,
+    UNIQUE (tenant_id, email_message_id)
 );
 
 CREATE INDEX idx_timeline_work_item ON work_item_timeline_entries (tenant_id, work_item_id, created_at ASC);
 
--- Intra-Tenant ITIL Links & Cross-Tenant Major-Incident Swarming
 CREATE TABLE work_item_links (
     tenant_id           UUID NOT NULL,
     source_work_item_id UUID NOT NULL,
@@ -566,8 +730,6 @@ CREATE TABLE work_item_links (
     FOREIGN KEY (tenant_id, target_work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE
 );
 
--- Managed strictly by MSP operators: fans out sanitized status updates from 1 Provider
--- Master Problem/Incident across N impacted client tickets with zero sibling tenant leakage!
 CREATE TABLE cross_tenant_incident_swarms (
     provider_id                 UUID NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
     master_tenant_id            UUID NOT NULL,
@@ -577,21 +739,24 @@ CREATE TABLE cross_tenant_incident_swarms (
     propagate_sanitized_updates BOOLEAN NOT NULL DEFAULT true,
     created_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (master_work_item_id, child_work_item_id),
+    FOREIGN KEY (provider_id, master_tenant_id) REFERENCES tenants(provider_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (provider_id, child_tenant_id) REFERENCES tenants(provider_id, id) ON DELETE CASCADE,
     FOREIGN KEY (master_tenant_id, master_work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (child_tenant_id, child_work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE
 );
 
--- S3 / MinIO Tenant-Prefixed Attachments with 3-Tier Visibility
 CREATE TABLE work_item_attachments (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id               UUID NOT NULL,
     work_item_id            UUID NOT NULL,
     visibility              visibility_tier NOT NULL DEFAULT 'msp_internal',
+    upload_status           TEXT NOT NULL DEFAULT 'pending_upload' CHECK (upload_status IN ('pending_upload', 'verified', 'quarantined')),
     filename                TEXT NOT NULL,
     content_type            TEXT NOT NULL,
     byte_size               BIGINT NOT NULL CHECK (byte_size >= 0),
     sha256_digest           TEXT NOT NULL,
-    object_store_key        TEXT NOT NULL CHECK (object_store_key NOT LIKE '%..%'),
+    object_store_key        TEXT NOT NULL CHECK (object_store_key NOT LIKE '%..%' AND object_store_key NOT LIKE '%\%%'),
+    encrypted_by_subject_id UUID, -- When requester personal attachment, encrypted under their Subject DEK
     uploaded_by_pseudonym   UUID NOT NULL,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (object_store_key LIKE ('tenants/' || tenant_id::TEXT || '/%')),
@@ -621,7 +786,7 @@ CREATE TABLE signals_alarms (
     affected_resource_uri TEXT NOT NULL,
     proposed_repair       TEXT,
     suppressed_by_maint   UUID,
-    raw_payload           JSONB NOT NULL DEFAULT '{}'::JSONB,
+    tokenized_payload     JSONB NOT NULL DEFAULT '{}'::JSONB,
     work_item_id          UUID,
     raised_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
     cleared_at            TIMESTAMPTZ,
@@ -632,14 +797,12 @@ CREATE TABLE signals_alarms (
     UNIQUE (tenant_id, id)
 );
 
--- Red-Team Fix A3.13: UNIQUE partial index prevents concurrent webhook race duplicates!
 CREATE UNIQUE INDEX uidx_signals_alarms_active_dedup
     ON signals_alarms (tenant_id, dedup_fingerprint)
     WHERE alarm_state IN ('raised', 'updated');
 
 -- -----------------------------------------------------------------------------
--- 10. Tier 0-3 Agent Executions, Trace Frames, Sliding Blast Budget &
---     Unified 4-Eyes Approval Engine (Human Orders, CAB Changes, Tier-2 Agents, JIT)
+-- 10. Tier 0-3 Agent Executions, Sliding Blast Budget & Payload-Bound 4-Eyes Approvals
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE agent_executions (
@@ -652,7 +815,7 @@ CREATE TABLE agent_executions (
     tainted_untrusted_input BOOLEAN NOT NULL DEFAULT true,
     llm_provider_model      TEXT NOT NULL,
     status                  TEXT NOT NULL CHECK (status IN ('running', 'awaiting_approval', 'completed', 'denied', 'failed', 'cancelled')),
-    root_cause_summary_md   TEXT,
+    root_cause_tokenized_md TEXT,
     blast_radius_snapshot   JSONB NOT NULL DEFAULT '{}'::JSONB,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at            TIMESTAMPTZ,
@@ -661,25 +824,25 @@ CREATE TABLE agent_executions (
     UNIQUE (tenant_id, id)
 );
 
--- Backs `IntelligenceService.StreamAgentTrace` outside Temporal's 2 MB payload limit
 CREATE TABLE agent_trace_frames (
-    tenant_id           UUID NOT NULL,
-    agent_execution_id  UUID NOT NULL,
-    step_index          BIGINT NOT NULL,
-    phase               TEXT NOT NULL CHECK (phase IN ('observe', 'graph_correlate', 'opa_gate', 'awaiting_approval', 'act_mcp', 'complete', 'error')),
-    summary             TEXT NOT NULL,
-    detail_payload      JSONB NOT NULL DEFAULT '{}'::JSONB,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    tenant_id               UUID NOT NULL,
+    agent_execution_id      UUID NOT NULL,
+    step_index              BIGINT NOT NULL,
+    phase                   TEXT NOT NULL CHECK (phase IN ('observe', 'graph_correlate', 'opa_gate', 'awaiting_approval', 'act_mcp', 'complete', 'error')),
+    summary                 TEXT NOT NULL,
+    tokenized_detail_json   JSONB NOT NULL DEFAULT '{}'::JSONB,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, agent_execution_id, step_index),
     FOREIGN KEY (tenant_id, agent_execution_id) REFERENCES agent_executions(tenant_id, id) ON DELETE CASCADE
 );
 
--- Sliding 1-hour Tier-3 cumulative blast-radius budget ledger ("Death by 10 Small Mutations" defense)
+-- Charges `max(1, impacted_cfs_count)` units per mutation (blocks 0-CFS infinite loops!)
 CREATE TABLE tier3_blast_budget_ledger (
     id                  BIGSERIAL PRIMARY KEY,
     tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     agent_execution_id  UUID NOT NULL,
-    impacted_cfs_uri    TEXT NOT NULL,
+    target_or_cfs_uri   TEXT NOT NULL,
+    blast_units_charged SMALLINT NOT NULL DEFAULT 1 CHECK (blast_units_charged >= 1),
     executed_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (tenant_id, agent_execution_id) REFERENCES agent_executions(tenant_id, id) ON DELETE CASCADE
 );
@@ -687,21 +850,20 @@ CREATE TABLE tier3_blast_budget_ledger (
 CREATE INDEX idx_tier3_budget_sliding_window
     ON tier3_blast_budget_ledger (tenant_id, executed_at DESC);
 
--- Unified Approval Requests (Tier-2 AI Agents, TMF641 ServiceOrders, TMF655 CAB Changes, Dual-Control JIT)
 CREATE TABLE approval_requests (
     id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id                   UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    subject_kind                TEXT NOT NULL CHECK (subject_kind IN ('agent_mcp_action', 'service_order', 'change_cab', 'jit_dual_control')),
+    subject_kind                TEXT NOT NULL CHECK (subject_kind IN ('agent_mcp_action', 'service_order', 'change_cab', 'jit_msp_peer', 'jit_customer_lockbox')),
     work_item_id                UUID,
     agent_execution_id          UUID,
-    requester_pseudonym_id      UUID NOT NULL, -- Enforces 4-eyes `approver != requester`!
+    requester_pseudonym_id      UUID NOT NULL,
     mcp_tool_name               TEXT,
-    proposed_payload            JSONB NOT NULL,
-    approved_or_modified_payload JSONB,
+    current_payload             JSONB NOT NULL,
+    current_payload_jcs_sha256  TEXT NOT NULL CHECK (current_payload_jcs_sha256 ~ '^[0-9a-f]{64}$'),
     target_resource_uris        TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-    -- ALL impacted production CFS URIs that must be satisfied (`AND` quorum!)
     required_cfs_quorum_uris    TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-    fallback_spicedb_object     TEXT NOT NULL, -- e.g. 'tenant_org:<uuid>#approve_tier2_remediation'
+    require_client_prod_cosign  BOOLEAN NOT NULL DEFAULT false,
+    fallback_spicedb_object     TEXT NOT NULL,
     blast_radius_report         JSONB NOT NULL DEFAULT '{}'::JSONB,
     opa_decision_trace          JSONB NOT NULL DEFAULT '{}'::JSONB,
     status                      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
@@ -714,24 +876,29 @@ CREATE TABLE approval_requests (
     FOREIGN KEY (tenant_id, work_item_id) REFERENCES work_items(tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, agent_execution_id) REFERENCES agent_executions(tenant_id, id) ON DELETE CASCADE,
     UNIQUE (tenant_id, idempotency_key),
-    UNIQUE (tenant_id, id)
+    UNIQUE (tenant_id, id),
+    -- Enables composite FK binding `requester_pseudonym_id` + `current_payload_jcs_sha256` on decisions!
+    UNIQUE (tenant_id, id, requester_pseudonym_id, current_payload_jcs_sha256)
 );
 
 CREATE TABLE approval_decisions (
-    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id               UUID NOT NULL,
-    approval_request_id     UUID NOT NULL,
-    approver_pseudonym_id   UUID NOT NULL,
-    requester_pseudonym_id  UUID NOT NULL,
-    satisfied_cfs_uris      TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-    approved                BOOLEAN NOT NULL,
-    modified_payload        JSONB,
-    decision_reason         TEXT NOT NULL DEFAULT '',
-    decided_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
-    -- Hard Four-Eyes Separation-of-Duties Invariant!
+    id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id                   UUID NOT NULL,
+    approval_request_id         UUID NOT NULL,
+    approver_pseudonym_id       UUID NOT NULL,
+    requester_pseudonym_id      UUID NOT NULL,
+    approved_payload_jcs_sha256 TEXT NOT NULL,
+    approver_is_client_role     BOOLEAN NOT NULL DEFAULT false,
+    satisfied_cfs_uris          TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    approved                    BOOLEAN NOT NULL,
+    decision_reason             TEXT NOT NULL DEFAULT '',
+    decided_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Cryptographically & relationally enforces Four-Eyes AND payload-hash binding!
     CHECK (approver_pseudonym_id <> requester_pseudonym_id),
-    FOREIGN KEY (tenant_id, approval_request_id) REFERENCES approval_requests(tenant_id, id) ON DELETE CASCADE,
-    UNIQUE (tenant_id, approval_request_id, approver_pseudonym_id)
+    FOREIGN KEY (tenant_id, approval_request_id, requester_pseudonym_id, approved_payload_jcs_sha256)
+        REFERENCES approval_requests(tenant_id, id, requester_pseudonym_id, current_payload_jcs_sha256)
+        ON DELETE CASCADE,
+    UNIQUE (tenant_id, approval_request_id, approved_payload_jcs_sha256, approver_pseudonym_id)
 );
 
 -- -----------------------------------------------------------------------------
@@ -739,20 +906,22 @@ CREATE TABLE approval_decisions (
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE knowledge_entries (
-    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    provider_id        UUID NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-    tenant_id          UUID REFERENCES tenants(id) ON DELETE CASCADE, -- NULL = Sanitized provider-wide runbook
-    entry_kind         TEXT NOT NULL CHECK (entry_kind IN ('runbook', 'postmortem', 'faq', 'known_error')),
-    visibility         visibility_tier NOT NULL DEFAULT 'msp_internal',
-    title              TEXT NOT NULL,
-    body_markdown      TEXT NOT NULL,
-    source_work_item   UUID,
-    related_cfs_uris   TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-    -- Standardized in-cluster sovereign `BAAI/bge-m3` 1024d embeddings (queries set `hnsw.iterative_scan = relaxed_order`)
-    embedding          vector(1024),
-    version            BIGINT NOT NULL DEFAULT 1,
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider_id             UUID NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    tenant_id               UUID,
+    entry_kind              TEXT NOT NULL CHECK (entry_kind IN ('runbook', 'postmortem', 'faq', 'known_error')),
+    visibility              visibility_tier NOT NULL DEFAULT 'msp_internal',
+    title                   TEXT NOT NULL,
+    body_tokenized_markdown TEXT NOT NULL,
+    referenced_subjects     UUID[] NOT NULL DEFAULT ARRAY[]::UUID[], -- Triggers re-embedding on GDPR Art. 17 erasure
+    source_work_item        UUID,
+    related_cfs_uris        TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    embedding               vector(1024),
+    version                 BIGINT NOT NULL DEFAULT 1,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (provider_id, tenant_id) REFERENCES tenants(provider_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, source_work_item) REFERENCES work_items(tenant_id, id) ON DELETE SET NULL
 );
 
 CREATE INDEX idx_knowledge_entries_hnsw
@@ -761,10 +930,16 @@ CREATE INDEX idx_knowledge_entries_hnsw
 CREATE TABLE tmf_hub_subscriptions (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tmf_api_code        TEXT NOT NULL, -- e.g. 'TMF621', 'TMF641', 'TMF642', 'TMF638', 'TMF655'
+    tmf_api_code        TEXT NOT NULL,
     callback_url        TEXT NOT NULL,
     query_filter        TEXT NOT NULL DEFAULT '',
-    hmac_secret_ref_uri TEXT CHECK (hmac_secret_ref_uri IS NULL OR hmac_secret_ref_uri LIKE ('openbao://tenants/' || tenant_id::TEXT || '/%')),
+    hmac_secret_ref_uri TEXT CHECK (
+        hmac_secret_ref_uri IS NULL OR (
+            hmac_secret_ref_uri NOT LIKE '%..%'
+            AND hmac_secret_ref_uri NOT LIKE '%\%%'
+            AND hmac_secret_ref_uri LIKE ('openbao://tenants/' || tenant_id::TEXT || '/%')
+        )
+    ),
     active              BOOLEAN NOT NULL DEFAULT true,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, id)
@@ -774,7 +949,7 @@ CREATE TABLE tmf_webhook_deliveries (
     id                  BIGSERIAL PRIMARY KEY,
     tenant_id           UUID NOT NULL,
     subscription_id     UUID NOT NULL,
-    outbox_sync_seq     BIGINT NOT NULL,
+    jetstream_seq       BIGINT NOT NULL,
     attempt_count       SMALLINT NOT NULL DEFAULT 0,
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'dead_letter')),
     next_attempt_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -783,46 +958,36 @@ CREATE TABLE tmf_webhook_deliveries (
 );
 
 -- -----------------------------------------------------------------------------
--- 12. Gapless `xid8` MVCC Transactional Outbox (Zero Skipped Commits + Temporal Dispatch)
+-- 12. PostgreSQL Logical WAL -> NATS JetStream Relay Table & Publication
+--     (True physical WAL commit-LSN ordering; zero `xid8`/`BIGSERIAL` skips!)
 -- -----------------------------------------------------------------------------
 
-CREATE TABLE outbox_events (
-    sync_seq            BIGSERIAL,
-    tx_xid              xid8 NOT NULL DEFAULT pg_current_xact_id(),
+CREATE TABLE wal_relay_events (
+    event_id            UUID NOT NULL DEFAULT gen_random_uuid(),
     tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    topic               TEXT NOT NULL CHECK (topic IN (
-        'graph.assertion',
-        'workflow.dispatch',
-        'work_item.delta',
-        'alarm.delta',
-        'approval.delta',
-        'cfs.health',
-        'tmf.event_hub'
-    )),
+    nats_subject        TEXT NOT NULL, -- e.g. 'openmsp.<tenant_id>.work_items'
     visibility          visibility_tier NOT NULL DEFAULT 'tenant_internal',
+    previous_visibility visibility_tier,
     entity_type         TEXT NOT NULL,
     entity_id           TEXT NOT NULL,
+    entity_version      BIGINT NOT NULL DEFAULT 1,
     operation           TEXT NOT NULL CHECK (operation IN ('upsert', 'delete', 'state_change', 'start_workflow', 'signal_workflow')),
-    payload             JSONB NOT NULL,
+    tokenized_payload   JSONB NOT NULL,
     ce_type             TEXT NOT NULL,
     trace_id            TEXT,
-    workflow_dispatched BOOLEAN NOT NULL DEFAULT false,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (sync_seq, created_at)
+    PRIMARY KEY (event_id, created_at)
 ) PARTITION BY RANGE (created_at);
 
-CREATE TABLE outbox_events_default PARTITION OF outbox_events DEFAULT;
+-- Pre-created rolling partition (never a catch-all DEFAULT trap!)
+CREATE TABLE wal_relay_events_boot PARTITION OF wal_relay_events
+    FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
 
---SyncService streams strictly WHERE tx_xid < pg_snapshot_xmin(pg_current_snapshot()) AND sync_seq > $cursor!
-CREATE INDEX idx_outbox_mvcc_tenant_cursor
-    ON outbox_events (tenant_id, sync_seq ASC, tx_xid);
-
-CREATE INDEX idx_outbox_pending_workflows
-    ON outbox_events (sync_seq ASC)
-    WHERE topic = 'workflow.dispatch' AND workflow_dispatched = false;
+ALTER TABLE wal_relay_events REPLICA IDENTITY FULL;
+CREATE PUBLICATION openmsp_wal_pub FOR TABLE wal_relay_events;
 
 -- -----------------------------------------------------------------------------
--- 13. Pseudonymous RFC-8785 (JCS) SHA-256 Hash-Chained Audit Ledger & Merkle Anchors
+-- 13. Payload-Bound, OpenBao-HMAC-Signed RFC-8785 (JCS) Audit Ledger & WORM Anchors
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE audit_ledger_heads (
@@ -833,48 +998,59 @@ CREATE TABLE audit_ledger_heads (
 );
 
 CREATE TABLE audit_ledger (
-    tenant_id               UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tenant_seq              BIGINT NOT NULL,
-    actor_pseudonym_id      UUID NOT NULL, -- Pseudonymous UUID; PII lives under subject_encryption_keys!
-    actor_kind              TEXT NOT NULL CHECK (actor_kind IN ('human', 'ai_agent', 'connector', 'system', 'jit_break_glass')),
-    action                  TEXT NOT NULL,
-    target_uri              TEXT NOT NULL,
-    spicedb_zed_token       TEXT NOT NULL DEFAULT '',
-    opa_decision_id         TEXT NOT NULL DEFAULT '',
-    trace_id                TEXT NOT NULL DEFAULT '',
-    -- Caller passes RFC 8785 (JCS) canonical JSON bytes SHA-256 digest + encrypted/redacted envelope
-    jcs_payload_sha256      TEXT NOT NULL CHECK (jcs_payload_sha256 ~ '^[0-9a-f]{64}$'),
-    encrypted_or_redacted_payload JSONB NOT NULL,
-    occurred_epoch_us       BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT,
-    prev_hash               TEXT NOT NULL,
-    entry_hash              TEXT NOT NULL,
+    tenant_id                     UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_seq                    BIGINT NOT NULL,
+    actor_pseudonym_id            UUID NOT NULL,
+    actor_kind                    TEXT NOT NULL CHECK (actor_kind IN ('human', 'ai_agent', 'connector', 'system', 'jit_break_glass')),
+    action                        TEXT NOT NULL,
+    target_uri                    TEXT NOT NULL,
+    spicedb_zed_token             TEXT NOT NULL DEFAULT '',
+    opa_decision_id               TEXT NOT NULL DEFAULT '',
+    trace_id                      TEXT NOT NULL DEFAULT '',
+    jcs_payload_sha256            TEXT NOT NULL CHECK (jcs_payload_sha256 ~ '^[0-9a-f]{64}$'),
+    stored_payload_sha256         TEXT NOT NULL,
+    -- Technical forensic diffs encrypted under Tenant Transit KEK (NIS2-safe across subject erasure!)
+    tenant_kek_forensic_envelope  JSONB NOT NULL,
+    openbao_transit_hmac          TEXT NOT NULL DEFAULT '',
+    occurred_epoch_us             BIGINT NOT NULL,
+    prev_hash                     TEXT NOT NULL,
+    entry_hash                    TEXT NOT NULL,
     PRIMARY KEY (tenant_id, tenant_seq)
 );
 
 CREATE TABLE audit_merkle_anchors (
-    id                  BIGSERIAL PRIMARY KEY,
-    tenant_id           UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    from_seq            BIGINT NOT NULL,
-    to_seq              BIGINT NOT NULL,
-    merkle_root_sha256  TEXT NOT NULL,
-    worm_object_uri     TEXT NOT NULL, -- Anchored to S3 Object Lock / RFC 3161 TSA
-    anchored_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                      BIGSERIAL PRIMARY KEY,
+    tenant_id               UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    from_seq                BIGINT NOT NULL,
+    to_seq                  BIGINT NOT NULL,
+    merkle_root_sha256      TEXT NOT NULL,
+    openbao_transit_sig     TEXT NOT NULL,
+    worm_object_uri         TEXT NOT NULL,
+    anchored_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Length-prefixed canonical framing (`<byte_len>:<value>;`) eliminates all delimiter
--- collisions, timezone formatting drift, and JSONB whitespace ambiguity (Red-Team Fix A1.6)!
 CREATE OR REPLACE FUNCTION app.lp_field(p_val TEXT) RETURNS TEXT
 LANGUAGE sql IMMUTABLE STRICT AS $$
     SELECT octet_length(p_val)::TEXT || ':' || p_val || ';';
 $$;
 
 CREATE OR REPLACE FUNCTION app.seal_audit_ledger_entry() RETURNS TRIGGER
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, app, pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app AS $$
 DECLARE
     v_seq       BIGINT;
     v_prev_hash TEXT;
     v_frame     TEXT;
 BEGIN
+    IF app.current_scope_mode() <> 'system_projector' THEN
+        IF NEW.actor_pseudonym_id IS DISTINCT FROM app.require_actor_pseudonym() THEN
+            RAISE EXCEPTION 'audit_ledger actor_pseudonym_id must match authenticated session actor';
+        END IF;
+    END IF;
+
+    -- Overwrite timestamp & hash actual stored JSONB text to prevent unbound payload substitution!
+    NEW.occurred_epoch_us     := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT;
+    NEW.stored_payload_sha256 := encode(digest(NEW.tenant_kek_forensic_envelope::TEXT, 'sha256'), 'hex');
+
     INSERT INTO audit_ledger_heads (tenant_id, last_seq, last_hash)
     VALUES (NEW.tenant_id, 0, repeat('0', 64))
     ON CONFLICT (tenant_id) DO NOTHING;
@@ -900,7 +1076,9 @@ BEGIN
         app.lp_field(NEW.opa_decision_id),
         app.lp_field(NEW.trace_id),
         app.lp_field(NEW.occurred_epoch_us::TEXT),
-        app.lp_field(NEW.jcs_payload_sha256)
+        app.lp_field(NEW.jcs_payload_sha256),
+        app.lp_field(NEW.stored_payload_sha256),
+        app.lp_field(NEW.openbao_transit_hmac)
     );
 
     NEW.entry_hash := encode(digest(v_frame, 'sha256'), 'hex');
@@ -915,24 +1093,23 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION app.forbid_audit_ledger_mutation() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION app.forbid_append_only_mutation() RETURNS TRIGGER
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, app AS $$
 BEGIN
-    -- Whole-tenant offboarding cascade is permitted ONLY when tenant.status = 'shredded'
-    IF TG_OP = 'DELETE' THEN
+    IF TG_OP = 'DELETE' AND app.current_scope_mode() = 'platform_admin' THEN
         PERFORM 1 FROM tenants WHERE id = OLD.tenant_id AND status = 'shredded';
         IF FOUND THEN
             RETURN OLD;
         END IF;
     END IF;
-    RAISE EXCEPTION 'audit_ledger is strictly append-only; UPDATE, DELETE, and TRUNCATE are prohibited';
+    RAISE EXCEPTION '% is strictly append-only; UPDATE and non-shredded DELETE are prohibited', TG_TABLE_NAME;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION app.forbid_audit_ledger_truncate() RETURNS TRIGGER
+CREATE OR REPLACE FUNCTION app.forbid_table_truncate() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'TRUNCATE on audit_ledger is strictly prohibited';
+    RAISE EXCEPTION 'TRUNCATE on % is strictly prohibited', TG_TABLE_NAME;
 END;
 $$;
 
@@ -942,117 +1119,402 @@ CREATE TRIGGER trg_audit_ledger_seal
 
 CREATE TRIGGER trg_audit_ledger_immutable
     BEFORE UPDATE OR DELETE ON audit_ledger
-    FOR EACH ROW EXECUTE FUNCTION app.forbid_audit_ledger_mutation();
+    FOR EACH ROW EXECUTE FUNCTION app.forbid_append_only_mutation();
 
 CREATE TRIGGER trg_audit_ledger_no_truncate
     BEFORE TRUNCATE ON audit_ledger
-    FOR EACH STATEMENT EXECUTE FUNCTION app.forbid_audit_ledger_truncate();
+    FOR EACH STATEMENT EXECUTE FUNCTION app.forbid_table_truncate();
+
+CREATE TRIGGER trg_merkle_anchors_immutable
+    BEFORE UPDATE OR DELETE ON audit_merkle_anchors
+    FOR EACH ROW EXECUTE FUNCTION app.forbid_append_only_mutation();
+
+CREATE TRIGGER trg_merkle_anchors_no_truncate
+    BEFORE TRUNCATE ON audit_merkle_anchors
+    FOR EACH STATEMENT EXECUTE FUNCTION app.forbid_table_truncate();
 
 -- -----------------------------------------------------------------------------
--- 14. Complete Read & Write FORCE ROW LEVEL SECURITY Policies
+-- 14. Per-Command (`SELECT` / `INSERT` / `UPDATE` / `DELETE`) FORCE RLS Policies
+--     (ZERO `FOR ALL` + `FOR SELECT` OR-Collisions!)
 -- -----------------------------------------------------------------------------
 
--- Providers
+-- System Metadata & Internal Heads
+ALTER TABLE store_metadata ENABLE ROW LEVEL SECURITY;
+ALTER TABLE store_metadata FORCE ROW LEVEL SECURITY;
+CREATE POLICY store_meta_select ON store_metadata FOR SELECT USING (true);
+CREATE POLICY store_meta_update ON store_metadata FOR UPDATE
+    USING (app.current_scope_mode() IN ('platform_admin', 'system_projector'))
+    WITH CHECK (app.current_scope_mode() IN ('platform_admin', 'system_projector'));
+
+ALTER TABLE graph_projector_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE graph_projector_checkpoints FORCE ROW LEVEL SECURITY;
+CREATE POLICY proj_ckpt_select ON graph_projector_checkpoints FOR SELECT
+    USING (app.current_scope_mode() IN ('platform_admin', 'system_projector', 'triage_operator'));
+CREATE POLICY proj_ckpt_insert ON graph_projector_checkpoints FOR INSERT
+    WITH CHECK (app.current_scope_mode() IN ('platform_admin', 'system_projector'));
+CREATE POLICY proj_ckpt_update ON graph_projector_checkpoints FOR UPDATE
+    USING (app.current_scope_mode() IN ('platform_admin', 'system_projector'))
+    WITH CHECK (app.current_scope_mode() IN ('platform_admin', 'system_projector'));
+
+ALTER TABLE audit_ledger_heads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_ledger_heads FORCE ROW LEVEL SECURITY;
+
+-- Providers & Tenants
 ALTER TABLE providers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE providers FORCE ROW LEVEL SECURITY;
-CREATE POLICY providers_read ON providers FOR SELECT
-    USING (id = app.current_provider_id());
-CREATE POLICY providers_write ON providers FOR ALL
+CREATE POLICY providers_select ON providers FOR SELECT USING (id = app.current_provider_id());
+CREATE POLICY providers_insert ON providers FOR INSERT WITH CHECK (id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin');
+CREATE POLICY providers_update ON providers FOR UPDATE
     USING (id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin')
     WITH CHECK (id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin');
 
--- Tenants (Fixes missing write policy bug!)
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tenants FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenants_read ON tenants FOR SELECT
-    USING (id = ANY(app.authorized_tenant_ids()) OR (provider_id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin'));
+CREATE POLICY tenants_select ON tenants FOR SELECT
+    USING (id = ANY(app.authorized_tenant_ids()) OR (provider_id = app.current_provider_id() AND app.current_scope_mode() IN ('platform_admin', 'compliance_auditor', 'system_projector')));
 CREATE POLICY tenants_insert ON tenants FOR INSERT
     WITH CHECK (provider_id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin');
 CREATE POLICY tenants_update ON tenants FOR UPDATE
-    USING (provider_id = app.current_provider_id() AND (app.current_scope_mode() = 'platform_admin' OR id = app.write_tenant_id()))
-    WITH CHECK (provider_id = app.current_provider_id() AND (app.current_scope_mode() = 'platform_admin' OR id = app.write_tenant_id()));
+    USING (provider_id = app.current_provider_id() AND (app.current_scope_mode() = 'platform_admin' OR (app.current_scope_mode() = 'client_it' AND id = app.write_tenant_id() AND id = ANY(app.authorized_tenant_ids()))))
+    WITH CHECK (provider_id = app.current_provider_id() AND (app.current_scope_mode() = 'platform_admin' OR (app.current_scope_mode() = 'client_it' AND id = app.write_tenant_id() AND id = ANY(app.authorized_tenant_ids()))));
+CREATE POLICY tenants_delete ON tenants FOR DELETE
+    USING (provider_id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin' AND status = 'shredded');
 
--- Blueprints (Prevents client tenants from poisoning `owner_tenant_id IS NULL` provider templates!)
+-- Blueprints (Layer-1 strictly MSP `platform_admin` / `triage_operator`; `client_it` uses Layer-2 overrides!)
 ALTER TABLE blueprints ENABLE ROW LEVEL SECURITY;
 ALTER TABLE blueprints FORCE ROW LEVEL SECURITY;
-CREATE POLICY blueprints_read ON blueprints FOR SELECT
+CREATE POLICY blueprints_select ON blueprints FOR SELECT
     USING (provider_id = app.current_provider_id() AND (owner_tenant_id IS NULL OR owner_tenant_id = ANY(app.authorized_tenant_ids())));
-CREATE POLICY blueprints_provider_write ON blueprints FOR ALL
-    USING (provider_id = app.current_provider_id() AND owner_tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
-    WITH CHECK (provider_id = app.current_provider_id() AND owner_tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin');
-CREATE POLICY blueprints_tenant_write ON blueprints FOR ALL
-    USING (provider_id = app.current_provider_id() AND owner_tenant_id = app.write_tenant_id() AND owner_tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it'))
-    WITH CHECK (provider_id = app.current_provider_id() AND owner_tenant_id = app.write_tenant_id() AND owner_tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it'));
+CREATE POLICY blueprints_insert ON blueprints FOR INSERT
+    WITH CHECK (
+        provider_id = app.current_provider_id()
+        AND (
+            (owner_tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
+            OR (owner_tenant_id = app.write_tenant_id() AND owner_tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator'))
+        )
+    );
+CREATE POLICY blueprints_update ON blueprints FOR UPDATE
+    USING (
+        provider_id = app.current_provider_id()
+        AND (
+            (owner_tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
+            OR (owner_tenant_id = app.write_tenant_id() AND owner_tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator'))
+        )
+    )
+    WITH CHECK (
+        provider_id = app.current_provider_id()
+        AND (
+            (owner_tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
+            OR (owner_tenant_id = app.write_tenant_id() AND owner_tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator'))
+        )
+    );
+CREATE POLICY blueprints_delete ON blueprints FOR DELETE
+    USING (provider_id = app.current_provider_id() AND app.current_scope_mode() = 'platform_admin');
 
--- Knowledge Entries (Enforces visibility_tier so client RAG never reads msp_internal postmortems!)
+-- Knowledge Entries (Per-command visibility fence prevents `client_it` reading/poisoning `msp_internal`!)
 ALTER TABLE knowledge_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE knowledge_entries FORCE ROW LEVEL SECURITY;
-CREATE POLICY knowledge_read ON knowledge_entries FOR SELECT
+CREATE POLICY knowledge_select ON knowledge_entries FOR SELECT
     USING (
         provider_id = app.current_provider_id()
         AND (tenant_id IS NULL OR tenant_id = ANY(app.authorized_tenant_ids()))
         AND (
-            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
             OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
-            OR (app.current_scope_mode() = 'client_requester' AND visibility = 'public_requester')
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND visibility = 'public_requester')
         )
     );
-CREATE POLICY knowledge_provider_write ON knowledge_entries FOR ALL
-    USING (provider_id = app.current_provider_id() AND tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
-    WITH CHECK (provider_id = app.current_provider_id() AND tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin');
-CREATE POLICY knowledge_tenant_write ON knowledge_entries FOR ALL
-    USING (provider_id = app.current_provider_id() AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it'))
-    WITH CHECK (provider_id = app.current_provider_id() AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it'));
+CREATE POLICY knowledge_insert ON knowledge_entries FOR INSERT
+    WITH CHECK (
+        provider_id = app.current_provider_id()
+        AND (
+            (tenant_id IS NULL AND app.current_scope_mode() = 'platform_admin')
+            OR (
+                tenant_id = app.write_tenant_id()
+                AND tenant_id = ANY(app.authorized_tenant_ids())
+                AND (
+                    app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+                    OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+                )
+            )
+        )
+    );
+CREATE POLICY knowledge_update ON knowledge_entries FOR UPDATE
+    USING (
+        provider_id = app.current_provider_id()
+        AND tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+        )
+    )
+    WITH CHECK (
+        provider_id = app.current_provider_id()
+        AND tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+        )
+    );
+CREATE POLICY knowledge_delete ON knowledge_entries FOR DELETE
+    USING (provider_id = app.current_provider_id() AND app.current_scope_mode() IN ('platform_admin', 'triage_operator'));
 
--- Work Items, Timeline & Attachments (Enforces intra-tenant requester isolation & 3-tier visibility!)
+-- Work Items, Order Items, SLA Timers, Timeline & Attachments (Requester-Safe Per-Command RLS!)
 ALTER TABLE work_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE work_items FORCE ROW LEVEL SECURITY;
-CREATE POLICY work_items_read ON work_items FOR SELECT
+CREATE POLICY work_items_select ON work_items FOR SELECT
     USING (
         tenant_id = ANY(app.authorized_tenant_ids())
         AND (
-            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
             OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
-            OR (app.current_scope_mode() = 'client_requester' AND visibility = 'public_requester' AND id = ANY(app.requester_visible_work_item_ids()))
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND visibility = 'public_requester' AND id = ANY(app.requester_visible_work_item_ids()))
         )
     );
-CREATE POLICY work_items_write ON work_items FOR ALL
-    USING (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()))
-    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()));
-
-ALTER TABLE work_item_timeline_entries ENABLE ROW LEVEL SECURITY;
-ALTER TABLE work_item_timeline_entries FORCE ROW LEVEL SECURITY;
-CREATE POLICY timeline_read ON work_item_timeline_entries FOR SELECT
-    USING (
-        tenant_id = ANY(app.authorized_tenant_ids())
-        AND (
-            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
-            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
-            OR (app.current_scope_mode() = 'client_requester' AND visibility = 'public_requester' AND work_item_id = ANY(app.requester_visible_work_item_ids()))
-        )
-    );
-CREATE POLICY timeline_write ON work_item_timeline_entries FOR INSERT
+CREATE POLICY work_items_insert ON work_items FOR INSERT
     WITH CHECK (
         tenant_id = app.write_tenant_id()
         AND tenant_id = ANY(app.authorized_tenant_ids())
-        AND (app.current_scope_mode() <> 'client_requester' OR visibility = 'public_requester')
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+            OR (
+                app.current_scope_mode() IN ('client_requester', 'client_approver')
+                AND visibility = 'public_requester'
+                AND requester_pseudonym_id = app.require_actor_pseudonym()
+                AND assignee_pseudonym_id IS NULL
+                AND lifecycle_state = 'acknowledged'
+            )
+        )
     );
+CREATE POLICY work_items_update ON work_items FOR UPDATE
+    USING (
+        tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+        )
+    )
+    WITH CHECK (
+        tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+        )
+    );
+CREATE POLICY work_items_delete ON work_items FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
 
-ALTER TABLE work_item_attachments ENABLE ROW LEVEL SECURITY;
-ALTER TABLE work_item_attachments FORCE ROW LEVEL SECURITY;
-CREATE POLICY attachments_read ON work_item_attachments FOR SELECT
+ALTER TABLE service_order_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE service_order_items FORCE ROW LEVEL SECURITY;
+CREATE POLICY order_items_select ON service_order_items FOR SELECT
     USING (
         tenant_id = ANY(app.authorized_tenant_ids())
         AND (
-            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
-            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
-            OR (app.current_scope_mode() = 'client_requester' AND visibility = 'public_requester' AND work_item_id = ANY(app.requester_visible_work_item_ids()))
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND order_work_item_id = ANY(app.requester_visible_work_item_ids()))
         )
     );
-CREATE POLICY attachments_write ON work_item_attachments FOR INSERT
-    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()));
+CREATE POLICY order_items_insert ON service_order_items FOR INSERT
+    WITH CHECK (
+        tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND item_state = 'acknowledged')
+        )
+    );
+CREATE POLICY order_items_update ON service_order_items FOR UPDATE
+    USING (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector'))
+    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector'));
+CREATE POLICY order_items_delete ON service_order_items FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
 
--- Operator/System-Only Tenant-Scoped Tables (Blocked completely for `client_requester`!)
+ALTER TABLE work_item_sla_timers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE work_item_sla_timers FORCE ROW LEVEL SECURITY;
+CREATE POLICY sla_timers_select ON work_item_sla_timers FOR SELECT
+    USING (
+        tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND work_item_id = ANY(app.requester_visible_work_item_ids()))
+        )
+    );
+CREATE POLICY sla_timers_insert ON work_item_sla_timers FOR INSERT
+    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()));
+CREATE POLICY sla_timers_update ON work_item_sla_timers FOR UPDATE
+    USING (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector'))
+    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector'));
+CREATE POLICY sla_timers_delete ON work_item_sla_timers FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+
+ALTER TABLE work_item_timeline_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE work_item_timeline_entries FORCE ROW LEVEL SECURITY;
+CREATE POLICY timeline_select ON work_item_timeline_entries FOR SELECT
+    USING (
+        tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND visibility = 'public_requester' AND work_item_id = ANY(app.requester_visible_work_item_ids()))
+        )
+    );
+CREATE POLICY timeline_insert ON work_item_timeline_entries FOR INSERT
+    WITH CHECK (
+        tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester') AND author_kind = 'human' AND author_pseudonym_id = app.require_actor_pseudonym())
+            OR (
+                app.current_scope_mode() IN ('client_requester', 'client_approver')
+                AND work_item_id = ANY(app.requester_visible_work_item_ids())
+                AND visibility = 'public_requester'
+                AND entry_type = 'comment'
+                AND author_kind = 'human'
+                AND author_pseudonym_id = app.require_actor_pseudonym()
+            )
+        )
+    );
+CREATE POLICY timeline_delete ON work_item_timeline_entries FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+
+ALTER TABLE work_item_attachments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE work_item_attachments FORCE ROW LEVEL SECURITY;
+CREATE POLICY attachments_select ON work_item_attachments FOR SELECT
+    USING (
+        tenant_id = ANY(app.authorized_tenant_ids())
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND visibility = 'public_requester' AND work_item_id = ANY(app.requester_visible_work_item_ids()))
+        )
+    );
+CREATE POLICY attachments_insert ON work_item_attachments FOR INSERT
+    WITH CHECK (
+        tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND uploaded_by_pseudonym = app.require_actor_pseudonym()
+        AND (
+            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+            OR (app.current_scope_mode() = 'client_it' AND visibility IN ('tenant_internal', 'public_requester'))
+            OR (app.current_scope_mode() IN ('client_requester', 'client_approver') AND work_item_id = ANY(app.requester_visible_work_item_ids()) AND visibility = 'public_requester')
+        )
+    );
+CREATE POLICY attachments_update ON work_item_attachments FOR UPDATE
+    USING (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector'))
+    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()) AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector'));
+CREATE POLICY attachments_delete ON work_item_attachments FOR DELETE
+    USING (app.current_scope_mode() IN ('platform_admin', 'triage_operator') AND tenant_id = ANY(app.authorized_tenant_ids()));
+
+-- MSP-Internal Only AI Trace Tables (`client_it` excluded so `msp_internal` traces never leak!)
+DO $$
+DECLARE
+    t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['agent_executions', 'agent_trace_frames']
+    LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY;', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY;', t);
+        EXECUTE format($p$
+            CREATE POLICY msp_trace_select ON %I FOR SELECT
+                USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator') AND tenant_id = ANY(app.authorized_tenant_ids())));
+            CREATE POLICY msp_trace_insert ON %I FOR INSERT
+                WITH CHECK (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator') AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+            CREATE POLICY msp_trace_update ON %I FOR UPDATE
+                USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator') AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())))
+                WITH CHECK (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator') AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+            CREATE POLICY msp_trace_delete ON %I FOR DELETE
+                USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+        $p$, t, t, t, t);
+    END LOOP;
+END;
+$$;
+
+-- Approvals (Accessible to `client_approver` as well; `approval_decisions` is strictly INSERT-only!)
+ALTER TABLE approval_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approval_requests FORCE ROW LEVEL SECURITY;
+CREATE POLICY approvals_select ON approval_requests FOR SELECT
+    USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_approver') AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY approvals_insert ON approval_requests FOR INSERT
+    WITH CHECK (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()));
+CREATE POLICY approvals_update ON approval_requests FOR UPDATE
+    USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_approver') AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())))
+    WITH CHECK (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_approver') AND tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY approvals_delete ON approval_requests FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+
+ALTER TABLE approval_decisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approval_decisions FORCE ROW LEVEL SECURITY;
+CREATE POLICY decisions_select ON approval_decisions FOR SELECT
+    USING (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_approver', 'compliance_auditor') AND tenant_id = ANY(app.authorized_tenant_ids()));
+CREATE POLICY decisions_insert ON approval_decisions FOR INSERT
+    WITH CHECK (
+        app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_approver')
+        AND tenant_id = app.write_tenant_id()
+        AND tenant_id = ANY(app.authorized_tenant_ids())
+        AND approver_pseudonym_id = app.require_actor_pseudonym()
+    );
+CREATE POLICY decisions_delete ON approval_decisions FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+
+-- Append-Only Security Ledgers (`tier3_blast_budget_ledger`, `consumed_capability_tokens`, `audit_ledger`, `audit_merkle_anchors`)
+DO $$
+DECLARE
+    t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['tier3_blast_budget_ledger', 'consumed_capability_tokens']
+    LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY;', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY;', t);
+        EXECUTE format($p$
+            CREATE POLICY append_ledger_select ON %I FOR SELECT
+                USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'compliance_auditor') AND tenant_id = ANY(app.authorized_tenant_ids())));
+            CREATE POLICY append_ledger_insert ON %I FOR INSERT
+                WITH CHECK (app.current_scope_mode() = 'system_projector' OR (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+            CREATE POLICY append_ledger_delete ON %I FOR DELETE
+                USING (app.current_scope_mode() = 'platform_admin' AND tenant_id = ANY(app.authorized_tenant_ids()));
+        $p$, t, t, t);
+    END LOOP;
+END;
+$$;
+
+ALTER TABLE audit_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_ledger FORCE ROW LEVEL SECURITY;
+CREATE POLICY audit_select ON audit_ledger FOR SELECT
+    USING (app.current_scope_mode() = 'system_projector' OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'compliance_auditor') AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY audit_insert ON audit_ledger FOR INSERT
+    WITH CHECK (app.current_scope_mode() = 'system_projector' OR (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY audit_delete_shredded ON audit_ledger FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = audit_ledger.tenant_id AND t.status = 'shredded'));
+
+ALTER TABLE audit_merkle_anchors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit_merkle_anchors FORCE ROW LEVEL SECURITY;
+CREATE POLICY merkle_select ON audit_merkle_anchors FOR SELECT
+    USING (app.current_scope_mode() IN ('system_projector', 'compliance_auditor') OR (app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it') AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY merkle_insert ON audit_merkle_anchors FOR INSERT
+    WITH CHECK (app.current_scope_mode() IN ('system_projector', 'platform_admin'));
+CREATE POLICY merkle_delete_shredded ON audit_merkle_anchors FOR DELETE
+    USING (app.current_scope_mode() = 'platform_admin' AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = audit_merkle_anchors.tenant_id AND t.status = 'shredded'));
+
+-- WAL Relay Events & Partitions (Strict `INSERT`-only for callers; partition direct access denied!)
+ALTER TABLE wal_relay_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wal_relay_events FORCE ROW LEVEL SECURITY;
+CREATE POLICY wal_relay_select ON wal_relay_events FOR SELECT
+    USING (app.current_scope_mode() = 'system_projector');
+CREATE POLICY wal_relay_insert ON wal_relay_events FOR INSERT
+    WITH CHECK (app.current_scope_mode() = 'system_projector' OR (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids())));
+CREATE POLICY wal_relay_delete ON wal_relay_events FOR DELETE
+    USING (app.current_scope_mode() IN ('system_projector', 'platform_admin'));
+
+ALTER TABLE wal_relay_events_boot ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wal_relay_events_boot FORCE ROW LEVEL SECURITY;
+
+-- Standard Operator/Projector Tenant Tables (Explicit Per-Command Policies + `system_projector` global read!)
 DO $$
 DECLARE
     t TEXT;
@@ -1061,6 +1523,8 @@ BEGIN
         'sub_units',
         'subject_encryption_keys',
         'teams',
+        'party_roles',
+        'idempotency_records',
         'connector_bindings',
         'tenant_blueprint_overrides',
         'business_calendars',
@@ -1070,87 +1534,94 @@ BEGIN
         'graph_assertions',
         'graph_snapshots',
         'work_item_counters',
-        'service_order_items',
-        'work_item_sla_timers',
         'work_item_links',
         'signals_alarms',
-        'agent_executions',
-        'agent_trace_frames',
-        'tier3_blast_budget_ledger',
-        'approval_requests',
-        'approval_decisions',
         'tmf_hub_subscriptions',
-        'tmf_webhook_deliveries',
-        'audit_ledger',
-        'audit_merkle_anchors'
+        'tmf_webhook_deliveries'
     ]
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY;', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY;', t);
-        EXECUTE format($pol$
-            CREATE POLICY operator_tenant_read ON %I
-                FOR SELECT
+        EXECUTE format($p$
+            CREATE POLICY std_op_select ON %I FOR SELECT
                 USING (
-                    app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
-                    AND tenant_id = ANY(app.authorized_tenant_ids())
+                    app.current_scope_mode() = 'system_projector'
+                    OR (
+                        app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it')
+                        AND tenant_id = ANY(app.authorized_tenant_ids())
+                    )
                 );
-        $pol$, t);
-        EXECUTE format($pol$
-            CREATE POLICY operator_tenant_write ON %I
-                FOR ALL
+            CREATE POLICY std_op_insert ON %I FOR INSERT
+                WITH CHECK (
+                    app.current_scope_mode() = 'system_projector'
+                    OR (
+                        app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'client_requester', 'client_approver')
+                        AND (%L = 'idempotency_records' OR app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it'))
+                        AND tenant_id = app.write_tenant_id()
+                        AND tenant_id = ANY(app.authorized_tenant_ids())
+                    )
+                );
+            CREATE POLICY std_op_update ON %I FOR UPDATE
                 USING (
-                    app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
-                    AND tenant_id = app.write_tenant_id()
-                    AND tenant_id = ANY(app.authorized_tenant_ids())
+                    app.current_scope_mode() = 'system_projector'
+                    OR (
+                        app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it')
+                        AND tenant_id = app.write_tenant_id()
+                        AND tenant_id = ANY(app.authorized_tenant_ids())
+                    )
                 )
                 WITH CHECK (
-                    app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it', 'system_projector')
-                    AND tenant_id = app.write_tenant_id()
-                    AND tenant_id = ANY(app.authorized_tenant_ids())
+                    app.current_scope_mode() = 'system_projector'
+                    OR (
+                        app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'client_it')
+                        AND tenant_id = app.write_tenant_id()
+                        AND tenant_id = ANY(app.authorized_tenant_ids())
+                    )
                 );
-        $pol$, t);
+            CREATE POLICY std_op_delete ON %I FOR DELETE
+                USING (
+                    app.current_scope_mode() IN ('system_projector', 'platform_admin')
+                    OR (
+                        app.current_scope_mode() IN ('triage_operator', 'client_it')
+                        AND tenant_id = app.write_tenant_id()
+                        AND tenant_id = ANY(app.authorized_tenant_ids())
+                    )
+                );
+        $p$, t, t, t, t, t);
     END LOOP;
 END;
 $$;
 
--- Outbox Events: permits background `system_projector` across authorized batches + operator delta streaming
-ALTER TABLE outbox_events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE outbox_events FORCE ROW LEVEL SECURITY;
-CREATE POLICY outbox_read ON outbox_events FOR SELECT
-    USING (
-        app.current_scope_mode() = 'system_projector'
-        OR (
-            app.current_scope_mode() IN ('platform_admin', 'triage_operator')
-            AND tenant_id = ANY(app.authorized_tenant_ids())
-        )
-    );
-CREATE POLICY outbox_write ON outbox_events FOR ALL
-    USING (
-        app.current_scope_mode() = 'system_projector'
-        OR (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()))
-    )
-    WITH CHECK (
-        app.current_scope_mode() = 'system_projector'
-        OR (tenant_id = app.write_tenant_id() AND tenant_id = ANY(app.authorized_tenant_ids()))
-    );
-
--- Cross-Tenant Incident Swarms: strictly MSP operator / platform_admin
+-- Cross-Tenant Incident Swarms: Requires BOTH `master_tenant_id` AND `child_tenant_id` in `authorized_tenant_ids()`!
 ALTER TABLE cross_tenant_incident_swarms ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cross_tenant_incident_swarms FORCE ROW LEVEL SECURITY;
-CREATE POLICY swarms_msp_only ON cross_tenant_incident_swarms FOR ALL
+CREATE POLICY swarms_select ON cross_tenant_incident_swarms FOR SELECT
     USING (
         provider_id = app.current_provider_id()
-        AND app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+        AND app.current_scope_mode() IN ('platform_admin', 'triage_operator', 'system_projector')
         AND master_tenant_id = ANY(app.authorized_tenant_ids())
-    )
+        AND child_tenant_id = ANY(app.authorized_tenant_ids())
+    );
+CREATE POLICY swarms_insert ON cross_tenant_incident_swarms FOR INSERT
     WITH CHECK (
         provider_id = app.current_provider_id()
         AND app.current_scope_mode() IN ('platform_admin', 'triage_operator')
         AND master_tenant_id = ANY(app.authorized_tenant_ids())
+        AND child_tenant_id = ANY(app.authorized_tenant_ids())
+    );
+CREATE POLICY swarms_delete ON cross_tenant_incident_swarms FOR DELETE
+    USING (
+        provider_id = app.current_provider_id()
+        AND app.current_scope_mode() IN ('platform_admin', 'triage_operator')
+        AND master_tenant_id = ANY(app.authorized_tenant_ids())
+        AND child_tenant_id = ANY(app.authorized_tenant_ids())
     );
 
+-- Least-Privilege Grants (Explicitly revoke direct access to internal heads & partitions!)
 GRANT USAGE ON SCHEMA public, app TO openmsp_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO openmsp_app;
+REVOKE ALL ON TABLE audit_ledger_heads FROM openmsp_app;
+REVOKE ALL ON TABLE wal_relay_events_boot FROM openmsp_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO openmsp_app;
 
 COMMIT;

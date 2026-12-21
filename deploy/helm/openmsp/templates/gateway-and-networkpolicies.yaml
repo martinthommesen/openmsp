@@ -1,0 +1,162 @@
+{{- include "openmsp.validateProfile" . -}}
+{{- if .Values.global.gatewayApi.enabled }}
+# =============================================================================
+# 1. North-South Kubernetes Gateway API (`HTTPRoute` + `TLSRoute` Passthrough)
+# =============================================================================
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: openmsp-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  gatewayClassName: {{ .Values.global.gatewayApi.gatewayClassName | quote }}
+  listeners:
+    - name: web-http
+      protocol: HTTP
+      port: 80
+    - name: edge-mtls-passthrough
+      protocol: TLS
+      port: 443
+      hostname: {{ printf "edge.%s" .Values.global.domain | quote }}
+      tls:
+        mode: Passthrough
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: openmsp-web-and-api
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: openmsp-gateway
+      sectionName: web-http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /openmsp.v1.
+        - path:
+            type: PathPrefix
+            value: {{ .Values.controlPlane.tmfFacade.basePath }}
+        - path:
+            type: PathPrefix
+            value: /ingest/
+      backendRefs:
+        - name: openmsp-control-plane
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: openmsp-web
+          port: 80
+{{- if and .Values.controlPlane.edgeGateway.enabled (eq .Values.controlPlane.edgeGateway.exposureMode "gateway-tls-passthrough") }}
+---
+# Raw SPIFFE X.509 mTLS 1.3 Passthrough directly to Go `EdgeGateway` (:8444)
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata:
+  name: openmsp-edge-mtls-route
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: openmsp-gateway
+      sectionName: edge-mtls-passthrough
+  hostnames:
+    - {{ printf "edge.%s" .Values.global.domain | quote }}
+  rules:
+    - backendRefs:
+        - name: openmsp-edge-gateway
+          port: {{ .Values.controlPlane.edgeGateway.port }}
+{{- end }}
+{{- end }}
+
+{{- if .Values.global.networkPolicies.enabled }}
+---
+# =============================================================================
+# 2. East-West Default-Deny Kubernetes `NetworkPolicy` Zero-Trust Mesh
+#    Protects Neo4j `:7687` (no native RLS!) and Temporal `:7233` (no per-queue
+#    authz!) from web pods, neighboring ODA components, or worker SSRF!
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openmsp-default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Neo4j `:7687` is reachable ONLY by `openmsp-control-plane` (`CypherGuard`) & `openmsp-bootstrap`!
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-neo4j-only-from-cypherguard
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-neo4j-projector
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-control-plane
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-bootstrap
+      ports:
+        - protocol: TCP
+          port: 7687
+---
+# Temporal `:7233` is reachable ONLY by `openmsp-control-plane`, `openmsp-worker-ts`, & `openmsp-bootstrap`
+# (`openmsp-web` and external pods CANNOT forge `SignalWorkflowExecution` approvals!)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-temporal-internal-only
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-temporal
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-control-plane
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-worker-ts
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-bootstrap
+      ports:
+        - protocol: TCP
+          port: 7233
+---
+# Worker-TS Cloud Egress Fence: blocks cloud IMDS (`169.254.169.254/32`) at the CNI layer!
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restrict-worker-ts-imds-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-worker-ts
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+{{- end }}

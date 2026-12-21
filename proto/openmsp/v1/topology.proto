@@ -5,14 +5,19 @@ package openmsp.v1;
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 
-// TopologyService governs canonical entity aliases, ranked multi-connector SID
-// assertions, and tenant-guarded Active-Standby Neo4j traversals including
-// anonymized shared-MSP blast-radius rollups (maps to TMF638 / TMF639).
+// TopologyService manages entity aliases, dual-freshness SID assertions,
+// synchronous `graph_snapshots` TMF638/639 reads, provenance history, and
+// Active-Standby Neo4j blast-radius/root-cause traversals.
 service TopologyService {
   rpc UpsertEntityAliases(UpsertEntityAliasesRequest) returns (UpsertEntityAliasesResponse);
+  rpc ListEntityAliases(ListEntityAliasesRequest) returns (ListEntityAliasesResponse);
+  rpc DeleteEntityAlias(DeleteEntityAliasRequest) returns (DeleteEntityAliasResponse);
+
   rpc IngestAssertions(IngestAssertionsRequest) returns (IngestAssertionsResponse);
+  rpc ListNodeAssertions(ListNodeAssertionsRequest) returns (ListNodeAssertionsResponse);
   rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+
   rpc GetBlastRadius(GetBlastRadiusRequest) returns (GetBlastRadiusResponse);
   rpc CorrelateRecentChanges(CorrelateRecentChangesRequest) returns (CorrelateRecentChangesResponse);
   rpc GetServiceSubgraph(GetServiceSubgraphRequest) returns (GetServiceSubgraphResponse);
@@ -26,19 +31,47 @@ enum AssertionKind {
   ASSERTION_KIND_EDGE_RETIRE = 4;
 }
 
-message EntityAliasInput {
+enum FreshnessPolicy {
+  FRESHNESS_POLICY_UNSPECIFIED = 0;
+  FRESHNESS_POLICY_CONNECTOR_HEARTBEAT_TTL = 1;
+  FRESHNESS_POLICY_HUMAN_ATTESTED = 2;
+}
+
+message EntityAlias {
   string alias_uri = 1;
   string canonical_sid_uri = 2;
   string source_connector = 3;
+  google.protobuf.Timestamp updated_at = 4;
 }
 
 message UpsertEntityAliasesRequest {
-  string tenant_id = 1;
-  repeated EntityAliasInput aliases = 2;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  repeated EntityAlias aliases = 3;
 }
 
 message UpsertEntityAliasesResponse {
   int32 upserted_count = 1;
+}
+
+message ListEntityAliasesRequest {
+  string tenant_id = 1;
+  string canonical_sid_uri = 2;
+  PageRequest page = 3;
+}
+
+message ListEntityAliasesResponse {
+  repeated EntityAlias aliases = 1;
+  PageResponse page = 2;
+}
+
+message DeleteEntityAliasRequest {
+  string tenant_id = 1;
+  string alias_uri = 2;
+}
+
+message DeleteEntityAliasResponse {
+  AuditSeal audit_seal = 1;
 }
 
 message GraphAssertionInput {
@@ -47,15 +80,15 @@ message GraphAssertionInput {
   string subject_uri = 3;
   string subject_subtype = 4;
   string predicate = 5;
-  string object_tenant_id = 6; // Enables explicit Provider Root RFS -> Client CFS edges
+  string object_tenant_id = 6;
   SidEntityLayer object_layer = 7;
   string object_uri = 8;
   string attributes_json = 9;
-  string source_connector = 10;
-  int32 source_priority = 11; // IaC=100, GitOps=80, Cloud/K8s=70, Telemetry=40
+  FreshnessPolicy freshness_policy = 10;
+  int32 ttl_seconds = 11;
   double confidence = 12;
-  int32 ttl_seconds = 13;
-  google.protobuf.Timestamp valid_from = 14;
+  google.protobuf.Timestamp valid_from = 13;
+  google.protobuf.Timestamp valid_to = 14;
 }
 
 message IngestAssertionsRequest {
@@ -67,7 +100,31 @@ message IngestAssertionsRequest {
 
 message IngestAssertionsResponse {
   int32 accepted_count = 1;
-  int64 latest_outbox_sync_seq = 2;
+  uint64 latest_jetstream_seq = 2;
+}
+
+message AssertionProvenanceRecord {
+  int64 assertion_id = 1;
+  AssertionKind assertion_kind = 2;
+  string source_connector = 3;
+  int32 source_priority = 4;
+  FreshnessPolicy freshness_policy = 5;
+  int32 ttl_seconds = 6;
+  string attributes_json = 7;
+  google.protobuf.Timestamp valid_from = 8;
+  google.protobuf.Timestamp valid_to = 9;
+  google.protobuf.Timestamp recorded_at = 10;
+}
+
+message ListNodeAssertionsRequest {
+  string tenant_id = 1;
+  string subject_uri = 2;
+  PageRequest page = 3;
+}
+
+message ListNodeAssertionsResponse {
+  repeated AssertionProvenanceRecord assertions = 1;
+  PageResponse page = 2;
 }
 
 message SidGraphNode {
@@ -77,7 +134,11 @@ message SidGraphNode {
   string subtype = 4;
   string display_name = 5;
   string properties_json = 6;
-  bool is_stale = 7;
+  string active_sources_json = 7;
+  FreshnessPolicy freshness_policy = 8;
+  bool require_client_prod_cosign = 9;
+  bool is_stale = 10;
+  google.protobuf.Timestamp updated_at = 11;
 }
 
 message SidGraphEdge {
@@ -89,6 +150,7 @@ message SidGraphEdge {
   string highest_source_connector = 6;
 }
 
+// Reads directly from Postgres `graph_snapshots` for instant TMF638/639 CTK read-your-writes.
 message GetNodeRequest {
   string tenant_id = 1;
   string sid_uri = 2;
@@ -104,14 +166,13 @@ message ListNodesRequest {
   string tenant_id = 1;
   SidEntityLayer sid_layer = 2;
   string subtype = 3;
-  int32 offset = 4;
-  int32 limit = 5;
-  ReadConsistency consistency = 6;
+  PageRequest page = 4;
+  ReadConsistency consistency = 5;
 }
 
 message ListNodesResponse {
   repeated SidGraphNode nodes = 1;
-  int64 total_count = 2;
+  PageResponse page = 2;
   ConsistencyMetadata consistency = 3;
 }
 
@@ -123,11 +184,11 @@ message ImpactedCustomerService {
   string business_criticality = 5;
   string sla_tier = 6;
   bool vip_subscriber = 7;
-  int32 min_hop_distance = 8;
-  bool has_stale_topology_hop = 9;
+  bool require_client_prod_cosign = 8;
+  int32 min_hop_distance = 9;
+  bool has_stale_topology_hop = 10;
 }
 
-// Prevents fail-open on shared MSP clusters without leaking sibling client names!
 message AnonymizedBlastRadiusSummary {
   int32 redacted_tenant_count = 1;
   int32 redacted_total_cfs_count = 2;
@@ -158,8 +219,8 @@ message CorrelatedChangeEvent {
   string commit_or_run_id = 4;
   string repo_url = 5;
   string rollback_target = 6;
-  string modified_node_uri = 7;
-  bool modified_node_is_stale = 8;
+  repeated string modified_node_uris = 7;
+  bool any_modified_node_stale = 8;
   int32 dependency_hops_from_origin = 9;
   string author_identity_uri = 10;
   google.protobuf.Timestamp occurred_at = 11;

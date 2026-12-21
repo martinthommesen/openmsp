@@ -1,0 +1,65 @@
+{{- if .Values.global.odaCanvas.emitComponentCRD }}
+{{- $comp := .Values.global.odaCanvas.componentName -}}
+{{- $oasBase := printf "http://openmsp-control-plane.%s.svc.cluster.local:8080/openapi/tmf" .Release.Namespace -}}
+apiVersion: oda.tmforum.org/v1beta4
+kind: Component
+metadata:
+  name: {{ $comp }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    oda.tmforum.org/componentName: {{ $comp }}
+    app.kubernetes.io/name: openmsp
+spec:
+  id: TMFC-OPENMSP-001
+  name: OpenMSPAutonomousServiceOperations
+  version: {{ .Chart.AppVersion | quote }}
+  functionalBlock: Production
+  publicationDate: "2026-12-21T00:00:00Z"
+  status: deployment
+  maintainers:
+    - name: OpenMSP Maintainers
+      email: maintainers@openmsp.dev
+  coreFunction:
+    exposedAPIs:
+      {{- range $api := list
+        (dict "name" "party-management" "spec" "TMF632-v5.0.0.oas.yaml" "sub" "partyManagement/v5")
+        (dict "name" "service-catalog-management" "spec" "TMF633-v5.0.0.oas.yaml" "sub" "serviceCatalogManagement/v5")
+        (dict "name" "resource-catalog-management" "spec" "TMF634-v5.0.0.oas.yaml" "sub" "resourceCatalogManagement/v5")
+        (dict "name" "service-ordering-management" "spec" "TMF641-v5.0.0.oas.yaml" "sub" "serviceOrdering/v5")
+        (dict "name" "service-inventory-management" "spec" "TMF638-v5.0.0.oas.yaml" "sub" "serviceInventory/v5")
+        (dict "name" "resource-inventory-management" "spec" "TMF639-v5.0.0.oas.yaml" "sub" "resourceInventory/v5")
+        (dict "name" "alarm-management" "spec" "TMF642-v5.0.0.oas.yaml" "sub" "alarmManagement/v5")
+        (dict "name" "trouble-ticket-management" "spec" "TMF621-v5.0.0.oas.yaml" "sub" "troubleTicket/v5")
+        (dict "name" "agreement-management" "spec" "TMF651-v5.0.0.oas.yaml" "sub" "agreementManagement/v5")
+        (dict "name" "change-management" "spec" "TMF655-v5.0.0.oas.yaml" "sub" "changeManagement/v5")
+        (dict "name" "service-problem-management" "spec" "TMF656-v5.0.0.oas.yaml" "sub" "serviceProblemManagement/v5")
+      }}
+      - name: {{ $api.name }}
+        specification:
+          - url: {{ printf "%s/%s" $oasBase $api.spec }}
+            version: v5.0.0
+        implementation: openmsp-control-plane
+        apiType: openapi
+        path: {{ printf "/%s%s/%s" $comp $.Values.controlPlane.tmfFacade.basePath $api.sub }}
+        port: 8080
+      {{- end }}
+    dependentAPIs: []
+  managementFunction:
+    exposedAPIs:
+      - name: metrics
+        apiType: prometheus
+        implementation: openmsp-control-plane
+        path: /metrics
+        port: 9090
+  securityFunction:
+    canvasSystemRole: OpenMSPPlatformAdmin
+    exposedAPIs:
+      - name: partyrole
+        specification:
+          - url: {{ printf "%s/TMF669-v5.0.0.oas.yaml" $oasBase }}
+            version: v5.0.0
+        implementation: openmsp-control-plane
+        apiType: openapi
+        path: {{ printf "/%s%s/partyRoleManagement/v5" $comp .Values.controlPlane.tmfFacade.basePath }}
+        port: 8080
+{{- end }}

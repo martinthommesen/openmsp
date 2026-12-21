@@ -1,20 +1,24 @@
 // =============================================================================
-// OpenMSP Hardened openCypher / Bolt Graph Schema & Guarded Query Templates (v0.2)
-// Target: Dual Independent Active-Standby Neo4j 5.26+ Community Projectors
-//         (`neo4j-projector-a`, `neo4j-projector-b`) hydrated from Postgres
-//         `graph_snapshots` + `outbox_events` with Go health-checked read failover.
+// OpenMSP Hardened openCypher / Bolt Graph Schema & Guarded Query Templates (v0.3)
+// Target: Dual Independent Active-Standby Neo4j 5.26 Community Projectors
+//         (`openmsp-neo4j-projector-0`, `-1`) consuming NATS JetStream subjects
+//         `openmsp.*.graph_assertions` with PVC persistence and catch-up-gated
+//         `/readyz/projector` readiness probes.
 //
-// Red-Team Fixes Applied:
-//   1. Explicit Neo4j 5.26 dynamic domain label assignment `SET n:$($sid_label)`
-//      (strictly enum-allowlisted in Go `CypherGuard`) so all SID indexes hit.
-//   2. Monotonicity guard (`coalesce(n.last_outbox_seq, 0) <= $outbox_seq`) &
-//      reserved-key stripping (`$safe_props` applied BEFORE immutable fields).
-//   3. Explicit cross-tenant edge projection (`$subject_tenant_id` -> `$object_tenant_id`)
-//      for shared MSP `ResourceFacingService -> Client CustomerFacingService` edges.
-//   4. `*0..6` zero-hop blast-radius support, null-safe `cfs` grouping,
-//      stale-inclusive outage traversal (`is_stale = true` included, never hidden),
-//      and Privileged Anonymized Blast-Radius Rollups so shared-MSP clusters fail
-//      closed in OPA without leaking JIT-restricted client identities.
+// Round-2 Audit Fixes Applied:
+//   1. Static per-enum prepared Cypher templates in Go `CypherGuard` + explicit
+//      `REMOVE` of prior domain labels & full `n = $complete_node_map` replacement
+//      (eliminates sticky multi-labels and ghost deleted attributes).
+//   2. `TEMPLATE A2` stub-`MERGE`s `src` and `dst` `:SidNode` endpoints with
+//      `last_jetstream_seq = 0` so out-of-order cross-connector edges are NEVER dropped.
+//   3. `TEMPLATE B` uses Neo4j 5 `CALL (...)` subqueries + pattern comprehension
+//      `EXISTS {}` — guaranteeing **exactly 1 output row** (even on 0 matched targets
+//      or disjoint multi-target CFSs), eliminating the 3-way `OPTIONAL MATCH`
+//      Cartesian `Path` heap OOM, checking relationship staleness, respecting
+//      `human_attested` freshness, and ranking SLA tiers deterministically
+//      (`platinum > gold > silver > bronze`).
+//   4. `TEMPLATE C` traverses parent/child `:REALIZED_BY` links and groups by
+//      `ChangeEvent` so multi-resource GitOps commits never starve `LIMIT 15`.
 // =============================================================================
 
 // -----------------------------------------------------------------------------
@@ -31,7 +35,7 @@ ON (n.tenant_id, n.sid_layer, n.subtype);
 
 CREATE INDEX sid_node_staleness_idx IF NOT EXISTS
 FOR (n:SidNode)
-ON (n.tenant_id, n.stale_after_epoch_ms);
+ON (n.tenant_id, n.freshness_policy, n.stale_after_epoch_ms);
 
 CREATE INDEX cfs_criticality_idx IF NOT EXISTS
 FOR (c:CustomerFacingService)
@@ -54,136 +58,162 @@ FOR (a:Alarm)
 ON (a.tenant_id, a.alarm_state, a.perceived_severity);
 
 // =============================================================================
-// 2. Reference Tenant-Guarded Cypher Templates (Executed ONLY via Go `CypherGuard`)
+// 2. Reference Tenant-Guarded Cypher Templates (Prepared per-enum in Go `CypherGuard`)
 // =============================================================================
 
 // -----------------------------------------------------------------------------
-// TEMPLATE A1: Idempotent, Monotonic, Property-Fenced Node Projection
-// Go `CypherGuard` resolves `graph_entity_aliases` -> `$sid_uri`, merges ranked
-// attributes (`IaC [100] > GitOps [80] > Cloud [70] > Telemetry [40]`) in
-// `graph_snapshots`, strips reserved system keys from `$safe_props`, and validates
-// `$sid_label` against `{"Party","Identity","Agreement","CustomerFacingService",
-// "ResourceFacingService","Resource","ChangeEvent","Alarm"}`.
+// TEMPLATE A1: Idempotent, Full-Replacement Node Projection (Example: `:Resource`)
+// Go `CypherGuard` prepares 1 static template per 8 SID domain labels (100%
+// portable openCypher, preserving planner label statistics) and passes the full
+// compacted `$complete_node_map` from `graph_snapshots.merged_state` + system keys.
 // -----------------------------------------------------------------------------
 // MERGE (n:SidNode {tenant_id: $tenant_id, sid_uri: $sid_uri})
-// ON CREATE SET
-//   n.created_at_epoch_ms = $now_epoch_ms,
-//   n.last_outbox_seq = 0
+// ON CREATE SET n.last_jetstream_seq = 0
 // WITH n
-// WHERE coalesce(n.last_outbox_seq, 0) <= $outbox_seq
-// SET n:$($sid_label)
-// SET n += $safe_props
-// SET
-//   n.tenant_id            = $tenant_id,
-//   n.sid_uri              = $sid_uri,
-//   n.sid_layer            = $sid_layer,
-//   n.subtype              = $subtype,
-//   n.display_name         = $display_name,
-//   n.environment          = $environment,
-//   n.business_criticality = $business_criticality,
-//   n.highest_source       = $highest_source_connector,
-//   n.last_outbox_seq      = $outbox_seq,
-//   n.stale_after_epoch_ms = $max_active_stale_after_epoch_ms,
-//   n.active               = $is_active
+// WHERE coalesce(n.last_jetstream_seq, 0) <= $jetstream_seq
+// REMOVE n:Party:Identity:Agreement:CustomerFacingService:ResourceFacingService:Resource:ChangeEvent:Alarm
+// SET n = $complete_node_map
+// SET n:SidNode:Resource
 // RETURN n.sid_uri AS sid_uri;
 
 // -----------------------------------------------------------------------------
-// TEMPLATE A2: Cross-Tenant-Capable Monotonic Edge Projection
-// Supports both intra-tenant edges (`$subject_tenant_id == $object_tenant_id`)
-// and explicit shared-MSP edges (`Client CFS -[:REALIZED_BY]-> Provider Root RFS`).
-// `$predicate` is strictly enum-validated in Go `CypherGuard`.
+// TEMPLATE A2: Out-of-Order-Safe Cross-Tenant Edge Projection (Example: `:REALIZED_BY`)
+// Stub-MERGEs `src` and `dst` `:SidNode` endpoints (`last_jetstream_seq = 0`) so
+// edges arriving before node discovery are never dropped!
 // -----------------------------------------------------------------------------
-// MATCH (src:SidNode {tenant_id: $subject_tenant_id, sid_uri: $subject_uri})
-// MATCH (dst:SidNode {tenant_id: $object_tenant_id, sid_uri: $object_uri})
-// MERGE (src)-[r:$($predicate) {
+// MERGE (src:SidNode {tenant_id: $subject_tenant_id, sid_uri: $subject_uri})
+// ON CREATE SET
+//   src.last_jetstream_seq = 0,
+//   src.active = true,
+//   src.freshness_policy = 'connector_heartbeat_ttl',
+//   src.stale_after_epoch_ms = $stale_after_epoch_ms
+// MERGE (dst:SidNode {tenant_id: $object_tenant_id, sid_uri: $object_uri})
+// ON CREATE SET
+//   dst.last_jetstream_seq = 0,
+//   dst.active = true,
+//   dst.freshness_policy = 'connector_heartbeat_ttl',
+//   dst.stale_after_epoch_ms = $stale_after_epoch_ms
+// MERGE (src)-[r:REALIZED_BY {
 //   subject_tenant_id: $subject_tenant_id,
 //   object_tenant_id: $object_tenant_id
 // }]->(dst)
-// ON CREATE SET r.last_outbox_seq = 0
+// ON CREATE SET r.last_jetstream_seq = 0
 // WITH r
-// WHERE coalesce(r.last_outbox_seq, 0) <= $outbox_seq
+// WHERE coalesce(r.last_jetstream_seq, 0) <= $jetstream_seq
 // SET
 //   r.active               = $is_active,
 //   r.highest_source       = $highest_source_connector,
-//   r.stale_after_epoch_ms = $max_active_stale_after_epoch_ms,
+//   r.freshness_policy     = $freshness_policy,
+//   r.stale_after_epoch_ms = $stale_after_epoch_ms,
 //   r.valid_from_epoch_ms  = $valid_from_epoch_ms,
 //   r.valid_to_epoch_ms    = $valid_to_epoch_ms,
-//   r.last_outbox_seq      = $outbox_seq
+//   r.last_jetstream_seq   = $jetstream_seq
 // RETURN type(r) AS predicate;
 
 // -----------------------------------------------------------------------------
-// TEMPLATE B: Zero-Hop-Safe, Stale-Inclusive Blast Radius + Privileged Anonymized
-//             Cross-Tenant Rollup (Prevents Shared-MSP Cluster Fail-Open!)
-// Parameters:
-//   $target_tenant_id      (String — target's owning tenant or provider_root_infra)
-//   $target_uris           (List<String>)
-//   $authorized_tenant_ids (List<String> — caller's SpiceDB-verified tenant set)
-//   $now_epoch_ms          (Integer)
-//
-// Invariants:
-//   1. Returns `found_target_uris` so Go/OPA verifies `len(found) == len(requested)`
-//      (preventing unprojected-URI vacuous-truth fail-open!).
-//   2. Uses `*0..6` so direct `:CustomerFacingService` targets match at 0 hops.
-//   3. Includes TTL-expired nodes (`active = true`) while computing `any_stale_hop`
-//      so down client VPCs never vanish mid-outage!
-//   4. Splits downstream CFSs into `authorized_cfs` (full details) vs.
-//      `redacted_summary` (aggregate counts/flags ONLY for unauthorized/JIT tenants).
+// TEMPLATE B: Single-Row, OOM-Free, Dual-Freshness Blast Radius + Anonymized
+//             Shared-MSP Cross-Tenant Rollup
+// Guarantees:
+//   - Always returns EXACTLY 1 row (even when 0 targets match or targets have
+//     disjoint CFS sets!).
+//   - Zero Cartesian `|paths| x |subscribers| x |agreements|` heap explosion.
+//   - Respects `freshness_policy`: `human_attested` nodes only go stale after
+//     their 90-day attestation deadline, never after a 1-hour connector TTL!
+//   - Checks BOTH node and relationship staleness along traversal paths.
+//   - Ranks SLA tiers deterministically (`platinum > gold > silver > bronze`).
 // -----------------------------------------------------------------------------
-// MATCH (target:SidNode {tenant_id: $target_tenant_id})
-// WHERE target.sid_uri IN $target_uris
-//   AND target.active = true
-// OPTIONAL MATCH path = (cfs:CustomerFacingService)-[:REALIZED_BY|DEPENDS_ON*0..6]->(target)
-// WHERE cfs.active = true
-//   AND ALL(node IN nodes(path) WHERE node.active = true)
-//   AND ALL(rel IN relationships(path) WHERE rel.active = true)
-// OPTIONAL MATCH (party:Party)-[sub:SUBSCRIBES_TO {active: true}]->(cfs)
-// WHERE party.tenant_id = cfs.tenant_id AND party.active = true
-// OPTIONAL MATCH (cfs)-[gov:GOVERNED_BY {active: true}]->(sla:Agreement)
-// WHERE sla.tenant_id = cfs.tenant_id AND sla.active = true
+// OPTIONAL MATCH (t:SidNode {tenant_id: $target_tenant_id})
+// WHERE t.sid_uri IN $target_uris AND coalesce(t.active, true) = true
 // WITH
-//   collect(DISTINCT target.sid_uri) AS found_target_uris,
-//   any(t IN collect(DISTINCT target) WHERE t.stale_after_epoch_ms <= $now_epoch_ms) AS target_is_stale,
-//   cfs,
-//   min(length(path)) AS min_hops,
-//   any(p IN collect(party) WHERE coalesce(p.is_vip, false)) AS has_vip_subscriber,
-//   head(collect(sla.tier_code)) AS sla_tier,
-//   any(p_path IN collect(path) WHERE any(n IN nodes(p_path) WHERE n.stale_after_epoch_ms <= $now_epoch_ms)) AS path_has_stale_node
+//   [x IN collect(DISTINCT t) WHERE x IS NOT NULL] AS matched_targets,
+//   [x IN collect(DISTINCT t) WHERE x IS NOT NULL | x.sid_uri] AS found_target_uris,
+//   any(x IN collect(DISTINCT t) WHERE x IS NOT NULL AND x.stale_after_epoch_ms <= $now_epoch_ms) AS target_is_stale
+// CALL (matched_targets) {
+//   UNWIND matched_targets AS target
+//   MATCH path = (cfs:CustomerFacingService)-[:REALIZED_BY|DEPENDS_ON*0..6]->(target)
+//   WHERE coalesce(cfs.active, true) = true
+//     AND ALL(n IN nodes(path) WHERE coalesce(n.active, true) = true)
+//     AND ALL(rel IN relationships(path) WHERE coalesce(rel.active, true) = true)
+//   WITH
+//     cfs,
+//     length(path) AS hop_len,
+//     (
+//       any(n IN nodes(path) WHERE n.stale_after_epoch_ms <= $now_epoch_ms)
+//       OR any(rel IN relationships(path) WHERE rel.stale_after_epoch_ms <= $now_epoch_ms)
+//     ) AS path_stale
+//   WITH
+//     cfs,
+//     min(hop_len) AS min_hops,
+//     any(s IN collect(path_stale) WHERE s = true) AS has_stale_hop
+//   WITH
+//     cfs,
+//     min_hops,
+//     has_stale_hop,
+//     EXISTS {
+//       MATCH (p:Party {tenant_id: cfs.tenant_id})-[:SUBSCRIBES_TO {active: true}]->(cfs)
+//       WHERE coalesce(p.active, true) = true AND coalesce(p.is_vip, false) = true
+//     } AS has_vip,
+//     [(cfs)-[:GOVERNED_BY {active: true}]->(sla:Agreement {tenant_id: cfs.tenant_id})
+//       WHERE coalesce(sla.active, true) = true | toLower(sla.tier_code)] AS sla_tiers
+//   WITH
+//     cfs,
+//     min_hops,
+//     has_stale_hop,
+//     has_vip,
+//     CASE
+//       WHEN 'platinum' IN sla_tiers THEN 'platinum'
+//       WHEN 'gold' IN sla_tiers THEN 'gold'
+//       WHEN 'silver' IN sla_tiers THEN 'silver'
+//       WHEN 'bronze' IN sla_tiers THEN 'bronze'
+//       ELSE 'unmapped'
+//     END AS max_sla_tier
+//   RETURN collect({
+//     tenant_id: cfs.tenant_id,
+//     cfs_uri: cfs.sid_uri,
+//     cfs_name: coalesce(cfs.display_name, cfs.sid_uri),
+//     environment: toLower(coalesce(cfs.environment, 'production')),
+//     criticality: toLower(coalesce(cfs.business_criticality, 'high')),
+//     sla_tier: max_sla_tier,
+//     vip_subscriber: has_vip,
+//     require_client_prod_cosign: coalesce(cfs.require_client_prod_cosign, false),
+//     min_hop_distance: min_hops,
+//     has_stale_topology_hop: has_stale_hop
+//   }) AS all_cfs_impacts
+// }
 // RETURN
 //   found_target_uris,
 //   target_is_stale,
-//   [row IN collect(
-//     CASE WHEN cfs IS NOT NULL AND cfs.tenant_id IN $authorized_tenant_ids THEN {
-//       tenant_id: cfs.tenant_id,
-//       cfs_uri: cfs.sid_uri,
-//       cfs_name: cfs.display_name,
-//       environment: coalesce(cfs.environment, 'production'),
-//       criticality: coalesce(cfs.business_criticality, 'high'),
-//       sla_tier: coalesce(sla_tier, 'standard'),
-//       vip_subscriber: has_vip_subscriber,
-//       min_hop_distance: min_hops,
-//       has_stale_topology_hop: path_has_stale_node
-//     } ELSE null END
-//   ) WHERE row IS NOT NULL] AS authorized_impacted_services,
-//   size([t_id IN collect(DISTINCT CASE WHEN cfs IS NOT NULL AND NOT (cfs.tenant_id IN $authorized_tenant_ids) THEN cfs.tenant_id ELSE null END) WHERE t_id IS NOT NULL]) AS redacted_tenant_count,
-//   size([u IN collect(DISTINCT CASE WHEN cfs IS NOT NULL AND NOT (cfs.tenant_id IN $authorized_tenant_ids) THEN cfs.sid_uri ELSE null END) WHERE u IS NOT NULL]) AS redacted_total_cfs_count,
-//   size([u IN collect(DISTINCT CASE WHEN cfs IS NOT NULL AND NOT (cfs.tenant_id IN $authorized_tenant_ids) AND coalesce(cfs.environment, 'production') = 'production' THEN cfs.sid_uri ELSE null END) WHERE u IS NOT NULL]) AS redacted_production_cfs_count,
-//   size([u IN collect(DISTINCT CASE WHEN cfs IS NOT NULL AND NOT (cfs.tenant_id IN $authorized_tenant_ids) AND sla_tier IN ['platinum', 'gold'] THEN cfs.sid_uri ELSE null END) WHERE u IS NOT NULL]) AS redacted_platinum_gold_cfs_count,
-//   size([u IN collect(DISTINCT CASE WHEN cfs IS NOT NULL AND NOT (cfs.tenant_id IN $authorized_tenant_ids) AND has_vip_subscriber THEN cfs.sid_uri ELSE null END) WHERE u IS NOT NULL]) AS redacted_vip_cfs_count;
+//   [svc IN all_cfs_impacts WHERE svc.tenant_id IN $authorized_tenant_ids] AS authorized_impacted_services,
+//   size(REDUCE(acc = [], tid IN [svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) | svc.tenant_id] | CASE WHEN tid IN acc THEN acc ELSE acc + tid END)) AS redacted_tenant_count,
+//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids)]) AS redacted_total_cfs_count,
+//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.environment IN ['production', 'prod', 'live']]) AS redacted_production_cfs_count,
+//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.sla_tier IN ['platinum', 'gold']]) AS redacted_platinum_gold_cfs_count,
+//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.vip_subscriber = true]) AS redacted_vip_cfs_count;
+// (Note: Go reads `size(redacted_unique_tenants)` as `redacted_tenant_count` — zero APOC dependency!)
 
 // -----------------------------------------------------------------------------
-// TEMPLATE C: Closed-Loop GitOps Root-Cause Change Correlation
-// Traverses 0..4 active dependency hops across `$traversable_tenant_ids`
-// (`[$client_tenant_id]` for client actors; `[$client_tenant_id, $provider_root_infra_id]`
-// for authorized MSP operators) to correlate TMF655 ChangeEvents.
+// TEMPLATE C: Commit-Grouped, Parent/Child-Aware GitOps Root-Cause Correlation
+// Traverses both downstream `:DEPENDS_ON` and bidirectional `:REALIZED_BY`
+// (so a crashing Pod correlates up to its parent ArgoCD Deployment!) and groups
+// by `ChangeEvent` so multi-resource OpenTofu/Git commits take 1 ranked slot.
+// Go selects static hop bound `1..6` based on `CorrelateRecentChangesRequest.max_hops`.
 // -----------------------------------------------------------------------------
-// MATCH (origin:SidNode {tenant_id: $origin_tenant_id, sid_uri: $alarmed_resource_uri, active: true})
-// MATCH depPath = (origin)-[:DEPENDS_ON|REALIZED_BY*0..4]->(dep:SidNode)
-// WHERE ALL(n IN nodes(depPath) WHERE n.tenant_id IN $traversable_tenant_ids AND n.active = true)
-//   AND ALL(rel IN relationships(depPath) WHERE rel.active = true)
-// MATCH (chg:ChangeEvent {tenant_id: dep.tenant_id, active: true})-[mod:MODIFIED {active: true}]->(dep)
-// WHERE chg.occurred_at_epoch_ms >= $window_start_epoch_ms
+// MATCH (origin:SidNode {tenant_id: $origin_tenant_id, sid_uri: $alarmed_resource_uri})
+// WHERE coalesce(origin.active, true) = true
+// MATCH depPath = (origin)-[:DEPENDS_ON|REALIZED_BY*0..4]-(dep:SidNode)
+// WHERE ALL(n IN nodes(depPath) WHERE n.tenant_id IN $traversable_tenant_ids AND coalesce(n.active, true) = true)
+//   AND ALL(rel IN relationships(depPath) WHERE coalesce(rel.active, true) = true)
+// MATCH (chg:ChangeEvent {tenant_id: dep.tenant_id})-[mod:MODIFIED {active: true}]->(dep)
+// WHERE coalesce(chg.active, true) = true
+//   AND chg.occurred_at_epoch_ms >= $window_start_epoch_ms
 //   AND chg.occurred_at_epoch_ms <= $now_epoch_ms
 // OPTIONAL MATCH (chg)-[:AUTHORED_BY {active: true}]->(author:Identity {tenant_id: dep.tenant_id})
+// WITH
+//   chg,
+//   collect(DISTINCT dep.sid_uri) AS modified_node_uris,
+//   any(d IN collect(DISTINCT dep) WHERE d.stale_after_epoch_ms <= $now_epoch_ms) AS any_modified_node_stale,
+//   min(length(depPath)) AS min_dependency_hops,
+//   head([a IN collect(DISTINCT author.sid_uri) WHERE a IS NOT NULL]) AS author_identity_uri
 // RETURN
 //   chg.tenant_id AS change_tenant_id,
 //   chg.sid_uri AS change_uri,
@@ -192,9 +222,9 @@ ON (a.tenant_id, a.alarm_state, a.perceived_severity);
 //   chg.repo_url AS repo_url,
 //   chg.rollback_ref AS rollback_target,
 //   chg.occurred_at_epoch_ms AS occurred_at_epoch_ms,
-//   dep.sid_uri AS modified_node_uri,
-//   (dep.stale_after_epoch_ms <= $now_epoch_ms) AS modified_node_is_stale,
-//   min(length(depPath)) AS dependency_hops_from_alarm,
-//   author.sid_uri AS author_identity_uri
+//   modified_node_uris,
+//   any_modified_node_stale,
+//   min_dependency_hops AS dependency_hops_from_alarm,
+//   author_identity_uri
 // ORDER BY dependency_hops_from_alarm ASC, chg.occurred_at_epoch_ms DESC
 // LIMIT 15;
