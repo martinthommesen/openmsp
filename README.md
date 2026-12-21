@@ -47,14 +47,15 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 - [ADR 0004 — Zitadel IAM, SpiceDB Zanzibar ReBAC, OPA Policy Gate & 4-Tier Agent Autonomy](docs/adr/0004-zitadel-spicedb-opa-and-tiered-agent-autonomy.md)
 - [ADR 0005 — ConnectRPC + Full TanStack Local-First UI, TMF Open API v5 Edge & Kubernetes/ODA Packaging](docs/adr/0005-connectrpc-tanstack-db-and-tmf-oda-edge-facade.md)
 - [ADR 0006 — OpenBao Leases, Edge-Local Secret Residency & SHA-256 Hash-Chained Audit Ledger](docs/adr/0006-openbao-edge-secret-residency-and-hash-chained-audit.md)
+- [ADR 0007 — Zero-Trust Edge Gateway, Envelope Crypto-Shredding & Active-Standby Graph HA](docs/adr/0007-edge-gateway-crypto-shredding-and-active-standby-graph-ha.md)
 
 ### Formal Schemas, Policies & Wire Contracts
-- **PostgreSQL 17 + `pgvector` + RLS + Outbox + Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
-- **Neo4j openCypher SID Ontology & Tenant-Guarded Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
-- **SpiceDB Zanzibar ReBAC & JIT Break-Glass Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
-- **OPA Rego v1 Tier 0–3 Autonomy Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
-- **Buf / ConnectRPC v1 Contracts:** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
-- **Kubernetes (`k3d`), Helm & TMF ODA Canvas `Component` CRD:** [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
+- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + RLS + `xid8` Outbox + Envelope Crypto-Shredding + JCS Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
+- **Neo4j openCypher SID Ontology, Active-Standby Projection & Anonymized Shared-Infra Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
+- **SpiceDB Zanzibar ReBAC, `ALL`-Prod-CFS Quorums & Zero-Bypass JIT Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
+- **OPA Rego v1 Taint-Aware Sliding-Budget Tier 0–3 Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
+- **Buf / ConnectRPC v1 Contracts (Typed Sync, EdgeGateway, TMF641 Items, EventHub):** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
+- **Kubernetes (`k3d` In-Cluster), Helm Templates, CloudNativePG & TMF ODA Canvas `v1beta4` CRD:** [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
 
 ---
 

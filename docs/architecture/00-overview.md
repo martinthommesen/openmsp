@@ -1,164 +1,99 @@
-# OpenMSP: System Architecture Overview
+# OpenMSP: System Architecture Overview (Hardened v0.2)
 
-> **First-Principles Thesis:** Legacy service management platforms (ServiceNow, BMC, legacy PSAs) put static web forms, database-stored imperative scripts, and stale manual CMDB tables at the center of operations. **OpenMSP** inverts this model: every operational signal or user intent is anchored to a **live, connector-fed Service & Resource Graph**, orchestrated by **durable Temporal workflows and policy-gated Tier 0–3 AI Agents**, authorized through **Zanzibar ReBAC + OPA**, and surfaced through **sub-50ms local-first interfaces**—while exposing standards-compliant **TM Forum Open Digital Architecture (ODA) / TMF Open API v5** boundaries.
+> **First-Principles Thesis:** Legacy service management platforms (ServiceNow, BMC, legacy PSAs) put static web forms, database-stored imperative scripts, and stale manual CMDB tables at the center of operations. **OpenMSP** inverts this model: every operational signal or user intent is anchored to a **live, connector-fed Service & Resource Graph**, orchestrated by **durable Temporal workflows and taint-aware, policy-gated Tier 0–3 AI Agents**, authorized through **Zanzibar ReBAC + OPA**, and surfaced through **sub-50ms local-first interfaces**—while exposing CTK-grade **TM Forum Open Digital Architecture (ODA) / TMF Open API v5** boundaries.
 
 ---
 
 ## 1. Core Architectural Pillars
 
-1. **Multi-Tenant-First Kernel (`Provider -> Client Org -> Sub-Unit`)**: Built from day zero for both Managed Service Providers (1 operator managing 1..N client organizations) and internal Enterprise IT (1 organization with business units/subsidiaries), without bolting on fragile "Domain Separation" later.
-2. **Graph, Event & Agent-First Operations**: Tickets are a projection, not the center of the universe. Observability signals (`TMF642` Alarms), GitOps changes (`TMF655`), and user requests (`TMF641`) attach directly to a live **TMF SID topology graph** (`Party -> Agreement -> CFS -> RFS -> Resource`).
-3. **Versioned Blueprints Instead of Database Scripts**: Strongly-typed core tables extended via validated `effect/Schema` / JSON Schema blueprints with 2-layer `Provider -> Tenant` inheritance, editable in the UI and synced via GitOps—eliminating ServiceNow's mutable database JavaScript (`Business Rules`).
-4. **Best-of-Breed Distributed Cloud-Native Stack**:
-   - **Go Control Plane**: High-throughput ConnectRPC/REST API, TMF Open API v5 edge facade, event ingestion, Postgres outbox projector, mandatory tenant-scoped Cypher query guard, and SpiceDB/OPA policy enforcement.
-   - **PostgreSQL (`pgvector` + Row-Level Security)**: System of record for tenants, blueprints, unified work items, temporal graph assertions, transactional outbox (`sync_seq`), vector knowledge memory, and SHA-256 hash-chained audit ledger—plus shared backing persistence for Temporal, SpiceDB, and Zitadel.
-   - **openCypher Graph Engine (Neo4j Community default, Memgraph-compatible)**: Deep multi-hop blast-radius, dependency, and root-cause change correlation traversals over Bolt.
-   - **Temporal**: Industrial-grade durable execution for catalog fulfillment, SLA timers, Tier 0–3 AI agent loops, human-in-the-loop approval signals, and outbound-only mTLS Edge Workers.
-   - **Effect-TS Polyglot Workers & MCP Connector SDK**: Type-safe `Effect<A, E, R>` Temporal activities, `effect/Schema` validation, `@effect/ai` model-agnostic LLM orchestration (cloud APIs + local vLLM/Ollama), and `@effect/opentelemetry` distributed tracing.
-   - **Zitadel + SpiceDB + OPA + OpenBao**: Multi-org OIDC/SAML/Passkey/SCIM federation (Zitadel), Zanzibar fine-grained relationship authorization with `ZedToken` consistency and Caveats (SpiceDB), declarative blast-radius & Tier 0–3 agent governance (OPA/Rego), and MSP supply-chain secret isolation (OpenBao + Edge-Local VPC secrets).
-   - **Full TanStack + Effect Frontend**: Local-first sub-50ms UX (`TanStack Start/Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) across the **Operator Command Console** and **White-Label Client Portal**, paired with the Go **`openmsp` CLI**.
-5. **Kubernetes-Native & TMF ODA Canvas Packaging**: Standardized on Kubernetes primitives from local dev (`k3d` / `Kind`) to HA production (`Helm` + TMF ODA Canvas `Component` CRDs), enabling OpenMSP to dogfood its own GitOps and Observability connectors on day zero.
+1. **Multi-Tenant-First Kernel (`Provider -> Client Org -> Sub-Unit`)**: Built from day zero for both Managed Service Providers (1 operator managing 1..N client organizations) and internal Enterprise IT (1 organization with business units/subsidiaries). Every tenant-scoped table enforces `FORCE ROW LEVEL SECURITY` under a dedicated `openmsp_app` (`NOSUPERUSER NOBYPASSRLS`) role with composite `(tenant_id, id)` foreign-key fences and requester-aware intra-tenant isolation.
+2. **Graph, Event & Agent-First Operations**: Tickets are a projection, not the center of the universe. Observability signals (`TMF642` Alarms), GitOps changes (`TMF655`), and multi-item service orders (`TMF641`) attach directly to a live **TMF SID topology graph** (`Party -> Agreement -> CFS -> RFS -> Resource`) with canonical `graph_entity_aliases` reconciliation, ranked source precedence (`IaC > GitOps > Runtime`), and stale-inclusive outage blast-radius safety.
+3. **Versioned Blueprints + Safe CEL Expressions**: Strongly-typed core tables extended via validated `effect/Schema` / JSON Schema blueprints and deterministic **Common Expression Language (CEL)** transition/UI/routing expressions, using key-bound (`blueprint_key` + semver subtype check) 2-layer `Provider -> Tenant` inheritance—eliminating ServiceNow's mutable database JavaScript (`Business Rules`).
+4. **Hardened Cloud-Native Stack**:
+   - **Go Control Plane & mTLS `EdgeGateway`**: ConnectRPC/gRPC API, CTK-grade TMF Open API v5 facade + stateful `/hub` webhook engine, MVCC `xid8`-ordered outbox projector, mandatory `CypherGuard` (with privileged anonymized cross-tenant blast-radius rollups for shared MSP infra), embedded OPA + server-side taint/target pre-flight evaluator, and an isolated **Go mTLS `EdgeGateway`** so private-VPC Edge Workers never touch Temporal `:7233` directly.
+   - **CloudNativePG (`PostgreSQL 17 + pgvector`) + PgBouncer**: Split failure domains in `production-ha` (`pg-core` for RLS domain tables, `xid8` outbox, compacted `graph_snapshots`, 1024d `bge-m3` HNSW knowledge vectors with `hnsw.iterative_scan`, and RFC-8785 JCS SHA-256 hash-chained `audit_ledger`; `pg-platform` for Temporal, SpiceDB, and Zitadel).
+   - **Active-Standby openCypher Graph Projectors (`graph-a`, `graph-b`)**: Two or more independent Neo4j Community Edition pods fed in parallel from Postgres `outbox_events` + `graph_snapshots` with sub-second Go health-router failover—eliminating single-node CE SPOFs without paid Enterprise clustering lock-in.
+   - **Temporal + Per-Tenant OpenBao `PayloadCodec`**: Durable execution for multi-item `TMF641` fulfillment, pause/resume `TMF651` SLA stopwatches, Tier 0–3 AI agent loops, and human approval `Signal`s—dispatched transactionally via `outbox_events` (`topic = 'workflow.dispatch'`) with encrypted workflow histories.
+   - **Effect-TS Polyglot Workers & MCP Connector SDK**: Type-safe `Effect<A, E, R>` activities, `effect/Schema` codecs, `@effect/ai` sovereign-first LLM routing (in-cluster/EU default; external cloud APIs opt-in), and `@effect/opentelemetry` tracing.
+   - **Zitadel + SpiceDB + OPA + OpenBao Crypto-Shredding**: Multi-org OIDC/SAML/Passkey/SCIM federation (Zitadel or external ODA Canvas IdP), Zanzibar ReBAC with zero unaudited `platform_admin` JIT bypass and optional 4-eyes JIT co-signing (SpiceDB), taint-aware sliding-budget Tier 0–3 governance (OPA Rego v1), and **Envelope Crypto-Shredding** (1 OpenBao Transit KEK per Tenant wrapping per-subject DEKs + periodic WORM Merkle anchors) for GDPR Art. 17 compliance.
+   - **Full TanStack + Effect Surfaces**: Role-split local-first **Operator Command Console** (`TanStack DB` windowed active working set over WebCrypto-encrypted IndexedDB + RAM-only ephemeral JIT slices), **White-Label Client Portal** (SpiceDB-filtered `TanStack Query` RPCs), and Go **`openmsp` CLI**.
+5. **100% In-Cluster Kubernetes Parity (`k3d` + Tilt/Skaffold Dev & Helm + ODA Canvas `v1beta4` Prod)**: All containers always run inside Kubernetes across dev and prod, bootstrapped deterministically by an idempotent Go `openmsp-bootstrap` Kubernetes Job.
 
 ---
 
-## 2. High-Level System Topology
+## 2. Hardened System Topology
 
 ```mermaid
 flowchart TB
     subgraph Surfaces["User, Developer & B2B Surfaces"]
-        OpUI["Operator Command Console\n(TanStack DB + Effect SPA)"]
-        ClientUI["White-Label Client Portal\n(TanStack + Conversational Catalog)"]
+        OpUI["Operator Command Console\n(TanStack DB Windowed Sync + WebCrypto)"]
+        ClientUI["White-Label Client Portal\n(TanStack Query + Conversational Intake)"]
         CLI["openmsp CLI & GitOps Sync\n(Go Binary)"]
-        TMFClients["External OSS/BSS & B2B Partners\n(TMF Open API v5 + Event Hub)"]
+        TMFClients["External OSS/BSS & ODA Canvas\n(TMF Open API v5 + /hub CloudEvents)"]
     end
 
-    subgraph ControlPlane["OpenMSP Go Control Plane (Kubernetes / ODA Component)"]
-        ConnectAPI["ConnectRPC & gRPC Gateway\n(Delta Sync + Typed RPC)"]
-        TMFFacade["TMF Open API v5 Facade\n(TMF621/632/633/638/639/641/642/651/655/656)"]
-        Ingest["Signal & Webhook Ingestor\n(Prometheus, OTel, Datadog, GitOps)"]
-        PolicyGate["Unified AuthZ & Blast-Radius Gate\n(SpiceDB ZedToken + Embedded OPA)"]
-        OutboxProj["Outbox & Graph Projector\n(Postgres -> Neo4j + Sync Stream)"]
-        CypherGuard["Tenant-Scoped Cypher Guard\n(Mandatory tenant_id Injection)"]
+    subgraph ControlPlane["OpenMSP Go Control Plane (Kubernetes / ODA v1beta4 Component)"]
+        ConnectAPI["ConnectRPC Gateway\n(Typed RPC + xid8 StreamDeltas)"]
+        TMFFacade["TMF Open API v5 & /hub Engine\n(TMF621/632/633/634/638/639/641/642/651/655/656)"]
+        EdgeGW["Go mTLS EdgeGateway\n(SPIFFE SAN Pinning + Stream Ingest)"]
+        PolicyGate["Pre-Flight Taint, SpiceDB & OPA Gate\n(Indirect Target Resolver + Sliding Budget)"]
+        OutboxProj["xid8 Outbox, Workflow & Graph Projector"]
+        CypherGuard["CypherGuard + HA Graph Router\n(Tenant Guard + Anonymized Shared-Infra Rollup)"]
     end
 
-    subgraph DataAndSecurity["Stateful & Security Plane"]
-        PG[("PostgreSQL 17 + pgvector\nRLS Core, Outbox, Audit Chain\n+ Temporal/SpiceDB/Zitadel DBs")]
-        Neo[("Neo4j (openCypher / Bolt)\nSID CFS -> RFS -> Resource Graph")]
-        Temp["Temporal Server\nDurable Workflows, SLAs & Signals"]
-        Spice["SpiceDB\nZanzibar ReBAC + Caveats"]
-        Zit["Zitadel\nMulti-Org OIDC / SAML / Passkeys / SCIM"]
-        Bao["OpenBao\nTenant-Namespaced Secret Leases"]
+    subgraph DataAndSecurity["Stateful & Security Plane (CloudNativePG + OpenBao)"]
+        PGCore[("CloudNativePG: pg-core\nRLS, xid8 Outbox, Snapshots,\nbge-m3 1024d, JCS Audit Chain")]
+        PGPlat[("CloudNativePG: pg-platform\nTemporal + SpiceDB + Zitadel DBs")]
+        NeoA[("Neo4j Projector A\n(Active openCypher Pod)")]
+        NeoB[("Neo4j Projector B\n(Hot-Standby openCypher Pod)")]
+        Temp["Temporal Server\n(OpenBao Per-Tenant PayloadCodec)"]
+        Spice["SpiceDB\n(Zanzibar ReBAC + JIT Caveats)"]
+        Zit["Zitadel (or External Canvas IdP)\nMulti-Org OIDC / SAML / SCIM"]
+        Bao["OpenBao Raft HA\nConnector Leases + Transit KEKs + PKI"]
+        Obj[("S3 / MinIO Object Store\nAttachments + WORM Audit Merkle Roots")]
     end
 
     subgraph Workers["Effect-TS Polyglot Temporal Workers"]
-        CloudWorker["Multi-Tenant Cloud Workers\n(Effect-TS + MCP Connector SDK)"]
-        AgentWorker["Tier 0-3 AI Agent Workers\n(@effect/ai + BYO-LLM / vLLM)"]
+        CloudWorker["Cloud Connector Workers\n(SSRF-Guarded Egress + OpenBao Leases)"]
+        AgentWorker["Tier 0-3 AI Agent Workers\n(@effect/ai Sovereign-First BYO-LLM)"]
     end
 
-    subgraph ClientVPC["Private Client VPC / On-Prem"]
-        EdgeWorker["Outbound-Only mTLS Edge Worker\n(Temporal Task Queue + Local VPC Secrets)"]
+    subgraph ClientVPC["Untrusted Client Private VPC"]
+        EdgeWorker["Outbound-Only mTLS Edge Worker\n(Edge-Local Secrets + Precondition Checks)"]
     end
 
-    OpUI <-->|"ConnectRPC + StreamDeltas"| ConnectAPI
-    ClientUI <-->|"ConnectRPC"| ConnectAPI
+    OpUI <-->|"ConnectRPC + Per-Scope StreamDeltas"| ConnectAPI
+    ClientUI <-->|"ConnectRPC (Requester-Scoped)"| ConnectAPI
     CLI <-->|"ConnectRPC / gRPC"| ConnectAPI
-    TMFClients <-->|"REST JSON + CloudEvents"| TMFFacade
+    TMFClients <-->|"TMF v5 REST + /hub Webhooks"| TMFFacade
 
     TMFFacade --> PolicyGate
     ConnectAPI --> PolicyGate
-    Ingest --> PG
-
     PolicyGate --> Spice
     PolicyGate --> Zit
-    PolicyGate --> PG
+    PolicyGate --> PGCore
     PolicyGate --> CypherGuard
-    CypherGuard --> Neo
 
-    PG --> OutboxProj
-    OutboxProj --> CypherGuard
-    OutboxProj --> ConnectAPI
+    CypherGuard --> NeoA
+    CypherGuard -.->|"Sub-second Read Failover"| NeoB
+
+    PGCore --> OutboxProj
+    OutboxProj --> NeoA
+    OutboxProj --> NeoB
     OutboxProj --> Temp
+    OutboxProj --> ConnectAPI
+    OutboxProj --> Obj
+
+    Temp <--> PGPlat
+    Spice <--> PGPlat
+    Zit <--> PGPlat
 
     Temp <--> CloudWorker
     Temp <--> AgentWorker
-    EdgeWorker -->|"Outbound mTLS Poll Only"| Temp
+    EdgeWorker ==>|"Outbound mTLS 1.3 Only (No :7233 Access)"| EdgeGW
+    EdgeGW --> Temp
+    EdgeGW --> PGCore
 
     CloudWorker --> Bao
-    AgentWorker --> ConnectAPI
-```
-
----
-
-## 3. Closed-Loop Autonomous Operations Flow (Day-1 GitOps + Observability Loop)
-
-OpenMSP v1 focuses its Day-1 connectors on **Observability (`TMF642`)** and **GitOps / CI/CD / IaC (`TMF655` + `TMF638/639`)** to deliver an immediate closed-loop remediation workflow:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Argo as ArgoCD / GitHub / OpenTofu
-    participant Alert as Prometheus / OTel / Datadog
-    participant Go as Go Control Plane
-    participant PG as Postgres (RLS + Outbox)
-    participant Neo as Neo4j (SID Graph)
-    participant Temp as Temporal + Effect-TS Agent
-    participant OPA as OPA + SpiceDB Gate
-    participant Op as Operator Console (TanStack DB)
-
-    Argo->>Go: Emit Deployment / IaC State & Sync Webhook
-    Go->>PG: Append graph_assertions + TMF655 Change + outbox_events
-    Go->>Neo: Project (:CustomerFacingService)->(:ResourceFacingService)->(:Resource)<-[:MODIFIED]-(:ChangeEvent)
-
-    Alert->>Go: Fire Alert Webhook / OTel Signal
-    Go->>PG: Normalize TMF642 Alarm -> Create/Correlate TMF621 TroubleTicket
-    Go-->>Op: Stream delta (sync_seq) -> Sub-50ms UI update in TanStack DB
-    Go->>Temp: Start IncidentTriageWorkflow(tenant_id, work_item_id, alarm_id)
-
-    Temp->>Go: Tier 0 MCP Tool: QueryBlastRadiusAndRecentChanges(resource_id, window=2h)
-    Go->>Neo: Tenant-Guarded Cypher traversal (CFS impact + upstream MODIFIED edges)
-    Neo-->>Temp: Affected CFS (SLA Gold), 2 VIP Parties, suspect ArgoCD commit 11m ago
-
-    Temp->>Go: Propose GitOps Rollback PR / ArgoCD Sync Action
-    Go->>OPA: Evaluate (agent, action="gitops.rollback", blast_radius, tenant_tier_policy)
-    alt Tier 1 or Tier 3 Allowed (and no explicit OPA deny)
-        OPA-->>Temp: Decision = AUTO_EXECUTE
-        Temp->>Argo: Execute MCP Rollback Tool (short-lived OpenBao lease)
-    else Tier 2 Supervised (Prod CFS / Elevated Blast Radius)
-        OPA-->>Temp: Decision = REQUIRE_APPROVAL (approver_relation="cfs#approver")
-        Temp-->>Op: Emit ApprovalRequired delta -> 1-click blast-radius diff card
-        Op->>Temp: Operator approves (SpiceDB verified) -> Temporal Signal
-        Temp->>Argo: Execute MCP Rollback Tool
-    end
-    Temp->>PG: Record SHA-256 hash-chained audit entry + pgvector postmortem draft
-```
-
----
-
-## 4. Repository Blueprint Structure
-
-Once contracts are locked, the monorepo follows clear domain and runtime boundaries:
-
-```text
-openmsp/
-├── buf.yaml                         # Buf workspace configuration
-├── buf.gen.yaml                     # Go (connect-go), TypeScript (Effect), and OpenAPI v3 codegen
-├── docs/
-│   ├── architecture/                # System blueprint, TMF ODA mapping, connectors, UI sync
-│   └── adr/                         # Architecture Decision Records (0001 - 0006)
-├── proto/openmsp/v1/                # Canonical Protobuf / ConnectRPC service & message contracts
-├── schemas/
-│   ├── postgres/                    # PostgreSQL 17 + pgvector DDL, RLS policies, Outbox, Audit Chain
-│   ├── neo4j/                       # openCypher SID constraints, indexes, and tenant-guarded queries
-│   └── spicedb/                     # SpiceDB Zanzibar (.zed) schema and JIT caveats
-├── policies/
-│   └── opa/                         # OPA Rego v1 policies & tests for Tier 0-3 agent governance
-├── deploy/
-│   ├── k3d/                         # Local Kubernetes dev cluster spec (openmsp dev up)
-│   ├── oda-canvas/                  # TM Forum ODA Canvas Component CRD manifests
-│   └── helm/openmsp/                # Kubernetes Helm chart for local k3d and HA production
-├── cmd/                             # (Next phase) Go binaries: control-plane, projector, openmsp CLI
-├── internal/                        # (Next phase) Go domain packages, Cypher guard, TMF v5 facade
-├── packages/                        # (Next phase) Shared Effect-TS schemas, Connector SDK, RPC client
-├── workers/                         # (Next phase) Effect-TS Temporal AI agent, cloud & edge workers
-└── apps/                            # (Next phase) TanStack + Effect Operator Console & Client Portal
+    Temp --> Bao
 ```

@@ -10,8 +10,8 @@ ServiceNow originally targeted single-enterprise internal IT and later bolted on
 ## Decision
 
 1. **Bounded Hierarchy (`Provider -> Tenant Org -> Sub-Unit`)**: Every OpenMSP deployment models a top-level `Provider` managing one or more `Tenant` organizations (and optional `Sub-Unit` departments/sites). Single-enterprise IT deployments simply operate as 1 `Provider` with 1..N `Tenant` business units.
-2. **Hard Database Isolation via PostgreSQL Row-Level Security (RLS)**: Every tenant-scoped table carries a non-null `tenant_id` enforced by mandatory `FORCE ROW LEVEL SECURITY` policies bound to per-transaction session settings (`app.current_tenant_id`, `app.authorized_tenant_ids`).
-3. **Opinionated Kernel + 2-Layer Versioned Blueprints**: Core entities (`tenants`, `blueprints`, `graph_assertions`, `signals_alarms`, `work_items`, `sla_policies`, `agent_executions`, `knowledge_entries`, `audit_ledger`) use fixed relational columns plus JSONB extension payloads validated against versioned `effect/Schema` / JSON Schema **Blueprints**. Blueprints support strictly 2 inheritance layers (`Provider Template -> Tenant Patch`) and declarative GitOps reconciliation—never executable imperative SQL/DB scripts.
+2. **Hard Database Isolation via PostgreSQL Row-Level Security (RLS)**: Every tenant-scoped table runs under a dedicated `openmsp_app` (`NOSUPERUSER NOBYPASSRLS`) role, enforces composite `(tenant_id, id)` foreign keys, and applies mandatory `FORCE ROW LEVEL SECURITY` read/write policies bound to transaction-local GUCs (`SET LOCAL app.write_tenant_id`, `app.authorized_tenant_ids`, `app.current_actor_uri`, `app.current_actor_role`).
+3. **Opinionated Kernel + Key-Bound 2-Layer CEL Blueprints**: Core entities use fixed relational columns plus JSONB extension payloads validated against versioned `effect/Schema` / JSON Schema **Blueprints** paired with side-effect-free **CEL** expressions. Layer-2 overrides bind to `(provider_id, blueprint_key)` with structural subtype checks so upstream MSP upgrades never orphan client patches.
 
 ## Alternatives Rejected
 

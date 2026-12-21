@@ -1,0 +1,73 @@
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-worker-ts
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: openmsp-worker-ts
+    app.kubernetes.io/part-of: openmsp
+spec:
+  replicas: {{ ternary .Values.workerTs.replicas.productionHa .Values.workerTs.replicas.k3dDev $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-worker-ts
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-worker-ts
+    spec:
+      containers:
+        - name: worker-ts
+          image: "{{ .Values.workerTs.image.repository }}:{{ .Values.workerTs.image.tag }}"
+          env:
+            - name: OPENMSP_EMBEDDING_MODEL
+              value: {{ .Values.workerTs.embeddings.model | quote }}
+            - name: OPENMSP_EMBEDDING_DIMS
+              value: {{ .Values.workerTs.embeddings.dimensions | quote }}
+            - name: OPENMSP_LLM_PROVIDER
+              value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
+            - name: OPENMSP_LLM_ENDPOINT
+              value: {{ ternary .Values.workerTs.llm.productionEndpoint .Values.workerTs.llm.k3dDevEndpoint $isProd | quote }}
+          resources:
+            {{- toYaml .Values.workerTs.resources | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: openmsp-web
+    app.kubernetes.io/part-of: openmsp
+spec:
+  replicas: {{ ternary .Values.web.replicas.productionHa .Values.web.replicas.k3dDev $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-web
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.web.image.repository }}:{{ .Values.web.image.tag }}"
+          ports:
+            - name: http
+              containerPort: 3000
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-web
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -5,21 +5,17 @@ managed:
     - file_option: go_package_prefix
       value: github.com/martinthommesen/openmsp/gen/go
 plugins:
-  # Go Protobuf & ConnectRPC handlers for Control Plane & openmsp CLI
-  - remote: buf.build/protocolbuffers/go
+  # Pinned deterministic plugin versions for reproducible & air-gapped CI builds
+  - remote: buf.build/protocolbuffers/go:v1.36.2
     out: gen/go
     opt:
       - paths=source_relative
-  - remote: buf.build/connectrpc/go
+  - remote: buf.build/connectrpc/go:v1.18.1
     out: gen/go
     opt:
       - paths=source_relative
-  # TypeScript Protobuf-ES v2 messages & services wrapped by Effect client layers
-  - remote: buf.build/bufbuild/es
+  - remote: buf.build/bufbuild/es:v2.2.3
     out: packages/rpc-contracts/src/gen
     opt:
       - target=ts
       - import_extension=js
-  # OpenAPI v3 specification generation for REST consumers
-  - remote: buf.build/community/google-gnostic-openapi
-    out: gen/openapi

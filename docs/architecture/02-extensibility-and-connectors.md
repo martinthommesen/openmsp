@@ -1,133 +1,68 @@
-# Extensibility, Effect-TS Blueprints & MCP Connector Architecture
+# Extensibility, CEL Blueprints, MCP Connectors & Zero-Trust Edge Gateway
 
-ServiceNow's greatest strength (deep customization and ecosystem integrations) is coupled to its worst architectural debt: raw JavaScript stored in SQL tables (`Business Rules`, `Client Scripts`), heavyweight Java `MID Servers` inside customer networks, and proprietary `IntegrationHub` spokes.
-
-OpenMSP solves customization, integration, and private-network reachability from first principles using **Versioned `effect/Schema` Blueprints**, a **Unified Effect-TS + MCP Connector SDK**, and **Outbound-Only mTLS Temporal Edge Workers**.
+OpenMSP replaces ServiceNow's database-stored JavaScript (`Business Rules`), heavyweight Java `MID Servers`, and proprietary `IntegrationHub` spokes with **Key-Bound `effect/Schema` + CEL Blueprints**, a **Taint-Aware Effect-TS + MCP Connector SDK**, and a **Zero-Trust Go mTLS `EdgeGateway`**.
 
 ---
 
-## 1. Versioned Blueprints & 2-Layer Tenant Inheritance
+## 1. Versioned Blueprints, CEL Expressions & Key-Bound Layer-2 Overrides
 
-Instead of mutating database columns at runtime or evaluating arbitrary scripts inside SQL transactions, OpenMSP separates **Core Primitives** from **Versioned Blueprints**:
-
-- **Core Primitives (Fixed Relational + Graph Kernel)**: `Tenant`, `Blueprint`, `GraphAssertion`, `SignalAlarm`, `WorkItem`, `SlaPolicy`, `AgentExecution`, `KnowledgeEntry`, `AuditLedgerEntry`.
-- **Blueprint Kinds**:
-  - `catalog_spec` (`TMF633` Service Catalog item input schema, dynamic UI form layout, and target Temporal fulfillment workflow)
-  - `work_item_extension` (custom typed fields, lifecycle transition guards, and SLA selectors for `trouble_ticket`, `change`, `problem`, or `service_order`)
-  - `graph_node_class` (custom SID `:Resource` or `:CustomerFacingService` subtypes, required attributes, and staleness TTLs)
-  - `runbook_workflow` (declarative DAG / Temporal workflow parameters and Tier 1–3 risk annotations)
-
-### 2-Layer Inheritance (`Provider Root -> Client Tenant Override`)
-1. **Provider Template**: An MSP (or Enterprise Platform Team) defines a canonical versioned blueprint `k8s-namespace-request@v3` using `effect/Schema` (compiled to canonical JSON Schema Draft 2020-12).
-2. **Tenant Override**: Client Organization `acme-corp` inherits `k8s-namespace-request@v3` automatically and may attach a bounded **Tenant Patch** (adding tenant-specific cost-center enum values, tightening approval thresholds, or mapping tenant connector bindings) without forking the upstream blueprint—so MSP-wide upgrades remain deterministic and conflict-free.
-3. **GitOps Sync**: Every blueprint is addressable as declarative YAML/TypeScript in Git and reconcilable via `openmsp apply -f ./blueprints/`.
+1. **Declarative Schema + CEL Logic (Zero Arbitrary DB JS)**:
+   - Every Blueprint combines a canonical JSON Schema Draft 2020-12 payload (compiled from `effect/Schema`) with side-effect-free, CPU/step-bounded **Common Expression Language (CEL)** expressions (`cel_ui_rules`, `cel_transition_guards`, `cel_routing_expressions`, `cel_priority_calculator`) evaluated identically in Go (`cel-go`) and TypeScript.
+2. **Upgrade-Safe 2-Layer Inheritance (`Provider Template -> Key-Bound Tenant Override`)**:
+   - `tenant_blueprint_overrides` binds to `(provider_id, blueprint_key)` + `compatible_major_version` rather than a single immutable version row UUID.
+   - When an MSP publishes `k8s-namespace-request@v4` (minor/compatible upgrade), all 200 client overrides automatically apply after passing a deterministic **structural subtyping validator** (verifying that tenant patches only narrow optional enums, tighten autonomy caps, or supply defaults—never weakening required fields expected by the Effect-TS Temporal workflow, and never permitting `client_admin`s to override `fulfillment_workflow_name`!).
+   - In-flight `work_items` and `service_order_items` pin the exact immutable `(blueprint_id, override_version)` snapshot at creation time so active Temporal workflows remain 100% deterministic across mid-flight catalog updates.
 
 ---
 
-## 2. Unified Effect-TS + MCP Connector SDK
+## 2. Hardened Effect-TS + MCP Connector SDK
 
-All external integrations are built on a single **Effect-TS Connector SDK** (`@openmsp/connector-sdk`) built around `effect`, `effect/Schema`, `@effect/opentelemetry`, and the **Model Context Protocol (MCP)**.
-
-Every connector implements up to three composable capabilities:
-
-```typescript
-import { Context, Effect, Layer, Schema } from "effect"
-
-export interface ConnectorManifest {
-  readonly id: string                    // e.g. "argocd", "prometheus", "github"
-  readonly version: string
-  readonly capabilities: ReadonlyArray<"discover" | "ingest" | "act">
-  readonly configSchema: Schema.Schema.Any
-}
-
-// 1. DISCOVER: Emit SID CFS / RFS / Resource / Identity assertions with provenance & TTL
-export interface DiscoveryCapability<Cfg, Err> {
-  readonly discover: (
-    ctx: TenantExecutionContext,
-    config: Cfg
-  ) => Effect.Effect<ReadonlyArray<GraphAssertionBatch>, Err, Telemetry | SecretLease>
-}
-
-// 2. INGEST: Normalize external webhooks/streams into TMF642 Alarms or TMF655 ChangeEvents
-export interface IngestCapability<Payload, Err> {
-  readonly normalizeWebhook: (
-    ctx: TenantIngestContext,
-    rawPayload: Payload
-  ) => Effect.Effect<ReadonlyArray<NormalizedSignalOrChange>, Err, Telemetry>
-}
-
-// 3. ACT: Expose Schema-validated MCP Tools annotated with blast-radius & mutation class
-export interface McpToolDefinition<Input, Output, Err> {
-  readonly name: string                  // e.g. "argocd.rollbackApplication"
-  readonly mutationClass: "read_only" | "low_risk_catalog" | "state_mutation" | "destructive"
-  readonly inputSchema: Schema.Schema<Input>
-  readonly outputSchema: Schema.Schema<Output>
-  readonly targetResourceResolver: (input: Input) => ReadonlyArray<SidEntityUri>
-  readonly execute: (
-    ctx: ApprovedActionContext,
-    input: Input
-  ) => Effect.Effect<Output, Err, Telemetry | SecretLease>
-}
-```
-
-### Why `Effect` is Mandatory for Connectors & AI Agents
-- **Typed Error Channels**: Rate limits (`RateLimitedError`), transient network faults (`UpstreamUnavailableError`), auth expiration (`CredentialExpiredError`), and deterministic policy rejections (`PolicyDeniedError`) are tracked at compile time and mapped cleanly onto Temporal retry policies (`Schedule`).
-- **`targetResourceResolver` -> Neo4j Blast Radius**: Before *any* mutating MCP tool runs, the SDK extracts the target `SidEntityUri`s from the validated tool input and calls the Go Control Plane's **Policy & Blast-Radius Gate** (Neo4j traversal + OPA evaluation) so an LLM can never bypass Tier 0–3 authorization.
-- **Zero-Leak Secret Leases**: `SecretLease` is provided via an `Effect.scoped` `Layer` that acquires a short-lived, tenant-namespaced credential from **OpenBao** (or local Edge secret store) for the duration of a single Temporal activity and zeroes/revokes it on scope exit.
-- **Automatic OpenTelemetry Spans**: `@effect/opentelemetry` propagates the W3C `traceparent` across Go -> Temporal -> Effect-TS Worker -> External API -> Audit Ledger.
+1. **Direct Chunked Streaming Past Temporal's 2 MB Limit**:
+   - `DiscoveryCapability.discover` and `@effect/ai` agent traces **never** return bulk resource arrays or raw Loki/PromQL blobs inside Temporal Activity outputs. Workers stream chunked `GraphAssertionBatch`es and `AgentTraceFrame`s directly to Go ConnectRPC ingestion endpoints (`TopologyService.IngestAssertions` / `EdgeGatewayService.StreamEdgeAssertions`), returning only compact `{ batch_count, latest_sync_seq, checksum }` receipts to Temporal.
+2. **Authoritative Server-Side Target Pre-Flight & Prompt-Injection Taint Tracking**:
+   - The Go Control Plane never trusts caller-supplied `mutation_class`, `target_sid_uris`, or LLM-generated `agent_confidence`.
+   - Each registered MCP tool declares a server-verified **Pre-Flight Target & Diff Resolver** (resolving indirect GitOps targets such as ArgoCD App-of-Apps children, repo->service Neo4j mappings, or OpenTofu plan targets—failing closed to `REQUIRE_HUMAN_APPROVAL` on unresolved/wildcard targets).
+   - Whenever an agent investigation ingests untrusted external text (raw log lines, external alert strings, third-party PR descriptions/commit messages), the execution context is marked **`tainted_untrusted_input = true`**, capping unattended execution so prompt-injected `confidence: 0.99` outputs cannot unlock unattended production state mutations.
+3. **Cryptographic Execution Capability Tokens & Idempotency**:
+   - When OPA returns `ALLOW_AUTO` or a human satisfies an `ALL`-impacted-prod-CFS four-eyes quorum (`approver != requester`), the Go Control Plane mints a short-lived signed **Action Capability Token** binding `(tenant_id, execution_id, idempotency_key, mcp_tool_name, sha256(approved_input), target_precondition_hash, exp)` required to acquire the OpenBao lease and execute the MCP tool.
+   - If an operator chooses **Modify & Approve**, the modified tool input re-runs full Neo4j blast-radius + OPA validation before minting the capability token.
+4. **SSRF-Guarded Cloud Egress**:
+   - `cloud_shared` connectors execute all outbound HTTP/gRPC calls through a custom Go/Effect DNS-pinning egress dialer that blocks RFC1918, loopback, link-local (`169.254.169.254` cloud IMDS), and Kubernetes internal `.cluster.local` CIDR ranges.
 
 ---
 
-## 3. Outbound-Only mTLS Temporal Edge Workers (Replacing ServiceNow MID Server)
+## 3. Zero-Trust Go mTLS `EdgeGateway` (Client-Hosted VPC Threat Model)
 
-MSPs routinely manage resources inside private client VPCs, air-gapped Kubernetes clusters, or on-prem networks where opening inbound firewall ports is unacceptable.
+Because Edge Workers run inside **client-controlled VPCs** where a compromised client host could extract the worker's mTLS certificate, OpenMSP **never exposes Temporal Frontend (`:7233`) to Edge Workers**:
 
 ```mermaid
 flowchart LR
-    subgraph PrivateVPC["Client Private VPC / Kubernetes Cluster"]
-        LocalVault["Local K8s Secret / Vault\n(Secrets Never Leave VPC)"]
-        Edge["OpenMSP Edge Worker\n(Effect-TS / Go Container)"]
-        PrivateTargets["Private Targets\nArgoCD, Prometheus, Internal GitLab, K8s API"]
-        Edge -->|"Read Scoped Secret"| LocalVault
-        Edge -->|"Discover & Act"| PrivateTargets
+    subgraph ClientVPC["Untrusted Client VPC / Kubernetes Cluster"]
+        LocalVault["Client Local Secret / Vault\n(edge-secret://* Never Leaves VPC)"]
+        Edge["OpenMSP Edge Worker\n(SPIFFE X.509 Cert: tenant.<id>.zone.<z>)"]
+        Targets["Private ArgoCD / Prometheus / GitLab / K8s"]
+        Edge --> LocalVault
+        Edge --> Targets
     end
 
-    subgraph ControlPlaneCluster["OpenMSP Control Plane (MSP Cloud / K8s)"]
-        Temporal["Temporal Frontend\n(mTLS gRPC :7233)"]
-        GoAPI["Go Control Plane\n(mTLS ConnectRPC)"]
+    subgraph ControlPlane["OpenMSP Control Plane Cluster"]
+        EdgeGW["Go mTLS EdgeGateway\n(Strict SAN -> Single Queue Proxy)"]
+        Temporal["Internal-Only Temporal Frontend\n(ClusterIP :7233 + OpenBao PayloadCodec)"]
+        PG[("CloudNativePG: pg-core")]
     end
 
-    Edge ==>|"1. Outbound mTLS Poll\ntask_queue = tenant.<id>.edge.<zone>"| Temporal
-    Edge ==>|"2. Outbound mTLS Push\nGraph Assertions & Audit Proofs"| GoAPI
+    Edge ==>|"Outbound mTLS 1.3 Only\nPollEdgeTasks / CompleteEdgeTask / StreamAssertions"| EdgeGW
+    EdgeGW -->|"Scoped TaskQueue Poll/Respond Only"| Temporal
+    EdgeGW --> PG
 ```
 
-### Security Invariants of Edge Workers
-1. **Zero Inbound Ports**: Edge Workers initiate outbound-only mTLS 1.3 connections using per-edge X.509 client certificates issued via OpenBao PKI and bound to a single `tenant_id` and `edge_zone`.
-2. **Strict Task Queue Isolation**: Temporal namespace/task-queue authorization ensures `tenant.acme.edge.eu-west-1` can only dequeue activities signed by the Go Control Plane for `tenant_id = acme`.
-3. **Edge-Local Secret Residency**: Credentials for private client infrastructure reside strictly inside the client's local Kubernetes Secret / External Secrets / local Vault—referenced only by logical secret handle (`edge-secret://argocd-prod-token`) in OpenMSP's control plane. Even if the central MSP control plane were inspected, raw private VPC credentials are physically absent.
+- **Strict Method & Queue Containment**: `EdgeGateway` extracts `(tenant_id, edge_zone)` from the OpenBao-PKI X.509 SPIFFE URI SAN and permits **only** polling/responding on `tenant.<tenant_id>.edge.<edge_zone>` and streaming assertions for `tenant_id`—making cross-tenant queue snooping or forged `SignalWorkflowExecution` calls structurally impossible.
+- **Partition Stale-Action Protection**: Every mutating Edge task carries a tight `ScheduleToStartTimeout` (default `120s`) plus a `target_precondition_revision` (e.g., expected ArgoCD sync SHA / K8s `resourceVersion`), aborting stale rollbacks cleanly if the client VPC reconnects after a long WAN partition.
 
 ---
 
-## 4. Day-1 v1 Connector Packs
+## 4. Multi-Connector SID Entity Resolution & Outage Staleness
 
-OpenMSP v1 ships two tightly integrated connector packs designed for closed-loop GitOps + Observability operations:
-
-### Pack A: Observability & Alarm Ingestion (`TMF642`)
-1. **Prometheus & Alertmanager**: Webhook receiver + PromQL read-only MCP diagnostic tools (`prometheus.queryRange`, `prometheus.activeAlerts`), mapping labels (`service`, `namespace`, `cluster`, `severity`) to SID `:Resource` URIs and `TMF642` Alarm states (`RAISED`, `UPDATED`, `CLEARED`).
-2. **OpenTelemetry & Grafana**: OTel Alerting / Grafana Unified Alerting webhook ingestion + MCP query tools for Loki logs, Tempo traces, and Mimir metrics during Tier-0 agent root-cause enrichment.
-3. **Datadog**: Monitor webhook ingestion (HMAC-verified) + MCP tools (`datadog.getMonitorState`, `datadog.queryLogs`, `datadog.getServiceDependencies`).
-4. **Generic CloudEvents 1.0 / TMF642 Adapter**: Schema-mapped webhook endpoint transforming arbitrary third-party JSON/CloudEvents payloads into canonical `TMF642` Alarms via declarative `effect/Schema` transforms.
-
-### Pack B: GitOps, CI/CD & Infrastructure-as-Code (`TMF638/639` & `TMF655`)
-1. **GitHub & GitLab**:
-   - *Discover*: Repositories, CODEOWNERS (`:OWNED_BY` edges to `:Party` / `:Team`), environments, and service manifests.
-   - *Ingest*: Push, Pull/Merge Request merge, Release, and Workflow/Pipeline events recorded as `TMF655` ChangeEvents linked to affected `:Resource` and `:ResourceFacingService` nodes.
-   - *Act (MCP)*: `git.getCommitDiff`, `git.correlateRecentMerges`, `git.createRollbackPullRequest`, `git.dispatchWorkflow`.
-2. **ArgoCD**:
-   - *Discover*: Live Application -> Kubernetes Workload/Service/Ingress dependency tree projected directly into Neo4j `:ResourceFacingService` and `:Resource` nodes.
-   - *Ingest*: Sync started/succeeded/failed and health-degraded notifications linked to Git commit SHAs.
-   - *Act (MCP)*: `argocd.getAppDiff`, `argocd.syncApplication`, `argocd.rollbackToRevision`.
-3. **OpenTofu / Terraform**:
-   - *Discover*: State graph parser turning managed cloud resources and cross-resource references into Neo4j `:Resource` nodes and `:DEPENDS_ON` edges with exact IaC provenance (`repo`, `workspace`, `module`).
-   - *Ingest*: Plan/Apply run webhooks detecting infrastructure drift and `TMF655` planned/executed changes.
-   - *Act (MCP)*: `iac.inspectDrift`, `iac.proposeRevertPlan` (creating speculative revert plans for Tier-2 approval or Tier-3 execution).
+1. **Canonical `graph_entity_aliases` Correlation**: Maps heterogeneous connector identifiers (`arn:aws:...`, `k8s://cluster/ns/deploy/api`, `git://repo/path`, `prom://job/instance`) onto one canonical `sid_uri`.
+2. **Per-Connector Source Authority & Independent TTLs**: Active assertions are tracked per `(sid_uri, source_connector)` with deterministic attribute precedence (`OpenTofu/IaC [100] > ArgoCD/GitOps [80] > Cloud/K8s API [70] > Observability Inference [40]`), preventing an expiring 5-minute OTel trace assertion from retiring an OpenTofu-managed database.
+3. **Stale-Inclusive Outage Safety**: When a prolonged client VPC outage causes runtime connector TTLs to expire, nodes transition to `is_stale = true` while remaining `active = true` until explicitly retired—ensuring down clusters remain visible in blast-radius queries and causing OPA to treat stale production topologies conservatively.

@@ -2,18 +2,32 @@ syntax = "proto3";
 
 package openmsp.v1;
 
-import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 
-// OperationsService unifies Alarm ingestion (TMF642) and WorkItem lifecycle
-// across TroubleTicket (TMF621), ServiceOrder (TMF641), Change (TMF655),
-// ServiceProblem (TMF656), and SLA timers (TMF651).
+// OperationsService implements CTK-grade TMF642 Alarms, TMF621 TroubleTickets,
+// TMF641 Multi-Item ServiceOrders, TMF655 Changes, TMF656 ServiceProblems,
+// TMF651 Pause/Resume SLA Timers, 3-Tier Timelines, Attachments, and
+// Cross-Tenant Major-Incident Swarming.
 service OperationsService {
   rpc IngestAlarm(IngestAlarmRequest) returns (IngestAlarmResponse);
+  rpc GetAlarm(GetAlarmRequest) returns (GetAlarmResponse);
+  rpc ListAlarms(ListAlarmsRequest) returns (ListAlarmsResponse);
+  rpc AcknowledgeAlarm(AcknowledgeAlarmRequest) returns (AcknowledgeAlarmResponse);
+  rpc ClearAlarm(ClearAlarmRequest) returns (ClearAlarmResponse);
+
   rpc CreateWorkItem(CreateWorkItemRequest) returns (CreateWorkItemResponse);
+  rpc GetWorkItem(GetWorkItemRequest) returns (GetWorkItemResponse);
+  rpc UpdateWorkItem(UpdateWorkItemRequest) returns (UpdateWorkItemResponse);
   rpc TransitionWorkItem(TransitionWorkItemRequest) returns (TransitionWorkItemResponse);
   rpc ListWorkItems(ListWorkItemsRequest) returns (ListWorkItemsResponse);
+
+  rpc AppendTimelineEntry(AppendTimelineEntryRequest) returns (AppendTimelineEntryResponse);
+  rpc ListTimelineEntries(ListTimelineEntriesRequest) returns (ListTimelineEntriesResponse);
+  rpc CreateAttachmentUploadUrl(CreateAttachmentUploadUrlRequest) returns (CreateAttachmentUploadUrlResponse);
+  rpc LinkWorkItems(LinkWorkItemsRequest) returns (LinkWorkItemsResponse);
+  rpc AttachToMajorIncidentSwarm(AttachToMajorIncidentSwarmRequest) returns (AttachToMajorIncidentSwarmResponse);
+  rpc BroadcastSwarmUpdate(BroadcastSwarmUpdateRequest) returns (BroadcastSwarmUpdateResponse);
 }
 
 enum WorkItemKind {
@@ -22,6 +36,66 @@ enum WorkItemKind {
   WORK_ITEM_KIND_SERVICE_ORDER = 2;
   WORK_ITEM_KIND_CHANGE = 3;
   WORK_ITEM_KIND_PROBLEM = 4;
+}
+
+enum AlarmLifecycleState {
+  ALARM_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  ALARM_LIFECYCLE_STATE_RAISED = 1;
+  ALARM_LIFECYCLE_STATE_UPDATED = 2;
+  ALARM_LIFECYCLE_STATE_CLEARED = 3;
+}
+
+enum AlarmAckState {
+  ALARM_ACK_STATE_UNSPECIFIED = 0;
+  ALARM_ACK_STATE_UNACKNOWLEDGED = 1;
+  ALARM_ACK_STATE_ACKNOWLEDGED = 2;
+}
+
+enum OrderItemAction {
+  ORDER_ITEM_ACTION_UNSPECIFIED = 0;
+  ORDER_ITEM_ACTION_ADD = 1;
+  ORDER_ITEM_ACTION_MODIFY = 2;
+  ORDER_ITEM_ACTION_DELETE = 3;
+  ORDER_ITEM_ACTION_NO_CHANGE = 4;
+}
+
+message Alarm {
+  string id = 1;
+  string tenant_id = 2;
+  string external_alarm_id = 3;
+  string dedup_fingerprint = 4;
+  SeverityLevel perceived_severity = 5;
+  AlarmLifecycleState alarm_state = 6;
+  AlarmAckState ack_state = 7;
+  string ack_actor_pseudonym_id = 8;
+  string probable_cause = 9;
+  string specific_problem = 10;
+  bool is_root_cause = 11;
+  repeated string correlated_alarm_ids = 12;
+  string affected_resource_uri = 13;
+  string work_item_id = 14;
+  google.protobuf.Timestamp raised_at = 15;
+  google.protobuf.Timestamp cleared_at = 16;
+}
+
+message ServiceOrderItem {
+  string id = 1;
+  string item_code = 2;
+  OrderItemAction order_action = 3;
+  string item_state = 4;
+  string blueprint_id = 5;
+  string target_cfs_uri = 6;
+  string service_characteristics_json = 7;
+  repeated string relies_on_item_codes = 8;
+}
+
+message SlaTimerSnapshot {
+  string metric_kind = 1; // "first_response" | "resolution"
+  int32 target_duration_secs = 2;
+  int32 accumulated_active_secs = 3;
+  bool clock_running = 4;
+  google.protobuf.Timestamp projected_breach_at = 5;
+  bool breached = 6;
 }
 
 message WorkItem {
@@ -33,52 +107,128 @@ message WorkItem {
   string title = 6;
   string description_md = 7;
   string lifecycle_state = 8;
-  SeverityLevel severity = 9;
-  int32 priority = 10;
-  string requester_actor_uri = 11;
-  string assignee_actor_uri = 12;
-  string primary_resource_uri = 13;
-  repeated string impacted_cfs_uris = 14;
-  string blueprint_id = 15;
-  google.protobuf.Struct custom_fields = 16;
-  google.protobuf.Timestamp response_due_at = 17;
-  google.protobuf.Timestamp resolution_due_at = 18;
-  bool sla_breached = 19;
-  string temporal_workflow_id = 20;
-  int64 version = 21;
-  google.protobuf.Timestamp created_at = 22;
-  google.protobuf.Timestamp updated_at = 23;
+  string status_change_reason = 9;
+  SeverityLevel severity = 10;
+  int32 priority = 11;
+  VisibilityTier visibility = 12;
+  string requester_pseudonym_id = 13;
+  string assigned_team_id = 14;
+  string assignee_pseudonym_id = 15;
+  string primary_resource_uri = 16;
+  repeated string impacted_cfs_uris = 17;
+  string blueprint_id = 18;
+  string custom_fields_json = 19;
+  repeated ServiceOrderItem order_items = 20;
+  repeated SlaTimerSnapshot sla_timers = 21;
+  google.protobuf.Timestamp planned_start_at = 22;
+  google.protobuf.Timestamp planned_end_at = 23;
+  string change_type = 24;
+  string risk_level = 25;
+  string temporal_workflow_id = 26;
+  int64 version = 27;
+  google.protobuf.Timestamp created_at = 28;
+  google.protobuf.Timestamp updated_at = 29;
+}
+
+message TimelineEntry {
+  string id = 1;
+  string tenant_id = 2;
+  string work_item_id = 3;
+  string entry_type = 4;
+  VisibilityTier visibility = 5;
+  string author_pseudonym_id = 6;
+  string author_kind = 7;
+  string body_md = 8;
+  google.protobuf.Timestamp created_at = 9;
 }
 
 message IngestAlarmRequest {
-  string tenant_id = 1;
-  string connector_binding_id = 2;
-  string external_alarm_id = 3;
-  string dedup_fingerprint = 4;
-  SeverityLevel perceived_severity = 5;
-  string alarm_state = 6; // "raised" | "updated" | "acknowledged" | "cleared"
-  string affected_resource_uri = 7;
-  string specific_problem = 8;
-  google.protobuf.Struct raw_payload = 9;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string connector_binding_id = 3;
+  string external_alarm_id = 4;
+  string dedup_fingerprint = 5;
+  SeverityLevel perceived_severity = 6;
+  AlarmLifecycleState alarm_state = 7;
+  string probable_cause = 8;
+  string specific_problem = 9;
+  string affected_resource_uri = 10;
+  string raw_payload_json = 11;
 }
 
 message IngestAlarmResponse {
-  string alarm_id = 1;
+  Alarm alarm = 1;
   string correlated_work_item_id = 2;
-  string temporal_triage_workflow_id = 3;
-  bool deduplicated = 4;
+  bool deduplicated = 3;
+  bool suppressed_by_maintenance = 4;
+  ConsistencyMetadata consistency = 5;
+}
+
+message GetAlarmRequest {
+  string tenant_id = 1;
+  string alarm_id = 2;
+  ReadConsistency consistency = 3;
+}
+
+message GetAlarmResponse {
+  Alarm alarm = 1;
+}
+
+message ListAlarmsRequest {
+  repeated string tenant_ids = 1;
+  repeated AlarmLifecycleState states = 2;
+  int32 offset = 3;
+  int32 limit = 4;
+  ReadConsistency consistency = 5;
+}
+
+message ListAlarmsResponse {
+  repeated Alarm alarms = 1;
+  int64 total_count = 2;
+  ConsistencyMetadata consistency = 3;
+}
+
+message AcknowledgeAlarmRequest {
+  string tenant_id = 1;
+  string alarm_id = 2;
+  bool acknowledged = 3;
+}
+
+message AcknowledgeAlarmResponse {
+  Alarm alarm = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ClearAlarmRequest {
+  string tenant_id = 1;
+  string alarm_id = 2;
+  string clear_reason = 3;
+}
+
+message ClearAlarmResponse {
+  Alarm alarm = 1;
+  AuditSeal audit_seal = 2;
 }
 
 message CreateWorkItemRequest {
-  string tenant_id = 1;
-  WorkItemKind kind = 2;
-  string title = 3;
-  string description_md = 4;
-  SeverityLevel severity = 5;
-  int32 priority = 6;
-  string primary_resource_uri = 7;
-  string blueprint_id = 8;
-  google.protobuf.Struct custom_fields = 9;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string sub_unit_id = 3;
+  WorkItemKind kind = 4;
+  string title = 5;
+  string description_md = 6;
+  SeverityLevel severity = 7;
+  int32 priority = 8;
+  VisibilityTier visibility = 9;
+  string assigned_team_id = 10;
+  string primary_resource_uri = 11;
+  string blueprint_id = 12;
+  string custom_fields_json = 13;
+  repeated ServiceOrderItem order_items = 14;
+  google.protobuf.Timestamp planned_start_at = 15;
+  google.protobuf.Timestamp planned_end_at = 16;
+  string change_type = 17;
+  string risk_level = 18;
 }
 
 message CreateWorkItemResponse {
@@ -87,13 +237,46 @@ message CreateWorkItemResponse {
   AuditSeal audit_seal = 3;
 }
 
-message TransitionWorkItemRequest {
+message GetWorkItemRequest {
+  string tenant_id = 1;
+  string id_or_display_key = 2;
+  ReadConsistency consistency = 3;
+}
+
+message GetWorkItemResponse {
+  WorkItem work_item = 1;
+  ConsistencyMetadata consistency = 2;
+}
+
+message UpdateWorkItemRequest {
   string tenant_id = 1;
   string work_item_id = 2;
   int64 expected_version = 3;
-  string target_lifecycle_state = 4;
-  string assignee_actor_uri = 5;
-  string comment_md = 6;
+  optional string title = 4;
+  optional string description_md = 5;
+  optional SeverityLevel severity = 6;
+  optional int32 priority = 7;
+  optional string assigned_team_id = 8;
+  optional string assignee_pseudonym_id = 9;
+  optional string custom_fields_json = 10;
+}
+
+message UpdateWorkItemResponse {
+  WorkItem work_item = 1;
+  ConsistencyMetadata consistency = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message TransitionWorkItemRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string work_item_id = 3;
+  int64 expected_version = 4;
+  string target_lifecycle_state = 5;
+  string status_change_reason = 6;
+  optional string assignee_pseudonym_id = 7;
+  string comment_md = 8;
+  VisibilityTier comment_visibility = 9;
 }
 
 message TransitionWorkItemResponse {
@@ -106,12 +289,94 @@ message ListWorkItemsRequest {
   repeated string tenant_ids = 1;
   repeated WorkItemKind kinds = 2;
   repeated string lifecycle_states = 3;
-  int32 page_size = 4;
-  string page_token = 5;
+  string assigned_team_id = 4;
+  string assignee_pseudonym_id = 5;
+  string impacted_cfs_uri = 6;
+  bool only_sla_breached = 7;
+  string search_query = 8;
+  int32 offset = 9;
+  int32 limit = 10;
+  ReadConsistency consistency = 11;
 }
 
 message ListWorkItemsResponse {
   repeated WorkItem items = 1;
-  string next_page_token = 2;
+  int64 total_count = 2;
   ConsistencyMetadata consistency = 3;
+}
+
+message AppendTimelineEntryRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string work_item_id = 3;
+  VisibilityTier visibility = 4;
+  string body_md = 5;
+}
+
+message AppendTimelineEntryResponse {
+  TimelineEntry entry = 1;
+  ConsistencyMetadata consistency = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message ListTimelineEntriesRequest {
+  string tenant_id = 1;
+  string work_item_id = 2;
+  ReadConsistency consistency = 3;
+}
+
+message ListTimelineEntriesResponse {
+  repeated TimelineEntry entries = 1;
+}
+
+message CreateAttachmentUploadUrlRequest {
+  string tenant_id = 1;
+  string work_item_id = 2;
+  VisibilityTier visibility = 3;
+  string filename = 4;
+  string content_type = 5;
+  int64 byte_size = 6;
+  string sha256_digest = 7;
+}
+
+message CreateAttachmentUploadUrlResponse {
+  string attachment_id = 1;
+  string presigned_put_url = 2;
+}
+
+message LinkWorkItemsRequest {
+  string tenant_id = 1;
+  string source_work_item_id = 2;
+  string link_kind = 3; // "caused_by" | "mitigated_by" | "duplicate_of" | "known_error_for" | "blocks"
+  string target_work_item_id = 4;
+}
+
+message LinkWorkItemsResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message AttachToMajorIncidentSwarmRequest {
+  string provider_id = 1;
+  string master_tenant_id = 2;
+  string master_work_item_id = 3;
+  string child_tenant_id = 4;
+  string child_work_item_id = 5;
+}
+
+message AttachToMajorIncidentSwarmResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message BroadcastSwarmUpdateRequest {
+  string idempotency_key = 1;
+  string provider_id = 2;
+  string master_tenant_id = 3;
+  string master_work_item_id = 4;
+  string sanitized_public_message_md = 5;
+  bool resolve_all_children = 6;
+}
+
+message BroadcastSwarmUpdateResponse {
+  int32 updated_child_ticket_count = 1;
+  AuditSeal audit_seal = 2;
 }

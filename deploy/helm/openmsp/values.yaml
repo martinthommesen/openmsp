@@ -1,39 +1,59 @@
 # =============================================================================
-# OpenMSP Master Helm Values
-# Supports both lightweight `k3d-dev` (shared Postgres logical databases) and
-# `production-ha` (dedicated stateful clusters + ODA Canvas Component emission).
+# OpenMSP Hardened Master Helm Values (v0.2)
+# 100% In-Cluster Kubernetes Execution across `k3d-dev` (Tilt/Skaffold) and
+# `production-ha` (CloudNativePG split clusters + Dual Active-Standby Neo4j).
 # =============================================================================
 
 global:
   profile: k3d-dev # "k3d-dev" | "production-ha"
   domain: openmsp.local
+  iam:
+    mode: bundled-zitadel # "bundled-zitadel" | "external-oda-canvas"
+    externalIssuerUrl: ""
   odaCanvas:
-    emitComponentCRD: true
-    namespace: openmsp
+    emitComponentCRD: false # Enable when deploying into an ODA Canvas cluster
   telemetry:
+    enabled: false # Optional in k3d-dev; enabled in production-ha
     otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4317"
-    samplingRatio: 1.0
+    samplingRatio: 0.25
+
+bootstrapJob:
+  enabled: true
+  image:
+    repository: ghcr.io/martinthommesen/openmsp-bootstrap
+    tag: "0.2.0"
 
 controlPlane:
   image:
     repository: ghcr.io/martinthommesen/openmsp-control-plane
-    tag: "0.1.0"
-  replicas: 2
+    tag: "0.2.0"
+  replicas:
+    k3dDev: 1
+    productionHa: 3
   opa:
-    mode: embedded # Embedded Go Rego evaluator using policies/opa/*.rego bundle
+    mode: embedded
   tmfFacade:
     enabled: true
     basePath: /tmf-api
+  edgeGateway:
+    enabled: true
+    port: 8444
+    k3dNodePort: 30443
   resources:
     requests:
-      cpu: 200m
+      cpu: 150m
       memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
 
 workerTs:
   image:
     repository: ghcr.io/martinthommesen/openmsp-worker-ts
-    tag: "0.1.0"
-  replicas: 2
+    tag: "0.2.0"
+  replicas:
+    k3dDev: 1
+    productionHa: 3
   taskQueues:
     - openmsp.core.triage
     - openmsp.core.catalog
@@ -49,47 +69,69 @@ workerTs:
       gitlab: true
       argocd: true
       opentofu: true
+  embeddings:
+    model: "BAAI/bge-m3"
+    dimensions: 1024
   llm:
-    defaultProvider: local_vllm # "local_vllm" | "openai" | "anthropic" | "gemini"
-    localEndpoint: "http://vllm.ai.svc.cluster.local:8000/v1"
-
-edgeWorker:
-  # Deployed separately inside private client VPCs / K8s clusters when needed
-  enabled: false
-  tenantId: ""
-  edgeZone: "eu-north-1"
-  temporalMtlsEndpoint: "temporal-edge.openmsp.example.com:7233"
+    # Sovereign default: external non-EU cloud providers require explicit per-tenant opt-in!
+    k3dDevProvider: mock_or_host_ollama
+    k3dDevEndpoint: "http://host.k3d.internal:11434/v1"
+    productionProvider: local_vllm
+    productionEndpoint: "http://vllm.ai.svc.cluster.local:8000/v1"
+  resources:
+    requests:
+      cpu: 150m
+      memory: 384Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
 
 web:
   image:
     repository: ghcr.io/martinthommesen/openmsp-web
-    tag: "0.1.0"
-  replicas: 2
+    tag: "0.2.0"
+  replicas:
+    k3dDev: 1
+    productionHa: 2
   surfaces:
     operatorConsoleEnabled: true
     clientPortalEnabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
 # -----------------------------------------------------------------------------
-# Backing Cloud-Native Stateful Services
-# In `k3d-dev`, one PostgreSQL 17 + pgvector cluster hosts logical DBs for:
-#   - openmsp_core (RLS + Outbox + Audit Chain + pgvector)
-#   - temporal & temporal_visibility
-#   - spicedb
-#   - zitadel
+# PostgreSQL Topology:
+#   - `k3d-dev`: 1 lightweight pgvector:pg17 pod hosting logical DBs
+#   - `production-ha`: Two isolated CloudNativePG HA clusters (`pg-core` for
+#     OpenMSP RLS/Outbox/Audit + PgBouncer; `pg-platform` for Temporal, SpiceDB,
+#     and Zitadel so workflow WAL bursts never starve RLS or SpiceDB authz!)
 # -----------------------------------------------------------------------------
 postgresql:
-  enabled: true
-  image: pgvector/pgvector:pg17
-  databases:
-    - openmsp_core
-    - temporal
-    - temporal_visibility
-    - spicedb
-    - zitadel
+  cloudNativePg:
+    coreInstances: 3
+    platformInstances: 3
+    storageSizeCore: 100Gi
+    storageSizePlatform: 100Gi
+    pgBouncerEnabled: true
+  devImage: pgvector/pgvector:pg17
 
+# -----------------------------------------------------------------------------
+# Active-Standby Neo4j 5.26 Community Read-Model Projectors
+#   - `k3d-dev`: 1 projector pod (`neo4j-projector-0`)
+#   - `production-ha`: 2 independent projector pods (`neo4j-projector-0`, `-1`)
+#     fed independently from Postgres `graph_snapshots` + `outbox_events` with
+#     sub-second Go `CypherGuard` read failover (zero GPLv3 clustering lock-in!).
+# -----------------------------------------------------------------------------
 neo4j:
-  enabled: true
   image: neo4j:5.26-community
+  projectors:
+    k3dDev: 1
+    productionHa: 2
   memory:
     heapInitial: 256m
     heapMax: 512m
@@ -97,21 +139,17 @@ neo4j:
 
 temporal:
   enabled: true
-  persistenceStore: postgresql
-  namespaces:
-    - openmsp-system
+  namespace: openmsp-system
+  openbaoPayloadCodecEnabled: true
 
 spicedb:
   enabled: true
-  datastoreEngine: postgres
-  bootstrapSchemaFrom: schemas/spicedb/schema.zed
-
-zitadel:
-  enabled: true
-  datastoreEngine: postgres
-  multiOrgFederation: true
 
 openbao:
   enabled: true
-  mode: raft # Single-node raft in k3d-dev, 3-node HA raft in production-ha
-  pkiEdgeCertsEnabled: true
+  replicas:
+    k3dDev: 1
+    productionHa: 3
+  autoUnseal:
+    mode: transit # "dev-bootstrap" in k3d-dev | "transit" or "cloud-kms" in production-ha
+    transitAddress: ""

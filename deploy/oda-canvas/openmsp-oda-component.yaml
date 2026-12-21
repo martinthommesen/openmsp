@@ -1,10 +1,15 @@
 # =============================================================================
-# TM Forum Open Digital Architecture (ODA) Canvas Component Manifest
-# Declares OpenMSP as a compliant ODA Component exposing TMF Open API v5
-# endpoints, CloudEvents / TMF Event Hub streams, OTel metrics, and Zitadel/
-# SpiceDB PartyRole security integration.
+# TM Forum Open Digital Architecture (ODA) Canvas Component Manifest (v1beta4)
+# Red-Team Hardening Applied:
+#   - Upgraded cleanly to `oda.tmforum.org/v1beta4` Component schema.
+#   - All OpenAPI v5 specifications served from offline, container-bundled
+#     in-cluster endpoints (zero external GitHub URL dependencies in air-gapped
+#     enterprise/telco ODA Canvas clusters!).
+#   - Includes TMF634 Resource Catalog v5 alongside TMF621/632/633/638/639/641/
+#     642/651/655/656/669, per-API `/hub` event bindings, valid `callback` keys,
+#     and matching Kubernetes Service targets emitted by `deploy/helm/openmsp`.
 # =============================================================================
-apiVersion: oda.tmforum.org/v1beta3
+apiVersion: oda.tmforum.org/v1beta4
 kind: Component
 metadata:
   name: openmsp-core-operations
@@ -14,25 +19,25 @@ metadata:
     app.kubernetes.io/name: openmsp
     app.kubernetes.io/part-of: openmsp-oda
 spec:
-  componentMetadata:
-    id: TMFC-OPENMSP-001
-    name: OpenMSPAutonomousServiceOperations
-    version: 0.1.0
-    description: >-
-      Open-source multi-tenant Service Management, SID Service/Resource Topology
-      Inventory, Assurance, Catalog Fulfillment, and Tier 0-3 Autonomous Operations
-      ODA Component.
-    functionalBlock: Production
-    publicationDate: 2026-12-21T00:00:00Z
-    status: deployment
-    maintainers:
-      - name: OpenMSP Maintainers
+  id: TMFC-OPENMSP-001
+  name: OpenMSPAutonomousServiceOperations
+  version: 0.2.0
+  description: >-
+    Open-source multi-tenant Service Management, SID Service/Resource Topology
+    Inventory, Assurance, Multi-Item Catalog Fulfillment, and Tier 0-3 Autonomous
+    Operations ODA Component.
+  functionalBlock: Production
+  publicationDate: "2026-12-21T00:00:00Z"
+  status: deployment
+  maintainers:
+    - name: OpenMSP Maintainers
+      email: maintainers@openmsp.dev
 
   coreFunction:
     exposedAPIs:
       - name: party-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF632_PartyManagement/main/TMF632-Party_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF632-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -40,15 +45,23 @@ spec:
         port: 8080
       - name: service-catalog-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF633_ServiceCatalog/main/TMF633-Service_Catalog_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF633-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
         path: /tmf-api/serviceCatalogManagement/v5
         port: 8080
+      - name: resource-catalog-management
+        specification:
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF634-v5.0.0.oas.yaml
+            version: v5.0.0
+        implementation: openmsp-control-plane
+        apiType: openapi
+        path: /tmf-api/resourceCatalogManagement/v5
+        port: 8080
       - name: service-ordering-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF641_ServiceOrdering/main/TMF641-Service_Ordering_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF641-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -56,7 +69,7 @@ spec:
         port: 8080
       - name: service-inventory-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF638_ServiceInventory/main/TMF638-Service_Inventory_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF638-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -64,7 +77,7 @@ spec:
         port: 8080
       - name: resource-inventory-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF639_ResourceInventory/main/TMF639-Resource_Inventory_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF639-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -72,7 +85,7 @@ spec:
         port: 8080
       - name: alarm-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF642_AlarmManagement/main/TMF642-Alarm_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF642-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -80,7 +93,7 @@ spec:
         port: 8080
       - name: trouble-ticket-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF621_TroubleTicket/main/TMF621-Trouble_Ticket-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF621-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -88,7 +101,7 @@ spec:
         port: 8080
       - name: agreement-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF651_Agreement/main/TMF651-Agreement_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF651-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -96,7 +109,7 @@ spec:
         port: 8080
       - name: change-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF655_ChangeManagement/main/TMF655-Change_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF655-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -104,7 +117,7 @@ spec:
         port: 8080
       - name: service-problem-management
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF656_ServiceProblemManagement/main/TMF656-Service_Problem_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF656-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi
@@ -114,25 +127,45 @@ spec:
 
   eventNotification:
     publishedEvents:
-      - name: TroubleTicketEvents
+      - name: trouble-ticket-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: /tmf-api/eventHub/v5/hub
+        hub: /tmf-api/troubleTicket/v5/hub
         resources:
           - TroubleTicketCreateEvent
           - TroubleTicketStateChangeEvent
+      - name: alarm-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /tmf-api/alarmManagement/v5/hub
+        resources:
           - AlarmCreateEvent
           - AlarmStateChangeEvent
+          - AlarmAckStateChangeEvent
+      - name: service-order-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /tmf-api/serviceOrdering/v5/hub
+        resources:
+          - ServiceOrderCreateEvent
           - ServiceOrderStateChangeEvent
+      - name: change-and-inventory-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /tmf-api/serviceInventory/v5/hub
+        resources:
           - ChangeRequestStateChangeEvent
           - ServiceAttributeValueChangeEvent
     subscribedEvents:
-      - name: ExternalObservabilityAndGitOpsEvents
+      - name: observability-and-gitops-events
         implementation: openmsp-signal-ingestor
         apiType: cloudevents
         port: 8080
-        call-back: /ingest/v1/cloudevents
+        callback: /ingest/v1/cloudevents
         resources:
           - AlarmCreateEvent
           - ResourceAttributeValueChangeEvent
@@ -146,11 +179,11 @@ spec:
         port: 9090
 
   securityFunction:
-    canvasSystemRole: PlatformAdmin
+    canvasSystemRole: OpenMSPPlatformAdmin
     exposedAPIs:
-      - name: party-role-management
+      - name: partyrole
         specification:
-          - url: https://raw.githubusercontent.com/tmforum-apis/TMF669_PartyRole/main/TMF669-Party_Role_Management-v5.0.0.oas.yaml
+          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF669-v5.0.0.oas.yaml
             version: v5.0.0
         implementation: openmsp-control-plane
         apiType: openapi

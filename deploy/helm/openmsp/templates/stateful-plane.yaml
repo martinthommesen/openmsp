@@ -1,0 +1,118 @@
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- if $isProd }}
+# =============================================================================
+# Production-HA: Isolated CloudNativePG Clusters (`pg-core` vs `pg-platform`)
+# + PgBouncer Connection Pooler (Prevents Temporal WAL storms from starving RLS
+# or SpiceDB SERIALIZABLE transactions!)
+# =============================================================================
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: openmsp-pg-core
+  namespace: {{ .Release.Namespace }}
+spec:
+  instances: {{ .Values.postgresql.cloudNativePg.coreInstances }}
+  imageName: {{ .Values.postgresql.devImage }}
+  postgresql:
+    parameters:
+      hnsw.iterative_scan: "relaxed_order"
+  storage:
+    size: {{ .Values.postgresql.cloudNativePg.storageSizeCore }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: openmsp-pg-core-pooler
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: openmsp-pg-core
+  instances: 2
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: openmsp-pg-platform
+  namespace: {{ .Release.Namespace }}
+spec:
+  instances: {{ .Values.postgresql.cloudNativePg.platformInstances }}
+  imageName: {{ .Values.postgresql.devImage }}
+  storage:
+    size: {{ .Values.postgresql.cloudNativePg.storageSizePlatform }}
+{{- else }}
+# =============================================================================
+# k3d-dev: Single Lightweight In-Cluster pgvector:pg17 Pod
+# =============================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openmsp-pg-dev
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: openmsp-pg-dev
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-pg-dev
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-pg-dev
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.postgresql.devImage }}
+          ports:
+            - containerPort: 5432
+{{- end }}
+---
+# =============================================================================
+# Active-Standby Neo4j 5.26 Community Read-Model Projectors
+# Each pod (`openmsp-neo4j-projector-0`, `-1`, ...) runs an independent single-node
+# Neo4j CE instance projected directly from Postgres `graph_snapshots` + `outbox_events`.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-neo4j-projector
+  namespace: {{ .Release.Namespace }}
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: openmsp-neo4j-projector
+  ports:
+    - name: bolt
+      port: 7687
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openmsp-neo4j-projector
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: openmsp-neo4j-projector
+  replicas: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-neo4j-projector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-neo4j-projector
+    spec:
+      containers:
+        - name: neo4j
+          image: {{ .Values.neo4j.image }}
+          ports:
+            - name: bolt
+              containerPort: 7687
+          env:
+            - name: NEO4J_server_memory_heap_initial__size
+              value: {{ .Values.neo4j.memory.heapInitial | quote }}
+            - name: NEO4J_server_memory_heap_max__size
+              value: {{ .Values.neo4j.memory.heapMax | quote }}
+            - name: NEO4J_server_memory_pagecache_size
+              value: {{ .Values.neo4j.memory.pagecache | quote }}

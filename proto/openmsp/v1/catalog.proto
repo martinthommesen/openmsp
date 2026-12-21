@@ -2,16 +2,39 @@ syntax = "proto3";
 
 package openmsp.v1;
 
-import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
+import "openmsp/v1/operations.proto";
 
-// CatalogService manages 2-layer versioned effect/Schema Blueprints, GitOps
-// reconciliation, and conversational client intake (maps to TMF633 / TMF641).
+// CatalogService manages key-bound 2-layer `effect/Schema` + CEL Blueprints,
+// TMF651 SLA Policies, Maintenance Windows, 1024d `bge-m3` Knowledge RAG, and
+// conversational intake (maps to TMF633 / TMF651).
 service CatalogService {
   rpc ApplyBlueprint(ApplyBlueprintRequest) returns (ApplyBlueprintResponse);
+  rpc GetBlueprint(GetBlueprintRequest) returns (GetBlueprintResponse);
+  rpc ListBlueprints(ListBlueprintsRequest) returns (ListBlueprintsResponse);
+  rpc ApplyTenantBlueprintOverride(ApplyTenantBlueprintOverrideRequest) returns (ApplyTenantBlueprintOverrideResponse);
+  rpc DeleteTenantBlueprintOverride(DeleteTenantBlueprintOverrideRequest) returns (DeleteTenantBlueprintOverrideResponse);
   rpc ResolveEffectiveCatalog(ResolveEffectiveCatalogRequest) returns (ResolveEffectiveCatalogResponse);
+  rpc UpsertSlaPolicy(UpsertSlaPolicyRequest) returns (UpsertSlaPolicyResponse);
+  rpc UpsertMaintenanceWindow(UpsertMaintenanceWindowRequest) returns (UpsertMaintenanceWindowResponse);
+  rpc SearchKnowledgeEntries(SearchKnowledgeEntriesRequest) returns (SearchKnowledgeEntriesResponse);
   rpc RouteConversationalIntent(RouteConversationalIntentRequest) returns (RouteConversationalIntentResponse);
+}
+
+enum BlueprintKind {
+  BLUEPRINT_KIND_UNSPECIFIED = 0;
+  BLUEPRINT_KIND_CATALOG_SPEC = 1;
+  BLUEPRINT_KIND_WORK_ITEM_EXTENSION = 2;
+  BLUEPRINT_KIND_GRAPH_NODE_CLASS = 3;
+  BLUEPRINT_KIND_RUNBOOK_WORKFLOW = 4;
+}
+
+enum BlueprintStatus {
+  BLUEPRINT_STATUS_UNSPECIFIED = 0;
+  BLUEPRINT_STATUS_DRAFT = 1;
+  BLUEPRINT_STATUS_PUBLISHED = 2;
+  BLUEPRINT_STATUS_DEPRECATED = 3;
 }
 
 message Blueprint {
@@ -19,30 +42,38 @@ message Blueprint {
   string provider_id = 2;
   string owner_tenant_id = 3;
   string key = 4;
-  int32 version = 5;
-  string kind = 6; // "catalog_spec" | "work_item_extension" | "graph_node_class" | "runbook_workflow"
-  string title = 7;
-  string description = 8;
-  google.protobuf.Struct json_schema = 9;
-  google.protobuf.Struct ui_form_layout = 10;
-  string fulfillment_workflow_name = 11;
-  AutonomyTier max_autonomy_tier = 12;
-  string gitops_source_ref = 13;
-  google.protobuf.Timestamp created_at = 14;
+  int32 major_version = 5;
+  int32 minor_version = 6;
+  BlueprintKind kind = 7;
+  BlueprintStatus status = 8;
+  string title = 9;
+  string description = 10;
+  string json_schema = 11;
+  string ui_form_layout_json = 12;
+  string cel_expressions_json = 13;
+  string fulfillment_workflow_name = 14;
+  AutonomyTier max_autonomy_tier = 15;
+  string gitops_source_ref = 16;
+  google.protobuf.Timestamp created_at = 17;
 }
 
 message ApplyBlueprintRequest {
-  string provider_id = 1;
-  string owner_tenant_id = 2;
-  string key = 3;
-  string kind = 4;
-  string title = 5;
-  string description = 6;
-  google.protobuf.Struct json_schema = 7;
-  google.protobuf.Struct ui_form_layout = 8;
-  string fulfillment_workflow_name = 9;
-  AutonomyTier max_autonomy_tier = 10;
-  string gitops_source_ref = 11;
+  string idempotency_key = 1;
+  string provider_id = 2;
+  string owner_tenant_id = 3;
+  string key = 4;
+  int32 major_version = 5;
+  int32 minor_version = 6;
+  BlueprintKind kind = 7;
+  BlueprintStatus status = 8;
+  string title = 9;
+  string description = 10;
+  string json_schema = 11;
+  string ui_form_layout_json = 12;
+  string cel_expressions_json = 13;
+  string fulfillment_workflow_name = 14;
+  AutonomyTier max_autonomy_tier = 15;
+  string gitops_source_ref = 16;
 }
 
 message ApplyBlueprintResponse {
@@ -50,13 +81,105 @@ message ApplyBlueprintResponse {
   AuditSeal audit_seal = 2;
 }
 
+message GetBlueprintRequest {
+  string blueprint_id = 1;
+}
+
+message GetBlueprintResponse {
+  Blueprint blueprint = 1;
+}
+
+message ListBlueprintsRequest {
+  string provider_id = 1;
+  string tenant_id = 2;
+  BlueprintKind kind = 3;
+}
+
+message ListBlueprintsResponse {
+  repeated Blueprint blueprints = 1;
+}
+
+message ApplyTenantBlueprintOverrideRequest {
+  string tenant_id = 1;
+  string blueprint_key = 2;
+  int32 compatible_major_version = 3;
+  string schema_subtype_patch_json = 4;
+  string cel_guard_extensions_json = 5;
+  optional AutonomyTier autonomy_cap = 6;
+}
+
+message ApplyTenantBlueprintOverrideResponse {
+  string override_id = 1;
+  int32 override_version = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message DeleteTenantBlueprintOverrideRequest {
+  string tenant_id = 1;
+  string blueprint_key = 2;
+  int32 compatible_major_version = 3;
+}
+
+message DeleteTenantBlueprintOverrideResponse {
+  AuditSeal audit_seal = 1;
+}
+
 message ResolveEffectiveCatalogRequest {
   string tenant_id = 1;
+  ReadConsistency consistency = 2;
 }
 
 message ResolveEffectiveCatalogResponse {
   repeated Blueprint effective_catalog_specs = 1;
   ConsistencyMetadata consistency = 2;
+}
+
+message UpsertSlaPolicyRequest {
+  string tenant_id = 1;
+  string name = 2;
+  string tier_code = 3;
+  string calendar_id = 4;
+  string target_matrix_json = 5;
+  repeated string pause_on_states = 6;
+}
+
+message UpsertSlaPolicyResponse {
+  string sla_policy_id = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message UpsertMaintenanceWindowRequest {
+  string tenant_id = 1;
+  string title = 2;
+  string window_kind = 3; // "maintenance_suppress_alarms" | "change_freeze"
+  repeated string affected_sid_uris = 4;
+  google.protobuf.Timestamp starts_at = 5;
+  google.protobuf.Timestamp ends_at = 6;
+  string ical_rrule = 7;
+}
+
+message UpsertMaintenanceWindowResponse {
+  string maintenance_window_id = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message KnowledgeEntrySummary {
+  string id = 1;
+  string entry_kind = 2;
+  VisibilityTier visibility = 3;
+  string title = 4;
+  string snippet_md = 5;
+  double similarity_score = 6;
+}
+
+message SearchKnowledgeEntriesRequest {
+  string tenant_id = 1;
+  string query_text = 2;
+  int32 top_k = 3;
+}
+
+message SearchKnowledgeEntriesResponse {
+  repeated KnowledgeEntrySummary results = 1;
 }
 
 message RouteConversationalIntentRequest {
@@ -66,8 +189,8 @@ message RouteConversationalIntentRequest {
 
 message RouteConversationalIntentResponse {
   string recommended_blueprint_id = 1;
-  string recommended_work_item_kind = 2;
-  google.protobuf.Struct prefilled_fields = 3;
-  repeated string cited_knowledge_entry_ids = 4;
+  WorkItemKind recommended_work_item_kind = 2;
+  string prefilled_fields_json = 3;
+  repeated KnowledgeEntrySummary cited_knowledge = 4;
   string assistant_reply_md = 5;
 }

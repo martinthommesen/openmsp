@@ -1,0 +1,102 @@
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- $replicas := ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: openmsp-control-plane
+    app.kubernetes.io/part-of: openmsp
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-control-plane
+    spec:
+      containers:
+        - name: control-plane
+          image: "{{ .Values.controlPlane.image.repository }}:{{ .Values.controlPlane.image.tag }}"
+          ports:
+            - name: http-rpc
+              containerPort: 8080
+            - name: edge-mtls
+              containerPort: {{ .Values.controlPlane.edgeGateway.port }}
+            - name: metrics
+              containerPort: 9090
+          env:
+            - name: OPENMSP_PROFILE
+              value: {{ .Values.global.profile | quote }}
+            - name: OPENMSP_IAM_MODE
+              value: {{ .Values.global.iam.mode | quote }}
+            - name: OPENMSP_PG_ROLE
+              value: "openmsp_app" # Strictly NOSUPERUSER NOBYPASSRLS
+            - name: OPENMSP_NEO4J_PROJECTOR_COUNT
+              value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | quote }}
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-control-plane
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-control-plane
+  ports:
+    - name: http-rpc
+      port: 8080
+      targetPort: http-rpc
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+# Service aliases required by TMF ODA Canvas v1beta4 Component (`eventNotification`)
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-event-hub
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-control-plane
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http-rpc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-signal-ingestor
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-control-plane
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http-rpc
+---
+# Zero-Trust SPIFFE mTLS EdgeGateway (Temporal :7233 is NEVER exposed to Edge Workers!)
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-edge-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: {{ ternary "ClusterIP" "NodePort" $isProd }}
+  selector:
+    app.kubernetes.io/name: openmsp-control-plane
+  ports:
+    - name: edge-mtls
+      port: {{ .Values.controlPlane.edgeGateway.port }}
+      targetPort: edge-mtls
+      {{- if not $isProd }}
+      nodePort: {{ .Values.controlPlane.edgeGateway.k3dNodePort }}
+      {{- end }}

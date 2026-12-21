@@ -2,88 +2,72 @@ syntax = "proto3";
 
 package openmsp.v1;
 
-import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 
-// TopologyService governs temporal SID assertions in Postgres and executes
-// tenant-guarded openCypher traversals against Neo4j (maps to TMF638 / TMF639).
+// TopologyService governs canonical entity aliases, ranked multi-connector SID
+// assertions, and tenant-guarded Active-Standby Neo4j traversals including
+// anonymized shared-MSP blast-radius rollups (maps to TMF638 / TMF639).
 service TopologyService {
+  rpc UpsertEntityAliases(UpsertEntityAliasesRequest) returns (UpsertEntityAliasesResponse);
   rpc IngestAssertions(IngestAssertionsRequest) returns (IngestAssertionsResponse);
+  rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
   rpc GetBlastRadius(GetBlastRadiusRequest) returns (GetBlastRadiusResponse);
   rpc CorrelateRecentChanges(CorrelateRecentChangesRequest) returns (CorrelateRecentChangesResponse);
   rpc GetServiceSubgraph(GetServiceSubgraphRequest) returns (GetServiceSubgraphResponse);
 }
 
+enum AssertionKind {
+  ASSERTION_KIND_UNSPECIFIED = 0;
+  ASSERTION_KIND_NODE_UPSERT = 1;
+  ASSERTION_KIND_NODE_RETIRE = 2;
+  ASSERTION_KIND_EDGE_UPSERT = 3;
+  ASSERTION_KIND_EDGE_RETIRE = 4;
+}
+
+message EntityAliasInput {
+  string alias_uri = 1;
+  string canonical_sid_uri = 2;
+  string source_connector = 3;
+}
+
+message UpsertEntityAliasesRequest {
+  string tenant_id = 1;
+  repeated EntityAliasInput aliases = 2;
+}
+
+message UpsertEntityAliasesResponse {
+  int32 upserted_count = 1;
+}
+
 message GraphAssertionInput {
-  string assertion_kind = 1; // "node_upsert" | "node_retire" | "edge_upsert" | "edge_retire"
+  AssertionKind assertion_kind = 1;
   SidEntityLayer subject_layer = 2;
   string subject_uri = 3;
   string subject_subtype = 4;
   string predicate = 5;
-  SidEntityLayer object_layer = 6;
-  string object_uri = 7;
-  google.protobuf.Struct attributes = 8;
-  string source_connector = 9;
-  double confidence = 10;
-  int32 ttl_seconds = 11;
-  google.protobuf.Timestamp valid_from = 12;
+  string object_tenant_id = 6; // Enables explicit Provider Root RFS -> Client CFS edges
+  SidEntityLayer object_layer = 7;
+  string object_uri = 8;
+  string attributes_json = 9;
+  string source_connector = 10;
+  int32 source_priority = 11; // IaC=100, GitOps=80, Cloud/K8s=70, Telemetry=40
+  double confidence = 12;
+  int32 ttl_seconds = 13;
+  google.protobuf.Timestamp valid_from = 14;
 }
 
 message IngestAssertionsRequest {
-  string tenant_id = 1;
-  string connector_binding_id = 2;
-  repeated GraphAssertionInput assertions = 3;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string connector_binding_id = 3;
+  repeated GraphAssertionInput assertions = 4;
 }
 
 message IngestAssertionsResponse {
   int32 accepted_count = 1;
   int64 latest_outbox_sync_seq = 2;
-}
-
-message ImpactedCustomerService {
-  string cfs_uri = 1;
-  string cfs_name = 2;
-  string environment = 3;
-  string business_criticality = 4;
-  string sla_tier = 5;
-  bool vip_subscriber = 6;
-  int32 min_hop_distance = 7;
-}
-
-message GetBlastRadiusRequest {
-  string tenant_id = 1;
-  repeated string target_sid_uris = 2;
-}
-
-message GetBlastRadiusResponse {
-  repeated ImpactedCustomerService impacted_services = 1;
-  repeated SidGraphNode subgraph_nodes = 2;
-  repeated SidGraphEdge subgraph_edges = 3;
-  ConsistencyMetadata consistency = 4;
-}
-
-message CorrelatedChangeEvent {
-  string change_uri = 1;
-  string change_kind = 2; // "ArgoCDSync" | "GitPullRequestMerge" | "OpenTofuApply"
-  string commit_or_run_id = 3;
-  string repo_url = 4;
-  string rollback_target = 5;
-  string modified_node_uri = 6;
-  int32 dependency_hops_from_origin = 7;
-  string author_identity_uri = 8;
-  google.protobuf.Timestamp occurred_at = 9;
-}
-
-message CorrelateRecentChangesRequest {
-  string tenant_id = 1;
-  string origin_sid_uri = 2;
-  int32 lookback_seconds = 3;
-  int32 max_hops = 4;
-}
-
-message CorrelateRecentChangesResponse {
-  repeated CorrelatedChangeEvent changes = 1;
 }
 
 message SidGraphNode {
@@ -92,21 +76,112 @@ message SidGraphNode {
   SidEntityLayer sid_layer = 3;
   string subtype = 4;
   string display_name = 5;
-  google.protobuf.Struct properties = 6;
+  string properties_json = 6;
   bool is_stale = 7;
 }
 
 message SidGraphEdge {
-  string source_uri = 1;
-  string predicate = 2;
-  string target_uri = 3;
-  string source_connector = 4;
+  string subject_tenant_id = 1;
+  string source_uri = 2;
+  string predicate = 3;
+  string object_tenant_id = 4;
+  string target_uri = 5;
+  string highest_source_connector = 6;
+}
+
+message GetNodeRequest {
+  string tenant_id = 1;
+  string sid_uri = 2;
+  ReadConsistency consistency = 3;
+}
+
+message GetNodeResponse {
+  SidGraphNode node = 1;
+  ConsistencyMetadata consistency = 2;
+}
+
+message ListNodesRequest {
+  string tenant_id = 1;
+  SidEntityLayer sid_layer = 2;
+  string subtype = 3;
+  int32 offset = 4;
+  int32 limit = 5;
+  ReadConsistency consistency = 6;
+}
+
+message ListNodesResponse {
+  repeated SidGraphNode nodes = 1;
+  int64 total_count = 2;
+  ConsistencyMetadata consistency = 3;
+}
+
+message ImpactedCustomerService {
+  string tenant_id = 1;
+  string cfs_uri = 2;
+  string cfs_name = 3;
+  string environment = 4;
+  string business_criticality = 5;
+  string sla_tier = 6;
+  bool vip_subscriber = 7;
+  int32 min_hop_distance = 8;
+  bool has_stale_topology_hop = 9;
+}
+
+// Prevents fail-open on shared MSP clusters without leaking sibling client names!
+message AnonymizedBlastRadiusSummary {
+  int32 redacted_tenant_count = 1;
+  int32 redacted_total_cfs_count = 2;
+  int32 redacted_production_cfs_count = 3;
+  int32 redacted_platinum_gold_cfs_count = 4;
+  int32 redacted_vip_cfs_count = 5;
+  int32 unresolved_target_count = 6;
+}
+
+message GetBlastRadiusRequest {
+  string target_tenant_id = 1;
+  repeated string target_sid_uris = 2;
+  ReadConsistency consistency = 3;
+}
+
+message GetBlastRadiusResponse {
+  repeated ImpactedCustomerService authorized_impacted_services = 1;
+  AnonymizedBlastRadiusSummary redacted_summary = 2;
+  repeated SidGraphNode subgraph_nodes = 3;
+  repeated SidGraphEdge subgraph_edges = 4;
+  ConsistencyMetadata consistency = 5;
+}
+
+message CorrelatedChangeEvent {
+  string change_tenant_id = 1;
+  string change_uri = 2;
+  string change_kind = 3;
+  string commit_or_run_id = 4;
+  string repo_url = 5;
+  string rollback_target = 6;
+  string modified_node_uri = 7;
+  bool modified_node_is_stale = 8;
+  int32 dependency_hops_from_origin = 9;
+  string author_identity_uri = 10;
+  google.protobuf.Timestamp occurred_at = 11;
+}
+
+message CorrelateRecentChangesRequest {
+  string tenant_id = 1;
+  string origin_sid_uri = 2;
+  int32 lookback_seconds = 3;
+  int32 max_hops = 4;
+  ReadConsistency consistency = 5;
+}
+
+message CorrelateRecentChangesResponse {
+  repeated CorrelatedChangeEvent changes = 1;
 }
 
 message GetServiceSubgraphRequest {
   string tenant_id = 1;
   string root_sid_uri = 2;
   int32 max_depth = 3;
+  ReadConsistency consistency = 4;
 }
 
 message GetServiceSubgraphResponse {

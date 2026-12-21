@@ -1,0 +1,151 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+import "openmsp/v1/topology.proto";
+
+// EdgeGatewayService is the ONLY endpoint exposed to untrusted client-VPC
+// Edge Workers over SPIFFE X.509 mTLS (Temporal :7233 is NEVER exposed!).
+// Enforces single-(tenant_id, edge_zone) queue isolation, direct assertion
+// streaming past Temporal's 2MB payload limit, and target precondition hashes.
+service EdgeGatewayService {
+  rpc RegisterConnectorBinding(RegisterConnectorBindingRequest) returns (RegisterConnectorBindingResponse);
+  rpc ListConnectorBindings(ListConnectorBindingsRequest) returns (ListConnectorBindingsResponse);
+  rpc PollEdgeTasks(PollEdgeTasksRequest) returns (PollEdgeTasksResponse);
+  rpc CompleteEdgeTask(CompleteEdgeTaskRequest) returns (CompleteEdgeTaskResponse);
+  rpc StreamEdgeAssertions(stream StreamEdgeAssertionsRequest) returns (StreamEdgeAssertionsResponse);
+}
+
+// EventHubService implements stateful TMF Open API v5 `/hub` webhook listener
+// registration across all exposed TMF APIs.
+service EventHubService {
+  rpc RegisterHubSubscription(RegisterHubSubscriptionRequest) returns (RegisterHubSubscriptionResponse);
+  rpc UnregisterHubSubscription(UnregisterHubSubscriptionRequest) returns (UnregisterHubSubscriptionResponse);
+  rpc ListHubSubscriptions(ListHubSubscriptionsRequest) returns (ListHubSubscriptionsResponse);
+}
+
+message ConnectorBinding {
+  string id = 1;
+  string tenant_id = 2;
+  string connector_type = 3;
+  string name = 4;
+  string execution_plane = 5; // "cloud_shared" | "private_edge"
+  string edge_zone = 6;
+  string secret_ref_uri = 7;
+  string config_payload_json = 8;
+  bool enabled = 9;
+  int64 version = 10;
+}
+
+message RegisterConnectorBindingRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string connector_type = 3;
+  string name = 4;
+  string execution_plane = 5;
+  string edge_zone = 6;
+  string secret_ref_uri = 7;
+  string config_payload_json = 8;
+}
+
+message RegisterConnectorBindingResponse {
+  ConnectorBinding binding = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListConnectorBindingsRequest {
+  string tenant_id = 1;
+}
+
+message ListConnectorBindingsResponse {
+  repeated ConnectorBinding bindings = 1;
+}
+
+message EdgeTaskEnvelope {
+  bytes task_token = 1;
+  string idempotency_key = 2;
+  string connector_binding_id = 3;
+  string mcp_tool_name = 4;
+  string secret_ref_uri = 5; // `edge-secret://<handle>` resolved locally inside client VPC
+  string tool_input_json = 6;
+  string expected_target_precondition_revision = 7;
+  google.protobuf.Timestamp expire_execution_at = 8;
+}
+
+message PollEdgeTasksRequest {
+  string worker_instance_id = 1;
+  int32 max_tasks = 2;
+}
+
+message PollEdgeTasksResponse {
+  repeated EdgeTaskEnvelope tasks = 1;
+}
+
+enum EdgeTaskResultStatus {
+  EDGE_TASK_RESULT_STATUS_UNSPECIFIED = 0;
+  EDGE_TASK_RESULT_STATUS_SUCCEEDED = 1;
+  EDGE_TASK_RESULT_STATUS_PRECONDITION_FAILED_STALE = 2;
+  EDGE_TASK_RESULT_STATUS_RETRYABLE_ERROR = 3;
+  EDGE_TASK_RESULT_STATUS_NON_RETRYABLE_ERROR = 4;
+}
+
+message CompleteEdgeTaskRequest {
+  bytes task_token = 1;
+  EdgeTaskResultStatus status = 2;
+  string output_summary_json = 3;
+  string error_message = 4;
+}
+
+message CompleteEdgeTaskResponse {}
+
+message StreamEdgeAssertionsRequest {
+  string connector_binding_id = 1;
+  repeated GraphAssertionInput assertions = 2;
+}
+
+message StreamEdgeAssertionsResponse {
+  int32 total_accepted = 1;
+  int64 latest_outbox_sync_seq = 2;
+}
+
+message HubSubscription {
+  string id = 1;
+  string tenant_id = 2;
+  string tmf_api_code = 3;
+  string callback_url = 4;
+  string query_filter = 5;
+  bool active = 6;
+}
+
+message RegisterHubSubscriptionRequest {
+  string tenant_id = 1;
+  string tmf_api_code = 2;
+  string callback_url = 3;
+  string query_filter = 4;
+  string hmac_secret_ref_uri = 5;
+}
+
+message RegisterHubSubscriptionResponse {
+  HubSubscription subscription = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message UnregisterHubSubscriptionRequest {
+  string tenant_id = 1;
+  string subscription_id = 2;
+}
+
+message UnregisterHubSubscriptionResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message ListHubSubscriptionsRequest {
+  string tenant_id = 1;
+  string tmf_api_code = 2;
+}
+
+message ListHubSubscriptionsResponse {
+  repeated HubSubscription subscriptions = 1;
+}

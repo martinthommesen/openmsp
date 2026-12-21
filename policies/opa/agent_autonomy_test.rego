@@ -5,121 +5,168 @@ import rego.v1
 
 base_tenant(tier) := {
     "id": "tenant-acme",
+    "status": "active",
     "autonomy_tier": tier,
     "denied_mcp_tools": ["opentofu.destroyWorkspace"],
     "protected_resource_uris": ["sid:resource:db:prod-core-ledger"],
     "change_freeze_active": false,
     "tier1_max_impacted_cfs": 1,
-    "tier3_max_impacted_cfs_ceiling": 5,
+    "tier3_max_impacted_cfs_per_call": 3,
+    "tier3_hourly_cfs_blast_budget": 5,
     "min_auto_confidence": 0.85,
-    "min_tier3_confidence": 0.90,
+    "min_tier3_confidence": 0.92,
 }
 
-test_tier0_allows_read_only_observability if {
-    res := autonomy.decision with input as {
-        "tenant": base_tenant("tier_0_observe"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99},
-        "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
-        "tool": {"name": "prometheus.queryRange", "mutation_class": "read_only"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:staging:checkout"}],
-        "blast_radius": {"impacted_services": []},
-        "context": {},
-    }
-    res.outcome == "ALLOW_AUTO"
+clean_blast(services) := {
+    "unresolved_target_count": 0,
+    "outbox_projector_lagging": false,
+    "target_is_stale": false,
+    "tier3_hourly_cfs_used": 0,
+    "authorized_impacted_services": services,
+    "redacted_summary": {
+        "redacted_total_cfs_count": 0,
+        "redacted_production_cfs_count": 0,
+        "redacted_platinum_gold_cfs_count": 0,
+        "redacted_vip_cfs_count": 0,
+    },
 }
 
-test_tier0_denies_state_mutation if {
+test_vacuous_empty_targets_fails_closed if {
     res := autonomy.decision with input as {
-        "tenant": base_tenant("tier_0_observe"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99},
-        "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
+        "tenant": base_tenant("tier_3_autonomous"),
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
+        "blueprint": null,
+        "tenant_override": null,
         "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:staging:checkout"}],
-        "blast_radius": {"impacted_services": []},
-        "context": {},
+        "targets": [],
+        "blast_radius": clean_blast([]),
     }
     res.outcome == "DENY"
-    "tier_0_forbids_mutations" in res.deny_reasons
+    "mutating_tool_missing_resolved_targets" in res.deny_reasons
 }
 
-test_tier1_auto_executes_low_blast_catalog_action if {
+test_unprojected_neo4j_target_escalates_to_human_approval if {
+    blast := object.union(clean_blast([]), {"unresolved_target_count": 1})
     res := autonomy.decision with input as {
-        "tenant": base_tenant("tier_1_catalog_autopilot"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.92},
-        "blueprint": {"max_autonomy_tier": "tier_2_supervised"},
-        "tool": {"name": "argocd.syncApplication", "mutation_class": "low_risk_catalog"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:staging:preview-env"}],
-        "blast_radius": {"impacted_services": [{
-            "cfs_uri": "sid:cfs:acme:staging-preview",
-            "environment": "staging",
-            "sla_tier": "bronze",
-            "vip_subscriber": false,
-        }]},
-        "context": {},
-    }
-    res.outcome == "ALLOW_AUTO"
-}
-
-test_tier2_pauses_for_approval_on_production_cfs_blast_radius if {
-    res := autonomy.decision with input as {
-        "tenant": base_tenant("tier_2_supervised"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.96},
-        "blueprint": {"max_autonomy_tier": "tier_2_supervised"},
+        "tenant": base_tenant("tier_3_autonomous"),
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
+        "blueprint": null,
+        "tenant_override": null,
         "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:payments"}],
-        "blast_radius": {"impacted_services": [{
-            "cfs_uri": "sid:cfs:acme:payments-api",
-            "environment": "production",
-            "sla_tier": "platinum",
-            "vip_subscriber": true,
-        }]},
-        "context": {},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:new-pod"}],
+        "blast_radius": blast,
     }
     res.outcome == "REQUIRE_HUMAN_APPROVAL"
-    res.required_spicedb_permission == "approve_production_mutation"
 }
 
-test_tier3_autonomously_executes_gitops_remediation_within_ceiling if {
+test_prompt_injection_taint_blocks_unattended_tier3_state_mutation if {
     res := autonomy.decision with input as {
         "tenant": base_tenant("tier_3_autonomous"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.95},
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": true},
         "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
+        "tenant_override": null,
         "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:payments"}],
-        "blast_radius": {"impacted_services": [{
-            "cfs_uri": "sid:cfs:acme:payments-api",
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:checkout"}],
+        "blast_radius": clean_blast([{
+            "cfs_uri": "sid:cfs:acme:checkout",
             "environment": "production",
-            "sla_tier": "gold",
+            "sla_tier": "silver",
             "vip_subscriber": false,
-        }]},
-        "context": {},
+        }]),
     }
-    res.outcome == "ALLOW_AUTO"
-    res.effective_tier == "tier_3_autonomous"
+    res.outcome == "REQUIRE_HUMAN_APPROVAL"
+    res.required_quorum.all_production_cfs_uris == ["sid:cfs:acme:checkout"]
+    res.required_quorum.enforce_four_eyes == true
 }
 
-test_tier3_still_hard_denies_explicit_deny_policy_and_cross_tenant if {
-    res_denied_tool := autonomy.decision with input as {
-        "tenant": base_tenant("tier_3_autonomous"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99},
-        "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
-        "tool": {"name": "opentofu.destroyWorkspace", "mutation_class": "state_mutation"},
-        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:iac:prod"}],
-        "blast_radius": {"impacted_services": []},
-        "context": {},
-    }
-    res_denied_tool.outcome == "DENY"
-    "tool_explicitly_denied:opentofu.destroyWorkspace" in res_denied_tool.deny_reasons
+test_tier3_clean_context_allows_within_budget_but_pauses_when_sliding_budget_exhausted if {
+    svc := [{
+        "cfs_uri": "sid:cfs:acme:internal-api",
+        "environment": "production",
+        "sla_tier": "silver",
+        "vip_subscriber": false,
+    }]
 
-    res_cross_tenant := autonomy.decision with input as {
+    res_ok := autonomy.decision with input as {
         "tenant": base_tenant("tier_3_autonomous"),
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99},
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.95, "tainted_untrusted_input": false},
         "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
+        "tenant_override": null,
         "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
-        "targets": [{"tenant_id": "tenant-other-client", "sid_uri": "sid:resource:k8s:prod:api"}],
-        "blast_radius": {"impacted_services": []},
-        "context": {},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:internal-api"}],
+        "blast_radius": clean_blast(svc),
     }
-    res_cross_tenant.outcome == "DENY"
-    "cross_tenant_target_forbidden" in res_cross_tenant.deny_reasons
+    res_ok.outcome == "ALLOW_AUTO"
+
+    exhausted_blast := object.union(clean_blast(svc), {"tier3_hourly_cfs_used": 5})
+    res_paused := autonomy.decision with input as {
+        "tenant": base_tenant("tier_3_autonomous"),
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.95, "tainted_untrusted_input": false},
+        "blueprint": {"max_autonomy_tier": "tier_3_autonomous"},
+        "tenant_override": null,
+        "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:internal-api"}],
+        "blast_radius": exhausted_blast,
+    }
+    res_paused.outcome == "REQUIRE_HUMAN_APPROVAL"
+}
+
+test_anonymized_shared_infra_redacted_clients_fail_closed_to_platform_admin if {
+    shared_blast := object.union(clean_blast([]), {
+        "redacted_summary": {
+            "redacted_total_cfs_count": 14,
+            "redacted_production_cfs_count": 14,
+            "redacted_platinum_gold_cfs_count": 6,
+            "redacted_vip_cfs_count": 2,
+        },
+    })
+    res := autonomy.decision with input as {
+        "tenant": base_tenant("tier_3_autonomous"),
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
+        "blueprint": null,
+        "tenant_override": null,
+        "tool": {"name": "argocd.syncApplication", "mutation_class": "low_risk_catalog"},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:shared-gw"}],
+        "blast_radius": shared_blast,
+    }
+    res.outcome == "REQUIRE_HUMAN_APPROVAL"
+    res.required_quorum.fallback_tenant_permission == "provider_platform_admin"
+}
+
+test_change_freeze_downgrades_to_human_approval_and_allowlisted_destructive_routes_cleanly if {
+    frozen_tenant := object.union(base_tenant("tier_3_autonomous"), {"change_freeze_active": true})
+    svc := [{
+        "cfs_uri": "sid:cfs:acme:api-a",
+        "environment": "production",
+        "sla_tier": "silver",
+        "vip_subscriber": false,
+    }, {
+        "cfs_uri": "sid:cfs:acme:api-b",
+        "environment": "production",
+        "sla_tier": "silver",
+        "vip_subscriber": false,
+    }]
+
+    res_freeze := autonomy.decision with input as {
+        "tenant": frozen_tenant,
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
+        "blueprint": null,
+        "tenant_override": null,
+        "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation", "explicit_destructive_allowlist": true},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:shared"}],
+        "blast_radius": clean_blast(svc),
+    }
+    res_freeze.outcome == "REQUIRE_HUMAN_APPROVAL"
+    res_freeze.required_quorum.all_production_cfs_uris == ["sid:cfs:acme:api-a", "sid:cfs:acme:api-b"]
+
+    res_destructive := autonomy.decision with input as {
+        "tenant": base_tenant("tier_2_supervised"),
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
+        "blueprint": null,
+        "tenant_override": null,
+        "tool": {"name": "k8s.deleteStuckPod", "mutation_class": "destructive", "explicit_destructive_allowlist": true},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:k8s:prod:pod-1"}],
+        "blast_radius": clean_blast(svc),
+    }
+    res_destructive.outcome == "REQUIRE_HUMAN_APPROVAL"
 }

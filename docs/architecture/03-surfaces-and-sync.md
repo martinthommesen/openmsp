@@ -1,57 +1,38 @@
-# User & Developer Surfaces and Local-First Sync Architecture
+# Surfaces, Role-Split Local-First Sync & Laptop Data Security
 
-OpenMSP replaces ServiceNow's slow, form-heavy browser views with **three coordinated surfaces** built on a single ConnectRPC contract, SpiceDB authorization boundary, and local-first sync protocol.
-
----
-
-## 1. The Three Coordinated v1 Surfaces
-
-| Surface | Target Persona | Tech Stack | Core Capabilities |
-| :--- | :--- | :--- | :--- |
-| **1. Operator Command Console** | MSP Technicians, SREs, Incident Commanders, Platform Admins | **Full TanStack** (`TanStack Start/Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) + **Effect** | Cross-tenant unified triage queue, `<16ms` keyboard navigation & `Cmd+K` palette, interactive Neo4j `CFS -> RFS -> Resource` blast-radius canvas, live Temporal AI agent flight-recorder, 1-click Tier-2 approval inbox, Blueprint & OPA Studio, audited JIT break-glass elevation. |
-| **2. White-Label Client Portal** | Client Org Engineers, Approvers, Business Stakeholders, Employees | **Full TanStack** + **Effect** (shared UI primitives, per-tenant branding & custom domain routing) | Live `CustomerFacingService (CFS)` & `TMF651` SLA health status, conversational AI intent intake routing directly into `effect/Schema`-validated `TMF633/641` Service Orders or `TMF621` Trouble Tickets, and client-side Tier-2 change/remediation approvals. |
-| **3. `openmsp` CLI & GitOps Engine** | SREs, Platform Engineers, CI/CD Pipelines | **Go** (`cobra`, ConnectRPC client, `k3d`/Helm bootstrapper) | `openmsp dev up` (local k3d + ODA Canvas bootstrap), `openmsp apply` (declarative GitOps sync for Blueprints, Catalog Specs, SLAs, and OPA policies), `openmsp triage` / `openmsp trace` (terminal incident & Temporal agent stream), `openmsp break-glass`. |
+OpenMSP delivers **three coordinated surfaces** while preventing intra-tenant requester data leaks, `BIGSERIAL` MVCC skipped-commit anomalies, and offline laptop `IndexedDB` exposure.
 
 ---
 
-## 2. Sub-50ms Local-First Sync with SpiceDB Consistency
+## 1. Role-Split Sync Architecture (Operators vs. Client Requesters)
 
-Raw Postgres-to-browser logical replication tools bypass relationship-based access control (Zanzibar), which is unacceptable in a multi-tenant MSP platform where permissions depend on dynamic SpiceDB tuples and time-bounded JIT caveats.
+Inside a client organization, an end-user `client_requester` must **only** see tickets they requested, watch, or manage—never sibling employees' HR/security tickets or `msp_internal` diagnostics.
 
-OpenMSP achieves **Linear-speed local-first UX** *and* **strict Zanzibar enforcement** via **Go-Mediated Outbox Delta Streaming into `TanStack DB`**:
+OpenMSP splits browser data delivery cleanly by role:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Browser as Browser (Effect Fiber + TanStack DB + IndexedDB)
-    participant Go as Go SyncService (ConnectRPC)
-    participant Spice as SpiceDB (LookupResources @ ZedToken)
-    participant PG as Postgres (outbox_events sync_seq)
-
-    Browser->>Go: StreamDeltas(last_sync_seq=104820, last_zed_token="GgMK...")
-    Go->>Spice: Resolve accessible (tenant_ids, work_item scopes) at latest ZedToken
-    Spice-->>Go: Authorized Scope Set + fresh ZedToken
-    alt Permissions Revoked / JIT Caveat Expired Since last_zed_token
-        Go-->>Browser: DeltaEvent(kind=TOMBSTONE_SCOPE, revoked_tenant_id="acme")
-        Browser->>Browser: Atomic eviction from TanStack DB & IndexedDB
-    end
-    Go->>PG: Stream outbox_events WHERE sync_seq > 104820 AND tenant_id = ANY($authorized)
-    PG-->>Go: Ordered entity mutations + agent trace frames
-    Go-->>Browser: Server-Stream DeltaBatch(sync_seq, zed_token, upserts, deletes)
-    Browser->>Browser: Apply differential updates to TanStack DB collections (<2ms reactive UI)
-```
-
-### Key Properties of the Sync Architecture
-1. **Differential Dataflow in the Browser (`TanStack DB`)**: Active collections (`work_items`, `alarms`, `cfs_health`, `pending_approvals`, `tenants`, `blueprints`) live in reactive `TanStack DB` collections backed by IndexedDB persistence. Cross-collection joins, multi-column sorting, and faceted search across 50,000+ cross-client tickets execute locally in `<5ms` via `TanStack Table` + `TanStack Virtual`.
-2. **Optimistic Mutations with `Effect` Rollback**: Keyboard shortcuts (`A` assign, `S` state change, `P` priority, `Space` preview blast radius, `Cmd+Enter` approve Tier-2 runbook) apply instant optimistic writes to `TanStack DB` while an `Effect` fiber executes the ConnectRPC mutation—rolling back cleanly with a structured domain toast if OPA or SpiceDB rejects the transition.
-3. **Zero Stale-Permission Leakage**: Every delta frame carries the SpiceDB `ZedToken` at which authorization was verified. When an MSP operator's 60-minute JIT break-glass elevation expires, the Go `SyncService` immediately emits a `TOMBSTONE_SCOPE` delta that purges that tenant's cached slices from `TanStack DB` and IndexedDB.
+1. **Operator Command Console (`triage_operations` holders -> `TanStack DB` Windowed Delta Sync)**:
+   - Syncs a **windowed active working set** (all open/active work items, active `TMF642` alarms, pending `approval_requests`, and `CFS` health, plus last 30 days of recently closed items; cold historical archives query Postgres/server search on demand).
+   - Uses **typed Protobuf `oneof` deltas** (preserving 64-bit integer precision and generated TypeScript types).
+   - **WebCrypto Disk Protection & Ephemeral JIT**: Persisted `IndexedDB` working sets are encrypted via non-extractable session-bound **WebCrypto `AES-GCM`** keys rotated against short-lived Zitadel session leases (auto-wiped on `401`/logout/lease expiry). Any **JIT Break-Glass** tenant slice is flagged `ephemeral_only = true` and held strictly in browser RAM (`TanStack DB` in-memory collection—never written to `IndexedDB`!).
+2. **White-Label Client Portal (`client_requester` / `client_approver` -> SpiceDB-Filtered `TanStack Query` RPCs)**:
+   - Uses standard ConnectRPC queries (`ListWorkItems`, `GetWorkItem`, `ResolveEffectiveCatalog`, `DecideApprovalRequest`) where Go intersects `SpiceDB LookupResources` (`work_item#view`) with requester-aware PostgreSQL RLS (`visibility IN ('public_requester', 'tenant_internal')`), guaranteeing zero cross-employee or `msp_internal` leakage.
+3. **Go `openmsp` CLI & In-Cluster Kubernetes Dev Loop**:
+   - `openmsp dev up` provisions the local `127.0.0.1`-bound `k3d` cluster, runs the idempotent Go `openmsp-bootstrap` Job, and launches Tilt/Skaffold live-container sync so Go, Effect-TS, and TanStack always run **100% in-cluster** with authentic Kubernetes & ODA Canvas parity.
 
 ---
 
-## 3. Interactive Blast-Radius Canvas & Agent Flight Recorder
+## 2. Gapless `xid8` MVCC Outbox & Per-Scope Cursor Vectors
 
-Unlike traditional ticket views consisting of 40 text boxes, the Operator Command Console centers on a **3-Pane Incident & Change Command View**:
+PostgreSQL `BIGSERIAL` allocates sequence numbers *before* commit, meaning concurrent transactions (`Tx 101` committing before `Tx 100`) cause naive `WHERE sync_seq > 101` queries to permanently skip `100`.
 
-1. **Left Pane — Context & Unified Timeline**: Interleaves human comments, `TMF642` correlated alarms, `TMF655` GitOps deployments, SLA countdowns (`TMF651`), and cryptographic audit proofs.
-2. **Center Pane — Live SID Blast-Radius Graph**: Queries `TopologyService.GetBlastRadius` to render the affected `:Resource` up through `:ResourceFacingService` to impacted `:CustomerFacingService` and `:Party` nodes—highlighting suspect `:ChangeEvent` commits/ArgoCD syncs pulsed on the timeline.
-3. **Right Pane — Temporal Agent Flight Recorder & Approval Card**: Streams every Tier 0–3 `@effect/ai` step, MCP tool invocation, Neo4j traversal result, and OPA Rego decision trace—with a keyboard-accessible diff & 1-click **Approve / Modify / Reject** control for Tier-2 actions.
+OpenMSP guarantees **zero skipped events** across out-of-order commits, mid-session JIT elevations, caveat expirations, and Disaster Recovery:
+
+1. **MVCC Snapshot Frontier (`tx_xid xid8`)**:
+   - Every `outbox_events` row records `tx_xid xid8 NOT NULL DEFAULT pg_current_xact_id()` alongside `sync_seq`.
+   - `SyncService.StreamDeltas` only advances the high-water cursor up to `tx_xid < pg_snapshot_xmin(pg_current_snapshot())` (the lowest in-flight transaction ID), holding back out-of-order higher `sync_seq` rows until earlier in-flight transactions commit or abort.
+2. **Per-Scope Cursor Map (`map<string, ScopeCursor>`)**:
+   - Clients send `{ tenant_id -> last_safe_sync_seq }` plus `store_epoch_id`.
+   - When an operator activates JIT break-glass on Tenant C mid-stream, `scope_cursors["tenant-c"]` is absent (`0`), triggering an atomic initial working-set snapshot backfill for Tenant C followed seamlessly by live deltas.
+   - If `since_sync_seq` falls behind the 72-hour partitioned `outbox_events` retention watermark—or if `store_epoch_id` changes after a Postgres PITR restore—the server emits `DELTA_KIND_RESET_REQUIRED`, triggering clean local collection re-hydration.
+3. **Wall-Clock JIT Caveat Expiry Timers**:
+   - Because SpiceDB `jit_window_active(now, expires_at, ...)` expiry does not mutate tuples or advance `ZedToken`, Go `SyncService` registers exact deadline timers for every active JIT grant on the stream and pushes `DELTA_KIND_TOMBSTONE_SCOPE` at `expires_at` on the dot.

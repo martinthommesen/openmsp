@@ -2,17 +2,19 @@ syntax = "proto3";
 
 package openmsp.v1;
 
-import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 import "openmsp/v1/topology.proto";
 
-// IntelligenceService mediates OPA + Neo4j Tier 0-3 Blast-Radius Policy Gates
-// for Effect-TS AI Agent workers and routes Tier-2 Human Approval Signals to
-// Temporal workflows (maps to TMF915 Autonomous Operations).
+// IntelligenceService mediates server-side Pre-Flight Target & Taint evaluation,
+// OPA + Neo4j Tier 0-3 Blast-Radius Gates, signed Action Capability Tokens,
+// and unified Four-Eyes Human Approval Quorums (maps to TMF915).
 service IntelligenceService {
   rpc EvaluateAgentAction(EvaluateAgentActionRequest) returns (EvaluateAgentActionResponse);
+  rpc ListApprovalRequests(ListApprovalRequestsRequest) returns (ListApprovalRequestsResponse);
+  rpc GetApprovalRequest(GetApprovalRequestRequest) returns (GetApprovalRequestResponse);
   rpc DecideApprovalRequest(DecideApprovalRequestRequest) returns (DecideApprovalRequestResponse);
+  rpc AppendAgentTraceFrames(AppendAgentTraceFramesRequest) returns (AppendAgentTraceFramesResponse);
   rpc StreamAgentTrace(StreamAgentTraceRequest) returns (stream AgentTraceFrame);
 }
 
@@ -23,50 +25,126 @@ enum PolicyOutcome {
   POLICY_OUTCOME_DENY = 3;
 }
 
+enum TracePhase {
+  TRACE_PHASE_UNSPECIFIED = 0;
+  TRACE_PHASE_OBSERVE = 1;
+  TRACE_PHASE_GRAPH_CORRELATE = 2;
+  TRACE_PHASE_OPA_GATE = 3;
+  TRACE_PHASE_AWAITING_APPROVAL = 4;
+  TRACE_PHASE_ACT_MCP = 5;
+  TRACE_PHASE_COMPLETE = 6;
+  TRACE_PHASE_ERROR = 7;
+}
+
+// Note: `mutation_class`, indirect GitOps `target_sid_uris`, and untrusted-input
+// taint are resolved authoritatively on the Go Control Plane (never trusted from
+// worker/LLM assertions!).
 message EvaluateAgentActionRequest {
-  string tenant_id = 1;
-  string agent_execution_id = 2;
-  string work_item_id = 3;
-  string mcp_tool_name = 4;
-  string mutation_class = 5; // "read_only" | "low_risk_catalog" | "state_mutation" | "destructive"
-  google.protobuf.Struct proposed_tool_input = 6;
-  repeated string target_sid_uris = 7;
-  double agent_confidence = 8;
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string agent_execution_id = 3;
+  string work_item_id = 4;
+  string mcp_tool_name = 5;
+  string proposed_tool_input_json = 6;
+  double model_reported_confidence = 7;
+}
+
+message RequiredApprovalQuorum {
+  repeated string all_production_cfs_uris = 1;
+  repeated string satisfied_cfs_uris = 2;
+  string fallback_spicedb_object = 3;
+  bool enforce_four_eyes = 4;
 }
 
 message EvaluateAgentActionResponse {
   PolicyOutcome outcome = 1;
   AutonomyTier effective_tier = 2;
-  string approval_request_id = 3;
-  string temporal_approval_signal_name = 4;
-  repeated ImpactedCustomerService blast_radius_services = 5;
-  repeated string deny_reasons = 6;
-  AuditSeal audit_seal = 7;
+  // Cryptographically signed token binding (tenant_id, execution_id, tool_name,
+  // sha256(approved_input), precondition_hash, exp) required for OpenBao/MCP execution.
+  string action_capability_token = 3;
+  string approval_request_id = 4;
+  string temporal_approval_signal_name = 5;
+  RequiredApprovalQuorum required_quorum = 6;
+  repeated ImpactedCustomerService authorized_blast_radius = 7;
+  AnonymizedBlastRadiusSummary redacted_blast_summary = 8;
+  repeated string deny_reasons = 9;
+  AuditSeal audit_seal = 10;
 }
 
-message DecideApprovalRequestRequest {
+message ApprovalRequestSummary {
+  string id = 1;
+  string tenant_id = 2;
+  string subject_kind = 3; // "agent_mcp_action" | "service_order" | "change_cab" | "jit_dual_control"
+  string work_item_id = 4;
+  string agent_execution_id = 5;
+  string requester_pseudonym_id = 6;
+  string mcp_tool_name = 7;
+  string proposed_payload_json = 8;
+  RequiredApprovalQuorum quorum = 9;
+  string status = 10;
+  google.protobuf.Timestamp expires_at = 11;
+  google.protobuf.Timestamp created_at = 12;
+}
+
+message ListApprovalRequestsRequest {
+  repeated string tenant_ids = 1;
+  string status = 2;
+  ReadConsistency consistency = 3;
+}
+
+message ListApprovalRequestsResponse {
+  repeated ApprovalRequestSummary items = 1;
+  ConsistencyMetadata consistency = 2;
+}
+
+message GetApprovalRequestRequest {
   string tenant_id = 1;
   string approval_request_id = 2;
-  bool approved = 3;
-  string decision_reason = 4;
+  ReadConsistency consistency = 3;
+}
+
+message GetApprovalRequestResponse {
+  ApprovalRequestSummary approval = 1;
+}
+
+// Supports "Approve / Modify & Re-Validate / Reject" with Four-Eyes check.
+message DecideApprovalRequestRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string approval_request_id = 3;
+  bool approved = 4;
+  optional string modified_payload_json = 5;
+  string decision_reason = 6;
 }
 
 message DecideApprovalRequestResponse {
-  string approval_request_id = 1;
-  string status = 2;
+  ApprovalRequestSummary approval = 1;
+  bool quorum_fully_satisfied = 2;
   ConsistencyMetadata consistency = 3;
   AuditSeal audit_seal = 4;
+}
+
+message AgentTraceFrame {
+  int64 step_index = 1;
+  TracePhase phase = 2;
+  string summary = 3;
+  string detail_json = 4;
+  google.protobuf.Timestamp timestamp = 5;
+}
+
+// Workers stream trace frames directly to Go to stay well below Temporal's 2MB limit.
+message AppendAgentTraceFramesRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+  repeated AgentTraceFrame frames = 3;
+}
+
+message AppendAgentTraceFramesResponse {
+  int64 latest_step_index = 1;
 }
 
 message StreamAgentTraceRequest {
   string tenant_id = 1;
   string agent_execution_id = 2;
-}
-
-message AgentTraceFrame {
-  int64 step_index = 1;
-  string phase = 2; // "observe" | "graph_correlate" | "opa_gate" | "awaiting_approval" | "act_mcp" | "complete"
-  string summary = 3;
-  google.protobuf.Struct detail = 4;
-  google.protobuf.Timestamp timestamp = 5;
+  int64 since_step_index = 3;
 }

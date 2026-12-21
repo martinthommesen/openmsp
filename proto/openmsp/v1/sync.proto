@@ -2,15 +2,25 @@ syntax = "proto3";
 
 package openmsp.v1;
 
-import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
+import "openmsp/v1/intelligence.proto";
+import "openmsp/v1/operations.proto";
 
-// SyncService streams SpiceDB-filtered Postgres Outbox deltas (`sync_seq`)
-// into TanStack DB browser collections for sub-50ms local-first triage while
-// evicting revoked scopes immediately upon JIT break-glass expiry.
+// SyncService streams `xid8` MVCC-safe, SpiceDB-filtered Outbox deltas into
+// TanStack DB collections for `triage_operations` operators, using per-tenant
+// cursors (`tenant_cursors`), DR `store_epoch_id` checks, `RESET_REQUIRED`
+// compaction frames, and wall-clock JIT `TOMBSTONE_SCOPE` evictions.
 service SyncService {
   rpc StreamDeltas(StreamDeltasRequest) returns (stream DeltaBatch);
+}
+
+enum SyncCollection {
+  SYNC_COLLECTION_UNSPECIFIED = 0;
+  SYNC_COLLECTION_WORK_ITEMS = 1;
+  SYNC_COLLECTION_ALARMS = 2;
+  SYNC_COLLECTION_APPROVALS = 3;
+  SYNC_COLLECTION_CFS_HEALTH = 4;
 }
 
 enum DeltaKind {
@@ -18,26 +28,49 @@ enum DeltaKind {
   DELTA_KIND_UPSERT = 1;
   DELTA_KIND_DELETE = 2;
   DELTA_KIND_TOMBSTONE_SCOPE = 3;
-  DELTA_KIND_HEARTBEAT = 4;
+  DELTA_KIND_RESET_REQUIRED = 4;
+  DELTA_KIND_HEARTBEAT = 5;
+}
+
+message CfsHealthSummary {
+  string tenant_id = 1;
+  string cfs_uri = 2;
+  string cfs_name = 3;
+  string health_state = 4; // "healthy" | "degraded" | "outage" | "maintenance"
+  int32 active_alarm_count = 5;
+  bool sla_at_risk = 6;
 }
 
 message StreamDeltasRequest {
-  int64 since_sync_seq = 1;
-  string last_spicedb_zed_token = 2;
-  repeated string subscribed_collections = 3; // e.g. ["work_items", "alarms", "approvals", "cfs_health"]
+  string expected_store_epoch_id = 1;
+  // Map of tenant_id -> last MVCC-safe sync_seq; newly JIT-granted tenants start at 0
+  // and receive an automatic windowed working-set backfill!
+  map<string, int64> tenant_cursors = 2;
+  string last_spicedb_zed_token = 3;
+  repeated SyncCollection subscribed_collections = 4;
 }
 
 message EntityDelta {
   int64 sync_seq = 1;
   string tenant_id = 2;
-  string collection = 3;
+  SyncCollection collection = 3;
   string entity_id = 4;
   DeltaKind kind = 5;
-  google.protobuf.Struct document = 6;
-  google.protobuf.Timestamp emitted_at = 7;
+  // When true (JIT break-glass tenant), client MUST keep slice strictly in RAM
+  // and NEVER persist to IndexedDB!
+  bool ephemeral_ram_only = 6;
+  // Typed Protobuf oneof preserves 64-bit integer precision & TS types (Fixes A4.1)
+  oneof payload {
+    WorkItem work_item = 7;
+    Alarm alarm = 8;
+    ApprovalRequestSummary approval = 9;
+    CfsHealthSummary cfs_health = 10;
+  }
+  google.protobuf.Timestamp emitted_at = 11;
 }
 
 message DeltaBatch {
   repeated EntityDelta deltas = 1;
-  ConsistencyMetadata consistency = 2;
+  map<string, int64> updated_tenant_cursors = 2;
+  ConsistencyMetadata consistency = 3;
 }

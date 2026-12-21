@@ -1,38 +1,43 @@
 # =============================================================================
-# OpenMSP Local Kubernetes Development Cluster (k3d)
-# Invoked by `openmsp dev up` so local dev runs on authentic Kubernetes + ODA
-# Canvas primitives and dogfoods Day-1 Prometheus/OTel & ArgoCD/GitOps connectors.
+# OpenMSP Local Kubernetes Development Cluster (k3d — 100% In-Cluster Parity)
+# All Go, Effect-TS, TanStack, and Stateful containers run strictly inside k3d
+# (live-updated via Tilt/Skaffold).
+#
+# Red-Team Security Fixes:
+#   - Registry & host ports bound strictly to `127.0.0.1` (never `0.0.0.0`!).
+#   - Temporal `:7233` is NEVER exposed externally; Edge Workers connect strictly
+#     to the SPIFFE-mTLS Go `EdgeGateway` on `127.0.0.1:7443 -> NodePort 30443`.
+#   - `metrics-server` remains enabled so `kubectl top pods` works out of the box.
 # =============================================================================
 apiVersion: k3d.io/v1alpha5
 kind: Simple
 metadata:
   name: openmsp-dev
 servers: 1
-agents: 2
+agents: 1
 image: rancher/k3s:v1.31.3-k3s1
 registries:
   create:
     name: registry.openmsp.local
-    host: "0.0.0.0"
+    host: "127.0.0.1"
     hostPort: "5111"
 ports:
   # Operator Command Console, White-Label Client Portal, ConnectRPC & TMF v5 APIs
-  - port: 8080:80
+  - port: 127.0.0.1:8080:80
     nodeFilters:
       - loadbalancer
-  - port: 8443:443
+  - port: 127.0.0.1:8443:443
     nodeFilters:
       - loadbalancer
-  # Temporal Frontend mTLS endpoint for testing outbound-only Edge Workers locally
-  - port: 7233:30233
+  # Zero-Trust Go mTLS EdgeGateway for local Edge Worker testing (Temporal :7233 stays ClusterIP-only!)
+  - port: 127.0.0.1:7443:30443
     nodeFilters:
       - server:0
+hostAliases:
+  - ip: 192.168.65.254
+    hostnames:
+      - host.k3d.internal
 options:
-  k3s:
-    extraArgs:
-      - arg: --disable=metrics-server
-        nodeFilters:
-          - server:*
   kubeconfig:
     updateDefaultKubeconfig: true
     switchCurrentContext: true
