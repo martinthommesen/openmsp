@@ -12,6 +12,7 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import {
   AutonomyTier,
+  DEMO_IDS,
   JitGrantState,
   SeverityLevel,
   TracePhase,
@@ -481,7 +482,9 @@ export function OperatorConsole(props: {
   const quorumSectionRef = useRef<HTMLDivElement | null>(null)
 
   const [selectedTenantId, setSelectedTenantId] = useState<string>("ALL")
-  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>("wi-fb-1042")
+  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>(
+    DEMO_IDS.workItemFjordBank1042,
+  )
   const [sorting, setSorting] = useState<SortingState>([{ id: "priority", desc: false }])
   const [liveStatus, setLiveStatus] = useState<string>("")
 
@@ -1019,7 +1022,7 @@ export function OperatorConsole(props: {
   }
 
   const handleVerifyAuditLedger = async () => {
-    const targetTenant = activeWorkItem?.tenantId ?? "tenant-fjordbank"
+    const targetTenant = activeWorkItem?.tenantId ?? DEMO_IDS.tenantFjordBank
     try {
       const res = await runWithResilientRpc(
         "AuditService.VerifyAuditChain",

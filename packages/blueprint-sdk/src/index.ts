@@ -688,7 +688,7 @@ export const k8sNamespaceBlueprint = defineBlueprint({
   ],
   celRules: {
     transitionGuardExpr: `to_state != "RESOLVED" || fields["namespace_slug"] != ""`,
-    teamRoutingExpr: `environment == "production" ? "team-platform-k8s" : "team-sre-payments"`,
+    teamRoutingExpr: `environment == "production" ? "platform-k8s" : "sre-payments"`,
   },
   fulfillmentWorkflowName: "provisionK8sNamespaceWorkflow",
   maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
@@ -719,7 +719,7 @@ export const argoCdRollbackBlueprint = defineBlueprint({
   ],
   celRules: {
     transitionGuardExpr: `to_state != "CLOSED" || from_state == "RESOLVED"`,
-    teamRoutingExpr: `"team-sre-payments"`,
+    teamRoutingExpr: `"sre-payments"`,
   },
   fulfillmentWorkflowName: "argoCdRollbackRemediationWorkflow",
   maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
@@ -753,7 +753,7 @@ export const jitRoleAccessBlueprint = defineBlueprint({
   ],
   celRules: {
     transitionGuardExpr: "true",
-    teamRoutingExpr: `"team-platform-k8s"`,
+    teamRoutingExpr: `"platform-k8s"`,
   },
   fulfillmentWorkflowName: "grantTimeBoxedRoleWorkflow",
   maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,

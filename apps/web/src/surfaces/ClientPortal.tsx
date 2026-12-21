@@ -4,6 +4,7 @@ import {
 } from "@openmsp/blueprint-sdk"
 import {
   BlueprintKind,
+  DEMO_IDS,
   OrderItemAction,
   SeverityLevel,
   SidEntityLayer,
@@ -264,10 +265,11 @@ export function ClientPortal(props: {
   const intentInputId = useId()
 
   const [tenantId, setTenantId] = useState<string>(
-    persona.boundTenantId ?? "tenant-fjordbank",
+    persona.boundTenantId ?? DEMO_IDS.tenantFjordBank,
   )
-  const [selectedBlueprintId, setSelectedBlueprintId] =
-    useState<string>("bp-k8s-namespace")
+  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>(
+    DEMO_IDS.blueprintK8sNamespace,
+  )
   const [intentInput, setIntentInput] = useState<string>(
     "Provision a staging Kubernetes namespace for payments-sandbox",
   )
@@ -332,7 +334,7 @@ export function ClientPortal(props: {
 
   const orderForm = useForm({
     defaultValues: {
-      blueprintId: "bp-k8s-namespace",
+      blueprintId: DEMO_IDS.blueprintK8sNamespace as string,
       // K8sNamespaceCharacteristics fields
       namespaceSlug: "payments-sandbox",
       environment: "staging" as "dev" | "staging" | "production",
@@ -358,7 +360,7 @@ export function ClientPortal(props: {
 
       const activeBp = catalogSpecs.find((b) => b.id === value.blueprintId)
       const isJitRole =
-        value.blueprintId === "bp-jit-role-access" ||
+        value.blueprintId === DEMO_IDS.blueprintJitRoleAccess ||
         activeBp?.key === "iam.zitadel.jit-group"
 
       if (isJitRole) {
@@ -438,7 +440,8 @@ export function ClientPortal(props: {
             severity: created.workItem.severity,
             priority: created.workItem.priority,
             visibility: VisibilityTier.PUBLIC_REQUESTER,
-            assignedTeamId: created.workItem.assignedTeamId || "team-platform-k8s",
+            assignedTeamId:
+              created.workItem.assignedTeamId || DEMO_IDS.teamPlatformK8s,
             primaryResourceUri: targetCfs,
             impactedCfsUris: [targetCfs],
             slaRemainingSecs: 7200,
@@ -603,7 +606,7 @@ export function ClientPortal(props: {
 
   const activeBpMeta = catalogSpecs.find((b) => b.id === selectedBlueprintId)
   const showJitRoleFields =
-    selectedBlueprintId === "bp-jit-role-access" ||
+    selectedBlueprintId === DEMO_IDS.blueprintJitRoleAccess ||
     activeBpMeta?.key === "iam.zitadel.jit-group"
 
   return (

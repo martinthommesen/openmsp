@@ -1,3 +1,11 @@
+import { createHash } from "node:crypto"
+
+import {
+  DEMO_IDS,
+  isUuid,
+  newUuidV7,
+  OPENMSP_NAMESPACE_UUID,
+} from "@openmsp/rpc-contracts"
 import { Effect, Either, Layer, Redacted, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 
@@ -113,8 +121,13 @@ describe("@openmsp/connector-sdk", () => {
 
     const testLayer = Layer.mergeAll(
       makeScopedMemorySecretVaultLayer({
-        "openbao://kv/fjordbank/argocd": { token: "argocd-prod-secret" },
-        "openbao://kv/oslologistics/argocd": { token: "oslo-other-secret" },
+        [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`]: {
+          token: "argocd-prod-secret",
+        },
+        [`openbao://tenants/${DEMO_IDS.tenantOsloLogistics}/argocd`]: {
+          token: "oslo-other-secret",
+        },
+        "edge-secret://argocd-edge-local": { token: "edge-local-secret" },
       }),
       makeLocalHmacCapabilityVerifierLayer(signingSecret),
     )
@@ -130,10 +143,10 @@ describe("@openmsp/connector-sdk", () => {
         executeGatedMcpTool(
           rollbackTool,
           {
-            tenantId: "tenant-fjordbank",
-            connectorBindingId: "conn-fb-argocd",
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
             executionPlane: "EDGE_MTLS",
-            secretRefUri: "openbao://kv/fjordbank/argocd",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
           },
           validInput,
         ).pipe(Effect.provide(testLayer)),
@@ -147,10 +160,10 @@ describe("@openmsp/connector-sdk", () => {
         executeGatedMcpTool(
           rollbackTool,
           {
-            tenantId: "tenant-fjordbank",
-            connectorBindingId: "conn-fb-argocd",
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
             executionPlane: "EDGE_MTLS",
-            secretRefUri: "openbao://kv/fjordbank/argocd",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
             actionCapabilityToken: Redacted.make("forged.token"),
           },
           validInput,
@@ -161,7 +174,7 @@ describe("@openmsp/connector-sdk", () => {
 
     // 3. Signed single-use JTI token bound to JCS input hash -> succeeds once
     const minted = mintLocalHmacCapabilityToken(signingSecret, {
-      tenantId: "tenant-fjordbank",
+      tenantId: DEMO_IDS.tenantFjordBank,
       mcpToolName: "argocd.rollbackToRevision",
       canonicalInputJson: canonicalizeJcs({
         revision: "7f3d901",
@@ -173,17 +186,40 @@ describe("@openmsp/connector-sdk", () => {
       executeGatedMcpTool(
         rollbackTool,
         {
-          tenantId: "tenant-fjordbank",
-          connectorBindingId: "conn-fb-argocd",
+          tenantId: DEMO_IDS.tenantFjordBank,
+          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
           executionPlane: "EDGE_MTLS",
-          secretRefUri: "openbao://kv/fjordbank/argocd",
+          secretRefUri: "edge-secret://argocd-edge-local",
           actionCapabilityToken: minted.token,
         },
         validInput,
       ).pipe(Effect.provide(testLayer)),
     )
     expect(ok.syncedRevision).toBe("7f3d901")
-    expect(ok.usedTokenPrefix).toBe("argocd")
+    expect(ok.usedTokenPrefix).toBe("edge-l")
+
+    // 3b. edge-secret:// on CONTROL_PLANE -> strictly rejected
+    const edgeOnCpMint = mintLocalHmacCapabilityToken(signingSecret, {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      mcpToolName: "argocd.rollbackToRevision",
+      canonicalInputJson: canonicalizeJcs(validInput),
+    })
+    const edgeOnCp = await Effect.runPromise(
+      Effect.either(
+        executeGatedMcpTool(
+          rollbackTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "CONTROL_PLANE",
+            secretRefUri: "edge-secret://argocd-edge-local",
+            actionCapabilityToken: edgeOnCpMint.token,
+          },
+          validInput,
+        ).pipe(Effect.provide(testLayer)),
+      ),
+    )
+    expect(Either.isLeft(edgeOnCp)).toBe(true)
 
     // 4. Replaying the exact same single-use JTI token -> rejected
     const replay = await Effect.runPromise(
@@ -191,10 +227,10 @@ describe("@openmsp/connector-sdk", () => {
         executeGatedMcpTool(
           rollbackTool,
           {
-            tenantId: "tenant-fjordbank",
-            connectorBindingId: "conn-fb-argocd",
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
             executionPlane: "EDGE_MTLS",
-            secretRefUri: "openbao://kv/fjordbank/argocd",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
             actionCapabilityToken: minted.token,
           },
           validInput,
@@ -205,7 +241,7 @@ describe("@openmsp/connector-sdk", () => {
 
     // 5. Cross-tenant secret lease attempt -> rejected by SecretVault
     const crossTenantMint = mintLocalHmacCapabilityToken(signingSecret, {
-      tenantId: "tenant-fjordbank",
+      tenantId: DEMO_IDS.tenantFjordBank,
       mcpToolName: "argocd.rollbackToRevision",
       canonicalInputJson: canonicalizeJcs(validInput),
     })
@@ -214,10 +250,10 @@ describe("@openmsp/connector-sdk", () => {
         executeGatedMcpTool(
           rollbackTool,
           {
-            tenantId: "tenant-fjordbank",
-            connectorBindingId: "conn-fb-argocd",
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
             executionPlane: "EDGE_MTLS",
-            secretRefUri: "openbao://kv/oslologistics/argocd",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantOsloLogistics}/argocd`,
             actionCapabilityToken: crossTenantMint.token,
           },
           validInput,
@@ -228,5 +264,41 @@ describe("@openmsp/connector-sdk", () => {
 
     expect(chunkGraphAssertions([1, 2, 3, 4, 5], 2.9)).toEqual([[1, 2], [3, 4], [5]])
     expect(chunkGraphAssertions([1, 2, 3], Number.NaN)).toEqual([[1, 2, 3]])
+  })
+
+  it("verifies RFC 9562 UUIDv5 parity with Go internal/id and monotonic UUIDv7 generation", () => {
+    const nsBytes = Buffer.from(OPENMSP_NAMESPACE_UUID.replace(/-/g, ""), "hex")
+    const computeV5 = (seed: string): string => {
+      const digest = createHash("sha1")
+        .update(nsBytes)
+        .update(Buffer.from(seed, "utf8"))
+        .digest()
+      const b = Buffer.from(digest.subarray(0, 16))
+      b[6] = ((b[6] ?? 0) & 0x0f) | 0x50
+      b[8] = ((b[8] ?? 0) & 0x3f) | 0x80
+      const hex = b.toString("hex")
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+    }
+
+    expect(DEMO_IDS.providerNordicCloud).toBe(computeV5("provider:nordiccloud-msp"))
+    expect(DEMO_IDS.tenantSharedInfra).toBe(computeV5("tenant:msp-shared-infra"))
+    expect(DEMO_IDS.tenantFjordBank).toBe(computeV5("tenant:fjordbank-asa"))
+    expect(DEMO_IDS.tenantOsloLogistics).toBe(computeV5("tenant:oslo-logistics"))
+    expect(DEMO_IDS.tenantBergenEnergy).toBe(computeV5("tenant:bergen-energy"))
+    expect(DEMO_IDS.tenantNordicDefense).toBe(computeV5("tenant:nordic-defense"))
+    expect(DEMO_IDS.actorAstrid).toBe(computeV5("actor:astrid-lindqvist"))
+    expect(DEMO_IDS.workItemFjordBank1042).toBe(computeV5("work_item:FB-INC-1042"))
+    expect(DEMO_IDS.approvalApr501).toBe(computeV5("approval:apr-501"))
+
+    let prev = ""
+    for (let i = 0; i < 64; i++) {
+      const next = newUuidV7()
+      expect(isUuid(next)).toBe(true)
+      expect(next[14]).toBe("7")
+      if (prev) {
+        expect(next > prev).toBe(true)
+      }
+      prev = next
+    }
   })
 })

@@ -44,6 +44,7 @@ func main() {
 		logger.Error("failed to initialize OpenMSP control-plane kernel", "error", err)
 		os.Exit(1)
 	}
+	stopBackgroundLoops := state.StartBackgroundLoops(ctx, logger)
 
 	var edgeTLSConfig *tls.Config
 	if *edgeCertFile != "" || *edgeKeyFile != "" || *edgeCAFile != "" || state.Config.Profile == "production-ha" {
@@ -126,4 +127,6 @@ func main() {
 	_ = cpSrv.Shutdown(shutdownCtx)
 	_ = edgeSrv.Shutdown(shutdownCtx)
 	_ = metricsSrv.Shutdown(shutdownCtx)
+	stopBackgroundLoops()
+	state.Close(shutdownCtx)
 }

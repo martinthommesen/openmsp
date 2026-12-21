@@ -1,4 +1,4 @@
-import { AutonomyTier, BlueprintKind } from "@openmsp/rpc-contracts"
+import { AutonomyTier, BlueprintKind, DEMO_IDS } from "@openmsp/rpc-contracts"
 import { Effect, Either, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 
@@ -91,7 +91,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const narrowed = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           autonomyCap: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
@@ -114,7 +114,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const unknownProp = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           propertyConstraints: {
@@ -129,7 +129,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const escalated = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           autonomyCap: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
@@ -141,7 +141,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const negativeCap = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           autonomyCap: -99 as AutonomyTier,
@@ -154,7 +154,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const widenedEnum = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           propertyConstraints: {
@@ -168,7 +168,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const emptyEnum = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           propertyConstraints: {
@@ -182,7 +182,7 @@ describe("@openmsp/blueprint-sdk", () => {
     const enumOnFreeString = Effect.runSync(
       Effect.either(
         validateLayer2SubtypeOverride(manifest, {
-          tenantId: "tenant-fjordbank",
+          tenantId: DEMO_IDS.tenantFjordBank,
           blueprintKey: "k8s.namespace.provision",
           compatibleMajorVersion: 1,
           propertyConstraints: {
@@ -204,7 +204,7 @@ describe("@openmsp/blueprint-sdk", () => {
       const res = Effect.runSync(
         Effect.either(
           validateLayer2SubtypeOverride(manifest, {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             blueprintKey: "k8s.namespace.provision",
             compatibleMajorVersion: 1,
             propertyConstraints: {

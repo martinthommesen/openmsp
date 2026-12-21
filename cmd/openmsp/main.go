@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/spf13/cobra"
 )
 
@@ -88,7 +89,7 @@ func main() {
 	}
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", defaultURL, "OpenMSP Control Plane URL")
 	rootCmd.PersistentFlags().StringVar(&authToken, "token", "", "OIDC Bearer JWT (or set OPENMSP_AUTH_TOKEN; auto-mints signed dev JWT in k3d-dev)")
-	rootCmd.PersistentFlags().StringVar(&actorID, "actor", "sub-astrid-lindqvist", "Dev persona actor ID (used only when minting k3d-dev JWT)")
+	rootCmd.PersistentFlags().StringVar(&actorID, "actor", id.DemoActorAstridID, "Dev persona actor UUID (used only when minting k3d-dev JWT)")
 	rootCmd.PersistentFlags().StringVar(&actorRole, "role", "msp_operator", "Dev persona role (msp_operator | msp_lead | client_approver | compliance_auditor)")
 	rootCmd.PersistentFlags().StringVar(&actorTenant, "bound-tenant", "", "Bound tenant ID for client_* dev JWTs")
 
@@ -270,7 +271,7 @@ func main() {
 			return nil
 		},
 	}
-	auditVerifyCmd.Flags().StringVar(&auditTenant, "tenant", "tenant-fjordbank", "Tenant ID to verify")
+	auditVerifyCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug to verify")
 	auditCmd.AddCommand(auditVerifyCmd)
 
 	rootCmd.AddCommand(devCmd, tenantsCmd, triageCmd, applyCmd, jitCmd, auditCmd)

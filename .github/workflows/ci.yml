@@ -1,0 +1,116 @@
+name: OpenMSP CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openmsp-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts-typescript-and-helm:
+    name: Protobuf, Effect-TS + StyleX & Helm Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce 100% StyleX zero-.css source guardrail
+        run: |
+          CSS_FILES="$(find packages apps -name '*.css' -not -path '*/dist/*' -not -path '*/node_modules/*')"
+          if [ -n "$CSS_FILES" ]; then
+            echo "Forbidden .css source files detected (100% StyleX mandate violated):"
+            echo "$CSS_FILES"
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint Protobuf contracts with Buf
+        run: pnpm proto:lint
+
+      - name: Build, typecheck, and test Effect-TS SDKs, Worker & StyleX/TanStack Web
+        run: |
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Validate Helm templates (k3d-dev & fail-closed production-ha)
+        run: |
+          helm lint deploy/helm/openmsp
+          helm template openmsp deploy/helm/openmsp --set global.profile=k3d-dev >/dev/null
+          if helm template openmsp deploy/helm/openmsp --set global.profile=production-ha >/dev/null 2>&1; then
+            echo "Expected production-ha without secrets.existingSecretName to fail closed!"
+            exit 1
+          fi
+          helm template openmsp deploy/helm/openmsp \
+            --set global.profile=production-ha \
+            --set secrets.existingSecretName=openmsp-prod-secrets \
+            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls >/dev/null
+
+  go-unit-race:
+    name: Go Kernel Unit Suite (-race) & Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go toolchain from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build control-plane, CLI, and bootstrap binaries
+        run: |
+          go build ./cmd/control-plane
+          go build ./cmd/openmsp
+          go build ./cmd/openmsp-bootstrap
+          go run ./cmd/openmsp-bootstrap bootstrap --dry-run
+
+      - name: Run fast in-memory Go unit & red-team tests (-short -race)
+        run: go test -short -count=1 -race ./...
+
+  live-five-service-docker-integration:
+    name: Live 5-Service Docker Red-Team Integration (PG17 RLS + WAL/NATS + SpiceDB + OpenBao + Neo4j 5.26)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go toolchain from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Pull backing service container images in parallel
+        run: |
+          docker pull pgvector/pgvector:pg17 &
+          docker pull nats:2.10.24-alpine &
+          docker pull authzed/spicedb:v1.39.1 &
+          docker pull quay.io/openbao/openbao:2.1.0 &
+          docker pull neo4j:5.26-community &
+          wait
+
+      - name: Execute live 5-service Docker red-team integration suite (-race)
+        run: go test -v -count=1 -race -timeout 6m ./internal/integration/...

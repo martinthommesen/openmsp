@@ -80,18 +80,20 @@ func TestTokenAuthorityEdDSAAndSpiffeTLSExtraction(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	jwt, err := ta.MintDevToken("sub-astrid", "msp_operator", "", time.Hour, now)
+	const astridUUID = "e416eb9b-6c54-598b-9f1a-4144b94a17be"
+	const fjordUUID = "624f6d2b-912d-5e5b-ac07-d6be9e182433"
+	jwt, err := ta.MintDevToken(astridUUID, "msp_operator", "", time.Hour, now)
 	if err != nil {
 		t.Fatalf("MintDevToken: %v", err)
 	}
 	claims, err := ta.VerifyBearerHeader("Bearer "+jwt, now)
-	if err != nil || claims.Subject != "sub-astrid" || claims.Role != "msp_operator" {
+	if err != nil || claims.Subject != astridUUID || claims.Role != "msp_operator" {
 		t.Fatalf("VerifyBearerHeader failed: err=%v claims=%+v", err, claims)
 	}
 	if _, err := ta.VerifyBearerHeader("Bearer "+jwt, now.Add(2*time.Hour)); err == nil {
 		t.Fatal("expected expired JWT rejection")
 	}
-	if _, err := ta.MintDevToken("sub-client", "client_requester", "", time.Hour, now); err == nil {
+	if _, err := ta.MintDevToken("c27ec844-413e-5626-8bb8-7f98850d169a", "client_requester", "", time.Hour, now); err == nil {
 		t.Fatal("expected client_requester without bound tenant_id to fail")
 	}
 
@@ -100,7 +102,7 @@ func TestTokenAuthorityEdDSAAndSpiffeTLSExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientCfg, err := spiffe.IssueEdgeWorkerClientTLS("tenant-fjordbank", "no-oslo-dc1")
+	clientCfg, err := spiffe.IssueEdgeWorkerClientTLS(fjordUUID, "no-oslo-dc1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +133,7 @@ func TestTokenAuthorityEdDSAAndSpiffeTLSExtraction(t *testing.T) {
 			errCh <- sErr
 			return
 		}
-		if tid != "tenant-fjordbank" || zone != "no-oslo-dc1" {
+		if tid != fjordUUID || zone != "no-oslo-dc1" {
 			t.Errorf("unexpected SPIFFE SAN: %s / %s", tid, zone)
 		}
 		errCh <- nil

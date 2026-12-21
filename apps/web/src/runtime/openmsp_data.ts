@@ -10,11 +10,13 @@ import {
   callRpc,
   CatalogService,
   DeltaKind,
+  DEMO_IDS,
   type EntityDelta,
   IntelligenceService,
   JitApprovalMode,
   JitGrantState,
   makeClientsFromTransport,
+  newUuidV7,
   type OpenMspClients,
   OperationsService,
   OrderItemAction,
@@ -47,26 +49,26 @@ export type ActivePersona = {
 
 export const PERSONA_PRESETS: ReadonlyArray<ActivePersona> = [
   {
-    actorId: "sub-astrid-lindqvist",
+    actorId: DEMO_IDS.actorAstrid,
     displayName: "Astrid Lindqvist (MSP Lead SRE)",
     role: "msp_operator",
   },
   {
-    actorId: "sub-erik-nygaard",
+    actorId: DEMO_IDS.actorErik,
     displayName: "Erik Nygaard (MSP Peer SRE)",
     role: "msp_operator",
   },
   {
-    actorId: "sub-henrik-solberg",
+    actorId: DEMO_IDS.actorHenrik,
     displayName: "Henrik Solberg (FjordBank Prod Approver)",
     role: "client_approver",
-    boundTenantId: "tenant-fjordbank",
+    boundTenantId: DEMO_IDS.tenantFjordBank,
   },
   {
-    actorId: "sub-maja-berg",
+    actorId: DEMO_IDS.actorMaja,
     displayName: "Maja Berg (Oslo Logistics Requester)",
     role: "client_requester",
-    boundTenantId: "tenant-oslologistics",
+    boundTenantId: DEMO_IDS.tenantOsloLogistics,
   },
 ]
 
@@ -124,9 +126,9 @@ export const openMspDbClient = new DbClient()
 
 const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
   {
-    id: "wi-fb-1042",
+    id: DEMO_IDS.workItemFjordBank1042,
     displayKey: "FB-INC-1042",
-    tenantId: "tenant-fjordbank",
+    tenantId: DEMO_IDS.tenantFjordBank,
     kind: WorkItemKind.TROUBLE_TICKET,
     title: "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
     descriptionMd:
@@ -135,7 +137,7 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
     severity: SeverityLevel.CRITICAL,
     priority: 1,
     visibility: VisibilityTier.PUBLIC_REQUESTER,
-    assignedTeamId: "team-sre-payments",
+    assignedTeamId: DEMO_IDS.teamSrePayments,
     primaryResourceUri: "sid:resource:k8s:deploy/checkout-api",
     impactedCfsUris: ["sid:cfs:fjordbank:instant-payments"],
     slaRemainingSecs: 1410,
@@ -144,9 +146,9 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
     version: 2n,
   },
   {
-    id: "wi-ol-2018",
+    id: DEMO_IDS.workItemOsloOrder2018,
     displayKey: "OL-ORD-2018",
-    tenantId: "tenant-oslologistics",
+    tenantId: DEMO_IDS.tenantOsloLogistics,
     kind: WorkItemKind.SERVICE_ORDER,
     title: "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
     descriptionMd:
@@ -155,7 +157,7 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
     severity: SeverityLevel.MINOR,
     priority: 3,
     visibility: VisibilityTier.PUBLIC_REQUESTER,
-    assignedTeamId: "team-platform-k8s",
+    assignedTeamId: DEMO_IDS.teamPlatformK8s,
     primaryResourceUri: "sid:resource:k8s:ns/staging-dispatch",
     impactedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
     slaRemainingSecs: 6120,
@@ -164,9 +166,9 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
     version: 1n,
   },
   {
-    id: "wi-be-3009",
+    id: DEMO_IDS.workItemBergen3009,
     displayKey: "BE-INC-3009",
-    tenantId: "tenant-bergenenergy",
+    tenantId: DEMO_IDS.tenantBergenEnergy,
     kind: WorkItemKind.TROUBLE_TICKET,
     title: "Staging SCADA Telemetry Buffer Consumer Lag > 15s",
     descriptionMd:
@@ -175,7 +177,7 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
     severity: SeverityLevel.WARNING,
     priority: 3,
     visibility: VisibilityTier.TENANT_INTERNAL,
-    assignedTeamId: "team-platform-k8s",
+    assignedTeamId: "",
     primaryResourceUri: "sid:resource:k8s:deploy/telemetry-buffer",
     impactedCfsUris: ["sid:cfs:bergenenergy:scada-telemetry"],
     slaRemainingSecs: 3506,
@@ -186,9 +188,9 @@ const SEEDED_WORK_ITEMS: Array<WorkItemRow> = [
 ]
 
 const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
-  id: "wi-nd-881",
+  id: DEMO_IDS.workItemNordicSec881,
   displayKey: "ND-SEC-881",
-  tenantId: "tenant-nordicdefense",
+  tenantId: DEMO_IDS.tenantNordicDefense,
   kind: WorkItemKind.TROUBLE_TICKET,
   title: "Sovereign Airgap Diode Integrity Alert on HSM Boundary",
   descriptionMd:
@@ -197,7 +199,7 @@ const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
   severity: SeverityLevel.CRITICAL,
   priority: 1,
   visibility: VisibilityTier.TENANT_INTERNAL,
-  assignedTeamId: "team-sre-sovereign",
+  assignedTeamId: DEMO_IDS.teamSreSovereign,
   primaryResourceUri: "sid:resource:hsm:nd-airgap-diode-1",
   impactedCfsUris: ["sid:cfs:nordicdefense:secure-comms"],
   slaRemainingSecs: 900,
@@ -209,8 +211,8 @@ const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
 
 const SEEDED_ALARMS: Array<AlarmRow> = [
   {
-    id: "alm-9001",
-    tenantId: "tenant-fjordbank",
+    id: DEMO_IDS.alarm9001,
+    tenantId: DEMO_IDS.tenantFjordBank,
     alarmType: "QualityOfServiceAlarm",
     severity: SeverityLevel.CRITICAL,
     state: AlarmLifecycleState.RAISED,
@@ -218,11 +220,11 @@ const SEEDED_ALARMS: Array<AlarmRow> = [
     probableCause: "ConnectionPoolExhausted",
     specificProblem: "HTTP 5xx error ratio 38.4% on deploy/checkout-api (threshold 2.0%)",
     affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
-    workItemId: "wi-fb-1042",
+    workItemId: DEMO_IDS.workItemFjordBank1042,
   },
   {
-    id: "alm-9002",
-    tenantId: "tenant-fjordbank",
+    id: DEMO_IDS.alarm9002,
+    tenantId: DEMO_IDS.tenantFjordBank,
     alarmType: "ProcessingErrorAlarm",
     severity: SeverityLevel.MAJOR,
     state: AlarmLifecycleState.RAISED,
@@ -230,7 +232,7 @@ const SEEDED_ALARMS: Array<AlarmRow> = [
     probableCause: "UpstreamDependencyFailure",
     specificProblem: "Vipps & SEPA Instant Checkout fast-burn SLO budget > 14.4x",
     affectedResourceUri: "sid:rfs:fjordbank:payment-gateway",
-    workItemId: "wi-fb-1042",
+    workItemId: DEMO_IDS.workItemFjordBank1042,
   },
 ]
 
@@ -239,10 +241,10 @@ const INITIAL_PAYLOAD =
 
 const SEEDED_APPROVALS: Array<ApprovalRow> = [
   {
-    id: "apr-501",
-    tenantId: "tenant-fjordbank",
-    workItemId: "wi-fb-1042",
-    agentExecutionId: "agt-exec-701",
+    id: DEMO_IDS.approvalApr501,
+    tenantId: DEMO_IDS.tenantFjordBank,
+    workItemId: DEMO_IDS.workItemFjordBank1042,
+    agentExecutionId: DEMO_IDS.agentExec701,
     mcpToolName: "argocd.rollbackToRevision",
     currentPayloadJson: INITIAL_PAYLOAD,
     currentPayloadJcsSha256:
@@ -672,17 +674,17 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
     service(PartyService, {
       getProvider: () => ({
         provider: {
-          id: "prov-nordiccloud",
+          id: DEMO_IDS.providerNordicCloud,
           slug: "nordiccloud-msp",
           displayName: "NordicCloud Managed Operations",
-          rootInfraTenantId: "tenant-msp-shared-infra",
+          rootInfraTenantId: DEMO_IDS.tenantSharedInfra,
         },
       }),
       listAuthorizedTenants: () => ({
         tenants: [
           {
-            id: "tenant-fjordbank",
-            providerId: "prov-nordiccloud",
+            id: DEMO_IDS.tenantFjordBank,
+            providerId: DEMO_IDS.providerNordicCloud,
             slug: "fjordbank-asa",
             displayName: "FjordBank ASA",
             status: TenantStatus.ACTIVE,
@@ -698,8 +700,8 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             },
           },
           {
-            id: "tenant-oslologistics",
-            providerId: "prov-nordiccloud",
+            id: DEMO_IDS.tenantOsloLogistics,
+            providerId: DEMO_IDS.providerNordicCloud,
             slug: "oslo-logistics",
             displayName: "Oslo Logistics AS",
             status: TenantStatus.ACTIVE,
@@ -715,8 +717,8 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             },
           },
           {
-            id: "tenant-bergenenergy",
-            providerId: "prov-nordiccloud",
+            id: DEMO_IDS.tenantBergenEnergy,
+            providerId: DEMO_IDS.providerNordicCloud,
             slug: "bergen-energy",
             displayName: "Bergen Energy Grid",
             status: TenantStatus.ACTIVE,
@@ -732,15 +734,15 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             },
           },
           {
-            id: "tenant-nordicdefense",
-            providerId: "prov-nordiccloud",
+            id: DEMO_IDS.tenantNordicDefense,
+            providerId: DEMO_IDS.providerNordicCloud,
             slug: "nordic-defense",
             displayName: "Nordic Defense Systems",
             status: TenantStatus.ACTIVE,
             defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
             autonomyGovernance: {
               requireClientProductionSignoff: true,
-              requireJitForMsp: !localJitUnlocked.has("tenant-nordicdefense"),
+              requireJitForMsp: !localJitUnlocked.has(DEMO_IDS.tenantNordicDefense),
               jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
               maxJitDurationSecs: 3600,
             },
@@ -759,7 +761,10 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       }),
       requestJitElevation: (req) => {
         const ticket = req.verifiedWorkItemId.trim()
-        if (ticket !== "ND-SEC-881" && ticket !== "wi-nd-881") {
+        if (
+          ticket !== "ND-SEC-881" &&
+          ticket !== DEMO_IDS.workItemNordicSec881
+        ) {
           throw new Error(
             `Active incident verification failed: ticket "${ticket}" was not found or is resolved in ${req.tenantId}`,
           )
@@ -785,7 +790,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       getBlastRadius: () => ({
         authorizedImpactedServices: [
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             cfsUri: "sid:cfs:fjordbank:instant-payments",
             cfsName: "Vipps & SEPA Instant Checkout",
             environment: "production",
@@ -802,14 +807,14 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
         },
         subgraphNodes: [
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:party:fjordbank-retail",
             sidLayer: SidEntityLayer.PARTY,
             subtype: "OrganizationDivision",
             displayName: "FjordBank Retail Banking (VIP)",
           },
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:cfs:fjordbank:instant-payments",
             sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
             subtype: "PaymentProcessingCFS",
@@ -817,28 +822,28 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             requireClientProdCosign: true,
           },
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:rfs:fjordbank:payment-gateway",
             sidLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
             subtype: "MicroserviceMeshRFS",
             displayName: "Payment Gateway RFS",
           },
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:resource:k8s:deploy/checkout-api",
             sidLayer: SidEntityLayer.RESOURCE,
             subtype: "KubernetesDeployment",
             displayName: "deploy/checkout-api",
           },
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:resource:rds:payments-pg-primary",
             sidLayer: SidEntityLayer.RESOURCE,
             subtype: "CloudNativePGCluster",
             displayName: "cnpg/payments-pg-primary",
           },
           {
-            tenantId: "tenant-fjordbank",
+            tenantId: DEMO_IDS.tenantFjordBank,
             sidUri: "sid:change:argocd:sync-a81f2c9",
             sidLayer: SidEntityLayer.CHANGE_EVENT,
             subtype: "ArgoCdSync",
@@ -847,38 +852,38 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
         ],
         subgraphEdges: [
           {
-            subjectTenantId: "tenant-fjordbank",
+            subjectTenantId: DEMO_IDS.tenantFjordBank,
             sourceUri: "sid:party:fjordbank-retail",
             predicate: "SUBSCRIBES_TO",
-            objectTenantId: "tenant-fjordbank",
+            objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:cfs:fjordbank:instant-payments",
           },
           {
-            subjectTenantId: "tenant-fjordbank",
+            subjectTenantId: DEMO_IDS.tenantFjordBank,
             sourceUri: "sid:cfs:fjordbank:instant-payments",
             predicate: "REALIZED_BY",
-            objectTenantId: "tenant-fjordbank",
+            objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:rfs:fjordbank:payment-gateway",
           },
           {
-            subjectTenantId: "tenant-fjordbank",
+            subjectTenantId: DEMO_IDS.tenantFjordBank,
             sourceUri: "sid:rfs:fjordbank:payment-gateway",
             predicate: "DEPENDS_ON",
-            objectTenantId: "tenant-fjordbank",
+            objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:resource:k8s:deploy/checkout-api",
           },
           {
-            subjectTenantId: "tenant-fjordbank",
+            subjectTenantId: DEMO_IDS.tenantFjordBank,
             sourceUri: "sid:resource:k8s:deploy/checkout-api",
             predicate: "DEPENDS_ON",
-            objectTenantId: "tenant-fjordbank",
+            objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:resource:rds:payments-pg-primary",
           },
           {
-            subjectTenantId: "tenant-fjordbank",
+            subjectTenantId: DEMO_IDS.tenantFjordBank,
             sourceUri: "sid:change:argocd:sync-a81f2c9",
             predicate: "MODIFIED",
-            objectTenantId: "tenant-fjordbank",
+            objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:resource:k8s:deploy/checkout-api",
           },
         ],
@@ -886,7 +891,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       correlateRecentChanges: () => ({
         changes: [
           {
-            changeTenantId: "tenant-fjordbank",
+            changeTenantId: DEMO_IDS.tenantFjordBank,
             changeUri: "sid:change:argocd:sync-a81f2c9",
             changeKind: "ArgoCdSync",
             commitOrRunId: "a81f2c9",
@@ -900,20 +905,20 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       }),
       listNodes: (req) => ({
         nodes:
-          req.tenantId === "tenant-oslologistics"
+          req.tenantId === DEMO_IDS.tenantOsloLogistics
             ? [
                 {
-                  tenantId: "tenant-oslologistics",
+                  tenantId: DEMO_IDS.tenantOsloLogistics,
                   sidUri: "sid:cfs:oslologistics:fleet-routing",
                   sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
                   subtype: "LogisticsTelemetryCFS",
                   displayName: "Nordic Fleet Dispatch API",
                 },
               ]
-            : req.tenantId === "tenant-bergenenergy"
+            : req.tenantId === DEMO_IDS.tenantBergenEnergy
               ? [
                   {
-                    tenantId: "tenant-bergenenergy",
+                    tenantId: DEMO_IDS.tenantBergenEnergy,
                     sidUri: "sid:cfs:bergenenergy:scada-telemetry",
                     sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
                     subtype: "TelemetryIngestionCFS",
@@ -922,7 +927,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
                 ]
               : [
                   {
-                    tenantId: "tenant-fjordbank",
+                    tenantId: DEMO_IDS.tenantFjordBank,
                     sidUri: "sid:cfs:fjordbank:instant-payments",
                     sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
                     subtype: "PaymentProcessingCFS",
@@ -937,15 +942,15 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       listWorkItems: () => ({ items: [] }),
       listTimelineEntries: (req) => ({
         entries:
-          req.workItemId === "wi-fb-1042"
+          req.workItemId === DEMO_IDS.workItemFjordBank1042
             ? [
                 {
-                  id: "tle-101",
-                  tenantId: "tenant-fjordbank",
-                  workItemId: "wi-fb-1042",
+                  id: "23a9df4b-1b4c-5f0d-8e1a-100000000101",
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  workItemId: DEMO_IDS.workItemFjordBank1042,
                   entryType: "ALARM_CORRELATED",
                   visibility: VisibilityTier.PUBLIC_REQUESTER,
-                  authorPseudonymId: "sys-event-correlator",
+                  authorPseudonymId: DEMO_IDS.actorSystem,
                   authorKind: "system",
                   bodyTokenizedMd:
                     "Correlated 2 alarms (`HighErrorRate5xx`, `VippsFastBurnSLO`) impacting **Vipps & SEPA Instant Checkout** (Platinum 24x7).",
@@ -953,12 +958,12 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
                 ...(currentPersona.role === "msp_operator"
                   ? [
                       {
-                        id: "tle-102",
-                        tenantId: "tenant-fjordbank",
-                        workItemId: "wi-fb-1042",
+                        id: "23a9df4b-1b4c-5f0d-8e1a-100000000102",
+                        tenantId: DEMO_IDS.tenantFjordBank,
+                        workItemId: DEMO_IDS.workItemFjordBank1042,
                         entryType: "INTERNAL_SRE_NOTE",
                         visibility: VisibilityTier.MSP_INTERNAL,
-                        authorPseudonymId: "sub-astrid-lindqvist",
+                        authorPseudonymId: DEMO_IDS.actorAstrid,
                         authorKind: "msp_operator",
                         bodyTokenizedMd:
                           "**MSP internal check:** Shared EU-North Envoy Gateway is healthy at `0.01%` error rate; fault is isolated to FjordBank `cnpg/payments-pg-primary` saturation.",
@@ -968,15 +973,15 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
                 ...(currentPersona.role !== "client_requester"
                   ? [
                       {
-                        id: "tle-103",
-                        tenantId: "tenant-fjordbank",
-                        workItemId: "wi-fb-1042",
+                        id: "23a9df4b-1b4c-5f0d-8e1a-100000000103",
+                        tenantId: DEMO_IDS.tenantFjordBank,
+                        workItemId: DEMO_IDS.workItemFjordBank1042,
                         entryType: "AGENT_PROPOSAL",
                         visibility: VisibilityTier.TENANT_INTERNAL,
-                        authorPseudonymId: "agent-triage-v1",
+                        authorPseudonymId: DEMO_IDS.actorAgent,
                         authorKind: "agent",
                         bodyTokenizedMd:
-                          "**Root-cause match (0.96 confidence):** ArgoCD sync `a81f2c9` modified `deploy/checkout-api` 7m ago. Proposed `argocd.rollbackToRevision` to `7f3d901` (`apr-501`).",
+                          "**Root-cause match (0.96 confidence):** ArgoCD sync `a81f2c9` modified `deploy/checkout-api` 7m ago. Proposed `argocd.rollbackToRevision` to `7f3d901`.",
                       },
                     ]
                   : []),
@@ -985,7 +990,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       }),
       appendTimelineEntry: (req) => ({
         entry: {
-          id: `tle-${Date.now()}`,
+          id: newUuidV7(),
           tenantId: req.tenantId,
           workItemId: req.workItemId,
           entryType: req.entryType,
@@ -1010,7 +1015,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       }),
       createWorkItem: (req) => ({
         workItem: {
-          id: `wi-${Date.now()}`,
+          id: newUuidV7(),
           tenantId: req.tenantId,
           displayKey: `ORD-${Math.floor(3000 + Math.random() * 900)}`,
           kind: req.kind,
@@ -1020,9 +1025,9 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           severity: req.severity || SeverityLevel.MINOR,
           priority: req.priority || 3,
           visibility: VisibilityTier.PUBLIC_REQUESTER,
-          orderItems: req.orderItems.map((oi, i) => ({
+          orderItems: req.orderItems.map((oi) => ({
             ...oi,
-            id: `soi-${i}`,
+            id: newUuidV7(),
             orderAction: oi.orderAction || OrderItemAction.ADD,
             itemState: "ACKNOWLEDGED",
           })),
@@ -1035,7 +1040,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       resolveEffectiveCatalog: () => ({
         effectiveCatalogSpecs: [
           {
-            id: "bp-k8s-namespace",
+            id: DEMO_IDS.blueprintK8sNamespace,
             key: "k8s.namespace.provision",
             majorVersion: 1,
             minorVersion: 2,
@@ -1047,7 +1052,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
           },
           {
-            id: "bp-jit-role-access",
+            id: DEMO_IDS.blueprintJitRoleAccess,
             key: "iam.zitadel.jit-group",
             majorVersion: 1,
             minorVersion: 1,
@@ -1064,7 +1069,9 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
         const lower = req.userUtterance.toLowerCase()
         const isRole = lower.includes("role") || lower.includes("access") || lower.includes("zitadel")
         return {
-          recommendedBlueprintId: isRole ? "bp-jit-role-access" : "bp-k8s-namespace",
+          recommendedBlueprintId: isRole
+            ? DEMO_IDS.blueprintJitRoleAccess
+            : DEMO_IDS.blueprintK8sNamespace,
           recommendedWorkItemKind: WorkItemKind.SERVICE_ORDER,
           prefilledFieldsJson: isRole
             ? '{"role_slug":"logs-investigator","duration_hours":4,"business_reason":"Investigate production checkout latency"}'
@@ -1080,10 +1087,10 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       listAgentExecutions: () => ({
         executions: [
           {
-            id: "agt-exec-701",
-            tenantId: "tenant-fjordbank",
-            workItemId: "wi-fb-1042",
-            temporalWorkflowId: "wf-triage-wi-fb-1042",
+            id: DEMO_IDS.agentExec701,
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workItemId: DEMO_IDS.workItemFjordBank1042,
+            temporalWorkflowId: "wf-triage-fb-inc-1042",
             effectiveTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
             llmProviderModel: "ollama-eu-north/qwen2.5-coder:32b",
             status: "AWAITING_HUMAN_QUORUM",
@@ -1104,7 +1111,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             stepIndex: 2n,
             phase: TracePhase.GRAPH_CORRELATE,
             summary:
-              "CypherGuard matched ChangeEvent sid:change:argocd:sync-a81f2c9 (1 hop, -7m) and Runbook kb-pg-pool-exhaustion.",
+              "CypherGuard matched ChangeEvent sid:change:argocd:sync-a81f2c9 (1 hop, -7m) and Runbook CloudNativePG Connection Saturation.",
           },
           {
             stepIndex: 3n,
@@ -1115,8 +1122,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           {
             stepIndex: 4n,
             phase: TracePhase.AWAITING_APPROVAL,
-            summary:
-              "Temporal workflow paused on signal openmsp.approval.apr-501 awaiting MSP SRE + FjordBank Production Owner co-sign.",
+            summary: `Temporal workflow paused on signal openmsp.approval.${DEMO_IDS.approvalApr501} awaiting MSP SRE + FjordBank Production Owner co-sign.`,
           },
         ]
         for (const frame of frames) {
@@ -1141,8 +1147,8 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             approval: {
               id: req.approvalRequestId,
               tenantId: req.tenantId,
-              workItemId: "wi-fb-1042",
-              agentExecutionId: "agt-exec-701",
+              workItemId: DEMO_IDS.workItemFjordBank1042,
+              agentExecutionId: DEMO_IDS.agentExec701,
               mcpToolName: "argocd.rollbackToRevision",
               currentPayloadJson: req.modifiedPayloadJson,
               currentPayloadJcsSha256: `jcs-rehashed-${req.modifiedPayloadJson.length}`,
@@ -1174,20 +1180,20 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
 
         return {
           quorumFullySatisfied: satisfied,
-          capabilityTokenJti: satisfied ? "jti-quorum-minted-501" : "",
+          capabilityTokenJti: satisfied ? newUuidV7() : "",
           approval: {
             id: req.approvalRequestId,
             tenantId: req.tenantId,
-            workItemId: "wi-fb-1042",
-            agentExecutionId: "agt-exec-701",
+            workItemId: DEMO_IDS.workItemFjordBank1042,
+            agentExecutionId: DEMO_IDS.agentExec701,
             mcpToolName: "argocd.rollbackToRevision",
             currentPayloadJson: INITIAL_PAYLOAD,
             currentPayloadJcsSha256: req.expectedPayloadJcsSha256,
             status: !req.approved ? "REJECTED" : satisfied ? "APPROVED" : "PENDING",
             lastModifierPseudonymId: modifier,
             quorum: { requireClientProdCosign: true, enforceFourEyes: true },
-            decisions: deduped.map((v, i) => ({
-              id: `dec-${i}`,
+            decisions: deduped.map((v) => ({
+              id: newUuidV7(),
               approverPseudonymId: v.actorId,
               approved: v.approved,
               approverIsClientRole: v.role !== "msp_operator",
@@ -1203,7 +1209,7 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
     service(SyncService, {
       issueBrowserCacheSessionKey: () => ({
         aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
-        storeEpochId: "epoch-embedded-fallback",
+        storeEpochId: "2fd10e94-85e4-57bf-9f5c-3ad607257828",
       }),
       streamDeltas: async function* () {
         yield { deltas: [], updatedCursors: [] }

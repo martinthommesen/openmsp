@@ -1,0 +1,365 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/kms"
+)
+
+// SessionContext carries transaction-scoped PostgreSQL GUC parameters (`SET LOCAL` / `set_config(..., true)`)
+// evaluated by the 41 `FORCE ROW LEVEL SECURITY` policies in `001_core_tenancy_and_rls.sql`.
+type SessionContext struct {
+	ProviderID                  string
+	ScopeMode                   string
+	ActorPseudonymID            string
+	AuthorizedTenantIDs         []string
+	WriteTenantID               string
+	RequesterVisibleWorkItemIDs []string
+}
+
+// MapRoleToScopeMode maps an authenticated OpenMSP JWT role onto one of the 7
+// least-privilege SQL RLS scope modes (failing closed to `"deny"` on unknown roles).
+func MapRoleToScopeMode(role string) string {
+	switch strings.TrimSpace(role) {
+	case "msp_lead", "platform_admin":
+		return "platform_admin"
+	case "msp_operator", "triage_operator", "agent_worker":
+		return "triage_operator"
+	case "client_admin", "client_it_staff", "client_it":
+		return "client_it"
+	case "client_approver":
+		return "client_approver"
+	case "client_requester":
+		return "client_requester"
+	case "compliance_auditor":
+		return "compliance_auditor"
+	case "system_projector":
+		return "system_projector"
+	default:
+		return "deny"
+	}
+}
+
+func formatUUIDArrayLiteral(ids []string) string {
+	var clean []string
+	for _, id := range ids {
+		if t := strings.TrimSpace(id); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		return "{}"
+	}
+	return "{" + strings.Join(clean, ",") + "}"
+}
+
+// Store wraps a `pgxpool.Pool` connected strictly as a non-superuser `NOBYPASSRLS`
+// runtime role (`openmsp_app`) paired with a `kms.Provider` (OpenBao Transit or Local).
+type Store struct {
+	Pool *pgxpool.Pool
+	KMS  kms.Provider
+}
+
+// NewStore connects to PostgreSQL 17 and fails closed if the database connection role
+// holds `SUPERUSER` or `BYPASSRLS` privileges.
+func NewStore(ctx context.Context, appDSN string, kmsProvider kms.Provider) (*Store, error) {
+	if strings.TrimSpace(appDSN) == "" {
+		return nil, errors.New("postgres: appDSN is required")
+	}
+	if kmsProvider == nil {
+		return nil, errors.New("postgres: kms.Provider is required")
+	}
+	poolCfg, err := pgxpool.ParseConfig(appDSN)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: parse DSN: %w", err)
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: create pool: %w", err)
+	}
+
+	var roleName string
+	var isSuper, bypassRLS bool
+	err = pool.QueryRow(ctx, `
+		SELECT rolname, rolsuper, rolbypassrls
+		  FROM pg_roles
+		 WHERE rolname = current_user
+	`).Scan(&roleName, &isSuper, &bypassRLS)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("postgres: verify runtime role privileges: %w", err)
+	}
+	if isSuper || bypassRLS {
+		pool.Close()
+		return nil, fmt.Errorf("postgres: fail-closed security check — runtime role %q has rolsuper=%v rolbypassrls=%v (must be NOSUPERUSER NOBYPASSRLS)", roleName, isSuper, bypassRLS)
+	}
+
+	return &Store{
+		Pool: pool,
+		KMS:  kmsProvider,
+	}, nil
+}
+
+func (s *Store) Close() {
+	if s != nil && s.Pool != nil {
+		s.Pool.Close()
+	}
+}
+
+// WithTx executes `fn` inside an ACID transaction with all 6 RLS session GUCs
+// bound strictly to the transaction (`set_config(..., is_local => true)`), making it
+// 100% safe under PgBouncer `pool_mode = transaction`.
+func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.Tx) error) error {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	scope := strings.TrimSpace(sess.ScopeMode)
+	if scope == "" {
+		scope = "deny"
+	}
+	_, err = tx.Exec(ctx, `
+		SELECT
+			set_config('app.current_provider_id', $1, true),
+			set_config('app.current_scope_mode', $2, true),
+			set_config('app.current_actor_pseudonym', $3, true),
+			set_config('app.authorized_tenant_ids', $4, true),
+			set_config('app.write_tenant_id', $5, true),
+			set_config('app.requester_visible_work_item_ids', $6, true)
+	`,
+		strings.TrimSpace(sess.ProviderID),
+		scope,
+		strings.TrimSpace(sess.ActorPseudonymID),
+		formatUUIDArrayLiteral(sess.AuthorizedTenantIDs),
+		strings.TrimSpace(sess.WriteTenantID),
+		formatUUIDArrayLiteral(sess.RequesterVisibleWorkItemIDs),
+	)
+	if err != nil {
+		return fmt.Errorf("postgres: set transaction-local RLS GUCs: %w", err)
+	}
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// =============================================================================
+// Bidirectional Protobuf <-> PostgreSQL Enum & TMF v5 State Mappers
+// =============================================================================
+
+func ToSQLAutonomyTier(t v1.AutonomyTier) string {
+	switch t {
+	case v1.AutonomyTier_AUTONOMY_TIER_0_OBSERVE:
+		return "tier_0_observe"
+	case v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED:
+		return "tier_1_supervised"
+	case v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT:
+		return "tier_2_catalog_autopilot"
+	case v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS:
+		return "tier_3_autonomous"
+	default:
+		return "disabled"
+	}
+}
+
+func FromSQLAutonomyTier(s string) v1.AutonomyTier {
+	switch s {
+	case "tier_0_observe":
+		return v1.AutonomyTier_AUTONOMY_TIER_0_OBSERVE
+	case "tier_1_supervised":
+		return v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED
+	case "tier_2_catalog_autopilot":
+		return v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT
+	case "tier_3_autonomous":
+		return v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS
+	default:
+		return v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED
+	}
+}
+
+func ToSQLVisibility(v v1.VisibilityTier) string {
+	switch v {
+	case v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL:
+		return "msp_internal"
+	case v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL:
+		return "tenant_internal"
+	default:
+		return "public_requester"
+	}
+}
+
+func FromSQLVisibility(s string) v1.VisibilityTier {
+	switch s {
+	case "msp_internal":
+		return v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL
+	case "tenant_internal":
+		return v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
+	default:
+		return v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
+	}
+}
+
+func ToSQLWorkItemKind(k v1.WorkItemKind) string {
+	switch k {
+	case v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER:
+		return "service_order"
+	case v1.WorkItemKind_WORK_ITEM_KIND_CHANGE:
+		return "change"
+	case v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM:
+		return "problem"
+	default:
+		return "trouble_ticket"
+	}
+}
+
+func FromSQLWorkItemKind(s string) v1.WorkItemKind {
+	switch s {
+	case "service_order":
+		return v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER
+	case "change":
+		return v1.WorkItemKind_WORK_ITEM_KIND_CHANGE
+	case "problem":
+		return v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM
+	default:
+		return v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET
+	}
+}
+
+func ToSQLSeverity(sev v1.SeverityLevel) string {
+	switch sev {
+	case v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL:
+		return "critical"
+	case v1.SeverityLevel_SEVERITY_LEVEL_MAJOR:
+		return "major"
+	case v1.SeverityLevel_SEVERITY_LEVEL_WARNING:
+		return "warning"
+	case v1.SeverityLevel_SEVERITY_LEVEL_INDETERMINATE:
+		return "indeterminate"
+	case v1.SeverityLevel_SEVERITY_LEVEL_CLEARED:
+		return "cleared"
+	default:
+		return "minor"
+	}
+}
+
+func FromSQLSeverity(s string) v1.SeverityLevel {
+	switch s {
+	case "critical":
+		return v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL
+	case "major":
+		return v1.SeverityLevel_SEVERITY_LEVEL_MAJOR
+	case "warning":
+		return v1.SeverityLevel_SEVERITY_LEVEL_WARNING
+	case "indeterminate":
+		return v1.SeverityLevel_SEVERITY_LEVEL_INDETERMINATE
+	case "cleared":
+		return v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
+	default:
+		return v1.SeverityLevel_SEVERITY_LEVEL_MINOR
+	}
+}
+
+func ToSQLLifecycleState(kind v1.WorkItemKind, state string) string {
+	norm := strings.ToUpper(strings.TrimSpace(state))
+	switch norm {
+	case "", "OPEN", "ACKNOWLEDGED":
+		if kind == v1.WorkItemKind_WORK_ITEM_KIND_CHANGE {
+			return "scheduled"
+		}
+		return "acknowledged"
+	case "IN_PROGRESS", "INPROGRESS":
+		return "inProgress"
+	case "AWAITING_CLIENT_INFO", "AWAITING_CLIENT_SIGN_OFF", "HELD":
+		return "held"
+	case "PENDING":
+		return "pending"
+	case "RESOLVED":
+		if kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || kind == v1.WorkItemKind_WORK_ITEM_KIND_CHANGE {
+			return "completed"
+		}
+		return "resolved"
+	case "COMPLETED":
+		return "completed"
+	case "CLOSED":
+		return "closed"
+	case "CANCELLED", "CANCELED":
+		return "cancelled"
+	case "REJECTED":
+		return "rejected"
+	case "FAILED":
+		return "failed"
+	case "SCHEDULED":
+		return "scheduled"
+	default:
+		return strings.TrimSpace(state)
+	}
+}
+
+func FromSQLLifecycleState(sqlState string) string {
+	switch sqlState {
+	case "acknowledged":
+		return "OPEN"
+	case "inProgress":
+		return "IN_PROGRESS"
+	case "held":
+		return "AWAITING_CLIENT_SIGN_OFF"
+	case "pending":
+		return "PENDING"
+	case "resolved":
+		return "RESOLVED"
+	case "completed":
+		return "COMPLETED"
+	case "closed":
+		return "CLOSED"
+	case "cancelled":
+		return "CANCELLED"
+	case "rejected":
+		return "REJECTED"
+	case "scheduled":
+		return "SCHEDULED"
+	case "failed":
+		return "FAILED"
+	default:
+		return strings.ToUpper(sqlState)
+	}
+}
+
+func ToSQLExecutionPlane(plane string) string {
+	if strings.EqualFold(strings.TrimSpace(plane), "EDGE_MTLS") || strings.EqualFold(strings.TrimSpace(plane), "private_edge") {
+		return "private_edge"
+	}
+	return "cloud_shared"
+}
+
+func FromSQLExecutionPlane(sqlPlane string) string {
+	if sqlPlane == "private_edge" {
+		return "EDGE_MTLS"
+	}
+	return "CONTROL_PLANE"
+}
+
+func ToSQLAuditActorKind(roleOrKind string) string {
+	switch strings.ToLower(strings.TrimSpace(roleOrKind)) {
+	case "agent", "agent_worker", "ai_agent":
+		return "ai_agent"
+	case "connector":
+		return "connector"
+	case "system", "system_projector":
+		return "system"
+	case "jit_break_glass":
+		return "jit_break_glass"
+	default:
+		return "human"
+	}
+}

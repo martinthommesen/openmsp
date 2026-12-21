@@ -40,6 +40,8 @@ spec:
           env:
             - name: OPENMSP_PG_CORE_HOST
               value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
+            - name: OPENMSP_PG_DATABASE
+              value: "openmsp_core"
             - name: OPENMSP_PG_PLATFORM_HOST
               value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
             - name: OPENMSP_PG_SUPER_PASSWORD
@@ -52,10 +54,20 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: postgres-app-password
+            - name: OPENMSP_PG_WAL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-wal-password
             - name: OPENMSP_NATS_URL
               value: {{ coalesce .Values.nats.externalUrl "nats://openmsp-nats:4222" | quote }}
             - name: OPENMSP_OPENBAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress "http://openmsp-openbao:8200" | quote }}
+              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
+            - name: OPENMSP_OPENBAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: openbao-token
             - name: OPENMSP_SPICEDB_ADDR
               value: {{ coalesce .Values.spicedb.externalAddress "openmsp-spicedb:50051" | quote }}
             - name: OPENMSP_SPICEDB_PSK
@@ -65,8 +77,15 @@ spec:
                   key: spicedb-preshared-key
             - name: OPENMSP_TEMPORAL_ADDR
               value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
+            - name: OPENMSP_NEO4J_PROJECTOR_COUNT
+              value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | toString | quote }}
             - name: OPENMSP_NEO4J_HEADLESS_SVC
               value: "openmsp-neo4j-projector"
+            - name: OPENMSP_NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: neo4j-password
           volumeMounts:
             - name: tmp
               mountPath: /tmp

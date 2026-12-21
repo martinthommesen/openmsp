@@ -1,0 +1,616 @@
+package bootstrap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/graph"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/kms"
+	"github.com/martinthommesen/openmsp/internal/policy"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	opaPolicy "github.com/martinthommesen/openmsp/policies/opa"
+	"github.com/martinthommesen/openmsp/schemas"
+)
+
+const (
+	JetStreamWALStreamName = "OPENMSP_WAL"
+	JetStreamLeaderBucket  = "openmsp_leaders"
+)
+
+type Options struct {
+	Profile string // "k3d-dev" | "production-ha"
+	IAMMode string // "bundled-zitadel" | "external-oda-canvas"
+
+	PostgresBootstrapDSN string
+	PostgresAppDSN       string
+	PostgresAppPassword  string
+	PostgresWALPassword  string
+
+	OpenBaoAddr         string
+	OpenBaoToken        string
+	OpenBaoTransitMount string
+
+	SpiceDBAddr     string
+	SpiceDBPSK      string
+	SpiceDBInsecure bool
+
+	NATSURL   string
+	NATSToken string
+
+	Neo4jBoltURIs []string
+	Neo4jUsername string
+	Neo4jPassword string
+
+	// Production-HA initial root bootstrap identifiers (zero demo customer data!)
+	InitialProviderID    string
+	InitialProviderSlug  string
+	InitialProviderName  string
+	InitialRootTenantID  string
+	InitialPlatformAdmin string
+
+	EmailPepper []byte
+	Logger      *slog.Logger
+}
+
+type Result struct {
+	StoreEpochID      string
+	ProviderID        string
+	RootInfraTenantID string
+	SeededTenants     int
+	LatestZedToken    string
+}
+
+func ParseCypherDDLStatements(cypherDoc string) []string {
+	var cleanLines []string
+	for _, line := range strings.Split(cypherDoc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		cleanLines = append(cleanLines, line)
+	}
+	joined := strings.Join(cleanLines, "\n")
+	var stmts []string
+	for _, part := range strings.Split(joined, ";") {
+		if s := strings.TrimSpace(part); s != "" {
+			stmts = append(stmts, s)
+		}
+	}
+	return stmts
+}
+
+// Run executes the idempotent 6-stage OpenMSP cluster bootstrap and profile-aware seeding:
+//   1. PostgreSQL 17 `001` + `002` FORCE RLS schema migrations & least-privilege role setup
+//   2. OpenBao `/v1/transit` mount, `openmsp-audit-root` HMAC key, and per-tenant KEKs
+//   3. SpiceDB Zanzibar `schema.zed` push
+//   4. NATS JetStream `OPENMSP_WAL` stream (`openmsp.>`) + `openmsp_leaders` KV lease bucket
+//   5. Neo4j 5.26 SID uniqueness constraints & composite tenant indexes
+//   6. Profile-aware baseline (`production-ha`: root-only, zero demo data; `k3d-dev`: Nordic demo dataset)
+func Run(ctx context.Context, opts Options) (Result, error) {
+	if opts.Profile != "k3d-dev" && opts.Profile != "production-ha" {
+		return Result{}, fmt.Errorf("bootstrap: invalid profile %q", opts.Profile)
+	}
+	if _, err := policy.NewEngineFromSource(ctx, "agent_autonomy.rego", opaPolicy.AgentAutonomyRego); err != nil {
+		return Result{}, fmt.Errorf("bootstrap: OPA Rego v1 preflight failed: %w", err)
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	// Stage 1: PostgreSQL 17 Migrations
+	if strings.TrimSpace(opts.PostgresBootstrapDSN) == "" || strings.TrimSpace(opts.PostgresAppDSN) == "" {
+		return Result{}, errors.New("bootstrap: PostgresBootstrapDSN and PostgresAppDSN are required")
+	}
+	if err := postgres.ApplyMigrations(ctx, opts.PostgresBootstrapDSN, opts.PostgresAppPassword, opts.PostgresWALPassword); err != nil {
+		return Result{}, fmt.Errorf("stage 1 (postgres migrations): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 1, "name", "postgres-migrations")
+
+	// Stage 2: OpenBao Transit KMS
+	kmsProvider, err := kms.NewOpenBaoTransitProvider(kms.OpenBaoConfig{
+		Addr:         opts.OpenBaoAddr,
+		Token:        opts.OpenBaoToken,
+		TransitMount: opts.OpenBaoTransitMount,
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("stage 2 (openbao init): %w", err)
+	}
+	if err := kmsProvider.EnsureBootstrapKeys(ctx); err != nil {
+		return Result{}, fmt.Errorf("stage 2 (openbao bootstrap keys): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 2, "name", "openbao-transit-keys")
+
+	// Stage 3: SpiceDB Zanzibar Schema
+	spiceEngine, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
+		Endpoint:     opts.SpiceDBAddr,
+		PresharedKey: opts.SpiceDBPSK,
+		Insecure:     opts.SpiceDBInsecure,
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("stage 3 (spicedb connect): %w", err)
+	}
+	defer func() {
+		_ = spiceEngine.Close()
+	}()
+	if err := spiceEngine.WriteSchema(ctx, schemas.SpiceDBSchemaZed); err != nil {
+		return Result{}, fmt.Errorf("stage 3 (spicedb WriteSchema): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 3, "name", "spicedb-schema")
+
+	// Stage 4: NATS JetStream Stream + Leader Election KV Bucket
+	if err := ensureNATSJetStreamTopology(ctx, opts.NATSURL, opts.NATSToken); err != nil {
+		return Result{}, fmt.Errorf("stage 4 (nats jetstream): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 4, "name", "nats-jetstream")
+
+	// Stage 5: Neo4j 5.26 Constraints & Composite Indexes
+	if err := applyNeo4jConstraints(ctx, opts.Neo4jBoltURIs, opts.Neo4jUsername, opts.Neo4jPassword); err != nil {
+		return Result{}, fmt.Errorf("stage 5 (neo4j constraints): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 5, "name", "neo4j-constraints")
+
+	// Stage 6: Profile-Aware Baseline & Demo Seeding via NOBYPASSRLS `openmsp_app` Store!
+	pgStore, err := postgres.NewStore(ctx, opts.PostgresAppDSN, kmsProvider)
+	if err != nil {
+		return Result{}, fmt.Errorf("stage 6 (postgres NOBYPASSRLS store): %w", err)
+	}
+	defer pgStore.Close()
+
+	res, err := seedProfileBaseline(ctx, opts, pgStore, kmsProvider, spiceEngine)
+	if err != nil {
+		return Result{}, fmt.Errorf("stage 6 (profile seeding): %w", err)
+	}
+	logger.Info("bootstrap_stage_completed", "stage", 6, "name", "profile-seed", "profile", opts.Profile, "seeded_tenants", res.SeededTenants)
+	return res, nil
+}
+
+func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken string) error {
+	if strings.TrimSpace(natsURL) == "" {
+		return errors.New("NATSURL is required")
+	}
+	var nOpts []nats.Option
+	if strings.TrimSpace(natsToken) != "" {
+		nOpts = append(nOpts, nats.Token(strings.TrimSpace(natsToken)))
+	}
+	nc, err := nats.Connect(natsURL, nOpts...)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:        JetStreamWALStreamName,
+		Description: "OpenMSP PostgreSQL Logical WAL ordered multi-tenant entity & topology delta stream",
+		Subjects:    []string{"openmsp.>"},
+		Retention:   jetstream.LimitsPolicy,
+		Storage:     jetstream.FileStorage,
+		Duplicates:  10 * time.Minute,
+		MaxAge:      7 * 24 * time.Hour,
+	})
+	if err != nil {
+		return fmt.Errorf("CreateOrUpdateStream %s: %w", JetStreamWALStreamName, err)
+	}
+
+	_, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:      JetStreamLeaderBucket,
+		Description: "OpenMSP single-active WAL relay & Neo4j projector leader election leases",
+		TTL:         5 * time.Second,
+		Storage:     jetstream.MemoryStorage,
+	})
+	if err != nil {
+		return fmt.Errorf("CreateOrUpdateKeyValue %s: %w", JetStreamLeaderBucket, err)
+	}
+	return nil
+}
+
+func applyNeo4jConstraints(ctx context.Context, uris []string, user, pass string) error {
+	if len(uris) == 0 {
+		return errors.New("at least one Neo4j Bolt URI is required")
+	}
+	if strings.TrimSpace(user) == "" {
+		user = "neo4j"
+	}
+	stmts := ParseCypherDDLStatements(schemas.Neo4jSidConstraints)
+	for _, uri := range uris {
+		drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(user, pass, ""))
+		if err != nil {
+			return fmt.Errorf("neo4j driver %s: %w", uri, err)
+		}
+		if err := drv.VerifyConnectivity(ctx); err != nil {
+			_ = drv.Close(ctx)
+			return fmt.Errorf("neo4j connectivity %s: %w", uri, err)
+		}
+		sess := drv.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+		for _, stmt := range stmts {
+			if _, err := sess.Run(ctx, stmt, nil); err != nil {
+				_ = sess.Close(ctx)
+				_ = drv.Close(ctx)
+				return fmt.Errorf("neo4j execute DDL on %s (%s): %w", uri, stmt, err)
+			}
+		}
+		_ = sess.Close(ctx)
+		_ = drv.Close(ctx)
+	}
+	return nil
+}
+
+func day1Layer1Blueprints(providerID string) []*v1.Blueprint {
+	return []*v1.Blueprint{
+		{
+			Id:                      id.DemoBlueprintK8sNamespaceID,
+			ProviderId:              providerID,
+			Key:                     "k8s.namespace.provision",
+			MajorVersion:            1,
+			MinorVersion:            2,
+			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
+			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+			Title:                   "Provision Isolated Kubernetes Namespace",
+			Description:             "Creates a NetworkPolicy-isolated namespace, OpenBao ExternalSecret binding, and ArgoCD ApplicationSet target.",
+			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["namespace_slug","environment","cpu_quota_cores","cost_center"],"properties":{"namespace_slug":{"type":"string","pattern":"^[a-z0-9-]{3,32}$"},"environment":{"type":"string","enum":["dev","staging","production"]},"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":64},"cost_center":{"type":"string"}}}`,
+			UiFormLayoutJson:        `{"sections":[{"title":"Namespace Quota & Isolation","fields":["namespace_slug","environment","cpu_quota_cores","cost_center"]}]}`,
+			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "RESOLVED" || fields["namespace_slug"] != ""`, TeamRoutingExpr: `environment == "production" ? "platform-k8s" : "sre-payments"`},
+			FulfillmentWorkflowName: "provisionK8sNamespaceWorkflow",
+			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/k8s-namespace@v1.2.0",
+		},
+		{
+			Id:                      id.DemoBlueprintArgoCdRollbackID,
+			ProviderId:              providerID,
+			Key:                     "gitops.argocd.rollback",
+			MajorVersion:            1,
+			MinorVersion:            0,
+			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW,
+			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+			Title:                   "ArgoCD Revision Rollback & Health Verification",
+			Description:             "Pins or reverts an ArgoCD Application to the last healthy Git commit SHA and verifies Prometheus 5xx recovery.",
+			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["target_sid_uri","target_revision","verify_prometheus_query"],"properties":{"target_sid_uri":{"type":"string"},"target_revision":{"type":"string"},"verify_prometheus_query":{"type":"string"}}}`,
+			UiFormLayoutJson:        `{"sections":[{"title":"Rollback Target","fields":["target_sid_uri","target_revision","verify_prometheus_query"]}]}`,
+			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "CLOSED" || from_state == "RESOLVED"`, TeamRoutingExpr: `"sre-payments"`},
+			FulfillmentWorkflowName: "argoCdRollbackRemediationWorkflow",
+			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS,
+			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0",
+		},
+		{
+			Id:                      id.DemoBlueprintJitRoleAccessID,
+			ProviderId:              providerID,
+			Key:                     "iam.zitadel.jit-group",
+			MajorVersion:            1,
+			MinorVersion:            1,
+			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
+			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+			Title:                   "Time-Boxed Zitadel OIDC Role Grant",
+			Description:             "Grants temporary group membership with automatic SpiceDB tuple expiry.",
+			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["role_slug","duration_hours","business_reason"],"properties":{"role_slug":{"type":"string","enum":["db-readonly","logs-investigator","release-approver"]},"duration_hours":{"type":"integer","minimum":1,"maximum":24},"business_reason":{"type":"string"}}}`,
+			UiFormLayoutJson:        `{"sections":[{"title":"Access Scope","fields":["role_slug","duration_hours","business_reason"]}]}`,
+			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `true`, TeamRoutingExpr: `"platform-k8s"`},
+			FulfillmentWorkflowName: "grantTimeBoxedRoleWorkflow",
+			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/jit-role@v1.1.0",
+		},
+	}
+}
+
+func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, kmsProv kms.Provider, spice authz.Engine) (Result, error) {
+	isProd := opts.Profile == "production-ha"
+	provID := firstOrDefault(opts.InitialProviderID, id.DemoProviderNordicCloudID)
+	provSlug := firstOrDefault(opts.InitialProviderSlug, "nordiccloud-msp")
+	provName := firstOrDefault(opts.InitialProviderName, "NordicCloud Managed Operations")
+	rootTenantID := firstOrDefault(opts.InitialRootTenantID, id.DemoTenantSharedInfraID)
+	adminID := firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID)
+
+	if err := kmsProv.EnsureTenantKEK(ctx, rootTenantID); err != nil {
+		return Result{}, err
+	}
+
+	adminSess := postgres.SessionContext{
+		ProviderID:          provID,
+		ScopeMode:           "platform_admin",
+		ActorPseudonymID:    adminID,
+		AuthorizedTenantIDs: []string{rootTenantID},
+		WriteTenantID:       rootTenantID,
+	}
+
+	prov := &v1.Provider{
+		Id:                provID,
+		Slug:              provSlug,
+		DisplayName:       provName,
+		ZitadelInstanceId: "zitadel-eu-north-1",
+		RootInfraTenantId: rootTenantID,
+	}
+	rootTenant := &v1.Tenant{
+		Id:                    rootTenantID,
+		ProviderId:            provID,
+		Slug:                  "msp-shared-infra",
+		DisplayName:           provName + " Shared Core Platform",
+		IsProviderRootInfra:   true,
+		Status:                v1.TenantStatus_TENANT_STATUS_ACTIVE,
+		OpenbaoTransitKekName: "tenant-kek-" + rootTenantID,
+		DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
+	}
+	if err := store.UpsertProviderAndRootTenant(ctx, adminSess, prov, rootTenant); err != nil {
+		return Result{}, err
+	}
+	for _, bp := range day1Layer1Blueprints(provID) {
+		if err := store.UpsertBlueprint(ctx, adminSess, bp); err != nil {
+			return Result{}, err
+		}
+	}
+
+	if isProd {
+		// M2-Q7: In `production-ha`, seed ZERO demo customer tenants or mock incidents!
+		zed, err := spice.UpsertRelationships(ctx, []authz.Relationship{
+			{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: adminID},
+			{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+			{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		epoch, err := store.GetStoreEpochID(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{
+			StoreEpochID:      epoch,
+			ProviderID:        provID,
+			RootInfraTenantID: rootTenantID,
+			SeededTenants:     1,
+			LatestZedToken:    zed,
+		}, nil
+	}
+
+	// `k3d-dev`: Idempotently seed the Nordic demo dataset!
+	tFjord := id.DemoTenantFjordBankID
+	tOslo := id.DemoTenantOsloLogisticsID
+	tBergen := id.DemoTenantBergenEnergyID
+	tDefense := id.DemoTenantNordicDefenseID
+	allTenants := []string{rootTenantID, tFjord, tOslo, tBergen, tDefense}
+	adminSess.AuthorizedTenantIDs = allTenants
+
+	demoEpoch := id.DeterministicV5("epoch:openmsp-v03-primary")
+	if err := store.SetStoreEpochID(ctx, adminSess, demoEpoch); err != nil {
+		return Result{}, err
+	}
+
+	demoTenants := []*v1.Tenant{
+		{
+			Id: tFjord, ProviderId: provID, Slug: "fjordbank-asa", DisplayName: "FjordBank ASA",
+			OpenbaoTransitKekName: "tenant-kek-" + tFjord,
+			DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
+			AutonomyGovernance: &v1.AutonomyGovernancePolicy{
+				DeniedMcpTools: []string{"k8s.deleteNamespace", "opentofu.destroyWorkspace"},
+				ProtectedResourceUris: []string{"sid:resource:k8s:statefulset/core-ledger-pg"},
+				Tier2MaxImpactedCfs: 1, Tier3MaxImpactedCfsPerCall: 2, Tier3HourlyCfsBlastBudget: 4,
+				MinAutoConfidence: 0.90, MinTier3Confidence: 0.95, RequireClientProductionSignoff: true,
+			},
+			WhiteLabelConfig: &v1.WhiteLabelConfig{BrandName: "FjordBank Service Hub", CustomDomain: "service.fjordbank.no", PrimaryColorHex: "#1D4ED8"},
+			Version:          3,
+		},
+		{
+			Id: tOslo, ProviderId: provID, Slug: "oslo-logistics", DisplayName: "Oslo Logistics AS",
+			OpenbaoTransitKekName: "tenant-kek-" + tOslo,
+			DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+			AutonomyGovernance: &v1.AutonomyGovernancePolicy{
+				DeniedMcpTools: []string{"opentofu.destroyWorkspace"},
+				Tier2MaxImpactedCfs: 1, Tier3MaxImpactedCfsPerCall: 3, Tier3HourlyCfsBlastBudget: 5,
+				MinAutoConfidence: 0.85, MinTier3Confidence: 0.92,
+			},
+			WhiteLabelConfig: &v1.WhiteLabelConfig{BrandName: "Oslo Logistics IT Portal", CustomDomain: "it.oslologistics.no", PrimaryColorHex: "#0369A1"},
+			Version:          2,
+		},
+		{
+			Id: tBergen, ProviderId: provID, Slug: "bergen-energy", DisplayName: "Bergen Energy Grid",
+			OpenbaoTransitKekName: "tenant-kek-" + tBergen,
+			DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS,
+			AutonomyGovernance: &v1.AutonomyGovernancePolicy{
+				DeniedMcpTools: []string{"opentofu.destroyWorkspace"},
+				Tier2MaxImpactedCfs: 2, Tier3MaxImpactedCfsPerCall: 3, Tier3HourlyCfsBlastBudget: 6,
+				MinAutoConfidence: 0.85, MinTier3Confidence: 0.92,
+			},
+			WhiteLabelConfig: &v1.WhiteLabelConfig{BrandName: "Bergen Grid Operations", CustomDomain: "support.bergengrid.no", PrimaryColorHex: "#15803D"},
+			Version:          1,
+		},
+		{
+			Id: tDefense, ProviderId: provID, Slug: "nordic-defense", DisplayName: "Nordic Defense Systems",
+			OpenbaoTransitKekName: "tenant-kek-" + tDefense,
+			DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_0_OBSERVE,
+			AutonomyGovernance: &v1.AutonomyGovernancePolicy{
+				DeniedMcpTools: []string{"argocd.rollbackToRevision", "opentofu.destroyWorkspace"},
+				MinAutoConfidence: 0.99, MinTier3Confidence: 0.99,
+				RequireClientProductionSignoff: true, RequireJitForMsp: true,
+				JitApprovalMode: v1.JitApprovalMode_JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED,
+				MaxJitDurationSecs: 3600,
+			},
+			WhiteLabelConfig: &v1.WhiteLabelConfig{BrandName: "Nordic Defense Support", CustomDomain: "portal.nordicdefense.no", PrimaryColorHex: "#334155"},
+			Version:          1,
+		},
+	}
+	for _, dt := range demoTenants {
+		sess := adminSess
+		sess.WriteTenantID = dt.Id
+		if err := store.UpsertTenant(ctx, sess, dt); err != nil {
+			return Result{}, err
+		}
+	}
+
+	// Seed Teams & Subjects
+	teams := []*v1.Team{
+		{Id: id.DemoTeamSrePaymentsID, TenantId: tFjord, Slug: "sre-payments", DisplayName: "Payments Reliability Squad"},
+		{Id: id.DemoTeamPlatformK8sID, TenantId: tOslo, Slug: "platform-k8s", DisplayName: "Oslo Platform Kubernetes Squad"},
+		{Id: id.DemoTeamSreSovereignID, TenantId: tDefense, Slug: "sre-sovereign", DisplayName: "Sovereign Airgap Operations"},
+	}
+	for _, tm := range teams {
+		sess := adminSess
+		sess.WriteTenantID = tm.TenantId
+		if err := store.UpsertTeam(ctx, sess, tm); err != nil {
+			return Result{}, err
+		}
+	}
+
+	pepper := opts.EmailPepper
+	if len(pepper) == 0 {
+		pepper = []byte("k3d-dev-bootstrap-email-pepper-0123")
+	}
+	fjordSess := adminSess
+	fjordSess.WriteTenantID = tFjord
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorHenrikID, "zitadel-henrik", crypto.BlindEmailHMAC(pepper, tFjord, "henrik.solberg@fjordbank.no"), "Henrik Solberg (FjordBank Prod Owner)", "henrik.solberg@fjordbank.no", nil); err != nil {
+		return Result{}, err
+	}
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorAstridID, "zitadel-astrid", crypto.BlindEmailHMAC(pepper, tFjord, "astrid@nordiccloud.no"), "Astrid Lindqvist (MSP Lead SRE)", "astrid@nordiccloud.no", nil); err != nil {
+		return Result{}, err
+	}
+
+	// Seed Connectors
+	connectors := []*v1.ConnectorBinding{
+		{Id: id.DemoConnectorFjordBankPromID, TenantId: tFjord, ConnectorType: "observability.prometheus-alertmanager", Name: "Prometheus & Alertmanager (prod-payments)", MaxSourcePrio: 80, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://prom-prod-payments", InboundHmacRef: "openbao://tenants/" + tFjord + "/hmac-prom", ConfigPayloadJson: `{"url":"https://prom.internal.fjordbank.no"}`, Enabled: true, Version: 1},
+		{Id: id.DemoConnectorFjordBankArgoID, TenantId: tFjord, ConnectorType: "gitops.argocd", Name: "ArgoCD Production Mesh", MaxSourcePrio: 95, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://argocd-prod-mesh", ConfigPayloadJson: `{"server":"argocd.internal.fjordbank.no","grpc_web":true}`, Enabled: true, Version: 1},
+		{Id: id.DemoConnectorBergenEdgeArgoID, TenantId: tBergen, ConnectorType: "observability.cloudevents", Name: "CloudEvents v1.0 SCADA Gateway", MaxSourcePrio: 80, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-bergen-hydro1", SecretRefUri: "edge-secret://scada-cloudevents", ConfigPayloadJson: `{"specversion":"1.0"}`, Enabled: true, Version: 1},
+	}
+	for _, cb := range connectors {
+		sess := adminSess
+		sess.WriteTenantID = cb.TenantId
+		if err := store.UpsertConnectorBinding(ctx, sess, cb); err != nil {
+			return Result{}, err
+		}
+	}
+
+	// Seed SID Topology Assertions (persisting to `graph_assertions` + `graph_snapshots` + `wal_relay_events`!)
+	now := time.Now().UTC()
+	seedAssertions := []graph.Assertion{
+		{TenantID: rootTenantID, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:shared:eu-north-envoy-mesh", SubjectSubtype: "EnvoyGatewayCluster", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "EU-North Shared Envoy Gateway", "environment": "production"}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "party", SubjectURI: "sid:party:fjordbank-retail", SubjectSubtype: "OrganizationDivision", SourceConnector: "human-attestation", SourcePriority: 100, FreshnessPolicy: "human_attested", Now: now, Attributes: map[string]any{"display_name": "FjordBank Retail Banking", "is_vip": true}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "agreement", SubjectURI: "sid:agreement:sla-platinum-24x7", SubjectSubtype: "SlaAgreement", SourceConnector: "human-attestation", SourcePriority: 100, FreshnessPolicy: "human_attested", Now: now, Attributes: map[string]any{"display_name": "Platinum 24x7 Banking SLA", "tier_code": "platinum"}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", SubjectSubtype: "PaymentProcessingCFS", SourceConnector: "human-attestation", SourcePriority: 100, FreshnessPolicy: "human_attested", Now: now, Attributes: map[string]any{"display_name": "Vipps & SEPA Instant Checkout", "environment": "production", "business_criticality": "mission_critical", "require_client_prod_cosign": true}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", SubjectSubtype: "MicroserviceMeshRFS", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "Payment Gateway RFS", "environment": "production"}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:k8s:deploy/checkout-api", SubjectSubtype: "KubernetesDeployment", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "deploy/checkout-api", "environment": "production"}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", SubjectSubtype: "ArgoCdSync", SourceConnector: "argocd", SourcePriority: 95, Now: now.Add(-7 * time.Minute), Attributes: map[string]any{"display_name": "ArgoCD Sync #a81f2c9", "external_ref": "a81f2c9", "repo_url": "https://github.com/fjordbank/payments-gitops", "rollback_ref": "7f3d901"}},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "party", SubjectURI: "sid:party:fjordbank-retail", Predicate: "SUBSCRIBES_TO", ObjectLayer: "customer_facing_service", ObjectURI: "sid:cfs:fjordbank:instant-payments", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "GOVERNED_BY", ObjectLayer: "agreement", ObjectURI: "sid:agreement:sla-platinum-24x7", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "REALIZED_BY", ObjectLayer: "resource_facing_service", ObjectURI: "sid:rfs:fjordbank:payment-gateway", SourceConnector: "argocd", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectTenantID: rootTenantID, ObjectLayer: "resource", ObjectURI: "sid:resource:shared:eu-north-envoy-mesh", SourceConnector: "argocd", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", Now: now.Add(-7 * time.Minute)},
+	}
+	for _, a := range seedAssertions {
+		sess := adminSess
+		sess.WriteTenantID = a.TenantID
+		if err := store.UpsertGraphAssertion(ctx, sess, a); err != nil {
+			return Result{}, err
+		}
+	}
+
+	// Seed Demo WorkItems + OpenBao-HMAC JCS Audit Entries + WAL Outbox Deltas
+	demoWorkItems := []*v1.WorkItem{
+		{
+			Id: id.DemoWorkItemFjordBank1042ID, TenantId: tFjord, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+			DisplayKey: "FB-INC-1042", Title: "Checkout API HTTP 5xx Surge (38.4%): PG Connection Pool Exhausted",
+			DescriptionTokenizedMd: "Prometheus alert HighErrorRate5xx fired in prod-payments 7m after ArgoCD sync a81f2c9.",
+			LifecycleState: "IN_PROGRESS", Severity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, Priority: 1,
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, RequesterPseudonymId: id.DemoActorHenrikID,
+			AssignedTeamId: id.DemoTeamSrePaymentsID, AssigneePseudonymId: id.DemoActorAstridID,
+			PrimaryResourceUri: "sid:resource:k8s:deploy/checkout-api", ImpactedCfsUris: []string{"sid:cfs:fjordbank:instant-payments"},
+			BlueprintId: id.DemoBlueprintArgoCdRollbackID, Version: 2,
+		},
+		{
+			Id: id.DemoWorkItemOsloOrder2018ID, TenantId: tOslo, Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
+			DisplayKey: "OL-ORD-2018", Title: "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
+			LifecycleState: "IN_PROGRESS", Severity: v1.SeverityLevel_SEVERITY_LEVEL_MINOR, Priority: 3,
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, RequesterPseudonymId: id.DemoActorMajaID,
+			AssignedTeamId: id.DemoTeamPlatformK8sID, BlueprintId: id.DemoBlueprintK8sNamespaceID, Version: 1,
+		},
+		{
+			Id: id.DemoWorkItemBergen3009ID, TenantId: tBergen, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+			DisplayKey: "BE-INC-3009", Title: "Staging SCADA Telemetry Buffer Consumer Lag > 15s",
+			LifecycleState: "RESOLVED", Severity: v1.SeverityLevel_SEVERITY_LEVEL_WARNING, Priority: 3,
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, RequesterPseudonymId: adminID, Version: 2,
+		},
+		{
+			Id: id.DemoWorkItemNordicSec881ID, TenantId: tDefense, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+			DisplayKey: "ND-SEC-881", Title: "Sovereign WireGuard Tunnel Keepalive Jitter on wireguard-gw-01",
+			LifecycleState: "OPEN", Severity: v1.SeverityLevel_SEVERITY_LEVEL_MAJOR, Priority: 1,
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, RequesterPseudonymId: adminID,
+			AssignedTeamId: id.DemoTeamSreSovereignID, Version: 1,
+		},
+	}
+	for _, wi := range demoWorkItems {
+		sess := adminSess
+		sess.WriteTenantID = wi.TenantId
+		if _, err := store.CreateOrUpsertWorkItem(ctx, sess, wi, true, &postgres.AuditAppendInput{
+			TenantID:         wi.TenantId,
+			ActorPseudonymID: adminID,
+			ActorKind:        "human",
+			Action:           "work_item.seeded",
+			TargetURI:        "openmsp://work_item/" + wi.DisplayKey,
+			ForensicPayload:  map[string]any{"display_key": wi.DisplayKey, "state": wi.LifecycleState},
+		}); err != nil {
+			return Result{}, err
+		}
+	}
+
+	// Seed SpiceDB Relationships (Notice Nordic Defense has NO `provider_global_access_enabled`!)
+	cfsPaymentsObj := authz.SafeObjectID("cfs:"+tFjord, "sid:cfs:fjordbank:instant-payments")
+	zed, err := spice.UpsertRelationships(ctx, []authz.Relationship{
+		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
+		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "global_triage_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
+		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "compliance_auditor", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAuditorID},
+
+		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "client_approver", SubjectType: authz.TypeUser, SubjectID: id.DemoActorHenrikID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+
+		{ResourceType: authz.TypeCustomerFacingService, ResourceID: cfsPaymentsObj, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tFjord},
+		{ResourceType: authz.TypeCustomerFacingService, ResourceID: cfsPaymentsObj, Relation: "service_owner", SubjectType: authz.TypeUser, SubjectID: id.DemoActorHenrikID},
+
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "client_requester", SubjectType: authz.TypeUser, SubjectID: id.DemoActorMajaID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+
+		// Nordic Defense: Customer Lockbox / JIT-only (NO provider_global_access_enabled!)
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
+	})
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{
+		StoreEpochID:      demoEpoch,
+		ProviderID:        provID,
+		RootInfraTenantID: rootTenantID,
+		SeededTenants:     len(allTenants),
+		LatestZedToken:    zed,
+	}, nil
+}
+
+func firstOrDefault(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return b
+}

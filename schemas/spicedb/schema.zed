@@ -13,15 +13,8 @@
 //      `compliance_auditor` boundary on JIT-restricted tenants.
 // =============================================================================
 
-caveat jit_window_active(
-    now timestamp,
-    expires_at timestamp,
-    max_allowed_expires_at timestamp,
-    verified_work_item_id string
-) {
-    now < expires_at &&
-    expires_at <= max_allowed_expires_at &&
-    size(verified_work_item_id) > 0
+caveat jit_window_active(now timestamp, expires_at timestamp, max_allowed_expires_at timestamp, verified_work_item_id string) {
+    now < expires_at && expires_at <= max_allowed_expires_at && size(verified_work_item_id) > 0
 }
 
 /** Human actor synchronized from Zitadel / external ODA Canvas IdP. */

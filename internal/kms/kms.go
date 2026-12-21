@@ -1,0 +1,371 @@
+package kms
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	AuditRootKeyName = "openmsp-audit-root"
+	DefaultDEKTTL    = 30 * time.Second
+)
+
+var (
+	ErrKeyShredded = errors.New("kms: tenant transit KEK has been cryptographically shredded")
+	ErrKeyNotFound = errors.New("kms: transit key not found")
+)
+
+func TenantKEKName(tenantID string) string {
+	return "tenant-kek-" + strings.TrimSpace(tenantID)
+}
+
+// Provider abstracts OpenBao Transit (`/v1/transit`) and the fast in-memory
+// `LocalProvider` used for `<2s` unit tests and bare single-binary dev.
+type Provider interface {
+	// EnsureBootstrapKeys idempotently mounts `/v1/transit` (if needed) and creates
+	// the `openmsp-audit-root` HMAC/AES256 key.
+	EnsureBootstrapKeys(ctx context.Context) error
+
+	// EnsureTenantKEK idempotently creates a deletable `tenant-kek-<uuid>` AES256-GCM96 key.
+	EnsureTenantKEK(ctx context.Context, tenantID string) error
+
+	// SignAuditFrame computes an OpenBao Transit HMAC-SHA256 signature (`vault:v1:...` or hex)
+	// under `openmsp-audit-root`.
+	SignAuditFrame(ctx context.Context, frame []byte) (string, error)
+
+	// VerifyAuditFrame verifies an audit HMAC signature produced by `SignAuditFrame`.
+	VerifyAuditFrame(ctx context.Context, frame []byte, signature string) (bool, error)
+
+	// SealTenantEnvelope encrypts plaintext bytes under `tenant-kek-<tenantID>` bound to `aad`.
+	SealTenantEnvelope(ctx context.Context, tenantID string, plaintext, aad []byte) (string, error)
+
+	// OpenTenantEnvelope decrypts a ciphertext envelope under `tenant-kek-<tenantID>` bound to `aad`.
+	OpenTenantEnvelope(ctx context.Context, tenantID string, ciphertext string, aad []byte) ([]byte, error)
+
+	// GenerateSubjectDEK generates a fresh 32-byte AES-256 subject DEK and returns both
+	// the wrapped ciphertext (encrypted under `tenant-kek-<tenantID>` with subject AAD)
+	// and the plaintext DEK (cached in bounded 30s RAM).
+	GenerateSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID string) (wrappedCiphertext string, dek []byte, err error)
+
+	// UnwrapSubjectDEK unwraps a subject's wrapped DEK (using the bounded 30s RAM cache on hot path).
+	UnwrapSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID, wrappedCiphertext string) ([]byte, error)
+
+	// EvictSubjectDEK immediately zeroes and purges a subject's DEK from the 30s RAM cache
+	// upon GDPR Art. 17 `ErasePersonalData`.
+	EvictSubjectDEK(tenantID, subjectPseudonymID string)
+
+	// ShredTenantKEK permanently deletes `tenant-kek-<tenantID>` in OpenBao Transit
+	// and purges every cached Subject DEK belonging to `tenantID` from RAM.
+	ShredTenantKEK(ctx context.Context, tenantID string) error
+}
+
+type cachedDEK struct {
+	key       []byte
+	wrapped   string
+	expiresAt time.Time
+}
+
+type dekCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	maxSize int
+	entries map[string]cachedDEK // "tenantID|subjectPseudonymID" -> entry
+}
+
+func newDEKCache(ttl time.Duration, maxSize int) *dekCache {
+	if ttl <= 0 {
+		ttl = DefaultDEKTTL
+	}
+	if maxSize <= 0 {
+		maxSize = 4096
+	}
+	return &dekCache{
+		ttl:     ttl,
+		maxSize: maxSize,
+		entries: make(map[string]cachedDEK),
+	}
+}
+
+func dekCacheKey(tenantID, subjectID string) string {
+	return tenantID + "|" + subjectID
+}
+
+func (c *dekCache) get(tenantID, subjectID, wrapped string, now time.Time) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := dekCacheKey(tenantID, subjectID)
+	e, ok := c.entries[k]
+	if !ok {
+		return nil, false
+	}
+	if now.After(e.expiresAt) || e.wrapped != wrapped {
+		zeroBytes(e.key)
+		delete(c.entries, k)
+		return nil, false
+	}
+	out := make([]byte, len(e.key))
+	copy(out, e.key)
+	return out, true
+}
+
+func (c *dekCache) put(tenantID, subjectID, wrapped string, key []byte, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.maxSize {
+		for k, e := range c.entries {
+			if now.After(e.expiresAt) {
+				zeroBytes(e.key)
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= c.maxSize {
+			for k, e := range c.entries {
+				zeroBytes(e.key)
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	k := dekCacheKey(tenantID, subjectID)
+	if old, ok := c.entries[k]; ok {
+		zeroBytes(old.key)
+	}
+	stored := make([]byte, len(key))
+	copy(stored, key)
+	c.entries[k] = cachedDEK{
+		key:       stored,
+		wrapped:   wrapped,
+		expiresAt: now.Add(c.ttl),
+	}
+}
+
+func (c *dekCache) evictSubject(tenantID, subjectID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := dekCacheKey(tenantID, subjectID)
+	if old, ok := c.entries[k]; ok {
+		zeroBytes(old.key)
+		delete(c.entries, k)
+	}
+}
+
+func (c *dekCache) evictTenant(tenantID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prefix := tenantID + "|"
+	for k, e := range c.entries {
+		if strings.HasPrefix(k, prefix) {
+			zeroBytes(e.key)
+			delete(c.entries, k)
+		}
+	}
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func subjectDEKAAD(tenantID, subjectPseudonymID string) []byte {
+	return []byte("openmsp.subject.dek.v1|" + tenantID + "|" + subjectPseudonymID)
+}
+
+// =============================================================================
+// LocalProvider (In-Memory AES-256-GCM + HMAC-SHA256 for Unit Tests & Bare Dev)
+// =============================================================================
+
+type LocalProvider struct {
+	mu         sync.RWMutex
+	auditKey   []byte
+	tenantKEKs map[string][]byte // tenantID -> 32-byte AES-256 KEK
+	shredded   map[string]bool
+	cache      *dekCache
+}
+
+func NewLocalProvider(auditHMACSecret []byte) *LocalProvider {
+	secret := append([]byte(nil), auditHMACSecret...)
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		_, _ = io.ReadFull(rand.Reader, secret)
+	}
+	return &LocalProvider{
+		auditKey:   secret,
+		tenantKEKs: make(map[string][]byte),
+		shredded:   make(map[string]bool),
+		cache:      newDEKCache(DefaultDEKTTL, 4096),
+	}
+}
+
+func (p *LocalProvider) EnsureBootstrapKeys(_ context.Context) error {
+	return nil
+}
+
+func (p *LocalProvider) EnsureTenantKEK(_ context.Context, tenantID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.shredded[tenantID] {
+		return ErrKeyShredded
+	}
+	if _, ok := p.tenantKEKs[tenantID]; !ok {
+		k := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, k); err != nil {
+			return err
+		}
+		p.tenantKEKs[tenantID] = k
+	}
+	return nil
+}
+
+func (p *LocalProvider) getOrCreateTenantKEK(tenantID string) ([]byte, error) {
+	p.mu.RLock()
+	if p.shredded[tenantID] {
+		p.mu.RUnlock()
+		return nil, ErrKeyShredded
+	}
+	if k, ok := p.tenantKEKs[tenantID]; ok {
+		cp := append([]byte(nil), k...)
+		p.mu.RUnlock()
+		return cp, nil
+	}
+	p.mu.RUnlock()
+
+	if err := p.EnsureTenantKEK(context.Background(), tenantID); err != nil {
+		return nil, err
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return append([]byte(nil), p.tenantKEKs[tenantID]...), nil
+}
+
+func (p *LocalProvider) SignAuditFrame(_ context.Context, frame []byte) (string, error) {
+	mac := hmac.New(sha256.New, p.auditKey)
+	mac.Write(frame)
+	return "local:v1:" + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (p *LocalProvider) VerifyAuditFrame(ctx context.Context, frame []byte, signature string) (bool, error) {
+	expected, err := p.SignAuditFrame(ctx, frame)
+	if err != nil {
+		return false, err
+	}
+	return hmac.Equal([]byte(expected), []byte(signature)), nil
+}
+
+func (p *LocalProvider) SealTenantEnvelope(_ context.Context, tenantID string, plaintext, aad []byte) (string, error) {
+	kek, err := p.getOrCreateTenantKEK(tenantID)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plaintext, aad)
+	return "local:v1:" + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (p *LocalProvider) OpenTenantEnvelope(_ context.Context, tenantID string, ciphertext string, aad []byte) ([]byte, error) {
+	p.mu.RLock()
+	if p.shredded[tenantID] {
+		p.mu.RUnlock()
+		return nil, ErrKeyShredded
+	}
+	kek, ok := p.tenantKEKs[tenantID]
+	if !ok {
+		p.mu.RUnlock()
+		return nil, ErrKeyNotFound
+	}
+	kekCopy := append([]byte(nil), kek...)
+	p.mu.RUnlock()
+
+	if !strings.HasPrefix(ciphertext, "local:v1:") {
+		return nil, errors.New("kms: malformed local envelope prefix")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(ciphertext, "local:v1:"))
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(kekCopy)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return nil, errors.New("kms: truncated ciphertext")
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	return gcm.Open(nil, nonce, ct, aad)
+}
+
+func (p *LocalProvider) GenerateSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID string) (string, []byte, error) {
+	dek := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
+		return "", nil, err
+	}
+	wrapped, err := p.SealTenantEnvelope(ctx, tenantID, dek, subjectDEKAAD(tenantID, subjectPseudonymID))
+	if err != nil {
+		return "", nil, err
+	}
+	p.cache.put(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC())
+	return wrapped, dek, nil
+}
+
+func (p *LocalProvider) UnwrapSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID, wrappedCiphertext string) ([]byte, error) {
+	p.mu.RLock()
+	shredded := p.shredded[tenantID]
+	p.mu.RUnlock()
+	if shredded {
+		p.cache.evictTenant(tenantID)
+		return nil, ErrKeyShredded
+	}
+	now := time.Now().UTC()
+	if cached, ok := p.cache.get(tenantID, subjectPseudonymID, wrappedCiphertext, now); ok {
+		return cached, nil
+	}
+	dek, err := p.OpenTenantEnvelope(ctx, tenantID, wrappedCiphertext, subjectDEKAAD(tenantID, subjectPseudonymID))
+	if err != nil {
+		return nil, fmt.Errorf("unwrap subject DEK: %w", err)
+	}
+	p.cache.put(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now)
+	return dek, nil
+}
+
+func (p *LocalProvider) EvictSubjectDEK(tenantID, subjectPseudonymID string) {
+	p.cache.evictSubject(tenantID, subjectPseudonymID)
+}
+
+func (p *LocalProvider) ShredTenantKEK(_ context.Context, tenantID string) error {
+	p.mu.Lock()
+	if kek, ok := p.tenantKEKs[tenantID]; ok {
+		zeroBytes(kek)
+		delete(p.tenantKEKs, tenantID)
+	}
+	p.shredded[tenantID] = true
+	p.mu.Unlock()
+	p.cache.evictTenant(tenantID)
+	return nil
+}

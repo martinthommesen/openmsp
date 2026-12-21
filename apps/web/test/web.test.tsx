@@ -1,7 +1,9 @@
 import { create } from "@bufbuild/protobuf"
 import {
   DeltaKind,
+  DEMO_IDS,
   EntityDeltaSchema,
+  newUuidV7,
   SeverityLevel,
   SyncCollection,
   VisibilityTier,
@@ -53,33 +55,36 @@ describe("@openmsp/web StyleX WCAG 2.2, Encrypted Sync Cache & TanStack DB runti
   it("seals durable deltas with RAM WebCrypto AES-256-GCM, keeps JIT ephemeral rows strictly in RAM, and evicts on TOMBSTONE_SCOPE & persona switch", async () => {
     const vault = await bootstrapSyncEngine()
     expect(vault.cryptoKeyPresent).toBe(true)
-    expect(workItemsCollection.has("wi-fb-1042")).toBe(true)
-    expect(alarmsCollection.has("alm-9001")).toBe(true)
-    expect(approvalsCollection.has("apr-501")).toBe(true)
+    expect(workItemsCollection.has(DEMO_IDS.workItemFjordBank1042)).toBe(true)
+    expect(alarmsCollection.has(DEMO_IDS.alarm9001)).toBe(true)
+    expect(approvalsCollection.has(DEMO_IDS.approvalApr501)).toBe(true)
 
     // Durable envelopes must store AES-256-GCM ciphertext (zero plaintext title on disk)
     const envelopes = inspectEncryptedEnvelopeMirror()
-    const fbEnv = envelopes.find((e) => e.entityId === "wi-fb-1042")
+    const fbEnv = envelopes.find(
+      (e) => e.entityId === DEMO_IDS.workItemFjordBank1042,
+    )
     expect(fbEnv).toBeDefined()
     expect(fbEnv?.ciphertextBase64).not.toContain("Checkout API")
     const decrypted = await unsealEncryptedEnvelope<WorkItemRow>(fbEnv!)
     expect(decrypted?.displayKey).toBe("FB-INC-1042")
 
+    const ephemeralId = newUuidV7()
     // Ephemeral JIT Break-Glass delta (ephemeralRamOnly: true) MUST live in RAM only and NEVER enter encrypted disk cache
     await applyEntityDelta(
       create(EntityDeltaSchema, {
         jetstreamSeq: 50n,
-        tenantId: "tenant-nordicdefense",
+        tenantId: DEMO_IDS.tenantNordicDefense,
         collection: SyncCollection.WORK_ITEMS,
-        entityId: "wi-nd-ephemeral-99",
+        entityId: ephemeralId,
         entityVersion: 1n,
         kind: DeltaKind.UPSERT,
         ephemeralRamOnly: true,
         payload: {
           case: "workItem",
           value: create(WorkItemSchema, {
-            id: "wi-nd-ephemeral-99",
-            tenantId: "tenant-nordicdefense",
+            id: ephemeralId,
+            tenantId: DEMO_IDS.tenantNordicDefense,
             displayKey: "ND-JIT-99",
             kind: WorkItemKind.TROUBLE_TICKET,
             title: "Sovereign Lockbox RAM-Only Incident",
@@ -92,32 +97,30 @@ describe("@openmsp/web StyleX WCAG 2.2, Encrypted Sync Cache & TanStack DB runti
         },
       }),
     )
-    expect(workItemsCollection.has("wi-nd-ephemeral-99")).toBe(true)
+    expect(workItemsCollection.has(ephemeralId)).toBe(true)
     expect(
-      inspectEncryptedEnvelopeMirror().some(
-        (e) => e.entityId === "wi-nd-ephemeral-99",
-      ),
+      inspectEncryptedEnvelopeMirror().some((e) => e.entityId === ephemeralId),
     ).toBe(false)
 
     // Mid-stream JIT expiry (TOMBSTONE_SCOPE) immediately purges tenant rows from RAM
     await applyEntityDelta(
       create(EntityDeltaSchema, {
         jetstreamSeq: 51n,
-        tenantId: "tenant-nordicdefense",
+        tenantId: DEMO_IDS.tenantNordicDefense,
         collection: SyncCollection.WORK_ITEMS,
         kind: DeltaKind.TOMBSTONE_SCOPE,
       }),
     )
-    expect(workItemsCollection.has("wi-nd-ephemeral-99")).toBe(false)
+    expect(workItemsCollection.has(ephemeralId)).toBe(false)
 
     // Switching persona to Oslo Logistics requester purges FjordBank & TENANT_INTERNAL rows
     const majaRequester = PERSONA_PRESETS.find(
       (p) => p.role === "client_requester",
     )!
     await switchActivePersonaAndPurgeCaches(majaRequester)
-    expect(workItemsCollection.has("wi-fb-1042")).toBe(false)
-    expect(workItemsCollection.has("wi-be-3009")).toBe(false)
-    expect(workItemsCollection.has("wi-ol-2018")).toBe(true)
+    expect(workItemsCollection.has(DEMO_IDS.workItemFjordBank1042)).toBe(false)
+    expect(workItemsCollection.has(DEMO_IDS.workItemBergen3009)).toBe(false)
+    expect(workItemsCollection.has(DEMO_IDS.workItemOsloOrder2018)).toBe(true)
 
     // Restore default MSP operator persona
     await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)

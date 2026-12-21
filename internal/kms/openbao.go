@@ -1,0 +1,337 @@
+package kms
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type OpenBaoConfig struct {
+	Addr         string
+	Token        string
+	Namespace    string
+	TransitMount string
+	HTTPClient   *http.Client
+	DEKCacheTTL  time.Duration
+}
+
+// OpenBaoTransitProvider implements `Provider` against OpenBao 2.1+ `/v1/transit`
+// for hardware/KMS-backed audit HMAC signing, per-tenant AEAD forensic envelopes,
+// Subject DEK wrapping, and irreversible tenant crypto-shredding.
+type OpenBaoTransitProvider struct {
+	baseURL      string
+	token        string
+	namespace    string
+	transitMount string
+	httpClient   *http.Client
+	cache        *dekCache
+}
+
+func NewOpenBaoTransitProvider(cfg OpenBaoConfig) (*OpenBaoTransitProvider, error) {
+	addr := strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
+	if addr == "" {
+		return nil, errors.New("kms: OpenBao Addr is required")
+	}
+	tok := strings.TrimSpace(cfg.Token)
+	if tok == "" {
+		return nil, errors.New("kms: OpenBao Token is required")
+	}
+	mount := strings.Trim(strings.TrimSpace(cfg.TransitMount), "/")
+	if mount == "" {
+		mount = "transit"
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	return &OpenBaoTransitProvider{
+		baseURL:      addr,
+		token:        tok,
+		namespace:    strings.TrimSpace(cfg.Namespace),
+		transitMount: mount,
+		httpClient:   hc,
+		cache:        newDEKCache(cfg.DEKCacheTTL, 4096),
+	}, nil
+}
+
+func (p *OpenBaoTransitProvider) doJSON(ctx context.Context, method, apiPath string, reqBody any, respOut any) (int, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+apiPath, bodyReader)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("X-Vault-Token", p.token)
+	if p.namespace != "" {
+		req.Header.Set("X-Vault-Namespace", p.namespace)
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if respOut != nil && len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, respOut); err != nil {
+				return resp.StatusCode, fmt.Errorf("decode OpenBao response: %w", err)
+			}
+		}
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, fmt.Errorf("openbao %s %s failed with HTTP %d: %s", method, apiPath, resp.StatusCode, strings.TrimSpace(string(raw)))
+}
+
+func (p *OpenBaoTransitProvider) EnsureBootstrapKeys(ctx context.Context) error {
+	// 1. Check `/v1/sys/mounts` and mount `transit` engine if not yet enabled.
+	var mounts struct {
+		Data map[string]any `json:"data"`
+	}
+	status, err := p.doJSON(ctx, http.MethodGet, "/v1/sys/mounts", nil, &mounts)
+	if err != nil && status == 0 {
+		return err
+	}
+	mountKey := p.transitMount + "/"
+	hasMount := false
+	if mounts.Data != nil {
+		_, hasMount = mounts.Data[mountKey]
+	}
+	if !hasMount {
+		_, mountErr := p.doJSON(ctx, http.MethodPost, "/v1/sys/mounts/"+url.PathEscape(p.transitMount), map[string]any{
+			"type": "transit",
+		}, nil)
+		if mountErr != nil && !strings.Contains(mountErr.Error(), "path is already in use") {
+			return mountErr
+		}
+	}
+
+	// 2. Idempotently create non-deletable `openmsp-audit-root` key (supports Transit HMAC-SHA256).
+	_, err = p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(AuditRootKeyName)),
+		map[string]any{
+			"type":       "aes256-gcm96",
+			"exportable": false,
+		},
+		nil,
+	)
+	return err
+}
+
+func (p *OpenBaoTransitProvider) EnsureTenantKEK(ctx context.Context, tenantID string) error {
+	keyName := TenantKEKName(tenantID)
+	// Derived context key (`derived: true`) binds AEAD subkeys directly to per-envelope AAD context!
+	_, err := p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		map[string]any{
+			"type":       "aes256-gcm96",
+			"derived":    true,
+			"exportable": false,
+		},
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+	// Enable `deletion_allowed: true` on per-tenant KEKs so `ShredTenantKEK` can permanently destroy the key!
+	_, err = p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/keys/%s/config", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		map[string]any{
+			"deletion_allowed": true,
+		},
+		nil,
+	)
+	return err
+}
+
+func (p *OpenBaoTransitProvider) SignAuditFrame(ctx context.Context, frame []byte) (string, error) {
+	var out struct {
+		Data struct {
+			HMAC string `json:"hmac"`
+		} `json:"data"`
+	}
+	_, err := p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/hmac/%s/sha2-256", url.PathEscape(p.transitMount), url.PathEscape(AuditRootKeyName)),
+		map[string]any{
+			"input": base64.StdEncoding.EncodeToString(frame),
+		},
+		&out,
+	)
+	if err != nil {
+		return "", err
+	}
+	if out.Data.HMAC == "" {
+		return "", errors.New("openbao transit returned empty hmac")
+	}
+	return out.Data.HMAC, nil
+}
+
+func (p *OpenBaoTransitProvider) VerifyAuditFrame(ctx context.Context, frame []byte, signature string) (bool, error) {
+	if strings.TrimSpace(signature) == "" {
+		return false, nil
+	}
+	var out struct {
+		Data struct {
+			Valid bool `json:"valid"`
+		} `json:"data"`
+	}
+	_, err := p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/verify/%s/sha2-256", url.PathEscape(p.transitMount), url.PathEscape(AuditRootKeyName)),
+		map[string]any{
+			"input": base64.StdEncoding.EncodeToString(frame),
+			"hmac":  signature,
+		},
+		&out,
+	)
+	if err != nil {
+		return false, err
+	}
+	return out.Data.Valid, nil
+}
+
+func (p *OpenBaoTransitProvider) SealTenantEnvelope(ctx context.Context, tenantID string, plaintext, aad []byte) (string, error) {
+	keyName := TenantKEKName(tenantID)
+	ctxB64 := base64.StdEncoding.EncodeToString(nonEmptyContext(tenantID, aad))
+	var out struct {
+		Data struct {
+			Ciphertext string `json:"ciphertext"`
+		} `json:"data"`
+	}
+	status, err := p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/encrypt/%s", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		map[string]any{
+			"plaintext": base64.StdEncoding.EncodeToString(plaintext),
+			"context":   ctxB64,
+		},
+		&out,
+	)
+	if err != nil {
+		if status == http.StatusBadRequest || status == http.StatusNotFound {
+			return "", fmt.Errorf("%w: %v", ErrKeyShredded, err)
+		}
+		return "", err
+	}
+	return out.Data.Ciphertext, nil
+}
+
+func (p *OpenBaoTransitProvider) OpenTenantEnvelope(ctx context.Context, tenantID string, ciphertext string, aad []byte) ([]byte, error) {
+	keyName := TenantKEKName(tenantID)
+	ctxB64 := base64.StdEncoding.EncodeToString(nonEmptyContext(tenantID, aad))
+	var out struct {
+		Data struct {
+			Plaintext string `json:"plaintext"`
+		} `json:"data"`
+	}
+	status, err := p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/decrypt/%s", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		map[string]any{
+			"ciphertext": ciphertext,
+			"context":    ctxB64,
+		},
+		&out,
+	)
+	if err != nil {
+		if status == http.StatusBadRequest || status == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: %v", ErrKeyShredded, err)
+		}
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(out.Data.Plaintext)
+}
+
+func (p *OpenBaoTransitProvider) GenerateSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID string) (string, []byte, error) {
+	dek := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
+		return "", nil, err
+	}
+	wrapped, err := p.SealTenantEnvelope(ctx, tenantID, dek, subjectDEKAAD(tenantID, subjectPseudonymID))
+	if err != nil {
+		return "", nil, err
+	}
+	p.cache.put(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC())
+	return wrapped, dek, nil
+}
+
+func (p *OpenBaoTransitProvider) UnwrapSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID, wrappedCiphertext string) ([]byte, error) {
+	now := time.Now().UTC()
+	if cached, ok := p.cache.get(tenantID, subjectPseudonymID, wrappedCiphertext, now); ok {
+		return cached, nil
+	}
+	dek, err := p.OpenTenantEnvelope(ctx, tenantID, wrappedCiphertext, subjectDEKAAD(tenantID, subjectPseudonymID))
+	if err != nil {
+		return nil, err
+	}
+	p.cache.put(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now)
+	return dek, nil
+}
+
+func (p *OpenBaoTransitProvider) EvictSubjectDEK(tenantID, subjectPseudonymID string) {
+	p.cache.evictSubject(tenantID, subjectPseudonymID)
+}
+
+func (p *OpenBaoTransitProvider) ShredTenantKEK(ctx context.Context, tenantID string) error {
+	p.cache.evictTenant(tenantID)
+	keyName := TenantKEKName(tenantID)
+	// Ensure `deletion_allowed` is set before issuing `DELETE /v1/transit/keys/<keyName>`
+	_, _ = p.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/v1/%s/keys/%s/config", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		map[string]any{"deletion_allowed": true},
+		nil,
+	)
+	status, err := p.doJSON(
+		ctx,
+		http.MethodDelete,
+		fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		nil,
+		nil,
+	)
+	if status == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+func nonEmptyContext(tenantID string, aad []byte) []byte {
+	if len(aad) > 0 {
+		return aad
+	}
+	return []byte("openmsp.tenant.v1|" + tenantID)
+}

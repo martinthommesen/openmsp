@@ -15,6 +15,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 func bearerOption(t *testing.T, state *State, sub, role, tenantID string) (connect.ClientOption, string) {
@@ -47,7 +48,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 
 	// 0. Unauthenticated requests & forged X-OpenMSP-Actor-* headers MUST fail closed!
 	unauthReq, _ := http.NewRequest(http.MethodGet, cpSrv.URL+"/tmf-api/troubleTicket/v5/troubleTicket", nil)
-	unauthReq.Header.Set("X-OpenMSP-Actor-Id", "sub-astrid-lindqvist")
+	unauthReq.Header.Set("X-OpenMSP-Actor-Id", id.DemoActorAstridID)
 	unauthReq.Header.Set("X-OpenMSP-Actor-Role", "msp_operator")
 	unauthResp, err := http.DefaultClient.Do(unauthReq)
 	if err != nil {
@@ -70,7 +71,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// 1. Verify TMF Open API v5 CTK pagination, camelCase enums, GET /{id}, and ?fields=none
-	mspOpt, mspJWT := bearerOption(t, state, "sub-astrid-lindqvist", "msp_operator", "")
+	mspOpt, mspJWT := bearerOption(t, state, id.DemoActorAstridID, "msp_operator", "")
 
 	reqTMF, _ := http.NewRequest(http.MethodGet, cpSrv.URL+"/tmf-api/troubleTicket/v5/troubleTicket?offset=0&limit=1", nil)
 	reqTMF.Header.Set("Authorization", "Bearer "+mspJWT)
@@ -94,7 +95,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// Verify single-item GET /{id} with ?fields=none projects strictly id, href, @type
-	reqItem, _ := http.NewRequest(http.MethodGet, cpSrv.URL+"/tmf-api/troubleTicket/v5/troubleTicket/wi-fb-1042?fields=none", nil)
+	reqItem, _ := http.NewRequest(http.MethodGet, cpSrv.URL+"/tmf-api/troubleTicket/v5/troubleTicket/"+id.DemoWorkItemFjordBank1042ID+"?fields=none", nil)
 	reqItem.Header.Set("Authorization", "Bearer "+mspJWT)
 	itemResp, err := http.DefaultClient.Do(reqItem)
 	if err != nil {
@@ -103,7 +104,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	var singleItem map[string]any
 	_ = json.NewDecoder(itemResp.Body).Decode(&singleItem)
 	itemResp.Body.Close()
-	if itemResp.StatusCode != http.StatusOK || singleItem["id"] != "wi-fb-1042" || singleItem["description"] != nil {
+	if itemResp.StatusCode != http.StatusOK || singleItem["id"] != id.DemoWorkItemFjordBank1042ID || singleItem["description"] != nil {
 		t.Fatalf("expected ?fields=none minimal projection on GET /{id}, got status=%d body=%+v", itemResp.StatusCode, singleItem)
 	}
 
@@ -113,42 +114,42 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// 3. Verify RBAC hardening: compliance_auditor, client_requester, and agent_worker cannot escalate privileges
-	auditorOpt, _ := bearerOption(t, state, "sub-dora-auditor", "compliance_auditor", "")
+	auditorOpt, _ := bearerOption(t, state, id.DemoActorAuditorID, "compliance_auditor", "")
 	auditorOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, auditorOpt)
 	if _, err := auditorOps.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
-		TenantId:       "tenant-fjordbank",
-		IdOrDisplayKey: "wi-fb-1042",
+		TenantId:       id.DemoTenantFjordBankID,
+		IdOrDisplayKey: id.DemoWorkItemFjordBank1042ID,
 	})); err == nil {
 		t.Fatal("expected compliance_auditor to be denied operational WorkItem data-plane access")
 	}
 
-	reqOpt, _ := bearerOption(t, state, "sub-maja-berg", "client_requester", "tenant-bergenenergy")
+	reqOpt, _ := bearerOption(t, state, id.DemoActorMajaID, "client_requester", id.DemoTenantBergenEnergyID)
 	reqParty := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, reqOpt)
 	defTier := v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS
 	if _, err := reqParty.UpdateTenant(ctx, connect.NewRequest(&v1.UpdateTenantRequest{
-		TenantId:            "tenant-bergenenergy",
+		TenantId:            id.DemoTenantBergenEnergyID,
 		DefaultAutonomyTier: &defTier,
 	})); err == nil {
 		t.Fatal("expected client_requester to be blocked from UpdateTenant governance escalation")
 	}
-	// client_requester must also be blocked from TENANT_INTERNAL ticket wi-be-3009
+	// client_requester must also be blocked from TENANT_INTERNAL ticket BE-INC-3009
 	reqOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, reqOpt)
 	if _, err := reqOps.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
-		TenantId:       "tenant-bergenenergy",
-		IdOrDisplayKey: "wi-be-3009",
+		TenantId:       id.DemoTenantBergenEnergyID,
+		IdOrDisplayKey: id.DemoWorkItemBergen3009ID,
 	})); err == nil {
 		t.Fatal("expected client_requester to be blocked from VISIBILITY_TIER_TENANT_INTERNAL work item")
 	}
 
 	// 4. Verify Tier-1 Supervised + Modify & Re-Validate strict Four-Eyes OPA re-evaluation + real Edge dispatch
-	agentOpt, _ := bearerOption(t, state, "agent-triage-v1", "agent_worker", "tenant-fjordbank")
+	agentOpt, _ := bearerOption(t, state, id.DemoActorAgentID, "agent_worker", id.DemoTenantFjordBankID)
 	agentIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, agentOpt)
 
 	evalRes, err := agentIntel.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
 		IdempotencyKey:          "idem-eval-fb-1",
-		TenantId:                "tenant-fjordbank",
-		AgentExecutionId:        "agt-exec-701",
-		WorkItemId:              "wi-fb-1042",
+		TenantId:                id.DemoTenantFjordBankID,
+		AgentExecutionId:        id.DemoAgentExec701ID,
+		WorkItemId:              id.DemoWorkItemFjordBank1042ID,
 		McpToolName:             "argocd.rollbackToRevision",
 		ProposedToolInputJson:   `{"target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901"}`,
 		ModelReportedConfidence: 0.97,
@@ -160,10 +161,13 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatalf("expected REQUIRE_HUMAN_APPROVAL + RequireClientProdCosign, got %+v", evalRes.Msg)
 	}
 	aprID := evalRes.Msg.ApprovalRequestId
+	if !id.IsUUID(aprID) {
+		t.Fatalf("expected runtime ApprovalRequestId to be canonical UUIDv7, got %q", aprID)
+	}
 
 	mspIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, mspOpt)
 	aprView, err := mspIntel.GetApprovalRequest(ctx, connect.NewRequest(&v1.GetApprovalRequestRequest{
-		TenantId:          "tenant-fjordbank",
+		TenantId:          id.DemoTenantFjordBankID,
 		ApprovalRequestId: aprID,
 	}))
 	if err != nil {
@@ -174,7 +178,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	// Attempting to modify payload to a protected resource URI (`sid:resource:k8s:statefulset/core-ledger-pg`) MUST be rejected by OPA re-evaluation!
 	protectedMod := `{"target_sid_uri":"sid:resource:k8s:statefulset/core-ledger-pg","target_revision":"7f3d901"}`
 	if _, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		TenantId:                 "tenant-fjordbank",
+		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: jcsHash,
 		Approved:                 true,
@@ -184,10 +188,10 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatal("expected OPA re-evaluation on ModifiedPayloadJson to reject protected resource URI")
 	}
 
-	// Valid modification by Astrid (`sub-astrid-lindqvist`) updates JCS hash, resets votes, and prevents Astrid from self-voting on her own edit!
+	// Valid modification by Astrid updates JCS hash, resets votes, and prevents Astrid from self-voting on her own edit!
 	validMod := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901"}`
 	modRes, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		TenantId:                 "tenant-fjordbank",
+		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: jcsHash,
 		Approved:                 true,
@@ -204,7 +208,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 
 	// Astrid attempting to approve her own edit MUST fail Four-Eyes check!
 	if _, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		TenantId:                 "tenant-fjordbank",
+		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,
 		Approved:                 true,
@@ -213,11 +217,11 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatal("expected payload modifier self-approval to fail Four-Eyes separation")
 	}
 
-	// Second independent MSP Lead (`sub-lars-eriksen`) casts MSP vote + FjordBank Production Owner (`sub-henrik-solberg`) co-signs!
-	mspPeerOpt, _ := bearerOption(t, state, "sub-lars-eriksen", "msp_lead", "")
+	// Second independent MSP Lead (`DemoActorErikID`) casts MSP vote + FjordBank Production Owner (`DemoActorHenrikID`) co-signs!
+	mspPeerOpt, _ := bearerOption(t, state, id.DemoActorErikID, "msp_lead", "")
 	mspPeerIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, mspPeerOpt)
 	vote1, err := mspPeerIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		TenantId:                 "tenant-fjordbank",
+		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,
 		Approved:                 true,
@@ -227,10 +231,10 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatalf("MSP peer vote unexpected state: err=%v res=%+v", err, vote1)
 	}
 
-	clientApproverOpt, _ := bearerOption(t, state, "sub-henrik-solberg", "client_approver", "tenant-fjordbank")
+	clientApproverOpt, _ := bearerOption(t, state, id.DemoActorHenrikID, "client_approver", id.DemoTenantFjordBankID)
 	clientApproverIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, clientApproverOpt)
 	vote2, err := clientApproverIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		TenantId:                 "tenant-fjordbank",
+		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,
 		Approved:                 true,
@@ -244,12 +248,12 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// 5. Verify Tier-2 Catalog Autopilot + single-use ConsumeActionCapability RPC
-	olAgentOpt, _ := bearerOption(t, state, "agent-fulfill-v1", "agent_worker", "tenant-oslologistics")
+	olAgentOpt, _ := bearerOption(t, state, id.DeterministicV5("actor:agent-fulfill-v1"), "agent_worker", id.DemoTenantOsloLogisticsID)
 	olIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, olAgentOpt)
 	olExec, err := olIntel.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
 		IdempotencyKey:        "idem-ol-exec-1",
-		TenantId:              "tenant-oslologistics",
-		WorkItemId:            "wi-ol-2018",
+		TenantId:              id.DemoTenantOsloLogisticsID,
+		WorkItemId:            id.DemoWorkItemOsloOrder2018ID,
 		TemporalWorkflowId:    "wf-order-2018",
 		TaintedUntrustedInput: false,
 		LlmProviderModel:      "ollama-eu-north/qwen2.5-coder:32b",
@@ -259,9 +263,9 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 	catInput := `{"target_sid_uri":"sid:resource:k8s:ns/staging-dispatch","namespace_slug":"route-opt-stg"}`
 	olEval, err := olIntel.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
-		TenantId:                "tenant-oslologistics",
+		TenantId:                id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:        olExec.Msg.Execution.Id,
-		WorkItemId:              "wi-ol-2018",
+		WorkItemId:              id.DemoWorkItemOsloOrder2018ID,
 		McpToolName:             "catalog.provisionNamespace",
 		ProposedToolInputJson:   catInput,
 		ModelReportedConfidence: 0.94,
@@ -272,7 +276,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 
 	// First ConsumeActionCapability succeeds; replay or tampered input fails!
 	consumeRes, err := olIntel.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
-		TenantId:              "tenant-oslologistics",
+		TenantId:              id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:      olExec.Msg.Execution.Id,
 		McpToolName:           "catalog.provisionNamespace",
 		ToolInputJson:         catInput,
@@ -282,7 +286,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatalf("ConsumeActionCapability first use failed: err=%v res=%+v", err, consumeRes)
 	}
 	if _, err := olIntel.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
-		TenantId:              "tenant-oslologistics",
+		TenantId:              id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:      olExec.Msg.Execution.Id,
 		McpToolName:           "catalog.provisionNamespace",
 		ToolInputJson:         catInput,
@@ -294,7 +298,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	// 6. Verify JIT Break-Glass ticket validation & metadata-only Compliance Auditor on Nordic Defense
 	mspOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, mspOpt)
 	if _, err := mspOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId: "tenant-nordicdefense",
+		TenantId: id.DemoTenantNordicDefenseID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		Title:    "Should fail without JIT elevation",
 	})); err == nil {
@@ -304,7 +308,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	mspParty := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, mspOpt)
 	// Bogus unverified ticket string MUST fail!
 	if _, err := mspParty.RequestJitElevation(ctx, connect.NewRequest(&v1.RequestJitElevationRequest{
-		TenantId:           "tenant-nordicdefense",
+		TenantId:           id.DemoTenantNordicDefenseID,
 		VerifiedWorkItemId: "BOGUS-TICKET-999",
 		DurationSeconds:    900,
 		Justification:      "Attempt fake ticket break-glass",
@@ -314,7 +318,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 
 	// Real active sovereign ticket `ND-SEC-881` unlocks time-boxed JIT!
 	jitRes, err := mspParty.RequestJitElevation(ctx, connect.NewRequest(&v1.RequestJitElevationRequest{
-		TenantId:           "tenant-nordicdefense",
+		TenantId:           id.DemoTenantNordicDefenseID,
 		VerifiedWorkItemId: "ND-SEC-881",
 		DurationSeconds:    900,
 		Justification:      "Investigate sovereign airgap alert ND-SEC-881",
@@ -323,23 +327,27 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatalf("RequestJitElevation failed: err=%v res=%+v", err, jitRes)
 	}
 
-	if _, err := mspOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId: "tenant-nordicdefense",
+	createdWI, err := mspOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId: id.DemoTenantNordicDefenseID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		Title:    "Airgap Link Flap Investigated under JIT",
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("CreateWorkItem under active JIT failed: %v", err)
+	}
+	if !id.IsUUID(createdWI.Msg.WorkItem.Id) {
+		t.Fatalf("expected new WorkItem ID to be canonical UUIDv7, got %q", createdWI.Msg.WorkItem.Id)
 	}
 
 	auditorClient := openmspv1connect.NewAuditServiceClient(cpSrv.Client(), cpSrv.URL, auditorOpt)
 	verifyRes, err := auditorClient.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
-		TenantId: "tenant-nordicdefense",
+		TenantId: id.DemoTenantNordicDefenseID,
 	}))
 	if err != nil || !verifyRes.Msg.ChainIntact || !verifyRes.Msg.OpenbaoHmacsVerified {
 		t.Fatalf("VerifyAuditChain failed: err=%v msg=%+v", err, verifyRes)
 	}
 	auditList, err := auditorClient.ListAuditEntries(ctx, connect.NewRequest(&v1.ListAuditEntriesRequest{
-		TenantId: "tenant-nordicdefense",
+		TenantId: id.DemoTenantNordicDefenseID,
 	}))
 	if err != nil || len(auditList.Msg.Entries) == 0 {
 		t.Fatalf("ListAuditEntries failed: err=%v", err)
@@ -365,7 +373,7 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 	edgeSrv.StartTLS()
 	defer edgeSrv.Close()
 
-	fbTLS, err := state.SpiffeDev.IssueEdgeWorkerClientTLS("tenant-fjordbank", "no-oslo-dc1")
+	fbTLS, err := state.SpiffeDev.IssueEdgeWorkerClientTLS(id.DemoTenantFjordBankID, "no-oslo-dc1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +381,7 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		Transport: &http.Transport{TLSClientConfig: fbTLS, ForceAttemptHTTP2: true},
 	}
 
-	evilTLS, err := state.SpiffeDev.IssueEdgeWorkerClientTLS("tenant-oslologistics", "no-oslo-dc1")
+	evilTLS, err := state.SpiffeDev.IssueEdgeWorkerClientTLS(id.DemoTenantOsloLogisticsID, "no-oslo-dc1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,9 +397,9 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 
 	// Enqueue mutating Edge task WITHOUT capability token MUST fail!
 	toolInput := `{"target_revision":"7f3d901"}`
-	if err := edgeGw.EnqueueEdgeTask("tenant-fjordbank", "no-oslo-dc1", "agt-exec-701", "temporal-raw-tok-000", &v1.EdgeTaskEnvelope{
+	if err := edgeGw.EnqueueEdgeTask(id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, "temporal-raw-tok-000", &v1.EdgeTaskEnvelope{
 		IdempotencyKey:     "idem-no-cap",
-		ConnectorBindingId: "conn-fb-argocd",
+		ConnectorBindingId: id.DemoConnectorFjordBankArgoID,
 		McpToolName:        "argocd.rollbackToRevision",
 		ToolInputJson:      toolInput,
 	}); err == nil {
@@ -401,8 +409,8 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 	// Mint a real single-use JTI capability token bound to JCS SHA-256 of toolInput
 	_, jcsSHA, _ := audit.CanonicalizeJCS(json.RawMessage(toolInput))
 	capTok, err := state.Capabilities.Mint(crypto.CapabilityClaims{
-		TenantID:            "tenant-fjordbank",
-		AgentExecutionID:    "agt-exec-701",
+		TenantID:            id.DemoTenantFjordBankID,
+		AgentExecutionID:    id.DemoAgentExec701ID,
 		MCPToolName:         "argocd.rollbackToRevision",
 		ApprovedInputSHA256: jcsSHA,
 		ExpiresAtUnix:       time.Now().UTC().Add(5 * time.Minute).Unix(),
@@ -411,9 +419,9 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := edgeGw.EnqueueEdgeTask("tenant-fjordbank", "no-oslo-dc1", "agt-exec-701", "temporal-raw-tok-001", &v1.EdgeTaskEnvelope{
+	if err := edgeGw.EnqueueEdgeTask(id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, "temporal-raw-tok-001", &v1.EdgeTaskEnvelope{
 		IdempotencyKey:        "idem-edge-1",
-		ConnectorBindingId:    "conn-fb-argocd",
+		ConnectorBindingId:    id.DemoConnectorFjordBankArgoID,
 		McpToolName:           "argocd.rollbackToRevision",
 		ToolInputJson:         toolInput,
 		ActionCapabilityToken: capTok,
@@ -434,13 +442,13 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		t.Fatalf("expected leased task visibility lock to prevent duplicate delivery, got err=%v res=%+v", err, pollRes2)
 	}
 
-	// Compromised Edge Worker in Tenant B (`tenant-oslologistics`) attempting to forge headers while presenting Tenant B X.509 SVID MUST fail AEAD verification!
+	// Compromised Edge Worker in Tenant B attempting to forge headers while presenting Tenant B X.509 SVID MUST fail AEAD verification!
 	evilWorker := openmspv1connect.NewEdgeGatewayServiceClient(evilHTTPClient, edgeSrv.URL)
 	forgedReq := connect.NewRequest(&v1.CompleteEdgeTaskRequest{
 		AeadSealedTaskToken: sealedTok,
 		Status:              v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED,
 	})
-	forgedReq.Header().Set("X-OpenMSP-Spiffe-Tenant-Id", "tenant-fjordbank")
+	forgedReq.Header().Set("X-OpenMSP-Spiffe-Tenant-Id", id.DemoTenantFjordBankID)
 	forgedReq.Header().Set("X-OpenMSP-Spiffe-Edge-Zone", "no-oslo-dc1")
 	if _, err := evilWorker.CompleteEdgeTask(ctx, forgedReq); err == nil {
 		t.Fatal("expected cross-tenant X.509 SVID to reject Tenant A's sealed token despite forged HTTP headers")

@@ -16,6 +16,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/graph"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -66,16 +67,21 @@ func (s *ControlPlaneServer) ApplyBlueprint(_ context.Context, req *connect.Requ
 	}
 
 	// Namespace tenant-owned blueprints separately so tenants can NEVER overwrite provider-global keys!
-	id := "bp-" + strings.ReplaceAll(req.Msg.Key, ".", "-")
-	if ownerTenant != "" {
-		id = "bp-" + ownerTenant + "--" + strings.ReplaceAll(req.Msg.Key, ".", "-")
+	major := req.Msg.MajorVersion
+	if major <= 0 {
+		major = 1
 	}
+	seedKey := fmt.Sprintf("blueprint:%s@v%d", req.Msg.Key, major)
+	if ownerTenant != "" {
+		seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTenant, req.Msg.Key, major)
+	}
+	bpID := id.DeterministicV5(seedKey)
 	bp := &v1.Blueprint{
-		Id:                      id,
+		Id:                      bpID,
 		ProviderId:              s.State.provider.Id,
 		OwnerTenantId:           ownerTenant,
 		Key:                     req.Msg.Key,
-		MajorVersion:            req.Msg.MajorVersion,
+		MajorVersion:            major,
 		MinorVersion:            req.Msg.MinorVersion,
 		Kind:                    req.Msg.Kind,
 		Status:                  req.Msg.Status,
@@ -89,7 +95,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(_ context.Context, req *connect.Requ
 		GitopsSourceRef:         req.Msg.GitopsSourceRef,
 		CreatedAt:               timestamppb.Now(),
 	}
-	s.State.blueprints[id] = bp
+	s.State.blueprints[bpID] = bp
 	auditTenant := ownerTenant
 	if auditTenant == "" {
 		auditTenant = s.State.provider.RootInfraTenantId
@@ -687,7 +693,7 @@ func (s *ControlPlaneServer) RouteConversationalIntent(_ context.Context, req *c
 			env = "production"
 		}
 		return connect.NewResponse(&v1.RouteConversationalIntentResponse{
-			RecommendedBlueprintId:  "bp-k8s-namespace",
+			RecommendedBlueprintId:  id.DemoBlueprintK8sNamespaceID,
 			RecommendedWorkItemKind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 			PrefilledFieldsJson:     fmt.Sprintf(`{"namespace_slug":"analytics-%s","environment":%q,"cpu_quota_cores":8,"cost_center":"CC-9010"}`, env, env),
 			AssistantReplyMd:        "Matched **Provision Isolated Kubernetes Namespace** (`k8s.namespace.provision@v1.2`). Pre-filled quota and isolation parameters.",
@@ -695,14 +701,15 @@ func (s *ControlPlaneServer) RouteConversationalIntent(_ context.Context, req *c
 	}
 	if strings.Contains(utterance, "role") || strings.Contains(utterance, "access") || strings.Contains(utterance, "permission") {
 		return connect.NewResponse(&v1.RouteConversationalIntentResponse{
-			RecommendedBlueprintId:  "bp-jit-role-access",
+			RecommendedBlueprintId:  id.DemoBlueprintJitRoleAccessID,
 			RecommendedWorkItemKind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 			PrefilledFieldsJson:     `{"role_slug":"logs-investigator","duration_hours":8,"business_reason":"Incident diagnostic investigation"}`,
 			AssistantReplyMd:        "Matched **Time-Boxed Zitadel OIDC Role Grant** (`iam.zitadel.jit-group@v1.1`).",
 		}), nil
 	}
 	var cited []*v1.KnowledgeEntrySummary
-	if kb, ok := s.State.knowledge["kb-pg-pool-exhaustion"]; ok && (kb.TenantId == "" || kb.TenantId == req.Msg.TenantId) && CanViewVisibility(caller, kb.Visibility) {
+	kbPoolID := id.DeterministicV5("kb:pg-pool-exhaustion")
+	if kb, ok := s.State.knowledge[kbPoolID]; ok && (kb.TenantId == "" || kb.TenantId == req.Msg.TenantId) && CanViewVisibility(caller, kb.Visibility) {
 		cited = append(cited, &v1.KnowledgeEntrySummary{
 			Id:              kb.Id,
 			EntryKind:       kb.EntryKind,
@@ -713,7 +720,7 @@ func (s *ControlPlaneServer) RouteConversationalIntent(_ context.Context, req *c
 		})
 	}
 	return connect.NewResponse(&v1.RouteConversationalIntentResponse{
-		RecommendedBlueprintId:  "bp-argocd-rollback",
+		RecommendedBlueprintId:  id.DemoBlueprintArgoCdRollbackID,
 		RecommendedWorkItemKind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		PrefilledFieldsJson:     `{"severity":"MAJOR","priority":2}`,
 		CitedKnowledge:          cited,
@@ -909,7 +916,15 @@ func (s *ControlPlaneServer) buildOPAEvaluationInput(
 		}
 	}
 
-	brReport := s.State.Graph.ComputeBlastRadius(tenant.Id, targetURIs, map[string]bool{tenant.Id: true}, now)
+	brReport := s.State.ComputeBlastRadiusContext(
+		context.Background(),
+		CallerPrincipal{SubjectID: id.DemoActorAgentID, Role: "msp_operator"},
+		rootInfraID,
+		tenant.Id,
+		targetURIs,
+		map[string]bool{tenant.Id: true},
+		now,
+	)
 
 	var svcInputs []policy.ServiceImpactInput
 	var protoImpacted []*v1.ImpactedCustomerService
@@ -1749,13 +1764,14 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 	}
 
 	prevAuthorizedTenants := make(map[string]bool)
+	natsCursor := minCursor
 
 	sendPending := func() (<-chan struct{}, error) {
 		s.State.mu.RLock()
 		waitCh := s.State.deltaWaitCh
 
-		// If a slow subscriber fell behind the bounded delta ring buffer, emit RESET_REQUIRED!
-		if minCursor > 0 && s.State.minRetainedSeq > 1 && minCursor+1 < s.State.minRetainedSeq {
+		// If a slow subscriber fell behind the bounded delta ring buffer (in-memory stream mode), emit RESET_REQUIRED!
+		if s.State.StreamBus == nil && minCursor > 0 && s.State.minRetainedSeq > 1 && minCursor+1 < s.State.minRetainedSeq {
 			cons := s.State.currentConsistency()
 			seq := s.State.jetstreamSeq.Load()
 			s.State.mu.RUnlock()
@@ -1773,6 +1789,12 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 		}
 
 		currentAuth := s.State.authorizedTenantMapLocked(caller)
+		ephemeralTenants := make(map[string]bool)
+		for tid := range currentAuth {
+			if t := s.State.tenants[tid]; t != nil && t.GetAutonomyGovernance().GetRequireJitForMsp() {
+				ephemeralTenants[tid] = true
+			}
+		}
 		var batch []*v1.EntityDelta
 
 		// Detect mid-stream JIT grant expiration and emit synthetic TOMBSTONE_SCOPE frames
@@ -1791,57 +1813,89 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 			}
 		}
 		prevAuthorizedTenants = currentAuth
-
-		startIdx := 0
-		if minCursor > 0 && len(s.State.deltaLog) > 0 {
-			startIdx = sort.Search(len(s.State.deltaLog), func(i int) bool {
-				return s.State.deltaLog[i].JetstreamSeq > minCursor
-			})
-		}
-
 		updatedKeys := make(map[string]*v1.ScopeCollectionCursor)
-		for i := startIdx; i < len(s.State.deltaLog); i++ {
-			raw := s.State.deltaLog[i]
-			if len(subCols) > 0 && !subCols[raw.Collection] {
-				continue
+
+		if s.State.StreamBus == nil {
+			startIdx := 0
+			if minCursor > 0 && len(s.State.deltaLog) > 0 {
+				startIdx = sort.Search(len(s.State.deltaLog), func(i int) bool {
+					return s.State.deltaLog[i].JetstreamSeq > minCursor
+				})
 			}
-			// Allow TOMBSTONE_SCOPE frames through even after JIT revocation; block normal deltas
-			if raw.Kind != v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE && !currentAuth[raw.TenantId] {
-				continue
-			}
-			ck := fmt.Sprintf("%s|%d", raw.TenantId, raw.Collection)
-			if raw.JetstreamSeq <= cursorMap[ck] {
-				continue
-			}
-			d := proto.Clone(raw).(*v1.EntityDelta)
-			if wi := d.GetWorkItem(); wi != nil && !CanViewVisibility(caller, wi.Visibility) {
-				if d.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
-					d.Kind = v1.DeltaKind_DELTA_KIND_DELETE
-					d.Payload = nil
-				} else {
-					cursorMap[ck] = d.JetstreamSeq
+
+			for i := startIdx; i < len(s.State.deltaLog); i++ {
+				raw := s.State.deltaLog[i]
+				if len(subCols) > 0 && !subCols[raw.Collection] {
 					continue
 				}
+				// Allow TOMBSTONE_SCOPE frames through even after JIT revocation; block normal deltas
+				if raw.Kind != v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE && !currentAuth[raw.TenantId] {
+					continue
+				}
+				ck := fmt.Sprintf("%s|%d", raw.TenantId, raw.Collection)
+				if raw.JetstreamSeq <= cursorMap[ck] {
+					continue
+				}
+				d := proto.Clone(raw).(*v1.EntityDelta)
+				if wi := d.GetWorkItem(); wi != nil && !CanViewVisibility(caller, wi.Visibility) {
+					if d.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
+						d.Kind = v1.DeltaKind_DELTA_KIND_DELETE
+						d.Payload = nil
+					} else {
+						cursorMap[ck] = d.JetstreamSeq
+						continue
+					}
+				}
+				cursorMap[ck] = d.JetstreamSeq
+				updatedKeys[ck] = &v1.ScopeCollectionCursor{
+					TenantId:         d.TenantId,
+					Collection:       d.Collection,
+					LastJetstreamSeq: d.JetstreamSeq,
+				}
+				batch = append(batch, d)
 			}
-			cursorMap[ck] = d.JetstreamSeq
-			updatedKeys[ck] = &v1.ScopeCollectionCursor{
-				TenantId:         d.TenantId,
-				Collection:       d.Collection,
-				LastJetstreamSeq: d.JetstreamSeq,
+			var nextMin uint64
+			for _, seq := range cursorMap {
+				if seq > 0 && (nextMin == 0 || seq < nextMin) {
+					nextMin = seq
+				}
 			}
-			batch = append(batch, d)
+			minCursor = nextMin
 		}
-		// Recompute minCursor across tracked cursors for future binary searches
-		var nextMin uint64
-		for _, seq := range cursorMap {
-			if seq > 0 && (nextMin == 0 || seq < nextMin) {
-				nextMin = seq
-			}
-		}
-		minCursor = nextMin
 
 		cons := s.State.currentConsistency()
 		s.State.mu.RUnlock()
+
+		if s.State.StreamBus != nil {
+			natsDeltas, highSeq, fErr := s.State.StreamBus.FetchAuthorizedDeltas(
+				ctx,
+				natsCursor,
+				128,
+				currentAuth,
+				func(tid string) bool { return ephemeralTenants[tid] },
+				func(vis v1.VisibilityTier) bool { return CanViewVisibility(caller, vis) },
+			)
+			if fErr == nil && highSeq > natsCursor {
+				natsCursor = highSeq
+			}
+			for _, d := range natsDeltas {
+				if len(subCols) > 0 && !subCols[d.Collection] {
+					continue
+				}
+				ck := fmt.Sprintf("%s|%d", d.TenantId, d.Collection)
+				if d.JetstreamSeq <= cursorMap[ck] {
+					continue
+				}
+				cursorMap[ck] = d.JetstreamSeq
+				updatedKeys[ck] = &v1.ScopeCollectionCursor{
+					TenantId:         d.TenantId,
+					Collection:       d.Collection,
+					LastJetstreamSeq: d.JetstreamSeq,
+				}
+				batch = append(batch, d)
+			}
+			cons.JetstreamSeq = natsCursor
+		}
 
 		if len(batch) > 0 {
 			var cursors []*v1.ScopeCollectionCursor
@@ -1874,11 +1928,24 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 
+	var natsPollCh <-chan time.Time
+	if s.State.StreamBus != nil {
+		natsPoll := time.NewTicker(300 * time.Millisecond)
+		defer natsPoll.Stop()
+		natsPollCh = natsPoll.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-waitCh:
+			var sendErr error
+			waitCh, sendErr = sendPending()
+			if sendErr != nil {
+				return sendErr
+			}
+		case <-natsPollCh:
 			var sendErr error
 			waitCh, sendErr = sendPending()
 			if sendErr != nil {
@@ -2173,8 +2240,9 @@ func (s *ControlPlaneServer) ListAuditEntries(_ context.Context, req *connect.Re
 		return nil, err
 	}
 	s.State.mu.RLock()
-	tenant, _ := s.State.tenants[req.Msg.TenantId]
-	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, req.Msg.TenantId)
+	tenantID := s.State.ResolveTenantIDLocked(req.Msg.TenantId)
+	tenant, _ := s.State.tenants[tenantID]
+	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, tenantID)
 	jitRestricted := tenant != nil && tenant.GetAutonomyGovernance().GetRequireJitForMsp()
 	s.State.mu.RUnlock()
 
@@ -2190,7 +2258,7 @@ func (s *ControlPlaneServer) ListAuditEntries(_ context.Context, req *connect.Re
 		includePayload = true
 	}
 
-	raw := s.State.AuditLedger.List(req.Msg.TenantId, req.Msg.FromSeq, req.Msg.ToSeq)
+	raw := s.State.AuditLedger.List(tenantID, req.Msg.FromSeq, req.Msg.ToSeq)
 	var out []*v1.AuditEntryView
 	for _, e := range raw {
 		view := &v1.AuditEntryView{
@@ -2209,15 +2277,17 @@ func (s *ControlPlaneServer) ListAuditEntries(_ context.Context, req *connect.Re
 	}), nil
 }
 
-func (s *ControlPlaneServer) VerifyAuditChain(_ context.Context, req *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error) {
+func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error) {
 	caller, err := s.State.AuthenticateHeader(req.Header())
 	if err != nil {
 		return nil, err
 	}
 	s.State.mu.RLock()
-	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, req.Msg.TenantId)
+	tenantID := s.State.ResolveTenantIDLocked(req.Msg.TenantId)
+	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, tenantID)
 	// Also allow client_approver/client_it_staff of their own bound tenant to verify audit chain integrity
-	ownClientVerify := exists && caller.IsClientRole() && caller.BoundTenantID == req.Msg.TenantId
+	ownClientVerify := exists && caller.IsClientRole() && caller.BoundTenantID == tenantID
+	sess := s.State.SessionForCallerLocked(caller, tenantID)
 	s.State.mu.RUnlock()
 	if !exists {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
@@ -2225,7 +2295,19 @@ func (s *ControlPlaneServer) VerifyAuditChain(_ context.Context, req *connect.Re
 	if !canFull && !isAuditor && !ownClientVerify {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("audit verification denied"))
 	}
-	intact, hmacOK, count, firstBad := s.State.AuditLedger.VerifyChain(req.Msg.TenantId)
+	if s.State.PGStore != nil {
+		intact, hmacOK, count, firstBad, vErr := s.State.PGStore.VerifyAuditChain(ctx, sess, tenantID)
+		if vErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, vErr)
+		}
+		return connect.NewResponse(&v1.VerifyAuditChainResponse{
+			ChainIntact:          intact,
+			OpenbaoHmacsVerified: hmacOK,
+			VerifiedEntryCount:   count,
+			FirstCorruptedSeq:    firstBad,
+		}), nil
+	}
+	intact, hmacOK, count, firstBad := s.State.AuditLedger.VerifyChain(tenantID)
 	return connect.NewResponse(&v1.VerifyAuditChainResponse{
 		ChainIntact:          intact,
 		OpenbaoHmacsVerified: hmacOK,
@@ -2241,14 +2323,15 @@ func (s *ControlPlaneServer) ListMerkleAnchors(_ context.Context, req *connect.R
 	}
 	s.State.mu.RLock()
 	defer s.State.mu.RUnlock()
-	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, req.Msg.TenantId)
+	tenantID := s.State.ResolveTenantIDLocked(req.Msg.TenantId)
+	exists, canFull, isAuditor := s.canInspectAuditTenantLocked(caller, tenantID)
 	if !exists {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 	}
 	if !canFull && !isAuditor {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("merkle anchor access denied"))
 	}
-	anchors := CloneSlice(s.State.merkleAnchors[req.Msg.TenantId])
+	anchors := CloneSlice(s.State.merkleAnchors[tenantID])
 	return connect.NewResponse(&v1.ListMerkleAnchorsResponse{
 		Anchors: anchors,
 		Page:    &v1.PageResponse{TotalCount: int64(len(anchors))},

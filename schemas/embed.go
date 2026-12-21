@@ -5,8 +5,23 @@ import _ "embed"
 //go:embed postgres/001_core_tenancy_and_rls.sql
 var PostgresCoreRLS string
 
+//go:embed postgres/002_milestone2_wal_and_quorum.sql
+var PostgresMilestone2WALAndQuorum string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
 //go:embed spicedb/schema.zed
 var SpiceDBSchemaZed string
+
+type SQLMigration struct {
+	Version string
+	SQL     string
+}
+
+func OrderedPostgresMigrations() []SQLMigration {
+	return []SQLMigration{
+		{Version: "001_core_tenancy_and_rls.sql", SQL: PostgresCoreRLS},
+		{Version: "002_milestone2_wal_and_quorum.sql", SQL: PostgresMilestone2WALAndQuorum},
+	}
+}

@@ -146,14 +146,33 @@ const validateSecretUriForTenantAndPlane = (
           "EDGE_MTLS workers resolve local k8s/OpenBao secrets in-VPC; inline control-plane secrets are forbidden",
       })
     }
-    if (scheme !== "openbao" && scheme !== "edge-openbao" && scheme !== "k8s-secret") {
+    if (
+      scheme !== "openbao" &&
+      scheme !== "edge-openbao" &&
+      scheme !== "k8s-secret" &&
+      scheme !== "edge-secret"
+    ) {
       return new SecretResolutionError({
         secretRefUri,
         reason: `Unsupported EDGE_MTLS secret scheme "${scheme}://"`,
       })
     }
+    if (scheme === "edge-secret") {
+      if (!/^[a-zA-Z0-9._-]+$/.test(rest) || rest.includes("..")) {
+        return new SecretResolutionError({
+          secretRefUri,
+          reason:
+            "Malformed edge-secret:// URI: expected single-segment local secret name ^[a-zA-Z0-9._-]+$",
+        })
+      }
+      return null
+    }
   } else {
-    if (scheme === "k8s-secret" || scheme === "edge-openbao") {
+    if (
+      scheme === "k8s-secret" ||
+      scheme === "edge-openbao" ||
+      scheme === "edge-secret"
+    ) {
       return new SecretResolutionError({
         secretRefUri,
         reason: `Scheme "${scheme}://" is local to customer EDGE_MTLS zones and forbidden on CONTROL_PLANE`,
@@ -176,7 +195,8 @@ const validateSecretUriForTenantAndPlane = (
   }
 
   const tenantSegment =
-    (scheme === "openbao" || scheme === "edge-openbao") && segments[0] === "kv"
+    (scheme === "openbao" || scheme === "edge-openbao") &&
+    (segments[0] === "kv" || segments[0] === "tenants")
       ? segments[1]
       : segments[0]
 
