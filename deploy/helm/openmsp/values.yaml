@@ -30,6 +30,16 @@ secrets:
   existingSecretName: ""
   # MANDATORY in `production-ha` when `controlPlane.edgeGateway.enabled` is true: SPIRE / cert-manager TLS Secret (`tls.crt`, `tls.key`, `ca.crt`)
   edgeMtlsSecretName: ""
+  # Optional BYO internal PKI TLS Secret (`ca.crt`, `tls.crt`, `tls.key`) when `internalTls.certManager.enabled=false` in `production-ha`
+  internalTlsSecretName: ""
+
+internalTls:
+  # In `production-ha`, OpenMSP enforces application-layer TLS across OpenBao, SpiceDB, NATS, Neo4j, and PostgreSQL.
+  # When `certManager.enabled=true`, the chart provisions a namespace-scoped SelfSigned CA + Certificate automatically.
+  certManager:
+    enabled: true
+    duration: "2160h" # 90d
+    renewBefore: "360h" # 15d
 
 bootstrapJob:
   enabled: true

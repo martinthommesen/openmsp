@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { lookup } from "node:dns/promises"
 import { BlockList, isIP } from "node:net"
 
@@ -7,6 +7,7 @@ import {
   callRpc,
   type GraphAssertionInputSchema,
   type IngestAlarmRequestSchema,
+  newUuidV7,
   OpenMspRpc,
 } from "@openmsp/rpc-contracts"
 import { Clock, Context, Data, Effect, Layer, Redacted, Schema, Scope } from "effect"
@@ -416,7 +417,7 @@ export const mintLocalHmacCapabilityToken = (
   if (keyBytes.byteLength < 16) {
     throw new Error("HMAC capability signing key must be at least 16 bytes")
   }
-  const jti = input.jti ?? `jti-${randomBytes(12).toString("hex")}`
+  const jti = input.jti ?? newUuidV7()
   const inputSha256 = computeJcsSha256Hex(input.canonicalInputJson)
   const exp = input.expiresAtUnixSeconds ?? Math.floor(Date.now() / 1000) + 300
   const wire: WireCapabilityClaims = {

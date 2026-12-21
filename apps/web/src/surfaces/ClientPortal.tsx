@@ -5,6 +5,7 @@ import {
 import {
   BlueprintKind,
   DEMO_IDS,
+  newUuidV7,
   OrderItemAction,
   SeverityLevel,
   SidEntityLayer,
@@ -303,7 +304,7 @@ export function ClientPortal(props: {
 
   const cfsQuery = useQuery({
     queryKey: ["portal-cfs", persona.actorId, persona.role, effectiveTenantId],
-    enabled: Boolean(effectiveTenantId),
+    enabled: Boolean(effectiveTenantId) && persona.role !== "client_requester",
     queryFn: () =>
       runWithResilientRpc("TopologyService.ListNodes", (c, signal) =>
         c.topology.listNodes(
@@ -532,8 +533,8 @@ export function ClientPortal(props: {
             (p) =>
               p.role === "client_approver" && p.boundTenantId === effectiveTenantId,
           ) ?? {
-            actorId: `sub-approver-${effectiveTenantId}`,
-            displayName: `Client Production Approver (${effectiveTenantId})`,
+            actorId: newUuidV7(),
+            displayName: `Client Production Approver (${activeTenant?.displayName ?? effectiveTenantId})`,
             role: "client_approver" as const,
             boundTenantId: effectiveTenantId,
           }

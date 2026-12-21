@@ -478,3 +478,136 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		t.Fatal("expected duplicate CompleteEdgeTask to be rejected")
 	}
 }
+
+func TestClientRequesterHorizontalIsolationAndPortalSplit(t *testing.T) {
+	ctx := context.Background()
+	state, err := NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	cpServer := NewControlPlaneServer(state)
+	cpSrv := httptest.NewServer(cpServer.Handler())
+	defer cpSrv.Close()
+
+	majaOpt, majaJWT := bearerOption(t, state, id.DemoActorMajaID, "client_requester", id.DemoTenantOsloLogisticsID)
+	peerEmployeeID := id.CanonicalOrV5("actor", "lars.hansen@oslologistics.no")
+	larsOpt, _ := bearerOption(t, state, peerEmployeeID, "client_requester", id.DemoTenantOsloLogisticsID)
+
+	majaOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, majaOpt)
+	larsOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, larsOpt)
+	majaCat := openmspv1connect.NewCatalogServiceClient(cpSrv.Client(), cpSrv.URL, majaOpt)
+	majaTopo := openmspv1connect.NewTopologyServiceClient(cpSrv.Client(), cpSrv.URL, majaOpt)
+	majaSync := openmspv1connect.NewSyncServiceClient(cpSrv.Client(), cpSrv.URL, majaOpt)
+
+	// 1. Maja (client_requester) CAN browse published Catalog Blueprints
+	catRes, err := majaCat.ListBlueprints(ctx, connect.NewRequest(&v1.ListBlueprintsRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	}))
+	if err != nil || len(catRes.Msg.Blueprints) == 0 {
+		t.Fatalf("expected client_requester to read published catalog blueprints: err=%v count=%d", err, len(catRes.Msg.GetBlueprints()))
+	}
+
+	// 2. Maja creates a PUBLIC_REQUESTER trouble ticket; Lars creates his own PUBLIC_REQUESTER trouble ticket
+	majaTicket, err := majaOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:      id.DemoTenantOsloLogisticsID,
+		Kind:          v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:         "Maja VPN token replacement",
+		DescriptionMd: "Lost hardware token while traveling",
+		Visibility:    v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+	}))
+	if err != nil {
+		t.Fatalf("Maja CreateWorkItem: %v", err)
+	}
+	larsTicket, err := larsOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:      id.DemoTenantOsloLogisticsID,
+		Kind:          v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:         "Lars payroll SSO issue",
+		DescriptionMd: "Cannot sign into HR payroll app",
+		Visibility:    v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+	}))
+	if err != nil {
+		t.Fatalf("Lars CreateWorkItem: %v", err)
+	}
+
+	// 3. Horizontal isolation: Maja sees ONLY her own ticket(s), NEVER Lars's PUBLIC_REQUESTER ticket!
+	if _, err := majaOps.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		IdOrDisplayKey: majaTicket.Msg.WorkItem.Id,
+	})); err != nil {
+		t.Fatalf("Maja should read her own ticket: %v", err)
+	}
+	if _, err := majaOps.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		IdOrDisplayKey: larsTicket.Msg.WorkItem.Id,
+	})); err == nil {
+		t.Fatal("HORIZONTAL LEAK: Maja (client_requester) read colleague Lars's PUBLIC_REQUESTER ticket!")
+	}
+	listed, err := majaOps.ListWorkItems(ctx, connect.NewRequest(&v1.ListWorkItemsRequest{
+		TenantIds: []string{id.DemoTenantOsloLogisticsID},
+	}))
+	if err != nil {
+		t.Fatalf("Maja ListWorkItems: %v", err)
+	}
+	for _, wi := range listed.Msg.Items {
+		if wi.Id == larsTicket.Msg.WorkItem.Id {
+			t.Fatal("HORIZONTAL LEAK: ListWorkItems returned colleague Lars's ticket to Maja!")
+		}
+	}
+
+	// 4. Operational isolation: Maja is blocked from Alarms, Topology, StreamDeltas, and TMF642/638/639/669
+	if _, err := majaOps.ListAlarms(ctx, connect.NewRequest(&v1.ListAlarmsRequest{
+		TenantIds: []string{id.DemoTenantOsloLogisticsID},
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied on ListAlarms for client_requester, got %v", err)
+	}
+	if _, err := majaTopo.ListNodes(ctx, connect.NewRequest(&v1.ListNodesRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied on TopologyService.ListNodes for client_requester, got %v", err)
+	}
+	streamReq := connect.NewRequest(&v1.StreamDeltasRequest{
+		SubscribedCollections: []v1.SyncCollection{v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS},
+	})
+	streamReq.Header().Set("Authorization", "Bearer "+majaJWT)
+	stream, err := majaSync.StreamDeltas(ctx, streamReq)
+	if err == nil {
+		if stream.Receive() {
+			t.Fatal("expected StreamDeltas to reject client_requester")
+		}
+		if connect.CodeOf(stream.Err()) != connect.CodePermissionDenied {
+			t.Fatalf("expected CodePermissionDenied from StreamDeltas, got %v", stream.Err())
+		}
+	} else if connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied from StreamDeltas, got %v", err)
+	}
+
+	for _, blockedPath := range []string{
+		"/tmf-api/alarmManagement/v5/alarm",
+		"/tmf-api/serviceInventory/v5/service",
+		"/tmf-api/resourceInventory/v5/resource",
+		"/tmf-api/partyRoleManagement/v5/partyRole",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, cpSrv.URL+blockedPath, nil)
+		req.Header.Set("Authorization", "Bearer "+majaJWT)
+		res, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("GET %s: %v", blockedPath, doErr)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden on %s for client_requester, got %d", blockedPath, res.StatusCode)
+		}
+	}
+
+	// TMF621 GET /{id} on Lars's ticket MUST return 404 for Maja!
+	larsTMFReq, _ := http.NewRequest(http.MethodGet, cpSrv.URL+"/tmf-api/troubleTicket/v5/troubleTicket/"+larsTicket.Msg.WorkItem.Id, nil)
+	larsTMFReq.Header.Set("Authorization", "Bearer "+majaJWT)
+	larsTMFRes, err := http.DefaultClient.Do(larsTMFReq)
+	if err != nil {
+		t.Fatalf("GET TMF621 Lars ticket: %v", err)
+	}
+	larsTMFRes.Body.Close()
+	if larsTMFRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 NotFound when Maja fetches Lars's TMF621 ticket, got %d", larsTMFRes.StatusCode)
+	}
+}

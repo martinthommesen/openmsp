@@ -1366,7 +1366,7 @@ export function OperatorConsole(props: {
                         <div {...stylex.props(styles.timelineMeta)}>
                           <span>{al.probableCause}</span>
                           <StatusBadge tone={severityTone(al.severity)}>
-                            {al.id}
+                            ALM-{al.id.slice(-6).toUpperCase()}
                           </StatusBadge>
                         </div>
                         <span>{al.specificProblem}</span>
@@ -1641,16 +1641,23 @@ export function OperatorConsole(props: {
         title="Request JIT Break-Glass Elevation"
       >
         <form onSubmit={handleRequestJit} {...stylex.props(styles.formStack)}>
-          <p {...stylex.props(styles.descriptionText)}>
-            Tenant <strong>{jitModalTenantId}</strong> enforces zero standing MSP
-            privileges. Enter an active incident key (such as{" "}
-            <code {...stylex.props(styles.inlineCode)}>ND-SEC-881</code>) to open a
-            time-boxed, audit-sealed grant.
+          <p
+            id={`${jitTicketInputId}-hint`}
+            {...stylex.props(styles.descriptionText)}
+          >
+            Tenant{" "}
+            <strong>
+              {tenantNameById.get(jitModalTenantId ?? "") ?? jitModalTenantId}
+            </strong>{" "}
+            enforces zero standing MSP privileges. Enter an active incident key
+            (such as <code {...stylex.props(styles.inlineCode)}>ND-SEC-881</code>)
+            to open a time-boxed, audit-sealed grant.
           </p>
           <label htmlFor={jitTicketInputId} {...stylex.props(styles.fieldLabel)}>
             <span>Active Ticket or Alarm Key</span>
             <input
               id={jitTicketInputId}
+              aria-describedby={`${jitTicketInputId}-hint`}
               required
               autoFocus
               value={jitTicketKey}

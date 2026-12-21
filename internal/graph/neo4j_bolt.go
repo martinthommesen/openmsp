@@ -2,21 +2,39 @@ package graph
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+	neo4jconfig "github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 )
+
+const DefaultDeadPodCircuitCooldown = 3 * time.Second
 
 // ErrAllNeo4jPodsUnavailable indicates every configured Neo4j 5.26 Bolt projector pod
 // is either unreachable or lagging beyond `Neo4jMaxReplicationLag`. Callers MUST fail
 // closed to PostgreSQL `graph_snapshots` with `ForceStaleBlastRadiusReport` (**M2-Q5**).
 var ErrAllNeo4jPodsUnavailable = errors.New("graph: all Neo4j Bolt pods are unreachable or lagging beyond max replication lag")
+
+// IsPermanentAssertionError classifies malformed/disallowed SID schema assertions so
+// `Neo4jProjector` can route poison messages to DLQ without infinite head-of-line blocking.
+func IsPermanentAssertionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "disallowed sid_layer") ||
+		strings.Contains(msg, "disallowed SID predicate") ||
+		strings.Contains(msg, "unknown assertion_kind")
+}
 
 // ForceStaleBlastRadiusReport forces `TargetIsStale = true` and `HasStaleTopologyHop = true`
 // on every impacted service so OPA Rego (`agent_autonomy.rego`) blocks `ALLOW_AUTO` and
@@ -249,6 +267,19 @@ LIMIT 15`, hops)
 	return arr
 }()
 
+var staticSubgraphRootCypherByDepth = func() [7]string {
+	var arr [7]string
+	for depth := 1; depth <= 6; depth++ {
+		arr[depth] = fmt.Sprintf(`MATCH (root:SidNode {tenant_id: $tenant_id, sid_uri: $root_uri})
+WHERE coalesce(root.active, true) = true AND root.tenant_id IN $authorized_tenant_ids
+MATCH p = (root)-[*0..%d]-(n:SidNode)
+WHERE ALL(x IN nodes(p) WHERE coalesce(x.active, true) = true AND x.tenant_id IN $authorized_tenant_ids)
+  AND ALL(r IN relationships(p) WHERE coalesce(r.active, true) = true)
+RETURN collect(DISTINCT n.sid_uri) AS uris`, depth)
+	}
+	return arr
+}()
+
 // BuildChangeCorrelationCypher returns one of 6 pre-compiled static `TEMPLATE C` queries (`maxHops` bounded to `1..6`).
 func BuildChangeCorrelationCypher(maxHops int) string {
 	if maxHops < 1 || maxHops > 6 {
@@ -257,26 +288,60 @@ func BuildChangeCorrelationCypher(maxHops int) string {
 	return staticChangeCorrelationByHop[maxHops]
 }
 
+func loadNeo4jTLSConfig(caFile string) (*tls.Config, error) {
+	caFile = strings.TrimSpace(caFile)
+	if caFile == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("neo4j: read internal TLS CA file %q: %w", caFile, err)
+	}
+	pool, sysErr := x509.SystemCertPool()
+	if sysErr != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("neo4j: no valid PEM certificates in TLS CA file %q", caFile)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}, nil
+}
+
 // Neo4jPodClient manages Bolt projection and guarded read queries against a single Neo4j 5.26 pod.
 type Neo4jPodClient struct {
-	Ordinal       int
-	URI           string
-	driver        neo4j.DriverWithContext
-	appliedSeq    atomic.Uint64
-	forcedOffline atomic.Bool
+	Ordinal              int
+	URI                  string
+	driver               neo4j.DriverWithContext
+	appliedSeq           atomic.Uint64
+	forcedOffline        atomic.Bool
+	circuitOpenUntilNano atomic.Int64
 }
 
 func NewNeo4jPodClient(ordinal int, uri, username, password string) (*Neo4jPodClient, error) {
+	return NewNeo4jPodClientWithTLS(ordinal, uri, username, password, "")
+}
+
+func NewNeo4jPodClientWithTLS(ordinal int, uri, username, password, tlsCACertFile string) (*Neo4jPodClient, error) {
 	if strings.TrimSpace(uri) == "" {
 		return nil, errors.New("neo4j: Bolt URI is required")
 	}
 	if strings.TrimSpace(username) == "" {
 		username = "neo4j"
 	}
-	drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(username, password, ""), func(cfg *neo4j.Config) {
+	tlsCfg, err := loadNeo4jTLSConfig(tlsCACertFile)
+	if err != nil {
+		return nil, err
+	}
+	drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(username, password, ""), func(cfg *neo4jconfig.Config) {
 		cfg.ConnectionAcquisitionTimeout = 2 * time.Second
 		cfg.SocketConnectTimeout = 2 * time.Second
 		cfg.MaxTransactionRetryTime = 2 * time.Second
+		if tlsCfg != nil {
+			cfg.TlsConfig = tlsCfg
+		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("neo4j pod-%d (%s): %w", ordinal, uri, err)
@@ -297,6 +362,18 @@ func (p *Neo4jPodClient) Close(ctx context.Context) error {
 
 func (p *Neo4jPodClient) SetForcedOffline(offline bool) {
 	p.forcedOffline.Store(offline)
+	if !offline {
+		p.circuitOpenUntilNano.Store(0)
+	}
+}
+
+func (p *Neo4jPodClient) tripCircuit() {
+	p.circuitOpenUntilNano.Store(time.Now().Add(DefaultDeadPodCircuitCooldown).UnixNano())
+}
+
+func (p *Neo4jPodClient) isCircuitOpen() bool {
+	until := p.circuitOpenUntilNano.Load()
+	return until > 0 && time.Now().UnixNano() < until
 }
 
 func (p *Neo4jPodClient) AppliedSeq() uint64 {
@@ -305,10 +382,15 @@ func (p *Neo4jPodClient) AppliedSeq() uint64 {
 
 // Watermark verifies live Bolt connectivity and returns the durable `:ProjectorWatermark` sequence stored inside this Neo4j pod.
 func (p *Neo4jPodClient) Watermark(ctx context.Context) (uint64, time.Time, error) {
+	seq, _, upd, err := p.WatermarkWithEpoch(ctx)
+	return seq, upd, err
+}
+
+func (p *Neo4jPodClient) WatermarkWithEpoch(ctx context.Context) (uint64, string, time.Time, error) {
 	if p.forcedOffline.Load() {
-		return 0, time.Time{}, errors.New("neo4j pod forced offline")
+		return 0, "", time.Time{}, errors.New("neo4j pod forced offline")
 	}
-	qCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
 	sess := p.driver.NewSession(qCtx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
@@ -318,16 +400,22 @@ func (p *Neo4jPodClient) Watermark(ctx context.Context) (uint64, time.Time, erro
 
 	res, err := sess.Run(qCtx, `
 		OPTIONAL MATCH (w:ProjectorWatermark {id: 'singleton'})
-		RETURN coalesce(w.last_jetstream_seq, 0) AS seq, coalesce(w.updated_epoch_ms, 0) AS updated_ms
+		RETURN coalesce(w.last_jetstream_seq, 0) AS seq,
+		       coalesce(w.store_epoch_id, '') AS epoch,
+		       coalesce(w.updated_epoch_ms, 0) AS updated_ms
 	`, nil)
 	if err != nil {
-		return 0, time.Time{}, err
+		p.tripCircuit()
+		return 0, "", time.Time{}, err
 	}
 	rec, err := res.Single(qCtx)
 	if err != nil {
-		return 0, time.Time{}, err
+		p.tripCircuit()
+		return 0, "", time.Time{}, err
 	}
+	p.circuitOpenUntilNano.Store(0)
 	seqVal, _ := rec.Get("seq")
+	epochVal, _ := rec.Get("epoch")
 	updVal, _ := rec.Get("updated_ms")
 	seq := uint64(max(int64(0), int64OrDefault(seqVal, 0)))
 	var updatedAt time.Time
@@ -337,12 +425,100 @@ func (p *Neo4jPodClient) Watermark(ctx context.Context) (uint64, time.Time, erro
 	if seq > p.appliedSeq.Load() {
 		p.appliedSeq.Store(seq)
 	}
-	return seq, updatedAt, nil
+	return seq, strOrDefault(epochVal, ""), updatedAt, nil
+}
+
+func applyAssertionInTx(ctx context.Context, tx neo4j.ManagedTransaction, jetstreamSeq uint64, a Assertion) error {
+	switch a.Kind {
+	case "node_upsert", "node_retire":
+		cypher, cErr := BuildNodeProjectionCypher(a.SubjectLayer)
+		if cErr != nil {
+			return cErr
+		}
+		nodeMap, _ := BuildCompleteNodePropertyMap(jetstreamSeq, a)
+		res, rErr := tx.Run(ctx, cypher, map[string]any{
+			"tenant_id":         a.TenantID,
+			"sid_uri":           a.SubjectURI,
+			"jetstream_seq":     int64(jetstreamSeq),
+			"complete_node_map": nodeMap,
+		})
+		if rErr != nil {
+			return rErr
+		}
+		_, cErr = res.Consume(ctx)
+		return cErr
+
+	case "edge_upsert", "edge_retire":
+		cypher, cErr := BuildEdgeProjectionCypher(a.Predicate)
+		if cErr != nil {
+			return cErr
+		}
+		_, staleAfterMS := BuildCompleteNodePropertyMap(jetstreamSeq, a)
+		objTenant := strings.TrimSpace(a.ObjectTenantID)
+		if objTenant == "" {
+			objTenant = a.TenantID
+		}
+		freshness := strings.TrimSpace(a.FreshnessPolicy)
+		if freshness == "" {
+			freshness = "connector_heartbeat_ttl"
+		}
+		srcConn := strings.TrimSpace(a.SourceConnector)
+		if srcConn == "" {
+			srcConn = "manual"
+		}
+		res, rErr := tx.Run(ctx, cypher, map[string]any{
+			"subject_tenant_id":        a.TenantID,
+			"subject_uri":              a.SubjectURI,
+			"object_tenant_id":         objTenant,
+			"object_uri":               a.ObjectURI,
+			"jetstream_seq":            int64(jetstreamSeq),
+			"is_active":                a.Kind == "edge_upsert",
+			"highest_source_connector": srcConn,
+			"freshness_policy":         freshness,
+			"stale_after_epoch_ms":     staleAfterMS,
+		})
+		if rErr != nil {
+			return rErr
+		}
+		_, cErr = res.Consume(ctx)
+		return cErr
+
+	default:
+		return fmt.Errorf("unknown assertion_kind %q", a.Kind)
+	}
+}
+
+func upsertWatermarkInTx(ctx context.Context, tx neo4j.ManagedTransaction, jetstreamSeq uint64, storeEpochID string, forceOverwrite bool) error {
+	query := `
+		MERGE (w:ProjectorWatermark {id: 'singleton'})
+		ON CREATE SET w.last_jetstream_seq = 0
+		WITH w
+		WHERE $force = true OR coalesce(w.last_jetstream_seq, 0) <= $seq
+		SET w.last_jetstream_seq = $seq,
+		    w.store_epoch_id = CASE WHEN $epoch <> '' THEN $epoch ELSE coalesce(w.store_epoch_id, '') END,
+		    w.updated_epoch_ms = $now_ms
+		RETURN w.last_jetstream_seq
+	`
+	wmRes, wmErr := tx.Run(ctx, query, map[string]any{
+		"seq":    int64(jetstreamSeq),
+		"epoch":  strings.TrimSpace(storeEpochID),
+		"force":  forceOverwrite,
+		"now_ms": time.Now().UTC().UnixMilli(),
+	})
+	if wmErr != nil {
+		return wmErr
+	}
+	_, err := wmRes.Consume(ctx)
+	return err
 }
 
 // ProjectAssertion idempotently projects a SID node or edge assertion (`TEMPLATE A1` / `TEMPLATE A2`)
 // and advances `:ProjectorWatermark` atomically inside a single Neo4j write transaction.
 func (p *Neo4jPodClient) ProjectAssertion(ctx context.Context, jetstreamSeq uint64, a Assertion) error {
+	return p.ProjectAssertionWithEpoch(ctx, jetstreamSeq, "", a)
+}
+
+func (p *Neo4jPodClient) ProjectAssertionWithEpoch(ctx context.Context, jetstreamSeq uint64, storeEpochID string, a Assertion) error {
 	if p.forcedOffline.Load() {
 		return errors.New("neo4j pod forced offline")
 	}
@@ -352,92 +528,97 @@ func (p *Neo4jPodClient) ProjectAssertion(ctx context.Context, jetstreamSeq uint
 	}()
 
 	_, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
-		switch a.Kind {
-		case "node_upsert", "node_retire":
-			cypher, cErr := BuildNodeProjectionCypher(a.SubjectLayer)
-			if cErr != nil {
-				return nil, cErr
-			}
-			nodeMap, _ := BuildCompleteNodePropertyMap(jetstreamSeq, a)
-			res, rErr := tx.Run(ctx, cypher, map[string]any{
-				"tenant_id":         a.TenantID,
-				"sid_uri":           a.SubjectURI,
-				"jetstream_seq":     int64(jetstreamSeq),
-				"complete_node_map": nodeMap,
-			})
-			if rErr != nil {
-				return nil, rErr
-			}
-			if _, cErr := res.Consume(ctx); cErr != nil {
-				return nil, cErr
-			}
-
-		case "edge_upsert", "edge_retire":
-			cypher, cErr := BuildEdgeProjectionCypher(a.Predicate)
-			if cErr != nil {
-				return nil, cErr
-			}
-			_, staleAfterMS := BuildCompleteNodePropertyMap(jetstreamSeq, a)
-			objTenant := strings.TrimSpace(a.ObjectTenantID)
-			if objTenant == "" {
-				objTenant = a.TenantID
-			}
-			freshness := strings.TrimSpace(a.FreshnessPolicy)
-			if freshness == "" {
-				freshness = "connector_heartbeat_ttl"
-			}
-			srcConn := strings.TrimSpace(a.SourceConnector)
-			if srcConn == "" {
-				srcConn = "manual"
-			}
-			res, rErr := tx.Run(ctx, cypher, map[string]any{
-				"subject_tenant_id":        a.TenantID,
-				"subject_uri":              a.SubjectURI,
-				"object_tenant_id":         objTenant,
-				"object_uri":               a.ObjectURI,
-				"jetstream_seq":            int64(jetstreamSeq),
-				"is_active":                a.Kind == "edge_upsert",
-				"highest_source_connector": srcConn,
-				"freshness_policy":         freshness,
-				"stale_after_epoch_ms":     staleAfterMS,
-			})
-			if rErr != nil {
-				return nil, rErr
-			}
-			if _, cErr := res.Consume(ctx); cErr != nil {
-				return nil, cErr
-			}
-
-		default:
-			return nil, fmt.Errorf("unknown assertion_kind %q", a.Kind)
+		if err := applyAssertionInTx(ctx, tx, jetstreamSeq, a); err != nil {
+			return nil, err
 		}
-
-		wmRes, wmErr := tx.Run(ctx, `
-			MERGE (w:ProjectorWatermark {id: 'singleton'})
-			ON CREATE SET w.last_jetstream_seq = 0
-			WITH w
-			WHERE coalesce(w.last_jetstream_seq, 0) <= $seq
-			SET w.last_jetstream_seq = $seq,
-			    w.updated_epoch_ms = $now_ms
-			RETURN w.last_jetstream_seq
-		`, map[string]any{
-			"seq":    int64(jetstreamSeq),
-			"now_ms": time.Now().UTC().UnixMilli(),
-		})
-		if wmErr != nil {
-			return nil, wmErr
-		}
-		if _, cErr := wmRes.Consume(ctx); cErr != nil {
-			return nil, cErr
+		if err := upsertWatermarkInTx(ctx, tx, jetstreamSeq, storeEpochID, false); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	})
 	if err != nil {
+		if !IsPermanentAssertionError(err) {
+			p.tripCircuit()
+		}
 		return err
 	}
+	p.circuitOpenUntilNano.Store(0)
 	if jetstreamSeq > p.appliedSeq.Load() {
 		p.appliedSeq.Store(jetstreamSeq)
 	}
+	return nil
+}
+
+// AdvanceWatermarkOnly advances `:ProjectorWatermark` past a permanent DLQ poison message.
+func (p *Neo4jPodClient) AdvanceWatermarkOnly(ctx context.Context, jetstreamSeq uint64, storeEpochID string) error {
+	if p.forcedOffline.Load() {
+		return errors.New("neo4j pod forced offline")
+	}
+	sess := p.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer func() {
+		_ = sess.Close(ctx)
+	}()
+	_, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		return nil, upsertWatermarkInTx(ctx, tx, jetstreamSeq, storeEpochID, false)
+	})
+	if err == nil && jetstreamSeq > p.appliedSeq.Load() {
+		p.appliedSeq.Store(jetstreamSeq)
+	}
+	return err
+}
+
+// SeedCompactedSnapshots bulk-hydrates a cold, wiped, epoch-mismatched, or `FirstSeq`-evicted
+// Neo4j pod directly from PostgreSQL `graph_snapshots` (**Hardening-Q4**).
+func (p *Neo4jPodClient) SeedCompactedSnapshots(ctx context.Context, storeEpochID string, baselineSeq uint64, wipeExisting bool, assertions []Assertion) error {
+	if p.forcedOffline.Load() {
+		return errors.New("neo4j pod forced offline")
+	}
+	sess := p.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer func() {
+		_ = sess.Close(ctx)
+	}()
+
+	if wipeExisting {
+		if _, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+			res, rErr := tx.Run(ctx, `MATCH (n:SidNode) DETACH DELETE n`, nil)
+			if rErr != nil {
+				return nil, rErr
+			}
+			_, cErr := res.Consume(ctx)
+			return nil, cErr
+		}); err != nil {
+			p.tripCircuit()
+			return err
+		}
+	}
+
+	const batchSize = 150
+	for start := 0; start < len(assertions); start += batchSize {
+		end := min(len(assertions), start+batchSize)
+		chunk := assertions[start:end]
+		if _, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+			for _, a := range chunk {
+				// Project compacted snapshot baseline at seq=0 (or baselineSeq) so subsequent live
+				// JetStream events (`seq >= baselineSeq+1`) always satisfy `last_jetstream_seq <= $jetstream_seq`!
+				if err := applyAssertionInTx(ctx, tx, baselineSeq, a); err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
+		}); err != nil {
+			p.tripCircuit()
+			return err
+		}
+	}
+
+	if _, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		return nil, upsertWatermarkInTx(ctx, tx, baselineSeq, storeEpochID, true)
+	}); err != nil {
+		p.tripCircuit()
+		return err
+	}
+	p.circuitOpenUntilNano.Store(0)
+	p.appliedSeq.Store(baselineSeq)
 	return nil
 }
 
@@ -492,8 +673,10 @@ func (p *Neo4jPodClient) ComputeBlastRadius(
 		return res.Single(ctx)
 	})
 	if err != nil {
+		p.tripCircuit()
 		return BlastRadiusReport{}, err
 	}
+	p.circuitOpenUntilNano.Store(0)
 
 	var report BlastRadiusReport
 	foundURIs := toStringSlice(recordGet(rec, "found_target_uris"))
@@ -580,8 +763,10 @@ func (p *Neo4jPodClient) CorrelateRecentChanges(
 		return res.Collect(ctx)
 	})
 	if err != nil {
+		p.tripCircuit()
 		return nil, err
 	}
+	p.circuitOpenUntilNano.Store(0)
 
 	out := make([]CorrelatedChange, 0, len(records))
 	for _, rec := range records {
@@ -603,6 +788,200 @@ func (p *Neo4jPodClient) CorrelateRecentChanges(
 		})
 	}
 	return out, nil
+}
+
+func neo4jPropsToNodeSnapshot(props map[string]any) NodeSnapshot {
+	clean := SanitizeAttributes(props)
+	occMS := int64OrDefault(props["occurred_at_epoch_ms"], time.Now().UTC().UnixMilli())
+	return NodeSnapshot{
+		TenantID:                strOrDefault(props["tenant_id"], ""),
+		SidURI:                  strOrDefault(props["sid_uri"], ""),
+		SidLayer:                strOrDefault(props["sid_layer"], "resource"),
+		Subtype:                 strOrDefault(props["subtype"], "GenericEntity"),
+		DisplayName:             strOrDefault(props["display_name"], strOrDefault(props["sid_uri"], "")),
+		Environment:             strOrDefault(props["environment"], "production"),
+		BusinessCriticality:     strOrDefault(props["business_criticality"], "high"),
+		RequireClientProdCosign: boolOrFalse(props["require_client_prod_cosign"]),
+		FreshnessPolicy:         strOrDefault(props["freshness_policy"], "connector_heartbeat_ttl"),
+		StaleAfterEpochMS:       int64OrDefault(props["stale_after_epoch_ms"], 0),
+		Active:                  true,
+		MergedProperties:        clean,
+		UpdatedAt:               time.UnixMilli(occMS).UTC(),
+	}
+}
+
+// SubgraphForURIs queries authorized SID nodes matching `uris` (plus adjacent authorized
+// ChangeEvent, Party, Agreement, and Alarm context nodes and connecting active edges) from Neo4j (**Hardening-Q4**).
+func (p *Neo4jPodClient) SubgraphForURIs(ctx context.Context, authorizedTenants map[string]bool, uris []string) ([]NodeSnapshot, []EdgeSnapshot, error) {
+	if p.forcedOffline.Load() {
+		return nil, nil, errors.New("neo4j pod forced offline")
+	}
+	if len(uris) == 0 {
+		return nil, nil, nil
+	}
+	authList := make([]string, 0, len(authorizedTenants))
+	for tid, ok := range authorizedTenants {
+		if ok {
+			authList = append(authList, tid)
+		}
+	}
+	if len(authList) == 0 {
+		return nil, nil, nil
+	}
+
+	sess := p.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
+	defer func() {
+		_ = sess.Close(ctx)
+	}()
+
+	rec, err := neo4j.ExecuteRead(ctx, sess, func(tx neo4j.ManagedTransaction) (*neo4j.Record, error) {
+		res, rErr := tx.Run(ctx, `
+			MATCH (base:SidNode)
+			WHERE base.tenant_id IN $authorized_tenant_ids
+			  AND base.sid_uri IN $uris
+			  AND coalesce(base.active, true) = true
+			OPTIONAL MATCH (base)-[adjRel]-(adj:SidNode)
+			WHERE coalesce(adjRel.active, true) = true
+			  AND coalesce(adj.active, true) = true
+			  AND adj.tenant_id IN $authorized_tenant_ids
+			  AND (
+			    startNode(adjRel) = base
+			    OR coalesce(adj.sid_layer, '') IN ['change_event', 'party', 'alarm']
+			  )
+			WITH collect(DISTINCT base) + [x IN collect(DISTINCT adj) WHERE x IS NOT NULL] AS raw_nodes
+			UNWIND raw_nodes AS uNode
+			WITH collect(DISTINCT uNode) AS inc_nodes
+			CALL (inc_nodes) {
+			  UNWIND inc_nodes AS src
+			  OPTIONAL MATCH (src)-[r]->(dst:SidNode)
+			  WHERE dst IN inc_nodes AND coalesce(r.active, true) = true
+			  RETURN [e IN collect(DISTINCT {
+			    subject_tenant_id: coalesce(r.subject_tenant_id, src.tenant_id),
+			    subject_uri: src.sid_uri,
+			    predicate: type(r),
+			    object_tenant_id: coalesce(r.object_tenant_id, dst.tenant_id),
+			    object_uri: dst.sid_uri,
+			    highest_source: coalesce(r.highest_source, 'neo4j'),
+			    freshness_policy: coalesce(r.freshness_policy, 'connector_heartbeat_ttl'),
+			    stale_after_epoch_ms: coalesce(r.stale_after_epoch_ms, 0)
+			  }) WHERE e.predicate IS NOT NULL] AS edge_maps
+			}
+			RETURN [n IN inc_nodes | properties(n)] AS node_maps, edge_maps
+		`, map[string]any{
+			"authorized_tenant_ids": authList,
+			"uris":                  uris,
+		})
+		if rErr != nil {
+			return nil, rErr
+		}
+		records, cErr := res.Collect(ctx)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if len(records) == 0 {
+			return nil, nil
+		}
+		return records[0], nil
+	})
+	if err != nil {
+		p.tripCircuit()
+		return nil, nil, err
+	}
+	p.circuitOpenUntilNano.Store(0)
+	if rec == nil {
+		return nil, nil, nil
+	}
+
+	var nodes []NodeSnapshot
+	if rawNodes, ok := recordGet(rec, "node_maps").([]any); ok {
+		for _, item := range rawNodes {
+			if m, ok := item.(map[string]any); ok {
+				nodes = append(nodes, neo4jPropsToNodeSnapshot(m))
+			}
+		}
+	}
+	var edges []EdgeSnapshot
+	if rawEdges, ok := recordGet(rec, "edge_maps").([]any); ok {
+		for _, item := range rawEdges {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			pred := strOrDefault(m["predicate"], "")
+			if pred == "" {
+				continue
+			}
+			edges = append(edges, EdgeSnapshot{
+				SubjectTenantID:   strOrDefault(m["subject_tenant_id"], ""),
+				SubjectURI:        strOrDefault(m["subject_uri"], ""),
+				Predicate:         pred,
+				ObjectTenantID:    strOrDefault(m["object_tenant_id"], ""),
+				ObjectURI:         strOrDefault(m["object_uri"], ""),
+				HighestSource:     strOrDefault(m["highest_source"], "neo4j"),
+				FreshnessPolicy:   strOrDefault(m["freshness_policy"], "connector_heartbeat_ttl"),
+				StaleAfterEpochMS: int64OrDefault(m["stale_after_epoch_ms"], 0),
+				Active:            true,
+			})
+		}
+	}
+
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].SidURI < nodes[j].SidURI })
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].SubjectURI != edges[j].SubjectURI {
+			return edges[i].SubjectURI < edges[j].SubjectURI
+		}
+		return edges[i].ObjectURI < edges[j].ObjectURI
+	})
+	return nodes, edges, nil
+}
+
+// SubgraphFromRoot traverses up to `maxDepth` (`1..6`) authorized hops around `(tenantID, rootURI)` in Neo4j.
+func (p *Neo4jPodClient) SubgraphFromRoot(ctx context.Context, tenantID, rootURI string, authorizedTenants map[string]bool, maxDepth int) ([]NodeSnapshot, []EdgeSnapshot, error) {
+	if p.forcedOffline.Load() {
+		return nil, nil, errors.New("neo4j pod forced offline")
+	}
+	if maxDepth < 1 || maxDepth > 6 {
+		maxDepth = 4
+	}
+	authList := make([]string, 0, len(authorizedTenants))
+	for tid, ok := range authorizedTenants {
+		if ok {
+			authList = append(authList, tid)
+		}
+	}
+	if len(authList) == 0 {
+		return nil, nil, nil
+	}
+
+	sess := p.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
+	defer func() {
+		_ = sess.Close(ctx)
+	}()
+
+	uris, err := neo4j.ExecuteRead(ctx, sess, func(tx neo4j.ManagedTransaction) ([]string, error) {
+		res, rErr := tx.Run(ctx, staticSubgraphRootCypherByDepth[maxDepth], map[string]any{
+			"tenant_id":             tenantID,
+			"root_uri":              rootURI,
+			"authorized_tenant_ids": authList,
+		})
+		if rErr != nil {
+			return nil, rErr
+		}
+		records, cErr := res.Collect(ctx)
+		if cErr != nil || len(records) == 0 {
+			return nil, cErr
+		}
+		return toStringSlice(recordGet(records[0], "uris")), nil
+	})
+	if err != nil {
+		p.tripCircuit()
+		return nil, nil, err
+	}
+	p.circuitOpenUntilNano.Store(0)
+	if len(uris) == 0 {
+		return nil, nil, nil
+	}
+	return p.SubgraphForURIs(ctx, authorizedTenants, uris)
 }
 
 func recordGet(rec *neo4j.Record, key string) any {
@@ -634,9 +1013,9 @@ func toStringSlice(v any) []string {
 // so `Neo4jRouter` can detect lagging projector pods before serving blast-radius queries.
 type StreamWatermarkFunc func(ctx context.Context) (lastGraphSeq uint64, lastGraphPublishedAt time.Time, ok bool)
 
-// Neo4jRouter routes `GetBlastRadius` (`TEMPLATE B`) and `CorrelateRecentChanges` (`TEMPLATE C`)
-// across Active-Standby Neo4j 5.26 pods (`neo4j-0`, `neo4j-1`), automatically failing over to
-// a caught-up standby pod when the primary pod is down or lagging beyond `MaxLag`.
+// Neo4jRouter routes `GetBlastRadius` (`TEMPLATE B`), `CorrelateRecentChanges` (`TEMPLATE C`),
+// `SubgraphForURIs`, and `SubgraphFromRoot` across Active-Standby Neo4j 5.26 pods (`neo4j-0`, `neo4j-1`)
+// using lazy primary-first probing and a 3s dead-pod circuit-breaker cooldown.
 type Neo4jRouter struct {
 	Pods        []*Neo4jPodClient
 	MaxLag      time.Duration
@@ -644,6 +1023,10 @@ type Neo4jRouter struct {
 }
 
 func NewNeo4jRouter(uris []string, username, password string, maxLag time.Duration, watermarkFn StreamWatermarkFunc) (*Neo4jRouter, error) {
+	return NewNeo4jRouterWithTLS(uris, username, password, "", maxLag, watermarkFn)
+}
+
+func NewNeo4jRouterWithTLS(uris []string, username, password, tlsCACertFile string, maxLag time.Duration, watermarkFn StreamWatermarkFunc) (*Neo4jRouter, error) {
 	if len(uris) == 0 {
 		return nil, errors.New("neo4j: at least one Bolt URI is required")
 	}
@@ -652,7 +1035,7 @@ func NewNeo4jRouter(uris []string, username, password string, maxLag time.Durati
 	}
 	var pods []*Neo4jPodClient
 	for idx, u := range uris {
-		pod, err := NewNeo4jPodClient(idx, u, username, password)
+		pod, err := NewNeo4jPodClientWithTLS(idx, u, username, password, tlsCACertFile)
 		if err != nil {
 			for _, existing := range pods {
 				_ = existing.Close(context.Background())
@@ -677,9 +1060,38 @@ func (r *Neo4jRouter) Close(ctx context.Context) {
 	}
 }
 
-func (r *Neo4jRouter) eligiblePods(ctx context.Context) []*Neo4jPodClient {
+func (r *Neo4jRouter) isPodCaughtUp(ctx context.Context, pod *Neo4jPodClient, expectedSeq uint64, expectedTime time.Time, hasExpected bool) bool {
+	if pod.forcedOffline.Load() || pod.isCircuitOpen() {
+		return false
+	}
+	podSeq, _, err := pod.Watermark(ctx)
+	if err != nil {
+		return false
+	}
+	if hasExpected && expectedSeq > 0 && podSeq < expectedSeq {
+		if expectedTime.IsZero() || time.Since(expectedTime) <= r.MaxLag {
+			deadline := time.Now().Add(120 * time.Millisecond)
+			for time.Now().Before(deadline) && podSeq < expectedSeq {
+				time.Sleep(20 * time.Millisecond)
+				if nextSeq, _, wErr := pod.Watermark(ctx); wErr == nil {
+					podSeq = nextSeq
+				} else {
+					return false
+				}
+			}
+		}
+		if podSeq < expectedSeq && !expectedTime.IsZero() && time.Since(expectedTime) > r.MaxLag {
+			return false
+		}
+	}
+	return true
+}
+
+// withHealthyPod probes Neo4j pods LAZILY in ordinal order (`neo4j-0` first, probing `neo4j-1`
+// ONLY if `neo4j-0` is circuit-open, offline, lagging, or errors on the query).
+func (r *Neo4jRouter) withHealthyPod(ctx context.Context, fn func(pod *Neo4jPodClient) error) error {
 	if r == nil || len(r.Pods) == 0 {
-		return nil
+		return ErrAllNeo4jPodsUnavailable
 	}
 	var (
 		expectedSeq  uint64
@@ -690,33 +1102,23 @@ func (r *Neo4jRouter) eligiblePods(ctx context.Context) []*Neo4jPodClient {
 		expectedSeq, expectedTime, hasExpected = r.WatermarkFn(ctx)
 	}
 
-	var ready []*Neo4jPodClient
+	var lastErr error
+	triedAny := false
 	for _, pod := range r.Pods {
-		podSeq, _, err := pod.Watermark(ctx)
-		if err != nil {
+		if !r.isPodCaughtUp(ctx, pod, expectedSeq, expectedTime, hasExpected) {
 			continue
 		}
-		if hasExpected && expectedSeq > 0 && podSeq < expectedSeq {
-			// If the projector is behind by less than MaxLag, give in-flight projection a brief 120ms catch-up window.
-			if expectedTime.IsZero() || time.Since(expectedTime) <= r.MaxLag {
-				deadline := time.Now().Add(120 * time.Millisecond)
-				for time.Now().Before(deadline) && podSeq < expectedSeq {
-					time.Sleep(20 * time.Millisecond)
-					if nextSeq, _, wErr := pod.Watermark(ctx); wErr == nil {
-						podSeq = nextSeq
-					} else {
-						break
-					}
-				}
-			}
-			// If still behind and the unprojected graph assertion is older than MaxLag, reject this pod as stale!
-			if podSeq < expectedSeq && !expectedTime.IsZero() && time.Since(expectedTime) > r.MaxLag {
-				continue
-			}
+		triedAny = true
+		if err := fn(pod); err == nil {
+			return nil
+		} else {
+			lastErr = err
 		}
-		ready = append(ready, pod)
 	}
-	return ready
+	if !triedAny || lastErr == nil {
+		return ErrAllNeo4jPodsUnavailable
+	}
+	return fmt.Errorf("%w: %v", ErrAllNeo4jPodsUnavailable, lastErr)
 }
 
 func (r *Neo4jRouter) ComputeBlastRadius(
@@ -726,19 +1128,13 @@ func (r *Neo4jRouter) ComputeBlastRadius(
 	authorizedTenants map[string]bool,
 	now time.Time,
 ) (BlastRadiusReport, error) {
-	pods := r.eligiblePods(ctx)
-	if len(pods) == 0 {
-		return BlastRadiusReport{}, ErrAllNeo4jPodsUnavailable
-	}
-	var lastErr error
-	for _, pod := range pods {
-		rep, err := pod.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authorizedTenants, now)
-		if err == nil {
-			return rep, nil
-		}
-		lastErr = err
-	}
-	return BlastRadiusReport{}, fmt.Errorf("%w: %v", ErrAllNeo4jPodsUnavailable, lastErr)
+	var out BlastRadiusReport
+	err := r.withHealthyPod(ctx, func(pod *Neo4jPodClient) error {
+		var pErr error
+		out, pErr = pod.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authorizedTenants, now)
+		return pErr
+	})
+	return out, err
 }
 
 func (r *Neo4jRouter) CorrelateRecentChanges(
@@ -750,17 +1146,33 @@ func (r *Neo4jRouter) CorrelateRecentChanges(
 	maxHops int,
 	now time.Time,
 ) ([]CorrelatedChange, error) {
-	pods := r.eligiblePods(ctx)
-	if len(pods) == 0 {
-		return nil, ErrAllNeo4jPodsUnavailable
-	}
-	var lastErr error
-	for _, pod := range pods {
-		changes, err := pod.CorrelateRecentChanges(ctx, originTenantID, originURI, traversableTenants, lookback, maxHops, now)
-		if err == nil {
-			return changes, nil
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("%w: %v", ErrAllNeo4jPodsUnavailable, lastErr)
+	var out []CorrelatedChange
+	err := r.withHealthyPod(ctx, func(pod *Neo4jPodClient) error {
+		var pErr error
+		out, pErr = pod.CorrelateRecentChanges(ctx, originTenantID, originURI, traversableTenants, lookback, maxHops, now)
+		return pErr
+	})
+	return out, err
+}
+
+func (r *Neo4jRouter) SubgraphForURIs(ctx context.Context, authorizedTenants map[string]bool, uris []string) ([]NodeSnapshot, []EdgeSnapshot, error) {
+	var nodes []NodeSnapshot
+	var edges []EdgeSnapshot
+	err := r.withHealthyPod(ctx, func(pod *Neo4jPodClient) error {
+		var pErr error
+		nodes, edges, pErr = pod.SubgraphForURIs(ctx, authorizedTenants, uris)
+		return pErr
+	})
+	return nodes, edges, err
+}
+
+func (r *Neo4jRouter) SubgraphFromRoot(ctx context.Context, tenantID, rootURI string, authorizedTenants map[string]bool, maxDepth int) ([]NodeSnapshot, []EdgeSnapshot, error) {
+	var nodes []NodeSnapshot
+	var edges []EdgeSnapshot
+	err := r.withHealthyPod(ctx, func(pod *Neo4jPodClient) error {
+		var pErr error
+		nodes, edges, pErr = pod.SubgraphFromRoot(ctx, tenantID, rootURI, authorizedTenants, maxDepth)
+		return pErr
+	})
+	return nodes, edges, err
 }

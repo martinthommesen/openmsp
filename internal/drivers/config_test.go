@@ -30,6 +30,7 @@ func TestFromEnvProductionHAFailsClosedOnAnyInMemoryDriverOrInsecureTransport(t 
 			"OPENMSP_PG_DSN":             "postgres://openmsp_app:secret@openmsp-pgbouncer:5432/openmsp?sslmode=require",
 			"OPENMSP_PG_REPLICATION_DSN": "postgres://openmsp_wal_replicator:walsecret@openmsp-pg-core-rw:5432/openmsp?replication=database&sslmode=require",
 			"OPENMSP_NATS_URL":           "tls://openmsp-nats-0:4222,tls://openmsp-nats-1:4222,tls://openmsp-nats-2:4222",
+			"OPENMSP_NATS_TOKEN":         "prod-nats-auth-token",
 			"OPENMSP_SPICEDB_ADDR":       "openmsp-spicedb:50051",
 			"OPENMSP_SPICEDB_PSK":        "prod-spicedb-psk-0123456789",
 			"OPENMSP_OPENBAO_ADDR":       "https://openmsp-openbao:8200",
@@ -58,6 +59,10 @@ func TestFromEnvProductionHAFailsClosedOnAnyInMemoryDriverOrInsecureTransport(t 
 		{"OPENMSP_GRAPH_DRIVER", "memory"},
 		{"OPENMSP_SPICEDB_INSECURE", "true"},
 		{"OPENMSP_OPENBAO_ADDR", "http://openmsp-openbao:8200"},
+		{"OPENMSP_NATS_URL", "nats://openmsp-nats-0:4222"},
+		{"OPENMSP_NATS_TOKEN", ""},
+		{"OPENMSP_NEO4J_URIS", "bolt://openmsp-neo4j-0:7687"},
+		{"OPENMSP_PG_DSN", "postgres://openmsp_app:secret@openmsp-pgbouncer:5432/openmsp?sslmode=disable"},
 		{"OPENMSP_PG_REPLICATION_DSN", ""},
 	}
 	for _, tc := range forbiddenOverrides {

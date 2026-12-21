@@ -15,6 +15,9 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- if and .Values.controlPlane.edgeGateway.enabled (not .Values.secrets.edgeMtlsSecretName) -}}
 {{- fail "production-ha profile with controlPlane.edgeGateway.enabled=true requires secrets.edgeMtlsSecretName (SPIRE / cert-manager SPIFFE TLS Secret)" -}}
 {{- end -}}
+{{- if and (not .Values.internalTls.certManager.enabled) (not .Values.secrets.internalTlsSecretName) -}}
+{{- fail "production-ha profile with internalTls.certManager.enabled=false requires secrets.internalTlsSecretName (ca.crt, tls.crt, tls.key)" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -27,6 +30,14 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- .Values.secrets.existingSecretName -}}
 {{- else -}}
 {{- printf "%s-platform-secrets" .Release.Name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openmsp.internalTlsSecretName" -}}
+{{- if .Values.secrets.internalTlsSecretName -}}
+{{- .Values.secrets.internalTlsSecretName -}}
+{{- else -}}
+{{- "openmsp-internal-tls" -}}
 {{- end -}}
 {{- end -}}
 

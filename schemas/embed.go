@@ -8,6 +8,9 @@ var PostgresCoreRLS string
 //go:embed postgres/002_milestone2_wal_and_quorum.sql
 var PostgresMilestone2WALAndQuorum string
 
+//go:embed postgres/003_milestone2_hardening.sql
+var PostgresMilestone2Hardening string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -23,5 +26,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 	return []SQLMigration{
 		{Version: "001_core_tenancy_and_rls.sql", SQL: PostgresCoreRLS},
 		{Version: "002_milestone2_wal_and_quorum.sql", SQL: PostgresMilestone2WALAndQuorum},
+		{Version: "003_milestone2_hardening.sql", SQL: PostgresMilestone2Hardening},
 	}
 }

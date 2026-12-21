@@ -20,10 +20,39 @@ func quoteSQLLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+func recordAppliedMigrations(ctx context.Context, conn *pgx.Conn, entries []schemas.SQLMigration) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); err != nil {
+		return err
+	}
+	for _, mig := range entries {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.schema_migrations (version, checksum_sha256)
+			VALUES ($1, $2)
+			ON CONFLICT (version) DO NOTHING
+		`, mig.Version, sha256Hex(mig.SQL)); err != nil {
+			return fmt.Errorf("record schema_migration %s: %w", mig.Version, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 // ApplyMigrations connects using `bootstrapDSN` (the database owner / migration role),
 // applies all unapplied `schemas.OrderedPostgresMigrations()` idempotently with SHA-256
 // checksum verification, and configures passwords for `openmsp_app` and `openmsp_wal_replicator`.
 func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword string) error {
+	return ApplyMigrationsWithOptions(ctx, bootstrapDSN, appPassword, walPassword, false)
+}
+
+// ApplyMigrationsWithOptions executes `ApplyMigrations` and, when `requireLogicalWAL` is true
+// (mandatory in `production-ha`), fails closed if `wal_level` is not `"logical"`.
+func ApplyMigrationsWithOptions(ctx context.Context, bootstrapDSN, appPassword, walPassword string, requireLogicalWAL bool) error {
 	conn, err := pgx.Connect(ctx, bootstrapDSN)
 	if err != nil {
 		return fmt.Errorf("postgres bootstrap connect: %w", err)
@@ -32,7 +61,6 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 		_ = conn.Close(ctx)
 	}()
 
-	// Pre-check whether `001_core_tenancy_and_rls.sql` was already applied before `schema_migrations` existed
 	var hasProviders, hasMigrationsTable bool
 	if err := conn.QueryRow(ctx, `
 		SELECT
@@ -44,21 +72,37 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 
 	applied := make(map[string]string)
 	if hasMigrationsTable {
-		rows, err := conn.Query(ctx, `SELECT version, checksum_sha256 FROM public.schema_migrations`)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT version, checksum_sha256 FROM public.schema_migrations`)
+		if err != nil {
+			_ = tx.Rollback(ctx)
 			return fmt.Errorf("postgres read schema_migrations: %w", err)
 		}
 		for rows.Next() {
 			var ver, sum string
 			if err := rows.Scan(&ver, &sum); err != nil {
 				rows.Close()
+				_ = tx.Rollback(ctx)
 				return err
 			}
 			applied[ver] = sum
 		}
+		rowsErr := rows.Err()
 		rows.Close()
+		_ = tx.Commit(ctx)
+		if rowsErr != nil {
+			return fmt.Errorf("postgres iterate schema_migrations: %w", rowsErr)
+		}
 	}
 
+	var pendingRecord []schemas.SQLMigration
 	for _, mig := range schemas.OrderedPostgresMigrations() {
 		expectedSum := sha256Hex(mig.SQL)
 		if existingSum, ok := applied[mig.Version]; ok {
@@ -67,39 +111,31 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 			}
 			continue
 		}
-		// If 001 was already applied prior to 002 creating `schema_migrations`, skip re-running 001 and backfill its checksum after 002 runs.
 		if mig.Version == "001_core_tenancy_and_rls.sql" && hasProviders && !hasMigrationsTable {
 			applied[mig.Version] = expectedSum
+			pendingRecord = append(pendingRecord, mig)
 			continue
 		}
 		if _, err := conn.Exec(ctx, mig.SQL); err != nil {
 			return fmt.Errorf("postgres execute migration %s: %w", mig.Version, err)
 		}
 		applied[mig.Version] = expectedSum
-	}
-
-	// Record all applied migrations inside `schema_migrations` under `system_projector` scope
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-	if _, err := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); err != nil {
-		return err
-	}
-	for _, mig := range schemas.OrderedPostgresMigrations() {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.schema_migrations (version, checksum_sha256)
-			VALUES ($1, $2)
-			ON CONFLICT (version) DO NOTHING
-		`, mig.Version, sha256Hex(mig.SQL)); err != nil {
-			return fmt.Errorf("record schema_migration %s: %w", mig.Version, err)
+		pendingRecord = append(pendingRecord, mig)
+		if mig.Version == "002_milestone2_wal_and_quorum.sql" {
+			hasMigrationsTable = true
+		}
+		// Persist each migration immediately once `schema_migrations` exists so partial runs never replay!
+		if hasMigrationsTable && len(pendingRecord) > 0 {
+			if err := recordAppliedMigrations(ctx, conn, pendingRecord); err != nil {
+				return err
+			}
+			pendingRecord = nil
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
+	if hasMigrationsTable && len(pendingRecord) > 0 {
+		if err := recordAppliedMigrations(ctx, conn, pendingRecord); err != nil {
+			return err
+		}
 	}
 
 	if strings.TrimSpace(appPassword) != "" {
@@ -113,21 +149,27 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 		}
 	}
 
-	// Idempotently provision the durable `openmsp_jetstream_slot` logical replication slot
-	// BEFORE Stage 6 inserts baseline/demo `wal_relay_events` so zero initial events are missed!
 	var walLevel string
-	if err := conn.QueryRow(ctx, `SHOW wal_level`).Scan(&walLevel); err == nil && walLevel == "logical" {
-		if _, err := conn.Exec(ctx, `
-			DO $$
-			BEGIN
-				IF NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'openmsp_jetstream_slot') THEN
-					PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput');
-				END IF;
-			END;
-			$$;
-		`); err != nil {
-			return fmt.Errorf("create logical replication slot openmsp_jetstream_slot: %w", err)
+	if err := conn.QueryRow(ctx, `SHOW wal_level`).Scan(&walLevel); err != nil {
+		return fmt.Errorf("inspect PostgreSQL wal_level: %w", err)
+	}
+	if walLevel != "logical" {
+		if requireLogicalWAL {
+			return fmt.Errorf("postgres: wal_level=%q (must be 'logical' in production-ha for WAL->JetStream replication)", walLevel)
 		}
+		return nil
+	}
+
+	if _, err := conn.Exec(ctx, `
+		DO $$
+		BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'openmsp_jetstream_slot') THEN
+				PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput');
+			END IF;
+		END;
+		$$;
+	`); err != nil {
+		return fmt.Errorf("create logical replication slot openmsp_jetstream_slot: %w", err)
 	}
 
 	return nil

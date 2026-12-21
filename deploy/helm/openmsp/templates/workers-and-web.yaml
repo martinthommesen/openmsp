@@ -1,5 +1,6 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,7 +45,7 @@ spec:
             - name: OPENMSP_CONTROL_PLANE_URL
               value: "http://openmsp-control-plane:8080"
             - name: OPENMSP_OPENBAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress "http://openmsp-openbao:8200" | quote }}
+              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
             - name: OPENMSP_EMBEDDING_ENDPOINT
               value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
@@ -53,6 +54,12 @@ spec:
               value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
             - name: OPENMSP_LLM_ENDPOINT
               value: {{ ternary .Values.workerTs.llm.productionEndpoint .Values.workerTs.llm.k3dDevEndpoint $isProd | quote }}
+            {{- if $isProd }}
+            - name: OPENMSP_INTERNAL_TLS_CA_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            {{- end }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
@@ -60,6 +67,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -75,6 +87,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

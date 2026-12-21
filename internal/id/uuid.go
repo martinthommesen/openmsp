@@ -164,7 +164,8 @@ var (
 	DemoAgentExec701ID   = DeterministicV5("agent_exec:agt-exec-701")
 	DemoApprovalApr501ID = DeterministicV5("approval:apr-501")
 
-	DemoConnectorFjordBankArgoID   = DeterministicV5("connector:fb-argocd")
-	DemoConnectorFjordBankPromID   = DeterministicV5("connector:fb-prom")
-	DemoConnectorBergenEdgeArgoID  = DeterministicV5("connector:be-edge-argocd")
+	DemoConnectorFjordBankArgoID  = DeterministicV5("connector:fb-argocd")
+	DemoConnectorFjordBankPromID  = DeterministicV5("connector:fb-prom")
+	DemoConnectorBergenEdgeArgoID = DeterministicV5("connector:be-edge-argocd")
+	DemoSlaPolicyPlatinumID       = DeterministicV5("sla_policy:fjordbank-platinum-24x7")
 )

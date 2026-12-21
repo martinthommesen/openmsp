@@ -1,0 +1,2140 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// =============================================================================
+// Unified Work Items, Order Items, SLA Timers, Timelines, Attachments, Links & Swarms
+// =============================================================================
+
+func (s *Store) VerifyOpenWorkItemForJIT(ctx context.Context, sess SessionContext, providerID, tenantID, workItemID string) (bool, error) {
+	if !id.IsUUID(workItemID) {
+		return false, nil
+	}
+	var ok bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT app.verify_open_work_item_for_jit($1::UUID, $2::UUID, $3::UUID)`, providerID, tenantID, workItemID).Scan(&ok)
+	})
+	return ok, err
+}
+
+func (s *Store) CreateOrUpsertWorkItem(ctx context.Context, sess SessionContext, wi *v1.WorkItem, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
+	return s.CreateOrUpsertWorkItemWithPrevVis(ctx, sess, wi, nil, emitWAL, auditIn)
+}
+
+func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess SessionContext, wi *v1.WorkItem, prevVis *v1.VisibilityTier, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, err
+	}
+
+	var sealedEntry *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		wiID := strings.TrimSpace(wi.Id)
+		if wiID == "" || !id.IsUUID(wiID) {
+			wiID = id.NewV7()
+			wi.Id = wiID
+		}
+		if !id.IsUUID(wi.RequesterPseudonymId) {
+			wi.RequesterPseudonymId = id.CanonicalOrV5("actor", wi.RequesterPseudonymId)
+		}
+		if wi.AssigneePseudonymId != "" && !id.IsUUID(wi.AssigneePseudonymId) {
+			wi.AssigneePseudonymId = id.CanonicalOrV5("actor", wi.AssigneePseudonymId)
+		}
+		displayKey := strings.TrimSpace(wi.DisplayKey)
+		if displayKey == "" {
+			if err := tx.QueryRow(ctx, `SELECT app.allocate_display_key($1::UUID, $2::work_item_kind)`, wi.TenantId, ToSQLWorkItemKind(wi.Kind)).Scan(&displayKey); err != nil {
+				return fmt.Errorf("allocate display_key: %w", err)
+			}
+			wi.DisplayKey = displayKey
+		}
+		impacted := wi.ImpactedCfsUris
+		if impacted == nil {
+			impacted = []string{}
+		}
+		prio := wi.Priority
+		if prio < 1 || prio > 5 {
+			prio = 3
+			wi.Priority = 3
+		}
+		sqlState := ToSQLLifecycleState(wi.Kind, wi.LifecycleState)
+		wi.LifecycleState = FromSQLLifecycleState(sqlState)
+		wi.Version = max(int64(1), wi.Version)
+
+		var plannedStart, plannedEnd, actualStart, actualEnd, resolvedAt, closedAt any
+		if wi.PlannedStartAt != nil {
+			plannedStart = wi.PlannedStartAt.AsTime()
+		}
+		if wi.PlannedEndAt != nil {
+			plannedEnd = wi.PlannedEndAt.AsTime()
+		}
+		if wi.ActualStartAt != nil {
+			actualStart = wi.ActualStartAt.AsTime()
+		}
+		if wi.ActualEndAt != nil {
+			actualEnd = wi.ActualEndAt.AsTime()
+		}
+		if wi.ResolvedAt != nil {
+			resolvedAt = wi.ResolvedAt.AsTime()
+		}
+		if wi.ClosedAt != nil {
+			closedAt = wi.ClosedAt.AsTime()
+		}
+
+		var createdAt, updatedAt time.Time
+		err := tx.QueryRow(ctx, `
+			INSERT INTO public.work_items (
+				id, tenant_id, sub_unit_id, kind, display_key, title, description_tokenized_md,
+				lifecycle_state, status_change_reason, severity, priority, visibility,
+				requester_pseudonym_id, assigned_team_id, assignee_pseudonym_id,
+				primary_resource_uri, impacted_cfs_uris, blueprint_id, pinned_override_id, pinned_override_version,
+				custom_fields, planned_start_at, planned_end_at, actual_start_at, actual_end_at,
+				change_type, risk_level, sla_policy_id, temporal_workflow_id, version, resolved_at, closed_at
+			) VALUES (
+				$1::UUID, $2::UUID, $3, $4::work_item_kind, $5, $6, $7,
+				$8, $9, $10::severity_level, $11, $12::visibility_tier,
+				$13::UUID, $14, $15,
+				$16, $17, $18, $19, NULLIF($20, 0),
+				$21::JSONB, $22, $23, $24, $25,
+				$26, $27, $28, $29, $30, $31, $32
+			)
+			ON CONFLICT (id) DO UPDATE
+			   SET sub_unit_id = EXCLUDED.sub_unit_id,
+			       title = EXCLUDED.title,
+			       description_tokenized_md = EXCLUDED.description_tokenized_md,
+			       lifecycle_state = EXCLUDED.lifecycle_state,
+			       status_change_reason = EXCLUDED.status_change_reason,
+			       severity = EXCLUDED.severity,
+			       priority = EXCLUDED.priority,
+			       visibility = EXCLUDED.visibility,
+			       assigned_team_id = EXCLUDED.assigned_team_id,
+			       assignee_pseudonym_id = EXCLUDED.assignee_pseudonym_id,
+			       primary_resource_uri = EXCLUDED.primary_resource_uri,
+			       impacted_cfs_uris = EXCLUDED.impacted_cfs_uris,
+			       custom_fields = EXCLUDED.custom_fields,
+			       planned_start_at = EXCLUDED.planned_start_at,
+			       planned_end_at = EXCLUDED.planned_end_at,
+			       actual_start_at = EXCLUDED.actual_start_at,
+			       actual_end_at = EXCLUDED.actual_end_at,
+			       change_type = EXCLUDED.change_type,
+			       risk_level = EXCLUDED.risk_level,
+			       sla_policy_id = EXCLUDED.sla_policy_id,
+			       temporal_workflow_id = COALESCE(EXCLUDED.temporal_workflow_id, public.work_items.temporal_workflow_id),
+			       version = EXCLUDED.version,
+			       resolved_at = COALESCE(EXCLUDED.resolved_at, public.work_items.resolved_at),
+			       closed_at = COALESCE(EXCLUDED.closed_at, public.work_items.closed_at),
+			       updated_at = now()
+			RETURNING created_at, updated_at
+		`,
+			wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
+			displayKey, wi.Title, wi.DescriptionTokenizedMd,
+			sqlState, wi.StatusChangeReason, ToSQLSeverity(wi.Severity), prio, ToSQLVisibility(wi.Visibility),
+			wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
+			nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
+			nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
+			jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
+			nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
+			nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
+		).Scan(&createdAt, &updatedAt)
+		if err != nil {
+			return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
+		}
+		wi.CreatedAt = timestamppb.New(createdAt)
+		wi.UpdatedAt = timestamppb.New(updatedAt)
+
+		for idx, item := range wi.OrderItems {
+			itemID := item.Id
+			if itemID == "" || !id.IsUUID(itemID) {
+				itemID = id.NewV7()
+				item.Id = itemID
+			}
+			code := strings.TrimSpace(item.ItemCode)
+			if code == "" {
+				code = fmt.Sprintf("item-%d", idx+1)
+				item.ItemCode = code
+			}
+			actionStr := "add"
+			switch item.OrderAction {
+			case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
+				actionStr = "modify"
+			case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
+				actionStr = "delete"
+			case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
+				actionStr = "noChange"
+			}
+			itemState := ToSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, item.ItemState)
+			item.ItemState = FromSQLLifecycleState(itemState)
+			relies := item.ReliesOnItemCodes
+			if relies == nil {
+				relies = []string{}
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.service_order_items (
+					id, tenant_id, order_work_item_id, item_code, order_action, item_state,
+					blueprint_id, target_cfs_uri, service_characteristics, relies_on_item_codes, temporal_child_wf_id
+				) VALUES (
+					$1::UUID, $2::UUID, $3::UUID, $4, $5, $6,
+					$7, $8, $9::JSONB, $10, $11
+				)
+				ON CONFLICT (tenant_id, order_work_item_id, item_code) DO UPDATE
+				   SET item_state = EXCLUDED.item_state,
+				       target_cfs_uri = COALESCE(EXCLUDED.target_cfs_uri, public.service_order_items.target_cfs_uri),
+				       updated_at = now()
+			`,
+				itemID, wi.TenantId, wiID, code, actionStr, itemState,
+				nullableUUID(item.BlueprintId), nullableString(item.TargetCfsUri),
+				jsonOrEmptyObject(item.ServiceCharacteristicsJson), relies, nullableString(item.TemporalChildWfId),
+			); err != nil {
+				return fmt.Errorf("upsert service_order_item %s: %w", code, err)
+			}
+		}
+
+		for _, timer := range wi.SlaTimers {
+			if timer == nil || timer.TargetDurationSecs <= 0 {
+				continue
+			}
+			metric := strings.TrimSpace(timer.MetricKind)
+			if metric != "first_response" && metric != "resolution" {
+				metric = "resolution"
+			}
+			lastResumed := time.Now().UTC()
+			if timer.LastResumedAt != nil {
+				lastResumed = timer.LastResumedAt.AsTime()
+			}
+			var pausedAt, breachAt, completedAt any
+			if timer.PausedAt != nil {
+				pausedAt = timer.PausedAt.AsTime()
+			}
+			if timer.ProjectedBreachAt != nil {
+				breachAt = timer.ProjectedBreachAt.AsTime()
+			}
+			if timer.CompletedAt != nil {
+				completedAt = timer.CompletedAt.AsTime()
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.work_item_sla_timers (
+					id, tenant_id, work_item_id, metric_kind, target_duration_secs,
+					accumulated_active_secs, clock_running, last_resumed_at, paused_at,
+					projected_breach_at, warned_75_pct, warned_90_pct, breached, completed_at
+				) VALUES (
+					$1::UUID, $2::UUID, $3::UUID, $4, $5,
+					$6, $7, $8, $9,
+					$10, $11, $12, $13, $14
+				)
+				ON CONFLICT (tenant_id, work_item_id, metric_kind) DO UPDATE
+				   SET accumulated_active_secs = EXCLUDED.accumulated_active_secs,
+				       clock_running = EXCLUDED.clock_running,
+				       last_resumed_at = EXCLUDED.last_resumed_at,
+				       paused_at = EXCLUDED.paused_at,
+				       projected_breach_at = EXCLUDED.projected_breach_at,
+				       warned_75_pct = EXCLUDED.warned_75_pct,
+				       warned_90_pct = EXCLUDED.warned_90_pct,
+				       breached = EXCLUDED.breached,
+				       completed_at = EXCLUDED.completed_at
+			`,
+				id.NewV7(), wi.TenantId, wiID, metric, timer.TargetDurationSecs,
+				timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, pausedAt,
+				breachAt, timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, completedAt,
+			); err != nil {
+				return fmt.Errorf("upsert work_item_sla_timer %s: %w", metric, err)
+			}
+		}
+
+		if emitWAL {
+			if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:           wi.TenantId,
+				NATSSubject:        fmt.Sprintf("openmsp.%s.work_items", wi.TenantId),
+				Visibility:         wi.Visibility,
+				PreviousVisibility: prevVis,
+				EntityType:         "work_item",
+				EntityID:           wi.Id,
+				EntityVersion:      wi.Version,
+				Operation:          "upsert",
+				PayloadJSON:        MarshalProtoWALPayload(wi),
+				CEType:             "io.openmsp.v1.work_item.upserted",
+			}); err != nil {
+				return fmt.Errorf("emit wal_relay_event: %w", err)
+			}
+		}
+
+		if preAudit != nil {
+			e, err := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if err != nil {
+				return err
+			}
+			sealedEntry = &e
+		}
+		return nil
+	})
+	return sealedEntry, err
+}
+
+func scanWorkItemBaseRow(scan func(dest ...any) error) (*v1.WorkItem, error) {
+	var (
+		wi                                           v1.WorkItem
+		kindStr, sqlState, sevStr, visStr            string
+		createdAt, updatedAt                         time.Time
+		plannedStart, plannedEnd, actualStart        *time.Time
+		actualEnd, resolvedAt, closedAt              *time.Time
+	)
+	if err := scan(
+		&wi.Id, &wi.TenantId, &wi.SubUnitId, &kindStr, &wi.DisplayKey, &wi.Title, &wi.DescriptionTokenizedMd,
+		&sqlState, &wi.StatusChangeReason, &sevStr, &wi.Priority, &visStr,
+		&wi.RequesterPseudonymId, &wi.AssignedTeamId, &wi.AssigneePseudonymId,
+		&wi.PrimaryResourceUri, &wi.ImpactedCfsUris, &wi.BlueprintId,
+		&wi.PinnedOverrideId, &wi.PinnedOverrideVersion, &wi.CustomFieldsJson,
+		&wi.SlaPolicyId, &wi.TemporalWorkflowId,
+		&plannedStart, &plannedEnd, &actualStart, &actualEnd,
+		&wi.ChangeType, &wi.RiskLevel, &wi.Version,
+		&createdAt, &updatedAt, &resolvedAt, &closedAt,
+	); err != nil {
+		return nil, err
+	}
+	wi.Kind = FromSQLWorkItemKind(kindStr)
+	wi.LifecycleState = FromSQLLifecycleState(sqlState)
+	wi.Severity = FromSQLSeverity(sevStr)
+	wi.Visibility = FromSQLVisibility(visStr)
+	wi.CreatedAt = timestamppb.New(createdAt)
+	wi.UpdatedAt = timestamppb.New(updatedAt)
+	if plannedStart != nil {
+		wi.PlannedStartAt = timestamppb.New(*plannedStart)
+	}
+	if plannedEnd != nil {
+		wi.PlannedEndAt = timestamppb.New(*plannedEnd)
+	}
+	if actualStart != nil {
+		wi.ActualStartAt = timestamppb.New(*actualStart)
+	}
+	if actualEnd != nil {
+		wi.ActualEndAt = timestamppb.New(*actualEnd)
+	}
+	if resolvedAt != nil {
+		wi.ResolvedAt = timestamppb.New(*resolvedAt)
+	}
+	if closedAt != nil {
+		wi.ClosedAt = timestamppb.New(*closedAt)
+	}
+	return &wi, nil
+}
+
+const workItemSelectCols = `
+	id::TEXT, tenant_id::TEXT, COALESCE(sub_unit_id::TEXT, ''), kind::TEXT, display_key, title, description_tokenized_md,
+	lifecycle_state, status_change_reason, severity::TEXT, priority, visibility::TEXT,
+	requester_pseudonym_id::TEXT, COALESCE(assigned_team_id::TEXT, ''), COALESCE(assignee_pseudonym_id::TEXT, ''),
+	COALESCE(primary_resource_uri, ''), impacted_cfs_uris, COALESCE(blueprint_id::TEXT, ''),
+	COALESCE(pinned_override_id::TEXT, ''), COALESCE(pinned_override_version, 0), custom_fields::TEXT,
+	COALESCE(sla_policy_id::TEXT, ''), COALESCE(temporal_workflow_id, ''),
+	planned_start_at, planned_end_at, actual_start_at, actual_end_at,
+	COALESCE(change_type, ''), COALESCE(risk_level, ''), version,
+	created_at, updated_at, resolved_at, closed_at
+`
+
+func hydrateWorkItemChildrenTx(ctx context.Context, tx pgx.Tx, items []*v1.WorkItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	byID := make(map[string]*v1.WorkItem, len(items))
+	ids := make([]string, 0, len(items))
+	for _, wi := range items {
+		byID[wi.Id] = wi
+		ids = append(ids, wi.Id)
+	}
+
+	oRows, err := tx.Query(ctx, `
+		SELECT id::TEXT, order_work_item_id::TEXT, item_code, order_action, item_state,
+		       COALESCE(blueprint_id::TEXT, ''), COALESCE(target_cfs_uri, ''),
+		       service_characteristics::TEXT, relies_on_item_codes, COALESCE(temporal_child_wf_id, ''),
+		       created_at, updated_at
+		  FROM public.service_order_items
+		 WHERE order_work_item_id = ANY($1::UUID[])
+		 ORDER BY created_at ASC, item_code ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for oRows.Next() {
+		var oi v1.ServiceOrderItem
+		var parentID, actionStr, stateStr string
+		var createdAt, updatedAt time.Time
+		if sErr := oRows.Scan(
+			&oi.Id, &parentID, &oi.ItemCode, &actionStr, &stateStr,
+			&oi.BlueprintId, &oi.TargetCfsUri, &oi.ServiceCharacteristicsJson,
+			&oi.ReliesOnItemCodes, &oi.TemporalChildWfId, &createdAt, &updatedAt,
+		); sErr != nil {
+			oRows.Close()
+			return sErr
+		}
+		switch actionStr {
+		case "modify":
+			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY
+		case "delete":
+			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE
+		case "noChange":
+			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE
+		default:
+			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_ADD
+		}
+		oi.ItemState = FromSQLLifecycleState(stateStr)
+		oi.CreatedAt = timestamppb.New(createdAt)
+		oi.UpdatedAt = timestamppb.New(updatedAt)
+		if parent, ok := byID[parentID]; ok {
+			parent.OrderItems = append(parent.OrderItems, &oi)
+		}
+	}
+	if err := oRows.Err(); err != nil {
+		oRows.Close()
+		return err
+	}
+	oRows.Close()
+
+	tRows, err := tx.Query(ctx, `
+		SELECT work_item_id::TEXT, metric_kind, target_duration_secs, accumulated_active_secs,
+		       clock_running, last_resumed_at, paused_at, projected_breach_at,
+		       warned_75_pct, warned_90_pct, breached, completed_at
+		  FROM public.work_item_sla_timers
+		 WHERE work_item_id = ANY($1::UUID[])
+		 ORDER BY metric_kind ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	for tRows.Next() {
+		var parentID string
+		var ts v1.SlaTimerSnapshot
+		var lastResumed time.Time
+		var pausedAt, breachAt, completedAt *time.Time
+		if sErr := tRows.Scan(
+			&parentID, &ts.MetricKind, &ts.TargetDurationSecs, &ts.AccumulatedActiveSecs,
+			&ts.ClockRunning, &lastResumed, &pausedAt, &breachAt,
+			&ts.Warned_75Pct, &ts.Warned_90Pct, &ts.Breached, &completedAt,
+		); sErr != nil {
+			tRows.Close()
+			return sErr
+		}
+		ts.LastResumedAt = timestamppb.New(lastResumed)
+		if pausedAt != nil {
+			ts.PausedAt = timestamppb.New(*pausedAt)
+		}
+		if breachAt != nil {
+			ts.ProjectedBreachAt = timestamppb.New(*breachAt)
+		}
+		if completedAt != nil {
+			ts.CompletedAt = timestamppb.New(*completedAt)
+		}
+		if parent, ok := byID[parentID]; ok {
+			parent.SlaTimers = append(parent.SlaTimers, &ts)
+		}
+	}
+	tErr := tRows.Err()
+	tRows.Close()
+	return tErr
+}
+
+func (s *Store) GetWorkItem(ctx context.Context, sess SessionContext, tenantID, idOrDisplayKey string) (*v1.WorkItem, error) {
+	var out *v1.WorkItem
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var row pgx.Row
+		if id.IsUUID(idOrDisplayKey) {
+			if strings.TrimSpace(tenantID) != "" {
+				row = tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE tenant_id = $1::UUID AND (id = NULLIF($2::TEXT, '')::UUID OR display_key = $2::TEXT)`, tenantID, idOrDisplayKey)
+			} else {
+				row = tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE id = $1::UUID`, idOrDisplayKey)
+			}
+		} else {
+			row = tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID) AND display_key = $2::TEXT`, strings.TrimSpace(tenantID), idOrDisplayKey)
+		}
+		wi, sErr := scanWorkItemBaseRow(row.Scan)
+		if sErr != nil {
+			return sErr
+		}
+		if err := hydrateWorkItemChildrenTx(ctx, tx, []*v1.WorkItem{wi}); err != nil {
+			return err
+		}
+		out = wi
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) ListWorkItems(ctx context.Context, sess SessionContext) ([]*v1.WorkItem, error) {
+	var out []*v1.WorkItem
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+workItemSelectCols+`
+			  FROM public.work_items
+			 ORDER BY priority ASC, display_key ASC
+		`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			wi, sErr := scanWorkItemBaseRow(rows.Scan)
+			if sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			out = append(out, wi)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		return hydrateWorkItemChildrenTx(ctx, tx, out)
+	})
+	return out, err
+}
+
+func (s *Store) AppendTimelineEntry(ctx context.Context, sess SessionContext, entry *v1.TimelineEntry, auditIn *AuditAppendInput) (*v1.TimelineEntry, *audit.Entry, error) {
+	if entry.Id == "" || !id.IsUUID(entry.Id) {
+		entry.Id = id.NewV7()
+	}
+	if !id.IsUUID(entry.AuthorPseudonymId) {
+		entry.AuthorPseudonymId = id.CanonicalOrV5("actor", entry.AuthorPseudonymId)
+	}
+	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
+	switch entryType {
+	case "state_transition", "agent_diagnostic", "swarm_broadcast", "approval_event":
+	default:
+		entryType = "comment"
+	}
+	authorKind := strings.ToLower(strings.TrimSpace(entry.AuthorKind))
+	switch authorKind {
+	case "ai_agent", "agent", "agent_worker":
+		authorKind = "ai_agent"
+	case "system":
+		authorKind = "system"
+	default:
+		authorKind = "human"
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sealed *audit.Entry
+	var createdAt time.Time
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.work_item_timeline_entries (
+				id, tenant_id, work_item_id, entry_type, visibility, author_pseudonym_id, author_kind,
+				from_lifecycle_state, to_lifecycle_state, status_change_reason, body_tokenized_md,
+				email_message_id, email_in_reply_to, external_chat_thread_id
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier, $6::UUID, $7,
+				$8, $9, $10, $11,
+				$12, $13, $14
+			)
+			RETURNING created_at
+		`,
+			entry.Id, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility),
+			entry.AuthorPseudonymId, authorKind,
+			nullableString(entry.FromLifecycleState), nullableString(entry.ToLifecycleState),
+			nullableString(entry.StatusChangeReason), entry.BodyTokenizedMd,
+			nullableString(entry.EmailMessageId), nullableString(entry.EmailInReplyTo), nullableString(entry.ExternalChatThreadId),
+		).Scan(&createdAt); err != nil {
+			return err
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	entry.EntryType = strings.ToUpper(entryType)
+	entry.AuthorKind = authorKind
+	entry.CreatedAt = timestamppb.New(createdAt)
+	return entry, sealed, nil
+}
+
+func (s *Store) ListTimelineEntries(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.TimelineEntry, error) {
+	var out []*v1.TimelineEntry
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, work_item_id::TEXT, entry_type, visibility::TEXT,
+			       author_pseudonym_id::TEXT, author_kind, COALESCE(from_lifecycle_state, ''),
+			       COALESCE(to_lifecycle_state, ''), COALESCE(status_change_reason, ''),
+			       body_tokenized_md, COALESCE(email_message_id, ''), COALESCE(email_in_reply_to, ''),
+			       COALESCE(external_chat_thread_id, ''), created_at
+			  FROM public.work_item_timeline_entries
+			 WHERE tenant_id = $1::UUID AND work_item_id = $2::UUID
+			 ORDER BY created_at ASC
+		`, tenantID, workItemID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var te v1.TimelineEntry
+			var et, visStr string
+			var createdAt time.Time
+			if err := rows.Scan(
+				&te.Id, &te.TenantId, &te.WorkItemId, &et, &visStr,
+				&te.AuthorPseudonymId, &te.AuthorKind, &te.FromLifecycleState,
+				&te.ToLifecycleState, &te.StatusChangeReason,
+				&te.BodyTokenizedMd, &te.EmailMessageId, &te.EmailInReplyTo,
+				&te.ExternalChatThreadId, &createdAt,
+			); err != nil {
+				return err
+			}
+			te.EntryType = strings.ToUpper(et)
+			te.Visibility = FromSQLVisibility(visStr)
+			te.CreatedAt = timestamppb.New(createdAt)
+			out = append(out, &te)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) UpsertAttachment(ctx context.Context, sess SessionContext, att *v1.Attachment, objectStoreKey string, auditIn *AuditAppendInput) (*v1.Attachment, *audit.Entry, error) {
+	if att.Id == "" || !id.IsUUID(att.Id) {
+		att.Id = id.NewV7()
+	}
+	if !id.IsUUID(att.UploadedByPseudonymId) {
+		att.UploadedByPseudonymId = id.CanonicalOrV5("actor", att.UploadedByPseudonymId)
+	}
+	status := strings.ToLower(strings.TrimSpace(att.UploadStatus))
+	switch status {
+	case "verified", "quarantined":
+	default:
+		status = "pending_upload"
+	}
+	if objectStoreKey == "" {
+		objectStoreKey = fmt.Sprintf("tenants/%s/attachments/%s", att.TenantId, att.Id)
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sealed *audit.Entry
+	var createdAt time.Time
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.work_item_attachments (
+				id, tenant_id, work_item_id, visibility, upload_status, filename,
+				content_type, byte_size, sha256_digest, object_store_key, uploaded_by_pseudonym
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4::visibility_tier, $5, $6,
+				$7, $8, $9, $10, $11::UUID
+			)
+			ON CONFLICT (id) DO UPDATE
+			   SET upload_status = EXCLUDED.upload_status
+			RETURNING created_at
+		`,
+			att.Id, att.TenantId, att.WorkItemId, ToSQLVisibility(att.Visibility), status, att.Filename,
+			att.ContentType, max(int64(0), att.ByteSize), att.Sha256Digest, objectStoreKey, att.UploadedByPseudonymId,
+		).Scan(&createdAt); err != nil {
+			return err
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	att.UploadStatus = strings.ToUpper(status)
+	att.CreatedAt = timestamppb.New(createdAt)
+	return att, sealed, nil
+}
+
+func (s *Store) GetAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) (*v1.Attachment, error) {
+	var att v1.Attachment
+	var visStr, statStr string
+	var createdAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, work_item_id::TEXT, visibility::TEXT, upload_status,
+			       filename, content_type, byte_size, sha256_digest, uploaded_by_pseudonym::TEXT, created_at
+			  FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, attachmentID).Scan(
+			&att.Id, &att.TenantId, &att.WorkItemId, &visStr, &statStr,
+			&att.Filename, &att.ContentType, &att.ByteSize, &att.Sha256Digest, &att.UploadedByPseudonymId, &createdAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	att.Visibility = FromSQLVisibility(visStr)
+	att.UploadStatus = strings.ToUpper(statStr)
+	att.CreatedAt = timestamppb.New(createdAt)
+	return &att, nil
+}
+
+func (s *Store) ListAttachments(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.Attachment, error) {
+	var out []*v1.Attachment
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, work_item_id::TEXT, visibility::TEXT, upload_status,
+			       filename, content_type, byte_size, sha256_digest, uploaded_by_pseudonym::TEXT, created_at
+			  FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID AND work_item_id = $2::UUID
+			 ORDER BY created_at ASC
+		`, tenantID, workItemID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var att v1.Attachment
+			var visStr, statStr string
+			var createdAt time.Time
+			if err := rows.Scan(
+				&att.Id, &att.TenantId, &att.WorkItemId, &visStr, &statStr,
+				&att.Filename, &att.ContentType, &att.ByteSize, &att.Sha256Digest, &att.UploadedByPseudonymId, &createdAt,
+			); err != nil {
+				return err
+			}
+			att.Visibility = FromSQLVisibility(visStr)
+			att.UploadStatus = strings.ToUpper(statStr)
+			att.CreatedAt = timestamppb.New(createdAt)
+			out = append(out, &att)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) DeleteAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM public.work_item_attachments WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, attachmentID)
+		return err
+	})
+}
+
+func (s *Store) UpsertWorkItemLink(ctx context.Context, sess SessionContext, tenantID string, link *v1.WorkItemLink) (*v1.WorkItemLink, error) {
+	kind := strings.ToLower(strings.TrimSpace(link.LinkKind))
+	switch kind {
+	case "caused_by", "mitigated_by", "duplicate_of", "known_error_for", "blocks":
+	default:
+		kind = "caused_by"
+	}
+	var createdAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			INSERT INTO public.work_item_links (tenant_id, source_work_item_id, link_kind, target_work_item_id)
+			VALUES ($1::UUID, $2::UUID, $3, $4::UUID)
+			ON CONFLICT (tenant_id, source_work_item_id, link_kind, target_work_item_id) DO UPDATE
+			   SET link_kind = EXCLUDED.link_kind
+			RETURNING created_at
+		`, tenantID, link.SourceWorkItemId, kind, link.TargetWorkItemId).Scan(&createdAt)
+	})
+	if err != nil {
+		return nil, err
+	}
+	link.LinkKind = kind
+	link.CreatedAt = timestamppb.New(createdAt)
+	return link, nil
+}
+
+func (s *Store) DeleteWorkItemLink(ctx context.Context, sess SessionContext, tenantID, srcID, kind, dstID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.work_item_links
+			 WHERE tenant_id = $1::UUID AND source_work_item_id = $2::UUID AND link_kind = $3 AND target_work_item_id = $4::UUID
+		`, tenantID, srcID, strings.ToLower(strings.TrimSpace(kind)), dstID)
+		return err
+	})
+}
+
+func (s *Store) ListWorkItemLinks(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.WorkItemLink, error) {
+	var out []*v1.WorkItemLink
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT source_work_item_id::TEXT, link_kind, target_work_item_id::TEXT, created_at
+			  FROM public.work_item_links
+			 WHERE tenant_id = $1::UUID AND (source_work_item_id = $2::UUID OR target_work_item_id = $2::UUID)
+			 ORDER BY created_at ASC
+		`, tenantID, workItemID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var l v1.WorkItemLink
+			var createdAt time.Time
+			if err := rows.Scan(&l.SourceWorkItemId, &l.LinkKind, &l.TargetWorkItemId, &createdAt); err != nil {
+				return err
+			}
+			l.CreatedAt = timestamppb.New(createdAt)
+			out = append(out, &l)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) AttachToIncidentSwarm(ctx context.Context, sess SessionContext, providerID, masterTenantID, masterWorkItemID, childTenantID, childWorkItemID string, propagate bool) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.cross_tenant_incident_swarms (
+				provider_id, master_tenant_id, master_work_item_id, child_tenant_id, child_work_item_id, propagate_sanitized_updates
+			) VALUES ($1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID, $6)
+			ON CONFLICT (master_work_item_id, child_work_item_id) DO UPDATE
+			   SET propagate_sanitized_updates = EXCLUDED.propagate_sanitized_updates
+		`, providerID, masterTenantID, masterWorkItemID, childTenantID, childWorkItemID, propagate)
+		return err
+	})
+}
+
+func (s *Store) DetachFromIncidentSwarm(ctx context.Context, sess SessionContext, providerID, masterWorkItemID, childWorkItemID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.cross_tenant_incident_swarms
+			 WHERE provider_id = $1::UUID AND master_work_item_id = $2::UUID AND child_work_item_id = $3::UUID
+		`, providerID, masterWorkItemID, childWorkItemID)
+		return err
+	})
+}
+
+func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionContext, providerID, masterTenantID, masterWorkItemID string) ([]*v1.SwarmChildSummary, error) {
+	var out []*v1.SwarmChildSummary
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT s.child_tenant_id::TEXT, s.child_work_item_id::TEXT, w.display_key, w.lifecycle_state, s.propagate_sanitized_updates
+			  FROM public.cross_tenant_incident_swarms s
+			  JOIN public.work_items w ON w.tenant_id = s.child_tenant_id AND w.id = s.child_work_item_id
+			 WHERE s.provider_id = $1::UUID
+			   AND s.master_tenant_id = $2::UUID
+			   AND s.master_work_item_id = $3::UUID
+			 ORDER BY s.created_at ASC
+		`, providerID, masterTenantID, masterWorkItemID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c v1.SwarmChildSummary
+			var sqlState string
+			if err := rows.Scan(&c.ChildTenantId, &c.ChildWorkItemId, &c.ChildDisplayKey, &sqlState, &c.PropagateSanitizedUpdates); err != nil {
+				return err
+			}
+			c.LifecycleState = FromSQLLifecycleState(sqlState)
+			out = append(out, &c)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// =============================================================================
+// TMF642 Alarms (`signals_alarms`)
+// =============================================================================
+
+func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, emitWAL bool) (*v1.Alarm, bool, error) {
+	if al.Id == "" || !id.IsUUID(al.Id) {
+		al.Id = id.NewV7()
+	}
+	if len(rawPayloadJSON) == 0 {
+		rawPayloadJSON = []byte("{}")
+	}
+	alarmType := strings.TrimSpace(al.AlarmType)
+	if alarmType == "" {
+		alarmType = "operationalViolation"
+	}
+	probCause := strings.TrimSpace(al.ProbableCause)
+	if probCause == "" {
+		probCause = "unspecified"
+	}
+	dedup := strings.TrimSpace(al.DedupFingerprint)
+	if dedup == "" {
+		dedup = al.ExternalAlarmId + "|" + al.AffectedResourceUri
+		al.DedupFingerprint = dedup
+	}
+	corr := al.CorrelatedAlarmIds
+	if corr == nil {
+		corr = []string{}
+	}
+
+	var deduplicated bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var existingID string
+		var raisedAt time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT id::TEXT, raised_at
+			  FROM public.signals_alarms
+			 WHERE tenant_id = $1::UUID
+			   AND dedup_fingerprint = $2
+			   AND alarm_state IN ('raised', 'updated')
+			   FOR UPDATE
+		`, al.TenantId, dedup).Scan(&existingID, &raisedAt)
+		if err == nil && existingID != "" {
+			deduplicated = true
+			al.Id = existingID
+			if al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+				al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
+			}
+			var clearedAt any
+			if al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+				now := time.Now().UTC()
+				clearedAt = now
+				al.ClearedAt = timestamppb.New(now)
+			}
+			var updatedAt time.Time
+			if uErr := tx.QueryRow(ctx, `
+				UPDATE public.signals_alarms
+				   SET perceived_severity = $3::severity_level,
+				       alarm_state = $4,
+				       specific_problem = $5,
+				       work_item_id = COALESCE($6::UUID, work_item_id),
+				       suppressed_by_maint = COALESCE($7::UUID, suppressed_by_maint),
+				       cleared_at = COALESCE($8, cleared_at),
+				       updated_at = now()
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+				 RETURNING updated_at
+			`,
+				al.TenantId, al.Id, ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState),
+				al.SpecificProblem, nullableUUID(al.WorkItemId), nullableUUID(al.SuppressedByMaintId), clearedAt,
+			).Scan(&updatedAt); uErr != nil {
+				return uErr
+			}
+			al.RaisedAt = timestamppb.New(raisedAt)
+			al.UpdatedAt = timestamppb.New(updatedAt)
+		} else {
+			var raised, updated time.Time
+			if iErr := tx.QueryRow(ctx, `
+				INSERT INTO public.signals_alarms (
+					id, tenant_id, connector_binding_id, external_alarm_id, dedup_fingerprint,
+					alarm_type, perceived_severity, alarm_state, ack_state, probable_cause,
+					specific_problem, is_root_cause, correlated_alarm_ids, affected_resource_uri,
+					proposed_repair, suppressed_by_maint, tokenized_payload, work_item_id
+				) VALUES (
+					$1::UUID, $2::UUID, $3, $4, $5,
+					$6, $7::severity_level, $8, $9, $10,
+					$11, $12, $13::UUID[], $14,
+					$15, $16, $17::JSONB, $18
+				)
+				RETURNING raised_at, updated_at
+			`,
+				al.Id, al.TenantId, nullableUUID(al.ConnectorBindingId), al.ExternalAlarmId, dedup,
+				alarmType, ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState),
+				ToSQLAlarmAckState(al.AckState), probCause, al.SpecificProblem, al.IsRootCause,
+				corr, al.AffectedResourceUri, nullableString(al.ProposedRepair),
+				nullableUUID(al.SuppressedByMaintId), rawPayloadJSON, nullableUUID(al.WorkItemId),
+			).Scan(&raised, &updated); iErr != nil {
+				return iErr
+			}
+			al.AlarmType = alarmType
+			al.ProbableCause = probCause
+			al.RaisedAt = timestamppb.New(raised)
+			al.UpdatedAt = timestamppb.New(updated)
+		}
+
+		if emitWAL {
+			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:      al.TenantId,
+				NATSSubject:   fmt.Sprintf("openmsp.%s.alarms", al.TenantId),
+				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				EntityType:    "alarm",
+				EntityID:      al.Id,
+				EntityVersion: 1,
+				Operation:     "upsert",
+				PayloadJSON:   MarshalProtoWALPayload(al),
+				CEType:        "io.openmsp.v1.alarm.upserted",
+			}); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	})
+	return al, deduplicated, err
+}
+
+func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
+	var (
+		al                          v1.Alarm
+		sevStr, stateStr, ackStr    string
+		ackAt, clearedAt            *time.Time
+		raisedAt, updatedAt         time.Time
+	)
+	if err := scan(
+		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
+		&al.AlarmType, &sevStr, &stateStr, &ackStr, &al.AckActorPseudonymId, &ackAt,
+		&al.ProbableCause, &al.SpecificProblem, &al.IsRootCause, &al.CorrelatedAlarmIds,
+		&al.AffectedResourceUri, &al.ProposedRepair, &al.SuppressedByMaintId, &al.WorkItemId,
+		&raisedAt, &clearedAt, &updatedAt,
+	); err != nil {
+		return nil, err
+	}
+	al.PerceivedSeverity = FromSQLSeverity(sevStr)
+	al.AlarmState = FromSQLAlarmState(stateStr)
+	al.AckState = FromSQLAlarmAckState(ackStr)
+	al.RaisedAt = timestamppb.New(raisedAt)
+	al.UpdatedAt = timestamppb.New(updatedAt)
+	if ackAt != nil {
+		al.AckAt = timestamppb.New(*ackAt)
+	}
+	if clearedAt != nil {
+		al.ClearedAt = timestamppb.New(*clearedAt)
+	}
+	return &al, nil
+}
+
+const alarmSelectCols = `
+	id::TEXT, tenant_id::TEXT, COALESCE(connector_binding_id::TEXT, ''), external_alarm_id, dedup_fingerprint,
+	alarm_type, perceived_severity::TEXT, alarm_state, ack_state, COALESCE(ack_actor_pseudonym::TEXT, ''), ack_at,
+	probable_cause, specific_problem, is_root_cause,
+	ARRAY(SELECT u::TEXT FROM unnest(correlated_alarm_ids) AS u),
+	affected_resource_uri, COALESCE(proposed_repair, ''), COALESCE(suppressed_by_maint::TEXT, ''), COALESCE(work_item_id::TEXT, ''),
+	raised_at, cleared_at, updated_at
+`
+
+func (s *Store) GetAlarm(ctx context.Context, sess SessionContext, tenantID, alarmID string) (*v1.Alarm, error) {
+	var out *v1.Alarm
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, alarmID)
+		var sErr error
+		out, sErr = scanAlarmRow(row.Scan)
+		return sErr
+	})
+	return out, err
+}
+
+func (s *Store) ListAlarms(ctx context.Context, sess SessionContext) ([]*v1.Alarm, error) {
+	var out []*v1.Alarm
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms ORDER BY raised_at DESC`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			al, sErr := scanAlarmRow(rows.Scan)
+			if sErr != nil {
+				return sErr
+			}
+			out = append(out, al)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenantID, alarmID string, ack *bool, actorID string, clear bool, auditIn *AuditAppendInput) (*v1.Alarm, *audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	if actorID != "" && !id.IsUUID(actorID) {
+		actorID = id.CanonicalOrV5("actor", actorID)
+	}
+	var out *v1.Alarm
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if ack != nil {
+			ackStr := "unacknowledged"
+			var ackActor any
+			var ackTime any
+			if *ack {
+				ackStr = "acknowledged"
+				ackActor = nullableUUID(actorID)
+				ackTime = time.Now().UTC()
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE public.signals_alarms
+				   SET ack_state = $3, ack_actor_pseudonym = $4, ack_at = $5, updated_at = now()
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, alarmID, ackStr, ackActor, ackTime); err != nil {
+				return err
+			}
+		}
+		if clear {
+			if _, err := tx.Exec(ctx, `
+				UPDATE public.signals_alarms
+				   SET alarm_state = 'cleared', perceived_severity = 'cleared', cleared_at = now(), updated_at = now()
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, alarmID); err != nil {
+				return err
+			}
+		}
+		row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, alarmID)
+		var sErr error
+		out, sErr = scanAlarmRow(row.Scan)
+		if sErr != nil {
+			return sErr
+		}
+		if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+			TenantID:      out.TenantId,
+			NATSSubject:   fmt.Sprintf("openmsp.%s.alarms", out.TenantId),
+			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+			EntityType:    "alarm",
+			EntityID:      out.Id,
+			EntityVersion: 1,
+			Operation:     "state_change",
+			PayloadJSON:   MarshalProtoWALPayload(out),
+			CEType:        "io.openmsp.v1.alarm.updated",
+		}); wErr != nil {
+			return wErr
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	return out, sealed, err
+}
+
+// =============================================================================
+// Agent Executions, Traces, Sliding Blast Budget & Idempotency Records
+// =============================================================================
+
+func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionContext, ex *v1.AgentExecution, initialFrame *v1.AgentTraceFrame) (*v1.AgentExecution, error) {
+	if ex.Id == "" || !id.IsUUID(ex.Id) {
+		ex.Id = id.NewV7()
+	}
+	wfID := strings.TrimSpace(ex.TemporalWorkflowId)
+	if wfID == "" {
+		wfID = "wf-" + ex.Id
+		ex.TemporalWorkflowId = wfID
+	}
+	runID := strings.TrimSpace(ex.TemporalRunId)
+	if runID == "" {
+		runID = "run-" + ex.Id
+		ex.TemporalRunId = runID
+	}
+	model := strings.TrimSpace(ex.LlmProviderModel)
+	if model == "" {
+		model = "local_vllm"
+		ex.LlmProviderModel = model
+	}
+
+	var out v1.AgentExecution
+	var tierStr, statStr string
+	var createdAt time.Time
+	var completedAt *time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO public.agent_executions (
+				id, tenant_id, work_item_id, temporal_workflow_id, temporal_run_id,
+				effective_tier, tainted_untrusted_input, llm_provider_model, status,
+				root_cause_tokenized_md, blast_radius_snapshot
+			) VALUES (
+				$1::UUID, $2::UUID, $3, $4, $5,
+				$6::autonomy_tier, $7, $8, $9,
+				$10, $11::JSONB
+			)
+			ON CONFLICT (tenant_id, temporal_workflow_id) DO UPDATE
+			   SET temporal_run_id = public.agent_executions.temporal_run_id
+			RETURNING id::TEXT, tenant_id::TEXT, COALESCE(work_item_id::TEXT, ''),
+			          temporal_workflow_id, temporal_run_id, effective_tier::TEXT,
+			          tainted_untrusted_input, llm_provider_model, status,
+			          COALESCE(root_cause_tokenized_md, ''), blast_radius_snapshot::TEXT,
+			          created_at, completed_at
+		`,
+			ex.Id, ex.TenantId, nullableUUID(ex.WorkItemId), wfID, runID,
+			ToSQLAutonomyTier(ex.EffectiveTier), ex.TaintedUntrustedInput, model,
+			ToSQLAgentExecStatus(ex.Status), nullableString(ex.RootCauseTokenizedMd),
+			jsonOrEmptyObject(ex.BlastRadiusSnapshotJson),
+		).Scan(
+			&out.Id, &out.TenantId, &out.WorkItemId,
+			&out.TemporalWorkflowId, &out.TemporalRunId, &tierStr,
+			&out.TaintedUntrustedInput, &out.LlmProviderModel, &statStr,
+			&out.RootCauseTokenizedMd, &out.BlastRadiusSnapshotJson,
+			&createdAt, &completedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if initialFrame != nil {
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
+				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
+				ON CONFLICT (tenant_id, agent_execution_id, step_index) DO NOTHING
+			`, out.TenantId, out.Id, max(int64(1), initialFrame.StepIndex), ToSQLTracePhase(initialFrame.Phase), initialFrame.Summary, jsonOrEmptyObject(initialFrame.TokenizedDetailJson))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out.EffectiveTier = FromSQLAutonomyTier(tierStr)
+	out.Status = FromSQLAgentExecStatus(statStr)
+	out.CreatedAt = timestamppb.New(createdAt)
+	if completedAt != nil {
+		out.CompletedAt = timestamppb.New(*completedAt)
+	}
+	return &out, nil
+}
+
+func (s *Store) GetAgentExecution(ctx context.Context, sess SessionContext, tenantID, execID string) (*v1.AgentExecution, error) {
+	var out v1.AgentExecution
+	var tierStr, statStr string
+	var createdAt time.Time
+	var completedAt *time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, COALESCE(work_item_id::TEXT, ''),
+			       temporal_workflow_id, temporal_run_id, effective_tier::TEXT,
+			       tainted_untrusted_input, llm_provider_model, status,
+			       COALESCE(root_cause_tokenized_md, ''), blast_radius_snapshot::TEXT,
+			       created_at, completed_at
+			  FROM public.agent_executions
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, execID).Scan(
+			&out.Id, &out.TenantId, &out.WorkItemId,
+			&out.TemporalWorkflowId, &out.TemporalRunId, &tierStr,
+			&out.TaintedUntrustedInput, &out.LlmProviderModel, &statStr,
+			&out.RootCauseTokenizedMd, &out.BlastRadiusSnapshotJson,
+			&createdAt, &completedAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out.EffectiveTier = FromSQLAutonomyTier(tierStr)
+	out.Status = FromSQLAgentExecStatus(statStr)
+	out.CreatedAt = timestamppb.New(createdAt)
+	if completedAt != nil {
+		out.CompletedAt = timestamppb.New(*completedAt)
+	}
+	return &out, nil
+}
+
+func (s *Store) ListAgentExecutions(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.AgentExecution, error) {
+	var out []*v1.AgentExecution
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, COALESCE(work_item_id::TEXT, ''),
+			       temporal_workflow_id, temporal_run_id, effective_tier::TEXT,
+			       tainted_untrusted_input, llm_provider_model, status,
+			       COALESCE(root_cause_tokenized_md, ''), blast_radius_snapshot::TEXT,
+			       created_at, completed_at
+			  FROM public.agent_executions
+			 WHERE tenant_id = $1::UUID AND ($2::TEXT = '' OR work_item_id = NULLIF($2::TEXT, '')::UUID)
+			 ORDER BY created_at DESC
+		`, tenantID, strings.TrimSpace(workItemID))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ex v1.AgentExecution
+			var tierStr, statStr string
+			var createdAt time.Time
+			var completedAt *time.Time
+			if err := rows.Scan(
+				&ex.Id, &ex.TenantId, &ex.WorkItemId,
+				&ex.TemporalWorkflowId, &ex.TemporalRunId, &tierStr,
+				&ex.TaintedUntrustedInput, &ex.LlmProviderModel, &statStr,
+				&ex.RootCauseTokenizedMd, &ex.BlastRadiusSnapshotJson,
+				&createdAt, &completedAt,
+			); err != nil {
+				return err
+			}
+			ex.EffectiveTier = FromSQLAutonomyTier(tierStr)
+			ex.Status = FromSQLAgentExecStatus(statStr)
+			ex.CreatedAt = timestamppb.New(createdAt)
+			if completedAt != nil {
+				ex.CompletedAt = timestamppb.New(*completedAt)
+			}
+			out = append(out, &ex)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionContext, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame, auditIn *AuditAppendInput) (*v1.AgentExecution, *audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if status != "" {
+			if markCompleted {
+				if _, err := tx.Exec(ctx, `
+					UPDATE public.agent_executions
+					   SET status = $3, completed_at = COALESCE(completed_at, now())
+					 WHERE tenant_id = $1::UUID AND id = $2::UUID
+				`, tenantID, execID, ToSQLAgentExecStatus(status)); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `
+					UPDATE public.agent_executions
+					   SET status = $3
+					 WHERE tenant_id = $1::UUID AND id = $2::UUID
+				`, tenantID, execID, ToSQLAgentExecStatus(status)); err != nil {
+					return err
+				}
+			}
+		}
+		if len(frames) > 0 {
+			var maxIdx int64
+			_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, execID).Scan(&maxIdx)
+			for _, f := range frames {
+				if f == nil {
+					continue
+				}
+				stepIdx := f.StepIndex
+				if stepIdx <= maxIdx {
+					maxIdx++
+					stepIdx = maxIdx
+				} else {
+					maxIdx = stepIdx
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
+					VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
+					ON CONFLICT (tenant_id, agent_execution_id, step_index) DO UPDATE
+					   SET summary = EXCLUDED.summary,
+					       tokenized_detail_json = EXCLUDED.tokenized_detail_json
+				`, tenantID, execID, stepIdx, ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
+					return err
+				}
+			}
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ex, err := s.GetAgentExecution(ctx, sess, tenantID, execID)
+	return ex, sealed, err
+}
+
+func (s *Store) ListAgentTraceFrames(ctx context.Context, sess SessionContext, tenantID, execID string, sinceStep int64) ([]*v1.AgentTraceFrame, error) {
+	var out []*v1.AgentTraceFrame
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT step_index, phase, summary, tokenized_detail_json::TEXT, created_at
+			  FROM public.agent_trace_frames
+			 WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID AND step_index > $3
+			 ORDER BY step_index ASC
+		`, tenantID, execID, sinceStep)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var f v1.AgentTraceFrame
+			var phaseStr string
+			var createdAt time.Time
+			if err := rows.Scan(&f.StepIndex, &phaseStr, &f.Summary, &f.TokenizedDetailJson, &createdAt); err != nil {
+				return err
+			}
+			f.Phase = FromSQLTracePhase(phaseStr)
+			f.Timestamp = timestamppb.New(createdAt)
+			out = append(out, &f)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) GetSlidingHourBlastUnitsUsed(ctx context.Context, sess SessionContext, tenantID string, since time.Time) (int32, error) {
+	var total int64
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(blast_units_charged), 0)
+			  FROM public.tier3_blast_budget_ledger
+			 WHERE tenant_id = $1::UUID AND executed_at >= $2
+		`, tenantID, since).Scan(&total)
+	})
+	return int32(total), err
+}
+
+func (s *Store) ChargeBlastBudgetUnits(ctx context.Context, sess SessionContext, tenantID, agentExecID, targetURI string, units int32) error {
+	if units < 1 {
+		units = 1
+	}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.tier3_blast_budget_ledger (tenant_id, agent_execution_id, target_or_cfs_uri, blast_units_charged)
+			VALUES ($1::UUID, $2::UUID, $3, $4)
+		`, tenantID, agentExecID, targetURI, units)
+		return err
+	})
+}
+
+func (s *Store) LookupIdempotencyResponse(ctx context.Context, sess SessionContext, tenantID, actorID, procedure, idemKey string, out proto.Message) (bool, error) {
+	if strings.TrimSpace(idemKey) == "" {
+		return false, nil
+	}
+	if !id.IsUUID(actorID) {
+		actorID = id.CanonicalOrV5("actor", actorID)
+	}
+	var raw []byte
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT response_protobuf
+			  FROM public.idempotency_records
+			 WHERE tenant_id = $1::UUID
+			   AND actor_pseudonym_id = $2::UUID
+			   AND rpc_procedure = $3
+			   AND idempotency_key = $4
+			   AND expires_at > now()
+		`, tenantID, actorID, procedure, idemKey).Scan(&raw)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := proto.Unmarshal(raw, out); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) SaveIdempotencyResponse(ctx context.Context, sess SessionContext, tenantID, actorID, procedure, idemKey, reqSHA string, resp proto.Message) error {
+	if strings.TrimSpace(idemKey) == "" || resp == nil {
+		return nil
+	}
+	if !id.IsUUID(actorID) {
+		actorID = id.CanonicalOrV5("actor", actorID)
+	}
+	raw, err := proto.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.idempotency_records (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key, request_sha256, response_protobuf)
+			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6)
+			ON CONFLICT (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key) DO NOTHING
+		`, tenantID, actorID, procedure, idemKey, reqSHA, raw)
+		return err
+	})
+}
+
+// =============================================================================
+// Four-Eyes Payload-Hash-Bound Approvals (`approval_requests` & `approval_decisions`)
+// =============================================================================
+
+func ToSQLApprovalSubjectKind(kind string) string {
+	switch strings.ToUpper(strings.TrimSpace(kind)) {
+	case "SERVICE_ORDER":
+		return "service_order"
+	case "CHANGE_CAB":
+		return "change_cab"
+	case "JIT_MSP_PEER":
+		return "jit_msp_peer"
+	case "JIT_BREAK_GLASS", "JIT_CUSTOMER_LOCKBOX":
+		return "jit_customer_lockbox"
+	default:
+		return "agent_mcp_action"
+	}
+}
+
+func FromSQLApprovalSubjectKind(sqlKind string) string {
+	switch sqlKind {
+	case "service_order":
+		return "SERVICE_ORDER"
+	case "change_cab":
+		return "CHANGE_CAB"
+	case "jit_msp_peer", "jit_customer_lockbox":
+		return "JIT_BREAK_GLASS"
+	default:
+		return "AGENT_MCP_ACTION"
+	}
+}
+
+func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary, idempotencyKey string) error {
+	return s.CreateApprovalRequestWithAudit(ctx, sess, apr, "", idempotencyKey, false, nil)
+}
+
+func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary, sqlSubjectKindOverride, idempotencyKey string, emitWAL bool, auditIn *AuditAppendInput) error {
+	if apr.Id == "" || !id.IsUUID(apr.Id) {
+		apr.Id = id.NewV7()
+	}
+	if !id.IsUUID(apr.RequesterPseudonymId) {
+		apr.RequesterPseudonymId = id.CanonicalOrV5("actor", apr.RequesterPseudonymId)
+	}
+	sqlSubjectKind := ToSQLApprovalSubjectKind(apr.SubjectKind)
+	if strings.TrimSpace(sqlSubjectKindOverride) != "" {
+		sqlSubjectKind = ToSQLApprovalSubjectKind(sqlSubjectKindOverride)
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return err
+	}
+
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		expiresAt := time.Now().UTC().Add(45 * time.Minute)
+		if apr.ExpiresAt != nil {
+			expiresAt = apr.ExpiresAt.AsTime()
+		}
+		targetURIs := apr.TargetResourceUris
+		if targetURIs == nil {
+			targetURIs = []string{}
+		}
+		var reqCFS []string
+		requireClient := false
+		fallbackRel := "tenant_org#approve_tier2_remediation"
+		if apr.Quorum != nil {
+			reqCFS = apr.Quorum.AllProductionCfsUris
+			requireClient = apr.Quorum.RequireClientProdCosign
+			if apr.Quorum.FallbackSpicedbRelation != "" {
+				fallbackRel = apr.Quorum.FallbackSpicedbRelation
+			}
+		}
+		if reqCFS == nil {
+			reqCFS = []string{}
+		}
+		if idempotencyKey == "" {
+			idempotencyKey = "apr-idem-" + apr.Id
+		}
+		var createdAt time.Time
+		err := tx.QueryRow(ctx, `
+			INSERT INTO public.approval_requests (
+				id, tenant_id, subject_kind, work_item_id, agent_execution_id,
+				requester_pseudonym_id, mcp_tool_name, current_payload, current_payload_jcs_sha256,
+				target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign,
+				fallback_spicedb_object, blast_radius_report, opa_decision_trace,
+				status, idempotency_key, expires_at
+			) VALUES (
+				$1::UUID, $2::UUID, $3, $4, $5,
+				$6::UUID, $7, $8::JSONB, $9,
+				$10, $11, $12,
+				$13, $14::JSONB, $15::JSONB,
+				'pending', $16, $17
+			)
+			ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
+			   SET idempotency_key = public.approval_requests.idempotency_key
+			RETURNING id::TEXT, created_at
+		`,
+			apr.Id, apr.TenantId, sqlSubjectKind, nullableUUID(apr.WorkItemId), nullableUUID(apr.AgentExecutionId),
+			apr.RequesterPseudonymId, nullableString(apr.McpToolName),
+			jsonOrEmptyObject(apr.CurrentPayloadJson), apr.CurrentPayloadJcsSha256,
+			targetURIs, reqCFS, requireClient,
+			fallbackRel, jsonOrEmptyObject(apr.BlastRadiusReportJson), jsonOrEmptyObject(apr.OpaDecisionTraceJson),
+			idempotencyKey, expiresAt,
+		).Scan(&apr.Id, &createdAt)
+		if err != nil {
+			return err
+		}
+		apr.CreatedAt = timestamppb.New(createdAt)
+		apr.ExpiresAt = timestamppb.New(expiresAt)
+		if apr.Status == "" {
+			apr.Status = "PENDING"
+		}
+
+		if emitWAL {
+			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:      apr.TenantId,
+				NATSSubject:   fmt.Sprintf("openmsp.%s.approvals", apr.TenantId),
+				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				EntityType:    "approval_request",
+				EntityID:      apr.Id,
+				EntityVersion: 1,
+				Operation:     "upsert",
+				PayloadJSON:   MarshalProtoWALPayload(apr),
+				CEType:        "io.openmsp.v1.approval.created",
+			}); wErr != nil {
+				return wErr
+			}
+		}
+		if preAudit != nil {
+			if _, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit); aErr != nil {
+				return aErr
+			}
+		}
+		return nil
+	})
+}
+
+func hydrateApprovalDecisionsTx(ctx context.Context, tx pgx.Tx, items []*v1.ApprovalRequestSummary) error {
+	if len(items) == 0 {
+		return nil
+	}
+	byID := make(map[string]*v1.ApprovalRequestSummary, len(items))
+	ids := make([]string, 0, len(items))
+	for _, apr := range items {
+		byID[apr.Id] = apr
+		ids = append(ids, apr.Id)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id::TEXT, approval_request_id::TEXT, approver_pseudonym_id::TEXT,
+		       approved_payload_jcs_sha256, approver_is_client_role, satisfied_cfs_uris,
+		       approved, decision_reason, decided_at
+		  FROM public.approval_decisions
+		 WHERE approval_request_id = ANY($1::UUID[])
+		 ORDER BY decided_at ASC
+	`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var parentID string
+		var d v1.ApprovalDecisionRecord
+		var decidedAt time.Time
+		if err := rows.Scan(
+			&d.Id, &parentID, &d.ApproverPseudonymId, &d.ApprovedPayloadJcsSha256,
+			&d.ApproverIsClientRole, &d.SatisfiedCfsUris, &d.Approved, &d.DecisionReason, &decidedAt,
+		); err != nil {
+			return err
+		}
+		d.DecidedAt = timestamppb.New(decidedAt)
+		if parent, ok := byID[parentID]; ok {
+			parent.Decisions = append(parent.Decisions, &d)
+			if d.Approved && parent.Quorum != nil {
+				for _, u := range d.SatisfiedCfsUris {
+					already := false
+					for _, existing := range parent.Quorum.SatisfiedCfsUris {
+						if existing == u {
+							already = true
+							break
+						}
+					}
+					if !already {
+						parent.Quorum.SatisfiedCfsUris = append(parent.Quorum.SatisfiedCfsUris, u)
+					}
+				}
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSummary, string, []string, error) {
+	var (
+		apr                             v1.ApprovalRequestSummary
+		sqlKind, fallbackRel, statusStr string
+		reqCFS, modifierIDs             []string
+		requireClient                   bool
+		expiresAt, createdAt            time.Time
+		resolvedAt                      *time.Time
+	)
+	if err := scan(
+		&apr.Id, &apr.TenantId, &sqlKind, &apr.WorkItemId, &apr.AgentExecutionId,
+		&apr.RequesterPseudonymId, &apr.McpToolName, &apr.CurrentPayloadJson, &apr.CurrentPayloadJcsSha256,
+		&apr.TargetResourceUris, &reqCFS, &requireClient, &fallbackRel,
+		&apr.BlastRadiusReportJson, &apr.OpaDecisionTraceJson, &statusStr,
+		&expiresAt, &createdAt, &resolvedAt, &apr.LastModifierPseudonymId, &modifierIDs,
+	); err != nil {
+		return nil, "", nil, err
+	}
+	apr.SubjectKind = FromSQLApprovalSubjectKind(sqlKind)
+	apr.Status = strings.ToUpper(statusStr)
+	apr.Quorum = &v1.RequiredApprovalQuorum{
+		AllProductionCfsUris:    reqCFS,
+		RequireClientProdCosign: requireClient,
+		FallbackSpicedbRelation: fallbackRel,
+		EnforceFourEyes:         true,
+	}
+	apr.ExpiresAt = timestamppb.New(expiresAt)
+	apr.CreatedAt = timestamppb.New(createdAt)
+	if resolvedAt != nil {
+		apr.ResolvedAt = timestamppb.New(*resolvedAt)
+	}
+	return &apr, sqlKind, modifierIDs, nil
+}
+
+const approvalSelectCols = `
+	id::TEXT, tenant_id::TEXT, subject_kind, COALESCE(work_item_id::TEXT, ''), COALESCE(agent_execution_id::TEXT, ''),
+	requester_pseudonym_id::TEXT, COALESCE(mcp_tool_name, ''), current_payload::TEXT, current_payload_jcs_sha256,
+	target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign, fallback_spicedb_object,
+	blast_radius_report::TEXT, opa_decision_trace::TEXT, status,
+	expires_at, created_at, resolved_at, COALESCE(last_modifier_pseudonym_id::TEXT, ''),
+	ARRAY(SELECT u::TEXT FROM unnest(modifier_pseudonym_ids) AS u)
+`
+
+func (s *Store) GetApprovalRequestWithMeta(ctx context.Context, sess SessionContext, tenantID, approvalID string) (*v1.ApprovalRequestSummary, string, []string, error) {
+	var out *v1.ApprovalRequestSummary
+	var sqlKind string
+	var modifiers []string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var row pgx.Row
+		if strings.TrimSpace(tenantID) != "" {
+			row = tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, approvalID)
+		} else {
+			row = tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE id = $1::UUID`, approvalID)
+		}
+		apr, k, mods, sErr := scanApprovalBaseRow(row.Scan)
+		if sErr != nil {
+			return sErr
+		}
+		if err := hydrateApprovalDecisionsTx(ctx, tx, []*v1.ApprovalRequestSummary{apr}); err != nil {
+			return err
+		}
+		out = apr
+		sqlKind = k
+		modifiers = mods
+		return nil
+	})
+	return out, sqlKind, modifiers, err
+}
+
+func (s *Store) ListApprovalRequests(ctx context.Context, sess SessionContext, statusFilter string) ([]*v1.ApprovalRequestSummary, error) {
+	var out []*v1.ApprovalRequestSummary
+	normStatus := strings.ToLower(strings.TrimSpace(statusFilter))
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+approvalSelectCols+`
+			  FROM public.approval_requests
+			 WHERE ($1 = '' OR status = $1)
+			 ORDER BY created_at DESC
+		`, normStatus)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			apr, _, _, sErr := scanApprovalBaseRow(rows.Scan)
+			if sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			out = append(out, apr)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		return hydrateApprovalDecisionsTx(ctx, tx, out)
+	})
+	return out, err
+}
+
+func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, tenantID, approvalID, modifierPseudonymID, newPayloadJSON, newJCSSHA256 string) error {
+	_, _, err := s.ModifyApprovalPayloadWithAudit(ctx, sess, tenantID, approvalID, modifierPseudonymID, newPayloadJSON, newJCSSHA256, false, nil)
+	return err
+}
+
+func (s *Store) ModifyApprovalPayloadWithAudit(ctx context.Context, sess SessionContext, tenantID, approvalID, modifierPseudonymID, newPayloadJSON, newJCSSHA256 string, emitWAL bool, auditIn *AuditAppendInput) (*v1.ApprovalRequestSummary, *audit.Entry, error) {
+	if !id.IsUUID(modifierPseudonymID) {
+		modifierPseudonymID = id.CanonicalOrV5("actor", modifierPseudonymID)
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var updated *v1.ApprovalRequestSummary
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE public.approval_requests
+			   SET current_payload = $3::JSONB,
+			       current_payload_jcs_sha256 = $4,
+			       last_modifier_pseudonym_id = $5::UUID
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND status = 'pending'
+		`, tenantID, approvalID, []byte(newPayloadJSON), newJCSSHA256, modifierPseudonymID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return errors.New("approval request not found or not pending")
+		}
+		row := tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, approvalID)
+		apr, _, _, sErr := scanApprovalBaseRow(row.Scan)
+		if sErr != nil {
+			return sErr
+		}
+		updated = apr
+		if emitWAL {
+			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:      tenantID,
+				NATSSubject:   fmt.Sprintf("openmsp.%s.approvals", tenantID),
+				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				EntityType:    "approval_request",
+				EntityID:      approvalID,
+				EntityVersion: 1,
+				Operation:     "upsert",
+				PayloadJSON:   MarshalProtoWALPayload(updated),
+				CEType:        "io.openmsp.v1.approval.modified",
+			}); wErr != nil {
+				return wErr
+			}
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	return updated, sealed, err
+}
+
+func (s *Store) CastApprovalDecision(ctx context.Context, sess SessionContext, tenantID, approvalID, approverID, requesterID, expectedJCSSHA256 string, isClientRole, approved bool, reason string) error {
+	if !id.IsUUID(approverID) {
+		approverID = id.CanonicalOrV5("actor", approverID)
+	}
+	if !id.IsUUID(requesterID) {
+		requesterID = id.CanonicalOrV5("actor", requesterID)
+	}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.approval_decisions (
+				id, tenant_id, approval_request_id, approver_pseudonym_id, requester_pseudonym_id,
+				approved_payload_jcs_sha256, approver_is_client_role, approved, decision_reason
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID,
+				$6, $7, $8, $9
+			)
+		`, id.NewV7(), tenantID, approvalID, approverID, requesterID, expectedJCSSHA256, isClientRole, approved, reason)
+		return err
+	})
+}
+
+func (s *Store) CastApprovalDecisionWithQuorumCheck(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, approvalID, approverID, requesterID, expectedJCSSHA256 string,
+	isClientRole, approved bool,
+	satisfiedCFSURIs []string,
+	reason string,
+	evaluateFinalStatus func(apr *v1.ApprovalRequestSummary, sqlSubjectKind string) (newSQLStatus string),
+	emitWAL bool,
+	auditIn *AuditAppendInput,
+) (*v1.ApprovalRequestSummary, bool, *audit.Entry, error) {
+	if !id.IsUUID(approverID) {
+		approverID = id.CanonicalOrV5("actor", approverID)
+	}
+	if !id.IsUUID(requesterID) {
+		requesterID = id.CanonicalOrV5("actor", requesterID)
+	}
+	if satisfiedCFSURIs == nil {
+		satisfiedCFSURIs = []string{}
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, false, nil, err
+	}
+
+	var updated *v1.ApprovalRequestSummary
+	var quorumSatisfied bool
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.approval_decisions (
+				id, tenant_id, approval_request_id, approver_pseudonym_id, requester_pseudonym_id,
+				approved_payload_jcs_sha256, approver_is_client_role, satisfied_cfs_uris, approved, decision_reason
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID,
+				$6, $7, $8, $9, $10
+			)
+		`, id.NewV7(), tenantID, approvalID, approverID, requesterID, expectedJCSSHA256, isClientRole, satisfiedCFSURIs, approved, reason); err != nil {
+			return err
+		}
+
+		row := tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id = $1::UUID AND id = $2::UUID FOR UPDATE`, tenantID, approvalID)
+		apr, sqlKind, _, sErr := scanApprovalBaseRow(row.Scan)
+		if sErr != nil {
+			return sErr
+		}
+		if err := hydrateApprovalDecisionsTx(ctx, tx, []*v1.ApprovalRequestSummary{apr}); err != nil {
+			return err
+		}
+
+		newStatus := "pending"
+		if !approved {
+			newStatus = "rejected"
+		} else if evaluateFinalStatus != nil {
+			if st := evaluateFinalStatus(apr, sqlKind); st != "" {
+				newStatus = st
+			}
+		}
+
+		if newStatus != "pending" {
+			var resolvedAt time.Time
+			if err := tx.QueryRow(ctx, `
+				UPDATE public.approval_requests
+				   SET status = $3, resolved_at = now()
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+				 RETURNING resolved_at
+			`, tenantID, approvalID, newStatus).Scan(&resolvedAt); err != nil {
+				return err
+			}
+			apr.Status = strings.ToUpper(newStatus)
+			apr.ResolvedAt = timestamppb.New(resolvedAt)
+			quorumSatisfied = newStatus == "approved"
+		}
+		updated = apr
+
+		if emitWAL {
+			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:      tenantID,
+				NATSSubject:   fmt.Sprintf("openmsp.%s.approvals", tenantID),
+				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				EntityType:    "approval_request",
+				EntityID:      approvalID,
+				EntityVersion: int64(len(apr.Decisions) + 1),
+				Operation:     "state_change",
+				PayloadJSON:   MarshalProtoWALPayload(updated),
+				CEType:        "io.openmsp.v1.approval.decided",
+			}); wErr != nil {
+				return wErr
+			}
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	return updated, quorumSatisfied, sealed, err
+}
+
+// =============================================================================
+// Stateless Multi-Replica Edge Task Queue (`public.edge_tasks`)
+// =============================================================================
+
+func (s *Store) EnqueueEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
+	expireAt := time.Now().UTC().Add(5 * time.Minute)
+	if env.ExpireExecutionAt != nil {
+		expireAt = env.ExpireExecutionAt.AsTime()
+	}
+	envBytes := MarshalProtoWALPayload(env)
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, _ = tx.Exec(ctx, `
+			DELETE FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID
+			   AND status IN ('completed', 'cancelled')
+			   AND last_heartbeat_at < now() - INTERVAL '30 minutes'
+		`, tenantID)
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.edge_tasks (
+				tenant_id, raw_token_id, edge_zone, agent_execution_id, mcp_tool_name,
+				envelope_json, status, expire_execution_at, last_heartbeat_at
+			) VALUES (
+				$1::UUID, $2, $3, $4, $5,
+				$6::JSONB, 'queued', $7, now()
+			)
+			ON CONFLICT (tenant_id, raw_token_id) DO UPDATE
+			   SET envelope_json = EXCLUDED.envelope_json,
+			       status = 'queued',
+			       leased_until = NULL,
+			       last_heartbeat_at = now()
+		`, tenantID, rawTokenID, edgeZone, nullableUUID(agentExecID), env.McpToolName, envBytes, expireAt)
+		return err
+	})
+}
+
+func (s *Store) PollNextEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone string, now time.Time, leaseDur time.Duration) (*v1.EdgeTaskEnvelope, bool, error) {
+	var rawJSON []byte
+	var found bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// Auto-cancel expired tasks for this tenant/zone
+		_, _ = tx.Exec(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'cancelled', completed_at = $3
+			 WHERE tenant_id = $1::UUID
+			   AND edge_zone = $2
+			   AND status IN ('queued', 'leased')
+			   AND expire_execution_at <= $3
+		`, tenantID, edgeZone, now)
+
+		var rawTok string
+		err := tx.QueryRow(ctx, `
+			SELECT raw_token_id, envelope_json
+			  FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID
+			   AND edge_zone = $2
+			   AND status IN ('queued', 'leased')
+			   AND expire_execution_at > $3
+			   AND (leased_until IS NULL OR leased_until <= $3)
+			 ORDER BY created_at ASC
+			 LIMIT 1
+			 FOR UPDATE SKIP LOCKED
+		`, tenantID, edgeZone, now).Scan(&rawTok, &rawJSON)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'leased',
+			       leased_until = $3,
+			       last_heartbeat_at = $4
+			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
+		`, tenantID, rawTok, now.Add(leaseDur), now); err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	if err != nil || !found {
+		return nil, false, err
+	}
+	var env v1.EdgeTaskEnvelope
+	if err := protoJSONUnmarshal.Unmarshal(rawJSON, &env); err != nil {
+		return nil, false, err
+	}
+	return &env, true, nil
+}
+
+func (s *Store) HeartbeatEdgeTask(ctx context.Context, sess SessionContext, tenantID, rawTokenID string, now time.Time, leaseDur time.Duration) (bool, bool, error) {
+	var found, cancelled bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var status string
+		var expireAt time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT status, expire_execution_at
+			  FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
+			   FOR UPDATE
+		`, tenantID, rawTokenID).Scan(&status, &expireAt); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		found = true
+		if status == "cancelled" || now.After(expireAt) {
+			cancelled = true
+			return nil
+		}
+		if status != "completed" {
+			_, err := tx.Exec(ctx, `
+				UPDATE public.edge_tasks
+				   SET leased_until = $3, last_heartbeat_at = $4
+				 WHERE tenant_id = $1::UUID AND raw_token_id = $2
+			`, tenantID, rawTokenID, now.Add(leaseDur), now)
+			return err
+		}
+		return nil
+	})
+	return found, cancelled, err
+}
+
+func (s *Store) CancelEdgeTasksForAgentExecution(ctx context.Context, sess SessionContext, tenantID, agentExecID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'cancelled', completed_at = now()
+			 WHERE tenant_id = $1::UUID
+			   AND agent_execution_id = $2::UUID
+			   AND status IN ('queued', 'leased')
+		`, tenantID, agentExecID)
+		return err
+	})
+}
+
+type EdgeTaskStateError struct {
+	NotFound         bool
+	AlreadyCompleted bool
+	CancelledExpired bool
+}
+
+func (e *EdgeTaskStateError) Error() string {
+	switch {
+	case e.NotFound:
+		return "edge task not found"
+	case e.AlreadyCompleted:
+		return "edge task already completed"
+	default:
+		return "edge task was cancelled or expired"
+	}
+}
+
+func (s *Store) CompleteEdgeTask(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, edgeZone, rawTokenID string,
+	succeeded bool,
+	outputSummary, errMsg string,
+	now time.Time,
+	auditIn *AuditAppendInput,
+) error {
+	var agentExecID, toolName, status string
+	var expireAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			SELECT COALESCE(agent_execution_id::TEXT, ''), mcp_tool_name, status, expire_execution_at
+			  FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
+			   FOR UPDATE
+		`, tenantID, rawTokenID).Scan(&agentExecID, &toolName, &status, &expireAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return &EdgeTaskStateError{NotFound: true}
+			}
+			return err
+		}
+		if status == "completed" {
+			return &EdgeTaskStateError{AlreadyCompleted: true}
+		}
+		if status == "cancelled" || now.After(expireAt) {
+			return &EdgeTaskStateError{CancelledExpired: true}
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'completed', last_heartbeat_at = $3, completed_at = $3
+			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
+		`, tenantID, rawTokenID, now); err != nil {
+			return err
+		}
+
+		if agentExecID != "" {
+			nextStatus := "failed"
+			phase := "error"
+			summary := fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure: %s", edgeZone, toolName, errMsg)
+			detail := `{"plane":"EDGE_MTLS","status":"FAILED"}`
+			if succeeded {
+				nextStatus = "completed"
+				phase = "complete"
+				summary = fmt.Sprintf("Edge Worker (`%s`) completed `%s`: %s", edgeZone, toolName, outputSummary)
+				detail = `{"plane":"EDGE_MTLS","status":"SUCCEEDED"}`
+			}
+			_, _ = tx.Exec(ctx, `
+				UPDATE public.agent_executions
+				   SET status = $3, completed_at = $4
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, agentExecID, nextStatus, now)
+			var nextIdx int64
+			_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) + 1 FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, agentExecID).Scan(&nextIdx)
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
+				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
+			`, tenantID, agentExecID, max(int64(1), nextIdx), phase, summary, []byte(detail))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if auditIn != nil {
+		if auditIn.ForensicPayload == nil {
+			auditIn.ForensicPayload = map[string]any{"tool": toolName, "succeeded": succeeded}
+		}
+		_, err = s.AppendAuditEntry(ctx, sess, *auditIn)
+	}
+	return err
+}

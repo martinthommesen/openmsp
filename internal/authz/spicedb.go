@@ -241,6 +241,59 @@ func (s *SpiceDBEngine) RevokeJITElevation(ctx context.Context, tenantID, actorI
 	})
 }
 
+func (s *SpiceDBEngine) RevokeAllTenantJITElevations(ctx context.Context, tenantID string) (string, error) {
+	resp, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+		RelationshipFilter: &pb.RelationshipFilter{
+			ResourceType:       TypeTenantOrg,
+			OptionalResourceId: tenantID,
+			OptionalRelation:   "jit_operator",
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("spicedb RevokeAllTenantJITElevations: %w", err)
+	}
+	zed := ""
+	if resp.GetDeletedAt() != nil {
+		zed = s.recordZed(resp.GetDeletedAt().GetToken())
+	}
+	return zed, nil
+}
+
+func (s *SpiceDBEngine) PurgeTenantRelationships(ctx context.Context, tenantID string) (string, error) {
+	var zed string
+	resp1, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+		RelationshipFilter: &pb.RelationshipFilter{
+			ResourceType:       TypeTenantOrg,
+			OptionalResourceId: tenantID,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("spicedb PurgeTenantRelationships(resource): %w", err)
+	}
+	if resp1.GetDeletedAt() != nil {
+		zed = s.recordZed(resp1.GetDeletedAt().GetToken())
+	}
+	for _, childType := range []string{TypeSubUnit, TypeCustomerFacingService, TypeWorkItem, TypeConnectorBinding} {
+		resp2, err2 := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+			RelationshipFilter: &pb.RelationshipFilter{
+				ResourceType:     childType,
+				OptionalRelation: "tenant",
+				OptionalSubjectFilter: &pb.SubjectFilter{
+					SubjectType:       TypeTenantOrg,
+					OptionalSubjectId: tenantID,
+				},
+			},
+		})
+		if err2 != nil {
+			return "", fmt.Errorf("spicedb PurgeTenantRelationships(%s): %w", childType, err2)
+		}
+		if resp2.GetDeletedAt() != nil {
+			zed = s.recordZed(resp2.GetDeletedAt().GetToken())
+		}
+	}
+	return zed, nil
+}
+
 func (s *SpiceDBEngine) buildConsistency(mode ConsistencyMode, minZedToken string) *pb.Consistency {
 	if mode == ConsistencyFullyConsistent {
 		return &pb.Consistency{
@@ -308,14 +361,14 @@ func (s *SpiceDBEngine) CheckPermission(ctx context.Context, req CheckRequest) (
 	return allowed, zed, nil
 }
 
-func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
+func (s *SpiceDBEngine) LookupAuthorizedResources(ctx context.Context, resourceType, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
 	caveatCtx, err := caveatNowContext(now)
 	if err != nil {
 		return nil, "", err
 	}
 	stream, err := s.client.LookupResources(ctx, &pb.LookupResourcesRequest{
 		Consistency:        s.buildConsistency(mode, minZedToken),
-		ResourceObjectType: TypeTenantOrg,
+		ResourceObjectType: resourceType,
 		Permission:         permission,
 		Subject: &pb.SubjectReference{
 			Object: &pb.ObjectReference{
@@ -326,7 +379,7 @@ func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType
 		Context: caveatCtx,
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("spicedb LookupResources: %w", err)
+		return nil, "", fmt.Errorf("spicedb LookupResources(%s#%s): %w", resourceType, permission, err)
 	}
 	seen := make(map[string]struct{})
 	latestZed := ""
@@ -348,12 +401,16 @@ func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType
 		}
 	}
 	out := make([]string, 0, len(seen))
-	for tid := range seen {
-		out = append(out, tid)
+	for id := range seen {
+		out = append(out, id)
 	}
 	sort.Strings(out)
 	if latestZed == "" {
 		latestZed = s.LatestZedToken()
 	}
 	return out, latestZed, nil
+}
+
+func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
+	return s.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
 }

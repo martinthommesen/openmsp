@@ -9,11 +9,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 )
 
 // SessionContext carries transaction-scoped PostgreSQL GUC parameters (`SET LOCAL` / `set_config(..., true)`)
-// evaluated by the 41 `FORCE ROW LEVEL SECURITY` policies in `001_core_tenancy_and_rls.sql`.
+// evaluated by the `FORCE ROW LEVEL SECURITY` policies in `001`..`003`.
 type SessionContext struct {
 	ProviderID                  string
 	ScopeMode                   string
@@ -48,8 +49,8 @@ func MapRoleToScopeMode(role string) string {
 
 func formatUUIDArrayLiteral(ids []string) string {
 	var clean []string
-	for _, id := range ids {
-		if t := strings.TrimSpace(id); t != "" {
+	for _, raw := range ids {
+		if t := strings.TrimSpace(raw); id.IsUUID(t) {
 			clean = append(clean, t)
 		}
 	}
@@ -66,8 +67,8 @@ type Store struct {
 	KMS  kms.Provider
 }
 
-// NewStore connects to PostgreSQL 17 and fails closed if the database connection role
-// holds `SUPERUSER` or `BYPASSRLS` privileges.
+// NewStore connects to PostgreSQL 17 and fails closed if either `current_user`,
+// `session_user`, or any inherited role membership holds `SUPERUSER` or `BYPASSRLS`.
 func NewStore(ctx context.Context, appDSN string, kmsProvider kms.Provider) (*Store, error) {
 	if strings.TrimSpace(appDSN) == "" {
 		return nil, errors.New("postgres: appDSN is required")
@@ -84,20 +85,29 @@ func NewStore(ctx context.Context, appDSN string, kmsProvider kms.Provider) (*St
 		return nil, fmt.Errorf("postgres: create pool: %w", err)
 	}
 
-	var roleName string
-	var isSuper, bypassRLS bool
+	var currentUser, sessionUser string
+	var hasPrivilegedEscape bool
 	err = pool.QueryRow(ctx, `
-		SELECT rolname, rolsuper, rolbypassrls
-		  FROM pg_roles
-		 WHERE rolname = current_user
-	`).Scan(&roleName, &isSuper, &bypassRLS)
+		SELECT
+			current_user::TEXT,
+			session_user::TEXT,
+			EXISTS (
+				SELECT 1
+				  FROM pg_roles r
+				 WHERE (r.rolsuper OR r.rolbypassrls)
+				   AND (
+				       pg_has_role(current_user, r.oid, 'USAGE')
+				       OR pg_has_role(session_user, r.oid, 'USAGE')
+				   )
+			)
+	`).Scan(&currentUser, &sessionUser, &hasPrivilegedEscape)
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: verify runtime role privileges: %w", err)
 	}
-	if isSuper || bypassRLS {
+	if hasPrivilegedEscape {
 		pool.Close()
-		return nil, fmt.Errorf("postgres: fail-closed security check — runtime role %q has rolsuper=%v rolbypassrls=%v (must be NOSUPERUSER NOBYPASSRLS)", roleName, isSuper, bypassRLS)
+		return nil, fmt.Errorf("postgres: fail-closed security check — runtime role current_user=%q session_user=%q holds or inherits SUPERUSER or BYPASSRLS (must be NOSUPERUSER NOBYPASSRLS)", currentUser, sessionUser)
 	}
 
 	return &Store{
@@ -128,6 +138,19 @@ func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.
 	if scope == "" {
 		scope = "deny"
 	}
+	providerID := strings.TrimSpace(sess.ProviderID)
+	if providerID != "" && !id.IsUUID(providerID) {
+		providerID = ""
+	}
+	actorID := strings.TrimSpace(sess.ActorPseudonymID)
+	if actorID != "" && !id.IsUUID(actorID) {
+		actorID = id.CanonicalOrV5("actor", actorID)
+	}
+	writeTenantID := strings.TrimSpace(sess.WriteTenantID)
+	if writeTenantID != "" && !id.IsUUID(writeTenantID) {
+		writeTenantID = ""
+	}
+
 	_, err = tx.Exec(ctx, `
 		SELECT
 			set_config('app.current_provider_id', $1, true),
@@ -137,11 +160,11 @@ func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.
 			set_config('app.write_tenant_id', $5, true),
 			set_config('app.requester_visible_work_item_ids', $6, true)
 	`,
-		strings.TrimSpace(sess.ProviderID),
+		providerID,
 		scope,
-		strings.TrimSpace(sess.ActorPseudonymID),
+		actorID,
 		formatUUIDArrayLiteral(sess.AuthorizedTenantIDs),
-		strings.TrimSpace(sess.WriteTenantID),
+		writeTenantID,
 		formatUUIDArrayLiteral(sess.RequesterVisibleWorkItemIDs),
 	)
 	if err != nil {
@@ -157,6 +180,62 @@ func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.
 // =============================================================================
 // Bidirectional Protobuf <-> PostgreSQL Enum & TMF v5 State Mappers
 // =============================================================================
+
+func ToSQLTenantStatus(st v1.TenantStatus) string {
+	switch st {
+	case v1.TenantStatus_TENANT_STATUS_SUSPENDED:
+		return "suspended"
+	case v1.TenantStatus_TENANT_STATUS_OFFBOARDING:
+		return "offboarding"
+	case v1.TenantStatus_TENANT_STATUS_SHREDDED:
+		return "shredded"
+	default:
+		return "active"
+	}
+}
+
+func FromSQLTenantStatus(s string) v1.TenantStatus {
+	switch s {
+	case "suspended":
+		return v1.TenantStatus_TENANT_STATUS_SUSPENDED
+	case "offboarding":
+		return v1.TenantStatus_TENANT_STATUS_OFFBOARDING
+	case "shredded":
+		return v1.TenantStatus_TENANT_STATUS_SHREDDED
+	default:
+		return v1.TenantStatus_TENANT_STATUS_ACTIVE
+	}
+}
+
+func ToSQLBlueprintKind(k v1.BlueprintKind) string {
+	switch k {
+	case v1.BlueprintKind_BLUEPRINT_KIND_RESOURCE_SPEC:
+		return "resource_spec"
+	case v1.BlueprintKind_BLUEPRINT_KIND_WORK_ITEM_EXTENSION:
+		return "work_item_extension"
+	case v1.BlueprintKind_BLUEPRINT_KIND_GRAPH_NODE_CLASS:
+		return "graph_node_class"
+	case v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW:
+		return "runbook_workflow"
+	default:
+		return "catalog_spec"
+	}
+}
+
+func FromSQLBlueprintKind(s string) v1.BlueprintKind {
+	switch s {
+	case "resource_spec":
+		return v1.BlueprintKind_BLUEPRINT_KIND_RESOURCE_SPEC
+	case "work_item_extension":
+		return v1.BlueprintKind_BLUEPRINT_KIND_WORK_ITEM_EXTENSION
+	case "graph_node_class":
+		return v1.BlueprintKind_BLUEPRINT_KIND_GRAPH_NODE_CLASS
+	case "runbook_workflow":
+		return v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW
+	default:
+		return v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC
+	}
+}
 
 func ToSQLAutonomyTier(t v1.AutonomyTier) string {
 	switch t {
@@ -183,6 +262,8 @@ func FromSQLAutonomyTier(s string) v1.AutonomyTier {
 		return v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT
 	case "tier_3_autonomous":
 		return v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS
+	case "disabled":
+		return v1.AutonomyTier_AUTONOMY_TIER_DISABLED
 	default:
 		return v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED
 	}
@@ -270,6 +351,80 @@ func FromSQLSeverity(s string) v1.SeverityLevel {
 	}
 }
 
+func ToSQLAlarmState(st v1.AlarmLifecycleState) string {
+	switch st {
+	case v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED:
+		return "updated"
+	case v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED:
+		return "cleared"
+	default:
+		return "raised"
+	}
+}
+
+func FromSQLAlarmState(s string) v1.AlarmLifecycleState {
+	switch s {
+	case "updated":
+		return v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
+	case "cleared":
+		return v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+	default:
+		return v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED
+	}
+}
+
+func ToSQLAlarmAckState(st v1.AlarmAckState) string {
+	if st == v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED {
+		return "acknowledged"
+	}
+	return "unacknowledged"
+}
+
+func FromSQLAlarmAckState(s string) v1.AlarmAckState {
+	if s == "acknowledged" {
+		return v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED
+	}
+	return v1.AlarmAckState_ALARM_ACK_STATE_UNACKNOWLEDGED
+}
+
+func ToSQLTracePhase(p v1.TracePhase) string {
+	switch p {
+	case v1.TracePhase_TRACE_PHASE_GRAPH_CORRELATE:
+		return "graph_correlate"
+	case v1.TracePhase_TRACE_PHASE_OPA_GATE:
+		return "opa_gate"
+	case v1.TracePhase_TRACE_PHASE_AWAITING_APPROVAL:
+		return "awaiting_approval"
+	case v1.TracePhase_TRACE_PHASE_ACT_MCP:
+		return "act_mcp"
+	case v1.TracePhase_TRACE_PHASE_COMPLETE:
+		return "complete"
+	case v1.TracePhase_TRACE_PHASE_ERROR:
+		return "error"
+	default:
+		return "observe"
+	}
+}
+
+func FromSQLTracePhase(s string) v1.TracePhase {
+	switch s {
+	case "graph_correlate":
+		return v1.TracePhase_TRACE_PHASE_GRAPH_CORRELATE
+	case "opa_gate":
+		return v1.TracePhase_TRACE_PHASE_OPA_GATE
+	case "awaiting_approval":
+		return v1.TracePhase_TRACE_PHASE_AWAITING_APPROVAL
+	case "act_mcp":
+		return v1.TracePhase_TRACE_PHASE_ACT_MCP
+	case "complete":
+		return v1.TracePhase_TRACE_PHASE_COMPLETE
+	case "error":
+		return v1.TracePhase_TRACE_PHASE_ERROR
+	default:
+		return v1.TracePhase_TRACE_PHASE_OBSERVE
+	}
+}
+
 func ToSQLLifecycleState(kind v1.WorkItemKind, state string) string {
 	norm := strings.ToUpper(strings.TrimSpace(state))
 	switch norm {
@@ -299,6 +454,8 @@ func ToSQLLifecycleState(kind v1.WorkItemKind, state string) string {
 		return "rejected"
 	case "FAILED":
 		return "failed"
+	case "ABORTED":
+		return "aborted"
 	case "SCHEDULED":
 		return "scheduled"
 	default:
@@ -330,8 +487,44 @@ func FromSQLLifecycleState(sqlState string) string {
 		return "SCHEDULED"
 	case "failed":
 		return "FAILED"
+	case "aborted":
+		return "ABORTED"
 	default:
 		return strings.ToUpper(sqlState)
+	}
+}
+
+func ToSQLAgentExecStatus(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL":
+		return "awaiting_approval"
+	case "COMPLETED", "COMPLETED_REMEDIATED", "COMPLETED_OBSERVED":
+		return "completed"
+	case "DENIED", "DENIED_BY_POLICY":
+		return "denied"
+	case "FAILED":
+		return "failed"
+	case "CANCELLED", "CANCELED":
+		return "cancelled"
+	default:
+		return "running"
+	}
+}
+
+func FromSQLAgentExecStatus(sqlStatus string) string {
+	switch sqlStatus {
+	case "awaiting_approval":
+		return "AWAITING_HUMAN_APPROVAL"
+	case "completed":
+		return "COMPLETED_REMEDIATED"
+	case "denied":
+		return "DENIED_BY_POLICY"
+	case "failed":
+		return "FAILED"
+	case "cancelled":
+		return "CANCELLED"
+	default:
+		return "RUNNING"
 	}
 }
 

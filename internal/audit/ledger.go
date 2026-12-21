@@ -306,6 +306,16 @@ func writeCanonicalJSON(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
+// FormatChainHMACFrame builds the canonical domain-separated frame signed by
+// OpenBao Transit (`openmsp-audit-root`) over the full 13-field chained `entry_hash`.
+// Because `entry_hash` commits to `(tenant_id, tenant_seq, prev_hash, actor, action,
+// target, spicedb_zed_token, opa_decision_id, trace_id, occurred_epoch_us,
+// jcs_payload_sha256, stored_payload_sha256)`, signing `entry_hash` makes DBA row
+// deletion, tail truncation, sequence rewriting, or reordering cryptographically detectable!
+func FormatChainHMACFrame(entryHash string) []byte {
+	return []byte(LengthPrefixedField("openmsp.audit.entry_hash.v2") + LengthPrefixedField(entryHash))
+}
+
 func ComputeEntryHash(e Entry) string {
 	var b strings.Builder
 	b.WriteString(LengthPrefixedField(e.TenantID))
@@ -321,18 +331,13 @@ func ComputeEntryHash(e Entry) string {
 	b.WriteString(LengthPrefixedField(strconv.FormatInt(e.OccurredEpochUS, 10)))
 	b.WriteString(LengthPrefixedField(e.JCSPayloadSHA256))
 	b.WriteString(LengthPrefixedField(e.StoredPayloadSHA256))
-	b.WriteString(LengthPrefixedField(e.OpenBaoTransitHMAC))
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 
-func (l *Ledger) computeHMAC(tenantID string, seq int64, prevHash, jcsDigest, storedDigest string) string {
+func (l *Ledger) computeHMAC(entryHash string) string {
 	mac := hmac.New(sha256.New, l.hmacSecret)
-	mac.Write([]byte(LengthPrefixedField(tenantID)))
-	mac.Write([]byte(LengthPrefixedField(strconv.FormatInt(seq, 10))))
-	mac.Write([]byte(LengthPrefixedField(prevHash)))
-	mac.Write([]byte(LengthPrefixedField(jcsDigest)))
-	mac.Write([]byte(LengthPrefixedField(storedDigest)))
+	mac.Write(FormatChainHMACFrame(entryHash))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -357,7 +362,6 @@ func (l *Ledger) Append(in AppendInput) (Entry, error) {
 		prevHash = existing[len(existing)-1].EntryHash
 	}
 
-	transitHMAC := l.computeHMAC(in.TenantID, seq, prevHash, jcsSHA, storedSHA)
 	entry := Entry{
 		TenantID:                  in.TenantID,
 		TenantSeq:                 seq,
@@ -371,11 +375,11 @@ func (l *Ledger) Append(in AppendInput) (Entry, error) {
 		JCSPayloadSHA256:          jcsSHA,
 		StoredPayloadSHA256:       storedSHA,
 		TenantKEKForensicEnvelope: string(canonicalBytes),
-		OpenBaoTransitHMAC:        transitHMAC,
 		OccurredEpochUS:           time.Now().UTC().UnixMicro(),
 		PrevHash:                  prevHash,
 	}
 	entry.EntryHash = ComputeEntryHash(entry)
+	entry.OpenBaoTransitHMAC = l.computeHMAC(entry.EntryHash)
 	l.chains[in.TenantID] = append(existing, entry)
 	return entry, nil
 }
@@ -407,16 +411,16 @@ func (l *Ledger) VerifyChain(tenantID string) (intact bool, hmacsOK bool, count 
 		expectedSeq := int64(i + 1)
 		storedSum := sha256.Sum256([]byte(e.TenantKEKForensicEnvelope))
 		expectedStoredSHA := hex.EncodeToString(storedSum[:])
-		expectedHMAC := l.computeHMAC(e.TenantID, e.TenantSeq, e.PrevHash, e.JCSPayloadSHA256, e.StoredPayloadSHA256)
 
 		if e.TenantSeq != expectedSeq || e.PrevHash != expectedPrev || e.StoredPayloadSHA256 != expectedStoredSHA {
 			return false, false, int64(i), e.TenantSeq
 		}
-		if !hmac.Equal([]byte(e.OpenBaoTransitHMAC), []byte(expectedHMAC)) {
+		if ComputeEntryHash(e) != e.EntryHash {
 			return false, false, int64(i), e.TenantSeq
 		}
-		if ComputeEntryHash(e) != e.EntryHash {
-			return false, true, int64(i), e.TenantSeq
+		expectedHMAC := l.computeHMAC(e.EntryHash)
+		if !hmac.Equal([]byte(e.OpenBaoTransitHMAC), []byte(expectedHMAC)) {
+			return true, false, int64(i), e.TenantSeq
 		}
 		expectedPrev = e.EntryHash
 	}

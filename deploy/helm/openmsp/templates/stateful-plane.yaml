@@ -1,6 +1,7 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- if $isProd }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -10,6 +11,17 @@ metadata:
 spec:
   instances: {{ .Values.postgresql.cloudNativePg.coreInstances }}
   imageName: {{ .Values.postgresql.cnpgOperandImage | quote }}
+  enableSuperuserAccess: true
+  superuserSecret:
+    name: {{ printf "%s-cnpg-superuser" $secretName | quote }}
+  inheritedMetadata:
+    labels:
+      app.kubernetes.io/name: postgresql
+      app.kubernetes.io/part-of: openmsp
+  bootstrap:
+    initdb:
+      database: openmsp_core
+      owner: postgres
   postgresql:
     parameters:
       wal_level: "logical"
@@ -39,6 +51,11 @@ spec:
     name: openmsp-pg-core
   instances: 2
   type: rw
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer
+        app.kubernetes.io/part-of: openmsp
   pgbouncer:
     poolMode: transaction
     parameters:
@@ -53,6 +70,17 @@ metadata:
 spec:
   instances: {{ .Values.postgresql.cloudNativePg.platformInstances }}
   imageName: {{ .Values.postgresql.cnpgOperandImage | quote }}
+  enableSuperuserAccess: true
+  superuserSecret:
+    name: {{ printf "%s-cnpg-superuser" $secretName | quote }}
+  inheritedMetadata:
+    labels:
+      app.kubernetes.io/name: postgresql
+      app.kubernetes.io/part-of: openmsp
+  bootstrap:
+    initdb:
+      database: openmsp_core
+      owner: postgres
   postgresql:
     parameters:
       max_connections: "400"
@@ -71,6 +99,11 @@ spec:
     name: openmsp-pg-platform
   instances: 2
   type: rw
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer
+        app.kubernetes.io/part-of: openmsp
   pgbouncer:
     poolMode: transaction
     parameters:
@@ -173,7 +206,44 @@ spec:
 ---
 # NATS JetStream (Physical Commit-LSN Streaming Backbone)
 {{- if .Values.nats.deployInCluster }}
-{{- $natsRoutes := printf "nats://openmsp-nats-0.openmsp-nats.%s.svc.cluster.local:6222,nats://openmsp-nats-1.openmsp-nats.%s.svc.cluster.local:6222,nats://openmsp-nats-2.openmsp-nats.%s.svc.cluster.local:6222" .Release.Namespace .Release.Namespace .Release.Namespace -}}
+{{- if $isProd }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openmsp-nats-config
+  namespace: {{ .Release.Namespace }}
+data:
+  nats.conf: |
+    port: 4222
+    http_port: 8222
+    jetstream {
+      store_dir: "/data/jetstream"
+    }
+    authorization {
+      token: $NATS_AUTH_TOKEN
+    }
+    tls {
+      cert_file: "/var/run/secrets/openmsp-internal-tls/tls.crt"
+      key_file:  "/var/run/secrets/openmsp-internal-tls/tls.key"
+      ca_file:   "/var/run/secrets/openmsp-internal-tls/ca.crt"
+    }
+    cluster {
+      name: "openmsp-js"
+      listen: "0.0.0.0:6222"
+      tls {
+        cert_file: "/var/run/secrets/openmsp-internal-tls/tls.crt"
+        key_file:  "/var/run/secrets/openmsp-internal-tls/tls.key"
+        ca_file:   "/var/run/secrets/openmsp-internal-tls/ca.crt"
+        verify:    true
+      }
+      routes: [
+        "nats-route://openmsp-nats-0.openmsp-nats.{{ .Release.Namespace }}.svc.cluster.local:6222"
+        "nats-route://openmsp-nats-1.openmsp-nats.{{ .Release.Namespace }}.svc.cluster.local:6222"
+        "nats-route://openmsp-nats-2.openmsp-nats.{{ .Release.Namespace }}.svc.cluster.local:6222"
+      ]
+    }
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -217,18 +287,13 @@ spec:
           securityContext:
             {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           {{- if $isProd }}
-          args:
-            - "-js"
-            - "-sd"
-            - "/data/jetstream"
-            - "-m"
-            - "8222"
-            - "--cluster_name"
-            - "openmsp-js"
-            - "--cluster"
-            - "nats://0.0.0.0:6222"
-            - "--routes"
-            - {{ $natsRoutes | quote }}
+          args: ["-c", "/etc/nats/nats.conf"]
+          env:
+            - name: NATS_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: nats-auth-token
           {{- else }}
           args: ["-js", "-sd", "/data/jetstream", "-m", "8222"]
           {{- end }}
@@ -257,9 +322,25 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if $isProd }}
+            - name: nats-config
+              mountPath: /etc/nats
+              readOnly: true
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $isProd }}
+        - name: nats-config
+          configMap:
+            name: openmsp-nats-config
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: jetstream-data
@@ -270,7 +351,7 @@ spec:
             storage: {{ .Values.nats.storageSize }}
 {{- end }}
 ---
-# Active-Standby Neo4j 5.26 Community Projectors (PVC + Auth + Anti-Affinity + Readiness)
+# Active-Standby Neo4j 5.26 Community Projectors (PVC + Auth + Anti-Affinity + Bolt TLS in production-ha)
 apiVersion: v1
 kind: Service
 metadata:
@@ -345,6 +426,22 @@ spec:
               value: {{ .Values.neo4j.memory.heapMax | quote }}
             - name: NEO4J_server_memory_pagecache_size
               value: {{ .Values.neo4j.memory.pagecache | quote }}
+            {{- if $isProd }}
+            - name: NEO4J_server_bolt_tls__level
+              value: "REQUIRED"
+            - name: NEO4J_dbms_ssl_policy_bolt_enabled
+              value: "true"
+            - name: NEO4J_dbms_ssl_policy_bolt_base__directory
+              value: "/var/run/secrets/openmsp-internal-tls"
+            - name: NEO4J_dbms_ssl_policy_bolt_public__certificate
+              value: "tls.crt"
+            - name: NEO4J_dbms_ssl_policy_bolt_private__key
+              value: "tls.key"
+            - name: NEO4J_dbms_ssl_policy_bolt_trusted__dir
+              value: "/var/run/secrets/openmsp-internal-tls"
+            - name: NEO4J_dbms_ssl_policy_bolt_client__auth
+              value: "NONE"
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 7687
@@ -355,6 +452,17 @@ spec:
           volumeMounts:
             - name: neo4j-data
               mountPath: /data
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
+      {{- if $isProd }}
+      volumes:
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: neo4j-data

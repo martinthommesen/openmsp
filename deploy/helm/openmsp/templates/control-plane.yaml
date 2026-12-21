@@ -2,6 +2,7 @@
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $replicas := ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd -}}
 {{- $secretName := include "openmsp.secretName" . -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgCoreHost := include "openmsp.pgCoreHost" . -}}
 {{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) -}}
 apiVersion: apps/v1
@@ -81,7 +82,14 @@ spec:
                   name: {{ $secretName }}
                   key: postgres-wal-password
             - name: OPENMSP_NATS_URL
-              value: {{ coalesce .Values.nats.externalUrl "nats://openmsp-nats:4222" | quote }}
+              value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
+            {{- if $isProd }}
+            - name: OPENMSP_NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: nats-auth-token
+            {{- end }}
             - name: OPENMSP_NEO4J_PROJECTOR_COUNT
               value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | toString | quote }}
             - name: OPENMSP_NEO4J_HEADLESS_SVC
@@ -137,6 +145,8 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: oidc-public-key-pem
+            - name: OPENMSP_INTERNAL_TLS_CA_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
             {{- end }}
             {{- if .Values.secrets.edgeMtlsSecretName }}
             - name: OPENMSP_EDGE_TLS_CERT_FILE
@@ -156,6 +166,11 @@ spec:
             {{- if .Values.secrets.edgeMtlsSecretName }}
             - name: edge-spiffe-tls
               mountPath: /var/run/secrets/openmsp-spiffe
+              readOnly: true
+            {{- end }}
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
               readOnly: true
             {{- end }}
           readinessProbe:
@@ -179,6 +194,11 @@ spec:
         - name: edge-spiffe-tls
           secret:
             secretName: {{ .Values.secrets.edgeMtlsSecretName | quote }}
+        {{- end }}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
         {{- end }}
 ---
 apiVersion: v1

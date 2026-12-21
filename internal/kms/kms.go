@@ -31,10 +31,61 @@ func TenantKEKName(tenantID string) string {
 	return "tenant-kek-" + strings.TrimSpace(tenantID)
 }
 
+// SealWithSubjectDEK encrypts per-subject personal data (e.g. `encrypted_profile_jwe`)
+// directly under the 32-byte Subject DEK with domain-separated AAD, so GDPR Art. 17
+// `EraseSubjectPersonalData` (wiping `wrapped_dek_ciphertext` + evicting the Subject DEK)
+// permanently shreds the subject's profile without touching the Tenant KEK.
+func SealWithSubjectDEK(dek, plaintext, aad []byte) (string, error) {
+	if len(dek) != 32 {
+		return "", fmt.Errorf("kms: invalid subject DEK length %d (expected 32)", len(dek))
+	}
+	block, err := aes.NewCipher(dek)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plaintext, aad)
+	return "subdek:v1:" + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// OpenWithSubjectDEK decrypts an envelope produced by `SealWithSubjectDEK`.
+func OpenWithSubjectDEK(dek []byte, ciphertext string, aad []byte) ([]byte, error) {
+	if len(dek) != 32 {
+		return nil, fmt.Errorf("kms: invalid subject DEK length %d (expected 32)", len(dek))
+	}
+	if !strings.HasPrefix(ciphertext, "subdek:v1:") {
+		return nil, errors.New("kms: malformed subject DEK envelope prefix")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(ciphertext, "subdek:v1:"))
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(dek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return nil, errors.New("kms: truncated subject DEK ciphertext")
+	}
+	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	return gcm.Open(nil, nonce, ct, aad)
+}
+
 // Provider abstracts OpenBao Transit (`/v1/transit`) and the fast in-memory
 // `LocalProvider` used for `<2s` unit tests and bare single-binary dev.
 type Provider interface {
-	// EnsureBootstrapKeys idempotently mounts `/v1/transit` (if needed) and creates
+	// EnsureBootstrapKeys idempotently ensures `/v1/transit` and creates
 	// the `openmsp-audit-root` HMAC/AES256 key.
 	EnsureBootstrapKeys(ctx context.Context) error
 
@@ -49,6 +100,7 @@ type Provider interface {
 	VerifyAuditFrame(ctx context.Context, frame []byte, signature string) (bool, error)
 
 	// SealTenantEnvelope encrypts plaintext bytes under `tenant-kek-<tenantID>` bound to `aad`.
+	// Never auto-creates a missing or shredded tenant KEK.
 	SealTenantEnvelope(ctx context.Context, tenantID string, plaintext, aad []byte) (string, error)
 
 	// OpenTenantEnvelope decrypts a ciphertext envelope under `tenant-kek-<tenantID>` bound to `aad`.
@@ -78,10 +130,11 @@ type cachedDEK struct {
 }
 
 type dekCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	maxSize int
-	entries map[string]cachedDEK // "tenantID|subjectPseudonymID" -> entry
+	mu       sync.Mutex
+	ttl      time.Duration
+	maxSize  int
+	evictGen uint64
+	entries  map[string]cachedDEK // "tenantID|subjectPseudonymID" -> entry
 }
 
 func newDEKCache(ttl time.Duration, maxSize int) *dekCache {
@@ -92,9 +145,10 @@ func newDEKCache(ttl time.Duration, maxSize int) *dekCache {
 		maxSize = 4096
 	}
 	return &dekCache{
-		ttl:     ttl,
-		maxSize: maxSize,
-		entries: make(map[string]cachedDEK),
+		ttl:      ttl,
+		maxSize:  maxSize,
+		evictGen: 1,
+		entries:  make(map[string]cachedDEK),
 	}
 }
 
@@ -102,27 +156,39 @@ func dekCacheKey(tenantID, subjectID string) string {
 	return tenantID + "|" + subjectID
 }
 
-func (c *dekCache) get(tenantID, subjectID, wrapped string, now time.Time) ([]byte, bool) {
+func (c *dekCache) getOrGen(tenantID, subjectID, wrapped string, now time.Time) ([]byte, bool, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	gen := c.evictGen
 	k := dekCacheKey(tenantID, subjectID)
 	e, ok := c.entries[k]
 	if !ok {
-		return nil, false
+		return nil, false, gen
 	}
 	if now.After(e.expiresAt) || e.wrapped != wrapped {
 		zeroBytes(e.key)
 		delete(c.entries, k)
-		return nil, false
+		return nil, false, gen
 	}
 	out := make([]byte, len(e.key))
 	copy(out, e.key)
-	return out, true
+	return out, true, gen
 }
 
-func (c *dekCache) put(tenantID, subjectID, wrapped string, key []byte, now time.Time) {
+func (c *dekCache) currentGen() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.evictGen
+}
+
+// putIfGen inserts the unwrapped DEK into the 30s RAM cache ONLY if no subject or
+// tenant eviction occurred while the caller was unwrapping over the network!
+func (c *dekCache) putIfGen(tenantID, subjectID, wrapped string, key []byte, now time.Time, expectedGen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.evictGen != expectedGen {
+		return
+	}
 	if len(c.entries) >= c.maxSize {
 		for k, e := range c.entries {
 			if now.After(e.expiresAt) {
@@ -154,6 +220,7 @@ func (c *dekCache) put(tenantID, subjectID, wrapped string, key []byte, now time
 func (c *dekCache) evictSubject(tenantID, subjectID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictGen++
 	k := dekCacheKey(tenantID, subjectID)
 	if old, ok := c.entries[k]; ok {
 		zeroBytes(old.key)
@@ -164,6 +231,7 @@ func (c *dekCache) evictSubject(tenantID, subjectID string) {
 func (c *dekCache) evictTenant(tenantID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictGen++
 	prefix := tenantID + "|"
 	for k, e := range c.entries {
 		if strings.HasPrefix(k, prefix) {
@@ -247,6 +315,9 @@ func (p *LocalProvider) getOrCreateTenantKEK(tenantID string) ([]byte, error) {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.shredded[tenantID] {
+		return nil, ErrKeyShredded
+	}
 	return append([]byte(nil), p.tenantKEKs[tenantID]...), nil
 }
 
@@ -322,6 +393,7 @@ func (p *LocalProvider) OpenTenantEnvelope(_ context.Context, tenantID string, c
 }
 
 func (p *LocalProvider) GenerateSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID string) (string, []byte, error) {
+	gen := p.cache.currentGen()
 	dek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
 		return "", nil, err
@@ -330,7 +402,7 @@ func (p *LocalProvider) GenerateSubjectDEK(ctx context.Context, tenantID, subjec
 	if err != nil {
 		return "", nil, err
 	}
-	p.cache.put(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC())
+	p.cache.putIfGen(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC(), gen)
 	return wrapped, dek, nil
 }
 
@@ -343,14 +415,15 @@ func (p *LocalProvider) UnwrapSubjectDEK(ctx context.Context, tenantID, subjectP
 		return nil, ErrKeyShredded
 	}
 	now := time.Now().UTC()
-	if cached, ok := p.cache.get(tenantID, subjectPseudonymID, wrappedCiphertext, now); ok {
+	cached, ok, gen := p.cache.getOrGen(tenantID, subjectPseudonymID, wrappedCiphertext, now)
+	if ok {
 		return cached, nil
 	}
 	dek, err := p.OpenTenantEnvelope(ctx, tenantID, wrappedCiphertext, subjectDEKAAD(tenantID, subjectPseudonymID))
 	if err != nil {
 		return nil, fmt.Errorf("unwrap subject DEK: %w", err)
 	}
-	p.cache.put(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now)
+	p.cache.putIfGen(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now, gen)
 	return dek, nil
 }
 

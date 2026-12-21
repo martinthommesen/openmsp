@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 const DefaultEdgeTokenMaxAge = 15 * time.Minute
@@ -149,12 +151,8 @@ func (a *CapabilityAuthority) Mint(claims CapabilityClaims) (string, error) {
 	if claims.TenantID == "" || claims.MCPToolName == "" || claims.ApprovedInputSHA256 == "" {
 		return "", errors.New("tenant_id, mcp_tool_name, and approved_input_sha256 are required")
 	}
-	if claims.JTI == "" {
-		id, err := RandomHexID(16)
-		if err != nil {
-			return "", err
-		}
-		claims.JTI = id
+	if claims.JTI == "" || !id.IsUUID(claims.JTI) {
+		claims.JTI = id.NewV7()
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
@@ -167,9 +165,10 @@ func (a *CapabilityAuthority) Mint(claims CapabilityClaims) (string, error) {
 	return b64 + "." + sig, nil
 }
 
-// VerifyAndConsumeSingleUse enforces signature, expiry, tool/input binding, and
-// atomic single-use JTI consumption to defeat capability replay attacks.
-func (a *CapabilityAuthority) VerifyAndConsumeSingleUse(token, tenantID, mcpTool, inputSHA256 string, now time.Time) (CapabilityClaims, error) {
+// VerifySignatureAndClaims validates the HMAC-SHA256 signature, scope, payload JCS SHA-256,
+// and expiry of a capability token without mutating the in-memory JTI cache (used when
+// multi-replica single-use consumption is enforced atomically in PostgreSQL `consumed_capability_tokens`).
+func (a *CapabilityAuthority) VerifySignatureAndClaims(token, tenantID, mcpTool, inputSHA256 string, now time.Time) (CapabilityClaims, error) {
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) != 2 {
 		return CapabilityClaims{}, errors.New("malformed capability token")
@@ -191,11 +190,20 @@ func (a *CapabilityAuthority) VerifyAndConsumeSingleUse(token, tenantID, mcpTool
 	if claims.JTI == "" || claims.TenantID != tenantID || claims.MCPToolName != mcpTool || claims.ApprovedInputSHA256 != inputSHA256 {
 		return CapabilityClaims{}, errors.New("capability token scope or payload digest mismatch")
 	}
-	nowUnix := now.UTC().Unix()
-	if nowUnix > claims.ExpiresAtUnix {
+	if now.UTC().Unix() > claims.ExpiresAtUnix {
 		return CapabilityClaims{}, errors.New("capability token expired")
 	}
+	return claims, nil
+}
 
+// VerifyAndConsumeSingleUse enforces signature, expiry, tool/input binding, and
+// atomic single-use JTI consumption to defeat capability replay attacks in memory mode.
+func (a *CapabilityAuthority) VerifyAndConsumeSingleUse(token, tenantID, mcpTool, inputSHA256 string, now time.Time) (CapabilityClaims, error) {
+	claims, err := a.VerifySignatureAndClaims(token, tenantID, mcpTool, inputSHA256, now)
+	if err != nil {
+		return CapabilityClaims{}, err
+	}
+	nowUnix := now.UTC().Unix()
 	key := lpField(tenantID) + lpField(claims.JTI)
 	a.mu.Lock()
 	defer a.mu.Unlock()

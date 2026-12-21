@@ -191,7 +191,16 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
           { signal },
         ),
     )
-    const execId = createdExec.execution?.id ?? "agt-unknown"
+    const execId = createdExec.execution?.id
+    if (!execId) {
+      return yield* Effect.fail(
+        new RpcCallError({
+          procedure: "IntelligenceService.CreateAgentExecution",
+          code: 13,
+          message: "control plane returned empty agent_execution_id",
+        }),
+      )
+    }
     let latestStep = 0n
 
     const postExecFlow = Effect.gen(function* () {

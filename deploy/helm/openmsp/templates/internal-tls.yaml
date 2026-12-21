@@ -1,0 +1,81 @@
+{{- include "openmsp.validateProfile" . -}}
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- if and $isProd .Values.internalTls.certManager.enabled (not .Values.secrets.internalTlsSecretName) }}
+{{- $ns := .Release.Namespace -}}
+# =============================================================================
+# Namespace-Scoped Internal East-West PKI (`Hardening-Q5`)
+# Provisions a dedicated root CA + leaf X.509 bundle (`ca.crt`, `tls.crt`, `tls.key`)
+# for OpenBao (`:8200/:8201`), SpiceDB (`:50051`), NATS (`:4222/:6222`), and Neo4j (`:7687`).
+# =============================================================================
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: openmsp-internal-selfsigned
+  namespace: {{ $ns }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openmsp-internal-root-ca
+  namespace: {{ $ns }}
+spec:
+  isCA: true
+  commonName: openmsp-internal-root-ca
+  secretName: openmsp-internal-root-ca-secret
+  duration: "87600h"
+  renewBefore: "720h"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: openmsp-internal-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: openmsp-internal-ca-issuer
+  namespace: {{ $ns }}
+spec:
+  ca:
+    secretName: openmsp-internal-root-ca-secret
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openmsp-internal-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: {{ include "openmsp.internalTlsSecretName" . | quote }}
+  duration: {{ .Values.internalTls.certManager.duration | quote }}
+  renewBefore: {{ .Values.internalTls.certManager.renewBefore | quote }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  dnsNames:
+    - localhost
+    - openmsp-openbao
+    - {{ printf "openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
+    - {{ printf "*.openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-spicedb
+    - {{ printf "openmsp-spicedb.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-nats
+    - {{ printf "openmsp-nats.%s.svc.cluster.local" $ns | quote }}
+    - {{ printf "*.openmsp-nats.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-neo4j-projector
+    - "*.openmsp-neo4j-projector"
+    - {{ printf "openmsp-neo4j-projector.%s.svc.cluster.local" $ns | quote }}
+    - {{ printf "*.openmsp-neo4j-projector.%s.svc.cluster.local" $ns | quote }}
+  issuerRef:
+    name: openmsp-internal-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}

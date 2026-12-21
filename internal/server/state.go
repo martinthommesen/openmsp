@@ -66,7 +66,8 @@ func (c CallerPrincipal) CanApproveMSPQuorum(sharedInfraEscalation bool) bool {
 type Permission int
 
 const (
-	PermReadOperational Permission = iota + 1
+	PermReadPortal Permission = iota + 1
+	PermReadOperational
 	PermCreateTicketOrOrder
 	PermManageWorkItemOps
 	PermManageTenantAdmin
@@ -266,6 +267,7 @@ type State struct {
 	zedCounter     atomic.Uint64
 	idCounter      atomic.Uint64
 	latestZedToken atomic.Value // string
+	providerIDs    atomic.Pointer[[2]string]
 
 	emailPepper  []byte
 	KMS          kms.Provider
@@ -318,9 +320,24 @@ type State struct {
 	blastCharges      map[string][]blastChargeRecord // tenantID -> 1h sliding charges
 	provenanceLog     map[string][]*v1.AssertionProvenanceRecord
 
-	deltaLog       []*v1.EntityDelta
-	minRetainedSeq uint64
-	deltaWaitCh    chan struct{}
+	deltaLog                      []*v1.EntityDelta
+	minRetainedSeq                uint64
+	relayedLog                    []relayedRingItem
+	minRelayedSeq                 uint64
+	deltaWaitCh                   chan struct{}
+	forceConsistentAuthzUntilNano atomic.Int64
+}
+
+type relayedRingItem struct {
+	Seq   uint64
+	Event streaming.RelayedWALEvent
+}
+
+func firstNonEmptyString(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
 }
 
 func NewState(ctx context.Context) (*State, error) {
@@ -432,10 +449,11 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	var kmsProvider kms.Provider
 	if drvCfg.KMS == drivers.KMSOpenBao {
 		kmsProvider, err = kms.NewOpenBaoTransitProvider(kms.OpenBaoConfig{
-			Addr:         drvCfg.OpenBaoAddr,
-			Token:        drvCfg.OpenBaoToken,
-			Namespace:    drvCfg.OpenBaoNamespace,
-			TransitMount: drvCfg.OpenBaoTransitMount,
+			Addr:          drvCfg.OpenBaoAddr,
+			Token:         drvCfg.OpenBaoToken,
+			Namespace:     drvCfg.OpenBaoNamespace,
+			TransitMount:  drvCfg.OpenBaoTransitMount,
+			TLSCACertFile: drvCfg.InternalTLSCACertFile,
 		})
 		if err != nil {
 			return nil, err
@@ -450,7 +468,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 			Endpoint:      drvCfg.SpiceDBAddr,
 			PresharedKey:  drvCfg.SpiceDBPresharedKey,
 			Insecure:      drvCfg.SpiceDBInsecure,
-			TLSCACertFile: drvCfg.SpiceDBTLSCACertFile,
+			TLSCACertFile: firstNonEmptyString(drvCfg.SpiceDBTLSCACertFile, drvCfg.InternalTLSCACertFile),
 		})
 		if err != nil {
 			return nil, err
@@ -470,7 +488,17 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 
 	var streamBus *streaming.NATSStreamBus
 	if drvCfg.Stream == drivers.StreamNATS {
-		streamBus, err = streaming.ConnectNATSStreamBus(ctx, drvCfg.NATSURL, drvCfg.NATSToken, drvCfg.NATSCredsFile)
+		natsReplicas := 1
+		if isProd {
+			natsReplicas = 3
+		}
+		streamBus, err = streaming.ConnectNATSStreamBusWithOptions(ctx, streaming.NATSBusConfig{
+			URL:           drvCfg.NATSURL,
+			Token:         drvCfg.NATSToken,
+			CredsFile:     drvCfg.NATSCredsFile,
+			TLSCACertFile: drvCfg.InternalTLSCACertFile,
+			Replicas:      natsReplicas,
+		})
 		if err != nil {
 			if pgStore != nil {
 				pgStore.Close()
@@ -503,7 +531,14 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		if streamBus != nil {
 			wmFn = streamBus.GraphAssertionWatermark
 		}
-		neo4jRouter, err = graph.NewNeo4jRouter(drvCfg.Neo4jBoltURIs, drvCfg.Neo4jUsername, drvCfg.Neo4jPassword, drvCfg.Neo4jMaxReplicationLag, wmFn)
+		neo4jRouter, err = graph.NewNeo4jRouterWithTLS(
+			drvCfg.Neo4jBoltURIs,
+			drvCfg.Neo4jUsername,
+			drvCfg.Neo4jPassword,
+			drvCfg.InternalTLSCACertFile,
+			drvCfg.Neo4jMaxReplicationLag,
+			wmFn,
+		)
 		if err != nil {
 			if streamBus != nil {
 				streamBus.Close()
@@ -575,7 +610,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	if pgStore != nil {
 		if err := s.hydrateFromPostgres(ctx); err != nil {
 			s.Close(ctx)
-			return nil, fmt.Errorf("hydrate control-plane state from PostgreSQL: %w", err)
+			return nil, fmt.Errorf("hydrate control-plane bootstrap metadata from PostgreSQL: %w", err)
 		}
 	} else {
 		s.seedReferenceEnvironment()
@@ -603,6 +638,9 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	return s, nil
 }
 
+// hydrateFromPostgres loads ONLY immutable bootstrap identity (`store_epoch_id` & `provider`).
+// Mutable domain tables (`tenants`, `work_items`, `alarms`, `approvals`, `connectors`, `edge_tasks`, etc.)
+// are NEVER cached in local pod RAM when `PGStore != nil`, guaranteeing 100% stateless multi-replica parity!
 func (s *State) hydrateFromPostgres(ctx context.Context) error {
 	if epoch, err := s.PGStore.GetStoreEpochID(ctx); err == nil && epoch != "" {
 		s.storeEpochID = epoch
@@ -612,45 +650,39 @@ func (s *State) hydrateFromPostgres(ctx context.Context) error {
 		return err
 	}
 	s.provider = prov
+	s.setProviderIDs(prov)
 	if prov.RootInfraTenantId != "" {
 		s.Graph = graph.NewEngine(prov.RootInfraTenantId)
-	}
-
-	sysSess := postgres.SessionContext{
-		ScopeMode:  "platform_admin",
-		ProviderID: prov.Id,
-	}
-	tenants, err := s.PGStore.ListTenants(ctx, sysSess)
-	if err != nil {
-		return err
-	}
-	var allTenantIDs []string
-	for _, t := range tenants {
-		s.tenants[t.Id] = t
-		allTenantIDs = append(allTenantIDs, t.Id)
-	}
-	sysSess.AuthorizedTenantIDs = allTenantIDs
-
-	if teams, err := s.PGStore.ListTeams(ctx, sysSess); err == nil {
-		for _, tm := range teams {
-			s.teams[tm.TenantId] = append(s.teams[tm.TenantId], tm)
-		}
-	}
-	if bps, err := s.PGStore.ListBlueprints(ctx, sysSess); err == nil {
-		for _, bp := range bps {
-			s.blueprints[bp.Id] = bp
-		}
-	}
-	if wis, err := s.PGStore.ListWorkItems(ctx, sysSess); err == nil {
-		for _, wi := range wis {
-			s.workItems[wi.Id] = wi
-		}
 	}
 	return nil
 }
 
-// StartBackgroundLoops launches the single-active NATS KV leader WALRelay and per-ordinal
-// Neo4jProjector workers when external streaming/graph drivers are enabled.
+func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
+	for {
+		cur := s.jetstreamSeq.Load()
+		if seq <= cur || s.jetstreamSeq.CompareAndSwap(cur, seq) {
+			break
+		}
+	}
+	if ev.EntityType == "scope_tombstone" || strings.HasSuffix(ev.NATSSubject, ".control") || strings.HasSuffix(ev.NATSSubject, ".approvals") {
+		s.forceConsistentAuthzUntilNano.Store(time.Now().Add(6 * time.Second).UnixNano())
+	}
+	s.mu.Lock()
+	s.relayedLog = append(s.relayedLog, relayedRingItem{Seq: seq, Event: ev})
+	if len(s.relayedLog) > MaxDeltaRingSize {
+		drop := len(s.relayedLog) - MaxDeltaRingSize
+		s.relayedLog = append([]relayedRingItem(nil), s.relayedLog[drop:]...)
+		s.minRelayedSeq = s.relayedLog[0].Seq
+	} else if s.minRelayedSeq == 0 {
+		s.minRelayedSeq = seq
+	}
+	close(s.deltaWaitCh)
+	s.deltaWaitCh = make(chan struct{})
+	s.mu.Unlock()
+}
+
+// StartBackgroundLoops launches the single-active NATS KV leader WALRelay, per-ordinal
+// Neo4jProjector workers, and a single pod-level JetStream sync fan-out consumer (`Hardening-Q2`).
 func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) func() {
 	if logger == nil {
 		logger = slog.Default()
@@ -674,6 +706,27 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 			defer wg.Done()
 			if err := p.Run(loopCtx); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Warn("neo4j_projector loop stopped", "projector", p.LeaseKey(), "error", err)
+			}
+		}()
+	}
+	if s.StreamBus != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for loopCtx.Err() == nil {
+				startSeq := s.jetstreamSeq.Load()
+				err := s.StreamBus.RunPodSyncFanout(loopCtx, startSeq, func(seq uint64, ev streaming.RelayedWALEvent) {
+					s.ingestRelayedWALEvent(seq, ev)
+				})
+				if loopCtx.Err() != nil || errors.Is(err, context.Canceled) {
+					return
+				}
+				logger.Warn("pod_sync_fanout loop restarting", "error", err)
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
 			}
 		}()
 	}
@@ -703,8 +756,8 @@ func (s *State) Close(ctx context.Context) {
 }
 
 func (s *State) RecordZedToken(tok string) {
-	if strings.TrimSpace(tok) != "" {
-		s.latestZedToken.Store(strings.TrimSpace(tok))
+	if trimmed := strings.TrimSpace(tok); trimmed != "" {
+		s.latestZedToken.Store(trimmed)
 	}
 }
 
@@ -712,10 +765,24 @@ func (s *State) CurrentZedToken() string {
 	if v, ok := s.latestZedToken.Load().(string); ok && v != "" {
 		return v
 	}
+	if s.Authz != nil && s.Drivers.Authz == drivers.AuthzSpiceDB {
+		if tok := strings.TrimSpace(s.Authz.LatestZedToken()); tok != "" {
+			return tok
+		}
+		return ""
+	}
 	return fmt.Sprintf("zed-%d", s.zedCounter.Load())
 }
 
-// AuthenticateHeader verifies a signed `Authorization: Bearer <jwt>` header.
+func ExtractMinZedToken(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	return strings.TrimSpace(h.Get("X-OpenMSP-Min-Zed-Token"))
+}
+
+// AuthenticateHeader verifies a signed `Authorization: Bearer <jwt>` header and
+// canonicalizes the subject identifier to a deterministic UUID.
 // Raw `X-OpenMSP-Actor-*` headers are NEVER trusted, and missing credentials
 // fail closed with `CodeUnauthenticated`.
 func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
@@ -724,9 +791,9 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 		return CallerPrincipal{}, connect.NewError(connect.CodeUnauthenticated, err)
 	}
 	return CallerPrincipal{
-		SubjectID:     claims.Subject,
+		SubjectID:     id.CanonicalOrV5("actor", claims.Subject),
 		Role:          claims.Role,
-		BoundTenantID: claims.BoundTenantID,
+		BoundTenantID: strings.TrimSpace(claims.BoundTenantID),
 	}, nil
 }
 
@@ -735,8 +802,42 @@ func (s *State) nextID(_ string) string {
 	return id.NewV7()
 }
 
-// ResolveTenantIDLocked resolves either a canonical tenant UUID or a tenant slug
-// (e.g. "fjordbank-asa") to the canonical tenant UUID if present.
+func (s *State) setProviderIDs(prov *v1.Provider) {
+	if prov == nil {
+		return
+	}
+	pair := [2]string{prov.Id, prov.RootInfraTenantId}
+	s.providerIDs.Store(&pair)
+}
+
+func (s *State) ProviderMetadata(ctx context.Context) (*v1.Provider, error) {
+	if s.PGStore != nil {
+		prov, err := s.PGStore.GetRootProvider(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.provider = prov
+		s.mu.Unlock()
+		s.setProviderIDs(prov)
+		return proto.Clone(prov).(*v1.Provider), nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.provider == nil {
+		return nil, errors.New("provider not initialized")
+	}
+	return proto.Clone(s.provider).(*v1.Provider), nil
+}
+
+func (s *State) ProviderIDs() (providerID, rootInfraTenantID string) {
+	if pair := s.providerIDs.Load(); pair != nil && pair[0] != "" {
+		return pair[0], pair[1]
+	}
+	return id.DemoProviderNordicCloudID, id.DemoTenantSharedInfraID
+}
+
+// ResolveTenantIDLocked resolves either a canonical tenant UUID or a tenant slug in memory mode.
 func (s *State) ResolveTenantIDLocked(idOrSlug string) string {
 	trimmed := strings.TrimSpace(idOrSlug)
 	if trimmed == "" {
@@ -753,8 +854,46 @@ func (s *State) ResolveTenantIDLocked(idOrSlug string) string {
 	return trimmed
 }
 
-// ResolveTeamIDLocked resolves a team UUID or slug within a tenant to a valid
-// tenant-owned Team UUID, or "" if no matching team exists in that tenant.
+// LookupTenantInternal resolves a tenant record by UUID or slug from PostgreSQL (or memory mode)
+// strictly for internal existence/shredded/governance checks BEFORE authorization returns data to callers.
+func (s *State) LookupTenantInternal(ctx context.Context, idOrSlug string) (*v1.Tenant, bool, error) {
+	trimmed := strings.TrimSpace(idOrSlug)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		t, err := s.PGStore.GetTenantByIDOrSlug(ctx, postgres.SessionContext{
+			ScopeMode:  "system_projector",
+			ProviderID: provID,
+		}, trimmed)
+		if err != nil {
+			return nil, false, nil
+		}
+		return t, true, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tid := s.ResolveTenantIDLocked(trimmed)
+	t, ok := s.tenants[tid]
+	if !ok {
+		return nil, false, nil
+	}
+	return proto.Clone(t).(*v1.Tenant), true, nil
+}
+
+func (s *State) ResolveTenantIDContext(ctx context.Context, idOrSlug string) string {
+	trimmed := strings.TrimSpace(idOrSlug)
+	if trimmed == "" {
+		return ""
+	}
+	if t, ok, _ := s.LookupTenantInternal(ctx, trimmed); ok && t != nil {
+		return t.Id
+	}
+	return trimmed
+}
+
+// ResolveTeamIDLocked resolves a team UUID or slug within a tenant in memory mode.
 func (s *State) ResolveTeamIDLocked(tenantID, teamIDOrSlug string) string {
 	trimmed := strings.TrimSpace(teamIDOrSlug)
 	if trimmed == "" {
@@ -769,11 +908,34 @@ func (s *State) ResolveTeamIDLocked(tenantID, teamIDOrSlug string) string {
 	return ""
 }
 
+func (s *State) ResolveTeamIDContext(ctx context.Context, sess postgres.SessionContext, tenantID, teamIDOrSlug string) string {
+	trimmed := strings.TrimSpace(teamIDOrSlug)
+	if trimmed == "" {
+		return ""
+	}
+	if s.PGStore != nil {
+		teams, err := s.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
+		if err != nil {
+			return ""
+		}
+		slugCandidate := strings.TrimPrefix(trimmed, "team-")
+		for _, tm := range teams {
+			if tm.Id == trimmed || strings.EqualFold(tm.Slug, trimmed) || strings.EqualFold(tm.Slug, slugCandidate) {
+				return tm.Id
+			}
+		}
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ResolveTeamIDLocked(tenantID, trimmed)
+}
+
 func (s *State) nextConsistency() *v1.ConsistencyMetadata {
 	zed := s.zedCounter.Add(1)
-	zedTok := fmt.Sprintf("zed-%d", zed)
-	if v, ok := s.latestZedToken.Load().(string); ok && v != "" {
-		zedTok = v
+	zedTok := s.CurrentZedToken()
+	if zedTok == "" && s.Drivers.Authz != drivers.AuthzSpiceDB {
+		zedTok = fmt.Sprintf("zed-%d", zed)
 	}
 	seq := s.jetstreamSeq.Load()
 	return &v1.ConsistencyMetadata{
@@ -793,36 +955,17 @@ func (s *State) currentConsistency() *v1.ConsistencyMetadata {
 	}
 }
 
-func roleToPostgresScope(role string) string {
-	switch role {
-	case "msp_lead":
-		return "platform_admin"
-	case "msp_operator":
-		return "triage_operator"
-	case "client_admin", "client_it_staff":
-		return "client_it"
-	case "client_approver":
-		return "client_approver"
-	case "client_requester":
-		return "client_requester"
-	case "compliance_auditor":
-		return "compliance_auditor"
-	case "agent_worker":
-		return "agent_principal"
-	default:
-		return "client_requester"
-	}
-}
-
 func sessionFromAuthMap(caller CallerPrincipal, authTenants map[string]bool, providerID, writeTenantID string) postgres.SessionContext {
-	scope := roleToPostgresScope(caller.Role)
+	scope := postgres.MapRoleToScopeMode(caller.Role)
 	authList := make([]string, 0, len(authTenants)+1)
+	seen := make(map[string]bool, len(authTenants)+1)
 	for tid, ok := range authTenants {
-		if ok {
+		if ok && tid != "" && !seen[tid] {
+			seen[tid] = true
 			authList = append(authList, tid)
 		}
 	}
-	if scope == "compliance_auditor" && writeTenantID != "" {
+	if scope == "compliance_auditor" && writeTenantID != "" && !seen[writeTenantID] {
 		authList = append(authList, writeTenantID)
 	}
 	sort.Strings(authList)
@@ -848,8 +991,10 @@ func (s *State) SessionForCallerLocked(caller CallerPrincipal, writeTenantID str
 
 func permToSpicePermission(perm Permission, caller CallerPrincipal) string {
 	switch perm {
-	case PermReadOperational, PermCreateTicketOrOrder:
+	case PermReadPortal, PermCreateTicketOrOrder:
 		return "access_client_portal"
+	case PermReadOperational:
+		return "read_operational"
 	case PermManageWorkItemOps:
 		return "triage_operations"
 	case PermManageTenantAdmin:
@@ -866,43 +1011,90 @@ func permToSpicePermission(perm Permission, caller CallerPrincipal) string {
 	}
 }
 
-// CheckPermissionContext verifies JWT tenant binding AND evaluates real SpiceDB Zanzibar
-// (`at_least_as_fresh(zed_token)` on reads, `fully_consistent` on mutations) when enabled.
-func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincipal, tenantID string, perm Permission, fullyConsistent bool) error {
-	s.mu.RLock()
-	err := s.CheckPermissionLocked(caller, tenantID, perm)
-	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
-	zedTok := ""
-	if v, ok := s.latestZedToken.Load().(string); ok {
-		zedTok = v
+func callerSubjectType(caller CallerPrincipal) string {
+	if caller.Role == "agent_worker" {
+		return authz.TypeAgentPrincipal
 	}
-	s.mu.RUnlock()
+	return authz.TypeUser
+}
 
-	if !useSpice {
-		return err
-	}
-	if tenantID == "" {
+// CheckPermissionContext verifies JWT tenant binding, rejects shredded/nonexistent tenants,
+// and evaluates real SpiceDB Zanzibar (`at_least_as_fresh(zed_token)` on reads, `fully_consistent`
+// on mutations) when `AuthzSpiceDB` is enabled — completely stateless across pods (`Hardening-Q1`/`Q6`).
+func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincipal, tenantID string, perm Permission, fullyConsistent bool, minZedTokens ...string) error {
+	if strings.TrimSpace(tenantID) == "" {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
 	}
+	// Hardening-Q6 role fence before external roundtrips:
+	switch perm {
+	case PermReadOperational:
+		if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot access operational telemetry, topology, alarms, or delta streams", caller.Role))
+		}
+	case PermManageWorkItemOps:
+		if caller.Role == "client_requester" || caller.Role == "client_approver" || caller.Role == "compliance_auditor" {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot execute operator state transitions, topology assertions, or alarm mutations", caller.Role))
+		}
+	case PermManageTenantAdmin, PermManageConnectors:
+		if !caller.IsMSP() && caller.Role != "client_admin" {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not authorized for tenant administration", caller.Role))
+		}
+	case PermAgentExecution:
+		if caller.Role != "agent_worker" && !caller.IsMSP() {
+			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot drive agent execution workflows", caller.Role))
+		}
+	case PermReadPortal, PermCreateTicketOrOrder:
+		if caller.Role == "compliance_auditor" {
+			return connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor is restricted to AuditService metadata verification"))
+		}
+	}
+
 	if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tenantID {
 		return connect.NewError(connect.CodePermissionDenied, errors.New("JWT tenant binding mismatch"))
 	}
-	subjType := authz.TypeUser
-	if caller.Role == "agent_worker" {
-		subjType = authz.TypeAgentPrincipal
+
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
+	if !useSpice && s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.CheckPermissionLocked(caller, tenantID, perm)
+	}
+
+	t, exists, _ := s.LookupTenantInternal(ctx, tenantID)
+	if !exists || t == nil {
+		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
+	}
+	if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
+		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("tenant %q has been cryptographically shredded", tenantID))
+	}
+
+	if !useSpice {
+		return nil
+	}
+
+	minZed := ""
+	for _, mz := range minZedTokens {
+		if strings.TrimSpace(mz) != "" {
+			minZed = strings.TrimSpace(mz)
+			break
+		}
+	}
+	if minZed == "" {
+		minZed = s.CurrentZedToken()
 	}
 	mode := authz.ConsistencyAtLeastAsFresh
-	if fullyConsistent || zedTok == "" {
+	if fullyConsistent || minZed == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
 		mode = authz.ConsistencyFullyConsistent
 	}
+	spicePerm := permToSpicePermission(perm, caller)
 	allowed, checkedZed, cErr := s.Authz.CheckPermission(ctx, authz.CheckRequest{
 		ResourceType: authz.TypeTenantOrg,
-		ResourceID:   tenantID,
-		Permission:   permToSpicePermission(perm, caller),
-		SubjectType:  subjType,
-		SubjectID:    id.CanonicalOrV5("actor", caller.SubjectID),
+		ResourceID:   t.Id,
+		Permission:   spicePerm,
+		SubjectType:  callerSubjectType(caller),
+		SubjectID:    caller.SubjectID,
 		Consistency:  mode,
-		MinZedToken:  zedTok,
+		MinZedToken:  minZed,
 		Now:          time.Now().UTC(),
 	})
 	if cErr != nil {
@@ -910,15 +1102,204 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 	}
 	s.RecordZedToken(checkedZed)
 	if !allowed {
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("SpiceDB denied %s on tenant %q", permToSpicePermission(perm, caller), tenantID))
+		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("SpiceDB denied %s on tenant %q", spicePerm, t.Id))
 	}
 	return nil
 }
 
+// AuthorizedTenantMapContext evaluates SpiceDB `LookupAuthorizedTenants` (excluding shredded tenants)
+// when `AuthzSpiceDB` is active, or falls back to in-memory `CanAccessTenantLocked` in memory mode.
+func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPrincipal, perm Permission, fullyConsistent bool, minZedToken string) (map[string]bool, error) {
+	if perm == PermReadOperational && (caller.Role == "client_requester" || caller.Role == "compliance_auditor") {
+		return map[string]bool{}, nil
+	}
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
+	if !useSpice && s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.authorizedTenantMapLocked(caller), nil
+	}
+
+	out := make(map[string]bool)
+	if useSpice {
+		minZed := strings.TrimSpace(minZedToken)
+		if minZed == "" {
+			minZed = s.CurrentZedToken()
+		}
+		mode := authz.ConsistencyAtLeastAsFresh
+		if fullyConsistent || minZed == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
+			mode = authz.ConsistencyFullyConsistent
+		}
+		spicePerm := permToSpicePermission(perm, caller)
+		if caller.Role == "compliance_auditor" {
+			spicePerm = "read_audit_chain_metadata"
+		}
+		tids, zed, err := s.Authz.LookupAuthorizedTenants(ctx, callerSubjectType(caller), caller.SubjectID, spicePerm, mode, minZed, time.Now().UTC())
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("SpiceDB LookupAuthorizedTenants failed closed: %w", err))
+		}
+		s.RecordZedToken(zed)
+		for _, tid := range tids {
+			if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tid {
+				continue
+			}
+			out[tid] = true
+		}
+	} else if caller.BoundTenantID != "" {
+		out[caller.BoundTenantID] = true
+	}
+
+	if s.PGStore != nil && len(out) > 0 {
+		provID, _ := s.ProviderIDs()
+		activeTenants, err := s.PGStore.ListTenants(ctx, postgres.SessionContext{
+			ScopeMode:  "system_projector",
+			ProviderID: provID,
+		})
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("verify active tenants failed closed: %w", err))
+		}
+		activeSet := make(map[string]bool, len(activeTenants))
+		for _, t := range activeTenants {
+			if t.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
+				activeSet[t.Id] = true
+			}
+		}
+		for tid := range out {
+			if !activeSet[tid] {
+				delete(out, tid)
+			}
+		}
+	}
+	return out, nil
+}
+
+// SessionForCallerContext constructs a transaction-scoped PostgreSQL RLS `SessionContext`
+// populated purely from live SpiceDB `LookupAuthorizedTenants` (never from stale pod RAM!).
+func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrincipal, perm Permission, writeTenantID string, fullyConsistent bool, minZedTokens ...string) (postgres.SessionContext, error) {
+	minZed := ""
+	for _, mz := range minZedTokens {
+		if strings.TrimSpace(mz) != "" {
+			minZed = strings.TrimSpace(mz)
+			break
+		}
+	}
+	authMap, err := s.AuthorizedTenantMapContext(ctx, caller, perm, fullyConsistent, minZed)
+	if err != nil {
+		return postgres.SessionContext{}, err
+	}
+	provID, _ := s.ProviderIDs()
+	sess := sessionFromAuthMap(caller, authMap, provID, writeTenantID)
+
+	if caller.Role == "client_requester" && s.Authz != nil {
+		mode := authz.ConsistencyAtLeastAsFresh
+		tok := minZed
+		if tok == "" {
+			tok = s.CurrentZedToken()
+		}
+		if fullyConsistent || tok == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
+			mode = authz.ConsistencyFullyConsistent
+		}
+		if wiIDs, zed, lErr := s.Authz.LookupAuthorizedResources(ctx, authz.TypeWorkItem, authz.TypeUser, caller.SubjectID, "view", mode, tok, time.Now().UTC()); lErr == nil {
+			s.RecordZedToken(zed)
+			sess.RequesterVisibleWorkItemIDs = wiIDs
+		}
+	}
+	return sess, nil
+}
+
+// SyncWorkItemAuthzTuples keeps SpiceDB `work_item` relationships synchronized with PostgreSQL / memory mutations.
+func (s *State) SyncWorkItemAuthzTuples(ctx context.Context, wi *v1.WorkItem) {
+	if s.Authz == nil || wi == nil || wi.Id == "" || wi.TenantId == "" {
+		return
+	}
+	rels := []authz.Relationship{
+		{ResourceType: authz.TypeWorkItem, ResourceID: wi.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: wi.TenantId},
+	}
+	if reqID := strings.TrimSpace(wi.RequesterPseudonymId); reqID != "" {
+		rels = append(rels, authz.Relationship{
+			ResourceType: authz.TypeWorkItem,
+			ResourceID:   wi.Id,
+			Relation:     "requester",
+			SubjectType:  authz.TypeUser,
+			SubjectID:    id.CanonicalOrV5("actor", reqID),
+		})
+	}
+	if suID := strings.TrimSpace(wi.SubUnitId); suID != "" && id.IsUUID(suID) {
+		rels = append(rels, authz.Relationship{
+			ResourceType: authz.TypeWorkItem,
+			ResourceID:   wi.Id,
+			Relation:     "sub_unit",
+			SubjectType:  authz.TypeSubUnit,
+			SubjectID:    suID,
+		})
+	}
+	if teamID := strings.TrimSpace(wi.AssignedTeamId); teamID != "" && id.IsUUID(teamID) {
+		rels = append(rels, authz.Relationship{
+			ResourceType:    authz.TypeWorkItem,
+			ResourceID:      wi.Id,
+			Relation:        "assigned_team",
+			SubjectType:     authz.TypeTeam,
+			SubjectID:       teamID,
+			SubjectRelation: "membership",
+		})
+	}
+	if assigneeID := strings.TrimSpace(wi.AssigneePseudonymId); assigneeID != "" {
+		rels = append(rels, authz.Relationship{
+			ResourceType: authz.TypeWorkItem,
+			ResourceID:   wi.Id,
+			Relation:     "assignee",
+			SubjectType:  authz.TypeUser,
+			SubjectID:    id.CanonicalOrV5("actor", assigneeID),
+		})
+	}
+	if zed, err := s.Authz.UpsertRelationships(ctx, rels); err == nil {
+		s.RecordZedToken(zed)
+	}
+}
+
+// CanCallerViewWorkItem enforces both vertical `VisibilityTier` boundaries AND `Hardening-Q6`
+// horizontal requester isolation (`client_requester` can ONLY read `PUBLIC_REQUESTER` work items
+// where they are the `requester_pseudonym_id` or hold an explicit SpiceDB `work_item#view` grant).
+func (s *State) CanCallerViewWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) bool {
+	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
+		return false
+	}
+	if caller.Role != "client_requester" {
+		return true
+	}
+	if wi.Visibility != v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER || caller.BoundTenantID != wi.TenantId {
+		return false
+	}
+	if id.CanonicalOrV5("actor", wi.RequesterPseudonymId) == caller.SubjectID {
+		return true
+	}
+	if s.Authz != nil {
+		mode := authz.ConsistencyAtLeastAsFresh
+		minZed := s.CurrentZedToken()
+		if minZed == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
+			mode = authz.ConsistencyFullyConsistent
+		}
+		allowed, zed, err := s.Authz.CheckPermission(ctx, authz.CheckRequest{
+			ResourceType: authz.TypeWorkItem,
+			ResourceID:   wi.Id,
+			Permission:   "view",
+			SubjectType:  authz.TypeUser,
+			SubjectID:    caller.SubjectID,
+			Consistency:  mode,
+			MinZedToken:  minZed,
+			Now:          time.Now().UTC(),
+		})
+		if err == nil {
+			s.RecordZedToken(zed)
+			return allowed
+		}
+	}
+	return false
+}
+
 // ComputeBlastRadiusContext routes `TEMPLATE B` to a caught-up Active-Standby Neo4j 5.26 pod
 // when `Graph == GraphNeo4j`, failing closed (`TargetIsStale = true`, `HasStaleTopologyHop = true`)
-// onto PostgreSQL `graph_snapshots` if all Neo4j pods are down or lagging (**M2-Q5**).
-// Note: Lock-free on `s.mu` so callers holding or not holding `s.mu` can safely invoke it.
+// onto PostgreSQL `graph_snapshots` if all Neo4j pods are down or lagging (**M2-Q5** / **Hardening-Q4**).
 func (s *State) ComputeBlastRadiusContext(
 	ctx context.Context,
 	caller CallerPrincipal,
@@ -929,7 +1310,7 @@ func (s *State) ComputeBlastRadiusContext(
 	now time.Time,
 ) graph.BlastRadiusReport {
 	if rootInfraID == "" {
-		rootInfraID = id.DemoTenantSharedInfraID
+		_, rootInfraID = s.ProviderIDs()
 	}
 	if s.Neo4j != nil {
 		rep, err := s.Neo4j.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authTenants, now)
@@ -937,12 +1318,20 @@ func (s *State) ComputeBlastRadiusContext(
 			return rep
 		}
 		if s.PGStore != nil {
-			sess := sessionFromAuthMap(caller, authTenants, "", "")
+			provID, _ := s.ProviderIDs()
+			sess := sessionFromAuthMap(caller, authTenants, provID, "")
 			if fbRep, fbErr := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now); fbErr == nil {
 				return fbRep
 			}
 		}
 		return graph.ForceStaleBlastRadiusReport(s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now))
+	}
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		sess := sessionFromAuthMap(caller, authTenants, provID, "")
+		if fbRep, fbErr := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now); fbErr == nil {
+			return fbRep
+		}
 	}
 	return s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now)
 }
@@ -961,34 +1350,143 @@ func (s *State) CorrelateRecentChangesContext(
 	now time.Time,
 ) []graph.CorrelatedChange {
 	if rootInfraID == "" {
-		rootInfraID = id.DemoTenantSharedInfraID
+		_, rootInfraID = s.ProviderIDs()
 	}
 	if s.Neo4j != nil {
 		changes, err := s.Neo4j.CorrelateRecentChanges(ctx, tenantID, originURI, authTenants, lookback, maxHops, now)
 		if err == nil {
 			return changes
 		}
-		if s.PGStore != nil {
-			sess := sessionFromAuthMap(caller, authTenants, "", "")
-			if fb, fbErr := s.PGStore.CorrelateFallbackRecentChanges(ctx, sess, rootInfraID, tenantID, originURI, lookback, maxHops, now); fbErr == nil {
-				return fb
-			}
+	}
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		sess := sessionFromAuthMap(caller, authTenants, provID, "")
+		if fb, fbErr := s.PGStore.CorrelateFallbackRecentChanges(ctx, sess, rootInfraID, tenantID, originURI, lookback, maxHops, now); fbErr == nil {
+			return fb
 		}
 	}
 	return s.Graph.CorrelateRecentChanges(tenantID, originURI, authTenants, lookback, maxHops, now)
 }
 
+// SubgraphForURIsContext serves subgraph nodes/edges from Neo4j 5.26 with automatic fallback
+// to PostgreSQL `graph_snapshots` (`Hardening-Q4`).
+func (s *State) SubgraphForURIsContext(
+	ctx context.Context,
+	caller CallerPrincipal,
+	rootInfraID string,
+	authTenants map[string]bool,
+	uris []string,
+	now time.Time,
+) ([]graph.NodeSnapshot, []graph.EdgeSnapshot) {
+	if len(uris) == 0 {
+		return nil, nil
+	}
+	if rootInfraID == "" {
+		_, rootInfraID = s.ProviderIDs()
+	}
+	if s.Neo4j != nil {
+		if nodes, edges, err := s.Neo4j.SubgraphForURIs(ctx, authTenants, uris); err == nil {
+			return nodes, edges
+		}
+	}
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		sess := sessionFromAuthMap(caller, authTenants, provID, "")
+		if nodes, edges, err := s.PGStore.SubgraphForURIsFallback(ctx, sess, rootInfraID, uris, now); err == nil {
+			return nodes, edges
+		}
+	}
+	return s.Graph.SubgraphForURIs(authTenants, uris)
+}
+
+// SubgraphFromRootContext serves `TopologyService.GetServiceSubgraph` from Neo4j 5.26 with
+// automatic fallback to PostgreSQL `graph_snapshots` (`Hardening-Q4`).
+func (s *State) SubgraphFromRootContext(
+	ctx context.Context,
+	caller CallerPrincipal,
+	rootInfraID string,
+	tenantID string,
+	rootURI string,
+	authTenants map[string]bool,
+	maxDepth int,
+	now time.Time,
+) ([]graph.NodeSnapshot, []graph.EdgeSnapshot) {
+	if rootInfraID == "" {
+		_, rootInfraID = s.ProviderIDs()
+	}
+	if s.Neo4j != nil {
+		if nodes, edges, err := s.Neo4j.SubgraphFromRoot(ctx, tenantID, rootURI, authTenants, maxDepth); err == nil {
+			return nodes, edges
+		}
+	}
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		sess := sessionFromAuthMap(caller, authTenants, provID, "")
+		if nodes, edges, err := s.PGStore.SubgraphFromRootFallback(ctx, sess, rootInfraID, tenantID, rootURI, maxDepth, now); err == nil {
+			return nodes, edges
+		}
+	}
+	return s.Graph.SubgraphFromRoot(tenantID, rootURI, authTenants, maxDepth)
+}
+
+func (s *State) BuildAuditInput(tenantID string, caller CallerPrincipal, action, targetURI string, payload any) postgres.AuditAppendInput {
+	zedNum := s.zedCounter.Add(1)
+	zedTok := s.CurrentZedToken()
+	if zedTok == "" && s.Drivers.Authz != drivers.AuthzSpiceDB {
+		zedTok = fmt.Sprintf("zed-%d", zedNum)
+	}
+	return postgres.AuditAppendInput{
+		TenantID:         tenantID,
+		ActorPseudonymID: caller.SubjectID,
+		ActorKind:        caller.Role,
+		Action:           action,
+		TargetURI:        targetURI,
+		SpiceDBZedToken:  zedTok,
+		OPADecisionID:    fmt.Sprintf("opa-%d", zedNum),
+		TraceID:          fmt.Sprintf("trace-%d", zedNum),
+		ForensicPayload:  payload,
+	}
+}
+
+// AppendAuditContext seals an immutable chain-bound OpenBao-HMAC JCS audit record in PostgreSQL
+// when `PGStore != nil` (failing closed on DB/KMS errors, never falling back to local RAM!).
+func (s *State) AppendAuditContext(ctx context.Context, sess postgres.SessionContext, tenantID string, caller CallerPrincipal, action, targetURI string, payload any) (*v1.AuditSeal, error) {
+	in := s.BuildAuditInput(tenantID, caller, action, targetURI, payload)
+	if s.PGStore != nil {
+		pEntry, err := s.PGStore.AppendAuditEntry(ctx, sess, in)
+		if err != nil {
+			return nil, fmt.Errorf("seal audit entry in PostgreSQL: %w", err)
+		}
+		return auditEntryToProto(pEntry), nil
+	}
+	entry, err := s.AuditLedger.Append(audit.AppendInput{
+		TenantID:         in.TenantID,
+		ActorPseudonymID: in.ActorPseudonymID,
+		ActorKind:        in.ActorKind,
+		Action:           in.Action,
+		TargetURI:        in.TargetURI,
+		SpiceDBZedToken:  in.SpiceDBZedToken,
+		OPADecisionID:    in.OPADecisionID,
+		TraceID:          in.TraceID,
+		ForensicPayload:  in.ForensicPayload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return auditEntryToProto(entry), nil
+}
+
 func (s *State) appendAuditLocked(tenantID string, caller CallerPrincipal, action, targetURI string, payload any) *v1.AuditSeal {
 	zedNum := s.zedCounter.Add(1)
-	zedTok := fmt.Sprintf("zed-%d", zedNum)
-	if v, ok := s.latestZedToken.Load().(string); ok && v != "" {
-		zedTok = v
+	zedTok := s.CurrentZedToken()
+	if zedTok == "" {
+		zedTok = fmt.Sprintf("zed-%d", zedNum)
 	}
 	if s.PGStore != nil {
 		sess := s.SessionForCallerLocked(caller, tenantID)
 		pEntry, pErr := s.PGStore.AppendAuditEntry(context.Background(), sess, postgres.AuditAppendInput{
 			TenantID:         tenantID,
-			ActorPseudonymID: id.CanonicalOrV5("actor", caller.SubjectID),
+			ActorPseudonymID: caller.SubjectID,
 			ActorKind:        caller.Role,
 			Action:           action,
 			TargetURI:        targetURI,
@@ -1000,6 +1498,7 @@ func (s *State) appendAuditLocked(tenantID string, caller CallerPrincipal, actio
 		if pErr == nil {
 			return auditEntryToProto(pEntry)
 		}
+		return nil
 	}
 	entry, err := s.AuditLedger.Append(audit.AppendInput{
 		TenantID:         tenantID,
@@ -1074,10 +1573,7 @@ func (s *State) emitDeltaLocked(tenantID string, coll v1.SyncCollection, entityI
 	return seq
 }
 
-// CanAccessTenantLocked enforces SpiceDB operational data-plane boundaries,
-// including JIT Customer Lockbox restrictions and strict tenant binding.
-// Note: `compliance_auditor` NEVER receives operational data-plane access here;
-// auditors are restricted strictly to metadata-only `AuditService` verification.
+// CanAccessTenantLocked enforces SpiceDB operational data-plane boundaries in memory mode.
 func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) bool {
 	t, exists := s.tenants[tenantID]
 	if !exists || t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
@@ -1103,7 +1599,7 @@ func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) b
 }
 
 // CheckPermissionLocked enforces fine-grained action authorization aligned 1:1
-// with `schemas/spicedb/schema.zed`.
+// with `schemas/spicedb/schema.zed` in memory mode.
 func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, perm Permission) error {
 	if tenantID == "" {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
@@ -1116,13 +1612,16 @@ func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, p
 	}
 
 	switch perm {
-	case PermReadOperational:
+	case PermReadPortal, PermCreateTicketOrOrder:
 		return nil
-	case PermCreateTicketOrOrder:
+	case PermReadOperational:
+		if caller.Role == "client_requester" {
+			return connect.NewError(connect.CodePermissionDenied, errors.New("client_requester cannot access operational telemetry, topology, alarms, or delta streams"))
+		}
 		return nil
 	case PermManageWorkItemOps:
-		if caller.Role == "client_requester" {
-			return connect.NewError(connect.CodePermissionDenied, errors.New("client_requester cannot execute operator state transitions or alarm mutations"))
+		if caller.Role == "client_requester" || caller.Role == "client_approver" {
+			return connect.NewError(connect.CodePermissionDenied, errors.New("role cannot execute operator state transitions or alarm mutations"))
 		}
 		return nil
 	case PermManageTenantAdmin:
@@ -1193,6 +1692,46 @@ func (s *State) tokenizeTextLocked(tenantID, text string) string {
 	})
 }
 
+func (s *State) TokenizeTextContext(ctx context.Context, sess postgres.SessionContext, tenantID, text string) string {
+	if s.PGStore != nil {
+		return crypto.TokenizeInlinePII(text, func(email string) (string, []byte, error) {
+			blind := crypto.BlindEmailHMAC(s.emailPepper, tenantID, email)
+			return s.PGStore.ResolveOrCreateSubjectDEKByEmail(ctx, sess, tenantID, blind, email)
+		})
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tokenizeTextLocked(tenantID, text)
+}
+
+// ConsumeCapabilitySingleUseContext verifies HMAC signature, tool/payload JCS digest binding,
+// and expiry, then atomically consumes the JTI in PostgreSQL `consumed_capability_tokens` across
+// all stateless control-plane pods (or in-memory `Capabilities` when `PGStore == nil`).
+func (s *State) ConsumeCapabilitySingleUseContext(ctx context.Context, tenantID, token, mcpTool, inputJCSSHA256 string, now time.Time) (crypto.CapabilityClaims, error) {
+	if s.PGStore != nil {
+		claims, err := s.Capabilities.VerifySignatureAndClaims(token, tenantID, mcpTool, inputJCSSHA256, now)
+		if err != nil {
+			return crypto.CapabilityClaims{}, err
+		}
+		provID, _ := s.ProviderIDs()
+		sysSess := postgres.SessionContext{
+			ScopeMode:           "system_projector",
+			ProviderID:          provID,
+			AuthorizedTenantIDs: []string{tenantID},
+			WriteTenantID:       tenantID,
+		}
+		consumed, dbErr := s.PGStore.ConsumeCapabilityJTI(ctx, sysSess, tenantID, claims.JTI, time.Unix(claims.ExpiresAtUnix, 0).UTC())
+		if dbErr != nil {
+			return crypto.CapabilityClaims{}, fmt.Errorf("consume capability JTI in PostgreSQL: %w", dbErr)
+		}
+		if !consumed {
+			return crypto.CapabilityClaims{}, errors.New("capability token JTI already consumed (replay rejected)")
+		}
+		return claims, nil
+	}
+	return s.Capabilities.VerifyAndConsumeSingleUse(token, tenantID, mcpTool, inputJCSSHA256, now)
+}
+
 func (s *State) hourlyBlastUnitsUsedLocked(tenantID string, now time.Time) int {
 	cutoff := now.Add(-1 * time.Hour)
 	records := s.blastCharges[tenantID]
@@ -1237,6 +1776,7 @@ func (s *State) seedReferenceEnvironment() {
 		CreatedAt:         tsNow,
 		UpdatedAt:         tsNow,
 	}
+	s.setProviderIDs(s.provider)
 
 	s.tenants[tShared] = &v1.Tenant{
 		Id:                    tShared,
@@ -1949,7 +2489,7 @@ func (s *State) seedReferenceEnvironment() {
 	}
 }
 
-// SortedWorkItemsLocked returns authorized work items ordered by Priority ASC, DisplayKey ASC.
+// SortedWorkItemsLocked returns authorized work items ordered by Priority ASC, DisplayKey ASC in memory mode.
 func (s *State) SortedWorkItemsLocked(caller CallerPrincipal, filterTenants []string) []*v1.WorkItem {
 	allowedFilter := make(map[string]bool, len(filterTenants))
 	for _, tid := range filterTenants {
@@ -1965,7 +2505,7 @@ func (s *State) SortedWorkItemsLocked(caller CallerPrincipal, filterTenants []st
 		if !s.CanAccessTenantLocked(caller, wi.TenantId) {
 			continue
 		}
-		if !CanViewVisibility(caller, wi.Visibility) {
+		if !s.CanCallerViewWorkItem(context.Background(), caller, wi) {
 			continue
 		}
 		out = append(out, proto.Clone(wi).(*v1.WorkItem))
@@ -1977,4 +2517,45 @@ func (s *State) SortedWorkItemsLocked(caller CallerPrincipal, filterTenants []st
 		return out[i].DisplayKey < out[j].DisplayKey
 	})
 	return out
+}
+
+// SortedWorkItemsContext queries PostgreSQL 17 under FORCE RLS + horizontal requester isolation
+// when `PGStore != nil` (failing closed on DB/SpiceDB errors), or falls back to `SortedWorkItemsLocked` in memory mode.
+func (s *State) SortedWorkItemsContext(ctx context.Context, caller CallerPrincipal, filterTenants []string, minZedTokens ...string) ([]*v1.WorkItem, error) {
+	if caller.Role == "compliance_auditor" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor cannot access operational WorkItems"))
+	}
+	if s.PGStore != nil {
+		sess, err := s.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZedTokens...)
+		if err != nil {
+			return nil, err
+		}
+		if len(sess.AuthorizedTenantIDs) == 0 {
+			return nil, nil
+		}
+		items, err := s.PGStore.ListWorkItems(ctx, sess)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		allowedFilter := make(map[string]bool, len(filterTenants))
+		for _, tid := range filterTenants {
+			if resolved := s.ResolveTenantIDContext(ctx, tid); resolved != "" {
+				allowedFilter[resolved] = true
+			}
+		}
+		out := make([]*v1.WorkItem, 0, len(items))
+		for _, wi := range items {
+			if len(allowedFilter) > 0 && !allowedFilter[wi.TenantId] {
+				continue
+			}
+			if !s.CanCallerViewWorkItem(ctx, caller, wi) {
+				continue
+			}
+			out = append(out, wi)
+		}
+		return out, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.SortedWorkItemsLocked(caller, filterTenants), nil
 }

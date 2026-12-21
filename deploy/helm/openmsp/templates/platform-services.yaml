@@ -1,7 +1,9 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgHost := include "openmsp.pgPlatformHost" . -}}
+{{- $pgSslMode := ternary "require" "disable" $isProd -}}
 
 {{- if .Values.spicedb.deployInCluster }}
 apiVersion: v1
@@ -53,12 +55,24 @@ spec:
                   name: {{ $secretName }}
                   key: postgres-superuser-password
             - name: SPICEDB_DATASTORE_CONN_URI
-              value: {{ printf "postgres://postgres:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=disable" $pgHost | quote }}
+              value: {{ printf "postgres://postgres:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=%s" $pgHost $pgSslMode | quote }}
             - name: SPICEDB_GRPC_PRESHARED_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: spicedb-preshared-key
+            {{- if $isProd }}
+            - name: SPICEDB_GRPC_TLS_CERT_PATH
+              value: "/var/run/secrets/openmsp-internal-tls/tls.crt"
+            - name: SPICEDB_GRPC_TLS_KEY_PATH
+              value: "/var/run/secrets/openmsp-internal-tls/tls.key"
+            {{- end }}
+          {{- if $isProd }}
+          volumeMounts:
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+          {{- end }}
           readinessProbe:
             tcpSocket:
               port: 50051
@@ -70,6 +84,12 @@ spec:
             limits:
               cpu: "1"
               memory: 512Mi
+      {{- if $isProd }}
+      volumes:
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+      {{- end }}
 {{- end }}
 ---
 {{- if .Values.openbao.deployInCluster }}
@@ -84,15 +104,34 @@ data:
     ui = false
     disable_mlock = true
     listener "tcp" {
-      address         = "0.0.0.0:8200"
-      cluster_address = "0.0.0.0:8201"
-      tls_disable     = true
+      address            = "0.0.0.0:8200"
+      cluster_address    = "0.0.0.0:8201"
+      tls_cert_file      = "/var/run/secrets/openmsp-internal-tls/tls.crt"
+      tls_key_file       = "/var/run/secrets/openmsp-internal-tls/tls.key"
+      tls_client_ca_file = "/var/run/secrets/openmsp-internal-tls/ca.crt"
     }
     storage "raft" {
       path = "/openbao/data"
+      retry_join {
+        leader_api_addr     = "https://openmsp-openbao-0.openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8200"
+        leader_ca_cert_file = "/var/run/secrets/openmsp-internal-tls/ca.crt"
+      }
+      retry_join {
+        leader_api_addr     = "https://openmsp-openbao-1.openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8200"
+        leader_ca_cert_file = "/var/run/secrets/openmsp-internal-tls/ca.crt"
+      }
+      retry_join {
+        leader_api_addr     = "https://openmsp-openbao-2.openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8200"
+        leader_ca_cert_file = "/var/run/secrets/openmsp-internal-tls/ca.crt"
+      }
     }
-    api_addr     = "http://openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8200"
-    cluster_addr = "http://$(HOSTNAME).openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8201"
+    {{- if and (eq .Values.openbao.autoUnseal.productionMode "transit") .Values.openbao.autoUnseal.transitAddress }}
+    seal "transit" {
+      address    = {{ .Values.openbao.autoUnseal.transitAddress | quote }}
+      key_name   = "openmsp-autounseal"
+      mount_path = "transit/"
+    }
+    {{- end }}
 ---
 {{- end }}
 apiVersion: v1
@@ -105,7 +144,7 @@ spec:
   selector:
     app.kubernetes.io/name: openmsp-openbao
   ports:
-    - name: http
+    - name: https
       port: 8200
     - name: cluster
       port: 8201
@@ -144,7 +183,17 @@ spec:
               drop:
                 - ALL
           args: {{ ternary (list "server" "-config=/openbao/config/openbao.hcl") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
-          {{- if not $isProd }}
+          {{- if $isProd }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BAO_API_ADDR
+              value: {{ printf "https://$(POD_NAME).openmsp-openbao.%s.svc.cluster.local:8200" .Release.Namespace | quote }}
+            - name: BAO_CLUSTER_ADDR
+              value: {{ printf "https://$(POD_NAME).openmsp-openbao.%s.svc.cluster.local:8201" .Release.Namespace | quote }}
+          {{- else }}
           env:
             - name: BAO_DEV_ROOT_TOKEN_ID
               valueFrom:
@@ -153,7 +202,7 @@ spec:
                   key: openbao-token
           {{- end }}
           ports:
-            - name: http
+            - name: https
               containerPort: 8200
             - name: cluster
               containerPort: 8201
@@ -164,6 +213,9 @@ spec:
               readOnly: true
             - name: openbao-data
               mountPath: /openbao/data
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
           {{- end }}
           readinessProbe:
             tcpSocket:
@@ -181,6 +233,9 @@ spec:
         - name: openbao-config
           configMap:
             name: openmsp-openbao-config
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
       {{- end }}
   {{- if $isProd }}
   volumeClaimTemplates:
@@ -241,6 +296,8 @@ spec:
           ports:
             - name: grpc
               containerPort: 7233
+            - name: ringpop
+              containerPort: 6933
           env:
             - name: DB
               value: "postgres12"
@@ -257,6 +314,12 @@ spec:
               value: {{ $pgHost | quote }}
             - name: DEFAULT_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
+            {{- if $isProd }}
+            - name: POSTGRES_TLS_ENABLED
+              value: "true"
+            - name: POSTGRES_TLS_DISABLE_HOST_VERIFICATION
+              value: "true"
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 7233
@@ -327,6 +390,8 @@ spec:
               value: "openmsp_core"
             - name: ZITADEL_DATABASE_POSTGRES_USER_USERNAME
               value: "postgres"
+            - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
+              value: {{ $pgSslMode | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_USER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -334,6 +399,8 @@ spec:
                   key: postgres-superuser-password
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME
               value: "postgres"
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE
+              value: {{ $pgSslMode | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:

@@ -2,15 +2,19 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+	neo4jconfig "github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
@@ -39,18 +43,25 @@ type Options struct {
 
 	OpenBaoAddr         string
 	OpenBaoToken        string
+	OpenBaoNamespace    string
 	OpenBaoTransitMount string
 
-	SpiceDBAddr     string
-	SpiceDBPSK      string
-	SpiceDBInsecure bool
+	SpiceDBAddr          string
+	SpiceDBPSK           string
+	SpiceDBInsecure      bool
+	SpiceDBTLSCACertFile string
 
-	NATSURL   string
-	NATSToken string
+	NATSURL       string
+	NATSToken     string
+	NATSCredsFile string
+	NATSReplicas  int // 0 defaults to 3 in production-ha and 1 in k3d-dev
 
 	Neo4jBoltURIs []string
 	Neo4jUsername string
 	Neo4jPassword string
+
+	// Shared application-layer internal TLS CA bundle (`OPENMSP_INTERNAL_TLS_CA_FILE`)
+	InternalTLSCACertFile string
 
 	// Production-HA initial root bootstrap identifiers (zero demo customer data!)
 	InitialProviderID    string
@@ -90,8 +101,30 @@ func ParseCypherDDLStatements(cypherDoc string) []string {
 	return stmts
 }
 
+func loadTLSConfigFromCAFile(caFile string) (*tls.Config, error) {
+	caFile = strings.TrimSpace(caFile)
+	if caFile == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read internal TLS CA file %q: %w", caFile, err)
+	}
+	pool, sysErr := x509.SystemCertPool()
+	if sysErr != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("no valid PEM certificates in internal TLS CA file %q", caFile)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}, nil
+}
+
 // Run executes the idempotent 6-stage OpenMSP cluster bootstrap and profile-aware seeding:
-//   1. PostgreSQL 17 `001` + `002` FORCE RLS schema migrations & least-privilege role setup
+//   1. PostgreSQL 17 `001`..`003` FORCE RLS schema migrations & least-privilege role setup
 //   2. OpenBao `/v1/transit` mount, `openmsp-audit-root` HMAC key, and per-tenant KEKs
 //   3. SpiceDB Zanzibar `schema.zed` push
 //   4. NATS JetStream `OPENMSP_WAL` stream (`openmsp.>`) + `openmsp_leaders` KV lease bucket
@@ -100,6 +133,12 @@ func ParseCypherDDLStatements(cypherDoc string) []string {
 func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.Profile != "k3d-dev" && opts.Profile != "production-ha" {
 		return Result{}, fmt.Errorf("bootstrap: invalid profile %q", opts.Profile)
+	}
+	isProd := opts.Profile == "production-ha"
+	if isProd {
+		if err := validateProductionBootstrapIdentities(opts); err != nil {
+			return Result{}, err
+		}
 	}
 	if _, err := policy.NewEngineFromSource(ctx, "agent_autonomy.rego", opaPolicy.AgentAutonomyRego); err != nil {
 		return Result{}, fmt.Errorf("bootstrap: OPA Rego v1 preflight failed: %w", err)
@@ -113,16 +152,18 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if strings.TrimSpace(opts.PostgresBootstrapDSN) == "" || strings.TrimSpace(opts.PostgresAppDSN) == "" {
 		return Result{}, errors.New("bootstrap: PostgresBootstrapDSN and PostgresAppDSN are required")
 	}
-	if err := postgres.ApplyMigrations(ctx, opts.PostgresBootstrapDSN, opts.PostgresAppPassword, opts.PostgresWALPassword); err != nil {
+	if err := postgres.ApplyMigrationsWithOptions(ctx, opts.PostgresBootstrapDSN, opts.PostgresAppPassword, opts.PostgresWALPassword, isProd); err != nil {
 		return Result{}, fmt.Errorf("stage 1 (postgres migrations): %w", err)
 	}
 	logger.Info("bootstrap_stage_completed", "stage", 1, "name", "postgres-migrations")
 
 	// Stage 2: OpenBao Transit KMS
 	kmsProvider, err := kms.NewOpenBaoTransitProvider(kms.OpenBaoConfig{
-		Addr:         opts.OpenBaoAddr,
-		Token:        opts.OpenBaoToken,
-		TransitMount: opts.OpenBaoTransitMount,
+		Addr:          opts.OpenBaoAddr,
+		Token:         opts.OpenBaoToken,
+		Namespace:     opts.OpenBaoNamespace,
+		TransitMount:  opts.OpenBaoTransitMount,
+		TLSCACertFile: opts.InternalTLSCACertFile,
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("stage 2 (openbao init): %w", err)
@@ -133,10 +174,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	logger.Info("bootstrap_stage_completed", "stage", 2, "name", "openbao-transit-keys")
 
 	// Stage 3: SpiceDB Zanzibar Schema
+	spiceCA := firstOrDefault(opts.SpiceDBTLSCACertFile, opts.InternalTLSCACertFile)
 	spiceEngine, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
-		Endpoint:     opts.SpiceDBAddr,
-		PresharedKey: opts.SpiceDBPSK,
-		Insecure:     opts.SpiceDBInsecure,
+		Endpoint:      opts.SpiceDBAddr,
+		PresharedKey:  opts.SpiceDBPSK,
+		Insecure:      opts.SpiceDBInsecure,
+		TLSCACertFile: spiceCA,
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("stage 3 (spicedb connect): %w", err)
@@ -150,13 +193,13 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	logger.Info("bootstrap_stage_completed", "stage", 3, "name", "spicedb-schema")
 
 	// Stage 4: NATS JetStream Stream + Leader Election KV Bucket
-	if err := ensureNATSJetStreamTopology(ctx, opts.NATSURL, opts.NATSToken); err != nil {
+	if err := ensureNATSJetStreamTopology(ctx, opts.NATSURL, opts.NATSToken, opts.NATSCredsFile, opts.InternalTLSCACertFile, isProd, opts.NATSReplicas); err != nil {
 		return Result{}, fmt.Errorf("stage 4 (nats jetstream): %w", err)
 	}
 	logger.Info("bootstrap_stage_completed", "stage", 4, "name", "nats-jetstream")
 
 	// Stage 5: Neo4j 5.26 Constraints & Composite Indexes
-	if err := applyNeo4jConstraints(ctx, opts.Neo4jBoltURIs, opts.Neo4jUsername, opts.Neo4jPassword); err != nil {
+	if err := applyNeo4jConstraints(ctx, opts.Neo4jBoltURIs, opts.Neo4jUsername, opts.Neo4jPassword, opts.InternalTLSCACertFile); err != nil {
 		return Result{}, fmt.Errorf("stage 5 (neo4j constraints): %w", err)
 	}
 	logger.Info("bootstrap_stage_completed", "stage", 5, "name", "neo4j-constraints")
@@ -176,13 +219,36 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	return res, nil
 }
 
-func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken string) error {
+func validateProductionBootstrapIdentities(opts Options) error {
+	slug := strings.TrimSpace(opts.InitialProviderSlug)
+	name := strings.TrimSpace(opts.InitialProviderName)
+	admin := strings.TrimSpace(opts.InitialPlatformAdmin)
+	if slug == "" || name == "" || admin == "" {
+		return errors.New("bootstrap: OPENMSP_INITIAL_PROVIDER_SLUG, OPENMSP_INITIAL_PROVIDER_NAME, and OPENMSP_INITIAL_ADMIN_SUBJECT_ID are mandatory in production-ha")
+	}
+	if slug == "nordiccloud-msp" ||
+		strings.TrimSpace(opts.InitialProviderID) == id.DemoProviderNordicCloudID ||
+		strings.TrimSpace(opts.InitialRootTenantID) == id.DemoTenantSharedInfraID ||
+		admin == id.DemoActorAstridID ||
+		strings.EqualFold(admin, "astrid") {
+		return errors.New("bootstrap: demo NordicCloud / Astrid identifiers are forbidden in production-ha")
+	}
+	return nil
+}
+
+func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken, natsCredsFile, caFile string, isProd bool, explicitReplicas int) error {
 	if strings.TrimSpace(natsURL) == "" {
 		return errors.New("NATSURL is required")
 	}
 	var nOpts []nats.Option
 	if strings.TrimSpace(natsToken) != "" {
 		nOpts = append(nOpts, nats.Token(strings.TrimSpace(natsToken)))
+	}
+	if strings.TrimSpace(natsCredsFile) != "" {
+		nOpts = append(nOpts, nats.UserCredentials(strings.TrimSpace(natsCredsFile)))
+	}
+	if strings.TrimSpace(caFile) != "" {
+		nOpts = append(nOpts, nats.RootCAs(strings.TrimSpace(caFile)))
 	}
 	nc, err := nats.Connect(natsURL, nOpts...)
 	if err != nil {
@@ -194,13 +260,22 @@ func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken string)
 	if err != nil {
 		return err
 	}
+	replicas := explicitReplicas
+	if replicas <= 0 {
+		if isProd {
+			replicas = 3
+		} else {
+			replicas = 1
+		}
+	}
 	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:        JetStreamWALStreamName,
 		Description: "OpenMSP PostgreSQL Logical WAL ordered multi-tenant entity & topology delta stream",
 		Subjects:    []string{"openmsp.>"},
 		Retention:   jetstream.LimitsPolicy,
 		Storage:     jetstream.FileStorage,
-		Duplicates:  10 * time.Minute,
+		Replicas:    replicas,
+		Duplicates:  1 * time.Hour,
 		MaxAge:      7 * 24 * time.Hour,
 	})
 	if err != nil {
@@ -211,7 +286,8 @@ func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken string)
 		Bucket:      JetStreamLeaderBucket,
 		Description: "OpenMSP single-active WAL relay & Neo4j projector leader election leases",
 		TTL:         5 * time.Second,
-		Storage:     jetstream.MemoryStorage,
+		Storage:     jetstream.FileStorage,
+		Replicas:    replicas,
 	})
 	if err != nil {
 		return fmt.Errorf("CreateOrUpdateKeyValue %s: %w", JetStreamLeaderBucket, err)
@@ -219,16 +295,26 @@ func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken string)
 	return nil
 }
 
-func applyNeo4jConstraints(ctx context.Context, uris []string, user, pass string) error {
+func applyNeo4jConstraints(ctx context.Context, uris []string, user, pass, caFile string) error {
 	if len(uris) == 0 {
 		return errors.New("at least one Neo4j Bolt URI is required")
 	}
 	if strings.TrimSpace(user) == "" {
 		user = "neo4j"
 	}
+	tlsCfg, err := loadTLSConfigFromCAFile(caFile)
+	if err != nil {
+		return err
+	}
+	var configurers []func(*neo4jconfig.Config)
+	if tlsCfg != nil {
+		configurers = append(configurers, func(cfg *neo4jconfig.Config) {
+			cfg.TlsConfig = tlsCfg
+		})
+	}
 	stmts := ParseCypherDDLStatements(schemas.Neo4jSidConstraints)
 	for _, uri := range uris {
-		drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(user, pass, ""))
+		drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(user, pass, ""), configurers...)
 		if err != nil {
 			return fmt.Errorf("neo4j driver %s: %w", uri, err)
 		}
@@ -308,11 +394,33 @@ func day1Layer1Blueprints(providerID string) []*v1.Blueprint {
 
 func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, kmsProv kms.Provider, spice authz.Engine) (Result, error) {
 	isProd := opts.Profile == "production-ha"
-	provID := firstOrDefault(opts.InitialProviderID, id.DemoProviderNordicCloudID)
-	provSlug := firstOrDefault(opts.InitialProviderSlug, "nordiccloud-msp")
-	provName := firstOrDefault(opts.InitialProviderName, "NordicCloud Managed Operations")
-	rootTenantID := firstOrDefault(opts.InitialRootTenantID, id.DemoTenantSharedInfraID)
-	adminID := firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID)
+
+	var provID, provSlug, provName, rootTenantID, adminID string
+	if isProd {
+		provSlug = strings.TrimSpace(opts.InitialProviderSlug)
+		provName = strings.TrimSpace(opts.InitialProviderName)
+		provID = strings.TrimSpace(opts.InitialProviderID)
+		if !id.IsUUID(provID) {
+			provID = id.DeterministicV5("provider:" + provSlug)
+		}
+		rootTenantID = strings.TrimSpace(opts.InitialRootTenantID)
+		if !id.IsUUID(rootTenantID) {
+			rootTenantID = id.DeterministicV5("root_infra_tenant:" + provID)
+		}
+		adminID = id.CanonicalOrV5("actor", strings.TrimSpace(opts.InitialPlatformAdmin))
+	} else {
+		provSlug = firstOrDefault(opts.InitialProviderSlug, "nordiccloud-msp")
+		provName = firstOrDefault(opts.InitialProviderName, "NordicCloud Managed Operations")
+		provID = firstOrDefault(opts.InitialProviderID, id.DemoProviderNordicCloudID)
+		if !id.IsUUID(provID) {
+			provID = id.CanonicalOrV5("provider", provID)
+		}
+		rootTenantID = firstOrDefault(opts.InitialRootTenantID, id.DemoTenantSharedInfraID)
+		if !id.IsUUID(rootTenantID) {
+			rootTenantID = id.CanonicalOrV5("tenant", rootTenantID)
+		}
+		adminID = id.CanonicalOrV5("actor", firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID))
+	}
 
 	if err := kmsProv.EnsureTenantKEK(ctx, rootTenantID); err != nil {
 		return Result{}, err
@@ -347,6 +455,25 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		return Result{}, err
 	}
 	for _, bp := range day1Layer1Blueprints(provID) {
+		if isProd {
+			bp = &v1.Blueprint{
+				Id:                      id.DeterministicV5("blueprint:" + provID + ":" + bp.Key),
+				ProviderId:              provID,
+				Key:                     bp.Key,
+				MajorVersion:            bp.MajorVersion,
+				MinorVersion:            bp.MinorVersion,
+				Kind:                    bp.Kind,
+				Status:                  bp.Status,
+				Title:                   bp.Title,
+				Description:             bp.Description,
+				JsonSchema:              bp.JsonSchema,
+				UiFormLayoutJson:        bp.UiFormLayoutJson,
+				CelRules:                bp.CelRules,
+				FulfillmentWorkflowName: bp.FulfillmentWorkflowName,
+				MaxAutonomyTier:         bp.MaxAutonomyTier,
+				GitopsSourceRef:         bp.GitopsSourceRef,
+			}
+		}
 		if err := store.UpsertBlueprint(ctx, adminSess, bp); err != nil {
 			return Result{}, err
 		}
@@ -434,7 +561,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 				DeniedMcpTools: []string{"argocd.rollbackToRevision", "opentofu.destroyWorkspace"},
 				MinAutoConfidence: 0.99, MinTier3Confidence: 0.99,
 				RequireClientProductionSignoff: true, RequireJitForMsp: true,
-				JitApprovalMode: v1.JitApprovalMode_JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED,
+				JitApprovalMode:    v1.JitApprovalMode_JIT_APPROVAL_MODE_CLIENT_CUSTOMER_LOCKBOX,
 				MaxJitDurationSecs: 3600,
 			},
 			WhiteLabelConfig: &v1.WhiteLabelConfig{BrandName: "Nordic Defense Support", CustomDomain: "portal.nordicdefense.no", PrimaryColorHex: "#334155"},
@@ -473,6 +600,25 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		return Result{}, err
 	}
 	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorAstridID, "zitadel-astrid", crypto.BlindEmailHMAC(pepper, tFjord, "astrid@nordiccloud.no"), "Astrid Lindqvist (MSP Lead SRE)", "astrid@nordiccloud.no", nil); err != nil {
+		return Result{}, err
+	}
+
+	osloSess := adminSess
+	osloSess.WriteTenantID = tOslo
+	if _, err := store.RegisterSubject(ctx, osloSess, tOslo, id.DemoActorMajaID, "zitadel-maja", crypto.BlindEmailHMAC(pepper, tOslo, "maja@oslologistics.no"), "Maja Nilsen (Oslo Logistics Requester)", "maja@oslologistics.no", nil); err != nil {
+		return Result{}, err
+	}
+
+	if err := store.UpsertSlaPolicy(ctx, fjordSess, &v1.SlaPolicy{
+		Id:       id.DemoSlaPolicyPlatinumID,
+		TenantId: tFjord,
+		Name:     "Platinum 24x7 Banking SLA",
+		TierCode: "platinum",
+		TargetRules: []*v1.SlaTargetRule{
+			{Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Priority: 1, ResponseTargetSecs: 300, ResolutionTargetSecs: 3600},
+		},
+		Version: 1,
+	}); err != nil {
 		return Result{}, err
 	}
 
@@ -515,7 +661,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		}
 	}
 
-	// Seed Demo WorkItems + OpenBao-HMAC JCS Audit Entries + WAL Outbox Deltas
+	// Seed Demo WorkItems + Chain-Bound OpenBao-HMAC JCS Audit Entries + WAL Outbox Deltas
 	demoWorkItems := []*v1.WorkItem{
 		{
 			Id: id.DemoWorkItemFjordBank1042ID, TenantId: tFjord, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
@@ -525,7 +671,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, RequesterPseudonymId: id.DemoActorHenrikID,
 			AssignedTeamId: id.DemoTeamSrePaymentsID, AssigneePseudonymId: id.DemoActorAstridID,
 			PrimaryResourceUri: "sid:resource:k8s:deploy/checkout-api", ImpactedCfsUris: []string{"sid:cfs:fjordbank:instant-payments"},
-			BlueprintId: id.DemoBlueprintArgoCdRollbackID, Version: 2,
+			BlueprintId: id.DemoBlueprintArgoCdRollbackID, SlaPolicyId: id.DemoSlaPolicyPlatinumID, Version: 2,
 		},
 		{
 			Id: id.DemoWorkItemOsloOrder2018ID, TenantId: tOslo, Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
@@ -563,7 +709,27 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		}
 	}
 
+	if _, _, err := store.UpsertAlarmWithDedup(ctx, fjordSess, &v1.Alarm{
+		Id:                  id.DemoAlarm9001ID,
+		TenantId:            tFjord,
+		ConnectorBindingId:  id.DemoConnectorFjordBankPromID,
+		ExternalAlarmId:     "prom-alert-9001",
+		DedupFingerprint:    "HighErrorRate5xx|sid:resource:k8s:deploy/checkout-api",
+		AlarmType:           "qualityOfServiceAlarm",
+		PerceivedSeverity:   v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
+		AlarmState:          v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
+		AckState:            v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED,
+		ProbableCause:       "connectionPoolExhausted",
+		SpecificProblem:     "HTTP 5xx error rate 38.4% (>2.0% SLO) on checkout-api following ArgoCD sync a81f2c9",
+		IsRootCause:         true,
+		AffectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+		WorkItemId:          id.DemoWorkItemFjordBank1042ID,
+	}, []byte(`{"alertname":"HighErrorRate5xx"}`), true); err != nil {
+		return Result{}, err
+	}
+
 	// Seed SpiceDB Relationships (Notice Nordic Defense has NO `provider_global_access_enabled`!)
+	defenseAdminID := id.DeterministicV5("actor:defense-ciso")
 	cfsPaymentsObj := authz.SafeObjectID("cfs:"+tFjord, "sid:cfs:fjordbank:instant-payments")
 	zed, err := spice.UpsertRelationships(ctx, []authz.Relationship{
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
@@ -594,6 +760,17 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "client_admin", SubjectType: authz.TypeUser, SubjectID: defenseAdminID},
+
+		// Demo WorkItem object-level ReBAC tuples (requester & tenant anchors)
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemFjordBank1042ID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tFjord},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemFjordBank1042ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: id.DemoActorHenrikID},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemOsloOrder2018ID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tOslo},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemOsloOrder2018ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: id.DemoActorMajaID},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemBergen3009ID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tBergen},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemBergen3009ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: adminID},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemNordicSec881ID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tDefense},
+		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemNordicSec881ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: adminID},
 	})
 	if err != nil {
 		return Result{}, err

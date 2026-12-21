@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs"
+import { existsSync, realpathSync } from "node:fs"
 import { createServer, type Server } from "node:http"
 import { pathToFileURL } from "node:url"
 
@@ -74,6 +74,19 @@ export const acquireWorkerHealthServer = (port: number) =>
 
 export const startWorkerDaemon = Effect.scoped(
   Effect.gen(function* () {
+    const profile = process.env["OPENMSP_PROFILE"] ?? "k3d-dev"
+    const internalTlsCaFile =
+      process.env["OPENMSP_INTERNAL_TLS_CA_FILE"] ??
+      process.env["NODE_EXTRA_CA_CERTS"] ??
+      ""
+    if (internalTlsCaFile !== "" && !existsSync(internalTlsCaFile)) {
+      return yield* Effect.fail(
+        new Error(
+          `OPENMSP_INTERNAL_TLS_CA_FILE / NODE_EXTRA_CA_CERTS path does not exist: ${internalTlsCaFile}`,
+        ),
+      )
+    }
+
     const controlPlaneUrl =
       process.env["OPENMSP_CONTROL_PLANE_URL"] ?? "http://localhost:8080"
     const temporalAddr =
@@ -90,9 +103,11 @@ export const startWorkerDaemon = Effect.scoped(
       JSON.stringify({
         level: "INFO",
         msg: "openmsp-worker-ts_started",
+        profile,
         controlPlaneUrl,
         temporalAddr,
         healthPort,
+        internalTlsCaConfigured: internalTlsCaFile !== "",
         registeredConnectors: DAY1_CONNECTOR_REGISTRY.map((c) => c.id),
         taskQueues: [
           "openmsp.core.triage",

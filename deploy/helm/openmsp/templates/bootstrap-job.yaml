@@ -2,6 +2,7 @@
 {{- if .Values.bootstrapJob.enabled }}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $cfgHash := sha256sum (printf "%s|%s|%s|%s" .Values.bootstrapJob.image.tag .Values.global.profile .Values.global.iam.mode .Values.temporal.namespace) | trunc 8 -}}
 # Content-hashed Job name (never `.Release.Revision`!) so ArgoCD / `helm template`
 # GitOps upgrades cleanly create a new Job on version changes without immutable-field errors!
@@ -60,7 +61,14 @@ spec:
                   name: {{ $secretName }}
                   key: postgres-wal-password
             - name: OPENMSP_NATS_URL
-              value: {{ coalesce .Values.nats.externalUrl "nats://openmsp-nats:4222" | quote }}
+              value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
+            {{- if $isProd }}
+            - name: OPENMSP_NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: nats-auth-token
+            {{- end }}
             - name: OPENMSP_OPENBAO_ADDR
               value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
             - name: OPENMSP_OPENBAO_TOKEN
@@ -86,9 +94,23 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: neo4j-password
+            - name: OPENMSP_EMAIL_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: pseudonym-email-pepper
+            {{- if $isProd }}
+            - name: OPENMSP_INTERNAL_TLS_CA_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
           resources:
             requests:
               cpu: 100m
@@ -99,4 +121,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
 {{- end }}

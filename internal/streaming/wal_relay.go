@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	DefaultReplicationSlot = "openmsp_jetstream_slot"
-	DefaultPublicationName = "openmsp_wal_pub"
-	WALRelayLeaderKey      = "wal_relay"
+	DefaultReplicationSlot      = "openmsp_jetstream_slot"
+	DefaultPublicationName      = "openmsp_wal_pub"
+	WALRelayLeaderKey           = "wal_relay"
+	MaxJetStreamWALPayloadBytes = 768 * 1024 // Guard below NATS 1 MiB ErrMaxPayload ceiling
 )
 
 type WALRelayConfig struct {
@@ -31,7 +32,7 @@ type WALRelayConfig struct {
 	SlotName               string
 	PublicationName        string
 	Bus                    *NATSStreamBus
-	AppStore               *postgres.Store // Optional: used for rolling monthly partition creation & pruning
+	AppStore               *postgres.Store // Used for TOAST payload hydration & rolling monthly partition creation/pruning
 	PartitionRetainWindow  time.Duration
 	PartitionCheckInterval time.Duration
 	Logger                 *slog.Logger
@@ -109,14 +110,14 @@ func (r *WALRelay) Run(ctx context.Context) error {
 		r.cfg.Bus.LeaderKV,
 		WALRelayLeaderKey,
 		r.cfg.InstanceID,
-		1500*time.Millisecond,
+		1200*time.Millisecond,
 		400*time.Millisecond,
 		r.runLeaderSession,
 	)
 }
 
 func (r *WALRelay) runLeaderSession(ctx context.Context) error {
-	// 1. Maintain rolling future monthly partition & prune expired wal_relay_events rows
+	// 1. Maintain rolling current & future monthly partitions and prune expired rows
 	r.runPartitionMaintenance(ctx)
 
 	replDSN, err := ensureReplicationQueryParam(r.cfg.ReplicationDSN)
@@ -167,8 +168,9 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 
 	relations := make(map[uint32]*pglogrepl.RelationMessage)
 	var pendingTx []RelayedWALEvent
-	inTx := false
-	lastConfirmedLSN := pglogrepl.LSN(r.ackedLSN.Load())
+	// CRITICAL: Start each session at `0` so we NEVER acknowledge a stale LSN from a
+	// previous session before processing this session's buffered WAL stream!
+	var lastConfirmedLSN pglogrepl.LSN = 0
 
 	standbyTicker := time.NewTicker(4 * time.Second)
 	defer standbyTicker.Stop()
@@ -182,15 +184,14 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		case <-maintTicker.C:
 			r.runPartitionMaintenance(ctx)
 		case <-standbyTicker.C:
-			// CRITICAL INVARIANT (M2-Q4): NEVER advance standby flush LSN while a transaction
-			// batch is still buffered / unacked in NATS JetStream!
-			if !inTx && lastConfirmedLSN > 0 {
-				_ = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
-					WALWritePosition: lastConfirmedLSN,
-					WALFlushPosition: lastConfirmedLSN,
-					WALApplyPosition: lastConfirmedLSN,
-				})
-			}
+			// Always send heartbeat with the FROZEN `lastConfirmedLSN` (even while `inTx == true`)
+			// so PostgreSQL's 60s `wal_sender_timeout` never kills an active large transaction
+			// while `WALFlushPosition` remains strictly pinned to the last JetStream-acked commit!
+			_ = pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
+				WALWritePosition: lastConfirmedLSN,
+				WALFlushPosition: lastConfirmedLSN,
+				WALApplyPosition: lastConfirmedLSN,
+			})
 		default:
 		}
 
@@ -218,13 +219,10 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("parse keepalive: %w", err)
 			}
-			// If idle (no uncommitted/unacked tx events) and primary has advanced past our last
-			// confirmed LSN on non-published DDL/heartbeat WAL, it is safe to ack `ServerWALEnd`.
-			if !inTx && len(pendingTx) == 0 && pkm.ServerWALEnd > lastConfirmedLSN {
-				lastConfirmedLSN = pkm.ServerWALEnd
-				r.ackedLSN.Store(uint64(lastConfirmedLSN))
-			}
-			if pkm.ReplyRequested && !inTx && len(pendingTx) == 0 {
+			// NEVER fast-forward `lastConfirmedLSN` to `pkm.ServerWALEnd` ahead of processed
+			// `XLogData` commits! Always reply with the frozen `lastConfirmedLSN` whenever
+			// `pkm.ReplyRequested` is set (including during `inTx == true`) to prevent walsender timeouts.
+			if pkm.ReplyRequested {
 				if err := pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
 					WALWritePosition: lastConfirmedLSN,
 					WALFlushPosition: lastConfirmedLSN,
@@ -249,7 +247,6 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 				relations[msg.RelationID] = msg
 
 			case *pglogrepl.BeginMessage:
-				inTx = true
 				pendingTx = pendingTx[:0]
 
 			case *pglogrepl.InsertMessage:
@@ -260,18 +257,31 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 				if !strings.HasPrefix(rel.RelationName, "wal_relay_events") {
 					continue
 				}
-				ev, decErr := decodeWALRelayInsert(rel, msg.Tuple)
+				ev, toastPayload, decErr := decodeWALRelayInsertWithToast(rel, msg.Tuple)
 				if decErr != nil {
 					return fmt.Errorf("decode wal_relay_events tuple: %w", decErr)
 				}
+				if toastPayload {
+					if r.cfg.AppStore == nil {
+						return fmt.Errorf("wal_relay event %s has TOASTed payload but AppStore is nil", ev.EventID)
+					}
+					var createdAt time.Time
+					if ev.CreatedAt != "" {
+						createdAt, _ = time.Parse(time.RFC3339Nano, ev.CreatedAt)
+					}
+					raw, fErr := r.cfg.AppStore.FetchWALRelayEventPayload(ctx, ev.EventID, createdAt)
+					if fErr != nil {
+						return fmt.Errorf("hydrate TOASTed wal_relay_events payload %s: %w", ev.EventID, fErr)
+					}
+					ev.TokenizedPayload = json.RawMessage(raw)
+				}
+				ev = boundWALPayloadSize(ev)
 				pendingTx = append(pendingTx, ev)
 
 			case *pglogrepl.CommitMessage:
 				commitLSNStr := msg.CommitLSN.String()
 				for i := range pendingTx {
 					pendingTx[i].CommitLSN = commitLSNStr
-					// Publish synchronously with `Nats-Msg-Id: <event_id>`; if ANY publish fails
-					// or leadership was lost, return error WITHOUT advancing `WALFlushPosition`!
 					if err := ctx.Err(); err != nil {
 						return err
 					}
@@ -284,7 +294,6 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 				// Every event in the committed transaction received a durable NATS JetStream PubAck!
 				// Now and ONLY now advance `lastConfirmedLSN` and acknowledge to PostgreSQL!
 				pendingTx = pendingTx[:0]
-				inTx = false
 				endLSN := msg.TransactionEndLSN
 				if endLSN == 0 {
 					endLSN = msg.CommitLSN
@@ -305,13 +314,41 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 	}
 }
 
+func boundWALPayloadSize(ev RelayedWALEvent) RelayedWALEvent {
+	if len(ev.TokenizedPayload) <= MaxJetStreamWALPayloadBytes {
+		return ev
+	}
+	claimCheck, _ := json.Marshal(map[string]any{
+		"claim_check":     true,
+		"id":              ev.EntityID,
+		"tenant_id":       ev.TenantID,
+		"entity_type":     ev.EntityType,
+		"entity_version":  ev.EntityVersion,
+		"omitted_bytes":   len(ev.TokenizedPayload),
+	})
+	ev.TokenizedPayload = claimCheck
+	return ev
+}
+
 func decodeWALRelayInsert(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData) (RelayedWALEvent, error) {
+	ev, _, err := decodeWALRelayInsertWithToast(rel, tuple)
+	return ev, err
+}
+
+func decodeWALRelayInsertWithToast(rel *pglogrepl.RelationMessage, tuple *pglogrepl.TupleData) (RelayedWALEvent, bool, error) {
 	var ev RelayedWALEvent
+	var toastPayload bool
 	for idx, col := range tuple.Columns {
 		if idx >= len(rel.Columns) || col.DataType == pglogrepl.TupleDataTypeNull {
 			continue
 		}
 		name := rel.Columns[idx].Name
+		if col.DataType == pglogrepl.TupleDataTypeToast {
+			if name == "tokenized_payload" {
+				toastPayload = true
+			}
+			continue
+		}
 		val := string(col.Data)
 		switch name {
 		case "event_id":
@@ -345,30 +382,37 @@ func decodeWALRelayInsert(rel *pglogrepl.RelationMessage, tuple *pglogrepl.Tuple
 		}
 	}
 	if ev.EventID == "" || ev.NATSSubject == "" {
-		return RelayedWALEvent{}, errors.New("missing event_id or nats_subject in wal_relay_events tuple")
+		return RelayedWALEvent{}, false, errors.New("missing event_id or nats_subject in wal_relay_events tuple")
 	}
-	if len(ev.TokenizedPayload) == 0 {
+	if len(ev.TokenizedPayload) == 0 && !toastPayload {
 		ev.TokenizedPayload = json.RawMessage("{}")
 	}
-	return ev, nil
+	return boundWALPayloadSize(ev), toastPayload, nil
 }
 
 func (r *WALRelay) runPartitionMaintenance(ctx context.Context) {
 	if r.cfg.AppStore == nil {
 		return
 	}
+	mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	sysSess := postgres.SessionContext{
 		ScopeMode: "system_projector",
 	}
-	_ = r.cfg.AppStore.WithTx(ctx, sysSess, func(tx pgx.Tx) error {
-		// 1. Pre-create upcoming monthly partition (35 days ahead)
-		var partName string
-		_ = tx.QueryRow(ctx, `SELECT app.ensure_wal_relay_monthly_partition(now() + INTERVAL '35 days')`).Scan(&partName)
+	_ = r.cfg.AppStore.WithTx(mCtx, sysSess, func(tx pgx.Tx) error {
+		for _, expr := range []string{
+			`SELECT app.ensure_wal_relay_monthly_partition(now())`,
+			`SELECT app.ensure_wal_relay_monthly_partition(now() + INTERVAL '15 days')`,
+			`SELECT app.ensure_wal_relay_monthly_partition(now() + INTERVAL '35 days')`,
+		} {
+			var partName string
+			_ = tx.QueryRow(mCtx, expr).Scan(&partName)
+		}
 
-		// 2. Prune relayed rows older than retention window
 		cutoff := time.Now().UTC().Add(-r.cfg.PartitionRetainWindow)
 		var pruned int64
-		_ = tx.QueryRow(ctx, `SELECT app.prune_relayed_wal_events($1)`, cutoff).Scan(&pruned)
+		_ = tx.QueryRow(mCtx, `SELECT app.prune_relayed_wal_events($1)`, cutoff).Scan(&pruned)
 		return nil
 	})
 }

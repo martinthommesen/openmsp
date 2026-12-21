@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,17 +13,20 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
 type OpenBaoConfig struct {
-	Addr         string
-	Token        string
-	Namespace    string
-	TransitMount string
-	HTTPClient   *http.Client
-	DEKCacheTTL  time.Duration
+	Addr          string
+	Token         string
+	Namespace     string
+	TransitMount  string
+	TLSCACertFile string
+	HTTPClient    *http.Client
+	DEKCacheTTL   time.Duration
 }
 
 // OpenBaoTransitProvider implements `Provider` against OpenBao 2.1+ `/v1/transit`
@@ -34,6 +39,11 @@ type OpenBaoTransitProvider struct {
 	transitMount string
 	httpClient   *http.Client
 	cache        *dekCache
+
+	mu           sync.RWMutex
+	activeKeys   map[string]bool // tenantID -> verified active KEK
+	shreddedKeys map[string]bool // tenantID -> verified shredded KEK
+	unwrapHook   func()          // test-only hook to simulate concurrent eviction during network unwrap
 }
 
 func NewOpenBaoTransitProvider(cfg OpenBaoConfig) (*OpenBaoTransitProvider, error) {
@@ -51,7 +61,30 @@ func NewOpenBaoTransitProvider(cfg OpenBaoConfig) (*OpenBaoTransitProvider, erro
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		var transport http.RoundTripper
+		if caFile := strings.TrimSpace(cfg.TLSCACertFile); caFile != "" {
+			pemBytes, err := os.ReadFile(caFile)
+			if err != nil {
+				return nil, fmt.Errorf("kms: read OpenBao TLS CA cert %q: %w", caFile, err)
+			}
+			pool, sysErr := x509.SystemCertPool()
+			if sysErr != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, fmt.Errorf("kms: no valid PEM certificates in OpenBao TLS CA file %q", caFile)
+			}
+			transport = &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    pool,
+				},
+			}
+		}
+		hc = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: transport,
+		}
 	}
 	return &OpenBaoTransitProvider{
 		baseURL:      addr,
@@ -60,6 +93,8 @@ func NewOpenBaoTransitProvider(cfg OpenBaoConfig) (*OpenBaoTransitProvider, erro
 		transitMount: mount,
 		httpClient:   hc,
 		cache:        newDEKCache(cfg.DEKCacheTTL, 4096),
+		activeKeys:   make(map[string]bool),
+		shreddedKeys: make(map[string]bool),
 	}, nil
 }
 
@@ -105,8 +140,35 @@ func (p *OpenBaoTransitProvider) doJSON(ctx context.Context, method, apiPath str
 	return resp.StatusCode, fmt.Errorf("openbao %s %s failed with HTTP %d: %s", method, apiPath, resp.StatusCode, strings.TrimSpace(string(raw)))
 }
 
+func isOpenBaoKeyMissingErr(status int, err error) bool {
+	if status == http.StatusNotFound {
+		return true
+	}
+	if status == http.StatusBadRequest && err != nil {
+		lower := strings.ToLower(err.Error())
+		return strings.Contains(lower, "encryption key not found") || strings.Contains(lower, "key not found")
+	}
+	return false
+}
+
+// EnsureBootstrapKeys supports least-privilege `transit/*`-scoped OpenBao tokens in
+// `production-ha` by attempting to read or create `openmsp-audit-root` directly FIRST,
+// falling back to `/v1/sys/mounts` ONLY when the `transit` engine itself is not yet mounted.
 func (p *OpenBaoTransitProvider) EnsureBootstrapKeys(ctx context.Context) error {
-	// 1. Check `/v1/sys/mounts` and mount `transit` engine if not yet enabled.
+	auditKeyPath := fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(AuditRootKeyName))
+	if status, err := p.doJSON(ctx, http.MethodGet, auditKeyPath, nil, nil); err == nil && status >= 200 && status < 300 {
+		return nil
+	}
+
+	createPayload := map[string]any{
+		"type":       "aes256-gcm96",
+		"exportable": false,
+	}
+	if _, err := p.doJSON(ctx, http.MethodPost, auditKeyPath, createPayload, nil); err == nil {
+		return nil
+	}
+
+	// Fallback for fresh unmounted dev/bootstrap OpenBao servers: ensure `/v1/sys/mounts/<mount>`
 	var mounts struct {
 		Data map[string]any `json:"data"`
 	}
@@ -128,21 +190,19 @@ func (p *OpenBaoTransitProvider) EnsureBootstrapKeys(ctx context.Context) error 
 		}
 	}
 
-	// 2. Idempotently create non-deletable `openmsp-audit-root` key (supports Transit HMAC-SHA256).
-	_, err = p.doJSON(
-		ctx,
-		http.MethodPost,
-		fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(AuditRootKeyName)),
-		map[string]any{
-			"type":       "aes256-gcm96",
-			"exportable": false,
-		},
-		nil,
-	)
+	_, err = p.doJSON(ctx, http.MethodPost, auditKeyPath, createPayload, nil)
 	return err
 }
 
 func (p *OpenBaoTransitProvider) EnsureTenantKEK(ctx context.Context, tenantID string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	p.mu.RLock()
+	if p.shreddedKeys[tenantID] {
+		p.mu.RUnlock()
+		return ErrKeyShredded
+	}
+	p.mu.RUnlock()
+
 	keyName := TenantKEKName(tenantID)
 	// Derived context key (`derived: true`) binds AEAD subkeys directly to per-envelope AAD context!
 	_, err := p.doJSON(
@@ -169,7 +229,49 @@ func (p *OpenBaoTransitProvider) EnsureTenantKEK(ctx context.Context, tenantID s
 		},
 		nil,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if !p.shreddedKeys[tenantID] {
+		p.activeKeys[tenantID] = true
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *OpenBaoTransitProvider) verifyTenantKeyExists(ctx context.Context, tenantID string) error {
+	p.mu.RLock()
+	if p.shreddedKeys[tenantID] {
+		p.mu.RUnlock()
+		return ErrKeyShredded
+	}
+	if p.activeKeys[tenantID] {
+		p.mu.RUnlock()
+		return nil
+	}
+	p.mu.RUnlock()
+
+	keyName := TenantKEKName(tenantID)
+	status, err := p.doJSON(
+		ctx,
+		http.MethodGet,
+		fmt.Sprintf("/v1/%s/keys/%s", url.PathEscape(p.transitMount), url.PathEscape(keyName)),
+		nil,
+		nil,
+	)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return fmt.Errorf("%w: %s", ErrKeyShredded, keyName)
+		}
+		return err
+	}
+	p.mu.Lock()
+	if !p.shreddedKeys[tenantID] {
+		p.activeKeys[tenantID] = true
+	}
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *OpenBaoTransitProvider) SignAuditFrame(ctx context.Context, frame []byte) (string, error) {
@@ -222,6 +324,14 @@ func (p *OpenBaoTransitProvider) VerifyAuditFrame(ctx context.Context, frame []b
 }
 
 func (p *OpenBaoTransitProvider) SealTenantEnvelope(ctx context.Context, tenantID string, plaintext, aad []byte) (string, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	// CRITICAL: OpenBao `/v1/transit/encrypt/<key>` auto-creates missing keys by default!
+	// Always verify key existence via `GET /v1/transit/keys/<key>` first so a shredded or
+	// nonexistent tenant KEK is NEVER resurrected on any replica!
+	if err := p.verifyTenantKeyExists(ctx, tenantID); err != nil {
+		return "", err
+	}
+
 	keyName := TenantKEKName(tenantID)
 	ctxB64 := base64.StdEncoding.EncodeToString(nonEmptyContext(tenantID, aad))
 	var out struct {
@@ -240,7 +350,10 @@ func (p *OpenBaoTransitProvider) SealTenantEnvelope(ctx context.Context, tenantI
 		&out,
 	)
 	if err != nil {
-		if status == http.StatusBadRequest || status == http.StatusNotFound {
+		if isOpenBaoKeyMissingErr(status, err) {
+			p.mu.Lock()
+			delete(p.activeKeys, tenantID)
+			p.mu.Unlock()
 			return "", fmt.Errorf("%w: %v", ErrKeyShredded, err)
 		}
 		return "", err
@@ -249,6 +362,14 @@ func (p *OpenBaoTransitProvider) SealTenantEnvelope(ctx context.Context, tenantI
 }
 
 func (p *OpenBaoTransitProvider) OpenTenantEnvelope(ctx context.Context, tenantID string, ciphertext string, aad []byte) ([]byte, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	p.mu.RLock()
+	if p.shreddedKeys[tenantID] {
+		p.mu.RUnlock()
+		return nil, ErrKeyShredded
+	}
+	p.mu.RUnlock()
+
 	keyName := TenantKEKName(tenantID)
 	ctxB64 := base64.StdEncoding.EncodeToString(nonEmptyContext(tenantID, aad))
 	var out struct {
@@ -267,7 +388,10 @@ func (p *OpenBaoTransitProvider) OpenTenantEnvelope(ctx context.Context, tenantI
 		&out,
 	)
 	if err != nil {
-		if status == http.StatusBadRequest || status == http.StatusNotFound {
+		if isOpenBaoKeyMissingErr(status, err) {
+			p.mu.Lock()
+			delete(p.activeKeys, tenantID)
+			p.mu.Unlock()
 			return nil, fmt.Errorf("%w: %v", ErrKeyShredded, err)
 		}
 		return nil, err
@@ -276,6 +400,7 @@ func (p *OpenBaoTransitProvider) OpenTenantEnvelope(ctx context.Context, tenantI
 }
 
 func (p *OpenBaoTransitProvider) GenerateSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID string) (string, []byte, error) {
+	gen := p.cache.currentGen()
 	dek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
 		return "", nil, err
@@ -284,20 +409,24 @@ func (p *OpenBaoTransitProvider) GenerateSubjectDEK(ctx context.Context, tenantI
 	if err != nil {
 		return "", nil, err
 	}
-	p.cache.put(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC())
+	p.cache.putIfGen(tenantID, subjectPseudonymID, wrapped, dek, time.Now().UTC(), gen)
 	return wrapped, dek, nil
 }
 
 func (p *OpenBaoTransitProvider) UnwrapSubjectDEK(ctx context.Context, tenantID, subjectPseudonymID, wrappedCiphertext string) ([]byte, error) {
 	now := time.Now().UTC()
-	if cached, ok := p.cache.get(tenantID, subjectPseudonymID, wrappedCiphertext, now); ok {
+	cached, ok, gen := p.cache.getOrGen(tenantID, subjectPseudonymID, wrappedCiphertext, now)
+	if ok {
 		return cached, nil
 	}
 	dek, err := p.OpenTenantEnvelope(ctx, tenantID, wrappedCiphertext, subjectDEKAAD(tenantID, subjectPseudonymID))
+	if p.unwrapHook != nil {
+		p.unwrapHook()
+	}
 	if err != nil {
 		return nil, err
 	}
-	p.cache.put(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now)
+	p.cache.putIfGen(tenantID, subjectPseudonymID, wrappedCiphertext, dek, now, gen)
 	return dek, nil
 }
 
@@ -306,7 +435,13 @@ func (p *OpenBaoTransitProvider) EvictSubjectDEK(tenantID, subjectPseudonymID st
 }
 
 func (p *OpenBaoTransitProvider) ShredTenantKEK(ctx context.Context, tenantID string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	p.mu.Lock()
+	delete(p.activeKeys, tenantID)
+	p.shreddedKeys[tenantID] = true
+	p.mu.Unlock()
 	p.cache.evictTenant(tenantID)
+
 	keyName := TenantKEKName(tenantID)
 	// Ensure `deletion_allowed` is set before issuing `DELETE /v1/transit/keys/<keyName>`
 	_, _ = p.doJSON(

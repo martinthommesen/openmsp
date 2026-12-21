@@ -78,12 +78,23 @@ type Engine interface {
 	// and returns a fresh ZedToken so subsequent `at_least_as_fresh` or `fully_consistent` checks revoke access immediately.
 	RevokeJITElevation(ctx context.Context, tenantID, actorID string) (zedToken string, err error)
 
+	// RevokeAllTenantJITElevations revokes every `tenant_org:<tenantID>#jit_operator` tuple across all users
+	// (used when a `client_admin` revokes all active break-glass sessions on their tenant).
+	RevokeAllTenantJITElevations(ctx context.Context, tenantID string) (zedToken string, err error)
+
+	// PurgeTenantRelationships deletes all SpiceDB relationships targeting or referencing `tenant_org:<tenantID>`
+	// during cryptographic tenant offboarding/shredding.
+	PurgeTenantRelationships(ctx context.Context, tenantID string) (zedToken string, err error)
+
 	// CheckPermission evaluates a Zanzibar permission check at the requested ConsistencyMode
 	// (`at_least_as_fresh` or `fully_consistent`), passing `now` into `jit_window_active` caveats.
 	CheckPermission(ctx context.Context, req CheckRequest) (allowed bool, evaluatedZedToken string, err error)
 
+	// LookupAuthorizedResources returns all `resourceType` object IDs on which the subject holds `permission`.
+	LookupAuthorizedResources(ctx context.Context, resourceType, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) (resourceIDs []string, evaluatedZedToken string, err error)
+
 	// LookupAuthorizedTenants returns all `tenant_org` UUIDs on which the subject holds `permission`
-	// (e.g. `"access_client_portal"` or `"execute_as_tenant_agent"` or `"read_audit_chain_metadata"`),
+	// (e.g. `"access_client_portal"`, `"read_operational"`, `"execute_as_tenant_agent"`, or `"read_audit_chain_metadata"`),
 	// used to populate Postgres RLS `SET LOCAL app.authorized_tenant_ids`.
 	LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) (tenantIDs []string, evaluatedZedToken string, err error)
 
@@ -191,6 +202,29 @@ func (e *EmbeddedEngine) RevokeJITElevation(ctx context.Context, tenantID, actor
 	})
 }
 
+func (e *EmbeddedEngine) RevokeAllTenantJITElevations(_ context.Context, tenantID string) (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, t := range e.tuples {
+		if t.ResourceType == TypeTenantOrg && t.ResourceID == tenantID && t.Relation == "jit_operator" {
+			delete(e.tuples, k)
+		}
+	}
+	return e.nextZed(), nil
+}
+
+func (e *EmbeddedEngine) PurgeTenantRelationships(_ context.Context, tenantID string) (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, t := range e.tuples {
+		if (t.ResourceType == TypeTenantOrg && t.ResourceID == tenantID) ||
+			(t.SubjectType == TypeTenantOrg && t.SubjectID == tenantID) {
+			delete(e.tuples, k)
+		}
+	}
+	return e.nextZed(), nil
+}
+
 func caveatSatisfied(r Relationship, now time.Time) bool {
 	if r.CaveatName == "" {
 		return true
@@ -273,6 +307,9 @@ func (e *EmbeddedEngine) checkProviderPermLocked(provID, perm, subType, subID st
 }
 
 func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID string, now time.Time) bool {
+	activeAgent := func() bool {
+		return subType == TypeAgentPrincipal && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "active_agent", subType, subID, now)
+	}
 	mspOp := func() bool {
 		if subType != TypeUser {
 			return false
@@ -302,18 +339,34 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 	clientRequester := func() bool {
 		return subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_requester", subType, subID, now)
 	}
+	readOp := func() bool {
+		return mspOp() || clientIT() || clientApprover() || activeAgent()
+	}
 
 	switch perm {
 	case "execute_as_tenant_agent":
-		return subType == TypeAgentPrincipal && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "active_agent", subType, subID, now)
+		return activeAgent()
 	case "msp_operator":
 		return mspOp()
 	case "client_it_staff":
 		return clientIT()
+	case "read_operational":
+		return readOp()
 	case "access_client_portal":
-		return clientRequester() || clientApprover() || clientIT() || mspOp()
+		return clientRequester() || readOp()
+	case "view_tenant_directory_entry":
+		if clientRequester() || readOp() || e.checkTenantPermLocked(tenantID, "request_jit_elevation", subType, subID, now) {
+			return true
+		}
+		for _, provID := range e.linkedObjectsLocked(TypeTenantOrg, tenantID, "provider", TypeProviderOrg) {
+			if e.checkProviderPermLocked(provID, "global_triage", subType, subID, now) ||
+				e.checkProviderPermLocked(provID, "audit_hash_chain_metadata", subType, subID, now) {
+				return true
+			}
+		}
+		return false
 	case "triage_operations":
-		return mspOp() || clientIT()
+		return mspOp() || clientIT() || activeAgent()
 	case "approve_tier2_remediation":
 		return mspOp() || clientAdmin() || clientApprover()
 	case "approve_client_only_remediation":
@@ -352,6 +405,31 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 	}
 }
 
+func (e *EmbeddedEngine) checkSubUnitPermLocked(suID, perm, subType, subID string, now time.Time) bool {
+	tenants := e.linkedObjectsLocked(TypeSubUnit, suID, "tenant", TypeTenantOrg)
+	if len(tenants) == 0 {
+		return false
+	}
+	tenantID := tenants[0]
+	if !e.checkTenantPermLocked(tenantID, "access_client_portal", subType, subID, now) {
+		return false
+	}
+	isMgr := e.hasDirectOrTeamLocked(TypeSubUnit, suID, "unit_manager", subType, subID, now)
+	isMember := e.hasDirectOrTeamLocked(TypeSubUnit, suID, "unit_member", subType, subID, now)
+	switch perm {
+	case "unit_manager":
+		return isMgr
+	case "view":
+		return isMember || isMgr || e.checkTenantPermLocked(tenantID, "read_operational", subType, subID, now)
+	case "manage_unit":
+		return isMgr || e.checkTenantPermLocked(tenantID, "client_it_staff", subType, subID, now) || e.checkTenantPermLocked(tenantID, "msp_operator", subType, subID, now)
+	case "approve_unit_orders":
+		return isMgr || e.checkTenantPermLocked(tenantID, "approve_tier2_remediation", subType, subID, now)
+	default:
+		return false
+	}
+}
+
 func (e *EmbeddedEngine) checkCFSPermLocked(cfsID, perm, subType, subID string, now time.Time) bool {
 	tenants := e.linkedObjectsLocked(TypeCustomerFacingService, cfsID, "tenant", TypeTenantOrg)
 	if len(tenants) == 0 {
@@ -375,6 +453,51 @@ func (e *EmbeddedEngine) checkCFSPermLocked(cfsID, perm, subType, subID string, 
 	}
 }
 
+func (e *EmbeddedEngine) checkWorkItemPermLocked(wiID, perm, subType, subID string, now time.Time) bool {
+	tenants := e.linkedObjectsLocked(TypeWorkItem, wiID, "tenant", TypeTenantOrg)
+	if len(tenants) == 0 {
+		return false
+	}
+	tenantID := tenants[0]
+	hasPortal := e.checkTenantPermLocked(tenantID, "access_client_portal", subType, subID, now)
+
+	canView := func() bool {
+		if !hasPortal {
+			return false
+		}
+		if e.checkTenantPermLocked(tenantID, "read_operational", subType, subID, now) {
+			return true
+		}
+		if e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "requester", subType, subID, now) ||
+			e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "assignee", subType, subID, now) ||
+			e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "assigned_team", subType, subID, now) ||
+			e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "watcher", subType, subID, now) {
+			return true
+		}
+		for _, suID := range e.linkedObjectsLocked(TypeWorkItem, wiID, "sub_unit", TypeSubUnit) {
+			if e.hasDirectOrTeamLocked(TypeSubUnit, suID, "unit_manager", subType, subID, now) {
+				return true
+			}
+		}
+		return false
+	}
+
+	switch perm {
+	case "view", "comment_public", "view_public_timeline":
+		return canView()
+	case "view_tenant_internal_timeline":
+		return e.checkTenantPermLocked(tenantID, "read_operational", subType, subID, now)
+	case "view_msp_internal_timeline":
+		return e.checkTenantPermLocked(tenantID, "msp_operator", subType, subID, now)
+	case "transition_lifecycle":
+		return hasPortal && (e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "assignee", subType, subID, now) ||
+			e.hasDirectOrTeamLocked(TypeWorkItem, wiID, "assigned_team", subType, subID, now) ||
+			e.checkTenantPermLocked(tenantID, "triage_operations", subType, subID, now))
+	default:
+		return false
+	}
+}
+
 func (e *EmbeddedEngine) CheckPermission(_ context.Context, req CheckRequest) (bool, string, error) {
 	now := req.Now.UTC()
 	if req.Now.IsZero() {
@@ -389,14 +512,18 @@ func (e *EmbeddedEngine) CheckPermission(_ context.Context, req CheckRequest) (b
 		return e.checkProviderPermLocked(req.ResourceID, req.Permission, req.SubjectType, req.SubjectID, now), tok, nil
 	case TypeTenantOrg:
 		return e.checkTenantPermLocked(req.ResourceID, req.Permission, req.SubjectType, req.SubjectID, now), tok, nil
+	case TypeSubUnit:
+		return e.checkSubUnitPermLocked(req.ResourceID, req.Permission, req.SubjectType, req.SubjectID, now), tok, nil
 	case TypeCustomerFacingService:
 		return e.checkCFSPermLocked(req.ResourceID, req.Permission, req.SubjectType, req.SubjectID, now), tok, nil
+	case TypeWorkItem:
+		return e.checkWorkItemPermLocked(req.ResourceID, req.Permission, req.SubjectType, req.SubjectID, now), tok, nil
 	default:
 		return false, tok, fmt.Errorf("authz: unsupported resource type %q in EmbeddedEngine", req.ResourceType)
 	}
 }
 
-func (e *EmbeddedEngine) LookupAuthorizedTenants(_ context.Context, subjectType, subjectID, permission string, _ ConsistencyMode, _ string, now time.Time) ([]string, string, error) {
+func (e *EmbeddedEngine) LookupAuthorizedResources(_ context.Context, resourceType, subjectType, subjectID, permission string, _ ConsistencyMode, _ string, now time.Time) ([]string, string, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -406,16 +533,31 @@ func (e *EmbeddedEngine) LookupAuthorizedTenants(_ context.Context, subjectType,
 
 	candidates := make(map[string]struct{})
 	for _, t := range e.tuples {
-		if t.ResourceType == TypeTenantOrg {
+		if t.ResourceType == resourceType {
 			candidates[t.ResourceID] = struct{}{}
 		}
 	}
 	var out []string
-	for tid := range candidates {
-		if e.checkTenantPermLocked(tid, permission, subjectType, subjectID, now) {
-			out = append(out, tid)
+	for id := range candidates {
+		var ok bool
+		switch resourceType {
+		case TypeTenantOrg:
+			ok = e.checkTenantPermLocked(id, permission, subjectType, subjectID, now)
+		case TypeWorkItem:
+			ok = e.checkWorkItemPermLocked(id, permission, subjectType, subjectID, now)
+		case TypeSubUnit:
+			ok = e.checkSubUnitPermLocked(id, permission, subjectType, subjectID, now)
+		case TypeCustomerFacingService:
+			ok = e.checkCFSPermLocked(id, permission, subjectType, subjectID, now)
+		}
+		if ok {
+			out = append(out, id)
 		}
 	}
 	sort.Strings(out)
 	return out, e.LatestZedToken(), nil
+}
+
+func (e *EmbeddedEngine) LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
+	return e.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
 }

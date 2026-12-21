@@ -81,11 +81,19 @@ definition tenant_org {
 
     permission client_it_staff = client_admin + client_operator
 
+    // Operational data-plane read boundary (excludes `client_requester` and `compliance_auditor`!)
+    permission read_operational =
+        msp_operator + client_it_staff + client_approver + active_agent
+
     // Master tenant membership gate intersected across all child resources!
     permission access_client_portal =
-        client_requester + client_approver + client_it_staff + msp_operator
+        client_requester + read_operational
 
-    permission triage_operations = msp_operator + client_it_staff
+    // Directory listing visibility (allows MSP operators to see JIT-locked tenants in switcher without operational data access)
+    permission view_tenant_directory_entry =
+        access_client_portal + request_jit_elevation + provider->global_triage + provider->audit_hash_chain_metadata
+
+    permission triage_operations = msp_operator + client_it_staff + active_agent
 
     permission approve_tier2_remediation =
         msp_operator + client_admin + client_approver
@@ -112,7 +120,7 @@ definition sub_unit {
     relation unit_member: user | team#membership
 
     permission view =
-        (unit_member + unit_manager + tenant->triage_operations) & tenant->access_client_portal
+        (unit_member + unit_manager + tenant->read_operational) & tenant->access_client_portal
     permission manage_unit =
         (unit_manager + tenant->client_it_staff + tenant->msp_operator) & tenant->access_client_portal
     permission approve_unit_orders =
@@ -158,13 +166,13 @@ definition work_item {
     relation watcher: user | team#membership
 
     permission view =
-        (requester + assignee + assigned_team + watcher + sub_unit->unit_manager + tenant->triage_operations) &
+        (requester + assignee + assigned_team + watcher + sub_unit->unit_manager + tenant->read_operational) &
         tenant->access_client_portal
 
     permission comment_public = view
 
     permission view_public_timeline = view
-    permission view_tenant_internal_timeline = tenant->client_it_staff + tenant->msp_operator
+    permission view_tenant_internal_timeline = tenant->read_operational
     permission view_msp_internal_timeline = tenant->msp_operator
 
     permission transition_lifecycle =

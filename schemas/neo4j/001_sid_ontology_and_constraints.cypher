@@ -29,6 +29,10 @@ CREATE CONSTRAINT sid_node_tenant_uri_unique IF NOT EXISTS
 FOR (n:SidNode)
 REQUIRE (n.tenant_id, n.sid_uri) IS UNIQUE;
 
+CREATE CONSTRAINT projector_watermark_id_unique IF NOT EXISTS
+FOR (w:ProjectorWatermark)
+REQUIRE w.id IS UNIQUE;
+
 CREATE INDEX sid_node_tenant_layer_idx IF NOT EXISTS
 FOR (n:SidNode)
 ON (n.tenant_id, n.sid_layer, n.subtype);
@@ -187,7 +191,7 @@ ON (a.tenant_id, a.alarm_state, a.perceived_severity);
 //   size(REDUCE(acc = [], tid IN [svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) | svc.tenant_id] | CASE WHEN tid IN acc THEN acc ELSE acc + tid END)) AS redacted_tenant_count,
 //   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids)]) AS redacted_total_cfs_count,
 //   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.environment IN ['production', 'prod', 'live']]) AS redacted_production_cfs_count,
-//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.sla_tier IN ['platinum', 'gold']]) AS redacted_platinum_gold_cfs_count,
+//   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND (svc.sla_tier IN ['platinum', 'gold'] OR (svc.sla_tier = 'unmapped' AND svc.environment IN ['production', 'prod', 'live']))]) AS redacted_platinum_gold_cfs_count,
 //   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.vip_subscriber = true]) AS redacted_vip_cfs_count;
 // (Note: Go reads `size(redacted_unique_tenants)` as `redacted_tenant_count` — zero APOC dependency!)
 

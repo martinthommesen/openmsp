@@ -69,6 +69,9 @@ type Config struct {
 	OpenBaoNamespace    string
 	OpenBaoTransitMount string
 
+	// Shared Application-Layer Internal PKI CA Bundle (`OPENMSP_INTERNAL_TLS_CA_FILE`)
+	InternalTLSCACertFile string
+
 	// Active-Standby Neo4j 5.26 Bolt Projectors
 	Neo4jBoltURIs          []string
 	Neo4jUsername          string
@@ -280,6 +283,8 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		}
 	}
 
+	internalCA := strings.TrimSpace(getenv("OPENMSP_INTERNAL_TLS_CA_FILE"))
+
 	cfg := Config{
 		Profile:                profile,
 		Storage:                storageDrv,
@@ -296,11 +301,12 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		SpiceDBAddr:            spiceAddr,
 		SpiceDBPresharedKey:    spicePSK,
 		SpiceDBInsecure:        spiceInsecure,
-		SpiceDBTLSCACertFile:   strings.TrimSpace(getenv("OPENMSP_SPICEDB_TLS_CA_FILE")),
+		SpiceDBTLSCACertFile:   firstNonEmpty(getenv("OPENMSP_SPICEDB_TLS_CA_FILE"), internalCA),
 		OpenBaoAddr:            baoAddr,
 		OpenBaoToken:           baoToken,
 		OpenBaoNamespace:       strings.TrimSpace(getenv("OPENMSP_OPENBAO_NAMESPACE")),
 		OpenBaoTransitMount:    baoMount,
+		InternalTLSCACertFile:  internalCA,
 		Neo4jBoltURIs:          neo4jURIs,
 		Neo4jUsername:          firstNonEmpty(getenv("OPENMSP_NEO4J_USER"), "neo4j"),
 		Neo4jPassword:          getenv("OPENMSP_NEO4J_PASSWORD"),
@@ -329,6 +335,9 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.PostgresAppDSN) == "" {
 			return errors.New("drivers: OPENMSP_PG_DSN (or OPENMSP_PG_HOST) is required when storage driver is postgres")
 		}
+		if isProd && strings.Contains(strings.ToLower(c.PostgresAppDSN), "sslmode=disable") {
+			return errors.New("drivers: sslmode=disable on OPENMSP_PG_DSN is forbidden in production-ha")
+		}
 	default:
 		return fmt.Errorf("drivers: unsupported OPENMSP_STORAGE_DRIVER %q", c.Storage)
 	}
@@ -341,6 +350,20 @@ func (c Config) Validate() error {
 	case StreamNATS:
 		if strings.TrimSpace(c.NATSURL) == "" {
 			return errors.New("drivers: OPENMSP_NATS_URL is required when stream driver is nats")
+		}
+		if isProd {
+			for _, seg := range strings.Split(c.NATSURL, ",") {
+				trimmed := strings.ToLower(strings.TrimSpace(seg))
+				if trimmed == "" {
+					continue
+				}
+				if !strings.HasPrefix(trimmed, "tls://") {
+					return fmt.Errorf("drivers: plaintext OPENMSP_NATS_URL segment %q is forbidden in production-ha (use tls://)", seg)
+				}
+			}
+			if strings.TrimSpace(c.NATSToken) == "" && strings.TrimSpace(c.NATSCredsFile) == "" {
+				return errors.New("drivers: OPENMSP_NATS_TOKEN or OPENMSP_NATS_CREDS_FILE is mandatory in production-ha")
+			}
 		}
 	default:
 		return fmt.Errorf("drivers: unsupported OPENMSP_STREAM_DRIVER %q", c.Stream)
@@ -371,8 +394,8 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.OpenBaoAddr) == "" || strings.TrimSpace(c.OpenBaoToken) == "" {
 			return errors.New("drivers: OPENMSP_OPENBAO_ADDR and OPENMSP_OPENBAO_TOKEN are required when kms driver is openbao")
 		}
-		if isProd && strings.HasPrefix(strings.ToLower(c.OpenBaoAddr), "http://") {
-			return errors.New("drivers: plaintext http:// OPENMSP_OPENBAO_ADDR is forbidden in production-ha (use https://)")
+		if isProd && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.OpenBaoAddr)), "https://") {
+			return errors.New("drivers: non-https OPENMSP_OPENBAO_ADDR is forbidden in production-ha (use https://)")
 		}
 	default:
 		return fmt.Errorf("drivers: unsupported OPENMSP_KMS_DRIVER %q", c.KMS)
@@ -387,12 +410,25 @@ func (c Config) Validate() error {
 		if len(c.Neo4jBoltURIs) == 0 || strings.TrimSpace(c.Neo4jPassword) == "" {
 			return errors.New("drivers: OPENMSP_NEO4J_URIS (or OPENMSP_NEO4J_HEADLESS_SVC) and OPENMSP_NEO4J_PASSWORD are required when graph driver is neo4j")
 		}
+		if isProd {
+			for _, u := range c.Neo4jBoltURIs {
+				lu := strings.ToLower(strings.TrimSpace(u))
+				if !strings.HasPrefix(lu, "bolt+s://") && !strings.HasPrefix(lu, "neo4j+s://") {
+					return fmt.Errorf("drivers: non-TLS Neo4j URI %q is forbidden in production-ha (use bolt+s:// or neo4j+s://)", u)
+				}
+			}
+		}
 	default:
 		return fmt.Errorf("drivers: unsupported OPENMSP_GRAPH_DRIVER %q", c.Graph)
 	}
 
-	if isProd && c.Storage == StoragePostgres && c.Stream == StreamNATS && strings.TrimSpace(c.PostgresReplicationDSN) == "" {
-		return errors.New("drivers: OPENMSP_PG_REPLICATION_DSN (direct primary RW connection for openmsp_wal_replicator) is mandatory in production-ha")
+	if isProd && c.Storage == StoragePostgres && c.Stream == StreamNATS {
+		if strings.TrimSpace(c.PostgresReplicationDSN) == "" {
+			return errors.New("drivers: OPENMSP_PG_REPLICATION_DSN (direct primary RW connection for openmsp_wal_replicator) is mandatory in production-ha")
+		}
+		if strings.Contains(strings.ToLower(c.PostgresReplicationDSN), "sslmode=disable") {
+			return errors.New("drivers: sslmode=disable on OPENMSP_PG_REPLICATION_DSN is forbidden in production-ha")
+		}
 	}
 
 	return nil

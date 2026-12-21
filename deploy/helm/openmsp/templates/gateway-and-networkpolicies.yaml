@@ -117,7 +117,11 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+                values: ["traefik", "envoy-gateway", "envoy", "istio-ingressgateway"]
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
         - podSelector:
             matchExpressions:
               - key: app.kubernetes.io/name
@@ -161,12 +165,16 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+                values: ["traefik", "envoy-gateway", "envoy", "istio-ingressgateway"]
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
       ports:
         - protocol: TCP
           port: 8080
 ---
-# 2.3 PostgreSQL (:5432 dev StatefulSet & CloudNativePG clusters/poolers)
+# 2.3 PostgreSQL (:5432 dev StatefulSet & CloudNativePG clusters/poolers + :8000 CNPG operator status/failover)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -194,9 +202,24 @@ spec:
                   - openmsp-zitadel
                   - postgresql
                   - pgbouncer
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
       ports:
         - protocol: TCP
           port: 5432
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - protocol: TCP
+          port: 8000
 ---
 # 2.4 NATS JetStream (:4222 client + :6222 Raft intra-cluster)
 apiVersion: networking.k8s.io/v1
@@ -252,7 +275,7 @@ spec:
         - protocol: TCP
           port: 7687
 ---
-# 2.6 Temporal `:7233` is reachable ONLY by `openmsp-control-plane`, `openmsp-worker-ts`, & `openmsp-bootstrap`
+# 2.6 Temporal `:7233` client gRPC + `:6933-6939` / `:7233-7239` Ringpop HA peer mesh
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -275,9 +298,23 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: openmsp-bootstrap
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-temporal
       ports:
         - protocol: TCP
           port: 7233
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-temporal
+      ports:
+        - protocol: TCP
+          port: 6933
+          endPort: 6939
+        - protocol: TCP
+          port: 7233
+          endPort: 7239
 ---
 # 2.7 SpiceDB `:50051` reachable ONLY by `openmsp-control-plane` & `openmsp-bootstrap`
 apiVersion: networking.k8s.io/v1
@@ -351,7 +388,11 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+                values: ["traefik", "envoy-gateway", "envoy", "istio-ingressgateway"]
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
         - podSelector:
             matchExpressions:
               - key: app.kubernetes.io/name

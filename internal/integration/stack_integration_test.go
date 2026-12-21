@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,12 +15,14 @@ import (
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
+	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
@@ -74,18 +77,24 @@ func startContainer(t *testing.T, name, containerPort, image string, env []strin
 	return ephemeralContainer{Name: name, HostPort: hostAddr}
 }
 
-func bearerOpt(t *testing.T, st *server.State, sub, role, boundTenantID string) connect.ClientOption {
+func bearerOptWithToken(t *testing.T, st *server.State, sub, role, boundTenantID string) (connect.ClientOption, string) {
 	t.Helper()
 	tok, err := st.TokenAuth.MintDevToken(sub, role, boundTenantID, time.Hour, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("MintDevToken(%s,%s): %v", sub, role, err)
 	}
-	return connect.WithInterceptors(connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+	opt := connect.WithInterceptors(connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
 		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
 			req.Header().Set("Authorization", "Bearer "+tok)
 			return next(ctx, req)
 		}
 	}))
+	return opt, tok
+}
+
+func bearerOpt(t *testing.T, st *server.State, sub, role, boundTenantID string) connect.ClientOption {
+	opt, _ := bearerOptWithToken(t, st, sub, role, boundTenantID)
+	return opt
 }
 
 func TestLiveFiveServiceStackIntegration(t *testing.T) {
@@ -378,7 +387,25 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		}
 	}
 
-	// FjordBank `client_requester` (Henrik) sees his `PUBLIC_REQUESTER` FB-INC-1042, and ZERO `MSP_INTERNAL` rows!
+	otherEmployeeWI := &v1.WorkItem{
+		Id:                     id.NewV7(),
+		TenantId:               id.DemoTenantFjordBankID,
+		Kind:                   v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:                  "Colleague HR Laptop Request (PUBLIC_REQUESTER)",
+		DescriptionTokenizedMd: "Private employee HR ticket in same tenant",
+		LifecycleState:         "OPEN",
+		Severity:               v1.SeverityLevel_SEVERITY_LEVEL_MINOR,
+		Priority:               3,
+		Visibility:             v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+		RequesterPseudonymId:   id.NewV7(),
+		Version:                1,
+	}
+	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, adminFjordSess, otherEmployeeWI, true, nil); err != nil {
+		t.Fatalf("insert peer employee PUBLIC_REQUESTER work item failed: %v", err)
+	}
+
+	// FjordBank `client_requester` (Henrik) sees his own `PUBLIC_REQUESTER` FB-INC-1042,
+	// ZERO `MSP_INTERNAL` rows, AND ZERO colleague `PUBLIC_REQUESTER` rows (`Hardening-Q6` in PG17 RLS)!
 	fjordRequesterSess := postgres.SessionContext{
 		ScopeMode:           "client_requester",
 		ActorPseudonymID:    id.DemoActorHenrikID,
@@ -395,6 +422,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	for _, item := range henrikItems {
 		if item.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL || item.Visibility == v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL {
 			t.Fatalf("RLS visibility breach! client_requester saw %s item: %+v", item.Visibility.String(), item)
+		}
+		if item.Id == otherEmployeeWI.Id {
+			t.Fatalf("RLS horizontal breach! client_requester saw colleague's PUBLIC_REQUESTER ticket: %+v", item)
 		}
 	}
 
@@ -442,20 +472,26 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if err := pgStore.CastApprovalDecision(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.DemoActorAgentID, initialSHA, false, true, "Initial v1 approval"); err != nil {
 		t.Fatalf("CastApprovalDecision initial: %v", err)
 	}
-	// Erik modifies the payload -> trigger `trg_reset_decisions_on_payload_mod` wipes Astrid's v1 vote,
-	// AND `trg_enforce_four_eyes_modifier` blocks Erik from approving his own modification!
+	// Anti-spoofing guard (`003_milestone2_hardening.sql`): Astrid's session CANNOT spoof Erik as `last_modifier_pseudonym_id`!
 	_, modSHA, _ := audit.CanonicalizeJCS(map[string]any{"revision": "v2-safe"})
-	if err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, `{"revision":"v2-safe"}`, modSHA); err != nil {
+	if err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, `{"revision":"v2-safe"}`, modSHA); err == nil || !strings.Contains(err.Error(), "must match authenticated session actor") {
+		t.Fatalf("expected anti-spoofing trigger to reject mismatched last_modifier_pseudonym_id, got err=%v", err)
+	}
+	// Erik modifies the payload under his own authenticated session -> trigger `trg_reset_decisions_on_payload_mod`
+	// wipes Astrid's v1 vote, AND `trg_enforce_four_eyes_modifier` blocks Erik from approving his own modification!
+	erikFjordSess := adminFjordSess
+	erikFjordSess.ActorPseudonymID = id.DemoActorErikID
+	if err := pgStore.ModifyApprovalPayload(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, `{"revision":"v2-safe"}`, modSHA); err != nil {
 		t.Fatalf("ModifyApprovalPayload: %v", err)
 	}
 	var remainingVotes int
-	_ = pgStore.WithTx(ctx, adminFjordSess, func(tx pgx.Tx) error {
+	_ = pgStore.WithTx(ctx, erikFjordSess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM public.approval_decisions WHERE approval_request_id = $1::UUID`, aprID).Scan(&remainingVotes)
 	})
 	if remainingVotes != 0 {
 		t.Fatalf("expected trg_reset_decisions_on_payload_mod to reset prior votes to 0, got %d", remainingVotes)
 	}
-	if err := pgStore.CastApprovalDecision(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.DemoActorAgentID, modSHA, false, true, "Self-approving my own edit"); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
+	if err := pgStore.CastApprovalDecision(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.DemoActorAgentID, modSHA, false, true, "Self-approving my own edit"); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
 		t.Fatalf("expected trg_enforce_four_eyes_modifier to reject modifier self-approval, got err=%v", err)
 	}
 
@@ -573,8 +609,8 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	stopRelay2()
 
 	// =========================================================================
-	// PHASE 3, 4 & 5: Full ControlPlaneServer on Live 5-Service Stack
-	//                 (SpiceDB JIT + OpenBao Shred + Active-Standby Neo4j Failover & Fail-Closed OPA)
+	// PHASE 3, 4 & 5: Multi-Replica Stateless ControlPlane (`Pod A` & `Pod B`)
+	//                 on Live 6-Container Stack (Hardening-Q1 through Q6)
 	// =========================================================================
 	drvCfg := drivers.Config{
 		Profile:                "k3d-dev",
@@ -597,28 +633,83 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		Neo4jPassword:          neo4jPass,
 		Neo4jMaxReplicationLag: 5 * time.Second,
 	}
-	cpState, err := server.NewStateWithConfig(ctx, server.StateConfig{
-		Profile: "k3d-dev",
-		Domain:  "openmsp.local",
-		Drivers: &drvCfg,
+	sharedAEADKey := []byte("0123456789abcdef0123456789abcdef")
+	sharedCapKey := []byte("fedcba9876543210fedcba9876543210")
+	sharedPepper := []byte("k3d-dev-bootstrap-email-pepper-0123")
+
+	cpStateA, err := server.NewStateWithConfig(ctx, server.StateConfig{
+		Profile:              "k3d-dev",
+		Domain:               "openmsp.local",
+		TMFEnabled:           true,
+		EdgeTokenAEADKey:     sharedAEADKey,
+		CapabilitySigningKey: sharedCapKey,
+		EmailPepper:          sharedPepper,
+		Drivers:              &drvCfg,
 	})
 	if err != nil {
-		t.Fatalf("NewStateWithConfig(all 5 live drivers) failed: %v", err)
+		t.Fatalf("NewStateWithConfig(Pod A) failed: %v", err)
 	}
-	defer cpState.Close(ctx)
-	stopWorkers := cpState.StartBackgroundLoops(ctx, nil)
-	defer stopWorkers()
+	defer cpStateA.Close(ctx)
 
-	cpSrv := httptest.NewServer(server.NewControlPlaneServer(cpState).Handler())
-	defer cpSrv.Close()
+	cpStateB, err := server.NewStateWithConfig(ctx, server.StateConfig{
+		Profile:              "k3d-dev",
+		Domain:               "openmsp.local",
+		TMFEnabled:           true,
+		EdgeTokenAEADKey:     sharedAEADKey,
+		CapabilitySigningKey: sharedCapKey,
+		EmailPepper:          sharedPepper,
+		Drivers:              &drvCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewStateWithConfig(Pod B) failed: %v", err)
+	}
+	defer cpStateB.Close(ctx)
+
+	// Share cluster-wide OIDC JWT authority & SPIFFE trust bundle while keeping
+	// PGStore, StreamBus, WALRelay, Neo4jRouter, Authz, KMS, Capabilities, and
+	// relayedLog 100% independent per pod!
+	cpStateB.TokenAuth = cpStateA.TokenAuth
+	cpStateB.SpiffeDev = cpStateA.SpiffeDev
+
+	stopWorkersA := cpStateA.StartBackgroundLoops(ctx, nil)
+	stoppedA := false
+	defer func() {
+		if !stoppedA {
+			stopWorkersA()
+		}
+	}()
+	stopWorkersB := cpStateB.StartBackgroundLoops(ctx, nil)
+	stoppedB := false
+	defer func() {
+		if !stoppedB {
+			stopWorkersB()
+		}
+	}()
+
+	cpSrvA := httptest.NewServer(server.NewControlPlaneServer(cpStateA).Handler())
+	defer cpSrvA.Close()
+	cpSrvB := httptest.NewServer(server.NewControlPlaneServer(cpStateB).Handler())
+	defer cpSrvB.Close()
+
+	edgeGwA := server.NewEdgeGatewayServer(cpStateA)
+	edgeSrvA := httptest.NewUnstartedServer(edgeGwA.Handler())
+	edgeSrvA.TLS = cpStateA.SpiffeDev.ServerTLS
+	edgeSrvA.StartTLS()
+	defer edgeSrvA.Close()
+
+	edgeGwB := server.NewEdgeGatewayServer(cpStateB)
+	edgeSrvB := httptest.NewUnstartedServer(edgeGwB.Handler())
+	edgeSrvB.TLS = cpStateB.SpiffeDev.ServerTLS
+	edgeSrvB.StartTLS()
+	defer edgeSrvB.Close()
 
 	// Wait for BOTH Active (`neo4j_projector_0`) and Standby (`neo4j_projector_1`) Neo4j 5.26 pods
 	// to project all seeded `openmsp.*.graph_assertions` and record checkpoints in Postgres!
-	expectedGraphSeq, _, ok := cpState.StreamBus.GraphAssertionWatermark(ctx)
+	expectedGraphSeq, _, ok := cpStateA.StreamBus.GraphAssertionWatermark(ctx)
 	if !ok || expectedGraphSeq == 0 {
 		t.Fatalf("expected non-zero graph_assertions watermark in NATS JetStream, got seq=%d ok=%v", expectedGraphSeq, ok)
 	}
-	for ord, pod := range cpState.Neo4j.Pods {
+	for ord, pod := range cpStateA.Neo4j.Pods {
 		p := pod
 		waitReady(fmt.Sprintf("Neo4j projector-%d catchup to seq %d", ord, expectedGraphSeq), 20*time.Second, func() error {
 			seq, _, wErr := p.Watermark(ctx)
@@ -632,7 +723,6 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		})
 	}
 
-	// Verify `graph_projector_checkpoints` rows were persisted in PostgreSQL 17!
 	var ckptCount int
 	_ = pgStore.WithTx(ctx, postgres.SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM public.graph_projector_checkpoints WHERE healthy = true AND last_jetstream_seq >= $1`, int64(expectedGraphSeq)).Scan(&ckptCount)
@@ -641,66 +731,330 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("expected 2 healthy checkpoints in PostgreSQL graph_projector_checkpoints, got %d", ckptCount)
 	}
 
-	// 3A. Real SpiceDB gRPC Authorization + Nordic Defense JIT Caveat Lifecycle!
-	erikOpt := bearerOpt(t, cpState, id.DemoActorErikID, "msp_operator", "")
-	astridLeadOpt := bearerOpt(t, cpState, id.DemoActorAstridID, "msp_lead", "")
-	auditorOpt := bearerOpt(t, cpState, id.DemoActorAuditorID, "compliance_auditor", "")
+	// -------------------------------------------------------------------------
+	// 3A. Cross-Pod Sovereign Customer Lockbox `JIT_BREAK_GLASS` + Live
+	//     `StreamDeltas` Fan-Out Tombstone Revocation (`Hardening-Q1` + `Q2`)
+	// -------------------------------------------------------------------------
+	erikOpt, erikTok := bearerOptWithToken(t, cpStateA, id.DemoActorErikID, "msp_operator", "")
+	astridLeadOpt := bearerOpt(t, cpStateA, id.DemoActorAstridID, "msp_lead", "")
+	auditorOpt := bearerOpt(t, cpStateA, id.DemoActorAuditorID, "compliance_auditor", "")
+	defenseCisoID := id.DeterministicV5("actor:defense-ciso")
+	defenseCisoOpt := bearerOpt(t, cpStateA, defenseCisoID, "client_admin", id.DemoTenantNordicDefenseID)
 
-	erikOps := openmspv1connect.NewOperationsServiceClient(cpSrv.Client(), cpSrv.URL, erikOpt)
-	erikParty := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, erikOpt)
-	erikTopo := openmspv1connect.NewTopologyServiceClient(cpSrv.Client(), cpSrv.URL, erikOpt)
+	erikOpsA := openmspv1connect.NewOperationsServiceClient(cpSrvA.Client(), cpSrvA.URL, erikOpt)
+	erikOpsB := openmspv1connect.NewOperationsServiceClient(cpSrvB.Client(), cpSrvB.URL, erikOpt)
+	erikPartyA := openmspv1connect.NewPartyServiceClient(cpSrvA.Client(), cpSrvA.URL, erikOpt)
+	erikTopoA := openmspv1connect.NewTopologyServiceClient(cpSrvA.Client(), cpSrvA.URL, erikOpt)
+	erikTopoB := openmspv1connect.NewTopologyServiceClient(cpSrvB.Client(), cpSrvB.URL, erikOpt)
+	cisoIntelB := openmspv1connect.NewIntelligenceServiceClient(cpSrvB.Client(), cpSrvB.URL, defenseCisoOpt)
+	cisoPartyB := openmspv1connect.NewPartyServiceClient(cpSrvB.Client(), cpSrvB.URL, defenseCisoOpt)
 
-	// Without JIT elevation, Erik is DENIED on Nordic Defense by BOTH in-memory & real SpiceDB!
-	if _, err := erikOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+	// Without JIT elevation, Erik is DENIED on Nordic Defense on BOTH Pod A and Pod B!
+	if _, err := erikOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
-		Title:    "Unauthorized pre-JIT probe",
+		Title:    "Unauthorized pre-JIT probe Pod A",
 	})); err == nil {
-		t.Fatal("expected Nordic Defense CreateWorkItem to fail without active SpiceDB JIT grant")
+		t.Fatal("expected Nordic Defense CreateWorkItem on Pod A to fail without active SpiceDB JIT grant")
+	}
+	if _, err := erikOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantNordicDefenseID,
+		IdOrDisplayKey: "ND-SEC-881",
+	})); err == nil {
+		t.Fatal("expected Nordic Defense GetWorkItem on Pod B to fail without active SpiceDB JIT grant")
 	}
 
-	// Request JIT elevation with real sovereign ticket ND-SEC-881 -> writes `jit_window_active` caveat tuple to SpiceDB!
-	jitGrant, err := erikParty.RequestJitElevation(ctx, connect.NewRequest(&v1.RequestJitElevationRequest{
+	// Request JIT elevation on Pod A using human display-key `ND-SEC-881`!
+	// Because Nordic Defense is seeded in Postgres with `JIT_APPROVAL_MODE_CLIENT_CUSTOMER_LOCKBOX`,
+	// stateless Pod A MUST read Postgres governance and return `JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX`!
+	jitPending, err := erikPartyA.RequestJitElevation(ctx, connect.NewRequest(&v1.RequestJitElevationRequest{
 		TenantId:           id.DemoTenantNordicDefenseID,
-		VerifiedWorkItemId: id.DemoWorkItemNordicSec881ID,
+		VerifiedWorkItemId: "ND-SEC-881",
 		DurationSeconds:    900,
 		Justification:      "Investigate sovereign WireGuard jitter ND-SEC-881",
 	}))
-	if err != nil || jitGrant.Msg.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
-		t.Fatalf("RequestJitElevation on real SpiceDB failed: err=%v res=%+v", err, jitGrant)
-	}
-	if strings.HasPrefix(jitGrant.Msg.Consistency.GetSpicedbZedToken(), "zed-") {
-		t.Fatalf("expected real opaque SpiceDB ZedToken, got mock counter %q", jitGrant.Msg.Consistency.GetSpicedbZedToken())
+	if err != nil || jitPending.Msg.State != v1.JitGrantState_JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX || jitPending.Msg.PendingApprovalRequestId == "" {
+		t.Fatalf("expected Customer Lockbox PENDING_CUSTOMER_LOCKBOX JIT grant on Pod A, got err=%v res=%+v", err, jitPending)
 	}
 
-	// Immediately after JIT grant (`at_least_as_fresh(zed_token)`), Erik succeeds on Nordic Defense!
-	ndWI, err := erikOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+	// Erik MUST STILL be denied on Pod B while Customer Lockbox approval is pending!
+	if _, err := erikOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantNordicDefenseID,
+		IdOrDisplayKey: "ND-SEC-881",
+	})); err == nil {
+		t.Fatal("expected Erik to remain denied on Pod B while Customer Lockbox approval is pending")
+	}
+
+	// `defense-ciso` (`client_admin` of Nordic Defense) approves the Lockbox request on Pod B!
+	lockboxDec, err := cisoIntelB.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		ApprovalRequestId: jitPending.Msg.PendingApprovalRequestId,
+		TenantId:          id.DemoTenantNordicDefenseID,
+		Approved:          true,
+		DecisionReason:    "Customer Lockbox co-signed for 15m sovereign WireGuard diagnostics",
+	}))
+	if err != nil || !lockboxDec.Msg.QuorumFullySatisfied {
+		t.Fatalf("DecideApprovalRequest(Customer Lockbox JIT) on Pod B failed: err=%v res=%+v", err, lockboxDec)
+	}
+
+	// Immediately after Pod B writes the `jit_window_active` caveat tuple to SpiceDB,
+	// Erik can read `ND-SEC-881` on Pod B AND create a Trouble Ticket on Pod A!
+	ndReadB, err := erikOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantNordicDefenseID,
+		IdOrDisplayKey: "ND-SEC-881",
+	}))
+	if err != nil || ndReadB.Msg.WorkItem.GetId() != id.DemoWorkItemNordicSec881ID {
+		t.Fatalf("GetWorkItem(ND-SEC-881) on Pod B after Customer Lockbox approval failed: err=%v res=%+v", err, ndReadB)
+	}
+	ndWI, err := erikOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
-		Title:    "WireGuard MTU Diagnostics under SpiceDB JIT",
+		Title:    "WireGuard MTU Diagnostics under Cross-Pod Customer Lockbox JIT",
 	}))
-	if err != nil {
-		t.Fatalf("CreateWorkItem under active SpiceDB JIT failed: %v", err)
-	}
-	if !strings.HasPrefix(ndWI.Msg.WorkItem.DisplayKey, "NORDIC-") && ndWI.Msg.WorkItem.DisplayKey == "" {
-		t.Fatalf("expected Postgres-allocated display_key, got %q", ndWI.Msg.WorkItem.DisplayKey)
+	if err != nil || ndWI.Msg.WorkItem.GetDisplayKey() == "" {
+		t.Fatalf("CreateWorkItem on Pod A under active SpiceDB JIT failed: err=%v res=%+v", err, ndWI)
 	}
 
-	// Revoke JIT elevation -> deletes SpiceDB `jit_operator` tuple -> immediate denial!
-	if _, err := erikParty.RevokeJitElevation(ctx, connect.NewRequest(&v1.RevokeJitElevationRequest{
+	// Open a LIVE `SyncService.StreamDeltas` stream for Erik on Pod A (`Hardening-Q2`),
+	// wait for initial catch-up, then revoke JIT on Pod B and verify Pod A's pod-shared
+	// JetStream fan-out pushes `DELTA_KIND_TOMBSTONE_SCOPE` to Erik's open stream!
+	streamCtx, streamCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer streamCancel()
+	erikSyncA := openmspv1connect.NewSyncServiceClient(cpSrvA.Client(), cpSrvA.URL)
+	sReq := connect.NewRequest(&v1.StreamDeltasRequest{
+		SubscribedCollections: []v1.SyncCollection{v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS},
+	})
+	sReq.Header().Set("Authorization", "Bearer "+erikTok)
+	liveStream, err := erikSyncA.StreamDeltas(streamCtx, sReq)
+	if err != nil {
+		t.Fatalf("open live StreamDeltas on Pod A failed: %v", err)
+	}
+	if !liveStream.Receive() {
+		t.Fatalf("expected initial StreamDeltas catch-up frame on Pod A, err=%v", liveStream.Err())
+	}
+
+	tombstoneCh := make(chan error, 1)
+	go func() {
+		for liveStream.Receive() {
+			for _, d := range liveStream.Msg().GetDeltas() {
+				if d.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE && d.TenantId == id.DemoTenantNordicDefenseID {
+					tombstoneCh <- nil
+					return
+				}
+			}
+		}
+		tombstoneCh <- fmt.Errorf("StreamDeltas closed without DELTA_KIND_TOMBSTONE_SCOPE: %v", liveStream.Err())
+	}()
+
+	// Customer CISO revokes all tenant JIT grants on Pod B -> publishes `openmsp.<tenant>.control` tombstone to JetStream!
+	if _, err := cisoPartyB.RevokeJitElevation(ctx, connect.NewRequest(&v1.RevokeJitElevationRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
 	})); err != nil {
-		t.Fatalf("RevokeJitElevation failed: %v", err)
+		t.Fatalf("RevokeJitElevation on Pod B failed: %v", err)
 	}
-	if _, err := erikOps.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+	select {
+	case tErr := <-tombstoneCh:
+		if tErr != nil {
+			t.Fatalf("Hardening-Q2 live cross-pod tombstone push failed: %v", tErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Pod A StreamDeltas fan-out to push DELTA_KIND_TOMBSTONE_SCOPE from Pod B revocation")
+	}
+	streamCancel()
+	_ = liveStream.Close()
+
+	if _, err := erikOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
-		Title:    "Post-revocation probe",
+		Title:    "Post-revocation probe on Pod A",
 	})); err == nil {
-		t.Fatal("expected immediate denial after RevokeJitElevation in SpiceDB")
+		t.Fatal("expected immediate denial on Pod A after RevokeJitElevation on Pod B")
 	}
 
-	// 4A. Real OpenBao 2.1.0 `/v1/transit` Subject GDPR Erasure & Tenant KEK Crypto-Shredding!
+	// -------------------------------------------------------------------------
+	// 3B. `client_requester` Horizontal Isolation & `PermReadPortal` Split
+	//     Across Pods (`Hardening-Q6`: ConnectRPC + TMF v5 REST Facade)
+	// -------------------------------------------------------------------------
+	leadPartyA := openmspv1connect.NewPartyServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
+	larsID := id.NewV7()
+	if _, err := leadPartyA.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
+		TenantId:         id.DemoTenantOsloLogisticsID,
+		RoleName:         "Warehouse Shift Requester",
+		EngagedSubjectId: larsID,
+		SpicedbRelation:  "client_requester",
+	})); err != nil {
+		t.Fatalf("UpsertPartyRole(Lars client_requester) on Pod A failed: %v", err)
+	}
+
+	majaOpt, majaTok := bearerOptWithToken(t, cpStateA, id.DemoActorMajaID, "client_requester", id.DemoTenantOsloLogisticsID)
+	larsOpt, _ := bearerOptWithToken(t, cpStateA, larsID, "client_requester", id.DemoTenantOsloLogisticsID)
+
+	majaOpsA := openmspv1connect.NewOperationsServiceClient(cpSrvA.Client(), cpSrvA.URL, majaOpt)
+	majaOpsB := openmspv1connect.NewOperationsServiceClient(cpSrvB.Client(), cpSrvB.URL, majaOpt)
+	majaTopoB := openmspv1connect.NewTopologyServiceClient(cpSrvB.Client(), cpSrvB.URL, majaOpt)
+	larsOpsB := openmspv1connect.NewOperationsServiceClient(cpSrvB.Client(), cpSrvB.URL, larsOpt)
+
+	majaCreated, err := majaOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		Kind:       v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:      "Maja Barcode Scanner Pairing Failure",
+		Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+	}))
+	if err != nil {
+		t.Fatalf("Maja CreateWorkItem on Pod A failed: %v", err)
+	}
+	larsCreated, err := larsOpsB.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		Kind:       v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:      "Lars Confidential Payroll VPN Token Reset",
+		Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+	}))
+	if err != nil {
+		t.Fatalf("Lars CreateWorkItem on Pod B failed: %v", err)
+	}
+
+	// Maja CAN read her own ticket on Pod B, and ListWorkItems on Pod B MUST omit Lars's ticket!
+	if _, err := majaOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		IdOrDisplayKey: majaCreated.Msg.WorkItem.Id,
+	})); err != nil {
+		t.Fatalf("Maja GetWorkItem(own ticket) on Pod B failed: %v", err)
+	}
+	majaListB, err := majaOpsB.ListWorkItems(ctx, connect.NewRequest(&v1.ListWorkItemsRequest{
+		TenantIds: []string{id.DemoTenantOsloLogisticsID},
+	}))
+	if err != nil {
+		t.Fatalf("Maja ListWorkItems on Pod B failed: %v", err)
+	}
+	for _, item := range majaListB.Msg.Items {
+		if item.Id == larsCreated.Msg.WorkItem.Id {
+			t.Fatalf("Hardening-Q6 VIOLATION: Maja's ListWorkItems on Pod B leaked colleague Lars's ticket %s!", item.Id)
+		}
+	}
+
+	// Maja MUST get `CodeNotFound` on Lars's ticket via ConnectRPC + `404` via TMF621 on Pod B!
+	if _, err := majaOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		IdOrDisplayKey: larsCreated.Msg.WorkItem.Id,
+	})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("expected CodeNotFound when Maja probes Lars's ticket on Pod B, got %v", err)
+	}
+	tmfLarsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, cpSrvB.URL+"/tmf-api/troubleTicket/v5/troubleTicket/"+larsCreated.Msg.WorkItem.Id, nil)
+	tmfLarsReq.Header.Set("Authorization", "Bearer "+majaTok)
+	tmfLarsRes, err := cpSrvB.Client().Do(tmfLarsReq)
+	if err != nil {
+		t.Fatalf("TMF621 GET Lars ticket failed: %v", err)
+	}
+	_ = tmfLarsRes.Body.Close()
+	if tmfLarsRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected TMF621 404 when Maja probes Lars's ticket on Pod B, got %d", tmfLarsRes.StatusCode)
+	}
+
+	// Maja MUST get `CodePermissionDenied` / `403` on operational surfaces (`ListAlarms`, `TopologyService.ListNodes`, `StreamDeltas`, `TMF642`)!
+	if _, err := majaOpsB.ListAlarms(ctx, connect.NewRequest(&v1.ListAlarmsRequest{
+		TenantIds: []string{id.DemoTenantOsloLogisticsID},
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for client_requester ListAlarms, got %v", err)
+	}
+	if _, err := majaTopoB.ListNodes(ctx, connect.NewRequest(&v1.ListNodesRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for client_requester TopologyService.ListNodes, got %v", err)
+	}
+	majaSyncB := openmspv1connect.NewSyncServiceClient(cpSrvB.Client(), cpSrvB.URL)
+	majaStreamReq := connect.NewRequest(&v1.StreamDeltasRequest{})
+	majaStreamReq.Header().Set("Authorization", "Bearer "+majaTok)
+	majaSt, sErr := majaSyncB.StreamDeltas(ctx, majaStreamReq)
+	if sErr == nil {
+		for majaSt.Receive() {
+		}
+		sErr = majaSt.Err()
+		_ = majaSt.Close()
+	}
+	if connect.CodeOf(sErr) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for client_requester StreamDeltas, got %v", sErr)
+	}
+	tmfAlarmReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, cpSrvB.URL+"/tmf-api/alarmManagement/v5/alarm", nil)
+	tmfAlarmReq.Header.Set("Authorization", "Bearer "+majaTok)
+	tmfAlarmRes, err := cpSrvB.Client().Do(tmfAlarmReq)
+	if err != nil {
+		t.Fatalf("TMF642 GET alarms failed: %v", err)
+	}
+	_ = tmfAlarmRes.Body.Close()
+	if tmfAlarmRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected TMF642 403 for client_requester, got %d", tmfAlarmRes.StatusCode)
+	}
+
+	// -------------------------------------------------------------------------
+	// 3C. Cross-Pod EdgeTask Visibility Lease (`edge_tasks`) via TLS 1.3 SPIFFE mTLS
+	// -------------------------------------------------------------------------
+	fbTLS, err := cpStateA.SpiffeDev.IssueEdgeWorkerClientTLS(id.DemoTenantFjordBankID, "no-oslo-dc1")
+	if err != nil {
+		t.Fatalf("IssueEdgeWorkerClientTLS: %v", err)
+	}
+	fbHTTPClient := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: fbTLS, ForceAttemptHTTP2: true},
+	}
+	fbAgentOpt := bearerOpt(t, cpStateA, id.DemoActorAgentID, "agent_worker", id.DemoTenantFjordBankID)
+	fbIntelA := openmspv1connect.NewIntelligenceServiceClient(cpSrvA.Client(), cpSrvA.URL, fbAgentOpt)
+	fbExec, err := fbIntelA.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
+		IdempotencyKey:        "idem-fjord-edge-exec",
+		TenantId:              id.DemoTenantFjordBankID,
+		WorkItemId:            id.DemoWorkItemFjordBank1042ID,
+		TemporalWorkflowId:    "wf-fjord-1042-edge",
+		TaintedUntrustedInput: false,
+		LlmProviderModel:      "ollama/qwen2.5-coder:32b",
+	}))
+	if err != nil {
+		t.Fatalf("CreateAgentExecution(FjordBank) on Pod A failed: %v", err)
+	}
+	edgeToolInput := `{"target_revision":"7f3d901"}`
+	_, edgeJCS, _ := audit.CanonicalizeJCS(json.RawMessage(edgeToolInput))
+	edgeCapTok, err := cpStateA.Capabilities.Mint(crypto.CapabilityClaims{
+		JTI:                 id.NewV7(),
+		TenantID:            id.DemoTenantFjordBankID,
+		AgentExecutionID:    fbExec.Msg.Execution.Id,
+		MCPToolName:         "argocd.rollbackToRevision",
+		ApprovedInputSHA256: edgeJCS,
+		ExpiresAtUnix:       time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("Mint EdgeTask capability token: %v", err)
+	}
+
+	// Enqueue mutating EdgeTask on Pod A -> poll/lease on Pod B -> verify Pod A sees HasTask=false -> complete on Pod A!
+	if err := edgeGwA.EnqueueEdgeTaskContext(ctx, id.DemoTenantFjordBankID, "no-oslo-dc1", fbExec.Msg.Execution.Id, "temporal-cross-pod-tok", &v1.EdgeTaskEnvelope{
+		IdempotencyKey:        "idem-cross-pod-edge-1",
+		ConnectorBindingId:    id.DemoConnectorFjordBankArgoID,
+		McpToolName:           "argocd.rollbackToRevision",
+		ToolInputJson:         edgeToolInput,
+		ActionCapabilityToken: edgeCapTok,
+	}); err != nil {
+		t.Fatalf("EnqueueEdgeTaskContext on Pod A failed: %v", err)
+	}
+
+	fbWorkerA := openmspv1connect.NewEdgeGatewayServiceClient(fbHTTPClient, edgeSrvA.URL)
+	fbWorkerB := openmspv1connect.NewEdgeGatewayServiceClient(fbHTTPClient, edgeSrvB.URL)
+
+	pollOnB, err := fbWorkerB.PollEdgeTask(ctx, connect.NewRequest(&v1.PollEdgeTaskRequest{WorkerInstanceId: "edge-pod-b"}))
+	if err != nil || !pollOnB.Msg.HasTask {
+		t.Fatalf("expected EdgeTask enqueued on Pod A to be leased on Pod B via Postgres edge_tasks, err=%v res=%+v", err, pollOnB)
+	}
+	pollOnA, err := fbWorkerA.PollEdgeTask(ctx, connect.NewRequest(&v1.PollEdgeTaskRequest{WorkerInstanceId: "edge-pod-a"}))
+	if err != nil || pollOnA.Msg.HasTask {
+		t.Fatalf("expected Postgres edge_tasks visibility lease on Pod B to prevent duplicate delivery on Pod A, err=%v res=%+v", err, pollOnA)
+	}
+	if _, err := fbWorkerA.CompleteEdgeTask(ctx, connect.NewRequest(&v1.CompleteEdgeTaskRequest{
+		AeadSealedTaskToken: pollOnB.Msg.Task.AeadSealedTaskToken,
+		Status:              v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED,
+		OutputSummary:       []byte("Cross-pod EdgeTask completed cleanly"),
+	})); err != nil {
+		t.Fatalf("CompleteEdgeTask on Pod A for task leased on Pod B failed: %v", err)
+	}
+
+	// -------------------------------------------------------------------------
+	// 4A & 4B. OpenBao `/v1/transit` GDPR Erasure, Tenant KEK Crypto-Shredding,
+	//          AND Chain-Bound `entry_hash` HMAC Tamper Detection (`Hardening-Q3`)
+	// -------------------------------------------------------------------------
 	osloAdminSess := postgres.SessionContext{
 		ScopeMode:           "platform_admin",
 		ActorPseudonymID:    id.DemoActorAstridID,
@@ -724,59 +1078,120 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("expected shredded subject after GDPR erasure, got %+v (err=%v)", resolvedAfter, err)
 	}
 
-	// Seal a Bergen Energy ciphertext envelope under `tenant-kek-<Bergen>`, shred Bergen via
-	// `InitiateTenantOffboarding(ShredOpenbaoTransitKek: true)`, prove ciphertext is permanently
-	// undecryptable in OpenBao, AND prove `VerifyAuditChain` still passes 100% for NIS2/DORA auditors!
 	bergenAAD := []byte("openmsp.test.shred|" + id.DemoTenantBergenEnergyID)
-	bergenCT, err := cpState.KMS.SealTenantEnvelope(ctx, id.DemoTenantBergenEnergyID, []byte(`{"secret":"grid-scada-topology"}`), bergenAAD)
+	bergenCT, err := cpStateA.KMS.SealTenantEnvelope(ctx, id.DemoTenantBergenEnergyID, []byte(`{"secret":"grid-scada-topology"}`), bergenAAD)
 	if err != nil {
 		t.Fatalf("SealTenantEnvelope(Bergen): %v", err)
 	}
 
-	leadParty := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, astridLeadOpt)
-	offRes, err := leadParty.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
+	offRes, err := leadPartyA.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
 		TenantId:               id.DemoTenantBergenEnergyID,
 		ShredOpenbaoTransitKek: true,
 	}))
 	if err != nil || offRes.Msg.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
 		t.Fatalf("InitiateTenantOffboarding(ShredOpenbaoTransitKek=true) failed: err=%v res=%+v", err, offRes)
 	}
-	if _, err := cpState.KMS.OpenTenantEnvelope(ctx, id.DemoTenantBergenEnergyID, bergenCT, bergenAAD); err == nil {
-		t.Fatal("expected OpenBao OpenTenantEnvelope to fail permanently after DELETE /v1/transit/keys/tenant-kek-<Bergen>!")
+	if _, err := cpStateB.KMS.OpenTenantEnvelope(ctx, id.DemoTenantBergenEnergyID, bergenCT, bergenAAD); err == nil {
+		t.Fatal("expected OpenBao OpenTenantEnvelope on Pod B to fail permanently after DELETE /v1/transit/keys/tenant-kek-<Bergen>!")
 	}
 
-	auditorClient := openmspv1connect.NewAuditServiceClient(cpSrv.Client(), cpSrv.URL, auditorOpt)
-	bergenVerify, err := auditorClient.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
+	auditorClientB := openmspv1connect.NewAuditServiceClient(cpSrvB.Client(), cpSrvB.URL, auditorOpt)
+	bergenVerify, err := auditorClientB.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
 		TenantId: id.DemoTenantBergenEnergyID,
 	}))
 	if err != nil || !bergenVerify.Msg.ChainIntact || !bergenVerify.Msg.OpenbaoHmacsVerified || bergenVerify.Msg.VerifiedEntryCount < 2 {
 		t.Fatalf("expected NIS2/DORA audit hash chain + OpenBao root HMACs to survive tenant KEK shredding! err=%v msg=%+v", err, bergenVerify)
 	}
 
-	// 5A. Real Neo4j 5.26 `TEMPLATE B` (`GetBlastRadius`) + Cross-Tenant Redacted Rollup + `TEMPLATE C` (`CorrelateRecentChanges`)!
-	brFjord, err := erikTopo.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{
+	// 4B. Compromised-DBA Metadata Tamper Attack (`Hardening-Q3`):
+	// Verify Oslo Logistics audit chain is intact, then bypass the SQL append-only trigger via
+	// superuser `session_replication_role = 'replica'` to mutate `action` while leaving
+	// `jcs_payload_sha256` & `stored_payload_sha256` untouched -> prove chain-bound `entry_hash`
+	// + OpenBao `openmsp:audit:v1:<entry_hash>` HMAC catches the tampering immediately!
+	osloVerifyBefore, err := auditorClientB.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	}))
+	if err != nil || !osloVerifyBefore.Msg.ChainIntact || !osloVerifyBefore.Msg.OpenbaoHmacsVerified {
+		t.Fatalf("VerifyAuditChain(Oslo before tamper) failed: err=%v msg=%+v", err, osloVerifyBefore)
+	}
+
+	tamperConn, err := pgx.Connect(ctx, pgSuperDSN)
+	if err != nil {
+		t.Fatalf("connect pgSuperDSN for audit tamper test: %v", err)
+	}
+	var tamperSeq int64
+	var origAction string
+	if err := tamperConn.QueryRow(ctx, `
+		SELECT tenant_seq, action FROM public.audit_ledger
+		 WHERE tenant_id = $1::UUID
+		 ORDER BY tenant_seq DESC LIMIT 1
+	`, id.DemoTenantOsloLogisticsID).Scan(&tamperSeq, &origAction); err != nil {
+		_ = tamperConn.Close(ctx)
+		t.Fatalf("select Oslo audit_ledger row for tamper test: %v", err)
+	}
+	tamperTx, err := tamperConn.Begin(ctx)
+	if err != nil {
+		_ = tamperConn.Close(ctx)
+		t.Fatalf("begin tamperTx: %v", err)
+	}
+	_, _ = tamperTx.Exec(ctx, `SET LOCAL session_replication_role = 'replica'`)
+	if _, err := tamperTx.Exec(ctx, `UPDATE public.audit_ledger SET action = 'forged.dba_coverup' WHERE tenant_id = $1::UUID AND tenant_seq = $2`, id.DemoTenantOsloLogisticsID, tamperSeq); err != nil {
+		_ = tamperTx.Rollback(ctx)
+		_ = tamperConn.Close(ctx)
+		t.Fatalf("tamper UPDATE failed: %v", err)
+	}
+	_ = tamperTx.Commit(ctx)
+
+	osloVerifyTampered, err := auditorClientB.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	}))
+	if err != nil {
+		_ = tamperConn.Close(ctx)
+		t.Fatalf("VerifyAuditChain(Oslo tampered) RPC error: %v", err)
+	}
+	if osloVerifyTampered.Msg.ChainIntact && osloVerifyTampered.Msg.OpenbaoHmacsVerified {
+		_ = tamperConn.Close(ctx)
+		t.Fatalf("Hardening-Q3 VIOLATION! Compromised-DBA action tamper went undetected: %+v", osloVerifyTampered.Msg)
+	}
+
+	restoreTx, _ := tamperConn.Begin(ctx)
+	_, _ = restoreTx.Exec(ctx, `SET LOCAL session_replication_role = 'replica'`)
+	_, _ = restoreTx.Exec(ctx, `UPDATE public.audit_ledger SET action = $3 WHERE tenant_id = $1::UUID AND tenant_seq = $2`, id.DemoTenantOsloLogisticsID, tamperSeq, origAction)
+	_ = restoreTx.Commit(ctx)
+	_ = tamperConn.Close(ctx)
+
+	osloVerifyRestored, err := auditorClientB.VerifyAuditChain(ctx, connect.NewRequest(&v1.VerifyAuditChainRequest{
+		TenantId: id.DemoTenantOsloLogisticsID,
+	}))
+	if err != nil || !osloVerifyRestored.Msg.ChainIntact || !osloVerifyRestored.Msg.OpenbaoHmacsVerified {
+		t.Fatalf("expected Oslo audit chain to verify cleanly after restoring original action, err=%v msg=%+v", err, osloVerifyRestored)
+	}
+
+	// -------------------------------------------------------------------------
+	// 5A, 5B & 5C. Multi-Connector `SourcePriority` Compaction, Cross-Pod JTI
+	//              Single-Use Replay Rejection, Cold-Start Neo4j Bulk Re-Seed
+	//              After PVC Wipe + JetStream Purge, Active-Standby Failover,
+	//              and Total-Outage Fail-Closed OPA Gate (`Hardening-Q1` + `Q4`)
+	// -------------------------------------------------------------------------
+	brFjord, err := erikTopoB.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{
 		TargetTenantId: id.DemoTenantFjordBankID,
 		TargetSidUris:  []string{"sid:resource:k8s:deploy/checkout-api"},
 	}))
 	if err != nil || len(brFjord.Msg.AuthorizedImpactedServices) != 1 {
-		t.Fatalf("Neo4j GetBlastRadius(FjordBank) failed: err=%v res=%+v", err, brFjord)
+		t.Fatalf("Neo4j GetBlastRadius(FjordBank) on Pod B failed: err=%v res=%+v", err, brFjord)
 	}
 	impSvc := brFjord.Msg.AuthorizedImpactedServices[0]
 	if impSvc.CfsUri != "sid:cfs:fjordbank:instant-payments" || impSvc.SlaTier != "platinum" || !impSvc.VipSubscriber || !impSvc.RequireClientProdCosign || impSvc.HasStaleTopologyHop {
 		t.Fatalf("unexpected Neo4j TEMPLATE B CFS impact fields: %+v", impSvc)
 	}
 
-	// Shared-MSP Envoy Mesh blast radius queried by Oslo Logistics client admin: MUST redact FjordBank VIP CFS into anonymized counts!
-	majaAdminOpt := bearerOpt(t, cpState, id.DemoActorMajaID, "client_requester", id.DemoTenantOsloLogisticsID)
-	// Query shared infra as MSP operator vs client-scoped map: verify `Neo4jRouter.ComputeBlastRadius` redacts FjordBank when authorizedTenants excludes FjordBank!
-	redactedRep, err := cpState.Neo4j.ComputeBlastRadius(
+	redactedRep, err := cpStateB.Neo4j.ComputeBlastRadius(
 		ctx,
 		id.DemoTenantSharedInfraID,
 		[]string{"sid:resource:shared:eu-north-envoy-mesh"},
 		map[string]bool{id.DemoTenantSharedInfraID: true, id.DemoTenantOsloLogisticsID: true},
 		time.Now().UTC(),
 	)
-	_ = majaAdminOpt
 	if err != nil {
 		t.Fatalf("Neo4j cross-tenant redacted ComputeBlastRadius failed: %v", err)
 	}
@@ -784,7 +1199,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("expected anonymized cross-tenant blast-radius summary without leaking FjordBank CFS, got %+v", redactedRep)
 	}
 
-	corrRes, err := erikTopo.CorrelateRecentChanges(ctx, connect.NewRequest(&v1.CorrelateRecentChangesRequest{
+	corrRes, err := erikTopoB.CorrelateRecentChanges(ctx, connect.NewRequest(&v1.CorrelateRecentChangesRequest{
 		TenantId:        id.DemoTenantFjordBankID,
 		OriginSidUri:    "sid:resource:k8s:deploy/checkout-api",
 		LookbackSeconds: 3600,
@@ -794,14 +1209,44 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("Neo4j TEMPLATE C CorrelateRecentChanges failed: err=%v res=%+v", err, corrRes)
 	}
 
-	// 5B. Ingest a Staging CFS + Namespace target in Oslo Logistics (Tier-2 Catalog Autopilot),
-	// wait for live WAL -> JetStream -> Neo4j projection, then test:
-	//   (i)  `docker stop neo4j-0` -> Active-Standby failover to `neo4j-1` -> OPA `ALLOW_AUTO`!
-	//   (ii) `docker stop neo4j-1` -> Total Neo4j outage -> Fail-closed Postgres `graph_snapshots`
-	//        fallback (`TargetIsStale=true`, `HasStaleTopologyHop=true`) -> OPA blocks `ALLOW_AUTO`
-	//        and forces `REQUIRE_HUMAN_APPROVAL`!
-	_, err = erikTopo.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		TenantId: id.DemoTenantOsloLogisticsID,
+	// 5B. Register `gitops.argocd` (`MaxSourcePrio: 95`) and `observability.otel` (`MaxSourcePrio: 40`)
+	// connectors on Pod A, then assert multi-connector topology across Pod A and Pod B!
+	leadConnA := openmspv1connect.NewConnectorServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
+	// Cross-tenant OpenBao secret path traversal MUST be rejected by PostgreSQL CHECK constraint!
+	if _, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		ConnectorType:  "gitops.argocd",
+		Name:           "Cross-Tenant Secret Steal Probe",
+		ExecutionPlane: "CONTROL_PLANE",
+		SecretRefUri:   "openbao://tenants/" + id.DemoTenantFjordBankID + "/argocd-prod",
+	})); err == nil {
+		t.Fatal("expected PostgreSQL connector_bindings CHECK constraint to reject cross-tenant openbao:// secret_ref_uri")
+	}
+	argoBind, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		ConnectorType:  "gitops.argocd",
+		Name:           "Oslo ArgoCD Staging GitOps",
+		ExecutionPlane: "CONTROL_PLANE",
+		SecretRefUri:   "openbao://tenants/" + id.DemoTenantOsloLogisticsID + "/argocd-stg",
+	}))
+	if err != nil || argoBind.Msg.Binding.GetMaxSourcePrio() != 95 {
+		t.Fatalf("RegisterConnectorBinding(gitops.argocd) failed: err=%v res=%+v", err, argoBind)
+	}
+	otelBind, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		ConnectorType:  "observability.otel",
+		Name:           "Oslo OTel Discovery Collector",
+		ExecutionPlane: "CONTROL_PLANE",
+		SecretRefUri:   "openbao://tenants/" + id.DemoTenantOsloLogisticsID + "/otel-stg",
+	}))
+	if err != nil || otelBind.Msg.Binding.GetMaxSourcePrio() != 40 {
+		t.Fatalf("RegisterConnectorBinding(observability.otel) failed: err=%v res=%+v", err, otelBind)
+	}
+
+	// High-priority ArgoCD (`95`) asserts Oslo Staging CFS + Namespace on Pod A
+	if _, err := erikTopoA.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
+		TenantId:           id.DemoTenantOsloLogisticsID,
+		ConnectorBindingId: argoBind.Msg.Binding.Id,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -816,7 +1261,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 				SubjectUri:     "sid:resource:k8s:ns/staging-dispatch",
 				SubjectSubtype: "KubernetesNamespace",
-				AttributesJson: `{"display_name":"ns/staging-dispatch","environment":"staging"}`,
+				AttributesJson: `{"display_name":"ns/staging-dispatch (ArgoCD)","environment":"staging","gitops_owner":"platform-k8s"}`,
 				TtlSeconds:     3600,
 			},
 			{
@@ -829,27 +1274,50 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 				TtlSeconds:    3600,
 			},
 		},
-	}))
-	if err != nil {
-		t.Fatalf("IngestAssertions(Oslo staging topology): %v", err)
+	})); err != nil {
+		t.Fatalf("IngestAssertions(ArgoCD prio 95) on Pod A failed: %v", err)
 	}
 
-	// Single-entity read-your-writes `GetNode` comes directly from PostgreSQL `graph_snapshots` under RLS immediately!
-	nodeRead, err := erikTopo.GetNode(ctx, connect.NewRequest(&v1.GetNodeRequest{
+	// Lower-priority OTel (`40`) on Pod B tries to clobber `display_name` & `environment` AND then issues `NODE_RETIRE`!
+	if _, err := erikTopoB.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
+		TenantId:           id.DemoTenantOsloLogisticsID,
+		ConnectorBindingId: otelBind.Msg.Binding.Id,
+		Assertions: []*v1.GraphAssertionInput{
+			{
+				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
+				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
+				SubjectUri:     "sid:resource:k8s:ns/staging-dispatch",
+				SubjectSubtype: "KubernetesNamespace",
+				AttributesJson: `{"display_name":"CLOBBERED-BY-OTEL","environment":"production","otel_collector":"col-01"}`,
+				TtlSeconds:     3600,
+			},
+			{
+				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE,
+				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
+				SubjectUri:     "sid:resource:k8s:ns/staging-dispatch",
+				SubjectSubtype: "KubernetesNamespace",
+			},
+		},
+	})); err != nil {
+		t.Fatalf("IngestAssertions(OTel prio 40 upsert+retire) on Pod B failed: %v", err)
+	}
+
+	// `GetNode` from Postgres `graph_snapshots` MUST retain ArgoCD's winning attributes and remain active!
+	nodeRead, err := erikTopoB.GetNode(ctx, connect.NewRequest(&v1.GetNodeRequest{
 		TenantId: id.DemoTenantOsloLogisticsID,
-		SidUri:   "sid:cfs:oslo:staging-dispatch",
+		SidUri:   "sid:resource:k8s:ns/staging-dispatch",
 	}))
-	if err != nil || nodeRead.Msg.Node.GetDisplayName() != "Staging Route Optimizer" {
-		t.Fatalf("Postgres read-your-writes GetNode failed: err=%v res=%+v", err, nodeRead)
+	if err != nil || nodeRead.Msg.Node.GetDisplayName() != "ns/staging-dispatch (ArgoCD)" || !strings.Contains(nodeRead.Msg.Node.GetPropertiesJson(), `"environment":"staging"`) {
+		t.Fatalf("Hardening-Q4 SourcePriority compaction failed on GetNode: err=%v node=%+v", err, nodeRead)
 	}
 
-	// Wait for BOTH Neo4j pods to project the new Oslo assertions via pgoutput -> NATS JetStream!
-	waitReady("live WAL->JetStream->Neo4j projection of Oslo assertions on both pods", 20*time.Second, func() error {
-		newGraphSeq, _, ok := cpState.StreamBus.GraphAssertionWatermark(ctx)
+	// Wait for BOTH Neo4j pods to project the compacted Oslo assertions via pgoutput -> NATS JetStream!
+	waitReady("live WAL->JetStream->Neo4j projection of compacted Oslo assertions on both pods", 20*time.Second, func() error {
+		newGraphSeq, _, ok := cpStateA.StreamBus.GraphAssertionWatermark(ctx)
 		if !ok || newGraphSeq <= expectedGraphSeq {
-			return fmt.Errorf("waiting for WALRelay to publish new graph assertions (seq=%d <= %d)", newGraphSeq, expectedGraphSeq)
+			return fmt.Errorf("waiting for WALRelay to publish compacted graph assertions (seq=%d <= %d)", newGraphSeq, expectedGraphSeq)
 		}
-		for _, pod := range cpState.Neo4j.Pods {
+		for _, pod := range cpStateA.Neo4j.Pods {
 			s, _, wErr := pod.Watermark(ctx)
 			if wErr != nil || s < newGraphSeq {
 				return fmt.Errorf("pod-%d seq=%d < %d (err=%v)", pod.Ordinal, s, newGraphSeq, wErr)
@@ -858,14 +1326,23 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		return nil
 	})
 
-	// Stop primary Neo4j pod-0 (`docker stop`) -> prove seamless failover to standby pod-1 (`ALLOW_AUTO`)!
-	if out, err := exec.Command("docker", "stop", "-t", "1", neo0C.Name).CombinedOutput(); err != nil {
-		t.Fatalf("docker stop neo4j-0 failed: %v (%s)", err, string(out))
+	// Verify `GetServiceSubgraph` served from live Neo4j 5.26 returns the compacted 2-node, 1-edge subgraph!
+	subLive, err := erikTopoB.GetServiceSubgraph(ctx, connect.NewRequest(&v1.GetServiceSubgraphRequest{
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		RootSidUri: "sid:cfs:oslo:staging-dispatch",
+		MaxDepth:   3,
+	}))
+	if err != nil || len(subLive.Msg.Nodes) != 2 || len(subLive.Msg.Edges) != 1 {
+		t.Fatalf("Neo4j GetServiceSubgraph failed: err=%v nodes=%d edges=%d", err, len(subLive.Msg.GetNodes()), len(subLive.Msg.GetEdges()))
 	}
 
-	osloAgentOpt := bearerOpt(t, cpState, id.DemoActorAgentID, "agent_worker", id.DemoTenantOsloLogisticsID)
-	osloIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, osloAgentOpt)
-	agentExec, err := osloIntel.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
+	// Test Cross-Pod Stateless Capability JTI Single-Use Consumption (`Hardening-Q1`):
+	// Mint `ALLOW_AUTO` capability token on Pod A -> consume once on Pod A -> replay on Pod B MUST fail!
+	osloAgentOpt := bearerOpt(t, cpStateA, id.DemoActorAgentID, "agent_worker", id.DemoTenantOsloLogisticsID)
+	osloIntelA := openmspv1connect.NewIntelligenceServiceClient(cpSrvA.Client(), cpSrvA.URL, osloAgentOpt)
+	osloIntelB := openmspv1connect.NewIntelligenceServiceClient(cpSrvB.Client(), cpSrvB.URL, osloAgentOpt)
+
+	agentExec, err := osloIntelA.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
 		IdempotencyKey:        "idem-oslo-live-exec",
 		TenantId:              id.DemoTenantOsloLogisticsID,
 		WorkItemId:            id.DemoWorkItemOsloOrder2018ID,
@@ -874,12 +1351,104 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		LlmProviderModel:      "ollama/qwen2.5-coder:32b",
 	}))
 	if err != nil {
-		t.Fatalf("CreateAgentExecution(Oslo) failed: %v", err)
+		t.Fatalf("CreateAgentExecution(Oslo) on Pod A failed: %v", err)
 	}
 
 	toolInput := `{"target_sid_uri":"sid:resource:k8s:ns/staging-dispatch","namespace_slug":"route-opt-stg"}`
-	evalStandby, err := osloIntel.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
-		IdempotencyKey:          "idem-eval-standby-alive",
+	evalPodA, err := osloIntelA.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
+		IdempotencyKey:          "idem-eval-pod-a-jti",
+		TenantId:                id.DemoTenantOsloLogisticsID,
+		AgentExecutionId:        agentExec.Msg.Execution.Id,
+		WorkItemId:              id.DemoWorkItemOsloOrder2018ID,
+		McpToolName:             "catalog.provisionNamespace",
+		ProposedToolInputJson:   toolInput,
+		ModelReportedConfidence: 0.95,
+	}))
+	if err != nil || evalPodA.Msg.Outcome != v1.PolicyOutcome_POLICY_OUTCOME_ALLOW_AUTO || evalPodA.Msg.ActionCapabilityToken == "" {
+		t.Fatalf("expected ALLOW_AUTO + ActionCapabilityToken on Pod A, got err=%v msg=%+v", err, evalPodA)
+	}
+
+	consumedOnce, err := osloIntelA.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
+		TenantId:              id.DemoTenantOsloLogisticsID,
+		AgentExecutionId:      agentExec.Msg.Execution.Id,
+		McpToolName:           "catalog.provisionNamespace",
+		ToolInputJson:         toolInput,
+		ActionCapabilityToken: evalPodA.Msg.ActionCapabilityToken,
+	}))
+	if err != nil || !consumedOnce.Msg.Consumed {
+		t.Fatalf("first ConsumeActionCapability on Pod A failed: err=%v res=%+v", err, consumedOnce)
+	}
+	if _, err := osloIntelB.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
+		TenantId:              id.DemoTenantOsloLogisticsID,
+		AgentExecutionId:      agentExec.Msg.Execution.Id,
+		McpToolName:           "catalog.provisionNamespace",
+		ToolInputJson:         toolInput,
+		ActionCapabilityToken: evalPodA.Msg.ActionCapabilityToken,
+	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("Hardening-Q1 VIOLATION! Expected cross-pod JTI replay on Pod B to fail with CodePermissionDenied, got %v", err)
+	}
+
+	// 5C. Cold-Start Neo4j Bulk Re-Seed After Standby PVC Wipe + 72h JetStream Retention Purge (`Hardening-Q4`):
+	// Stop background workers briefly, wipe `neo4j-1` completely (`MATCH (n) DETACH DELETE n`),
+	// AND purge `openmsp.*.graph_assertions` from NATS JetStream so `neo4j-1` CANNOT replay from JetStream
+	// and MUST cold-seed directly from PostgreSQL `graph_snapshots`!
+	stopWorkersA()
+	stoppedA = true
+	stopWorkersB()
+	stoppedB = true
+
+	wipeDrv, err := neo4j.NewDriverWithContext(neo1URI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
+	if err != nil {
+		t.Fatalf("connect neo4j-1 for PVC wipe simulation: %v", err)
+	}
+	wipeSess := wipeDrv.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	if _, err := wipeSess.Run(ctx, `MATCH (n) DETACH DELETE n`, nil); err != nil {
+		_ = wipeSess.Close(ctx)
+		_ = wipeDrv.Close(ctx)
+		t.Fatalf("wipe neo4j-1 failed: %v", err)
+	}
+	_ = wipeSess.Close(ctx)
+	_ = wipeDrv.Close(ctx)
+
+	walStream, err := cpStateB.StreamBus.JS.Stream(ctx, bootstrap.JetStreamWALStreamName)
+	if err != nil {
+		t.Fatalf("open JetStream stream for retention purge simulation: %v", err)
+	}
+	if err := walStream.Purge(ctx, jetstream.WithPurgeSubject("openmsp.*.graph_assertions")); err != nil {
+		t.Fatalf("purge openmsp.*.graph_assertions failed: %v", err)
+	}
+
+	// Stop primary `neo4j-0` BEFORE restarting Pod B background loops so ONLY cold-seeded `neo4j-1` can serve traffic!
+	if out, err := exec.Command("docker", "stop", "-t", "1", neo0C.Name).CombinedOutput(); err != nil {
+		t.Fatalf("docker stop neo4j-0 failed: %v (%s)", err, string(out))
+	}
+
+	stopWorkersB = cpStateB.StartBackgroundLoops(ctx, nil)
+	stoppedB = false
+
+	waitReady("cold-start bulk re-seed of wiped neo4j-1 from PostgreSQL graph_snapshots", 20*time.Second, func() error {
+		seq, epoch, _, wErr := cpStateB.Neo4j.Pods[1].WatermarkWithEpoch(ctx)
+		if wErr != nil {
+			return wErr
+		}
+		if seq == 0 || epoch == "" {
+			return fmt.Errorf("waiting for neo4j-1 cold-seed watermark (seq=%d epoch=%q)", seq, epoch)
+		}
+		return nil
+	})
+
+	// Prove cold-seeded standby `neo4j-1` serves `GetServiceSubgraph` AND preserves `ALLOW_AUTO`!
+	subColdSeeded, err := erikTopoB.GetServiceSubgraph(ctx, connect.NewRequest(&v1.GetServiceSubgraphRequest{
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		RootSidUri: "sid:cfs:oslo:staging-dispatch",
+		MaxDepth:   3,
+	}))
+	if err != nil || len(subColdSeeded.Msg.Nodes) != 2 || len(subColdSeeded.Msg.Edges) != 1 {
+		t.Fatalf("expected cold-seeded neo4j-1 to serve 2-node/1-edge Oslo subgraph, got err=%v res=%+v", err, subColdSeeded)
+	}
+
+	evalStandby, err := osloIntelB.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
+		IdempotencyKey:          "idem-eval-cold-seeded-standby",
 		TenantId:                id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:        agentExec.Msg.Execution.Id,
 		WorkItemId:              id.DemoWorkItemOsloOrder2018ID,
@@ -888,25 +1457,33 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		ModelReportedConfidence: 0.95,
 	}))
 	if err != nil || evalStandby.Msg.Outcome != v1.PolicyOutcome_POLICY_OUTCOME_ALLOW_AUTO {
-		t.Fatalf("expected Active->Standby Neo4j-1 failover to preserve ALLOW_AUTO! err=%v msg=%+v", err, evalStandby)
+		t.Fatalf("expected cold-seeded Active->Standby Neo4j-1 failover to preserve ALLOW_AUTO! err=%v msg=%+v", err, evalStandby)
 	}
 
 	// Now stop standby Neo4j pod-1 (`docker stop`) -> total Neo4j outage!
-	// Prove GetBlastRadius stays online via PostgreSQL `graph_snapshots` WITH `HasStaleTopologyHop=true`,
-	// AND EvaluateAgentAction fails closed to `POLICY_OUTCOME_REQUIRE_HUMAN_APPROVAL`!
+	// Prove `GetBlastRadius` & `GetServiceSubgraph` stay online via PostgreSQL `graph_snapshots`
+	// (`HasStaleTopologyHop=true`), AND `EvaluateAgentAction` fails closed to `REQUIRE_HUMAN_APPROVAL`!
 	if out, err := exec.Command("docker", "stop", "-t", "1", neo1C.Name).CombinedOutput(); err != nil {
 		t.Fatalf("docker stop neo4j-1 failed: %v (%s)", err, string(out))
 	}
 
-	brFallback, err := erikTopo.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{
+	brFallback, err := erikTopoB.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{
 		TargetTenantId: id.DemoTenantOsloLogisticsID,
 		TargetSidUris:  []string{"sid:resource:k8s:ns/staging-dispatch"},
 	}))
 	if err != nil || len(brFallback.Msg.AuthorizedImpactedServices) != 1 || !brFallback.Msg.AuthorizedImpactedServices[0].HasStaleTopologyHop {
 		t.Fatalf("expected fail-closed Postgres fallback blast radius with HasStaleTopologyHop=true, err=%v res=%+v", err, brFallback)
 	}
+	subFallback, err := erikTopoB.GetServiceSubgraph(ctx, connect.NewRequest(&v1.GetServiceSubgraphRequest{
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		RootSidUri: "sid:cfs:oslo:staging-dispatch",
+		MaxDepth:   3,
+	}))
+	if err != nil || len(subFallback.Msg.Nodes) != 2 || len(subFallback.Msg.Edges) != 1 {
+		t.Fatalf("expected Postgres fallback GetServiceSubgraph to stay online during total Neo4j outage, err=%v res=%+v", err, subFallback)
+	}
 
-	evalOutage, err := osloIntel.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
+	evalOutage, err := osloIntelB.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
 		IdempotencyKey:          "idem-eval-total-neo4j-outage",
 		TenantId:                id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:        agentExec.Msg.Execution.Id,
@@ -963,7 +1540,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	prodSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_prod_clean?sslmode=disable", pgSuperPass, pgC.HostPort)
 	prodAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp_prod_clean?sslmode=disable", pgAppPass, pgC.HostPort)
-	prodRes, err := bootstrap.Run(ctx, bootstrap.Options{
+	baseProdOpts := bootstrap.Options{
 		Profile:              "production-ha",
 		IAMMode:              "bundled-zitadel",
 		PostgresBootstrapDSN: prodSuperDSN,
@@ -977,10 +1554,27 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		SpiceDBPSK:           spicePSK,
 		SpiceDBInsecure:      true,
 		NATSURL:              natsURL,
+		NATSReplicas:         1, // single-node ephemeral NATS test container
 		Neo4jBoltURIs:        []string{neo0RestartURI},
 		Neo4jUsername:        "neo4j",
 		Neo4jPassword:        neo4jPass,
-	})
+	}
+	if _, err := bootstrap.Run(ctx, baseProdOpts); err == nil {
+		t.Fatal("expected production-ha bootstrap to fail closed when InitialProviderSlug/Name/PlatformAdmin are omitted")
+	}
+	demoLeakOpts := baseProdOpts
+	demoLeakOpts.InitialProviderSlug = "nordiccloud-msp"
+	demoLeakOpts.InitialProviderName = "NordicCloud MSP"
+	demoLeakOpts.InitialPlatformAdmin = id.DemoActorAstridID
+	if _, err := bootstrap.Run(ctx, demoLeakOpts); err == nil {
+		t.Fatal("expected production-ha bootstrap to reject demo NordicCloud / Astrid identifiers")
+	}
+
+	validProdOpts := baseProdOpts
+	validProdOpts.InitialProviderSlug = "scandia-sovereign-ops"
+	validProdOpts.InitialProviderName = "Scandia Sovereign Operations AS"
+	validProdOpts.InitialPlatformAdmin = id.NewV7()
+	prodRes, err := bootstrap.Run(ctx, validProdOpts)
 	if err != nil {
 		t.Fatalf("bootstrap.Run(production-ha) failed: %v", err)
 	}

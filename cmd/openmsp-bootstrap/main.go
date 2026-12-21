@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 
@@ -45,6 +46,7 @@ func main() {
 			// Preflight: validate embedded SQL/Cypher/Zed artifacts + OPA Rego v1 compilation
 			if len(schemas.PostgresCoreRLS) < 1024 ||
 				len(schemas.PostgresMilestone2WALAndQuorum) < 256 ||
+				len(schemas.PostgresMilestone2Hardening) < 256 ||
 				len(schemas.Neo4jSidConstraints) < 256 ||
 				len(schemas.SpiceDBSchemaZed) < 256 {
 				return errors.New("embedded OpenMSP SQL/Cypher/SpiceDB schema artifacts are missing or truncated")
@@ -81,39 +83,58 @@ func main() {
 			walPass := firstNonEmpty(os.Getenv("OPENMSP_PG_WAL_PASSWORD"), os.Getenv("OPENMSP_PG_REPLICATION_PASSWORD"))
 			pgAppDSN := drvCfg.PostgresAppDSN
 			if pgAppDSN == "" && strings.TrimSpace(os.Getenv("OPENMSP_PG_CORE_HOST")) != "" {
-				sslMode := "disable"
+				sslDefault := "disable"
 				if profile == "production-ha" {
-					sslMode = "require"
+					sslDefault = "require"
 				}
-				pgAppDSN = fmt.Sprintf("postgres://openmsp_app:%s@%s:5432/openmsp?sslmode=%s",
-					appPass, strings.TrimSpace(os.Getenv("OPENMSP_PG_CORE_HOST")), sslMode)
+				sslMode := firstNonEmpty(os.Getenv("OPENMSP_PG_SSLMODE"), sslDefault)
+				pgPort := firstNonEmpty(os.Getenv("OPENMSP_PG_PORT"), "5432")
+				pgDB := firstNonEmpty(os.Getenv("OPENMSP_PG_DATABASE"), "openmsp")
+				u := &url.URL{
+					Scheme: "postgres",
+					Host:   strings.TrimSpace(os.Getenv("OPENMSP_PG_CORE_HOST")) + ":" + pgPort,
+					Path:   "/" + pgDB,
+				}
+				if appPass != "" {
+					u.User = url.UserPassword("openmsp_app", appPass)
+				} else {
+					u.User = url.User("openmsp_app")
+				}
+				q := url.Values{}
+				q.Set("sslmode", sslMode)
+				u.RawQuery = q.Encode()
+				pgAppDSN = u.String()
 			}
 
 			res, err := bootstrap.Run(cmd.Context(), bootstrap.Options{
-				Profile:              profile,
-				IAMMode:              iamMode,
-				PostgresBootstrapDSN: drvCfg.PostgresBootstrapDSN,
-				PostgresAppDSN:       pgAppDSN,
-				PostgresAppPassword:  appPass,
-				PostgresWALPassword:  walPass,
-				OpenBaoAddr:          drvCfg.OpenBaoAddr,
-				OpenBaoToken:         drvCfg.OpenBaoToken,
-				OpenBaoTransitMount:  drvCfg.OpenBaoTransitMount,
-				SpiceDBAddr:          drvCfg.SpiceDBAddr,
-				SpiceDBPSK:           drvCfg.SpiceDBPresharedKey,
-				SpiceDBInsecure:      drvCfg.SpiceDBInsecure,
-				NATSURL:              drvCfg.NATSURL,
-				NATSToken:            drvCfg.NATSToken,
-				Neo4jBoltURIs:        drvCfg.Neo4jBoltURIs,
-				Neo4jUsername:        drvCfg.Neo4jUsername,
-				Neo4jPassword:        drvCfg.Neo4jPassword,
-				InitialProviderID:    os.Getenv("OPENMSP_INITIAL_PROVIDER_ID"),
-				InitialProviderSlug:  os.Getenv("OPENMSP_INITIAL_PROVIDER_SLUG"),
-				InitialProviderName:  os.Getenv("OPENMSP_INITIAL_PROVIDER_NAME"),
-				InitialRootTenantID:  os.Getenv("OPENMSP_INITIAL_ROOT_TENANT_ID"),
-				InitialPlatformAdmin: os.Getenv("OPENMSP_INITIAL_ADMIN_SUBJECT_ID"),
-				EmailPepper:          []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
-				Logger:               logger,
+				Profile:               profile,
+				IAMMode:               iamMode,
+				PostgresBootstrapDSN:  drvCfg.PostgresBootstrapDSN,
+				PostgresAppDSN:        pgAppDSN,
+				PostgresAppPassword:   appPass,
+				PostgresWALPassword:   walPass,
+				OpenBaoAddr:           drvCfg.OpenBaoAddr,
+				OpenBaoToken:          drvCfg.OpenBaoToken,
+				OpenBaoNamespace:      drvCfg.OpenBaoNamespace,
+				OpenBaoTransitMount:   drvCfg.OpenBaoTransitMount,
+				SpiceDBAddr:           drvCfg.SpiceDBAddr,
+				SpiceDBPSK:            drvCfg.SpiceDBPresharedKey,
+				SpiceDBInsecure:       drvCfg.SpiceDBInsecure,
+				SpiceDBTLSCACertFile:  drvCfg.SpiceDBTLSCACertFile,
+				NATSURL:               drvCfg.NATSURL,
+				NATSToken:             drvCfg.NATSToken,
+				NATSCredsFile:         drvCfg.NATSCredsFile,
+				Neo4jBoltURIs:         drvCfg.Neo4jBoltURIs,
+				Neo4jUsername:         drvCfg.Neo4jUsername,
+				Neo4jPassword:         drvCfg.Neo4jPassword,
+				InternalTLSCACertFile: drvCfg.InternalTLSCACertFile,
+				InitialProviderID:     os.Getenv("OPENMSP_INITIAL_PROVIDER_ID"),
+				InitialProviderSlug:   os.Getenv("OPENMSP_INITIAL_PROVIDER_SLUG"),
+				InitialProviderName:   os.Getenv("OPENMSP_INITIAL_PROVIDER_NAME"),
+				InitialRootTenantID:   os.Getenv("OPENMSP_INITIAL_ROOT_TENANT_ID"),
+				InitialPlatformAdmin:  os.Getenv("OPENMSP_INITIAL_ADMIN_SUBJECT_ID"),
+				EmailPepper:           []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
+				Logger:                logger,
 			})
 			if err != nil {
 				return err

@@ -1314,6 +1314,10 @@ const seedOfflineCollectionsForPersona = (persona: ActivePersona) => {
     }
     upsertCollectionRow(workItemsCollection, wi)
   }
+  if (persona.role === "client_requester") {
+    // Hardening-Q6: client_requester is strictly isolated from operational TMF642 alarms & OPA quorums
+    return
+  }
   for (const al of SEEDED_ALARMS) {
     if (
       persona.role !== "msp_operator" &&
@@ -1595,6 +1599,65 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
   activeStreamAbort?.abort()
   const controller = new AbortController()
   activeStreamAbort = controller
+
+  // Hardening-Q6: client_requester uses unary portal queries (`OperationsService.ListWorkItems`)
+  // and never opens an operational `SyncService.StreamDeltas` feed.
+  if (currentPersona.role === "client_requester") {
+    try {
+      const listed = await liveWebClients.operations.listWorkItems(
+        {
+          tenantIds: currentPersona.boundTenantId
+            ? [currentPersona.boundTenantId]
+            : [],
+        },
+        { signal: controller.signal },
+      )
+      if (controller.signal.aborted) {
+        return
+      }
+      for (const wi of listed.items) {
+        const resTimer = wi.slaTimers.find(
+          (t) => t.metricKind.toUpperCase() === "RESOLUTION",
+        )
+        const row: WorkItemRow = {
+          id: wi.id,
+          displayKey: wi.displayKey,
+          tenantId: wi.tenantId,
+          kind: wi.kind,
+          title: wi.title,
+          descriptionMd: wi.descriptionTokenizedMd,
+          lifecycleState: wi.lifecycleState,
+          severity: wi.severity,
+          priority: wi.priority,
+          visibility: wi.visibility,
+          assignedTeamId: wi.assignedTeamId,
+          primaryResourceUri: wi.primaryResourceUri,
+          impactedCfsUris: wi.impactedCfsUris,
+          slaRemainingSecs: resTimer
+            ? Math.max(
+                0,
+                resTimer.targetDurationSecs - resTimer.accumulatedActiveSecs,
+              )
+            : 1800,
+          slaClockRunning: resTimer?.clockRunning ?? false,
+          orderItemCount: wi.orderItems.length,
+          version: wi.version,
+          ephemeralRamOnly: false,
+        }
+        upsertCollectionRow(workItemsCollection, row)
+        await sealSyncRowIfDurable({
+          collection: "work-items",
+          tenantId: wi.tenantId,
+          entityId: wi.id,
+          ephemeralRamOnly: false,
+          row,
+        })
+      }
+    } catch {
+      // Aborted or unauthorized
+    }
+    return
+  }
 
   try {
     const stream = liveWebClients.sync.streamDeltas(
