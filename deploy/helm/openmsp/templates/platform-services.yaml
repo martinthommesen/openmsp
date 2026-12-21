@@ -1,7 +1,7 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
-{{- $pgHost := ternary "openmsp-pg-platform-pooler" "openmsp-pg-dev" $isProd -}}
+{{- $pgHost := include "openmsp.pgPlatformHost" . -}}
 
 {{- if .Values.spicedb.deployInCluster }}
 apiVersion: v1
@@ -33,9 +33,13 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: spicedb
           image: {{ .Values.spicedb.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           args: ["serve"]
           ports:
             - name: grpc
@@ -43,8 +47,13 @@ spec:
           env:
             - name: SPICEDB_DATASTORE_ENGINE
               value: "postgres"
-            - name: SPICEDB_PG_HOST
-              value: {{ $pgHost | quote }}
+            - name: SPICEDB_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-superuser-password
+            - name: SPICEDB_DATASTORE_CONN_URI
+              value: {{ printf "postgres://postgres:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=disable" $pgHost | quote }}
             - name: SPICEDB_GRPC_PRESHARED_KEY
               valueFrom:
                 secretKeyRef:
@@ -54,20 +63,52 @@ spec:
             tcpSocket:
               port: 50051
             initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
 {{- end }}
 ---
 {{- if .Values.openbao.deployInCluster }}
+{{- if $isProd }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openmsp-openbao-config
+  namespace: {{ .Release.Namespace }}
+data:
+  openbao.hcl: |
+    ui = false
+    disable_mlock = true
+    listener "tcp" {
+      address         = "0.0.0.0:8200"
+      cluster_address = "0.0.0.0:8201"
+      tls_disable     = true
+    }
+    storage "raft" {
+      path = "/openbao/data"
+    }
+    api_addr     = "http://openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8200"
+    cluster_addr = "http://$(HOSTNAME).openmsp-openbao.{{ .Release.Namespace }}.svc.cluster.local:8201"
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
   name: openmsp-openbao
   namespace: {{ .Release.Namespace }}
 spec:
+  clusterIP: None
   selector:
     app.kubernetes.io/name: openmsp-openbao
   ports:
     - name: http
       port: 8200
+    - name: cluster
+      port: 8201
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -87,17 +128,62 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: openbao
           image: {{ .Values.openbao.image | quote }}
-          args: {{ ternary (list "server" "-config=/openbao/config") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          args: {{ ternary (list "server" "-config=/openbao/config/openbao.hcl") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
           ports:
             - name: http
               containerPort: 8200
+            - name: cluster
+              containerPort: 8201
+          {{- if $isProd }}
+          volumeMounts:
+            - name: openbao-config
+              mountPath: /openbao/config
+              readOnly: true
+            - name: openbao-data
+              mountPath: /openbao/data
+          {{- end }}
           readinessProbe:
             tcpSocket:
               port: 8200
             initialDelaySeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      {{- if $isProd }}
+      volumes:
+        - name: openbao-config
+          configMap:
+            name: openmsp-openbao-config
+      {{- end }}
+  {{- if $isProd }}
+  volumeClaimTemplates:
+    - metadata:
+        name: openbao-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ .Values.openbao.storageSize }}
+  {{- end }}
 {{- end }}
 ---
 {{- if .Values.temporal.deployInCluster }}
@@ -130,21 +216,50 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: temporal
-          image: {{ .Values.temporal.image | quote }}
+          image: {{ ternary .Values.temporal.image .Values.temporal.autoSetupImage $isProd | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: grpc
               containerPort: 7233
           env:
             - name: DB
               value: "postgres12"
+            - name: DB_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              value: "postgres"
+            - name: POSTGRES_PWD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-superuser-password
             - name: POSTGRES_SEEDS
               value: {{ $pgHost | quote }}
+            - name: DEFAULT_NAMESPACE
+              value: {{ .Values.temporal.namespace | quote }}
           readinessProbe:
             tcpSocket:
               port: 7233
             initialDelaySeconds: 10
+          resources:
+            requests:
+              cpu: 200m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 1024Mi
 {{- end }}
 ---
 {{- if eq .Values.global.iam.mode "bundled-zitadel" }}
@@ -177,20 +292,62 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: zitadel
           image: {{ .Values.zitadel.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           args: ["start-from-init", "--masterkeyFromEnv", "--tlsMode", "disabled"]
           ports:
             - name: http2
               containerPort: 8080
           env:
+            - name: ZITADEL_MASTERKEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: zitadel-masterkey
+            - name: ZITADEL_EXTERNALDOMAIN
+              value: {{ .Values.global.domain | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_HOST
               value: {{ $pgHost | quote }}
+            - name: ZITADEL_DATABASE_POSTGRES_PORT
+              value: "5432"
+            - name: ZITADEL_DATABASE_POSTGRES_DATABASE
+              value: "openmsp_core"
+            - name: ZITADEL_DATABASE_POSTGRES_USER_USERNAME
+              value: "postgres"
+            - name: ZITADEL_DATABASE_POSTGRES_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-superuser-password
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME
+              value: "postgres"
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-superuser-password
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             tcpSocket:
               port: 8080
             initialDelaySeconds: 10
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}
 ---
 # Apache-2.0 SeaweedFS S3 + Object Lock WORM Store (Attachments & Audit Merkle Anchors)
@@ -225,9 +382,16 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: seaweedfs
           image: {{ .Values.objectStore.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           args: ["server", "-dir=/data", "-s3", "-s3.port=8333"]
           ports:
             - name: s3
@@ -236,6 +400,13 @@ spec:
             tcpSocket:
               port: 8333
             initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1024Mi
           volumeMounts:
             - name: s3-data
               mountPath: /data
@@ -280,13 +451,25 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: tei
           image: {{ ternary .Values.embeddings.productionImage .Values.embeddings.k3dDevImage $isProd | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           args: ["--model-id", {{ .Values.embeddings.model | quote }}, "--port", "8080"]
+          env:
+            - name: HUGGINGFACE_HUB_CACHE
+              value: "/data"
           ports:
             - name: http
               containerPort: 8080
+          volumeMounts:
+            - name: model-cache
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /health
@@ -294,4 +477,9 @@ spec:
             initialDelaySeconds: 15
           resources:
             {{- toYaml .Values.embeddings.resources | nindent 12 }}
+      volumes:
+        - name: model-cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 {{- end }}

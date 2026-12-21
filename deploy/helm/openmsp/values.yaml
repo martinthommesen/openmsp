@@ -11,6 +11,7 @@ global:
   iam:
     mode: bundled-zitadel # "bundled-zitadel" | "external-oda-canvas"
     externalIssuerUrl: ""
+    oidcAudience: "openmsp-api"
   odaCanvas:
     emitComponentCRD: false
     componentName: openmsp-core-operations
@@ -25,8 +26,10 @@ global:
     samplingRatio: 0.25
 
 secrets:
-  # In production-ha, override via pre-existing Kubernetes Secret names
+  # MANDATORY in `production-ha`: pre-existing Kubernetes Secret containing platform credentials & KMS keys
   existingSecretName: ""
+  # MANDATORY in `production-ha` when `controlPlane.edgeGateway.enabled` is true: SPIRE / cert-manager TLS Secret (`tls.crt`, `tls.key`, `ca.crt`)
+  edgeMtlsSecretName: ""
 
 bootstrapJob:
   enabled: true
@@ -168,6 +171,7 @@ neo4j:
 temporal:
   deployInCluster: true
   image: "temporalio/server:1.26.2"
+  autoSetupImage: "temporalio/auto-setup:1.26.2"
   devImage: "temporalio/admin-tools:1.26.2"
   namespace: openmsp-system
   externalAddress: ""
@@ -183,6 +187,7 @@ zitadel:
 openbao:
   deployInCluster: true
   image: "quay.io/openbao/openbao:2.1.0"
+  storageSize: 10Gi
   externalAddress: ""
   autoUnseal:
     productionMode: transit # "transit" | "cloud-kms"

@@ -31,6 +31,10 @@ spec:
             - name: health
               containerPort: 8081
           env:
+            - name: OPENMSP_PROFILE
+              value: {{ .Values.global.profile | quote }}
+            - name: OPENMSP_WORKER_HEALTH_PORT
+              value: "8081"
             - name: OPENMSP_TEMPORAL_ADDR
               value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
             - name: OPENMSP_TEMPORAL_NAMESPACE
@@ -53,6 +57,9 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
             {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /readyz
@@ -65,6 +72,9 @@ spec:
             initialDelaySeconds: 10
           resources:
             {{- toYaml .Values.workerTs.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -87,7 +97,12 @@ spec:
       serviceAccountName: openmsp-web
       automountServiceAccountToken: false
       securityContext:
-        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: web
           image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.web.image) | quote }}
@@ -95,14 +110,19 @@ spec:
             {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: http
-              containerPort: 3000
+              containerPort: 8080
           env:
-            - name: OPENMSP_API_BASE_URL
-              value: {{ printf "https://api.%s" .Values.global.domain | quote }}
             - name: OPENMSP_OPERATOR_CONSOLE_ENABLED
               value: {{ .Values.web.surfaces.operatorConsoleEnabled | toString | quote }}
             - name: OPENMSP_CLIENT_PORTAL_ENABLED
               value: {{ .Values.web.surfaces.clientPortalEnabled | toString | quote }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
           readinessProbe:
             httpGet:
               path: /healthz
@@ -115,6 +135,13 @@ spec:
             initialDelaySeconds: 10
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

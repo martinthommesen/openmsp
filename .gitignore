@@ -1,0 +1,13 @@
+# Binaries & build outputs
+/bin/
+dist/
+*.tsbuildinfo
+
+# Dependencies
+node_modules/
+
+# Local env & Tilt/k3d scratch
+.env
+.env.*
+!.env.example
+.tiltbuild/

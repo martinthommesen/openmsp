@@ -1,5 +1,5 @@
 {{/*
-Validate global.profile strictly so typos never silently fall back to k3d-dev!
+Validate global.profile and mandatory production-ha secret bindings strictly!
 */}}
 {{- define "openmsp.validateProfile" -}}
 {{- if not (or (eq .Values.global.profile "k3d-dev") (eq .Values.global.profile "production-ha")) -}}
@@ -7,6 +7,14 @@ Validate global.profile strictly so typos never silently fall back to k3d-dev!
 {{- end -}}
 {{- if not (or (eq .Values.global.iam.mode "bundled-zitadel") (eq .Values.global.iam.mode "external-oda-canvas")) -}}
 {{- fail (printf "Invalid global.iam.mode %q: must be \"bundled-zitadel\" or \"external-oda-canvas\"" .Values.global.iam.mode) -}}
+{{- end -}}
+{{- if eq .Values.global.profile "production-ha" -}}
+{{- if not .Values.secrets.existingSecretName -}}
+{{- fail "production-ha profile requires secrets.existingSecretName to be set (refusing to render k3d-dev default credentials)" -}}
+{{- end -}}
+{{- if and .Values.controlPlane.edgeGateway.enabled (not .Values.secrets.edgeMtlsSecretName) -}}
+{{- fail "production-ha profile with controlPlane.edgeGateway.enabled=true requires secrets.edgeMtlsSecretName (SPIRE / cert-manager SPIFFE TLS Secret)" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -19,6 +27,22 @@ Validate global.profile strictly so typos never silently fall back to k3d-dev!
 {{- .Values.secrets.existingSecretName -}}
 {{- else -}}
 {{- printf "%s-platform-secrets" .Release.Name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openmsp.pgCoreHost" -}}
+{{- if eq .Values.global.profile "production-ha" -}}
+{{- ternary "openmsp-pg-core-pooler" "openmsp-pg-core-rw" .Values.postgresql.cloudNativePg.pgBouncerEnabled -}}
+{{- else -}}
+{{- "openmsp-pg-dev" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openmsp.pgPlatformHost" -}}
+{{- if eq .Values.global.profile "production-ha" -}}
+{{- ternary "openmsp-pg-platform-pooler" "openmsp-pg-platform-rw" .Values.postgresql.cloudNativePg.pgBouncerEnabled -}}
+{{- else -}}
+{{- "openmsp-pg-dev" -}}
 {{- end -}}
 {{- end -}}
 

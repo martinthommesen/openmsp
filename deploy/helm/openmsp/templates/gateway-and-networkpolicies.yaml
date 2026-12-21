@@ -41,6 +41,15 @@ spec:
         - path:
             type: PathPrefix
             value: /ingest/
+        - path:
+            type: PathPrefix
+            value: /hub
+        - path:
+            type: PathPrefix
+            value: /openapi/
+        - path:
+            type: PathPrefix
+            value: /auth/
       backendRefs:
         - name: openmsp-control-plane
           port: 8080
@@ -76,8 +85,8 @@ spec:
 ---
 # =============================================================================
 # 2. East-West Default-Deny Kubernetes `NetworkPolicy` Zero-Trust Mesh
-#    Protects Neo4j `:7687` (no native RLS!) and Temporal `:7233` (no per-queue
-#    authz!) from web pods, neighboring ODA components, or worker SSRF!
+#    Explicit least-privilege ingress allowlists for ALL 11 services under
+#    `openmsp-default-deny-ingress` + multi-cloud IPv4/IPv6 IMDS egress fence!
 # =============================================================================
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -89,7 +98,137 @@ spec:
   policyTypes:
     - Ingress
 ---
-# Neo4j `:7687` is reachable ONLY by `openmsp-control-plane` (`CypherGuard`) & `openmsp-bootstrap`!
+# 2.1 Control Plane: :8080 from Gateway/ingress + internal apps, :8444 Edge mTLS, :9090 Prometheus
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-control-plane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-worker-ts", "openmsp-web", "openmsp-bootstrap"]
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if .Values.controlPlane.edgeGateway.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.edgeGateway.port }}
+    {{- end }}
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["prometheus", "vmagent", "otel-collector"]
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+# 2.2 Web Frontend (:8080 unprivileged Nginx): reachable from North-South Gateway
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# 2.3 PostgreSQL (:5432 dev StatefulSet & CloudNativePG clusters/poolers)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["openmsp-pg-dev", "postgresql", "pgbouncer"]
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - openmsp-control-plane
+                  - openmsp-bootstrap
+                  - openmsp-spicedb
+                  - openmsp-temporal
+                  - openmsp-zitadel
+                  - postgresql
+                  - pgbouncer
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# 2.4 NATS JetStream (:4222 client + :6222 Raft intra-cluster)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-nats-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-nats
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-bootstrap", "openmsp-nats"]
+      ports:
+        - protocol: TCP
+          port: 4222
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-nats
+      ports:
+        - protocol: TCP
+          port: 6222
+---
+# 2.5 Neo4j `:7687` is reachable ONLY by `openmsp-control-plane` (`CypherGuard`) & `openmsp-bootstrap`!
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -113,8 +252,7 @@ spec:
         - protocol: TCP
           port: 7687
 ---
-# Temporal `:7233` is reachable ONLY by `openmsp-control-plane`, `openmsp-worker-ts`, & `openmsp-bootstrap`
-# (`openmsp-web` and external pods CANNOT forge `SignalWorkflowExecution` approvals!)
+# 2.6 Temporal `:7233` is reachable ONLY by `openmsp-control-plane`, `openmsp-worker-ts`, & `openmsp-bootstrap`
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -141,7 +279,135 @@ spec:
         - protocol: TCP
           port: 7233
 ---
-# Worker-TS Cloud Egress Fence: blocks cloud IMDS (`169.254.169.254/32`) at the CNI layer!
+# 2.7 SpiceDB `:50051` reachable ONLY by `openmsp-control-plane` & `openmsp-bootstrap`
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-spicedb-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-spicedb
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-bootstrap"]
+      ports:
+        - protocol: TCP
+          port: 50051
+---
+# 2.8 OpenBao `:8200` (+ `:8201` Raft HA) reachable ONLY by control-plane, worker-ts, bootstrap, and openbao peers
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-openbao-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-openbao
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-bootstrap", "openmsp-openbao"]
+      ports:
+        - protocol: TCP
+          port: 8200
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-openbao
+      ports:
+        - protocol: TCP
+          port: 8201
+---
+# 2.9 Zitadel OIDC `:8080` reachable from Gateway, control-plane, and bootstrap
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-zitadel-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-zitadel
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["traefik", "envoy-gateway", "istio-ingressgateway"]
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-bootstrap"]
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# 2.10 SeaweedFS S3/WORM `:8333` reachable ONLY by control-plane, bootstrap, and CNPG PITR
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-seaweedfs-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-seaweedfs
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-bootstrap", "postgresql"]
+      ports:
+        - protocol: TCP
+          port: 8333
+---
+# 2.11 TEI Embeddings `:8080` reachable ONLY by control-plane and worker-ts
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-embeddings-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-embeddings
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["openmsp-control-plane", "openmsp-worker-ts"]
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# 2.12 Worker-TS Cloud Egress Fence: blocks IPv4 & IPv6 cloud IMDS/link-local at the CNI layer!
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -158,5 +424,12 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+              - 168.63.129.16/32
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fd00:ec2::254/128
+              - fe80::/10
 {{- end }}

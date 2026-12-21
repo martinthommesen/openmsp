@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "paths": {
+      "@openmsp/ui": ["../../packages/ui/src/index.ts"],
+      "@openmsp/ui/tokens.stylex": ["../../packages/ui/src/tokens.stylex.ts"],
+      "@openmsp/ui/themes.stylex": ["../../packages/ui/src/themes.stylex.ts"]
+    }
+  },
+  "include": ["src/**/*", "test/**/*", "vite.config.ts"]
+}

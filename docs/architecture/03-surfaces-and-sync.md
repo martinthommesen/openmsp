@@ -20,3 +20,10 @@
 - Clients pass `repeated ScopeCollectionCursor cursors` (`{ tenant_id, collection, last_jetstream_seq }`) plus `expected_store_epoch_id`.
 - Subscribing a panel solely to `SYNC_COLLECTION_ALARMS` advances only `(tenant_id, ALARMS)` without skipping `WORK_ITEMS` or `APPROVALS` sequences.
 - Newly granted JIT scopes omit cursors (`last_jetstream_seq = 0`), triggering an atomic Postgres working-set snapshot at the current NATS JetStream subject sequence followed seamlessly by live JetStream messages.
+
+---
+
+## 3. `@openmsp/ui` 100% StyleX Design System & Scoped Portal Branding (ADR 0009)
+
+- **Zero Global `.css` Files**: All tokens (`tokens.stylex.ts`), light/dark themes (`themes.stylex.ts`), and zero-dependency Modern HTML5 primitives (`ModalDialog` `<dialog closedby="any">`, `SortableTh` `<th aria-sort>`, `ResponsiveTableRegion`, `Button`, `StatusBadge`) live in `@openmsp/ui` and compile at build time via `@stylexjs/unplugin/vite` (`@layer` atomic CSS).
+- **Invariant SRE Console vs. Scoped White-Label Portal**: The Operator Command Console uses a fixed light/dark SRE palette, while runtime `WhiteLabelConfig.primaryColorHex` values are validated via Effect `Schema` and scoped strictly to the Client Self-Service Portal container via StyleX dynamic style functions.

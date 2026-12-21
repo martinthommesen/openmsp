@@ -77,7 +77,7 @@ spec:
       max_prepared_statements: {{ .Values.postgresql.cloudNativePg.maxPreparedStatements | quote }}
 {{- end }}
 {{- else }}
-# k3d-dev: Headless Service + PVC-backed Postgres 17 with logical WAL enabled
+# k3d-dev: Service + PVC-backed Postgres 17 with logical WAL enabled
 apiVersion: v1
 kind: Service
 metadata:
@@ -109,9 +109,21 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
           image: {{ .Values.postgresql.devImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           args:
             - "-c"
             - "wal_level=logical"
@@ -139,6 +151,13 @@ spec:
               command: ["pg_isready", "-U", "postgres", "-d", "openmsp_core"]
             initialDelaySeconds: 5
             periodSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1024Mi
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
@@ -154,6 +173,7 @@ spec:
 ---
 # NATS JetStream (Physical Commit-LSN Streaming Backbone)
 {{- if .Values.nats.deployInCluster }}
+{{- $natsRoutes := printf "nats://openmsp-nats-0.openmsp-nats.%s.svc.cluster.local:6222,nats://openmsp-nats-1.openmsp-nats.%s.svc.cluster.local:6222,nats://openmsp-nats-2.openmsp-nats.%s.svc.cluster.local:6222" .Release.Namespace .Release.Namespace .Release.Namespace -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -189,10 +209,29 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
         - name: nats
           image: {{ .Values.nats.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          {{- if $isProd }}
+          args:
+            - "-js"
+            - "-sd"
+            - "/data/jetstream"
+            - "-m"
+            - "8222"
+            - "--cluster_name"
+            - "openmsp-js"
+            - "--cluster"
+            - "nats://0.0.0.0:6222"
+            - "--routes"
+            - {{ $natsRoutes | quote }}
+          {{- else }}
           args: ["-js", "-sd", "/data/jetstream", "-m", "8222"]
+          {{- end }}
           ports:
             - name: client
               containerPort: 4222
@@ -206,9 +245,21 @@ spec:
               port: 8222
             initialDelaySeconds: 3
             periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
           volumeMounts:
             - name: jetstream-data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: jetstream-data
@@ -253,6 +304,13 @@ spec:
     spec:
       serviceAccountName: openmsp-stateful
       automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 7474
+        runAsGroup: 7474
+        fsGroup: 7474
+        seccompProfile:
+          type: RuntimeDefault
       {{- if $isProd }}
       affinity:
         podAntiAffinity:
@@ -265,6 +323,11 @@ spec:
       containers:
         - name: neo4j
           image: {{ .Values.neo4j.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: bolt
               containerPort: 7687

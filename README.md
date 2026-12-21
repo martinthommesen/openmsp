@@ -26,7 +26,7 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 
 - **Control Plane & CLI:** Go, Buf / Protobuf, ConnectRPC, TMF Open API v5 Facade, Embedded OPA
 - **Polyglot Workers & Connectors:** TypeScript with **Effect** (`effect`, `effect/Schema`, `@effect/ai`, `@effect/opentelemetry`), Model Context Protocol (MCP), Temporal SDK
-- **Web Surfaces (Operator Command Console & White-Label Client Portal):** Full **TanStack** (`TanStack Start/Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) + **Effect**
+- **Web Surfaces (Operator Command Console & White-Label Client Portal):** Full **TanStack** (`TanStack Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) + **100% StyleX (`@openmsp/ui`)** + **Effect**
 - **Data, Streaming, Workflow & Security Plane:** CloudNativePG / PostgreSQL 17 (`pgvector` 1024d `bge-m3` + per-command RLS), **NATS JetStream** (Logical WAL LSN relay), Active-Standby Neo4j 5.26 (openCypher), Temporal, SpiceDB, Zitadel, OpenBao, SeaweedFS S3 (Apache-2.0 WORM), Open Policy Agent (OPA)
 - **Packaging:** Kubernetes-native first (`k3d` + [`Tiltfile`](Tiltfile) in-cluster live reload locally, Helm + Default-Deny `NetworkPolicy`s + Kubernetes `Gateway API` + **TMF ODA Canvas `v1beta4` `Component` CRDs** in production)
 
@@ -49,6 +49,7 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 - [ADR 0006 — OpenBao Leases, Edge-Local Secret Residency & SHA-256 Hash-Chained Audit Ledger](docs/adr/0006-openbao-edge-secret-residency-and-hash-chained-audit.md)
 - [ADR 0007 — Zero-Trust Edge Gateway, Envelope Crypto-Shredding & Active-Standby Graph HA](docs/adr/0007-edge-gateway-crypto-shredding-and-active-standby-graph-ha.md)
 - [ADR 0008 — NATS JetStream WAL Relay, Monotonic Autonomy Tiers, NIS2/GDPR PII Split & Kubernetes Zero-Trust](docs/adr/0008-nats-jetstream-wal-relay-monotonic-tiers-and-k8s-zero-trust.md)
+- [ADR 0009 — 100% StyleX Zero-Global-CSS Design System (`@openmsp/ui`) & Scoped Portal Branding](docs/adr/0009-stylex-design-system-and-theming.md)
 
 ### Formal Schemas, Policies & Wire Contracts
 - **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + Per-Command RLS + Logical WAL Relay + PII Tokenization + HMAC JCS Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)

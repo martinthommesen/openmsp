@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+FROM golang:1.24.3-alpine AS builder
+ENV GOTOOLCHAIN=local
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY gen/ ./gen/
+COPY policies/ ./policies/
+COPY schemas/ ./schemas/
+COPY internal/ ./internal/
+COPY cmd/openmsp-bootstrap/ ./cmd/openmsp-bootstrap/
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/openmsp-bootstrap ./cmd/openmsp-bootstrap
+
+FROM gcr.io/distroless/static-debian12:nonroot
+USER 65532:65532
+COPY --from=builder /out/openmsp-bootstrap /openmsp-bootstrap
+ENTRYPOINT ["/openmsp-bootstrap"]

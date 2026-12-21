@@ -1,0 +1,19 @@
+{
+  "name": "openmsp-monorepo",
+  "version": "0.3.0",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "proto:lint": "buf lint",
+    "proto:gen": "buf generate",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "@bufbuild/buf": "^1.76.0",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

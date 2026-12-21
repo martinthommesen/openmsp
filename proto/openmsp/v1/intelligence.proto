@@ -16,6 +16,7 @@ service IntelligenceService {
   rpc CancelAgentExecution(CancelAgentExecutionRequest) returns (CancelAgentExecutionResponse);
 
   rpc EvaluateAgentAction(EvaluateAgentActionRequest) returns (EvaluateAgentActionResponse);
+  rpc ConsumeActionCapability(ConsumeActionCapabilityRequest) returns (ConsumeActionCapabilityResponse);
   rpc ListApprovalRequests(ListApprovalRequestsRequest) returns (ListApprovalRequestsResponse);
   rpc GetApprovalRequest(GetApprovalRequestRequest) returns (GetApprovalRequestResponse);
   rpc DecideApprovalRequest(DecideApprovalRequestRequest) returns (DecideApprovalRequestResponse);
@@ -137,6 +138,21 @@ message EvaluateAgentActionResponse {
   AuditSeal audit_seal = 11;
 }
 
+message ConsumeActionCapabilityRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+  string mcp_tool_name = 3;
+  string tool_input_json = 4;
+  string action_capability_token = 5;
+}
+
+message ConsumeActionCapabilityResponse {
+  bool consumed = 1;
+  string capability_token_jti = 2;
+  string verified_input_jcs_sha256 = 3;
+  AuditSeal audit_seal = 4;
+}
+
 message ApprovalDecisionRecord {
   string id = 1;
   string approver_pseudonym_id = 2;
@@ -167,6 +183,7 @@ message ApprovalRequestSummary {
   google.protobuf.Timestamp expires_at = 16;
   google.protobuf.Timestamp created_at = 17;
   google.protobuf.Timestamp resolved_at = 18;
+  string last_modifier_pseudonym_id = 19;
 }
 
 message ListApprovalRequestsRequest {
@@ -207,6 +224,9 @@ message DecideApprovalRequestResponse {
   bool quorum_fully_satisfied = 2;
   ConsistencyMetadata consistency = 3;
   AuditSeal audit_seal = 4;
+  string minted_capability_token = 5;
+  string capability_token_jti = 6;
+  string queued_edge_task_id = 7;
 }
 
 message AgentTraceFrame {

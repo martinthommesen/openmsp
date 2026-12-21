@@ -2,7 +2,8 @@
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $replicas := ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd -}}
 {{- $secretName := include "openmsp.secretName" . -}}
-{{- $pgCoreHost := ternary "openmsp-pg-core-pooler" "openmsp-pg-dev" $isProd -}}
+{{- $pgCoreHost := include "openmsp.pgCoreHost" . -}}
+{{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,7 +49,11 @@ spec:
             - name: OPENMSP_IAM_MODE
               value: {{ .Values.global.iam.mode | quote }}
             - name: OPENMSP_EXTERNAL_ISSUER_URL
-              value: {{ .Values.global.iam.externalIssuerUrl | quote }}
+              value: {{ $issuerUrl | quote }}
+            - name: OPENMSP_OIDC_AUDIENCE
+              value: {{ .Values.global.iam.oidcAudience | quote }}
+            - name: OPENMSP_CORS_ALLOWED_ORIGINS
+              value: {{ printf "https://%s,http://%s,http://localhost:5173,http://localhost:8080" .Values.global.domain .Values.global.domain | quote }}
             - name: OPENMSP_OPA_MODE
               value: {{ .Values.controlPlane.opa.mode | quote }}
             - name: OPENMSP_TMF_ENABLED
@@ -85,9 +90,47 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: edge-token-aead-key
+            - name: OPENMSP_TRANSIT_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: openbao-transit-hmac-key
+            - name: OPENMSP_CAPABILITY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: capability-signing-key
+            - name: OPENMSP_EMAIL_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: pseudonym-email-pepper
+            {{- if $isProd }}
+            - name: OPENMSP_OIDC_PUBLIC_KEY_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-public-key-pem
+            {{- end }}
+            {{- if .Values.secrets.edgeMtlsSecretName }}
+            - name: OPENMSP_EDGE_TLS_CERT_FILE
+              value: "/var/run/secrets/openmsp-spiffe/tls.crt"
+            - name: OPENMSP_EDGE_TLS_KEY_FILE
+              value: "/var/run/secrets/openmsp-spiffe/tls.key"
+            - name: OPENMSP_EDGE_SPIFFE_CA_FILE
+              value: "/var/run/secrets/openmsp-spiffe/ca.crt"
+            {{- end }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.secrets.edgeMtlsSecretName }}
+            - name: edge-spiffe-tls
+              mountPath: /var/run/secrets/openmsp-spiffe
+              readOnly: true
             {{- end }}
           readinessProbe:
             httpGet:
@@ -103,6 +146,14 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.secrets.edgeMtlsSecretName }}
+        - name: edge-spiffe-tls
+          secret:
+            secretName: {{ .Values.secrets.edgeMtlsSecretName | quote }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

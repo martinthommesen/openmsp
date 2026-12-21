@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "workers/*"
+  - "apps/*"
+
+allowBuilds:
+  '@bufbuild/buf': true
+  esbuild: true
+  msgpackr-extract: true

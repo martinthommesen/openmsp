@@ -40,6 +40,8 @@ spec:
           env:
             - name: OPENMSP_PG_CORE_HOST
               value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
+            - name: OPENMSP_PG_PLATFORM_HOST
+              value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
             - name: OPENMSP_PG_SUPER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -65,4 +67,17 @@ spec:
               value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
             - name: OPENMSP_NEO4J_HEADLESS_SVC
               value: "openmsp-neo4j-projector"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}
