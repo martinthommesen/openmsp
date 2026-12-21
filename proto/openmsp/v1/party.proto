@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+
+// PartyService backs Provider -> Tenant Org -> Sub-Unit hierarchy, Zitadel org
+// bindings, and audited JIT break-glass elevation (maps to TMF632 / TMF669).
+service PartyService {
+  rpc ListAuthorizedTenants(ListAuthorizedTenantsRequest) returns (ListAuthorizedTenantsResponse);
+  rpc CreateTenant(CreateTenantRequest) returns (CreateTenantResponse);
+  rpc RequestJitElevation(RequestJitElevationRequest) returns (RequestJitElevationResponse);
+  rpc RevokeJitElevation(RevokeJitElevationRequest) returns (RevokeJitElevationResponse);
+}
+
+message Tenant {
+  string id = 1;
+  string provider_id = 2;
+  string slug = 3;
+  string display_name = 4;
+  string status = 5;
+  string zitadel_org_id = 6;
+  AutonomyTier default_autonomy_tier = 7;
+  google.protobuf.Struct white_label_config = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message ListAuthorizedTenantsRequest {}
+
+message ListAuthorizedTenantsResponse {
+  repeated Tenant tenants = 1;
+  ConsistencyMetadata consistency = 2;
+}
+
+message CreateTenantRequest {
+  string provider_id = 1;
+  string slug = 2;
+  string display_name = 3;
+  AutonomyTier default_autonomy_tier = 4;
+  google.protobuf.Struct white_label_config = 5;
+}
+
+message CreateTenantResponse {
+  Tenant tenant = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message RequestJitElevationRequest {
+  string tenant_id = 1;
+  string reason_ticket_key = 2;
+  int32 duration_seconds = 3;
+}
+
+message RequestJitElevationResponse {
+  string tenant_id = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  ConsistencyMetadata consistency = 3;
+  AuditSeal audit_seal = 4;
+}
+
+message RevokeJitElevationRequest {
+  string tenant_id = 1;
+}
+
+message RevokeJitElevationResponse {
+  ConsistencyMetadata consistency = 1;
+  AuditSeal audit_seal = 2;
+}

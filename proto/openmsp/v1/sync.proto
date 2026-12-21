@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+
+// SyncService streams SpiceDB-filtered Postgres Outbox deltas (`sync_seq`)
+// into TanStack DB browser collections for sub-50ms local-first triage while
+// evicting revoked scopes immediately upon JIT break-glass expiry.
+service SyncService {
+  rpc StreamDeltas(StreamDeltasRequest) returns (stream DeltaBatch);
+}
+
+enum DeltaKind {
+  DELTA_KIND_UNSPECIFIED = 0;
+  DELTA_KIND_UPSERT = 1;
+  DELTA_KIND_DELETE = 2;
+  DELTA_KIND_TOMBSTONE_SCOPE = 3;
+  DELTA_KIND_HEARTBEAT = 4;
+}
+
+message StreamDeltasRequest {
+  int64 since_sync_seq = 1;
+  string last_spicedb_zed_token = 2;
+  repeated string subscribed_collections = 3; // e.g. ["work_items", "alarms", "approvals", "cfs_health"]
+}
+
+message EntityDelta {
+  int64 sync_seq = 1;
+  string tenant_id = 2;
+  string collection = 3;
+  string entity_id = 4;
+  DeltaKind kind = 5;
+  google.protobuf.Struct document = 6;
+  google.protobuf.Timestamp emitted_at = 7;
+}
+
+message DeltaBatch {
+  repeated EntityDelta deltas = 1;
+  ConsistencyMetadata consistency = 2;
+}

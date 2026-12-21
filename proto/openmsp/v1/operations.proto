@@ -1,0 +1,117 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+
+// OperationsService unifies Alarm ingestion (TMF642) and WorkItem lifecycle
+// across TroubleTicket (TMF621), ServiceOrder (TMF641), Change (TMF655),
+// ServiceProblem (TMF656), and SLA timers (TMF651).
+service OperationsService {
+  rpc IngestAlarm(IngestAlarmRequest) returns (IngestAlarmResponse);
+  rpc CreateWorkItem(CreateWorkItemRequest) returns (CreateWorkItemResponse);
+  rpc TransitionWorkItem(TransitionWorkItemRequest) returns (TransitionWorkItemResponse);
+  rpc ListWorkItems(ListWorkItemsRequest) returns (ListWorkItemsResponse);
+}
+
+enum WorkItemKind {
+  WORK_ITEM_KIND_UNSPECIFIED = 0;
+  WORK_ITEM_KIND_TROUBLE_TICKET = 1;
+  WORK_ITEM_KIND_SERVICE_ORDER = 2;
+  WORK_ITEM_KIND_CHANGE = 3;
+  WORK_ITEM_KIND_PROBLEM = 4;
+}
+
+message WorkItem {
+  string id = 1;
+  string tenant_id = 2;
+  string sub_unit_id = 3;
+  WorkItemKind kind = 4;
+  string display_key = 5;
+  string title = 6;
+  string description_md = 7;
+  string lifecycle_state = 8;
+  SeverityLevel severity = 9;
+  int32 priority = 10;
+  string requester_actor_uri = 11;
+  string assignee_actor_uri = 12;
+  string primary_resource_uri = 13;
+  repeated string impacted_cfs_uris = 14;
+  string blueprint_id = 15;
+  google.protobuf.Struct custom_fields = 16;
+  google.protobuf.Timestamp response_due_at = 17;
+  google.protobuf.Timestamp resolution_due_at = 18;
+  bool sla_breached = 19;
+  string temporal_workflow_id = 20;
+  int64 version = 21;
+  google.protobuf.Timestamp created_at = 22;
+  google.protobuf.Timestamp updated_at = 23;
+}
+
+message IngestAlarmRequest {
+  string tenant_id = 1;
+  string connector_binding_id = 2;
+  string external_alarm_id = 3;
+  string dedup_fingerprint = 4;
+  SeverityLevel perceived_severity = 5;
+  string alarm_state = 6; // "raised" | "updated" | "acknowledged" | "cleared"
+  string affected_resource_uri = 7;
+  string specific_problem = 8;
+  google.protobuf.Struct raw_payload = 9;
+}
+
+message IngestAlarmResponse {
+  string alarm_id = 1;
+  string correlated_work_item_id = 2;
+  string temporal_triage_workflow_id = 3;
+  bool deduplicated = 4;
+}
+
+message CreateWorkItemRequest {
+  string tenant_id = 1;
+  WorkItemKind kind = 2;
+  string title = 3;
+  string description_md = 4;
+  SeverityLevel severity = 5;
+  int32 priority = 6;
+  string primary_resource_uri = 7;
+  string blueprint_id = 8;
+  google.protobuf.Struct custom_fields = 9;
+}
+
+message CreateWorkItemResponse {
+  WorkItem work_item = 1;
+  ConsistencyMetadata consistency = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message TransitionWorkItemRequest {
+  string tenant_id = 1;
+  string work_item_id = 2;
+  int64 expected_version = 3;
+  string target_lifecycle_state = 4;
+  string assignee_actor_uri = 5;
+  string comment_md = 6;
+}
+
+message TransitionWorkItemResponse {
+  WorkItem work_item = 1;
+  ConsistencyMetadata consistency = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message ListWorkItemsRequest {
+  repeated string tenant_ids = 1;
+  repeated WorkItemKind kinds = 2;
+  repeated string lifecycle_states = 3;
+  int32 page_size = 4;
+  string page_token = 5;
+}
+
+message ListWorkItemsResponse {
+  repeated WorkItem items = 1;
+  string next_page_token = 2;
+  ConsistencyMetadata consistency = 3;
+}

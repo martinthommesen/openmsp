@@ -1,1 +1,63 @@
-# openmsp
+# OpenMSP
+
+**OpenMSP** is a modern, MIT-licensed, open-source alternative and replacement for **ServiceNow** built from first principles for both **Managed Service Providers (MSPs)** and **Enterprise IT / Platform Teams**.
+
+Instead of static web forms, mutable database JavaScript (`Business Rules`), heavyweight Java `MID Servers`, and perpetually stale CMDB tables, OpenMSP anchors every operational signal and user request to a **live TM Forum SID Service & Resource Graph**, orchestrates fulfillment and **Tier 0–3 Autonomous AI Agents** on **Temporal**, governs access and blast radius via **SpiceDB (Zanzibar) + OPA**, and delivers a **sub-50ms local-first `TanStack DB` workspace**—while exposing compliant **TM Forum Open Digital Architecture (ODA) / TMF Open API v5** boundaries.
+
+---
+
+## Why OpenMSP? (First-Principles Contrast)
+
+| Dimension | Legacy Platforms (ServiceNow / Legacy PSA) | OpenMSP |
+| :--- | :--- | :--- |
+| **Multi-Tenancy** | Bolted-on recursive "Domain Separation" | Native `Provider -> Client Org -> Sub-Unit` kernel with PostgreSQL `FORCE ROW LEVEL SECURITY` |
+| **Core Paradigm** | Static CRUD forms & manual ticket queues | **Graph, Event & Agent-First** closed-loop operations (`Observability <-> Topology <-> GitOps`) |
+| **Customization** | Raw JavaScript stored in SQL tables (`Business Rules`) | Versioned **`effect/Schema` Blueprints** with 2-layer `Provider -> Tenant` inheritance & GitOps sync |
+| **CMDB / Topology** | 3,000 rigid hardware tables, no temporal causality | **Postgres Temporal Assertion Outbox -> Neo4j openCypher** (`Party -> CFS -> RFS -> Resource`) |
+| **Workflows & Edge** | Proprietary Flow Designer + Java MID Servers | **Temporal** durable execution + zero-inbound-port **mTLS Temporal Edge Workers** |
+| **AI & Safety** | Opaque bolt-on copilot SKUs | **4-Tier Autonomy Dial (Tier 0–3)** via MCP + BYO-LLM (`vLLM`/Cloud), gated by Neo4j blast radius & **OPA Rego** |
+| **AuthN / AuthZ** | Row-by-row scripted JavaScript ACLs | **Zitadel** (Multi-Org OIDC/SAML/Passkeys/SCIM) + **SpiceDB** (Zanzibar `ZedToken`s & JIT Caveats) + **OPA** |
+| **Supply-Chain Security** | Centralized long-lived credentials & mutable logs | **OpenBao** short-lived leases, **VPC-local Edge secrets**, and **SHA-256 hash-chained audit ledger** |
+| **UI & Standards** | Multi-second server-rendered forms, proprietary lock-in | **Full TanStack (`TanStack DB`) + Effect** (`<16ms` local-first UX) + **TMF Open API v5 & ODA Canvas CRDs** |
+
+---
+
+## Tech Stack
+
+- **Control Plane & CLI:** Go, Buf / Protobuf, ConnectRPC, TMF Open API v5 Facade, Embedded OPA
+- **Polyglot Workers & Connectors:** TypeScript with **Effect** (`effect`, `effect/Schema`, `@effect/ai`, `@effect/opentelemetry`), Model Context Protocol (MCP), Temporal SDK
+- **Web Surfaces (Operator Command Console & White-Label Client Portal):** Full **TanStack** (`TanStack Start/Router`, `TanStack DB`, `TanStack Query`, `TanStack Table`, `TanStack Virtual`, `TanStack Form`) + **Effect**
+- **Data, Workflow & Security Plane:** PostgreSQL 17 (`pgvector` + RLS), Neo4j (openCypher/Bolt, Memgraph-compatible), Temporal, SpiceDB, Zitadel, OpenBao, Open Policy Agent (OPA)
+- **Packaging:** Kubernetes-native first (`k3d` / `Kind` locally via `openmsp dev up`, Helm + **TMF ODA Canvas `Component` CRDs** in production)
+
+---
+
+## Architecture, ADRs & Formal Contracts
+
+### Architecture Blueprint
+- [00 — System Architecture Overview](docs/architecture/00-overview.md)
+- [01 — TM Forum ODA, SID Ontology & TMF Open API v5 Mapping](docs/architecture/01-tmf-oda-mapping.md)
+- [02 — Extensibility, Effect-TS Blueprints, MCP Connectors & Edge Workers](docs/architecture/02-extensibility-and-connectors.md)
+- [03 — Operator Console, Client Portal, CLI & Local-First Sync](docs/architecture/03-surfaces-and-sync.md)
+
+### Architecture Decision Records (ADRs)
+- [ADR 0001 — Bounded Multi-Tenant Hierarchy, Postgres RLS & 2-Layer Blueprints](docs/adr/0001-multi-tenant-rls-and-bounded-hierarchy.md)
+- [ADR 0002 — Dual-Store Postgres Temporal Outbox + openCypher SID Graph with Tenant Guard](docs/adr/0002-dual-store-postgres-outbox-and-cypher-graph.md)
+- [ADR 0003 — Dedicated Temporal Engine, Go Control Plane & Effect-TS Polyglot Workers](docs/adr/0003-temporal-and-polyglot-go-effect-ts-runtime.md)
+- [ADR 0004 — Zitadel IAM, SpiceDB Zanzibar ReBAC, OPA Policy Gate & 4-Tier Agent Autonomy](docs/adr/0004-zitadel-spicedb-opa-and-tiered-agent-autonomy.md)
+- [ADR 0005 — ConnectRPC + Full TanStack Local-First UI, TMF Open API v5 Edge & Kubernetes/ODA Packaging](docs/adr/0005-connectrpc-tanstack-db-and-tmf-oda-edge-facade.md)
+- [ADR 0006 — OpenBao Leases, Edge-Local Secret Residency & SHA-256 Hash-Chained Audit Ledger](docs/adr/0006-openbao-edge-secret-residency-and-hash-chained-audit.md)
+
+### Formal Schemas, Policies & Wire Contracts
+- **PostgreSQL 17 + `pgvector` + RLS + Outbox + Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
+- **Neo4j openCypher SID Ontology & Tenant-Guarded Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
+- **SpiceDB Zanzibar ReBAC & JIT Break-Glass Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
+- **OPA Rego v1 Tier 0–3 Autonomy Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
+- **Buf / ConnectRPC v1 Contracts:** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
+- **Kubernetes (`k3d`), Helm & TMF ODA Canvas `Component` CRD:** [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
+
+---
+
+## License
+
+MIT © Martin Lammetun Thommesen — see [LICENSE](LICENSE).

@@ -1,0 +1,162 @@
+// =============================================================================
+// OpenMSP Canonical SpiceDB (Zanzibar ReBAC) Schema
+// Covers: Multi-Tenant MSP Provider -> Tenant Org -> Sub-Unit / Team RBAC+ReBAC,
+//         Audited Time-Bounded JIT Break-Glass Caveats, CustomerFacingService
+//         (TMF638) Ownership & Approval Routing, Unified Work Items, and
+//         Tenant-Fenced AI Agent Principals.
+// =============================================================================
+
+/**
+ * Enforces time-bounded, ticket-attributed Just-In-Time (JIT) elevation for MSP
+ * operators accessing restricted or regulated client tenants.
+ */
+caveat jit_window_active(now timestamp, expires_at timestamp, reason_ticket_key string) {
+    now < expires_at && size(reason_ticket_key) > 0
+}
+
+/** Human actor synchronized from Zitadel via OIDC / SCIM. */
+definition user {}
+
+/**
+ * Non-human Temporal AI Agent principal.
+ * Bound strictly to a single tenant_org so an agent session can structurally
+ * never inherit cross-tenant permissions.
+ */
+definition agent_principal {
+    relation bound_tenant: tenant_org
+}
+
+/** Reusable operator pod or client engineering team. */
+definition team {
+    relation lead: user
+    relation member: user | team#member
+
+    permission membership = lead + member
+}
+
+/** Top-level MSP Provider (or Enterprise IT Root Organization). */
+definition provider_org {
+    relation platform_admin: user
+    relation global_triage_operator: user | team#membership
+    relation compliance_auditor: user | team#membership
+
+    permission administer_platform = platform_admin
+    permission global_triage = platform_admin + global_triage_operator
+    permission audit_all = platform_admin + compliance_auditor
+}
+
+/**
+ * Client Organization (TMF632 Party / Organization).
+ * `require_jit_for_msp` scenarios omit `provider_global` and assign only
+ * `assigned_msp_pod` + `jit_operator with jit_window_active`.
+ */
+definition tenant_org {
+    relation provider: provider_org
+    relation provider_global_access_enabled: provider_org
+    relation assigned_msp_pod: team#membership
+    relation jit_operator: user with jit_window_active
+
+    relation client_admin: user | team#membership
+    relation client_approver: user | team#membership
+    relation client_operator: user | team#membership
+    relation client_requester: user | team#membership
+    relation active_agent: agent_principal
+
+    // Who counts as an authorized MSP operator on this specific tenant right now
+    permission msp_operator =
+        provider->administer_platform +
+        provider_global_access_enabled->global_triage +
+        assigned_msp_pod +
+        jit_operator
+
+    // Portal visibility (client employees + operators)
+    permission access_client_portal =
+        client_requester + client_operator + client_approver + client_admin + msp_operator
+
+    // Full operational triage queue & Neo4j topology traversal within this tenant
+    permission triage_operations =
+        msp_operator + client_admin + client_operator
+
+    // Tier-2 supervised AI agent approval at the tenant level
+    permission approve_tier2_remediation =
+        msp_operator + client_admin + client_approver
+
+    // Layer-2 Blueprint override & catalog publishing
+    permission manage_tenant_blueprints =
+        provider->administer_platform + msp_operator + client_admin
+
+    // Connector secret binding & rotation
+    permission manage_connectors =
+        provider->administer_platform + client_admin
+
+    // Immutable hash-chained audit ledger inspection
+    permission read_audit_ledger =
+        provider->audit_all + msp_operator + client_admin
+
+    // Confirms an AI agent principal belongs strictly to this tenant
+    permission execute_as_tenant_agent = active_agent
+}
+
+/** Optional Department, Subsidiary, or Site inside a Client Organization. */
+definition sub_unit {
+    relation tenant: tenant_org
+    relation unit_manager: user | team#membership
+    relation unit_member: user | team#membership
+
+    permission view = unit_member + unit_manager + tenant->triage_operations
+    permission approve_unit_orders = unit_manager + tenant->approve_tier2_remediation
+}
+
+/**
+ * TM Forum SID Customer-Facing Service (TMF638).
+ * Links technical blast-radius paths in Neo4j to specific human approvers.
+ */
+definition customer_facing_service {
+    relation tenant: tenant_org
+    relation service_owner: user | team#membership
+    relation release_approver: user | team#membership
+    relation subscriber: user | team#membership
+
+    permission view_status =
+        subscriber + service_owner + tenant->access_client_portal
+
+    permission approve_production_mutation =
+        service_owner + release_approver + tenant->approve_tier2_remediation
+}
+
+/**
+ * Unified Work Item (TMF621 TroubleTicket, TMF641 ServiceOrder,
+ * TMF655 Change, TMF656 ServiceProblem).
+ */
+definition work_item {
+    relation tenant: tenant_org
+    relation sub_unit: sub_unit
+    relation impacted_cfs: customer_facing_service
+    relation requester: user
+    relation assignee: user
+    relation watcher: user | team#membership
+
+    // Requesters can view & comment on their own tickets without seeing internal-only MSP items
+    permission view =
+        requester + assignee + watcher + sub_unit->unit_manager + tenant->triage_operations
+
+    permission comment =
+        requester + assignee + watcher + tenant->triage_operations
+
+    permission transition_lifecycle =
+        assignee + tenant->triage_operations
+
+    permission approve_remediation =
+        impacted_cfs->approve_production_mutation + tenant->approve_tier2_remediation
+}
+
+/**
+ * Connector Binding governing OpenBao short-lived leases & Edge Worker queues.
+ */
+definition connector_binding {
+    relation tenant: tenant_org
+    relation authorized_agent: agent_principal
+
+    permission rotate_or_configure = tenant->manage_connectors
+    permission acquire_activity_lease = authorized_agent + tenant->msp_operator
+}

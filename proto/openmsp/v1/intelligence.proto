@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+import "openmsp/v1/topology.proto";
+
+// IntelligenceService mediates OPA + Neo4j Tier 0-3 Blast-Radius Policy Gates
+// for Effect-TS AI Agent workers and routes Tier-2 Human Approval Signals to
+// Temporal workflows (maps to TMF915 Autonomous Operations).
+service IntelligenceService {
+  rpc EvaluateAgentAction(EvaluateAgentActionRequest) returns (EvaluateAgentActionResponse);
+  rpc DecideApprovalRequest(DecideApprovalRequestRequest) returns (DecideApprovalRequestResponse);
+  rpc StreamAgentTrace(StreamAgentTraceRequest) returns (stream AgentTraceFrame);
+}
+
+enum PolicyOutcome {
+  POLICY_OUTCOME_UNSPECIFIED = 0;
+  POLICY_OUTCOME_ALLOW_AUTO = 1;
+  POLICY_OUTCOME_REQUIRE_HUMAN_APPROVAL = 2;
+  POLICY_OUTCOME_DENY = 3;
+}
+
+message EvaluateAgentActionRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+  string work_item_id = 3;
+  string mcp_tool_name = 4;
+  string mutation_class = 5; // "read_only" | "low_risk_catalog" | "state_mutation" | "destructive"
+  google.protobuf.Struct proposed_tool_input = 6;
+  repeated string target_sid_uris = 7;
+  double agent_confidence = 8;
+}
+
+message EvaluateAgentActionResponse {
+  PolicyOutcome outcome = 1;
+  AutonomyTier effective_tier = 2;
+  string approval_request_id = 3;
+  string temporal_approval_signal_name = 4;
+  repeated ImpactedCustomerService blast_radius_services = 5;
+  repeated string deny_reasons = 6;
+  AuditSeal audit_seal = 7;
+}
+
+message DecideApprovalRequestRequest {
+  string tenant_id = 1;
+  string approval_request_id = 2;
+  bool approved = 3;
+  string decision_reason = 4;
+}
+
+message DecideApprovalRequestResponse {
+  string approval_request_id = 1;
+  string status = 2;
+  ConsistencyMetadata consistency = 3;
+  AuditSeal audit_seal = 4;
+}
+
+message StreamAgentTraceRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+}
+
+message AgentTraceFrame {
+  int64 step_index = 1;
+  string phase = 2; // "observe" | "graph_correlate" | "opa_gate" | "awaiting_approval" | "act_mcp" | "complete"
+  string summary = 3;
+  google.protobuf.Struct detail = 4;
+  google.protobuf.Timestamp timestamp = 5;
+}

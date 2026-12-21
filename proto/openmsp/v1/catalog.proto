@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+
+// CatalogService manages 2-layer versioned effect/Schema Blueprints, GitOps
+// reconciliation, and conversational client intake (maps to TMF633 / TMF641).
+service CatalogService {
+  rpc ApplyBlueprint(ApplyBlueprintRequest) returns (ApplyBlueprintResponse);
+  rpc ResolveEffectiveCatalog(ResolveEffectiveCatalogRequest) returns (ResolveEffectiveCatalogResponse);
+  rpc RouteConversationalIntent(RouteConversationalIntentRequest) returns (RouteConversationalIntentResponse);
+}
+
+message Blueprint {
+  string id = 1;
+  string provider_id = 2;
+  string owner_tenant_id = 3;
+  string key = 4;
+  int32 version = 5;
+  string kind = 6; // "catalog_spec" | "work_item_extension" | "graph_node_class" | "runbook_workflow"
+  string title = 7;
+  string description = 8;
+  google.protobuf.Struct json_schema = 9;
+  google.protobuf.Struct ui_form_layout = 10;
+  string fulfillment_workflow_name = 11;
+  AutonomyTier max_autonomy_tier = 12;
+  string gitops_source_ref = 13;
+  google.protobuf.Timestamp created_at = 14;
+}
+
+message ApplyBlueprintRequest {
+  string provider_id = 1;
+  string owner_tenant_id = 2;
+  string key = 3;
+  string kind = 4;
+  string title = 5;
+  string description = 6;
+  google.protobuf.Struct json_schema = 7;
+  google.protobuf.Struct ui_form_layout = 8;
+  string fulfillment_workflow_name = 9;
+  AutonomyTier max_autonomy_tier = 10;
+  string gitops_source_ref = 11;
+}
+
+message ApplyBlueprintResponse {
+  Blueprint blueprint = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ResolveEffectiveCatalogRequest {
+  string tenant_id = 1;
+}
+
+message ResolveEffectiveCatalogResponse {
+  repeated Blueprint effective_catalog_specs = 1;
+  ConsistencyMetadata consistency = 2;
+}
+
+message RouteConversationalIntentRequest {
+  string tenant_id = 1;
+  string user_utterance = 2;
+}
+
+message RouteConversationalIntentResponse {
+  string recommended_blueprint_id = 1;
+  string recommended_work_item_kind = 2;
+  google.protobuf.Struct prefilled_fields = 3;
+  repeated string cited_knowledge_entry_ids = 4;
+  string assistant_reply_md = 5;
+}

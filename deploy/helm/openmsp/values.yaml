@@ -1,0 +1,117 @@
+# =============================================================================
+# OpenMSP Master Helm Values
+# Supports both lightweight `k3d-dev` (shared Postgres logical databases) and
+# `production-ha` (dedicated stateful clusters + ODA Canvas Component emission).
+# =============================================================================
+
+global:
+  profile: k3d-dev # "k3d-dev" | "production-ha"
+  domain: openmsp.local
+  odaCanvas:
+    emitComponentCRD: true
+    namespace: openmsp
+  telemetry:
+    otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4317"
+    samplingRatio: 1.0
+
+controlPlane:
+  image:
+    repository: ghcr.io/martinthommesen/openmsp-control-plane
+    tag: "0.1.0"
+  replicas: 2
+  opa:
+    mode: embedded # Embedded Go Rego evaluator using policies/opa/*.rego bundle
+  tmfFacade:
+    enabled: true
+    basePath: /tmf-api
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+
+workerTs:
+  image:
+    repository: ghcr.io/martinthommesen/openmsp-worker-ts
+    tag: "0.1.0"
+  replicas: 2
+  taskQueues:
+    - openmsp.core.triage
+    - openmsp.core.catalog
+    - openmsp.connectors.cloud
+  connectors:
+    observability:
+      prometheus: true
+      grafanaOtel: true
+      datadog: true
+      cloudevents: true
+    gitops:
+      github: true
+      gitlab: true
+      argocd: true
+      opentofu: true
+  llm:
+    defaultProvider: local_vllm # "local_vllm" | "openai" | "anthropic" | "gemini"
+    localEndpoint: "http://vllm.ai.svc.cluster.local:8000/v1"
+
+edgeWorker:
+  # Deployed separately inside private client VPCs / K8s clusters when needed
+  enabled: false
+  tenantId: ""
+  edgeZone: "eu-north-1"
+  temporalMtlsEndpoint: "temporal-edge.openmsp.example.com:7233"
+
+web:
+  image:
+    repository: ghcr.io/martinthommesen/openmsp-web
+    tag: "0.1.0"
+  replicas: 2
+  surfaces:
+    operatorConsoleEnabled: true
+    clientPortalEnabled: true
+
+# -----------------------------------------------------------------------------
+# Backing Cloud-Native Stateful Services
+# In `k3d-dev`, one PostgreSQL 17 + pgvector cluster hosts logical DBs for:
+#   - openmsp_core (RLS + Outbox + Audit Chain + pgvector)
+#   - temporal & temporal_visibility
+#   - spicedb
+#   - zitadel
+# -----------------------------------------------------------------------------
+postgresql:
+  enabled: true
+  image: pgvector/pgvector:pg17
+  databases:
+    - openmsp_core
+    - temporal
+    - temporal_visibility
+    - spicedb
+    - zitadel
+
+neo4j:
+  enabled: true
+  image: neo4j:5.26-community
+  memory:
+    heapInitial: 256m
+    heapMax: 512m
+    pagecache: 256m
+
+temporal:
+  enabled: true
+  persistenceStore: postgresql
+  namespaces:
+    - openmsp-system
+
+spicedb:
+  enabled: true
+  datastoreEngine: postgres
+  bootstrapSchemaFrom: schemas/spicedb/schema.zed
+
+zitadel:
+  enabled: true
+  datastoreEngine: postgres
+  multiOrgFederation: true
+
+openbao:
+  enabled: true
+  mode: raft # Single-node raft in k3d-dev, 3-node HA raft in production-ha
+  pkiEdgeCertsEnabled: true

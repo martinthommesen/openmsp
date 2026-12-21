@@ -1,0 +1,23 @@
+apiVersion: v2
+name: openmsp
+description: >-
+  Kubernetes-native Helm chart for OpenMSP — open-source multi-tenant ServiceNow
+  replacement built on Go, Effect-TS, TanStack, PostgreSQL (pgvector + RLS),
+  Neo4j (openCypher), Temporal, SpiceDB, Zitadel, OpenBao, OPA, and TMF ODA.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - itsm
+  - itom
+  - msp
+  - cmdb
+  - tmforum
+  - oda
+  - temporal
+  - spicedb
+  - effect-ts
+home: https://github.com/martinthommesen/openmsp
+sources:
+  - https://github.com/martinthommesen/openmsp
+license: MIT

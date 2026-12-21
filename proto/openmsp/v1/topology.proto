@@ -1,0 +1,116 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "openmsp/v1/common.proto";
+
+// TopologyService governs temporal SID assertions in Postgres and executes
+// tenant-guarded openCypher traversals against Neo4j (maps to TMF638 / TMF639).
+service TopologyService {
+  rpc IngestAssertions(IngestAssertionsRequest) returns (IngestAssertionsResponse);
+  rpc GetBlastRadius(GetBlastRadiusRequest) returns (GetBlastRadiusResponse);
+  rpc CorrelateRecentChanges(CorrelateRecentChangesRequest) returns (CorrelateRecentChangesResponse);
+  rpc GetServiceSubgraph(GetServiceSubgraphRequest) returns (GetServiceSubgraphResponse);
+}
+
+message GraphAssertionInput {
+  string assertion_kind = 1; // "node_upsert" | "node_retire" | "edge_upsert" | "edge_retire"
+  SidEntityLayer subject_layer = 2;
+  string subject_uri = 3;
+  string subject_subtype = 4;
+  string predicate = 5;
+  SidEntityLayer object_layer = 6;
+  string object_uri = 7;
+  google.protobuf.Struct attributes = 8;
+  string source_connector = 9;
+  double confidence = 10;
+  int32 ttl_seconds = 11;
+  google.protobuf.Timestamp valid_from = 12;
+}
+
+message IngestAssertionsRequest {
+  string tenant_id = 1;
+  string connector_binding_id = 2;
+  repeated GraphAssertionInput assertions = 3;
+}
+
+message IngestAssertionsResponse {
+  int32 accepted_count = 1;
+  int64 latest_outbox_sync_seq = 2;
+}
+
+message ImpactedCustomerService {
+  string cfs_uri = 1;
+  string cfs_name = 2;
+  string environment = 3;
+  string business_criticality = 4;
+  string sla_tier = 5;
+  bool vip_subscriber = 6;
+  int32 min_hop_distance = 7;
+}
+
+message GetBlastRadiusRequest {
+  string tenant_id = 1;
+  repeated string target_sid_uris = 2;
+}
+
+message GetBlastRadiusResponse {
+  repeated ImpactedCustomerService impacted_services = 1;
+  repeated SidGraphNode subgraph_nodes = 2;
+  repeated SidGraphEdge subgraph_edges = 3;
+  ConsistencyMetadata consistency = 4;
+}
+
+message CorrelatedChangeEvent {
+  string change_uri = 1;
+  string change_kind = 2; // "ArgoCDSync" | "GitPullRequestMerge" | "OpenTofuApply"
+  string commit_or_run_id = 3;
+  string repo_url = 4;
+  string rollback_target = 5;
+  string modified_node_uri = 6;
+  int32 dependency_hops_from_origin = 7;
+  string author_identity_uri = 8;
+  google.protobuf.Timestamp occurred_at = 9;
+}
+
+message CorrelateRecentChangesRequest {
+  string tenant_id = 1;
+  string origin_sid_uri = 2;
+  int32 lookback_seconds = 3;
+  int32 max_hops = 4;
+}
+
+message CorrelateRecentChangesResponse {
+  repeated CorrelatedChangeEvent changes = 1;
+}
+
+message SidGraphNode {
+  string tenant_id = 1;
+  string sid_uri = 2;
+  SidEntityLayer sid_layer = 3;
+  string subtype = 4;
+  string display_name = 5;
+  google.protobuf.Struct properties = 6;
+  bool is_stale = 7;
+}
+
+message SidGraphEdge {
+  string source_uri = 1;
+  string predicate = 2;
+  string target_uri = 3;
+  string source_connector = 4;
+}
+
+message GetServiceSubgraphRequest {
+  string tenant_id = 1;
+  string root_sid_uri = 2;
+  int32 max_depth = 3;
+}
+
+message GetServiceSubgraphResponse {
+  repeated SidGraphNode nodes = 1;
+  repeated SidGraphEdge edges = 2;
+  ConsistencyMetadata consistency = 3;
+}

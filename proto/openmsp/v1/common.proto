@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package openmsp.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// AutonomyTier maps OpenMSP's 4-tier AI governance dial to TMF Autonomous Levels.
+enum AutonomyTier {
+  AUTONOMY_TIER_UNSPECIFIED = 0;
+  AUTONOMY_TIER_DISABLED = 1;
+  AUTONOMY_TIER_0_OBSERVE = 2;
+  AUTONOMY_TIER_1_CATALOG_AUTOPILOT = 3;
+  AUTONOMY_TIER_2_SUPERVISED = 4;
+  AUTONOMY_TIER_3_AUTONOMOUS = 5;
+}
+
+enum SeverityLevel {
+  SEVERITY_LEVEL_UNSPECIFIED = 0;
+  SEVERITY_LEVEL_CRITICAL = 1;
+  SEVERITY_LEVEL_MAJOR = 2;
+  SEVERITY_LEVEL_MINOR = 3;
+  SEVERITY_LEVEL_WARNING = 4;
+  SEVERITY_LEVEL_INDETERMINATE = 5;
+}
+
+enum SidEntityLayer {
+  SID_ENTITY_LAYER_UNSPECIFIED = 0;
+  SID_ENTITY_LAYER_PARTY = 1;
+  SID_ENTITY_LAYER_AGREEMENT = 2;
+  SID_ENTITY_LAYER_CUSTOMER_FACING_SERVICE = 3;
+  SID_ENTITY_LAYER_RESOURCE_FACING_SERVICE = 4;
+  SID_ENTITY_LAYER_RESOURCE = 5;
+  SID_ENTITY_LAYER_IDENTITY = 6;
+  SID_ENTITY_LAYER_CHANGE_EVENT = 7;
+  SID_ENTITY_LAYER_ALARM = 8;
+}
+
+// ConsistencyToken carries SpiceDB ZedToken & Postgres Outbox sync_seq cursors
+// to prevent "New Enemy" stale-permission reads in local-first UI caches.
+message ConsistencyMetadata {
+  string spicedb_zed_token = 1;
+  int64 outbox_sync_seq = 2;
+  string trace_id = 3;
+}
+
+message AuditSeal {
+  string tenant_id = 1;
+  int64 tenant_seq = 2;
+  string prev_hash = 3;
+  string entry_hash = 4;
+  google.protobuf.Timestamp occurred_at = 5;
+}
