@@ -30,7 +30,7 @@ func MapRoleToScopeMode(role string) string {
 	switch strings.TrimSpace(role) {
 	case "msp_lead", "platform_admin":
 		return "platform_admin"
-	case "msp_operator", "triage_operator", "agent_worker":
+	case "msp_operator", "triage_operator", "agent_worker", "system_temporal_worker":
 		return "triage_operator"
 	case "client_admin", "client_it_staff", "client_it":
 		return "client_it"
@@ -496,15 +496,15 @@ func FromSQLLifecycleState(sqlState string) string {
 
 func ToSQLAgentExecStatus(status string) string {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL":
+	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL", "AWAITING_HUMAN_QUORUM":
 		return "awaiting_approval"
 	case "COMPLETED", "COMPLETED_REMEDIATED", "COMPLETED_OBSERVED":
 		return "completed"
-	case "DENIED", "DENIED_BY_POLICY":
+	case "DENIED", "DENIED_BY_POLICY", "REJECTED_BY_QUORUM":
 		return "denied"
 	case "FAILED":
 		return "failed"
-	case "CANCELLED", "CANCELED":
+	case "CANCELLED", "CANCELED", "CANCELLED_BY_OPERATOR":
 		return "cancelled"
 	default:
 		return "running"
@@ -544,7 +544,7 @@ func FromSQLExecutionPlane(sqlPlane string) string {
 
 func ToSQLAuditActorKind(roleOrKind string) string {
 	switch strings.ToLower(strings.TrimSpace(roleOrKind)) {
-	case "agent", "agent_worker", "ai_agent":
+	case "agent", "agent_worker", "system_temporal_worker", "ai_agent":
 		return "ai_agent"
 	case "connector":
 		return "connector"

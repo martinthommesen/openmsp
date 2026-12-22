@@ -66,15 +66,52 @@ jobs:
           if helm template openmsp deploy/helm/openmsp \
             --set global.profile=production-ha \
             --set secrets.existingSecretName=openmsp-prod-secrets \
+            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls >/dev/null 2>&1; then
+            echo "Expected production-ha without bootstrapJob.initialProvider.{slug,name,adminSubjectId} to fail closed!"
+            exit 1
+          fi
+          if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=production-ha \
+            --set secrets.existingSecretName=openmsp-prod-secrets \
             --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
+            --set bootstrapJob.initialProvider.slug=nordic-msp \
+            --set bootstrapJob.initialProvider.name=NordicCloudMSP \
+            --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 \
             --set internalTls.certManager.enabled=false >/dev/null 2>&1; then
-            echo "Expected production-ha with internalTls.certManager.enabled=false and no secrets.internalTlsSecretName to fail closed!"
+            echo "Expected production-ha with internalTls.certManager.enabled=false and missing internalTlsSecretName/workerSpiffeSecretName to fail closed!"
+            exit 1
+          fi
+          if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=k3d-dev \
+            --set edgeWorker.enabled=true \
+            --set secrets.edgeMtlsSecretName=openmsp-cp-edge-server-tls \
+            --set edgeWorker.spiffeSecretName=openmsp-cp-edge-server-tls >/dev/null 2>&1; then
+            echo "Expected edgeWorker.spiffeSecretName == secrets.edgeMtlsSecretName to fail closed!"
             exit 1
           fi
           helm template openmsp deploy/helm/openmsp \
             --set global.profile=production-ha \
             --set secrets.existingSecretName=openmsp-prod-secrets \
-            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls >/dev/null
+            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
+            --set bootstrapJob.initialProvider.slug=nordic-msp \
+            --set bootstrapJob.initialProvider.name=NordicCloudMSP \
+            --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 >/dev/null
+
+  docker-build-smoke:
+    name: Multi-Stage Dockerfile Build Smoke (5 Images + Pre-Bundled V8 Isolate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build all 5 OpenMSP production container images
+        run: |
+          docker build -f deploy/docker/Dockerfile.bootstrap -t openmsp-bootstrap:ci .
+          docker build -f deploy/docker/Dockerfile.control-plane -t openmsp-control-plane:ci .
+          docker build -f deploy/docker/Dockerfile.worker-ts -t openmsp-worker-ts:ci .
+          docker build -f deploy/docker/Dockerfile.edge-worker -t openmsp-edge-worker:ci .
+          docker build -f deploy/docker/Dockerfile.web -t openmsp-web:ci .
 
   go-unit-race:
     name: Go Kernel Unit Suite (-race) & Binaries
@@ -101,12 +138,27 @@ jobs:
         run: go test -short -count=1 -race ./...
 
   live-five-service-docker-integration:
-    name: Live Multi-Replica 6-Container Docker Red-Team Integration (PG17 RLS + WAL/NATS + SpiceDB + OpenBao + Neo4j 5.26 HA)
+    name: Live Multi-Container Docker Red-Team & Milestone 3 Temporal/Edge/RAG E2E (-race)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install & build TypeScript workers for live Temporal + SPIFFE Edge E2E
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter "@openmsp/worker-ts..." build
+          pnpm --filter "@openmsp/edge-worker..." build
 
       - name: Setup Go toolchain from go.mod
         uses: actions/setup-go@v5
@@ -122,7 +174,8 @@ jobs:
             nats:2.10.24-alpine \
             authzed/spicedb:v1.39.1 \
             quay.io/openbao/openbao:2.1.0 \
-            neo4j:5.26-community; do
+            neo4j:5.26-community \
+            temporalio/admin-tools:1.26.2; do
             docker pull "$IMG" &
             PIDS+=("$!")
           done
@@ -130,5 +183,5 @@ jobs:
             wait "$PID"
           done
 
-      - name: Execute live multi-replica 6-container Docker red-team integration suite (-race)
-        run: go test -v -count=1 -race -timeout 6m ./internal/integration/...
+      - name: Execute live multi-container Docker red-team & Milestone 3 E2E suite (-race)
+        run: go test -v -count=1 -race -timeout 10m ./internal/integration/...

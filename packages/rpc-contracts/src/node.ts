@@ -1,7 +1,12 @@
-import { createConnectTransport } from "@connectrpc/connect-node"
-import { Layer } from "effect"
+import { createConnectTransport, Http2SessionManager } from "@connectrpc/connect-node"
+import { Effect, Layer, type Scope } from "effect"
 
-import { makeClientsFromTransport, OpenMspRpc, type RpcConfig } from "./index.js"
+import {
+  makeClientsFromTransport,
+  type OpenMspClients,
+  OpenMspRpc,
+  type RpcConfig,
+} from "./index.js"
 
 export interface NodeSpiffeMtlsOptions {
   readonly certPem: string | Buffer
@@ -15,47 +20,102 @@ export interface NodeRpcConfig extends RpcConfig {
   readonly mtls?: NodeSpiffeMtlsOptions
 }
 
+export interface ManagedNodeRpcClients {
+  readonly clients: OpenMspClients
+  readonly close: () => void
+}
+
+/**
+ * Creates ConnectRPC Node.js clients backed by an explicit `Http2SessionManager`
+ * (when `httpVersion === "2"`) whose `close()` drains/aborts open HTTP/2 sessions
+ * during SPIFFE X.509 SVID rotation without leaking file descriptors.
+ */
+export const createManagedNodeRpcClients = (
+  config: NodeRpcConfig,
+): ManagedNodeRpcClients => {
+  const interceptor =
+    (
+      next: Parameters<
+        NonNullable<Parameters<typeof createConnectTransport>[0]["interceptors"]>[number]
+      >[0],
+    ) =>
+    async (req: Parameters<typeof next>[0]) => {
+      const extra = (await config.getHeaders?.()) ?? {}
+      for (const [k, v] of Object.entries(extra)) {
+        req.header.set(k, v)
+      }
+      return next(req)
+    }
+
+  const nodeOptions = config.mtls
+    ? {
+        cert: config.mtls.certPem,
+        key: config.mtls.keyPem,
+        ca: config.mtls.caPem,
+        rejectUnauthorized: true,
+        minVersion: "TLSv1.3" as const,
+        ...(config.mtls.servername ? { servername: config.mtls.servername } : {}),
+      }
+    : undefined
+
+  let sessionManager: Http2SessionManager | undefined
+  const transport =
+    (config.httpVersion ?? "2") === "2"
+      ? (() => {
+          sessionManager = new Http2SessionManager(
+            config.baseUrl,
+            {
+              pingIntervalMs: 30_000,
+              idleConnectionTimeoutMs: 5 * 60 * 1000,
+            },
+            nodeOptions,
+          )
+          return createConnectTransport({
+            baseUrl: config.baseUrl,
+            httpVersion: "2",
+            sessionManager,
+            ...(nodeOptions ? { nodeOptions } : {}),
+            interceptors: [interceptor],
+          })
+        })()
+      : createConnectTransport({
+          baseUrl: config.baseUrl,
+          httpVersion: "1.1",
+          ...(nodeOptions ? { nodeOptions } : {}),
+          interceptors: [interceptor],
+        })
+
+  let closed = false
+  return {
+    clients: makeClientsFromTransport(transport),
+    close: () => {
+      if (!closed) {
+        closed = true
+        sessionManager?.abort()
+      }
+    },
+  }
+}
+
+/**
+ * Scoped Node.js ConnectRPC transport Layer that automatically closes the underlying
+ * `Http2SessionManager` when the Effect `Scope` exits.
+ */
+export const makeScopedNodeRpcLayer = (
+  config: NodeRpcConfig,
+): Layer.Layer<OpenMspRpc, never, Scope.Scope> =>
+  Layer.scoped(
+    OpenMspRpc,
+    Effect.acquireRelease(
+      Effect.sync(() => createManagedNodeRpcClients(config)),
+      (managed) => Effect.sync(() => managed.close()),
+    ).pipe(Effect.map((managed) => managed.clients)),
+  )
+
 /**
  * Node.js ConnectRPC transport Layer supporting HTTP/2 client-streaming
  * (`EdgeGatewayService.StreamEdgeAssertions`) and SPIFFE X.509 mTLS (`:8444`).
  */
 export const makeNodeRpcLayer = (config: NodeRpcConfig): Layer.Layer<OpenMspRpc> =>
-  Layer.sync(OpenMspRpc, () => {
-    const interceptor =
-      (next: Parameters<NonNullable<Parameters<typeof createConnectTransport>[0]["interceptors"]>[number]>[0]) =>
-      async (req: Parameters<typeof next>[0]) => {
-        const extra = (await config.getHeaders?.()) ?? {}
-        for (const [k, v] of Object.entries(extra)) {
-          req.header.set(k, v)
-        }
-        return next(req)
-      }
+  Layer.sync(OpenMspRpc, () => createManagedNodeRpcClients(config).clients)
 
-    const nodeOptions = config.mtls
-      ? {
-          cert: config.mtls.certPem,
-          key: config.mtls.keyPem,
-          ca: config.mtls.caPem,
-          rejectUnauthorized: true,
-          minVersion: "TLSv1.3" as const,
-          ...(config.mtls.servername ? { servername: config.mtls.servername } : {}),
-        }
-      : undefined
-
-    const transport =
-      (config.httpVersion ?? "2") === "2"
-        ? createConnectTransport({
-            baseUrl: config.baseUrl,
-            httpVersion: "2",
-            ...(nodeOptions ? { nodeOptions } : {}),
-            interceptors: [interceptor],
-          })
-        : createConnectTransport({
-            baseUrl: config.baseUrl,
-            httpVersion: "1.1",
-            ...(nodeOptions ? { nodeOptions } : {}),
-            interceptors: [interceptor],
-          })
-
-    return makeClientsFromTransport(transport)
-  })

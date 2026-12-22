@@ -4,7 +4,8 @@
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgCoreHost := include "openmsp.pgCoreHost" . -}}
-{{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) -}}
+{{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) -}}
+{{- $jwksUrl := coalesce .Values.global.iam.jwksUrl (ternary (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080/oauth/v2/keys" .Release.Namespace) "" (eq .Values.global.iam.mode "bundled-zitadel")) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +37,8 @@ spec:
           ports:
             - name: http-rpc
               containerPort: 8080
+            - name: internal-mtls
+              containerPort: {{ .Values.controlPlane.internalWorkerGateway.port }}
             {{- if .Values.controlPlane.edgeGateway.enabled }}
             - name: edge-mtls
               containerPort: {{ .Values.controlPlane.edgeGateway.port }}
@@ -47,6 +50,8 @@ spec:
               value: {{ .Values.global.profile | quote }}
             - name: OPENMSP_DOMAIN
               value: {{ .Values.global.domain | quote }}
+            - name: OPENMSP_INTERNAL_WORKER_ADDR
+              value: {{ printf ":%v" .Values.controlPlane.internalWorkerGateway.port | quote }}
             - name: OPENMSP_IAM_MODE
               value: {{ .Values.global.iam.mode | quote }}
             - name: OPENMSP_EXTERNAL_ISSUER_URL
@@ -101,6 +106,8 @@ spec:
                   key: neo4j-password
             - name: OPENMSP_TEMPORAL_ADDR
               value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
+            - name: OPENMSP_TEMPORAL_NAMESPACE
+              value: {{ .Values.temporal.namespace | quote }}
             - name: OPENMSP_SPICEDB_ADDR
               value: {{ coalesce .Values.spicedb.externalAddress "openmsp-spicedb:50051" | quote }}
             - name: OPENMSP_SPICEDB_PSK
@@ -119,6 +126,10 @@ spec:
               value: {{ coalesce .Values.objectStore.externalS3Endpoint "http://openmsp-seaweedfs:8333" | quote }}
             - name: OPENMSP_EMBEDDING_ENDPOINT
               value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
+            - name: OPENMSP_EMBEDDING_MODEL
+              value: {{ .Values.embeddings.model | quote }}
+            - name: OPENMSP_EMBEDDING_DIMS
+              value: {{ .Values.embeddings.dimensions | toString | quote }}
             - name: OPENMSP_EDGE_TOKEN_AEAD_KEY
               valueFrom:
                 secretKeyRef:
@@ -134,6 +145,14 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: capability-signing-key
+            - name: OPENMSP_CAPABILITY_ED25519_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: capability-ed25519-private-key
+                  optional: true
+            - name: OPENMSP_CAPABILITY_KID
+              value: "cap-ed25519-v1"
             - name: OPENMSP_EMAIL_PEPPER
               valueFrom:
                 secretKeyRef:
@@ -145,6 +164,15 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: oidc-public-key-pem
+                  optional: true
+            {{- if $jwksUrl }}
+            - name: OPENMSP_OIDC_JWKS_URL
+              value: {{ $jwksUrl | quote }}
+            {{- end }}
+            - name: OPENMSP_INTERNAL_TLS_CERT_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/tls.crt"
+            - name: OPENMSP_INTERNAL_TLS_KEY_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/tls.key"
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
               value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
             {{- end }}
@@ -213,6 +241,9 @@ spec:
     - name: http-rpc
       port: 8080
       targetPort: http-rpc
+    - name: internal-mtls
+      port: {{ .Values.controlPlane.internalWorkerGateway.port }}
+      targetPort: internal-mtls
     - name: metrics
       port: 9090
       targetPort: metrics

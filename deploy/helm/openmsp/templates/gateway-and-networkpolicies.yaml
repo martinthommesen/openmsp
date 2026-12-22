@@ -1,5 +1,7 @@
 {{- include "openmsp.validateProfile" . -}}
-{{- if .Values.global.gatewayApi.enabled }}
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- $gwEnabled := or .Values.global.gatewayApi.enabled (and $isProd .Values.global.gatewayApi.productionHaEnabled) -}}
+{{- if $gwEnabled }}
 # =============================================================================
 # 1. North-South Kubernetes Gateway API (`HTTPRoute` + `TLSRoute` Passthrough)
 # =============================================================================
@@ -14,6 +16,26 @@ spec:
     - name: web-http
       protocol: HTTP
       port: 80
+    {{- if $isProd }}
+    - name: web-https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ .Values.global.domain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: {{ .Values.global.gatewayApi.tlsSecretName | quote }}
+    {{- if eq .Values.global.iam.mode "bundled-zitadel" }}
+    - name: auth-https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ printf "auth.%s" .Values.global.domain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: {{ .Values.global.gatewayApi.tlsSecretName | quote }}
+    {{- end }}
+    {{- end }}
     - name: edge-mtls-passthrough
       protocol: TLS
       port: 443
@@ -29,7 +51,11 @@ metadata:
 spec:
   parentRefs:
     - name: openmsp-gateway
-      sectionName: web-http
+      sectionName: {{ ternary "web-https" "web-http" $isProd }}
+  {{- if $isProd }}
+  hostnames:
+    - {{ .Values.global.domain | quote }}
+  {{- end }}
   rules:
     - matches:
         - path:
@@ -50,6 +76,9 @@ spec:
         - path:
             type: PathPrefix
             value: /auth/
+        - path:
+            type: PathPrefix
+            value: /codec/
       backendRefs:
         - name: openmsp-control-plane
           port: 8080
@@ -60,6 +89,24 @@ spec:
       backendRefs:
         - name: openmsp-web
           port: 80
+{{- if and $isProd (eq .Values.global.iam.mode "bundled-zitadel") }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: openmsp-zitadel-oidc
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: openmsp-gateway
+      sectionName: auth-https
+  hostnames:
+    - {{ printf "auth.%s" .Values.global.domain | quote }}
+  rules:
+    - backendRefs:
+        - name: openmsp-zitadel
+          port: 8080
+{{- end }}
 {{- if and .Values.controlPlane.edgeGateway.enabled (eq .Values.controlPlane.edgeGateway.exposureMode "gateway-tls-passthrough") }}
 ---
 # Raw SPIFFE X.509 mTLS 1.3 Passthrough directly to Go `EdgeGateway` (:8444)
@@ -86,7 +133,7 @@ spec:
 # =============================================================================
 # 2. East-West Default-Deny Kubernetes `NetworkPolicy` Zero-Trust Mesh
 #    Explicit least-privilege ingress allowlists for ALL 11 services under
-#    `openmsp-default-deny-ingress` + multi-cloud IPv4/IPv6 IMDS egress fence!
+#    `openmsp-default-deny-ingress` + multi-cloud IMDS egress fence!
 # =============================================================================
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -98,7 +145,7 @@ spec:
   policyTypes:
     - Ingress
 ---
-# 2.1 Control Plane: :8080 from Gateway/ingress + internal apps, :8444 Edge mTLS, :9090 Prometheus
+# 2.1 Control Plane: :8080 from Gateway/ingress + internal apps, :8443 ONLY from worker-ts, :8444 Edge mTLS, :9090 Prometheus
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -130,6 +177,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openmsp-worker-ts
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.internalWorkerGateway.port }}
     {{- if .Values.controlPlane.edgeGateway.enabled }}
     - ports:
         - protocol: TCP
@@ -239,7 +293,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-bootstrap", "openmsp-nats"]
+                values: ["openmsp-control-plane", "openmsp-bootstrap", "openmsp-nats"]
       ports:
         - protocol: TCP
           port: 4222
@@ -339,7 +393,7 @@ spec:
         - protocol: TCP
           port: 50051
 ---
-# 2.8 OpenBao `:8200` (+ `:8201` Raft HA) reachable ONLY by control-plane, worker-ts, bootstrap, and openbao peers
+# 2.8 OpenBao `:8200` (+ `:8201` Raft HA) reachable ONLY by control-plane, bootstrap, and openbao peers (worker-ts uses least-privilege Control-Plane :8443 DEK/secret endpoints!)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -357,7 +411,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-bootstrap", "openmsp-openbao"]
+                values: ["openmsp-control-plane", "openmsp-bootstrap", "openmsp-openbao"]
       ports:
         - protocol: TCP
           port: 8200
@@ -448,7 +502,7 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# 2.12 Worker-TS Cloud Egress Fence: blocks IPv4 & IPv6 cloud IMDS/link-local at the CNI layer!
+# 2.12 Control-Plane, Worker-TS & Edge-Worker Cloud IMDS Egress Fence: blocks cloud IMDS/link-local at the CNI layer!
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -456,8 +510,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
-    matchLabels:
-      app.kubernetes.io/name: openmsp-worker-ts
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-edge-worker"]
   policyTypes:
     - Egress
   egress:
@@ -468,9 +524,11 @@ spec:
               - 169.254.0.0/16
               - 100.100.100.200/32
               - 168.63.129.16/32
+        {{- if .Values.global.networkPolicies.enableIpv6 }}
         - ipBlock:
             cidr: ::/0
             except:
-              - fd00:ec2::254/128
+              - fd00:ec2::/32
               - fe80::/10
+        {{- end }}
 {{- end }}

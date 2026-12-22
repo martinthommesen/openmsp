@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto"
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
+import * as http from "node:http"
+import { tmpdir } from "node:os"
+import * as path from "node:path"
 
 import {
   DEMO_IDS,
@@ -10,17 +14,46 @@ import { Effect, Either, Layer, Redacted, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 
 import {
+  type AllowlistedStdioMcpBinary,
+  bridgeExternalMcpToolToGatedDefinition,
   canonicalizeJcs,
   chunkGraphAssertions,
+  ConnectorHttpTransportConfig,
   defineMcpTool,
   executeGatedMcpTool,
+  listExternalMcpTools,
+  makeCompositeEdgeSecretVaultLayer,
+  makeControlPlaneSecretVaultLayer,
+  makeEd25519CapabilityVerifierLayer,
   makeLocalHmacCapabilityVerifierLayer,
+  makeOpenBaoKvSecretVaultLayer,
   makeScopedMemorySecretVaultLayer,
+  mintDualHmacEd25519CapabilityToken,
   mintLocalHmacCapabilityToken,
   resolveAndValidateOutboundUrl,
+  safeConnectorFetch,
   SecretVault,
   validateOutboundEndpointUrl,
 } from "../src/index.js"
+
+const startEphemeralHttpServer = async (
+  handler: http.RequestListener,
+): Promise<{ readonly port: number; readonly close: () => Promise<void> }> => {
+  const srv = http.createServer(handler)
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject)
+    srv.listen(0, "127.0.0.1", () => resolve())
+  })
+  const addr = srv.address()
+  const port = typeof addr === "object" && addr !== null ? addr.port : 0
+  return {
+    port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        srv.close(() => resolve())
+      }),
+  }
+}
 
 describe("@openmsp/connector-sdk", () => {
   it("blocks cloud IMDS, IPv4-mapped/NAT64 IPv6, trailing-dot FQDN, userinfo, and DNS-rebinding SSRF bypasses", async () => {
@@ -264,6 +297,760 @@ describe("@openmsp/connector-sdk", () => {
 
     expect(chunkGraphAssertions([1, 2, 3, 4, 5], 2.9)).toEqual([[1, 2], [3, 4], [5]])
     expect(chunkGraphAssertions([1, 2, 3], Number.NaN)).toEqual([[1, 2, 3]])
+  })
+
+  it("executes DNS-pinned safeConnectorFetch, strips Authorization on cross-origin redirect, and blocks 302 -> IMDS SSRF", async () => {
+    let secondServerAuthHeader: string | undefined
+    const secondary = await startEphemeralHttpServer((req, res) => {
+      secondServerAuthHeader = req.headers["authorization"]
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true, path: req.url }))
+    })
+    const primary = await startEphemeralHttpServer((req, res) => {
+      if (req.url === "/redirect-cross-origin") {
+        res.writeHead(302, { Location: `http://127.0.0.1:${secondary.port}/landed` })
+        res.end()
+        return
+      }
+      if (req.url === "/redirect-imds") {
+        res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" })
+        res.end()
+        return
+      }
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ direct: true }))
+    })
+
+    try {
+      // Without allowLoopbackForLocalTest, 127.0.0.1 is blocked on CONTROL_PLANE
+      const blockedDefault = await Effect.runPromise(
+        Effect.either(
+          safeConnectorFetch({
+            url: `http://127.0.0.1:${primary.port}/direct`,
+            plane: "CONTROL_PLANE",
+          }),
+        ),
+      )
+      expect(Either.isLeft(blockedDefault)).toBe(true)
+
+      // Cross-origin redirect strips Authorization header
+      const crossRedirect = await Effect.runPromise(
+        safeConnectorFetch({
+          url: `http://127.0.0.1:${primary.port}/redirect-cross-origin`,
+          plane: "CONTROL_PLANE",
+          headers: { Authorization: "Bearer super-secret-connector-token" },
+          allowLoopbackForLocalTest: true,
+        }),
+      )
+      expect(crossRedirect.status).toBe(200)
+      expect(secondServerAuthHeader).toBeUndefined()
+
+      // Redirect to AWS/GCP IMDS 169.254.169.254 is strictly blocked even with allowLoopbackForLocalTest
+      const imdsRedirect = await Effect.runPromise(
+        Effect.either(
+          safeConnectorFetch({
+            url: `http://127.0.0.1:${primary.port}/redirect-imds`,
+            plane: "EDGE_MTLS",
+            allowLoopbackForLocalTest: true,
+          }),
+        ),
+      )
+      expect(Either.isLeft(imdsRedirect)).toBe(true)
+    } finally {
+      await primary.close()
+      await secondary.close()
+    }
+  })
+
+  it("leases projected K8s secrets with symlink-escape protection, revokes dynamic OpenBao leases, and verifies Ed25519 public-key capabilities", async () => {
+    const tempBase = await mkdtemp(path.join(tmpdir(), "openmsp-vault-test-"))
+    const mountRoot = path.join(tempBase, "projected")
+    const outsideFile = path.join(tempBase, "host-shadow.txt")
+    await mkdir(path.join(mountRoot, "argocd-creds"), { recursive: true })
+    await writeFile(path.join(mountRoot, "argocd-creds", "token"), "k8s-projected-argo-tok\n")
+    await writeFile(outsideFile, "escaped-host-secret")
+    await symlink(outsideFile, path.join(mountRoot, "evil-escape"))
+
+    const revokedLeaseIds: Array<string> = []
+    const controlPlaneLeasedRefs: Array<string> = []
+
+    const compositeVault = makeCompositeEdgeSecretVaultLayer({
+      mountRootDir: mountRoot,
+      edgeOpenBao: {
+        openBaoAddr: "http://127.0.0.1:8200",
+        getVaultToken: () => "edge-bao-agent-tok",
+        fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+          const urlStr = String(input)
+          if (urlStr.endsWith("/v1/sys/leases/revoke")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { lease_id?: string }
+            if (parsed.lease_id) {
+              revokedLeaseIds.push(parsed.lease_id)
+            }
+            return new Response("{}", { status: 204 })
+          }
+          return new Response(
+            JSON.stringify({
+              lease_id: "secret/dynamic/argo-lease-99",
+              lease_duration: 45,
+              data: { data: { token: "bao-kv-v2-secret" } },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          )
+        }) as typeof globalThis.fetch,
+      },
+    })
+
+    try {
+      // 1. Valid projected K8s secret directory lease + wipe on scope exit
+      let capturedRef: Record<string, string> | undefined
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const vault = yield* SecretVault
+            const lease = yield* vault.leaseSecret(
+              DEMO_IDS.tenantFjordBank,
+              "edge-secret://argocd-creds",
+              "EDGE_MTLS",
+            )
+            capturedRef = Redacted.value(lease.value)
+            expect(capturedRef["token"]).toBe("k8s-projected-argo-tok")
+          }),
+        ).pipe(Effect.provide(compositeVault)),
+      )
+      expect(capturedRef).toEqual({})
+
+      // 2. Symlink escape outside mountRootDir is strictly blocked!
+      const escapeRes = await Effect.runPromise(
+        Effect.either(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const vault = yield* SecretVault
+              return yield* vault.leaseSecret(
+                DEMO_IDS.tenantFjordBank,
+                "edge-secret://evil-escape",
+                "EDGE_MTLS",
+              )
+            }),
+          ).pipe(Effect.provide(compositeVault)),
+        ),
+      )
+      expect(Either.isLeft(escapeRes)).toBe(true)
+
+      // 3. OpenBao KV v2 lease + automatic dynamic lease revocation on scope exit
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const vault = yield* SecretVault
+            const lease = yield* vault.leaseSecret(
+              DEMO_IDS.tenantFjordBank,
+              `edge-openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
+              "EDGE_MTLS",
+            )
+            expect(Redacted.value(lease.value)["token"]).toBe("bao-kv-v2-secret")
+          }),
+        ).pipe(Effect.provide(compositeVault)),
+      )
+      expect(revokedLeaseIds).toEqual(["secret/dynamic/argo-lease-99"])
+
+      // 4. Control-Plane mediated SecretVault calls /internal/v1/kms/openbao-secret/lease
+      const cpVault = makeControlPlaneSecretVaultLayer({
+        controlPlaneUrl: "http://control-plane.internal:8080",
+        getBearerToken: () => "worker-jwt-123",
+        fetchFn: (async (_input: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { secret_ref_uri: string }
+          controlPlaneLeasedRefs.push(body.secret_ref_uri)
+          return new Response(
+            JSON.stringify({
+              data: { api_key: "cp-mediated-key" },
+              lease_duration_secs: 60,
+            }),
+            { status: 200 },
+          )
+        }) as typeof globalThis.fetch,
+      })
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const vault = yield* SecretVault
+            const lease = yield* vault.leaseSecret(
+              DEMO_IDS.tenantFjordBank,
+              `openbao://tenants/${DEMO_IDS.tenantFjordBank}/datadog`,
+              "CONTROL_PLANE",
+            )
+            expect(Redacted.value(lease.value)["api_key"]).toBe("cp-mediated-key")
+          }),
+        ).pipe(Effect.provide(cpVault)),
+      )
+      expect(controlPlaneLeasedRefs).toEqual([
+        `openbao://tenants/${DEMO_IDS.tenantFjordBank}/datadog`,
+      ])
+
+      // 5. Asymmetric Ed25519 capability verification (zero shared HMAC secret on Edge!)
+      const testTool = defineMcpTool({
+        name: "argocd.syncApplication",
+        description: "Syncs ArgoCD application",
+        mutationClass: "state_mutation",
+        inputSchema: Schema.Struct({
+          target_sid_uri: Schema.String,
+          revision: Schema.String,
+        }),
+        outputSchema: Schema.Struct({ synced: Schema.Boolean }),
+        resolveTargetUris: (i) => [i.target_sid_uri],
+        execute: () => Effect.succeed({ synced: true }),
+      })
+
+      const inputPayload = {
+        target_sid_uri: "sid:resource:k8s:deploy/payments",
+        revision: "c0ffee1",
+      }
+      const dualMinted = mintDualHmacEd25519CapabilityToken(
+        "control-plane-master-capability-secret-32b",
+        {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          agentExecutionId: DEMO_IDS.agentExec701,
+          mcpToolName: "argocd.syncApplication",
+          canonicalInputJson: canonicalizeJcs(inputPayload),
+        },
+      )
+
+      // Edge verifier holds ONLY the 32-byte Ed25519 public key!
+      const edgeLayer = Layer.mergeAll(
+        compositeVault,
+        makeEd25519CapabilityVerifierLayer(dualMinted.ed25519PublicKeyBase64Url),
+      )
+
+      const verifiedOut = await Effect.runPromise(
+        executeGatedMcpTool(
+          testTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            agentExecutionId: DEMO_IDS.agentExec701,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "EDGE_MTLS",
+            secretRefUri: "edge-secret://argocd-creds",
+            actionCapabilityToken: dualMinted.token,
+          },
+          inputPayload,
+        ).pipe(Effect.provide(edgeLayer)),
+      )
+      expect(verifiedOut.synced).toBe(true)
+
+      // Replay with same JTI -> blocked locally on Edge!
+      const replayAttempt = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            testTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              agentExecutionId: DEMO_IDS.agentExec701,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "EDGE_MTLS",
+              secretRefUri: "edge-secret://argocd-creds",
+              actionCapabilityToken: dualMinted.token,
+            },
+            inputPayload,
+          ).pipe(Effect.provide(edgeLayer)),
+        ),
+      )
+      expect(Either.isLeft(replayAttempt)).toBe(true)
+    } finally {
+      await rm(tempBase, { recursive: true, force: true })
+    }
+  })
+
+  it("bridges External MCP JSON-RPC 2.0 servers over Streamable-HTTP and EDGE_MTLS operator-allowlisted stdio while blocking CONTROL_PLANE stdio", async () => {
+    let seenAuthHeader = ""
+    let seenSessionHeader = ""
+    const mcpHttp = await startEphemeralHttpServer((req, res) => {
+      const chunks: Array<Buffer> = []
+      req.on("data", (c: Buffer) => chunks.push(c))
+      req.on("end", () => {
+        seenAuthHeader = String(req.headers["authorization"] ?? "")
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          id: number
+          method: string
+          params?: { name?: string; arguments?: Record<string, unknown> }
+        }
+        if (body.method === "initialize") {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Mcp-Session-Id": "mcp-sess-77",
+          })
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            }),
+          )
+          return
+        }
+        seenSessionHeader = String(req.headers["mcp-session-id"] ?? "")
+        if (body.method === "notifications/initialized") {
+          res.writeHead(202).end()
+          return
+        }
+        if (body.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                tools: [{ name: "restart_pod", description: "Restarts a K8s pod" }],
+              },
+            }),
+          )
+          return
+        }
+        if (body.method === "tools/call") {
+          res.writeHead(200, { "Content-Type": "text/event-stream" })
+          res.end(
+            `event: message\ndata: ${JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: `restarted:${String(body.params?.arguments?.["pod"] ?? "")}`,
+                  },
+                ],
+                structuredContent: { restarted: true },
+              },
+            })}\n\n`,
+          )
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+
+    const secretKey = "mcp-bridge-capability-signing-secret-32b"
+    const sampleMint = mintDualHmacEd25519CapabilityToken(secretKey, {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      mcpToolName: "external.k8s.restartPod",
+      canonicalInputJson: canonicalizeJcs({
+        target_sid_uri: "sid:resource:k8s:pod/checkout-0",
+        arguments: { pod: "checkout-0" },
+      }),
+    })
+
+    const transportConfigLayer = Layer.succeed(ConnectorHttpTransportConfig, {
+      allowLoopbackForLocalTest: true,
+    })
+    const testLayer = Layer.mergeAll(
+      makeScopedMemorySecretVaultLayer({
+        [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/mcp`]: {
+          token: "mcp-bearer-xyz",
+        },
+        "edge-secret://stdio-creds": {
+          kube_token: "injected-kube-secret",
+        },
+      }),
+      makeEd25519CapabilityVerifierLayer(sampleMint.ed25519PublicKeyBase64Url),
+      transportConfigLayer,
+    )
+
+    try {
+      const httpSpec = {
+        transport: "streamable-http" as const,
+        endpointUrl: `http://127.0.0.1:${mcpHttp.port}/mcp`,
+      }
+
+      const listed = await Effect.runPromise(
+        Effect.scoped(
+          listExternalMcpTools(
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/mcp`,
+            },
+            httpSpec,
+          ),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(listed).toEqual([{ name: "restart_pod", description: "Restarts a K8s pod" }])
+      expect(seenAuthHeader).toBe("Bearer mcp-bearer-xyz")
+      expect(seenSessionHeader).toBe("mcp-sess-77")
+
+      const bridgedHttpTool = bridgeExternalMcpToolToGatedDefinition({
+        openMspToolName: "external.k8s.restartPod",
+        remoteToolName: "restart_pod",
+        description: "Bridged K8s restart_pod",
+        mutationClass: "state_mutation",
+        transportSpec: httpSpec,
+      })
+
+      const callOut = await Effect.runPromise(
+        executeGatedMcpTool(
+          bridgedHttpTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "CONTROL_PLANE",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/mcp`,
+            actionCapabilityToken: sampleMint.token,
+          },
+          {
+            target_sid_uri: "sid:resource:k8s:pod/checkout-0",
+            arguments: { pod: "checkout-0" },
+          },
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(callOut.contentText).toBe("restarted:checkout-0")
+      expect(callOut.structuredContent).toEqual({ restarted: true })
+
+      // Operator-allowlisted stdio MCP server via node -e inline JSON-RPC responder
+      process.env["AMBIENT_HOST_SECRET_DO_NOT_LEAK"] = "top-secret-host-env"
+      const inlineStdioScript = `
+        const rl = require("node:readline").createInterface({ input: process.stdin });
+        rl.on("line", (line) => {
+          if (!line.trim()) return;
+          const msg = JSON.parse(line);
+          if (msg.id === 1) {
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26" } }) + "\\n");
+          } else if (msg.id === 2) {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              result: {
+                content: [{
+                  type: "text",
+                  text: "ambient=" + String(process.env.AMBIENT_HOST_SECRET_DO_NOT_LEAK || "scrubbed") + "|mapped=" + String(process.env.MAPPED_KUBE_TOKEN || "none")
+                }]
+              }
+            }) + "\\n");
+            process.exit(0);
+          }
+        });
+      `
+      const allowlist = new Map<string, AllowlistedStdioMcpBinary>([
+        [
+          "k8s-local-diagnostics",
+          {
+            command: process.execPath,
+            args: ["-e", inlineStdioScript],
+            secretEnvMappings: { MAPPED_KUBE_TOKEN: "kube_token" },
+          },
+        ],
+      ])
+
+      const bridgedStdioReadTool = bridgeExternalMcpToolToGatedDefinition({
+        openMspToolName: "external.stdio.inspectNode",
+        remoteToolName: "inspect_node",
+        description: "Inspects node via allowlisted stdio MCP binary",
+        mutationClass: "read_only",
+        transportSpec: {
+          transport: "stdio",
+          allowlistedServerId: "k8s-local-diagnostics",
+          stdioAllowlist: allowlist,
+        },
+      })
+
+      // stdio on CONTROL_PLANE -> strictly blocked!
+      const stdioOnControlPlane = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            bridgedStdioReadTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: "",
+            },
+            {
+              target_sid_uri: "sid:resource:k8s:node/worker-1",
+              arguments: {},
+            },
+          ).pipe(Effect.provide(testLayer)),
+        ),
+      )
+      expect(Either.isLeft(stdioOnControlPlane)).toBe(true)
+
+      // stdio on EDGE_MTLS -> succeeds with scrubbed env + mapped SecretVault key!
+      const stdioOnEdge = await Effect.runPromise(
+        executeGatedMcpTool(
+          bridgedStdioReadTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "EDGE_MTLS",
+            secretRefUri: "edge-secret://stdio-creds",
+          },
+          {
+            target_sid_uri: "sid:resource:k8s:node/worker-1",
+            arguments: {},
+          },
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(stdioOnEdge.contentText).toBe("ambient=scrubbed|mapped=injected-kube-secret")
+
+      // Relative command path or dangerous loader env vars (LD_PRELOAD, NODE_OPTIONS) -> strictly blocked!
+      const badRelativeAllowlist = new Map<string, AllowlistedStdioMcpBinary>([
+        ["rel-bin", { command: "node", args: ["-v"] }],
+      ])
+      const badRelTool = bridgeExternalMcpToolToGatedDefinition({
+        openMspToolName: "external.stdio.rel",
+        remoteToolName: "rel",
+        description: "Relative binary rejected",
+        mutationClass: "read_only",
+        transportSpec: {
+          transport: "stdio",
+          allowlistedServerId: "rel-bin",
+          stdioAllowlist: badRelativeAllowlist,
+        },
+      })
+      const relRes = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            badRelTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "EDGE_MTLS",
+              secretRefUri: "",
+            },
+            { target_sid_uri: "sid:resource:k8s:node/worker-1", arguments: {} },
+          ).pipe(Effect.provide(testLayer)),
+        ),
+      )
+      expect(Either.isLeft(relRes)).toBe(true)
+
+      const badEnvAllowlist = new Map<string, AllowlistedStdioMcpBinary>([
+        [
+          "ld-preload-bin",
+          {
+            command: process.execPath,
+            args: ["-e", "process.exit(0)"],
+            secretEnvMappings: { LD_PRELOAD: "kube_token" },
+          },
+        ],
+      ])
+      const badEnvTool = bridgeExternalMcpToolToGatedDefinition({
+        openMspToolName: "external.stdio.badenv",
+        remoteToolName: "badenv",
+        description: "LD_PRELOAD rejected",
+        mutationClass: "read_only",
+        transportSpec: {
+          transport: "stdio",
+          allowlistedServerId: "ld-preload-bin",
+          stdioAllowlist: badEnvAllowlist,
+        },
+      })
+      const badEnvRes = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            badEnvTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "EDGE_MTLS",
+              secretRefUri: "edge-secret://stdio-creds",
+            },
+            { target_sid_uri: "sid:resource:k8s:node/worker-1", arguments: {} },
+          ).pipe(Effect.provide(testLayer)),
+        ),
+      )
+      expect(Either.isLeft(badEnvRes)).toBe(true)
+    } finally {
+      delete process.env["AMBIENT_HOST_SECRET_DO_NOT_LEAK"]
+      await mcpHttp.close()
+    }
+  })
+
+  it("enforces M3H-Q4 adversarial hardening: ConnectorBinding origin lock before secret lease, EKS fd00:ec2::23 + EDGE_MTLS loopback + SIIT/Teredo/ISATAP SSRF, redirect header allowlist, non-overridable Host, empty ArgoCD liveRevision, dot-segment rejection, and kid Ed25519 ring", async () => {
+    const { argoCdRollbackTool, prometheusQueryRangeTool, githubCreateRollbackPrTool } =
+      await import("../src/index.js")
+
+    // 1. EKS Pod Identity fd00:ec2::23, EDGE_MTLS loopback, SIIT, Teredo (169.254.169.254 XOR 0xffffffff = 0x56015601), and ISATAP blocked!
+    const adversarialUrls = [
+      { url: "http://[fd00:ec2::23]/v1/credentials", plane: "EDGE_MTLS" as const },
+      { url: "http://127.0.0.1:8082/livez", plane: "EDGE_MTLS" as const },
+      { url: "http://[::1]:8082/readyz", plane: "EDGE_MTLS" as const },
+      { url: "http://localhost:8082/readyz", plane: "EDGE_MTLS" as const },
+      { url: "http://[::ffff:0:169.254.169.254]/latest", plane: "EDGE_MTLS" as const },
+      { url: "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/", plane: "EDGE_MTLS" as const },
+      { url: "http://[fe80::200:5efe:169.254.169.254]/", plane: "EDGE_MTLS" as const },
+    ]
+    for (const c of adversarialUrls) {
+      const res = await Effect.runPromise(
+        Effect.either(validateOutboundEndpointUrl(c.url, c.plane)),
+      )
+      expect(Either.isLeft(res), `expected ${c.url} on ${c.plane} to be blocked`).toBe(true)
+    }
+
+    // 2. ConnectorBinding origin lock rejects untrusted endpoint_url BEFORE SecretVault.leaseSecret is called!
+    let secretLeaseCalled = false
+    const spyVault = Layer.succeed(SecretVault, {
+      leaseSecret: () => {
+        secretLeaseCalled = true
+        return Effect.dieMessage("SecretVault must NOT be called on origin mismatch")
+      },
+    })
+    const originHijackRes = await Effect.runPromise(
+      Effect.either(
+        executeGatedMcpTool(
+          prometheusQueryRangeTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "CONTROL_PLANE",
+            secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/prom`,
+            configuredEndpointUrl: "https://prom.fjordbank.no",
+          },
+          {
+            target_sid_uri: "sid:rfs:payments-api",
+            promql: "up",
+            step_seconds: 60,
+            endpoint_url: "https://attacker-exfil.example.com",
+          },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              spyVault,
+              makeLocalHmacCapabilityVerifierLayer("origin-lock-test-secret-key-32b"),
+            ),
+          ),
+        ),
+      ),
+    )
+    expect(Either.isLeft(originHijackRes)).toBe(true)
+    expect(secretLeaseCalled).toBe(false)
+
+    // 3. Cross-origin redirect strips custom vendor headers (`X-API-Key`, `Authorization`) and caller cannot spoof `Host`!
+    let hop1Host = ""
+    let hop2CustomHeader = ""
+    const targetSrv = await startEphemeralHttpServer((req, res) => {
+      hop2CustomHeader = String(req.headers["x-api-key"] ?? "")
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    const redirectSrv = await startEphemeralHttpServer((req, res) => {
+      hop1Host = String(req.headers["host"] ?? "")
+      res.writeHead(302, { Location: `http://127.0.0.1:${targetSrv.port}/final` })
+      res.end()
+    })
+    try {
+      const redirRes = await Effect.runPromise(
+        safeConnectorFetch({
+          url: `http://localhost:${redirectSrv.port}/start`,
+          plane: "CONTROL_PLANE",
+          allowLoopbackForLocalTest: true,
+          headers: {
+            Host: "spoofed.internal",
+            "X-API-Key": "super-secret-vendor-key",
+            Authorization: "Bearer secret-jwt",
+          },
+        }),
+      )
+      expect(redirRes.status).toBe(200)
+      expect(hop1Host).toBe(`localhost:${redirectSrv.port}`)
+      expect(hop2CustomHeader).toBe("")
+    } finally {
+      await redirectSrv.close()
+      await targetSrv.close()
+    }
+
+    // 4. ArgoCD rollback fails closed when live `status.sync.revision` is empty!
+    const emptyRevArgo = await startEphemeralHttpServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ status: { sync: {} } }))
+    })
+    try {
+      const argoInput = {
+        application: "payments-checkout",
+        target_sid_uri: "sid:resource:k8s:deploy/checkout",
+        target_revision: "7f3d901",
+        expected_current_revision: "a81f2c9",
+      }
+      const kidMint = mintDualHmacEd25519CapabilityToken(
+        "ed25519-ring-rotation-secret-key-32b",
+        {
+          kid: "cap-ed25519-v2",
+          tenantId: DEMO_IDS.tenantFjordBank,
+          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+          mcpToolName: argoCdRollbackTool.name,
+          canonicalInputJson: canonicalizeJcs(argoInput),
+        },
+      )
+      const emptyRevLayer = Layer.mergeAll(
+        makeScopedMemorySecretVaultLayer({
+          [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/argo`]: { token: "argo-tok" },
+        }),
+        makeEd25519CapabilityVerifierLayer({
+          publicKeyRing: { "cap-ed25519-v2": kidMint.ed25519PublicKeyBase64Url },
+        }),
+        Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
+      )
+      const emptyRevAttempt = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            argoCdRollbackTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argo`,
+              configuredEndpointUrl: `http://127.0.0.1:${emptyRevArgo.port}`,
+              actionCapabilityToken: kidMint.token,
+            },
+            argoInput,
+          ).pipe(Effect.provide(emptyRevLayer)),
+        ),
+      )
+      expect(Either.isLeft(emptyRevAttempt)).toBe(true)
+
+      // Wrong connectorBindingId on capability token -> rejected!
+      const wrongBindingAttempt = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            argoCdRollbackTool,
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              connectorBindingId: "00000000-0000-7000-8000-000000000999",
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argo`,
+              actionCapabilityToken: kidMint.token,
+            },
+            argoInput,
+          ).pipe(Effect.provide(emptyRevLayer)),
+        ),
+      )
+      expect(Either.isLeft(wrongBindingAttempt)).toBe(true)
+    } finally {
+      await emptyRevArgo.close()
+    }
+
+    // 5. Dot-segment traversal in GitHub repo (`owner/..`) & excess undeclared MCP properties -> rejected!
+    const traversalAttempt = await Effect.runPromise(
+      Effect.either(
+        executeGatedMcpTool(
+          githubCreateRollbackPrTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "CONTROL_PLANE",
+            secretRefUri: "",
+          },
+          {
+            target_sid_uri: "sid:rfs:payments-api",
+            repo: "fjordbank/..",
+            revert_commit_sha: "a81f2c9",
+          },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              makeScopedMemorySecretVaultLayer({}, { allowDevFallback: true }),
+              makeLocalHmacCapabilityVerifierLayer("dot-segment-test-secret-key-32b"),
+            ),
+          ),
+        ),
+      ),
+    )
+    expect(Either.isLeft(traversalAttempt)).toBe(true)
   })
 
   it("verifies RFC 9562 UUIDv5 parity with Go internal/id and monotonic UUIDv7 generation", () => {

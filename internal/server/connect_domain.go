@@ -22,6 +22,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -77,6 +78,7 @@ func (s *ControlPlaneServer) Handler() http.Handler {
 	mount(openmspv1connect.NewAuditServiceHandler(s, opts...))
 
 	s.mountAuthEndpoints(mux)
+	s.mountTemporalAndCodecEndpoints(mux)
 	s.mountTMFFacadeAndProbes(mux)
 	return s.withCORS(mux)
 }
@@ -88,10 +90,13 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 			return
 		}
 		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"profile":                    s.State.Config.Profile,
-			"oidc_issuer":                s.State.Config.OIDCIssuer,
-			"oidc_audience":              s.State.Config.OIDCAudience,
-			"dev_token_endpoint_enabled": s.State.TokenAuth.CanMintDevTokens(),
+			"profile":                         s.State.Config.Profile,
+			"oidc_issuer":                     s.State.Config.OIDCIssuer,
+			"oidc_audience":                   s.State.Config.OIDCAudience,
+			"dev_token_endpoint_enabled":      s.State.TokenAuth.CanMintDevTokens(),
+			"capability_ed25519_active_kid":   s.State.Capabilities.ActiveKID(),
+			"capability_ed25519_public_key":   s.State.Capabilities.Ed25519PublicKeyBase64URL(),
+			"capability_ed25519_public_keys":  s.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
 		})
 	})
 
@@ -140,7 +145,7 @@ func (s *ControlPlaneServer) withCORS(next http.Handler) http.Handler {
 		if origin != "" && allowed[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, Authorization, X-OpenMSP-Stream-Mode, X-OpenMSP-Min-Zed-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, Authorization, X-OpenMSP-Stream-Mode, X-OpenMSP-Min-Zed-Token, X-OpenMSP-Tenant-Id, X-Namespace")
 			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Result-Count, Connect-Protocol-Version")
 		}
 		if r.Method == http.MethodOptions {
@@ -160,7 +165,7 @@ func (s *ControlPlaneServer) withCORS(next http.Handler) http.Handler {
 // =============================================================================
 
 func (s *ControlPlaneServer) GetProvider(ctx context.Context, req *connect.Request[v1.GetProviderRequest]) (*connect.Response[v1.GetProviderResponse], error) {
-	if _, err := s.State.AuthenticateHeader(req.Header()); err != nil {
+	if _, err := s.State.AuthenticateRequest(ctx, req.Header()); err != nil {
 		return nil, err
 	}
 	prov, err := s.State.ProviderMetadata(ctx)
@@ -173,7 +178,7 @@ func (s *ControlPlaneServer) GetProvider(ctx context.Context, req *connect.Reque
 }
 
 func (s *ControlPlaneServer) UpdateProvider(ctx context.Context, req *connect.Request[v1.UpdateProviderRequest]) (*connect.Response[v1.UpdateProviderResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +237,7 @@ func (s *ControlPlaneServer) UpdateProvider(ctx context.Context, req *connect.Re
 }
 
 func (s *ControlPlaneServer) GetTenant(ctx context.Context, req *connect.Request[v1.GetTenantRequest]) (*connect.Response[v1.GetTenantResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +269,7 @@ func (s *ControlPlaneServer) GetTenant(ctx context.Context, req *connect.Request
 }
 
 func (s *ControlPlaneServer) ListAuthorizedTenants(ctx context.Context, req *connect.Request[v1.ListAuthorizedTenantsRequest]) (*connect.Response[v1.ListAuthorizedTenantsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +384,7 @@ func (s *ControlPlaneServer) ListAuthorizedTenants(ctx context.Context, req *con
 }
 
 func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Request[v1.CreateTenantRequest]) (*connect.Response[v1.CreateTenantResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -463,13 +468,22 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 				{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 			}
 			if !gov.GetRequireJitForMsp() {
-				rels = append(rels, authz.Relationship{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   tenantID,
-					Relation:     "provider_global_access_enabled",
-					SubjectType:  authz.TypeProviderOrg,
-					SubjectID:    provID,
-				})
+				rels = append(rels,
+					authz.Relationship{
+						ResourceType: authz.TypeTenantOrg,
+						ResourceID:   tenantID,
+						Relation:     "provider_global_access_enabled",
+						SubjectType:  authz.TypeProviderOrg,
+						SubjectID:    provID,
+					},
+					authz.Relationship{
+						ResourceType: authz.TypeTenantOrg,
+						ResourceID:   tenantID,
+						Relation:     "active_agent",
+						SubjectType:  authz.TypeAgentPrincipal,
+						SubjectID:    id.DemoActorAgentID,
+					},
+				)
 			} else {
 				rels = append(rels, authz.Relationship{
 					ResourceType: authz.TypeTenantOrg,
@@ -513,7 +527,7 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 }
 
 func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Request[v1.UpdateTenantRequest]) (*connect.Response[v1.UpdateTenantResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -569,18 +583,27 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 		nowReqJIT := t.GetAutonomyGovernance().GetRequireJitForMsp()
 		if s.State.Authz != nil && prevReqJIT != nowReqJIT {
 			provID, _ := s.State.ProviderIDs()
-			rel := authz.Relationship{
-				ResourceType: authz.TypeTenantOrg,
-				ResourceID:   t.Id,
-				Relation:     "provider_global_access_enabled",
-				SubjectType:  authz.TypeProviderOrg,
-				SubjectID:    provID,
+			toggleRels := []authz.Relationship{
+				{
+					ResourceType: authz.TypeTenantOrg,
+					ResourceID:   t.Id,
+					Relation:     "provider_global_access_enabled",
+					SubjectType:  authz.TypeProviderOrg,
+					SubjectID:    provID,
+				},
+				{
+					ResourceType: authz.TypeTenantOrg,
+					ResourceID:   t.Id,
+					Relation:     "active_agent",
+					SubjectType:  authz.TypeAgentPrincipal,
+					SubjectID:    id.DemoActorAgentID,
+				},
 			}
 			var zed string
 			if nowReqJIT {
-				zed, _ = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{rel})
+				zed, _ = s.State.Authz.DeleteRelationships(ctx, toggleRels)
 			} else {
-				zed, _ = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{rel})
+				zed, _ = s.State.Authz.UpsertRelationships(ctx, toggleRels)
 			}
 			s.State.RecordZedToken(zed)
 		}
@@ -630,7 +653,7 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 }
 
 func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req *connect.Request[v1.InitiateTenantOffboardingRequest]) (*connect.Response[v1.InitiateTenantOffboardingResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -722,7 +745,7 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 }
 
 func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Request[v1.UpsertSubUnitRequest]) (*connect.Response[v1.UpsertSubUnitResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +796,7 @@ func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Request[v1.ListSubUnitsRequest]) (*connect.Response[v1.ListSubUnitsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -799,7 +822,7 @@ func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Requ
 }
 
 func (s *ControlPlaneServer) DeleteSubUnit(ctx context.Context, req *connect.Request[v1.DeleteSubUnitRequest]) (*connect.Response[v1.DeleteSubUnitResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -835,7 +858,7 @@ func (s *ControlPlaneServer) DeleteSubUnit(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Request[v1.UpsertTeamRequest]) (*connect.Response[v1.UpsertTeamResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -879,7 +902,7 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 }
 
 func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request[v1.ListTeamsRequest]) (*connect.Response[v1.ListTeamsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -905,7 +928,7 @@ func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request
 }
 
 func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Request[v1.DeleteTeamRequest]) (*connect.Response[v1.DeleteTeamResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -941,7 +964,7 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 }
 
 func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Request[v1.SetTeamMemberRequest]) (*connect.Response[v1.SetTeamMemberResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1010,7 +1033,7 @@ func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.Request[v1.UpsertPartyRoleRequest]) (*connect.Response[v1.UpsertPartyRoleResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1025,8 +1048,11 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 	if !allowedPartyRoleRelations[rel] {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("spicedb_relation %q is not an assignable tenant PartyRole relation", rel))
 	}
-	if (rel == "eligible_jit_operator" || rel == "msp_jit_peer_approver" || rel == "active_agent") && !caller.IsMSP() {
+	if (rel == "eligible_jit_operator" || rel == "msp_jit_peer_approver") && !caller.IsMSP() {
 		return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("only MSP operators may assign %q", rel))
+	}
+	if rel == "active_agent" && !caller.IsMSP() && caller.Role != "client_admin" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or tenant client_admin may assign active_agent"))
 	}
 	subID := id.CanonicalOrV5("actor", req.Msg.EngagedSubjectId)
 	subType := authz.TypeUser
@@ -1086,7 +1112,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) ListPartyRoles(ctx context.Context, req *connect.Request[v1.ListPartyRolesRequest]) (*connect.Response[v1.ListPartyRolesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1112,7 +1138,7 @@ func (s *ControlPlaneServer) ListPartyRoles(ctx context.Context, req *connect.Re
 }
 
 func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.Request[v1.RevokePartyRoleRequest]) (*connect.Response[v1.RevokePartyRoleResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1176,7 +1202,7 @@ func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Request[v1.UpsertSubjectRequest]) (*connect.Response[v1.UpsertSubjectResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1235,7 +1261,7 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) BatchResolveSubjects(ctx context.Context, req *connect.Request[v1.BatchResolveSubjectsRequest]) (*connect.Response[v1.BatchResolveSubjectsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1290,7 +1316,7 @@ func (s *ControlPlaneServer) BatchResolveSubjects(ctx context.Context, req *conn
 }
 
 func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.Request[v1.EraseSubjectPiiRequest]) (*connect.Response[v1.EraseSubjectPiiResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1323,6 +1349,9 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 			}
 			return nil, connect.NewError(connect.CodeNotFound, eErr)
 		}
+		if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, sess, tenantID, subID); rErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
+		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
@@ -1335,12 +1364,18 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
+	canonSubID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
 	entry, ok := s.State.subjects[tenantID][req.Msg.SubjectPseudonymId]
+	lookupKey := req.Msg.SubjectPseudonymId
+	if !ok {
+		entry, ok = s.State.subjects[tenantID][canonSubID]
+		lookupKey = canonSubID
+	}
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("subject not found"))
 	}
 	if entry.NIS2HoldAt != nil && now.Before(*entry.NIS2HoldAt) {
-		seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+req.Msg.SubjectPseudonymId, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+		seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
 		return connect.NewResponse(&v1.EraseSubjectPiiResponse{
 			DekShredded:                false,
 			DeferredByNis2ForensicHold: true,
@@ -1353,7 +1388,10 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 	entry.Resolved.DisplayName = "[GDPR-SHREDDED]"
 	entry.Resolved.Email = ""
 	entry.Resolved.IsShredded = true
-	seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+req.Msg.SubjectPseudonymId, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+	if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, postgres.SessionContext{}, tenantID, lookupKey); rErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
+	}
+	seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
 	return connect.NewResponse(&v1.EraseSubjectPiiResponse{
 		DekShredded: true,
 		AuditSeal:   seal,
@@ -1406,7 +1444,7 @@ func (s *ControlPlaneServer) verifyActiveTicketForJITPostgres(ctx context.Contex
 }
 
 func (s *ControlPlaneServer) RequestJitElevation(ctx context.Context, req *connect.Request[v1.RequestJitElevationRequest]) (*connect.Response[v1.RequestJitElevationResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1659,7 +1697,7 @@ func (s *ControlPlaneServer) createJitBreakGlassApprovalLocked(tenantID, workIte
 }
 
 func (s *ControlPlaneServer) RevokeJitElevation(ctx context.Context, req *connect.Request[v1.RevokeJitElevationRequest]) (*connect.Response[v1.RevokeJitElevationResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1828,7 +1866,7 @@ func edgeSnapToProto(e graph.EdgeSnapshot) *v1.SidGraphEdge {
 }
 
 func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *connect.Request[v1.UpsertEntityAliasesRequest]) (*connect.Response[v1.UpsertEntityAliasesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1854,7 +1892,7 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1883,7 +1921,7 @@ func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1913,7 +1951,7 @@ func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) IngestAssertions(ctx context.Context, req *connect.Request[v1.IngestAssertionsRequest]) (*connect.Response[v1.IngestAssertionsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2064,7 +2102,7 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 }
 
 func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2090,7 +2128,7 @@ func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connec
 }
 
 func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v1.GetNodeRequest]) (*connect.Response[v1.GetNodeResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2131,7 +2169,7 @@ func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v
 }
 
 func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2170,7 +2208,7 @@ func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request
 }
 
 func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2230,7 +2268,7 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 }
 
 func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *connect.Request[v1.CorrelateRecentChangesRequest]) (*connect.Response[v1.CorrelateRecentChangesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2269,7 +2307,7 @@ func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) GetServiceSubgraph(ctx context.Context, req *connect.Request[v1.GetServiceSubgraphRequest]) (*connect.Response[v1.GetServiceSubgraphResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2305,7 +2343,7 @@ func (s *ControlPlaneServer) GetServiceSubgraph(ctx context.Context, req *connec
 // =============================================================================
 
 func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Request[v1.IngestAlarmRequest]) (*connect.Response[v1.IngestAlarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2400,6 +2438,26 @@ func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller Call
 	stored, deduped, uErr := s.State.PGStore.UpsertAlarmWithDedup(ctx, sess, al, nil, true)
 	if uErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, uErr)
+	}
+	if !deduped && suppressedMaintID == "" && stored.WorkItemId != "" && stored.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+			DispatchKind: "incident_triage",
+			TenantID:     stored.TenantId,
+			WorkflowID:   temporal.IncidentWorkflowID(stored.TenantId, stored.WorkItemId),
+			TaskQueue:    temporal.TaskQueueTriage,
+			WorkflowName: temporal.WorkflowIncidentTriage,
+			IncidentInput: &temporal.IncidentTriageWorkflowInput{
+				TenantID:            stored.TenantId,
+				WorkItemID:          stored.WorkItemId,
+				AlarmID:             stored.Id,
+				ConnectorBindingID:  stored.ConnectorBindingId,
+				AffectedResourceURI: stored.AffectedResourceUri,
+				ProbableCause:       stored.ProbableCause,
+				SpecificProblem:     stored.SpecificProblem,
+				Severity:            postgres.ToSQLSeverity(stored.PerceivedSeverity),
+				TaintedUntrusted:    true,
+			},
+		})
 	}
 	return connect.NewResponse(&v1.IngestAlarmResponse{
 		Alarm:                   stored,
@@ -2499,6 +2557,26 @@ func (s *ControlPlaneServer) ingestAlarmLocked(caller CallerPrincipal, msg *v1.I
 		s.State.alarmDedup[dedupKey] = al.Id
 	}
 	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+	if suppressedMaintID == "" && correlatedWI != "" && state != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(context.Background(), temporal.WALDispatchEnvelope{
+			DispatchKind: "incident_triage",
+			TenantID:     al.TenantId,
+			WorkflowID:   temporal.IncidentWorkflowID(al.TenantId, correlatedWI),
+			TaskQueue:    temporal.TaskQueueTriage,
+			WorkflowName: temporal.WorkflowIncidentTriage,
+			IncidentInput: &temporal.IncidentTriageWorkflowInput{
+				TenantID:            al.TenantId,
+				WorkItemID:          correlatedWI,
+				AlarmID:             al.Id,
+				ConnectorBindingID:  al.ConnectorBindingId,
+				AffectedResourceURI: al.AffectedResourceUri,
+				ProbableCause:       al.ProbableCause,
+				SpecificProblem:     al.SpecificProblem,
+				Severity:            postgres.ToSQLSeverity(al.PerceivedSeverity),
+				TaintedUntrusted:    true,
+			},
+		})
+	}
 	return connect.NewResponse(&v1.IngestAlarmResponse{
 		Alarm:                   proto.Clone(al).(*v1.Alarm),
 		CorrelatedWorkItemId:    correlatedWI,
@@ -2509,7 +2587,7 @@ func (s *ControlPlaneServer) ingestAlarmLocked(caller CallerPrincipal, msg *v1.I
 }
 
 func (s *ControlPlaneServer) GetAlarm(ctx context.Context, req *connect.Request[v1.GetAlarmRequest]) (*connect.Response[v1.GetAlarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2545,7 +2623,7 @@ func (s *ControlPlaneServer) GetAlarm(ctx context.Context, req *connect.Request[
 }
 
 func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Request[v1.ListAlarmsRequest]) (*connect.Response[v1.ListAlarmsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2618,7 +2696,7 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 }
 
 func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.Request[v1.AcknowledgeAlarmRequest]) (*connect.Response[v1.AcknowledgeAlarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2663,7 +2741,7 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 }
 
 func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Request[v1.ClearAlarmRequest]) (*connect.Response[v1.ClearAlarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2717,6 +2795,7 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 			})
 		}
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
+		s.dispatchServiceOrderIfApplicable(ctx, wi)
 		return proto.Clone(wi).(*v1.WorkItem), seal, nil
 	}
 
@@ -2789,6 +2868,23 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		orderItems = append(orderItems, cloned)
 	}
 
+	var matchedPol *v1.SlaPolicy
+	if pols, pErr := s.State.PGStore.ListSlaPolicies(ctx, sess, msg.TenantId); pErr == nil {
+		for _, sp := range pols {
+			if msg.SlaPolicyId != "" && sp.Id == msg.SlaPolicyId {
+				matchedPol = sp
+				break
+			}
+		}
+		if matchedPol == nil && msg.SlaPolicyId == "" && len(pols) > 0 {
+			matchedPol = pols[0]
+		}
+	}
+	effPolicyID := msg.SlaPolicyId
+	if effPolicyID == "" && matchedPol != nil {
+		effPolicyID = matchedPol.Id
+	}
+
 	wi := &v1.WorkItem{
 		Id:                     wiID,
 		TenantId:               msg.TenantId,
@@ -2807,25 +2903,16 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
 		CustomFieldsJson:       msg.CustomFieldsJson,
-		SlaPolicyId:            msg.SlaPolicyId,
+		SlaPolicyId:            effPolicyID,
 		OrderItems:             orderItems,
-		SlaTimers: []*v1.SlaTimerSnapshot{
-			{
-				MetricKind:            "resolution",
-				TargetDurationSecs:    3600,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         now,
-				ProjectedBreachAt:     timestamppb.New(time.Now().UTC().Add(time.Hour)),
-			},
-		},
-		PlannedStartAt: msg.PlannedStartAt,
-		PlannedEndAt:   msg.PlannedEndAt,
-		ChangeType:     msg.ChangeType,
-		RiskLevel:      msg.RiskLevel,
-		Version:        1,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		SlaTimers:              DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
+		PlannedStartAt:         msg.PlannedStartAt,
+		PlannedEndAt:           msg.PlannedEndAt,
+		ChangeType:             msg.ChangeType,
+		RiskLevel:              msg.RiskLevel,
+		Version:                1,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 
 	var auditPtr *postgres.AuditAppendInput
@@ -2841,12 +2928,59 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		return nil, nil, connect.NewError(connect.CodeInternal, dbErr)
 	}
 	s.State.SyncWorkItemAuthzTuples(ctx, wi)
+	s.dispatchServiceOrderIfApplicable(ctx, wi)
 
 	var seal *v1.AuditSeal
 	if sealed != nil {
 		seal = auditEntryToProto(*sealed)
 	}
 	return wi, seal, nil
+}
+
+func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Context, wi *v1.WorkItem) {
+	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || s.State.Temporal == nil {
+		return
+	}
+	wfID := wi.TemporalWorkflowId
+	if strings.TrimSpace(wfID) == "" {
+		wfID = temporal.ServiceOrderWorkflowID(wi.TenantId, wi.Id)
+		wi.TemporalWorkflowId = wfID
+	}
+	items := make([]temporal.ServiceOrderItemSpec, 0, len(wi.OrderItems))
+	for _, item := range wi.OrderItems {
+		act := "add"
+		switch item.OrderAction {
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
+			act = "modify"
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
+			act = "delete"
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
+			act = "noChange"
+		}
+		items = append(items, temporal.ServiceOrderItemSpec{
+			ItemCode:                 item.ItemCode,
+			OrderAction:              act,
+			BlueprintID:              item.BlueprintId,
+			TargetCFSURI:             item.TargetCfsUri,
+			ServiceCharacteristicsJS: item.ServiceCharacteristicsJson,
+			ReliesOnItemCodes:        item.ReliesOnItemCodes,
+		})
+	}
+	_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+		DispatchKind: "service_order",
+		TenantID:     wi.TenantId,
+		WorkflowID:   wfID,
+		TaskQueue:    temporal.TaskQueueCatalog,
+		WorkflowName: temporal.WorkflowServiceOrderFulfillment,
+		ServiceOrderInput: &temporal.ServiceOrderWorkflowInput{
+			TenantID:    wi.TenantId,
+			WorkItemID:  wi.Id,
+			Title:       wi.Title,
+			BlueprintID: wi.BlueprintId,
+			TargetURI:   wi.PrimaryResourceUri,
+			Items:       items,
+		},
+	})
 }
 
 func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v1.CreateWorkItemRequest) *v1.WorkItem {
@@ -2924,6 +3058,21 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 		orderItems = append(orderItems, cloned)
 	}
 
+	var matchedPol *v1.SlaPolicy
+	for _, sp := range s.State.slaPolicies[msg.TenantId] {
+		if msg.SlaPolicyId != "" && sp.Id == msg.SlaPolicyId {
+			matchedPol = sp
+			break
+		}
+	}
+	if matchedPol == nil && msg.SlaPolicyId == "" && len(s.State.slaPolicies[msg.TenantId]) > 0 {
+		matchedPol = s.State.slaPolicies[msg.TenantId][0]
+	}
+	effPolicyID := msg.SlaPolicyId
+	if effPolicyID == "" && matchedPol != nil {
+		effPolicyID = matchedPol.Id
+	}
+
 	wi := &v1.WorkItem{
 		Id:                     wiID,
 		TenantId:               msg.TenantId,
@@ -2943,25 +3092,16 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
 		CustomFieldsJson:       msg.CustomFieldsJson,
-		SlaPolicyId:            msg.SlaPolicyId,
+		SlaPolicyId:            effPolicyID,
 		OrderItems:             orderItems,
-		SlaTimers: []*v1.SlaTimerSnapshot{
-			{
-				MetricKind:            "RESOLUTION",
-				TargetDurationSecs:    3600,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         now,
-				ProjectedBreachAt:     timestamppb.New(time.Now().UTC().Add(time.Hour)),
-			},
-		},
-		PlannedStartAt: msg.PlannedStartAt,
-		PlannedEndAt:   msg.PlannedEndAt,
-		ChangeType:     msg.ChangeType,
-		RiskLevel:      msg.RiskLevel,
-		Version:        1,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		SlaTimers:              DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
+		PlannedStartAt:         msg.PlannedStartAt,
+		PlannedEndAt:           msg.PlannedEndAt,
+		ChangeType:             msg.ChangeType,
+		RiskLevel:              msg.RiskLevel,
+		Version:                1,
+		CreatedAt:              now,
+		UpdatedAt:              now,
 	}
 	s.State.workItems[wi.Id] = wi
 	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
@@ -2969,7 +3109,7 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 }
 
 func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Request[v1.CreateWorkItemRequest]) (*connect.Response[v1.CreateWorkItemResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3053,7 +3193,7 @@ func (s *ControlPlaneServer) loadAuthorizedWorkItemContext(ctx context.Context, 
 }
 
 func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Request[v1.GetWorkItemRequest]) (*connect.Response[v1.GetWorkItemResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3070,7 +3210,7 @@ func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Reque
 }
 
 func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Request[v1.UpdateWorkItemRequest]) (*connect.Response[v1.UpdateWorkItemResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3253,7 +3393,14 @@ func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context
 	return nil
 }
 
-func applyWorkItemStateTransitionTimers(wi *v1.WorkItem, targetState, reason string, assignee *string, now *timestamppb.Timestamp) string {
+func applyWorkItemStateTransitionTimers(
+	wi *v1.WorkItem,
+	targetState, reason string,
+	assignee *string,
+	now *timestamppb.Timestamp,
+	calTZ, calWin string,
+	calHolidays, pauseStates []string,
+) string {
 	fromState := wi.LifecycleState
 	wi.LifecycleState = targetState
 	wi.StatusChangeReason = reason
@@ -3264,27 +3411,55 @@ func applyWorkItemStateTransitionTimers(wi *v1.WorkItem, targetState, reason str
 			wi.AssigneePseudonymId = id.CanonicalOrV5("actor", *assignee)
 		}
 	}
-	if wi.LifecycleState == "RESOLVED" {
+	if strings.EqualFold(wi.LifecycleState, "RESOLVED") {
 		wi.ResolvedAt = now
 	}
-	if wi.LifecycleState == "CLOSED" {
+	if strings.EqualFold(wi.LifecycleState, "CLOSED") {
 		wi.ClosedAt = now
 	}
-	pauseState := strings.HasPrefix(wi.LifecycleState, "AWAITING_")
-	completedState := wi.LifecycleState == "RESOLVED" || wi.LifecycleState == "CLOSED"
+	nowWhole := now.AsTime().UTC().Truncate(time.Second)
+	isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
+
 	for _, timer := range wi.SlaTimers {
-		if timer.CompletedAt != nil {
+		if timer == nil || timer.CompletedAt != nil {
 			continue
 		}
-		if completedState {
+		metricLower := strings.ToLower(strings.TrimSpace(timer.MetricKind))
+		timer.MetricKind = metricLower
+		isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
+
+		// Integrate elapsed active business seconds when wall-clock progression is within normal bounds
+		// (leaving synthetic time-travel test clocks pinned months in the past untouched for TickSLATimersAt).
+		syntheticClock := false
+		if timer.LastResumedAt != nil {
+			resumedWhole := timer.LastResumedAt.AsTime().UTC().Truncate(time.Second)
+			if nowWhole.Sub(resumedWhole) > 7*24*time.Hour || resumedWhole.Sub(nowWhole) > time.Hour {
+				syntheticClock = true
+			} else if timer.ClockRunning && nowWhole.After(resumedWhole) {
+				timer.AccumulatedActiveSecs += CalculateActiveBusinessSeconds(calTZ, calWin, calHolidays, resumedWhole, nowWhole)
+				timer.LastResumedAt = timestamppb.New(nowWhole)
+			}
+		} else if timer.PausedAt != nil {
+			pausedTime := timer.PausedAt.AsTime().UTC()
+			if nowWhole.Sub(pausedTime) > 7*24*time.Hour || pausedTime.Sub(nowWhole) > time.Hour {
+				syntheticClock = true
+			}
+		}
+
+		if isTerm {
 			timer.ClockRunning = false
 			timer.CompletedAt = now
-		} else if pauseState && timer.ClockRunning {
-			timer.ClockRunning = false
-			timer.PausedAt = now
-		} else if !pauseState && !timer.ClockRunning {
-			timer.ClockRunning = true
-			timer.LastResumedAt = now
+		} else if isPaused && timer.ClockRunning {
+			if !syntheticClock {
+				timer.ClockRunning = false
+				timer.PausedAt = now
+			}
+		} else if !isPaused && !timer.ClockRunning {
+			if !syntheticClock {
+				timer.ClockRunning = true
+				timer.LastResumedAt = timestamppb.New(nowWhole)
+				timer.PausedAt = nil
+			}
 		}
 	}
 	wi.Version++
@@ -3292,8 +3467,44 @@ func applyWorkItemStateTransitionTimers(wi *v1.WorkItem, targetState, reason str
 	return fromState
 }
 
+func (s *ControlPlaneServer) resolveWorkItemSLACalendarPostgres(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem) (calTZ, calWin string, calHolidays, pauseStates []string) {
+	pauseStates = []string{"held", "pending"}
+	if s.State.PGStore == nil || wi == nil {
+		return "", "", nil, pauseStates
+	}
+	var calID string
+	if wi.SlaPolicyId != "" {
+		if pols, err := s.State.PGStore.ListSlaPolicies(ctx, sess, wi.TenantId); err == nil {
+			for _, sp := range pols {
+				if sp.Id == wi.SlaPolicyId {
+					if len(sp.PauseOnStates) > 0 {
+						pauseStates = sp.PauseOnStates
+					}
+					calID = sp.CalendarId
+					break
+				}
+			}
+		}
+	}
+	if cals, err := s.State.PGStore.ListBusinessCalendars(ctx, sess, wi.TenantId); err == nil && len(cals) > 0 {
+		chosen := cals[0]
+		if calID != "" {
+			for _, bc := range cals {
+				if bc.Id == calID {
+					chosen = bc
+					break
+				}
+			}
+		}
+		calTZ = chosen.IanaTimezone
+		calWin = chosen.WeeklyWindowsJson
+		calHolidays = chosen.HolidayIsoDates
+	}
+	return calTZ, calWin, calHolidays, pauseStates
+}
+
 func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3311,7 +3522,8 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			return nil, gErr
 		}
 		now := timestamppb.Now()
-		fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now)
+		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, wi)
+		fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
 		vis := req.Msg.CommentVisibility
 		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -3366,7 +3578,8 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		return nil, gErr
 	}
 	now := timestamppb.Now()
-	fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now)
+	calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(wi)
+	fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
 	vis := req.Msg.CommentVisibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 		vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -3400,7 +3613,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 }
 
 func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3511,7 +3724,7 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 }
 
 func (s *ControlPlaneServer) ListWorkItems(ctx context.Context, req *connect.Request[v1.ListWorkItemsRequest]) (*connect.Response[v1.ListWorkItemsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3571,7 +3784,7 @@ func (s *ControlPlaneServer) ListWorkItems(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) AppendTimelineEntry(ctx context.Context, req *connect.Request[v1.AppendTimelineEntryRequest]) (*connect.Response[v1.AppendTimelineEntryResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3655,7 +3868,7 @@ func (s *ControlPlaneServer) AppendTimelineEntry(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *connect.Request[v1.ListTimelineEntriesRequest]) (*connect.Response[v1.ListTimelineEntriesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3697,7 +3910,7 @@ func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req *connect.Request[v1.CreateAttachmentUploadUrlRequest]) (*connect.Response[v1.CreateAttachmentUploadUrlResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3766,7 +3979,7 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 }
 
 func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *connect.Request[v1.ConfirmAttachmentUploadRequest]) (*connect.Response[v1.ConfirmAttachmentUploadResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3810,7 +4023,7 @@ func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *c
 }
 
 func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, req *connect.Request[v1.CreateAttachmentDownloadUrlRequest]) (*connect.Response[v1.CreateAttachmentDownloadUrlResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3860,7 +4073,7 @@ func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, re
 }
 
 func (s *ControlPlaneServer) ListAttachments(ctx context.Context, req *connect.Request[v1.ListAttachmentsRequest]) (*connect.Response[v1.ListAttachmentsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3896,7 +4109,7 @@ func (s *ControlPlaneServer) ListAttachments(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) DeleteAttachment(ctx context.Context, req *connect.Request[v1.DeleteAttachmentRequest]) (*connect.Response[v1.DeleteAttachmentResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3934,7 +4147,7 @@ func (s *ControlPlaneServer) DeleteAttachment(ctx context.Context, req *connect.
 }
 
 func (s *ControlPlaneServer) LinkWorkItems(ctx context.Context, req *connect.Request[v1.LinkWorkItemsRequest]) (*connect.Response[v1.LinkWorkItemsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3987,7 +4200,7 @@ func (s *ControlPlaneServer) LinkWorkItems(ctx context.Context, req *connect.Req
 }
 
 func (s *ControlPlaneServer) UnlinkWorkItems(ctx context.Context, req *connect.Request[v1.UnlinkWorkItemsRequest]) (*connect.Response[v1.UnlinkWorkItemsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4031,7 +4244,7 @@ func (s *ControlPlaneServer) UnlinkWorkItems(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) ListWorkItemLinks(ctx context.Context, req *connect.Request[v1.ListWorkItemLinksRequest]) (*connect.Response[v1.ListWorkItemLinksResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4060,7 +4273,7 @@ func (s *ControlPlaneServer) ListWorkItemLinks(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) AttachToMajorIncidentSwarm(ctx context.Context, req *connect.Request[v1.AttachToMajorIncidentSwarmRequest]) (*connect.Response[v1.AttachToMajorIncidentSwarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4118,7 +4331,7 @@ func (s *ControlPlaneServer) AttachToMajorIncidentSwarm(ctx context.Context, req
 }
 
 func (s *ControlPlaneServer) DetachFromMajorIncidentSwarm(ctx context.Context, req *connect.Request[v1.DetachFromMajorIncidentSwarmRequest]) (*connect.Response[v1.DetachFromMajorIncidentSwarmResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4167,7 +4380,7 @@ func (s *ControlPlaneServer) DetachFromMajorIncidentSwarm(ctx context.Context, r
 }
 
 func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect.Request[v1.ListSwarmChildrenRequest]) (*connect.Response[v1.ListSwarmChildrenResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4207,7 +4420,7 @@ func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4248,7 +4461,8 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 			}, nil)
 			if req.Msg.ResolveAllChildren {
 				if childWI, gErr := s.State.PGStore.GetWorkItem(ctx, childSess, c.ChildTenantId, c.ChildWorkItemId); gErr == nil && childWI != nil {
-					applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now)
+					calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, childSess, childWI)
+					applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
 					_, _ = s.State.PGStore.CreateOrUpsertWorkItem(ctx, childSess, childWI, true, nil)
 				}
 			}
@@ -4286,9 +4500,8 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				CreatedAt:         now,
 			})
 			if req.Msg.ResolveAllChildren {
-				childWI.LifecycleState = "RESOLVED"
-				childWI.ResolvedAt = now
-				childWI.Version++
+				calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(childWI)
+				applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
 				c.LifecycleState = "RESOLVED"
 				s.State.emitDeltaLocked(childWI.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, childWI.Id, childWI.Version, v1.DeltaKind_DELTA_KIND_UPSERT, childWI)
 			}

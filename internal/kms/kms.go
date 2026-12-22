@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 const (
@@ -26,6 +28,14 @@ var (
 	ErrKeyShredded = errors.New("kms: tenant transit KEK has been cryptographically shredded")
 	ErrKeyNotFound = errors.New("kms: transit key not found")
 )
+
+func ValidateTenantKeyID(tenantID string) (string, error) {
+	tid := strings.TrimSpace(tenantID)
+	if !id.IsUUID(tid) {
+		return "", fmt.Errorf("kms: tenant_id %q must be a canonical UUID (raw slugs are forbidden)", tenantID)
+	}
+	return tid, nil
+}
 
 func TenantKEKName(tenantID string) string {
 	return "tenant-kek-" + strings.TrimSpace(tenantID)
@@ -121,6 +131,58 @@ type Provider interface {
 	// ShredTenantKEK permanently deletes `tenant-kek-<tenantID>` in OpenBao Transit
 	// and purges every cached Subject DEK belonging to `tenantID` from RAM.
 	ShredTenantKEK(ctx context.Context, tenantID string) error
+
+	// ReadTenantKVSecret reads a tenant-scoped OpenBao KV v2 secret (`openbao://tenants/<tenant_id>/<subpath>`)
+	// strictly enforcing path traversal and cross-tenant isolation.
+	ReadTenantKVSecret(ctx context.Context, kvMount, tenantID, secretRefURI string) (map[string]string, error)
+
+	// WriteTenantKVSecret writes a tenant-scoped OpenBao KV v2 secret (`openbao://tenants/<tenant_id>/<subpath>`).
+	WriteTenantKVSecret(ctx context.Context, kvMount, tenantID, secretRefURI string, data map[string]string) error
+}
+
+// ParseTenantOpenBaoSecretRef validates `openbao://tenants/<tenantID>/<subpath>` (or `openbao://kv/<tenantID>/<subpath>`)
+// against `expectedTenantID`, rejecting path traversal (`..`, `.`, `%`, `\`) and cross-tenant URIs.
+func ParseTenantOpenBaoSecretRef(expectedTenantID, secretRefURI string) (string, error) {
+	tid := strings.TrimSpace(expectedTenantID)
+	uri := strings.TrimSpace(secretRefURI)
+	if tid == "" || uri == "" {
+		return "", errors.New("kms: tenant_id and secret_ref_uri are required")
+	}
+	if strings.Contains(uri, "..") || strings.Contains(uri, "%") || strings.Contains(uri, "\\") {
+		return "", errors.New("kms: forbidden traversal or percent-encoding in secret_ref_uri")
+	}
+	const prefix = "openbao://"
+	if !strings.HasPrefix(strings.ToLower(uri), prefix) {
+		return "", fmt.Errorf("kms: unsupported secret scheme in %q (expected openbao://)", uri)
+	}
+	rest := strings.TrimLeft(uri[len(prefix):], "/")
+	parts := strings.Split(rest, "/")
+	var clean []string
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return "", errors.New("kms: path traversal segment in secret_ref_uri")
+		}
+		clean = append(clean, seg)
+	}
+	var tenantSeg string
+	var subSegs []string
+	if len(clean) >= 3 && (clean[0] == "tenants" || clean[0] == "kv") {
+		tenantSeg = clean[1]
+		subSegs = clean[2:]
+	} else if len(clean) >= 2 {
+		tenantSeg = clean[0]
+		subSegs = clean[1:]
+	} else {
+		return "", fmt.Errorf("kms: malformed openbao secret_ref_uri %q", uri)
+	}
+	shortSlug := strings.TrimPrefix(tid, "tenant-")
+	if tenantSeg != tid && tenantSeg != shortSlug {
+		return "", fmt.Errorf("kms: cross-tenant secret lease denied (%q does not belong to %q)", tenantSeg, tid)
+	}
+	return "tenants/" + tid + "/" + strings.Join(subSegs, "/"), nil
 }
 
 type cachedDEK struct {
@@ -258,7 +320,8 @@ func subjectDEKAAD(tenantID, subjectPseudonymID string) []byte {
 type LocalProvider struct {
 	mu         sync.RWMutex
 	auditKey   []byte
-	tenantKEKs map[string][]byte // tenantID -> 32-byte AES-256 KEK
+	tenantKEKs map[string][]byte            // tenantID -> 32-byte AES-256 KEK
+	kvSecrets  map[string]map[string]string // canonicalPath -> key/value map
 	shredded   map[string]bool
 	cache      *dekCache
 }
@@ -272,6 +335,7 @@ func NewLocalProvider(auditHMACSecret []byte) *LocalProvider {
 	return &LocalProvider{
 		auditKey:   secret,
 		tenantKEKs: make(map[string][]byte),
+		kvSecrets:  make(map[string]map[string]string),
 		shredded:   make(map[string]bool),
 		cache:      newDEKCache(DefaultDEKTTL, 4096),
 	}
@@ -282,43 +346,51 @@ func (p *LocalProvider) EnsureBootstrapKeys(_ context.Context) error {
 }
 
 func (p *LocalProvider) EnsureTenantKEK(_ context.Context, tenantID string) error {
+	tid, err := ValidateTenantKeyID(tenantID)
+	if err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.shredded[tenantID] {
+	if p.shredded[tid] {
 		return ErrKeyShredded
 	}
-	if _, ok := p.tenantKEKs[tenantID]; !ok {
+	if _, ok := p.tenantKEKs[tid]; !ok {
 		k := make([]byte, 32)
 		if _, err := io.ReadFull(rand.Reader, k); err != nil {
 			return err
 		}
-		p.tenantKEKs[tenantID] = k
+		p.tenantKEKs[tid] = k
 	}
 	return nil
 }
 
 func (p *LocalProvider) getOrCreateTenantKEK(tenantID string) ([]byte, error) {
+	tid, err := ValidateTenantKeyID(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	p.mu.RLock()
-	if p.shredded[tenantID] {
+	if p.shredded[tid] {
 		p.mu.RUnlock()
 		return nil, ErrKeyShredded
 	}
-	if k, ok := p.tenantKEKs[tenantID]; ok {
+	if k, ok := p.tenantKEKs[tid]; ok {
 		cp := append([]byte(nil), k...)
 		p.mu.RUnlock()
 		return cp, nil
 	}
 	p.mu.RUnlock()
 
-	if err := p.EnsureTenantKEK(context.Background(), tenantID); err != nil {
+	if err := p.EnsureTenantKEK(context.Background(), tid); err != nil {
 		return nil, err
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.shredded[tenantID] {
+	if p.shredded[tid] {
 		return nil, ErrKeyShredded
 	}
-	return append([]byte(nil), p.tenantKEKs[tenantID]...), nil
+	return append([]byte(nil), p.tenantKEKs[tid]...), nil
 }
 
 func (p *LocalProvider) SignAuditFrame(_ context.Context, frame []byte) (string, error) {
@@ -357,12 +429,16 @@ func (p *LocalProvider) SealTenantEnvelope(_ context.Context, tenantID string, p
 }
 
 func (p *LocalProvider) OpenTenantEnvelope(_ context.Context, tenantID string, ciphertext string, aad []byte) ([]byte, error) {
+	tid, err := ValidateTenantKeyID(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	p.mu.RLock()
-	if p.shredded[tenantID] {
+	if p.shredded[tid] {
 		p.mu.RUnlock()
 		return nil, ErrKeyShredded
 	}
-	kek, ok := p.tenantKEKs[tenantID]
+	kek, ok := p.tenantKEKs[tid]
 	if !ok {
 		p.mu.RUnlock()
 		return nil, ErrKeyNotFound
@@ -437,8 +513,53 @@ func (p *LocalProvider) ShredTenantKEK(_ context.Context, tenantID string) error
 		zeroBytes(kek)
 		delete(p.tenantKEKs, tenantID)
 	}
+	prefix := "tenants/" + strings.TrimSpace(tenantID) + "/"
+	for k := range p.kvSecrets {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.kvSecrets, k)
+		}
+	}
 	p.shredded[tenantID] = true
 	p.mu.Unlock()
 	p.cache.evictTenant(tenantID)
+	return nil
+}
+
+func (p *LocalProvider) ReadTenantKVSecret(_ context.Context, _, tenantID, secretRefURI string) (map[string]string, error) {
+	canonicalPath, err := ParseTenantOpenBaoSecretRef(tenantID, secretRefURI)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.shredded[strings.TrimSpace(tenantID)] {
+		return nil, ErrKeyShredded
+	}
+	entry, ok := p.kvSecrets[canonicalPath]
+	if !ok {
+		return nil, ErrKeyNotFound
+	}
+	out := make(map[string]string, len(entry))
+	for k, v := range entry {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (p *LocalProvider) WriteTenantKVSecret(_ context.Context, _, tenantID, secretRefURI string, data map[string]string) error {
+	canonicalPath, err := ParseTenantOpenBaoSecretRef(tenantID, secretRefURI)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.shredded[strings.TrimSpace(tenantID)] {
+		return ErrKeyShredded
+	}
+	cp := make(map[string]string, len(data))
+	for k, v := range data {
+		cp[k] = v
+	}
+	p.kvSecrets[canonicalPath] = cp
 	return nil
 }

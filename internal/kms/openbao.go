@@ -435,14 +435,22 @@ func (p *OpenBaoTransitProvider) EvictSubjectDEK(tenantID, subjectPseudonymID st
 }
 
 func (p *OpenBaoTransitProvider) ShredTenantKEK(ctx context.Context, tenantID string) error {
-	tenantID = strings.TrimSpace(tenantID)
+	tid, vErr := ValidateTenantKeyID(tenantID)
+	if vErr != nil {
+		return vErr
+	}
 	p.mu.Lock()
-	delete(p.activeKeys, tenantID)
-	p.shreddedKeys[tenantID] = true
+	delete(p.activeKeys, tid)
+	p.shreddedKeys[tid] = true
 	p.mu.Unlock()
-	p.cache.evictTenant(tenantID)
+	p.cache.evictTenant(tid)
 
-	keyName := TenantKEKName(tenantID)
+	// Recursively destroy all OpenBao KV v2 secret metadata & versions under `tenants/<tid>/*`
+	if kvErr := p.deleteTenantKVMetadataRecursive(ctx, "secret", "tenants/"+tid); kvErr != nil {
+		return kvErr
+	}
+
+	keyName := TenantKEKName(tid)
 	// Ensure `deletion_allowed` is set before issuing `DELETE /v1/transit/keys/<keyName>`
 	_, _ = p.doJSON(
 		ctx,
@@ -464,9 +472,143 @@ func (p *OpenBaoTransitProvider) ShredTenantKEK(ctx context.Context, tenantID st
 	return err
 }
 
+func (p *OpenBaoTransitProvider) deleteTenantKVMetadataRecursive(ctx context.Context, kvMount, relPrefix string) error {
+	mount := normalizeKVMount(kvMount)
+	escaped := escapeKVPathSegments(relPrefix)
+	listPath := fmt.Sprintf("/v1/%s/metadata/%s?list=true", url.PathEscape(mount), escaped)
+	var listOut struct {
+		Data struct {
+			Keys []string `json:"keys"`
+		} `json:"data"`
+	}
+	status, err := p.doJSON(ctx, http.MethodGet, listPath, nil, &listOut)
+	if err != nil {
+		if status == http.StatusNotFound || status == http.StatusForbidden {
+			return nil
+		}
+		return err
+	}
+	for _, k := range listOut.Data.Keys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasSuffix(trimmed, "/") {
+			sub := strings.TrimSuffix(trimmed, "/")
+			if sub != "" && sub != "." && sub != ".." {
+				if rErr := p.deleteTenantKVMetadataRecursive(ctx, mount, relPrefix+"/"+sub); rErr != nil {
+					return rErr
+				}
+			}
+			continue
+		}
+		delPath := fmt.Sprintf("/v1/%s/metadata/%s/%s", url.PathEscape(mount), escaped, url.PathEscape(trimmed))
+		dStatus, dErr := p.doJSON(ctx, http.MethodDelete, delPath, nil, nil)
+		if dErr != nil && dStatus != http.StatusNotFound {
+			return dErr
+		}
+	}
+	return nil
+}
+
 func nonEmptyContext(tenantID string, aad []byte) []byte {
 	if len(aad) > 0 {
 		return aad
 	}
 	return []byte("openmsp.tenant.v1|" + tenantID)
+}
+
+func normalizeKVMount(kvMount string) string {
+	m := strings.Trim(strings.TrimSpace(kvMount), "/")
+	if m == "" {
+		return "secret"
+	}
+	return m
+}
+
+func escapeKVPathSegments(canonicalPath string) string {
+	segs := strings.Split(canonicalPath, "/")
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		if s != "" {
+			out = append(out, url.PathEscape(s))
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+func (p *OpenBaoTransitProvider) ReadTenantKVSecret(ctx context.Context, kvMount, tenantID, secretRefURI string) (map[string]string, error) {
+	tid, vErr := ValidateTenantKeyID(tenantID)
+	if vErr != nil {
+		return nil, vErr
+	}
+	canonicalPath, err := ParseTenantOpenBaoSecretRef(tid, secretRefURI)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.verifyTenantKeyExists(ctx, tid); err != nil {
+		return nil, err
+	}
+
+	mount := normalizeKVMount(kvMount)
+	apiPath := fmt.Sprintf("/v1/%s/data/%s", url.PathEscape(mount), escapeKVPathSegments(canonicalPath))
+	var out struct {
+		Data struct {
+			Data map[string]any `json:"data"`
+		} `json:"data"`
+	}
+	status, err := p.doJSON(ctx, http.MethodGet, apiPath, nil, &out)
+	if err != nil {
+		if status == http.StatusNotFound {
+			return nil, ErrKeyNotFound
+		}
+		return nil, err
+	}
+	if out.Data.Data == nil {
+		return nil, ErrKeyNotFound
+	}
+	res := make(map[string]string, len(out.Data.Data))
+	for k, v := range out.Data.Data {
+		if str, ok := v.(string); ok {
+			res[k] = str
+		} else {
+			b, _ := json.Marshal(v)
+			res[k] = string(b)
+		}
+	}
+	return res, nil
+}
+
+func (p *OpenBaoTransitProvider) WriteTenantKVSecret(ctx context.Context, kvMount, tenantID, secretRefURI string, data map[string]string) error {
+	tid, vErr := ValidateTenantKeyID(tenantID)
+	if vErr != nil {
+		return vErr
+	}
+	canonicalPath, err := ParseTenantOpenBaoSecretRef(tid, secretRefURI)
+	if err != nil {
+		return err
+	}
+	if err := p.verifyTenantKeyExists(ctx, tid); err != nil {
+		return err
+	}
+
+	mount := normalizeKVMount(kvMount)
+	apiPath := fmt.Sprintf("/v1/%s/data/%s", url.PathEscape(mount), escapeKVPathSegments(canonicalPath))
+	payload := map[string]any{"data": data}
+	status, err := p.doJSON(ctx, http.MethodPost, apiPath, payload, nil)
+	if err == nil {
+		return nil
+	}
+	// Best-effort dev mount initialization when running against an unconfigured OpenBao dev server
+	if status == http.StatusNotFound || (status == http.StatusBadRequest && strings.Contains(strings.ToLower(err.Error()), "no handler for route")) {
+		_, mountErr := p.doJSON(ctx, http.MethodPost, "/v1/sys/mounts/"+url.PathEscape(mount), map[string]any{
+			"type":    "kv",
+			"options": map[string]string{"version": "2"},
+		}, nil)
+		if mountErr != nil && !strings.Contains(mountErr.Error(), "path is already in use") {
+			return err
+		}
+		_, err = p.doJSON(ctx, http.MethodPost, apiPath, payload, nil)
+	}
+	return err
 }

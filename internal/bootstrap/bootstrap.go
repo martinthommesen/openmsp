@@ -625,7 +625,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	// Seed Connectors
 	connectors := []*v1.ConnectorBinding{
 		{Id: id.DemoConnectorFjordBankPromID, TenantId: tFjord, ConnectorType: "observability.prometheus-alertmanager", Name: "Prometheus & Alertmanager (prod-payments)", MaxSourcePrio: 80, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://prom-prod-payments", InboundHmacRef: "openbao://tenants/" + tFjord + "/hmac-prom", ConfigPayloadJson: `{"url":"https://prom.internal.fjordbank.no"}`, Enabled: true, Version: 1},
-		{Id: id.DemoConnectorFjordBankArgoID, TenantId: tFjord, ConnectorType: "gitops.argocd", Name: "ArgoCD Production Mesh", MaxSourcePrio: 95, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://argocd-prod-mesh", ConfigPayloadJson: `{"server":"argocd.internal.fjordbank.no","grpc_web":true}`, Enabled: true, Version: 1},
+		{Id: id.DemoConnectorFjordBankArgoID, TenantId: tFjord, ConnectorType: "gitops.argocd", Name: "ArgoCD Production Mesh", MaxSourcePrio: 95, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://argocd-prod-mesh", ConfigPayloadJson: `{"url":"https://argocd.internal.fjordbank.no","server":"https://argocd.internal.fjordbank.no","grpc_web":true}`, Enabled: true, Version: 1},
 		{Id: id.DemoConnectorBergenEdgeArgoID, TenantId: tBergen, ConnectorType: "observability.cloudevents", Name: "CloudEvents v1.0 SCADA Gateway", MaxSourcePrio: 80, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-bergen-hydro1", SecretRefUri: "edge-secret://scada-cloudevents", ConfigPayloadJson: `{"specversion":"1.0"}`, Enabled: true, Version: 1},
 	}
 	for _, cb := range connectors {
@@ -728,16 +728,17 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		return Result{}, err
 	}
 
-	// Seed SpiceDB Relationships (Notice Nordic Defense has NO `provider_global_access_enabled`!)
+	// Seed SpiceDB Relationships (Notice Nordic Defense has NO `provider_global_access_enabled` and NO `active_agent`!)
 	defenseAdminID := id.DeterministicV5("actor:defense-ciso")
 	cfsPaymentsObj := authz.SafeObjectID("cfs:"+tFjord, "sid:cfs:fjordbank:instant-payments")
-	zed, err := spice.UpsertRelationships(ctx, []authz.Relationship{
+	seedRels := []authz.Relationship{
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "global_triage_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "compliance_auditor", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAuditorID},
 
 		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
 
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
@@ -756,7 +757,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
 
-		// Nordic Defense: Customer Lockbox / JIT-only (NO provider_global_access_enabled!)
+		// Nordic Defense: Customer Lockbox / JIT-only (NO provider_global_access_enabled, NO active_agent!)
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
@@ -771,7 +772,26 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemBergen3009ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: adminID},
 		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemNordicSec881ID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tDefense},
 		{ResourceType: authz.TypeWorkItem, ResourceID: id.DemoWorkItemNordicSec881ID, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: adminID},
-	})
+	}
+	for _, cb := range connectors {
+		seedRels = append(seedRels, authz.Relationship{
+			ResourceType: authz.TypeConnectorBinding,
+			ResourceID:   cb.Id,
+			Relation:     "tenant",
+			SubjectType:  authz.TypeTenantOrg,
+			SubjectID:    cb.TenantId,
+		})
+		if cb.Enabled {
+			seedRels = append(seedRels, authz.Relationship{
+				ResourceType: authz.TypeConnectorBinding,
+				ResourceID:   cb.Id,
+				Relation:     "authorized_agent",
+				SubjectType:  authz.TypeAgentPrincipal,
+				SubjectID:    id.DemoActorAgentID,
+			})
+		}
+	}
+	zed, err := spice.UpsertRelationships(ctx, seedRels)
 	if err != nil {
 		return Result{}, err
 	}

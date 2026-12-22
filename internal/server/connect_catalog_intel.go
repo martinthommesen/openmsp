@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/authz"
@@ -20,8 +21,10 @@ import (
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/policy"
+	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -47,7 +50,7 @@ func (s *ControlPlaneServer) validateBlueprintCEL(rules *v1.BlueprintCelRules) e
 }
 
 func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Request[v1.ApplyBlueprintRequest]) (*connect.Response[v1.ApplyBlueprintResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +159,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 }
 
 func (s *ControlPlaneServer) GetBlueprint(ctx context.Context, req *connect.Request[v1.GetBlueprintRequest]) (*connect.Response[v1.GetBlueprintResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +199,7 @@ func (s *ControlPlaneServer) GetBlueprint(ctx context.Context, req *connect.Requ
 }
 
 func (s *ControlPlaneServer) ListBlueprints(ctx context.Context, req *connect.Request[v1.ListBlueprintsRequest]) (*connect.Response[v1.ListBlueprintsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +278,7 @@ func (s *ControlPlaneServer) findBaseBlueprintLocked(tenantID, bpKey string, maj
 }
 
 func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.ApplyTenantBlueprintOverrideRequest]) (*connect.Response[v1.ApplyTenantBlueprintOverrideResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +366,7 @@ func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, r
 }
 
 func (s *ControlPlaneServer) GetTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.GetTenantBlueprintOverrideRequest]) (*connect.Response[v1.GetTenantBlueprintOverrideResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +400,7 @@ func (s *ControlPlaneServer) GetTenantBlueprintOverride(ctx context.Context, req
 }
 
 func (s *ControlPlaneServer) ListTenantBlueprintOverrides(ctx context.Context, req *connect.Request[v1.ListTenantBlueprintOverridesRequest]) (*connect.Response[v1.ListTenantBlueprintOverridesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +432,7 @@ func (s *ControlPlaneServer) ListTenantBlueprintOverrides(ctx context.Context, r
 }
 
 func (s *ControlPlaneServer) DeleteTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.DeleteTenantBlueprintOverrideRequest]) (*connect.Response[v1.DeleteTenantBlueprintOverrideResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +462,7 @@ func (s *ControlPlaneServer) DeleteTenantBlueprintOverride(ctx context.Context, 
 }
 
 func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *connect.Request[v1.ResolveEffectiveCatalogRequest]) (*connect.Response[v1.ResolveEffectiveCatalogResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -534,13 +537,16 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 }
 
 func (s *ControlPlaneServer) UpsertBusinessCalendar(ctx context.Context, req *connect.Request[v1.UpsertBusinessCalendarRequest]) (*connect.Response[v1.UpsertBusinessCalendarResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
+	}
+	if vErr := ValidateBusinessCalendarSpec(req.Msg.IanaTimezone, req.Msg.WeeklyWindowsJson, req.Msg.HolidayIsoDates); vErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 	}
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
@@ -579,7 +585,7 @@ func (s *ControlPlaneServer) UpsertBusinessCalendar(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) ListBusinessCalendars(ctx context.Context, req *connect.Request[v1.ListBusinessCalendarsRequest]) (*connect.Response[v1.ListBusinessCalendarsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +611,7 @@ func (s *ControlPlaneServer) ListBusinessCalendars(ctx context.Context, req *con
 }
 
 func (s *ControlPlaneServer) DeleteBusinessCalendar(ctx context.Context, req *connect.Request[v1.DeleteBusinessCalendarRequest]) (*connect.Response[v1.DeleteBusinessCalendarResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -641,7 +647,7 @@ func (s *ControlPlaneServer) DeleteBusinessCalendar(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) UpsertSlaPolicy(ctx context.Context, req *connect.Request[v1.UpsertSlaPolicyRequest]) (*connect.Response[v1.UpsertSlaPolicyResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -684,7 +690,7 @@ func (s *ControlPlaneServer) UpsertSlaPolicy(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) GetSlaPolicy(ctx context.Context, req *connect.Request[v1.GetSlaPolicyRequest]) (*connect.Response[v1.GetSlaPolicyResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +725,7 @@ func (s *ControlPlaneServer) GetSlaPolicy(ctx context.Context, req *connect.Requ
 }
 
 func (s *ControlPlaneServer) ListSlaPolicies(ctx context.Context, req *connect.Request[v1.ListSlaPoliciesRequest]) (*connect.Response[v1.ListSlaPoliciesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -745,7 +751,7 @@ func (s *ControlPlaneServer) ListSlaPolicies(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) DeleteSlaPolicy(ctx context.Context, req *connect.Request[v1.DeleteSlaPolicyRequest]) (*connect.Response[v1.DeleteSlaPolicyResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -781,7 +787,7 @@ func (s *ControlPlaneServer) DeleteSlaPolicy(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) UpsertMaintenanceWindow(ctx context.Context, req *connect.Request[v1.UpsertMaintenanceWindowRequest]) (*connect.Response[v1.UpsertMaintenanceWindowResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -839,7 +845,7 @@ func (s *ControlPlaneServer) UpsertMaintenanceWindow(ctx context.Context, req *c
 }
 
 func (s *ControlPlaneServer) ListMaintenanceWindows(ctx context.Context, req *connect.Request[v1.ListMaintenanceWindowsRequest]) (*connect.Response[v1.ListMaintenanceWindowsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -865,7 +871,7 @@ func (s *ControlPlaneServer) ListMaintenanceWindows(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) DeleteMaintenanceWindow(ctx context.Context, req *connect.Request[v1.DeleteMaintenanceWindowRequest]) (*connect.Response[v1.DeleteMaintenanceWindowResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +907,7 @@ func (s *ControlPlaneServer) DeleteMaintenanceWindow(ctx context.Context, req *c
 }
 
 func (s *ControlPlaneServer) UpsertKnowledgeEntry(ctx context.Context, req *connect.Request[v1.UpsertKnowledgeEntryRequest]) (*connect.Response[v1.UpsertKnowledgeEntryResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -928,25 +934,38 @@ func (s *ControlPlaneServer) UpsertKnowledgeEntry(ctx context.Context, req *conn
 		if req.Msg.KnowledgeEntryId != nil && *req.Msg.KnowledgeEntryId != "" {
 			targetID := *req.Msg.KnowledgeEntryId
 			if existing, gErr := s.State.PGStore.GetKnowledgeEntry(ctx, sess, targetID); gErr == nil && existing != nil {
-				if existing.TenantId != tenantID {
+				if existing.TenantId != tenantID || !CanViewVisibility(caller, existing.Visibility) {
 					return nil, connect.NewError(connect.CodeNotFound, errors.New("knowledge entry not found"))
+				}
+				if !CanWriteVisibility(caller, existing.Visibility) {
+					return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller cannot overwrite knowledge entry at its existing visibility tier"))
 				}
 				ver = existing.Version + 1
 			}
 			keID = targetID
 		}
-		stored, uErr := s.State.PGStore.UpsertKnowledgeEntry(ctx, sess, &v1.KnowledgeEntry{
+		tokenizedTitle := s.State.TokenizeTextContext(ctx, sess, tenantID, req.Msg.Title)
+		tokenizedBody := s.State.TokenizeTextContext(ctx, sess, tenantID, req.Msg.BodyMarkdown)
+		var vecLit string
+		refSubjects := rag.ExtractReferencedSubjects(tokenizedTitle + "\n" + tokenizedBody)
+		if s.State.Embedder != nil {
+			if vec, refs, embErr := s.State.Embedder.EmbedSanitized(ctx, tokenizedTitle, tokenizedBody); embErr == nil && len(vec) == rag.EmbeddingDimensions {
+				refSubjects = refs
+				vecLit, _ = rag.FormatPgVectorLiteral(vec)
+			}
+		}
+		stored, uErr := s.State.PGStore.UpsertKnowledgeEntryWithEmbedding(ctx, sess, &v1.KnowledgeEntry{
 			Id:                    keID,
 			ProviderId:            provID,
 			TenantId:              tenantID,
 			EntryKind:             req.Msg.EntryKind,
 			Visibility:            vis,
-			Title:                 req.Msg.Title,
-			BodyTokenizedMarkdown: s.State.TokenizeTextContext(ctx, sess, tenantID, req.Msg.BodyMarkdown),
+			Title:                 tokenizedTitle,
+			BodyTokenizedMarkdown: tokenizedBody,
 			SourceWorkItemId:      req.Msg.SourceWorkItemId,
 			RelatedCfsUris:        append([]string(nil), req.Msg.RelatedCfsUris...),
 			Version:               ver,
-		})
+		}, vecLit, refSubjects)
 		if uErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, uErr)
 		}
@@ -964,33 +983,44 @@ func (s *ControlPlaneServer) UpsertKnowledgeEntry(ctx context.Context, req *conn
 	if req.Msg.KnowledgeEntryId != nil && *req.Msg.KnowledgeEntryId != "" {
 		targetID := *req.Msg.KnowledgeEntryId
 		if existing, exists := s.State.knowledge[targetID]; exists {
-			if existing.TenantId != tenantID {
+			if existing.TenantId != tenantID || !CanViewVisibility(caller, existing.Visibility) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("knowledge entry not found"))
+			}
+			if !CanWriteVisibility(caller, existing.Visibility) {
+				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller cannot overwrite knowledge entry at its existing visibility tier"))
 			}
 			ver = existing.Version + 1
 		}
 		keID = targetID
 	}
+	tokenizedTitle := s.State.tokenizeTextLocked(tenantID, req.Msg.Title)
+	tokenizedBody := s.State.tokenizeTextLocked(tenantID, req.Msg.BodyMarkdown)
 	ke := &v1.KnowledgeEntry{
 		Id:                    keID,
 		ProviderId:            provID,
 		TenantId:              tenantID,
-		EntryKind:             req.Msg.EntryKind,
+		EntryKind:             postgres.NormalizeKnowledgeEntryKind(req.Msg.EntryKind),
 		Visibility:            vis,
-		Title:                 req.Msg.Title,
-		BodyTokenizedMarkdown: s.State.tokenizeTextLocked(tenantID, req.Msg.BodyMarkdown),
+		Title:                 tokenizedTitle,
+		BodyTokenizedMarkdown: tokenizedBody,
 		SourceWorkItemId:      req.Msg.SourceWorkItemId,
 		RelatedCfsUris:        append([]string(nil), req.Msg.RelatedCfsUris...),
 		Version:               ver,
 		UpdatedAt:             timestamppb.Now(),
 	}
 	s.State.knowledge[keID] = ke
+	delete(s.State.knowledgeEmbeddings, keID)
+	if s.State.Embedder != nil {
+		if vec, _, embErr := s.State.Embedder.EmbedSanitized(ctx, ke.Title, ke.BodyTokenizedMarkdown); embErr == nil && len(vec) == rag.EmbeddingDimensions {
+			s.State.knowledgeEmbeddings[keID] = vec
+		}
+	}
 	seal := s.State.appendAuditLocked(tenantID, caller, "knowledge.upserted", "openmsp://kb/"+ke.Id, map[string]any{"title": ke.Title, "version": ver})
 	return connect.NewResponse(&v1.UpsertKnowledgeEntryResponse{Entry: proto.Clone(ke).(*v1.KnowledgeEntry), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) GetKnowledgeEntry(ctx context.Context, req *connect.Request[v1.GetKnowledgeEntryRequest]) (*connect.Response[v1.GetKnowledgeEntryResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1020,7 +1050,7 @@ func (s *ControlPlaneServer) GetKnowledgeEntry(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) PromoteKnowledgeEntry(ctx context.Context, req *connect.Request[v1.PromoteKnowledgeEntryRequest]) (*connect.Response[v1.PromoteKnowledgeEntryResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1051,16 +1081,27 @@ func (s *ControlPlaneServer) PromoteKnowledgeEntry(ctx context.Context, req *con
 		writeSess.ScopeMode = "platform_admin"
 		writeSess.WriteTenantID = auditTenant
 		writeSess.AuthorizedTenantIDs = append(writeSess.AuthorizedTenantIDs, auditTenant)
-		shared, uErr := s.State.PGStore.UpsertKnowledgeEntry(ctx, writeSess, &v1.KnowledgeEntry{
+
+		// Strip any residual tenant subject/PII tokens before promoting into provider-wide `tenant_id IS NULL` knowledge (`M3H-Q5`).
+		cleanTitle := ScrubAllPIITokensForSharedPromotion(s.State.TokenizeTextContext(ctx, writeSess, auditTenant, src.Title))
+		cleanBody := ScrubAllPIITokensForSharedPromotion(s.State.TokenizeTextContext(ctx, writeSess, auditTenant, req.Msg.SanitizedBodyMarkdown))
+
+		var vecLit string
+		if s.State.Embedder != nil {
+			if vec, _, embErr := s.State.Embedder.EmbedSanitized(ctx, cleanTitle, cleanBody); embErr == nil && len(vec) == rag.EmbeddingDimensions {
+				vecLit, _ = rag.FormatPgVectorLiteral(vec)
+			}
+		}
+		shared, uErr := s.State.PGStore.UpsertKnowledgeEntryWithEmbedding(ctx, writeSess, &v1.KnowledgeEntry{
 			Id:                    id.NewV7(),
 			ProviderId:            provID,
 			TenantId:              "",
 			EntryKind:             "provider_shared_runbook",
 			Visibility:            v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
-			Title:                 src.Title,
-			BodyTokenizedMarkdown: req.Msg.SanitizedBodyMarkdown,
+			Title:                 cleanTitle,
+			BodyTokenizedMarkdown: cleanBody,
 			Version:               1,
-		})
+		}, vecLit, []string{})
 		if uErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, uErr)
 		}
@@ -1082,29 +1123,36 @@ func (s *ControlPlaneServer) PromoteKnowledgeEntry(ctx context.Context, req *con
 			return nil, err
 		}
 	}
+	auditTenant := src.TenantId
+	if auditTenant == "" {
+		auditTenant = rootInfraID
+	}
+	cleanTitle := ScrubAllPIITokensForSharedPromotion(s.State.tokenizeTextLocked(auditTenant, src.Title))
+	cleanBody := ScrubAllPIITokensForSharedPromotion(s.State.tokenizeTextLocked(auditTenant, req.Msg.SanitizedBodyMarkdown))
 	newID := s.State.nextID("kb-shared")
 	shared := &v1.KnowledgeEntry{
 		Id:                    newID,
 		ProviderId:            provID,
 		TenantId:              "",
-		EntryKind:             "PROVIDER_SHARED_RUNBOOK",
+		EntryKind:             "provider_shared_runbook",
 		Visibility:            v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
-		Title:                 src.Title,
-		BodyTokenizedMarkdown: req.Msg.SanitizedBodyMarkdown,
+		Title:                 cleanTitle,
+		BodyTokenizedMarkdown: cleanBody,
 		Version:               1,
 		UpdatedAt:             timestamppb.Now(),
 	}
 	s.State.knowledge[newID] = shared
-	auditTenant := src.TenantId
-	if auditTenant == "" {
-		auditTenant = rootInfraID
+	if s.State.Embedder != nil {
+		if vec, _, embErr := s.State.Embedder.EmbedSanitized(ctx, shared.Title, shared.BodyTokenizedMarkdown); embErr == nil && len(vec) == rag.EmbeddingDimensions {
+			s.State.knowledgeEmbeddings[newID] = vec
+		}
 	}
 	seal := s.State.appendAuditLocked(auditTenant, caller, "knowledge.promoted", "openmsp://kb/"+newID, map[string]any{"from_id": src.Id})
 	return connect.NewResponse(&v1.PromoteKnowledgeEntryResponse{ProviderEntry: proto.Clone(shared).(*v1.KnowledgeEntry), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) DeleteKnowledgeEntry(ctx context.Context, req *connect.Request[v1.DeleteKnowledgeEntryRequest]) (*connect.Response[v1.DeleteKnowledgeEntryResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1118,14 +1166,17 @@ func (s *ControlPlaneServer) DeleteKnowledgeEntry(ctx context.Context, req *conn
 			return nil, sErr
 		}
 		ke, gErr := s.State.PGStore.GetKnowledgeEntry(ctx, sess, req.Msg.KnowledgeEntryId)
-		if gErr != nil || ke == nil || ke.TenantId != tenantID {
+		if gErr != nil || ke == nil || ke.TenantId != tenantID || !CanViewVisibility(caller, ke.Visibility) {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("knowledge entry not found"))
+		}
+		if !CanWriteVisibility(caller, ke.Visibility) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller cannot delete knowledge entry at its visibility tier"))
 		}
 		delSess := sess
 		if caller.Role == "client_admin" {
 			delSess.ScopeMode = "triage_operator"
 		}
-		if dErr := s.State.PGStore.DeleteKnowledgeEntry(ctx, delSess, req.Msg.KnowledgeEntryId); dErr != nil {
+		if dErr := s.State.PGStore.DeleteKnowledgeEntry(ctx, delSess, tenantID, req.Msg.KnowledgeEntryId); dErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, dErr)
 		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "knowledge.deleted", "openmsp://kb/"+req.Msg.KnowledgeEntryId, map[string]any{"id": req.Msg.KnowledgeEntryId})
@@ -1137,16 +1188,20 @@ func (s *ControlPlaneServer) DeleteKnowledgeEntry(ctx context.Context, req *conn
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
 	ke, ok := s.State.knowledge[req.Msg.KnowledgeEntryId]
-	if !ok || ke.TenantId != tenantID {
+	if !ok || ke.TenantId != tenantID || !CanViewVisibility(caller, ke.Visibility) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("knowledge entry not found"))
 	}
+	if !CanWriteVisibility(caller, ke.Visibility) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller cannot delete knowledge entry at its visibility tier"))
+	}
 	delete(s.State.knowledge, req.Msg.KnowledgeEntryId)
+	delete(s.State.knowledgeEmbeddings, req.Msg.KnowledgeEntryId)
 	seal := s.State.appendAuditLocked(tenantID, caller, "knowledge.deleted", "openmsp://kb/"+req.Msg.KnowledgeEntryId, map[string]any{"id": req.Msg.KnowledgeEntryId})
 	return connect.NewResponse(&v1.DeleteKnowledgeEntryResponse{AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) SearchKnowledgeEntries(ctx context.Context, req *connect.Request[v1.SearchKnowledgeEntriesRequest]) (*connect.Response[v1.SearchKnowledgeEntriesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1155,54 +1210,59 @@ func (s *ControlPlaneServer) SearchKnowledgeEntries(ctx context.Context, req *co
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadPortal, false, minZed); err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(strings.TrimSpace(req.Msg.QueryText))
+	rawQuery := strings.TrimSpace(req.Msg.QueryText)
+	limit := int(req.Msg.TopK)
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
 
-	var entries []*v1.KnowledgeEntry
+	var queryVec []float32
+	var queryVecLit string
+	if rawQuery != "" && s.State.Embedder != nil {
+		if vec, embErr := s.State.Embedder.EmbedQuery(ctx, rawQuery); embErr == nil && len(vec) == rag.EmbeddingDimensions {
+			queryVec = vec
+			queryVecLit, _ = rag.FormatPgVectorLiteral(vec)
+		}
+	}
+
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
 		if sErr != nil {
 			return nil, sErr
 		}
-		var lErr error
-		entries, lErr = s.State.PGStore.ListKnowledgeEntries(ctx, sess, tenantID)
+		results, lErr := s.State.PGStore.SearchKnowledgeEntriesHybridRRF(ctx, sess, tenantID, rawQuery, queryVecLit, AllowedSQLVisibilities(caller), limit)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-	} else {
-		s.State.mu.RLock()
-		for _, ke := range s.State.knowledge {
-			entries = append(entries, proto.Clone(ke).(*v1.KnowledgeEntry))
+		var filtered []*v1.KnowledgeEntrySummary
+		for _, r := range results {
+			if CanViewVisibility(caller, r.Visibility) {
+				filtered = append(filtered, r)
+			}
 		}
-		s.State.mu.RUnlock()
+		return connect.NewResponse(&v1.SearchKnowledgeEntriesResponse{Results: filtered}), nil
 	}
 
-	var out []*v1.KnowledgeEntrySummary
-	for _, ke := range entries {
-		if ke.TenantId != "" && ke.TenantId != tenantID {
-			continue
-		}
-		if !CanViewVisibility(caller, ke.Visibility) {
-			continue
-		}
-		score := 0.82
-		if q != "" && strings.Contains(strings.ToLower(ke.Title+" "+ke.BodyTokenizedMarkdown), q) {
-			score = 0.96
-		}
-		out = append(out, &v1.KnowledgeEntrySummary{
-			Id:              ke.Id,
-			EntryKind:       ke.EntryKind,
-			Visibility:      ke.Visibility,
-			Title:           ke.Title,
-			SnippetMd:       ke.BodyTokenizedMarkdown,
-			SimilarityScore: score,
-		})
+	s.State.mu.RLock()
+	entries := make([]*v1.KnowledgeEntry, 0, len(s.State.knowledge))
+	embCopy := make(map[string][]float32, len(s.State.knowledgeEmbeddings))
+	for _, ke := range s.State.knowledge {
+		entries = append(entries, proto.Clone(ke).(*v1.KnowledgeEntry))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
-	return connect.NewResponse(&v1.SearchKnowledgeEntriesResponse{Results: out}), nil
+	for k, v := range s.State.knowledgeEmbeddings {
+		embCopy[k] = v
+	}
+	s.State.mu.RUnlock()
+
+	ranked := rankMemoryKnowledgeEntriesHybridRRF(entries, embCopy, caller, tenantID, rawQuery, queryVec)
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	return connect.NewResponse(&v1.SearchKnowledgeEntriesResponse{Results: ranked}), nil
 }
 
 func (s *ControlPlaneServer) RouteConversationalIntent(ctx context.Context, req *connect.Request[v1.RouteConversationalIntentRequest]) (*connect.Response[v1.RouteConversationalIntentResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1332,7 +1392,7 @@ func extractServerSideToolTargets(defaultTenantID, inputJSON string) []struct{ T
 }
 
 func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *connect.Request[v1.CreateAgentExecutionRequest]) (*connect.Response[v1.CreateAgentExecutionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1409,7 +1469,7 @@ func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *conn
 }
 
 func (s *ControlPlaneServer) GetAgentExecution(ctx context.Context, req *connect.Request[v1.GetAgentExecutionRequest]) (*connect.Response[v1.GetAgentExecutionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1439,7 +1499,7 @@ func (s *ControlPlaneServer) GetAgentExecution(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) ListAgentExecutions(ctx context.Context, req *connect.Request[v1.ListAgentExecutionsRequest]) (*connect.Response[v1.ListAgentExecutionsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1472,7 +1532,7 @@ func (s *ControlPlaneServer) ListAgentExecutions(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *connect.Request[v1.CancelAgentExecutionRequest]) (*connect.Response[v1.CancelAgentExecutionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1481,19 +1541,26 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 		return nil, err
 	}
 	if s.State.PGStore != nil {
-		if !caller.IsMSP() && caller.Role != "agent_worker" {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may cancel active agent executions"))
+		if !caller.IsMSP() && !caller.IsWorker() {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or machine workers may cancel active agent executions"))
 		}
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 		if sErr != nil {
 			return nil, sErr
 		}
 		auditIn := s.State.BuildAuditInput(tenantID, caller, "agent.execution_cancelled", "openmsp://agent_exec/"+req.Msg.AgentExecutionId, map[string]any{"reason": req.Msg.Reason})
-		ex, sealed, uErr := s.State.PGStore.UpdateAgentExecutionStatus(ctx, sess, tenantID, req.Msg.AgentExecutionId, "CANCELLED_BY_OPERATOR", true, nil, &auditIn)
+		ex, sealed, uErr := s.State.PGStore.CancelAgentExecutionAtomic(ctx, sess, tenantID, req.Msg.AgentExecutionId, &auditIn)
 		if uErr != nil {
 			return nil, connect.NewError(connect.CodeNotFound, uErr)
 		}
-		_ = s.State.PGStore.CancelEdgeTasksForAgentExecution(ctx, sess, tenantID, ex.Id)
+		if strings.TrimSpace(ex.TemporalWorkflowId) != "" && s.State.Temporal != nil {
+			_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+				DispatchKind: "cancel_workflow",
+				TenantID:     tenantID,
+				WorkflowID:   ex.TemporalWorkflowId,
+				RunID:        "",
+			})
+		}
 		var seal *v1.AuditSeal
 		if sealed != nil {
 			seal = auditEntryToProto(*sealed)
@@ -1501,9 +1568,9 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 		return connect.NewResponse(&v1.CancelAgentExecutionResponse{Execution: ex, AuditSeal: seal}), nil
 	}
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	ex, ok := s.State.agentExecs[req.Msg.AgentExecutionId]
 	if !ok || ex.TenantId != tenantID {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 	}
 	ex.Status = "CANCELLED_BY_OPERATOR"
@@ -1513,8 +1580,24 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 			et.Cancelled = true
 		}
 	}
+	for _, apr := range s.State.approvals {
+		if apr.TenantId == tenantID && apr.AgentExecutionId == ex.Id && apr.Status == "PENDING" {
+			apr.Status = "EXPIRED"
+			apr.ResolvedAt = ex.CompletedAt
+		}
+	}
+	clonedEx := proto.Clone(ex).(*v1.AgentExecution)
 	seal := s.State.appendAuditLocked(tenantID, caller, "agent.execution_cancelled", "openmsp://agent_exec/"+ex.Id, map[string]any{"reason": req.Msg.Reason})
-	return connect.NewResponse(&v1.CancelAgentExecutionResponse{Execution: proto.Clone(ex).(*v1.AgentExecution), AuditSeal: seal}), nil
+	s.State.mu.Unlock()
+	if strings.TrimSpace(clonedEx.TemporalWorkflowId) != "" && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+			DispatchKind: "cancel_workflow",
+			TenantID:     tenantID,
+			WorkflowID:   clonedEx.TemporalWorkflowId,
+			RunID:        "",
+		})
+	}
+	return connect.NewResponse(&v1.CancelAgentExecutionResponse{Execution: clonedEx, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) buildOPAEvaluationInput(
@@ -1697,7 +1780,7 @@ func (s *ControlPlaneServer) isChangeFreezeActivePostgres(ctx context.Context, s
 }
 
 func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *connect.Request[v1.EvaluateAgentActionRequest]) (*connect.Response[v1.EvaluateAgentActionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -1802,7 +1885,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 				AgentExecutionID:    req.Msg.AgentExecutionId,
 				MCPToolName:         req.Msg.McpToolName,
 				ApprovedInputSHA256: payloadJCSHash,
-				ExpiresAtUnix:       now.Add(5 * time.Minute).Unix(),
+				ExpiresAtUnix:       now.Add(10 * time.Minute).Unix(),
 			})
 			if mErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, mErr)
@@ -1844,7 +1927,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			}
 			_, _, _ = s.State.PGStore.UpdateAgentExecutionStatus(ctx, sess, tenantID, req.Msg.AgentExecutionId, "AWAITING_HUMAN_QUORUM", false, nil, nil)
 			resp.ApprovalRequestId = aprID
-			resp.TemporalApprovalSignalName = "openmsp.approval." + aprID
+			resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
 			resp.AuditSeal = &v1.AuditSeal{
 				TenantId:         tenantID,
 				ActorPseudonymId: caller.SubjectID,
@@ -1942,7 +2025,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			AgentExecutionID:    req.Msg.AgentExecutionId,
 			MCPToolName:         req.Msg.McpToolName,
 			ApprovedInputSHA256: payloadJCSHash,
-			ExpiresAtUnix:       now.Add(5 * time.Minute).Unix(),
+			ExpiresAtUnix:       now.Add(10 * time.Minute).Unix(),
 		})
 		if mErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, mErr)
@@ -1978,7 +2061,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			ex.Status = "AWAITING_HUMAN_QUORUM"
 		}
 		resp.ApprovalRequestId = aprID
-		resp.TemporalApprovalSignalName = "openmsp.approval." + aprID
+		resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
 		s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, apr)
 
 	default:
@@ -1997,10 +2080,11 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 	return connect.NewResponse(resp), nil
 }
 
-// ConsumeActionCapability atomically verifies and consumes a single-use JTI Action
-// Capability Token across all control-plane replicas (`consumed_capability_tokens`).
+// ConsumeActionCapability atomically verifies and consumes an execution-bound JTI Action
+// Capability Token across all control-plane replicas (`consumed_capability_tokens`), validating
+// `agent_execution_id` BEFORE burning the JTI and permitting same-execution Temporal retries (`M3H-Q9`).
 func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *connect.Request[v1.ConsumeActionCapabilityRequest]) (*connect.Response[v1.ConsumeActionCapabilityResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2012,23 +2096,47 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermAgentExecution, true); err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
+	idemKey := strings.TrimSpace(req.Header().Get("X-OpenMSP-Idempotency-Key"))
 
-	claims, cErr := s.State.ConsumeCapabilitySingleUseContext(ctx, tenantID, req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, time.Now().UTC())
-	if cErr != nil {
-		return nil, connect.NewError(connect.CodePermissionDenied, cErr)
+	// Validate signature, tool/JCS SHA-256, and `agent_execution_id` BEFORE touching JTI state (`C-08`).
+	preClaims, vErr := s.State.Capabilities.VerifySignatureAndExecutionClaims(
+		req.Msg.ActionCapabilityToken,
+		tenantID,
+		req.Msg.AgentExecutionId,
+		"",
+		req.Msg.McpToolName,
+		jcsSHA,
+		now,
+	)
+	if vErr != nil {
+		return nil, connect.NewError(connect.CodePermissionDenied, vErr)
 	}
-	if req.Msg.AgentExecutionId != "" && claims.AgentExecutionID != "" && claims.AgentExecutionID != req.Msg.AgentExecutionId {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("capability token agent_execution_id mismatch"))
+	if preClaims.AgentExecutionID != "" && strings.TrimSpace(req.Msg.AgentExecutionId) == "" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("agent_execution_id is required when consuming an execution-bound capability token"))
 	}
 
-	var seal *v1.AuditSeal
+	scopedIdemKey := ""
+	if idemKey != "" && strings.TrimSpace(req.Msg.AgentExecutionId) != "" {
+		scopedIdemKey = preClaims.JTI + "|" + strings.TrimSpace(req.Msg.AgentExecutionId) + "|" + idemKey
+	}
+
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
 		if sErr != nil {
 			return nil, sErr
 		}
-		var aErr error
-		seal, aErr = s.State.AppendAuditContext(ctx, sess, tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
+		if scopedIdemKey != "" {
+			var cached v1.ConsumeActionCapabilityResponse
+			if hit, _ := s.State.PGStore.LookupIdempotencyResponse(ctx, sess, tenantID, caller.SubjectID, "ConsumeActionCapability", scopedIdemKey, &cached); hit {
+				return connect.NewResponse(&cached), nil
+			}
+		}
+		claims, cErr := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
+		if cErr != nil {
+			return nil, connect.NewError(connect.CodePermissionDenied, cErr)
+		}
+		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
 			"jti":              claims.JTI,
 			"agent_exec_id":    claims.AgentExecutionID,
 			"input_jcs_sha256": jcsSHA,
@@ -2036,26 +2144,56 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
 		}
-	} else {
-		s.State.mu.Lock()
-		seal = s.State.appendAuditLocked(tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
-			"jti":              claims.JTI,
-			"agent_exec_id":    claims.AgentExecutionID,
-			"input_jcs_sha256": jcsSHA,
-		})
-		s.State.mu.Unlock()
+		resp := &v1.ConsumeActionCapabilityResponse{
+			Consumed:               true,
+			CapabilityTokenJti:     claims.JTI,
+			VerifiedInputJcsSha256: jcsSHA,
+			AuditSeal:              seal,
+		}
+		if scopedIdemKey != "" {
+			_ = s.State.PGStore.SaveIdempotencyResponse(ctx, sess, tenantID, caller.SubjectID, "ConsumeActionCapability", scopedIdemKey, claims.JTI, resp)
+		}
+		return connect.NewResponse(resp), nil
 	}
 
-	return connect.NewResponse(&v1.ConsumeActionCapabilityResponse{
+	if scopedIdemKey != "" {
+		s.State.mu.RLock()
+		if cachedResp := s.State.capConsumeByIdem[tenantID+"|"+scopedIdemKey]; cachedResp != nil {
+			cloned := proto.Clone(cachedResp).(*v1.ConsumeActionCapabilityResponse)
+			s.State.mu.RUnlock()
+			return connect.NewResponse(cloned), nil
+		}
+		s.State.mu.RUnlock()
+	}
+
+	claims, cErr := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
+	if cErr != nil {
+		return nil, connect.NewError(connect.CodePermissionDenied, cErr)
+	}
+	s.State.mu.Lock()
+	seal := s.State.appendAuditLocked(tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
+		"jti":              claims.JTI,
+		"agent_exec_id":    claims.AgentExecutionID,
+		"input_jcs_sha256": jcsSHA,
+	})
+	resp := &v1.ConsumeActionCapabilityResponse{
 		Consumed:               true,
 		CapabilityTokenJti:     claims.JTI,
 		VerifiedInputJcsSha256: jcsSHA,
 		AuditSeal:              seal,
-	}), nil
+	}
+	if scopedIdemKey != "" {
+		if s.State.capConsumeByIdem == nil {
+			s.State.capConsumeByIdem = make(map[string]*v1.ConsumeActionCapabilityResponse)
+		}
+		s.State.capConsumeByIdem[tenantID+"|"+scopedIdemKey] = proto.Clone(resp).(*v1.ConsumeActionCapabilityResponse)
+	}
+	s.State.mu.Unlock()
+	return connect.NewResponse(resp), nil
 }
 
 func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2146,7 +2284,7 @@ func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *conn
 }
 
 func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2378,7 +2516,7 @@ func evaluateQuorumCompletion(apr *v1.ApprovalRequestSummary) bool {
 }
 
 func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -2535,7 +2673,6 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 
 	var (
 		quorumSatisfied bool
-		mintedToken     string
 		mintedJTI       string
 		queuedEdgeID    string
 		pendingEdgeCall func() error
@@ -2573,21 +2710,27 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 					ExpiresAt:         nowTime.Add(time.Duration(dur) * time.Second),
 				}
 			} else {
+				cb := s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName)
+				cbID := ""
+				if cb != nil {
+					cbID = cb.Id
+				}
+				isEdge := cb != nil && cb.ExecutionPlane == "EDGE_MTLS" && cb.EdgeZone != ""
+
 				mintedJTI = id.NewV7()
 				tok, mErr := s.State.Capabilities.Mint(crypto.CapabilityClaims{
 					JTI:                 mintedJTI,
 					TenantID:            apr.TenantId,
 					AgentExecutionID:    apr.AgentExecutionId,
+					ConnectorBindingID:  cbID,
 					MCPToolName:         apr.McpToolName,
 					ApprovedInputSHA256: apr.CurrentPayloadJcsSha256,
-					ExpiresAtUnix:       nowTime.Add(5 * time.Minute).Unix(),
+					ExpiresAtUnix:       nowTime.Add(10 * time.Minute).Unix(),
 				})
 				if mErr != nil {
 					s.State.mu.Unlock()
 					return nil, connect.NewError(connect.CodeInternal, mErr)
 				}
-				cb := s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName)
-				isEdge := cb != nil && cb.ExecutionPlane == "EDGE_MTLS" && cb.EdgeZone != ""
 
 				if isEdge {
 					edgeRawID := s.State.nextID("edge-task")
@@ -2608,11 +2751,16 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 							ToolInputJson:         payloadCopy,
 							ActionCapabilityToken: tok,
 							SecretRefUri:          secretRefCopy,
-							ExpireExecutionAt:     timestamppb.New(nowTime.Add(5 * time.Minute)),
+							ExpireExecutionAt:     timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
 						})
 					}
 				} else {
-					mintedToken = tok
+					sealedCap, sErr := s.State.KMS.SealTenantEnvelope(ctx, apr.TenantId, []byte(tok), approvalCapabilityAAD(apr.TenantId, apr.Id))
+					if sErr != nil {
+						s.State.mu.Unlock()
+						return nil, connect.NewError(connect.CodeInternal, sErr)
+					}
+					s.State.sealedApprovalCaps[apr.TenantId+"|"+apr.Id] = sealedCap
 				}
 
 				if ex, hasEx := s.State.agentExecs[apr.AgentExecutionId]; hasEx {
@@ -2631,7 +2779,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 						s.State.agentTraces[ex.Id] = append(s.State.agentTraces[ex.Id], &v1.AgentTraceFrame{
 							StepIndex:           nextIdx,
 							Phase:               v1.TracePhase_TRACE_PHASE_OPA_GATE,
-							Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Minted single-use JTI `%s` for worker execution.", apr.Id, mintedJTI),
+							Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Sealed single-use JTI `%s` under Tenant KEK for worker redemption.", apr.Id, mintedJTI),
 							TokenizedDetailJson: apr.CurrentPayloadJson,
 							Timestamp:           now,
 						})
@@ -2662,20 +2810,44 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 		"quorum_satisfied": quorumSatisfied,
 		"jti":              mintedJTI,
 	})
+	aprSnapshot := proto.Clone(apr).(*v1.ApprovalRequestSummary)
 	resp := &v1.DecideApprovalRequestResponse{
-		Approval:              proto.Clone(apr).(*v1.ApprovalRequestSummary),
-		QuorumFullySatisfied:  quorumSatisfied,
-		Consistency:           s.State.nextConsistency(),
-		AuditSeal:             seal,
-		MintedCapabilityToken: mintedToken,
-		CapabilityTokenJti:    mintedJTI,
-		QueuedEdgeTaskId:      queuedEdgeID,
+		Approval:             aprSnapshot,
+		QuorumFullySatisfied: quorumSatisfied,
+		Consistency:          s.State.nextConsistency(),
+		AuditSeal:            seal,
+		CapabilityTokenJti:   mintedJTI,
+		QueuedEdgeTaskId:     queuedEdgeID,
 	}
 	s.State.mu.Unlock()
 
 	if pendingEdgeCall != nil {
 		if err := pendingEdgeCall(); err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	}
+	if (quorumSatisfied || !req.Msg.Approved) && aprSnapshot.SubjectKind != "JIT_BREAK_GLASS" && s.State.Temporal != nil {
+		wfID, _ := s.resolveExecutionWorkflowID(ctx, tenantID, aprSnapshot.AgentExecutionId, aprSnapshot.WorkItemId)
+		if wfID != "" {
+			_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+				DispatchKind: "signal_approval",
+				TenantID:     tenantID,
+				WorkflowID:   wfID,
+				RunID:        "",
+				SignalName:   temporal.SignalApprovalDecided,
+				ApprovalSignal: &temporal.ApprovalDecisionSignalPayload{
+					TenantID:              tenantID,
+					ApprovalRequestID:     aprSnapshot.Id,
+					AgentExecutionID:      aprSnapshot.AgentExecutionId,
+					WorkItemID:            aprSnapshot.WorkItemId,
+					Approved:              quorumSatisfied && req.Msg.Approved,
+					ApprovedPayloadJSON:   aprSnapshot.CurrentPayloadJson,
+					ApprovedPayloadSHA256: aprSnapshot.CurrentPayloadJcsSha256,
+					CapabilityTokenJTI:    mintedJTI,
+					DispatchedEdgeTaskID:  queuedEdgeID,
+					DecisionReason:        req.Msg.DecisionReason,
+				},
+			})
 		}
 	}
 	return connect.NewResponse(resp), nil
@@ -2811,11 +2983,23 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		}
 	}
 
+	var cb *v1.ConnectorBinding
+	if apr.SubjectKind != "JIT_BREAK_GLASS" {
+		cb = s.findConnectorForToolPostgres(ctx, sysSess, tenantID, apr.McpToolName)
+	}
+	wfID, _ := s.resolveExecutionWorkflowID(ctx, tenantID, apr.AgentExecutionId, apr.WorkItemId)
+
+	var (
+		mintedJTI        string
+		queuedEdgeID     string
+		dispatchedSignal *temporal.WALDispatchEnvelope
+	)
+
 	auditIn := s.State.BuildAuditInput(tenantID, caller, "approval.decided", "openmsp://approval/"+apr.Id, map[string]any{
 		"approved":   msg.Approved,
 		"jcs_sha256": apr.CurrentPayloadJcsSha256,
 	})
-	updatedApr, quorumSatisfied, sealed, cErr := s.State.PGStore.CastApprovalDecisionWithQuorumCheck(
+	updatedApr, quorumSatisfied, sealed, cErr := s.State.PGStore.CastApprovalDecisionAtomic(
 		ctx,
 		decisionSess,
 		tenantID,
@@ -2835,6 +3019,157 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		},
 		true,
 		&auditIn,
+		func(tx pgx.Tx, resolvedApr *v1.ApprovalRequestSummary, newSQLStatus string) error {
+			if resolvedApr.SubjectKind == "JIT_BREAK_GLASS" {
+				return nil
+			}
+			if newSQLStatus == "rejected" {
+				if resolvedApr.AgentExecutionId != "" {
+					if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "REJECTED_BY_QUORUM", true, nil); uErr != nil {
+						return uErr
+					}
+				}
+			} else if newSQLStatus == "approved" {
+				cbID := ""
+				if cb != nil {
+					cbID = cb.Id
+				}
+				isEdge := cb != nil && cb.Enabled && cb.ExecutionPlane == "EDGE_MTLS" && cb.EdgeZone != ""
+				mintedJTI = id.NewV7()
+				expiresAt := nowTime.Add(10 * time.Minute)
+				tok, mErr := s.State.Capabilities.Mint(crypto.CapabilityClaims{
+					JTI:                 mintedJTI,
+					TenantID:            tenantID,
+					AgentExecutionID:    resolvedApr.AgentExecutionId,
+					ConnectorBindingID:  cbID,
+					MCPToolName:         resolvedApr.McpToolName,
+					ApprovedInputSHA256: resolvedApr.CurrentPayloadJcsSha256,
+					ExpiresAtUnix:       expiresAt.Unix(),
+				})
+				if mErr != nil {
+					return mErr
+				}
+				if isEdge {
+					consumed, jErr := postgres.ConsumeCapabilityJTIIdempotentTx(ctx, tx, tenantID, mintedJTI, resolvedApr.AgentExecutionId, expiresAt, true)
+					if jErr != nil {
+						return jErr
+					}
+					if !consumed {
+						return errors.New("capability JTI collision during atomic quorum commit")
+					}
+					candEdgeID := id.NewV7()
+					sealedEdgeTok, sErr := s.State.EdgeSealer.SealWithEpochAt(tenantID, cb.EdgeZone, []byte(candEdgeID), 0, nowTime)
+					if sErr != nil {
+						return sErr
+					}
+					mutClass := ClassifyRegisteredMCPTool(resolvedApr.McpToolName)
+					effEdgeID, eErr := postgres.EnqueueEdgeTaskTx(ctx, tx, tenantID, cb.EdgeZone, resolvedApr.AgentExecutionId, candEdgeID, mutClass, "quorum-"+resolvedApr.Id, &v1.EdgeTaskEnvelope{
+						IdempotencyKey:        "quorum-" + resolvedApr.Id,
+						AeadSealedTaskToken:   sealedEdgeTok,
+						ConnectorBindingId:    cb.Id,
+						McpToolName:           resolvedApr.McpToolName,
+						ToolInputJson:         resolvedApr.CurrentPayloadJson,
+						ActionCapabilityToken: tok,
+						SecretRefUri:          cb.SecretRefUri,
+						ExpireExecutionAt:     timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
+					})
+					if eErr != nil {
+						return eErr
+					}
+					queuedEdgeID = effEdgeID
+					if sErr := postgres.StoreApprovalSealedCapabilityTx(ctx, tx, tenantID, resolvedApr.Id, "", queuedEdgeID); sErr != nil {
+						return sErr
+					}
+					if resolvedApr.AgentExecutionId != "" {
+						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "DISPATCHED_TO_EDGE", false, []*v1.AgentTraceFrame{
+							{
+								Phase:               v1.TracePhase_TRACE_PHASE_ACT_MCP,
+								Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Minted single-use JTI `%s` and queued AEAD-sealed EdgeTask `%s` for zone `%s`.", resolvedApr.Id, mintedJTI, queuedEdgeID, cb.EdgeZone),
+								TokenizedDetailJson: resolvedApr.CurrentPayloadJson,
+								Timestamp:           timestamppb.New(nowTime),
+							},
+						}); uErr != nil {
+							return uErr
+						}
+					}
+				} else {
+					// Seal capability token under Tenant KEK (`AAD = approval:cap:v1|<tenant_id>|<approval_id>`) — ZERO bearer token on WAL/NATS!
+					sealedCap, sErr := s.State.KMS.SealTenantEnvelope(ctx, tenantID, []byte(tok), approvalCapabilityAAD(tenantID, resolvedApr.Id))
+					if sErr != nil {
+						return sErr
+					}
+					if sErr := postgres.StoreApprovalSealedCapabilityTx(ctx, tx, tenantID, resolvedApr.Id, sealedCap, ""); sErr != nil {
+						return sErr
+					}
+					if resolvedApr.AgentExecutionId != "" {
+						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "APPROVED_READY_FOR_WORKER", false, []*v1.AgentTraceFrame{
+							{
+								Phase:               v1.TracePhase_TRACE_PHASE_OPA_GATE,
+								Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Sealed single-use JTI `%s` under Tenant KEK for worker redemption.", resolvedApr.Id, mintedJTI),
+								TokenizedDetailJson: resolvedApr.CurrentPayloadJson,
+								Timestamp:           timestamppb.New(nowTime),
+							},
+						}); uErr != nil {
+							return uErr
+						}
+					}
+				}
+				if resolvedApr.WorkItemId != "" {
+					if tErr := postgres.AppendTimelineEntryTx(ctx, tx, &v1.TimelineEntry{
+						TenantId:          tenantID,
+						WorkItemId:        resolvedApr.WorkItemId,
+						EntryType:         "approval_event",
+						Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+						AuthorPseudonymId: caller.SubjectID,
+						AuthorKind:        caller.Role,
+						BodyTokenizedMd:   fmt.Sprintf("Four-eyes quorum satisfied for `%s` (JCS `%s`, JTI `%s`). Dispatched authorized remediation.", resolvedApr.McpToolName, resolvedApr.CurrentPayloadJcsSha256[:12], mintedJTI[:12]),
+					}); tErr != nil {
+						return tErr
+					}
+				}
+			}
+
+			if wfID != "" {
+				sigEnv := temporal.WALDispatchEnvelope{
+					DispatchKind: "signal_approval",
+					TenantID:     tenantID,
+					WorkflowID:   wfID,
+					RunID:        "",
+					SignalName:   temporal.SignalApprovalDecided,
+					ApprovalSignal: &temporal.ApprovalDecisionSignalPayload{
+						TenantID:              tenantID,
+						ApprovalRequestID:     resolvedApr.Id,
+						AgentExecutionID:      resolvedApr.AgentExecutionId,
+						WorkItemID:            resolvedApr.WorkItemId,
+						Approved:              newSQLStatus == "approved",
+						ApprovedPayloadJSON:   resolvedApr.CurrentPayloadJson,
+						ApprovedPayloadSHA256: resolvedApr.CurrentPayloadJcsSha256,
+						CapabilityTokenJTI:    mintedJTI,
+						DispatchedEdgeTaskID:  queuedEdgeID,
+						DecisionReason:        msg.DecisionReason,
+					},
+				}
+				rawSig, mErr := json.Marshal(sigEnv)
+				if mErr != nil {
+					return mErr
+				}
+				if _, wErr := postgres.EmitWALRelayEventTx(ctx, tx, postgres.WALEventInput{
+					TenantID:      tenantID,
+					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenantID),
+					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+					EntityType:    "temporal_dispatch",
+					EntityID:      wfID,
+					EntityVersion: 1,
+					Operation:     "signal_workflow",
+					PayloadJSON:   rawSig,
+					CEType:        "io.openmsp.v1.temporal.signal_workflow",
+				}); wErr != nil {
+					return wErr
+				}
+				dispatchedSignal = &sigEnv
+			}
+			return nil
+		},
 	)
 	if cErr != nil {
 		errText := strings.ToLower(cErr.Error())
@@ -2845,16 +3180,6 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("approver has already voted on this payload revision"))
 		}
 		return nil, connect.NewError(connect.CodeFailedPrecondition, cErr)
-	}
-
-	var (
-		mintedToken  string
-		mintedJTI    string
-		queuedEdgeID string
-	)
-
-	if !msg.Approved && updatedApr.AgentExecutionId != "" {
-		_, _, _ = s.State.PGStore.UpdateAgentExecutionStatus(ctx, sysSess, tenantID, updatedApr.AgentExecutionId, "REJECTED_BY_QUORUM", true, nil, nil)
 	}
 
 	if quorumSatisfied {
@@ -2893,69 +3218,11 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 				}
 				s.State.RecordZedToken(zed)
 			}
-		} else {
-			mintedJTI = id.NewV7()
-			tok, mErr := s.State.Capabilities.Mint(crypto.CapabilityClaims{
-				JTI:                 mintedJTI,
-				TenantID:            tenantID,
-				AgentExecutionID:    updatedApr.AgentExecutionId,
-				MCPToolName:         updatedApr.McpToolName,
-				ApprovedInputSHA256: updatedApr.CurrentPayloadJcsSha256,
-				ExpiresAtUnix:       nowTime.Add(5 * time.Minute).Unix(),
-			})
-			if mErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, mErr)
-			}
-			cb := s.findConnectorForToolPostgres(ctx, sysSess, tenantID, updatedApr.McpToolName)
-			isEdge := cb != nil && cb.ExecutionPlane == "EDGE_MTLS" && cb.EdgeZone != ""
-			if isEdge {
-				queuedEdgeID = id.NewV7()
-				if eErr := s.edgeDispatcher().EnqueueEdgeTaskContext(ctx, tenantID, cb.EdgeZone, updatedApr.AgentExecutionId, queuedEdgeID, &v1.EdgeTaskEnvelope{
-					IdempotencyKey:        "quorum-" + updatedApr.Id,
-					ConnectorBindingId:    cb.Id,
-					McpToolName:           updatedApr.McpToolName,
-					ToolInputJson:         updatedApr.CurrentPayloadJson,
-					ActionCapabilityToken: tok,
-					SecretRefUri:          cb.SecretRefUri,
-					ExpireExecutionAt:     timestamppb.New(nowTime.Add(5 * time.Minute)),
-				}); eErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, eErr)
-				}
-				if updatedApr.AgentExecutionId != "" {
-					_, _, _ = s.State.PGStore.UpdateAgentExecutionStatus(ctx, sysSess, tenantID, updatedApr.AgentExecutionId, "DISPATCHED_TO_EDGE", false, []*v1.AgentTraceFrame{
-						{
-							Phase:               v1.TracePhase_TRACE_PHASE_ACT_MCP,
-							Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Minted single-use JTI `%s` and queued AEAD-sealed EdgeTask `%s` for zone `%s`.", updatedApr.Id, mintedJTI, queuedEdgeID, cb.EdgeZone),
-							TokenizedDetailJson: updatedApr.CurrentPayloadJson,
-							Timestamp:           timestamppb.New(nowTime),
-						},
-					}, nil)
-				}
-			} else {
-				mintedToken = tok
-				if updatedApr.AgentExecutionId != "" {
-					_, _, _ = s.State.PGStore.UpdateAgentExecutionStatus(ctx, sysSess, tenantID, updatedApr.AgentExecutionId, "APPROVED_READY_FOR_WORKER", false, []*v1.AgentTraceFrame{
-						{
-							Phase:               v1.TracePhase_TRACE_PHASE_OPA_GATE,
-							Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Minted single-use JTI `%s` for worker execution.", updatedApr.Id, mintedJTI),
-							TokenizedDetailJson: updatedApr.CurrentPayloadJson,
-							Timestamp:           timestamppb.New(nowTime),
-						},
-					}, nil)
-				}
-			}
-			if updatedApr.WorkItemId != "" {
-				_, _, _ = s.State.PGStore.AppendTimelineEntry(ctx, sysSess, &v1.TimelineEntry{
-					TenantId:          tenantID,
-					WorkItemId:        updatedApr.WorkItemId,
-					EntryType:         "approval_event",
-					Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-					AuthorPseudonymId: caller.SubjectID,
-					AuthorKind:        caller.Role,
-					BodyTokenizedMd:   fmt.Sprintf("Four-eyes quorum satisfied for `%s` (JCS `%s`, JTI `%s`). Dispatched authorized remediation.", updatedApr.McpToolName, updatedApr.CurrentPayloadJcsSha256[:12], mintedJTI[:12]),
-				}, nil)
-			}
 		}
+	}
+
+	if dispatchedSignal != nil && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(ctx, *dispatchedSignal)
 	}
 
 	var seal *v1.AuditSeal
@@ -2963,18 +3230,17 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		seal = auditEntryToProto(*sealed)
 	}
 	return connect.NewResponse(&v1.DecideApprovalRequestResponse{
-		Approval:              updatedApr,
-		QuorumFullySatisfied:  quorumSatisfied,
-		Consistency:           s.State.nextConsistency(),
-		AuditSeal:             seal,
-		MintedCapabilityToken: mintedToken,
-		CapabilityTokenJti:    mintedJTI,
-		QueuedEdgeTaskId:      queuedEdgeID,
+		Approval:             updatedApr,
+		QuorumFullySatisfied: quorumSatisfied,
+		Consistency:          s.State.nextConsistency(),
+		AuditSeal:            seal,
+		CapabilityTokenJti:   mintedJTI,
+		QueuedEdgeTaskId:     queuedEdgeID,
 	}), nil
 }
 
 func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3044,7 +3310,7 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) StreamAgentTrace(ctx context.Context, req *connect.Request[v1.StreamAgentTraceRequest], stream *connect.ServerStream[v1.StreamAgentTraceResponse]) error {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return err
 	}
@@ -3093,8 +3359,8 @@ func (s *ControlPlaneServer) StreamAgentTrace(ctx context.Context, req *connect.
 // 6. SyncServiceHandler (RAM-only AES-256-GCM key + Pod-Shared JetStream Fan-Out)
 // =============================================================================
 
-func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(_ context.Context, req *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, req *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error) {
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3142,7 +3408,7 @@ func (s *ControlPlaneServer) resolveEphemeralTenantMap(ctx context.Context, curr
 }
 
 func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Request[v1.StreamDeltasRequest], stream *connect.ServerStream[v1.StreamDeltasResponse]) error {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return err
 	}
@@ -3495,8 +3761,45 @@ func defaultConnectorMaxSourcePriority(connectorType string) int32 {
 	}
 }
 
+func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) error {
+	plane := strings.TrimSpace(cb.ExecutionPlane)
+	if plane != "CONTROL_PLANE" && plane != "EDGE_MTLS" {
+		return fmt.Errorf("execution_plane must be CONTROL_PLANE or EDGE_MTLS, got %q", cb.ExecutionPlane)
+	}
+	if plane == "EDGE_MTLS" && strings.TrimSpace(cb.EdgeZone) == "" {
+		return errors.New("edge_zone is mandatory for EDGE_MTLS connector bindings")
+	}
+	openbaoPrefix := "openbao://tenants/" + tenantID + "/"
+	if sec := strings.TrimSpace(cb.SecretRefUri); sec != "" {
+		if strings.Contains(sec, "..") || strings.Contains(sec, "\\") || strings.Contains(sec, "%") {
+			return errors.New("secret_ref_uri contains forbidden path traversal or escape characters")
+		}
+		if plane == "CONTROL_PLANE" {
+			if !strings.HasPrefix(sec, openbaoPrefix) || len(sec) <= len(openbaoPrefix) {
+				return fmt.Errorf("CONTROL_PLANE secret_ref_uri must begin with %q", openbaoPrefix)
+			}
+		} else {
+			if !strings.HasPrefix(sec, "edge-secret://") && !strings.HasPrefix(sec, openbaoPrefix) {
+				return fmt.Errorf("EDGE_MTLS secret_ref_uri must begin with \"edge-secret://\" or %q", openbaoPrefix)
+			}
+		}
+	}
+	if hmacRef := strings.TrimSpace(cb.InboundHmacRef); hmacRef != "" {
+		if strings.Contains(hmacRef, "..") || strings.Contains(hmacRef, "\\") || strings.Contains(hmacRef, "%") || !strings.HasPrefix(hmacRef, openbaoPrefix) || len(hmacRef) <= len(openbaoPrefix) {
+			return fmt.Errorf("inbound_hmac_ref must begin with %q without path traversal", openbaoPrefix)
+		}
+	}
+	if cfgRaw := strings.TrimSpace(cb.ConfigPayloadJson); cfgRaw != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(cfgRaw), &parsed); err != nil {
+			return fmt.Errorf("config_payload_json must be a valid JSON object: %w", err)
+		}
+	}
+	return nil
+}
+
 func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *connect.Request[v1.RegisterConnectorBindingRequest]) (*connect.Response[v1.RegisterConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3521,6 +3824,9 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
+	if vErr := validateConnectorBindingConfig(tenantID, cb); vErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
+	}
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageConnectors, tenantID, true)
 		if sErr != nil {
@@ -3532,6 +3838,7 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 		if s.State.Authz != nil {
 			if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
 				{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
+				{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
 			}); rErr == nil {
 				s.State.RecordZedToken(zed)
 			}
@@ -3540,17 +3847,61 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
 		}
+		if cb.Enabled && strings.TrimSpace(cb.ConfigPayloadJson) != "" && (strings.HasPrefix(cb.ConnectorType, "gitops.") || strings.HasPrefix(cb.ConnectorType, "cloud.")) {
+			wfID := temporal.ConnectorDiscoveryWorkflowID(tenantID, cb.Id)
+			discEnv := temporal.WALDispatchEnvelope{
+				DispatchKind: "connector_discovery",
+				TenantID:     tenantID,
+				WorkflowID:   wfID,
+				TaskQueue:    temporal.TaskQueueDiscovery,
+				WorkflowName: temporal.WorkflowConnectorDiscoverySync,
+				DiscoveryInput: &temporal.ConnectorDiscoverySyncInput{
+					TenantID:           tenantID,
+					ConnectorBindingID: cb.Id,
+					ConnectorType:      cb.ConnectorType,
+					ExecutionPlane:     cb.ExecutionPlane,
+					EdgeZone:           cb.EdgeZone,
+					SecretRefURI:       cb.SecretRefUri,
+					ConfigPayloadJSON:  cb.ConfigPayloadJson,
+				},
+			}
+			if raw, mErr := json.Marshal(discEnv); mErr == nil {
+				_ = s.State.PGStore.EmitTemporalDispatchEvent(ctx, sess, tenantID, wfID, "start_workflow", "io.openmsp.v1.temporal.start_workflow", raw)
+			}
+			if s.State.Temporal != nil {
+				_ = s.State.Temporal.DispatchNow(ctx, discEnv)
+			}
+		}
 		return connect.NewResponse(&v1.RegisterConnectorBindingResponse{Binding: cb, AuditSeal: seal}), nil
 	}
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	s.State.connectors[cb.Id] = cb
 	seal := s.State.appendAuditLocked(cb.TenantId, caller, "connector.registered", "openmsp://connector/"+cb.Id, map[string]any{"type": cb.ConnectorType, "plane": cb.ExecutionPlane})
-	return connect.NewResponse(&v1.RegisterConnectorBindingResponse{Binding: proto.Clone(cb).(*v1.ConnectorBinding), AuditSeal: seal}), nil
+	clonedCB := proto.Clone(cb).(*v1.ConnectorBinding)
+	s.State.mu.Unlock()
+	if clonedCB.Enabled && strings.TrimSpace(clonedCB.ConfigPayloadJson) != "" && (strings.HasPrefix(clonedCB.ConnectorType, "gitops.") || strings.HasPrefix(clonedCB.ConnectorType, "cloud.")) && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+			DispatchKind: "connector_discovery",
+			TenantID:     tenantID,
+			WorkflowID:   temporal.ConnectorDiscoveryWorkflowID(tenantID, clonedCB.Id),
+			TaskQueue:    temporal.TaskQueueDiscovery,
+			WorkflowName: temporal.WorkflowConnectorDiscoverySync,
+			DiscoveryInput: &temporal.ConnectorDiscoverySyncInput{
+				TenantID:           tenantID,
+				ConnectorBindingID: clonedCB.Id,
+				ConnectorType:      clonedCB.ConnectorType,
+				ExecutionPlane:     clonedCB.ExecutionPlane,
+				EdgeZone:           clonedCB.EdgeZone,
+				SecretRefURI:       clonedCB.SecretRefUri,
+				ConfigPayloadJSON:  clonedCB.ConfigPayloadJson,
+			},
+		})
+	}
+	return connect.NewResponse(&v1.RegisterConnectorBindingResponse{Binding: clonedCB, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *connect.Request[v1.UpdateConnectorBindingRequest]) (*connect.Response[v1.UpdateConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3579,9 +3930,24 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 		if req.Msg.Enabled != nil {
 			cb.Enabled = *req.Msg.Enabled
 		}
+		if vErr := validateConnectorBindingConfig(tenantID, cb); vErr != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
+		}
 		cb.Version++
 		if uErr := s.State.PGStore.UpsertConnectorBinding(ctx, sess, cb); uErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, uErr)
+		}
+		if s.State.Authz != nil {
+			agentRel := []authz.Relationship{
+				{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+			}
+			var zed string
+			if cb.Enabled {
+				zed, _ = s.State.Authz.UpsertRelationships(ctx, agentRel)
+			} else {
+				zed, _ = s.State.Authz.DeleteRelationships(ctx, agentRel)
+			}
+			s.State.RecordZedToken(zed)
 		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.updated", "openmsp://connector/"+cb.Id, map[string]any{"version": cb.Version, "enabled": cb.Enabled})
 		if aErr != nil {
@@ -3595,26 +3961,31 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 	if !ok || cb.TenantId != tenantID {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
 	}
+	candidate := proto.Clone(cb).(*v1.ConnectorBinding)
 	if req.Msg.SecretRefUri != nil {
-		cb.SecretRefUri = *req.Msg.SecretRefUri
+		candidate.SecretRefUri = *req.Msg.SecretRefUri
 	}
 	if req.Msg.InboundHmacRef != nil {
-		cb.InboundHmacRef = *req.Msg.InboundHmacRef
+		candidate.InboundHmacRef = *req.Msg.InboundHmacRef
 	}
 	if req.Msg.ConfigPayloadJson != nil {
-		cb.ConfigPayloadJson = *req.Msg.ConfigPayloadJson
+		candidate.ConfigPayloadJson = *req.Msg.ConfigPayloadJson
 	}
 	if req.Msg.Enabled != nil {
-		cb.Enabled = *req.Msg.Enabled
+		candidate.Enabled = *req.Msg.Enabled
 	}
-	cb.Version++
-	cb.UpdatedAt = timestamppb.Now()
-	seal := s.State.appendAuditLocked(cb.TenantId, caller, "connector.updated", "openmsp://connector/"+cb.Id, map[string]any{"version": cb.Version, "enabled": cb.Enabled})
-	return connect.NewResponse(&v1.UpdateConnectorBindingResponse{Binding: proto.Clone(cb).(*v1.ConnectorBinding), AuditSeal: seal}), nil
+	if vErr := validateConnectorBindingConfig(tenantID, candidate); vErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
+	}
+	candidate.Version++
+	candidate.UpdatedAt = timestamppb.Now()
+	s.State.connectors[candidate.Id] = candidate
+	seal := s.State.appendAuditLocked(candidate.TenantId, caller, "connector.updated", "openmsp://connector/"+candidate.Id, map[string]any{"version": candidate.Version, "enabled": candidate.Enabled})
+	return connect.NewResponse(&v1.UpdateConnectorBindingResponse{Binding: proto.Clone(candidate).(*v1.ConnectorBinding), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) GetConnectorBinding(ctx context.Context, req *connect.Request[v1.GetConnectorBindingRequest]) (*connect.Response[v1.GetConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3643,7 +4014,7 @@ func (s *ControlPlaneServer) GetConnectorBinding(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) ListConnectorBindings(ctx context.Context, req *connect.Request[v1.ListConnectorBindingsRequest]) (*connect.Response[v1.ListConnectorBindingsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3675,7 +4046,7 @@ func (s *ControlPlaneServer) ListConnectorBindings(ctx context.Context, req *con
 }
 
 func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *connect.Request[v1.DeleteConnectorBindingRequest]) (*connect.Response[v1.DeleteConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3698,6 +4069,14 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 		if dErr := s.State.PGStore.DeleteConnectorBinding(ctx, delSess, tenantID, req.Msg.ConnectorBindingId); dErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, dErr)
 		}
+		if s.State.Authz != nil {
+			if zed, rErr := s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{
+				{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
+				{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+			}); rErr == nil {
+				s.State.RecordZedToken(zed)
+			}
+		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId})
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
@@ -3716,7 +4095,7 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *connect.Request[v1.RegisterHubSubscriptionRequest]) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3724,11 +4103,15 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
+	isProd := s.State.Config.Profile == "production-ha"
+	if vErr := ValidateHubCallbackURLAtRegistration(req.Msg.CallbackUrl, isProd && !s.State.AllowLoopbackWebhooksForTest, !s.State.AllowLoopbackWebhooksForTest); vErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
+	}
 	sub := &v1.HubSubscription{
 		Id:          id.NewV7(),
 		TenantId:    tenantID,
 		TmfApiCode:  req.Msg.TmfApiCode,
-		CallbackUrl: req.Msg.CallbackUrl,
+		CallbackUrl: strings.TrimSpace(req.Msg.CallbackUrl),
 		QueryFilter: req.Msg.QueryFilter,
 		Active:      true,
 		CreatedAt:   timestamppb.Now(),
@@ -3751,12 +4134,15 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
 	s.State.hubSubscriptions[sub.Id] = sub
+	if strings.TrimSpace(req.Msg.HmacSecretRefUri) != "" {
+		s.State.hubSecretRefs[sub.Id] = strings.TrimSpace(req.Msg.HmacSecretRefUri)
+	}
 	seal := s.State.appendAuditLocked(sub.TenantId, caller, "hub.subscribed", "openmsp://hub/"+sub.Id, map[string]any{"tmf_api": sub.TmfApiCode, "callback": sub.CallbackUrl})
 	return connect.NewResponse(&v1.RegisterHubSubscriptionResponse{Subscription: proto.Clone(sub).(*v1.HubSubscription), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) GetHubSubscription(ctx context.Context, req *connect.Request[v1.GetHubSubscriptionRequest]) (*connect.Response[v1.GetHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3785,7 +4171,7 @@ func (s *ControlPlaneServer) GetHubSubscription(ctx context.Context, req *connec
 }
 
 func (s *ControlPlaneServer) UnregisterHubSubscription(ctx context.Context, req *connect.Request[v1.UnregisterHubSubscriptionRequest]) (*connect.Response[v1.UnregisterHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3822,7 +4208,7 @@ func (s *ControlPlaneServer) UnregisterHubSubscription(ctx context.Context, req 
 }
 
 func (s *ControlPlaneServer) ListHubSubscriptions(ctx context.Context, req *connect.Request[v1.ListHubSubscriptionsRequest]) (*connect.Response[v1.ListHubSubscriptionsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3854,7 +4240,7 @@ func (s *ControlPlaneServer) ListHubSubscriptions(ctx context.Context, req *conn
 }
 
 func (s *ControlPlaneServer) ListWebhookDeliveries(ctx context.Context, req *connect.Request[v1.ListWebhookDeliveriesRequest]) (*connect.Response[v1.ListWebhookDeliveriesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3882,12 +4268,22 @@ func (s *ControlPlaneServer) ListWebhookDeliveries(ctx context.Context, req *con
 	if !ok || sub.TenantId != tenantID {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 	}
-	recs := CloneSlice(s.State.webhookDeliveries[req.Msg.SubscriptionId])
+	statusFilter := strings.TrimSpace(req.Msg.Status)
+	var recs []*v1.WebhookDeliveryRecord
+	for _, r := range s.State.webhookDeliveries[req.Msg.SubscriptionId] {
+		if r == nil {
+			continue
+		}
+		if statusFilter != "" && !strings.EqualFold(r.Status, statusFilter) {
+			continue
+		}
+		recs = append(recs, proto.Clone(r).(*v1.WebhookDeliveryRecord))
+	}
 	return connect.NewResponse(&v1.ListWebhookDeliveriesResponse{Deliveries: recs, Page: &v1.PageResponse{TotalCount: int64(len(recs))}}), nil
 }
 
 func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req *connect.Request[v1.ReplayDeadLetterDeliveriesRequest]) (*connect.Response[v1.ReplayDeadLetterDeliveriesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -3907,20 +4303,29 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 		if rErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, rErr)
 		}
+		if cnt > 0 {
+			_, _, _ = s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC())
+		}
 		return connect.NewResponse(&v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: cnt}), nil
 	}
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	sub, ok := s.State.hubSubscriptions[req.Msg.SubscriptionId]
 	if !ok || sub.TenantId != tenantID {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 	}
 	count := int32(0)
 	for _, rec := range s.State.webhookDeliveries[req.Msg.SubscriptionId] {
-		if rec.Status == "DEAD_LETTER" {
-			rec.Status = "REQUEUED"
+		if strings.EqualFold(rec.Status, "dead_letter") {
+			rec.Status = "pending"
+			rec.AttemptCount = 0
+			rec.NextAttemptAt = timestamppb.Now()
 			count++
 		}
+	}
+	s.State.mu.Unlock()
+	if count > 0 {
+		_, _, _ = s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC())
 	}
 	return connect.NewResponse(&v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: count}), nil
 }
@@ -4016,7 +4421,7 @@ func (s *ControlPlaneServer) canInspectAuditTenantLocked(caller CallerPrincipal,
 }
 
 func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.Request[v1.ListAuditEntriesRequest]) (*connect.Response[v1.ListAuditEntriesResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4076,7 +4481,7 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 }
 
 func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}
@@ -4128,7 +4533,7 @@ func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.
 }
 
 func (s *ControlPlaneServer) ListMerkleAnchors(ctx context.Context, req *connect.Request[v1.ListMerkleAnchorsRequest]) (*connect.Response[v1.ListMerkleAnchorsResponse], error) {
-	caller, err := s.State.AuthenticateHeader(req.Header())
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+FROM node:22-alpine AS builder
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
+WORKDIR /workspace
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/rpc-contracts/package.json ./packages/rpc-contracts/package.json
+COPY packages/blueprint-sdk/package.json ./packages/blueprint-sdk/package.json
+COPY packages/connector-sdk/package.json ./packages/connector-sdk/package.json
+COPY packages/ui/package.json ./packages/ui/package.json
+COPY workers/worker-ts/package.json ./workers/worker-ts/package.json
+COPY workers/edge-worker/package.json ./workers/edge-worker/package.json
+COPY apps/web/package.json ./apps/web/package.json
+RUN pnpm install --frozen-lockfile
+COPY packages/rpc-contracts/ ./packages/rpc-contracts/
+COPY packages/connector-sdk/ ./packages/connector-sdk/
+COPY workers/edge-worker/ ./workers/edge-worker/
+RUN pnpm --filter "@openmsp/edge-worker..." build && \
+    pnpm deploy --filter @openmsp/edge-worker --prod --legacy /prod/edge-worker
+
+FROM node:22-alpine
+ENV NODE_ENV=production
+WORKDIR /app
+USER 65532:65532
+COPY --from=builder /prod/edge-worker /app
+EXPOSE 8082
+CMD ["node", "/app/dist/index.js"]

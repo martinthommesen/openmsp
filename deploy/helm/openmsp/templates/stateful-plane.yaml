@@ -11,9 +11,11 @@ metadata:
 spec:
   instances: {{ .Values.postgresql.cloudNativePg.coreInstances }}
   imageName: {{ .Values.postgresql.cnpgOperandImage | quote }}
-  enableSuperuserAccess: true
+  enableSuperuserAccess: {{ .Values.postgresql.cloudNativePg.enableCoreSuperuserAccess }}
+  {{- if .Values.postgresql.cloudNativePg.enableCoreSuperuserAccess }}
   superuserSecret:
     name: {{ printf "%s-cnpg-superuser" $secretName | quote }}
+  {{- end }}
   inheritedMetadata:
     labels:
       app.kubernetes.io/name: postgresql
@@ -21,7 +23,9 @@ spec:
   bootstrap:
     initdb:
       database: openmsp_core
-      owner: postgres
+      owner: openmsp_app
+      secret:
+        name: {{ printf "%s-cnpg-core-app" $secretName | quote }}
   postgresql:
     parameters:
       wal_level: "logical"
@@ -70,9 +74,7 @@ metadata:
 spec:
   instances: {{ .Values.postgresql.cloudNativePg.platformInstances }}
   imageName: {{ .Values.postgresql.cnpgOperandImage | quote }}
-  enableSuperuserAccess: true
-  superuserSecret:
-    name: {{ printf "%s-cnpg-superuser" $secretName | quote }}
+  enableSuperuserAccess: false
   inheritedMetadata:
     labels:
       app.kubernetes.io/name: postgresql
@@ -80,7 +82,9 @@ spec:
   bootstrap:
     initdb:
       database: openmsp_core
-      owner: postgres
+      owner: openmsp_platform
+      secret:
+        name: {{ printf "%s-cnpg-platform-app" $secretName | quote }}
   postgresql:
     parameters:
       max_connections: "400"
@@ -438,7 +442,7 @@ spec:
             - name: NEO4J_dbms_ssl_policy_bolt_private__key
               value: "tls.key"
             - name: NEO4J_dbms_ssl_policy_bolt_trusted__dir
-              value: "/var/run/secrets/openmsp-internal-tls"
+              value: "/var/run/secrets/openmsp-neo4j-trusted"
             - name: NEO4J_dbms_ssl_policy_bolt_client__auth
               value: "NONE"
             {{- end }}
@@ -456,12 +460,26 @@ spec:
             - name: internal-tls
               mountPath: /var/run/secrets/openmsp-internal-tls
               readOnly: true
+            - name: neo4j-trusted-ca
+              mountPath: /var/run/secrets/openmsp-neo4j-trusted
+              readOnly: true
             {{- end }}
       {{- if $isProd }}
       volumes:
         - name: internal-tls
           secret:
             secretName: {{ $internalTlsSecret | quote }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: neo4j-trusted-ca
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
       {{- end }}
   volumeClaimTemplates:
     - metadata:

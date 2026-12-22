@@ -1535,6 +1535,7 @@ func (s *Store) UpsertKnowledgeEntry(ctx context.Context, sess SessionContext, k
 			       related_cfs_uris = EXCLUDED.related_cfs_uris,
 			       version = public.knowledge_entries.version + 1,
 			       updated_at = now()
+			 WHERE public.knowledge_entries.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
 			RETURNING id::TEXT, version, updated_at
 		`,
 			ke.Id, ke.ProviderId, nullableUUID(ke.TenantId), kind, ToSQLVisibility(ke.Visibility),
@@ -1605,9 +1606,13 @@ func (s *Store) ListKnowledgeEntries(ctx context.Context, sess SessionContext, t
 	return out, err
 }
 
-func (s *Store) DeleteKnowledgeEntry(ctx context.Context, sess SessionContext, entryID string) error {
+func (s *Store) DeleteKnowledgeEntry(ctx context.Context, sess SessionContext, tenantID, entryID string) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.knowledge_entries WHERE id = $1::UUID`, entryID)
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.knowledge_entries
+			 WHERE id = $1::UUID
+			   AND (($2::TEXT = '' AND tenant_id IS NULL) OR tenant_id = NULLIF($2::TEXT, '')::UUID)
+		`, entryID, strings.TrimSpace(tenantID))
 		return err
 	})
 }
@@ -1835,7 +1840,10 @@ func (s *Store) ReplayDeadLetterDeliveries(ctx context.Context, sess SessionCont
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE public.tmf_webhook_deliveries
-			   SET status = 'pending', next_attempt_at = now()
+			   SET status = 'pending',
+			       attempt_count = 0,
+			       last_error = NULL,
+			       next_attempt_at = now()
 			 WHERE tenant_id = $1::UUID
 			   AND ($2::TEXT = '' OR subscription_id = NULLIF($2::TEXT, '')::UUID)
 			   AND status = 'dead_letter'
@@ -2070,20 +2078,56 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 // ConsumeCapabilityJTI atomically claims a single-use capability JTI in PostgreSQL,
 // returning `false` on any replay attempt across any control-plane replica.
 func (s *Store) ConsumeCapabilityJTI(ctx context.Context, sess SessionContext, tenantID, jti string, expiresAt time.Time) (bool, error) {
+	return s.ConsumeCapabilityJTIIdempotent(ctx, sess, tenantID, jti, "", expiresAt, false)
+}
+
+// ConsumeCapabilityJTIIdempotent atomically records a capability JTI bound to `agentExecID`
+// in PostgreSQL `consumed_capability_tokens`. When `allowSameExecRetry == true` and `agentExecID`
+// is a canonical UUID, retries by the exact same `agent_execution_id` before `expires_at` succeed
+// idempotently (`M3H-Q3`), whereas cross-execution or unbound replays return `false`.
+func (s *Store) ConsumeCapabilityJTIIdempotent(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, jti, agentExecID string,
+	expiresAt time.Time,
+	allowSameExecRetry bool,
+) (bool, error) {
 	if !id.IsUUID(jti) {
 		jti = id.CanonicalOrV5("jti", jti)
+	}
+	trimmedExec := strings.TrimSpace(agentExecID)
+	var execParam any
+	if id.IsUUID(trimmedExec) {
+		execParam = trimmedExec
+	} else {
+		trimmedExec = ""
 	}
 	var consumed bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO public.consumed_capability_tokens (tenant_id, jti, expires_at)
-			VALUES ($1::UUID, $2::UUID, $3)
+			INSERT INTO public.consumed_capability_tokens (tenant_id, jti, agent_execution_id, expires_at)
+			VALUES ($1::UUID, $2::UUID, $3, $4)
 			ON CONFLICT (tenant_id, jti) DO NOTHING
-		`, tenantID, jti, expiresAt)
+		`, tenantID, jti, execParam, expiresAt)
 		if err != nil {
 			return err
 		}
-		consumed = tag.RowsAffected() == 1
+		if tag.RowsAffected() == 1 {
+			consumed = true
+			return nil
+		}
+		if allowSameExecRetry && trimmedExec != "" {
+			var existingExec string
+			var existingExp time.Time
+			qErr := tx.QueryRow(ctx, `
+				SELECT COALESCE(agent_execution_id::TEXT, ''), expires_at
+				  FROM public.consumed_capability_tokens
+				 WHERE tenant_id = $1::UUID AND jti = $2::UUID
+			`, tenantID, jti).Scan(&existingExec, &existingExp)
+			if qErr == nil && strings.EqualFold(existingExec, trimmedExec) && time.Now().UTC().Before(existingExp) {
+				consumed = true
+			}
+		}
 		return nil
 	})
 	return consumed, err

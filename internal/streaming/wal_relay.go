@@ -117,8 +117,8 @@ func (r *WALRelay) Run(ctx context.Context) error {
 }
 
 func (r *WALRelay) runLeaderSession(ctx context.Context) error {
-	// 1. Maintain rolling current & future monthly partitions and prune expired rows
-	r.runPartitionMaintenance(ctx)
+	// 1. Ensure current & future monthly partitions exist WITHOUT pruning un-drained backlog (`M-01`)
+	r.runPartitionMaintenance(ctx, false)
 
 	replDSN, err := ensureReplicationQueryParam(r.cfg.ReplicationDSN)
 	if err != nil {
@@ -171,6 +171,7 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 	// CRITICAL: Start each session at `0` so we NEVER acknowledge a stale LSN from a
 	// previous session before processing this session's buffered WAL stream!
 	var lastConfirmedLSN pglogrepl.LSN = 0
+	caughtUpIdle := false
 
 	standbyTicker := time.NewTicker(4 * time.Second)
 	defer standbyTicker.Stop()
@@ -182,7 +183,7 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-maintTicker.C:
-			r.runPartitionMaintenance(ctx)
+			r.runPartitionMaintenance(ctx, caughtUpIdle || (lastConfirmedLSN >= sysIdent.XLogPos && lastConfirmedLSN > 0))
 		case <-standbyTicker.C:
 			// Always send heartbeat with the FROZEN `lastConfirmedLSN` (even while `inTx == true`)
 			// so PostgreSQL's 60s `wal_sender_timeout` never kills an active large transaction
@@ -200,6 +201,7 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		cancelRecv()
 		if err != nil {
 			if pgconn.Timeout(err) {
+				caughtUpIdle = true
 				continue
 			}
 			return err
@@ -320,6 +322,7 @@ func boundWALPayloadSize(ev RelayedWALEvent) RelayedWALEvent {
 	}
 	claimCheck, _ := json.Marshal(map[string]any{
 		"claim_check":     true,
+		"event_id":        ev.EventID,
 		"id":              ev.EntityID,
 		"tenant_id":       ev.TenantID,
 		"entity_type":     ev.EntityType,
@@ -390,7 +393,7 @@ func decodeWALRelayInsertWithToast(rel *pglogrepl.RelationMessage, tuple *pglogr
 	return boundWALPayloadSize(ev), toastPayload, nil
 }
 
-func (r *WALRelay) runPartitionMaintenance(ctx context.Context) {
+func (r *WALRelay) runPartitionMaintenance(ctx context.Context, allowPrune bool) {
 	if r.cfg.AppStore == nil {
 		return
 	}
@@ -410,9 +413,11 @@ func (r *WALRelay) runPartitionMaintenance(ctx context.Context) {
 			_ = tx.QueryRow(mCtx, expr).Scan(&partName)
 		}
 
-		cutoff := time.Now().UTC().Add(-r.cfg.PartitionRetainWindow)
-		var pruned int64
-		_ = tx.QueryRow(mCtx, `SELECT app.prune_relayed_wal_events($1)`, cutoff).Scan(&pruned)
+		if allowPrune {
+			cutoff := time.Now().UTC().Add(-r.cfg.PartitionRetainWindow)
+			var pruned int64
+			_ = tx.QueryRow(mCtx, `SELECT app.prune_relayed_wal_events($1)`, cutoff).Scan(&pruned)
+		}
 		return nil
 	})
 }

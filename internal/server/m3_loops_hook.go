@@ -1,0 +1,1437 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/streaming"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	MaxWebhookDeliveryAttempts = 3
+	maxKnowledgeSnippetRunes   = 600
+)
+
+type webhookTriggerEvent struct {
+	TenantID     string
+	TMFAPICode   string
+	CEType       string
+	JetStreamSeq uint64
+	PayloadJSON  []byte
+}
+
+type memQueuedWebhook struct {
+	Record           *v1.WebhookDeliveryRecord
+	TenantID         string
+	CallbackURL      string
+	TMFAPICode       string
+	HMACSecretRefURI string
+	CEType           string
+	EventPayloadJSON []byte
+}
+
+// =============================================================================
+// 1. Business-Calendar Validation, Overnight/Merged Intervals & SLA Seeding
+// =============================================================================
+
+type weeklyWindowSpec struct {
+	Days  []int  `json:"days"`  // ISO 1=Mon..7=Sun (also accepts 0=Sun)
+	Start string `json:"start"` // "HH:MM"
+	End   string `json:"end"`   // "HH:MM"
+}
+
+type timeInterval struct {
+	start time.Time
+	end   time.Time
+}
+
+func parseHHMMMinutes(s string) (int, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	hh, err1 := strconv.Atoi(parts[0])
+	mm, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || hh < 0 || hh > 24 || mm < 0 || mm >= 60 {
+		return 0, false
+	}
+	if hh == 24 && mm > 0 {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
+func isoWeekday(wd time.Weekday) int {
+	if wd == time.Sunday {
+		return 7
+	}
+	return int(wd)
+}
+
+func ValidateBusinessCalendarSpec(ianaTZ, weeklyWindowsJSON string, holidays []string) error {
+	tzTrimmed := strings.TrimSpace(ianaTZ)
+	if tzTrimmed != "" {
+		if _, err := time.LoadLocation(tzTrimmed); err != nil {
+			return fmt.Errorf("invalid IANA timezone %q: %w", ianaTZ, err)
+		}
+	}
+	winTrimmed := strings.TrimSpace(weeklyWindowsJSON)
+	if winTrimmed != "" && winTrimmed != "[]" {
+		var windows []weeklyWindowSpec
+		if err := json.Unmarshal([]byte(winTrimmed), &windows); err != nil {
+			return fmt.Errorf("invalid weekly_windows_json: %w", err)
+		}
+		for idx, w := range windows {
+			if len(w.Days) == 0 {
+				return fmt.Errorf("weekly_windows_json[%d] must specify at least one day (0..7)", idx)
+			}
+			for _, d := range w.Days {
+				if d < 0 || d > 7 {
+					return fmt.Errorf("weekly_windows_json[%d] contains invalid weekday %d (expected 0..7)", idx, d)
+				}
+			}
+			sMin, ok1 := parseHHMMMinutes(w.Start)
+			eMin, ok2 := parseHHMMMinutes(w.End)
+			if !ok1 || !ok2 || sMin == eMin {
+				return fmt.Errorf("weekly_windows_json[%d] has invalid start/end HH:MM window (%q -> %q)", idx, w.Start, w.End)
+			}
+		}
+	}
+	for _, h := range holidays {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) < 10 {
+			return fmt.Errorf("invalid holiday ISO date %q (expected YYYY-MM-DD)", h)
+		}
+		if _, err := time.Parse("2006-01-02", trimmed[:10]); err != nil {
+			return fmt.Errorf("invalid holiday ISO date %q: %w", h, err)
+		}
+	}
+	return nil
+}
+
+func dayMatchesWindow(day time.Time, days []int) bool {
+	isoDay := isoWeekday(day.Weekday())
+	rawSunZero := int(day.Weekday())
+	for _, d := range days {
+		if d == isoDay || (d == 0 && rawSunZero == 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// CalculateActiveBusinessSeconds integrates active SLA seconds across [from, to)
+// respecting the tenant's IANA timezone, weekly operating windows (including overnight
+// `22:00`–`06:00` shifts and merged overlapping windows!), and holiday ISO dates (`M3H-Q5`).
+func CalculateActiveBusinessSeconds(ianaTZ, weeklyWindowsJSON string, holidays []string, from, to time.Time) int32 {
+	if !to.After(from) {
+		return 0
+	}
+	trimmedWin := strings.TrimSpace(weeklyWindowsJSON)
+	if trimmedWin == "" || trimmedWin == "[]" {
+		return int32(to.Sub(from).Seconds())
+	}
+	var windows []weeklyWindowSpec
+	if err := json.Unmarshal([]byte(trimmedWin), &windows); err != nil || len(windows) == 0 {
+		return int32(to.Sub(from).Seconds())
+	}
+
+	loc := time.UTC
+	if strings.TrimSpace(ianaTZ) != "" {
+		if parsedLoc, err := time.LoadLocation(strings.TrimSpace(ianaTZ)); err == nil && parsedLoc != nil {
+			loc = parsedLoc
+		}
+	}
+
+	holidaySet := make(map[string]bool, len(holidays))
+	for _, h := range holidays {
+		if trimmed := strings.TrimSpace(h); len(trimmed) >= 10 {
+			holidaySet[trimmed[:10]] = true
+		}
+	}
+
+	curLocal := from.In(loc)
+	endLocal := to.In(loc)
+
+	// Start 1 calendar day prior so overnight windows spanning midnight into `curLocal` are captured!
+	anchorDay := time.Date(curLocal.Year(), curLocal.Month(), curLocal.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
+	var intervals []timeInterval
+
+	for days := 0; days < 402 && anchorDay.Before(endLocal); days++ {
+		nextDay := anchorDay.AddDate(0, 0, 1)
+		dateISO := anchorDay.Format("2006-01-02")
+		nextDateISO := nextDay.Format("2006-01-02")
+
+		for _, w := range windows {
+			if !dayMatchesWindow(anchorDay, w.Days) {
+				continue
+			}
+			startMin, ok1 := parseHHMMMinutes(w.Start)
+			endMin, ok2 := parseHHMMMinutes(w.End)
+			if !ok1 || !ok2 || startMin == endMin {
+				continue
+			}
+
+			if endMin > startMin {
+				// Standard intra-day window [startMin, endMin)
+				if !holidaySet[dateISO] {
+					wStart := time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), startMin/60, startMin%60, 0, 0, loc)
+					var wEnd time.Time
+					if endMin == 24*60 {
+						wEnd = nextDay
+					} else {
+						wEnd = time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), endMin/60, endMin%60, 0, 0, loc)
+					}
+					intervals = appendClippedInterval(intervals, wStart, wEnd, curLocal, endLocal)
+				}
+			} else {
+				// Overnight window (e.g. `22:00` -> `06:00`): split across midnight respecting holidays on each calendar date!
+				if !holidaySet[dateISO] {
+					wStart1 := time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), startMin/60, startMin%60, 0, 0, loc)
+					intervals = appendClippedInterval(intervals, wStart1, nextDay, curLocal, endLocal)
+				}
+				if endMin > 0 && !holidaySet[nextDateISO] {
+					wEnd2 := time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), endMin/60, endMin%60, 0, 0, loc)
+					intervals = appendClippedInterval(intervals, nextDay, wEnd2, curLocal, endLocal)
+				}
+			}
+		}
+		anchorDay = nextDay
+	}
+
+	if len(intervals) == 0 {
+		return 0
+	}
+	sort.Slice(intervals, func(i, j int) bool {
+		if !intervals[i].start.Equal(intervals[j].start) {
+			return intervals[i].start.Before(intervals[j].start)
+		}
+		return intervals[i].end.Before(intervals[j].end)
+	})
+
+	// Merge overlapping or adjacent intervals so overlapping windows never double-count elapsed time!
+	var totalSecs int64
+	mergedCur := intervals[0]
+	for _, iv := range intervals[1:] {
+		if !iv.start.After(mergedCur.end) {
+			if iv.end.After(mergedCur.end) {
+				mergedCur.end = iv.end
+			}
+		} else {
+			totalSecs += int64(mergedCur.end.Sub(mergedCur.start).Seconds())
+			mergedCur = iv
+		}
+	}
+	totalSecs += int64(mergedCur.end.Sub(mergedCur.start).Seconds())
+
+	if totalSecs > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(totalSecs)
+}
+
+func appendClippedInterval(dst []timeInterval, wStart, wEnd, clipStart, clipEnd time.Time) []timeInterval {
+	if clipStart.After(wStart) {
+		wStart = clipStart
+	}
+	if clipEnd.Before(wEnd) {
+		wEnd = clipEnd
+	}
+	if wEnd.After(wStart) {
+		dst = append(dst, timeInterval{start: wStart, end: wEnd})
+	}
+	return dst
+}
+
+// DeriveInitialSLATimers seeds `first_response` and `resolution` SLA timers from matching
+// `SlaPolicy.TargetRules` (falling back to a 3600s `resolution` timer when no policy/rules match).
+func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	if now != nil {
+		baseNow = now.AsTime().UTC().Truncate(time.Second)
+	}
+	resumedProto := timestamppb.New(baseNow)
+
+	var bestRule *v1.SlaTargetRule
+	bestScore := -1
+	if pol != nil {
+		for _, r := range pol.GetTargetRules() {
+			if r == nil || (r.ResponseTargetSecs <= 0 && r.ResolutionTargetSecs <= 0) {
+				continue
+			}
+			kindMatches := r.Kind == kind
+			kindWildcard := r.Kind == v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED
+			if !kindMatches && !kindWildcard {
+				continue
+			}
+			prioMatches := r.Priority == priority
+			prioWildcard := r.Priority <= 0
+			if !prioMatches && !prioWildcard {
+				continue
+			}
+			score := 0
+			if kindMatches {
+				score += 2
+			}
+			if prioMatches {
+				score += 1
+			}
+			if score > bestScore {
+				bestScore = score
+				bestRule = r
+			}
+		}
+	}
+
+	var out []*v1.SlaTimerSnapshot
+	if bestRule != nil {
+		if bestRule.ResponseTargetSecs > 0 {
+			out = append(out, &v1.SlaTimerSnapshot{
+				MetricKind:            "first_response",
+				TargetDurationSecs:    bestRule.ResponseTargetSecs,
+				AccumulatedActiveSecs: 0,
+				ClockRunning:          true,
+				LastResumedAt:         resumedProto,
+				ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Duration(bestRule.ResponseTargetSecs) * time.Second)),
+			})
+		}
+		if bestRule.ResolutionTargetSecs > 0 {
+			out = append(out, &v1.SlaTimerSnapshot{
+				MetricKind:            "resolution",
+				TargetDurationSecs:    bestRule.ResolutionTargetSecs,
+				AccumulatedActiveSecs: 0,
+				ClockRunning:          true,
+				LastResumedAt:         resumedProto,
+				ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Duration(bestRule.ResolutionTargetSecs) * time.Second)),
+			})
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, &v1.SlaTimerSnapshot{
+			MetricKind:            "resolution",
+			TargetDurationSecs:    3600,
+			AccumulatedActiveSecs: 0,
+			ClockRunning:          true,
+			LastResumedAt:         resumedProto,
+			ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Hour)),
+		})
+	}
+	return out
+}
+
+// =============================================================================
+// 2. Multi-Pod-Safe SLA Escalation Ticker (`75%` / `90%` / `breach`)
+// =============================================================================
+
+func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.SLATimerEscalationEvent, error) {
+	now = now.UTC()
+	tickWhole := now.Truncate(time.Second)
+	sysActor := id.CanonicalOrV5("actor", "system-sla-monitor")
+
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		tenants, err := s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
+		if err != nil {
+			return nil, err
+		}
+		var all []postgres.SLATimerEscalationEvent
+		sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
+		for _, tid := range tenants {
+			sess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				ActorPseudonymID:    sysActor,
+				AuthorizedTenantIDs: []string{tid},
+				WriteTenantID:       tid,
+			}
+			fired, tErr := s.PGStore.AdvanceTenantSLATimers(ctx, sess, tid, sysActor, now, CalculateActiveBusinessSeconds)
+			if tErr != nil {
+				return all, tErr
+			}
+			for _, ev := range fired {
+				_, _ = s.AppendAuditContext(ctx, sess, tid, sysCaller, "sla."+ev.ThresholdKind, "openmsp://work_item/"+ev.WorkItemID, map[string]any{
+					"display_key": ev.DisplayKey,
+					"metric_kind": ev.MetricKind,
+					"active_secs": ev.ActiveSecs,
+					"target_secs": ev.TargetSecs,
+				})
+				all = append(all, ev)
+			}
+		}
+		return all, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var all []postgres.SLATimerEscalationEvent
+	sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
+
+	for _, wi := range s.workItems {
+		if wi == nil {
+			continue
+		}
+		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarLocked(wi)
+
+		for _, timer := range wi.SlaTimers {
+			if timer == nil || timer.CompletedAt != nil {
+				continue
+			}
+			metricLower := strings.ToLower(strings.TrimSpace(timer.MetricKind))
+			timer.MetricKind = metricLower
+
+			resumedWhole := tickWhole
+			if timer.LastResumedAt != nil {
+				resumedWhole = timer.LastResumedAt.AsTime().UTC().Truncate(time.Second)
+			}
+			active := timer.AccumulatedActiveSecs
+			cursorAdvanced := false
+			if timer.ClockRunning && tickWhole.After(resumedWhole) {
+				active += CalculateActiveBusinessSeconds(calTZ, calWin, calHolidays, resumedWhole, tickWhole)
+				cursorAdvanced = true
+			}
+
+			isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
+			isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
+
+			if isTerm {
+				timer.AccumulatedActiveSecs = active
+				timer.ClockRunning = false
+				timer.CompletedAt = timestamppb.New(now)
+				continue
+			}
+			if isPaused && timer.ClockRunning {
+				timer.AccumulatedActiveSecs = active
+				if cursorAdvanced {
+					timer.LastResumedAt = timestamppb.New(tickWhole)
+				}
+				timer.ClockRunning = false
+				timer.PausedAt = timestamppb.New(now)
+				continue
+			}
+			if !isPaused && !timer.ClockRunning {
+				timer.ClockRunning = true
+				timer.LastResumedAt = timestamppb.New(tickWhole)
+				timer.PausedAt = nil
+				continue
+			}
+			if !timer.ClockRunning {
+				continue
+			}
+
+			timer.AccumulatedActiveSecs = active
+			if cursorAdvanced {
+				timer.LastResumedAt = timestamppb.New(tickWhole)
+			}
+			rem := max(int32(0), timer.TargetDurationSecs-active)
+			timer.ProjectedBreachAt = timestamppb.New(tickWhole.Add(time.Duration(rem) * time.Second))
+
+			ratio := float64(active) / float64(max(int32(1), timer.TargetDurationSecs))
+			var threshold string
+			if ratio >= 1.0 && !timer.Breached {
+				timer.Warned_75Pct = true
+				timer.Warned_90Pct = true
+				timer.Breached = true
+				threshold = "breached"
+			} else if ratio >= 0.90 && !timer.Warned_90Pct {
+				timer.Warned_75Pct = true
+				timer.Warned_90Pct = true
+				threshold = "warned_90"
+			} else if ratio >= 0.75 && !timer.Warned_75Pct {
+				timer.Warned_75Pct = true
+				threshold = "warned_75"
+			}
+
+			if threshold != "" {
+				s.timelines[wi.Id] = append(s.timelines[wi.Id], &v1.TimelineEntry{
+					Id:                s.nextID("tle"),
+					TenantId:          wi.TenantId,
+					WorkItemId:        wi.Id,
+					EntryType:         "state_transition",
+					Visibility:        v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+					AuthorPseudonymId: sysActor,
+					AuthorKind:        "system",
+					BodyTokenizedMd:   fmt.Sprintf("SLA `%s` reached **%s** (%ds / %ds active business time).", metricLower, strings.ToUpper(threshold), active, timer.TargetDurationSecs),
+					CreatedAt:         timestamppb.New(now),
+				})
+				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+				s.appendAuditLocked(wi.TenantId, sysCaller, "sla."+threshold, "openmsp://work_item/"+wi.Id, map[string]any{
+					"display_key": wi.DisplayKey,
+					"metric_kind": metricLower,
+					"active_secs": active,
+					"target_secs": timer.TargetDurationSecs,
+				})
+				all = append(all, postgres.SLATimerEscalationEvent{
+					TenantID:      wi.TenantId,
+					WorkItemID:    wi.Id,
+					DisplayKey:    wi.DisplayKey,
+					MetricKind:    metricLower,
+					ThresholdKind: threshold,
+					ActiveSecs:    active,
+					TargetSecs:    timer.TargetDurationSecs,
+				})
+			}
+		}
+	}
+	return all, nil
+}
+
+func (s *State) resolveWorkItemSLACalendarLocked(wi *v1.WorkItem) (calTZ, calWin string, calHolidays, pauseStates []string) {
+	pauseStates = []string{"held", "pending"}
+	if wi == nil {
+		return "", "", nil, pauseStates
+	}
+	if wi.SlaPolicyId != "" {
+		for _, sp := range s.slaPolicies[wi.TenantId] {
+			if sp.Id == wi.SlaPolicyId {
+				if len(sp.PauseOnStates) > 0 {
+					pauseStates = sp.PauseOnStates
+				}
+				if sp.CalendarId != "" {
+					for _, bc := range s.calendars[wi.TenantId] {
+						if bc.Id == sp.CalendarId {
+							calTZ = bc.IanaTimezone
+							calWin = bc.WeeklyWindowsJson
+							calHolidays = bc.HolidayIsoDates
+							break
+						}
+					}
+				}
+				break
+			}
+		}
+	}
+	if calTZ == "" && len(s.calendars[wi.TenantId]) > 0 {
+		bc := s.calendars[wi.TenantId][0]
+		calTZ = bc.IanaTimezone
+		calWin = bc.WeeklyWindowsJson
+		calHolidays = bc.HolidayIsoDates
+	}
+	return calTZ, calWin, calHolidays, pauseStates
+}
+
+// =============================================================================
+// 3. DNS-Pinned SSRF-Guarded TMF `/hub` CloudEvents 1.0 Webhook Delivery
+// =============================================================================
+
+var alwaysBlockedIMDSPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("fd00:ec2::/32"),
+	netip.MustParsePrefix("fe80::a9fe:a9fe/128"),
+}
+
+var privateOrLoopbackPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+var (
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")
+	teredoPrefix         = netip.MustParsePrefix("2001:0000::/32")
+	siitPrefix           = netip.MustParsePrefix("::ffff:0:0:0/96")
+	v4CompatPrefix       = netip.MustParsePrefix("::/96")
+)
+
+func extractEmbeddedIPv4FromIPv6(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	switch {
+	case nat64WellKnownPrefix.Contains(addr) || nat64LocalPrefix.Contains(addr) || siitPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case v4CompatPrefix.Contains(addr) && !addr.IsUnspecified() && !addr.IsLoopback():
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFourPrefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case teredoPrefix.Contains(addr):
+		// Teredo obfuscates the client IPv4 in the final 32 bits via bitwise NOT (`^0xff`)
+		return netip.AddrFrom4([4]byte{b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff}), true
+	case (b[8] == 0x00 || b[8] == 0x02) && b[9] == 0x00 && b[10] == 0x5e && b[11] == 0xfe:
+		// ISATAP (`*:0000:5efe:w.x.y.z` / `*:0200:5efe:w.x.y.z`)
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	}
+	return netip.Addr{}, false
+}
+
+func validateWebhookIP(addr netip.Addr, blockPrivate bool) error {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return errors.New("webhook SSRF guard rejected invalid IP address")
+	}
+	if emb4, hasEmb := extractEmbeddedIPv4FromIPv6(addr); hasEmb {
+		if err := validateWebhookIP(emb4, blockPrivate); err != nil {
+			return fmt.Errorf("webhook SSRF guard blocked IPv6-transition address %s (%w)", addr.String(), err)
+		}
+	}
+	for _, p := range alwaysBlockedIMDSPrefixes {
+		if p.Contains(addr) {
+			return fmt.Errorf("webhook SSRF guard blocked cloud IMDS address %s", addr.String())
+		}
+	}
+	if blockPrivate {
+		for _, p := range privateOrLoopbackPrefixes {
+			if p.Contains(addr) {
+				return fmt.Errorf("webhook SSRF guard blocked private/loopback address %s", addr.String())
+			}
+		}
+		if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+			return fmt.Errorf("webhook SSRF guard blocked non-global-unicast address %s", addr.String())
+		}
+	}
+	return nil
+}
+
+func isBlockedMetadataHostname(lowerHost string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(lowerHost)), ".")
+	switch trimmed {
+	case "metadata.google.internal", "metadata.goog", "instance-data", "metadata.azure.com", "metadata":
+		return true
+	}
+	return strings.HasSuffix(trimmed, ".metadata.google.internal")
+}
+
+// ValidateHubCallbackURLAtRegistration enforces scheme, syntax, credential-free host,
+// metadata-hostname ban, and (unless `AllowLoopbackWebhooksForTest` is enabled) literal-IP
+// SSRF rejection at subscription registration time (`M3H-Q5` / `H-14`).
+func ValidateHubCallbackURLAtRegistration(callbackURL string, requireHTTPS, blockPrivate bool) error {
+	u, err := url.Parse(strings.TrimSpace(callbackURL))
+	if err != nil || u.Host == "" {
+		return errors.New("malformed webhook callback_url")
+	}
+	if u.User != nil {
+		return errors.New("webhook callback_url must not embed URL userinfo credentials")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("unsupported webhook scheme %q (expected https or http)", u.Scheme)
+	}
+	if requireHTTPS && scheme != "https" {
+		return errors.New("https:// callback_url is mandatory in production-ha")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("webhook callback_url hostname is required")
+	}
+	if isBlockedMetadataHostname(host) {
+		return fmt.Errorf("webhook SSRF guard blocked metadata hostname %q", host)
+	}
+	if blockPrivate && strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return errors.New("webhook SSRF guard blocked localhost callback_url")
+	}
+	if parsed, pErr := netip.ParseAddr(host); pErr == nil && blockPrivate {
+		if vErr := validateWebhookIP(parsed, true); vErr != nil {
+			return vErr
+		}
+	}
+	return nil
+}
+
+func resolveAndPinWebhookTransport(ctx context.Context, callbackURL string, requireHTTPS, blockPrivate bool) (*url.URL, *http.Client, error) {
+	if err := ValidateHubCallbackURLAtRegistration(callbackURL, requireHTTPS, false); err != nil {
+		return nil, nil, err
+	}
+	u, _ := url.Parse(strings.TrimSpace(callbackURL))
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if blockPrivate && strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return nil, nil, errors.New("webhook SSRF guard blocked localhost callback_url")
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+
+	var pinnedTargets []string
+	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
+		if vErr := validateWebhookIP(parsed, blockPrivate); vErr != nil {
+			return nil, nil, vErr
+		}
+		pinnedTargets = []string{net.JoinHostPort(parsed.Unmap().String(), port)}
+	} else {
+		ips, lErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if lErr != nil || len(ips) == 0 {
+			return nil, nil, fmt.Errorf("webhook DNS lookup failed for %q: %v", host, lErr)
+		}
+		for _, ip := range ips {
+			if vErr := validateWebhookIP(ip, blockPrivate); vErr != nil {
+				return nil, nil, vErr
+			}
+			pinnedTargets = append(pinnedTargets, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+	}
+
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
+			// Pin socket strictly to the pre-validated IP set with multi-IP failover!
+			var lastErr error
+			for _, target := range pinnedTargets {
+				conn, err := dialer.DialContext(dCtx, network, target)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no validated webhook target IPs available")
+			}
+			return nil, lastErr
+		},
+	}
+	client := &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return u, client, nil
+}
+
+func ComputeWebhookHMACSignature256(secret string, timestampUnix int64, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strconv.FormatInt(timestampUnix, 10)))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func mapCollectionOrSubjectToTMFAPI(natsSubject, ceType string, payload []byte) string {
+	lowerSub := strings.ToLower(natsSubject)
+	lowerCE := strings.ToLower(ceType)
+	switch {
+	case strings.HasSuffix(lowerSub, ".alarms") || strings.Contains(lowerCE, "alarm"):
+		return "TMF642"
+	case strings.HasSuffix(lowerSub, ".work_items") || strings.Contains(lowerCE, "work_item") || strings.Contains(lowerCE, "sla."):
+		lowerBody := strings.ToLower(string(payload))
+		if strings.Contains(lowerBody, "service_order") {
+			return "TMF641"
+		}
+		return "TMF621"
+	case strings.HasSuffix(lowerSub, ".approvals") || strings.Contains(lowerCE, "approval"):
+		return "TMF651"
+	default:
+		return ""
+	}
+}
+
+func isMSPInternalVisibilityString(vis string) bool {
+	v := strings.ToLower(strings.TrimSpace(vis))
+	return v == "msp_internal" || v == "visibility_tier_msp_internal"
+}
+
+func (s *State) TriggerWebhookForWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
+	if s == nil {
+		return
+	}
+	// M3H-Q5 (`C-10`): NEVER leak `msp_internal` operational items/notes onto customer `/hub` webhooks!
+	if isMSPInternalVisibilityString(ev.Visibility) {
+		return
+	}
+	tmfCode := mapCollectionOrSubjectToTMFAPI(ev.NATSSubject, ev.CEType, ev.TokenizedPayload)
+	if tmfCode == "" || ev.TenantID == "" {
+		return
+	}
+	trig := webhookTriggerEvent{
+		TenantID:     ev.TenantID,
+		TMFAPICode:   tmfCode,
+		CEType:       firstNonEmptyString(ev.CEType, "io.openmsp.v1.event"),
+		JetStreamSeq: seq,
+		PayloadJSON:  append([]byte(nil), ev.TokenizedPayload...),
+	}
+	select {
+	case s.webhookEventCh <- trig:
+	default:
+	}
+}
+
+func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.SyncCollection, seq uint64, payload proto.Message) {
+	// M3H-Q5 (`C-10`): Drop `VISIBILITY_TIER_MSP_INTERNAL` payloads before outbound customer webhook fan-out!
+	if wi, ok := payload.(*v1.WorkItem); ok && wi.GetVisibility() == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
+		return
+	}
+	var tmfCode, ceType string
+	var raw []byte
+	if payload != nil {
+		raw, _ = protojson.Marshal(payload)
+	}
+	switch coll {
+	case v1.SyncCollection_SYNC_COLLECTION_ALARMS:
+		tmfCode = "TMF642"
+		ceType = "io.openmsp.v1.alarm.upserted"
+	case v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS:
+		tmfCode = "TMF621"
+		if wi, ok := payload.(*v1.WorkItem); ok && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+			tmfCode = "TMF641"
+		}
+		ceType = "io.openmsp.v1.work_item.upserted"
+	case v1.SyncCollection_SYNC_COLLECTION_APPROVALS:
+		tmfCode = "TMF651"
+		ceType = "io.openmsp.v1.approval.upserted"
+	default:
+		return
+	}
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	payloadLower := strings.ToLower(string(raw))
+	for _, sub := range s.hubSubscriptions {
+		if sub == nil || !sub.Active || sub.TenantId != tenantID {
+			continue
+		}
+		if !strings.EqualFold(sub.TmfApiCode, tmfCode) && sub.TmfApiCode != "*" && !strings.EqualFold(sub.TmfApiCode, "ALL") {
+			continue
+		}
+		if !postgres.MatchesSimpleHubQueryFilter(sub.QueryFilter, ceType, payloadLower) {
+			continue
+		}
+		if seq > 0 {
+			dup := false
+			for _, existing := range s.webhookDeliveries[sub.Id] {
+				if existing.JetstreamSeq == seq {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+		}
+		nextID := int64(len(s.webhookDeliveries[sub.Id]) + 1)
+		rec := &v1.WebhookDeliveryRecord{
+			Id:             nextID,
+			SubscriptionId: sub.Id,
+			JetstreamSeq:   seq,
+			AttemptCount:   0,
+			Status:         "pending",
+			NextAttemptAt:  timestamppb.Now(),
+		}
+		s.webhookDeliveries[sub.Id] = append(s.webhookDeliveries[sub.Id], rec)
+		s.memWebhookQueue = append(s.memWebhookQueue, &memQueuedWebhook{
+			Record:           rec,
+			TenantID:         tenantID,
+			CallbackURL:      sub.CallbackUrl,
+			TMFAPICode:       sub.TmfApiCode,
+			HMACSecretRefURI: s.hubSecretRefs[sub.Id],
+			CEType:           ceType,
+			EventPayloadJSON: raw,
+		})
+	}
+}
+
+func (s *State) resolveWebhookHMACSecret(ctx context.Context, tenantID, secretRefURI string) (string, error) {
+	uri := strings.TrimSpace(secretRefURI)
+	if uri == "" {
+		return "", nil
+	}
+	kv, err := s.KMS.ReadTenantKVSecret(ctx, s.Drivers.OpenBaoKVSecretMount, tenantID, uri)
+	if err != nil {
+		return "", err
+	}
+	for _, k := range []string{"hmac_secret", "secret", "signing_secret", "token", "value"} {
+		if v := strings.TrimSpace(kv[k]); v != "" {
+			return v, nil
+		}
+	}
+	for _, v := range kv {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed, nil
+		}
+	}
+	return "", errors.New("webhook HMAC secret KV map is empty")
+}
+
+func (s *State) deliverSingleCloudEvent(
+	ctx context.Context,
+	tenantID, subscriptionID, callbackURL, tmfAPICode, hmacSecretRefURI, ceType string,
+	jetstreamSeq uint64,
+	eventPayloadJSON []byte,
+	now time.Time,
+) (delivered bool, httpStatus int, errMsg string) {
+	isProd := s.Config.Profile == "production-ha"
+	// M3H-Q5 (`C-10`): Block private/loopback/RFC1918/link-local addresses across ALL profiles unless explicitly unlocked for unit tests!
+	blockPrivate := !s.AllowLoopbackWebhooksForTest
+	_, hc, pinErr := resolveAndPinWebhookTransport(ctx, callbackURL, isProd && !s.AllowLoopbackWebhooksForTest, blockPrivate)
+	if pinErr != nil {
+		return false, 0, pinErr.Error()
+	}
+
+	var dataObj any = map[string]any{}
+	if len(eventPayloadJSON) > 0 {
+		_ = json.Unmarshal(eventPayloadJSON, &dataObj)
+	}
+	ceID := fmt.Sprintf("ce-%s-%d", subscriptionID, jetstreamSeq)
+	if jetstreamSeq == 0 {
+		var rnd [4]byte
+		binary.BigEndian.PutUint32(rnd[:], uint32(now.UnixNano()))
+		ceID = fmt.Sprintf("ce-%s-%s", subscriptionID, hex.EncodeToString(rnd[:]))
+	}
+	cloudEvent := map[string]any{
+		"specversion":     "1.0",
+		"id":              ceID,
+		"source":          fmt.Sprintf("openmsp://tenants/%s/%s", tenantID, strings.ToLower(tmfAPICode)),
+		"type":            firstNonEmptyString(ceType, "io.openmsp.v1.event"),
+		"subject":         tmfAPICode,
+		"time":            now.UTC().Format(time.RFC3339),
+		"datacontenttype": "application/json",
+		"data":            dataObj,
+	}
+	bodyBytes, err := json.Marshal(cloudEvent)
+	if err != nil {
+		return false, 0, err.Error()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callbackURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return false, 0, err.Error()
+	}
+	tsUnix := now.UTC().Unix()
+	req.Header.Set("Content-Type", "application/cloudevents+json")
+	req.Header.Set("User-Agent", "OpenMSP-EventHub/0.4")
+	req.Header.Set("X-OpenMSP-Tenant-Id", tenantID)
+	req.Header.Set("X-OpenMSP-Subscription-Id", subscriptionID)
+	req.Header.Set("X-OpenMSP-Delivery-Timestamp", strconv.FormatInt(tsUnix, 10))
+
+	if strings.TrimSpace(hmacSecretRefURI) != "" {
+		secret, sErr := s.resolveWebhookHMACSecret(ctx, tenantID, hmacSecretRefURI)
+		if sErr != nil {
+			return false, 0, fmt.Sprintf("resolve webhook HMAC secret: %v", sErr)
+		}
+		req.Header.Set("X-OpenMSP-Signature-256", ComputeWebhookHMACSignature256(secret, tsUnix, bodyBytes))
+	}
+
+	resp, doErr := hc.Do(req)
+	if doErr != nil {
+		return false, 0, doErr.Error()
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, resp.StatusCode, ""
+	}
+	return false, resp.StatusCode, fmt.Sprintf("callback returned HTTP %d", resp.StatusCode)
+}
+
+func webhookBackoffDuration(attempt int32) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 2 * time.Second
+	case attempt == 2:
+		return 8 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+func (s *State) drainWebhookTriggerChannelToPostgres(ctx context.Context) {
+	if s == nil || s.PGStore == nil {
+		return
+	}
+	provID, _ := s.ProviderIDs()
+	for {
+		select {
+		case trig := <-s.webhookEventCh:
+			sess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				AuthorizedTenantIDs: []string{trig.TenantID},
+				WriteTenantID:       trig.TenantID,
+			}
+			_, _ = s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
+		default:
+			return
+		}
+	}
+}
+
+// ProcessPendingWebhooksAt claims and delivers due `pending` TMF `/hub` CloudEvents
+// across all active tenants with bounded concurrency (`FOR UPDATE SKIP LOCKED` in Postgres).
+func (s *State) ProcessPendingWebhooksAt(ctx context.Context, now time.Time) (attempted int, deliveredCount int, err error) {
+	return s.processPendingWebhooksScopedAt(ctx, "", now)
+}
+
+// ProcessTenantPendingWebhooksAt claims and delivers due `pending` webhooks strictly for a single tenant
+// (used by `ReplayDeadLetterDeliveries` so tenant replay never sweeps unrelated tenants!).
+func (s *State) ProcessTenantPendingWebhooksAt(ctx context.Context, tenantID string, now time.Time) (attempted int, deliveredCount int, err error) {
+	return s.processPendingWebhooksScopedAt(ctx, strings.TrimSpace(tenantID), now)
+}
+
+func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID string, now time.Time) (int, int, error) {
+	now = now.UTC()
+	if s.PGStore != nil {
+		s.drainWebhookTriggerChannelToPostgres(ctx)
+		provID, _ := s.ProviderIDs()
+		var tenants []string
+		if onlyTenantID != "" {
+			tenants = []string{onlyTenantID}
+		} else {
+			var lErr error
+			tenants, lErr = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
+			if lErr != nil {
+				return 0, 0, lErr
+			}
+		}
+
+		var attemptedAtomic, deliveredAtomic atomic.Int32
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+
+		for _, tid := range tenants {
+			sess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				AuthorizedTenantIDs: []string{tid},
+				WriteTenantID:       tid,
+			}
+			claimed, cErr := s.PGStore.ClaimPendingWebhookDeliveries(ctx, sess, tid, now, 16)
+			if cErr != nil {
+				wg.Wait()
+				return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), cErr
+			}
+			for _, item := range claimed {
+				itemCopy := item
+				sessCopy := sess
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					attemptedAtomic.Add(1)
+					nextAttemptNum := itemCopy.AttemptCount + 1
+					ok, status, errStr := s.deliverSingleCloudEvent(
+						ctx, itemCopy.TenantID, itemCopy.SubscriptionID, itemCopy.CallbackURL,
+						itemCopy.TMFAPICode, itemCopy.HMACSecretRefURI, itemCopy.CEType,
+						itemCopy.JetStreamSeq, itemCopy.EventPayloadJSON, now,
+					)
+					if ok {
+						deliveredAtomic.Add(1)
+					}
+					nextAt := now.Add(webhookBackoffDuration(nextAttemptNum))
+					// Persist attempt outcome under an uncanceled bounded context so completed HTTP POSTs are never orphaned!
+					completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					_ = s.PGStore.CompleteWebhookDeliveryAttempt(
+						completeCtx, sessCopy, itemCopy.TenantID, itemCopy.DeliveryID,
+						ok, status, errStr, nextAttemptNum, MaxWebhookDeliveryAttempts, nextAt,
+					)
+					cancel()
+				}()
+			}
+		}
+		wg.Wait()
+		return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), nil
+	}
+
+	s.mu.Lock()
+	var due []*memQueuedWebhook
+	for _, item := range s.memWebhookQueue {
+		if onlyTenantID != "" && item.TenantID != onlyTenantID {
+			continue
+		}
+		sub := s.hubSubscriptions[item.Record.SubscriptionId]
+		if sub == nil || !sub.Active {
+			continue
+		}
+		if (item.Record.Status == "pending" || item.Record.Status == "REQUEUED") &&
+			(item.Record.NextAttemptAt == nil || !item.Record.NextAttemptAt.AsTime().After(now)) {
+			due = append(due, item)
+		}
+	}
+	s.mu.Unlock()
+
+	var attempted, deliveredCount int
+	for _, item := range due {
+		attempted++
+		ok, status, _ := s.deliverSingleCloudEvent(
+			ctx, item.TenantID, item.Record.SubscriptionId, item.CallbackURL,
+			item.TMFAPICode, item.HMACSecretRefURI, item.CEType,
+			item.Record.JetstreamSeq, item.EventPayloadJSON, now,
+		)
+		s.mu.Lock()
+		item.Record.AttemptCount++
+		item.Record.LastHttpStatus = int32(status)
+		if ok {
+			deliveredCount++
+			item.Record.Status = "delivered"
+			item.Record.NextAttemptAt = timestamppb.New(now)
+		} else if item.Record.AttemptCount >= MaxWebhookDeliveryAttempts {
+			item.Record.Status = "dead_letter"
+			item.Record.NextAttemptAt = timestamppb.New(now)
+		} else {
+			item.Record.Status = "pending"
+			item.Record.NextAttemptAt = timestamppb.New(now.Add(webhookBackoffDuration(item.Record.AttemptCount)))
+		}
+		s.mu.Unlock()
+	}
+	return attempted, deliveredCount, nil
+}
+
+// =============================================================================
+// 4. GDPR Art. 17 Knowledge Re-Embedding (`NULL` Vector Fallback) & Hybrid RRF
+// =============================================================================
+
+var (
+	anyPIITokenPattern     = regexp.MustCompile(`(?i)\{\{pii:[^}]+\}\}`)
+	anySubjectTokenPattern = regexp.MustCompile(`(?i)\{\{subject:[^}]+\}\}`)
+)
+
+func ScrubAllPIITokensForSharedPromotion(md string) string {
+	out := anyPIITokenPattern.ReplaceAllString(md, "[REDACTED_SHARED_RUNBOOK]")
+	return anySubjectTokenPattern.ReplaceAllString(out, "[REDACTED_SHARED_RUNBOOK]")
+}
+
+func AllowedSQLVisibilities(caller CallerPrincipal) []string {
+	out := []string{"public_requester"}
+	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL) {
+		out = append(out, "tenant_internal")
+	}
+	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL) {
+		out = append(out, "msp_internal")
+	}
+	return out
+}
+
+func truncateKnowledgeSnippet(md string) string {
+	runes := []rune(md)
+	if len(runes) <= maxKnowledgeSnippetRunes {
+		return md
+	}
+	return string(runes[:maxKnowledgeSnippetRunes])
+}
+
+func scrubSubjectTokensFromMarkdown(md, erasedSubjectID string) string {
+	escaped := regexp.QuoteMeta(strings.ToLower(strings.TrimSpace(erasedSubjectID)))
+	rePII := regexp.MustCompile(`(?i)\{\{pii:` + escaped + `:[^}]+\}\}`)
+	reSub := regexp.MustCompile(`(?i)\{\{subject:` + escaped + `\}\}`)
+	out := rePII.ReplaceAllString(md, "[ERASED_GDPR_ART17]")
+	return reSub.ReplaceAllString(out, "[ERASED_GDPR_ART17]")
+}
+
+// ReembedKnowledgeForErasedSubjectContext scrubs erased subject tokens across ALL visibility
+// tiers (`system_projector` scope, including `msp_internal` and shared runbooks) and immediately
+// clears `embedding = NULL` if `BAAI/bge-m3` is unreachable/slow so unredacted vector representations
+// NEVER survive GDPR Art. 17 erasure (`M3H-Q5` / `H-12`).
+func (s *State) ReembedKnowledgeForErasedSubjectContext(ctx context.Context, _ postgres.SessionContext, tenantID, subjectID string) error {
+	canonSubID := id.CanonicalOrV5("actor", subjectID)
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		sysSess := postgres.SessionContext{
+			ScopeMode:           "system_projector",
+			ProviderID:          provID,
+			AuthorizedTenantIDs: []string{tenantID},
+			WriteTenantID:       tenantID,
+		}
+		dbListCtx, cancelList := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		rows, err := s.PGStore.ListKnowledgeEntriesReferencingSubject(dbListCtx, sysSess, tenantID, canonSubID)
+		cancelList()
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			scrubbedTitle := scrubSubjectTokensFromMarkdown(row.Title, canonSubID)
+			scrubbedBody := scrubSubjectTokensFromMarkdown(row.BodyTokenizedMarkdown, canonSubID)
+			var lit string
+			remainingRefs := rag.ExtractReferencedSubjects(scrubbedTitle + "\n" + scrubbedBody)
+			if s.Embedder != nil {
+				embCtx, cancelEmb := context.WithTimeout(ctx, 2*time.Second)
+				vec, refs, embErr := s.Embedder.EmbedSanitized(embCtx, scrubbedTitle, scrubbedBody)
+				cancelEmb()
+				if embErr == nil && len(vec) == rag.EmbeddingDimensions {
+					remainingRefs = refs
+					lit, _ = rag.FormatPgVectorLiteral(vec)
+				}
+			}
+			// Always persist scrubbed text and either the fresh vector OR `NULL` (`lit == ""`) via uncanceled DB context!
+			rowWriteTenant := row.TenantID
+			writeSess := sysSess
+			if rowWriteTenant != "" {
+				writeSess.AuthorizedTenantIDs = []string{rowWriteTenant}
+				writeSess.WriteTenantID = rowWriteTenant
+			}
+			dbUpdCtx, cancelUpd := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			uErr := s.PGStore.UpdateKnowledgeEntryAfterSubjectErasure(dbUpdCtx, writeSess, rowWriteTenant, row.ID, scrubbedTitle, scrubbedBody, remainingRefs, lit)
+			cancelUpd()
+			if uErr != nil {
+				return uErr
+			}
+		}
+		return nil
+	}
+
+	// Memory mode caller already holds `s.mu.Lock()`
+	lowerRaw := strings.ToLower(strings.TrimSpace(subjectID))
+	lowerCanon := strings.ToLower(canonSubID)
+	for _, ke := range s.knowledge {
+		if ke == nil || (ke.TenantId != "" && ke.TenantId != tenantID) {
+			continue
+		}
+		combinedLower := strings.ToLower(ke.Title + "\n" + ke.BodyTokenizedMarkdown)
+		if strings.Contains(combinedLower, lowerCanon) || (lowerRaw != "" && strings.Contains(combinedLower, lowerRaw)) {
+			ke.Title = scrubSubjectTokensFromMarkdown(ke.Title, canonSubID)
+			ke.BodyTokenizedMarkdown = scrubSubjectTokensFromMarkdown(ke.BodyTokenizedMarkdown, canonSubID)
+			if lowerRaw != "" && lowerRaw != lowerCanon {
+				ke.Title = scrubSubjectTokensFromMarkdown(ke.Title, lowerRaw)
+				ke.BodyTokenizedMarkdown = scrubSubjectTokensFromMarkdown(ke.BodyTokenizedMarkdown, lowerRaw)
+			}
+			// Delete stale vector BEFORE attempting re-embed so embedder failure never retains unredacted embeddings!
+			delete(s.knowledgeEmbeddings, ke.Id)
+			if s.Embedder != nil {
+				embCtx, cancelEmb := context.WithTimeout(ctx, 2*time.Second)
+				if vec, _, err := s.Embedder.EmbedSanitized(embCtx, ke.Title, ke.BodyTokenizedMarkdown); err == nil && len(vec) == rag.EmbeddingDimensions {
+					s.knowledgeEmbeddings[ke.Id] = vec
+				}
+				cancelEmb()
+			}
+			ke.Version++
+			ke.UpdatedAt = timestamppb.Now()
+		}
+	}
+	return nil
+}
+
+func rankMemoryKnowledgeEntriesHybridRRF(
+	entries []*v1.KnowledgeEntry,
+	embeddings map[string][]float32,
+	caller CallerPrincipal,
+	tenantID, queryText string,
+	queryVec []float32,
+) []*v1.KnowledgeEntrySummary {
+	type candidate struct {
+		entry    *v1.KnowledgeEntry
+		vecSim   float64
+		ftsScore float64
+		vecRank  int
+		ftsRank  int
+		rrf      float64
+	}
+	qLower := strings.ToLower(strings.TrimSpace(queryText))
+	qTerms := strings.Fields(qLower)
+
+	var cands []*candidate
+	for _, ke := range entries {
+		if ke.TenantId != "" && ke.TenantId != tenantID {
+			continue
+		}
+		if !CanViewVisibility(caller, ke.Visibility) {
+			continue
+		}
+		var vecSim float64
+		if len(queryVec) == rag.EmbeddingDimensions {
+			ev, ok := embeddings[ke.Id]
+			if !ok && !strings.Contains(ke.BodyTokenizedMarkdown, "[ERASED_GDPR_ART17]") && !strings.Contains(ke.Title, "[ERASED_GDPR_ART17]") {
+				ev = rag.DeterministicSemanticEmbed1024(rag.SanitizeForEmbedding(ke.Title, ke.BodyTokenizedMarkdown))
+				ok = true
+			}
+			if ok && len(ev) == rag.EmbeddingDimensions {
+				vecSim = math.Max(0, rag.CosineSimilarity(queryVec, ev))
+			}
+		}
+		var fts float64
+		if qLower != "" {
+			hay := strings.ToLower(ke.Title + " " + ke.BodyTokenizedMarkdown)
+			if strings.Contains(hay, qLower) {
+				fts += 0.5
+			}
+			for _, term := range qTerms {
+				if len(term) >= 2 && strings.Contains(hay, term) {
+					fts += 0.2
+				}
+			}
+		}
+		if qLower != "" && vecSim <= 0.01 && fts <= 0 {
+			continue
+		}
+		cands = append(cands, &candidate{entry: ke, vecSim: vecSim, ftsScore: fts})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].vecSim != cands[j].vecSim {
+			return cands[i].vecSim > cands[j].vecSim
+		}
+		return cands[i].entry.Id < cands[j].entry.Id
+	})
+	for idx, c := range cands {
+		c.vecRank = idx + 1
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].ftsScore != cands[j].ftsScore {
+			return cands[i].ftsScore > cands[j].ftsScore
+		}
+		return cands[i].entry.Id < cands[j].entry.Id
+	})
+	for idx, c := range cands {
+		c.ftsRank = idx + 1
+		if c.vecSim > 0.01 || qLower == "" {
+			c.rrf += 1.0 / (60.0 + float64(c.vecRank))
+		}
+		if c.ftsScore > 0 {
+			c.rrf += 1.0 / (60.0 + float64(c.ftsRank))
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if math.Abs(cands[i].rrf-cands[j].rrf) > 1e-9 {
+			return cands[i].rrf > cands[j].rrf
+		}
+		if math.Abs(cands[i].vecSim-cands[j].vecSim) > 1e-9 {
+			return cands[i].vecSim > cands[j].vecSim
+		}
+		return cands[i].entry.Id < cands[j].entry.Id
+	})
+
+	out := make([]*v1.KnowledgeEntrySummary, 0, len(cands))
+	for _, c := range cands {
+		score := 0.65*c.vecSim + 0.35*math.Min(1.0, c.rrf*30.5+math.Min(0.5, c.ftsScore))
+		if qLower == "" && c.vecSim == 0 {
+			score = 0.82
+		}
+		out = append(out, &v1.KnowledgeEntrySummary{
+			Id:              c.entry.Id,
+			EntryKind:       c.entry.EntryKind,
+			Visibility:      c.entry.Visibility,
+			Title:           c.entry.Title,
+			SnippetMd:       truncateKnowledgeSnippet(c.entry.BodyTokenizedMarkdown),
+			SimilarityScore: math.Min(0.999, math.Max(0.01, score)),
+		})
+	}
+	return out
+}
+
+// =============================================================================
+// 5. Background Ticker Loops (`State.StartBackgroundLoops`)
+// =============================================================================
+
+func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.WaitGroup, logger *slog.Logger) {
+	if s == nil {
+		return
+	}
+	// 1. Multi-Pod-Safe Business-Calendar SLA Escalation Loop
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				if _, err := s.TickSLATimersAt(tCtx, now); err != nil && ctx.Err() == nil {
+					logger.Warn("sla_timer_engine tick error", "error", err)
+				}
+				cancel()
+			}
+		}
+	}()
+
+	// 2a. Fast Non-Blocking WAL -> PostgreSQL `tmf_webhook_deliveries` Enqueue Loop (`M3H-Q5`)
+	wakeDeliveryCh := make(chan struct{}, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case trig := <-s.webhookEventCh:
+				if s.PGStore != nil {
+					provID, _ := s.ProviderIDs()
+					sess := postgres.SessionContext{
+						ScopeMode:           "system_projector",
+						ProviderID:          provID,
+						AuthorizedTenantIDs: []string{trig.TenantID},
+						WriteTenantID:       trig.TenantID,
+					}
+					eCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					_, _ = s.PGStore.EnqueueMatchingHubWebhooks(eCtx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
+					cancel()
+					select {
+					case wakeDeliveryCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	// 2b. Decoupled Bounded-Concurrency DNS-Pinned TMF `/hub` CloudEvents Delivery Loop
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		runDelivery := func(at time.Time) {
+			wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, _, err := s.ProcessPendingWebhooksAt(wCtx, at); err != nil && ctx.Err() == nil {
+				logger.Warn("tmf_webhook_dispatcher tick error", "error", err)
+			}
+			cancel()
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeDeliveryCh:
+				runDelivery(time.Now().UTC())
+			case now := <-ticker.C:
+				runDelivery(now)
+			}
+		}
+	}()
+}

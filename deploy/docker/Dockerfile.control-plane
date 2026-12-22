@@ -14,5 +14,5 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/openmsp
 FROM gcr.io/distroless/static-debian12:nonroot
 USER 65532:65532
 COPY --from=builder /out/openmsp-control-plane /openmsp-control-plane
-EXPOSE 8080 8444 9090
+EXPOSE 8080 8443 8444 9090
 ENTRYPOINT ["/openmsp-control-plane"]

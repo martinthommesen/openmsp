@@ -8,6 +8,14 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- if not (or (eq .Values.global.iam.mode "bundled-zitadel") (eq .Values.global.iam.mode "external-oda-canvas")) -}}
 {{- fail (printf "Invalid global.iam.mode %q: must be \"bundled-zitadel\" or \"external-oda-canvas\"" .Values.global.iam.mode) -}}
 {{- end -}}
+{{- if .Values.edgeWorker.enabled -}}
+{{- if not .Values.edgeWorker.spiffeSecretName -}}
+{{- fail "edgeWorker.enabled=true requires edgeWorker.spiffeSecretName (customer-zone client SPIFFE SVID Secret; refusing to fall back to Control-Plane server TLS key)" -}}
+{{- end -}}
+{{- if and .Values.secrets.edgeMtlsSecretName (eq .Values.edgeWorker.spiffeSecretName .Values.secrets.edgeMtlsSecretName) -}}
+{{- fail "edgeWorker.spiffeSecretName MUST NOT equal secrets.edgeMtlsSecretName (never mount Control-Plane server TLS private key into edge-worker)" -}}
+{{- end -}}
+{{- end -}}
 {{- if eq .Values.global.profile "production-ha" -}}
 {{- if not .Values.secrets.existingSecretName -}}
 {{- fail "production-ha profile requires secrets.existingSecretName to be set (refusing to render k3d-dev default credentials)" -}}
@@ -17,6 +25,17 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- end -}}
 {{- if and (not .Values.internalTls.certManager.enabled) (not .Values.secrets.internalTlsSecretName) -}}
 {{- fail "production-ha profile with internalTls.certManager.enabled=false requires secrets.internalTlsSecretName (ca.crt, tls.crt, tls.key)" -}}
+{{- end -}}
+{{- if and (not .Values.internalTls.certManager.enabled) (not .Values.secrets.workerSpiffeSecretName) -}}
+{{- fail "production-ha profile with internalTls.certManager.enabled=false requires secrets.workerSpiffeSecretName (URI SAN spiffe://<domain>/ns/<ns>/sa/openmsp-worker-ts)" -}}
+{{- end -}}
+{{- if .Values.bootstrapJob.enabled -}}
+{{- if or (not .Values.bootstrapJob.initialProvider.slug) (not .Values.bootstrapJob.initialProvider.name) (not .Values.bootstrapJob.initialProvider.adminSubjectId) -}}
+{{- fail "production-ha profile with bootstrapJob.enabled=true requires bootstrapJob.initialProvider.{slug,name,adminSubjectId}" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.edgeWorker.enabled (not .Values.edgeWorker.capabilityEd25519PublicKey) -}}
+{{- fail "production-ha profile with edgeWorker.enabled=true requires edgeWorker.capabilityEd25519PublicKey (refusing unpinned TOFU in production)" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -38,6 +57,14 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- .Values.secrets.internalTlsSecretName -}}
 {{- else -}}
 {{- "openmsp-internal-tls" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openmsp.workerSpiffeSecretName" -}}
+{{- if .Values.secrets.workerSpiffeSecretName -}}
+{{- .Values.secrets.workerSpiffeSecretName -}}
+{{- else -}}
+{{- "openmsp-worker-spiffe-tls" -}}
 {{- end -}}
 {{- end -}}
 

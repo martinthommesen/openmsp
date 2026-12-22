@@ -47,6 +47,7 @@ func main() {
 			if len(schemas.PostgresCoreRLS) < 1024 ||
 				len(schemas.PostgresMilestone2WALAndQuorum) < 256 ||
 				len(schemas.PostgresMilestone2Hardening) < 256 ||
+				len(schemas.PostgresMilestone3RAGSLAWebhooks) < 256 ||
 				len(schemas.Neo4jSidConstraints) < 256 ||
 				len(schemas.SpiceDBSchemaZed) < 256 {
 				return errors.New("embedded OpenMSP SQL/Cypher/SpiceDB schema artifacts are missing or truncated")

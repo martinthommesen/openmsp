@@ -1,6 +1,8 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
-{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
+{{- $secretName := include "openmsp.secretName" . -}}
+{{- $workerSpiffeSecret := include "openmsp.workerSpiffeSecretName" . -}}
+{{- $internalCpUrl := ternary (printf "https://openmsp-control-plane:%v" .Values.controlPlane.internalWorkerGateway.port) "http://openmsp-control-plane:8080" $isProd -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,22 +45,39 @@ spec:
             - name: OPENMSP_TASK_QUEUES
               value: {{ join "," .Values.workerTs.taskQueues | quote }}
             - name: OPENMSP_CONTROL_PLANE_URL
-              value: "http://openmsp-control-plane:8080"
-            - name: OPENMSP_OPENBAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
+              value: {{ $internalCpUrl | quote }}
+            - name: OPENMSP_CONTROL_PLANE_INTERNAL_URL
+              value: {{ $internalCpUrl | quote }}
             - name: OPENMSP_EMBEDDING_ENDPOINT
               value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
+            - name: OPENMSP_EMBEDDING_MODEL
+              value: {{ .Values.embeddings.model | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
               value: {{ .Values.embeddings.dimensions | toString | quote }}
-            - name: OPENMSP_LLM_PROVIDER
+            - name: OPENMSP_LLM_PROVIDER_ID
               value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
-            - name: OPENMSP_LLM_ENDPOINT
+            - name: OPENMSP_LLM_API_URL
               value: {{ ternary .Values.workerTs.llm.productionEndpoint .Values.workerTs.llm.k3dDevEndpoint $isProd | quote }}
+            {{- if .Values.workerTs.llm.apiKeySecretKey }}
+            - name: OPENMSP_LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.workerTs.llm.apiKeySecretKey | quote }}
+            {{- end }}
+            - name: OPENMSP_LLM_MODEL
+              value: {{ .Values.workerTs.llm.model | quote }}
+            - name: OPENMSP_LLM_REGION
+              value: {{ .Values.workerTs.llm.region | quote }}
             {{- if $isProd }}
+            - name: OPENMSP_INTERNAL_TLS_CERT_FILE
+              value: "/var/run/secrets/openmsp-worker-spiffe/tls.crt"
+            - name: OPENMSP_INTERNAL_TLS_KEY_FILE
+              value: "/var/run/secrets/openmsp-worker-spiffe/tls.key"
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
-              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+              value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
             - name: NODE_EXTRA_CA_CERTS
-              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+              value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
             {{- end }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -68,8 +87,8 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- if $isProd }}
-            - name: internal-tls
-              mountPath: /var/run/secrets/openmsp-internal-tls
+            - name: worker-spiffe-tls
+              mountPath: /var/run/secrets/openmsp-worker-spiffe
               readOnly: true
             {{- end }}
           readinessProbe:
@@ -88,10 +107,115 @@ spec:
         - name: tmp
           emptyDir: {}
         {{- if $isProd }}
-        - name: internal-tls
+        - name: worker-spiffe-tls
           secret:
-            secretName: {{ $internalTlsSecret | quote }}
+            secretName: {{ $workerSpiffeSecret | quote }}
         {{- end }}
+{{- if .Values.edgeWorker.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmsp-edge-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: openmsp-edge-worker
+    app.kubernetes.io/part-of: openmsp
+spec:
+  replicas: {{ .Values.edgeWorker.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openmsp-edge-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-edge-worker
+    spec:
+      serviceAccountName: openmsp-edge-worker
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: edge-worker
+          image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.edgeWorker.image) | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: health
+              containerPort: 8082
+          env:
+            - name: OPENMSP_PROFILE
+              value: {{ .Values.global.profile | quote }}
+            - name: OPENMSP_EDGE_GATEWAY_URL
+              value: {{ .Values.edgeWorker.edgeGatewayUrl | quote }}
+            - name: OPENMSP_EDGE_HEALTH_PORT
+              value: "8082"
+            - name: OPENMSP_EDGE_TLS_CERT_FILE
+              value: "/var/run/secrets/openmsp-spiffe/tls.crt"
+            - name: OPENMSP_EDGE_TLS_KEY_FILE
+              value: "/var/run/secrets/openmsp-spiffe/tls.key"
+            - name: OPENMSP_EDGE_SPIFFE_CA_FILE
+              value: "/var/run/secrets/openmsp-spiffe/ca.crt"
+            {{- if .Values.edgeWorker.tlsServerName }}
+            - name: OPENMSP_EDGE_TLS_SERVER_NAME
+              value: {{ .Values.edgeWorker.tlsServerName | quote }}
+            {{- end }}
+            - name: OPENMSP_EDGE_SECRET_MOUNT_DIR
+              value: "/var/run/secrets/openmsp-edge-secrets"
+            {{- if .Values.edgeWorker.capabilityEd25519PublicKey }}
+            - name: OPENMSP_CAPABILITY_ED25519_PUBLIC_KEY
+              value: {{ .Values.edgeWorker.capabilityEd25519PublicKey | quote }}
+            {{- end }}
+            {{- if .Values.edgeWorker.edgeOpenBaoAddr }}
+            - name: OPENMSP_EDGE_OPENBAO_ADDR
+              value: {{ .Values.edgeWorker.edgeOpenBaoAddr | quote }}
+            {{- end }}
+            {{- if .Values.edgeWorker.edgeOpenBaoTokenSecretKey }}
+            - name: OPENMSP_EDGE_OPENBAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.edgeWorker.edgeOpenBaoTokenSecretKey | quote }}
+            {{- end }}
+            {{- if .Values.edgeWorker.stdioAllowlistJson }}
+            - name: OPENMSP_EDGE_STDIO_ALLOWLIST_JSON
+              value: {{ .Values.edgeWorker.stdioAllowlistJson | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: edge-spiffe-tls
+              mountPath: /var/run/secrets/openmsp-spiffe
+              readOnly: true
+            - name: edge-projected-secrets
+              mountPath: /var/run/secrets/openmsp-edge-secrets
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: health
+            initialDelaySeconds: 10
+          resources:
+            {{- toYaml .Values.edgeWorker.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: edge-spiffe-tls
+          secret:
+            secretName: {{ required "edgeWorker.spiffeSecretName is required when edgeWorker.enabled=true" .Values.edgeWorker.spiffeSecretName | quote }}
+        - name: edge-projected-secrets
+          {{- if .Values.edgeWorker.projectedSecretsName }}
+          secret:
+            secretName: {{ .Values.edgeWorker.projectedSecretsName | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

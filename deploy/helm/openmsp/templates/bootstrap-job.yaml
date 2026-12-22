@@ -99,6 +99,26 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: pseudonym-email-pepper
+            {{- if .Values.bootstrapJob.initialProvider.id }}
+            - name: OPENMSP_INITIAL_PROVIDER_ID
+              value: {{ .Values.bootstrapJob.initialProvider.id | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.initialProvider.slug }}
+            - name: OPENMSP_INITIAL_PROVIDER_SLUG
+              value: {{ .Values.bootstrapJob.initialProvider.slug | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.initialProvider.name }}
+            - name: OPENMSP_INITIAL_PROVIDER_NAME
+              value: {{ .Values.bootstrapJob.initialProvider.name | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.initialProvider.rootTenantId }}
+            - name: OPENMSP_INITIAL_ROOT_TENANT_ID
+              value: {{ .Values.bootstrapJob.initialProvider.rootTenantId | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.initialProvider.adminSubjectId }}
+            - name: OPENMSP_INITIAL_ADMIN_SUBJECT_ID
+              value: {{ .Values.bootstrapJob.initialProvider.adminSubjectId | quote }}
+            {{- end }}
             {{- if $isProd }}
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
               value: "/var/run/secrets/openmsp-internal-tls/ca.crt"

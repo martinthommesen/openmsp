@@ -467,6 +467,11 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			writeTMFConnectError(w, err)
 			return
 		}
+		isProd := s.State.Config.Profile == "production-ha"
+		if vErr := ValidateHubCallbackURLAtRegistration(body.Callback, isProd && !s.State.AllowLoopbackWebhooksForTest, !s.State.AllowLoopbackWebhooksForTest); vErr != nil {
+			writeTMFError(w, http.StatusBadRequest, "400", vErr.Error())
+			return
+		}
 
 		sub := &v1.HubSubscription{
 			Id:          id.NewV7(),

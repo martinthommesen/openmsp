@@ -1,5 +1,5 @@
 # =============================================================================
-# OpenMSP Hardened Master Helm Values (v0.3)
+# OpenMSP Hardened Master Helm Values (v0.4.0)
 # Deploys a 100% self-contained in-cluster stack in `k3d-dev` and supports
 # external/operator HA endpoints + CloudNativePG split clusters in `production-ha`.
 # =============================================================================
@@ -11,15 +11,19 @@ global:
   iam:
     mode: bundled-zitadel # "bundled-zitadel" | "external-oda-canvas"
     externalIssuerUrl: ""
+    jwksUrl: ""
     oidcAudience: "openmsp-api"
   odaCanvas:
     emitComponentCRD: false
     componentName: openmsp-core-operations
   gatewayApi:
-    enabled: true
+    enabled: false # Off by default in k3d-dev (stock k3s omits Gateway/TLSRoute CRDs); auto-enabled in production-ha via productionHaEnabled
+    productionHaEnabled: true
     gatewayClassName: traefik
+    tlsSecretName: "openmsp-gateway-tls"
   networkPolicies:
     enabled: true
+    enableIpv6: false # Opt-in for dual-stack clusters (avoids ::/0 rejection on IPv4-only CNIs)
   telemetry:
     enabled: false
     otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4317"
@@ -32,10 +36,12 @@ secrets:
   edgeMtlsSecretName: ""
   # Optional BYO internal PKI TLS Secret (`ca.crt`, `tls.crt`, `tls.key`) when `internalTls.certManager.enabled=false` in `production-ha`
   internalTlsSecretName: ""
+  # Optional BYO internal worker SPIFFE mTLS Secret (`ca.crt`, `tls.crt`, `tls.key` with URI SAN `spiffe://<domain>/ns/<ns>/sa/openmsp-worker-ts`) when `internalTls.certManager.enabled=false`
+  workerSpiffeSecretName: ""
 
 internalTls:
-  # In `production-ha`, OpenMSP enforces application-layer TLS across OpenBao, SpiceDB, NATS, Neo4j, and PostgreSQL.
-  # When `certManager.enabled=true`, the chart provisions a namespace-scoped SelfSigned CA + Certificate automatically.
+  # In `production-ha`, OpenMSP enforces application-layer TLS across Control-Plane :8443, OpenBao, SpiceDB, NATS, Neo4j, and PostgreSQL.
+  # When `certManager.enabled=true`, the chart provisions a namespace-scoped SelfSigned CA + server & worker SPIFFE X.509 certificates automatically.
   certManager:
     enabled: true
     duration: "2160h" # 90d
@@ -45,12 +51,19 @@ bootstrapJob:
   enabled: true
   image:
     name: openmsp-bootstrap
-    tag: "0.3.0"
+    tag: "0.4.0"
+  # MANDATORY in `production-ha` when `bootstrapJob.enabled=true`
+  initialProvider:
+    id: ""
+    slug: ""
+    name: ""
+    rootTenantId: ""
+    adminSubjectId: ""
 
 controlPlane:
   image:
     name: openmsp-control-plane
-    tag: "0.3.0"
+    tag: "0.4.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -59,6 +72,8 @@ controlPlane:
   tmfFacade:
     enabled: true
     basePath: /tmf-api
+  internalWorkerGateway:
+    port: 8443
   edgeGateway:
     enabled: true
     port: 8444
@@ -75,7 +90,7 @@ controlPlane:
 workerTs:
   image:
     name: openmsp-worker-ts
-    tag: "0.3.0"
+    tag: "0.4.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -95,10 +110,13 @@ workerTs:
       argocd: true
       opentofu: true
   llm:
-    k3dDevProvider: mock_or_host_ollama
-    k3dDevEndpoint: "http://host.k3d.internal:11434/v1"
+    k3dDevProvider: ollama-eu-north
+    k3dDevEndpoint: "" # Empty uses policy-enforcing local dev reasoning adapter without broken host.k3d.internal dependency
     productionProvider: local_vllm
     productionEndpoint: "http://vllm.ai.svc.cluster.local:8000/v1"
+    apiKeySecretKey: ""
+    model: "qwen2.5-coder:32b"
+    region: "eu-north-1"
   resources:
     requests:
       cpu: 150m
@@ -106,6 +124,30 @@ workerTs:
     limits:
       cpu: "1"
       memory: 512Mi
+
+edgeWorker:
+  # Optional customer-VPC / k3d-dev zero-trust SPIFFE mTLS 1.3 Edge Worker (`@openmsp/edge-worker`)
+  enabled: false
+  image:
+    name: openmsp-edge-worker
+    tag: "0.4.0"
+  replicas: 1
+  edgeGatewayUrl: "https://openmsp-edge-gateway:8444"
+  tlsServerName: ""
+  # MANDATORY when `edgeWorker.enabled=true` (MUST be distinct from `secrets.edgeMtlsSecretName`!)
+  spiffeSecretName: ""
+  projectedSecretsName: ""
+  capabilityEd25519PublicKey: ""
+  edgeOpenBaoAddr: ""
+  edgeOpenBaoTokenSecretKey: ""
+  stdioAllowlistJson: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 embeddings:
   deployInCluster: true
@@ -125,7 +167,7 @@ embeddings:
 web:
   image:
     name: openmsp-web
-    tag: "0.3.0"
+    tag: "0.4.0"
   replicas:
     k3dDev: 1
     productionHa: 2
@@ -150,6 +192,7 @@ postgresql:
     platformInstances: 3
     storageSizeCore: 100Gi
     storageSizePlatform: 100Gi
+    enableCoreSuperuserAccess: true # Used only by initial DDL bootstrapJob (`CREATE ROLE NOBYPASSRLS`); platform cluster always runs non-superuser!
     pgBouncerEnabled: true
     maxPreparedStatements: "200"
     backupBucketUri: "" # e.g. "s3://openmsp-cnpg-pitr/" in production-ha

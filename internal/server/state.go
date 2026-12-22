@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,8 +30,10 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
+	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/temporal"
 	opaPolicy "github.com/martinthommesen/openmsp/policies/opa"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -37,15 +41,19 @@ import (
 
 const MaxDeltaRingSize = 4096
 
-// CallerPrincipal represents the cryptographically verified OIDC JWT principal.
+// CallerPrincipal represents the cryptographically verified OIDC JWT or SPIFFE mTLS principal.
 type CallerPrincipal struct {
 	SubjectID     string
-	Role          string // "msp_operator", "msp_lead", "client_admin", "client_it_staff", "client_approver", "client_requester", "compliance_auditor", "agent_worker"
-	BoundTenantID string // mandatory for client_* and agent_worker tokens
+	Role          string // "msp_operator", "msp_lead", "client_admin", "client_it_staff", "client_approver", "client_requester", "compliance_auditor", "agent_worker", "system_temporal_worker"
+	BoundTenantID string // mandatory for client_* and agent_worker tokens; empty for cluster-wide system_temporal_worker
 }
 
 func (c CallerPrincipal) IsMSP() bool {
 	return c.Role == "msp_operator" || c.Role == "msp_lead"
+}
+
+func (c CallerPrincipal) IsWorker() bool {
+	return c.Role == "system_temporal_worker" || c.Role == "agent_worker"
 }
 
 func (c CallerPrincipal) IsClientRole() bool {
@@ -61,6 +69,23 @@ func (c CallerPrincipal) CanApproveMSPQuorum(sharedInfraEscalation bool) bool {
 		return c.Role == "msp_lead"
 	}
 	return c.Role == "msp_operator" || c.Role == "msp_lead"
+}
+
+type internalWorkerCallerCtxKey struct{}
+
+// WithInternalWorkerCaller attaches a verified `:8443` SPIFFE mTLS machine principal
+// (`system_temporal_worker`) to the request context. Because the key is an unexported
+// struct type, it can never be forged via HTTP headers on `:8080` or `:8444`.
+func WithInternalWorkerCaller(ctx context.Context, caller CallerPrincipal) context.Context {
+	return context.WithValue(ctx, internalWorkerCallerCtxKey{}, caller)
+}
+
+func CallerFromInternalWorkerContext(ctx context.Context) (CallerPrincipal, bool) {
+	if ctx == nil {
+		return CallerPrincipal{}, false
+	}
+	c, ok := ctx.Value(internalWorkerCallerCtxKey{}).(CallerPrincipal)
+	return c, ok && c.SubjectID != "" && c.Role == "system_temporal_worker"
 }
 
 type Permission int
@@ -84,10 +109,13 @@ type StateConfig struct {
 	EdgeTokenAEADKey     []byte
 	TransitHMACKey       []byte
 	CapabilitySigningKey []byte
+	CapabilityEd25519Key string
+	CapabilityKID        string
 	EmailPepper          []byte
 	OIDCIssuer           string
 	OIDCAudience         string
 	OIDCPublicKeyPEM     []byte
+	OIDCJWKSURL          string
 	Drivers              *drivers.Config
 }
 
@@ -160,6 +188,17 @@ func ConfigFromEnv() (StateConfig, error) {
 		pubPEM = b
 	}
 
+	capEdKey := strings.TrimSpace(os.Getenv("OPENMSP_CAPABILITY_ED25519_PRIVATE_KEY"))
+	if capEdKey == "" {
+		if keyFile := strings.TrimSpace(os.Getenv("OPENMSP_CAPABILITY_ED25519_PRIVATE_KEY_FILE")); keyFile != "" {
+			b, err := os.ReadFile(keyFile)
+			if err != nil {
+				return StateConfig{}, fmt.Errorf("read OPENMSP_CAPABILITY_ED25519_PRIVATE_KEY_FILE: %w", err)
+			}
+			capEdKey = strings.TrimSpace(string(b))
+		}
+	}
+
 	return StateConfig{
 		Profile:              profile,
 		Domain:               domain,
@@ -169,10 +208,13 @@ func ConfigFromEnv() (StateConfig, error) {
 		EdgeTokenAEADKey:     []byte(os.Getenv("OPENMSP_EDGE_TOKEN_AEAD_KEY")),
 		TransitHMACKey:       []byte(os.Getenv("OPENMSP_TRANSIT_HMAC_KEY")),
 		CapabilitySigningKey: []byte(os.Getenv("OPENMSP_CAPABILITY_SIGNING_KEY")),
+		CapabilityEd25519Key: capEdKey,
+		CapabilityKID:        strings.TrimSpace(os.Getenv("OPENMSP_CAPABILITY_KID")),
 		EmailPepper:          []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
 		OIDCIssuer:           issuer,
 		OIDCAudience:         aud,
 		OIDCPublicKeyPEM:     pubPEM,
+		OIDCJWKSURL:          strings.TrimSpace(os.Getenv("OPENMSP_OIDC_JWKS_URL")),
 		Drivers:              &drvCfg,
 	}, nil
 }
@@ -217,10 +259,14 @@ type queuedEdgeTask struct {
 	EdgeZone         string
 	AgentExecutionID string
 	RawTokenID       string
+	MutationClass    string
+	IdempotencyKey   string
+	LeaseEpoch       uint64
 	Envelope         *v1.EdgeTaskEnvelope
 	LeasedUntil      time.Time
 	Cancelled        bool
 	Completed        bool
+	Failed           bool
 	LastBeat         time.Time
 }
 
@@ -232,6 +278,7 @@ type workItemLinkRecord struct {
 // Explicit server-side MCP Tool Registry (replaces vulnerable substring classification).
 // Any unregistered tool fails closed to `"destructive"`.
 var registeredMCPToolClasses = map[string]string{
+	"openmsp.discoverTopology":          "read_only",
 	"prometheus.queryRange":             "read_only",
 	"grafana.inspectSloBurn":            "read_only",
 	"argocd.inspectAppDiff":             "read_only",
@@ -277,6 +324,8 @@ type State struct {
 	WALRelay     *streaming.WALRelay
 	Neo4j        *graph.Neo4jRouter
 	Projectors   []*streaming.Neo4jProjector
+	Temporal     *temporal.Bridge
+	Embedder     *rag.Embedder
 	AuditLedger  *audit.Ledger
 	Graph        *graph.Engine
 	OPA          *policy.Engine
@@ -286,45 +335,55 @@ type State struct {
 	TokenAuth    *crypto.TokenAuthority
 	SpiffeDev    *crypto.EphemeralSpiffeBundle // populated in k3d-dev & unit tests
 
-	provider          *v1.Provider
-	tenants           map[string]*v1.Tenant
-	subUnits          map[string][]*v1.SubUnit
-	teams             map[string][]*v1.Team
-	partyRoles        map[string][]*v1.PartyRole
-	subjects          map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
-	jitGrants         map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
-	blueprints        map[string]*v1.Blueprint
-	overrides         map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
-	calendars         map[string][]*v1.BusinessCalendar
-	slaPolicies       map[string][]*v1.SlaPolicy
-	maintWindows      map[string][]*v1.MaintenanceWindow
-	knowledge         map[string]*v1.KnowledgeEntry
-	alarms            map[string]*v1.Alarm
-	alarmDedup        map[string]string // "tenantID|dedupFingerprint" -> alarmID
-	workItems         map[string]*v1.WorkItem
-	timelines         map[string][]*v1.TimelineEntry // workItemID -> entries
-	attachments       map[string]*v1.Attachment
-	links             map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
-	swarmMasters      map[string]string                  // masterWorkItemID -> masterTenantID
-	swarmChildren     map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
-	agentExecs        map[string]*v1.AgentExecution
-	execByIdemKey     map[string]string // "tenantID|idemKey" -> execID
-	evalByIdemKey     map[string]*v1.EvaluateAgentActionResponse
-	agentTraces       map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
-	approvals         map[string]*v1.ApprovalRequestSummary
-	connectors        map[string]*v1.ConnectorBinding
-	edgeTasks         map[string]*queuedEdgeTask // rawTokenID -> task
-	hubSubscriptions  map[string]*v1.HubSubscription
-	webhookDeliveries map[string][]*v1.WebhookDeliveryRecord
-	merkleAnchors     map[string][]*v1.MerkleAnchorView
-	blastCharges      map[string][]blastChargeRecord // tenantID -> 1h sliding charges
-	provenanceLog     map[string][]*v1.AssertionProvenanceRecord
+	AllowLoopbackWebhooksForTest bool
+
+	provider            *v1.Provider
+	tenants             map[string]*v1.Tenant
+	subUnits            map[string][]*v1.SubUnit
+	teams               map[string][]*v1.Team
+	partyRoles          map[string][]*v1.PartyRole
+	subjects            map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
+	jitGrants           map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
+	blueprints          map[string]*v1.Blueprint
+	overrides           map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
+	calendars           map[string][]*v1.BusinessCalendar
+	slaPolicies         map[string][]*v1.SlaPolicy
+	maintWindows        map[string][]*v1.MaintenanceWindow
+	knowledge           map[string]*v1.KnowledgeEntry
+	knowledgeEmbeddings map[string][]float32
+	alarms              map[string]*v1.Alarm
+	alarmDedup          map[string]string // "tenantID|dedupFingerprint" -> alarmID
+	workItems           map[string]*v1.WorkItem
+	timelines           map[string][]*v1.TimelineEntry // workItemID -> entries
+	attachments         map[string]*v1.Attachment
+	links               map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
+	swarmMasters        map[string]string                  // masterWorkItemID -> masterTenantID
+	swarmChildren       map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
+	agentExecs          map[string]*v1.AgentExecution
+	execByIdemKey       map[string]string // "tenantID|idemKey" -> execID
+	evalByIdemKey       map[string]*v1.EvaluateAgentActionResponse
+	capConsumeByIdem    map[string]*v1.ConsumeActionCapabilityResponse
+	agentTraces         map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
+	approvals           map[string]*v1.ApprovalRequestSummary
+	sealedApprovalCaps  map[string]string // "tenantID|approvalID" -> KMS-sealed capability token
+	connectors          map[string]*v1.ConnectorBinding
+	edgeTasks           map[string]*queuedEdgeTask // rawTokenID -> task
+	edgeTaskByIdem      map[string]string          // "tenantID|idemKey" -> rawTokenID
+	codecAuditDedup     map[string]time.Time       // "actorID|tenantID" -> lastAuditTime
+	hubSubscriptions    map[string]*v1.HubSubscription
+	hubSecretRefs       map[string]string
+	webhookDeliveries   map[string][]*v1.WebhookDeliveryRecord
+	memWebhookQueue     []*memQueuedWebhook
+	merkleAnchors       map[string][]*v1.MerkleAnchorView
+	blastCharges        map[string][]blastChargeRecord // tenantID -> 1h sliding charges
+	provenanceLog       map[string][]*v1.AssertionProvenanceRecord
 
 	deltaLog                      []*v1.EntityDelta
 	minRetainedSeq                uint64
 	relayedLog                    []relayedRingItem
 	minRelayedSeq                 uint64
 	deltaWaitCh                   chan struct{}
+	webhookEventCh                chan webhookTriggerEvent
 	forceConsistentAuthzUntilNano atomic.Int64
 }
 
@@ -408,19 +467,43 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		return nil, err
 	}
 
+	var jwksClient *http.Client
+	if caPath := strings.TrimSpace(drvCfg.InternalTLSCACertFile); caPath != "" {
+		caPEM, rErr := os.ReadFile(caPath)
+		if rErr != nil {
+			return nil, fmt.Errorf("read internal TLS CA file %q for JWKS: %w", caPath, rErr)
+		}
+		pool, sysErr := x509.SystemCertPool()
+		if sysErr != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("no valid PEM certificates in internal TLS CA file %q", caPath)
+		}
+		jwksClient = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    pool,
+				},
+			},
+		}
+	}
+
 	var tokenAuth *crypto.TokenAuthority
 	var spiffeDev *crypto.EphemeralSpiffeBundle
 	if isProd {
-		if len(cfg.OIDCPublicKeyPEM) == 0 {
-			return nil, errors.New("OPENMSP_OIDC_PUBLIC_KEY_PEM or OPENMSP_OIDC_PUBLIC_KEY_FILE is mandatory in production-ha")
+		if len(cfg.OIDCPublicKeyPEM) == 0 && strings.TrimSpace(cfg.OIDCJWKSURL) == "" {
+			return nil, errors.New("OPENMSP_OIDC_PUBLIC_KEY_PEM, OPENMSP_OIDC_PUBLIC_KEY_FILE, or OPENMSP_OIDC_JWKS_URL is mandatory in production-ha")
 		}
-		tokenAuth, err = crypto.NewOIDCTokenAuthorityFromPEM(cfg.OIDCIssuer, cfg.OIDCAudience, cfg.OIDCPublicKeyPEM)
+		tokenAuth, err = crypto.NewOIDCTokenAuthorityFromJWKS(cfg.OIDCIssuer, cfg.OIDCAudience, cfg.OIDCJWKSURL, cfg.OIDCPublicKeyPEM, jwksClient)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		if len(cfg.OIDCPublicKeyPEM) > 0 {
-			tokenAuth, err = crypto.NewOIDCTokenAuthorityFromPEM(cfg.OIDCIssuer, cfg.OIDCAudience, cfg.OIDCPublicKeyPEM)
+		if len(cfg.OIDCPublicKeyPEM) > 0 || strings.TrimSpace(cfg.OIDCJWKSURL) != "" {
+			tokenAuth, err = crypto.NewOIDCTokenAuthorityFromJWKS(cfg.OIDCIssuer, cfg.OIDCAudience, cfg.OIDCJWKSURL, cfg.OIDCPublicKeyPEM, jwksClient)
 		} else {
 			tokenAuth, err = crypto.NewDevTokenAuthority(cfg.OIDCIssuer, cfg.OIDCAudience)
 		}
@@ -431,6 +514,20 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	var capAuth *crypto.CapabilityAuthority
+	if strings.TrimSpace(cfg.CapabilityEd25519Key) != "" {
+		edPriv, kErr := crypto.ParseEd25519PrivateKeySeedOrB64(cfg.CapabilityEd25519Key)
+		if kErr != nil {
+			return nil, fmt.Errorf("parse OPENMSP_CAPABILITY_ED25519_PRIVATE_KEY: %w", kErr)
+		}
+		capAuth, err = crypto.NewCapabilityAuthorityWithKeyRing(capKey, cfg.CapabilityKID, edPriv, nil)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		capAuth = crypto.NewCapabilityAuthority(capKey)
 	}
 
 	opaEngine, err := policy.NewEngineFromSource(ctx, "agent_autonomy.rego", opaPolicy.AgentAutonomyRego)
@@ -551,58 +648,104 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		}
 	}
 
+	var temporalBridge *temporal.Bridge
+	if strings.TrimSpace(drvCfg.TemporalAddr) != "" {
+		temporalBridge, err = temporal.NewBridge(temporal.BridgeConfig{
+			HostPort:  drvCfg.TemporalAddr,
+			Namespace: drvCfg.TemporalNamespace,
+			KMS:       kmsProvider,
+		})
+		if err != nil {
+			if neo4jRouter != nil {
+				neo4jRouter.Close(ctx)
+			}
+			if streamBus != nil {
+				streamBus.Close()
+			}
+			if pgStore != nil {
+				pgStore.Close()
+			}
+			_ = authzEngine.Close()
+			return nil, err
+		}
+	} else {
+		temporalBridge = temporal.NewRecorderBridge(kmsProvider)
+	}
+	if pgStore != nil && temporalBridge != nil {
+		temporalBridge.SetClaimCheckHydrator(pgStore.FetchWALRelayEventPayload)
+	}
+
+	embedModel := strings.TrimSpace(drvCfg.EmbeddingModel)
+	if embedModel == "" {
+		embedModel = "BAAI/bge-m3"
+	}
+	embedder := rag.NewEmbedder(rag.EmbedderConfig{
+		Endpoint:                drvCfg.EmbeddingEndpoint,
+		Model:                   embedModel,
+		APIKey:                  drvCfg.EmbeddingAPIKey,
+		AllowDeterministicInDev: !isProd,
+	})
+
 	s := &State{
-		Config:            cfg,
-		Drivers:           drvCfg,
-		storeEpochID:      id.DeterministicV5("epoch:openmsp-v03-primary"),
-		emailPepper:       pepper,
-		KMS:               kmsProvider,
-		Authz:             authzEngine,
-		PGStore:           pgStore,
-		StreamBus:         streamBus,
-		WALRelay:          walRelay,
-		Neo4j:             neo4jRouter,
-		AuditLedger:       audit.NewLedger(hmacKey),
-		Graph:             graph.NewEngine(id.DemoTenantSharedInfraID),
-		OPA:               opaEngine,
-		CEL:               celEval,
-		EdgeSealer:        edgeSealer,
-		Capabilities:      crypto.NewCapabilityAuthority(capKey),
-		TokenAuth:         tokenAuth,
-		SpiffeDev:         spiffeDev,
-		tenants:           make(map[string]*v1.Tenant),
-		subUnits:          make(map[string][]*v1.SubUnit),
-		teams:             make(map[string][]*v1.Team),
-		partyRoles:        make(map[string][]*v1.PartyRole),
-		subjects:          make(map[string]map[string]*subjectVaultEntry),
-		jitGrants:         make(map[string]*jitElevationGrant),
-		blueprints:        make(map[string]*v1.Blueprint),
-		overrides:         make(map[string]*v1.TenantBlueprintOverride),
-		calendars:         make(map[string][]*v1.BusinessCalendar),
-		slaPolicies:       make(map[string][]*v1.SlaPolicy),
-		maintWindows:      make(map[string][]*v1.MaintenanceWindow),
-		knowledge:         make(map[string]*v1.KnowledgeEntry),
-		alarms:            make(map[string]*v1.Alarm),
-		alarmDedup:        make(map[string]string),
-		workItems:         make(map[string]*v1.WorkItem),
-		timelines:         make(map[string][]*v1.TimelineEntry),
-		attachments:       make(map[string]*v1.Attachment),
-		links:             make(map[string][]*workItemLinkRecord),
-		swarmMasters:      make(map[string]string),
-		swarmChildren:     make(map[string][]*v1.SwarmChildSummary),
-		agentExecs:        make(map[string]*v1.AgentExecution),
-		execByIdemKey:     make(map[string]string),
-		evalByIdemKey:     make(map[string]*v1.EvaluateAgentActionResponse),
-		agentTraces:       make(map[string][]*v1.AgentTraceFrame),
-		approvals:         make(map[string]*v1.ApprovalRequestSummary),
-		connectors:        make(map[string]*v1.ConnectorBinding),
-		edgeTasks:         make(map[string]*queuedEdgeTask),
-		hubSubscriptions:  make(map[string]*v1.HubSubscription),
-		webhookDeliveries: make(map[string][]*v1.WebhookDeliveryRecord),
-		merkleAnchors:     make(map[string][]*v1.MerkleAnchorView),
-		blastCharges:      make(map[string][]blastChargeRecord),
-		provenanceLog:     make(map[string][]*v1.AssertionProvenanceRecord),
-		deltaWaitCh:       make(chan struct{}),
+		Config:              cfg,
+		Drivers:             drvCfg,
+		storeEpochID:        id.DeterministicV5("epoch:openmsp-v03-primary"),
+		emailPepper:         pepper,
+		KMS:                 kmsProvider,
+		Authz:               authzEngine,
+		PGStore:             pgStore,
+		StreamBus:           streamBus,
+		WALRelay:            walRelay,
+		Neo4j:               neo4jRouter,
+		Temporal:            temporalBridge,
+		Embedder:            embedder,
+		AuditLedger:         audit.NewLedger(hmacKey),
+		Graph:               graph.NewEngine(id.DemoTenantSharedInfraID),
+		OPA:                 opaEngine,
+		CEL:                 celEval,
+		EdgeSealer:          edgeSealer,
+		Capabilities:        capAuth,
+		TokenAuth:           tokenAuth,
+		SpiffeDev:           spiffeDev,
+		tenants:             make(map[string]*v1.Tenant),
+		subUnits:            make(map[string][]*v1.SubUnit),
+		teams:               make(map[string][]*v1.Team),
+		partyRoles:          make(map[string][]*v1.PartyRole),
+		subjects:            make(map[string]map[string]*subjectVaultEntry),
+		jitGrants:           make(map[string]*jitElevationGrant),
+		blueprints:          make(map[string]*v1.Blueprint),
+		overrides:           make(map[string]*v1.TenantBlueprintOverride),
+		calendars:           make(map[string][]*v1.BusinessCalendar),
+		slaPolicies:         make(map[string][]*v1.SlaPolicy),
+		maintWindows:        make(map[string][]*v1.MaintenanceWindow),
+		knowledge:           make(map[string]*v1.KnowledgeEntry),
+		knowledgeEmbeddings: make(map[string][]float32),
+		alarms:              make(map[string]*v1.Alarm),
+		alarmDedup:          make(map[string]string),
+		workItems:           make(map[string]*v1.WorkItem),
+		timelines:           make(map[string][]*v1.TimelineEntry),
+		attachments:         make(map[string]*v1.Attachment),
+		links:               make(map[string][]*workItemLinkRecord),
+		swarmMasters:        make(map[string]string),
+		swarmChildren:       make(map[string][]*v1.SwarmChildSummary),
+		agentExecs:          make(map[string]*v1.AgentExecution),
+		execByIdemKey:       make(map[string]string),
+		evalByIdemKey:       make(map[string]*v1.EvaluateAgentActionResponse),
+		agentTraces:         make(map[string][]*v1.AgentTraceFrame),
+		approvals:           make(map[string]*v1.ApprovalRequestSummary),
+		sealedApprovalCaps:  make(map[string]string),
+		connectors:          make(map[string]*v1.ConnectorBinding),
+		edgeTasks:           make(map[string]*queuedEdgeTask),
+		edgeTaskByIdem:      make(map[string]string),
+		codecAuditDedup:     make(map[string]time.Time),
+		hubSubscriptions:    make(map[string]*v1.HubSubscription),
+		hubSecretRefs:       make(map[string]string),
+		webhookDeliveries:   make(map[string][]*v1.WebhookDeliveryRecord),
+		merkleAnchors:       make(map[string][]*v1.MerkleAnchorView),
+		blastCharges:        make(map[string][]blastChargeRecord),
+		provenanceLog:       make(map[string][]*v1.AssertionProvenanceRecord),
+		deltaWaitCh:         make(chan struct{}),
+		webhookEventCh:      make(chan webhookTriggerEvent, 512),
 	}
 	s.zedCounter.Store(100)
 	s.idCounter.Store(5000)
@@ -679,6 +822,7 @@ func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) 
 	close(s.deltaWaitCh)
 	s.deltaWaitCh = make(chan struct{})
 	s.mu.Unlock()
+	s.TriggerWebhookForWALEvent(seq, ev)
 }
 
 // StartBackgroundLoops launches the single-active NATS KV leader WALRelay, per-ordinal
@@ -731,6 +875,27 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 		}()
 	}
 
+	if s.StreamBus != nil && s.Temporal != nil && s.Temporal.IsLive() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for loopCtx.Err() == nil {
+				err := s.Temporal.RunJetStreamDispatcher(loopCtx, s.StreamBus.JS, logger)
+				if loopCtx.Err() != nil || errors.Is(err, context.Canceled) {
+					return
+				}
+				logger.Warn("temporal_jetstream_dispatcher restarting", "error", err)
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		}()
+	}
+
+	s.startMilestone3BackgroundLoops(loopCtx, &wg, logger)
+
 	return func() {
 		cancel()
 		wg.Wait()
@@ -740,6 +905,9 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 func (s *State) Close(ctx context.Context) {
 	if s == nil {
 		return
+	}
+	if s.Temporal != nil {
+		s.Temporal.Close()
 	}
 	if s.Neo4j != nil {
 		s.Neo4j.Close(ctx)
@@ -795,6 +963,18 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 		Role:          claims.Role,
 		BoundTenantID: strings.TrimSpace(claims.BoundTenantID),
 	}, nil
+}
+
+// AuthenticateRequest accepts either a signed `Authorization: Bearer <jwt>` header OR
+// an in-process `:8443` SPIFFE mTLS `system_temporal_worker` context identity.
+func (s *State) AuthenticateRequest(ctx context.Context, h http.Header) (CallerPrincipal, error) {
+	if h != nil && strings.TrimSpace(h.Get("Authorization")) != "" {
+		return s.AuthenticateHeader(h)
+	}
+	if workerCaller, ok := CallerFromInternalWorkerContext(ctx); ok {
+		return workerCaller, nil
+	}
+	return s.AuthenticateHeader(h)
 }
 
 func (s *State) nextID(_ string) string {
@@ -1002,7 +1182,7 @@ func permToSpicePermission(perm Permission, caller CallerPrincipal) string {
 	case PermManageConnectors:
 		return "manage_connectors"
 	case PermAgentExecution:
-		if caller.Role == "agent_worker" {
+		if caller.IsWorker() {
 			return "execute_as_tenant_agent"
 		}
 		return "msp_operator"
@@ -1012,7 +1192,7 @@ func permToSpicePermission(perm Permission, caller CallerPrincipal) string {
 }
 
 func callerSubjectType(caller CallerPrincipal) string {
-	if caller.Role == "agent_worker" {
+	if caller.IsWorker() {
 		return authz.TypeAgentPrincipal
 	}
 	return authz.TypeUser
@@ -1040,7 +1220,7 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not authorized for tenant administration", caller.Role))
 		}
 	case PermAgentExecution:
-		if caller.Role != "agent_worker" && !caller.IsMSP() {
+		if !caller.IsWorker() && !caller.IsMSP() {
 			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot drive agent execution workflows", caller.Role))
 		}
 	case PermReadPortal, PermCreateTicketOrOrder:
@@ -1051,6 +1231,9 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 
 	if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tenantID {
 		return connect.NewError(connect.CodePermissionDenied, errors.New("JWT tenant binding mismatch"))
+	}
+	if caller.Role == "system_temporal_worker" && caller.BoundTenantID != "" && caller.BoundTenantID != tenantID {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("system_temporal_worker JWT tenant binding mismatch"))
 	}
 
 	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
@@ -1141,6 +1324,9 @@ func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPri
 		s.RecordZedToken(zed)
 		for _, tid := range tids {
 			if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tid {
+				continue
+			}
+			if caller.Role == "system_temporal_worker" && caller.BoundTenantID != "" && caller.BoundTenantID != tid {
 				continue
 			}
 			out[tid] = true
@@ -1570,6 +1756,9 @@ func (s *State) emitDeltaLocked(tenantID string, coll v1.SyncCollection, entityI
 	}
 	close(s.deltaWaitCh)
 	s.deltaWaitCh = make(chan struct{})
+	if msg, ok := payload.(proto.Message); ok {
+		s.TriggerWebhookForMemoryDeltaLocked(tenantID, coll, seq, msg)
+	}
 	return seq
 }
 
@@ -1584,6 +1773,20 @@ func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) b
 	}
 	if caller.Role == "agent_worker" {
 		return caller.BoundTenantID != "" && caller.BoundTenantID == tenantID
+	}
+	if caller.Role == "system_temporal_worker" {
+		if caller.BoundTenantID != "" && caller.BoundTenantID != tenantID {
+			return false
+		}
+		if !t.GetAutonomyGovernance().GetRequireJitForMsp() {
+			return true
+		}
+		for _, pr := range s.partyRoles[tenantID] {
+			if pr != nil && pr.Status != "REVOKED" && pr.SpicedbRelation == "active_agent" && id.CanonicalOrV5("actor", pr.EngagedSubjectId) == caller.SubjectID {
+				return true
+			}
+		}
+		return false
 	}
 	if caller.IsMSP() {
 		if t.GetAutonomyGovernance().GetRequireJitForMsp() {
@@ -1635,7 +1838,7 @@ func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, p
 		}
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot mutate connector bindings", caller.Role))
 	case PermAgentExecution:
-		if caller.Role == "agent_worker" || caller.IsMSP() {
+		if caller.IsWorker() || caller.IsMSP() {
 			return nil
 		}
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot drive agent execution workflows", caller.Role))
@@ -1649,9 +1852,9 @@ func CanViewVisibility(caller CallerPrincipal, vis v1.VisibilityTier) bool {
 	case v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL:
 		return caller.IsMSP()
 	case v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL:
-		return caller.IsMSP() || caller.Role == "client_admin" || caller.Role == "client_it_staff" || caller.Role == "client_approver" || caller.Role == "agent_worker"
+		return caller.IsMSP() || caller.Role == "client_admin" || caller.Role == "client_it_staff" || caller.Role == "client_approver" || caller.IsWorker()
 	default:
-		return caller.IsMSP() || caller.IsClientRole() || caller.Role == "agent_worker"
+		return caller.IsMSP() || caller.IsClientRole() || caller.IsWorker()
 	}
 }
 
@@ -1705,14 +1908,46 @@ func (s *State) TokenizeTextContext(ctx context.Context, sess postgres.SessionCo
 }
 
 // ConsumeCapabilitySingleUseContext verifies HMAC signature, tool/payload JCS digest binding,
-// and expiry, then atomically consumes the JTI in PostgreSQL `consumed_capability_tokens` across
-// all stateless control-plane pods (or in-memory `Capabilities` when `PGStore == nil`).
+// and expiry, then atomically consumes the JTI strictly once (no retry reuse).
 func (s *State) ConsumeCapabilitySingleUseContext(ctx context.Context, tenantID, token, mcpTool, inputJCSSHA256 string, now time.Time) (crypto.CapabilityClaims, error) {
+	return s.consumeCapabilityContextInternal(ctx, tenantID, "", "", token, mcpTool, inputJCSSHA256, now, false)
+}
+
+// ConsumeCapabilityIdempotentContext verifies signature, tool/payload JCS digest, `agent_execution_id`,
+// and `connector_binding_id` BEFORE burning the JTI (`M3H-Q9`), and permits idempotent Temporal activity
+// retries from the exact same `(tenant_id, jti, agent_execution_id)` while rejecting any cross-execution replay.
+func (s *State) ConsumeCapabilityIdempotentContext(
+	ctx context.Context,
+	tenantID, expectedAgentExecID, expectedConnectorID, token, mcpTool, inputJCSSHA256 string,
+	now time.Time,
+) (crypto.CapabilityClaims, error) {
+	return s.consumeCapabilityContextInternal(ctx, tenantID, expectedAgentExecID, expectedConnectorID, token, mcpTool, inputJCSSHA256, now, true)
+}
+
+func (s *State) consumeCapabilityContextInternal(
+	ctx context.Context,
+	tenantID, expectedAgentExecID, expectedConnectorID, token, mcpTool, inputJCSSHA256 string,
+	now time.Time,
+	allowSameExecRetry bool,
+) (crypto.CapabilityClaims, error) {
+	claims, err := s.Capabilities.VerifySignatureAndClaims(token, tenantID, mcpTool, inputJCSSHA256, now)
+	if err != nil {
+		return crypto.CapabilityClaims{}, err
+	}
+	expectedExec := strings.TrimSpace(expectedAgentExecID)
+	if claims.AgentExecutionID != "" && expectedExec == "" {
+		return crypto.CapabilityClaims{}, errors.New("agent_execution_id is required when consuming an execution-bound capability token")
+	}
+	if expectedExec != "" && claims.AgentExecutionID != "" && claims.AgentExecutionID != expectedExec {
+		return crypto.CapabilityClaims{}, errors.New("capability token agent_execution_id mismatch")
+	}
+	expectedConn := strings.TrimSpace(expectedConnectorID)
+	if expectedConn != "" && claims.ConnectorBindingID != "" && claims.ConnectorBindingID != expectedConn {
+		return crypto.CapabilityClaims{}, errors.New("capability token connector_binding_id mismatch")
+	}
+
+	effectiveExec := firstNonEmptyString(expectedExec, claims.AgentExecutionID)
 	if s.PGStore != nil {
-		claims, err := s.Capabilities.VerifySignatureAndClaims(token, tenantID, mcpTool, inputJCSSHA256, now)
-		if err != nil {
-			return crypto.CapabilityClaims{}, err
-		}
 		provID, _ := s.ProviderIDs()
 		sysSess := postgres.SessionContext{
 			ScopeMode:           "system_projector",
@@ -1720,7 +1955,15 @@ func (s *State) ConsumeCapabilitySingleUseContext(ctx context.Context, tenantID,
 			AuthorizedTenantIDs: []string{tenantID},
 			WriteTenantID:       tenantID,
 		}
-		consumed, dbErr := s.PGStore.ConsumeCapabilityJTI(ctx, sysSess, tenantID, claims.JTI, time.Unix(claims.ExpiresAtUnix, 0).UTC())
+		consumed, dbErr := s.PGStore.ConsumeCapabilityJTIIdempotent(
+			ctx,
+			sysSess,
+			tenantID,
+			claims.JTI,
+			effectiveExec,
+			time.Unix(claims.ExpiresAtUnix, 0).UTC(),
+			allowSameExecRetry,
+		)
 		if dbErr != nil {
 			return crypto.CapabilityClaims{}, fmt.Errorf("consume capability JTI in PostgreSQL: %w", dbErr)
 		}
@@ -1728,6 +1971,9 @@ func (s *State) ConsumeCapabilitySingleUseContext(ctx context.Context, tenantID,
 			return crypto.CapabilityClaims{}, errors.New("capability token JTI already consumed (replay rejected)")
 		}
 		return claims, nil
+	}
+	if allowSameExecRetry {
+		return s.Capabilities.VerifyAndConsumeIdempotent(token, tenantID, effectiveExec, expectedConn, mcpTool, inputJCSSHA256, now)
 	}
 	return s.Capabilities.VerifyAndConsumeSingleUse(token, tenantID, mcpTool, inputJCSSHA256, now)
 }
@@ -2161,7 +2407,7 @@ func (s *State) seedReferenceEnvironment() {
 		ImpactedCfsUris:        []string{"sid:cfs:fjordbank:instant-payments"},
 		BlueprintId:            bpArgoID,
 		SlaPolicyId:            slaPlatinumID,
-		TemporalWorkflowId:     "wf-triage-fb-inc-1042",
+		TemporalWorkflowId:     temporal.IncidentWorkflowID(tFjord, id.DemoWorkItemFjordBank1042ID),
 		SlaTimers: []*v1.SlaTimerSnapshot{
 			{
 				MetricKind:            "FIRST_RESPONSE",
@@ -2404,7 +2650,7 @@ func (s *State) seedReferenceEnvironment() {
 		Id:                      id.DemoAgentExec701ID,
 		TenantId:                tFjord,
 		WorkItemId:              wi1.Id,
-		TemporalWorkflowId:      "wf-triage-fb-inc-1042",
+		TemporalWorkflowId:      temporal.IncidentWorkflowID(tFjord, wi1.Id),
 		TemporalRunId:           "run-98c12e4f",
 		EffectiveTier:           v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
 		TaintedUntrustedInput:   false,
@@ -2452,7 +2698,7 @@ func (s *State) seedReferenceEnvironment() {
 	day1Connectors := []*v1.ConnectorBinding{
 		{Id: connFbPromID, TenantId: tFjord, ConnectorType: "observability.prometheus-alertmanager", Name: "Prometheus & Alertmanager (prod-payments)", MaxSourcePrio: 80, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://prom-prod-payments", InboundHmacRef: "openbao://tenants/" + tFjord + "/hmac-prom", ConfigPayloadJson: `{"url":"https://prom.internal.fjordbank.no"}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
 		{Id: connFbOtelID, TenantId: tFjord, ConnectorType: "observability.grafana-otel", Name: "Grafana LGTM / OTel Collector", MaxSourcePrio: 80, ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + tFjord + "/grafana", ConfigPayloadJson: `{"otlp_endpoint":"https://otel.nordiccloud.no"}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
-		{Id: connFbArgoID, TenantId: tFjord, ConnectorType: "gitops.argocd", Name: "ArgoCD Production Mesh", MaxSourcePrio: 95, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://argocd-prod-mesh", ConfigPayloadJson: `{"server":"argocd.internal.fjordbank.no","grpc_web":true}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
+		{Id: connFbArgoID, TenantId: tFjord, ConnectorType: "gitops.argocd", Name: "ArgoCD Production Mesh", MaxSourcePrio: 95, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://argocd-prod-mesh", ConfigPayloadJson: `{"url":"https://argocd.internal.fjordbank.no","server":"https://argocd.internal.fjordbank.no","grpc_web":true}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
 		{Id: connFbGithubID, TenantId: tFjord, ConnectorType: "gitops.github", Name: "GitHub App (fjordbank/payments-gitops)", MaxSourcePrio: 90, ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + tFjord + "/github-app", ConfigPayloadJson: `{"org":"fjordbank","repo":"payments-gitops"}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
 		{Id: connFbTofuID, TenantId: tFjord, ConnectorType: "gitops.opentofu", Name: "OpenTofu State & Drift Inspector", MaxSourcePrio: 85, ExecutionPlane: "EDGE_MTLS", EdgeZone: "no-oslo-dc1", SecretRefUri: "edge-secret://opentofu-prod-state", ConfigPayloadJson: `{"workspace":"fjordbank-prod-eu-north"}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},
 		{Id: connOlDatadogID, TenantId: tOslo, ConnectorType: "observability.datadog", Name: "Datadog EU Telemetry Webhook", MaxSourcePrio: 80, ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + tOslo + "/datadog", ConfigPayloadJson: `{"site":"datadoghq.eu"}`, Enabled: true, Version: 1, CreatedAt: tsNow, UpdatedAt: tsNow},

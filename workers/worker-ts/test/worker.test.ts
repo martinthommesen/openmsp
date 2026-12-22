@@ -222,6 +222,7 @@ describe("@openmsp/worker-ts Day-1 Connectors & Closed-Loop Triage", () => {
               tenantId: req.tenantId,
               connectorType: "gitops.argocd",
               name: "ArgoCD",
+              enabled: true,
               executionPlane: plane,
               edgeZone: plane === "EDGE_MTLS" ? "no-oslo-edge-1" : "",
               secretRefUri:

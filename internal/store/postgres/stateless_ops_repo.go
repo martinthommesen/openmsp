@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -72,6 +73,9 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 		sqlState := ToSQLLifecycleState(wi.Kind, wi.LifecycleState)
 		wi.LifecycleState = FromSQLLifecycleState(sqlState)
 		wi.Version = max(int64(1), wi.Version)
+		if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && strings.TrimSpace(wi.TemporalWorkflowId) == "" {
+			wi.TemporalWorkflowId = "wf-order-" + strings.TrimSpace(wi.TenantId) + "-" + wiID
+		}
 
 		var plannedStart, plannedEnd, actualStart, actualEnd, resolvedAt, closedAt any
 		if wi.PlannedStartAt != nil {
@@ -266,6 +270,57 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 				CEType:             "io.openmsp.v1.work_item.upserted",
 			}); err != nil {
 				return fmt.Errorf("emit wal_relay_event: %w", err)
+			}
+
+			if prevVis == nil && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && wi.Version == 1 {
+				itemsPayload := make([]map[string]any, 0, len(wi.OrderItems))
+				for _, item := range wi.OrderItems {
+					act := "add"
+					switch item.OrderAction {
+					case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
+						act = "modify"
+					case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
+						act = "delete"
+					case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
+						act = "noChange"
+					}
+					itemsPayload = append(itemsPayload, map[string]any{
+						"itemCode":                   item.ItemCode,
+						"orderAction":                act,
+						"blueprintId":                item.BlueprintId,
+						"targetCfsUri":               item.TargetCfsUri,
+						"serviceCharacteristicsJson": item.ServiceCharacteristicsJson,
+						"reliesOnItemCodes":          item.ReliesOnItemCodes,
+					})
+				}
+				wfPayload, _ := json.Marshal(map[string]any{
+					"dispatchKind": "service_order",
+					"tenantId":     wi.TenantId,
+					"workflowId":   wi.TemporalWorkflowId,
+					"taskQueue":    "openmsp.core.catalog",
+					"workflowName": "serviceOrderFulfillmentWorkflow",
+					"serviceOrderInput": map[string]any{
+						"tenantId":          wi.TenantId,
+						"workItemId":        wi.Id,
+						"title":             wi.Title,
+						"blueprintId":       wi.BlueprintId,
+						"targetResourceUri": wi.PrimaryResourceUri,
+						"items":             itemsPayload,
+					},
+				})
+				if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+					TenantID:      wi.TenantId,
+					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", wi.TenantId),
+					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+					EntityType:    "temporal_dispatch",
+					EntityID:      wi.TemporalWorkflowId,
+					EntityVersion: 1,
+					Operation:     "start_workflow",
+					PayloadJSON:   wfPayload,
+					CEType:        "io.openmsp.v1.temporal.start_workflow",
+				}); err != nil {
+					return fmt.Errorf("emit temporal service_order start_workflow: %w", err)
+				}
 			}
 		}
 
@@ -958,6 +1013,41 @@ func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, a
 			}); wErr != nil {
 				return wErr
 			}
+
+			if !deduplicated && strings.TrimSpace(al.SuppressedByMaintId) == "" && strings.TrimSpace(al.WorkItemId) != "" && al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+				wfID := "wf-triage-" + strings.TrimSpace(al.TenantId) + "-" + strings.TrimSpace(al.WorkItemId)
+				wfPayload, _ := json.Marshal(map[string]any{
+					"dispatchKind": "incident_triage",
+					"tenantId":     al.TenantId,
+					"workflowId":   wfID,
+					"taskQueue":    "openmsp.core.triage",
+					"workflowName": "incidentTriageWorkflow",
+					"incidentInput": map[string]any{
+						"tenantId":              al.TenantId,
+						"workItemId":            al.WorkItemId,
+						"alarmId":               al.Id,
+						"connectorBindingId":    al.ConnectorBindingId,
+						"affectedResourceUri":   al.AffectedResourceUri,
+						"probableCause":         al.ProbableCause,
+						"specificProblem":       al.SpecificProblem,
+						"severity":              ToSQLSeverity(al.PerceivedSeverity),
+						"taintedUntrustedInput": true,
+					},
+				})
+				if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+					TenantID:      al.TenantId,
+					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", al.TenantId),
+					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+					EntityType:    "temporal_dispatch",
+					EntityID:      wfID,
+					EntityVersion: 1,
+					Operation:     "start_workflow",
+					PayloadJSON:   wfPayload,
+					CEType:        "io.openmsp.v1.temporal.start_workflow",
+				}); wErr != nil {
+					return wErr
+				}
+			}
 		}
 		return nil
 	})
@@ -1142,7 +1232,15 @@ func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionConte
 				$10, $11::JSONB
 			)
 			ON CONFLICT (tenant_id, temporal_workflow_id) DO UPDATE
-			   SET temporal_run_id = public.agent_executions.temporal_run_id
+			   SET temporal_run_id = EXCLUDED.temporal_run_id,
+			       status = CASE
+			           WHEN public.agent_executions.temporal_run_id <> EXCLUDED.temporal_run_id THEN EXCLUDED.status
+			           ELSE public.agent_executions.status
+			       END,
+			       completed_at = CASE
+			           WHEN public.agent_executions.temporal_run_id <> EXCLUDED.temporal_run_id THEN NULL
+			           ELSE public.agent_executions.completed_at
+			       END
 			RETURNING id::TEXT, tenant_id::TEXT, COALESCE(work_item_id::TEXT, ''),
 			          temporal_workflow_id, temporal_run_id, effective_tier::TEXT,
 			          tainted_untrusted_input, llm_provider_model, status,
@@ -1819,6 +1917,40 @@ func (s *Store) CastApprovalDecisionWithQuorumCheck(
 	emitWAL bool,
 	auditIn *AuditAppendInput,
 ) (*v1.ApprovalRequestSummary, bool, *audit.Entry, error) {
+	return s.CastApprovalDecisionAtomic(
+		ctx,
+		sess,
+		tenantID,
+		approvalID,
+		approverID,
+		requesterID,
+		expectedJCSSHA256,
+		isClientRole,
+		approved,
+		satisfiedCFSURIs,
+		reason,
+		evaluateFinalStatus,
+		emitWAL,
+		auditIn,
+		nil,
+	)
+}
+
+// CastApprovalDecisionAtomic commits the quorum vote, audit seal, approval WAL event, AND optional
+// post-resolution side-effects (`sealed_capability_token`, EdgeTask enqueue, `agent_executions` update,
+// and zero-token `signal_approval` WAL outbox event) inside a single ACID transaction (`M3H-Q3`).
+func (s *Store) CastApprovalDecisionAtomic(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, approvalID, approverID, requesterID, expectedJCSSHA256 string,
+	isClientRole, approved bool,
+	satisfiedCFSURIs []string,
+	reason string,
+	evaluateFinalStatus func(apr *v1.ApprovalRequestSummary, sqlSubjectKind string) (newSQLStatus string),
+	emitWAL bool,
+	auditIn *AuditAppendInput,
+	onResolvedTx func(tx pgx.Tx, apr *v1.ApprovalRequestSummary, newSQLStatus string) error,
+) (*v1.ApprovalRequestSummary, bool, *audit.Entry, error) {
 	if !id.IsUUID(approverID) {
 		approverID = id.CanonicalOrV5("actor", approverID)
 	}
@@ -1905,51 +2037,358 @@ func (s *Store) CastApprovalDecisionWithQuorumCheck(
 			}
 			sealed = &e
 		}
+		if newStatus != "pending" && onResolvedTx != nil {
+			// Elevate transaction-local scope mode to `system_projector` (keeping `write_tenant_id`
+			// and `authorized_tenant_ids` locked to `tenantID`) so client_approver final votes
+			// can atomically enqueue EdgeTasks, seal capability tokens, and emit Temporal dispatch events.
+			if _, gErr := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); gErr != nil {
+				return gErr
+			}
+			if cbErr := onResolvedTx(tx, updated, newStatus); cbErr != nil {
+				return cbErr
+			}
+		}
 		return nil
 	})
 	return updated, quorumSatisfied, sealed, err
+}
+
+func StoreApprovalSealedCapabilityTx(ctx context.Context, tx pgx.Tx, tenantID, approvalID, sealedToken, dispatchedEdgeTaskID string) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE public.approval_requests
+		   SET sealed_capability_token = $3,
+		       dispatched_edge_task_id = $4
+		 WHERE tenant_id = $1::UUID AND id = $2::UUID
+	`, tenantID, approvalID, nullableString(sealedToken), nullableString(dispatchedEdgeTaskID))
+	return err
+}
+
+func (s *Store) GetSealedApprovalCapability(ctx context.Context, sess SessionContext, tenantID, approvalID string) (agentExecID, sealedToken, status string, err error) {
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(agent_execution_id::TEXT, ''), COALESCE(sealed_capability_token, ''), status
+			  FROM public.approval_requests
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, approvalID).Scan(&agentExecID, &sealedToken, &status)
+	})
+	return agentExecID, sealedToken, status, err
+}
+
+func UpdateAgentExecutionStatusTx(ctx context.Context, tx pgx.Tx, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame) error {
+	if strings.TrimSpace(execID) == "" {
+		return nil
+	}
+	if strings.TrimSpace(status) != "" {
+		sqlStatus := ToSQLAgentExecStatus(status)
+		if markCompleted {
+			if _, err := tx.Exec(ctx, `
+				UPDATE public.agent_executions
+				   SET status = $3, completed_at = COALESCE(completed_at, now())
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, execID, sqlStatus); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE public.agent_executions
+				   SET status = $3
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, execID, sqlStatus); err != nil {
+				return err
+			}
+		}
+	}
+	if len(frames) > 0 {
+		var maxStep int64
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, execID).Scan(&maxStep)
+		for _, f := range frames {
+			stepIdx := f.StepIndex
+			if stepIdx <= 0 {
+				maxStep++
+				stepIdx = maxStep
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
+				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
+				ON CONFLICT (tenant_id, agent_execution_id, step_index) DO UPDATE
+				   SET phase = EXCLUDED.phase,
+				       summary = EXCLUDED.summary,
+				       tokenized_detail_json = EXCLUDED.tokenized_detail_json
+			`, tenantID, execID, stepIdx, ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEntry) error {
+	if entry == nil || strings.TrimSpace(entry.WorkItemId) == "" {
+		return nil
+	}
+	entryID := entry.Id
+	if entryID == "" || !id.IsUUID(entryID) {
+		entryID = id.NewV7()
+	}
+	authorID := entry.AuthorPseudonymId
+	if !id.IsUUID(authorID) {
+		authorID = id.CanonicalOrV5("actor", authorID)
+	}
+	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
+	switch entryType {
+	case "comment", "state_change", "agent_action", "approval_event", "alarm_event", "sla_event":
+	default:
+		entryType = "approval_event"
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO public.work_item_timeline_entries (
+			id, tenant_id, work_item_id, entry_type, visibility,
+			author_pseudonym_id, author_kind, body_tokenized_md
+		) VALUES (
+			$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier,
+			$6::UUID, $7, $8
+		)
+	`, entryID, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility), authorID, ToSQLAuditActorKind(entry.AuthorKind), entry.BodyTokenizedMd)
+	return err
+}
+
+func ConsumeCapabilityJTIIdempotentTx(ctx context.Context, tx pgx.Tx, tenantID, jti, agentExecID string, expiresAt time.Time, allowSameExecRetry bool) (bool, error) {
+	execUUID := strings.TrimSpace(agentExecID)
+	if execUUID != "" && !id.IsUUID(execUUID) {
+		execUUID = ""
+	}
+	var existingExec string
+	err := tx.QueryRow(ctx, `
+		INSERT INTO public.consumed_capability_tokens (tenant_id, jti, agent_execution_id, expires_at)
+		VALUES ($1::UUID, $2, $3, $4)
+		ON CONFLICT (tenant_id, jti) DO NOTHING
+		RETURNING COALESCE(agent_execution_id::TEXT, '')
+	`, tenantID, jti, nullableUUID(execUUID), expiresAt).Scan(&existingExec)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	if !allowSameExecRetry || execUUID == "" {
+		return false, nil
+	}
+	if qErr := tx.QueryRow(ctx, `
+		SELECT COALESCE(agent_execution_id::TEXT, '')
+		  FROM public.consumed_capability_tokens
+		 WHERE tenant_id = $1::UUID AND jti = $2
+	`, tenantID, jti).Scan(&existingExec); qErr != nil {
+		return false, nil
+	}
+	return existingExec != "" && existingExec == execUUID, nil
+}
+
+// CancelAgentExecutionAtomic cancels the `agent_executions` row, cancels any queued/leased
+// `edge_tasks`, expires pending `approval_requests`, seals the audit entry, and writes the
+// `cancel_workflow` WAL event inside a single ACID transaction (`M3H-Q9`).
+func (s *Store) CancelAgentExecutionAtomic(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, execID string,
+	auditIn *AuditAppendInput,
+) (*v1.AgentExecution, *audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var wfID, runID string
+		if qErr := tx.QueryRow(ctx, `
+			UPDATE public.agent_executions
+			   SET status = 'cancelled', completed_at = COALESCE(completed_at, now())
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			 RETURNING COALESCE(temporal_workflow_id, ''), COALESCE(temporal_run_id, '')
+		`, tenantID, execID).Scan(&wfID, &runID); qErr != nil {
+			return qErr
+		}
+		if _, gErr := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); gErr != nil {
+			return gErr
+		}
+		if _, eErr := tx.Exec(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'cancelled', completed_at = now()
+			 WHERE tenant_id = $1::UUID
+			   AND agent_execution_id = $2::UUID
+			   AND status IN ('queued', 'leased')
+		`, tenantID, execID); eErr != nil {
+			return eErr
+		}
+		if _, aErr := tx.Exec(ctx, `
+			UPDATE public.approval_requests
+			   SET status = 'expired', resolved_at = now()
+			 WHERE tenant_id = $1::UUID
+			   AND agent_execution_id = $2::UUID
+			   AND status = 'pending'
+		`, tenantID, execID); aErr != nil {
+			return aErr
+		}
+		if strings.TrimSpace(wfID) != "" {
+			cancelJSON, _ := json.Marshal(map[string]any{
+				"dispatchKind": "cancel_workflow",
+				"tenantId":     tenantID,
+				"workflowId":   strings.TrimSpace(wfID),
+				"runId":        "",
+			})
+			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+				TenantID:      tenantID,
+				NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenantID),
+				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+				EntityType:    "temporal_dispatch",
+				EntityID:      strings.TrimSpace(wfID),
+				EntityVersion: 1,
+				Operation:     "signal_workflow",
+				PayloadJSON:   cancelJSON,
+				CEType:        "io.openmsp.v1.temporal.cancel_workflow",
+			}); wErr != nil {
+				return wErr
+			}
+		}
+		if preAudit != nil {
+			e, cErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if cErr != nil {
+				return cErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ex, err := s.GetAgentExecution(ctx, sess, tenantID, execID)
+	return ex, sealed, err
 }
 
 // =============================================================================
 // Stateless Multi-Replica Edge Task Queue (`public.edge_tasks`)
 // =============================================================================
 
-func (s *Store) EnqueueEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
-	expireAt := time.Now().UTC().Add(5 * time.Minute)
+func EnqueueEdgeTaskTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, edgeZone, agentExecID, rawTokenID, mutationClass, idempotencyKey string,
+	env *v1.EdgeTaskEnvelope,
+) (string, error) {
+	expireAt := time.Now().UTC().Add(10 * time.Minute)
 	if env.ExpireExecutionAt != nil {
 		expireAt = env.ExpireExecutionAt.AsTime()
 	}
+	mutClass := strings.TrimSpace(mutationClass)
+	if mutClass == "" {
+		mutClass = "destructive"
+	}
+	idemKey := strings.TrimSpace(idempotencyKey)
+	if idemKey == "" {
+		idemKey = strings.TrimSpace(env.IdempotencyKey)
+	}
+	_, _ = tx.Exec(ctx, `
+		DELETE FROM public.edge_tasks
+		 WHERE tenant_id = $1::UUID
+		   AND status IN ('completed', 'cancelled', 'failed')
+		   AND last_heartbeat_at < now() - INTERVAL '30 minutes'
+	`, tenantID)
+
+	if idemKey != "" {
+		var existingRawID string
+		if err := tx.QueryRow(ctx, `
+			SELECT raw_token_id
+			  FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID AND idempotency_key = $2
+			 LIMIT 1
+		`, tenantID, idemKey).Scan(&existingRawID); err == nil && existingRawID != "" {
+			return existingRawID, nil
+		}
+	}
+
 	envBytes := MarshalProtoWALPayload(env)
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, _ = tx.Exec(ctx, `
-			DELETE FROM public.edge_tasks
-			 WHERE tenant_id = $1::UUID
-			   AND status IN ('completed', 'cancelled')
-			   AND last_heartbeat_at < now() - INTERVAL '30 minutes'
-		`, tenantID)
-		_, err := tx.Exec(ctx, `
-			INSERT INTO public.edge_tasks (
-				tenant_id, raw_token_id, edge_zone, agent_execution_id, mcp_tool_name,
-				envelope_json, status, expire_execution_at, last_heartbeat_at
-			) VALUES (
-				$1::UUID, $2, $3, $4, $5,
-				$6::JSONB, 'queued', $7, now()
-			)
-			ON CONFLICT (tenant_id, raw_token_id) DO UPDATE
-			   SET envelope_json = EXCLUDED.envelope_json,
-			       status = 'queued',
-			       leased_until = NULL,
-			       last_heartbeat_at = now()
-		`, tenantID, rawTokenID, edgeZone, nullableUUID(agentExecID), env.McpToolName, envBytes, expireAt)
-		return err
-	})
+	var insertedRawID string
+	err := tx.QueryRow(ctx, `
+		INSERT INTO public.edge_tasks (
+			tenant_id, raw_token_id, edge_zone, agent_execution_id, mcp_tool_name,
+			mutation_class, idempotency_key, lease_epoch,
+			envelope_json, status, expire_execution_at, last_heartbeat_at
+		) VALUES (
+			$1::UUID, $2, $3, $4, $5,
+			$6, $7, 0,
+			$8::JSONB, 'queued', $9, now()
+		)
+		ON CONFLICT DO NOTHING
+		RETURNING raw_token_id
+	`, tenantID, rawTokenID, edgeZone, nullableUUID(agentExecID), env.McpToolName, mutClass, nullableString(idemKey), envBytes, expireAt).Scan(&insertedRawID)
+	if err == nil {
+		return insertedRawID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if idemKey != "" {
+		if qErr := tx.QueryRow(ctx, `
+			SELECT raw_token_id
+			  FROM public.edge_tasks
+			 WHERE tenant_id = $1::UUID AND (idempotency_key = $2 OR raw_token_id = $3)
+			 LIMIT 1
+		`, tenantID, idemKey, rawTokenID).Scan(&insertedRawID); qErr == nil && insertedRawID != "" {
+			return insertedRawID, nil
+		}
+	}
+	return rawTokenID, nil
 }
 
-func (s *Store) PollNextEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone string, now time.Time, leaseDur time.Duration) (*v1.EdgeTaskEnvelope, bool, error) {
-	var rawJSON []byte
-	var found bool
+func (s *Store) EnqueueEdgeTaskIdempotent(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, edgeZone, agentExecID, rawTokenID, mutationClass, idempotencyKey string,
+	env *v1.EdgeTaskEnvelope,
+) (string, error) {
+	var effectiveID string
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		// Auto-cancel expired tasks for this tenant/zone
+		var txErr error
+		effectiveID, txErr = EnqueueEdgeTaskTx(ctx, tx, tenantID, edgeZone, agentExecID, rawTokenID, mutationClass, idempotencyKey, env)
+		return txErr
+	})
+	return effectiveID, err
+}
+
+func (s *Store) EnqueueEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
+	_, err := s.EnqueueEdgeTaskIdempotent(ctx, sess, tenantID, edgeZone, agentExecID, rawTokenID, "destructive", env.GetIdempotencyKey(), env)
+	return err
+}
+
+type LapsedEdgeSignalInfo struct {
+	WorkflowID       string
+	AgentExecutionID string
+	RawTaskTokenID   string
+	MCPToolName      string
+}
+
+// PollNextEdgeTaskWithEpochSealer implements monotonic `lease_epoch` fencing AND at-most-once
+// mutating lease safety (`M3H-Q9`):
+//   - Tasks past `expire_execution_at` transition to `'cancelled'`.
+//   - Unheartbeated `'leased'` mutating tasks (`mutation_class <> 'read_only' AND leased_until <= now`)
+//     are NEVER re-leased to a second replica; they transition atomically to `'failed'` and emit
+//     `LEASE_EXPIRED_UNKNOWN_OUTCOME` signals so operators reconcile rather than double-mutating.
+//   - Queued tasks and lapsed `'read_only'` tasks increment `lease_epoch = lease_epoch + 1` and receive
+//     a freshly sealed AEAD task token bound to `(tenant_id, edge_zone, lease_epoch)`.
+func (s *Store) PollNextEdgeTaskWithEpochSealer(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, edgeZone string,
+	now time.Time,
+	leaseDur time.Duration,
+	sealFn func(rawTokenID string, leaseEpoch uint64) ([]byte, error),
+) (*v1.EdgeTaskEnvelope, []LapsedEdgeSignalInfo, bool, error) {
+	var outEnv *v1.EdgeTaskEnvelope
+	var lapsedSignals []LapsedEdgeSignalInfo
+	var found bool
+
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// 1. Auto-cancel tasks whose absolute execution TTL has expired.
 		_, _ = tx.Exec(ctx, `
 			UPDATE public.edge_tasks
 			   SET status = 'cancelled', completed_at = $3
@@ -1959,65 +2398,177 @@ func (s *Store) PollNextEdgeTask(ctx context.Context, sess SessionContext, tenan
 			   AND expire_execution_at <= $3
 		`, tenantID, edgeZone, now)
 
+		// 2. Fail closed on lapsed mutating leases (`at-most-once` mutation safety).
+		lapsedRows, lErr := tx.Query(ctx, `
+			UPDATE public.edge_tasks
+			   SET status = 'failed', completed_at = $3
+			 WHERE tenant_id = $1::UUID
+			   AND edge_zone = $2
+			   AND status = 'leased'
+			   AND mutation_class <> 'read_only'
+			   AND expire_execution_at > $3
+			   AND leased_until <= $3
+			 RETURNING raw_token_id, COALESCE(agent_execution_id::TEXT, ''), mcp_tool_name
+		`, tenantID, edgeZone, now)
+		if lErr != nil {
+			return lErr
+		}
+		type lapsedRow struct {
+			rawTok      string
+			agentExecID string
+			toolName    string
+		}
+		var lapsed []lapsedRow
+		for lapsedRows.Next() {
+			var lr lapsedRow
+			if sErr := lapsedRows.Scan(&lr.rawTok, &lr.agentExecID, &lr.toolName); sErr != nil {
+				lapsedRows.Close()
+				return sErr
+			}
+			lapsed = append(lapsed, lr)
+		}
+		lapsedRows.Close()
+
+		for _, lr := range lapsed {
+			if lr.agentExecID == "" {
+				continue
+			}
+			var wfID string
+			_ = tx.QueryRow(ctx, `
+				SELECT COALESCE(temporal_workflow_id, '')
+				  FROM public.agent_executions
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, lr.agentExecID).Scan(&wfID)
+			_ = UpdateAgentExecutionStatusTx(ctx, tx, tenantID, lr.agentExecID, "FAILED", true, []*v1.AgentTraceFrame{
+				{
+					Phase:               v1.TracePhase_TRACE_PHASE_ERROR,
+					Summary:             fmt.Sprintf("Edge Worker (`%s`) heartbeat lease expired during mutating `%s`; halted at-most-once without re-dispatch (`LEASE_EXPIRED_UNKNOWN_OUTCOME`).", edgeZone, lr.toolName),
+					TokenizedDetailJson: `{"plane":"EDGE_MTLS","status":"LEASE_EXPIRED_UNKNOWN_OUTCOME"}`,
+				},
+			})
+			if strings.TrimSpace(wfID) != "" {
+				sigPayload, _ := json.Marshal(map[string]any{
+					"dispatchKind": "signal_edge",
+					"tenantId":     tenantID,
+					"workflowId":   strings.TrimSpace(wfID),
+					"runId":        "",
+					"signalName":   "openmsp.edge.completed",
+					"edgeSignal": map[string]any{
+						"tenantId":         tenantID,
+						"agentExecutionId": lr.agentExecID,
+						"edgeZone":         edgeZone,
+						"rawTaskTokenId":   lr.rawTok,
+						"mcpToolName":      lr.toolName,
+						"succeeded":        false,
+						"status":           "LEASE_EXPIRED_UNKNOWN_OUTCOME",
+						"outputSummary":    "",
+						"errorMessage":     "mutating edge task heartbeat lease expired; halted without re-leasing to prevent duplicate execution",
+					},
+				})
+				if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+					TenantID:      tenantID,
+					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenantID),
+					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+					EntityType:    "temporal_dispatch",
+					EntityID:      strings.TrimSpace(wfID),
+					EntityVersion: 1,
+					Operation:     "signal_workflow",
+					PayloadJSON:   sigPayload,
+					CEType:        "io.openmsp.v1.temporal.signal_workflow",
+				}); wErr != nil {
+					return wErr
+				}
+				lapsedSignals = append(lapsedSignals, LapsedEdgeSignalInfo{
+					WorkflowID:       strings.TrimSpace(wfID),
+					AgentExecutionID: lr.agentExecID,
+					RawTaskTokenID:   lr.rawTok,
+					MCPToolName:      lr.toolName,
+				})
+			}
+		}
+
+		// 3. Lease next queued task (or re-lease lapsed read_only task) with monotonic lease_epoch + 1.
 		var rawTok string
-		err := tx.QueryRow(ctx, `
-			SELECT raw_token_id, envelope_json
+		var rawJSON []byte
+		var curEpoch int64
+		qErr := tx.QueryRow(ctx, `
+			SELECT raw_token_id, envelope_json, lease_epoch
 			  FROM public.edge_tasks
 			 WHERE tenant_id = $1::UUID
 			   AND edge_zone = $2
-			   AND status IN ('queued', 'leased')
 			   AND expire_execution_at > $3
-			   AND (leased_until IS NULL OR leased_until <= $3)
+			   AND (
+			       status = 'queued'
+			       OR (status = 'leased' AND mutation_class = 'read_only' AND leased_until <= $3)
+			   )
 			 ORDER BY created_at ASC
 			 LIMIT 1
 			 FOR UPDATE SKIP LOCKED
-		`, tenantID, edgeZone, now).Scan(&rawTok, &rawJSON)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+		`, tenantID, edgeZone, now).Scan(&rawTok, &rawJSON, &curEpoch)
+		if qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
 				return nil
 			}
-			return err
+			return qErr
 		}
+		var env v1.EdgeTaskEnvelope
+		if uErr := protoJSONUnmarshal.Unmarshal(rawJSON, &env); uErr != nil {
+			return uErr
+		}
+		nextEpoch := uint64(curEpoch + 1)
+		if sealFn != nil {
+			sealed, sErr := sealFn(rawTok, nextEpoch)
+			if sErr != nil {
+				return sErr
+			}
+			env.AeadSealedTaskToken = sealed
+		}
+		updatedEnvJSON := MarshalProtoWALPayload(&env)
 		if _, err := tx.Exec(ctx, `
 			UPDATE public.edge_tasks
 			   SET status = 'leased',
-			       leased_until = $3,
-			       last_heartbeat_at = $4
+			       lease_epoch = $3,
+			       leased_until = $4,
+			       last_heartbeat_at = $5,
+			       envelope_json = $6::JSONB
 			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
-		`, tenantID, rawTok, now.Add(leaseDur), now); err != nil {
+		`, tenantID, rawTok, int64(nextEpoch), now.Add(leaseDur), now, updatedEnvJSON); err != nil {
 			return err
 		}
+		outEnv = &env
 		found = true
 		return nil
 	})
 	if err != nil || !found {
-		return nil, false, err
+		return nil, lapsedSignals, false, err
 	}
-	var env v1.EdgeTaskEnvelope
-	if err := protoJSONUnmarshal.Unmarshal(rawJSON, &env); err != nil {
-		return nil, false, err
-	}
-	return &env, true, nil
+	return outEnv, lapsedSignals, true, nil
 }
 
-func (s *Store) HeartbeatEdgeTask(ctx context.Context, sess SessionContext, tenantID, rawTokenID string, now time.Time, leaseDur time.Duration) (bool, bool, error) {
+func (s *Store) PollNextEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone string, now time.Time, leaseDur time.Duration) (*v1.EdgeTaskEnvelope, bool, error) {
+	env, _, found, err := s.PollNextEdgeTaskWithEpochSealer(ctx, sess, tenantID, edgeZone, now, leaseDur, nil)
+	return env, found, err
+}
+
+func (s *Store) HeartbeatEdgeTaskWithEpoch(ctx context.Context, sess SessionContext, tenantID, rawTokenID string, tokenEpoch uint64, now time.Time, leaseDur time.Duration) (bool, bool, error) {
 	var found, cancelled bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var status string
+		var dbEpoch int64
 		var expireAt time.Time
 		if err := tx.QueryRow(ctx, `
-			SELECT status, expire_execution_at
+			SELECT status, lease_epoch, expire_execution_at
 			  FROM public.edge_tasks
 			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
 			   FOR UPDATE
-		`, tenantID, rawTokenID).Scan(&status, &expireAt); err != nil {
+		`, tenantID, rawTokenID).Scan(&status, &dbEpoch, &expireAt); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
 			return err
 		}
 		found = true
-		if status == "cancelled" || now.After(expireAt) {
+		if status == "cancelled" || status == "failed" || now.After(expireAt) || (tokenEpoch > 0 && uint64(dbEpoch) != tokenEpoch) {
 			cancelled = true
 			return nil
 		}
@@ -2032,6 +2583,10 @@ func (s *Store) HeartbeatEdgeTask(ctx context.Context, sess SessionContext, tena
 		return nil
 	})
 	return found, cancelled, err
+}
+
+func (s *Store) HeartbeatEdgeTask(ctx context.Context, sess SessionContext, tenantID, rawTokenID string, now time.Time, leaseDur time.Duration) (bool, bool, error) {
+	return s.HeartbeatEdgeTaskWithEpoch(ctx, sess, tenantID, rawTokenID, 0, now, leaseDur)
 }
 
 func (s *Store) CancelEdgeTasksForAgentExecution(ctx context.Context, sess SessionContext, tenantID, agentExecID string) error {
@@ -2051,6 +2606,7 @@ type EdgeTaskStateError struct {
 	NotFound         bool
 	AlreadyCompleted bool
 	CancelledExpired bool
+	StaleLeaseEpoch  bool
 }
 
 func (e *EdgeTaskStateError) Error() string {
@@ -2059,6 +2615,8 @@ func (e *EdgeTaskStateError) Error() string {
 		return "edge task not found"
 	case e.AlreadyCompleted:
 		return "edge task already completed"
+	case e.StaleLeaseEpoch:
+		return "edge task lease_epoch fenced (stale worker attempt)"
 	default:
 		return "edge task was cancelled or expired"
 	}
@@ -2073,45 +2631,103 @@ func (s *Store) CompleteEdgeTask(
 	now time.Time,
 	auditIn *AuditAppendInput,
 ) error {
+	_, _, _, _, err := s.CompleteEdgeTaskWithSignalInfo(ctx, sess, tenantID, edgeZone, rawTokenID, succeeded, outputSummary, errMsg, now, auditIn)
+	return err
+}
+
+func (s *Store) CompleteEdgeTaskWithSignalInfo(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, edgeZone, rawTokenID string,
+	succeeded bool,
+	outputSummary, errMsg string,
+	now time.Time,
+	auditIn *AuditAppendInput,
+) (temporalWorkflowID, temporalRunID, agentExecIDOut, toolNameOut string, err error) {
+	statusLabel := "FAILED"
+	if succeeded {
+		statusLabel = "SUCCEEDED"
+	}
+	return s.CompleteEdgeTaskWithEpoch(ctx, sess, tenantID, edgeZone, rawTokenID, 0, succeeded, statusLabel, outputSummary, errMsg, now, auditIn)
+}
+
+func (s *Store) CompleteEdgeTaskWithEpoch(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, edgeZone, rawTokenID string,
+	tokenEpoch uint64,
+	succeeded bool,
+	statusLabel, outputSummary, errMsg string,
+	now time.Time,
+	auditIn *AuditAppendInput,
+) (temporalWorkflowID, temporalRunID, agentExecIDOut, toolNameOut string, err error) {
+	if strings.TrimSpace(statusLabel) == "" {
+		if succeeded {
+			statusLabel = "SUCCEEDED"
+		} else {
+			statusLabel = "FAILED"
+		}
+	}
+	preAudit, pErr := s.preparePreSealedAudit(ctx, auditIn)
+	if pErr != nil {
+		return "", "", "", "", pErr
+	}
+
 	var agentExecID, toolName, status string
+	var dbEpoch int64
 	var expireAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT COALESCE(agent_execution_id::TEXT, ''), mcp_tool_name, status, expire_execution_at
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			SELECT COALESCE(agent_execution_id::TEXT, ''), mcp_tool_name, status, lease_epoch, expire_execution_at
 			  FROM public.edge_tasks
 			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
 			   FOR UPDATE
-		`, tenantID, rawTokenID).Scan(&agentExecID, &toolName, &status, &expireAt)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+		`, tenantID, rawTokenID).Scan(&agentExecID, &toolName, &status, &dbEpoch, &expireAt)
+		if qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
 				return &EdgeTaskStateError{NotFound: true}
 			}
-			return err
+			return qErr
 		}
 		if status == "completed" {
 			return &EdgeTaskStateError{AlreadyCompleted: true}
 		}
-		if status == "cancelled" || now.After(expireAt) {
+		if tokenEpoch > 0 && uint64(dbEpoch) != tokenEpoch {
+			return &EdgeTaskStateError{StaleLeaseEpoch: true}
+		}
+		if status == "cancelled" || status == "failed" || now.After(expireAt) {
 			return &EdgeTaskStateError{CancelledExpired: true}
 		}
-		if _, err := tx.Exec(ctx, `
+		nextTaskSQLStatus := "completed"
+		if !succeeded {
+			nextTaskSQLStatus = "failed"
+		}
+		// Note: keep successful tasks 'completed' and explicit reported failures 'completed' (so AlreadyCompleted
+		// deduplicates retries cleanly!), while reserving 'failed' for server-fenced LEASE_EXPIRED_UNKNOWN_OUTCOME.
+		nextTaskSQLStatus = "completed"
+		if _, uErr := tx.Exec(ctx, `
 			UPDATE public.edge_tasks
-			   SET status = 'completed', last_heartbeat_at = $3, completed_at = $3
+			   SET status = $3, last_heartbeat_at = $4, completed_at = $4
 			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
-		`, tenantID, rawTokenID, now); err != nil {
-			return err
+		`, tenantID, rawTokenID, nextTaskSQLStatus, now); uErr != nil {
+			return uErr
 		}
 
 		if agentExecID != "" {
+			_ = tx.QueryRow(ctx, `
+				SELECT COALESCE(temporal_workflow_id, ''), COALESCE(temporal_run_id, '')
+				  FROM public.agent_executions
+				 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			`, tenantID, agentExecID).Scan(&temporalWorkflowID, &temporalRunID)
+
 			nextStatus := "failed"
 			phase := "error"
-			summary := fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure: %s", edgeZone, toolName, errMsg)
-			detail := `{"plane":"EDGE_MTLS","status":"FAILED"}`
+			summary := fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure (%s): %s", edgeZone, toolName, statusLabel, errMsg)
+			detailBytes, _ := json.Marshal(map[string]string{"plane": "EDGE_MTLS", "status": statusLabel})
 			if succeeded {
 				nextStatus = "completed"
 				phase = "complete"
 				summary = fmt.Sprintf("Edge Worker (`%s`) completed `%s`: %s", edgeZone, toolName, outputSummary)
-				detail = `{"plane":"EDGE_MTLS","status":"SUCCEEDED"}`
 			}
 			_, _ = tx.Exec(ctx, `
 				UPDATE public.agent_executions
@@ -2123,18 +2739,93 @@ func (s *Store) CompleteEdgeTask(
 			_, _ = tx.Exec(ctx, `
 				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
 				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
-			`, tenantID, agentExecID, max(int64(1), nextIdx), phase, summary, []byte(detail))
+			`, tenantID, agentExecID, max(int64(1), nextIdx), phase, summary, detailBytes)
+
+			if strings.TrimSpace(temporalWorkflowID) != "" {
+				sigPayload, _ := json.Marshal(map[string]any{
+					"dispatchKind": "signal_edge",
+					"tenantId":     tenantID,
+					"workflowId":   strings.TrimSpace(temporalWorkflowID),
+					"runId":        "",
+					"signalName":   "openmsp.edge.completed",
+					"edgeSignal": map[string]any{
+						"tenantId":         tenantID,
+						"agentExecutionId": agentExecID,
+						"edgeZone":         edgeZone,
+						"rawTaskTokenId":   rawTokenID,
+						"mcpToolName":      toolName,
+						"succeeded":        succeeded,
+						"status":           statusLabel,
+						"outputSummary":    outputSummary,
+						"errorMessage":     errMsg,
+					},
+				})
+				if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+					TenantID:      tenantID,
+					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenantID),
+					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+					EntityType:    "temporal_dispatch",
+					EntityID:      strings.TrimSpace(temporalWorkflowID),
+					EntityVersion: 1,
+					Operation:     "signal_workflow",
+					PayloadJSON:   sigPayload,
+					CEType:        "io.openmsp.v1.temporal.signal_workflow",
+				}); wErr != nil {
+					return wErr
+				}
+			}
+		}
+		if preAudit != nil {
+			if preAudit.in.ForensicPayload == nil {
+				preAudit.in.ForensicPayload = map[string]any{"tool": toolName, "succeeded": succeeded, "status": statusLabel}
+			}
+			if _, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit); aErr != nil {
+				return aErr
+			}
 		}
 		return nil
 	})
 	if err != nil {
+		return "", "", "", "", err
+	}
+	return temporalWorkflowID, temporalRunID, agentExecID, toolName, nil
+}
+
+func (s *Store) EmitTemporalDispatchEvent(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, entityID, operation, ceType string,
+	payloadJSON []byte,
+) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+			TenantID:      tenantID,
+			NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenantID),
+			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+			EntityType:    "temporal_dispatch",
+			EntityID:      entityID,
+			EntityVersion: 1,
+			Operation:     operation,
+			PayloadJSON:   payloadJSON,
+			CEType:        ceType,
+		})
 		return err
-	}
-	if auditIn != nil {
-		if auditIn.ForensicPayload == nil {
-			auditIn.ForensicPayload = map[string]any{"tool": toolName, "succeeded": succeeded}
-		}
-		_, err = s.AppendAuditEntry(ctx, sess, *auditIn)
-	}
-	return err
+	})
+}
+
+func (s *Store) ExpirePendingApprovalsForExecution(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, agentExecID string,
+) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE public.approval_requests
+			   SET status = 'expired', resolved_at = now()
+			 WHERE tenant_id = $1::UUID
+			   AND agent_execution_id = $2::UUID
+			   AND status = 'pending'
+		`, tenantID, agentExecID)
+		return err
+	})
 }

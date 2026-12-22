@@ -4,6 +4,8 @@
 {{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgHost := include "openmsp.pgPlatformHost" . -}}
 {{- $pgSslMode := ternary "require" "disable" $isProd -}}
+{{- $pgPlatformUser := ternary "openmsp_platform" "postgres" $isProd -}}
+{{- $pgPlatformSecretKey := ternary "postgres-platform-password" "postgres-superuser-password" $isProd -}}
 
 {{- if .Values.spicedb.deployInCluster }}
 apiVersion: v1
@@ -53,9 +55,9 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
-                  key: postgres-superuser-password
+                  key: {{ $pgPlatformSecretKey }}
             - name: SPICEDB_DATASTORE_CONN_URI
-              value: {{ printf "postgres://postgres:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=%s" $pgHost $pgSslMode | quote }}
+              value: {{ printf "postgres://%s:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=%s" $pgPlatformUser $pgHost $pgSslMode | quote }}
             - name: SPICEDB_GRPC_PRESHARED_KEY
               valueFrom:
                 secretKeyRef:
@@ -218,8 +220,10 @@ spec:
               readOnly: true
           {{- end }}
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /v1/sys/health?standbyok=true&perfstandbyok=true
               port: 8200
+              scheme: {{ ternary "HTTPS" "HTTP" $isProd }}
             initialDelaySeconds: 3
           resources:
             requests:
@@ -285,9 +289,43 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- if $isProd }}
+      initContainers:
+        - name: temporal-schema-setup
+          image: {{ .Values.temporal.devImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal create || true
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal setup-schema -v 0.0 || true
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility create || true
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility setup-schema -v 0.0 || true
+              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+          env:
+            - name: POSTGRES_SEEDS
+              value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
+            - name: POSTGRES_USER
+              value: {{ $pgPlatformUser | quote }}
+            - name: SQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $pgPlatformSecretKey }}
+            - name: SQL_TLS
+              value: "true"
+            - name: SQL_TLS_ENABLE_HOST_VERIFICATION
+              value: "false"
+      {{- end }}
       containers:
         - name: temporal
-          image: {{ ternary .Values.temporal.image .Values.temporal.autoSetupImage $isProd | quote }}
+          image: {{ .Values.temporal.autoSetupImage | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -299,22 +337,32 @@ spec:
             - name: ringpop
               containerPort: 6933
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: BIND_ON_IP
+              value: "$(POD_IP)"
+            - name: TEMPORAL_BROADCAST_ADDRESS
+              value: "$(POD_IP)"
             - name: DB
               value: "postgres12"
             - name: DB_PORT
               value: "5432"
             - name: POSTGRES_USER
-              value: "postgres"
+              value: {{ $pgPlatformUser | quote }}
             - name: POSTGRES_PWD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
-                  key: postgres-superuser-password
+                  key: {{ $pgPlatformSecretKey }}
             - name: POSTGRES_SEEDS
-              value: {{ $pgHost | quote }}
+              value: {{ ternary "openmsp-pg-platform-rw" $pgHost $isProd | quote }}
             - name: DEFAULT_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
             {{- if $isProd }}
+            - name: SKIP_SCHEMA_SETUP
+              value: "true"
             - name: POSTGRES_TLS_ENABLED
               value: "true"
             - name: POSTGRES_TLS_DISABLE_HOST_VERIFICATION
@@ -381,7 +429,7 @@ spec:
                   name: {{ $secretName }}
                   key: zitadel-masterkey
             - name: ZITADEL_EXTERNALDOMAIN
-              value: {{ .Values.global.domain | quote }}
+              value: {{ ternary (printf "auth.%s" .Values.global.domain) .Values.global.domain $isProd | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_HOST
               value: {{ $pgHost | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_PORT
@@ -389,23 +437,23 @@ spec:
             - name: ZITADEL_DATABASE_POSTGRES_DATABASE
               value: "openmsp_core"
             - name: ZITADEL_DATABASE_POSTGRES_USER_USERNAME
-              value: "postgres"
+              value: {{ $pgPlatformUser | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
               value: {{ $pgSslMode | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_USER_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
-                  key: postgres-superuser-password
+                  key: {{ $pgPlatformSecretKey }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME
-              value: "postgres"
+              value: {{ $pgPlatformUser | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE
               value: {{ $pgSslMode | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
-                  key: postgres-superuser-password
+                  key: {{ $pgPlatformSecretKey }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
@@ -515,7 +563,7 @@ metadata:
   name: openmsp-embeddings
   namespace: {{ .Release.Namespace }}
 spec:
-  replicas: 1
+  replicas: {{ ternary 2 1 $isProd }}
   selector:
     matchLabels:
       app.kubernetes.io/name: openmsp-embeddings
@@ -533,7 +581,7 @@ spec:
           image: {{ ternary .Values.embeddings.productionImage .Values.embeddings.k3dDevImage $isProd | quote }}
           securityContext:
             {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
-          args: ["--model-id", {{ .Values.embeddings.model | quote }}, "--port", "8080"]
+          args: ["--model-id", {{ .Values.embeddings.model | quote }}, "--port", "8080", "--auto-truncate"]
           env:
             - name: HUGGINGFACE_HUB_CACHE
               value: "/data"

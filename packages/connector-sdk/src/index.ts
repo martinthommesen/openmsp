@@ -55,6 +55,23 @@ export class SecretResolutionError extends Data.TaggedError("SecretResolutionErr
 // RFC-8785 JSON Canonicalization Scheme (JCS) + SHA-256 Digest
 // =============================================================================
 
+const hasUnpairedSurrogate = (str: string): boolean => {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1
+      } else {
+        return true
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
 export const canonicalizeJcs = (value: unknown): string => {
   if (value === null || typeof value === "boolean") {
     return JSON.stringify(value)
@@ -69,6 +86,9 @@ export const canonicalizeJcs = (value: unknown): string => {
     return JSON.stringify(value)
   }
   if (typeof value === "string") {
+    if (hasUnpairedSurrogate(value)) {
+      throw new TypeError("RFC-8785 JCS forbids unpaired UTF-16 surrogates")
+    }
     return JSON.stringify(value)
   }
   if (Array.isArray(value)) {
@@ -82,7 +102,12 @@ export const canonicalizeJcs = (value: unknown): string => {
     const keys = Object.keys(rec)
       .filter((k) => rec[k] !== undefined)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    const members = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJcs(rec[k])}`)
+    const members = keys.map((k) => {
+      if (hasUnpairedSurrogate(k)) {
+        throw new TypeError("RFC-8785 JCS forbids unpaired UTF-16 surrogates in object keys")
+      }
+      return `${JSON.stringify(k)}:${canonicalizeJcs(rec[k])}`
+    })
     return `{${members.join(",")}}`
   }
   throw new TypeError(`Unsupported JCS value of type ${typeof value}`)
@@ -106,6 +131,11 @@ export interface LeasedSecret {
   readonly expiresAtEpochMs: number
 }
 
+export interface SecretLeaseOptions {
+  readonly connectorBindingId?: string
+  readonly agentExecutionId?: string
+}
+
 export class SecretVault extends Context.Tag("@openmsp/SecretVault")<
   SecretVault,
   {
@@ -113,11 +143,12 @@ export class SecretVault extends Context.Tag("@openmsp/SecretVault")<
       tenantId: string,
       secretRefUri: string,
       plane: ExecutionPlane,
+      options?: SecretLeaseOptions,
     ) => Effect.Effect<LeasedSecret, SecretResolutionError, Scope.Scope>
   }
 >() {}
 
-const validateSecretUriForTenantAndPlane = (
+export const validateSecretUriForTenantAndPlane = (
   tenantId: string,
   secretRefUri: string,
   plane: ExecutionPlane,
@@ -127,6 +158,12 @@ const validateSecretUriForTenantAndPlane = (
     return new SecretResolutionError({
       secretRefUri,
       reason: "tenantId is required when leasing a connector secret",
+    })
+  }
+  if (secretRefUri.includes("%") || secretRefUri.includes("\\")) {
+    return new SecretResolutionError({
+      secretRefUri,
+      reason: "URL percent-encoding and backslashes are forbidden in secretRefUri",
     })
   }
   const schemeMatch = /^([a-z0-9+.-]+):\/\/(.+)$/i.exec(secretRefUri)
@@ -195,11 +232,11 @@ const validateSecretUriForTenantAndPlane = (
     })
   }
 
-  const tenantSegment =
+  const hasNamespacePrefix =
     (scheme === "openbao" || scheme === "edge-openbao") &&
     (segments[0] === "kv" || segments[0] === "tenants")
-      ? segments[1]
-      : segments[0]
+  const tenantSegment = hasNamespacePrefix ? segments[1] : segments[0]
+  const minRequiredSegments = hasNamespacePrefix ? 3 : 2
 
   const shortTenantSlug = trimmedTenant.startsWith("tenant-")
     ? trimmedTenant.slice("tenant-".length)
@@ -212,6 +249,13 @@ const validateSecretUriForTenantAndPlane = (
     return new SecretResolutionError({
       secretRefUri,
       reason: `Cross-tenant secret lease denied: secret path segment "${tenantSegment ?? ""}" does not belong to tenant "${trimmedTenant}"`,
+    })
+  }
+
+  if (segments.length < minRequiredSegments) {
+    return new SecretResolutionError({
+      secretRefUri,
+      reason: "Malformed secretRefUri: missing secret key path segment after tenant scope",
     })
   }
 
@@ -283,6 +327,8 @@ export class CapabilityVerifier extends Context.Tag("@openmsp/CapabilityVerifier
     readonly verifyAndConsume: (params: {
       readonly tenantId: string
       readonly agentExecutionId?: string
+      readonly connectorBindingId?: string
+      readonly idempotencyKey?: string
       readonly mcpToolName: string
       readonly mutationClass: ToolMutationClass
       readonly canonicalInputJson: string
@@ -291,6 +337,10 @@ export class CapabilityVerifier extends Context.Tag("@openmsp/CapabilityVerifier
       { readonly jti: string; readonly inputSha256: string },
       MissingCapabilityTokenError
     >
+    readonly releaseConsumedJti?: (
+      tenantId: string,
+      jti: string,
+    ) => Effect.Effect<void>
   }
 >() {}
 
@@ -309,6 +359,7 @@ export const makeRpcCapabilityVerifierLayer: Layer.Layer<
       verifyAndConsume: ({
         tenantId,
         agentExecutionId,
+        idempotencyKey,
         mcpToolName,
         mutationClass,
         canonicalInputJson,
@@ -325,6 +376,10 @@ export const makeRpcCapabilityVerifierLayer: Layer.Layer<
               }),
             )
           }
+          const callHeaders =
+            idempotencyKey && idempotencyKey.trim() !== ""
+              ? { "X-OpenMSP-Idempotency-Key": idempotencyKey.trim() }
+              : undefined
           const res = yield* callRpc(
             "IntelligenceService.ConsumeActionCapability",
             (signal) =>
@@ -336,7 +391,10 @@ export const makeRpcCapabilityVerifierLayer: Layer.Layer<
                   toolInputJson: canonicalInputJson,
                   actionCapabilityToken: rawTok,
                 },
-                { signal },
+                {
+                  signal,
+                  ...(callHeaders ? { headers: callHeaders } : {}),
+                },
               ),
           ).pipe(
             Effect.mapError(
@@ -371,6 +429,7 @@ export interface LocalCapabilityClaims {
   readonly tenantId: string
   readonly workItemId?: string
   readonly agentExecutionId?: string
+  readonly connectorBindingId?: string
   readonly mcpToolName: string
   readonly canonicalInputJson: string
   readonly expiresAtUnixSeconds?: number
@@ -381,6 +440,7 @@ interface WireCapabilityClaims {
   readonly tenant_id: string
   readonly work_item_id: string
   readonly agent_execution_id: string
+  readonly connector_binding_id?: string
   readonly mcp_tool_name: string
   readonly input_sha256: string
   readonly exp: number
@@ -395,11 +455,16 @@ const buildLengthPrefixedSigningMessage = (claims: WireCapabilityClaims): Buffer
     claims.mcp_tool_name,
     claims.input_sha256,
     String(claims.exp),
+    ...(claims.connector_binding_id ? [claims.connector_binding_id] : []),
   ]
   const chunks: Array<Buffer> = [Buffer.from("openmsp.cap.v2|", "utf8")]
   for (const field of fields) {
     const valBytes = Buffer.from(field, "utf8")
-    chunks.push(Buffer.from(`${valBytes.byteLength}:`, "utf8"), valBytes, Buffer.from(";", "utf8"))
+    chunks.push(
+      Buffer.from(`${valBytes.byteLength}:`, "utf8"),
+      valBytes,
+      Buffer.from(";", "utf8"),
+    )
   }
   return Buffer.concat(chunks)
 }
@@ -411,9 +476,15 @@ const buildLengthPrefixedSigningMessage = (claims: WireCapabilityClaims): Buffer
 export const mintLocalHmacCapabilityToken = (
   secretKey: string | Uint8Array,
   input: LocalCapabilityClaims,
-): { readonly token: Redacted.Redacted<string>; readonly jti: string; readonly inputSha256: string } => {
+): {
+  readonly token: Redacted.Redacted<string>
+  readonly jti: string
+  readonly inputSha256: string
+} => {
   const keyBytes =
-    typeof secretKey === "string" ? Buffer.from(secretKey, "utf8") : Buffer.from(secretKey)
+    typeof secretKey === "string"
+      ? Buffer.from(secretKey, "utf8")
+      : Buffer.from(secretKey)
   if (keyBytes.byteLength < 16) {
     throw new Error("HMAC capability signing key must be at least 16 bytes")
   }
@@ -425,6 +496,9 @@ export const mintLocalHmacCapabilityToken = (
     tenant_id: input.tenantId,
     work_item_id: input.workItemId ?? "",
     agent_execution_id: input.agentExecutionId ?? "",
+    ...(input.connectorBindingId
+      ? { connector_binding_id: input.connectorBindingId }
+      : {}),
     mcp_tool_name: input.mcpToolName,
     input_sha256: inputSha256,
     exp,
@@ -448,15 +522,24 @@ export const makeLocalHmacCapabilityVerifierLayer = (
   secretKey: string | Uint8Array,
 ): Layer.Layer<CapabilityVerifier> => {
   const keyBytes =
-    typeof secretKey === "string" ? Buffer.from(secretKey, "utf8") : Buffer.from(secretKey)
+    typeof secretKey === "string"
+      ? Buffer.from(secretKey, "utf8")
+      : Buffer.from(secretKey)
   if (keyBytes.byteLength < 16) {
     throw new Error("HMAC capability signing key must be at least 16 bytes")
   }
-  const consumedJtis = new Map<string, number>()
+  const consumedJtis = new Map<string, { readonly expSec: number; readonly idempotencyKey?: string }>()
 
   return Layer.succeed(CapabilityVerifier, {
+    releaseConsumedJti: (tenantId, jti) =>
+      Effect.sync(() => {
+        consumedJtis.delete(`${tenantId}|${jti}`)
+      }),
     verifyAndConsume: ({
       tenantId,
+      agentExecutionId,
+      connectorBindingId,
+      idempotencyKey,
       mcpToolName,
       mutationClass,
       canonicalInputJson,
@@ -507,9 +590,9 @@ export const makeLocalHmacCapabilityVerifierLayer = (
         }
 
         const nowSec = Math.floor((yield* Clock.currentTimeMillis) / 1000)
-        for (const [oldJti, expSec] of consumedJtis.entries()) {
-          if (expSec < nowSec) {
-            consumedJtis.delete(oldJti)
+        for (const [oldKey, entry] of consumedJtis.entries()) {
+          if (entry.expSec < nowSec) {
+            consumedJtis.delete(oldKey)
           }
         }
 
@@ -531,6 +614,32 @@ export const makeLocalHmacCapabilityVerifierLayer = (
             }),
           )
         }
+        if (
+          wire.agent_execution_id &&
+          agentExecutionId &&
+          wire.agent_execution_id !== agentExecutionId
+        ) {
+          return yield* Effect.fail(
+            new MissingCapabilityTokenError({
+              toolName: mcpToolName,
+              mutationClass,
+              reason: "Capability token agent_execution_id mismatch",
+            }),
+          )
+        }
+        if (
+          wire.connector_binding_id &&
+          connectorBindingId &&
+          wire.connector_binding_id !== connectorBindingId
+        ) {
+          return yield* Effect.fail(
+            new MissingCapabilityTokenError({
+              toolName: mcpToolName,
+              mutationClass,
+              reason: "Capability token connector_binding_id mismatch",
+            }),
+          )
+        }
 
         const expectedHash = computeJcsSha256Hex(canonicalInputJson)
         if (wire.input_sha256 !== expectedHash) {
@@ -543,7 +652,15 @@ export const makeLocalHmacCapabilityVerifierLayer = (
           )
         }
 
-        if (consumedJtis.has(wire.jti)) {
+        const replayKey = `${tenantId}|${wire.jti}`
+        const existing = consumedJtis.get(replayKey)
+        if (existing) {
+          if (idempotencyKey && existing.idempotencyKey === idempotencyKey) {
+            return {
+              jti: wire.jti,
+              inputSha256: expectedHash,
+            }
+          }
           return yield* Effect.fail(
             new MissingCapabilityTokenError({
               toolName: mcpToolName,
@@ -552,7 +669,10 @@ export const makeLocalHmacCapabilityVerifierLayer = (
             }),
           )
         }
-        consumedJtis.set(wire.jti, wire.exp)
+        consumedJtis.set(replayKey, {
+          expSec: wire.exp,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        })
 
         return {
           jti: wire.jti,
@@ -563,7 +683,7 @@ export const makeLocalHmacCapabilityVerifierLayer = (
 }
 
 // =============================================================================
-// Hardened SSRF & DNS-Rebinding Guard (ADR 0007)
+// Hardened SSRF & DNS-Rebinding Guard (ADR 0007 + M3H-Q4)
 // =============================================================================
 
 const IMDS_BLOCKLIST = (() => {
@@ -571,8 +691,21 @@ const IMDS_BLOCKLIST = (() => {
   bl.addSubnet("169.254.0.0", 16, "ipv4")
   bl.addAddress("100.100.100.200", "ipv4")
   bl.addAddress("168.63.129.16", "ipv4")
-  bl.addAddress("fd00:ec2::254", "ipv6")
+  // Block the entire AWS EKS Pod Identity / EC2 IPv6 IMDS prefix (fd00:ec2::/32 including ::23 & ::254)
+  bl.addSubnet("fd00:ec2::", 32, "ipv6")
   bl.addAddress("fe80::a9fe:a9fe", "ipv6")
+  return bl
+})()
+
+const BOTH_PLANES_LOOPBACK_MULTICAST_BLOCKLIST = (() => {
+  const bl = new BlockList()
+  bl.addSubnet("0.0.0.0", 8, "ipv4")
+  bl.addSubnet("127.0.0.0", 8, "ipv4")
+  bl.addSubnet("224.0.0.0", 4, "ipv4")
+  bl.addSubnet("240.0.0.0", 4, "ipv4")
+  bl.addAddress("::", "ipv6")
+  bl.addAddress("::1", "ipv6")
+  bl.addSubnet("ff00::", 8, "ipv6")
   return bl
 })()
 
@@ -670,8 +803,9 @@ const groupsToDottedIpv4 = (hi16: number, lo16: number): string =>
 
 /**
  * Extracts embedded IPv4 addresses from IPv4-mapped (`::ffff:0:0/96`),
- * IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`),
- * and 6to4 (`2002::/16`) IPv6 transition representations.
+ * SIIT IPv4-translated (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`),
+ * NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), 6to4 (`2002::/16`),
+ * Teredo (`2001:0000::/32` with bitwise-inverted IPv4), and ISATAP (`*:(0000|0200):5efe:*`).
  */
 const unwrapEmbeddedIpv4FromIpv6 = (ipv6: string): string | null => {
   const g = expandIpv6To16BitGroups(ipv6)
@@ -679,7 +813,25 @@ const unwrapEmbeddedIpv4FromIpv6 = (ipv6: string): string | null => {
     return null
   }
   // ::ffff:a.b.c.d / ::ffff:xxxx:yyyy
-  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+  if (
+    g[0] === 0 &&
+    g[1] === 0 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0xffff
+  ) {
+    return groupsToDottedIpv4(g[6]!, g[7]!)
+  }
+  // SIIT ::ffff:0:a.b.c.d
+  if (
+    g[0] === 0 &&
+    g[1] === 0 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0xffff &&
+    g[5] === 0
+  ) {
     return groupsToDottedIpv4(g[6]!, g[7]!)
   }
   // Deprecated IPv4-compatible ::a.b.c.d (excluding :: and ::1)
@@ -706,17 +858,39 @@ const unwrapEmbeddedIpv4FromIpv6 = (ipv6: string): string | null => {
   if (g[0] === 0x2002) {
     return groupsToDottedIpv4(g[1]!, g[2]!)
   }
+  // Teredo 2001:0000::/32 (client IPv4 is XORed with 0xffffffff in the last 32 bits)
+  if (g[0] === 0x2001 && g[1] === 0x0000) {
+    return groupsToDottedIpv4(g[6]! ^ 0xffff, g[7]! ^ 0xffff)
+  }
+  // ISATAP *:(0000|0200):5efe:a.b.c.d
+  if ((g[4] === 0x0000 || g[4] === 0x0200) && g[5] === 0x5efe) {
+    return groupsToDottedIpv4(g[6]!, g[7]!)
+  }
   return null
 }
 
-const validateIpAddressForPlane = (ipRaw: string, plane: ExecutionPlane): string | null => {
+const validateIpAddressForPlane = (
+  ipRaw: string,
+  plane: ExecutionPlane,
+  allowLoopbackForLocalTest = false,
+): string | null => {
   const cleanIp = (ipRaw.split("%")[0] ?? "").trim()
   const family = isIP(cleanIp)
   if (family === 4) {
     if (IMDS_BLOCKLIST.check(cleanIp, "ipv4")) {
       return "Cloud instance metadata service (IMDS) endpoints are strictly blocked"
     }
-    if (plane === "CONTROL_PLANE" && CONTROL_PLANE_PRIVATE_BLOCKLIST.check(cleanIp, "ipv4")) {
+    if (
+      !allowLoopbackForLocalTest &&
+      BOTH_PLANES_LOOPBACK_MULTICAST_BLOCKLIST.check(cleanIp, "ipv4")
+    ) {
+      return "Loopback, unspecified (0.0.0.0/8), and multicast IPv4 targets are strictly blocked"
+    }
+    if (
+      plane === "CONTROL_PLANE" &&
+      !allowLoopbackForLocalTest &&
+      CONTROL_PLANE_PRIVATE_BLOCKLIST.check(cleanIp, "ipv4")
+    ) {
       return "Private CIDR, loopback, CGNAT, and special-use IPv4 targets require an EDGE_MTLS connector binding"
     }
     return null
@@ -724,7 +898,11 @@ const validateIpAddressForPlane = (ipRaw: string, plane: ExecutionPlane): string
   if (family === 6) {
     const embeddedV4 = unwrapEmbeddedIpv4FromIpv6(cleanIp)
     if (embeddedV4) {
-      const v4Err = validateIpAddressForPlane(embeddedV4, plane)
+      const v4Err = validateIpAddressForPlane(
+        embeddedV4,
+        plane,
+        allowLoopbackForLocalTest,
+      )
       if (v4Err) {
         return `${v4Err} (via IPv6 transition address ${cleanIp} -> ${embeddedV4})`
       }
@@ -732,7 +910,17 @@ const validateIpAddressForPlane = (ipRaw: string, plane: ExecutionPlane): string
     if (IMDS_BLOCKLIST.check(cleanIp, "ipv6")) {
       return "Cloud instance metadata service (IMDS) IPv6 endpoints are strictly blocked"
     }
-    if (plane === "CONTROL_PLANE" && CONTROL_PLANE_PRIVATE_BLOCKLIST.check(cleanIp, "ipv6")) {
+    if (
+      !allowLoopbackForLocalTest &&
+      BOTH_PLANES_LOOPBACK_MULTICAST_BLOCKLIST.check(cleanIp, "ipv6")
+    ) {
+      return "Loopback (::1), unspecified (::), and multicast IPv6 targets are strictly blocked"
+    }
+    if (
+      plane === "CONTROL_PLANE" &&
+      !allowLoopbackForLocalTest &&
+      CONTROL_PLANE_PRIVATE_BLOCKLIST.check(cleanIp, "ipv6")
+    ) {
       return "Loopback, link-local, ULA, and multicast IPv6 targets require an EDGE_MTLS connector binding"
     }
     return null
@@ -744,17 +932,19 @@ const normalizeUrlHostname = (hostname: string): string =>
   hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase()
 
 /**
- * SSRF & Cloud IMDS Guard (ADR 0007):
- * Blocks userinfo credential confusion, trailing-dot FQDN bypasses, IPv4-mapped/NAT64
+ * SSRF & Cloud IMDS Guard (ADR 0007 + M3H-Q4):
+ * Blocks userinfo credential confusion, trailing-dot FQDN bypasses, IPv4-mapped/NAT64/SIIT/Teredo/ISATAP
  * IPv6 transition bypasses, cloud metadata services (`169.254.0.0/16`, `100.100.100.200`,
- * `168.63.129.16`, `fd00:ec2::254`, `metadata.google.internal`) on all planes, and
- * private/loopback/CGNAT/ULA/single-label/cluster-internal targets on `CONTROL_PLANE`.
+ * `168.63.129.16`, `fd00:ec2::/32`, `metadata.google.internal`) and loopback/multicast on ALL planes,
+ * plus private/CGNAT/ULA/single-label/cluster-internal targets on `CONTROL_PLANE`.
  */
 export const validateOutboundEndpointUrl = (
   rawUrl: string,
   plane: ExecutionPlane = "CONTROL_PLANE",
+  options?: { readonly allowLoopbackForLocalTest?: boolean },
 ): Effect.Effect<URL, SsrfBlockedUrlError> =>
   Effect.gen(function* () {
+    const allowLoopback = options?.allowLoopbackForLocalTest === true
     let parsed: URL
     try {
       parsed = new URL(rawUrl)
@@ -811,9 +1001,18 @@ export const validateOutboundEndpointUrl = (
       )
     }
 
+    if (!allowLoopback && (host === "localhost" || host.endsWith(".localhost"))) {
+      return yield* Effect.fail(
+        new SsrfBlockedUrlError({
+          url: rawUrl,
+          reason: "Loopback localhost DNS targets are strictly blocked",
+        }),
+      )
+    }
+
     const ipFamily = isIP(host)
     if (ipFamily !== 0) {
-      const ipBlockReason = validateIpAddressForPlane(host, plane)
+      const ipBlockReason = validateIpAddressForPlane(host, plane, allowLoopback)
       if (ipBlockReason) {
         return yield* Effect.fail(
           new SsrfBlockedUrlError({ url: rawUrl, reason: ipBlockReason }),
@@ -822,7 +1021,7 @@ export const validateOutboundEndpointUrl = (
       return parsed
     }
 
-    if (plane === "CONTROL_PLANE") {
+    if (plane === "CONTROL_PLANE" && !allowLoopback) {
       if (
         !host.includes(".") ||
         CONTROL_PLANE_INTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
@@ -852,15 +1051,20 @@ export const resolveAndValidateOutboundUrl = (
   rawUrl: string,
   plane: ExecutionPlane = "CONTROL_PLANE",
   dnsLookup: DnsLookupAllFn = (hostname) => lookup(hostname, { all: true, verbatim: true }),
+  options?: { readonly allowLoopbackForLocalTest?: boolean },
 ): Effect.Effect<
   { readonly url: URL; readonly resolvedAddresses: ReadonlyArray<string> },
   SsrfBlockedUrlError
 > =>
   Effect.gen(function* () {
-    const parsed = yield* validateOutboundEndpointUrl(rawUrl, plane)
+    const allowLoopback = options?.allowLoopbackForLocalTest === true
+    const parsed = yield* validateOutboundEndpointUrl(rawUrl, plane, options)
     const host = normalizeUrlHostname(parsed.hostname)
     if (isIP(host) !== 0) {
       return { url: parsed, resolvedAddresses: [host] }
+    }
+    if (allowLoopback && host === "localhost") {
+      return { url: parsed, resolvedAddresses: ["127.0.0.1"] }
     }
 
     const records = yield* Effect.tryPromise({
@@ -883,7 +1087,7 @@ export const resolveAndValidateOutboundUrl = (
 
     const addresses: Array<string> = []
     for (const rec of records) {
-      const ipErr = validateIpAddressForPlane(rec.address, plane)
+      const ipErr = validateIpAddressForPlane(rec.address, plane, allowLoopback)
       if (ipErr) {
         return yield* Effect.fail(
           new SsrfBlockedUrlError({
@@ -898,6 +1102,58 @@ export const resolveAndValidateOutboundUrl = (
     return { url: parsed, resolvedAddresses: addresses }
   })
 
+/**
+ * Enforces `ConnectorBinding` origin pinning (`M3H-Q4` / `C-02`):
+ * Whenever `ctx.configuredEndpointUrl` is set from trusted `ConnectorBinding` configuration,
+ * any untrusted `candidateEndpointUrl` from LLM/tool input with a different origin (`scheme://host:port`)
+ * is rejected BEFORE any `SecretVault` credential lease occurs.
+ */
+export const resolvePinnedConnectorEndpointUrl = (
+  ctx: ToolExecutionContext,
+  candidateEndpointUrl: string | undefined,
+  toolName: string,
+): Effect.Effect<string | undefined, SsrfBlockedUrlError> =>
+  Effect.gen(function* () {
+    const pinnedRaw = ctx.configuredEndpointUrl?.trim()
+    const candidateRaw = candidateEndpointUrl?.trim()
+    if (!pinnedRaw) {
+      return candidateRaw && candidateRaw.length > 0 ? candidateRaw : undefined
+    }
+    let pinnedUrl: URL
+    try {
+      pinnedUrl = new URL(pinnedRaw)
+    } catch {
+      return yield* Effect.fail(
+        new SsrfBlockedUrlError({
+          url: pinnedRaw,
+          reason: `Malformed configuredEndpointUrl on ConnectorBinding for ${toolName}`,
+        }),
+      )
+    }
+    if (candidateRaw && candidateRaw.length > 0) {
+      let candidateUrl: URL
+      try {
+        candidateUrl = new URL(candidateRaw)
+      } catch {
+        return yield* Effect.fail(
+          new SsrfBlockedUrlError({
+            url: candidateRaw,
+            reason: `Invalid endpoint_url syntax for ${toolName}`,
+          }),
+        )
+      }
+      if (candidateUrl.origin !== pinnedUrl.origin) {
+        return yield* Effect.fail(
+          new SsrfBlockedUrlError({
+            url: candidateRaw,
+            reason: `Outbound endpoint origin override is forbidden for ${toolName}: expected ConnectorBinding origin "${pinnedUrl.origin}", got "${candidateUrl.origin}"`,
+          }),
+        )
+      }
+    }
+    return pinnedRaw.replace(/\/+$/, "")
+  })
+
 // =============================================================================
 // MCP Tool & Connector Execution Contracts
 // =============================================================================
@@ -908,6 +1164,8 @@ export interface ToolExecutionContext {
   readonly connectorBindingId: string
   readonly executionPlane: ExecutionPlane
   readonly secretRefUri: string
+  readonly configuredEndpointUrl?: string
+  readonly idempotencyKey?: string
   readonly actionCapabilityToken?: Redacted.Redacted<string>
   readonly expectedPreconditionRevision?: string
 }
@@ -960,17 +1218,21 @@ export interface ConnectorDefinition<Cfg, RawPayload = unknown> {
   readonly mcpTools: ReadonlyArray<McpToolDefinition<any, any, any, any>>
 }
 
-export const defineMcpTool = <In, Out, InE = In, OutE = Out>(
+export function defineMcpTool<In, Out, InE = In, OutE = Out>(
   tool: McpToolDefinition<In, Out, InE, OutE>,
-): McpToolDefinition<In, Out, InE, OutE> => tool
+): McpToolDefinition<In, Out, InE, OutE> {
+  return tool
+}
 
-export const defineConnector = <Cfg, RawPayload = unknown>(
+export function defineConnector<Cfg, RawPayload = unknown>(
   def: ConnectorDefinition<Cfg, RawPayload>,
-): ConnectorDefinition<Cfg, RawPayload> => def
+): ConnectorDefinition<Cfg, RawPayload> {
+  return def
+}
 
 /**
  * Executes an MCP tool inside an `Effect.scoped` boundary:
- *   1. Decodes input via `Schema.decodeUnknown(tool.inputSchema)`
+ *   1. Decodes input strictly via `Schema.decodeUnknown(tool.inputSchema)` (`onExcessProperty: "error"`)
  *   2. Safely evaluates `resolveTargetUris` and verifies every target matches `sid:<layer>:<id>`
  *   3. Cryptographically verifies and atomically consumes the single-use JTI capability token
  *      + RFC-8785 JCS input SHA-256 via `CapabilityVerifier` for all non-`read_only` tools
@@ -990,7 +1252,9 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
   SecretVault | CapabilityVerifier
 > =>
   Effect.gen(function* () {
-    const decoded = yield* Schema.decodeUnknown(tool.inputSchema)(rawInput).pipe(
+    const decoded = yield* Schema.decodeUnknown(tool.inputSchema)(rawInput, {
+      onExcessProperty: "error",
+    }).pipe(
       Effect.mapError(
         (parseErr) =>
           new ConnectorToolError({
@@ -1024,6 +1288,9 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
         }),
       )
     }
+
+    let verifierService: Context.Tag.Service<CapabilityVerifier> | undefined
+    let consumedJti: string | undefined
 
     if (tool.mutationClass !== "read_only") {
       if (!ctx.actionCapabilityToken || !Redacted.value(ctx.actionCapabilityToken).trim()) {
@@ -1059,15 +1326,18 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
           }),
       })
 
-      const verifier = yield* CapabilityVerifier
-      yield* verifier.verifyAndConsume({
+      verifierService = yield* CapabilityVerifier
+      const consumed = yield* verifierService.verifyAndConsume({
         tenantId: ctx.tenantId,
         ...(ctx.agentExecutionId ? { agentExecutionId: ctx.agentExecutionId } : {}),
+        connectorBindingId: ctx.connectorBindingId,
+        ...(ctx.idempotencyKey ? { idempotencyKey: ctx.idempotencyKey } : {}),
         mcpToolName: tool.name,
         mutationClass: tool.mutationClass,
         canonicalInputJson,
         capabilityToken: ctx.actionCapabilityToken,
       })
+      consumedJti = consumed.jti
     }
 
     const rawResult = yield* Effect.scoped(
@@ -1078,6 +1348,15 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
           "openmsp.execution_plane": ctx.executionPlane,
         },
       })(tool.execute(ctx, decoded)),
+    ).pipe(
+      Effect.tapError((err) =>
+        (err instanceof SsrfBlockedUrlError || err instanceof SecretResolutionError) &&
+        verifierService?.releaseConsumedJti &&
+        consumedJti &&
+        !ctx.idempotencyKey
+          ? verifierService.releaseConsumedJti(ctx.tenantId, consumedJti)
+          : Effect.void,
+      ),
     )
 
     return yield* Schema.validate(tool.outputSchema)(rawResult).pipe(
@@ -1109,3 +1388,10 @@ export const chunkGraphAssertions = <T>(
   }
   return chunks
 }
+
+export * from "./day1_gitops.js"
+export * from "./day1_observability.js"
+export * from "./ed25519_verifier.js"
+export * from "./http_pinned.js"
+export * from "./mcp_client_bridge.js"
+export * from "./vaults.js"

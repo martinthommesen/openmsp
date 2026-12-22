@@ -85,10 +85,30 @@ docker_build(
         'tsconfig.base.json',
         'packages',
         'workers/worker-ts',
+        'workers/edge-worker/package.json',
         'apps/web/package.json',
     ],
     live_update=[
         sync('./workers/worker-ts/dist', '/app/dist'),
+    ],
+)
+
+docker_build(
+    'localhost:5111/openmsp-edge-worker',
+    context='.',
+    dockerfile='./deploy/docker/Dockerfile.edge-worker',
+    only=[
+        'package.json',
+        'pnpm-lock.yaml',
+        'pnpm-workspace.yaml',
+        'tsconfig.base.json',
+        'packages',
+        'workers/worker-ts/package.json',
+        'workers/edge-worker',
+        'apps/web/package.json',
+    ],
+    live_update=[
+        sync('./workers/edge-worker/dist', '/app/dist'),
     ],
 )
 
@@ -104,6 +124,7 @@ docker_build(
         'deploy/docker/nginx-web.conf',
         'packages',
         'workers/worker-ts/package.json',
+        'workers/edge-worker/package.json',
         'apps/web',
     ],
     live_update=[

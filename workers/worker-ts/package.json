@@ -1,7 +1,10 @@
 {
   "name": "@openmsp/worker-ts",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -11,7 +14,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ./scripts/bundle-workflows.mjs",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "start": "node ./dist/index.js",
     "test": "vitest run"
@@ -19,12 +22,22 @@
   "dependencies": {
     "@bufbuild/protobuf": "^2.2.3",
     "@connectrpc/connect": "^2.0.2",
-    "@effect/ai": "^0.37.0",
-    "@effect/opentelemetry": "^0.48.0",
+    "@effect/ai": "^0.37.1",
+    "@effect/ai-openai": "^0.41.1",
+    "@effect/experimental": "^0.61.3",
+    "@effect/opentelemetry": "^0.64.2",
+    "@effect/platform": "^0.97.4",
+    "@effect/platform-node": "^0.108.4",
     "@openmsp/blueprint-sdk": "workspace:*",
     "@openmsp/connector-sdk": "workspace:*",
     "@openmsp/rpc-contracts": "workspace:*",
     "@opentelemetry/api": "^1.9.0",
-    "effect": "^3.22.0"
+    "@temporalio/activity": "1.28.0",
+    "@temporalio/client": "1.28.0",
+    "@temporalio/common": "1.28.0",
+    "@temporalio/proto": "1.28.0",
+    "@temporalio/worker": "1.28.0",
+    "@temporalio/workflow": "1.28.0",
+    "effect": "^3.22.6"
   }
 }

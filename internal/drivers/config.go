@@ -63,11 +63,12 @@ type Config struct {
 	SpiceDBInsecure      bool
 	SpiceDBTLSCACertFile string
 
-	// OpenBao Transit KMS & Audit HMAC
-	OpenBaoAddr         string
-	OpenBaoToken        string
-	OpenBaoNamespace    string
-	OpenBaoTransitMount string
+	// OpenBao Transit KMS, Audit HMAC & KV v2 Connector/Webhook Secrets
+	OpenBaoAddr          string
+	OpenBaoToken         string
+	OpenBaoNamespace     string
+	OpenBaoTransitMount  string
+	OpenBaoKVSecretMount string
 
 	// Shared Application-Layer Internal PKI CA Bundle (`OPENMSP_INTERNAL_TLS_CA_FILE`)
 	InternalTLSCACertFile string
@@ -77,6 +78,13 @@ type Config struct {
 	Neo4jUsername          string
 	Neo4jPassword          string
 	Neo4jMaxReplicationLag time.Duration
+
+	// Temporal Workflow Orchestration & Out-of-Process 1024d `BAAI/bge-m3` Embeddings (`M3`)
+	TemporalAddr      string
+	TemporalNamespace string
+	EmbeddingEndpoint string
+	EmbeddingModel    string
+	EmbeddingAPIKey   string
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -306,11 +314,17 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		OpenBaoToken:           baoToken,
 		OpenBaoNamespace:       strings.TrimSpace(getenv("OPENMSP_OPENBAO_NAMESPACE")),
 		OpenBaoTransitMount:    baoMount,
+		OpenBaoKVSecretMount:   firstNonEmpty(getenv("OPENMSP_OPENBAO_KV_MOUNT"), "secret"),
 		InternalTLSCACertFile:  internalCA,
 		Neo4jBoltURIs:          neo4jURIs,
 		Neo4jUsername:          firstNonEmpty(getenv("OPENMSP_NEO4J_USER"), "neo4j"),
 		Neo4jPassword:          getenv("OPENMSP_NEO4J_PASSWORD"),
 		Neo4jMaxReplicationLag: maxLag,
+		TemporalAddr:           firstNonEmpty(getenv("OPENMSP_TEMPORAL_ADDR"), getenv("TEMPORAL_ADDRESS")),
+		TemporalNamespace:      firstNonEmpty(getenv("OPENMSP_TEMPORAL_NAMESPACE"), getenv("TEMPORAL_NAMESPACE"), "default"),
+		EmbeddingEndpoint:      strings.TrimSpace(getenv("OPENMSP_EMBEDDING_ENDPOINT")),
+		EmbeddingModel:         firstNonEmpty(getenv("OPENMSP_EMBEDDING_MODEL"), "BAAI/bge-m3"),
+		EmbeddingAPIKey:        strings.TrimSpace(getenv("OPENMSP_EMBEDDING_API_KEY")),
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err

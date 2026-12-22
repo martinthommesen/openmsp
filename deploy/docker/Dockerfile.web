@@ -9,6 +9,7 @@ COPY packages/blueprint-sdk/package.json ./packages/blueprint-sdk/package.json
 COPY packages/connector-sdk/package.json ./packages/connector-sdk/package.json
 COPY packages/ui/package.json ./packages/ui/package.json
 COPY workers/worker-ts/package.json ./workers/worker-ts/package.json
+COPY workers/edge-worker/package.json ./workers/edge-worker/package.json
 COPY apps/web/package.json ./apps/web/package.json
 RUN pnpm install --frozen-lockfile
 COPY packages/rpc-contracts/ ./packages/rpc-contracts/

@@ -14,7 +14,7 @@ spec:
   name: OpenMSPAutonomousServiceOperations
   version: {{ .Chart.AppVersion | quote }}
   functionalBlock: Production
-  publicationDate: "2026-12-21T00:00:00Z"
+  publicationDate: "2026-12-22T00:00:00Z"
   status: deployment
   maintainers:
     - name: OpenMSP Maintainers
@@ -44,6 +44,66 @@ spec:
         port: 8080
       {{- end }}
     dependentAPIs: []
+  eventNotification:
+    publishedEvents:
+      - name: trouble-ticket-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/troubleTicket/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - TroubleTicketCreateEvent
+          - TroubleTicketStatusChangeEvent
+      - name: alarm-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/alarmManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - AlarmCreateEvent
+          - AlarmStateChangeEvent
+          - AlarmAckStateChangeEvent
+      - name: service-order-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/serviceOrdering/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - ServiceOrderCreateEvent
+          - ServiceOrderStateChangeEvent
+      - name: change-management-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/changeManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - ChangeRequestCreateEvent
+          - ChangeRequestStatusChangeEvent
+      - name: service-problem-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/serviceProblemManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - ServiceProblemCreateEvent
+          - ServiceProblemStatusChangeEvent
+      - name: service-inventory-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/serviceInventory/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - ServiceCreateEvent
+          - ServiceAttributeValueChangeEvent
+    subscribedEvents:
+      - name: observability-and-gitops-events
+        implementation: openmsp-signal-ingestor
+        apiType: cloudevents
+        port: 8080
+        callback: {{ printf "/%s/ingest/v1/cloudevents" $comp }}
+        resources:
+          - AlarmCreateEvent
+          - ResourceAttributeValueChangeEvent
   managementFunction:
     exposedAPIs:
       - name: metrics

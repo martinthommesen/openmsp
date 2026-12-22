@@ -28,8 +28,12 @@ func envOrDefault(key, fallback string) string {
 
 func main() {
 	httpAddr := flag.String("http-addr", envOrDefault("OPENMSP_HTTP_ADDR", ":8080"), "Control Plane ConnectRPC + TMF v5 HTTP/2 listen address")
+	internalWorkerAddr := flag.String("internal-worker-addr", envOrDefault("OPENMSP_INTERNAL_WORKER_ADDR", ":8443"), "Dedicated east-west SPIFFE mTLS 1.3 InternalWorkerServer HTTP/2 listen address")
 	edgeAddr := flag.String("edge-addr", envOrDefault("OPENMSP_EDGE_ADDR", ":8444"), "Isolated SPIFFE-mTLS 1.3 EdgeGateway HTTP/2 listen address")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("OPENMSP_METRICS_ADDR", ":9090"), "Dedicated internal Prometheus /metrics listen address")
+	internalCertFile := flag.String("internal-tls-cert", os.Getenv("OPENMSP_INTERNAL_TLS_CERT_FILE"), "Path to internal :8443 X.509 server certificate PEM")
+	internalKeyFile := flag.String("internal-tls-key", os.Getenv("OPENMSP_INTERNAL_TLS_KEY_FILE"), "Path to internal :8443 X.509 server private key PEM")
+	internalCAFile := flag.String("internal-tls-ca", os.Getenv("OPENMSP_INTERNAL_TLS_CA_FILE"), "Path to internal :8443 SPIFFE CA bundle PEM")
 	edgeCertFile := flag.String("edge-tls-cert", os.Getenv("OPENMSP_EDGE_TLS_CERT_FILE"), "Path to EdgeGateway X.509 server certificate PEM")
 	edgeKeyFile := flag.String("edge-tls-key", os.Getenv("OPENMSP_EDGE_TLS_KEY_FILE"), "Path to EdgeGateway X.509 server private key PEM")
 	edgeCAFile := flag.String("edge-spiffe-ca", os.Getenv("OPENMSP_EDGE_SPIFFE_CA_FILE"), "Path to EdgeGateway SPIFFE trust bundle CA PEM")
@@ -46,6 +50,17 @@ func main() {
 	}
 	stopBackgroundLoops := state.StartBackgroundLoops(ctx, logger)
 
+	var internalTLSConfig *tls.Config
+	if (*internalCertFile != "" && *internalKeyFile != "" && *internalCAFile != "") || state.Config.Profile == "production-ha" {
+		internalTLSConfig, err = crypto.LoadSpiffeServerTLSFromFiles(*internalCertFile, *internalKeyFile, *internalCAFile)
+		if err != nil {
+			logger.Error("failed to configure SPIFFE mTLS 1.3 on :8443 InternalWorkerServer", "profile", state.Config.Profile, "error", err)
+			os.Exit(1)
+		}
+	} else if state.SpiffeDev != nil {
+		internalTLSConfig = state.SpiffeDev.ServerTLS
+	}
+
 	var edgeTLSConfig *tls.Config
 	if *edgeCertFile != "" || *edgeKeyFile != "" || *edgeCAFile != "" || state.Config.Profile == "production-ha" {
 		edgeTLSConfig, err = crypto.LoadSpiffeServerTLSFromFiles(*edgeCertFile, *edgeKeyFile, *edgeCAFile)
@@ -60,6 +75,7 @@ func main() {
 
 	cpServer := server.NewControlPlaneServer(state)
 	cpHandler := h2c.NewHandler(cpServer.Handler(), &http2.Server{})
+	internalWorkerHandler := server.NewInternalWorkerServer(state, cpServer).Handler()
 	edgeHandler := server.NewEdgeGatewayServer(state).Handler()
 
 	cpSrv := &http.Server{
@@ -69,6 +85,16 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 16,
 	}
+	internalWorkerSrv := &http.Server{
+		Addr:              *internalWorkerAddr,
+		Handler:           internalWorkerHandler,
+		TLSConfig:         internalTLSConfig,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
+	_ = http2.ConfigureServer(internalWorkerSrv, &http2.Server{})
+
 	edgeSrv := &http.Server{
 		Addr:              *edgeAddr,
 		Handler:           edgeHandler,
@@ -89,13 +115,27 @@ func main() {
 		MaxHeaderBytes:    1 << 15,
 	}
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 	go func() {
 		logger.Info("openmsp-control-plane listening", "addr", *httpAddr, "profile", state.Config.Profile, "protocols", "ConnectRPC+gRPC+TMF_v5")
 		if serveErr := cpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}
 	}()
+	if *internalWorkerAddr != "" && *internalWorkerAddr != "disabled" && internalTLSConfig != nil {
+		go func() {
+			rawLn, listenErr := net.Listen("tcp", *internalWorkerAddr)
+			if listenErr != nil {
+				errCh <- listenErr
+				return
+			}
+			tlsLn := tls.NewListener(rawLn, internalTLSConfig)
+			logger.Info("openmsp-internal-worker listening", "addr", *internalWorkerAddr, "plane", "SPIFFE-X509-mTLS-1.3")
+			if serveErr := internalWorkerSrv.Serve(tlsLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				errCh <- serveErr
+			}
+		}()
+	}
 	go func() {
 		rawLn, listenErr := net.Listen("tcp", *edgeAddr)
 		if listenErr != nil {
@@ -125,6 +165,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = cpSrv.Shutdown(shutdownCtx)
+	_ = internalWorkerSrv.Shutdown(shutdownCtx)
 	_ = edgeSrv.Shutdown(shutdownCtx)
 	_ = metricsSrv.Shutdown(shutdownCtx)
 	stopBackgroundLoops()

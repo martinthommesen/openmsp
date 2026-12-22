@@ -2,6 +2,7 @@ import type { MessageInitShape } from "@bufbuild/protobuf"
 import {
   CapabilityVerifier,
   ConnectorToolError,
+  DAY1_CONNECTOR_REGISTRY,
   type ExecutionPlane,
   executeGatedMcpTool,
   makeRpcCapabilityVerifierLayer,
@@ -35,6 +36,7 @@ import {
   grafanaInspectSloBurnTool,
   prometheusQueryRangeTool,
 } from "../connectors/observability.js"
+import { extractEndpointFromBindingConfig } from "../temporal/activities.js"
 
 const DEFAULT_DAY1_MCP_TOOLS: ReadonlyMap<
   string,
@@ -65,10 +67,16 @@ export class TriageReasoningModel extends Context.Tag("@openmsp/TriageReasoningM
   {
     readonly modelId: string
     readonly synthesizeRemediation: (ctx: {
+      readonly tenantId?: string
       readonly alarmProblem: string
       readonly affectedResourceUri: string
       readonly impactedServices: ReadonlyArray<ImpactedCustomerService>
       readonly recentChanges: ReadonlyArray<CorrelatedChangeEvent>
+      readonly ragSnippets?: ReadonlyArray<{
+        readonly id: string
+        readonly title: string
+        readonly summaryMarkdown: string
+      }>
     }) => Effect.Effect<TriageHypothesis>
   }
 >() {}
@@ -132,7 +140,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
  *   1. Ingests normalized TMF642 alarm & correlates/opens WorkItem
  *   2. Queries SID Blast Radius & Recent GitOps ChangeEvents
  *   3. Synthesizes root-cause hypothesis via `TriageReasoningModel`
- *   4. Gates candidate MCP tool through `IntelligenceService.EvaluateAgentAction` (OPA Rego v1)
+ *   4. Enforces `ConnectorBinding` origin locking (`C-02`), `target_sid_uri` binding (`H-10`),
+ *      and `read_only` tool rejection (`C-05`) before `IntelligenceService.EvaluateAgentAction`
  *   5. Resolves the proposed MCP tool dynamically from the Day-1 connector registry,
  *      respects `ConnectorBinding.executionPlane` (`CONTROL_PLANE` vs `EDGE_MTLS`),
  *      consumes the single-use JTI capability token via `CapabilityVerifier`, and verifies
@@ -174,6 +183,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
     const deterministicRunId =
       params.workflowRunId ??
       `run-${params.alarmRequest.idempotencyKey || workItemId || "default"}`
+    const canonicalWorkflowId = `wf-triage-${tenantId}-${workItemId}`
 
     // Step 2: Register AgentExecution (default taintedUntrustedInput = true for inbound webhooks)
     const createdExec = yield* callRpc(
@@ -181,9 +191,10 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
       (signal) =>
         rpc.intelligence.createAgentExecution(
           {
+            idempotencyKey: `exec-${canonicalWorkflowId}-${deterministicRunId}`,
             tenantId,
             workItemId,
-            temporalWorkflowId: `wf-triage-${workItemId}`,
+            temporalWorkflowId: canonicalWorkflowId,
             temporalRunId: deterministicRunId,
             taintedUntrustedInput: params.taintedUntrustedInput ?? true,
             llmProviderModel: model.modelId,
@@ -260,11 +271,34 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
       )
 
       const hypothesis = yield* model.synthesizeRemediation({
+        tenantId,
         alarmProblem: params.alarmRequest.specificProblem ?? "Service degradation",
         affectedResourceUri: resourceUri,
         impactedServices: blastRadius.authorizedImpactedServices,
         recentChanges: recentChanges.changes,
       })
+
+      const binding = Option.isSome(bindingOpt) ? bindingOpt.value.binding : undefined
+      const configuredEndpoint = extractEndpointFromBindingConfig(
+        binding?.configPayloadJson,
+      )
+      const { endpoint_url: _strippedEndpoint, ...sanitizedModelInput } =
+        hypothesis.proposedToolInput
+      const proposedTargetUri =
+        typeof sanitizedModelInput["target_sid_uri"] === "string"
+          ? sanitizedModelInput["target_sid_uri"].trim()
+          : ""
+      const expectedResourceUri = resourceUri.trim()
+
+      const enrichedToolInput: Record<string, unknown> = {
+        ...sanitizedModelInput,
+        ...(expectedResourceUri !== "" &&
+        sanitizedModelInput["target_sid_uri"] === undefined
+          ? { target_sid_uri: expectedResourceUri }
+          : {}),
+        ...(configuredEndpoint ? { endpoint_url: configuredEndpoint } : {}),
+      }
+      const proposedToolName = hypothesis.proposedMcpTool.trim()
 
       latestStep = 2n
       yield* callRpc("IntelligenceService.AppendAgentTraceFrames", (signal) =>
@@ -281,7 +315,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
                   impactedCfsCount: blastRadius.authorizedImpactedServices.length,
                   correlatedChanges: recentChanges.changes.length,
                   confidence: hypothesis.confidence,
-                  proposedMcpTool: hypothesis.proposedMcpTool,
+                  proposedMcpTool: proposedToolName,
                 }),
               },
             ],
@@ -290,15 +324,82 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
         ),
       )
 
+      if (!proposedToolName) {
+        return {
+          status: "OBSERVE_ONLY_OR_DENIED",
+          workItemId,
+          agentExecutionId: execId,
+          denyReasons: ["observe_only_no_mutation_proposed"],
+        } as const
+      }
+
+      if (
+        proposedTargetUri !== "" &&
+        expectedResourceUri !== "" &&
+        proposedTargetUri !== expectedResourceUri
+      ) {
+        return {
+          status: "OBSERVE_ONLY_OR_DENIED",
+          workItemId,
+          agentExecutionId: execId,
+          denyReasons: ["target_sid_uri_mismatch_with_affected_resource"],
+        } as const
+      }
+
+      const candidateTool = registry.get(proposedToolName)
+      if (!candidateTool) {
+        return {
+          status: "OBSERVE_ONLY_OR_DENIED",
+          workItemId,
+          agentExecutionId: execId,
+          denyReasons: [`unregistered_mcp_tool:${proposedToolName}`],
+        } as const
+      }
+      if (candidateTool.mutationClass === "read_only") {
+        return {
+          status: "OBSERVE_ONLY_OR_DENIED",
+          workItemId,
+          agentExecutionId: execId,
+          denyReasons: [`read_only_tool_not_valid_remediation:${proposedToolName}`],
+        } as const
+      }
+      if (binding && !binding.enabled) {
+        return {
+          status: "OBSERVE_ONLY_OR_DENIED",
+          workItemId,
+          agentExecutionId: execId,
+          denyReasons: ["connector_binding_disabled"],
+        } as const
+      }
+      if (binding?.connectorType) {
+        const ownerConnector = DAY1_CONNECTOR_REGISTRY.find(
+          (c) => c.id === binding.connectorType,
+        )
+        if (
+          ownerConnector &&
+          !ownerConnector.mcpTools.some((t) => t.name === proposedToolName)
+        ) {
+          return {
+            status: "OBSERVE_ONLY_OR_DENIED",
+            workItemId,
+            agentExecutionId: execId,
+            denyReasons: [
+              `tool_connector_type_mismatch:${proposedToolName}!=${binding.connectorType}`,
+            ],
+          } as const
+        }
+      }
+
       // Step 4: Server-side OPA Rego v1 Autonomy Gate
       const decision = yield* callRpc("IntelligenceService.EvaluateAgentAction", (signal) =>
         rpc.intelligence.evaluateAgentAction(
           {
+            idempotencyKey: `eval-${canonicalWorkflowId}-${deterministicRunId}`,
             tenantId,
             agentExecutionId: execId,
             workItemId,
-            mcpToolName: hypothesis.proposedMcpTool,
-            proposedToolInputJson: JSON.stringify(hypothesis.proposedToolInput),
+            mcpToolName: proposedToolName,
+            proposedToolInputJson: JSON.stringify(enrichedToolInput),
             modelReportedConfidence: hypothesis.confidence,
           },
           { signal },
@@ -307,19 +408,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
 
       switch (decision.outcome) {
         case PolicyOutcome.ALLOW_AUTO: {
-          const resolvedTool = registry.get(hypothesis.proposedMcpTool)
-          if (!resolvedTool) {
-            return yield* Effect.fail(
-              new ConnectorToolError({
-                connectorId: params.connectorBindingId,
-                toolName: hypothesis.proposedMcpTool,
-                message: `Unregistered MCP tool "${hypothesis.proposedMcpTool}" rejected at execution boundary`,
-                retryable: false,
-              }),
-            )
-          }
-
-          const binding = Option.isSome(bindingOpt) ? bindingOpt.value.binding : undefined
+          const resolvedTool = candidateTool
           const executionPlane: ExecutionPlane =
             binding?.executionPlane === "EDGE_MTLS" ? "EDGE_MTLS" : "CONTROL_PLANE"
           const effectiveSecretRef = binding?.secretRefUri || params.secretRefUri
@@ -372,9 +461,13 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
               connectorBindingId: params.connectorBindingId,
               executionPlane,
               secretRefUri: effectiveSecretRef,
+              ...(configuredEndpoint
+                ? { configuredEndpointUrl: configuredEndpoint }
+                : {}),
+              idempotencyKey: `act-mcp-${execId}`,
               actionCapabilityToken: Redacted.make(decision.actionCapabilityToken),
             },
-            hypothesis.proposedToolInput,
+            enrichedToolInput,
           ).pipe(Effect.provide(verifierLayer))
 
           const outputObj = isRecord(rawOutput) ? rawOutput : {}

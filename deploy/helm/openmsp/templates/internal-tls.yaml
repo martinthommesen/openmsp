@@ -1,11 +1,13 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
-{{- if and $isProd .Values.internalTls.certManager.enabled (not .Values.secrets.internalTlsSecretName) }}
+{{- if and $isProd .Values.internalTls.certManager.enabled }}
 {{- $ns := .Release.Namespace -}}
+{{- if or (not .Values.secrets.internalTlsSecretName) (not .Values.secrets.workerSpiffeSecretName) }}
 # =============================================================================
-# Namespace-Scoped Internal East-West PKI (`Hardening-Q5`)
-# Provisions a dedicated root CA + leaf X.509 bundle (`ca.crt`, `tls.crt`, `tls.key`)
-# for OpenBao (`:8200/:8201`), SpiceDB (`:50051`), NATS (`:4222/:6222`), and Neo4j (`:7687`).
+# Namespace-Scoped Internal East-West PKI (`Hardening-Q5` + `M3H-Q1`)
+# Provisions a dedicated root CA, server TLS bundle (`openmsp-control-plane :8443`,
+# OpenBao, SpiceDB, NATS, Neo4j), and single-URI SAN SPIFFE worker client SVID
+# (`spiffe://<domain>/ns/<ns>/sa/openmsp-worker-ts`).
 # =============================================================================
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -42,6 +44,8 @@ metadata:
 spec:
   ca:
     secretName: openmsp-internal-root-ca-secret
+{{- end }}
+{{- if not .Values.secrets.internalTlsSecretName }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -62,6 +66,9 @@ spec:
     - key encipherment
   dnsNames:
     - localhost
+    - openmsp-control-plane
+    - {{ printf "openmsp-control-plane.%s.svc" $ns | quote }}
+    - {{ printf "openmsp-control-plane.%s.svc.cluster.local" $ns | quote }}
     - openmsp-openbao
     - {{ printf "openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "*.openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
@@ -78,4 +85,29 @@ spec:
     name: openmsp-internal-ca-issuer
     kind: Issuer
     group: cert-manager.io
+{{- end }}
+{{- if not .Values.secrets.workerSpiffeSecretName }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openmsp-worker-spiffe-tls
+  namespace: {{ $ns }}
+spec:
+  secretName: {{ include "openmsp.workerSpiffeSecretName" . | quote }}
+  duration: {{ .Values.internalTls.certManager.duration | quote }}
+  renewBefore: {{ .Values.internalTls.certManager.renewBefore | quote }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - client auth
+    - digital signature
+  uris:
+    - {{ printf "spiffe://%s/ns/%s/sa/openmsp-worker-ts" .Values.global.domain $ns | quote }}
+  issuerRef:
+    name: openmsp-internal-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}
 {{- end }}
