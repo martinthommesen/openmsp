@@ -1,12 +1,12 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
-{{- if and $isProd .Values.internalTls.certManager.enabled }}
 {{- $ns := .Release.Namespace -}}
+{{- if and $isProd .Values.internalTls.certManager.enabled }}
 {{- if or (not .Values.secrets.internalTlsSecretName) (not .Values.secrets.workerSpiffeSecretName) }}
 # =============================================================================
 # Namespace-Scoped Internal East-West PKI (`Hardening-Q5` + `M3H-Q1`)
 # Provisions a dedicated root CA, server TLS bundle (`openmsp-control-plane :8443`,
-# OpenBao, SpiceDB, NATS, Neo4j), and single-URI SAN SPIFFE worker client SVID
+# OpenBao, SpiceDB, NATS, Neo4j, CNPG), and single-URI SAN SPIFFE worker client SVID
 # (`spiffe://<domain>/ns/<ns>/sa/openmsp-worker-ts`).
 # =============================================================================
 apiVersion: cert-manager.io/v1
@@ -84,6 +84,14 @@ spec:
     - openmsp-seaweedfs
     - {{ printf "openmsp-seaweedfs.%s.svc" $ns | quote }}
     - {{ printf "openmsp-seaweedfs.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-pg-core-rw
+    - {{ printf "openmsp-pg-core-rw.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-pg-core-pooler
+    - {{ printf "openmsp-pg-core-pooler.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-pg-platform-rw
+    - {{ printf "openmsp-pg-platform-rw.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-pg-platform-pooler
+    - {{ printf "openmsp-pg-platform-pooler.%s.svc.cluster.local" $ns | quote }}
   issuerRef:
     name: openmsp-internal-ca-issuer
     kind: Issuer
@@ -112,5 +120,60 @@ spec:
     name: openmsp-internal-ca-issuer
     kind: Issuer
     group: cert-manager.io
+{{- end }}
+{{- else if not $isProd }}
+{{- $srvSecretName := include "openmsp.internalTlsSecretName" . -}}
+{{- $wrkSecretName := include "openmsp.workerSpiffeSecretName" . -}}
+{{- $needSrv := not .Values.secrets.internalTlsSecretName -}}
+{{- $needWrk := not .Values.secrets.workerSpiffeSecretName -}}
+{{- if or $needSrv $needWrk }}
+{{- $existingSrv := lookup "v1" "Secret" $ns $srvSecretName -}}
+{{- $existingWrk := lookup "v1" "Secret" $ns $wrkSecretName -}}
+{{- $ca := genCA "openmsp-k3d-internal-ca" 365 -}}
+{{- $dns := list "localhost" "openmsp-control-plane" (printf "openmsp-control-plane.%s.svc" $ns) (printf "openmsp-control-plane.%s.svc.cluster.local" $ns) -}}
+{{- $srvCert := genSignedCert "openmsp-control-plane" (list "127.0.0.1") $dns 365 $ca -}}
+{{- $spiffeId := printf "spiffe://%s/ns/%s/sa/openmsp-worker-ts" .Values.global.domain $ns -}}
+{{- $wrkCert := genSignedCert $spiffeId nil nil 365 $ca -}}
+{{- $caCrtB64 := $ca.Cert | b64enc -}}
+{{- $srvCrtB64 := $srvCert.Cert | b64enc -}}
+{{- $srvKeyB64 := $srvCert.Key | b64enc -}}
+{{- $wrkCaB64 := $caCrtB64 -}}
+{{- $wrkCrtB64 := $wrkCert.Cert | b64enc -}}
+{{- $wrkKeyB64 := $wrkCert.Key | b64enc -}}
+{{- if and (not (empty $existingSrv)) (not (empty $existingWrk)) (hasKey $existingSrv "data") (hasKey $existingWrk "data") -}}
+{{- $caCrtB64 = index $existingSrv.data "ca.crt" | default $caCrtB64 -}}
+{{- $srvCrtB64 = index $existingSrv.data "tls.crt" | default $srvCrtB64 -}}
+{{- $srvKeyB64 = index $existingSrv.data "tls.key" | default $srvKeyB64 -}}
+{{- $wrkCaB64 = index $existingWrk.data "ca.crt" | default $caCrtB64 -}}
+{{- $wrkCrtB64 = index $existingWrk.data "tls.crt" | default $wrkCrtB64 -}}
+{{- $wrkKeyB64 = index $existingWrk.data "tls.key" | default $wrkKeyB64 -}}
+{{- end -}}
+{{- if $needSrv }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $srvSecretName }}
+  namespace: {{ $ns }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caCrtB64 | quote }}
+  tls.crt: {{ $srvCrtB64 | quote }}
+  tls.key: {{ $srvKeyB64 | quote }}
+{{- end }}
+{{- if and $needSrv $needWrk }}
+---
+{{- end }}
+{{- if $needWrk }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $wrkSecretName }}
+  namespace: {{ $ns }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $wrkCaB64 | quote }}
+  tls.crt: {{ $wrkCrtB64 | quote }}
+  tls.key: {{ $wrkKeyB64 | quote }}
+{{- end }}
 {{- end }}
 {{- end }}

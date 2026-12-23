@@ -8,6 +8,11 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- if not (or (eq .Values.global.iam.mode "bundled-zitadel") (eq .Values.global.iam.mode "external-oda-canvas")) -}}
 {{- fail (printf "Invalid global.iam.mode %q: must be \"bundled-zitadel\" or \"external-oda-canvas\"" .Values.global.iam.mode) -}}
 {{- end -}}
+{{- if eq .Values.global.iam.mode "external-oda-canvas" -}}
+{{- if or (not .Values.global.iam.externalIssuerUrl) (not .Values.global.iam.jwksUrl) -}}
+{{- fail "global.iam.mode=external-oda-canvas requires both global.iam.externalIssuerUrl and global.iam.jwksUrl" -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.edgeWorker.enabled -}}
 {{- if not .Values.edgeWorker.spiffeSecretName -}}
 {{- fail "edgeWorker.enabled=true requires edgeWorker.spiffeSecretName (customer-zone client SPIFFE SVID Secret; refusing to fall back to Control-Plane server TLS key)" -}}
@@ -15,10 +20,23 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- if and .Values.secrets.edgeMtlsSecretName (eq .Values.edgeWorker.spiffeSecretName .Values.secrets.edgeMtlsSecretName) -}}
 {{- fail "edgeWorker.spiffeSecretName MUST NOT equal secrets.edgeMtlsSecretName (never mount Control-Plane server TLS private key into edge-worker)" -}}
 {{- end -}}
+{{- if .Values.edgeWorker.inClusterKubernetesAccess.enabled -}}
+{{- if not .Values.edgeWorker.inClusterKubernetesAccess.targetNamespaces -}}
+{{- fail "edgeWorker.inClusterKubernetesAccess.enabled=true requires at least one workload namespace in edgeWorker.inClusterKubernetesAccess.targetNamespaces" -}}
+{{- end -}}
+{{- range $tns := .Values.edgeWorker.inClusterKubernetesAccess.targetNamespaces -}}
+{{- if or (eq $tns "kube-system") (eq $tns "kube-public") (eq $tns "kube-node-lease") (eq $tns $.Release.Namespace) -}}
+{{- fail (printf "edgeWorker.inClusterKubernetesAccess.targetNamespaces cannot grant remediation RBAC in protected namespace %q" $tns) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if eq .Values.global.profile "production-ha" -}}
 {{- if not .Values.secrets.existingSecretName -}}
 {{- fail "production-ha profile requires secrets.existingSecretName to be set (refusing to render k3d-dev default credentials)" -}}
+{{- end -}}
+{{- if and (eq .Values.global.iam.mode "external-oda-canvas") (or (not (hasPrefix "https://" (lower .Values.global.iam.externalIssuerUrl))) (not (hasPrefix "https://" (lower .Values.global.iam.jwksUrl)))) -}}
+{{- fail "production-ha profile with global.iam.mode=external-oda-canvas requires https:// externalIssuerUrl and jwksUrl" -}}
 {{- end -}}
 {{- if and .Values.controlPlane.edgeGateway.enabled (not .Values.secrets.edgeMtlsSecretName) -}}
 {{- fail "production-ha profile with controlPlane.edgeGateway.enabled=true requires secrets.edgeMtlsSecretName (SPIRE / cert-manager SPIFFE TLS Secret)" -}}
@@ -30,6 +48,9 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- fail "production-ha profile with internalTls.certManager.enabled=false requires secrets.workerSpiffeSecretName (URI SAN spiffe://<domain>/ns/<ns>/sa/openmsp-worker-ts)" -}}
 {{- end -}}
 {{- if .Values.bootstrapJob.enabled -}}
+{{- if not .Values.postgresql.cloudNativePg.enableCoreSuperuserAccess -}}
+{{- fail "production-ha profile with bootstrapJob.enabled=true requires postgresql.cloudNativePg.enableCoreSuperuserAccess=true for initial NOBYPASSRLS DDL bootstrap" -}}
+{{- end -}}
 {{- if or (not .Values.bootstrapJob.initialProvider.slug) (not .Values.bootstrapJob.initialProvider.name) (not .Values.bootstrapJob.initialProvider.adminSubjectId) -}}
 {{- fail "production-ha profile with bootstrapJob.enabled=true requires bootstrapJob.initialProvider.{slug,name,adminSubjectId}" -}}
 {{- end -}}

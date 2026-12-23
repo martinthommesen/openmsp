@@ -3,6 +3,7 @@ import {
   CapabilityVerifier,
   ConnectorToolError,
   DAY1_CONNECTOR_REGISTRY,
+  DAY1_MCP_TOOLS_BY_NAME,
   type ExecutionPlane,
   executeGatedMcpTool,
   makeRpcCapabilityVerifierLayer,
@@ -42,6 +43,7 @@ const DEFAULT_DAY1_MCP_TOOLS: ReadonlyMap<
   string,
   McpToolDefinition<any, any, any, any>
 > = new Map<string, McpToolDefinition<any, any, any, any>>([
+  ...DAY1_MCP_TOOLS_BY_NAME.entries(),
   [prometheusQueryRangeTool.name, prometheusQueryRangeTool],
   [grafanaInspectSloBurnTool.name, grafanaInspectSloBurnTool],
   [argoCdInspectDiffTool.name, argoCdInspectDiffTool],

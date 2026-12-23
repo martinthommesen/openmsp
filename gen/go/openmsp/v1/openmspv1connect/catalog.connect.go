@@ -105,6 +105,15 @@ const (
 	// CatalogServiceRouteConversationalIntentProcedure is the fully-qualified name of the
 	// CatalogService's RouteConversationalIntent RPC.
 	CatalogServiceRouteConversationalIntentProcedure = "/openmsp.v1.CatalogService/RouteConversationalIntent"
+	// CatalogServiceGenerateTenantUsageStatementProcedure is the fully-qualified name of the
+	// CatalogService's GenerateTenantUsageStatement RPC.
+	CatalogServiceGenerateTenantUsageStatementProcedure = "/openmsp.v1.CatalogService/GenerateTenantUsageStatement"
+	// CatalogServiceListTenantUsageStatementsProcedure is the fully-qualified name of the
+	// CatalogService's ListTenantUsageStatements RPC.
+	CatalogServiceListTenantUsageStatementsProcedure = "/openmsp.v1.CatalogService/ListTenantUsageStatements"
+	// CatalogServiceVerifyUsageStatementSignatureProcedure is the fully-qualified name of the
+	// CatalogService's VerifyUsageStatementSignature RPC.
+	CatalogServiceVerifyUsageStatementSignatureProcedure = "/openmsp.v1.CatalogService/VerifyUsageStatementSignature"
 )
 
 // CatalogServiceClient is a client for the openmsp.v1.CatalogService service.
@@ -133,6 +142,9 @@ type CatalogServiceClient interface {
 	DeleteKnowledgeEntry(context.Context, *connect.Request[v1.DeleteKnowledgeEntryRequest]) (*connect.Response[v1.DeleteKnowledgeEntryResponse], error)
 	SearchKnowledgeEntries(context.Context, *connect.Request[v1.SearchKnowledgeEntriesRequest]) (*connect.Response[v1.SearchKnowledgeEntriesResponse], error)
 	RouteConversationalIntent(context.Context, *connect.Request[v1.RouteConversationalIntentRequest]) (*connect.Response[v1.RouteConversationalIntentResponse], error)
+	GenerateTenantUsageStatement(context.Context, *connect.Request[v1.GenerateTenantUsageStatementRequest]) (*connect.Response[v1.GenerateTenantUsageStatementResponse], error)
+	ListTenantUsageStatements(context.Context, *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error)
+	VerifyUsageStatementSignature(context.Context, *connect.Request[v1.VerifyUsageStatementSignatureRequest]) (*connect.Response[v1.VerifyUsageStatementSignatureResponse], error)
 }
 
 // NewCatalogServiceClient constructs a client for the openmsp.v1.CatalogService service. By
@@ -290,6 +302,24 @@ func NewCatalogServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(catalogServiceMethods.ByName("RouteConversationalIntent")),
 			connect.WithClientOptions(opts...),
 		),
+		generateTenantUsageStatement: connect.NewClient[v1.GenerateTenantUsageStatementRequest, v1.GenerateTenantUsageStatementResponse](
+			httpClient,
+			baseURL+CatalogServiceGenerateTenantUsageStatementProcedure,
+			connect.WithSchema(catalogServiceMethods.ByName("GenerateTenantUsageStatement")),
+			connect.WithClientOptions(opts...),
+		),
+		listTenantUsageStatements: connect.NewClient[v1.ListTenantUsageStatementsRequest, v1.ListTenantUsageStatementsResponse](
+			httpClient,
+			baseURL+CatalogServiceListTenantUsageStatementsProcedure,
+			connect.WithSchema(catalogServiceMethods.ByName("ListTenantUsageStatements")),
+			connect.WithClientOptions(opts...),
+		),
+		verifyUsageStatementSignature: connect.NewClient[v1.VerifyUsageStatementSignatureRequest, v1.VerifyUsageStatementSignatureResponse](
+			httpClient,
+			baseURL+CatalogServiceVerifyUsageStatementSignatureProcedure,
+			connect.WithSchema(catalogServiceMethods.ByName("VerifyUsageStatementSignature")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -319,6 +349,9 @@ type catalogServiceClient struct {
 	deleteKnowledgeEntry          *connect.Client[v1.DeleteKnowledgeEntryRequest, v1.DeleteKnowledgeEntryResponse]
 	searchKnowledgeEntries        *connect.Client[v1.SearchKnowledgeEntriesRequest, v1.SearchKnowledgeEntriesResponse]
 	routeConversationalIntent     *connect.Client[v1.RouteConversationalIntentRequest, v1.RouteConversationalIntentResponse]
+	generateTenantUsageStatement  *connect.Client[v1.GenerateTenantUsageStatementRequest, v1.GenerateTenantUsageStatementResponse]
+	listTenantUsageStatements     *connect.Client[v1.ListTenantUsageStatementsRequest, v1.ListTenantUsageStatementsResponse]
+	verifyUsageStatementSignature *connect.Client[v1.VerifyUsageStatementSignatureRequest, v1.VerifyUsageStatementSignatureResponse]
 }
 
 // ApplyBlueprint calls openmsp.v1.CatalogService.ApplyBlueprint.
@@ -441,6 +474,21 @@ func (c *catalogServiceClient) RouteConversationalIntent(ctx context.Context, re
 	return c.routeConversationalIntent.CallUnary(ctx, req)
 }
 
+// GenerateTenantUsageStatement calls openmsp.v1.CatalogService.GenerateTenantUsageStatement.
+func (c *catalogServiceClient) GenerateTenantUsageStatement(ctx context.Context, req *connect.Request[v1.GenerateTenantUsageStatementRequest]) (*connect.Response[v1.GenerateTenantUsageStatementResponse], error) {
+	return c.generateTenantUsageStatement.CallUnary(ctx, req)
+}
+
+// ListTenantUsageStatements calls openmsp.v1.CatalogService.ListTenantUsageStatements.
+func (c *catalogServiceClient) ListTenantUsageStatements(ctx context.Context, req *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error) {
+	return c.listTenantUsageStatements.CallUnary(ctx, req)
+}
+
+// VerifyUsageStatementSignature calls openmsp.v1.CatalogService.VerifyUsageStatementSignature.
+func (c *catalogServiceClient) VerifyUsageStatementSignature(ctx context.Context, req *connect.Request[v1.VerifyUsageStatementSignatureRequest]) (*connect.Response[v1.VerifyUsageStatementSignatureResponse], error) {
+	return c.verifyUsageStatementSignature.CallUnary(ctx, req)
+}
+
 // CatalogServiceHandler is an implementation of the openmsp.v1.CatalogService service.
 type CatalogServiceHandler interface {
 	ApplyBlueprint(context.Context, *connect.Request[v1.ApplyBlueprintRequest]) (*connect.Response[v1.ApplyBlueprintResponse], error)
@@ -467,6 +515,9 @@ type CatalogServiceHandler interface {
 	DeleteKnowledgeEntry(context.Context, *connect.Request[v1.DeleteKnowledgeEntryRequest]) (*connect.Response[v1.DeleteKnowledgeEntryResponse], error)
 	SearchKnowledgeEntries(context.Context, *connect.Request[v1.SearchKnowledgeEntriesRequest]) (*connect.Response[v1.SearchKnowledgeEntriesResponse], error)
 	RouteConversationalIntent(context.Context, *connect.Request[v1.RouteConversationalIntentRequest]) (*connect.Response[v1.RouteConversationalIntentResponse], error)
+	GenerateTenantUsageStatement(context.Context, *connect.Request[v1.GenerateTenantUsageStatementRequest]) (*connect.Response[v1.GenerateTenantUsageStatementResponse], error)
+	ListTenantUsageStatements(context.Context, *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error)
+	VerifyUsageStatementSignature(context.Context, *connect.Request[v1.VerifyUsageStatementSignatureRequest]) (*connect.Response[v1.VerifyUsageStatementSignatureResponse], error)
 }
 
 // NewCatalogServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -620,6 +671,24 @@ func NewCatalogServiceHandler(svc CatalogServiceHandler, opts ...connect.Handler
 		connect.WithSchema(catalogServiceMethods.ByName("RouteConversationalIntent")),
 		connect.WithHandlerOptions(opts...),
 	)
+	catalogServiceGenerateTenantUsageStatementHandler := connect.NewUnaryHandler(
+		CatalogServiceGenerateTenantUsageStatementProcedure,
+		svc.GenerateTenantUsageStatement,
+		connect.WithSchema(catalogServiceMethods.ByName("GenerateTenantUsageStatement")),
+		connect.WithHandlerOptions(opts...),
+	)
+	catalogServiceListTenantUsageStatementsHandler := connect.NewUnaryHandler(
+		CatalogServiceListTenantUsageStatementsProcedure,
+		svc.ListTenantUsageStatements,
+		connect.WithSchema(catalogServiceMethods.ByName("ListTenantUsageStatements")),
+		connect.WithHandlerOptions(opts...),
+	)
+	catalogServiceVerifyUsageStatementSignatureHandler := connect.NewUnaryHandler(
+		CatalogServiceVerifyUsageStatementSignatureProcedure,
+		svc.VerifyUsageStatementSignature,
+		connect.WithSchema(catalogServiceMethods.ByName("VerifyUsageStatementSignature")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/openmsp.v1.CatalogService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case CatalogServiceApplyBlueprintProcedure:
@@ -670,6 +739,12 @@ func NewCatalogServiceHandler(svc CatalogServiceHandler, opts ...connect.Handler
 			catalogServiceSearchKnowledgeEntriesHandler.ServeHTTP(w, r)
 		case CatalogServiceRouteConversationalIntentProcedure:
 			catalogServiceRouteConversationalIntentHandler.ServeHTTP(w, r)
+		case CatalogServiceGenerateTenantUsageStatementProcedure:
+			catalogServiceGenerateTenantUsageStatementHandler.ServeHTTP(w, r)
+		case CatalogServiceListTenantUsageStatementsProcedure:
+			catalogServiceListTenantUsageStatementsHandler.ServeHTTP(w, r)
+		case CatalogServiceVerifyUsageStatementSignatureProcedure:
+			catalogServiceVerifyUsageStatementSignatureHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -773,4 +848,16 @@ func (UnimplementedCatalogServiceHandler) SearchKnowledgeEntries(context.Context
 
 func (UnimplementedCatalogServiceHandler) RouteConversationalIntent(context.Context, *connect.Request[v1.RouteConversationalIntentRequest]) (*connect.Response[v1.RouteConversationalIntentResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.RouteConversationalIntent is not implemented"))
+}
+
+func (UnimplementedCatalogServiceHandler) GenerateTenantUsageStatement(context.Context, *connect.Request[v1.GenerateTenantUsageStatementRequest]) (*connect.Response[v1.GenerateTenantUsageStatementResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.GenerateTenantUsageStatement is not implemented"))
+}
+
+func (UnimplementedCatalogServiceHandler) ListTenantUsageStatements(context.Context, *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.ListTenantUsageStatements is not implemented"))
+}
+
+func (UnimplementedCatalogServiceHandler) VerifyUsageStatementSignature(context.Context, *connect.Request[v1.VerifyUsageStatementSignatureRequest]) (*connect.Response[v1.VerifyUsageStatementSignatureResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.VerifyUsageStatementSignature is not implemented"))
 }

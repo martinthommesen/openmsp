@@ -22,6 +22,9 @@ export const ControlPlaneAuthConfigSchema = Schema.Struct({
   client_portal_enabled: Schema.optionalWith(Schema.Boolean, {
     default: () => true,
   }),
+  authenticated_subject_id: Schema.optional(Schema.String),
+  authenticated_role: Schema.optional(Schema.String),
+  authenticated_tenant_id: Schema.optional(Schema.String),
 })
 
 export type ControlPlaneAuthConfig = Schema.Schema.Type<
@@ -240,6 +243,31 @@ export const computePkceS256Challenge = async (
   return toBase64Url(new Uint8Array(digest))
 }
 
+export const normalizePersonaRoleString = (raw: string): OidcPersonaRole => {
+  const r = raw.trim().toLowerCase()
+  if (
+    r === "msp_lead" ||
+    r === "msp_operator" ||
+    r === "msp_sre" ||
+    r === "provider_admin"
+  ) {
+    return "msp_operator"
+  }
+  if (r === "compliance_auditor") {
+    return "compliance_auditor"
+  }
+  if (r === "client_admin") {
+    return "client_admin"
+  }
+  if (r === "client_it_staff" || r === "client_operator") {
+    return "client_it_staff"
+  }
+  if (r === "client_approver" || r === "client_lockbox_approver") {
+    return "client_approver"
+  }
+  return "client_requester"
+}
+
 const normalizeRoleFromClaims = (
   claims: Record<string, unknown>,
 ): OidcPersonaRole => {
@@ -259,30 +287,18 @@ const normalizeRoleFromClaims = (
     directRole,
     ...rolesArr.map((r) => r.toLowerCase()),
     ...zitadelRolesObj.map((r) => r.toLowerCase()),
-  ]
+  ].filter(Boolean)
 
-  if (
-    candidates.some(
-      (r) =>
-        r === "msp_lead" ||
-        r === "msp_operator" ||
-        r === "msp_sre" ||
-        r === "provider_admin",
-    )
-  ) {
-    return "msp_operator"
-  }
-  if (candidates.some((r) => r === "compliance_auditor")) {
-    return "compliance_auditor"
-  }
-  if (candidates.some((r) => r === "client_admin")) {
-    return "client_admin"
-  }
-  if (candidates.some((r) => r === "client_it_staff")) {
-    return "client_it_staff"
-  }
-  if (candidates.some((r) => r === "client_approver")) {
-    return "client_approver"
+  for (const priority of [
+    "msp_operator",
+    "compliance_auditor",
+    "client_admin",
+    "client_it_staff",
+    "client_approver",
+  ] as const) {
+    if (candidates.some((c) => normalizePersonaRoleString(c) === priority)) {
+      return priority
+    }
   }
   return "client_requester"
 }
@@ -630,6 +646,13 @@ export const completeOidcPkceCallback = async (params: {
     )
     const accessClaims = extractPersonaClaimsFromJwt(body.access_token)
     const effectiveClaims = parsedClaims.parsedOk ? parsedClaims : accessClaims
+    const mergedRole =
+      effectiveClaims.role !== "client_requester" || !accessClaims.parsedOk
+        ? effectiveClaims.role
+        : accessClaims.role
+    const mergedTenantId =
+      effectiveClaims.boundTenantId ??
+      (accessClaims.parsedOk ? accessClaims.boundTenantId : undefined)
     const expiresAtMs =
       accessClaims.expSeconds !== undefined
         ? accessClaims.expSeconds * 1000
@@ -647,8 +670,8 @@ export const completeOidcPkceCallback = async (params: {
       expiresAtMs,
       subjectId: effectiveClaims.subjectId,
       displayName: effectiveClaims.displayName,
-      role: effectiveClaims.role,
-      boundTenantId: effectiveClaims.boundTenantId,
+      role: mergedRole,
+      boundTenantId: mergedTenantId,
     }
     activeRamOidcSession = session
     scheduleSilentRenewal(

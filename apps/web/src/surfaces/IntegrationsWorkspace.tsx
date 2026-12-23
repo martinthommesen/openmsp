@@ -1,4 +1,3 @@
-import { DEMO_IDS } from "@openmsp/rpc-contracts"
 import {
   Button,
   InlineAlert,
@@ -131,11 +130,9 @@ const styles = stylex.create({
 
 export function IntegrationsWorkspace() {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId } = useShellContext()
-  const effectiveTenantId =
-    selectedTenantId !== "ALL"
-      ? selectedTenantId
-      : (persona.boundTenantId ?? DEMO_IDS.tenantFjordBank)
+  const { persona, effectiveTenantId } = useShellContext()
+  const canManageIntegrations =
+    persona.role === "msp_operator" || persona.role === "client_admin"
 
   const tabPrefix = useId()
   const connNameId = useId()
@@ -143,20 +140,24 @@ export function IntegrationsWorkspace() {
   const connPlaneId = useId()
   const connZoneId = useId()
   const connSecretId = useId()
+  const connConfigId = useId()
   const hubApiId = useId()
   const hubUrlId = useId()
   const hubQueryId = useId()
   const hubSecretId = useId()
 
   const [activeTab, setActiveTab] = useState<IntegrationsTab>("connectors")
-  const [connName, setConnName] = useState("Oslo Edge Kubernetes MCP")
-  const [connType, setConnType] = useState("kubernetes.mcp")
+  const [connName, setConnName] = useState(
+    "FjordBank Edge Kubernetes SID & Remediation",
+  )
+  const [connType, setConnType] = useState("cloud.kubernetes")
   const [connPlane, setConnPlane] = useState<"EDGE_MTLS" | "CLOUD_DIRECT">(
     "EDGE_MTLS",
   )
   const [connZone, setConnZone] = useState("no-oslo-vpc-prod")
-  const [connSecret, setConnSecret] = useState(
-    "openbao://kv/tenants/fjordbank/k8s-kubeconfig",
+  const [connSecret, setConnSecret] = useState("")
+  const [connConfigJson, setConnConfigJson] = useState(
+    '{"auth_mode":"in_cluster_service_account","cluster_name":"fjord-prod-osl1","namespaces":["prod-payments","default"]}',
   )
   const [hubApiCode, setHubApiCode] = useState("TMF621")
   const [hubCallbackUrl, setHubCallbackUrl] = useState(
@@ -176,6 +177,7 @@ export function IntegrationsWorkspace() {
 
   const connectorsQuery = useQuery({
     queryKey: ["integrations-connectors", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "ConnectorService.ListConnectorBindings",
@@ -189,6 +191,7 @@ export function IntegrationsWorkspace() {
 
   const hubSubsQuery = useQuery({
     queryKey: ["integrations-hub-subs", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "EventHubService.ListHubSubscriptions",
@@ -202,6 +205,7 @@ export function IntegrationsWorkspace() {
 
   const deliveriesQuery = useQuery({
     queryKey: ["integrations-deliveries", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "EventHubService.ListWebhookDeliveries",
@@ -216,6 +220,18 @@ export function IntegrationsWorkspace() {
   const bindings = connectorsQuery.data?.bindings ?? []
   const subscriptions = hubSubsQuery.data?.subscriptions ?? []
   const deliveries = deliveriesQuery.data?.deliveries ?? []
+
+  const applyKubernetesPreset = () => {
+    setConnName("FjordBank Edge Kubernetes SID & Remediation")
+    setConnType("cloud.kubernetes")
+    setConnPlane("EDGE_MTLS")
+    setConnZone("no-oslo-vpc-prod")
+    setConnSecret("")
+    setConnConfigJson(
+      '{"auth_mode":"in_cluster_service_account","cluster_name":"fjord-prod-osl1","namespaces":["prod-payments","default"]}',
+    )
+    setStatusMsg("Loaded Kubernetes Live SID & Remediation preset")
+  }
 
   const handleRegisterConnector = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -232,7 +248,7 @@ export function IntegrationsWorkspace() {
               edgeZone: connPlane === "EDGE_MTLS" ? connZone.trim() : "",
               secretRefUri: connSecret.trim(),
               inboundHmacRef: "openbao://transit/hmac/default-connector",
-              configPayloadJson: "{}",
+              configPayloadJson: connConfigJson.trim() || "{}",
             },
             { signal },
           ),
@@ -240,7 +256,7 @@ export function IntegrationsWorkspace() {
       setStatusMsg(`Registered connector ${res.binding?.name ?? connName}`)
       setBanner({
         tone: "info",
-        message: `Registered ${connPlane} connector "${res.binding?.name ?? connName}".`,
+        message: `Registered ${connPlane} connector "${res.binding?.name ?? connName}" (${connType.trim()}).`,
       })
       await queryClient.invalidateQueries({
         queryKey: ["integrations-connectors"],
@@ -444,135 +460,166 @@ export function IntegrationsWorkspace() {
                   </div>
                   <div {...stylex.props(styles.mono)}>
                     {b.connectorType}
-                    {b.edgeZone ? ` | spiffe-zone=${b.edgeZone}` : ""} |{" "}
-                    {b.secretRefUri}
+                    {b.edgeZone ? ` | spiffe-zone=${b.edgeZone}` : ""}
+                    {b.secretRefUri ? ` | ${b.secretRefUri}` : ""}
                   </div>
-                  <div {...stylex.props(styles.buttonRow)}>
-                    <Button
-                      compact
-                      onClick={() =>
-                        void handleToggleConnector(b.id, b.version, !b.enabled)
-                      }
-                    >
-                      {b.enabled ? "Pause Connector" : "Enable Connector"}
-                    </Button>
-                    <Button
-                      compact
-                      variant="danger"
-                      onClick={() => void handleDeleteConnector(b.id)}
-                    >
-                      Delete Binding
-                    </Button>
-                  </div>
+                  {canManageIntegrations ? (
+                    <div {...stylex.props(styles.buttonRow)}>
+                      <Button
+                        compact
+                        aria-label={`${b.enabled ? "Pause Connector" : "Enable Connector"} ${b.name}`}
+                        onClick={() =>
+                          void handleToggleConnector(b.id, b.version, !b.enabled)
+                        }
+                      >
+                        {b.enabled ? "Pause Connector" : "Enable Connector"}
+                      </Button>
+                      <Button
+                        compact
+                        variant="danger"
+                        aria-label={`Delete Binding ${b.name}`}
+                        onClick={() => void handleDeleteConnector(b.id)}
+                      >
+                        Delete Binding
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </section>
 
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Register MCP / Telemetry Connector
-                </h2>
-              </div>
+            {canManageIntegrations ? (
+              <section {...stylex.props(styles.card)}>
+                <div {...stylex.props(styles.cardHeader)}>
+                  <h2 {...stylex.props(styles.heading)}>
+                    Register MCP / Telemetry Connector
+                  </h2>
+                  <Button compact onClick={applyKubernetesPreset}>
+                    Kubernetes SID Preset
+                  </Button>
+                </div>
 
-              <form
-                onSubmit={handleRegisterConnector}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={connNameId}
-                  {...stylex.props(styles.fieldLabel)}
+                <form
+                  onSubmit={handleRegisterConnector}
+                  {...stylex.props(styles.formStack)}
                 >
-                  <span>Binding Name</span>
-                  <input
-                    id={connNameId}
-                    type="text"
-                    required
-                    value={connName}
-                    onChange={(e) => setConnName(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={connTypeId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Connector Type</span>
-                  <input
-                    id={connTypeId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={connType}
-                    onChange={(e) => setConnType(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={connPlaneId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Execution Plane</span>
-                  <select
-                    id={connPlaneId}
-                    value={connPlane}
-                    onChange={(e) =>
-                      setConnPlane(
-                        e.target.value as "EDGE_MTLS" | "CLOUD_DIRECT",
-                      )
-                    }
-                    {...stylex.props(styles.input)}
-                  >
-                    <option value="EDGE_MTLS">
-                      EDGE_MTLS (Outbound SPIFFE Edge Worker Port 8444)
-                    </option>
-                    <option value="CLOUD_DIRECT">
-                      CLOUD_DIRECT (Control Plane DNS-Pinned Egress)
-                    </option>
-                  </select>
-                </label>
-                {connPlane === "EDGE_MTLS" ? (
                   <label
-                    htmlFor={connZoneId}
+                    htmlFor={connNameId}
                     {...stylex.props(styles.fieldLabel)}
                   >
-                    <span>SPIFFE Edge Zone</span>
+                    <span>Binding Name</span>
                     <input
-                      id={connZoneId}
+                      id={connNameId}
+                      type="text"
+                      required
+                      value={connName}
+                      onChange={(e) => setConnName(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={connTypeId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Connector Type</span>
+                    <input
+                      id={connTypeId}
                       type="text"
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
-                      value={connZone}
-                      onChange={(e) => setConnZone(e.target.value)}
+                      value={connType}
+                      onChange={(e) => setConnType(e.target.value)}
                       {...stylex.props(styles.input)}
                     />
                   </label>
-                ) : null}
-                <label
-                  htmlFor={connSecretId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>OpenBao Secret Reference URI</span>
-                  <input
-                    id={connSecretId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={connSecret}
-                    onChange={(e) => setConnSecret(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Register Connector Binding
-                  </Button>
-                </div>
-              </form>
-            </section>
+                  <label
+                    htmlFor={connPlaneId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Execution Plane</span>
+                    <select
+                      id={connPlaneId}
+                      value={connPlane}
+                      onChange={(e) =>
+                        setConnPlane(
+                          e.target.value as "EDGE_MTLS" | "CLOUD_DIRECT",
+                        )
+                      }
+                      {...stylex.props(styles.input)}
+                    >
+                      <option value="EDGE_MTLS">
+                        EDGE_MTLS (Outbound SPIFFE Edge Worker Port 8444)
+                      </option>
+                      <option value="CLOUD_DIRECT">
+                        CLOUD_DIRECT (Control Plane DNS-Pinned Egress)
+                      </option>
+                    </select>
+                  </label>
+                  {connPlane === "EDGE_MTLS" ? (
+                    <label
+                      htmlFor={connZoneId}
+                      {...stylex.props(styles.fieldLabel)}
+                    >
+                      <span>SPIFFE Edge Zone</span>
+                      <input
+                        id={connZoneId}
+                        type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        value={connZone}
+                        onChange={(e) => setConnZone(e.target.value)}
+                        {...stylex.props(styles.input)}
+                      />
+                    </label>
+                  ) : null}
+                  <label
+                    htmlFor={connSecretId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>
+                      Secret Reference URI (leave blank for in-cluster SA)
+                    </span>
+                    <input
+                      id={connSecretId}
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={connSecret}
+                      onChange={(e) => setConnSecret(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={connConfigId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Discovery &amp; Remediation Scope JSON</span>
+                    <input
+                      id={connConfigId}
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={connConfigJson}
+                      onChange={(e) => setConnConfigJson(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={!effectiveTenantId}
+                    >
+                      Register Connector Binding
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
 
@@ -583,9 +630,11 @@ export function IntegrationsWorkspace() {
                 <h2 {...stylex.props(styles.heading)}>
                   Subscriptions &amp; Delivery Queue
                 </h2>
-                <Button compact onClick={() => void handleReplayDlq()}>
-                  Replay Dead Letters
-                </Button>
+                {canManageIntegrations ? (
+                  <Button compact onClick={() => void handleReplayDlq()}>
+                    Replay Dead Letters
+                  </Button>
+                ) : null}
               </div>
 
               {subscriptions.map((sub) => (
@@ -624,90 +673,99 @@ export function IntegrationsWorkspace() {
               ))}
             </section>
 
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Register TMF688 /hub Subscription
-                </h2>
-              </div>
-
-              <form
-                onSubmit={handleRegisterHubSub}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={hubApiId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>TMF Open API v5 Code</span>
-                  <select
-                    id={hubApiId}
-                    value={hubApiCode}
-                    onChange={(e) => setHubApiCode(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  >
-                    <option value="TMF621">TMF621 Trouble Ticket</option>
-                    <option value="TMF641">TMF641 Service Ordering</option>
-                    <option value="TMF642">TMF642 Alarm Management</option>
-                    <option value="TMF638">TMF638 Service Inventory</option>
-                  </select>
-                </label>
-                <label
-                  htmlFor={hubUrlId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>HTTPS Callback URL</span>
-                  <input
-                    id={hubUrlId}
-                    type="url"
-                    required
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={hubCallbackUrl}
-                    onChange={(e) => setHubCallbackUrl(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={hubQueryId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Event Filter Query</span>
-                  <input
-                    id={hubQueryId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={hubFilter}
-                    onChange={(e) => setHubFilter(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={hubSecretId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>HMAC Signing Secret Reference</span>
-                  <input
-                    id={hubSecretId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={hubHmacSecret}
-                    onChange={(e) => setHubHmacSecret(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Register Hub Subscription
-                  </Button>
+            {canManageIntegrations ? (
+              <section {...stylex.props(styles.card)}>
+                <div {...stylex.props(styles.cardHeader)}>
+                  <h2 {...stylex.props(styles.heading)}>
+                    Register TMF688 /hub Subscription
+                  </h2>
                 </div>
-              </form>
-            </section>
+
+                <form
+                  onSubmit={handleRegisterHubSub}
+                  {...stylex.props(styles.formStack)}
+                >
+                  <label
+                    htmlFor={hubApiId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>TMF Open API v5 Code</span>
+                    <select
+                      id={hubApiId}
+                      value={hubApiCode}
+                      onChange={(e) => setHubApiCode(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    >
+                      <option value="TMF621">TMF621 Trouble Ticket</option>
+                      <option value="TMF641">TMF641 Service Ordering</option>
+                      <option value="TMF642">TMF642 Alarm Management</option>
+                      <option value="TMF638">TMF638 Service Inventory</option>
+                      <option value="TMF635">TMF635 Usage Management</option>
+                      <option value="TMF655">TMF655 Change Management</option>
+                      <option value="TMF656">TMF656 Service Problem</option>
+                    </select>
+                  </label>
+                  <label
+                    htmlFor={hubUrlId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>HTTPS Callback URL</span>
+                    <input
+                      id={hubUrlId}
+                      type="url"
+                      required
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={hubCallbackUrl}
+                      onChange={(e) => setHubCallbackUrl(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={hubQueryId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Event Filter Query</span>
+                    <input
+                      id={hubQueryId}
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={hubFilter}
+                      onChange={(e) => setHubFilter(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={hubSecretId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>HMAC Signing Secret Reference</span>
+                    <input
+                      id={hubSecretId}
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={hubHmacSecret}
+                      onChange={(e) => setHubHmacSecret(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={!effectiveTenantId}
+                    >
+                      Register Hub Subscription
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
       </main>

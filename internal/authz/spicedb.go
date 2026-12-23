@@ -230,15 +230,21 @@ func (s *SpiceDBEngine) GrantJITElevation(ctx context.Context, tenantID, actorID
 }
 
 func (s *SpiceDBEngine) RevokeJITElevation(ctx context.Context, tenantID, actorID string) (string, error) {
-	return s.DeleteRelationships(ctx, []Relationship{
-		{
-			ResourceType: TypeTenantOrg,
-			ResourceID:   tenantID,
-			Relation:     "jit_operator",
-			SubjectType:  TypeUser,
-			SubjectID:    actorID,
+	resp, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+		RelationshipFilter: &pb.RelationshipFilter{
+			ResourceType:       TypeTenantOrg,
+			OptionalResourceId: tenantID,
+			OptionalRelation:   "jit_operator",
+			OptionalSubjectFilter: &pb.SubjectFilter{
+				SubjectType:       TypeUser,
+				OptionalSubjectId: actorID,
+			},
 		},
 	})
+	if err != nil {
+		return "", fmt.Errorf("spicedb RevokeJITElevation: %w", err)
+	}
+	return s.recordZed(resp.GetDeletedAt().GetToken()), nil
 }
 
 func (s *SpiceDBEngine) RevokeAllTenantJITElevations(ctx context.Context, tenantID string) (string, error) {
@@ -413,4 +419,94 @@ func (s *SpiceDBEngine) LookupAuthorizedResources(ctx context.Context, resourceT
 
 func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
 	return s.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
+}
+
+func (s *SpiceDBEngine) PurgeTeamRelationships(ctx context.Context, teamID string) (string, error) {
+	if strings.TrimSpace(teamID) == "" {
+		return "", nil
+	}
+	var zed string
+	resp1, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+		RelationshipFilter: &pb.RelationshipFilter{
+			ResourceType:       TypeTeam,
+			OptionalResourceId: teamID,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("spicedb PurgeTeamRelationships(resource %s): %w", teamID, err)
+	}
+	if resp1.GetDeletedAt() != nil {
+		zed = s.recordZed(resp1.GetDeletedAt().GetToken())
+	}
+	for _, resType := range []string{TypeTenantOrg, TypeTeam} {
+		resp2, err2 := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
+			RelationshipFilter: &pb.RelationshipFilter{
+				ResourceType: resType,
+				OptionalSubjectFilter: &pb.SubjectFilter{
+					SubjectType:       TypeTeam,
+					OptionalSubjectId: teamID,
+				},
+			},
+		})
+		if err2 != nil {
+			return "", fmt.Errorf("spicedb PurgeTeamRelationships(subject %s on %s): %w", teamID, resType, err2)
+		}
+		if resp2.GetDeletedAt() != nil {
+			zed = s.recordZed(resp2.GetDeletedAt().GetToken())
+		}
+	}
+	return zed, nil
+}
+
+func (s *SpiceDBEngine) LookupRelationSubjects(ctx context.Context, resourceType, resourceID, relation, subjectType string) ([]string, error) {
+	filter := &pb.RelationshipFilter{
+		ResourceType:       resourceType,
+		OptionalResourceId: resourceID,
+		OptionalRelation:   relation,
+	}
+	if subjectType != "" {
+		filter.OptionalSubjectFilter = &pb.SubjectFilter{
+			SubjectType: subjectType,
+		}
+	}
+	mode := ConsistencyAtLeastAsFresh
+	if s.LatestZedToken() == "" {
+		mode = ConsistencyFullyConsistent
+	}
+	stream, err := s.client.ReadRelationships(ctx, &pb.ReadRelationshipsRequest{
+		Consistency:        s.buildConsistency(mode, ""),
+		RelationshipFilter: filter,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("spicedb ReadRelationships(%s:%s#%s): %w", resourceType, resourceID, relation, err)
+	}
+	seen := make(map[string]struct{})
+	for {
+		item, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("spicedb ReadRelationships stream: %w", err)
+		}
+		if item.GetReadAt() != nil {
+			s.recordZed(item.GetReadAt().GetToken())
+		}
+		rel := item.GetRelationship()
+		if rel != nil &&
+			rel.GetOptionalCaveat() == nil &&
+			rel.GetSubject() != nil &&
+			rel.GetSubject().GetObject() != nil &&
+			rel.GetSubject().GetOptionalRelation() == "" {
+			if sid := strings.TrimSpace(rel.GetSubject().GetObject().GetObjectId()); sid != "" {
+				seen[sid] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for sid := range seen {
+		out = append(out, sid)
+	}
+	sort.Strings(out)
+	return out, nil
 }

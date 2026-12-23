@@ -1,6 +1,5 @@
 import {
   AssertionKind,
-  DEMO_IDS,
   FreshnessPolicy,
   SidEntityLayer,
 } from "@openmsp/rpc-contracts"
@@ -147,11 +146,7 @@ export function TopologyWorkspace(props: {
   readonly initialTargetUri?: string
 }) {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId } = useShellContext()
-  const effectiveTenantId =
-    selectedTenantId !== "ALL"
-      ? selectedTenantId
-      : (persona.boundTenantId ?? DEMO_IDS.tenantFjordBank)
+  const { persona, effectiveTenantId } = useShellContext()
 
   const targetUriId = useId()
   const layerSelectId = useId()
@@ -189,6 +184,7 @@ export function TopologyWorkspace(props: {
       effectiveTenantId,
       layerFilter,
     ],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc("TopologyService.ListNodes", (c, signal) =>
         c.topology.listNodes(
@@ -208,7 +204,7 @@ export function TopologyWorkspace(props: {
       effectiveTenantId,
       targetUri,
     ],
-    enabled: Boolean(targetUri.trim()),
+    enabled: Boolean(effectiveTenantId) && Boolean(targetUri.trim()),
     queryFn: () =>
       runWithResilientRpc("TopologyService.GetBlastRadius", (c, signal) =>
         c.topology.getBlastRadius(
@@ -228,7 +224,7 @@ export function TopologyWorkspace(props: {
       effectiveTenantId,
       targetUri,
     ],
-    enabled: Boolean(targetUri.trim()),
+    enabled: Boolean(effectiveTenantId) && Boolean(targetUri.trim()),
     queryFn: () =>
       runWithResilientRpc(
         "TopologyService.CorrelateRecentChanges",
@@ -247,6 +243,7 @@ export function TopologyWorkspace(props: {
 
   const aliasesQuery = useQuery({
     queryKey: ["topology-aliases", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc("TopologyService.ListEntityAliases", (c, signal) =>
         c.topology.listEntityAliases(

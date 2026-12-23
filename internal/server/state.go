@@ -240,7 +240,7 @@ func ConfigFromEnv() (StateConfig, error) {
 		EmailPepper:            []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
 		OIDCIssuer:             issuer,
 		OIDCAudience:           aud,
-		OIDCClientID:           firstNonEmptyString(os.Getenv("OPENMSP_OIDC_CLIENT_ID"), "openmsp-web"),
+		OIDCClientID:           strings.TrimSpace(os.Getenv("OPENMSP_OIDC_CLIENT_ID")),
 		OIDCPublicKeyPEM:       pubPEM,
 		OIDCJWKSURL:            strings.TrimSpace(os.Getenv("OPENMSP_OIDC_JWKS_URL")),
 		OperatorConsoleEnabled: parseOptBool("OPENMSP_OPERATOR_CONSOLE_ENABLED"),
@@ -313,12 +313,19 @@ var registeredMCPToolClasses = map[string]string{
 	"grafana.inspectSloBurn":            "read_only",
 	"argocd.inspectAppDiff":             "read_only",
 	"opentofu.inspectDrift":             "read_only",
+	"k8s.discoverTopology":              "read_only",
+	"k8s.describeWorkload":              "read_only",
+	"k8s.getPodLogs":                    "read_only",
 	"catalog.createRollbackPullRequest": "low_risk_catalog",
 	"catalog.createRevertMergeRequest":  "low_risk_catalog",
 	"catalog.provisionNamespace":        "low_risk_catalog",
 	"catalog.grantTimeBoxedRole":        "low_risk_catalog",
+	"k8s.deletePod":                     "low_risk_catalog",
 	"argocd.rollbackToRevision":         "state_mutation",
 	"k8s.scaleDeployment":               "state_mutation",
+	"k8s.scaleWorkload":                 "state_mutation",
+	"k8s.rolloutRestart":                "state_mutation",
+	"k8s.rolloutUndo":                   "state_mutation",
 	"k8s.deleteNamespace":               "destructive",
 	"opentofu.destroyWorkspace":         "destructive",
 }
@@ -398,7 +405,7 @@ type State struct {
 	workItems           map[string]*v1.WorkItem
 	timelines           map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments         map[string]*v1.Attachment
-	attachmentKeys      map[string]string              // attachmentID -> objectStoreKey
+	attachmentKeys      map[string]string                  // attachmentID -> objectStoreKey
 	links               map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
 	swarmMasters        map[string]string                  // masterWorkItemID -> masterTenantID
 	swarmChildren       map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
@@ -421,6 +428,16 @@ type State struct {
 	blastCharges        map[string][]blastChargeRecord // tenantID -> 1h sliding charges
 	provenanceLog       map[string][]*v1.AssertionProvenanceRecord
 
+	// v1.0.0 GA: SCIM 2.0, On-Call Rotations/Escalations & TMF635 Signed Usage Metering
+	scimTokens         map[string][]*memScimTokenRecord
+	scimExternalIds    map[string][]postgres.ScimExternalIdentityRecord
+	scimGroupMappings  map[string][]*v1.ScimGroupRoleMapping
+	oncallSchedules    map[string][]*v1.OnCallSchedule
+	oncallOverrides    map[string][]*v1.OnCallOverride
+	escalationPolicies map[string][]*v1.EscalationPolicy
+	incidentPages      map[string][]*v1.IncidentPage
+	usageStatements    map[string][]*v1.TenantUsageStatement
+
 	deltaLog                      []*v1.EntityDelta
 	minRetainedSeq                uint64
 	relayedLog                    []relayedRingItem
@@ -429,6 +446,14 @@ type State struct {
 	traceWaitCh                   chan struct{}
 	webhookEventCh                chan webhookTriggerEvent
 	forceConsistentAuthzUntilNano atomic.Int64
+
+	oidcClientCacheMu  sync.Mutex
+	oidcClientCachedID string
+	oidcClientCachedAt time.Time
+	oidcClientInFlight chan struct{}
+
+	pagingWebhookSem chan struct{}
+	pagingWebhookWg  sync.WaitGroup
 }
 
 type relayedRingItem struct {
@@ -454,6 +479,9 @@ func NewState(ctx context.Context) (*State, error) {
 func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	if cfg.Profile == "" {
 		cfg.Profile = "k3d-dev"
+	}
+	if cfg.Profile != "k3d-dev" && cfg.Profile != "production-ha" {
+		return nil, fmt.Errorf("invalid OPENMSP_PROFILE %q: must be \"k3d-dev\" or \"production-ha\"", cfg.Profile)
 	}
 	if cfg.Domain == "" {
 		cfg.Domain = "openmsp.local"
@@ -502,6 +530,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.TransitHMACKey = hmacKey
 	capKey, err := randomSecretOrEnv(cfg.CapabilitySigningKey, isProd, "OPENMSP_CAPABILITY_SIGNING_KEY")
 	if err != nil {
 		return nil, err
@@ -730,10 +759,6 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		AllowDeterministicInDev: !isProd,
 	})
 
-	if cfg.OIDCClientID == "" {
-		cfg.OIDCClientID = "openmsp-web"
-	}
-
 	var objStore storage.ObjectStore
 	var memObjStore *storage.MemoryObjectStore
 	useS3 := strings.EqualFold(strings.TrimSpace(drvCfg.S3ObjectStoreDriver), "s3") ||
@@ -807,12 +832,17 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		objStore = memObjStore
 	}
 
+	if strings.TrimSpace(cfg.OIDCClientID) != "" {
+		tokenAuth.SetAdditionalAudiences(cfg.OIDCClientID)
+	}
+
 	s := &State{
 		Config:              cfg,
 		Drivers:             drvCfg,
 		instanceID:          holderID,
 		storeEpochID:        id.DeterministicV5("epoch:openmsp-v03-primary"),
 		browserCacheNonces:  make(map[string]browserCacheNonceEntry),
+		pagingWebhookSem:    make(chan struct{}, 32),
 		emailPepper:         pepper,
 		KMS:                 kmsProvider,
 		Authz:               authzEngine,
@@ -870,6 +900,14 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		merkleAnchors:       make(map[string][]*v1.MerkleAnchorView),
 		blastCharges:        make(map[string][]blastChargeRecord),
 		provenanceLog:       make(map[string][]*v1.AssertionProvenanceRecord),
+		scimTokens:          make(map[string][]*memScimTokenRecord),
+		scimExternalIds:     make(map[string][]postgres.ScimExternalIdentityRecord),
+		scimGroupMappings:   make(map[string][]*v1.ScimGroupRoleMapping),
+		oncallSchedules:     make(map[string][]*v1.OnCallSchedule),
+		oncallOverrides:     make(map[string][]*v1.OnCallOverride),
+		escalationPolicies:  make(map[string][]*v1.EscalationPolicy),
+		incidentPages:       make(map[string][]*v1.IncidentPage),
+		usageStatements:     make(map[string][]*v1.TenantUsageStatement),
 		deltaWaitCh:         make(chan struct{}),
 		traceWaitCh:         make(chan struct{}),
 		webhookEventCh:      make(chan webhookTriggerEvent, 512),
@@ -921,6 +959,9 @@ func (s *State) hydrateFromPostgres(ctx context.Context) error {
 	}
 	s.provider = prov
 	s.setProviderIDs(prov)
+	if s.TokenAuth != nil && prov != nil {
+		s.TokenAuth.SetAdditionalAudiences(prov.OidcWebClientId, prov.ZitadelProjectId)
+	}
 	if prov.RootInfraTenantId != "" {
 		s.Graph = graph.NewEngine(prov.RootInfraTenantId)
 	}
@@ -1026,6 +1067,7 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 	return func() {
 		cancel()
 		wg.Wait()
+		s.pagingWebhookWg.Wait()
 	}
 }
 
@@ -1033,6 +1075,7 @@ func (s *State) Close(ctx context.Context) {
 	if s == nil {
 		return
 	}
+	s.pagingWebhookWg.Wait()
 	if s.Temporal != nil {
 		s.Temporal.Close()
 	}
@@ -1076,12 +1119,140 @@ func ExtractMinZedToken(h http.Header) string {
 	return strings.TrimSpace(h.Get("X-OpenMSP-Min-Zed-Token"))
 }
 
+func clientRoleRank(role string) int {
+	switch role {
+	case "client_admin":
+		return 4
+	case "client_it_staff":
+		return 3
+	case "client_approver":
+		return 2
+	case "client_requester":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *State) resolveDynamicOIDCPrincipal(ctx context.Context, subjectID, hintRole, requestedTenantHdr string, now time.Time) (role string, boundTenantID string, err error) {
+	if hintRole == "msp_lead" || hintRole == "msp_operator" || hintRole == "compliance_auditor" || hintRole == "system_temporal_worker" {
+		return hintRole, "", nil
+	}
+	if s.Authz == nil {
+		return "", "", errors.New("OIDC token missing role/tenant_id claims and Authz engine is unavailable")
+	}
+
+	// 1. Check provider-wide SpiceDB permissions when no explicit client_* hint was stamped
+	if hintRole == "" {
+		provID, _ := s.ProviderIDs()
+		for _, cand := range []struct {
+			perm string
+			role string
+		}{
+			{"administer_platform", "msp_lead"},
+			{"global_triage", "msp_operator"},
+			{"audit_hash_chain_metadata", "compliance_auditor"},
+		} {
+			ok, zed, cErr := s.Authz.CheckPermission(ctx, authz.CheckRequest{
+				ResourceType: authz.TypeProviderOrg,
+				ResourceID:   provID,
+				Permission:   cand.perm,
+				SubjectType:  authz.TypeUser,
+				SubjectID:    subjectID,
+				Consistency:  authz.ConsistencyFullyConsistent,
+				Now:          now,
+			})
+			if cErr != nil {
+				return "", "", cErr
+			}
+			s.RecordZedToken(zed)
+			if ok {
+				return cand.role, "", nil
+			}
+		}
+	}
+
+	// 2. Resolve authorized client tenants from SpiceDB (`access_client_portal` covers SCIM team#membership & direct grants)
+	tids, zed, lErr := s.Authz.LookupAuthorizedTenants(ctx, authz.TypeUser, subjectID, "access_client_portal", authz.ConsistencyFullyConsistent, "", now)
+	if lErr != nil {
+		return "", "", lErr
+	}
+	s.RecordZedToken(zed)
+
+	var activeTIDs []string
+	for _, tid := range tids {
+		t, exists, _ := s.LookupTenantInternal(ctx, tid)
+		if exists && t != nil && t.Status == v1.TenantStatus_TENANT_STATUS_ACTIVE && !t.IsProviderRootInfra {
+			activeTIDs = append(activeTIDs, tid)
+		}
+	}
+	if len(activeTIDs) == 0 {
+		return "", "", errors.New("OIDC subject holds zero active provider or tenant role assignments")
+	}
+	sort.Strings(activeTIDs)
+
+	selectedTID := activeTIDs[0]
+	if trimmedReq := strings.TrimSpace(requestedTenantHdr); trimmedReq != "" {
+		resolvedReq := s.ResolveTenantIDContext(ctx, trimmedReq)
+		for _, tid := range activeTIDs {
+			if tid == resolvedReq {
+				selectedTID = tid
+				break
+			}
+		}
+	}
+
+	spiceRole := "client_requester"
+	for _, cand := range []struct {
+		perm string
+		role string
+	}{
+		{"manage_connectors", "client_admin"},
+		{"triage_operations", "client_it_staff"},
+		{"approve_client_only_remediation", "client_approver"},
+	} {
+		ok, cZed, cErr := s.Authz.CheckPermission(ctx, authz.CheckRequest{
+			ResourceType: authz.TypeTenantOrg,
+			ResourceID:   selectedTID,
+			Permission:   cand.perm,
+			SubjectType:  authz.TypeUser,
+			SubjectID:    subjectID,
+			Consistency:  authz.ConsistencyFullyConsistent,
+			Now:          now,
+		})
+		if cErr != nil {
+			return "", "", cErr
+		}
+		s.RecordZedToken(cZed)
+		if ok {
+			spiceRole = cand.role
+			break
+		}
+	}
+
+	if hintRole != "" && clientRoleRank(hintRole) > 0 && clientRoleRank(hintRole) < clientRoleRank(spiceRole) {
+		spiceRole = hintRole
+	}
+	return spiceRole, selectedTID, nil
+}
+
 // AuthenticateHeader verifies a signed `Authorization: Bearer <jwt>` header and
 // canonicalizes the subject identifier to a deterministic UUID.
-// Raw `X-OpenMSP-Actor-*` headers are NEVER trusted, and missing credentials
-// fail closed with `CodeUnauthenticated`.
+// Raw `X-OpenMSP-Actor-*` headers and static PSKs on `:8080` are NEVER trusted, and missing
+// credentials fail closed with `CodeUnauthenticated`.
 func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
-	claims, err := s.TokenAuth.VerifyBearerHeader(h.Get("Authorization"), time.Now().UTC())
+	return s.authenticateHeaderContext(context.Background(), h)
+}
+
+func (s *State) authenticateHeaderContext(ctx context.Context, h http.Header) (CallerPrincipal, error) {
+	rawAuth := ""
+	requestedTenantHdr := ""
+	if h != nil {
+		rawAuth = strings.TrimSpace(h.Get("Authorization"))
+		requestedTenantHdr = strings.TrimSpace(h.Get("X-OpenMSP-Tenant-Id"))
+	}
+	now := time.Now().UTC()
+	claims, err := s.TokenAuth.VerifyBearerHeaderAllowUnbound(rawAuth, now)
 	if err != nil {
 		return CallerPrincipal{}, connect.NewError(connect.CodeUnauthenticated, err)
 	}
@@ -1091,10 +1262,29 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 			errors.New("system_temporal_worker Bearer tokens are forbidden on public :8080 in production-ha (use :8443 SPIFFE mTLS)"),
 		)
 	}
+	subjectID := id.CanonicalOrV5("actor", claims.Subject)
+	role := strings.TrimSpace(claims.Role)
+	boundTenantID := strings.TrimSpace(claims.BoundTenantID)
+
+	isClient := role == "client_admin" || role == "client_it_staff" || role == "client_approver" || role == "client_requester"
+	if role == "" || (isClient && boundTenantID == "") {
+		resolvedRole, resolvedTenantID, rErr := s.resolveDynamicOIDCPrincipal(ctx, subjectID, role, requestedTenantHdr, now)
+		if rErr != nil {
+			return CallerPrincipal{}, connect.NewError(connect.CodeUnauthenticated, rErr)
+		}
+		role = resolvedRole
+		boundTenantID = resolvedTenantID
+	}
+	if s.Config.Profile == "production-ha" && role == "system_temporal_worker" {
+		return CallerPrincipal{}, connect.NewError(
+			connect.CodeUnauthenticated,
+			errors.New("system_temporal_worker is forbidden on public :8080 in production-ha"),
+		)
+	}
 	return CallerPrincipal{
-		SubjectID:     id.CanonicalOrV5("actor", claims.Subject),
-		Role:          claims.Role,
-		BoundTenantID: strings.TrimSpace(claims.BoundTenantID),
+		SubjectID:     subjectID,
+		Role:          role,
+		BoundTenantID: boundTenantID,
 	}, nil
 }
 
@@ -1102,12 +1292,12 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 // context identity (when no Bearer header overrides it) OR a signed `Authorization: Bearer <jwt>`.
 func (s *State) AuthenticateRequest(ctx context.Context, h http.Header) (CallerPrincipal, error) {
 	if h != nil && strings.TrimSpace(h.Get("Authorization")) != "" {
-		return s.AuthenticateHeader(h)
+		return s.authenticateHeaderContext(ctx, h)
 	}
 	if workerCaller, ok := CallerFromInternalWorkerContext(ctx); ok {
 		return workerCaller, nil
 	}
-	return s.AuthenticateHeader(h)
+	return s.authenticateHeaderContext(ctx, h)
 }
 
 func (s *State) InstanceID() string {
@@ -1453,6 +1643,7 @@ func sessionFromAuthMap(caller CallerPrincipal, authTenants map[string]bool, pro
 	}
 	return postgres.SessionContext{
 		ScopeMode:           scope,
+		ActorRole:           strings.TrimSpace(caller.Role),
 		ActorPseudonymID:    id.CanonicalOrV5("actor", caller.SubjectID),
 		ProviderID:          providerID,
 		AuthorizedTenantIDs: authList,
@@ -2475,10 +2666,62 @@ func (s *State) seedReferenceEnvironment() {
 			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "astrid@nordiccloud.no"),
 			DEK:       []byte("dek-astrid-fjordbank-01"),
 		},
+		id.DemoActorErikID: {
+			Resolved:  &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorErikID, DisplayName: "Erik Nygaard (MSP Peer SRE)", Email: "erik@nordiccloud.no"},
+			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "erik@nordiccloud.no"),
+			DEK:       []byte("dek-erik-fjordbank-03"),
+		},
 		id.DemoActorHenrikID: {
 			Resolved:  &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorHenrikID, DisplayName: "Henrik Solberg (FjordBank Prod Owner)", Email: "henrik.solberg@fjordbank.no"},
 			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "henrik.solberg@fjordbank.no"),
 			DEK:       []byte("dek-henrik-fjordbank-02"),
+		},
+	}
+	s.partyRoles[tFjord] = []*v1.PartyRole{
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":astrid-sre"), TenantId: tFjord, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":henrik-approver"), TenantId: tFjord, RoleName: "Henrik Solberg (Client Prod Approver)", EngagedSubjectId: id.DemoActorHenrikID, SpicedbRelation: "client_approver", Status: "approved", CreatedAt: tsNow},
+	}
+	s.partyRoles[tOslo] = []*v1.PartyRole{
+		{Id: id.DeterministicV5("party-role:" + tOslo + ":astrid-sre"), TenantId: tOslo, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
+	}
+
+	demoSchedID := id.DeterministicV5("oncall-schedule:" + tFjord + ":payments-24x7-primary")
+	s.oncallSchedules[tFjord] = []*v1.OnCallSchedule{
+		{
+			Id:           demoSchedID,
+			TenantId:     tFjord,
+			TeamId:       id.DemoTeamSrePaymentsID,
+			Name:         "Payments 24x7 Primary Rotation",
+			IanaTimezone: "Europe/Oslo",
+			Layers: []*v1.OnCallRotationLayer{
+				{
+					Name:                    "L1 Primary SRE",
+					ParticipantPseudonymIds: []string{id.DemoActorAstridID, id.DemoActorHenrikID},
+					RotationIntervalHours:   168,
+					HandoffHourLocal:        9,
+					EffectiveFrom:           timestamppb.New(time.Date(2026, 1, 5, 8, 0, 0, 0, time.UTC)),
+				},
+			},
+			Version:   1,
+			UpdatedAt: tsNow,
+		},
+	}
+	s.escalationPolicies[tFjord] = []*v1.EscalationPolicy{
+		{
+			Id:       id.DeterministicV5("escalation-policy:" + tFjord + ":payments-multi-step"),
+			TenantId: tFjord,
+			TeamId:   id.DemoTeamSrePaymentsID,
+			Name:     "Payments Multi-Step Escalation",
+			Steps: []*v1.EscalationStep{
+				{StepNumber: 1, DelaySeconds: 300, TargetKind: "schedule", TargetId: demoSchedID},
+				{StepNumber: 2, DelaySeconds: 600, TargetKind: "team_lead", TargetId: id.DemoTeamSrePaymentsID},
+			},
+			RepeatCycles:           1,
+			AutoTriggerMaxPriority: 0,
+			TriggerOnSlaWarning:    false,
+			Version:                1,
+			UpdatedAt:              tsNow,
 		},
 	}
 

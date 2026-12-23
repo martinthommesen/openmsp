@@ -14,8 +14,11 @@ spec:
   enableSuperuserAccess: {{ .Values.postgresql.cloudNativePg.enableCoreSuperuserAccess }}
   {{- if .Values.postgresql.cloudNativePg.enableCoreSuperuserAccess }}
   superuserSecret:
-    name: {{ printf "%s-cnpg-superuser" $secretName | quote }}
+    name: {{ .Values.postgresql.cloudNativePg.coreSuperuserSecretName | quote }}
   {{- end }}
+  certificates:
+    serverTLSSecret: {{ $internalTlsSecret | quote }}
+    serverCASecret: {{ $internalTlsSecret | quote }}
   inheritedMetadata:
     labels:
       app.kubernetes.io/name: postgresql
@@ -25,7 +28,7 @@ spec:
       database: openmsp_core
       owner: openmsp_app
       secret:
-        name: {{ printf "%s-cnpg-core-app" $secretName | quote }}
+        name: {{ .Values.postgresql.cloudNativePg.coreAppSecretName | quote }}
   postgresql:
     parameters:
       wal_level: "logical"
@@ -75,6 +78,9 @@ spec:
   instances: {{ .Values.postgresql.cloudNativePg.platformInstances }}
   imageName: {{ .Values.postgresql.cnpgOperandImage | quote }}
   enableSuperuserAccess: false
+  certificates:
+    serverTLSSecret: {{ $internalTlsSecret | quote }}
+    serverCASecret: {{ $internalTlsSecret | quote }}
   inheritedMetadata:
     labels:
       app.kubernetes.io/name: postgresql
@@ -84,7 +90,12 @@ spec:
       database: openmsp_core
       owner: openmsp_platform
       secret:
-        name: {{ printf "%s-cnpg-platform-app" $secretName | quote }}
+        name: {{ .Values.postgresql.cloudNativePg.platformAppSecretName | quote }}
+      postInitSQL:
+        - CREATE DATABASE temporal OWNER openmsp_platform;
+        - CREATE DATABASE temporal_visibility OWNER openmsp_platform;
+      postInitApplicationSQL:
+        - GRANT ALL PRIVILEGES ON SCHEMA public TO openmsp_platform;
   postgresql:
     parameters:
       max_connections: "400"

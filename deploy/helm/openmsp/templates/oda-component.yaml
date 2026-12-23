@@ -9,12 +9,18 @@ metadata:
   labels:
     oda.tmforum.org/componentName: {{ $comp }}
     app.kubernetes.io/name: openmsp
+    app.kubernetes.io/part-of: openmsp-oda
 spec:
   id: TMFC-OPENMSP-001
   name: OpenMSPAutonomousServiceOperations
-  version: {{ .Chart.AppVersion | quote }}
+  version: {{ .Chart.AppVersion }}
+  description: >-
+    Open-source multi-tenant Service Management, SID Service/Resource Topology
+    Inventory, Assurance, Durable On-Call Escalations, Multi-Item Catalog
+    Fulfillment, Signed TMF635 Usage Metering, and Tier 0-3 Autonomous
+    Operations ODA Component.
   functionalBlock: Production
-  publicationDate: "2026-12-22T00:00:00Z"
+  publicationDate: "2026-12-23T00:00:00Z"
   status: deployment
   maintainers:
     - name: OpenMSP Maintainers
@@ -25,6 +31,7 @@ spec:
         (dict "name" "party-management" "spec" "TMF632-v5.0.0.oas.yaml" "sub" "partyManagement/v5")
         (dict "name" "service-catalog-management" "spec" "TMF633-v5.0.0.oas.yaml" "sub" "serviceCatalogManagement/v5")
         (dict "name" "resource-catalog-management" "spec" "TMF634-v5.0.0.oas.yaml" "sub" "resourceCatalogManagement/v5")
+        (dict "name" "usage-management" "spec" "TMF635-v5.0.0.oas.yaml" "sub" "usageManagement/v5")
         (dict "name" "service-ordering-management" "spec" "TMF641-v5.0.0.oas.yaml" "sub" "serviceOrdering/v5")
         (dict "name" "service-inventory-management" "spec" "TMF638-v5.0.0.oas.yaml" "sub" "serviceInventory/v5")
         (dict "name" "resource-inventory-management" "spec" "TMF639-v5.0.0.oas.yaml" "sub" "resourceInventory/v5")
@@ -87,6 +94,14 @@ spec:
         resources:
           - ServiceProblemCreateEvent
           - ServiceProblemStatusChangeEvent
+      - name: usage-management-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/usageManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - UsageCreateEvent
+          - UsageStateChangeEvent
       - name: service-inventory-events
         implementation: openmsp-event-hub
         apiType: cloudevents

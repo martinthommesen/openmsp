@@ -11,6 +11,7 @@ export const TASK_QUEUE_DISCOVERY = "openmsp.connectors.cloud"
 export const SIGNAL_APPROVAL_DECIDED = "openmsp.approval.decided"
 export const SIGNAL_EDGE_COMPLETED = "openmsp.edge.completed"
 export const SIGNAL_ALARM_CORRELATED = "openmsp.alarm.correlated"
+export const SIGNAL_ONCALL_ACK = "openmsp.oncall.ack"
 
 export interface IncidentTriageWorkflowInput {
   readonly tenantId: string
@@ -238,6 +239,54 @@ export interface OpenMspTemporalActivities {
     readonly edgeTaskId: string
     readonly edgeZone: string
   }>
+
+  advanceOnCallEscalationStepActivity(input: {
+    readonly tenantId: string
+    readonly pageId: string
+    readonly stepNumber: number
+    readonly cycleIndex: number
+    readonly exhausted: boolean
+  }): Promise<{
+    readonly tenantId: string
+    readonly pageId: string
+    readonly status: string
+    readonly currentStep: number
+    readonly alreadyTerminal: boolean
+  }>
+}
+
+export interface OnCallStepSpec {
+  readonly stepNumber: number
+  readonly delaySeconds: number
+  readonly targetKind: string
+  readonly targetId: string
+}
+
+export interface OnCallEscalationWorkflowInput {
+  readonly tenantId: string
+  readonly pageId: string
+  readonly escalationPolicyId: string
+  readonly teamId: string
+  readonly workItemId?: string
+  readonly alarmId?: string
+  readonly summary: string
+  readonly repeatCycles: number
+  readonly steps: ReadonlyArray<OnCallStepSpec>
+}
+
+export interface OnCallAckSignalPayload {
+  readonly tenantId: string
+  readonly pageId: string
+  readonly acknowledgedByPseudonymId: string
+  readonly resolved: boolean
+  readonly note?: string
+}
+
+export interface OnCallEscalationWorkflowOutput {
+  readonly tenantId: string
+  readonly pageId: string
+  readonly finalStatus: "ACKNOWLEDGED" | "RESOLVED" | "EXHAUSTED"
+  readonly finalStep: number
 }
 
 /**

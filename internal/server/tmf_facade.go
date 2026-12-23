@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,28 +15,89 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const maxTMFBodyBytes = 1 << 20 // 1 MiB
 
-var allowedOpenAPISpecs = map[string]struct {
-	Title    string
-	ListPath string
-}{
-	"tmf621":          {"TMF621 Trouble Ticket Management v5", "/troubleTicket/v5/troubleTicket"},
-	"trouble-ticket":  {"TMF621 Trouble Ticket Management v5", "/troubleTicket/v5/troubleTicket"},
-	"tmf642":          {"TMF642 Alarm Management v5", "/alarmManagement/v5/alarm"},
-	"alarm":           {"TMF642 Alarm Management v5", "/alarmManagement/v5/alarm"},
-	"tmf641":          {"TMF641 Service Ordering v5", "/serviceOrdering/v5/serviceOrder"},
-	"service-order":   {"TMF641 Service Ordering v5", "/serviceOrdering/v5/serviceOrder"},
-	"tmf633":          {"TMF633 Service Catalog Management v5", "/serviceCatalogManagement/v5/serviceSpecification"},
-	"service-catalog": {"TMF633 Service Catalog Management v5", "/serviceCatalogManagement/v5/serviceSpecification"},
-	"tmf638":          {"TMF638 Service Inventory v5", "/serviceInventory/v5/service"},
-	"tmf639":          {"TMF639 Resource Inventory v5", "/resourceInventory/v5/resource"},
-	"tmf632":          {"TMF632 Party Management v5", "/partyManagement/v5/organization"},
-	"tmf669":          {"TMF669 Party Role Management v5", "/partyRoleManagement/v5/partyRole"},
+var tmfPIITokenScrubRegex = regexp.MustCompile(`\{\{pii:[^}]+\}\}`)
+
+type tmfOpenAPISpecMeta struct {
+	Title        string
+	ListPath     string
+	HubSubPath   string
+	SupportsPost bool
+	SupportsPatch bool
+}
+
+var allowedOpenAPISpecs = map[string]tmfOpenAPISpecMeta{
+	"tmf621":          {"TMF621 Trouble Ticket Management v5", "/troubleTicket/v5/troubleTicket", "/troubleTicket/v5/hub", true, true},
+	"trouble-ticket":  {"TMF621 Trouble Ticket Management v5", "/troubleTicket/v5/troubleTicket", "/troubleTicket/v5/hub", true, true},
+	"tmf642":          {"TMF642 Alarm Management v5", "/alarmManagement/v5/alarm", "/alarmManagement/v5/hub", false, false},
+	"alarm":           {"TMF642 Alarm Management v5", "/alarmManagement/v5/alarm", "/alarmManagement/v5/hub", false, false},
+	"tmf641":          {"TMF641 Service Ordering v5", "/serviceOrdering/v5/serviceOrder", "/serviceOrdering/v5/hub", false, false},
+	"service-order":   {"TMF641 Service Ordering v5", "/serviceOrdering/v5/serviceOrder", "/serviceOrdering/v5/hub", false, false},
+	"tmf633":          {"TMF633 Service Catalog Management v5", "/serviceCatalogManagement/v5/serviceSpecification", "/serviceCatalogManagement/v5/hub", false, false},
+	"service-catalog": {"TMF633 Service Catalog Management v5", "/serviceCatalogManagement/v5/serviceSpecification", "/serviceCatalogManagement/v5/hub", false, false},
+	"tmf638":          {"TMF638 Service Inventory v5", "/serviceInventory/v5/service", "/serviceInventory/v5/hub", false, false},
+	"tmf639":          {"TMF639 Resource Inventory v5", "/resourceInventory/v5/resource", "/resourceInventory/v5/hub", false, false},
+	"tmf632":          {"TMF632 Party Management v5", "/partyManagement/v5/organization", "/partyManagement/v5/hub", false, false},
+	"tmf669":          {"TMF669 Party Role Management v5", "/partyRoleManagement/v5/partyRole", "/partyRoleManagement/v5/hub", false, false},
+	"tmf635":          {"TMF635 Usage Management v5", "/usageManagement/v5/usage", "/usageManagement/v5/hub", true, false},
+	"usage":           {"TMF635 Usage Management v5", "/usageManagement/v5/usage", "/usageManagement/v5/hub", true, false},
+	"tmf655":          {"TMF655 Change Management v5", "/changeManagement/v5/changeRequest", "/changeManagement/v5/hub", true, true},
+	"change":          {"TMF655 Change Management v5", "/changeManagement/v5/changeRequest", "/changeManagement/v5/hub", true, true},
+	"tmf656":          {"TMF656 Service Problem Management v5", "/serviceProblemManagement/v5/serviceProblem", "/serviceProblemManagement/v5/hub", true, true},
+	"service-problem": {"TMF656 Service Problem Management v5", "/serviceProblemManagement/v5/serviceProblem", "/serviceProblemManagement/v5/hub", true, true},
+}
+
+func scrubTMFTokenizedPIIString(s string) string {
+	if !strings.Contains(s, "{{pii:") {
+		return s
+	}
+	return tmfPIITokenScrubRegex.ReplaceAllString(s, "[REDACTED-PII]")
+}
+
+func scrubTMFMapTokenizedPII(m map[string]any) {
+	for k, v := range m {
+		switch tv := v.(type) {
+		case string:
+			m[k] = scrubTMFTokenizedPIIString(tv)
+		case map[string]any:
+			scrubTMFMapTokenizedPII(tv)
+		case []map[string]any:
+			for _, elem := range tv {
+				scrubTMFMapTokenizedPII(elem)
+			}
+		}
+	}
+}
+
+func inferTMFBasePathFromHref(item map[string]any) string {
+	if href, ok := item["href"].(string); ok && href != "" {
+		for _, sub := range []string{
+			"/troubleTicket/v5/",
+			"/alarmManagement/v5/",
+			"/serviceOrdering/v5/",
+			"/serviceCatalogManagement/v5/",
+			"/serviceInventory/v5/",
+			"/resourceInventory/v5/",
+			"/partyManagement/v5/",
+			"/partyRoleManagement/v5/",
+			"/changeManagement/v5/",
+			"/serviceProblemManagement/v5/",
+			"/usageManagement/v5/",
+		} {
+			if idx := strings.Index(href, sub); idx >= 0 {
+				if idx == 0 {
+					return ""
+				}
+				return href[:idx]
+			}
+		}
+	}
+	return "/tmf-api"
 }
 
 func parseTMFPagination(r *http.Request) (offset int, limit int) {
@@ -51,12 +113,42 @@ func parseTMFPagination(r *http.Request) (offset int, limit int) {
 	return offset, limit
 }
 
+func ensureTMFPolymorphicMetadata(item map[string]any, explicitBasePath ...string) map[string]any {
+	if item == nil {
+		return nil
+	}
+	scrubTMFMapTokenizedPII(item)
+	typeStr, _ := item["@type"].(string)
+	if typeStr != "" {
+		if _, hasBase := item["@baseType"]; !hasBase {
+			item["@baseType"] = "Entity"
+		}
+		if _, hasSchema := item["@schemaLocation"]; !hasSchema {
+			bp := ""
+			if len(explicitBasePath) > 0 && strings.TrimSpace(explicitBasePath[0]) != "" {
+				bp = strings.TrimRight(strings.TrimSpace(explicitBasePath[0]), "/")
+			} else {
+				bp = inferTMFBasePathFromHref(item)
+			}
+			item["@schemaLocation"] = bp + "/schema/v5/" + typeStr + ".schema.json"
+		}
+	}
+	return item
+}
+
 func projectTMFFields(r *http.Request, item map[string]any) map[string]any {
+	ensureTMFPolymorphicMetadata(item)
 	fieldsParam := strings.TrimSpace(r.URL.Query().Get("fields"))
 	if fieldsParam == "" {
 		return item
 	}
-	keep := map[string]bool{"id": true, "href": true, "@type": true}
+	keep := map[string]bool{
+		"id":              true,
+		"href":            true,
+		"@type":           true,
+		"@baseType":       true,
+		"@schemaLocation": true,
+	}
 	if !strings.EqualFold(fieldsParam, "none") {
 		for _, f := range strings.Split(fieldsParam, ",") {
 			if trimmed := strings.TrimSpace(f); trimmed != "" {
@@ -173,6 +265,8 @@ func writeTMFConnectError(w http.ResponseWriter, err error) {
 		writeTMFError(w, http.StatusNotFound, "404", err.Error())
 	case connect.CodeInvalidArgument:
 		writeTMFError(w, http.StatusBadRequest, "400", err.Error())
+	case connect.CodeFailedPrecondition, connect.CodeAborted, connect.CodeAlreadyExists:
+		writeTMFError(w, http.StatusConflict, "409", err.Error())
 	case connect.CodeUnavailable:
 		writeTMFError(w, http.StatusServiceUnavailable, "503", err.Error())
 	default:
@@ -203,34 +297,60 @@ func (s *ControlPlaneServer) findAuthorizedTMFWorkItem(ctx context.Context, r *h
 }
 
 func tmfTicketStatus(lifecycle string) string {
-	switch strings.ToUpper(lifecycle) {
-	case "OPEN":
+	switch strings.ToUpper(strings.TrimSpace(lifecycle)) {
+	case "OPEN", "ACKNOWLEDGED", "SUBMITTED", "CREATED":
 		return "acknowledged"
-	case "IN_PROGRESS":
+	case "SCHEDULED":
+		return "scheduled"
+	case "IN_PROGRESS", "INPROGRESS", "EXECUTING", "ASSESSING":
 		return "inProgress"
-	case "AWAITING_CLIENT_INFO", "AWAITING_CLIENT_SIGN_OFF":
+	case "PENDING", "AWAITING_CLIENT_INFO":
 		return "pending"
+	case "HELD", "AWAITING_CLIENT_SIGN_OFF":
+		return "held"
 	case "RESOLVED":
 		return "resolved"
+	case "COMPLETED", "IMPLEMENTED":
+		return "completed"
 	case "CLOSED":
 		return "closed"
+	case "CANCELLED", "CANCELED":
+		return "cancelled"
+	case "ABORTED":
+		return "aborted"
+	case "REJECTED":
+		return "rejected"
+	case "FAILED":
+		return "failed"
 	default:
 		return "inProgress"
 	}
 }
 
 func tmfOrderState(lifecycle string) string {
-	switch strings.ToUpper(lifecycle) {
-	case "OPEN":
+	switch strings.ToUpper(strings.TrimSpace(lifecycle)) {
+	case "OPEN", "ACKNOWLEDGED":
 		return "acknowledged"
-	case "IN_PROGRESS":
+	case "PENDING", "SCHEDULED", "AWAITING_CLIENT_INFO":
+		return "pending"
+	case "HELD", "AWAITING_CLIENT_SIGN_OFF":
+		return "held"
+	case "IN_PROGRESS", "INPROGRESS":
 		return "inProgress"
 	case "COMPLETED", "RESOLVED":
 		return "completed"
-	case "PARTIAL_FAILURE":
+	case "PARTIAL", "PARTIAL_FAILURE":
 		return "partial"
+	case "CANCELLED", "CANCELED", "ABORTED":
+		return "cancelled"
+	case "REJECTED":
+		return "rejected"
 	case "FAILED":
 		return "failed"
+	case "ASSESSINGCANCELLATION", "ASSESSING_CANCELLATION":
+		return "assessingCancellation"
+	case "PENDINGCANCELLATION", "PENDING_CANCELLATION":
+		return "pendingCancellation"
 	default:
 		return "inProgress"
 	}
@@ -292,7 +412,7 @@ func workItemToTMFTroubleTicket(basePath string, wi *v1.WorkItem) map[string]any
 		"href":             basePath + "/troubleTicket/v5/troubleTicket/" + url.PathEscape(wi.Id),
 		"externalId":       wi.DisplayKey,
 		"name":             wi.Title,
-		"description":      wi.DescriptionTokenizedMd,
+		"description":      scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd),
 		"severity":         tmfSeverity(wi.Severity),
 		"priority":         strconv.Itoa(int(wi.Priority)),
 		"status":           tmfTicketStatus(wi.LifecycleState),
@@ -301,6 +421,7 @@ func workItemToTMFTroubleTicket(basePath string, wi *v1.WorkItem) map[string]any
 		"relatedParty":     relatedTenantParty(wi.TenantId),
 		"@type":            "TroubleTicket",
 		"@baseType":        "Entity",
+		"@schemaLocation":  basePath + "/schema/v5/TroubleTicket.schema.json",
 	}
 }
 
@@ -332,6 +453,7 @@ func alarmToTMF642(basePath string, al *v1.Alarm) map[string]any {
 		"alarmRaisedTime":         al.RaisedAt.AsTime().Format(time.RFC3339),
 		"@type":                   "Alarm",
 		"@baseType":               "Entity",
+		"@schemaLocation":         basePath + "/schema/v5/Alarm.schema.json",
 	}
 }
 
@@ -354,13 +476,14 @@ func workItemToTMF641Order(basePath string, wi *v1.WorkItem) map[string]any {
 		"id":               wi.Id,
 		"href":             basePath + "/serviceOrdering/v5/serviceOrder/" + url.PathEscape(wi.Id),
 		"externalId":       wi.DisplayKey,
-		"description":      wi.Title,
+		"description":      scrubTMFTokenizedPIIString(wi.Title),
 		"state":            tmfOrderState(wi.LifecycleState),
 		"orderDate":        wi.CreatedAt.AsTime().Format(time.RFC3339),
 		"relatedParty":     relatedTenantParty(wi.TenantId),
 		"serviceOrderItem": items,
 		"@type":            "ServiceOrder",
 		"@baseType":        "Entity",
+		"@schemaLocation":  basePath + "/schema/v5/ServiceOrder.schema.json",
 	}
 }
 
@@ -374,6 +497,7 @@ func blueprintToTMF633(basePath string, bp *v1.Blueprint) map[string]any {
 		"lifecycleStatus": strings.ToLower(strings.TrimPrefix(bp.Status.String(), "BLUEPRINT_STATUS_")),
 		"@type":           "ServiceSpecification",
 		"@baseType":       "Entity",
+		"@schemaLocation": basePath + "/schema/v5/ServiceSpecification.schema.json",
 	}
 }
 
@@ -385,37 +509,21 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 			return
 		}
-		var tenantCount, wiCount, alarmCount, aprCount int
+		ctx := r.Context()
+		var tenantCount, wiCount, alarmCount, aprCount, activeSlaBreaches int
+		var wormUnanchored int64
+		var walLagBytes uint64
+
 		if s.State.PGStore != nil {
-			ctx := r.Context()
 			provID, _ := s.State.ProviderIDs()
-			if tenants, err := s.State.PGStore.ListTenants(ctx, postgres.SessionContext{
-				ScopeMode:  "system_projector",
-				ProviderID: provID,
-			}); err == nil {
-				authIDs := make([]string, 0, len(tenants))
-				for _, t := range tenants {
-					if t.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
-						authIDs = append(authIDs, t.Id)
-					}
-				}
-				tenantCount = len(authIDs)
-				if len(authIDs) > 0 {
-					sysSess := postgres.SessionContext{
-						ScopeMode:           "system_projector",
-						ProviderID:          provID,
-						AuthorizedTenantIDs: authIDs,
-					}
-					if items, err := s.State.PGStore.ListWorkItems(ctx, sysSess); err == nil {
-						wiCount = len(items)
-					}
-					if alarms, err := s.State.PGStore.ListAlarms(ctx, sysSess); err == nil {
-						alarmCount = len(alarms)
-					}
-					if aprs, err := s.State.PGStore.ListApprovalRequests(ctx, sysSess, ""); err == nil {
-						aprCount = len(aprs)
-					}
-				}
+			if fm, err := s.State.PGStore.ReadPrometheusFleetMetrics(ctx, provID); err == nil {
+				tenantCount = fm.TenantCount
+				wiCount = fm.WorkItemCount
+				alarmCount = fm.AlarmCount
+				aprCount = fm.ApprovalCount
+				activeSlaBreaches = fm.ActiveSLABreaches
+				wormUnanchored = fm.WORMUnanchored
+				walLagBytes = fm.WALLagBytes
 			}
 		} else {
 			s.State.mu.RLock()
@@ -423,17 +531,82 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 			wiCount = len(s.State.workItems)
 			alarmCount = len(s.State.alarms)
 			aprCount = len(s.State.approvals)
+			for _, wi := range s.State.workItems {
+				if wi == nil {
+					continue
+				}
+				upper := strings.ToUpper(strings.TrimSpace(wi.LifecycleState))
+				if upper == "RESOLVED" || upper == "CLOSED" || upper == "CANCELLED" || upper == "COMPLETED" || upper == "REJECTED" || upper == "ABORTED" {
+					continue
+				}
+				for _, tm := range wi.SlaTimers {
+					if tm != nil && tm.Breached {
+						activeSlaBreaches++
+						break
+					}
+				}
+			}
+			if s.State.AuditLedger != nil {
+				for tid := range s.State.tenants {
+					entries := s.State.AuditLedger.List(tid, 0, 0)
+					if len(entries) == 0 {
+						continue
+					}
+					var maxAnchored int64
+					for _, a := range s.State.merkleAnchors[tid] {
+						if a.ToSeq > maxAnchored {
+							maxAnchored = a.ToSeq
+						}
+					}
+					lastSeq := entries[len(entries)-1].TenantSeq
+					if lastSeq > maxAnchored {
+						wormUnanchored += lastSeq - maxAnchored
+					}
+				}
+			}
 			s.State.mu.RUnlock()
 		}
 
+		var projectorLagSeq uint64
+		if s.State.StreamBus != nil {
+			if wmSeq, _, hasWM := s.State.StreamBus.GraphAssertionWatermark(ctx); hasWM {
+				var maxProjected uint64
+				for _, p := range s.State.Projectors {
+					if c := p.ProjectedCount(); c > maxProjected {
+						maxProjected = c
+					}
+				}
+				if wmSeq > maxProjected {
+					projectorLagSeq = wmSeq - maxProjected
+				}
+			}
+		}
+		activePages := s.State.ActiveOpenIncidentPagesCount(ctx)
+
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		telemetry.Default().WritePrometheusMetrics(w)
 		fmt.Fprintf(w, "# HELP openmsp_tenants_total Active tenants managed by OpenMSP.\n# TYPE openmsp_tenants_total gauge\nopenmsp_tenants_total %d\n", tenantCount)
 		fmt.Fprintf(w, "# HELP openmsp_work_items_total Work items across all tenants.\n# TYPE openmsp_work_items_total gauge\nopenmsp_work_items_total %d\n", wiCount)
 		fmt.Fprintf(w, "# HELP openmsp_alarms_total Active and historical TMF642 alarms.\n# TYPE openmsp_alarms_total gauge\nopenmsp_alarms_total %d\n", alarmCount)
 		fmt.Fprintf(w, "# HELP openmsp_approval_requests_total OPA gated approval requests.\n# TYPE openmsp_approval_requests_total gauge\nopenmsp_approval_requests_total %d\n", aprCount)
 		fmt.Fprintf(w, "# HELP openmsp_jetstream_seq_current Latest emitted delta sequence.\n# TYPE openmsp_jetstream_seq_current counter\nopenmsp_jetstream_seq_current %d\n", s.State.jetstreamSeq.Load())
+		fmt.Fprintf(w, "# HELP openmsp_wal_relay_lag_bytes PostgreSQL logical WAL replication lag in bytes.\n# TYPE openmsp_wal_relay_lag_bytes gauge\nopenmsp_wal_relay_lag_bytes %d\n", walLagBytes)
+		fmt.Fprintf(w, "# HELP openmsp_neo4j_projector_lag_seq Unprojected NATS JetStream graph assertion sequence lag.\n# TYPE openmsp_neo4j_projector_lag_seq gauge\nopenmsp_neo4j_projector_lag_seq %d\n", projectorLagSeq)
+		fmt.Fprintf(w, "# HELP openmsp_sla_active_breaches Active open work items currently in SLA breach.\n# TYPE openmsp_sla_active_breaches gauge\nopenmsp_sla_active_breaches %d\n", activeSlaBreaches)
+		fmt.Fprintf(w, "# HELP openmsp_worm_unanchored_entries Audit ledger entries awaiting S3 WORM RFC-6962 Merkle anchor sealing.\n# TYPE openmsp_worm_unanchored_entries gauge\nopenmsp_worm_unanchored_entries %d\n", wormUnanchored)
+		fmt.Fprintf(w, "# HELP openmsp_oncall_active_pages Open TRIGGERED or ACKNOWLEDGED incident pages across all tenants.\n# TYPE openmsp_oncall_active_pages gauge\nopenmsp_oncall_active_pages %d\n", activePages)
 	})
 	return mux
+}
+
+func hubSubscriptionToTMF(basePath, hubPath string, sub *v1.HubSubscription) map[string]any {
+	return ensureTMFPolymorphicMetadata(map[string]any{
+		"id":       sub.Id,
+		"href":     hubPath + "/" + url.PathEscape(sub.Id),
+		"callback": sub.CallbackUrl,
+		"query":    sub.QueryFilter,
+		"@type":    "EventSubscription",
+	}, basePath)
 }
 
 func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, apiSubPath, tmfCode string) {
@@ -505,13 +678,7 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			s.State.mu.Unlock()
 		}
 
-		writeTMFJSON(w, http.StatusCreated, map[string]any{
-			"id":       sub.Id,
-			"href":     hubPath + "/" + sub.Id,
-			"callback": sub.CallbackUrl,
-			"query":    sub.QueryFilter,
-			"@type":    "EventSubscription",
-		})
+		writeTMFJSON(w, http.StatusCreated, hubSubscriptionToTMF(basePath, hubPath, sub))
 	})
 
 	mux.HandleFunc(hubPath+"/", func(w http.ResponseWriter, r *http.Request) {
@@ -519,51 +686,73 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 		if !ok {
 			return
 		}
-		if r.Method != http.MethodDelete {
-			writeTMFError(w, http.StatusMethodNotAllowed, "405", "only DELETE is supported on /hub/{id}")
+		if r.Method != http.MethodGet && r.Method != http.MethodDelete {
+			writeTMFError(w, http.StatusMethodNotAllowed, "405", "only GET and DELETE are supported on /hub/{id}")
 			return
 		}
 		ctx := r.Context()
-		subID := strings.TrimPrefix(r.URL.Path, hubPath+"/")
+		subID, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, hubPath+"/"))
+		if strings.TrimSpace(subID) == "" || strings.Contains(subID, "/") {
+			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
+			return
+		}
 		if s.State.PGStore != nil {
-			authMap, aErr := s.State.AuthorizedTenantMapContext(ctx, caller, PermManageTenantAdmin, true, "")
+			authMap, aErr := s.State.AuthorizedTenantMapContext(ctx, caller, PermManageTenantAdmin, r.Method == http.MethodDelete, ExtractMinZedToken(r.Header))
 			if aErr != nil || len(authMap) == 0 {
 				writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 				return
 			}
-			var foundTenant string
 			for tid := range authMap {
-				sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tid, true)
+				sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tid, r.Method == http.MethodDelete)
 				if sErr != nil {
 					continue
 				}
-				if sub, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tid, subID); gErr == nil && sub != nil {
-					foundTenant = sub.TenantId
-					if dErr := s.State.PGStore.DeleteHubSubscription(ctx, sess, foundTenant, subID); dErr != nil {
-						writeTMFError(w, http.StatusInternalServerError, "500", dErr.Error())
-						return
-					}
-					_, _ = s.State.AppendAuditContext(ctx, sess, foundTenant, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID})
-					break
+				sub, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tid, subID)
+				if gErr != nil || sub == nil || !strings.EqualFold(sub.TmfApiCode, tmfCode) {
+					continue
 				}
+				if r.Method == http.MethodGet {
+					writeTMFEntity(w, r, http.StatusOK, hubSubscriptionToTMF(basePath, hubPath, sub))
+					return
+				}
+				if dErr := s.State.PGStore.DeleteHubSubscription(ctx, sess, sub.TenantId, subID); dErr != nil {
+					writeTMFError(w, http.StatusInternalServerError, "500", dErr.Error())
+					return
+				}
+				_, _ = s.State.AppendAuditContext(ctx, sess, sub.TenantId, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID, "tmf_api": tmfCode})
+				w.WriteHeader(http.StatusNoContent)
+				return
 			}
-			if foundTenant == "" {
+			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
+			return
+		}
+
+		if r.Method == http.MethodGet {
+			s.State.mu.RLock()
+			sub, exists := s.State.hubSubscriptions[subID]
+			allowed := exists && sub != nil && strings.EqualFold(sub.TmfApiCode, tmfCode) && s.State.CheckPermissionLocked(caller, sub.TenantId, PermManageTenantAdmin) == nil
+			var doc map[string]any
+			if allowed {
+				doc = hubSubscriptionToTMF(basePath, hubPath, sub)
+			}
+			s.State.mu.RUnlock()
+			if !allowed {
 				writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 				return
 			}
-			w.WriteHeader(http.StatusNoContent)
+			writeTMFEntity(w, r, http.StatusOK, doc)
 			return
 		}
 
 		s.State.mu.Lock()
 		sub, exists := s.State.hubSubscriptions[subID]
-		if !exists || s.State.CheckPermissionLocked(caller, sub.TenantId, PermManageTenantAdmin) != nil {
+		if !exists || sub == nil || !strings.EqualFold(sub.TmfApiCode, tmfCode) || s.State.CheckPermissionLocked(caller, sub.TenantId, PermManageTenantAdmin) != nil {
 			s.State.mu.Unlock()
 			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 			return
 		}
 		delete(s.State.hubSubscriptions, subID)
-		s.State.appendAuditLocked(sub.TenantId, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID})
+		s.State.appendAuditLocked(sub.TenantId, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID, "tmf_api": tmfCode})
 		s.State.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -697,9 +886,20 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 			return
 		}
 		fullListPath := base + meta.ListPath
+		fullHubPath := base + meta.HubSubPath
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "openapi: 3.0.3\ninfo:\n  title: %q\n  version: \"5.0.0\"\npaths:\n  %s:\n    get:\n      summary: List resources\n      responses:\n        \"200\":\n          description: OK\n        \"206\":\n          description: Partial Content\n", meta.Title, fullListPath)
+		if meta.SupportsPost {
+			fmt.Fprintf(&sb, "    post:\n      summary: Create resource\n      responses:\n        \"201\":\n          description: Created\n")
+		}
+		fmt.Fprintf(&sb, "  %s/{id}:\n    get:\n      summary: Retrieve resource by ID\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: OK\n        \"404\":\n          description: Not Found\n", fullListPath)
+		if meta.SupportsPatch {
+			fmt.Fprintf(&sb, "    patch:\n      summary: Partially update resource (RFC 7396 Merge-Patch / RFC 6902 JSON-Patch)\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: OK\n        \"409\":\n          description: Precondition or transition conflict\n")
+		}
+		fmt.Fprintf(&sb, "  %s:\n    post:\n      summary: Register TMF EventSubscription\n      responses:\n        \"201\":\n          description: Created\n  %s/{id}:\n    get:\n      summary: Retrieve TMF EventSubscription\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: OK\n    delete:\n      summary: Unregister TMF EventSubscription\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"204\":\n          description: No Content\n", fullHubPath, fullHubPath)
+
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
-		fmt.Fprintf(w, "openapi: 3.0.3\ninfo:\n  title: %q\n  version: \"5.0.0\"\npaths:\n  %s:\n    get:\n      summary: List resources\n      responses:\n        \"200\":\n          description: OK\n        \"206\":\n          description: Partial Content\n  %s/{id}:\n    get:\n      summary: Retrieve resource by ID\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: OK\n        \"404\":\n          description: Not Found\n",
-			meta.Title, fullListPath, fullListPath)
+		_, _ = w.Write([]byte(sb.String()))
 	})
 
 	// Register `/hub` across Day-1 TMF v5 APIs
@@ -752,39 +952,30 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 				writeTMFError(w, http.StatusBadRequest, "400", "relatedParty[0].id or tenantId is required")
 				return
 			}
-			tid = s.State.ResolveTenantIDContext(ctx, tid)
-			if err := s.State.CheckPermissionContext(ctx, caller, tid, PermCreateTicketOrOrder, false); err != nil {
-				writeTMFConnectError(w, err)
-				return
-			}
-			prio, _ := strconv.Atoi(body.Priority)
-			if prio <= 0 || prio > 4 {
-				prio = 2
+			prio := 2
+			if strings.TrimSpace(body.Priority) != "" {
+				parsedPrio, pErr := strconv.Atoi(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(body.Priority)), "p"))
+				if pErr != nil || parsedPrio < 1 || parsedPrio > 5 {
+					writeTMFError(w, http.StatusBadRequest, "400", "priority must be between 1 and 5")
+					return
+				}
+				prio = parsedPrio
 			}
 			sev := parseTMFSeverity(body.Severity)
 
-			wi, _, err := s.createWorkItemContext(ctx, caller, &v1.CreateWorkItemRequest{
+			created, cErr := s.CreateWorkItem(ctx, cloneHeaderOntoConnect(&v1.CreateWorkItemRequest{
 				TenantId:      tid,
 				Kind:          v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 				Title:         body.Name,
 				DescriptionMd: body.Description,
 				Severity:      sev,
 				Priority:      int32(prio),
-			}, false)
-			if err != nil {
-				writeTMFConnectError(w, err)
+			}, r.Header))
+			if cErr != nil {
+				writeTMFConnectError(w, cErr)
 				return
 			}
-			if s.State.PGStore != nil {
-				if sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermCreateTicketOrOrder, wi.TenantId, true); sErr == nil {
-					_, _ = s.State.AppendAuditContext(ctx, sess, wi.TenantId, caller, "tmf621.trouble_ticket.created", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"id": wi.Id})
-				}
-			} else {
-				s.State.mu.Lock()
-				s.State.appendAuditLocked(wi.TenantId, caller, "tmf621.trouble_ticket.created", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"id": wi.Id})
-				s.State.mu.Unlock()
-			}
-			writeTMFEntity(w, r, http.StatusCreated, workItemToTMFTroubleTicket(base, wi))
+			writeTMFEntity(w, r, http.StatusCreated, workItemToTMFTroubleTicket(base, created.Msg.WorkItem))
 
 		case http.MethodGet:
 			items, err := s.State.SortedWorkItemsContext(ctx, caller, nil, ExtractMinZedToken(r.Header))
@@ -814,18 +1005,26 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusForbidden, "403", "compliance_auditor is restricted to AuditService metadata verification")
 			return
 		}
-		if r.Method != http.MethodGet {
-			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
-			return
-		}
 		rawID := strings.TrimPrefix(r.URL.Path, ttBase+"/")
 		itemID, _ := url.PathUnescape(rawID)
-		wi, allowed := s.findAuthorizedTMFWorkItem(r.Context(), r, caller, itemID, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET)
-		if !allowed {
-			writeTMFError(w, http.StatusNotFound, "404", "troubleTicket not found")
-			return
+		switch r.Method {
+		case http.MethodGet:
+			wi, allowed := s.findAuthorizedTMFWorkItem(r.Context(), r, caller, itemID, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET)
+			if !allowed {
+				writeTMFError(w, http.StatusNotFound, "404", "troubleTicket not found")
+				return
+			}
+			writeTMFEntity(w, r, http.StatusOK, workItemToTMFTroubleTicket(base, wi))
+		case http.MethodPatch:
+			wi, allowed := s.findAuthorizedTMFWorkItem(r.Context(), r, caller, itemID, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET)
+			if !allowed {
+				writeTMFError(w, http.StatusNotFound, "404", "troubleTicket not found")
+				return
+			}
+			s.handleTMFWorkItemPatch(w, r, caller, base, wi, workItemToTMFTroubleTicket)
+		default:
+			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 		}
-		writeTMFEntity(w, r, http.StatusOK, workItemToTMFTroubleTicket(base, wi))
 	})
 
 	// 2. TMF642 Alarm Management v5 (`PermReadOperational` — blocked for `client_requester` & `compliance_auditor`)
@@ -1596,4 +1795,6 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 		}
 		writeTMFEntity(w, r, http.StatusOK, out)
 	})
+
+	s.mountTMFv5ExtendedAPIs(mux, base)
 }

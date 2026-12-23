@@ -2,7 +2,6 @@ import {
   AutonomyTier,
   BlueprintKind,
   BlueprintStatus,
-  DEMO_IDS,
   WorkItemKind,
 } from "@openmsp/rpc-contracts"
 import {
@@ -154,17 +153,16 @@ const styles = stylex.create({
 
 export function BlueprintsSlaWorkspace() {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId } = useShellContext()
-  const effectiveTenantId =
-    selectedTenantId !== "ALL"
-      ? selectedTenantId
-      : (persona.boundTenantId ?? DEMO_IDS.tenantFjordBank)
+  const { persona, effectiveTenantId } = useShellContext()
+  const isMsp = persona.role === "msp_operator"
+  const canManageTenantCatalog = isMsp || persona.role === "client_admin"
 
   const tabPrefix = useId()
   const bpKeyId = useId()
   const bpTitleId = useId()
   const bpSchemaId = useId()
   const bpCelId = useId()
+  const bpUnlockGitopsId = useId()
   const ovPatchId = useId()
   const calNameId = useId()
   const calTzId = useId()
@@ -183,6 +181,7 @@ export function BlueprintsSlaWorkspace() {
   const [bpPriorityCel, setBpPriorityCel] = useState(
     'custom_fields.environment == "production" ? 2 : 3',
   )
+  const [breakGitopsLock, setBreakGitopsLock] = useState(false)
   const [overridePatch, setOverridePatch] = useState(
     '{"properties":{"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":24}}}',
   )
@@ -204,6 +203,7 @@ export function BlueprintsSlaWorkspace() {
 
   const effectiveCatalogQuery = useQuery({
     queryKey: ["studio-catalog", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "CatalogService.ResolveEffectiveCatalog",
@@ -217,6 +217,7 @@ export function BlueprintsSlaWorkspace() {
 
   const overridesQuery = useQuery({
     queryKey: ["studio-overrides", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "CatalogService.ListTenantBlueprintOverrides",
@@ -230,6 +231,7 @@ export function BlueprintsSlaWorkspace() {
 
   const calendarsQuery = useQuery({
     queryKey: ["studio-calendars", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "CatalogService.ListBusinessCalendars",
@@ -243,6 +245,7 @@ export function BlueprintsSlaWorkspace() {
 
   const slaQuery = useQuery({
     queryKey: ["studio-sla", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc("CatalogService.ListSlaPolicies", (c, signal) =>
         c.catalog.listSlaPolicies({ tenantId: effectiveTenantId }, { signal }),
@@ -251,6 +254,7 @@ export function BlueprintsSlaWorkspace() {
 
   const maintQuery = useQuery({
     queryKey: ["studio-maint", persona.actorId, effectiveTenantId],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "CatalogService.ListMaintenanceWindows",
@@ -265,6 +269,8 @@ export function BlueprintsSlaWorkspace() {
   const specs = effectiveCatalogQuery.data?.effectiveCatalogSpecs ?? []
   const previewBp =
     specs.find((s) => s.key === selectedPreviewKey) ?? specs[0]
+  const matchingExistingBp = specs.find((s) => s.key === bpKey.trim())
+  const isTargetGitopsLocked = Boolean(matchingExistingBp?.gitopsManaged)
 
   const handleApplyBlueprint = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -291,10 +297,12 @@ export function BlueprintsSlaWorkspace() {
               },
               maxAutonomyTier:
                 AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+              breakGitopsLock: isTargetGitopsLocked && breakGitopsLock,
             },
             { signal },
           ),
       )
+      setBreakGitopsLock(false)
       setSelectedPreviewKey(res.blueprint?.key ?? bpKey.trim())
       setStatusMsg(`Published blueprint ${bpKey.trim()}`)
       setBanner({
@@ -500,18 +508,27 @@ export function BlueprintsSlaWorkspace() {
                 <div key={bp.id} {...stylex.props(styles.listItem)}>
                   <div {...stylex.props(styles.rowBetween)}>
                     <strong>{bp.title}</strong>
-                    <Button
-                      compact
-                      variant={
-                        previewBp?.key === bp.key ? "primary" : "secondary"
-                      }
-                      onClick={() => setSelectedPreviewKey(bp.key)}
-                    >
-                      Preview Form
-                    </Button>
+                    <div {...stylex.props(styles.rowBetween)}>
+                      {bp.gitopsManaged ? (
+                        <StatusBadge tone="accent">GitOps Managed</StatusBadge>
+                      ) : null}
+                      <Button
+                        compact
+                        variant={
+                          previewBp?.key === bp.key ? "primary" : "secondary"
+                        }
+                        aria-label={`Preview Form for ${bp.title}`}
+                        onClick={() => setSelectedPreviewKey(bp.key)}
+                      >
+                        Preview Form
+                      </Button>
+                    </div>
                   </div>
                   <span {...stylex.props(styles.mono)}>
                     {bp.key}@v{bp.majorVersion}.{bp.minorVersion}
+                    {bp.gitopsManaged && bp.gitopsManifestSha256
+                      ? ` | sha256:${bp.gitopsManifestSha256.slice(0, 12)}`
+                      : ""}
                   </span>
                 </div>
               ))}
@@ -541,103 +558,146 @@ export function BlueprintsSlaWorkspace() {
               ) : null}
             </section>
 
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Publish Layer-1 Blueprint &amp; Layer-2 Override
-                </h2>
-              </div>
-
-              <form
-                onSubmit={handleApplyBlueprint}
-                {...stylex.props(styles.formStack)}
-              >
-                <label htmlFor={bpKeyId} {...stylex.props(styles.fieldLabel)}>
-                  <span>Blueprint Key</span>
-                  <input
-                    id={bpKeyId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={bpKey}
-                    onChange={(e) => setBpKey(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label htmlFor={bpTitleId} {...stylex.props(styles.fieldLabel)}>
-                  <span>Blueprint Title</span>
-                  <input
-                    id={bpTitleId}
-                    type="text"
-                    value={bpTitle}
-                    onChange={(e) => setBpTitle(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={bpSchemaId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Deterministic JSON Schema</span>
-                  <textarea
-                    id={bpSchemaId}
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={bpSchema}
-                    onChange={(e) => setBpSchema(e.target.value)}
-                    {...stylex.props(styles.codeArea)}
-                  />
-                </label>
-                <label htmlFor={bpCelId} {...stylex.props(styles.fieldLabel)}>
-                  <span>CEL Priority Calculation Expression</span>
-                  <input
-                    id={bpCelId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={bpPriorityCel}
-                    onChange={(e) => setBpPriorityCel(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Publish Layer-1 Blueprint
-                  </Button>
+            {canManageTenantCatalog ? (
+              <section {...stylex.props(styles.card)}>
+                <div {...stylex.props(styles.cardHeader)}>
+                  <h2 {...stylex.props(styles.heading)}>
+                    {isMsp
+                      ? "Publish Layer-1 Blueprint & Layer-2 Override"
+                      : "Layer-2 Tenant Blueprint Override"}
+                  </h2>
                 </div>
-              </form>
 
-              <form
-                onSubmit={handleApplyOverride}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={ovPatchId}
-                  {...stylex.props(styles.fieldLabel)}
+                {isMsp ? (
+                  <form
+                    onSubmit={handleApplyBlueprint}
+                    {...stylex.props(styles.formStack)}
+                  >
+                    <label
+                      htmlFor={bpKeyId}
+                      {...stylex.props(styles.fieldLabel)}
+                    >
+                      <span>Blueprint Key</span>
+                      <input
+                        id={bpKeyId}
+                        type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        value={bpKey}
+                        onChange={(e) => {
+                          setBpKey(e.target.value)
+                          setBreakGitopsLock(false)
+                        }}
+                        {...stylex.props(styles.input)}
+                      />
+                    </label>
+                    <label
+                      htmlFor={bpTitleId}
+                      {...stylex.props(styles.fieldLabel)}
+                    >
+                      <span>Blueprint Title</span>
+                      <input
+                        id={bpTitleId}
+                        type="text"
+                        value={bpTitle}
+                        onChange={(e) => setBpTitle(e.target.value)}
+                        {...stylex.props(styles.input)}
+                      />
+                    </label>
+                    <label
+                      htmlFor={bpSchemaId}
+                      {...stylex.props(styles.fieldLabel)}
+                    >
+                      <span>Deterministic JSON Schema</span>
+                      <textarea
+                        id={bpSchemaId}
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        value={bpSchema}
+                        onChange={(e) => setBpSchema(e.target.value)}
+                        {...stylex.props(styles.codeArea)}
+                      />
+                    </label>
+                    <label
+                      htmlFor={bpCelId}
+                      {...stylex.props(styles.fieldLabel)}
+                    >
+                      <span>CEL Priority Calculation Expression</span>
+                      <input
+                        id={bpCelId}
+                        type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        value={bpPriorityCel}
+                        onChange={(e) => setBpPriorityCel(e.target.value)}
+                        {...stylex.props(styles.input)}
+                      />
+                    </label>
+                    {isTargetGitopsLocked ? (
+                      <label
+                        htmlFor={bpUnlockGitopsId}
+                        {...stylex.props(styles.rowBetween)}
+                      >
+                        <span>
+                          Unlock GitOps Layer-1 drift lock (records audit seal)
+                        </span>
+                        <input
+                          id={bpUnlockGitopsId}
+                          type="checkbox"
+                          checked={breakGitopsLock}
+                          onChange={(e) => setBreakGitopsLock(e.target.checked)}
+                        />
+                      </label>
+                    ) : null}
+                    <div>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        disabled={isTargetGitopsLocked && !breakGitopsLock}
+                      >
+                        Publish Layer-1 Blueprint
+                      </Button>
+                    </div>
+                  </form>
+                ) : null}
+
+                <form
+                  onSubmit={handleApplyOverride}
+                  {...stylex.props(styles.formStack)}
                 >
-                  <span>
-                    Layer-2 Subtype Narrowing Patch ({previewBp?.key ?? "none"},
-                    active overrides:{" "}
-                    {(overridesQuery.data?.overrides ?? []).length})
-                  </span>
-                  <textarea
-                    id={ovPatchId}
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={overridePatch}
-                    onChange={(e) => setOverridePatch(e.target.value)}
-                    {...stylex.props(styles.codeArea)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit">Apply Tenant Override</Button>
-                </div>
-              </form>
-            </section>
+                  <label
+                    htmlFor={ovPatchId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>
+                      Layer-2 Subtype Narrowing Patch (
+                      {previewBp?.key ?? "none"}, active overrides:{" "}
+                      {(overridesQuery.data?.overrides ?? []).length})
+                    </span>
+                    <textarea
+                      id={ovPatchId}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={overridePatch}
+                      onChange={(e) => setOverridePatch(e.target.value)}
+                      {...stylex.props(styles.codeArea)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      disabled={!effectiveTenantId || !previewBp}
+                    >
+                      Apply Tenant Override
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
 
@@ -661,45 +721,58 @@ export function BlueprintsSlaWorkspace() {
                 </div>
               ))}
             </section>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>Create Business Calendar</h2>
-              <form
-                onSubmit={handleCreateCalendar}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={calNameId}
-                  {...stylex.props(styles.fieldLabel)}
+            {canManageTenantCatalog ? (
+              <section {...stylex.props(styles.card)}>
+                <h2 {...stylex.props(styles.heading)}>
+                  Create Business Calendar
+                </h2>
+                <form
+                  onSubmit={handleCreateCalendar}
+                  {...stylex.props(styles.formStack)}
                 >
-                  <span>Calendar Name</span>
-                  <input
-                    id={calNameId}
-                    type="text"
-                    value={calName}
-                    onChange={(e) => setCalName(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label htmlFor={calTzId} {...stylex.props(styles.fieldLabel)}>
-                  <span>IANA Timezone</span>
-                  <input
-                    id={calTzId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={calTz}
-                    onChange={(e) => setCalTz(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Save Business Calendar
-                  </Button>
-                </div>
-              </form>
-            </section>
+                  <label
+                    htmlFor={calNameId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Calendar Name</span>
+                    <input
+                      id={calNameId}
+                      type="text"
+                      required
+                      value={calName}
+                      onChange={(e) => setCalName(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={calTzId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>IANA Timezone</span>
+                    <input
+                      id={calTzId}
+                      type="text"
+                      required
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={calTz}
+                      onChange={(e) => setCalTz(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={!effectiveTenantId}
+                    >
+                      Save Business Calendar
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
 
@@ -719,48 +792,56 @@ export function BlueprintsSlaWorkspace() {
                 </div>
               ))}
             </section>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>Create SLA Policy</h2>
-              <form
-                onSubmit={handleCreateSla}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={slaNameId}
-                  {...stylex.props(styles.fieldLabel)}
+            {canManageTenantCatalog ? (
+              <section {...stylex.props(styles.card)}>
+                <h2 {...stylex.props(styles.heading)}>Create SLA Policy</h2>
+                <form
+                  onSubmit={handleCreateSla}
+                  {...stylex.props(styles.formStack)}
                 >
-                  <span>Policy Name</span>
-                  <input
-                    id={slaNameId}
-                    type="text"
-                    value={slaName}
-                    onChange={(e) => setSlaName(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={slaTierId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Tier Code</span>
-                  <input
-                    id={slaTierId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={slaTier}
-                    onChange={(e) => setSlaTier(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Save SLA Policy
-                  </Button>
-                </div>
-              </form>
-            </section>
+                  <label
+                    htmlFor={slaNameId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Policy Name</span>
+                    <input
+                      id={slaNameId}
+                      type="text"
+                      required
+                      value={slaName}
+                      onChange={(e) => setSlaName(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={slaTierId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Tier Code</span>
+                    <input
+                      id={slaTierId}
+                      type="text"
+                      required
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={slaTier}
+                      onChange={(e) => setSlaTier(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={!effectiveTenantId}
+                    >
+                      Save SLA Policy
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
 
@@ -786,50 +867,58 @@ export function BlueprintsSlaWorkspace() {
                 </div>
               ))}
             </section>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>
-                Schedule Maintenance Window
-              </h2>
-              <form
-                onSubmit={handleCreateMaint}
-                {...stylex.props(styles.formStack)}
-              >
-                <label
-                  htmlFor={maintTitleId}
-                  {...stylex.props(styles.fieldLabel)}
+            {canManageTenantCatalog ? (
+              <section {...stylex.props(styles.card)}>
+                <h2 {...stylex.props(styles.heading)}>
+                  Schedule Maintenance Window
+                </h2>
+                <form
+                  onSubmit={handleCreateMaint}
+                  {...stylex.props(styles.formStack)}
                 >
-                  <span>Window Title</span>
-                  <input
-                    id={maintTitleId}
-                    type="text"
-                    value={maintTitle}
-                    onChange={(e) => setMaintTitle(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <label
-                  htmlFor={maintUriId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
-                  <span>Affected SID URI</span>
-                  <input
-                    id={maintUriId}
-                    type="text"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    value={maintUri}
-                    onChange={(e) => setMaintUri(e.target.value)}
-                    {...stylex.props(styles.input)}
-                  />
-                </label>
-                <div>
-                  <Button type="submit" variant="primary">
-                    Schedule Maintenance
-                  </Button>
-                </div>
-              </form>
-            </section>
+                  <label
+                    htmlFor={maintTitleId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Window Title</span>
+                    <input
+                      id={maintTitleId}
+                      type="text"
+                      required
+                      value={maintTitle}
+                      onChange={(e) => setMaintTitle(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <label
+                    htmlFor={maintUriId}
+                    {...stylex.props(styles.fieldLabel)}
+                  >
+                    <span>Affected SID URI</span>
+                    <input
+                      id={maintUriId}
+                      type="text"
+                      required
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={maintUri}
+                      onChange={(e) => setMaintUri(e.target.value)}
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={!effectiveTenantId}
+                    >
+                      Schedule Maintenance
+                    </Button>
+                  </div>
+                </form>
+              </section>
+            ) : null}
           </div>
         </TabPanel>
       </main>

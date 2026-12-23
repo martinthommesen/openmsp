@@ -1,7 +1,8 @@
 import { createConnectTransport, Http2SessionManager } from "@connectrpc/connect-node"
-import { Effect, Layer, type Scope } from "effect"
+import { Effect, Layer } from "effect"
 
 import {
+  generateW3cTraceparent,
   makeClientsFromTransport,
   type OpenMspClients,
   OpenMspRpc,
@@ -43,6 +44,9 @@ export const createManagedNodeRpcClients = (
       const extra = (await config.getHeaders?.()) ?? {}
       for (const [k, v] of Object.entries(extra)) {
         req.header.set(k, v)
+      }
+      if (!req.header.get("traceparent")) {
+        req.header.set("traceparent", generateW3cTraceparent())
       }
       return next(req)
     }
@@ -99,11 +103,11 @@ export const createManagedNodeRpcClients = (
 
 /**
  * Scoped Node.js ConnectRPC transport Layer that automatically closes the underlying
- * `Http2SessionManager` when the Effect `Scope` exits.
+ * `Http2SessionManager` when the Effect `Layer` scope exits.
  */
 export const makeScopedNodeRpcLayer = (
   config: NodeRpcConfig,
-): Layer.Layer<OpenMspRpc, never, Scope.Scope> =>
+): Layer.Layer<OpenMspRpc> =>
   Layer.scoped(
     OpenMspRpc,
     Effect.acquireRelease(
@@ -114,8 +118,10 @@ export const makeScopedNodeRpcLayer = (
 
 /**
  * Node.js ConnectRPC transport Layer supporting HTTP/2 client-streaming
- * (`EdgeGatewayService.StreamEdgeAssertions`) and SPIFFE X.509 mTLS (`:8444`).
+ * (`EdgeGatewayService.StreamEdgeAssertions`) and SPIFFE X.509 mTLS (`:8443`/`:8444`),
+ * automatically closing its `Http2SessionManager` when the Layer scope finalizes.
  */
 export const makeNodeRpcLayer = (config: NodeRpcConfig): Layer.Layer<OpenMspRpc> =>
-  Layer.sync(OpenMspRpc, () => createManagedNodeRpcClients(config).clients)
+  makeScopedNodeRpcLayer(config)
+
 

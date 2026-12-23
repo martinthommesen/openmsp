@@ -335,11 +335,16 @@ func NewNeo4jPodClientWithTLS(ordinal int, uri, username, password, tlsCACertFil
 	if err != nil {
 		return nil, err
 	}
+	lowerURI := strings.ToLower(strings.TrimSpace(uri))
+	usesBoltTLS := strings.HasPrefix(lowerURI, "bolt+s://") ||
+		strings.HasPrefix(lowerURI, "bolt+ssc://") ||
+		strings.HasPrefix(lowerURI, "neo4j+s://") ||
+		strings.HasPrefix(lowerURI, "neo4j+ssc://")
 	drv, err := neo4j.NewDriverWithContext(uri, neo4j.BasicAuth(username, password, ""), func(cfg *neo4jconfig.Config) {
 		cfg.ConnectionAcquisitionTimeout = 2 * time.Second
 		cfg.SocketConnectTimeout = 2 * time.Second
 		cfg.MaxTransactionRetryTime = 2 * time.Second
-		if tlsCfg != nil {
+		if tlsCfg != nil && usesBoltTLS {
 			cfg.TlsConfig = tlsCfg
 		}
 	})

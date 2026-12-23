@@ -20,9 +20,11 @@ import {
   DEMO_IDS,
   type EntityAlias,
   type EntityDelta,
+  type EscalationPolicy,
   EventHubService,
   FreshnessPolicy,
   type HubSubscription,
+  type IncidentPage,
   IntelligenceService,
   JitApprovalMode,
   JitGrantState,
@@ -31,11 +33,16 @@ import {
   makeClientsFromTransport,
   type MerkleAnchorView,
   newUuidV7,
+  type OnCallOverride,
+  type OnCallSchedule,
   type OpenMspClients,
   OperationsService,
   OrderItemAction,
+  type PartyRole,
   PartyService,
   PolicyOutcome,
+  type ScimGroupRoleMapping,
+  type ScimToken,
   type ScopeCollectionCursor,
   ScopeCollectionCursorSchema,
   SeverityLevel,
@@ -43,8 +50,10 @@ import {
   type SlaPolicy,
   SyncCollection,
   SyncService,
+  type Team,
   type TenantBlueprintOverride,
   TenantStatus,
+  type TenantUsageStatement,
   TopologyService,
   TracePhase,
   VisibilityTier,
@@ -73,6 +82,7 @@ import {
   getControlPlaneAuthConfig,
   getOidcRamSession,
   getValidOidcRamAccessToken,
+  normalizePersonaRoleString,
   type OidcPersonaRole,
   type OidcRamTokenSet,
   registerOidcSessionPurgeHook,
@@ -875,7 +885,14 @@ const ensureSignedBearerJwtForPersona = async (
 
 const probeControlPlaneAuthConfig = async (): Promise<boolean> => {
   try {
-    const res = await fetch(`${API_BASE_URL}/auth/config`, { method: "GET" })
+    const headers: Record<string, string> = {}
+    if (!devAuthEnabled && activeBearerJwt) {
+      headers["Authorization"] = `Bearer ${activeBearerJwt}`
+    }
+    const res = await fetch(`${API_BASE_URL}/auth/config`, {
+      method: "GET",
+      headers,
+    })
     if (!res.ok) {
       return false
     }
@@ -885,6 +902,16 @@ const probeControlPlaneAuthConfig = async (): Promise<boolean> => {
     )(rawJson)
     setControlPlaneAuthConfig(cfg)
     devAuthEnabled = cfg.dev_token_endpoint_enabled === true
+    if (!devAuthEnabled && cfg.authenticated_role) {
+      const resolvedRole = normalizePersonaRoleString(cfg.authenticated_role)
+      currentPersona = {
+        actorId: cfg.authenticated_subject_id || currentPersona.actorId,
+        displayName: currentPersona.displayName,
+        role: resolvedRole,
+        boundTenantId:
+          cfg.authenticated_tenant_id || currentPersona.boundTenantId,
+      }
+    }
     notifyAuthStateListeners()
     if (devAuthEnabled) {
       await ensureSignedBearerJwtForPersona(currentPersona)
@@ -1033,6 +1060,9 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       fulfillmentWorkflowName: "FulfillK8sNamespaceWorkflow",
       maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
       gitopsSourceRef: "gitops://blueprints/k8s-namespace@v1.2",
+      gitopsManaged: true,
+      gitopsManifestSha256:
+        "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef",
     },
     {
       $typeName: "openmsp.v1.Blueprint",
@@ -1059,6 +1089,8 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
       fulfillmentWorkflowName: "FulfillZitadelJitGroupWorkflow",
       maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
       gitopsSourceRef: "gitops://blueprints/iam-zitadel-jit@v1.1",
+      gitopsManaged: false,
+      gitopsManifestSha256: "",
     },
   ]
   const localOverrides: Array<TenantBlueprintOverride> = [
@@ -1261,6 +1293,237 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
     },
   ]
+  const localTeams: Array<Team> = [
+    {
+      $typeName: "openmsp.v1.Team",
+      id: DEMO_IDS.teamSrePayments,
+      tenantId: DEMO_IDS.tenantFjordBank,
+      slug: "sre-payments",
+      displayName: "Payments & Core Banking SRE",
+      pagingWebhook: "https://pager.fjordbank.no/cloudevents/sre-payments",
+      pagingWebhookSecretRefUri: "",
+    },
+    {
+      $typeName: "openmsp.v1.Team",
+      id: "23a9df4b-1b4c-5f0d-8e1a-600000000102",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      slug: "platform-k8s",
+      displayName: "Kubernetes & Mesh Platform",
+      pagingWebhook: "https://pager.fjordbank.no/cloudevents/platform-k8s",
+      pagingWebhookSecretRefUri: "",
+    },
+    {
+      $typeName: "openmsp.v1.Team",
+      id: DEMO_IDS.teamPlatformK8s,
+      tenantId: DEMO_IDS.tenantOsloLogistics,
+      slug: "platform-k8s",
+      displayName: "Oslo Platform Kubernetes Squad",
+      pagingWebhook: "https://pager.oslologistics.no/cloudevents/platform-k8s",
+      pagingWebhookSecretRefUri: "",
+    },
+  ]
+  const localPartyRoles: Array<PartyRole> = [
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000101",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Astrid Lindqvist (Lead SRE)",
+      engagedSubjectId: DEMO_IDS.actorAstrid,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000102",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Erik Nygaard (Peer SRE)",
+      engagedSubjectId: DEMO_IDS.actorErik,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000103",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Henrik Solberg (Client Prod Approver)",
+      engagedSubjectId: DEMO_IDS.actorHenrik,
+      spicedbRelation: "client_approver",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000201",
+      tenantId: DEMO_IDS.tenantOsloLogistics,
+      roleName: "Astrid Lindqvist (Lead SRE)",
+      engagedSubjectId: DEMO_IDS.actorAstrid,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+  ]
+  const localScimTokens: Array<ScimToken> = [
+    {
+      $typeName: "openmsp.v1.ScimToken",
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000101",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      description: "FjordBank Entra ID SCIM 2.0 Directory Sync",
+      tokenPrefix: "omsp_scim_fb01_9a4c",
+      createdByPseudonymId: DEMO_IDS.actorAstrid,
+    },
+  ]
+  const localScimMappings: Array<ScimGroupRoleMapping> = [
+    {
+      $typeName: "openmsp.v1.ScimGroupRoleMapping",
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000201",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      scimGroupKey: "FjordBank-Prod-Approvers",
+      spicedbRelation: "client_approver",
+    },
+    {
+      $typeName: "openmsp.v1.ScimGroupRoleMapping",
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000202",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      scimGroupKey: "FjordBank-IT-Platform",
+      spicedbRelation: "client_operator",
+    },
+  ]
+  const defaultScheduleId = "23a9df4b-1b4c-5f0d-8e1a-800000000101"
+  const defaultPolicyId = "23a9df4b-1b4c-5f0d-8e1a-800000000201"
+  const localOnCallSchedules: Array<OnCallSchedule> = [
+    {
+      $typeName: "openmsp.v1.OnCallSchedule",
+      id: defaultScheduleId,
+      tenantId: DEMO_IDS.tenantFjordBank,
+      teamId: DEMO_IDS.teamSrePayments,
+      name: "Payments SRE 24x7 Primary & Backup",
+      ianaTimezone: "Europe/Oslo",
+      layers: [
+        {
+          $typeName: "openmsp.v1.OnCallRotationLayer",
+          name: "L1 Primary Rotation",
+          participantPseudonymIds: [DEMO_IDS.actorAstrid, DEMO_IDS.actorErik],
+          rotationIntervalHours: 168,
+          handoffHourLocal: 9,
+        },
+        {
+          $typeName: "openmsp.v1.OnCallRotationLayer",
+          name: "L2 Secondary Backup",
+          participantPseudonymIds: [DEMO_IDS.actorErik, DEMO_IDS.actorAstrid],
+          rotationIntervalHours: 168,
+          handoffHourLocal: 9,
+        },
+      ],
+      version: 1n,
+    },
+  ]
+  const localOnCallOverrides: Array<OnCallOverride> = []
+  const localEscalationPolicies: Array<EscalationPolicy> = [
+    {
+      $typeName: "openmsp.v1.EscalationPolicy",
+      id: defaultPolicyId,
+      tenantId: DEMO_IDS.tenantFjordBank,
+      teamId: DEMO_IDS.teamSrePayments,
+      name: "Payments Critical P1/P2 Escalation",
+      steps: [
+        {
+          $typeName: "openmsp.v1.EscalationStep",
+          stepNumber: 1,
+          delaySeconds: 0,
+          targetKind: "schedule",
+          targetId: defaultScheduleId,
+        },
+        {
+          $typeName: "openmsp.v1.EscalationStep",
+          stepNumber: 2,
+          delaySeconds: 300,
+          targetKind: "team_lead",
+          targetId: DEMO_IDS.teamSrePayments,
+        },
+      ],
+      repeatCycles: 2,
+      autoTriggerMaxPriority: 2,
+      triggerOnSlaWarning: true,
+      version: 1n,
+    },
+  ]
+  const localIncidentPages: Array<IncidentPage> = [
+    {
+      $typeName: "openmsp.v1.IncidentPage",
+      id: "23a9df4b-1b4c-5f0d-8e1a-800000000301",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      workItemId: DEMO_IDS.workItemFjordBank1042,
+      alarmId: DEMO_IDS.alarm9001,
+      escalationPolicyId: defaultPolicyId,
+      teamId: DEMO_IDS.teamSrePayments,
+      status: "TRIGGERED",
+      currentStep: 1,
+      currentResponderPseudonymId: DEMO_IDS.actorAstrid,
+      temporalWorkflowId: `wf-oncall-${DEMO_IDS.tenantFjordBank}-fb1042`,
+      summary: "FB-INC-1042: Checkout API HTTP 5xx Surge (38.4%)",
+      triggerReason: "priority_p1_incident",
+      acknowledgedByPseudonymId: "",
+      visibility: VisibilityTier.TENANT_INTERNAL,
+    },
+  ]
+  const localUsageStatements: Array<TenantUsageStatement> = [
+    {
+      $typeName: "openmsp.v1.TenantUsageStatement",
+      id: "23a9df4b-1b4c-5f0d-8e1a-900000000101",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      providerId: DEMO_IDS.providerNordicCloud,
+      billingPeriod: "2026-12",
+      activeSubjectSeats: 18n,
+      workItemsTotal: 24n,
+      troubleTicketsCount: 9n,
+      serviceOrdersCount: 11n,
+      changesCount: 3n,
+      problemsCount: 1n,
+      p1P2IncidentsCount: 2n,
+      slaEvaluatedCount: 22n,
+      slaMetCount: 22n,
+      slaBreachedCount: 0n,
+      slaComplianceBasisPoints: 10000,
+      slaBreachedMinutesTotal: 0n,
+      agentExecutionsTotal: 31n,
+      agentTier0Tier1Count: 14n,
+      agentTier2Tier3AutonomousCount: 17n,
+      llmPromptTokensTotal: 184200n,
+      llmCompletionTokensTotal: 42650n,
+      discoveredSidResourcesCount: 64n,
+      jcsStatementSha256:
+        "6f2a9c08e1d47b35a90c1234567890abcdef1234567890abcdef1234567890ab",
+      openbaoTransitHmac:
+        "vault:v1:hmac-sha256-openmsp-tmf635-fjordbank-2026-12-verified",
+    },
+    {
+      $typeName: "openmsp.v1.TenantUsageStatement",
+      id: "23a9df4b-1b4c-5f0d-8e1a-900000000102",
+      tenantId: DEMO_IDS.tenantOsloLogistics,
+      providerId: DEMO_IDS.providerNordicCloud,
+      billingPeriod: "2026-12",
+      activeSubjectSeats: 11n,
+      workItemsTotal: 15n,
+      troubleTicketsCount: 4n,
+      serviceOrdersCount: 9n,
+      changesCount: 2n,
+      problemsCount: 0n,
+      p1P2IncidentsCount: 1n,
+      slaEvaluatedCount: 14n,
+      slaMetCount: 14n,
+      slaBreachedCount: 0n,
+      slaComplianceBasisPoints: 10000,
+      slaBreachedMinutesTotal: 0n,
+      agentExecutionsTotal: 19n,
+      agentTier0Tier1Count: 5n,
+      agentTier2Tier3AutonomousCount: 14n,
+      llmPromptTokensTotal: 96400n,
+      llmCompletionTokensTotal: 21800n,
+      discoveredSidResourcesCount: 38n,
+      jcsStatementSha256:
+        "9c1b8e74a5d320f6b81e2345678901bcdefa2345678901bcdefa2345678901bc",
+      openbaoTransitHmac:
+        "vault:v1:hmac-sha256-openmsp-tmf635-oslologistics-2026-12-verified",
+    },
+  ]
   let agentExecStatus = "AWAITING_HUMAN_QUORUM"
   const shreddedSubjects = new Set<string>()
 
@@ -1272,6 +1535,8 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           slug: "nordiccloud-msp",
           displayName: "NordicCloud Managed Operations",
           rootInfraTenantId: DEMO_IDS.tenantSharedInfra,
+          oidcWebClientId: "openmsp-web",
+          zitadelProjectId: "zitadel-proj-openmsp-v1",
         },
       }),
       listAuthorizedTenants: () => ({
@@ -1426,6 +1691,120 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           dekShredded: true,
           deferredByNis2ForensicHold: false,
           auditSeal: { entryHash: "e177a901b2c3d4e5f60718293a4b5c6d" },
+        }
+      },
+      listTeams: (req) => ({
+        teams: localTeams.filter(
+          (t) => !req.tenantId || t.tenantId === req.tenantId,
+        ),
+      }),
+      listPartyRoles: (req) => ({
+        partyRoles: localPartyRoles.filter(
+          (r) => !req.tenantId || r.tenantId === req.tenantId,
+        ),
+      }),
+      upsertPartyRole: (req) => {
+        const pr: PartyRole = {
+          $typeName: "openmsp.v1.PartyRole",
+          id: newUuidV7(),
+          tenantId: req.tenantId,
+          roleName: req.roleName,
+          engagedSubjectId: req.engagedSubjectId,
+          spicedbRelation: req.spicedbRelation,
+          status: "approved",
+        }
+        localPartyRoles.push(pr)
+        return {
+          partyRole: pr,
+          auditSeal: { entryHash: "9a877801e5c1a1234567890abcdef123" },
+        }
+      },
+      revokePartyRole: (req) => {
+        const found = localPartyRoles.find(
+          (r) => r.id === req.partyRoleId && r.tenantId === req.tenantId,
+        )
+        if (found) {
+          found.status = "revoked"
+        }
+        return {
+          auditSeal: { entryHash: "8e704e9a877801234567890abcdef123" },
+        }
+      },
+      createScimToken: (req) => {
+        const id = newUuidV7()
+        const secretHex = `${id.replace(/-/g, "")}9a8b7c6d5e4f3a2b`
+        const plaintext = `omsp_scim_${req.tenantId}_${secretHex}`
+        const created: ScimToken = {
+          $typeName: "openmsp.v1.ScimToken",
+          id,
+          tenantId: req.tenantId,
+          description: req.description,
+          tokenPrefix: plaintext.slice(0, 20),
+          createdByPseudonymId: currentPersona.actorId,
+        }
+        localScimTokens.unshift(created)
+        return {
+          token: created,
+          plaintextBearerToken: plaintext,
+          auditSeal: { entryHash: "5c1a704e901234567890abcdef123456" },
+        }
+      },
+      listScimTokens: (req) => ({
+        tokens: localScimTokens.filter(
+          (t) => !req.tenantId || t.tenantId === req.tenantId,
+        ),
+      }),
+      revokeScimToken: (req) => {
+        const idx = localScimTokens.findIndex((t) => t.id === req.tokenId)
+        if (idx >= 0) {
+          localScimTokens.splice(idx, 1)
+        }
+        return {
+          auditSeal: { entryHash: "8e704e5c1a1234567890abcdef123456" },
+        }
+      },
+      upsertScimGroupRoleMapping: (req) => {
+        const allowed = new Set([
+          "client_admin",
+          "client_operator",
+          "client_approver",
+          "client_requester",
+          "client_lockbox_approver",
+        ])
+        if (!allowed.has(req.spicedbRelation)) {
+          throw new ConnectError(
+            `spicedb_relation "${req.spicedbRelation}" is not an assignable tenant SCIM group relation`,
+            Code.InvalidArgument,
+          )
+        }
+        const idx = localScimMappings.findIndex(
+          (m) =>
+            m.tenantId === req.tenantId && m.scimGroupKey === req.scimGroupKey,
+        )
+        const next: ScimGroupRoleMapping = {
+          $typeName: "openmsp.v1.ScimGroupRoleMapping",
+          id: idx >= 0 ? localScimMappings[idx]!.id : newUuidV7(),
+          tenantId: req.tenantId,
+          scimGroupKey: req.scimGroupKey,
+          spicedbRelation: req.spicedbRelation,
+        }
+        if (idx >= 0) localScimMappings[idx] = next
+        else localScimMappings.push(next)
+        return {
+          mapping: next,
+          auditSeal: { entryHash: "68009801e5c1a1234567890abcdef123" },
+        }
+      },
+      listScimGroupRoleMappings: (req) => ({
+        mappings: localScimMappings.filter(
+          (m) => !req.tenantId || m.tenantId === req.tenantId,
+        ),
+      }),
+      deleteScimGroupRoleMapping: (req) => {
+        const idx = localScimMappings.findIndex((m) => m.id === req.mappingId)
+        if (idx >= 0) localScimMappings.splice(idx, 1)
+        return {
+          auditSeal: { entryHash: "de168009801e5c1a1234567890abcdef" },
         }
       },
     })
@@ -1790,6 +2169,197 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           auditSeal: { entryHash: "d31e7ea77ac8901234567890abcdef12" },
         }
       },
+      listOnCallSchedules: (req) => ({
+        schedules: localOnCallSchedules.filter(
+          (s) =>
+            (!req.tenantId || s.tenantId === req.tenantId) &&
+            (!req.teamId || s.teamId === req.teamId),
+        ),
+      }),
+      upsertOnCallSchedule: (req) => {
+        const id = req.scheduleId ?? newUuidV7()
+        const idx = localOnCallSchedules.findIndex((s) => s.id === id)
+        const next: OnCallSchedule = {
+          $typeName: "openmsp.v1.OnCallSchedule",
+          id,
+          tenantId: req.tenantId,
+          teamId: req.teamId || DEMO_IDS.teamSrePayments,
+          name: req.name,
+          ianaTimezone: req.ianaTimezone || "Europe/Oslo",
+          layers: [...req.layers],
+          version: idx >= 0 ? localOnCallSchedules[idx]!.version + 1n : 1n,
+        }
+        if (idx >= 0) localOnCallSchedules[idx] = next
+        else localOnCallSchedules.push(next)
+        return {
+          schedule: next,
+          auditSeal: { entryHash: "a11ce09c411000112233445566778899" },
+        }
+      },
+      deleteOnCallSchedule: (req) => {
+        const idx = localOnCallSchedules.findIndex(
+          (s) => s.id === req.scheduleId,
+        )
+        if (idx >= 0) localOnCallSchedules.splice(idx, 1)
+        return {
+          auditSeal: { entryHash: "de109c411000112233445566778899aa" },
+        }
+      },
+      listOnCallOverrides: (req) => ({
+        overrides: localOnCallOverrides.filter(
+          (o) =>
+            (!req.tenantId || o.tenantId === req.tenantId) &&
+            (!req.scheduleId || o.scheduleId === req.scheduleId),
+        ),
+      }),
+      createOnCallOverride: (req) => {
+        const ov: OnCallOverride = {
+          $typeName: "openmsp.v1.OnCallOverride",
+          id: newUuidV7(),
+          tenantId: req.tenantId,
+          scheduleId: req.scheduleId,
+          responderPseudonymId: req.responderPseudonymId,
+          reason: req.reason,
+          startsAt: req.startsAt,
+          endsAt: req.endsAt,
+          createdByPseudonymId: currentPersona.actorId,
+        }
+        localOnCallOverrides.unshift(ov)
+        return {
+          override: ov,
+          auditSeal: { entryHash: "07e881de09c411001122334455667788" },
+        }
+      },
+      deleteOnCallOverride: (req) => {
+        const idx = localOnCallOverrides.findIndex(
+          (o) => o.id === req.overrideId,
+        )
+        if (idx >= 0) localOnCallOverrides.splice(idx, 1)
+        return {
+          auditSeal: { entryHash: "de107e881de000112233445566778899" },
+        }
+      },
+      resolveCurrentOnCall: (req) => ({
+        responders: localOnCallSchedules
+          .filter(
+            (s) =>
+              (!req.tenantId || s.tenantId === req.tenantId) &&
+              (!req.scheduleId || s.id === req.scheduleId) &&
+              (!req.teamId || s.teamId === req.teamId),
+          )
+          .map((s) => {
+            const activeOv = localOnCallOverrides.find(
+              (o) => o.scheduleId === s.id,
+            )
+            const l1 =
+              s.layers[0]?.participantPseudonymIds[0] ?? DEMO_IDS.actorAstrid
+            const l2 =
+              s.layers[1]?.participantPseudonymIds[0] ??
+              s.layers[0]?.participantPseudonymIds[1] ??
+              DEMO_IDS.actorErik
+            return {
+              scheduleId: s.id,
+              scheduleName: s.name,
+              teamId: s.teamId,
+              primaryResponderPseudonymId:
+                activeOv?.responderPseudonymId ?? l1,
+              secondaryResponderPseudonymId: l2,
+              activeOverride: Boolean(activeOv),
+              activeOverrideId: activeOv?.id ?? "",
+            }
+          }),
+      }),
+      listEscalationPolicies: (req) => ({
+        policies: localEscalationPolicies.filter(
+          (p) =>
+            (!req.tenantId || p.tenantId === req.tenantId) &&
+            (!req.teamId || p.teamId === req.teamId),
+        ),
+      }),
+      upsertEscalationPolicy: (req) => {
+        const id = req.policyId ?? newUuidV7()
+        const idx = localEscalationPolicies.findIndex((p) => p.id === id)
+        const next: EscalationPolicy = {
+          $typeName: "openmsp.v1.EscalationPolicy",
+          id,
+          tenantId: req.tenantId,
+          teamId: req.teamId || DEMO_IDS.teamSrePayments,
+          name: req.name,
+          steps: [...req.steps],
+          repeatCycles: req.repeatCycles,
+          autoTriggerMaxPriority: req.autoTriggerMaxPriority,
+          triggerOnSlaWarning: req.triggerOnSlaWarning,
+          version: idx >= 0 ? localEscalationPolicies[idx]!.version + 1n : 1n,
+        }
+        if (idx >= 0) localEscalationPolicies[idx] = next
+        else localEscalationPolicies.push(next)
+        return {
+          policy: next,
+          auditSeal: { entryHash: "e5ca1a7e09c411001122334455667788" },
+        }
+      },
+      deleteEscalationPolicy: (req) => {
+        const idx = localEscalationPolicies.findIndex(
+          (p) => p.id === req.policyId,
+        )
+        if (idx >= 0) localEscalationPolicies.splice(idx, 1)
+        return {
+          auditSeal: { entryHash: "de1e5ca1a7e000112233445566778899" },
+        }
+      },
+      listIncidentPages: (req) => ({
+        pages: localIncidentPages.filter(
+          (p) =>
+            (!req.tenantId || p.tenantId === req.tenantId) &&
+            (!req.statusFilter || p.status === req.statusFilter),
+        ),
+      }),
+      triggerIncidentPage: (req) => {
+        const policy =
+          localEscalationPolicies.find(
+            (p) => p.id === req.escalationPolicyId,
+          ) ?? localEscalationPolicies[0]
+        const pageId = newUuidV7()
+        const created: IncidentPage = {
+          $typeName: "openmsp.v1.IncidentPage",
+          id: pageId,
+          tenantId: req.tenantId,
+          workItemId: req.workItemId,
+          alarmId: req.alarmId,
+          escalationPolicyId: policy?.id ?? req.escalationPolicyId,
+          teamId: policy?.teamId ?? DEMO_IDS.teamSrePayments,
+          status: "TRIGGERED",
+          currentStep: 1,
+          currentResponderPseudonymId: DEMO_IDS.actorAstrid,
+          temporalWorkflowId: `wf-oncall-${req.tenantId}-${pageId.slice(0, 8)}`,
+          summary: req.summary,
+          triggerReason: req.triggerReason || "manual_operator_page",
+          acknowledgedByPseudonymId: "",
+          visibility: VisibilityTier.TENANT_INTERNAL,
+        }
+        localIncidentPages.unshift(created)
+        return {
+          page: created,
+          auditSeal: { entryHash: "9a6e77166e8000112233445566778899" },
+        }
+      },
+      acknowledgeIncidentPage: (req) => {
+        const idx = localIncidentPages.findIndex((p) => p.id === req.pageId)
+        if (idx < 0) {
+          throw new ConnectError("Incident page not found", Code.NotFound)
+        }
+        const prev = localIncidentPages[idx]!
+        const updated: IncidentPage = {
+          ...prev,
+          status: req.resolve ? "RESOLVED" : "ACKNOWLEDGED",
+          acknowledgedByPseudonymId: currentPersona.actorId,
+        }
+        localIncidentPages[idx] = updated
+        return {
+          page: updated,
+          auditSeal: { entryHash: "ac409c4119a6e0112233445566778899" },
+        }
+      },
     })
 
     service(CatalogService, {
@@ -1797,13 +2367,28 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
         blueprints: localBlueprints,
       }),
       applyBlueprint: (req) => {
+        const major = req.majorVersion || 1
+        const existingIdx = localBlueprints.findIndex(
+          (b) => b.key === req.key && b.majorVersion === major,
+        )
+        if (
+          existingIdx >= 0 &&
+          localBlueprints[existingIdx]!.gitopsManaged &&
+          !req.gitopsManaged &&
+          !req.breakGitopsLock
+        ) {
+          throw new ConnectError(
+            `Blueprint ${req.key}@v${major} is GitOps-managed; unlock GitOps drift lock or apply via openmsp blueprint apply`,
+            Code.FailedPrecondition,
+          )
+        }
         const created: Blueprint = {
           $typeName: "openmsp.v1.Blueprint",
           id: newUuidV7(),
           providerId: DEMO_IDS.providerNordicCloud,
           ownerTenantId: req.ownerTenantId,
           key: req.key,
-          majorVersion: req.majorVersion || 1,
+          majorVersion: major,
           minorVersion: req.minorVersion || 0,
           kind: req.kind || BlueprintKind.CATALOG_SPEC,
           status: req.status || BlueprintStatus.PUBLISHED,
@@ -1817,20 +2402,34 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
             req.maxAutonomyTier ||
             AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
           gitopsSourceRef: req.gitopsSourceRef,
+          gitopsManaged: req.gitopsManaged && !req.breakGitopsLock,
+          gitopsManifestSha256: req.breakGitopsLock
+            ? ""
+            : req.gitopsManifestSha256,
         }
-        const existingIdx = localBlueprints.findIndex(
-          (b) =>
-            b.key === created.key && b.majorVersion === created.majorVersion,
-        )
         if (existingIdx >= 0) {
           localBlueprints[existingIdx] = {
             ...created,
             id: localBlueprints[existingIdx]!.id,
           }
-          return { blueprint: localBlueprints[existingIdx] }
+          return {
+            blueprint: localBlueprints[existingIdx],
+            auditSeal: {
+              action: req.breakGitopsLock
+                ? "blueprint.gitops_lock_broken"
+                : "blueprint.applied",
+              entryHash: "b10e98197a9911002233445566778899",
+            },
+          }
         }
         localBlueprints.push(created)
-        return { blueprint: created }
+        return {
+          blueprint: created,
+          auditSeal: {
+            action: "blueprint.applied",
+            entryHash: "b10e98197a9911002233445566778899",
+          },
+        }
       },
       listTenantBlueprintOverrides: (req) => ({
         overrides: localOverrides.filter((o) => o.tenantId === req.tenantId),
@@ -2086,6 +2685,83 @@ const makeOfflineFallbackClients = (): OpenMspClients => {
           assistantReplyMd: isRole
             ? "Matched Time-Boxed Zitadel OIDC Role Grant (iam.zitadel.jit-group@v1.1) and pre-filled 4h logs-investigator access."
             : "Matched Provision Isolated Kubernetes Namespace (k8s.namespace.provision@v1.2) and pre-filled resource quotas.",
+        }
+      },
+      generateTenantUsageStatement: (req) => {
+        if (currentPersona.role !== "msp_operator") {
+          throw new ConnectError(
+            "TMF635 usage statement generation is restricted to MSP operators",
+            Code.PermissionDenied,
+          )
+        }
+        const period = req.billingPeriod.trim() || "2026-12"
+        if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(period)) {
+          throw new ConnectError(
+            "billing_period must follow canonical YYYY-MM UTC calendar month format",
+            Code.InvalidArgument,
+          )
+        }
+        const existingIdx = localUsageStatements.findIndex(
+          (s) => s.tenantId === req.tenantId && s.billingPeriod === period,
+        )
+        const stmt: TenantUsageStatement = {
+          $typeName: "openmsp.v1.TenantUsageStatement",
+          id:
+            existingIdx >= 0
+              ? localUsageStatements[existingIdx]!.id
+              : newUuidV7(),
+          tenantId: req.tenantId,
+          providerId: DEMO_IDS.providerNordicCloud,
+          billingPeriod: period,
+          activeSubjectSeats: 18n,
+          workItemsTotal: 25n,
+          troubleTicketsCount: 10n,
+          serviceOrdersCount: 11n,
+          changesCount: 3n,
+          problemsCount: 1n,
+          p1P2IncidentsCount: 2n,
+          slaEvaluatedCount: 23n,
+          slaMetCount: 23n,
+          slaBreachedCount: 0n,
+          slaComplianceBasisPoints: 10000,
+          slaBreachedMinutesTotal: 0n,
+          agentExecutionsTotal: 32n,
+          agentTier0Tier1Count: 14n,
+          agentTier2Tier3AutonomousCount: 18n,
+          llmPromptTokensTotal: 192400n,
+          llmCompletionTokensTotal: 45120n,
+          discoveredSidResourcesCount: 68n,
+          jcsStatementSha256:
+            "7a3b1c09e2f58d46b01c2345678901bcdef0123456789abcdef0123456789abc",
+          openbaoTransitHmac: `vault:v1:hmac-sha256-openmsp-tmf635-${period}-verified`,
+        }
+        if (existingIdx >= 0) {
+          localUsageStatements[existingIdx] = stmt
+        } else {
+          localUsageStatements.unshift(stmt)
+        }
+        return {
+          statement: stmt,
+          auditSeal: { entryHash: stmt.jcsStatementSha256.slice(0, 32) },
+        }
+      },
+      listTenantUsageStatements: (req) => ({
+        statements: localUsageStatements.filter(
+          (s) => !req.tenantId || s.tenantId === req.tenantId,
+        ),
+      }),
+      verifyUsageStatementSignature: (req) => {
+        const stmt = localUsageStatements.find(
+          (s) => s.id === req.statementId && s.tenantId === req.tenantId,
+        )
+        if (!stmt) {
+          throw new ConnectError("Usage statement not found", Code.NotFound)
+        }
+        return {
+          signatureValid: true,
+          jcsDigestValid: true,
+          computedJcsSha256: stmt.jcsStatementSha256,
+          statement: stmt,
         }
       },
     })
@@ -2684,7 +3360,7 @@ export const applyOidcCallbackSession = async (
   devAuthEnabled = false
   notifyAuthStateListeners()
   await bootstrapSyncEngine({ force: true })
-  return nextPersona
+  return currentPersona
 }
 
 /**

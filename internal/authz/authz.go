@@ -86,6 +86,9 @@ type Engine interface {
 	// during cryptographic tenant offboarding/shredding.
 	PurgeTenantRelationships(ctx context.Context, tenantID string) (zedToken string, err error)
 
+	// PurgeTeamRelationships deletes all SpiceDB relationships targeting or referencing `team:<teamID>`.
+	PurgeTeamRelationships(ctx context.Context, teamID string) (zedToken string, err error)
+
 	// CheckPermission evaluates a Zanzibar permission check at the requested ConsistencyMode
 	// (`at_least_as_fresh` or `fully_consistent`), passing `now` into `jit_window_active` caveats.
 	CheckPermission(ctx context.Context, req CheckRequest) (allowed bool, evaluatedZedToken string, err error)
@@ -97,6 +100,9 @@ type Engine interface {
 	// (e.g. `"access_client_portal"`, `"read_operational"`, `"execute_as_tenant_agent"`, or `"read_audit_chain_metadata"`),
 	// used to populate Postgres RLS `SET LOCAL app.authorized_tenant_ids`.
 	LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) (tenantIDs []string, evaluatedZedToken string, err error)
+
+	// LookupRelationSubjects returns direct subject IDs holding `resourceType:resourceID#relation@subjectType:*`.
+	LookupRelationSubjects(ctx context.Context, resourceType, resourceID, relation, subjectType string) ([]string, error)
 
 	// LatestZedToken returns the most recent ZedToken observed by this node.
 	LatestZedToken() string
@@ -560,4 +566,41 @@ func (e *EmbeddedEngine) LookupAuthorizedResources(_ context.Context, resourceTy
 
 func (e *EmbeddedEngine) LookupAuthorizedTenants(ctx context.Context, subjectType, subjectID, permission string, mode ConsistencyMode, minZedToken string, now time.Time) ([]string, string, error) {
 	return e.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
+}
+
+func (e *EmbeddedEngine) PurgeTeamRelationships(_ context.Context, teamID string) (string, error) {
+	if strings.TrimSpace(teamID) == "" {
+		return "", nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, t := range e.tuples {
+		if (t.ResourceType == TypeTeam && t.ResourceID == teamID) ||
+			(t.SubjectType == TypeTeam && t.SubjectID == teamID) {
+			delete(e.tuples, k)
+		}
+	}
+	return e.nextZed(), nil
+}
+
+func (e *EmbeddedEngine) LookupRelationSubjects(_ context.Context, resourceType, resourceID, relation, subjectType string) ([]string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	seen := make(map[string]struct{})
+	for _, t := range e.tuples {
+		if t.CaveatName == "" &&
+			t.ResourceType == resourceType &&
+			t.ResourceID == resourceID &&
+			t.Relation == relation &&
+			(subjectType == "" || t.SubjectType == subjectType) &&
+			t.SubjectRelation == "" {
+			seen[t.SubjectID] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for sid := range seen {
+		out = append(out, sid)
+	}
+	sort.Strings(out)
+	return out, nil
 }

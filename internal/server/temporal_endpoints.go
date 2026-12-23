@@ -20,6 +20,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -70,8 +71,9 @@ func (w *InternalWorkerServer) Handler() http.Handler {
 		})
 	})
 
-	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if _, err := crypto.ExtractInternalWorkerSpiffeFromTLS(r.TLS, w.State.Config.Domain, "openmsp-worker-ts"); err != nil {
+	return telemetry.Default().WrapHTTPHandler("internal_worker", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		allowDevCN := w.State != nil && w.State.Config.Profile == "k3d-dev"
+		if _, err := crypto.ExtractInternalWorkerSpiffeFromTLSWithProfile(r.TLS, w.State.Config.Domain, "openmsp-worker-ts", allowDevCN); err != nil {
 			writeTMFError(rw, http.StatusUnauthorized, "401", "SPIFFE X.509 mTLS 1.3 worker SVID (sa/openmsp-worker-ts) required on :8443")
 			return
 		}
@@ -80,7 +82,7 @@ func (w *InternalWorkerServer) Handler() http.Handler {
 			Role:      "system_temporal_worker",
 		})
 		mux.ServeHTTP(rw, r.WithContext(ctx))
-	})
+	}))
 }
 
 func (s *ControlPlaneServer) authenticateInternalWorker(r *http.Request, targetTenantID string) (CallerPrincipal, string, int, error) {
@@ -186,8 +188,8 @@ func (s *ControlPlaneServer) lookupInternalConnectorBinding(ctx context.Context,
 }
 
 func (s *ControlPlaneServer) mountTemporalAndCodecEndpoints(mux *http.ServeMux) {
-	// In `production-ha`, `/internal/v1/*` is served EXCLUSIVELY on `:8443` (`InternalWorkerServer`).
-	if s.State.Config.Profile != "production-ha" {
+	// Outside explicit `k3d-dev`, `/internal/v1/*` is served EXCLUSIVELY on `:8443` (`InternalWorkerServer`).
+	if s.State.Config.Profile == "k3d-dev" {
 		s.mountInternalWorkerEndpoints(mux)
 	}
 	s.mountRemoteCodecEndpoints(mux)
@@ -548,6 +550,9 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			"action_capability_token": string(rawTok),
 		})
 	})
+
+	// 6. Authenticated Temporal Worker -> Durable On-Call Escalation Step Advance (`v1.0.0` GA)
+	mux.HandleFunc("/internal/v1/oncall/advance-step", s.handleInternalAdvanceOnCallStep)
 }
 
 func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r *http.Request, isEncode bool) {

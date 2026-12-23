@@ -15,6 +15,7 @@ import (
 
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/server"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
@@ -169,5 +170,6 @@ func main() {
 	_ = edgeSrv.Shutdown(shutdownCtx)
 	_ = metricsSrv.Shutdown(shutdownCtx)
 	stopBackgroundLoops()
+	_ = telemetry.Default().Shutdown(shutdownCtx)
 	state.Close(shutdownCtx)
 }

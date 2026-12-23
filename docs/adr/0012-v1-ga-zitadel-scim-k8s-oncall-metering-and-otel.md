@@ -1,0 +1,46 @@
+# ADR 0012: `v1.0.0` Production GA — Zitadel Auto-Bootstrap, SCIM 2.0, Kubernetes Live SID & Remediation, Durable On-Call, OpenBao-Signed `TMF635` Metering, GitOps Drift Lock & OpenTelemetry
+
+- **Status:** Accepted (`v1.0.0` Production GA)
+- **Date:** 2026-12-23
+- **Deciders:** OpenMSP Core Architecture
+
+## Context
+
+Following Milestone 4 (`v0.5.0`), OpenMSP delivered its full multi-tenant kernel (`FORCE ROW LEVEL SECURITY`, Logical WAL -> NATS JetStream, Active-Standby Neo4j 5.26, SpiceDB ReBAC, OpenBao KMS, Embedded OPA Rego v1, SeaweedFS S3 Object Lock WORM RFC-6962 Merkle anchoring, Temporal workflows, and 100% StyleX local-first web surfaces). To cut **`v1.0.0` Production GA** as a turnkey open-source ServiceNow replacement for Managed Service Providers and Enterprise Platform Teams, six production operational pillars remained:
+
+1. **Zero-Touch Identity & Workforce Lifecycle:** Eliminating manual OIDC client registration on first boot and supporting enterprise IdP (Entra ID, Okta, Google Workspace, Zitadel) automated onboarding/offboarding via SCIM 2.0 without breaking NIS2/GDPR cryptographic subject separation.
+2. **Native Kubernetes Fleet Operations:** Discovering live Kubernetes cluster workloads into the TM Forum SID graph without ever reading Kubernetes `Secret` objects, and executing bounded, capability-gated Day-2 remediation without opening `pods/exec` or arbitrary raw YAML apply backdoors.
+3. **Durable First-Party On-Call & Escalations:** Running timezone-aware SRE rotations, temporary shift overrides, and multi-step escalation timers natively on Temporal rather than requiring external SaaS paging dependencies.
+4. **Cryptographically Verifiable MSP Billing & SLA Metering (`TMF635`):** Producing non-repudiable monthly tenant usage and SLA breach statements that both MSP finance systems and enterprise client admins can verify independently.
+5. **Blueprint-as-Code GitOps CLI & Drift Prevention:** Preventing ad-hoc UI edits from silently drifting away from GitOps-managed Effect `Schema` / YAML / JSON Layer-1 Blueprints while keeping Layer-2 tenant subtype narrowing open to `client_admin`s.
+6. **Zero-PII Production Telemetry, TMF v5 CTK Conformance & Live Kubernetes Smoke Verification:** Exposing OpenTelemetry W3C traces + isolated `:9090/metrics` Prometheus telemetry, RFC 6902 / RFC 7396 TMF v5 CTK semantics, and an automated live `k3d` + Helm `1.0.0` verification gate.
+
+## Decisions
+
+### 1. Stage 2b Zitadel Management API Auto-Bootstrap & Per-Tenant SCIM 2.0 (`/scim/v2/*`)
+- **Stage 2b Zitadel Bootstrap (`internal/bootstrap/zitadel.go`):** When `bundled-zitadel` is deployed with an admin PAT/machine token, `openmsp-bootstrap` idempotently provisions the `OpenMSP` Project, all 7 role keys (`msp_lead`, `msp_operator`, `client_admin`, `client_it_staff`, `client_approver`, `client_requester`, `compliance_auditor`) with OIDC role assertions enabled, and a zero-secret PKCE `S256` Web Application (`openmsp-web`), persisting `oidc_web_client_id` and `zitadel_project_id` on `public.providers` so `/auth/config` serves `oidc_client_id` zero-touch.
+- **RFC 7643 / 7644 SCIM 2.0 Server (`internal/server/scim_v2.go`):** Per-tenant SCIM bearer tokens (`omsp_scim_<tenant_uuid>_<48_hex_secret>`) are stored strictly as SHA-256 digests in `public.scim_tokens` (`FORCE ROW LEVEL SECURITY`) and verified in constant time.
+  - `/scim/v2/Groups` sync `1:1` to `public.teams` + SpiceDB `team#member` relations, while explicit `public.scim_group_role_mappings` map designated IdP groups to `tenant_org` relations (`admin_member`, `it_staff_member`, `prod_approver`, `requester_member`).
+  - Deprovisioning (`PATCH active=false` or `DELETE /scim/v2/Users/{id}`) immediately revokes all tenant SpiceDB tuples, revokes active JIT Break-Glass grants, and rotates/deletes the subject's NATS KV browser cache nonce so live browser sessions evict immediately—while preserving the NIS2 forensic pseudonym and Subject DEK (leaving irreversible GDPR Art. 17 crypto-shredding exclusively to `EraseSubjectPii`).
+
+### 2. Kubernetes Live SID Discovery & Capability-Gated Remediation (`cloud.kubernetes`)
+- Implemented in `packages/connector-sdk/src/day2_kubernetes.ts`:
+  - **`in_cluster_service_account`** is permitted exclusively on `EDGE_MTLS` workers (`CONTROL_PLANE` attempts fail closed so customer connectors can never inspect the OpenMSP host cluster). Multi-cluster `CONTROL_PLANE` or `EDGE_MTLS` bindings use **`kubeconfig_bearer_secret`** via OpenBao or projected edge secrets through DNS-pinned SSRF transport guards.
+  - **Hard-Coded API Path Allowlist:** Discovery enumerates `Namespace`, `Deployment`, `StatefulSet`, `DaemonSet`, `Service`, `Ingress`, and warning `Event`s into SID `RFS`/`Resource` nodes and `REALIZED_BY`/`DEPENDS_ON` edges. Any path matching `/secrets`, `/exec`, `/attach`, `/portforward`, `/proxy`, or RBAC APIs is structurally blocked.
+  - **Typed Capability-Gated Tools:** `k8s.describeWorkload`, `k8s.getPodLogs` (bounded tail, marked `taintedUntrustedOutput: true`), `k8s.deletePod` (refuses naked pods with empty `ownerReferences`), `k8s.rolloutRestart`, `k8s.rolloutUndo`, and `k8s.scaleWorkload` (verifying `expected_resource_version` and enforcing `[0..max_allowed_replicas]` <= `64`).
+
+### 3. Temporal-Orchestrated On-Call Rotations, Escalation Policies & `/on-call` Surface
+- Rotation schedules (`public.oncall_schedules`), time-boxed shift overrides (`public.oncall_overrides`), multi-step escalation policies (`public.escalation_policies`), and incident pages (`public.incident_pages`) enforce per-tenant `FORCE ROW LEVEL SECURITY`.
+- Multi-step escalations run on Temporal durable timers and signals (`onCallEscalationWorkflow`, signal `openmsp.oncall.ack` on workflow `wf-oncall-<tenant_id>-<page_id>`), auto-triggering on P1/P2 `TROUBLE_TICKET`s, critical `Alarm`s, and SLA breach warnings, and delivering HMAC-signed CloudEvents (`io.openmsp.oncall.page.triggered.v1`) to `Team.paging_webhook` plus 1-click acknowledgments on the dedicated **`/on-call`** StyleX workspace (9 routes total).
+
+### 4. OpenBao-Signed `TMF635` Tenant Usage & SLA Breach Metering
+- `CatalogService.GenerateTenantUsageStatement` aggregates active subject seats, work items by kind and P1/P2 priority, SLA compliance basis points and total breached minutes, Tier 0–3 agent executions and LLM prompt/completion tokens, and active SID resources per billing period.
+- Statements are canonicalized with RFC-8785 JCS and signed via OpenBao Transit HMAC (`openmsp.metering.statement.v1`), persisted in `public.tenant_usage_statements`, and exposed via ConnectRPC, `/tmf-api/usageManagement/v5/usage` (JSON + signed RFC-4180 CSV), `GovernanceAuditWorkspace`, and `ClientPortal`.
+
+### 5. GitOps Blueprint-as-Code CLI & Server-Side Layer-1 Drift Lock
+- `cmd/openmsp` adds `openmsp blueprint compile|lint|diff|apply|export` (compiling `@openmsp/blueprint-sdk` Effect `Schema` `.ts` modules via Node 22 `--experimental-strip-types` as well as `.yaml` and `.json`) and `openmsp jit request|approve|revoke`.
+- Blueprints applied with `gitops_managed = true` stamp a deterministic RFC-8785 JCS `gitops_manifest_sha256`. Non-GitOps Layer-1 mutations fail closed with `CodeFailedPrecondition` unless `break_gitops_lock = true` is explicitly supplied (sealing `blueprint.gitops_lock_broken` in the WORM audit chain), while tenant `client_admin` Layer-2 overrides compose freely.
+
+### 6. OpenTelemetry (`OTLP` + Isolated `:9090/metrics`), TMF v5 CTK & Live `k3d` Helm `1.0.0` Gate
+- W3C `traceparent` spans propagate end-to-end across Web/CLI, Go Control Plane (`internal/telemetry`), and TypeScript workers (`OTEL_EXPORTER_OTLP_ENDPOINT`), while zero-PII Prometheus histograms and operational lag gauges (WAL relay LSN lag, Neo4j projector sequence lag, active SLA breaches, unanchored WORM entries, active On-Call pages) are served exclusively on internal port `:9090/metrics` (fenced by `NetworkPolicy` and omitted from public Gateway `HTTPRoute`s).
+- The TMF Open API v5 facade adds `@schemaLocation` JSON Schema resolution, RFC 6902 `application/json-patch+json` (`test`/`replace`/`add`/`remove`), RFC 7396 `application/merge-patch+json`, and `TMF635`/`TMF655`/`TMF656` endpoints, verified alongside `scripts/k3d-smoke.sh` in CI.

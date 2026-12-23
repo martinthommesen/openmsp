@@ -16,6 +16,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -80,7 +81,7 @@ func (g *EdgeGatewayServer) Handler() http.Handler {
 			"capability_ed25519_public_keys":  g.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
 		})
 	})
-	return mux
+	return telemetry.Default().WrapHTTPHandler("edge_gateway", mux)
 }
 
 func extractSpiffeFromContext(ctx context.Context) (string, string, error) {
@@ -135,6 +136,30 @@ func (g *EdgeGatewayServer) lookupEdgeConnectorBinding(ctx context.Context, tena
 		return nil, errors.New("connector binding not found")
 	}
 	return proto.Clone(cb).(*v1.ConnectorBinding), nil
+}
+
+func ExtractConnectorBindingEndpointAndAuthMode(configJSON string) (endpointURL string, authMode string) {
+	raw := strings.TrimSpace(configJSON)
+	if raw == "" {
+		return "", ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return "", ""
+	}
+	for _, key := range []string{"api_server_url", "endpoint_url", "server", "url", "otlp_endpoint"} {
+		if v, ok := parsed[key].(string); ok && strings.TrimSpace(v) != "" {
+			endpointURL = strings.TrimRight(strings.TrimSpace(v), "/")
+			break
+		}
+	}
+	if mode, ok := parsed["auth_mode"].(string); ok {
+		trimmedMode := strings.TrimSpace(mode)
+		if trimmedMode == "in_cluster_service_account" || trimmedMode == "kubeconfig_bearer_secret" {
+			authMode = trimmedMode
+		}
+	}
+	return endpointURL, authMode
 }
 
 func (g *EdgeGatewayServer) EnqueueEdgeTask(tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
@@ -195,9 +220,12 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 	if err != nil {
 		return "", err
 	}
+	cfgEndpoint, cfgAuthMode := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
 	cloned := proto.Clone(env).(*v1.EdgeTaskEnvelope)
 	cloned.ConnectorBindingId = cb.Id
 	cloned.SecretRefUri = cb.SecretRefUri
+	cloned.ConfiguredEndpointUrl = cfgEndpoint
+	cloned.AuthMode = cfgAuthMode
 	cloned.AeadSealedTaskToken = sealed
 	if cloned.ExpireExecutionAt == nil {
 		cloned.ExpireExecutionAt = timestamppb.New(now.Add(DefaultEdgeTaskMaxTTL))

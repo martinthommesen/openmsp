@@ -36,6 +36,22 @@ service OperationsService {
   rpc DetachFromMajorIncidentSwarm(DetachFromMajorIncidentSwarmRequest) returns (DetachFromMajorIncidentSwarmResponse);
   rpc ListSwarmChildren(ListSwarmChildrenRequest) returns (ListSwarmChildrenResponse);
   rpc BroadcastSwarmUpdate(BroadcastSwarmUpdateRequest) returns (BroadcastSwarmUpdateResponse);
+
+  rpc UpsertOnCallSchedule(UpsertOnCallScheduleRequest) returns (UpsertOnCallScheduleResponse);
+  rpc ListOnCallSchedules(ListOnCallSchedulesRequest) returns (ListOnCallSchedulesResponse);
+  rpc DeleteOnCallSchedule(DeleteOnCallScheduleRequest) returns (DeleteOnCallScheduleResponse);
+  rpc CreateOnCallOverride(CreateOnCallOverrideRequest) returns (CreateOnCallOverrideResponse);
+  rpc ListOnCallOverrides(ListOnCallOverridesRequest) returns (ListOnCallOverridesResponse);
+  rpc DeleteOnCallOverride(DeleteOnCallOverrideRequest) returns (DeleteOnCallOverrideResponse);
+  rpc ResolveCurrentOnCall(ResolveCurrentOnCallRequest) returns (ResolveCurrentOnCallResponse);
+
+  rpc UpsertEscalationPolicy(UpsertEscalationPolicyRequest) returns (UpsertEscalationPolicyResponse);
+  rpc ListEscalationPolicies(ListEscalationPoliciesRequest) returns (ListEscalationPoliciesResponse);
+  rpc DeleteEscalationPolicy(DeleteEscalationPolicyRequest) returns (DeleteEscalationPolicyResponse);
+
+  rpc TriggerIncidentPage(TriggerIncidentPageRequest) returns (TriggerIncidentPageResponse);
+  rpc AcknowledgeIncidentPage(AcknowledgeIncidentPageRequest) returns (AcknowledgeIncidentPageResponse);
+  rpc ListIncidentPages(ListIncidentPagesRequest) returns (ListIncidentPagesResponse);
 }
 
 enum WorkItemKind {
@@ -576,3 +592,236 @@ message BroadcastSwarmUpdateResponse {
   int32 updated_child_ticket_count = 1;
   AuditSeal audit_seal = 2;
 }
+
+message OnCallRotationLayer {
+  string name = 1;
+  repeated string participant_pseudonym_ids = 2;
+  int32 rotation_interval_hours = 3;
+  int32 handoff_hour_local = 4;
+  google.protobuf.Timestamp effective_from = 5;
+}
+
+message OnCallSchedule {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string name = 4;
+  string iana_timezone = 5;
+  repeated OnCallRotationLayer layers = 6;
+  int64 version = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message OnCallOverride {
+  string id = 1;
+  string tenant_id = 2;
+  string schedule_id = 3;
+  string responder_pseudonym_id = 4;
+  string reason = 5;
+  google.protobuf.Timestamp starts_at = 6;
+  google.protobuf.Timestamp ends_at = 7;
+  string created_by_pseudonym_id = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message EscalationStep {
+  int32 step_number = 1;
+  int32 delay_seconds = 2;
+  string target_kind = 3; // "schedule" | "team_lead" | "subject"
+  string target_id = 4;
+}
+
+message EscalationPolicy {
+  string id = 1;
+  string tenant_id = 2;
+  string team_id = 3;
+  string name = 4;
+  repeated EscalationStep steps = 5;
+  int32 repeat_cycles = 6;
+  int32 auto_trigger_max_priority = 7; // e.g. 2 triggers on P1..P2
+  bool trigger_on_sla_warning = 8;
+  int64 version = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message IncidentPage {
+  string id = 1;
+  string tenant_id = 2;
+  string work_item_id = 3;
+  string alarm_id = 4;
+  string escalation_policy_id = 5;
+  string team_id = 6;
+  string status = 7; // "TRIGGERED" | "ACKNOWLEDGED" | "RESOLVED" | "EXHAUSTED"
+  int32 current_step = 8;
+  string current_responder_pseudonym_id = 9;
+  string temporal_workflow_id = 10;
+  string summary = 11;
+  string trigger_reason = 12;
+  string acknowledged_by_pseudonym_id = 13;
+  google.protobuf.Timestamp acknowledged_at = 14;
+  google.protobuf.Timestamp resolved_at = 15;
+  google.protobuf.Timestamp triggered_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+  VisibilityTier visibility = 18;
+}
+
+message UpsertOnCallScheduleRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  optional string schedule_id = 3;
+  string team_id = 4;
+  string name = 5;
+  string iana_timezone = 6;
+  repeated OnCallRotationLayer layers = 7;
+}
+
+message UpsertOnCallScheduleResponse {
+  OnCallSchedule schedule = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListOnCallSchedulesRequest {
+  string tenant_id = 1;
+  string team_id = 2;
+}
+
+message ListOnCallSchedulesResponse {
+  repeated OnCallSchedule schedules = 1;
+}
+
+message DeleteOnCallScheduleRequest {
+  string tenant_id = 1;
+  string schedule_id = 2;
+}
+
+message DeleteOnCallScheduleResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message CreateOnCallOverrideRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string schedule_id = 3;
+  string responder_pseudonym_id = 4;
+  string reason = 5;
+  google.protobuf.Timestamp starts_at = 6;
+  google.protobuf.Timestamp ends_at = 7;
+}
+
+message CreateOnCallOverrideResponse {
+  OnCallOverride override = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListOnCallOverridesRequest {
+  string tenant_id = 1;
+  string schedule_id = 2;
+}
+
+message ListOnCallOverridesResponse {
+  repeated OnCallOverride overrides = 1;
+}
+
+message DeleteOnCallOverrideRequest {
+  string tenant_id = 1;
+  string override_id = 2;
+}
+
+message DeleteOnCallOverrideResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message ResolvedOnCallResponder {
+  string schedule_id = 1;
+  string schedule_name = 2;
+  string team_id = 3;
+  string primary_responder_pseudonym_id = 4;
+  string secondary_responder_pseudonym_id = 5;
+  bool active_override = 6;
+  string active_override_id = 7;
+  google.protobuf.Timestamp shift_ends_at = 8;
+}
+
+message ResolveCurrentOnCallRequest {
+  string tenant_id = 1;
+  string schedule_id = 2;
+  string team_id = 3;
+  optional google.protobuf.Timestamp at_time = 4;
+}
+
+message ResolveCurrentOnCallResponse {
+  repeated ResolvedOnCallResponder responders = 1;
+}
+
+message UpsertEscalationPolicyRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  optional string policy_id = 3;
+  string team_id = 4;
+  string name = 5;
+  repeated EscalationStep steps = 6;
+  int32 repeat_cycles = 7;
+  int32 auto_trigger_max_priority = 8;
+  bool trigger_on_sla_warning = 9;
+}
+
+message UpsertEscalationPolicyResponse {
+  EscalationPolicy policy = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListEscalationPoliciesRequest {
+  string tenant_id = 1;
+  string team_id = 2;
+}
+
+message ListEscalationPoliciesResponse {
+  repeated EscalationPolicy policies = 1;
+}
+
+message DeleteEscalationPolicyRequest {
+  string tenant_id = 1;
+  string policy_id = 2;
+}
+
+message DeleteEscalationPolicyResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message TriggerIncidentPageRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string escalation_policy_id = 3;
+  string work_item_id = 4;
+  string alarm_id = 5;
+  string summary = 6;
+  string trigger_reason = 7;
+}
+
+message TriggerIncidentPageResponse {
+  IncidentPage page = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message AcknowledgeIncidentPageRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string page_id = 3;
+  bool resolve = 4;
+  string note = 5;
+}
+
+message AcknowledgeIncidentPageResponse {
+  IncidentPage page = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListIncidentPagesRequest {
+  string tenant_id = 1;
+  string status_filter = 2;
+}
+
+message ListIncidentPagesResponse {
+  repeated IncidentPage pages = 1;
+}
+

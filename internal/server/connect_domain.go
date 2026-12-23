@@ -23,6 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -83,9 +84,10 @@ func (s *ControlPlaneServer) Handler() http.Handler {
 	}
 
 	s.mountAuthEndpoints(mux)
+	s.mountSCIMv2Endpoints(mux)
 	s.mountTemporalAndCodecEndpoints(mux)
 	s.mountTMFFacadeAndProbes(mux)
-	return s.withCORS(mux)
+	return telemetry.Default().WrapHTTPHandler("control_plane", s.withCORS(mux))
 }
 
 func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
@@ -94,11 +96,8 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 			return
 		}
-		clientID := strings.TrimSpace(s.State.Config.OIDCClientID)
-		if clientID == "" {
-			clientID = "openmsp-web"
-		}
-		writeTMFJSON(w, http.StatusOK, map[string]any{
+		clientID := s.State.ResolveOIDCWebClientID(r.Context())
+		payload := map[string]any{
 			"profile":                        s.State.Config.Profile,
 			"oidc_issuer":                    s.State.Config.OIDCIssuer,
 			"oidc_audience":                  s.State.Config.OIDCAudience,
@@ -109,7 +108,17 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 			"capability_ed25519_active_kid":  s.State.Capabilities.ActiveKID(),
 			"capability_ed25519_public_key":  s.State.Capabilities.Ed25519PublicKeyBase64URL(),
 			"capability_ed25519_public_keys": s.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
-		})
+		}
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			if caller, authErr := s.State.AuthenticateRequest(r.Context(), r.Header); authErr == nil && caller.SubjectID != "" {
+				payload["authenticated_subject_id"] = caller.SubjectID
+				payload["authenticated_role"] = caller.Role
+				if caller.BoundTenantID != "" {
+					payload["authenticated_tenant_id"] = caller.BoundTenantID
+				}
+			}
+		}
+		writeTMFJSON(w, http.StatusOK, payload)
 	})
 
 	mux.HandleFunc("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -178,8 +187,8 @@ func (s *ControlPlaneServer) withCORS(next http.Handler) http.Handler {
 		if origin != "" && allowed[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, Authorization, X-OpenMSP-Stream-Mode, X-OpenMSP-Min-Zed-Token, X-OpenMSP-Tenant-Id, X-Namespace")
-			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Result-Count, Connect-Protocol-Version")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Connect-Protocol-Version, Connect-Timeout-Ms, Authorization, X-OpenMSP-Stream-Mode, X-OpenMSP-Min-Zed-Token, X-OpenMSP-Tenant-Id, X-Namespace, Traceparent, Tracestate")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Total-Count, X-Result-Count, Connect-Protocol-Version, X-Trace-Id, Traceparent, X-OpenMSP-Statement-JCS-SHA256, X-OpenMSP-Transit-HMAC")
 		}
 		if r.Method == http.MethodOptions {
 			if origin != "" && !allowed[origin] {
@@ -717,6 +726,10 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 		}
 		finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 		if req.Msg.ShredOpenbaoTransitKek {
+			var tenantTeams []*v1.Team
+			if s.State.Authz != nil {
+				tenantTeams, _ = s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
+			}
 			if err := s.State.PurgeTenantS3Attachments(ctx, sess, t.Id); err != nil {
 				return nil, connect.NewError(connect.CodeInternal, err)
 			}
@@ -726,6 +739,11 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 			if s.State.Authz != nil {
 				if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
 					s.State.RecordZedToken(zed)
+				}
+				for _, tm := range tenantTeams {
+					if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
+						s.State.RecordZedToken(zed)
+					}
 				}
 				if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
 					s.State.RecordZedToken(zed)
@@ -797,6 +815,21 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 		if s.State.KMS != nil {
 			if err := s.State.KMS.ShredTenantKEK(ctx, t.Id); err != nil {
 				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+		}
+		if s.State.Authz != nil {
+			if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
+				s.State.RecordZedToken(zed)
+			}
+			for _, tm := range s.State.teams[t.Id] {
+				if tm != nil && tm.Id != "" {
+					if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
+						s.State.RecordZedToken(zed)
+					}
+				}
+			}
+			if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
+				s.State.RecordZedToken(zed)
 			}
 		}
 		t.Status = v1.TenantStatus_TENANT_STATUS_SHREDDED
@@ -932,16 +965,40 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
+	slug := strings.TrimSpace(req.Msg.Slug)
+	if slug == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("team slug is required"))
+	}
+	displayName := strings.TrimSpace(req.Msg.DisplayName)
+	if displayName == "" {
+		displayName = slug
+	}
+	webhookURL := strings.TrimSpace(req.Msg.PagingWebhook)
+	if webhookURL != "" {
+		requireHTTPS := s.State.Config.Profile == "production-ha"
+		blockPrivate := !s.State.AllowLoopbackWebhooksForTest
+		if vErr := ValidateHubCallbackURLAtRegistration(webhookURL, requireHTTPS, blockPrivate); vErr != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid paging_webhook: %w", vErr))
+		}
+	}
+	secretRef := strings.TrimSpace(req.Msg.PagingWebhookSecretRefUri)
+	if secretRef != "" {
+		expectedPrefix := "openbao://tenants/" + tenantID + "/"
+		if strings.Contains(secretRef, "..") || strings.Contains(secretRef, "\\") || strings.Contains(secretRef, "%") || !strings.HasPrefix(secretRef, expectedPrefix) || len(secretRef) <= len(expectedPrefix) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("paging_webhook_secret_ref_uri must begin with %q without path traversal", expectedPrefix))
+		}
+	}
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 		if sErr != nil {
 			return nil, sErr
 		}
 		tm := &v1.Team{
-			TenantId:      tenantID,
-			Slug:          req.Msg.Slug,
-			DisplayName:   req.Msg.DisplayName,
-			PagingWebhook: req.Msg.PagingWebhook,
+			TenantId:                  tenantID,
+			Slug:                      slug,
+			DisplayName:               displayName,
+			PagingWebhook:             webhookURL,
+			PagingWebhookSecretRefUri: secretRef,
 		}
 		if uErr := s.State.PGStore.UpsertTeam(ctx, sess, tm); uErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, uErr)
@@ -954,13 +1011,24 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 	}
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
+	for idx, existing := range s.State.teams[tenantID] {
+		if existing != nil && existing.Slug == slug {
+			existing.DisplayName = displayName
+			existing.PagingWebhook = webhookURL
+			existing.PagingWebhookSecretRefUri = secretRef
+			s.State.teams[tenantID][idx] = existing
+			seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+existing.Id, map[string]any{"slug": existing.Slug})
+			return connect.NewResponse(&v1.UpsertTeamResponse{Team: proto.Clone(existing).(*v1.Team), AuditSeal: seal}), nil
+		}
+	}
 	tm := &v1.Team{
-		Id:            s.State.nextID("team"),
-		TenantId:      tenantID,
-		Slug:          req.Msg.Slug,
-		DisplayName:   req.Msg.DisplayName,
-		PagingWebhook: req.Msg.PagingWebhook,
-		CreatedAt:     timestamppb.Now(),
+		Id:                        s.State.nextID("team"),
+		TenantId:                  tenantID,
+		Slug:                      slug,
+		DisplayName:               displayName,
+		PagingWebhook:             webhookURL,
+		PagingWebhookSecretRefUri: secretRef,
+		CreatedAt:                 timestamppb.Now(),
 	}
 	s.State.teams[tenantID] = append(s.State.teams[tenantID], tm)
 	seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": tm.Slug})
@@ -1010,11 +1078,21 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 		if dErr := s.State.PGStore.DeleteTeam(ctx, sess, tenantID, req.Msg.TeamId); dErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, dErr)
 		}
+		if s.State.Authz != nil {
+			if zed, pErr := s.State.Authz.PurgeTeamRelationships(ctx, req.Msg.TeamId); pErr == nil {
+				s.State.RecordZedToken(zed)
+			}
+		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.deleted", "openmsp://team/"+req.Msg.TeamId, map[string]any{"team_id": req.Msg.TeamId})
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
 		}
 		return connect.NewResponse(&v1.DeleteTeamResponse{AuditSeal: seal}), nil
+	}
+	if s.State.Authz != nil {
+		if zed, pErr := s.State.Authz.PurgeTeamRelationships(ctx, req.Msg.TeamId); pErr == nil {
+			s.State.RecordZedToken(zed)
+		}
 	}
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
@@ -1804,6 +1882,11 @@ func (s *ControlPlaneServer) RevokeJitElevation(ctx context.Context, req *connec
 	if !caller.IsMSP() && !isOwnClientAdmin {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not authorized to revoke JIT elevation"))
 	}
+	if isOwnClientAdmin {
+		if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
+			return nil, err
+		}
+	}
 
 	if s.State.PGStore != nil {
 		t, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
@@ -1836,6 +1919,7 @@ func (s *ControlPlaneServer) RevokeJitElevation(ctx context.Context, req *connec
 		provID, _ := s.State.ProviderIDs()
 		revSess := postgres.SessionContext{
 			ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
+			ActorRole:           caller.Role,
 			ProviderID:          provID,
 			ActorPseudonymID:    caller.SubjectID,
 			AuthorizedTenantIDs: []string{t.Id},
@@ -2451,7 +2535,14 @@ func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Reque
 	}
 	msgCopy := proto.Clone(req.Msg).(*v1.IngestAlarmRequest)
 	msgCopy.TenantId = tenantID
-	return s.ingestAlarmContext(ctx, caller, msgCopy)
+	resp, ingErr := s.ingestAlarmContext(ctx, caller, msgCopy)
+	if ingErr != nil {
+		return nil, ingErr
+	}
+	if resp != nil && resp.Msg != nil && !resp.Msg.Deduplicated && !resp.Msg.SuppressedByMaintenance {
+		s.autoTriggerOnCallForAlarm(ctx, caller, resp.Msg.Alarm)
+	}
+	return resp, nil
 }
 
 func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller CallerPrincipal, msg *v1.IngestAlarmRequest) (*connect.Response[v1.IngestAlarmResponse], error) {
@@ -2861,12 +2952,13 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 		if sealed != nil {
 			seal = auditEntryToProto(*sealed)
 		}
+		s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared")
 		return connect.NewResponse(&v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}), nil
 	}
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	al, ok := s.State.alarms[req.Msg.AlarmId]
 	if !ok || al.TenantId != tenantID {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
 	}
 	now := timestamppb.Now()
@@ -2876,7 +2968,10 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 	al.UpdatedAt = now
 	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 	seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": req.Msg.ClearReason})
-	return connect.NewResponse(&v1.ClearAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}), nil
+	clonedAlarm := proto.Clone(al).(*v1.Alarm)
+	s.State.mu.Unlock()
+	s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared")
+	return connect.NewResponse(&v1.ClearAlarmResponse{Alarm: clonedAlarm, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest, recordAudit bool) (*v1.WorkItem, *v1.AuditSeal, error) {
@@ -3227,6 +3322,7 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 	if cErr != nil {
 		return nil, cErr
 	}
+	s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
 	return connect.NewResponse(&v1.CreateWorkItemResponse{
 		WorkItem:    wi,
 		Consistency: s.State.nextConsistency(),
@@ -3732,6 +3828,9 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			BodyTokenizedMd:    s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.CommentMd),
 		}, nil)
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
+		if isAutoResolveOnCallLifecycleState(wi.LifecycleState) {
+			s.autoResolveOnCallForTarget(ctx, caller, wi.TenantId, wi.Id, "", "work_item_"+strings.ToLower(wi.LifecycleState))
+		}
 
 		var seal *v1.AuditSeal
 		if sealed != nil {
@@ -3745,22 +3844,26 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	}
 
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
+		s.State.mu.Unlock()
 		return nil, err
 	}
 	wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
 	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 	}
 	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 	}
 	canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
 	if cErr != nil {
+		s.State.mu.Unlock()
 		return nil, cErr
 	}
 	if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, canonicalTarget); gErr != nil {
+		s.State.mu.Unlock()
 		return nil, gErr
 	}
 	now := timestamppb.Now()
@@ -3791,11 +3894,26 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		"to":     wi.LifecycleState,
 		"reason": req.Msg.StatusChangeReason,
 	})
+	clonedWI := proto.Clone(wi).(*v1.WorkItem)
+	cons := s.State.nextConsistency()
+	s.State.mu.Unlock()
+	if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
+		s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState))
+	}
 	return connect.NewResponse(&v1.TransitionWorkItemResponse{
-		WorkItem:    proto.Clone(wi).(*v1.WorkItem),
-		Consistency: s.State.nextConsistency(),
+		WorkItem:    clonedWI,
+		Consistency: cons,
 		AuditSeal:   seal,
 	}), nil
+}
+
+func isAutoResolveOnCallLifecycleState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "RESOLVED", "CLOSED", "COMPLETED", "CANCELLED", "REJECTED":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {
@@ -4920,6 +5038,7 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 					calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, childSess, childWI)
 					applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
 					_, _ = s.State.PGStore.CreateOrUpsertWorkItem(ctx, childSess, childWI, true, nil)
+					s.autoResolveOnCallForTarget(ctx, caller, childWI.TenantId, childWI.Id, "", "swarm_resolved")
 				}
 			}
 			count++
@@ -4932,9 +5051,15 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 		return connect.NewResponse(&v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}), nil
 	}
 
+	type resolvedChildTarget struct {
+		tenantID   string
+		workItemID string
+	}
+	var resolvedChildren []resolvedChildTarget
+
 	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
 	if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
+		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
 	}
 	count := int32(0)
@@ -4960,10 +5085,15 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
 				c.LifecycleState = "RESOLVED"
 				s.State.emitDeltaLocked(childWI.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, childWI.Id, childWI.Version, v1.DeltaKind_DELTA_KIND_UPSERT, childWI)
+				resolvedChildren = append(resolvedChildren, resolvedChildTarget{tenantID: childWI.TenantId, workItemID: childWI.Id})
 			}
 			count++
 		}
 	}
 	seal := s.State.appendAuditLocked(masterTenant, caller, "swarm.broadcast", "openmsp://swarm/"+req.Msg.MasterWorkItemId, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
+	s.State.mu.Unlock()
+	for _, rc := range resolvedChildren {
+		s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved")
+	}
 	return connect.NewResponse(&v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}), nil
 }

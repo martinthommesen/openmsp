@@ -188,3 +188,100 @@ func TestHardenedLayer2PatternsItems64BitIntegersAndCELNormalization(t *testing.
 		t.Fatalf("expected nested int64(42), got %T %v", nestedMap["count"], nestedMap["count"])
 	}
 }
+
+func TestDraft202012DefsRefConstAnyOfExclusiveBoundsAndUnknownKeywordFailClosed(t *testing.T) {
+	effectStyleSchema := `{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"PortNumber": {
+				"type": "integer",
+				"exclusiveMinimum": 0,
+				"exclusiveMaximum": 65536
+			},
+			"EnvironmentTier": {
+				"anyOf": [
+					{"const": "dev"},
+					{"const": "staging"},
+					{"const": "prod"}
+				]
+			}
+		},
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["api_version", "port", "env", "routing_mode"],
+		"properties": {
+			"api_version": {
+				"const": "openmsp.dev/v1"
+			},
+			"port": {
+				"$ref": "#/$defs/PortNumber"
+			},
+			"env": {
+				"$ref": "#/$defs/EnvironmentTier"
+			},
+			"routing_mode": {
+				"oneOf": [
+					{"type": "string", "pattern": "^http-"},
+					{"type": "string", "pattern": "-internal$"}
+				]
+			}
+		}
+	}`
+
+	fields, err := ValidatePayloadAgainstBlueprint(
+		effectStyleSchema,
+		"",
+		`{"api_version":"openmsp.dev/v1","port":8443,"env":"staging","routing_mode":"http-public"}`,
+	)
+	if err != nil {
+		t.Fatalf("expected valid Draft 2020-12 $ref/const/anyOf/oneOf payload to pass, got %v", err)
+	}
+	if fields["port"] != int64(8443) || fields["env"] != "staging" {
+		t.Fatalf("unexpected decoded fields: %+v", fields)
+	}
+
+	// Exclusive bounds: 0 and 65536 MUST fail!
+	if _, err := ValidatePayloadAgainstBlueprint(effectStyleSchema, "", `{"api_version":"openmsp.dev/v1","port":0,"env":"staging","routing_mode":"http-public"}`); err == nil {
+		t.Fatal("expected port=0 to fail exclusiveMinimum=0")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(effectStyleSchema, "", `{"api_version":"openmsp.dev/v1","port":65536,"env":"staging","routing_mode":"http-public"}`); err == nil {
+		t.Fatal("expected port=65536 to fail exclusiveMaximum=65536")
+	}
+	// const mismatch MUST fail!
+	if _, err := ValidatePayloadAgainstBlueprint(effectStyleSchema, "", `{"api_version":"openmsp.dev/v2","port":443,"env":"staging","routing_mode":"http-public"}`); err == nil {
+		t.Fatal("expected const mismatch on api_version to fail")
+	}
+	// oneOf matching BOTH branches ("http-internal") MUST fail!
+	if _, err := ValidatePayloadAgainstBlueprint(effectStyleSchema, "", `{"api_version":"openmsp.dev/v1","port":443,"env":"staging","routing_mode":"http-internal"}`); err == nil {
+		t.Fatal("expected oneOf to reject value matching 2 branches")
+	}
+
+	// Layer-2 narrowing over Layer-1 $ref anyOf union ("dev"|"staging"|"prod" -> enum ["staging","prod"])
+	narrowEnvOverride := `{"properties":{"env":{"type":"string","enum":["staging","prod"]}}}`
+	if _, err := ValidatePayloadAgainstBlueprint(effectStyleSchema, narrowEnvOverride, `{"api_version":"openmsp.dev/v1","port":443,"env":"dev","routing_mode":"http-public"}`); err == nil {
+		t.Fatal("expected Layer-2 narrowed union to reject 'dev'")
+	}
+	// Layer-2 widening attempt outside Layer-1 union ("qa") MUST be rejected by MergeLayer2Schema!
+	if _, err := MergeLayer2Schema(effectStyleSchema, `{"properties":{"env":{"const":"qa"}}}`); err == nil {
+		t.Fatal("expected MergeLayer2Schema to reject Layer-2 const outside Layer-1 anyOf literal set")
+	}
+
+	// Cyclic $ref MUST fail closed without stack overflow!
+	cyclicSchema := `{
+		"$defs": {
+			"NodeA": {"$ref": "#/$defs/NodeB"},
+			"NodeB": {"$ref": "#/$defs/NodeA"}
+		},
+		"type": "object",
+		"properties": {"x": {"$ref": "#/$defs/NodeA"}}
+	}`
+	if _, err := ParseAndValidateSchemaSpec(cyclicSchema); err == nil {
+		t.Fatal("expected cyclic $ref schema to fail ParseAndValidateSchemaSpec")
+	}
+
+	// Unknown/unsupported JSON Schema keywords MUST fail closed (DisallowUnknownFields)!
+	unknownKeywordSchema := `{"type":"object","patternProperties":{"^x-":{"type":"string"}}}`
+	if _, err := ParseAndValidateSchemaSpec(unknownKeywordSchema); err == nil {
+		t.Fatal("expected unsupported keyword patternProperties to fail closed")
+	}
+}

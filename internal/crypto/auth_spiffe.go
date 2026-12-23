@@ -45,13 +45,103 @@ var AllowedRoles = map[string]bool{
 var spiffeSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 type JWTClaims struct {
-	Issuer        string `json:"iss"`
-	Audience      string `json:"aud"`
-	Subject       string `json:"sub"`
-	Role          string `json:"role"`
-	BoundTenantID string `json:"tenant_id,omitempty"`
-	IssuedAt      int64  `json:"iat"`
-	ExpiresAt     int64  `json:"exp"`
+	Issuer        string   `json:"iss"`
+	Audience      string   `json:"aud"`
+	Audiences     []string `json:"-"`
+	Subject       string   `json:"sub"`
+	Role          string   `json:"role"`
+	BoundTenantID string   `json:"tenant_id,omitempty"`
+	IssuedAt      int64    `json:"iat"`
+	ExpiresAt     int64    `json:"exp"`
+}
+
+func normalizeOIDCRoleCandidates(directRole string, roles []string, zitadelRoles map[string]any) string {
+	trimmedDirect := strings.TrimSpace(directRole)
+	if trimmedDirect != "" {
+		return trimmedDirect
+	}
+	candSet := make(map[string]bool, len(roles)+len(zitadelRoles))
+	for _, r := range roles {
+		if c := strings.ToLower(strings.TrimSpace(r)); c != "" {
+			candSet[c] = true
+		}
+	}
+	for k := range zitadelRoles {
+		if c := strings.ToLower(strings.TrimSpace(k)); c != "" {
+			candSet[c] = true
+		}
+	}
+	for _, canonical := range []string{
+		"msp_lead",
+		"msp_operator",
+		"compliance_auditor",
+		"client_admin",
+		"client_it_staff",
+		"client_approver",
+		"client_requester",
+	} {
+		if candSet[canonical] {
+			return canonical
+		}
+	}
+	if candSet["provider_admin"] || candSet["platform_admin"] {
+		return "msp_lead"
+	}
+	if candSet["msp_sre"] {
+		return "msp_operator"
+	}
+	return ""
+}
+
+func (c *JWTClaims) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Issuer              string          `json:"iss"`
+		AudRaw              json.RawMessage `json:"aud"`
+		Subject             string          `json:"sub"`
+		Role                string          `json:"role"`
+		Roles               []string        `json:"roles"`
+		ZitadelProjectRoles map[string]any  `json:"urn:zitadel:iam:org:project:roles"`
+		BoundTenantID       string          `json:"tenant_id"`
+		IssuedAt            int64           `json:"iat"`
+		ExpiresAt           int64           `json:"exp"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var auds []string
+	var primaryAud string
+	trimmedAud := bytesTrimSpace(raw.AudRaw)
+	if len(trimmedAud) > 0 && string(trimmedAud) != "null" {
+		var single string
+		if err := json.Unmarshal(trimmedAud, &single); err == nil {
+			primaryAud = strings.TrimSpace(single)
+			if primaryAud != "" {
+				auds = []string{primaryAud}
+			}
+		} else {
+			var arr []string
+			if aErr := json.Unmarshal(trimmedAud, &arr); aErr != nil {
+				return errors.New("invalid JWT aud claim (must be string or string array)")
+			}
+			for _, item := range arr {
+				if clean := strings.TrimSpace(item); clean != "" {
+					auds = append(auds, clean)
+				}
+			}
+			if len(auds) > 0 {
+				primaryAud = auds[0]
+			}
+		}
+	}
+	c.Issuer = strings.TrimSpace(raw.Issuer)
+	c.Audience = primaryAud
+	c.Audiences = auds
+	c.Subject = strings.TrimSpace(raw.Subject)
+	c.Role = normalizeOIDCRoleCandidates(raw.Role, raw.Roles, raw.ZitadelProjectRoles)
+	c.BoundTenantID = strings.TrimSpace(raw.BoundTenantID)
+	c.IssuedAt = raw.IssuedAt
+	c.ExpiresAt = raw.ExpiresAt
+	return nil
 }
 
 type jwtHeader struct {
@@ -83,14 +173,15 @@ type TokenAuthority struct {
 	rsaPublicKeys    []*rsa.PublicKey
 	devSigningKey    ed25519.PrivateKey // nil in production-ha!
 
-	jwksMu          sync.RWMutex
-	jwksURL         string
-	jwksClient      *http.Client
-	jwksEDByKID     map[string]ed25519.PublicKey
-	jwksRSAByKID    map[string]*rsa.PublicKey
-	jwksAllED       []ed25519.PublicKey
-	jwksAllRSA      []*rsa.PublicKey
-	jwksLastFetched time.Time
+	jwksMu              sync.RWMutex
+	additionalAudiences map[string]bool
+	jwksURL             string
+	jwksClient          *http.Client
+	jwksEDByKID         map[string]ed25519.PublicKey
+	jwksRSAByKID        map[string]*rsa.PublicKey
+	jwksAllED           []ed25519.PublicKey
+	jwksAllRSA          []*rsa.PublicKey
+	jwksLastFetched     time.Time
 }
 
 func NewDevTokenAuthority(issuer, audience string) (*TokenAuthority, error) {
@@ -328,12 +419,64 @@ func (a *TokenAuthority) MintDevToken(subject, role, boundTenantID string, ttl t
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
+func (a *TokenAuthority) SetAdditionalAudiences(audiences ...string) {
+	if a == nil {
+		return
+	}
+	a.jwksMu.Lock()
+	defer a.jwksMu.Unlock()
+	if a.additionalAudiences == nil {
+		a.additionalAudiences = make(map[string]bool)
+	}
+	for _, aud := range audiences {
+		if clean := strings.TrimSpace(aud); clean != "" {
+			a.additionalAudiences[clean] = true
+		}
+	}
+}
+
+func (a *TokenAuthority) matchesExpectedAudience(claims JWTClaims) bool {
+	a.jwksMu.RLock()
+	extra := make(map[string]bool, len(a.additionalAudiences))
+	for k, v := range a.additionalAudiences {
+		if v {
+			extra[k] = true
+		}
+	}
+	a.jwksMu.RUnlock()
+
+	if a.expectedAudience == "" && len(extra) == 0 {
+		return true
+	}
+	candidates := claims.Audiences
+	if len(candidates) == 0 && claims.Audience != "" {
+		candidates = []string{claims.Audience}
+	}
+	for _, cand := range candidates {
+		if (a.expectedAudience != "" && cand == a.expectedAudience) || extra[cand] {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *TokenAuthority) VerifyBearerHeader(authHeader string, now time.Time) (JWTClaims, error) {
 	trimmed := strings.TrimSpace(authHeader)
 	if len(trimmed) < 8 || !strings.EqualFold(trimmed[:7], "Bearer ") {
 		return JWTClaims{}, errors.New("missing Authorization: Bearer token")
 	}
 	return a.VerifyToken(strings.TrimSpace(trimmed[7:]), now)
+}
+
+// VerifyBearerHeaderAllowUnbound verifies cryptographic JWT signature, expiry, issuer, audience,
+// and non-empty subject while permitting OIDC PKCE access tokens that omit flat `role` or
+// `tenant_id` claims so the caller can resolve roles dynamically from SpiceDB / SCIM.
+func (a *TokenAuthority) VerifyBearerHeaderAllowUnbound(authHeader string, now time.Time) (JWTClaims, error) {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) < 8 || !strings.EqualFold(trimmed[:7], "Bearer ") {
+		return JWTClaims{}, errors.New("missing Authorization: Bearer token")
+	}
+	return a.verifyTokenInternal(strings.TrimSpace(trimmed[7:]), now, true)
 }
 
 func (a *TokenAuthority) verifySignatureWithCurrentKeys(alg, kid string, signingInput, sig []byte) (verified bool, kidKnown bool) {
@@ -382,6 +525,10 @@ func (a *TokenAuthority) verifySignatureWithCurrentKeys(alg, kid string, signing
 }
 
 func (a *TokenAuthority) VerifyToken(rawJWT string, now time.Time) (JWTClaims, error) {
+	return a.verifyTokenInternal(rawJWT, now, false)
+}
+
+func (a *TokenAuthority) verifyTokenInternal(rawJWT string, now time.Time, allowDynamicRoleAndTenant bool) (JWTClaims, error) {
 	parts := strings.Split(rawJWT, ".")
 	if len(parts) != 3 {
 		return JWTClaims{}, errors.New("malformed JWT structure")
@@ -428,13 +575,25 @@ func (a *TokenAuthority) VerifyToken(rawJWT string, now time.Time) (JWTClaims, e
 	if claims.IssuedAt > nowUnix+60 {
 		return JWTClaims{}, errors.New("JWT issued in the future")
 	}
-	if a.expectedAudience != "" && claims.Audience != a.expectedAudience {
+	if !a.matchesExpectedAudience(claims) {
 		return JWTClaims{}, errors.New("JWT audience mismatch")
 	}
 	if a.expectedIssuer != "" && claims.Issuer != a.expectedIssuer {
 		return JWTClaims{}, errors.New("JWT issuer mismatch")
 	}
-	if claims.Subject == "" || !AllowedRoles[claims.Role] {
+	if claims.Subject == "" {
+		return JWTClaims{}, errors.New("JWT missing valid subject claim")
+	}
+	if allowDynamicRoleAndTenant {
+		if claims.Role != "" && !AllowedRoles[claims.Role] {
+			return JWTClaims{}, errors.New("JWT contains disallowed role claim")
+		}
+		if claims.Role == "agent_worker" && claims.BoundTenantID == "" {
+			return JWTClaims{}, errors.New("JWT role \"agent_worker\" requires non-empty tenant_id claim")
+		}
+		return claims, nil
+	}
+	if !AllowedRoles[claims.Role] {
 		return JWTClaims{}, errors.New("JWT missing valid subject or role claim")
 	}
 	if (claims.Role == "client_admin" || claims.Role == "client_it_staff" || claims.Role == "client_approver" || claims.Role == "client_requester" || claims.Role == "agent_worker") && claims.BoundTenantID == "" {
@@ -827,7 +986,30 @@ func ExtractSpiffeIdentityFromTLS(cs *tls.ConnectionState, expectedTrustDomain s
 // ExtractInternalWorkerSpiffeFromTLS verifies a cluster-internal `@openmsp/worker-ts` peer
 // certificate on `:8443` (`spiffe://<trust_domain>/ns/<namespace>/sa/<service_account>`).
 func ExtractInternalWorkerSpiffeFromTLS(cs *tls.ConnectionState, expectedTrustDomain, expectedServiceAccount string) (string, error) {
+	return ExtractInternalWorkerSpiffeFromTLSWithProfile(cs, expectedTrustDomain, expectedServiceAccount, false)
+}
+
+// ExtractInternalWorkerSpiffeFromTLSWithProfile verifies a cluster-internal `@openmsp/worker-ts`
+// TLS 1.3 peer certificate on `:8443`. In `production-ha` (`allowDevCNSpiffeFallback == false`),
+// the peer leaf MUST carry a single X.509 URI SAN (`spiffe://<trust_domain>/ns/<namespace>/sa/<sa>`).
+// In `k3d-dev` (`allowDevCNSpiffeFallback == true`), it also accepts Helm Sprig `genSignedCert`
+// client-only certificates (`len(URIs)==0`, `len(DNSNames)==0`, `len(IPAddresses)==0`) whose
+// `Subject.CommonName` encodes that exact SPIFFE ID.
+func ExtractInternalWorkerSpiffeFromTLSWithProfile(cs *tls.ConnectionState, expectedTrustDomain, expectedServiceAccount string, allowDevCNSpiffeFallback bool) (string, error) {
 	uri, err := extractSingleVerifiedSpiffeURI(cs, expectedTrustDomain)
+	if err != nil && allowDevCNSpiffeFallback && cs != nil && len(cs.PeerCertificates) > 0 && len(cs.VerifiedChains) > 0 && cs.Version >= tls.VersionTLS13 {
+		leaf := cs.PeerCertificates[0]
+		cn := strings.TrimSpace(leaf.Subject.CommonName)
+		if len(leaf.URIs) == 0 && len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 && strings.HasPrefix(cn, "spiffe://") {
+			parsed, pErr := url.Parse(cn)
+			if pErr == nil && parsed.Scheme == "spiffe" && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" && parsed.Opaque == "" && parsed.Host != "" {
+				if expectedTrustDomain == "" || strings.EqualFold(parsed.Host, expectedTrustDomain) {
+					uri = parsed
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		return "", err
 	}

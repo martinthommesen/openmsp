@@ -136,6 +136,8 @@ message EdgeTaskEnvelope {
   string tool_input_json = 7;
   string expected_target_precondition_revision = 8;
   google.protobuf.Timestamp expire_execution_at = 9;
+  string configured_endpoint_url = 10;
+  string auth_mode = 11;
 }
 
 message PollEdgeTaskRequest {

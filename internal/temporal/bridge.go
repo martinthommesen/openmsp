@@ -29,10 +29,12 @@ const (
 	WorkflowIncidentTriage          = "incidentTriageWorkflow"
 	WorkflowServiceOrderFulfillment = "serviceOrderFulfillmentWorkflow"
 	WorkflowConnectorDiscoverySync  = "connectorDiscoverySyncWorkflow"
+	WorkflowOnCallEscalation        = "onCallEscalationWorkflow"
 
 	SignalApprovalDecided   = "openmsp.approval.decided"
 	SignalEdgeTaskCompleted = "openmsp.edge.completed"
 	SignalAlarmCorrelated   = "openmsp.alarm.correlated"
+	SignalOnCallAck         = "openmsp.oncall.ack"
 
 	JetStreamTemporalConsumerName = "openmsp-temporal-dispatcher"
 )
@@ -46,11 +48,38 @@ type ServiceOrderItemSpec struct {
 	ReliesOnItemCodes        []string `json:"reliesOnItemCodes"`
 }
 
+type OnCallStepSpec struct {
+	StepNumber   int32  `json:"stepNumber"`
+	DelaySeconds int32  `json:"delaySeconds"`
+	TargetKind   string `json:"targetKind"`
+	TargetID     string `json:"targetId"`
+}
+
+type OnCallEscalationWorkflowInput struct {
+	TenantID           string           `json:"tenantId"`
+	PageID             string           `json:"pageId"`
+	EscalationPolicyID string           `json:"escalationPolicyId"`
+	TeamID             string           `json:"teamId"`
+	WorkItemID         string           `json:"workItemId,omitempty"`
+	AlarmID            string           `json:"alarmId,omitempty"`
+	Summary            string           `json:"summary"`
+	RepeatCycles       int32            `json:"repeatCycles"`
+	Steps              []OnCallStepSpec `json:"steps"`
+}
+
+type OnCallAckSignalPayload struct {
+	TenantID             string `json:"tenantId"`
+	PageID               string `json:"pageId"`
+	AcknowledgedBySubID  string `json:"acknowledgedByPseudonymId"`
+	Resolved             bool   `json:"resolved"`
+	Note                 string `json:"note,omitempty"`
+}
+
 // WALDispatchEnvelope is persisted inside `wal_relay_events.tokenized_payload` on
 // subject `openmsp.<tenant_id>.temporal` for `'start_workflow'` and `'signal_workflow'`.
 // Live bearer `ActionCapabilityToken`s are NEVER placed in this envelope (`M3H-Q3`).
 type WALDispatchEnvelope struct {
-	DispatchKind string `json:"dispatchKind"` // "incident_triage", "service_order", "connector_discovery", "signal_approval", "signal_edge", "cancel_workflow"
+	DispatchKind string `json:"dispatchKind"` // "incident_triage", "service_order", "connector_discovery", "oncall_escalation", "signal_approval", "signal_edge", "signal_oncall_ack", "cancel_workflow"
 	TenantID     string `json:"tenantId"`
 	WorkflowID   string `json:"workflowId"`
 	RunID        string `json:"runId,omitempty"`
@@ -59,13 +88,15 @@ type WALDispatchEnvelope struct {
 	SignalName   string `json:"signalName,omitempty"`
 
 	// Start payloads
-	IncidentInput     *IncidentTriageWorkflowInput `json:"incidentInput,omitempty"`
-	ServiceOrderInput *ServiceOrderWorkflowInput   `json:"serviceOrderInput,omitempty"`
-	DiscoveryInput    *ConnectorDiscoverySyncInput `json:"discoveryInput,omitempty"`
+	IncidentInput     *IncidentTriageWorkflowInput   `json:"incidentInput,omitempty"`
+	ServiceOrderInput *ServiceOrderWorkflowInput     `json:"serviceOrderInput,omitempty"`
+	DiscoveryInput    *ConnectorDiscoverySyncInput   `json:"discoveryInput,omitempty"`
+	OnCallInput       *OnCallEscalationWorkflowInput `json:"onCallInput,omitempty"`
 
 	// Signal payloads
-	ApprovalSignal *ApprovalDecisionSignalPayload `json:"approvalSignal,omitempty"`
-	EdgeSignal     *EdgeCompletionSignalPayload   `json:"edgeSignal,omitempty"`
+	ApprovalSignal  *ApprovalDecisionSignalPayload `json:"approvalSignal,omitempty"`
+	EdgeSignal      *EdgeCompletionSignalPayload   `json:"edgeSignal,omitempty"`
+	OnCallAckSignal *OnCallAckSignalPayload        `json:"onCallAckSignal,omitempty"`
 }
 
 type IncidentTriageWorkflowInput struct {
@@ -155,11 +186,21 @@ func ConnectorDiscoveryWorkflowID(tenantID, connectorID string) string {
 	return "wf-disc-" + tid + "-" + cid
 }
 
+// OnCallEscalationWorkflowID embeds canonical `<tenant_uuid>` (`wf-oncall-<tenant_uuid>-<page_id>`).
+func OnCallEscalationWorkflowID(tenantID, pageID string) string {
+	tid := strings.TrimSpace(tenantID)
+	pid := strings.TrimSpace(pageID)
+	if tid == "" {
+		return "wf-oncall-" + pid
+	}
+	return "wf-oncall-" + tid + "-" + pid
+}
+
 // ExtractTenantIDFromWorkflowID parses canonical `wf-<kind>-<36_char_tenant_uuid>-<entity_id>`
 // (including child workflow IDs such as `wf-order-<tenant_uuid>-<work_item_id>:item:<code>`).
 func ExtractTenantIDFromWorkflowID(workflowID string) string {
 	trimmed := strings.TrimSpace(workflowID)
-	for _, prefix := range []string{"wf-triage-", "wf-order-", "wf-disc-", "wf-discovery-"} {
+	for _, prefix := range []string{"wf-triage-", "wf-order-", "wf-disc-", "wf-discovery-", "wf-oncall-"} {
 		if strings.HasPrefix(trimmed, prefix) {
 			rest := trimmed[len(prefix):]
 			if len(rest) >= 36 {
@@ -301,6 +342,12 @@ func envelopeDedupeKey(env WALDispatchEnvelope) string {
 	case "signal_edge":
 		if env.EdgeSignal != nil {
 			return fmt.Sprintf("sig_edge:%s:%s:%s:%s", env.TenantID, env.WorkflowID, env.EdgeSignal.RawTaskTokenID, env.EdgeSignal.Status)
+		}
+	case "oncall_escalation":
+		return fmt.Sprintf("oncall:%s:%s", env.TenantID, env.WorkflowID)
+	case "signal_oncall_ack":
+		if env.OnCallAckSignal != nil {
+			return fmt.Sprintf("sig_oncall:%s:%s:%v", env.TenantID, env.WorkflowID, env.OnCallAckSignal.Resolved)
 		}
 	case "cancel_workflow":
 		return fmt.Sprintf("cancel:%s:%s", env.TenantID, env.WorkflowID)
@@ -468,6 +515,39 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		sigName := firstNonEmpty(env.SignalName, SignalEdgeTaskCompleted)
 		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.EdgeSignal)
+		return classifySignalOrCancelErr(err, eventCreatedAt)
+
+	case "oncall_escalation":
+		if env.OnCallInput == nil {
+			return errors.New("temporal bridge: missing onCallInput")
+		}
+		wfID := strings.TrimSpace(env.WorkflowID)
+		if wfID == "" {
+			wfID = OnCallEscalationWorkflowID(tid, env.OnCallInput.PageID)
+		}
+		tq := firstNonEmpty(env.TaskQueue, TaskQueueTriage)
+		wfName := firstNonEmpty(env.WorkflowName, WorkflowOnCallEscalation)
+		_, err := tc.ExecuteWorkflow(
+			ctx,
+			client.StartWorkflowOptions{
+				ID:                    wfID,
+				TaskQueue:             tq,
+				WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			},
+			wfName,
+			*env.OnCallInput,
+		)
+		if isAlreadyStartedOrCompletedErr(err) {
+			return nil
+		}
+		return err
+
+	case "signal_oncall_ack":
+		if env.OnCallAckSignal == nil || strings.TrimSpace(env.WorkflowID) == "" {
+			return nil
+		}
+		sigName := firstNonEmpty(env.SignalName, SignalOnCallAck)
+		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.OnCallAckSignal)
 		return classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "cancel_workflow":

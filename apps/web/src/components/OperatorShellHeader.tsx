@@ -9,7 +9,7 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQueryClient } from "@tanstack/react-query"
 import { Link, useLocation, useNavigate } from "@tanstack/react-router"
 import React, { useEffect, useId, useState } from "react"
 
@@ -26,6 +26,7 @@ import {
 
 export const OPERATOR_PRIMARY_ROUTES = [
   { to: "/triage", label: "Triage" },
+  { to: "/on-call", label: "On-Call" },
   { to: "/topology", label: "Topology" },
   { to: "/knowledge", label: "Knowledge" },
   { to: "/blueprints-sla", label: "Blueprints & SLA" },
@@ -235,6 +236,8 @@ export function OperatorShellHeader(props: {
     devAuthEnabled,
     selectedTenantId,
     setSelectedTenantId,
+    authorizedTenants,
+    effectiveTenantId,
     switchPersona,
     signOut,
   } = useShellContext()
@@ -261,16 +264,7 @@ export function OperatorShellHeader(props: {
   )
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
-
-  const tenantsQuery = useQuery({
-    queryKey: ["tenants", persona.actorId, persona.role],
-    enabled: !isAuditor,
-    queryFn: () =>
-      runWithResilientRpc("PartyService.ListAuthorizedTenants", (c, signal) =>
-        c.party.listAuthorizedTenants({}, { signal }),
-      ),
-  })
-  const tenants = tenantsQuery.data?.tenants ?? []
+  const tenants = authorizedTenants
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -441,35 +435,37 @@ export function OperatorShellHeader(props: {
               </Button>
             )}
 
-            {!isAuditor ? (
-              <div {...stylex.props(styles.inlineControlGroup)}>
-                <label
-                  htmlFor={tenantSelectId}
-                  {...stylex.props(styles.inlineControlLabel)}
-                >
-                  Tenant
-                </label>
-                <select
-                  id={tenantSelectId}
-                  value={selectedTenantId}
-                  onChange={(e) => handleTenantSelect(e.target.value)}
-                  {...stylex.props(styles.select)}
-                >
-                  {persona.role === "msp_operator" ? (
-                    <option value="ALL">All Authorized Tenants</option>
-                  ) : null}
-                  {tenants.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.displayName} ({formatTierShort(t.defaultAutonomyTier)}
-                      {t.autonomyGovernance?.requireJitForMsp
-                        ? ", JIT Lockbox"
-                        : ""}
-                      )
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : null}
+            <div {...stylex.props(styles.inlineControlGroup)}>
+              <label
+                htmlFor={tenantSelectId}
+                {...stylex.props(styles.inlineControlLabel)}
+              >
+                Tenant
+              </label>
+              <select
+                id={tenantSelectId}
+                value={
+                  persona.role === "msp_operator"
+                    ? selectedTenantId
+                    : effectiveTenantId
+                }
+                onChange={(e) => handleTenantSelect(e.target.value)}
+                {...stylex.props(styles.select)}
+              >
+                {persona.role === "msp_operator" ? (
+                  <option value="ALL">All Authorized Tenants</option>
+                ) : null}
+                {tenants.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.displayName} ({formatTierShort(t.defaultAutonomyTier)}
+                    {t.autonomyGovernance?.requireJitForMsp
+                      ? ", JIT Lockbox"
+                      : ""}
+                    )
+                  </option>
+                ))}
+              </select>
+            </div>
 
             <Button compact onClick={() => setPaletteOpen(true)}>
               Commands <KbdShortcut keys="⌘K" />

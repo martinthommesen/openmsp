@@ -17,6 +17,9 @@ import {
   type EdgeCompletionSignalPayload,
   type IncidentTriageWorkflowInput,
   type IncidentTriageWorkflowOutput,
+  type OnCallAckSignalPayload,
+  type OnCallEscalationWorkflowInput,
+  type OnCallEscalationWorkflowOutput,
   type OpenMspTemporalActivities,
   planServiceOrderTopologicalWaves,
   type ServiceOrderItemChildInput,
@@ -27,6 +30,7 @@ import {
   SIGNAL_ALARM_CORRELATED,
   SIGNAL_APPROVAL_DECIDED,
   SIGNAL_EDGE_COMPLETED,
+  SIGNAL_ONCALL_ACK,
 } from "./contracts.js"
 
 const activities = proxyActivities<OpenMspTemporalActivities>({
@@ -707,3 +711,125 @@ export async function connectorDiscoverySyncWorkflow(
     throw err
   }
 }
+
+export const onCallAckSignal = defineSignal<[OnCallAckSignalPayload]>(SIGNAL_ONCALL_ACK)
+
+/**
+ * Durable Multi-Step On-Call Escalation Workflow (`v1.0.0` GA):
+ * Executes `L1 Primary -> L2 Secondary -> Shift Lead` escalation steps across
+ * `repeatCycles + 1` cycles using Temporal durable timers and `openmsp.oncall.ack` signals.
+ */
+export async function onCallEscalationWorkflow(
+  input: OnCallEscalationWorkflowInput,
+): Promise<OnCallEscalationWorkflowOutput> {
+  let ackPayload: OnCallAckSignalPayload | undefined
+  setHandler(onCallAckSignal, (payload) => {
+    if (!payload || payload.tenantId !== input.tenantId || payload.pageId !== input.pageId) {
+      return
+    }
+    ackPayload = payload
+  })
+
+  const effectiveSteps =
+    input.steps.length > 0
+      ? input.steps
+      : [
+          {
+            stepNumber: 1,
+            delaySeconds: 300,
+            targetKind: "team_lead",
+            targetId: input.teamId,
+          },
+        ]
+  const totalCycles = Math.max(0, Math.min(5, input.repeatCycles)) + 1
+  let lastStepNumber = effectiveSteps[0]!.stepNumber || 1
+
+  for (let cycle = 0; cycle < totalCycles; cycle += 1) {
+    for (let idx = 0; idx < effectiveSteps.length; idx += 1) {
+      if (ackPayload !== undefined) {
+        return {
+          tenantId: input.tenantId,
+          pageId: input.pageId,
+          finalStatus: ackPayload.resolved ? "RESOLVED" : "ACKNOWLEDGED",
+          finalStep: lastStepNumber,
+        }
+      }
+
+      const step = effectiveSteps[idx]!
+      const stepNum = step.stepNumber > 0 ? step.stepNumber : idx + 1
+      lastStepNumber = stepNum
+
+      // Step 1 of cycle 0 was already paged synchronously by TriggerIncidentPage
+      if (!(cycle === 0 && idx === 0)) {
+        const adv = await activities.advanceOnCallEscalationStepActivity({
+          tenantId: input.tenantId,
+          pageId: input.pageId,
+          stepNumber: stepNum,
+          cycleIndex: cycle,
+          exhausted: false,
+        })
+        if (adv.alreadyTerminal) {
+          const termStatus =
+            adv.status === "RESOLVED"
+              ? "RESOLVED"
+              : adv.status === "EXHAUSTED"
+                ? "EXHAUSTED"
+                : "ACKNOWLEDGED"
+          return {
+            tenantId: input.tenantId,
+            pageId: input.pageId,
+            finalStatus: termStatus,
+            finalStep: adv.currentStep || stepNum,
+          }
+        }
+      }
+
+      const nextStepDelay =
+        idx + 1 < effectiveSteps.length && effectiveSteps[idx + 1]!.delaySeconds > 0
+          ? effectiveSteps[idx + 1]!.delaySeconds
+          : 300
+      const effectiveDelaySecs =
+        step.delaySeconds > 0 ? step.delaySeconds : nextStepDelay
+      const waitMs = Math.max(1, effectiveDelaySecs) * 1000
+      const acked = await condition(() => ackPayload !== undefined, waitMs)
+      if (acked && ackPayload !== undefined) {
+        const settledPayload: OnCallAckSignalPayload = ackPayload
+        return {
+          tenantId: input.tenantId,
+          pageId: input.pageId,
+          finalStatus: settledPayload.resolved ? "RESOLVED" : "ACKNOWLEDGED",
+          finalStep: stepNum,
+        }
+      }
+    }
+  }
+
+  const exhaustedRes = await activities.advanceOnCallEscalationStepActivity({
+    tenantId: input.tenantId,
+    pageId: input.pageId,
+    stepNumber: lastStepNumber,
+    cycleIndex: totalCycles - 1,
+    exhausted: true,
+  })
+  if (exhaustedRes.alreadyTerminal) {
+    const termStatus =
+      exhaustedRes.status === "RESOLVED"
+        ? "RESOLVED"
+        : exhaustedRes.status === "EXHAUSTED"
+          ? "EXHAUSTED"
+          : "ACKNOWLEDGED"
+    return {
+      tenantId: input.tenantId,
+      pageId: input.pageId,
+      finalStatus: termStatus,
+      finalStep: exhaustedRes.currentStep || lastStepNumber,
+    }
+  }
+  return {
+    tenantId: input.tenantId,
+    pageId: input.pageId,
+    finalStatus: "EXHAUSTED",
+    finalStep: lastStepNumber,
+  }
+}
+

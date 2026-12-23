@@ -1860,16 +1860,18 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		err := tx.QueryRow(ctx, `
 			INSERT INTO public.approval_requests (
 				id, tenant_id, subject_kind, work_item_id, agent_execution_id,
-				requester_pseudonym_id, mcp_tool_name, current_payload, current_payload_jcs_sha256,
+				requester_pseudonym_id, mcp_tool_name, connector_binding_id, expected_target_precondition_revision,
+				current_payload, current_payload_jcs_sha256,
 				target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign,
 				fallback_spicedb_object, blast_radius_report, opa_decision_trace,
 				status, idempotency_key, expires_at
 			) VALUES (
 				$1::UUID, $2::UUID, $3, $4, $5,
-				$6::UUID, $7, $8::JSONB, $9,
-				$10, $11, $12,
-				$13, $14::JSONB, $15::JSONB,
-				'pending', $16, $17
+				$6::UUID, $7, $8, $9,
+				$10::JSONB, $11,
+				$12, $13, $14,
+				$15, $16::JSONB, $17::JSONB,
+				'pending', $18, $19
 			)
 			ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
 			   SET idempotency_key = public.approval_requests.idempotency_key
@@ -1877,6 +1879,7 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		`,
 			apr.Id, apr.TenantId, sqlSubjectKind, nullableUUID(apr.WorkItemId), nullableUUID(apr.AgentExecutionId),
 			apr.RequesterPseudonymId, nullableString(apr.McpToolName),
+			nullableUUID(apr.ConnectorBindingId), nullableString(apr.ExpectedTargetPreconditionRevision),
 			jsonOrEmptyObject(apr.CurrentPayloadJson), apr.CurrentPayloadJcsSha256,
 			targetURIs, reqCFS, requireClient,
 			fallbackRel, jsonOrEmptyObject(apr.BlastRadiusReportJson), jsonOrEmptyObject(apr.OpaDecisionTraceJson),
@@ -1969,6 +1972,20 @@ func hydrateApprovalDecisionsTx(ctx context.Context, tx pgx.Tx, items []*v1.Appr
 	return rows.Err()
 }
 
+func extractPreconditionFromPayloadJSON(rawJSON string) string {
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		return ""
+	}
+	if rv, ok := parsed["expected_resource_version"].(string); ok && strings.TrimSpace(rv) != "" {
+		return strings.TrimSpace(rv)
+	}
+	if rev, ok := parsed["expected_current_revision"].(string); ok && strings.TrimSpace(rev) != "" {
+		return strings.TrimSpace(rev)
+	}
+	return ""
+}
+
 func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSummary, string, []string, error) {
 	var (
 		apr                             v1.ApprovalRequestSummary
@@ -1980,7 +1997,8 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 	)
 	if err := scan(
 		&apr.Id, &apr.TenantId, &sqlKind, &apr.WorkItemId, &apr.AgentExecutionId,
-		&apr.RequesterPseudonymId, &apr.McpToolName, &apr.CurrentPayloadJson, &apr.CurrentPayloadJcsSha256,
+		&apr.RequesterPseudonymId, &apr.McpToolName, &apr.ConnectorBindingId, &apr.ExpectedTargetPreconditionRevision,
+		&apr.CurrentPayloadJson, &apr.CurrentPayloadJcsSha256,
 		&apr.TargetResourceUris, &reqCFS, &requireClient, &fallbackRel,
 		&apr.BlastRadiusReportJson, &apr.OpaDecisionTraceJson, &statusStr,
 		&expiresAt, &createdAt, &resolvedAt, &apr.LastModifierPseudonymId, &modifierIDs,
@@ -2005,7 +2023,8 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 
 const approvalSelectCols = `
 	id::TEXT, tenant_id::TEXT, subject_kind, COALESCE(work_item_id::TEXT, ''), COALESCE(agent_execution_id::TEXT, ''),
-	requester_pseudonym_id::TEXT, COALESCE(mcp_tool_name, ''), current_payload::TEXT, current_payload_jcs_sha256,
+	requester_pseudonym_id::TEXT, COALESCE(mcp_tool_name, ''), COALESCE(connector_binding_id::TEXT, ''), COALESCE(expected_target_precondition_revision, ''),
+	current_payload::TEXT, current_payload_jcs_sha256,
 	target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign, fallback_spicedb_object,
 	blast_radius_report::TEXT, opa_decision_trace::TEXT, status,
 	expires_at, created_at, resolved_at, COALESCE(last_modifier_pseudonym_id::TEXT, ''),
@@ -2082,6 +2101,7 @@ func (s *Store) ModifyApprovalPayloadWithAudit(ctx context.Context, sess Session
 	if err != nil {
 		return nil, nil, err
 	}
+	newPrecond := extractPreconditionFromPayloadJSON(newPayloadJSON)
 	var updated *v1.ApprovalRequestSummary
 	var sealed *audit.Entry
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -2089,9 +2109,10 @@ func (s *Store) ModifyApprovalPayloadWithAudit(ctx context.Context, sess Session
 			UPDATE public.approval_requests
 			   SET current_payload = $3::JSONB,
 			       current_payload_jcs_sha256 = $4,
-			       last_modifier_pseudonym_id = $5::UUID
+			       last_modifier_pseudonym_id = $5::UUID,
+			       expected_target_precondition_revision = $6
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND status = 'pending'
-		`, tenantID, approvalID, []byte(newPayloadJSON), newJCSSHA256, modifierPseudonymID)
+		`, tenantID, approvalID, []byte(newPayloadJSON), newJCSSHA256, modifierPseudonymID, nullableString(newPrecond))
 		if err != nil {
 			return err
 		}

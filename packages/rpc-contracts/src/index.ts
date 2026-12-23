@@ -68,6 +68,35 @@ export const makeClientsFromTransport = (transport: Transport): OpenMspClients =
   audit: createClient(AuditService, transport),
 })
 
+const bytesToHex = (buf: Uint8Array): string => {
+  let out = ""
+  for (let i = 0; i < buf.length; i += 1) {
+    out += buf[i]!.toString(16).padStart(2, "0")
+  }
+  return out
+}
+
+export const generateW3cTraceparent = (): string => {
+  const buf = new Uint8Array(24)
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(buf)
+  } else {
+    for (let i = 0; i < buf.length; i += 1) {
+      buf[i] = Math.floor(Math.random() * 256)
+    }
+  }
+  // Ensure neither trace-id nor span-id is all-zero
+  if (buf[0] === 0) {
+    buf[0] = 1
+  }
+  if (buf[16] === 0) {
+    buf[16] = 1
+  }
+  const traceId = bytesToHex(buf.subarray(0, 16))
+  const spanId = bytesToHex(buf.subarray(16, 24))
+  return `00-${traceId}-${spanId}-01`
+}
+
 export const makeWebRpcLayer = (config: RpcConfig): Layer.Layer<OpenMspRpc> =>
   Layer.sync(OpenMspRpc, () => {
     const transport = createConnectTransport({
@@ -77,6 +106,9 @@ export const makeWebRpcLayer = (config: RpcConfig): Layer.Layer<OpenMspRpc> =>
           const extra = (await config.getHeaders?.()) ?? {}
           for (const [k, v] of Object.entries(extra)) {
             req.header.set(k, v)
+          }
+          if (!req.header.get("traceparent")) {
+            req.header.set("traceparent", generateW3cTraceparent())
           }
           return next(req)
         },

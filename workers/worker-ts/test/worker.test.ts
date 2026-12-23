@@ -45,6 +45,7 @@ describe("@openmsp/worker-ts Day-1 Connectors & Closed-Loop Triage", () => {
       "gitops.github",
       "gitops.gitlab",
       "gitops.opentofu",
+      "cloud.kubernetes",
     ])
 
     // Multi-alert Alertmanager batch: both alerts[0] and alerts[1] must be normalized!

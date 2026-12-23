@@ -27,7 +27,7 @@ import {
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import { ApplicationFailure } from "@temporalio/common"
-import { Effect, Layer, Option, Redacted } from "effect"
+import { Effect, Layer, Option, Redacted, Schema } from "effect"
 
 import { TriageReasoningModel } from "../workflows/triage_and_fulfill.js"
 import type { OpenMspTemporalActivities } from "./contracts.js"
@@ -66,12 +66,30 @@ export const extractEndpointFromBindingConfig = (
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>
     const candidate =
+      parsed["api_server_url"] ??
       parsed["server"] ??
       parsed["endpoint_url"] ??
       parsed["url"] ??
       parsed["otlp_endpoint"]
     return typeof candidate === "string" && candidate.trim() !== ""
       ? candidate.trim()
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export const extractAuthModeFromBindingConfig = (
+  rawJson: string | undefined,
+): "in_cluster_service_account" | "kubeconfig_bearer_secret" | undefined => {
+  if (!rawJson || !rawJson.trim()) {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>
+    const mode = parsed["auth_mode"]
+    return mode === "in_cluster_service_account" || mode === "kubeconfig_bearer_secret"
+      ? mode
       : undefined
   } catch {
     return undefined
@@ -269,9 +287,13 @@ export const createOpenMspTemporalActivities = (
           }
           const proposedToolInputJson = JSON.stringify(enrichedToolInput)
           const expectedPreconditionRevision =
-            typeof enrichedToolInput["expected_current_revision"] === "string"
-              ? enrichedToolInput["expected_current_revision"]
-              : ""
+            typeof enrichedToolInput["expected_current_revision"] === "string" &&
+            enrichedToolInput["expected_current_revision"].trim() !== ""
+              ? enrichedToolInput["expected_current_revision"].trim()
+              : typeof enrichedToolInput["expected_resource_version"] === "string" &&
+                  enrichedToolInput["expected_resource_version"].trim() !== ""
+                ? enrichedToolInput["expected_resource_version"].trim()
+                : ""
 
           const proposedToolName = hypothesis.proposedMcpTool.trim()
 
@@ -386,6 +408,7 @@ export const createOpenMspTemporalActivities = (
             }
           }
 
+          const effectiveBindingId = binding?.id || input.connectorBindingId
           const decision = yield* callRpc(
             "IntelligenceService.EvaluateAgentAction",
             (signal) =>
@@ -398,6 +421,8 @@ export const createOpenMspTemporalActivities = (
                   mcpToolName: proposedToolName,
                   proposedToolInputJson,
                   modelReportedConfidence: hypothesis.confidence,
+                  connectorBindingId: effectiveBindingId,
+                  expectedTargetPreconditionRevision: expectedPreconditionRevision,
                 },
                 { signal },
               ),
@@ -555,6 +580,9 @@ export const createOpenMspTemporalActivities = (
           const configuredEndpoint = extractEndpointFromBindingConfig(
             binding?.configPayloadJson,
           )
+          const configuredAuthMode = extractAuthModeFromBindingConfig(
+            binding?.configPayloadJson,
+          )
           const effectiveSecretRefUri = binding?.secretRefUri || input.secretRefUri
 
           // M3H-Q3 / C-07: Zero-token WAL/NATS bus redemption — when Quorum approval completes,
@@ -634,6 +662,7 @@ export const createOpenMspTemporalActivities = (
               ...(configuredEndpoint
                 ? { configuredEndpointUrl: configuredEndpoint }
                 : {}),
+              ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
               idempotencyKey: `act-mcp-${input.agentExecutionId}`,
               actionCapabilityToken: Redacted.make(effectiveCapabilityToken),
             },
@@ -659,7 +688,9 @@ export const createOpenMspTemporalActivities = (
           const syncedRevision =
             typeof outObj["syncedRevision"] === "string"
               ? outObj["syncedRevision"]
-              : "applied"
+              : typeof outObj["newResourceVersion"] === "string"
+                ? outObj["newResourceVersion"]
+                : "applied"
 
           yield* callRpc("IntelligenceService.AppendAgentTraceFrames", (signal) =>
             rpc.intelligence.appendAgentTraceFrames(
@@ -1102,17 +1133,50 @@ export const createOpenMspTemporalActivities = (
               const obj = JSON.parse(input.configPayloadJson) as unknown
               if (isRecord(obj)) {
                 parsedConfig = obj
+              } else {
+                return yield* Effect.fail(
+                  new ConnectorToolError({
+                    connectorId: input.connectorBindingId,
+                    toolName: "openmsp.discoverTopology",
+                    message: "ConnectorBinding configPayloadJson must be a JSON object",
+                    retryable: false,
+                  }),
+                )
               }
-            } catch {
-              parsedConfig = {}
+            } catch (err) {
+              return yield* Effect.fail(
+                new ConnectorToolError({
+                  connectorId: input.connectorBindingId,
+                  toolName: "openmsp.discoverTopology",
+                  message: `Invalid ConnectorBinding configPayloadJson: ${err instanceof Error ? err.message : String(err)}`,
+                  retryable: false,
+                }),
+              )
             }
           }
-          if (typeof parsedConfig["server"] !== "string" || !parsedConfig["server"]) {
+          if (
+            connector.id === "gitops.argocd" &&
+            (typeof parsedConfig["server"] !== "string" || !parsedConfig["server"])
+          ) {
             parsedConfig["server"] = "https://argocd.internal.openmsp.example"
           }
-          const configuredEndpoint = extractEndpointFromBindingConfig(
-            JSON.stringify(parsedConfig),
+          const validatedCfg = yield* Schema.decodeUnknown(connector.configSchema)(
+            parsedConfig,
+            { onExcessProperty: "error" },
+          ).pipe(
+            Effect.mapError(
+              (err) =>
+                new ConnectorToolError({
+                  connectorId: input.connectorBindingId,
+                  toolName: "openmsp.discoverTopology",
+                  message: `Invalid configSchema for ${connector.id}: ${err.message}`,
+                  retryable: false,
+                }),
+            ),
           )
+          const rawJsonStr = JSON.stringify(parsedConfig)
+          const configuredEndpoint = extractEndpointFromBindingConfig(rawJsonStr)
+          const configuredAuthMode = extractAuthModeFromBindingConfig(rawJsonStr)
 
           const assertions = yield* Effect.scoped(
             connector.discoverTopology(
@@ -1124,8 +1188,9 @@ export const createOpenMspTemporalActivities = (
                 ...(configuredEndpoint
                   ? { configuredEndpointUrl: configuredEndpoint }
                   : {}),
+                ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
               },
-              parsedConfig,
+              validatedCfg,
             ),
           )
 
@@ -1273,6 +1338,67 @@ export const createOpenMspTemporalActivities = (
             agentExecutionId,
             edgeTaskId: json.edge_task_id ?? "",
             edgeZone: effectiveEdgeZone,
+          }
+        }),
+      ),
+
+    advanceOnCallEscalationStepActivity: (input) =>
+      runActivityEffect(
+        Effect.gen(function* () {
+          const jwt = yield* Effect.tryPromise({
+            try: async () => (await options.getBearerToken()).trim(),
+            catch: (err) => new Error(String(err)),
+          })
+          const res = yield* Effect.tryPromise({
+            try: () =>
+              doFetch(`${baseUrl}/internal/v1/oncall/advance-step`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+                },
+                signal: AbortSignal.timeout(5_000),
+                body: JSON.stringify({
+                  tenant_id: input.tenantId,
+                  page_id: input.pageId,
+                  step_number: input.stepNumber,
+                  cycle_index: input.cycleIndex,
+                  exhausted: input.exhausted,
+                }),
+              }),
+            catch: (err) =>
+              new Error(
+                `On-call escalation step advance failed: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+          })
+          if (!res.ok) {
+            const text = yield* Effect.tryPromise({
+              try: () => res.text(),
+              catch: () => new Error("HTTP error"),
+            })
+            const msg = `Control plane /internal/v1/oncall/advance-step failed (HTTP ${res.status}): ${text.slice(0, 200)}`
+            if (res.status >= 400 && res.status < 500) {
+              return yield* Effect.fail(
+                ApplicationFailure.nonRetryable(msg, "OnCallEscalationStepDenied"),
+              )
+            }
+            return yield* Effect.fail(new Error(msg))
+          }
+          const json = yield* Effect.tryPromise({
+            try: () =>
+              res.json() as Promise<{
+                status?: string
+                current_step?: number
+                already_terminal?: boolean
+              }>,
+            catch: (err) => new Error(String(err)),
+          })
+          return {
+            tenantId: input.tenantId,
+            pageId: input.pageId,
+            status: json.status ?? "TRIGGERED",
+            currentStep: json.current_step ?? input.stepNumber,
+            alreadyTerminal: json.already_terminal === true,
           }
         }),
       ),

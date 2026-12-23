@@ -49,6 +49,7 @@ func main() {
 				len(schemas.PostgresMilestone2Hardening) < 256 ||
 				len(schemas.PostgresMilestone3RAGSLAWebhooks) < 256 ||
 				len(schemas.PostgresMilestone4TraceWALS3WORM) < 256 ||
+				len(schemas.PostgresMilestone5V1GA) < 256 ||
 				len(schemas.Neo4jSidConstraints) < 256 ||
 				len(schemas.SpiceDBSchemaZed) < 256 {
 				return errors.New("embedded OpenMSP SQL/Cypher/SpiceDB schema artifacts are missing or truncated")
@@ -108,6 +109,18 @@ func main() {
 				pgAppDSN = u.String()
 			}
 
+			var zitadelRedirects, zitadelPostLogout []string
+			for _, u := range strings.Split(os.Getenv("OPENMSP_ZITADEL_REDIRECT_URIS"), ",") {
+				if trimmed := strings.TrimSpace(u); trimmed != "" {
+					zitadelRedirects = append(zitadelRedirects, trimmed)
+				}
+			}
+			for _, u := range strings.Split(os.Getenv("OPENMSP_ZITADEL_POST_LOGOUT_URIS"), ",") {
+				if trimmed := strings.TrimSpace(u); trimmed != "" {
+					zitadelPostLogout = append(zitadelPostLogout, trimmed)
+				}
+			}
+
 			res, err := bootstrap.Run(cmd.Context(), bootstrap.Options{
 				Profile:               profile,
 				IAMMode:               iamMode,
@@ -136,6 +149,11 @@ func main() {
 				S3AttachmentsBucket:   drvCfg.S3AttachmentsBucket,
 				S3AuditWORMBucket:     drvCfg.S3AuditWORMBucket,
 				InternalTLSCACertFile: drvCfg.InternalTLSCACertFile,
+				ZitadelAdminURL:       os.Getenv("OPENMSP_ZITADEL_ADMIN_URL"),
+				ZitadelAdminPAT:       os.Getenv("OPENMSP_ZITADEL_ADMIN_PAT"),
+				ZitadelHostHeader:     os.Getenv("OPENMSP_ZITADEL_HOST_HEADER"),
+				ZitadelRedirectURIs:   zitadelRedirects,
+				ZitadelPostLogoutURIs: zitadelPostLogout,
 				InitialProviderID:     os.Getenv("OPENMSP_INITIAL_PROVIDER_ID"),
 				InitialProviderSlug:   os.Getenv("OPENMSP_INITIAL_PROVIDER_SLUG"),
 				InitialProviderName:   os.Getenv("OPENMSP_INITIAL_PROVIDER_NAME"),
@@ -154,6 +172,8 @@ func main() {
 				"store_epoch_id", res.StoreEpochID,
 				"provider_id", res.ProviderID,
 				"root_infra_tenant_id", res.RootInfraTenantID,
+				"oidc_web_client_id", res.OIDCWebClientID,
+				"zitadel_project_id", res.ZitadelProjectID,
 				"seeded_tenants", res.SeededTenants,
 				"spicedb_zed_token", res.LatestZedToken,
 			)

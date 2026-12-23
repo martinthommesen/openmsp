@@ -2,7 +2,7 @@
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $workerSpiffeSecret := include "openmsp.workerSpiffeSecretName" . -}}
-{{- $internalCpUrl := ternary (printf "https://openmsp-control-plane:%v" .Values.controlPlane.internalWorkerGateway.port) "http://openmsp-control-plane:8080" $isProd -}}
+{{- $internalCpUrl := printf "https://openmsp-control-plane:%v" .Values.controlPlane.internalWorkerGateway.port -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,7 +49,7 @@ spec:
             - name: OPENMSP_CONTROL_PLANE_INTERNAL_URL
               value: {{ $internalCpUrl | quote }}
             - name: OPENMSP_EMBEDDING_ENDPOINT
-              value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
+              value: {{ coalesce .Values.embeddings.externalEndpoint (ternary "http://openmsp-embeddings:8080" "" .Values.embeddings.deployInCluster) | quote }}
             - name: OPENMSP_EMBEDDING_MODEL
               value: {{ .Values.embeddings.model | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
@@ -69,7 +69,6 @@ spec:
               value: {{ .Values.workerTs.llm.model | quote }}
             - name: OPENMSP_LLM_REGION
               value: {{ .Values.workerTs.llm.region | quote }}
-            {{- if $isProd }}
             - name: OPENMSP_INTERNAL_TLS_CERT_FILE
               value: "/var/run/secrets/openmsp-worker-spiffe/tls.crt"
             - name: OPENMSP_INTERNAL_TLS_KEY_FILE
@@ -78,7 +77,6 @@ spec:
               value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
             - name: NODE_EXTRA_CA_CERTS
               value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
-            {{- end }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
@@ -86,11 +84,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            {{- if $isProd }}
             - name: worker-spiffe-tls
               mountPath: /var/run/secrets/openmsp-worker-spiffe
               readOnly: true
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -106,11 +102,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if $isProd }}
         - name: worker-spiffe-tls
           secret:
             secretName: {{ $workerSpiffeSecret | quote }}
-        {{- end }}
 {{- if .Values.edgeWorker.enabled }}
 ---
 apiVersion: apps/v1
@@ -132,7 +126,7 @@ spec:
         app.kubernetes.io/name: openmsp-edge-worker
     spec:
       serviceAccountName: openmsp-edge-worker
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ .Values.edgeWorker.inClusterKubernetesAccess.enabled }}
       securityContext:
         {{- include "openmsp.podSecurityContext" . | nindent 8 }}
       containers:
@@ -157,11 +151,17 @@ spec:
             - name: OPENMSP_EDGE_SPIFFE_CA_FILE
               value: "/var/run/secrets/openmsp-spiffe/ca.crt"
             {{- if .Values.edgeWorker.tlsServerName }}
-            - name: OPENMSP_EDGE_TLS_SERVER_NAME
+            - name: OPENMSP_EDGE_TLS_SERVERNAME
               value: {{ .Values.edgeWorker.tlsServerName | quote }}
             {{- end }}
             - name: OPENMSP_EDGE_SECRET_MOUNT_DIR
               value: "/var/run/secrets/openmsp-edge-secrets"
+            {{- if .Values.edgeWorker.inClusterKubernetesAccess.enabled }}
+            - name: OPENMSP_EDGE_IN_CLUSTER_K8S_ENABLED
+              value: "true"
+            - name: OPENMSP_K8S_PROTECTED_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            {{- end }}
             {{- if .Values.edgeWorker.capabilityEd25519PublicKey }}
             - name: OPENMSP_CAPABILITY_ED25519_PUBLIC_KEY
               value: {{ .Values.edgeWorker.capabilityEd25519PublicKey | quote }}

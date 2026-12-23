@@ -390,11 +390,11 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				all = append(all, ev)
 			}
 		}
+		s.autoTriggerOnCallForSLAEvents(ctx, all)
 		return all, nil
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var all []postgres.SLATimerEscalationEvent
 	sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
 
@@ -504,6 +504,8 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 			}
 		}
 	}
+	s.mu.Unlock()
+	s.autoTriggerOnCallForSLAEvents(ctx, all)
 	return all, nil
 }
 

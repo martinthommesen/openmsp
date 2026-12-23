@@ -88,7 +88,9 @@ func ConnectNATSStreamBusWithOptions(ctx context.Context, cfg NATSBusConfig) (*N
 	if strings.TrimSpace(cfg.CredsFile) != "" {
 		opts = append(opts, nats.UserCredentials(strings.TrimSpace(cfg.CredsFile)))
 	}
-	if strings.TrimSpace(cfg.TLSCACertFile) != "" {
+	lowerURL := strings.ToLower(strings.TrimSpace(cfg.URL))
+	usesNATSTLS := strings.Contains(lowerURL, "tls://") || strings.Contains(lowerURL, "wss://")
+	if strings.TrimSpace(cfg.TLSCACertFile) != "" && usesNATSTLS {
 		opts = append(opts, nats.RootCAs(strings.TrimSpace(cfg.TLSCACertFile)))
 	}
 	nc, err := nats.Connect(cfg.URL, opts...)

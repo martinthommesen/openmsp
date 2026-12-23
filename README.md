@@ -50,14 +50,17 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 - [ADR 0007 — Zero-Trust Edge Gateway, Envelope Crypto-Shredding & Active-Standby Graph HA](docs/adr/0007-edge-gateway-crypto-shredding-and-active-standby-graph-ha.md)
 - [ADR 0008 — NATS JetStream WAL Relay, Monotonic Autonomy Tiers, NIS2/GDPR PII Split & Kubernetes Zero-Trust](docs/adr/0008-nats-jetstream-wal-relay-monotonic-tiers-and-k8s-zero-trust.md)
 - [ADR 0009 — 100% StyleX Zero-Global-CSS Design System (`@openmsp/ui`) & Scoped Portal Branding](docs/adr/0009-stylex-design-system-and-theming.md)
+- [ADR 0010 — Temporal Payload Encryption Codec, Zero-Trust SPIFFE Edge Workers & Hybrid RRF RAG](docs/adr/0010-temporal-codec-zero-trust-edge-and-hybrid-rag.md)
+- [ADR 0011 — Real-Time Local-First Web Surfaces, SeaweedFS S3 Object Lock WORM & RFC-6962 Merkle Anchoring](docs/adr/0011-realtime-web-surfaces-s3-worm-and-merkle-anchoring.md)
+- [ADR 0012 — `v1.0.0` Production GA: Zitadel Auto-Bootstrap, SCIM 2.0, Kubernetes Live SID & Remediation, Durable On-Call, Signed `TMF635` Metering, GitOps Drift Lock & OpenTelemetry](docs/adr/0012-v1-ga-zitadel-scim-k8s-oncall-metering-and-otel.md)
 
 ### Formal Schemas, Policies & Wire Contracts
-- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + Per-Command RLS + Logical WAL Relay + PII Tokenization + HMAC JCS Audit Chain:** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql)
+- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + Per-Command `FORCE RLS` (`001`..`006`: Tenancy, Logical WAL Relay, RAG/SLA/Webhooks, S3 WORM Merkle Anchors, SCIM 2.0, On-Call, `TMF635` Signed Metering & GitOps Drift Lock):** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql) · [`schemas/postgres/006_v1_ga_scim_oncall_metering_and_gitops.sql`](schemas/postgres/006_v1_ga_scim_oncall_metering_and_gitops.sql)
 - **Neo4j openCypher SID Ontology, Out-of-Order Edge Stubbing & Anonymized Shared-Infra Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
 - **SpiceDB Zanzibar ReBAC, Non-Vacuous `.any() & .all()` Quorums & Customer Lockbox Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
 - **OPA Rego v1 Monotonic Tier 0–3 Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
-- **Buf / ConnectRPC v1 Contracts (Complete CRUD, Typed Governance, AEAD EdgeGateway, Audit & EventHub):** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
-- **Kubernetes (`k3d` + `Tiltfile`), Helm Stack, `NetworkPolicy`s, `Gateway API` & TMF ODA Canvas `v1beta4` CRD:** [`Tiltfile`](Tiltfile) · [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
+- **Buf / ConnectRPC v1 Contracts (Party/SCIM, Topology, Operations/On-Call, Catalog/GitOps/`TMF635`, Intelligence, Sync, EdgeGateway, Audit & EventHub):** [`buf.yaml`](buf.yaml) · [`proto/openmsp/v1/`](proto/openmsp/v1/)
+- **Kubernetes (`k3d` + `Tiltfile`), Helm `1.0.0` Stack, `NetworkPolicy`s, `Gateway API`, Live Smoke Gate & TMF ODA Canvas `v1beta4` CRD:** [`Tiltfile`](Tiltfile) · [`scripts/k3d-smoke.sh`](scripts/k3d-smoke.sh) · [`deploy/k3d/k3d-cluster.yaml`](deploy/k3d/k3d-cluster.yaml) · [`deploy/oda-canvas/openmsp-oda-component.yaml`](deploy/oda-canvas/openmsp-oda-component.yaml) · [`deploy/helm/openmsp/`](deploy/helm/openmsp/)
 
 ---
 

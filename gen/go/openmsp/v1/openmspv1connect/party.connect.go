@@ -95,6 +95,24 @@ const (
 	// PartyServiceRevokeJitElevationProcedure is the fully-qualified name of the PartyService's
 	// RevokeJitElevation RPC.
 	PartyServiceRevokeJitElevationProcedure = "/openmsp.v1.PartyService/RevokeJitElevation"
+	// PartyServiceCreateScimTokenProcedure is the fully-qualified name of the PartyService's
+	// CreateScimToken RPC.
+	PartyServiceCreateScimTokenProcedure = "/openmsp.v1.PartyService/CreateScimToken"
+	// PartyServiceListScimTokensProcedure is the fully-qualified name of the PartyService's
+	// ListScimTokens RPC.
+	PartyServiceListScimTokensProcedure = "/openmsp.v1.PartyService/ListScimTokens"
+	// PartyServiceRevokeScimTokenProcedure is the fully-qualified name of the PartyService's
+	// RevokeScimToken RPC.
+	PartyServiceRevokeScimTokenProcedure = "/openmsp.v1.PartyService/RevokeScimToken"
+	// PartyServiceUpsertScimGroupRoleMappingProcedure is the fully-qualified name of the PartyService's
+	// UpsertScimGroupRoleMapping RPC.
+	PartyServiceUpsertScimGroupRoleMappingProcedure = "/openmsp.v1.PartyService/UpsertScimGroupRoleMapping"
+	// PartyServiceListScimGroupRoleMappingsProcedure is the fully-qualified name of the PartyService's
+	// ListScimGroupRoleMappings RPC.
+	PartyServiceListScimGroupRoleMappingsProcedure = "/openmsp.v1.PartyService/ListScimGroupRoleMappings"
+	// PartyServiceDeleteScimGroupRoleMappingProcedure is the fully-qualified name of the PartyService's
+	// DeleteScimGroupRoleMapping RPC.
+	PartyServiceDeleteScimGroupRoleMappingProcedure = "/openmsp.v1.PartyService/DeleteScimGroupRoleMapping"
 )
 
 // PartyServiceClient is a client for the openmsp.v1.PartyService service.
@@ -121,6 +139,12 @@ type PartyServiceClient interface {
 	EraseSubjectPii(context.Context, *connect.Request[v1.EraseSubjectPiiRequest]) (*connect.Response[v1.EraseSubjectPiiResponse], error)
 	RequestJitElevation(context.Context, *connect.Request[v1.RequestJitElevationRequest]) (*connect.Response[v1.RequestJitElevationResponse], error)
 	RevokeJitElevation(context.Context, *connect.Request[v1.RevokeJitElevationRequest]) (*connect.Response[v1.RevokeJitElevationResponse], error)
+	CreateScimToken(context.Context, *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error)
+	ListScimTokens(context.Context, *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error)
+	RevokeScimToken(context.Context, *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error)
+	UpsertScimGroupRoleMapping(context.Context, *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error)
+	ListScimGroupRoleMappings(context.Context, *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error)
+	DeleteScimGroupRoleMapping(context.Context, *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error)
 }
 
 // NewPartyServiceClient constructs a client for the openmsp.v1.PartyService service. By default, it
@@ -266,33 +290,75 @@ func NewPartyServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(partyServiceMethods.ByName("RevokeJitElevation")),
 			connect.WithClientOptions(opts...),
 		),
+		createScimToken: connect.NewClient[v1.CreateScimTokenRequest, v1.CreateScimTokenResponse](
+			httpClient,
+			baseURL+PartyServiceCreateScimTokenProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("CreateScimToken")),
+			connect.WithClientOptions(opts...),
+		),
+		listScimTokens: connect.NewClient[v1.ListScimTokensRequest, v1.ListScimTokensResponse](
+			httpClient,
+			baseURL+PartyServiceListScimTokensProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("ListScimTokens")),
+			connect.WithClientOptions(opts...),
+		),
+		revokeScimToken: connect.NewClient[v1.RevokeScimTokenRequest, v1.RevokeScimTokenResponse](
+			httpClient,
+			baseURL+PartyServiceRevokeScimTokenProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("RevokeScimToken")),
+			connect.WithClientOptions(opts...),
+		),
+		upsertScimGroupRoleMapping: connect.NewClient[v1.UpsertScimGroupRoleMappingRequest, v1.UpsertScimGroupRoleMappingResponse](
+			httpClient,
+			baseURL+PartyServiceUpsertScimGroupRoleMappingProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("UpsertScimGroupRoleMapping")),
+			connect.WithClientOptions(opts...),
+		),
+		listScimGroupRoleMappings: connect.NewClient[v1.ListScimGroupRoleMappingsRequest, v1.ListScimGroupRoleMappingsResponse](
+			httpClient,
+			baseURL+PartyServiceListScimGroupRoleMappingsProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("ListScimGroupRoleMappings")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteScimGroupRoleMapping: connect.NewClient[v1.DeleteScimGroupRoleMappingRequest, v1.DeleteScimGroupRoleMappingResponse](
+			httpClient,
+			baseURL+PartyServiceDeleteScimGroupRoleMappingProcedure,
+			connect.WithSchema(partyServiceMethods.ByName("DeleteScimGroupRoleMapping")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // partyServiceClient implements PartyServiceClient.
 type partyServiceClient struct {
-	getProvider               *connect.Client[v1.GetProviderRequest, v1.GetProviderResponse]
-	updateProvider            *connect.Client[v1.UpdateProviderRequest, v1.UpdateProviderResponse]
-	getTenant                 *connect.Client[v1.GetTenantRequest, v1.GetTenantResponse]
-	listAuthorizedTenants     *connect.Client[v1.ListAuthorizedTenantsRequest, v1.ListAuthorizedTenantsResponse]
-	createTenant              *connect.Client[v1.CreateTenantRequest, v1.CreateTenantResponse]
-	updateTenant              *connect.Client[v1.UpdateTenantRequest, v1.UpdateTenantResponse]
-	initiateTenantOffboarding *connect.Client[v1.InitiateTenantOffboardingRequest, v1.InitiateTenantOffboardingResponse]
-	upsertSubUnit             *connect.Client[v1.UpsertSubUnitRequest, v1.UpsertSubUnitResponse]
-	listSubUnits              *connect.Client[v1.ListSubUnitsRequest, v1.ListSubUnitsResponse]
-	deleteSubUnit             *connect.Client[v1.DeleteSubUnitRequest, v1.DeleteSubUnitResponse]
-	upsertTeam                *connect.Client[v1.UpsertTeamRequest, v1.UpsertTeamResponse]
-	listTeams                 *connect.Client[v1.ListTeamsRequest, v1.ListTeamsResponse]
-	deleteTeam                *connect.Client[v1.DeleteTeamRequest, v1.DeleteTeamResponse]
-	setTeamMember             *connect.Client[v1.SetTeamMemberRequest, v1.SetTeamMemberResponse]
-	upsertPartyRole           *connect.Client[v1.UpsertPartyRoleRequest, v1.UpsertPartyRoleResponse]
-	listPartyRoles            *connect.Client[v1.ListPartyRolesRequest, v1.ListPartyRolesResponse]
-	revokePartyRole           *connect.Client[v1.RevokePartyRoleRequest, v1.RevokePartyRoleResponse]
-	upsertSubject             *connect.Client[v1.UpsertSubjectRequest, v1.UpsertSubjectResponse]
-	batchResolveSubjects      *connect.Client[v1.BatchResolveSubjectsRequest, v1.BatchResolveSubjectsResponse]
-	eraseSubjectPii           *connect.Client[v1.EraseSubjectPiiRequest, v1.EraseSubjectPiiResponse]
-	requestJitElevation       *connect.Client[v1.RequestJitElevationRequest, v1.RequestJitElevationResponse]
-	revokeJitElevation        *connect.Client[v1.RevokeJitElevationRequest, v1.RevokeJitElevationResponse]
+	getProvider                *connect.Client[v1.GetProviderRequest, v1.GetProviderResponse]
+	updateProvider             *connect.Client[v1.UpdateProviderRequest, v1.UpdateProviderResponse]
+	getTenant                  *connect.Client[v1.GetTenantRequest, v1.GetTenantResponse]
+	listAuthorizedTenants      *connect.Client[v1.ListAuthorizedTenantsRequest, v1.ListAuthorizedTenantsResponse]
+	createTenant               *connect.Client[v1.CreateTenantRequest, v1.CreateTenantResponse]
+	updateTenant               *connect.Client[v1.UpdateTenantRequest, v1.UpdateTenantResponse]
+	initiateTenantOffboarding  *connect.Client[v1.InitiateTenantOffboardingRequest, v1.InitiateTenantOffboardingResponse]
+	upsertSubUnit              *connect.Client[v1.UpsertSubUnitRequest, v1.UpsertSubUnitResponse]
+	listSubUnits               *connect.Client[v1.ListSubUnitsRequest, v1.ListSubUnitsResponse]
+	deleteSubUnit              *connect.Client[v1.DeleteSubUnitRequest, v1.DeleteSubUnitResponse]
+	upsertTeam                 *connect.Client[v1.UpsertTeamRequest, v1.UpsertTeamResponse]
+	listTeams                  *connect.Client[v1.ListTeamsRequest, v1.ListTeamsResponse]
+	deleteTeam                 *connect.Client[v1.DeleteTeamRequest, v1.DeleteTeamResponse]
+	setTeamMember              *connect.Client[v1.SetTeamMemberRequest, v1.SetTeamMemberResponse]
+	upsertPartyRole            *connect.Client[v1.UpsertPartyRoleRequest, v1.UpsertPartyRoleResponse]
+	listPartyRoles             *connect.Client[v1.ListPartyRolesRequest, v1.ListPartyRolesResponse]
+	revokePartyRole            *connect.Client[v1.RevokePartyRoleRequest, v1.RevokePartyRoleResponse]
+	upsertSubject              *connect.Client[v1.UpsertSubjectRequest, v1.UpsertSubjectResponse]
+	batchResolveSubjects       *connect.Client[v1.BatchResolveSubjectsRequest, v1.BatchResolveSubjectsResponse]
+	eraseSubjectPii            *connect.Client[v1.EraseSubjectPiiRequest, v1.EraseSubjectPiiResponse]
+	requestJitElevation        *connect.Client[v1.RequestJitElevationRequest, v1.RequestJitElevationResponse]
+	revokeJitElevation         *connect.Client[v1.RevokeJitElevationRequest, v1.RevokeJitElevationResponse]
+	createScimToken            *connect.Client[v1.CreateScimTokenRequest, v1.CreateScimTokenResponse]
+	listScimTokens             *connect.Client[v1.ListScimTokensRequest, v1.ListScimTokensResponse]
+	revokeScimToken            *connect.Client[v1.RevokeScimTokenRequest, v1.RevokeScimTokenResponse]
+	upsertScimGroupRoleMapping *connect.Client[v1.UpsertScimGroupRoleMappingRequest, v1.UpsertScimGroupRoleMappingResponse]
+	listScimGroupRoleMappings  *connect.Client[v1.ListScimGroupRoleMappingsRequest, v1.ListScimGroupRoleMappingsResponse]
+	deleteScimGroupRoleMapping *connect.Client[v1.DeleteScimGroupRoleMappingRequest, v1.DeleteScimGroupRoleMappingResponse]
 }
 
 // GetProvider calls openmsp.v1.PartyService.GetProvider.
@@ -405,6 +471,36 @@ func (c *partyServiceClient) RevokeJitElevation(ctx context.Context, req *connec
 	return c.revokeJitElevation.CallUnary(ctx, req)
 }
 
+// CreateScimToken calls openmsp.v1.PartyService.CreateScimToken.
+func (c *partyServiceClient) CreateScimToken(ctx context.Context, req *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error) {
+	return c.createScimToken.CallUnary(ctx, req)
+}
+
+// ListScimTokens calls openmsp.v1.PartyService.ListScimTokens.
+func (c *partyServiceClient) ListScimTokens(ctx context.Context, req *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error) {
+	return c.listScimTokens.CallUnary(ctx, req)
+}
+
+// RevokeScimToken calls openmsp.v1.PartyService.RevokeScimToken.
+func (c *partyServiceClient) RevokeScimToken(ctx context.Context, req *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error) {
+	return c.revokeScimToken.CallUnary(ctx, req)
+}
+
+// UpsertScimGroupRoleMapping calls openmsp.v1.PartyService.UpsertScimGroupRoleMapping.
+func (c *partyServiceClient) UpsertScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error) {
+	return c.upsertScimGroupRoleMapping.CallUnary(ctx, req)
+}
+
+// ListScimGroupRoleMappings calls openmsp.v1.PartyService.ListScimGroupRoleMappings.
+func (c *partyServiceClient) ListScimGroupRoleMappings(ctx context.Context, req *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error) {
+	return c.listScimGroupRoleMappings.CallUnary(ctx, req)
+}
+
+// DeleteScimGroupRoleMapping calls openmsp.v1.PartyService.DeleteScimGroupRoleMapping.
+func (c *partyServiceClient) DeleteScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error) {
+	return c.deleteScimGroupRoleMapping.CallUnary(ctx, req)
+}
+
 // PartyServiceHandler is an implementation of the openmsp.v1.PartyService service.
 type PartyServiceHandler interface {
 	GetProvider(context.Context, *connect.Request[v1.GetProviderRequest]) (*connect.Response[v1.GetProviderResponse], error)
@@ -429,6 +525,12 @@ type PartyServiceHandler interface {
 	EraseSubjectPii(context.Context, *connect.Request[v1.EraseSubjectPiiRequest]) (*connect.Response[v1.EraseSubjectPiiResponse], error)
 	RequestJitElevation(context.Context, *connect.Request[v1.RequestJitElevationRequest]) (*connect.Response[v1.RequestJitElevationResponse], error)
 	RevokeJitElevation(context.Context, *connect.Request[v1.RevokeJitElevationRequest]) (*connect.Response[v1.RevokeJitElevationResponse], error)
+	CreateScimToken(context.Context, *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error)
+	ListScimTokens(context.Context, *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error)
+	RevokeScimToken(context.Context, *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error)
+	UpsertScimGroupRoleMapping(context.Context, *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error)
+	ListScimGroupRoleMappings(context.Context, *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error)
+	DeleteScimGroupRoleMapping(context.Context, *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error)
 }
 
 // NewPartyServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -570,6 +672,42 @@ func NewPartyServiceHandler(svc PartyServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(partyServiceMethods.ByName("RevokeJitElevation")),
 		connect.WithHandlerOptions(opts...),
 	)
+	partyServiceCreateScimTokenHandler := connect.NewUnaryHandler(
+		PartyServiceCreateScimTokenProcedure,
+		svc.CreateScimToken,
+		connect.WithSchema(partyServiceMethods.ByName("CreateScimToken")),
+		connect.WithHandlerOptions(opts...),
+	)
+	partyServiceListScimTokensHandler := connect.NewUnaryHandler(
+		PartyServiceListScimTokensProcedure,
+		svc.ListScimTokens,
+		connect.WithSchema(partyServiceMethods.ByName("ListScimTokens")),
+		connect.WithHandlerOptions(opts...),
+	)
+	partyServiceRevokeScimTokenHandler := connect.NewUnaryHandler(
+		PartyServiceRevokeScimTokenProcedure,
+		svc.RevokeScimToken,
+		connect.WithSchema(partyServiceMethods.ByName("RevokeScimToken")),
+		connect.WithHandlerOptions(opts...),
+	)
+	partyServiceUpsertScimGroupRoleMappingHandler := connect.NewUnaryHandler(
+		PartyServiceUpsertScimGroupRoleMappingProcedure,
+		svc.UpsertScimGroupRoleMapping,
+		connect.WithSchema(partyServiceMethods.ByName("UpsertScimGroupRoleMapping")),
+		connect.WithHandlerOptions(opts...),
+	)
+	partyServiceListScimGroupRoleMappingsHandler := connect.NewUnaryHandler(
+		PartyServiceListScimGroupRoleMappingsProcedure,
+		svc.ListScimGroupRoleMappings,
+		connect.WithSchema(partyServiceMethods.ByName("ListScimGroupRoleMappings")),
+		connect.WithHandlerOptions(opts...),
+	)
+	partyServiceDeleteScimGroupRoleMappingHandler := connect.NewUnaryHandler(
+		PartyServiceDeleteScimGroupRoleMappingProcedure,
+		svc.DeleteScimGroupRoleMapping,
+		connect.WithSchema(partyServiceMethods.ByName("DeleteScimGroupRoleMapping")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/openmsp.v1.PartyService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case PartyServiceGetProviderProcedure:
@@ -616,6 +754,18 @@ func NewPartyServiceHandler(svc PartyServiceHandler, opts ...connect.HandlerOpti
 			partyServiceRequestJitElevationHandler.ServeHTTP(w, r)
 		case PartyServiceRevokeJitElevationProcedure:
 			partyServiceRevokeJitElevationHandler.ServeHTTP(w, r)
+		case PartyServiceCreateScimTokenProcedure:
+			partyServiceCreateScimTokenHandler.ServeHTTP(w, r)
+		case PartyServiceListScimTokensProcedure:
+			partyServiceListScimTokensHandler.ServeHTTP(w, r)
+		case PartyServiceRevokeScimTokenProcedure:
+			partyServiceRevokeScimTokenHandler.ServeHTTP(w, r)
+		case PartyServiceUpsertScimGroupRoleMappingProcedure:
+			partyServiceUpsertScimGroupRoleMappingHandler.ServeHTTP(w, r)
+		case PartyServiceListScimGroupRoleMappingsProcedure:
+			partyServiceListScimGroupRoleMappingsHandler.ServeHTTP(w, r)
+		case PartyServiceDeleteScimGroupRoleMappingProcedure:
+			partyServiceDeleteScimGroupRoleMappingHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -711,4 +861,28 @@ func (UnimplementedPartyServiceHandler) RequestJitElevation(context.Context, *co
 
 func (UnimplementedPartyServiceHandler) RevokeJitElevation(context.Context, *connect.Request[v1.RevokeJitElevationRequest]) (*connect.Response[v1.RevokeJitElevationResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.RevokeJitElevation is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) CreateScimToken(context.Context, *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.CreateScimToken is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) ListScimTokens(context.Context, *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.ListScimTokens is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) RevokeScimToken(context.Context, *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.RevokeScimToken is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) UpsertScimGroupRoleMapping(context.Context, *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.UpsertScimGroupRoleMapping is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) ListScimGroupRoleMappings(context.Context, *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.ListScimGroupRoleMappings is not implemented"))
+}
+
+func (UnimplementedPartyServiceHandler) DeleteScimGroupRoleMapping(context.Context, *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.PartyService.DeleteScimGroupRoleMapping is not implemented"))
 }

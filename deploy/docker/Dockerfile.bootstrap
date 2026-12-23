@@ -3,7 +3,8 @@ FROM golang:1.26-alpine AS builder
 ENV GOTOOLCHAIN=local
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=secret,id=host_ca_bundle,target=/tmp/host-ca-bundle.crt,required=false \
+    if [ -s /tmp/host-ca-bundle.crt ]; then SSL_CERT_FILE=/tmp/host-ca-bundle.crt go mod download; else go mod download; fi
 COPY gen/ ./gen/
 COPY policies/ ./policies/
 COPY schemas/ ./schemas/

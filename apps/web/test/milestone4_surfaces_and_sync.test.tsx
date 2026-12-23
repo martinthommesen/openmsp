@@ -840,6 +840,10 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
       readonly path: string
       readonly expectedText: string
     }> = [
+      {
+        path: "/on-call",
+        expectedText: "Incident Pages & Durable Escalations",
+      },
       { path: "/topology", expectedText: "Blast Radius & Changes" },
       { path: "/knowledge", expectedText: "Hybrid RRF Knowledge Search" },
       {

@@ -73,6 +73,13 @@ type Options struct {
 	// Shared application-layer internal TLS CA bundle (`OPENMSP_INTERNAL_TLS_CA_FILE`)
 	InternalTLSCACertFile string
 
+	// Optional Zitadel Management API v1 OIDC + PKCE (`S256`) Auto-Bootstrap (`v1.0 GA`)
+	ZitadelAdminURL       string
+	ZitadelAdminPAT       string
+	ZitadelHostHeader     string
+	ZitadelRedirectURIs   []string
+	ZitadelPostLogoutURIs []string
+
 	// Production-HA initial root bootstrap identifiers (zero demo customer data!)
 	InitialProviderID    string
 	InitialProviderSlug  string
@@ -88,6 +95,8 @@ type Result struct {
 	StoreEpochID      string
 	ProviderID        string
 	RootInfraTenantID string
+	OIDCWebClientID   string
+	ZitadelProjectID  string
 	SeededTenants     int
 	LatestZedToken    string
 }
@@ -489,12 +498,51 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		WriteTenantID:       rootTenantID,
 	}
 
+	var zitadelRes ZitadelBootstrapResult
+	if opts.IAMMode == "bundled-zitadel" && strings.TrimSpace(opts.ZitadelAdminURL) != "" && strings.TrimSpace(opts.ZitadelAdminPAT) != "" {
+		tlsCfg, tlsErr := loadTLSConfigFromCAFile(opts.InternalTLSCACertFile)
+		if tlsErr != nil {
+			return Result{}, tlsErr
+		}
+		zRes, zErr := BootstrapZitadelOIDC(ctx, ZitadelBootstrapConfig{
+			AdminURL:       opts.ZitadelAdminURL,
+			AdminPAT:       opts.ZitadelAdminPAT,
+			HostHeader:     opts.ZitadelHostHeader,
+			ProjectName:    "OpenMSP",
+			WebAppName:     "openmsp-web",
+			RedirectURIs:   opts.ZitadelRedirectURIs,
+			PostLogoutURIs: opts.ZitadelPostLogoutURIs,
+			DevModeHTTP:    !isProd,
+			TLSConfig:      tlsCfg,
+		})
+		if zErr != nil {
+			return Result{}, fmt.Errorf("stage 2b (zitadel oidc bootstrap): %w", zErr)
+		}
+		zitadelRes = zRes
+		logOut := opts.Logger
+		if logOut == nil {
+			logOut = slog.Default()
+		}
+		logOut.Info("bootstrap_stage_completed",
+			"stage", "2b",
+			"name", "zitadel-oidc-pkce",
+			"project_id", zRes.ProjectID,
+			"oidc_web_client_id", zRes.WebClientID,
+		)
+	}
+
+	zitadelInstID := "zitadel-eu-north-1"
+	if zitadelRes.InstanceID != "" {
+		zitadelInstID = zitadelRes.InstanceID
+	}
 	prov := &v1.Provider{
 		Id:                provID,
 		Slug:              provSlug,
 		DisplayName:       provName,
-		ZitadelInstanceId: "zitadel-eu-north-1",
+		ZitadelInstanceId: zitadelInstID,
 		RootInfraTenantId: rootTenantID,
+		OidcWebClientId:   zitadelRes.WebClientID,
+		ZitadelProjectId:  zitadelRes.ProjectID,
 	}
 	rootTenant := &v1.Tenant{
 		Id:                    rootTenantID,
@@ -510,25 +558,6 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		return Result{}, err
 	}
 	for _, bp := range day1Layer1Blueprints(provID) {
-		if isProd {
-			bp = &v1.Blueprint{
-				Id:                      id.DeterministicV5("blueprint:" + provID + ":" + bp.Key),
-				ProviderId:              provID,
-				Key:                     bp.Key,
-				MajorVersion:            bp.MajorVersion,
-				MinorVersion:            bp.MinorVersion,
-				Kind:                    bp.Kind,
-				Status:                  bp.Status,
-				Title:                   bp.Title,
-				Description:             bp.Description,
-				JsonSchema:              bp.JsonSchema,
-				UiFormLayoutJson:        bp.UiFormLayoutJson,
-				CelRules:                bp.CelRules,
-				FulfillmentWorkflowName: bp.FulfillmentWorkflowName,
-				MaxAutonomyTier:         bp.MaxAutonomyTier,
-				GitopsSourceRef:         bp.GitopsSourceRef,
-			}
-		}
 		if err := store.UpsertBlueprint(ctx, adminSess, bp); err != nil {
 			return Result{}, err
 		}
@@ -552,6 +581,8 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			StoreEpochID:      epoch,
 			ProviderID:        provID,
 			RootInfraTenantID: rootTenantID,
+			OIDCWebClientID:   zitadelRes.WebClientID,
+			ZitadelProjectID:  zitadelRes.ProjectID,
 			SeededTenants:     1,
 			LatestZedToken:    zed,
 		}, nil
@@ -657,10 +688,32 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorAstridID, "zitadel-astrid", crypto.BlindEmailHMAC(pepper, tFjord, "astrid@nordiccloud.no"), "Astrid Lindqvist (MSP Lead SRE)", "astrid@nordiccloud.no", nil); err != nil {
 		return Result{}, err
 	}
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorErikID, "zitadel-erik", crypto.BlindEmailHMAC(pepper, tFjord, "erik@nordiccloud.no"), "Erik Nygaard (MSP Peer SRE)", "erik@nordiccloud.no", nil); err != nil {
+		return Result{}, err
+	}
+	for _, pr := range []*v1.PartyRole{
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":astrid-sre"), TenantId: tFjord, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved"},
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved"},
+		{Id: id.DeterministicV5("party-role:" + tFjord + ":henrik-approver"), TenantId: tFjord, RoleName: "Henrik Solberg (Client Prod Approver)", EngagedSubjectId: id.DemoActorHenrikID, SpicedbRelation: "client_approver", Status: "approved"},
+	} {
+		if _, err := store.UpsertPartyRole(ctx, fjordSess, pr); err != nil {
+			return Result{}, err
+		}
+	}
 
 	osloSess := adminSess
 	osloSess.WriteTenantID = tOslo
 	if _, err := store.RegisterSubject(ctx, osloSess, tOslo, id.DemoActorMajaID, "zitadel-maja", crypto.BlindEmailHMAC(pepper, tOslo, "maja@oslologistics.no"), "Maja Nilsen (Oslo Logistics Requester)", "maja@oslologistics.no", nil); err != nil {
+		return Result{}, err
+	}
+	if _, err := store.UpsertPartyRole(ctx, osloSess, &v1.PartyRole{
+		Id:               id.DeterministicV5("party-role:" + tOslo + ":astrid-sre"),
+		TenantId:         tOslo,
+		RoleName:         "Astrid Lindqvist (Lead SRE)",
+		EngagedSubjectId: id.DemoActorAstridID,
+		SpicedbRelation:  "eligible_jit_operator",
+		Status:           "approved",
+	}); err != nil {
 		return Result{}, err
 	}
 
@@ -855,6 +908,8 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		StoreEpochID:      demoEpoch,
 		ProviderID:        provID,
 		RootInfraTenantID: rootTenantID,
+		OIDCWebClientID:   zitadelRes.WebClientID,
+		ZitadelProjectID:  zitadelRes.ProjectID,
 		SeededTenants:     len(allTenants),
 		LatestZedToken:    zed,
 	}, nil

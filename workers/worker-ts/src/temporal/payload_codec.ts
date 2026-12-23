@@ -29,12 +29,12 @@ const GCM_NONCE_BYTES = 12
 const GCM_TAG_BYTES = 16
 
 const CANONICAL_WORKFLOW_ID_TENANT_REGEX =
-  /^wf-(?:triage|order|disc)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-.+$/i
+  /^wf-(?:triage|order|disc|discovery|oncall)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[-:].+)?$/i
 
 /**
  * Extracts the canonical `<tenant_uuid>` from OpenMSP deterministic Workflow IDs
  * (`wf-triage-<tenant_uuid>-<work_item_id>`, `wf-order-<tenant_uuid>-<work_item_id>[-item-<code>]`,
- * `wf-disc-<tenant_uuid>-<connector_id>`), matching Go `temporal.ExtractTenantIDFromWorkflowID`.
+ * `wf-disc-<tenant_uuid>-<connector_id>`, `wf-oncall-<tenant_uuid>-<page_id>`), matching Go `temporal.ExtractTenantIDFromWorkflowID`.
  */
 export const extractTenantIdFromWorkflowId = (
   workflowId: string | undefined,
@@ -488,6 +488,37 @@ export class OpenMspTenantPayloadCodec implements PayloadCodec {
         if (enc === METADATA_NULL_ENCODING && (!p.data || p.data.byteLength === 0)) {
           out.push(p)
           continue
+        }
+        // `@temporalio/worker` `Worker.handleActivation` line 1257 calls `encodeErrorToFailure`
+        // without `SerializationContext` when an activation-level error (e.g. transient KMS
+        // `ECONNREFUSED`) occurs. Redact `Failure.encoded_attributes` (`{ message, stackTrace }`)
+        // to a zero-PII marker so Temporal retries the WorkflowTask cleanly without crashing the worker.
+        if (context === undefined && enc === "json/plain" && p.data && p.data.byteLength > 2) {
+          try {
+            const parsed = JSON.parse(utf8Decode(p.data)) as unknown
+            if (
+              typeof parsed === "object" &&
+              parsed !== null &&
+              !Array.isArray(parsed) &&
+              "stackTrace" in parsed &&
+              Object.keys(parsed).every((k) => k === "message" || k === "stackTrace")
+            ) {
+              out.push({
+                metadata: {
+                  [METADATA_ENCODING_KEY]: utf8Encode("json/plain"),
+                },
+                data: utf8Encode(
+                  JSON.stringify({
+                    message: "[redacted temporal worker activation error]",
+                    stackTrace: "",
+                  }),
+                ),
+              })
+              continue
+            }
+          } catch {
+            // Fall through to fail-closed error below
+          }
         }
         throw new Error(
           "temporal codec: missing tenantId / x-openmsp-tenant-id for encrypted Temporal payload",

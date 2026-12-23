@@ -3,7 +3,9 @@
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgHost := include "openmsp.pgPlatformHost" . -}}
-{{- $pgSslMode := ternary "require" "disable" $isProd -}}
+{{- $pgDirectPlatformHost := ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd -}}
+{{- $pgSslMode := ternary "verify-full" "disable" $isProd -}}
+{{- $pgSslQuery := ternary "sslmode=verify-full&sslrootcert=/var/run/secrets/openmsp-internal-tls/ca.crt" "sslmode=disable" $isProd -}}
 {{- $pgPlatformUser := ternary "openmsp_platform" "postgres" $isProd -}}
 {{- $pgPlatformSecretKey := ternary "postgres-platform-password" "postgres-superuser-password" $isProd -}}
 
@@ -39,25 +41,49 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+      initContainers:
+        - name: spicedb-migrate
+          image: {{ .Values.spicedb.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          args: ["migrate", "head", "--skip-release-check=true"]
+          env:
+            - name: SPICEDB_DATASTORE_ENGINE
+              value: "postgres"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $pgPlatformSecretKey }}
+            - name: SPICEDB_DATASTORE_CONN_URI
+              value: {{ printf "postgres://%s@%s:5432/openmsp_core?%s" $pgPlatformUser $pgDirectPlatformHost $pgSslQuery | quote }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
       containers:
         - name: spicedb
           image: {{ .Values.spicedb.image | quote }}
           securityContext:
             {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
-          args: ["serve"]
+          args: ["serve", "--skip-release-check=true"]
           ports:
             - name: grpc
               containerPort: 50051
           env:
             - name: SPICEDB_DATASTORE_ENGINE
               value: "postgres"
-            - name: SPICEDB_PG_PASSWORD
+            - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: {{ $pgPlatformSecretKey }}
             - name: SPICEDB_DATASTORE_CONN_URI
-              value: {{ printf "postgres://%s:$(SPICEDB_PG_PASSWORD)@%s:5432/openmsp_core?sslmode=%s" $pgPlatformUser $pgHost $pgSslMode | quote }}
+              value: {{ printf "postgres://%s@%s:5432/openmsp_core?%s" $pgPlatformUser $pgHost $pgSslQuery | quote }}
             - name: SPICEDB_GRPC_PRESHARED_KEY
               valueFrom:
                 secretKeyRef:
@@ -69,12 +95,14 @@ spec:
             - name: SPICEDB_GRPC_TLS_KEY_PATH
               value: "/var/run/secrets/openmsp-internal-tls/tls.key"
             {{- end }}
-          {{- if $isProd }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $isProd }}
             - name: internal-tls
               mountPath: /var/run/secrets/openmsp-internal-tls
               readOnly: true
-          {{- end }}
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 50051
@@ -86,12 +114,14 @@ spec:
             limits:
               cpu: "1"
               memory: 512Mi
-      {{- if $isProd }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $isProd }}
         - name: internal-tls
           secret:
             secretName: {{ $internalTlsSecret | quote }}
-      {{- end }}
+        {{- end }}
 {{- end }}
 ---
 {{- if .Values.openbao.deployInCluster }}
@@ -287,30 +317,44 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      {{- if $isProd }}
       initContainers:
-        - name: temporal-schema-setup
-          image: {{ .Values.temporal.devImage | quote }}
+        - name: prepare-temporal-config
+          image: {{ .Values.temporal.autoSetupImage | quote }}
           securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           command:
             - /bin/sh
             - -ec
             - |
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal create || true
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal setup-schema -v 0.0 || true
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility create || true
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility setup-schema -v 0.0 || true
-              temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+              cp -R /etc/temporal/config/. /var/run/temporal-config/
+          volumeMounts:
+            - name: temporal-config
+              mountPath: /var/run/temporal-config
+            - name: tmp
+              mountPath: /tmp
+      {{- if $isProd }}
+        - name: temporal-schema-setup
+          image: {{ .Values.temporal.devImage | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              for db_spec in "temporal:/etc/temporal/schema/postgresql/v12/temporal/versioned" "temporal_visibility:/etc/temporal/schema/postgresql/v12/visibility/versioned"; do
+                db_name="${db_spec%%:*}"
+                schema_dir="${db_spec#*:}"
+                if ! temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" update-schema -d "${schema_dir}"; then
+                  temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" setup-schema -v 0.0
+                  temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" update-schema -d "${schema_dir}"
+                fi
+              done
           env:
             - name: POSTGRES_SEEDS
-              value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
+              value: {{ $pgDirectPlatformHost | quote }}
             - name: POSTGRES_USER
               value: {{ $pgPlatformUser | quote }}
             - name: SQL_PASSWORD
@@ -320,17 +364,22 @@ spec:
                   key: {{ $pgPlatformSecretKey }}
             - name: SQL_TLS
               value: "true"
-            - name: SQL_TLS_ENABLE_HOST_VERIFICATION
+            - name: SQL_TLS_CA_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            - name: SQL_TLS_DISABLE_HOST_VERIFICATION
               value: "false"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
       {{- end }}
       containers:
         - name: temporal
           image: {{ .Values.temporal.autoSetupImage | quote }}
           securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
           ports:
             - name: grpc
               containerPort: 7233
@@ -357,16 +406,34 @@ spec:
                   name: {{ $secretName }}
                   key: {{ $pgPlatformSecretKey }}
             - name: POSTGRES_SEEDS
-              value: {{ ternary "openmsp-pg-platform-rw" $pgHost $isProd | quote }}
+              value: {{ $pgDirectPlatformHost | quote }}
             - name: DEFAULT_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
             {{- if $isProd }}
             - name: SKIP_SCHEMA_SETUP
               value: "true"
+            - name: SQL_TLS_ENABLED
+              value: "true"
+            - name: SQL_CA
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            - name: SQL_HOST_VERIFICATION
+              value: "true"
             - name: POSTGRES_TLS_ENABLED
               value: "true"
+            - name: POSTGRES_TLS_CA_FILE
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
             - name: POSTGRES_TLS_DISABLE_HOST_VERIFICATION
-              value: "true"
+              value: "false"
+            {{- end }}
+          volumeMounts:
+            - name: temporal-config
+              mountPath: /etc/temporal/config
+            - name: tmp
+              mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
             {{- end }}
           readinessProbe:
             tcpSocket:
@@ -379,9 +446,19 @@ spec:
             limits:
               cpu: "1"
               memory: 1024Mi
+      volumes:
+        - name: temporal-config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
 {{- end }}
 ---
-{{- if eq .Values.global.iam.mode "bundled-zitadel" }}
+{{- if and (eq .Values.global.iam.mode "bundled-zitadel") .Values.zitadel.deployInCluster }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -431,7 +508,7 @@ spec:
             - name: ZITADEL_EXTERNALDOMAIN
               value: {{ ternary (printf "auth.%s" .Values.global.domain) .Values.global.domain $isProd | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_HOST
-              value: {{ $pgHost | quote }}
+              value: {{ $pgDirectPlatformHost | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_PORT
               value: "5432"
             - name: ZITADEL_DATABASE_POSTGRES_DATABASE
@@ -440,6 +517,10 @@ spec:
               value: {{ $pgPlatformUser | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE
               value: {{ $pgSslMode | quote }}
+            {{- if $isProd }}
+            - name: ZITADEL_DATABASE_POSTGRES_USER_SSL_ROOTCERT
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            {{- end }}
             - name: ZITADEL_DATABASE_POSTGRES_USER_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -449,6 +530,10 @@ spec:
               value: {{ $pgPlatformUser | quote }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE
               value: {{ $pgSslMode | quote }}
+            {{- if $isProd }}
+            - name: ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_ROOTCERT
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+            {{- end }}
             - name: ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -457,6 +542,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 8080
@@ -471,6 +561,11 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
 {{- end }}
 ---
 # Apache-2.0 SeaweedFS S3 + Object Lock WORM Store (Attachments & Audit Merkle Anchors)

@@ -48,6 +48,9 @@ export class ConnectorHttpTransportConfig extends Context.Tag(
     readonly allowLoopbackForLocalTest?: boolean
     readonly tlsCaPem?: string | Buffer
     readonly defaultTimeoutMs?: number
+    readonly serviceAccountTokenFileForLocalTest?: string
+    readonly serviceAccountCaFileForLocalTest?: string
+    readonly inClusterApiUrlForLocalTest?: string
   }
 >() {}
 

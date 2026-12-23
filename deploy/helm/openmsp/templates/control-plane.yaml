@@ -4,8 +4,9 @@
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgCoreHost := include "openmsp.pgCoreHost" . -}}
+{{- $inClusterZitadel := and (eq .Values.global.iam.mode "bundled-zitadel") .Values.zitadel.deployInCluster -}}
 {{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) -}}
-{{- $jwksUrl := coalesce .Values.global.iam.jwksUrl (ternary (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080/oauth/v2/keys" .Release.Namespace) "" (eq .Values.global.iam.mode "bundled-zitadel")) -}}
+{{- $jwksUrl := coalesce .Values.global.iam.jwksUrl (ternary (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080/oauth/v2/keys" .Release.Namespace) "" $inClusterZitadel) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -153,7 +154,7 @@ spec:
                   name: {{ $secretName }}
                   key: seaweedfs-s3-secret-key
             - name: OPENMSP_EMBEDDING_ENDPOINT
-              value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
+              value: {{ coalesce .Values.embeddings.externalEndpoint (ternary "http://openmsp-embeddings:8080" "" .Values.embeddings.deployInCluster) | quote }}
             - name: OPENMSP_EMBEDDING_MODEL
               value: {{ .Values.embeddings.model | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
@@ -193,7 +194,8 @@ spec:
                   name: {{ $secretName }}
                   key: oidc-public-key-pem
                   optional: true
-            {{- if $jwksUrl }}
+            {{- end }}
+            {{- if and $jwksUrl (or $isProd .Values.global.iam.jwksUrl) }}
             - name: OPENMSP_OIDC_JWKS_URL
               value: {{ $jwksUrl | quote }}
             {{- end }}
@@ -203,7 +205,6 @@ spec:
               value: "/var/run/secrets/openmsp-internal-tls/tls.key"
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
               value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
-            {{- end }}
             {{- if .Values.secrets.edgeMtlsSecretName }}
             - name: OPENMSP_EDGE_TLS_CERT_FILE
               value: "/var/run/secrets/openmsp-spiffe/tls.crt"
@@ -224,11 +225,9 @@ spec:
               mountPath: /var/run/secrets/openmsp-spiffe
               readOnly: true
             {{- end }}
-            {{- if $isProd }}
             - name: internal-tls
               mountPath: /var/run/secrets/openmsp-internal-tls
               readOnly: true
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -251,11 +250,9 @@ spec:
           secret:
             secretName: {{ .Values.secrets.edgeMtlsSecretName | quote }}
         {{- end }}
-        {{- if $isProd }}
         - name: internal-tls
           secret:
             secretName: {{ $internalTlsSecret | quote }}
-        {{- end }}
 ---
 apiVersion: v1
 kind: Service

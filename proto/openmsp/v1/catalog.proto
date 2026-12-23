@@ -39,6 +39,10 @@ service CatalogService {
   rpc DeleteKnowledgeEntry(DeleteKnowledgeEntryRequest) returns (DeleteKnowledgeEntryResponse);
   rpc SearchKnowledgeEntries(SearchKnowledgeEntriesRequest) returns (SearchKnowledgeEntriesResponse);
   rpc RouteConversationalIntent(RouteConversationalIntentRequest) returns (RouteConversationalIntentResponse);
+
+  rpc GenerateTenantUsageStatement(GenerateTenantUsageStatementRequest) returns (GenerateTenantUsageStatementResponse);
+  rpc ListTenantUsageStatements(ListTenantUsageStatementsRequest) returns (ListTenantUsageStatementsResponse);
+  rpc VerifyUsageStatementSignature(VerifyUsageStatementSignatureRequest) returns (VerifyUsageStatementSignatureResponse);
 }
 
 enum BlueprintKind {
@@ -75,6 +79,8 @@ message Blueprint {
   AutonomyTier max_autonomy_tier = 15;
   string gitops_source_ref = 16;
   google.protobuf.Timestamp created_at = 17;
+  bool gitops_managed = 18;
+  string gitops_manifest_sha256 = 19;
 }
 
 message TenantBlueprintOverride {
@@ -173,6 +179,9 @@ message ApplyBlueprintRequest {
   string fulfillment_workflow_name = 14;
   AutonomyTier max_autonomy_tier = 15;
   string gitops_source_ref = 16;
+  bool gitops_managed = 17;
+  string gitops_manifest_sha256 = 18;
+  bool break_gitops_lock = 19;
 }
 
 message ApplyBlueprintResponse {
@@ -446,3 +455,74 @@ message RouteConversationalIntentResponse {
   repeated KnowledgeEntrySummary cited_knowledge = 4;
   string assistant_reply_md = 5;
 }
+
+message TenantUsageStatement {
+  string id = 1;
+  string tenant_id = 2;
+  string provider_id = 3;
+  string billing_period = 4; // e.g. "2026-12"
+  google.protobuf.Timestamp period_start = 5;
+  google.protobuf.Timestamp period_end = 6;
+
+  int64 active_subject_seats = 7;
+  int64 work_items_total = 8;
+  int64 trouble_tickets_count = 9;
+  int64 service_orders_count = 10;
+  int64 changes_count = 11;
+  int64 problems_count = 12;
+  int64 p1_p2_incidents_count = 13;
+
+  int64 sla_evaluated_count = 14;
+  int64 sla_met_count = 15;
+  int64 sla_breached_count = 16;
+  int32 sla_compliance_basis_points = 17; // 0..10000 (9950 = 99.50%)
+  int64 sla_breached_minutes_total = 18;
+
+  int64 agent_executions_total = 19;
+  int64 agent_tier0_tier1_count = 20;
+  int64 agent_tier2_tier3_autonomous_count = 21;
+  int64 llm_prompt_tokens_total = 22;
+  int64 llm_completion_tokens_total = 23;
+
+  int64 discovered_sid_resources_count = 24;
+
+  string jcs_statement_sha256 = 25;
+  string openbao_transit_hmac = 26;
+  google.protobuf.Timestamp generated_at = 27;
+}
+
+message GenerateTenantUsageStatementRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string billing_period = 3; // Optional "YYYY-MM"; defaults to current UTC month when empty and timestamps omitted
+  optional google.protobuf.Timestamp period_start = 4;
+  optional google.protobuf.Timestamp period_end = 5;
+}
+
+message GenerateTenantUsageStatementResponse {
+  TenantUsageStatement statement = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListTenantUsageStatementsRequest {
+  string tenant_id = 1;
+  PageRequest page = 2;
+}
+
+message ListTenantUsageStatementsResponse {
+  repeated TenantUsageStatement statements = 1;
+  PageResponse page = 2;
+}
+
+message VerifyUsageStatementSignatureRequest {
+  string tenant_id = 1;
+  string statement_id = 2;
+}
+
+message VerifyUsageStatementSignatureResponse {
+  bool signature_valid = 1;
+  bool jcs_digest_valid = 2;
+  string computed_jcs_sha256 = 3;
+  TenantUsageStatement statement = 4;
+}
+

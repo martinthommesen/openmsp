@@ -1,6 +1,5 @@
 import {
   BlueprintKind,
-  DEMO_IDS,
   type KnowledgeEntrySummary,
   newUuidV7,
   OrderItemAction,
@@ -276,12 +275,8 @@ export function ClientPortal(props: {
   const ticketTitleId = useId()
   const ticketDescId = useId()
 
-  const [tenantId, setTenantId] = useState<string>(
-    persona.boundTenantId ?? DEMO_IDS.tenantFjordBank,
-  )
-  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>(
-    DEMO_IDS.blueprintK8sNamespace,
-  )
+  const [tenantId, setTenantId] = useState<string>(persona.boundTenantId ?? "")
+  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("")
   const [prefilledBlueprintValues, setPrefilledBlueprintValues] = useState<
     Record<string, unknown> | undefined
   >(undefined)
@@ -325,7 +320,7 @@ export function ClientPortal(props: {
   )
   const activeTenant =
     portalTenants.find((t) => t.id === tenantId) ?? portalTenants[0]
-  const effectiveTenantId = activeTenant?.id ?? tenantId
+  const effectiveTenantId = activeTenant?.id ?? (persona.boundTenantId ?? "")
 
   const cfsQuery = useQuery({
     queryKey: ["portal-cfs", persona.actorId, persona.role, effectiveTenantId],
@@ -360,6 +355,26 @@ export function ClientPortal(props: {
           ),
       ),
   })
+
+  const usageStatementsQuery = useQuery({
+    queryKey: [
+      "portal-usage-statements",
+      persona.actorId,
+      persona.role,
+      effectiveTenantId,
+    ],
+    enabled: Boolean(effectiveTenantId) && persona.role !== "client_requester",
+    queryFn: () =>
+      runWithResilientRpc(
+        "CatalogService.ListTenantUsageStatements",
+        (c, signal) =>
+          c.catalog.listTenantUsageStatements(
+            { tenantId: effectiveTenantId },
+            { signal },
+          ),
+      ),
+  })
+  const latestUsageStatement = usageStatementsQuery.data?.statements[0]
 
   const catalogSpecs = (catalogQuery.data?.effectiveCatalogSpecs ?? []).filter(
     (bp) => bp.kind === BlueprintKind.CATALOG_SPEC,
@@ -406,8 +421,12 @@ export function ClientPortal(props: {
         >
         setPrefilledBlueprintValues(parsed)
       }
-    } catch {
-      // Keep current form values if intent routing fails
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : "Conversational intent routing failed.",
+      )
     }
   }
 
@@ -469,8 +488,7 @@ export function ClientPortal(props: {
         severity: created.workItem.severity,
         priority: created.workItem.priority,
         visibility: VisibilityTier.PUBLIC_REQUESTER,
-        assignedTeamId:
-          created.workItem.assignedTeamId || DEMO_IDS.teamPlatformK8s,
+        assignedTeamId: created.workItem.assignedTeamId || "",
         primaryResourceUri: targetCfs,
         impactedCfsUris: [targetCfs],
         slaRemainingSecs: 7200,
@@ -899,7 +917,6 @@ export function ClientPortal(props: {
                 return (
                   <div
                     key={wi.id}
-                    onClick={() => setSelectedWorkItemForFiles(wi.id)}
                     {...stylex.props(
                       styles.cfsRow,
                       isSelected && styles.cfsRowSelected,
@@ -927,6 +944,8 @@ export function ClientPortal(props: {
                       </StatusBadge>
                       <Button
                         compact
+                        aria-pressed={isSelected}
+                        aria-label={`Files for ${wi.displayKey}`}
                         onClick={() => setSelectedWorkItemForFiles(wi.id)}
                       >
                         Files
@@ -943,6 +962,41 @@ export function ClientPortal(props: {
                   persona={persona}
                   onStatusMessage={(msg) => setStatusMsg(msg)}
                 />
+              ) : null}
+
+              {latestUsageStatement && persona.role !== "client_requester" ? (
+                <>
+                  <div {...stylex.props(styles.cardHeader)}>
+                    <h3 {...stylex.props(styles.cardTitle)}>
+                      Usage &amp; SLA Statement (
+                      {latestUsageStatement.billingPeriod})
+                    </h3>
+                    <StatusBadge tone="healthy">OpenBao HMAC Signed</StatusBadge>
+                  </div>
+                  <div {...stylex.props(styles.cfsRow)}>
+                    <div>
+                      <strong>
+                        SLA Compliance:{" "}
+                        {(
+                          latestUsageStatement.slaComplianceBasisPoints / 100
+                        ).toFixed(2)}
+                        %
+                      </strong>
+                      <div {...stylex.props(styles.domainText)}>
+                        {String(latestUsageStatement.activeSubjectSeats)} active
+                        seats | {String(latestUsageStatement.workItemsTotal)}{" "}
+                        work items |{" "}
+                        {String(latestUsageStatement.slaBreachedMinutesTotal)}m
+                        breached
+                      </div>
+                      <div {...stylex.props(styles.domainText)}>
+                        JCS SHA-256:{" "}
+                        {latestUsageStatement.jcsStatementSha256.slice(0, 18)}…
+                      </div>
+                    </div>
+                    <StatusBadge tone="accent">TMF635 v5</StatusBadge>
+                  </div>
+                </>
               ) : null}
             </section>
 

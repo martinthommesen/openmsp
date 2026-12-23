@@ -13,6 +13,7 @@ import {
   grafanaOtelConnector,
   prometheusAlertmanagerConnector,
 } from "./day1_observability.js"
+import { kubernetesConnector } from "./day2_kubernetes.js"
 import { ConnectorHttpTransportConfig, safeConnectorFetch } from "./http_pinned.js"
 import {
   type ConnectorDefinition,
@@ -840,6 +841,7 @@ export const DAY1_CONNECTOR_REGISTRY: ReadonlyArray<ConnectorDefinition<any, any
   githubGitopsConnector,
   gitlabGitopsConnector,
   openTofuConnector,
+  kubernetesConnector,
 ]
 
 export const DAY1_MCP_TOOLS_BY_NAME: ReadonlyMap<

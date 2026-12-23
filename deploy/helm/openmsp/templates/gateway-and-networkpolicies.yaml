@@ -95,6 +95,9 @@ spec:
         - path:
             type: PathPrefix
             value: /codec/
+        - path:
+            type: PathPrefix
+            value: /scim/v2
       backendRefs:
         - name: openmsp-control-plane
           port: 8080

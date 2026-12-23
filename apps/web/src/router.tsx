@@ -1,3 +1,4 @@
+import type { Tenant } from "@openmsp/rpc-contracts"
 import {
   AppThemeRoot,
   Button,
@@ -7,7 +8,7 @@ import {
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   createRootRoute,
   createRoute,
@@ -41,6 +42,7 @@ import {
   type OidcPersonaRole,
   PERSONA_PRESETS,
   registerUiQueryCachePurgeListener,
+  runWithResilientRpc,
   subscribeAuthState,
   switchActivePersonaAndPurgeCaches,
 } from "./runtime/openmsp_data"
@@ -50,6 +52,7 @@ import { GovernanceAuditWorkspace } from "./surfaces/GovernanceAuditWorkspace"
 import { IntegrationsWorkspace } from "./surfaces/IntegrationsWorkspace"
 import { KnowledgeWorkspace } from "./surfaces/KnowledgeWorkspace"
 import { OidcCallbackView } from "./surfaces/OidcCallbackView"
+import { OnCallWorkspace } from "./surfaces/OnCallWorkspace"
 import { OperatorConsole } from "./surfaces/OperatorConsole"
 import { TopologyWorkspace } from "./surfaces/TopologyWorkspace"
 
@@ -130,6 +133,8 @@ export interface ShellContextValue {
   readonly devAuthEnabled: boolean
   readonly selectedTenantId: string
   readonly setSelectedTenantId: (tenantId: string) => void
+  readonly authorizedTenants: ReadonlyArray<Tenant>
+  readonly effectiveTenantId: string
   readonly switchPersona: (next: ActivePersona) => Promise<void>
   readonly signOut: () => Promise<void>
   readonly notifyOidcSessionReady: (persona: ActivePersona) => void
@@ -143,6 +148,8 @@ const ShellContext = createContext<ShellContextValue>({
   devAuthEnabled: true,
   selectedTenantId: "ALL",
   setSelectedTenantId: () => {},
+  authorizedTenants: [],
+  effectiveTenantId: "",
   switchPersona: async () => {},
   signOut: async () => {},
   notifyOidcSessionReady: () => {},
@@ -351,6 +358,42 @@ function RootShell() {
   )
   const [selectedTenantId, setSelectedTenantId] = useState<string>("ALL")
 
+  const canQueryTenants =
+    location.pathname !== "/auth/callback" &&
+    (devAuth || Boolean(sessionVault?.oidcAuthenticated))
+
+  const tenantsQuery = useQuery({
+    queryKey: ["tenants", persona.actorId, persona.role],
+    enabled: canQueryTenants,
+    queryFn: () =>
+      runWithResilientRpc("PartyService.ListAuthorizedTenants", (c, signal) =>
+        c.party.listAuthorizedTenants({}, { signal }),
+      ),
+  })
+
+  const authorizedTenants = tenantsQuery.data?.tenants ?? []
+  const effectiveTenantId =
+    selectedTenantId !== "ALL" &&
+    (authorizedTenants.length === 0 ||
+      authorizedTenants.some((t) => t.id === selectedTenantId))
+      ? selectedTenantId
+      : (persona.boundTenantId ??
+        authorizedTenants.find((t) => !t.isProviderRootInfra)?.id ??
+        authorizedTenants[0]?.id ??
+        "")
+
+  useEffect(() => {
+    if (
+      persona.role !== "msp_operator" &&
+      effectiveTenantId !== "" &&
+      (selectedTenantId === "ALL" ||
+        (authorizedTenants.length > 0 &&
+          !authorizedTenants.some((t) => t.id === selectedTenantId)))
+    ) {
+      setSelectedTenantId(effectiveTenantId)
+    }
+  }, [persona.role, effectiveTenantId, selectedTenantId, authorizedTenants])
+
   const setScheme = useCallback((next: ColorSchemePreference) => {
     setSchemeState(next)
     if (typeof window === "undefined") return
@@ -468,6 +511,8 @@ function RootShell() {
         devAuthEnabled: devAuth,
         selectedTenantId,
         setSelectedTenantId,
+        authorizedTenants,
+        effectiveTenantId,
         switchPersona,
         signOut,
         notifyOidcSessionReady,
@@ -557,6 +602,12 @@ export const triageRoute = createRoute({
   component: TriageRouteView,
 })
 
+export const onCallRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/on-call",
+  component: OnCallWorkspace,
+})
+
 export const topologyRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/topology",
@@ -624,6 +675,7 @@ export const createOpenMspRouteTree = () =>
   rootRoute.addChildren([
     indexRoute,
     triageRoute,
+    onCallRoute,
     topologyRoute,
     knowledgeRoute,
     blueprintsSlaRoute,

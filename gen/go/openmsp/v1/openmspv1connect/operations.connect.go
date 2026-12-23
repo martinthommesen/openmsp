@@ -108,6 +108,45 @@ const (
 	// OperationsServiceBroadcastSwarmUpdateProcedure is the fully-qualified name of the
 	// OperationsService's BroadcastSwarmUpdate RPC.
 	OperationsServiceBroadcastSwarmUpdateProcedure = "/openmsp.v1.OperationsService/BroadcastSwarmUpdate"
+	// OperationsServiceUpsertOnCallScheduleProcedure is the fully-qualified name of the
+	// OperationsService's UpsertOnCallSchedule RPC.
+	OperationsServiceUpsertOnCallScheduleProcedure = "/openmsp.v1.OperationsService/UpsertOnCallSchedule"
+	// OperationsServiceListOnCallSchedulesProcedure is the fully-qualified name of the
+	// OperationsService's ListOnCallSchedules RPC.
+	OperationsServiceListOnCallSchedulesProcedure = "/openmsp.v1.OperationsService/ListOnCallSchedules"
+	// OperationsServiceDeleteOnCallScheduleProcedure is the fully-qualified name of the
+	// OperationsService's DeleteOnCallSchedule RPC.
+	OperationsServiceDeleteOnCallScheduleProcedure = "/openmsp.v1.OperationsService/DeleteOnCallSchedule"
+	// OperationsServiceCreateOnCallOverrideProcedure is the fully-qualified name of the
+	// OperationsService's CreateOnCallOverride RPC.
+	OperationsServiceCreateOnCallOverrideProcedure = "/openmsp.v1.OperationsService/CreateOnCallOverride"
+	// OperationsServiceListOnCallOverridesProcedure is the fully-qualified name of the
+	// OperationsService's ListOnCallOverrides RPC.
+	OperationsServiceListOnCallOverridesProcedure = "/openmsp.v1.OperationsService/ListOnCallOverrides"
+	// OperationsServiceDeleteOnCallOverrideProcedure is the fully-qualified name of the
+	// OperationsService's DeleteOnCallOverride RPC.
+	OperationsServiceDeleteOnCallOverrideProcedure = "/openmsp.v1.OperationsService/DeleteOnCallOverride"
+	// OperationsServiceResolveCurrentOnCallProcedure is the fully-qualified name of the
+	// OperationsService's ResolveCurrentOnCall RPC.
+	OperationsServiceResolveCurrentOnCallProcedure = "/openmsp.v1.OperationsService/ResolveCurrentOnCall"
+	// OperationsServiceUpsertEscalationPolicyProcedure is the fully-qualified name of the
+	// OperationsService's UpsertEscalationPolicy RPC.
+	OperationsServiceUpsertEscalationPolicyProcedure = "/openmsp.v1.OperationsService/UpsertEscalationPolicy"
+	// OperationsServiceListEscalationPoliciesProcedure is the fully-qualified name of the
+	// OperationsService's ListEscalationPolicies RPC.
+	OperationsServiceListEscalationPoliciesProcedure = "/openmsp.v1.OperationsService/ListEscalationPolicies"
+	// OperationsServiceDeleteEscalationPolicyProcedure is the fully-qualified name of the
+	// OperationsService's DeleteEscalationPolicy RPC.
+	OperationsServiceDeleteEscalationPolicyProcedure = "/openmsp.v1.OperationsService/DeleteEscalationPolicy"
+	// OperationsServiceTriggerIncidentPageProcedure is the fully-qualified name of the
+	// OperationsService's TriggerIncidentPage RPC.
+	OperationsServiceTriggerIncidentPageProcedure = "/openmsp.v1.OperationsService/TriggerIncidentPage"
+	// OperationsServiceAcknowledgeIncidentPageProcedure is the fully-qualified name of the
+	// OperationsService's AcknowledgeIncidentPage RPC.
+	OperationsServiceAcknowledgeIncidentPageProcedure = "/openmsp.v1.OperationsService/AcknowledgeIncidentPage"
+	// OperationsServiceListIncidentPagesProcedure is the fully-qualified name of the
+	// OperationsService's ListIncidentPages RPC.
+	OperationsServiceListIncidentPagesProcedure = "/openmsp.v1.OperationsService/ListIncidentPages"
 )
 
 // OperationsServiceClient is a client for the openmsp.v1.OperationsService service.
@@ -137,6 +176,19 @@ type OperationsServiceClient interface {
 	DetachFromMajorIncidentSwarm(context.Context, *connect.Request[v1.DetachFromMajorIncidentSwarmRequest]) (*connect.Response[v1.DetachFromMajorIncidentSwarmResponse], error)
 	ListSwarmChildren(context.Context, *connect.Request[v1.ListSwarmChildrenRequest]) (*connect.Response[v1.ListSwarmChildrenResponse], error)
 	BroadcastSwarmUpdate(context.Context, *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error)
+	UpsertOnCallSchedule(context.Context, *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error)
+	ListOnCallSchedules(context.Context, *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error)
+	DeleteOnCallSchedule(context.Context, *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error)
+	CreateOnCallOverride(context.Context, *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error)
+	ListOnCallOverrides(context.Context, *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error)
+	DeleteOnCallOverride(context.Context, *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error)
+	ResolveCurrentOnCall(context.Context, *connect.Request[v1.ResolveCurrentOnCallRequest]) (*connect.Response[v1.ResolveCurrentOnCallResponse], error)
+	UpsertEscalationPolicy(context.Context, *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error)
+	ListEscalationPolicies(context.Context, *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error)
+	DeleteEscalationPolicy(context.Context, *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error)
+	TriggerIncidentPage(context.Context, *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error)
+	AcknowledgeIncidentPage(context.Context, *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error)
+	ListIncidentPages(context.Context, *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error)
 }
 
 // NewOperationsServiceClient constructs a client for the openmsp.v1.OperationsService service. By
@@ -300,6 +352,84 @@ func NewOperationsServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithSchema(operationsServiceMethods.ByName("BroadcastSwarmUpdate")),
 			connect.WithClientOptions(opts...),
 		),
+		upsertOnCallSchedule: connect.NewClient[v1.UpsertOnCallScheduleRequest, v1.UpsertOnCallScheduleResponse](
+			httpClient,
+			baseURL+OperationsServiceUpsertOnCallScheduleProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("UpsertOnCallSchedule")),
+			connect.WithClientOptions(opts...),
+		),
+		listOnCallSchedules: connect.NewClient[v1.ListOnCallSchedulesRequest, v1.ListOnCallSchedulesResponse](
+			httpClient,
+			baseURL+OperationsServiceListOnCallSchedulesProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("ListOnCallSchedules")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteOnCallSchedule: connect.NewClient[v1.DeleteOnCallScheduleRequest, v1.DeleteOnCallScheduleResponse](
+			httpClient,
+			baseURL+OperationsServiceDeleteOnCallScheduleProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("DeleteOnCallSchedule")),
+			connect.WithClientOptions(opts...),
+		),
+		createOnCallOverride: connect.NewClient[v1.CreateOnCallOverrideRequest, v1.CreateOnCallOverrideResponse](
+			httpClient,
+			baseURL+OperationsServiceCreateOnCallOverrideProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("CreateOnCallOverride")),
+			connect.WithClientOptions(opts...),
+		),
+		listOnCallOverrides: connect.NewClient[v1.ListOnCallOverridesRequest, v1.ListOnCallOverridesResponse](
+			httpClient,
+			baseURL+OperationsServiceListOnCallOverridesProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("ListOnCallOverrides")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteOnCallOverride: connect.NewClient[v1.DeleteOnCallOverrideRequest, v1.DeleteOnCallOverrideResponse](
+			httpClient,
+			baseURL+OperationsServiceDeleteOnCallOverrideProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("DeleteOnCallOverride")),
+			connect.WithClientOptions(opts...),
+		),
+		resolveCurrentOnCall: connect.NewClient[v1.ResolveCurrentOnCallRequest, v1.ResolveCurrentOnCallResponse](
+			httpClient,
+			baseURL+OperationsServiceResolveCurrentOnCallProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("ResolveCurrentOnCall")),
+			connect.WithClientOptions(opts...),
+		),
+		upsertEscalationPolicy: connect.NewClient[v1.UpsertEscalationPolicyRequest, v1.UpsertEscalationPolicyResponse](
+			httpClient,
+			baseURL+OperationsServiceUpsertEscalationPolicyProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("UpsertEscalationPolicy")),
+			connect.WithClientOptions(opts...),
+		),
+		listEscalationPolicies: connect.NewClient[v1.ListEscalationPoliciesRequest, v1.ListEscalationPoliciesResponse](
+			httpClient,
+			baseURL+OperationsServiceListEscalationPoliciesProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("ListEscalationPolicies")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteEscalationPolicy: connect.NewClient[v1.DeleteEscalationPolicyRequest, v1.DeleteEscalationPolicyResponse](
+			httpClient,
+			baseURL+OperationsServiceDeleteEscalationPolicyProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("DeleteEscalationPolicy")),
+			connect.WithClientOptions(opts...),
+		),
+		triggerIncidentPage: connect.NewClient[v1.TriggerIncidentPageRequest, v1.TriggerIncidentPageResponse](
+			httpClient,
+			baseURL+OperationsServiceTriggerIncidentPageProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("TriggerIncidentPage")),
+			connect.WithClientOptions(opts...),
+		),
+		acknowledgeIncidentPage: connect.NewClient[v1.AcknowledgeIncidentPageRequest, v1.AcknowledgeIncidentPageResponse](
+			httpClient,
+			baseURL+OperationsServiceAcknowledgeIncidentPageProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("AcknowledgeIncidentPage")),
+			connect.WithClientOptions(opts...),
+		),
+		listIncidentPages: connect.NewClient[v1.ListIncidentPagesRequest, v1.ListIncidentPagesResponse](
+			httpClient,
+			baseURL+OperationsServiceListIncidentPagesProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("ListIncidentPages")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -330,6 +460,19 @@ type operationsServiceClient struct {
 	detachFromMajorIncidentSwarm *connect.Client[v1.DetachFromMajorIncidentSwarmRequest, v1.DetachFromMajorIncidentSwarmResponse]
 	listSwarmChildren            *connect.Client[v1.ListSwarmChildrenRequest, v1.ListSwarmChildrenResponse]
 	broadcastSwarmUpdate         *connect.Client[v1.BroadcastSwarmUpdateRequest, v1.BroadcastSwarmUpdateResponse]
+	upsertOnCallSchedule         *connect.Client[v1.UpsertOnCallScheduleRequest, v1.UpsertOnCallScheduleResponse]
+	listOnCallSchedules          *connect.Client[v1.ListOnCallSchedulesRequest, v1.ListOnCallSchedulesResponse]
+	deleteOnCallSchedule         *connect.Client[v1.DeleteOnCallScheduleRequest, v1.DeleteOnCallScheduleResponse]
+	createOnCallOverride         *connect.Client[v1.CreateOnCallOverrideRequest, v1.CreateOnCallOverrideResponse]
+	listOnCallOverrides          *connect.Client[v1.ListOnCallOverridesRequest, v1.ListOnCallOverridesResponse]
+	deleteOnCallOverride         *connect.Client[v1.DeleteOnCallOverrideRequest, v1.DeleteOnCallOverrideResponse]
+	resolveCurrentOnCall         *connect.Client[v1.ResolveCurrentOnCallRequest, v1.ResolveCurrentOnCallResponse]
+	upsertEscalationPolicy       *connect.Client[v1.UpsertEscalationPolicyRequest, v1.UpsertEscalationPolicyResponse]
+	listEscalationPolicies       *connect.Client[v1.ListEscalationPoliciesRequest, v1.ListEscalationPoliciesResponse]
+	deleteEscalationPolicy       *connect.Client[v1.DeleteEscalationPolicyRequest, v1.DeleteEscalationPolicyResponse]
+	triggerIncidentPage          *connect.Client[v1.TriggerIncidentPageRequest, v1.TriggerIncidentPageResponse]
+	acknowledgeIncidentPage      *connect.Client[v1.AcknowledgeIncidentPageRequest, v1.AcknowledgeIncidentPageResponse]
+	listIncidentPages            *connect.Client[v1.ListIncidentPagesRequest, v1.ListIncidentPagesResponse]
 }
 
 // IngestAlarm calls openmsp.v1.OperationsService.IngestAlarm.
@@ -457,6 +600,71 @@ func (c *operationsServiceClient) BroadcastSwarmUpdate(ctx context.Context, req 
 	return c.broadcastSwarmUpdate.CallUnary(ctx, req)
 }
 
+// UpsertOnCallSchedule calls openmsp.v1.OperationsService.UpsertOnCallSchedule.
+func (c *operationsServiceClient) UpsertOnCallSchedule(ctx context.Context, req *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error) {
+	return c.upsertOnCallSchedule.CallUnary(ctx, req)
+}
+
+// ListOnCallSchedules calls openmsp.v1.OperationsService.ListOnCallSchedules.
+func (c *operationsServiceClient) ListOnCallSchedules(ctx context.Context, req *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error) {
+	return c.listOnCallSchedules.CallUnary(ctx, req)
+}
+
+// DeleteOnCallSchedule calls openmsp.v1.OperationsService.DeleteOnCallSchedule.
+func (c *operationsServiceClient) DeleteOnCallSchedule(ctx context.Context, req *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error) {
+	return c.deleteOnCallSchedule.CallUnary(ctx, req)
+}
+
+// CreateOnCallOverride calls openmsp.v1.OperationsService.CreateOnCallOverride.
+func (c *operationsServiceClient) CreateOnCallOverride(ctx context.Context, req *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error) {
+	return c.createOnCallOverride.CallUnary(ctx, req)
+}
+
+// ListOnCallOverrides calls openmsp.v1.OperationsService.ListOnCallOverrides.
+func (c *operationsServiceClient) ListOnCallOverrides(ctx context.Context, req *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error) {
+	return c.listOnCallOverrides.CallUnary(ctx, req)
+}
+
+// DeleteOnCallOverride calls openmsp.v1.OperationsService.DeleteOnCallOverride.
+func (c *operationsServiceClient) DeleteOnCallOverride(ctx context.Context, req *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error) {
+	return c.deleteOnCallOverride.CallUnary(ctx, req)
+}
+
+// ResolveCurrentOnCall calls openmsp.v1.OperationsService.ResolveCurrentOnCall.
+func (c *operationsServiceClient) ResolveCurrentOnCall(ctx context.Context, req *connect.Request[v1.ResolveCurrentOnCallRequest]) (*connect.Response[v1.ResolveCurrentOnCallResponse], error) {
+	return c.resolveCurrentOnCall.CallUnary(ctx, req)
+}
+
+// UpsertEscalationPolicy calls openmsp.v1.OperationsService.UpsertEscalationPolicy.
+func (c *operationsServiceClient) UpsertEscalationPolicy(ctx context.Context, req *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error) {
+	return c.upsertEscalationPolicy.CallUnary(ctx, req)
+}
+
+// ListEscalationPolicies calls openmsp.v1.OperationsService.ListEscalationPolicies.
+func (c *operationsServiceClient) ListEscalationPolicies(ctx context.Context, req *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error) {
+	return c.listEscalationPolicies.CallUnary(ctx, req)
+}
+
+// DeleteEscalationPolicy calls openmsp.v1.OperationsService.DeleteEscalationPolicy.
+func (c *operationsServiceClient) DeleteEscalationPolicy(ctx context.Context, req *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error) {
+	return c.deleteEscalationPolicy.CallUnary(ctx, req)
+}
+
+// TriggerIncidentPage calls openmsp.v1.OperationsService.TriggerIncidentPage.
+func (c *operationsServiceClient) TriggerIncidentPage(ctx context.Context, req *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
+	return c.triggerIncidentPage.CallUnary(ctx, req)
+}
+
+// AcknowledgeIncidentPage calls openmsp.v1.OperationsService.AcknowledgeIncidentPage.
+func (c *operationsServiceClient) AcknowledgeIncidentPage(ctx context.Context, req *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
+	return c.acknowledgeIncidentPage.CallUnary(ctx, req)
+}
+
+// ListIncidentPages calls openmsp.v1.OperationsService.ListIncidentPages.
+func (c *operationsServiceClient) ListIncidentPages(ctx context.Context, req *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error) {
+	return c.listIncidentPages.CallUnary(ctx, req)
+}
+
 // OperationsServiceHandler is an implementation of the openmsp.v1.OperationsService service.
 type OperationsServiceHandler interface {
 	IngestAlarm(context.Context, *connect.Request[v1.IngestAlarmRequest]) (*connect.Response[v1.IngestAlarmResponse], error)
@@ -484,6 +692,19 @@ type OperationsServiceHandler interface {
 	DetachFromMajorIncidentSwarm(context.Context, *connect.Request[v1.DetachFromMajorIncidentSwarmRequest]) (*connect.Response[v1.DetachFromMajorIncidentSwarmResponse], error)
 	ListSwarmChildren(context.Context, *connect.Request[v1.ListSwarmChildrenRequest]) (*connect.Response[v1.ListSwarmChildrenResponse], error)
 	BroadcastSwarmUpdate(context.Context, *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error)
+	UpsertOnCallSchedule(context.Context, *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error)
+	ListOnCallSchedules(context.Context, *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error)
+	DeleteOnCallSchedule(context.Context, *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error)
+	CreateOnCallOverride(context.Context, *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error)
+	ListOnCallOverrides(context.Context, *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error)
+	DeleteOnCallOverride(context.Context, *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error)
+	ResolveCurrentOnCall(context.Context, *connect.Request[v1.ResolveCurrentOnCallRequest]) (*connect.Response[v1.ResolveCurrentOnCallResponse], error)
+	UpsertEscalationPolicy(context.Context, *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error)
+	ListEscalationPolicies(context.Context, *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error)
+	DeleteEscalationPolicy(context.Context, *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error)
+	TriggerIncidentPage(context.Context, *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error)
+	AcknowledgeIncidentPage(context.Context, *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error)
+	ListIncidentPages(context.Context, *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error)
 }
 
 // NewOperationsServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -643,6 +864,84 @@ func NewOperationsServiceHandler(svc OperationsServiceHandler, opts ...connect.H
 		connect.WithSchema(operationsServiceMethods.ByName("BroadcastSwarmUpdate")),
 		connect.WithHandlerOptions(opts...),
 	)
+	operationsServiceUpsertOnCallScheduleHandler := connect.NewUnaryHandler(
+		OperationsServiceUpsertOnCallScheduleProcedure,
+		svc.UpsertOnCallSchedule,
+		connect.WithSchema(operationsServiceMethods.ByName("UpsertOnCallSchedule")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceListOnCallSchedulesHandler := connect.NewUnaryHandler(
+		OperationsServiceListOnCallSchedulesProcedure,
+		svc.ListOnCallSchedules,
+		connect.WithSchema(operationsServiceMethods.ByName("ListOnCallSchedules")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceDeleteOnCallScheduleHandler := connect.NewUnaryHandler(
+		OperationsServiceDeleteOnCallScheduleProcedure,
+		svc.DeleteOnCallSchedule,
+		connect.WithSchema(operationsServiceMethods.ByName("DeleteOnCallSchedule")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceCreateOnCallOverrideHandler := connect.NewUnaryHandler(
+		OperationsServiceCreateOnCallOverrideProcedure,
+		svc.CreateOnCallOverride,
+		connect.WithSchema(operationsServiceMethods.ByName("CreateOnCallOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceListOnCallOverridesHandler := connect.NewUnaryHandler(
+		OperationsServiceListOnCallOverridesProcedure,
+		svc.ListOnCallOverrides,
+		connect.WithSchema(operationsServiceMethods.ByName("ListOnCallOverrides")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceDeleteOnCallOverrideHandler := connect.NewUnaryHandler(
+		OperationsServiceDeleteOnCallOverrideProcedure,
+		svc.DeleteOnCallOverride,
+		connect.WithSchema(operationsServiceMethods.ByName("DeleteOnCallOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceResolveCurrentOnCallHandler := connect.NewUnaryHandler(
+		OperationsServiceResolveCurrentOnCallProcedure,
+		svc.ResolveCurrentOnCall,
+		connect.WithSchema(operationsServiceMethods.ByName("ResolveCurrentOnCall")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceUpsertEscalationPolicyHandler := connect.NewUnaryHandler(
+		OperationsServiceUpsertEscalationPolicyProcedure,
+		svc.UpsertEscalationPolicy,
+		connect.WithSchema(operationsServiceMethods.ByName("UpsertEscalationPolicy")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceListEscalationPoliciesHandler := connect.NewUnaryHandler(
+		OperationsServiceListEscalationPoliciesProcedure,
+		svc.ListEscalationPolicies,
+		connect.WithSchema(operationsServiceMethods.ByName("ListEscalationPolicies")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceDeleteEscalationPolicyHandler := connect.NewUnaryHandler(
+		OperationsServiceDeleteEscalationPolicyProcedure,
+		svc.DeleteEscalationPolicy,
+		connect.WithSchema(operationsServiceMethods.ByName("DeleteEscalationPolicy")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceTriggerIncidentPageHandler := connect.NewUnaryHandler(
+		OperationsServiceTriggerIncidentPageProcedure,
+		svc.TriggerIncidentPage,
+		connect.WithSchema(operationsServiceMethods.ByName("TriggerIncidentPage")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceAcknowledgeIncidentPageHandler := connect.NewUnaryHandler(
+		OperationsServiceAcknowledgeIncidentPageProcedure,
+		svc.AcknowledgeIncidentPage,
+		connect.WithSchema(operationsServiceMethods.ByName("AcknowledgeIncidentPage")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceListIncidentPagesHandler := connect.NewUnaryHandler(
+		OperationsServiceListIncidentPagesProcedure,
+		svc.ListIncidentPages,
+		connect.WithSchema(operationsServiceMethods.ByName("ListIncidentPages")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/openmsp.v1.OperationsService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case OperationsServiceIngestAlarmProcedure:
@@ -695,6 +994,32 @@ func NewOperationsServiceHandler(svc OperationsServiceHandler, opts ...connect.H
 			operationsServiceListSwarmChildrenHandler.ServeHTTP(w, r)
 		case OperationsServiceBroadcastSwarmUpdateProcedure:
 			operationsServiceBroadcastSwarmUpdateHandler.ServeHTTP(w, r)
+		case OperationsServiceUpsertOnCallScheduleProcedure:
+			operationsServiceUpsertOnCallScheduleHandler.ServeHTTP(w, r)
+		case OperationsServiceListOnCallSchedulesProcedure:
+			operationsServiceListOnCallSchedulesHandler.ServeHTTP(w, r)
+		case OperationsServiceDeleteOnCallScheduleProcedure:
+			operationsServiceDeleteOnCallScheduleHandler.ServeHTTP(w, r)
+		case OperationsServiceCreateOnCallOverrideProcedure:
+			operationsServiceCreateOnCallOverrideHandler.ServeHTTP(w, r)
+		case OperationsServiceListOnCallOverridesProcedure:
+			operationsServiceListOnCallOverridesHandler.ServeHTTP(w, r)
+		case OperationsServiceDeleteOnCallOverrideProcedure:
+			operationsServiceDeleteOnCallOverrideHandler.ServeHTTP(w, r)
+		case OperationsServiceResolveCurrentOnCallProcedure:
+			operationsServiceResolveCurrentOnCallHandler.ServeHTTP(w, r)
+		case OperationsServiceUpsertEscalationPolicyProcedure:
+			operationsServiceUpsertEscalationPolicyHandler.ServeHTTP(w, r)
+		case OperationsServiceListEscalationPoliciesProcedure:
+			operationsServiceListEscalationPoliciesHandler.ServeHTTP(w, r)
+		case OperationsServiceDeleteEscalationPolicyProcedure:
+			operationsServiceDeleteEscalationPolicyHandler.ServeHTTP(w, r)
+		case OperationsServiceTriggerIncidentPageProcedure:
+			operationsServiceTriggerIncidentPageHandler.ServeHTTP(w, r)
+		case OperationsServiceAcknowledgeIncidentPageProcedure:
+			operationsServiceAcknowledgeIncidentPageHandler.ServeHTTP(w, r)
+		case OperationsServiceListIncidentPagesProcedure:
+			operationsServiceListIncidentPagesHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -802,4 +1127,56 @@ func (UnimplementedOperationsServiceHandler) ListSwarmChildren(context.Context, 
 
 func (UnimplementedOperationsServiceHandler) BroadcastSwarmUpdate(context.Context, *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.BroadcastSwarmUpdate is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) UpsertOnCallSchedule(context.Context, *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.UpsertOnCallSchedule is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) ListOnCallSchedules(context.Context, *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.ListOnCallSchedules is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) DeleteOnCallSchedule(context.Context, *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.DeleteOnCallSchedule is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) CreateOnCallOverride(context.Context, *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.CreateOnCallOverride is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) ListOnCallOverrides(context.Context, *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.ListOnCallOverrides is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) DeleteOnCallOverride(context.Context, *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.DeleteOnCallOverride is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) ResolveCurrentOnCall(context.Context, *connect.Request[v1.ResolveCurrentOnCallRequest]) (*connect.Response[v1.ResolveCurrentOnCallResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.ResolveCurrentOnCall is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) UpsertEscalationPolicy(context.Context, *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.UpsertEscalationPolicy is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) ListEscalationPolicies(context.Context, *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.ListEscalationPolicies is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) DeleteEscalationPolicy(context.Context, *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.DeleteEscalationPolicy is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) TriggerIncidentPage(context.Context, *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.TriggerIncidentPage is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) AcknowledgeIncidentPage(context.Context, *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.AcknowledgeIncidentPage is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) ListIncidentPages(context.Context, *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.ListIncidentPages is not implemented"))
 }

@@ -18,6 +18,7 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   compensateServiceOrderItemActivity: vi.fn(),
   runConnectorTopologyDiscoveryActivity: vi.fn(),
   enqueueEdgeTopologyDiscoveryActivity: vi.fn(),
+  advanceOnCallEscalationStepActivity: vi.fn(),
 }
 
 let signalHandlers = new Map<string, (payload: unknown) => void>()
@@ -286,4 +287,49 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
     expect(mockActivities["enqueueEdgeTopologyDiscoveryActivity"]).toHaveBeenCalledTimes(1)
     expect(discOut.assertionsIngested).toBe(7)
   })
+
+  it("advances multi-step On-Call escalation timers and stops immediately upon openmsp.oncall.ack signal", async () => {
+    const { onCallEscalationWorkflow } = await import("../src/temporal/workflows.js")
+    const { SIGNAL_ONCALL_ACK } = await import("../src/temporal/contracts.js")
+
+    nextConditionResult = false
+    mockActivities["advanceOnCallEscalationStepActivity"]!.mockImplementation(
+      async (input: { stepNumber: number; exhausted: boolean }) => {
+        if (input.stepNumber === 2 && !input.exhausted) {
+          signalHandlers.get(SIGNAL_ONCALL_ACK)?.({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            pageId: "page-001",
+            acknowledgedByPseudonymId: DEMO_IDS.actorAstrid,
+            resolved: false,
+            note: "Investigating checkout latency",
+          })
+          nextConditionResult = true
+        }
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          pageId: "page-001",
+          status: "TRIGGERED",
+          currentStep: input.stepNumber,
+          alreadyTerminal: false,
+        }
+      },
+    )
+
+    const out = await onCallEscalationWorkflow({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      pageId: "page-001",
+      escalationPolicyId: "pol-001",
+      teamId: DEMO_IDS.teamSrePayments,
+      summary: "P1 Checkout outage",
+      repeatCycles: 1,
+      steps: [
+        { stepNumber: 1, delaySeconds: 60, targetKind: "schedule", targetId: "sched-1" },
+        { stepNumber: 2, delaySeconds: 120, targetKind: "team_lead", targetId: DEMO_IDS.teamSrePayments },
+      ],
+    })
+    expect(out.finalStatus).toBe("ACKNOWLEDGED")
+    expect(out.finalStep).toBe(2)
+    expect(mockActivities["advanceOnCallEscalationStepActivity"]).toHaveBeenCalledTimes(1)
+  })
 })
+

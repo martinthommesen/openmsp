@@ -1117,7 +1117,34 @@ export const resolvePinnedConnectorEndpointUrl = (
     const pinnedRaw = ctx.configuredEndpointUrl?.trim()
     const candidateRaw = candidateEndpointUrl?.trim()
     if (!pinnedRaw) {
-      return candidateRaw && candidateRaw.length > 0 ? candidateRaw : undefined
+      if (candidateRaw && candidateRaw.length > 0) {
+        let candidateOnlyUrl: URL
+        try {
+          candidateOnlyUrl = new URL(candidateRaw)
+        } catch {
+          return yield* Effect.fail(
+            new SsrfBlockedUrlError({
+              url: candidateRaw,
+              reason: `Invalid endpoint_url syntax for ${toolName}`,
+            }),
+          )
+        }
+        if (
+          candidateOnlyUrl.search !== "" ||
+          candidateOnlyUrl.hash !== "" ||
+          candidateOnlyUrl.username !== "" ||
+          candidateOnlyUrl.password !== ""
+        ) {
+          return yield* Effect.fail(
+            new SsrfBlockedUrlError({
+              url: candidateRaw,
+              reason: `Endpoint base URL for ${toolName} must not contain query parameters, fragments, or userinfo`,
+            }),
+          )
+        }
+        return candidateRaw.replace(/\/+$/, "")
+      }
+      return undefined
     }
     let pinnedUrl: URL
     try {
@@ -1130,6 +1157,19 @@ export const resolvePinnedConnectorEndpointUrl = (
         }),
       )
     }
+    if (
+      pinnedUrl.search !== "" ||
+      pinnedUrl.hash !== "" ||
+      pinnedUrl.username !== "" ||
+      pinnedUrl.password !== ""
+    ) {
+      return yield* Effect.fail(
+        new SsrfBlockedUrlError({
+          url: pinnedRaw,
+          reason: `Configured endpoint base URL on ConnectorBinding for ${toolName} must not contain query parameters, fragments, or userinfo`,
+        }),
+      )
+    }
     if (candidateRaw && candidateRaw.length > 0) {
       let candidateUrl: URL
       try {
@@ -1139,6 +1179,19 @@ export const resolvePinnedConnectorEndpointUrl = (
           new SsrfBlockedUrlError({
             url: candidateRaw,
             reason: `Invalid endpoint_url syntax for ${toolName}`,
+          }),
+        )
+      }
+      if (
+        candidateUrl.search !== "" ||
+        candidateUrl.hash !== "" ||
+        candidateUrl.username !== "" ||
+        candidateUrl.password !== ""
+      ) {
+        return yield* Effect.fail(
+          new SsrfBlockedUrlError({
+            url: candidateRaw,
+            reason: `Candidate endpoint_url for ${toolName} must not contain query parameters, fragments, or userinfo`,
           }),
         )
       }
@@ -1165,6 +1218,7 @@ export interface ToolExecutionContext {
   readonly executionPlane: ExecutionPlane
   readonly secretRefUri: string
   readonly configuredEndpointUrl?: string
+  readonly authMode?: "in_cluster_service_account" | "kubeconfig_bearer_secret"
   readonly idempotencyKey?: string
   readonly actionCapabilityToken?: Redacted.Redacted<string>
   readonly expectedPreconditionRevision?: string
@@ -1391,7 +1445,9 @@ export const chunkGraphAssertions = <T>(
 
 export * from "./day1_gitops.js"
 export * from "./day1_observability.js"
+export * from "./day2_kubernetes.js"
 export * from "./ed25519_verifier.js"
 export * from "./http_pinned.js"
 export * from "./mcp_client_bridge.js"
 export * from "./vaults.js"
+

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -51,33 +53,11 @@ func (s *ControlPlaneServer) validateBlueprintCEL(rules *v1.BlueprintCelRules) e
 	return nil
 }
 
-func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Request[v1.ApplyBlueprintRequest]) (*connect.Response[v1.ApplyBlueprintResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
+func (s *ControlPlaneServer) checkPublishProviderBlueprints(ctx context.Context, caller CallerPrincipal, provID string) error {
+	if !caller.IsMSP() {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("MSP role required"))
 	}
-	ownerTenant := ""
-	if strings.TrimSpace(req.Msg.OwnerTenantId) != "" {
-		ownerTenant = s.State.ResolveTenantIDContext(ctx, req.Msg.OwnerTenantId)
-	}
-	if ownerTenant == "" && !caller.IsMSP() {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may publish provider-global blueprints"))
-	}
-	if strings.TrimSpace(req.Msg.Key) == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("blueprint key is required"))
-	}
-	if _, sErr := blueprint.ParseAndValidateSchemaSpec(req.Msg.JsonSchema); sErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
-	}
-	if err := s.validateBlueprintCEL(req.Msg.CelRules); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	provID, rootInfraID := s.State.ProviderIDs()
-	if ownerTenant != "" {
-		if err := s.State.CheckPermissionContext(ctx, caller, ownerTenant, PermManageTenantAdmin, true); err != nil {
-			return nil, err
-		}
-	} else if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
+	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
 		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
 			ResourceType: authz.TypeProviderOrg,
 			ResourceID:   provID,
@@ -88,21 +68,76 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 			Now:          time.Now().UTC(),
 		})
 		if cErr != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, cErr)
+			return connect.NewError(connect.CodeUnavailable, cErr)
 		}
 		s.State.RecordZedToken(zed)
 		if !allowed {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("provider_org#publish_provider_blueprints required"))
+			return connect.NewError(connect.CodePermissionDenied, errors.New("provider_org#publish_provider_blueprints (msp_lead) required"))
 		}
+		return nil
+	}
+	if caller.Role != "msp_lead" {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("msp_lead role (provider_org#publish_provider_blueprints) required"))
+	}
+	return nil
+}
+
+func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Request[v1.ApplyBlueprintRequest]) (*connect.Response[v1.ApplyBlueprintResponse], error) {
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	if err != nil {
+		return nil, err
+	}
+	// M5-P1-12: Layer-1 Blueprints are strictly MSP-authored; tenant admins customize Layer-2 via ApplyTenantBlueprintOverride.
+	if !caller.IsMSP() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may publish Layer-1 blueprints; tenant admins use ApplyTenantBlueprintOverride"))
+	}
+	ownerTenant := ""
+	if strings.TrimSpace(req.Msg.OwnerTenantId) != "" {
+		ownerTenant = s.State.ResolveTenantIDContext(ctx, req.Msg.OwnerTenantId)
+	}
+	key := strings.TrimSpace(req.Msg.Key)
+	if key == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("blueprint key is required"))
+	}
+	if _, sErr := blueprint.ParseAndValidateSchemaSpec(req.Msg.JsonSchema); sErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
+	}
+	if _, uErr := blueprint.CanonicalUIFormLayoutJCS(req.Msg.UiFormLayoutJson); uErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, uErr)
+	}
+	if err := s.validateBlueprintCEL(req.Msg.CelRules); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	provID, rootInfraID := s.State.ProviderIDs()
+	verifiedPlatformLead := false
+	if ownerTenant != "" {
+		if err := s.State.CheckPermissionContext(ctx, caller, ownerTenant, PermAgentExecution, true); err != nil {
+			return nil, err
+		}
+		if req.Msg.BreakGitopsLock {
+			if err := s.checkPublishProviderBlueprints(ctx, caller, provID); err != nil {
+				return nil, err
+			}
+			verifiedPlatformLead = true
+		}
+	} else {
+		if err := s.checkPublishProviderBlueprints(ctx, caller, provID); err != nil {
+			return nil, err
+		}
+		verifiedPlatformLead = true
 	}
 
 	major := req.Msg.MajorVersion
 	if major <= 0 {
 		major = 1
 	}
-	seedKey := fmt.Sprintf("blueprint:%s@v%d", req.Msg.Key, major)
+	minor := req.Msg.MinorVersion
+	if minor < 0 {
+		minor = 0
+	}
+	seedKey := fmt.Sprintf("blueprint:%s@v%d", key, major)
 	if ownerTenant != "" {
-		seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTenant, req.Msg.Key, major)
+		seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTenant, key, major)
 	}
 	bpID := id.DeterministicV5(seedKey)
 	status := req.Msg.Status
@@ -113,13 +148,24 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	if kind == v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED {
 		kind = v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC
 	}
+	tier := req.Msg.MaxAutonomyTier
+	if tier == v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
+		tier = v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT
+	}
+	gitopsManaged := req.Msg.GitopsManaged
+	gitopsSHA256 := strings.ToLower(strings.TrimSpace(req.Msg.GitopsManifestSha256))
+	if req.Msg.BreakGitopsLock {
+		gitopsManaged = false
+		gitopsSHA256 = ""
+	}
+
 	bp := &v1.Blueprint{
 		Id:                      bpID,
 		ProviderId:              provID,
 		OwnerTenantId:           ownerTenant,
-		Key:                     req.Msg.Key,
+		Key:                     key,
 		MajorVersion:            major,
-		MinorVersion:            req.Msg.MinorVersion,
+		MinorVersion:            minor,
 		Kind:                    kind,
 		Status:                  status,
 		Title:                   req.Msg.Title,
@@ -128,28 +174,105 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 		UiFormLayoutJson:        req.Msg.UiFormLayoutJson,
 		CelRules:                proto.Clone(req.Msg.CelRules).(*v1.BlueprintCelRules),
 		FulfillmentWorkflowName: req.Msg.FulfillmentWorkflowName,
-		MaxAutonomyTier:         req.Msg.MaxAutonomyTier,
+		MaxAutonomyTier:         tier,
 		GitopsSourceRef:         req.Msg.GitopsSourceRef,
+		GitopsManaged:           gitopsManaged,
+		GitopsManifestSha256:    gitopsSHA256,
 		CreatedAt:               timestamppb.Now(),
 	}
+
+	// M5-P0-12: Recompute and verify canonical JCS manifest SHA-256 server-side whenever gitops_managed = true!
+	if gitopsManaged {
+		computedSHA, hErr := blueprint.ComputeBlueprintProtoManifestSHA256(bp)
+		if hErr != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("canonicalize blueprint manifest: %w", hErr))
+		}
+		if gitopsSHA256 == "" || !strings.EqualFold(gitopsSHA256, computedSHA) {
+			return nil, connect.NewError(
+				connect.CodeInvalidArgument,
+				fmt.Errorf("gitops_manifest_sha256 mismatch: server computed %s, client supplied %q", computedSHA, req.Msg.GitopsManifestSha256),
+			)
+		}
+		bp.GitopsManifestSha256 = computedSHA
+	}
+
+	evaluateDriftLock := func(existingVersions []*v1.Blueprint) (bool, error) {
+		anyLocked := false
+		sameMajorLocked := false
+		var maxLockedMajor int32
+		for _, ex := range existingVersions {
+			if ex == nil || !ex.GitopsManaged {
+				continue
+			}
+			anyLocked = true
+			if ex.MajorVersion > maxLockedMajor {
+				maxLockedMajor = ex.MajorVersion
+			}
+			if ex.MajorVersion == major {
+				sameMajorLocked = true
+			}
+		}
+		if !anyLocked {
+			return false, nil
+		}
+		if !req.Msg.GitopsManaged && !req.Msg.BreakGitopsLock {
+			return false, connect.NewError(
+				connect.CodeFailedPrecondition,
+				fmt.Errorf("blueprint %q has an active GitOps drift lock (v%d); apply via 'openmsp blueprint apply' or pass break_gitops_lock = true as msp_lead", key, maxLockedMajor),
+			)
+		}
+		if req.Msg.BreakGitopsLock {
+			if !verifiedPlatformLead {
+				if pErr := s.checkPublishProviderBlueprints(ctx, caller, provID); pErr != nil {
+					return false, pErr
+				}
+				verifiedPlatformLead = true
+			}
+			return sameMajorLocked || anyLocked, nil
+		}
+		// Publishing a new higher major_version over a GitOps-locked key requires msp_lead (`publish_provider_blueprints`).
+		if !sameMajorLocked && major > maxLockedMajor && !verifiedPlatformLead {
+			if pErr := s.checkPublishProviderBlueprints(ctx, caller, provID); pErr != nil {
+				return false, pErr
+			}
+			verifiedPlatformLead = true
+		}
+		return false, nil
+	}
+
 	auditTenant := ownerTenant
 	if auditTenant == "" {
 		auditTenant = rootInfraID
 	}
 
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, auditTenant, true)
+		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, auditTenant, true)
 		if sErr != nil {
 			return nil, sErr
 		}
-		if ownerTenant == "" && caller.IsMSP() {
+		if ownerTenant == "" && verifiedPlatformLead {
 			sess.ScopeMode = "platform_admin"
 			sess.AuthorizedTenantIDs = append(sess.AuthorizedTenantIDs, rootInfraID)
 		}
-		if uErr := s.State.PGStore.UpsertBlueprint(ctx, sess, bp); uErr != nil {
+		brokeLock, uErr := s.State.PGStore.ApplyBlueprintAtomic(ctx, sess, bp, evaluateDriftLock)
+		if uErr != nil {
+			if connect.CodeOf(uErr) != connect.CodeUnknown {
+				return nil, uErr
+			}
 			return nil, connect.NewError(connect.CodeInternal, uErr)
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, auditTenant, caller, "blueprint.applied", "openmsp://blueprint/"+bp.Key, map[string]any{"id": bp.Id, "key": bp.Key, "major": bp.MajorVersion, "minor": bp.MinorVersion})
+		auditAction := "blueprint.applied"
+		if brokeLock {
+			auditAction = "blueprint.gitops_lock_broken"
+		}
+		seal, aErr := s.State.AppendAuditContext(ctx, sess, auditTenant, caller, auditAction, "openmsp://blueprint/"+bp.Key, map[string]any{
+			"id":                     bp.Id,
+			"key":                    bp.Key,
+			"major":                  bp.MajorVersion,
+			"minor":                  bp.MinorVersion,
+			"gitops_managed":         bp.GitopsManaged,
+			"gitops_manifest_sha256": bp.GitopsManifestSha256,
+		})
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
 		}
@@ -158,8 +281,35 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
+	var existingVersions []*v1.Blueprint
+	for _, ex := range s.State.blueprints {
+		if ex != nil && ex.ProviderId == provID && ex.OwnerTenantId == ownerTenant && ex.Key == key {
+			existingVersions = append(existingVersions, ex)
+		}
+	}
+	brokeLock, lErr := evaluateDriftLock(existingVersions)
+	if lErr != nil {
+		return nil, lErr
+	}
+	if brokeLock {
+		for _, ex := range existingVersions {
+			ex.GitopsManaged = false
+			ex.GitopsManifestSha256 = ""
+		}
+	}
 	s.State.blueprints[bpID] = bp
-	seal := s.State.appendAuditLocked(auditTenant, caller, "blueprint.applied", "openmsp://blueprint/"+bp.Key, map[string]any{"id": bp.Id, "key": bp.Key, "major": bp.MajorVersion, "minor": bp.MinorVersion})
+	auditAction := "blueprint.applied"
+	if brokeLock {
+		auditAction = "blueprint.gitops_lock_broken"
+	}
+	seal := s.State.appendAuditLocked(auditTenant, caller, auditAction, "openmsp://blueprint/"+bp.Key, map[string]any{
+		"id":                     bp.Id,
+		"key":                    bp.Key,
+		"major":                  bp.MajorVersion,
+		"minor":                  bp.MinorVersion,
+		"gitops_managed":         bp.GitopsManaged,
+		"gitops_manifest_sha256": bp.GitopsManifestSha256,
+	})
 	return connect.NewResponse(&v1.ApplyBlueprintResponse{Blueprint: proto.Clone(bp).(*v1.Blueprint), AuditSeal: seal}), nil
 }
 
@@ -1835,6 +1985,23 @@ func (s *ControlPlaneServer) isChangeFreezeActivePostgres(ctx context.Context, s
 	return false
 }
 
+func extractToolPreconditionRevision(canonicalJSON, explicitRev string) string {
+	if trimmed := strings.TrimSpace(explicitRev); trimmed != "" {
+		return trimmed
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(canonicalJSON), &parsed); err != nil {
+		return ""
+	}
+	if rv, ok := parsed["expected_resource_version"].(string); ok && strings.TrimSpace(rv) != "" {
+		return strings.TrimSpace(rv)
+	}
+	if rev, ok := parsed["expected_current_revision"].(string); ok && strings.TrimSpace(rev) != "" {
+		return strings.TrimSpace(rev)
+	}
+	return ""
+}
+
 func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *connect.Request[v1.EvaluateAgentActionRequest]) (*connect.Response[v1.EvaluateAgentActionResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -1844,6 +2011,8 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid proposed_tool_input_json: %w", err))
 	}
+	precondRev := extractToolPreconditionRevision(string(canonicalInput), req.Msg.ExpectedTargetPreconditionRevision)
+	explicitCBID := strings.TrimSpace(req.Msg.ConnectorBindingId)
 	now := time.Now().UTC()
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermAgentExecution, true); err != nil {
@@ -1879,6 +2048,24 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			AuthorizedTenantIDs: []string{tenantID},
 			WriteTenantID:       tenantID,
 		}
+		var resolvedCB *v1.ConnectorBinding
+		if explicitCBID != "" {
+			if !id.IsUUID(explicitCBID) {
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("connector_binding_id must be a canonical UUID"))
+			}
+			cb, cbErr := s.State.PGStore.GetConnectorBinding(ctx, sysReadSess, tenantID, explicitCBID)
+			if cbErr != nil || cb == nil || cb.TenantId != tenantID || !cb.Enabled {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("connector_binding_id not found or disabled for tenant"))
+			}
+			resolvedCB = cb
+		} else {
+			resolvedCB = s.findConnectorForToolPostgres(ctx, sysReadSess, tenantID, req.Msg.McpToolName)
+		}
+		resolvedCBID := ""
+		if resolvedCB != nil {
+			resolvedCBID = resolvedCB.Id
+		}
+
 		bpInput, ovInput := s.resolveBlueprintAndOverridePostgres(ctx, sysReadSess, tenantID, req.Msg.WorkItemId)
 		changeFreeze := s.isChangeFreezeActivePostgres(ctx, sysReadSess, tenantID, now)
 		hourlyUsed, uErr := s.State.PGStore.GetSlidingHourBlastUnitsUsed(ctx, sysReadSess, tenantID, now.Add(-1*time.Hour))
@@ -1916,10 +2103,11 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		}
 
 		auditPayload := map[string]any{
-			"outcome":        dec.Outcome,
-			"effective_tier": dec.EffectiveTier,
-			"payload_jcs":    payloadJCSHash,
-			"deny_reasons":   dec.DenyReasons,
+			"outcome":              dec.Outcome,
+			"effective_tier":       dec.EffectiveTier,
+			"payload_jcs":          payloadJCSHash,
+			"connector_binding_id": resolvedCBID,
+			"deny_reasons":         dec.DenyReasons,
 		}
 
 		switch dec.Outcome {
@@ -1939,6 +2127,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 				JTI:                 jti,
 				TenantID:            tenantID,
 				AgentExecutionID:    req.Msg.AgentExecutionId,
+				ConnectorBindingID:  resolvedCBID,
 				MCPToolName:         req.Msg.McpToolName,
 				ApprovedInputSHA256: payloadJCSHash,
 				ExpiresAtUnix:       now.Add(10 * time.Minute).Unix(),
@@ -1960,22 +2149,24 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			brBytes, _ := json.Marshal(protoImpacted)
 			opaBytes, _ := json.Marshal(dec)
 			apr := &v1.ApprovalRequestSummary{
-				Id:                      aprID,
-				TenantId:                tenantID,
-				SubjectKind:             "AGENT_MCP_ACTION",
-				WorkItemId:              req.Msg.WorkItemId,
-				AgentExecutionId:        req.Msg.AgentExecutionId,
-				RequesterPseudonymId:    caller.SubjectID,
-				McpToolName:             req.Msg.McpToolName,
-				CurrentPayloadJson:      string(canonicalInput),
-				CurrentPayloadJcsSha256: payloadJCSHash,
-				TargetResourceUris:      targetURIs,
-				BlastRadiusReportJson:   string(brBytes),
-				OpaDecisionTraceJson:    string(opaBytes),
-				Quorum:                  proto.Clone(resp.RequiredQuorum).(*v1.RequiredApprovalQuorum),
-				Status:                  "PENDING",
-				ExpiresAt:               timestamppb.New(now.Add(45 * time.Minute)),
-				CreatedAt:               timestamppb.New(now),
+				Id:                                 aprID,
+				TenantId:                           tenantID,
+				SubjectKind:                        "AGENT_MCP_ACTION",
+				WorkItemId:                         req.Msg.WorkItemId,
+				AgentExecutionId:                   req.Msg.AgentExecutionId,
+				RequesterPseudonymId:               caller.SubjectID,
+				McpToolName:                        req.Msg.McpToolName,
+				ConnectorBindingId:                 resolvedCBID,
+				ExpectedTargetPreconditionRevision: precondRev,
+				CurrentPayloadJson:                 string(canonicalInput),
+				CurrentPayloadJcsSha256:            payloadJCSHash,
+				TargetResourceUris:                 targetURIs,
+				BlastRadiusReportJson:              string(brBytes),
+				OpaDecisionTraceJson:               string(opaBytes),
+				Quorum:                             proto.Clone(resp.RequiredQuorum).(*v1.RequiredApprovalQuorum),
+				Status:                             "PENDING",
+				ExpiresAt:                          timestamppb.New(now.Add(45 * time.Minute)),
+				CreatedAt:                          timestamppb.New(now),
 			}
 			auditIn := s.State.BuildAuditInput(tenantID, caller, "agent.action_evaluated", "openmsp://mcp/"+req.Msg.McpToolName, auditPayload)
 			if cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, sess, apr, "", req.Msg.IdempotencyKey, true, &auditIn); cErr != nil {
@@ -2026,6 +2217,17 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 	if agentExec.Status == "CANCELLED_BY_OPERATOR" || agentExec.Status == "REJECTED_BY_QUORUM" {
 		s.State.mu.Unlock()
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("agent execution is %s", agentExec.Status))
+	}
+	var resolvedCBID string
+	if explicitCBID != "" {
+		cb, hasCB := s.State.connectors[explicitCBID]
+		if !hasCB || cb == nil || cb.TenantId != tenantID || !cb.Enabled {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("connector_binding_id not found or disabled for tenant"))
+		}
+		resolvedCBID = cb.Id
+	} else if cb := s.findConnectorForToolLocked(tenantID, req.Msg.McpToolName); cb != nil {
+		resolvedCBID = cb.Id
 	}
 
 	tenant := proto.Clone(s.State.tenants[tenantID]).(*v1.Tenant)
@@ -2079,6 +2281,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			JTI:                 jti,
 			TenantID:            tenantID,
 			AgentExecutionID:    req.Msg.AgentExecutionId,
+			ConnectorBindingID:  resolvedCBID,
 			MCPToolName:         req.Msg.McpToolName,
 			ApprovedInputSHA256: payloadJCSHash,
 			ExpiresAtUnix:       now.Add(10 * time.Minute).Unix(),
@@ -2095,22 +2298,24 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		brBytes, _ := json.Marshal(protoImpacted)
 		opaBytes, _ := json.Marshal(dec)
 		apr := &v1.ApprovalRequestSummary{
-			Id:                      aprID,
-			TenantId:                tenantID,
-			SubjectKind:             "AGENT_MCP_ACTION",
-			WorkItemId:              req.Msg.WorkItemId,
-			AgentExecutionId:        req.Msg.AgentExecutionId,
-			RequesterPseudonymId:    caller.SubjectID,
-			McpToolName:             req.Msg.McpToolName,
-			CurrentPayloadJson:      string(canonicalInput),
-			CurrentPayloadJcsSha256: payloadJCSHash,
-			TargetResourceUris:      targetURIs,
-			BlastRadiusReportJson:   string(brBytes),
-			OpaDecisionTraceJson:    string(opaBytes),
-			Quorum:                  proto.Clone(resp.RequiredQuorum).(*v1.RequiredApprovalQuorum),
-			Status:                  "PENDING",
-			ExpiresAt:               timestamppb.New(now.Add(45 * time.Minute)),
-			CreatedAt:               timestamppb.New(now),
+			Id:                                 aprID,
+			TenantId:                           tenantID,
+			SubjectKind:                        "AGENT_MCP_ACTION",
+			WorkItemId:                         req.Msg.WorkItemId,
+			AgentExecutionId:                   req.Msg.AgentExecutionId,
+			RequesterPseudonymId:               caller.SubjectID,
+			McpToolName:                        req.Msg.McpToolName,
+			ConnectorBindingId:                 resolvedCBID,
+			ExpectedTargetPreconditionRevision: precondRev,
+			CurrentPayloadJson:                 string(canonicalInput),
+			CurrentPayloadJcsSha256:            payloadJCSHash,
+			TargetResourceUris:                 targetURIs,
+			BlastRadiusReportJson:              string(brBytes),
+			OpaDecisionTraceJson:               string(opaBytes),
+			Quorum:                             proto.Clone(resp.RequiredQuorum).(*v1.RequiredApprovalQuorum),
+			Status:                             "PENDING",
+			ExpiresAt:                          timestamppb.New(now.Add(45 * time.Minute)),
+			CreatedAt:                          timestamppb.New(now),
 		}
 		s.State.approvals[aprID] = apr
 		if ex, ok := s.State.agentExecs[req.Msg.AgentExecutionId]; ok {
@@ -2125,10 +2330,11 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 	}
 
 	resp.AuditSeal = s.State.appendAuditLocked(tenantID, caller, "agent.action_evaluated", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
-		"outcome":        dec.Outcome,
-		"effective_tier": dec.EffectiveTier,
-		"payload_jcs":    payloadJCSHash,
-		"deny_reasons":   dec.DenyReasons,
+		"outcome":              dec.Outcome,
+		"effective_tier":       dec.EffectiveTier,
+		"payload_jcs":          payloadJCSHash,
+		"connector_binding_id": resolvedCBID,
+		"deny_reasons":         dec.DenyReasons,
 	})
 	if req.Msg.IdempotencyKey != "" {
 		s.State.evalByIdemKey[tenantID+"|"+req.Msg.IdempotencyKey] = proto.Clone(resp).(*v1.EvaluateAgentActionResponse)
@@ -2401,13 +2607,28 @@ func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connec
 	return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: proto.Clone(apr).(*v1.ApprovalRequestSummary)}), nil
 }
 
+func toolMatchesConnectorType(connectorType, toolName string) bool {
+	prefix := strings.ToLower(strings.TrimSpace(strings.Split(toolName, ".")[0]))
+	ct := strings.ToLower(strings.TrimSpace(connectorType))
+	if prefix == "" || ct == "" {
+		return false
+	}
+	switch prefix {
+	case "k8s":
+		return ct == "cloud.kubernetes" || strings.Contains(ct, "kubernetes") || strings.Contains(ct, "k8s")
+	case "catalog":
+		return strings.HasPrefix(ct, "gitops.")
+	default:
+		return strings.Contains(ct, prefix)
+	}
+}
+
 func (s *ControlPlaneServer) findConnectorForToolLocked(tenantID, toolName string) *v1.ConnectorBinding {
-	prefix := strings.Split(toolName, ".")[0]
 	for _, cb := range s.State.connectors {
 		if cb.TenantId != tenantID || !cb.Enabled {
 			continue
 		}
-		if strings.Contains(cb.ConnectorType, prefix) {
+		if toolMatchesConnectorType(cb.ConnectorType, toolName) {
 			return cb
 		}
 	}
@@ -2415,13 +2636,12 @@ func (s *ControlPlaneServer) findConnectorForToolLocked(tenantID, toolName strin
 }
 
 func (s *ControlPlaneServer) findConnectorForToolPostgres(ctx context.Context, sess postgres.SessionContext, tenantID, toolName string) *v1.ConnectorBinding {
-	prefix := strings.Split(toolName, ".")[0]
 	cbs, err := s.State.PGStore.ListConnectorBindings(ctx, sess, tenantID)
 	if err != nil {
 		return nil
 	}
 	for _, cb := range cbs {
-		if cb.Enabled && strings.Contains(cb.ConnectorType, prefix) {
+		if cb.Enabled && toolMatchesConnectorType(cb.ConnectorType, toolName) {
 			return cb
 		}
 	}
@@ -2671,6 +2891,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 		opaBytes, _ := json.Marshal(dec)
 		apr.CurrentPayloadJson = string(canonicalNew)
 		apr.CurrentPayloadJcsSha256 = newJCS
+		apr.ExpectedTargetPreconditionRevision = extractToolPreconditionRevision(string(canonicalNew), "")
 		apr.TargetResourceUris = newTargets
 		apr.BlastRadiusReportJson = string(brBytes)
 		apr.OpaDecisionTraceJson = string(opaBytes)
@@ -2767,7 +2988,17 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 					ExpiresAt:         nowTime.Add(time.Duration(dur) * time.Second),
 				}
 			} else {
-				cb := s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName)
+				var cb *v1.ConnectorBinding
+				if pinnedID := strings.TrimSpace(apr.ConnectorBindingId); pinnedID != "" {
+					pinnedCB, hasPinned := s.State.connectors[pinnedID]
+					if !hasPinned || pinnedCB == nil || pinnedCB.TenantId != apr.TenantId || !pinnedCB.Enabled {
+						s.State.mu.Unlock()
+						return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("pinned connector_binding_id is missing or disabled"))
+					}
+					cb = pinnedCB
+				} else {
+					cb = s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName)
+				}
 				cbID := ""
 				if cb != nil {
 					cbID = cb.Id
@@ -2797,18 +3028,23 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 					execIDCopy := apr.AgentExecutionId
 					cbIDCopy := cb.Id
 					secretRefCopy := cb.SecretRefUri
+					cfgEndpointCopy, cfgAuthModeCopy := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
+					precondCopy := extractToolPreconditionRevision(apr.CurrentPayloadJson, apr.ExpectedTargetPreconditionRevision)
 					toolCopy := apr.McpToolName
 					payloadCopy := apr.CurrentPayloadJson
 					aprIDCopy := apr.Id
 					pendingEdgeCall = func() error {
 						return s.edgeDispatcher().EnqueueEdgeTaskContext(ctx, tenantIDCopy, edgeZoneCopy, execIDCopy, edgeRawID, &v1.EdgeTaskEnvelope{
-							IdempotencyKey:        "quorum-" + aprIDCopy,
-							ConnectorBindingId:    cbIDCopy,
-							McpToolName:           toolCopy,
-							ToolInputJson:         payloadCopy,
-							ActionCapabilityToken: tok,
-							SecretRefUri:          secretRefCopy,
-							ExpireExecutionAt:     timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
+							IdempotencyKey:                     "quorum-" + aprIDCopy,
+							ConnectorBindingId:                 cbIDCopy,
+							McpToolName:                        toolCopy,
+							ToolInputJson:                      payloadCopy,
+							ActionCapabilityToken:              tok,
+							SecretRefUri:                       secretRefCopy,
+							ConfiguredEndpointUrl:              cfgEndpointCopy,
+							AuthMode:                           cfgAuthModeCopy,
+							ExpectedTargetPreconditionRevision: precondCopy,
+							ExpireExecutionAt:                  timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
 						})
 					}
 				} else {
@@ -3043,7 +3279,15 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 
 	var cb *v1.ConnectorBinding
 	if apr.SubjectKind != "JIT_BREAK_GLASS" {
-		cb = s.findConnectorForToolPostgres(ctx, sysSess, tenantID, apr.McpToolName)
+		if pinnedID := strings.TrimSpace(apr.ConnectorBindingId); pinnedID != "" {
+			pinnedCB, cbErr := s.State.PGStore.GetConnectorBinding(ctx, sysSess, tenantID, pinnedID)
+			if cbErr != nil || pinnedCB == nil || pinnedCB.TenantId != tenantID || !pinnedCB.Enabled {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("pinned connector_binding_id is missing or disabled"))
+			}
+			cb = pinnedCB
+		} else {
+			cb = s.findConnectorForToolPostgres(ctx, sysSess, tenantID, apr.McpToolName)
+		}
 	}
 	wfID, _ := s.resolveExecutionWorkflowID(ctx, tenantID, apr.AgentExecutionId, apr.WorkItemId)
 
@@ -3120,16 +3364,21 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 					if sErr != nil {
 						return sErr
 					}
+					cfgEndpoint, cfgAuthMode := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
+					precondRev := extractToolPreconditionRevision(resolvedApr.CurrentPayloadJson, resolvedApr.ExpectedTargetPreconditionRevision)
 					mutClass := ClassifyRegisteredMCPTool(resolvedApr.McpToolName)
 					effEdgeID, eErr := postgres.EnqueueEdgeTaskTx(ctx, tx, tenantID, cb.EdgeZone, resolvedApr.AgentExecutionId, candEdgeID, mutClass, "quorum-"+resolvedApr.Id, &v1.EdgeTaskEnvelope{
-						IdempotencyKey:        "quorum-" + resolvedApr.Id,
-						AeadSealedTaskToken:   sealedEdgeTok,
-						ConnectorBindingId:    cb.Id,
-						McpToolName:           resolvedApr.McpToolName,
-						ToolInputJson:         resolvedApr.CurrentPayloadJson,
-						ActionCapabilityToken: tok,
-						SecretRefUri:          cb.SecretRefUri,
-						ExpireExecutionAt:     timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
+						IdempotencyKey:                     "quorum-" + resolvedApr.Id,
+						AeadSealedTaskToken:                sealedEdgeTok,
+						ConnectorBindingId:                 cb.Id,
+						McpToolName:                        resolvedApr.McpToolName,
+						ToolInputJson:                      resolvedApr.CurrentPayloadJson,
+						ActionCapabilityToken:              tok,
+						SecretRefUri:                       cb.SecretRefUri,
+						ConfiguredEndpointUrl:              cfgEndpoint,
+						AuthMode:                           cfgAuthMode,
+						ExpectedTargetPreconditionRevision: precondRev,
+						ExpireExecutionAt:                  timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
 					})
 					if eErr != nil {
 						return eErr
@@ -3799,6 +4048,37 @@ func defaultConnectorMaxSourcePriority(connectorType string) int32 {
 	}
 }
 
+var singleSegmentEdgeSecretPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+func validateScopedEdgeSecretURI(tenantID, secretURI, scheme string) error {
+	prefix := scheme + "://"
+	rest := strings.TrimPrefix(secretURI, prefix)
+	if rest == "" || strings.Contains(rest, "//") {
+		return fmt.Errorf("malformed %s secret_ref_uri", prefix)
+	}
+	segments := strings.Split(rest, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || !singleSegmentEdgeSecretPattern.MatchString(seg) {
+			return fmt.Errorf("invalid path segment in %s secret_ref_uri", prefix)
+		}
+	}
+	hasNsPrefix := scheme == "edge-openbao" && (segments[0] == "kv" || segments[0] == "tenants")
+	minSegs := 2
+	tenantIdx := 0
+	if hasNsPrefix {
+		minSegs = 3
+		tenantIdx = 1
+	}
+	if len(segments) < minSegs {
+		return fmt.Errorf("%s secret_ref_uri must include tenant scope and secret key", prefix)
+	}
+	shortSlug := strings.TrimPrefix(tenantID, "tenant-")
+	if segments[tenantIdx] != tenantID && segments[tenantIdx] != shortSlug {
+		return fmt.Errorf("cross-tenant secret_ref_uri denied: segment %q does not match tenant %q", segments[tenantIdx], tenantID)
+	}
+	return nil
+}
+
 func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) error {
 	plane := strings.TrimSpace(cb.ExecutionPlane)
 	if plane != "CONTROL_PLANE" && plane != "EDGE_MTLS" {
@@ -3807,8 +4087,64 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 	if plane == "EDGE_MTLS" && strings.TrimSpace(cb.EdgeZone) == "" {
 		return errors.New("edge_zone is mandatory for EDGE_MTLS connector bindings")
 	}
+
+	var parsedCfg map[string]any
+	if cfgRaw := strings.TrimSpace(cb.ConfigPayloadJson); cfgRaw != "" {
+		dec := json.NewDecoder(strings.NewReader(cfgRaw))
+		if err := dec.Decode(&parsedCfg); err != nil || parsedCfg == nil {
+			return fmt.Errorf("config_payload_json must be a valid JSON object: %v", err)
+		}
+		var trailing any
+		if dec.Decode(&trailing) == nil {
+			return errors.New("config_payload_json must contain a single JSON object without trailing tokens")
+		}
+		if _, hasTokFile := parsedCfg["service_account_token_file"]; hasTokFile {
+			return errors.New("service_account_token_file is forbidden in ConnectorBinding config_payload_json")
+		}
+		if _, hasCaFile := parsedCfg["service_account_ca_file"]; hasCaFile {
+			return errors.New("service_account_ca_file is forbidden in ConnectorBinding config_payload_json")
+		}
+		for _, urlKey := range []string{"api_server_url", "endpoint_url", "server", "url", "otlp_endpoint"} {
+			if rawVal, exists := parsedCfg[urlKey]; exists && rawVal != nil {
+				strVal, isStr := rawVal.(string)
+				if !isStr {
+					return fmt.Errorf("config_payload_json.%s must be a string", urlKey)
+				}
+				trimmedURL := strings.TrimSpace(strVal)
+				if trimmedURL != "" {
+					u, uErr := url.Parse(trimmedURL)
+					if uErr != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+						return fmt.Errorf("config_payload_json.%s must be a valid http(s) URL", urlKey)
+					}
+					if u.RawQuery != "" || u.Fragment != "" || strings.Contains(trimmedURL, "?") || strings.Contains(trimmedURL, "#") || u.User != nil {
+						return fmt.Errorf("config_payload_json.%s must not contain query parameters, URL fragments, or userinfo", urlKey)
+					}
+				}
+			}
+		}
+	}
+
+	authMode := ""
+	apiServerURL := ""
+	if parsedCfg != nil {
+		if m, ok := parsedCfg["auth_mode"].(string); ok {
+			authMode = strings.TrimSpace(m)
+		}
+		if u, ok := parsedCfg["api_server_url"].(string); ok {
+			apiServerURL = strings.TrimSpace(u)
+		}
+	}
+	isK8sConnector := strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes"
+	if authMode != "" && authMode != "in_cluster_service_account" && authMode != "kubeconfig_bearer_secret" {
+		return fmt.Errorf("unsupported auth_mode %q", authMode)
+	}
+	if isK8sConnector && plane == "CONTROL_PLANE" && authMode == "in_cluster_service_account" {
+		return errors.New("in_cluster_service_account auth_mode is restricted strictly to EDGE_MTLS connector bindings")
+	}
+
 	openbaoPrefix := "openbao://tenants/" + tenantID + "/"
-	if sec := strings.TrimSpace(cb.SecretRefUri); sec != "" {
+	sec := strings.TrimSpace(cb.SecretRefUri)
+	if sec != "" {
 		if strings.Contains(sec, "..") || strings.Contains(sec, "\\") || strings.Contains(sec, "%") {
 			return errors.New("secret_ref_uri contains forbidden path traversal or escape characters")
 		}
@@ -3817,20 +4153,46 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 				return fmt.Errorf("CONTROL_PLANE secret_ref_uri must begin with %q", openbaoPrefix)
 			}
 		} else {
-			if !strings.HasPrefix(sec, "edge-secret://") && !strings.HasPrefix(sec, openbaoPrefix) {
-				return fmt.Errorf("EDGE_MTLS secret_ref_uri must begin with \"edge-secret://\" or %q", openbaoPrefix)
+			switch {
+			case strings.HasPrefix(sec, "edge-secret://"):
+				rest := strings.TrimPrefix(sec, "edge-secret://")
+				if !singleSegmentEdgeSecretPattern.MatchString(rest) {
+					return errors.New("edge-secret:// URI must be a single-segment local secret name")
+				}
+			case strings.HasPrefix(sec, "k8s-secret://"):
+				if err := validateScopedEdgeSecretURI(tenantID, sec, "k8s-secret"); err != nil {
+					return err
+				}
+			case strings.HasPrefix(sec, "edge-openbao://"):
+				if err := validateScopedEdgeSecretURI(tenantID, sec, "edge-openbao"); err != nil {
+					return err
+				}
+			case strings.HasPrefix(sec, openbaoPrefix) && len(sec) > len(openbaoPrefix):
+				// Valid tenant-scoped OpenBao KV v2 path
+			default:
+				return fmt.Errorf("EDGE_MTLS secret_ref_uri must begin with \"edge-secret://\", \"k8s-secret://\", \"edge-openbao://\", or %q", openbaoPrefix)
 			}
 		}
+	} else if isK8sConnector {
+		if plane == "CONTROL_PLANE" {
+			return fmt.Errorf("CONTROL_PLANE cloud.kubernetes bindings require a secret_ref_uri under %q", openbaoPrefix)
+		}
+		if authMode != "in_cluster_service_account" {
+			return errors.New("EDGE_MTLS cloud.kubernetes bindings without secret_ref_uri must explicitly set auth_mode = \"in_cluster_service_account\"")
+		}
+		if apiServerURL != "" {
+			return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
+		}
+	} else if isK8sConnector && authMode == "in_cluster_service_account" && apiServerURL != "" {
+		return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
 	}
+	if isK8sConnector && authMode == "in_cluster_service_account" && apiServerURL != "" {
+		return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
+	}
+
 	if hmacRef := strings.TrimSpace(cb.InboundHmacRef); hmacRef != "" {
 		if strings.Contains(hmacRef, "..") || strings.Contains(hmacRef, "\\") || strings.Contains(hmacRef, "%") || !strings.HasPrefix(hmacRef, openbaoPrefix) || len(hmacRef) <= len(openbaoPrefix) {
 			return fmt.Errorf("inbound_hmac_ref must begin with %q without path traversal", openbaoPrefix)
-		}
-	}
-	if cfgRaw := strings.TrimSpace(cb.ConfigPayloadJson); cfgRaw != "" {
-		var parsed map[string]any
-		if err := json.Unmarshal([]byte(cfgRaw), &parsed); err != nil {
-			return fmt.Errorf("config_payload_json must be a valid JSON object: %w", err)
 		}
 	}
 	return nil

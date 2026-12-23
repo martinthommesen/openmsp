@@ -16,7 +16,7 @@ metadata:
     app.kubernetes.io/part-of: openmsp
 spec:
   backoffLimit: 12
-  activeDeadlineSeconds: 300
+  activeDeadlineSeconds: 420
   ttlSecondsAfterFinished: 600
   template:
     metadata:
@@ -140,6 +140,32 @@ spec:
             {{- if .Values.bootstrapJob.initialProvider.adminSubjectId }}
             - name: OPENMSP_INITIAL_ADMIN_SUBJECT_ID
               value: {{ .Values.bootstrapJob.initialProvider.adminSubjectId | quote }}
+            {{- end }}
+            {{- $inClusterZitadelStage2b := and (eq .Values.global.iam.mode "bundled-zitadel") .Values.zitadel.deployInCluster (ne .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey "") -}}
+            {{- $zitadelAdminUrl := coalesce .Values.bootstrapJob.zitadelBootstrap.adminUrl (ternary (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) "" $inClusterZitadelStage2b) -}}
+            {{- $zitadelHostHeader := coalesce .Values.bootstrapJob.zitadelBootstrap.hostHeader (ternary (ternary (printf "auth.%s" .Values.global.domain) .Values.global.domain $isProd) "" $inClusterZitadelStage2b) -}}
+            {{- if $zitadelAdminUrl }}
+            - name: OPENMSP_ZITADEL_ADMIN_URL
+              value: {{ $zitadelAdminUrl | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey }}
+            - name: OPENMSP_ZITADEL_ADMIN_PAT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey | quote }}
+            {{- end }}
+            {{- if $zitadelHostHeader }}
+            - name: OPENMSP_ZITADEL_HOST_HEADER
+              value: {{ $zitadelHostHeader | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.zitadelBootstrap.redirectUris }}
+            - name: OPENMSP_ZITADEL_REDIRECT_URIS
+              value: {{ .Values.bootstrapJob.zitadelBootstrap.redirectUris | quote }}
+            {{- end }}
+            {{- if .Values.bootstrapJob.zitadelBootstrap.postLogoutUris }}
+            - name: OPENMSP_ZITADEL_POST_LOGOUT_URIS
+              value: {{ .Values.bootstrapJob.zitadelBootstrap.postLogoutUris | quote }}
             {{- end }}
             {{- if $isProd }}
             - name: OPENMSP_INTERNAL_TLS_CA_FILE

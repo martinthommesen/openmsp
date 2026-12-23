@@ -551,6 +551,7 @@ const executeEdgeTopologyDiscoveryTask = (params: {
 
       const validatedCfg = yield* Schema.decodeUnknown(connector.configSchema)(
         rawConfig,
+        { onExcessProperty: "error" },
       ).pipe(
         Effect.mapError(
           (err) =>
@@ -569,12 +570,26 @@ const executeEdgeTopologyDiscoveryTask = (params: {
           })
         : Layer.empty
 
+      const rawCfgMap = (rawConfig ?? {}) as Record<string, unknown>
       const configuredEndpoint =
-        typeof (rawConfig as Record<string, unknown>)?.["server"] === "string"
-          ? ((rawConfig as Record<string, unknown>)["server"] as string)
-          : typeof (rawConfig as Record<string, unknown>)?.["url"] === "string"
-            ? ((rawConfig as Record<string, unknown>)["url"] as string)
-            : undefined
+        params.task.configuredEndpointUrl && params.task.configuredEndpointUrl.trim() !== ""
+          ? params.task.configuredEndpointUrl.trim()
+          : typeof rawCfgMap["api_server_url"] === "string" && rawCfgMap["api_server_url"].trim() !== ""
+            ? rawCfgMap["api_server_url"].trim()
+            : typeof rawCfgMap["endpoint_url"] === "string" && rawCfgMap["endpoint_url"].trim() !== ""
+              ? rawCfgMap["endpoint_url"].trim()
+              : typeof rawCfgMap["server"] === "string" && rawCfgMap["server"].trim() !== ""
+                ? rawCfgMap["server"].trim()
+                : typeof rawCfgMap["url"] === "string" && rawCfgMap["url"].trim() !== ""
+                  ? rawCfgMap["url"].trim()
+                  : undefined
+
+      const rawAuthMode = params.task.authMode?.trim() || (typeof rawCfgMap["auth_mode"] === "string" ? rawCfgMap["auth_mode"].trim() : "")
+      const resolvedAuthMode =
+        rawAuthMode === "in_cluster_service_account" ||
+        rawAuthMode === "kubeconfig_bearer_secret"
+          ? rawAuthMode
+          : undefined
 
       const assertions = yield* connector
         .discoverTopology(
@@ -584,6 +599,7 @@ const executeEdgeTopologyDiscoveryTask = (params: {
             executionPlane: "EDGE_MTLS",
             secretRefUri: params.task.secretRefUri,
             ...(configuredEndpoint ? { configuredEndpointUrl: configuredEndpoint } : {}),
+            ...(resolvedAuthMode ? { authMode: resolvedAuthMode } : {}),
           },
           validatedCfg,
         )
@@ -716,11 +732,26 @@ export const executePolledEdgeTask = (
         }
       }
 
-      const transportLayer = options.allowLoopbackForLocalTest
-        ? Layer.succeed(ConnectorHttpTransportConfig, {
-            allowLoopbackForLocalTest: true,
-          })
-        : Layer.empty
+      const ambientTransportOpt = yield* Effect.serviceOption(ConnectorHttpTransportConfig)
+      const transportLayer =
+        ambientTransportOpt._tag === "Some"
+          ? Layer.succeed(ConnectorHttpTransportConfig, {
+              ...ambientTransportOpt.value,
+              ...(options.allowLoopbackForLocalTest !== undefined
+                ? { allowLoopbackForLocalTest: options.allowLoopbackForLocalTest }
+                : {}),
+            })
+          : options.allowLoopbackForLocalTest
+            ? Layer.succeed(ConnectorHttpTransportConfig, {
+                allowLoopbackForLocalTest: true,
+              })
+            : Layer.empty
+
+      const taskAuthMode =
+        task.authMode === "in_cluster_service_account" ||
+        task.authMode === "kubeconfig_bearer_secret"
+          ? task.authMode
+          : undefined
 
       let cancelledByControlPlane = false
 
@@ -742,6 +773,10 @@ export const executePolledEdgeTask = (
               connectorBindingId: task.connectorBindingId,
               executionPlane: "EDGE_MTLS",
               secretRefUri: task.secretRefUri,
+              ...(task.configuredEndpointUrl && task.configuredEndpointUrl.trim() !== ""
+                ? { configuredEndpointUrl: task.configuredEndpointUrl.trim() }
+                : {}),
+              ...(taskAuthMode ? { authMode: taskAuthMode } : {}),
               ...(task.idempotencyKey ? { idempotencyKey: task.idempotencyKey } : {}),
               ...(task.actionCapabilityToken
                 ? { actionCapabilityToken: Redacted.make(task.actionCapabilityToken) }

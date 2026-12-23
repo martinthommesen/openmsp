@@ -1,4 +1,4 @@
-import { DEMO_IDS, VisibilityTier } from "@openmsp/rpc-contracts"
+import { VisibilityTier } from "@openmsp/rpc-contracts"
 import {
   Button,
   InlineAlert,
@@ -158,11 +158,7 @@ const visibilityText = (v: VisibilityTier) => {
 
 export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId } = useShellContext()
-  const effectiveTenantId =
-    selectedTenantId !== "ALL"
-      ? selectedTenantId
-      : (persona.boundTenantId ?? DEMO_IDS.tenantFjordBank)
+  const { persona, effectiveTenantId } = useShellContext()
 
   const searchInputId = useId()
   const titleInputId = useId()
@@ -193,6 +189,7 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
       effectiveTenantId,
       queryText,
     ],
+    enabled: Boolean(effectiveTenantId),
     queryFn: () =>
       runWithResilientRpc(
         "CatalogService.SearchKnowledgeEntries",

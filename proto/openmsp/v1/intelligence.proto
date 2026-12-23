@@ -113,6 +113,8 @@ message EvaluateAgentActionRequest {
   string mcp_tool_name = 5;
   string proposed_tool_input_json = 6;
   double model_reported_confidence = 7;
+  string connector_binding_id = 8;
+  string expected_target_precondition_revision = 9;
 }
 
 message RequiredApprovalQuorum {
@@ -184,6 +186,8 @@ message ApprovalRequestSummary {
   google.protobuf.Timestamp created_at = 17;
   google.protobuf.Timestamp resolved_at = 18;
   string last_modifier_pseudonym_id = 19;
+  string connector_binding_id = 20;
+  string expected_target_precondition_revision = 21;
 }
 
 message ListApprovalRequestsRequest {

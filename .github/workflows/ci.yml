@@ -15,19 +15,23 @@ concurrency:
 
 jobs:
   contracts-typescript-and-helm:
-    name: Protobuf, Effect-TS + StyleX & Helm Guardrails
+    name: Protobuf, Effect-TS + StyleX & Helm 1.0.0 Guardrails
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce 100% StyleX zero-.css source guardrail
+      - name: Enforce 100% StyleX zero-.css & zero-UI-slop guardrails
         run: |
           CSS_FILES="$(find packages apps -name '*.css' -not -path '*/dist/*' -not -path '*/node_modules/*')"
           if [ -n "$CSS_FILES" ]; then
             echo "Forbidden .css source files detected (100% StyleX mandate violated):"
             echo "$CSS_FILES"
+            exit 1
+          fi
+          if grep -rnE '—|→' --include='*.tsx' apps/web/src packages/ui/src; then
+            echo "Forbidden em-dash or arrow slop detected in JSX UI surfaces"
             exit 1
           fi
 
@@ -46,7 +50,7 @@ jobs:
       - name: Lint Protobuf contracts with Buf
         run: pnpm proto:lint
 
-      - name: Build, typecheck, and test Effect-TS SDKs, Worker & StyleX/TanStack Web
+      - name: Build, typecheck, and test Effect-TS SDKs, Workers & 9-Route StyleX/TanStack Web
         run: |
           pnpm build
           pnpm typecheck
@@ -55,10 +59,11 @@ jobs:
       - name: Setup Helm
         uses: azure/setup-helm@v4
 
-      - name: Validate Helm templates (k3d-dev & fail-closed production-ha)
+      - name: Validate Helm 1.0.0 templates (--strict, k3d-dev & fail-closed production-ha)
         run: |
-          helm lint deploy/helm/openmsp
+          helm lint --strict deploy/helm/openmsp
           helm template openmsp deploy/helm/openmsp --set global.profile=k3d-dev >/dev/null
+          helm template openmsp deploy/helm/openmsp --set global.profile=k3d-dev --set global.odaCanvas.emitComponentCRD=true >/dev/null
           if helm template openmsp deploy/helm/openmsp --set global.profile=production-ha >/dev/null 2>&1; then
             echo "Expected production-ha without secrets.existingSecretName to fail closed!"
             exit 1
@@ -82,11 +87,52 @@ jobs:
             exit 1
           fi
           if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=production-ha \
+            --set secrets.existingSecretName=openmsp-prod-secrets \
+            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
+            --set bootstrapJob.initialProvider.slug=nordic-msp \
+            --set bootstrapJob.initialProvider.name=NordicCloudMSP \
+            --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 \
+            --set objectStore.deploySeaweedFsInCluster=false \
+            --set objectStore.externalS3Endpoint=http://insecure-s3.internal:8333 >/dev/null 2>&1; then
+            echo "Expected production-ha with non-HTTPS objectStore.externalS3Endpoint to fail closed!"
+            exit 1
+          fi
+          if helm template openmsp deploy/helm/openmsp \
             --set global.profile=k3d-dev \
             --set edgeWorker.enabled=true \
             --set secrets.edgeMtlsSecretName=openmsp-cp-edge-server-tls \
             --set edgeWorker.spiffeSecretName=openmsp-cp-edge-server-tls >/dev/null 2>&1; then
             echo "Expected edgeWorker.spiffeSecretName == secrets.edgeMtlsSecretName to fail closed!"
+            exit 1
+          fi
+          diff -u \
+            <(grep -vE '^[[:space:]]*(#|---|$)' deploy/oda-canvas/openmsp-oda-component.yaml) \
+            <(helm template openmsp deploy/helm/openmsp -n openmsp -s templates/oda-component.yaml --set global.odaCanvas.emitComponentCRD=true | grep -vE '^[[:space:]]*(#|---|$)')
+          if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=k3d-dev \
+            --set global.iam.mode=external-oda-canvas >/dev/null 2>&1; then
+            echo "Expected external-oda-canvas without externalIssuerUrl/jwksUrl to fail closed!"
+            exit 1
+          fi
+          if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=k3d-dev \
+            --set edgeWorker.enabled=true \
+            --set edgeWorker.spiffeSecretName=openmsp-edge-client-tls \
+            --set edgeWorker.inClusterKubernetesAccess.enabled=true \
+            --set 'edgeWorker.inClusterKubernetesAccess.targetNamespaces={kube-system}' >/dev/null 2>&1; then
+            echo "Expected protected targetNamespaces={kube-system} to fail closed!"
+            exit 1
+          fi
+          if helm template openmsp deploy/helm/openmsp \
+            --set global.profile=production-ha \
+            --set secrets.existingSecretName=openmsp-prod-secrets \
+            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
+            --set bootstrapJob.initialProvider.slug=nordic-msp \
+            --set bootstrapJob.initialProvider.name=NordicCloudMSP \
+            --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 \
+            --set postgresql.cloudNativePg.enableCoreSuperuserAccess=false >/dev/null 2>&1; then
+            echo "Expected production-ha with bootstrapJob.enabled=true and enableCoreSuperuserAccess=false to fail closed!"
             exit 1
           fi
           helm template openmsp deploy/helm/openmsp \
@@ -105,21 +151,46 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build all 5 OpenMSP production container images
+      - name: Set up Docker Buildx for GitHub Actions layer caching
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build all 5 OpenMSP v1.0.0 production container images
         run: |
-          docker build -f deploy/docker/Dockerfile.bootstrap -t openmsp-bootstrap:ci .
-          docker build -f deploy/docker/Dockerfile.control-plane -t openmsp-control-plane:ci .
-          docker build -f deploy/docker/Dockerfile.worker-ts -t openmsp-worker-ts:ci .
-          docker build -f deploy/docker/Dockerfile.edge-worker -t openmsp-edge-worker:ci .
-          docker build -f deploy/docker/Dockerfile.web -t openmsp-web:ci .
+          for pair in \
+            "bootstrap:deploy/docker/Dockerfile.bootstrap" \
+            "control-plane:deploy/docker/Dockerfile.control-plane" \
+            "worker-ts:deploy/docker/Dockerfile.worker-ts" \
+            "edge-worker:deploy/docker/Dockerfile.edge-worker" \
+            "web:deploy/docker/Dockerfile.web"; do
+            svc="${pair%%:*}"
+            df="${pair#*:}"
+            docker buildx build --load \
+              --cache-from "type=gha,scope=openmsp-${svc}" \
+              --cache-to "type=gha,mode=max,scope=openmsp-${svc}" \
+              -f "${df}" -t "openmsp-${svc}:1.0.0" .
+          done
 
   go-unit-race:
-    name: Go Kernel Unit Suite (-race) & Binaries
+    name: Go Kernel Unit, CTK, SCIM, On-Call & GitOps Suite (-race) & Binaries
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Build @openmsp/blueprint-sdk for Node 22 TypeScript Blueprint CLI tests
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter "@openmsp/blueprint-sdk..." build
 
       - name: Setup Go toolchain from go.mod
         uses: actions/setup-go@v5
@@ -127,20 +198,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build control-plane, CLI, and bootstrap binaries
+      - name: Build static CGO_ENABLED=0 control-plane, CLI, and bootstrap binaries
         run: |
-          go build ./cmd/control-plane
-          go build ./cmd/openmsp
-          go build ./cmd/openmsp-bootstrap
-          go run ./cmd/openmsp-bootstrap bootstrap --dry-run
+          CGO_ENABLED=0 go build ./cmd/control-plane
+          CGO_ENABLED=0 go build ./cmd/openmsp
+          CGO_ENABLED=0 go build ./cmd/openmsp-bootstrap
+          ./openmsp --version
+          ./openmsp-bootstrap bootstrap --dry-run
 
-      - name: Run fast in-memory Go unit & red-team tests (-short -race)
+      - name: Run fast in-memory Go unit, CTK, SCIM, On-Call & red-team tests (-short -race)
         run: go test -short -count=1 -race ./...
 
-  live-five-service-docker-integration:
-    name: Live Multi-Container Docker Red-Team & Milestone 3 Temporal/Edge/RAG E2E (-race)
+  live-multi-container-e2e:
+    name: Live Multi-Container Docker Red-Team & Milestones 2-5 v1.0.0 GA E2E (-race)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -175,7 +247,8 @@ jobs:
             authzed/spicedb:v1.39.1 \
             quay.io/openbao/openbao:2.1.0 \
             neo4j:5.26-community \
-            temporalio/admin-tools:1.26.2; do
+            temporalio/admin-tools:1.26.2 \
+            chrislusf/seaweedfs:3.80; do
             docker pull "$IMG" &
             PIDS+=("$!")
           done
@@ -183,5 +256,16 @@ jobs:
             wait "$PID"
           done
 
-      - name: Execute live multi-container Docker red-team & Milestone 3 E2E suite (-race)
-        run: go test -v -count=1 -race -timeout 10m ./internal/integration/...
+      - name: Execute live multi-container Docker red-team & v1.0.0 GA E2E suite (-race)
+        run: go test -v -count=1 -race -timeout 15m ./internal/integration/...
+
+  k3d-helm-smoke:
+    name: Live k3d + Helm 1.0.0 Cluster Deployment Smoke Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Execute scripts/k3d-smoke.sh live Kubernetes cluster smoke gate
+        run: ./scripts/k3d-smoke.sh

@@ -1,5 +1,5 @@
 # =============================================================================
-# OpenMSP Hardened Master Helm Values (v0.5.0)
+# OpenMSP Hardened Master Helm Values (v1.0.0 Production GA)
 # Deploys a 100% self-contained in-cluster stack in `k3d-dev` and supports
 # external/operator HA endpoints + CloudNativePG split clusters in `production-ha`.
 # =============================================================================
@@ -13,7 +13,7 @@ global:
     externalIssuerUrl: ""
     jwksUrl: ""
     oidcAudience: "openmsp-api"
-    oidcClientId: "openmsp-web"
+    oidcClientId: "" # Empty resolves dynamically from Stage 2b Zitadel auto-bootstrap (`public.providers.oidc_web_client_id`)
   odaCanvas:
     emitComponentCRD: false
     componentName: openmsp-core-operations
@@ -27,7 +27,7 @@ global:
     enableIpv6: false # Opt-in for dual-stack clusters (avoids ::/0 rejection on IPv4-only CNIs)
   telemetry:
     enabled: false
-    otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4317"
+    otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4318"
     samplingRatio: 0.25
 
 secrets:
@@ -58,7 +58,14 @@ bootstrapJob:
   enabled: true
   image:
     name: openmsp-bootstrap
-    tag: "0.5.0"
+    tag: "1.0.0"
+  # Optional Stage 2b Zitadel Management API v1 auto-bootstrap (provisions OpenMSP Project, 7 roles & PKCE S256 web app)
+  zitadelBootstrap:
+    adminUrl: ""
+    adminPatSecretKey: ""
+    hostHeader: ""
+    redirectUris: ""
+    postLogoutUris: ""
   # MANDATORY in `production-ha` when `bootstrapJob.enabled=true`
   initialProvider:
     id: ""
@@ -70,7 +77,7 @@ bootstrapJob:
 controlPlane:
   image:
     name: openmsp-control-plane
-    tag: "0.5.0"
+    tag: "1.0.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -97,7 +104,7 @@ controlPlane:
 workerTs:
   image:
     name: openmsp-worker-ts
-    tag: "0.5.0"
+    tag: "1.0.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -116,6 +123,7 @@ workerTs:
       gitlab: true
       argocd: true
       opentofu: true
+      kubernetes: true
   llm:
     k3dDevProvider: ollama-eu-north
     k3dDevEndpoint: "" # Empty uses policy-enforcing local dev reasoning adapter without broken host.k3d.internal dependency
@@ -137,7 +145,7 @@ edgeWorker:
   enabled: false
   image:
     name: openmsp-edge-worker
-    tag: "0.5.0"
+    tag: "1.0.0"
   replicas: 1
   edgeGatewayUrl: "https://openmsp-edge-gateway:8444"
   tlsServerName: ""
@@ -148,6 +156,11 @@ edgeWorker:
   edgeOpenBaoAddr: ""
   edgeOpenBaoTokenSecretKey: ""
   stdioAllowlistJson: ""
+  # Optional in-cluster Kubernetes live SID discovery & typed remediation RBAC (zero Secret or pods/exec access!)
+  inClusterKubernetesAccess:
+    enabled: false
+    # Explicit workload namespaces granted mutating remediation RoleBindings (never kube-system, kube-public, kube-node-lease, or the OpenMSP release namespace)
+    targetNamespaces: []
   resources:
     requests:
       cpu: 100m
@@ -174,7 +187,7 @@ embeddings:
 web:
   image:
     name: openmsp-web
-    tag: "0.5.0"
+    tag: "1.0.0"
   replicas:
     k3dDev: 1
     productionHa: 2
@@ -200,6 +213,9 @@ postgresql:
     storageSizeCore: 100Gi
     storageSizePlatform: 100Gi
     enableCoreSuperuserAccess: true # Used only by initial DDL bootstrapJob (`CREATE ROLE NOBYPASSRLS`); platform cluster always runs non-superuser!
+    coreAppSecretName: "openmsp-pg-core-app"
+    coreSuperuserSecretName: "openmsp-pg-core-super"
+    platformAppSecretName: "openmsp-pg-platform-app"
     pgBouncerEnabled: true
     maxPreparedStatements: "200"
     backupBucketUri: "" # e.g. "s3://openmsp-cnpg-pitr/" in production-ha
@@ -242,6 +258,7 @@ spicedb:
   externalAddress: ""
 
 zitadel:
+  deployInCluster: true
   image: "ghcr.io/zitadel/zitadel:v2.66.0"
 
 openbao:

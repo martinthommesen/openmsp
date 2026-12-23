@@ -1,32 +1,71 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/cli"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/spf13/cobra"
 )
 
-func resolveBearerToken(ctx context.Context, serverURL, explicitToken, actorID, actorRole, boundTenant string) (string, error) {
+func newCLIHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func validateCLIServerURL(rawURL string, allowInsecureHTTP bool) error {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("invalid --server URL %q (expected https://<host> or http://localhost:<port>)", rawURL)
+	}
+	if u.Scheme == "http" && !isLoopbackHostname(u.Hostname()) {
+		envAllow := strings.EqualFold(strings.TrimSpace(os.Getenv("OPENMSP_CLI_ALLOW_INSECURE_HTTP")), "true")
+		if !allowInsecureHTTP && !envAllow {
+			return fmt.Errorf("refusing to transmit Bearer credentials over plaintext HTTP to non-loopback host %q; use https:// or pass --allow-insecure-http", u.Hostname())
+		}
+	}
+	return nil
+}
+
+func resolveBearerToken(ctx context.Context, hc *http.Client, serverURL, explicitToken, actorID, actorRole, boundTenant string) (string, error) {
 	if tok := strings.TrimSpace(explicitToken); tok != "" {
 		return tok, nil
 	}
 	if envTok := strings.TrimSpace(os.Getenv("OPENMSP_AUTH_TOKEN")); envTok != "" {
 		return envTok, nil
 	}
-	// In k3d-dev mode, exchange persona parameters against `/auth/dev/token` for a real signed EdDSA JWT!
 	body, _ := json.Marshal(map[string]string{
 		"actor_id":  actorID,
 		"role":      actorRole,
@@ -37,7 +76,7 @@ func resolveBearerToken(ctx context.Context, serverURL, explicitToken, actorID, 
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("connect to control-plane %s: %w", serverURL, err)
 	}
@@ -57,22 +96,54 @@ func resolveBearerToken(ctx context.Context, serverURL, explicitToken, actorID, 
 	return parsed.AccessToken, nil
 }
 
+func findRemoteBlueprint(ctx context.Context, c openmspv1connect.CatalogServiceClient, ownerTenantID, key string, major int32) (*v1.Blueprint, error) {
+	if major <= 0 {
+		major = 1
+	}
+	cleanOwner := strings.TrimSpace(ownerTenantID)
+	res, err := c.ListBlueprints(ctx, connect.NewRequest(&v1.ListBlueprintsRequest{
+		TenantId: cleanOwner,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	for _, bp := range res.Msg.Blueprints {
+		if bp != nil && bp.Key == key && bp.MajorVersion == major && strings.TrimSpace(bp.OwnerTenantId) == cleanOwner {
+			return bp, nil
+		}
+	}
+	return nil, nil
+}
+
+func isInteractiveStdin() bool {
+	st, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (st.Mode() & os.ModeCharDevice) != 0
+}
+
 func main() {
 	var (
-		serverURL   string
-		authToken   string
-		actorID     string
-		actorRole   string
-		actorTenant string
+		serverURL         string
+		authToken         string
+		actorID           string
+		actorRole         string
+		actorTenant       string
+		allowInsecureHTTP bool
 	)
 
 	defaultURL := os.Getenv("OPENMSP_SERVER_URL")
 	if defaultURL == "" {
 		defaultURL = "http://localhost:8080"
 	}
+	hc := newCLIHTTPClient()
 
 	clientOpts := func(ctx context.Context) (connect.ClientOption, error) {
-		jwt, err := resolveBearerToken(ctx, serverURL, authToken, actorID, actorRole, actorTenant)
+		if err := validateCLIServerURL(serverURL, allowInsecureHTTP); err != nil {
+			return nil, err
+		}
+		jwt, err := resolveBearerToken(ctx, hc, serverURL, authToken, actorID, actorRole, actorTenant)
 		if err != nil {
 			return nil, err
 		}
@@ -85,25 +156,27 @@ func main() {
 	}
 
 	rootCmd := &cobra.Command{
-		Use:   "openmsp",
-		Short: "OpenMSP Operator, GitOps Blueprint, JIT Lockbox & Audit Verification CLI",
+		Use:     "openmsp",
+		Version: "1.0.0",
+		Short:   "OpenMSP v1.0.0 Operator, GitOps Blueprint-as-Code, JIT Lockbox & WORM Audit CLI",
 	}
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", defaultURL, "OpenMSP Control Plane URL")
 	rootCmd.PersistentFlags().StringVar(&authToken, "token", "", "OIDC Bearer JWT (or set OPENMSP_AUTH_TOKEN; auto-mints signed dev JWT in k3d-dev)")
 	rootCmd.PersistentFlags().StringVar(&actorID, "actor", id.DemoActorAstridID, "Dev persona actor UUID (used only when minting k3d-dev JWT)")
-	rootCmd.PersistentFlags().StringVar(&actorRole, "role", "msp_operator", "Dev persona role (msp_operator | msp_lead | client_approver | compliance_auditor)")
+	rootCmd.PersistentFlags().StringVar(&actorRole, "role", "msp_operator", "Dev persona role (msp_operator | msp_lead | client_admin | client_approver | compliance_auditor)")
 	rootCmd.PersistentFlags().StringVar(&actorTenant, "bound-tenant", "", "Bound tenant ID for client_* dev JWTs")
+	rootCmd.PersistentFlags().BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "Allow plaintext http:// to non-loopback control-plane hosts (dev/cluster-internal only)")
 
-	devCmd := &cobra.Command{Use: "dev", Short: "Local k3d + Tilt developer cluster helpers"}
+	devCmd := &cobra.Command{Use: "dev", Short: "Local k3d + Helm developer cluster helpers"}
 	devUpCmd := &cobra.Command{
 		Use:   "up",
-		Short: "Print canonical k3d + Tilt in-cluster startup sequence",
+		Short: "Print canonical k3d + Helm startup sequence",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			fmt.Println("OpenMSP Canonical Dev Environment:")
-			fmt.Println("  1. k3d cluster create --config deploy/k3d/k3d-cluster.yaml")
-			fmt.Println("  2. tilt up")
-			fmt.Println("  3. Control Plane ConnectRPC & TMF v5: http://localhost:8080")
-			fmt.Println("  4. Operator Console & Client Portal:  http://localhost:5173")
+			fmt.Println("OpenMSP v1.0.0 Canonical Dev Environment:")
+			fmt.Println("  1. ./scripts/k3d-smoke.sh   # Automated ephemeral k3d + Helm 1.0.0 smoke suite")
+			fmt.Println("  2. Control Plane ConnectRPC, SCIM 2.0 & TMF v5: http://localhost:8080")
+			fmt.Println("  3. Internal Prometheus Metrics:                 http://localhost:9090/metrics")
+			fmt.Println("  4. Operator Console & Client Portal:            http://localhost:5173")
 			return nil
 		},
 	}
@@ -118,7 +191,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewPartyServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.ListAuthorizedTenants(cmd.Context(), connect.NewRequest(&v1.ListAuthorizedTenantsRequest{}))
 			if err != nil {
 				return err
@@ -148,7 +221,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewOperationsServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewOperationsServiceClient(hc, serverURL, opt)
 			res, err := c.ListWorkItems(cmd.Context(), connect.NewRequest(&v1.ListWorkItemsRequest{}))
 			if err != nil {
 				return err
@@ -163,58 +236,206 @@ func main() {
 	}
 	triageCmd.AddCommand(triageListCmd)
 
-	var blueprintFile string
-	applyCmd := &cobra.Command{
+	// =========================================================================
+	// GitOps Blueprint-as-Code (`openmsp blueprint compile|lint|diff|apply|export`)
+	// =========================================================================
+	blueprintCmd := &cobra.Command{
+		Use:   "blueprint",
+		Short: "Compile, lint, diff, apply, and export GitOps Blueprints (.ts Effect Schema, .yaml, .json)",
+	}
+
+	var bpCompileFile, bpCompileOut string
+	bpCompileCmd := &cobra.Command{
+		Use:   "compile",
+		Short: "Compile an Effect Schema .ts, .yaml, or .json Blueprint into canonical JSON + JCS SHA-256",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := cli.LoadBlueprintManifest(cmd.Context(), bpCompileFile)
+			if err != nil {
+				return err
+			}
+			if err := cli.LintBlueprintManifest(spec); err != nil {
+				return err
+			}
+			encoded, err := json.MarshalIndent(spec, "", "  ")
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(bpCompileOut) != "" {
+				if err := os.WriteFile(bpCompileOut, append(encoded, '\n'), 0o644); err != nil {
+					return err
+				}
+				fmt.Printf("Compiled %s@v%d.%d -> %s (sha256=%s)\n", spec.Key, spec.MajorVersion, spec.MinorVersion, bpCompileOut, spec.ManifestSHA256)
+				return nil
+			}
+			fmt.Println(string(encoded))
+			return nil
+		},
+	}
+	bpCompileCmd.Flags().StringVarP(&bpCompileFile, "file", "f", "", "Path to Blueprint (.ts, .yaml, .json)")
+	bpCompileCmd.Flags().StringVarP(&bpCompileOut, "output", "o", "", "Optional output JSON path")
+	_ = bpCompileCmd.MarkFlagRequired("file")
+
+	var bpLintFile string
+	bpLintCmd := &cobra.Command{
+		Use:   "lint",
+		Short: "Validate Blueprint JSON Schema Draft 2020-12 and CEL guards/routing/priority offline",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := cli.LoadBlueprintManifest(cmd.Context(), bpLintFile)
+			if err != nil {
+				return err
+			}
+			if err := cli.LintBlueprintManifest(spec); err != nil {
+				return err
+			}
+			fmt.Printf("OK: %s@v%d.%d passed JSON Schema Draft 2020-12 + CEL validation (sha256=%s)\n",
+				spec.Key, spec.MajorVersion, spec.MinorVersion, spec.ManifestSHA256)
+			return nil
+		},
+	}
+	bpLintCmd.Flags().StringVarP(&bpLintFile, "file", "f", "", "Path to Blueprint (.ts, .yaml, .json)")
+	_ = bpLintCmd.MarkFlagRequired("file")
+
+	var bpDiffFile string
+	var bpDiffFailOnDrift bool
+	bpDiffCmd := &cobra.Command{
+		Use:   "diff",
+		Short: "Compute structural drift between a local Blueprint manifest and the live Control Plane",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			spec, err := cli.LoadBlueprintManifest(cmd.Context(), bpDiffFile)
+			if err != nil {
+				return err
+			}
+			if err := cli.LintBlueprintManifest(spec); err != nil {
+				return err
+			}
+			opt, err := clientOpts(cmd.Context())
+			if err != nil {
+				return err
+			}
+			c := openmspv1connect.NewCatalogServiceClient(hc, serverURL, opt)
+			remote, err := findRemoteBlueprint(cmd.Context(), c, spec.OwnerTenantID, spec.Key, spec.MajorVersion)
+			if err != nil {
+				return err
+			}
+			inSync, lines, err := cli.DiffBlueprintManifest(spec, remote)
+			if err != nil {
+				return err
+			}
+			for _, ln := range lines {
+				fmt.Println(ln)
+			}
+			if !inSync && bpDiffFailOnDrift {
+				return fmt.Errorf("drift detected on blueprint %s@v%d", spec.Key, spec.MajorVersion)
+			}
+			return nil
+		},
+	}
+	bpDiffCmd.Flags().StringVarP(&bpDiffFile, "file", "f", "", "Path to Blueprint (.ts, .yaml, .json)")
+	bpDiffCmd.Flags().BoolVar(&bpDiffFailOnDrift, "exit-code", false, "Return non-zero exit code if drift is detected")
+	_ = bpDiffCmd.MarkFlagRequired("file")
+
+	var bpApplyFile, bpApplySourceRef string
+	var bpApplyUnmanaged, bpApplyBreakLock bool
+	runBlueprintApply := func(ctx context.Context, file string, gitopsManaged, breakLock bool, sourceRef string) error {
+		spec, err := cli.LoadBlueprintManifest(ctx, file)
+		if err != nil {
+			return err
+		}
+		if err := cli.LintBlueprintManifest(spec); err != nil {
+			return err
+		}
+		reqMsg, err := cli.ToApplyBlueprintRequest(spec, gitopsManaged, breakLock, sourceRef)
+		if err != nil {
+			return err
+		}
+		opt, err := clientOpts(ctx)
+		if err != nil {
+			return err
+		}
+		c := openmspv1connect.NewCatalogServiceClient(hc, serverURL, opt)
+		res, err := c.ApplyBlueprint(ctx, connect.NewRequest(reqMsg))
+		if err != nil {
+			return err
+		}
+		bp := res.Msg.Blueprint
+		fmt.Printf("Applied blueprint %s@v%d.%d (id=%s, gitops_managed=%v, sha256=%s, audit_entry_hash=%s)\n",
+			bp.Key, bp.MajorVersion, bp.MinorVersion, bp.Id, bp.GitopsManaged, bp.GitopsManifestSha256, res.Msg.GetAuditSeal().GetEntryHash())
+		return nil
+	}
+
+	bpApplyCmd := &cobra.Command{
 		Use:   "apply",
-		Short: "Apply a declarative Blueprint JSON manifest to CatalogService",
+		Short: "Compile, lint, and apply a GitOps-managed Blueprint to CatalogService with Layer-1 drift lock",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runBlueprintApply(cmd.Context(), bpApplyFile, !bpApplyUnmanaged, bpApplyBreakLock, bpApplySourceRef)
+		},
+	}
+	bpApplyCmd.Flags().StringVarP(&bpApplyFile, "file", "f", "", "Path to Blueprint (.ts, .yaml, .json)")
+	bpApplyCmd.Flags().StringVar(&bpApplySourceRef, "source-ref", "", "Git repository/commit source ref recorded on the Blueprint")
+	bpApplyCmd.Flags().BoolVar(&bpApplyUnmanaged, "unmanaged", false, "Apply without enabling the server-side GitOps drift lock")
+	bpApplyCmd.Flags().BoolVar(&bpApplyBreakLock, "break-gitops-lock", false, "Explicitly break an existing GitOps drift lock (records blueprint.gitops_lock_broken audit seal)")
+	_ = bpApplyCmd.MarkFlagRequired("file")
+
+	var bpExportKey, bpExportTenant, bpExportFormat, bpExportOut string
+	var bpExportMajor int32
+	bpExportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "Export a live Control-Plane Blueprint to canonical YAML or JSON",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opt, err := clientOpts(cmd.Context())
 			if err != nil {
 				return err
 			}
-			raw, err := os.ReadFile(blueprintFile)
+			c := openmspv1connect.NewCatalogServiceClient(hc, serverURL, opt)
+			remote, err := findRemoteBlueprint(cmd.Context(), c, bpExportTenant, bpExportKey, bpExportMajor)
 			if err != nil {
 				return err
 			}
-			var payload struct {
-				Key                     string `json:"key"`
-				MajorVersion            int32  `json:"major_version"`
-				MinorVersion            int32  `json:"minor_version"`
-				Title                   string `json:"title"`
-				Description             string `json:"description"`
-				JsonSchema              string `json:"json_schema"`
-				FulfillmentWorkflowName string `json:"fulfillment_workflow_name"`
+			if remote == nil {
+				return fmt.Errorf("blueprint %s@v%d not found", bpExportKey, bpExportMajor)
 			}
-			if err := json.Unmarshal(raw, &payload); err != nil {
-				return fmt.Errorf("parse blueprint manifest: %w", err)
-			}
-			c := openmspv1connect.NewCatalogServiceClient(http.DefaultClient, serverURL, opt)
-			res, err := c.ApplyBlueprint(cmd.Context(), connect.NewRequest(&v1.ApplyBlueprintRequest{
-				Key:                     payload.Key,
-				MajorVersion:            payload.MajorVersion,
-				MinorVersion:            payload.MinorVersion,
-				Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-				Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-				Title:                   payload.Title,
-				Description:             payload.Description,
-				JsonSchema:              payload.JsonSchema,
-				FulfillmentWorkflowName: payload.FulfillmentWorkflowName,
-				MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-			}))
+			raw, err := cli.ExportBlueprintManifest(remote, bpExportFormat)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Applied blueprint %s (id=%s, audit_entry_hash=%s)\n",
-				res.Msg.Blueprint.Key, res.Msg.Blueprint.Id, res.Msg.GetAuditSeal().GetEntryHash())
+			if strings.TrimSpace(bpExportOut) != "" {
+				return os.WriteFile(bpExportOut, raw, 0o644)
+			}
+			fmt.Print(string(raw))
+			if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+				fmt.Println()
+			}
 			return nil
 		},
 	}
-	applyCmd.Flags().StringVarP(&blueprintFile, "file", "f", "", "Path to Blueprint JSON manifest")
+	bpExportCmd.Flags().StringVar(&bpExportKey, "key", "", "Blueprint key to export")
+	bpExportCmd.Flags().Int32Var(&bpExportMajor, "major", 1, "Blueprint major version")
+	bpExportCmd.Flags().StringVar(&bpExportTenant, "tenant", "", "Optional owner tenant ID")
+	bpExportCmd.Flags().StringVar(&bpExportFormat, "format", "yaml", "Output format (yaml | json)")
+	bpExportCmd.Flags().StringVarP(&bpExportOut, "output", "o", "", "Optional output file path")
+	_ = bpExportCmd.MarkFlagRequired("key")
+
+	blueprintCmd.AddCommand(bpCompileCmd, bpLintCmd, bpDiffCmd, bpApplyCmd, bpExportCmd)
+
+	// Top-level `openmsp apply -f ...` alias preserved for ergonomic scripting
+	var legacyBlueprintFile string
+	applyCmd := &cobra.Command{
+		Use:   "apply",
+		Short: "Apply a declarative Blueprint (.ts, .yaml, .json) to CatalogService",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runBlueprintApply(cmd.Context(), legacyBlueprintFile, true, false, "")
+		},
+	}
+	applyCmd.Flags().StringVarP(&legacyBlueprintFile, "file", "f", "", "Path to Blueprint manifest")
 	_ = applyCmd.MarkFlagRequired("file")
+
+	// =========================================================================
+	// Ticket-Verified & Customer Lockbox JIT Break-Glass (`openmsp jit request|approve|revoke`)
+	// =========================================================================
+	jitCmd := &cobra.Command{Use: "jit", Short: "Ticket-verified & Customer Lockbox JIT break-glass access"}
 
 	var jitTenant, jitTicket, jitReason string
 	var jitDuration int32
-	jitCmd := &cobra.Command{Use: "jit", Short: "Ticket-verified & Customer Lockbox JIT break-glass access"}
 	jitReqCmd := &cobra.Command{
 		Use:   "request",
 		Short: "Request time-boxed JIT elevation into a restricted client tenant",
@@ -223,7 +444,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewPartyServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.RequestJitElevation(cmd.Context(), connect.NewRequest(&v1.RequestJitElevationRequest{
 				TenantId:           jitTenant,
 				VerifiedWorkItemId: jitTicket,
@@ -233,8 +454,12 @@ func main() {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("JIT Grant State: %s (tenant=%s, expires=%s, audit_hash=%s)\n",
-				res.Msg.State.String(), res.Msg.TenantId, res.Msg.ExpiresAt.AsTime().Format("15:04:05Z"), res.Msg.GetAuditSeal().GetEntryHash())
+			expStr := "pending_lockbox"
+			if res.Msg.ExpiresAt != nil && res.Msg.ExpiresAt.IsValid() {
+				expStr = res.Msg.ExpiresAt.AsTime().Format("15:04:05Z")
+			}
+			fmt.Printf("JIT Grant State: %s (tenant=%s, pending_approval_id=%s, expires=%s, audit_hash=%s)\n",
+				res.Msg.State.String(), res.Msg.TenantId, res.Msg.PendingApprovalRequestId, expStr, res.Msg.GetAuditSeal().GetEntryHash())
 			return nil
 		},
 	}
@@ -245,8 +470,95 @@ func main() {
 	_ = jitReqCmd.MarkFlagRequired("tenant")
 	_ = jitReqCmd.MarkFlagRequired("ticket")
 	_ = jitReqCmd.MarkFlagRequired("reason")
-	jitCmd.AddCommand(jitReqCmd)
 
+	var jitApproveTenant, jitApprovalID, jitApproveReason, jitExpectedSHA string
+	var jitApproveDecision, jitInteractiveConfirm bool
+	jitApproveCmd := &cobra.Command{
+		Use:   "approve",
+		Short: "Approve or reject a pending Customer Lockbox / peer JIT quorum request",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opt, err := clientOpts(cmd.Context())
+			if err != nil {
+				return err
+			}
+			ic := openmspv1connect.NewIntelligenceServiceClient(hc, serverURL, opt)
+			expectedSHA := strings.TrimSpace(jitExpectedSHA)
+			if expectedSHA == "" {
+				got, gErr := ic.GetApprovalRequest(cmd.Context(), connect.NewRequest(&v1.GetApprovalRequestRequest{
+					TenantId:          jitApproveTenant,
+					ApprovalRequestId: jitApprovalID,
+				}))
+				if gErr != nil {
+					return gErr
+				}
+				apr := got.Msg.GetApproval()
+				if apr == nil {
+					return errors.New("approval request not found")
+				}
+				fmt.Fprintf(os.Stderr, "Approval Request Summary:\n  ID:          %s\n  Tenant:      %s\n  Tool/Action: %s\n  Target URIs: %s\n  Payload:     %s\n  JCS SHA-256: %s\n",
+					apr.GetId(), apr.GetTenantId(), apr.GetMcpToolName(), strings.Join(apr.GetTargetResourceUris(), ", "), apr.GetCurrentPayloadJson(), apr.GetCurrentPayloadJcsSha256())
+				if !jitInteractiveConfirm || !isInteractiveStdin() {
+					return fmt.Errorf("--expected-sha256 is required to prevent TOCTOU payload swaps (pass --expected-sha256 %s after verifying the payload above, or run interactively with --interactive-confirm)", apr.GetCurrentPayloadJcsSha256())
+				}
+				fmt.Fprint(os.Stderr, "Type APPROVE to bind and submit decision: ")
+				line, rErr := bufio.NewReader(os.Stdin).ReadString('\n')
+				if rErr != nil || strings.TrimSpace(line) != "APPROVE" {
+					return errors.New("interactive approval confirmation aborted")
+				}
+				expectedSHA = apr.GetCurrentPayloadJcsSha256()
+			}
+			res, err := ic.DecideApprovalRequest(cmd.Context(), connect.NewRequest(&v1.DecideApprovalRequestRequest{
+				TenantId:                 jitApproveTenant,
+				ApprovalRequestId:        jitApprovalID,
+				ExpectedPayloadJcsSha256: expectedSHA,
+				Approved:                 jitApproveDecision,
+				DecisionReason:           jitApproveReason,
+			}))
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Approval %s -> status=%s quorum_satisfied=%v audit_hash=%s\n",
+				jitApprovalID, res.Msg.GetApproval().GetStatus(), res.Msg.QuorumFullySatisfied, res.Msg.GetAuditSeal().GetEntryHash())
+			return nil
+		},
+	}
+	jitApproveCmd.Flags().StringVar(&jitApproveTenant, "tenant", "", "Target tenant ID")
+	jitApproveCmd.Flags().StringVar(&jitApprovalID, "approval-id", "", "Pending approval_request_id")
+	jitApproveCmd.Flags().StringVar(&jitExpectedSHA, "expected-sha256", "", "Expected JCS payload SHA-256 (required unless --interactive-confirm is used on a TTY)")
+	jitApproveCmd.Flags().BoolVar(&jitInteractiveConfirm, "interactive-confirm", false, "Prompt interactively on a TTY after displaying the payload summary and JCS SHA-256")
+	jitApproveCmd.Flags().BoolVar(&jitApproveDecision, "approved", true, "Set --approved=false to reject")
+	jitApproveCmd.Flags().StringVar(&jitApproveReason, "reason", "Customer Lockbox / peer JIT verification approved", "Decision reason")
+	_ = jitApproveCmd.MarkFlagRequired("tenant")
+	_ = jitApproveCmd.MarkFlagRequired("approval-id")
+
+	var jitRevokeTenant string
+	jitRevokeCmd := &cobra.Command{
+		Use:   "revoke",
+		Short: "Immediately revoke active JIT elevation for the caller in the target tenant",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opt, err := clientOpts(cmd.Context())
+			if err != nil {
+				return err
+			}
+			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
+			res, err := c.RevokeJitElevation(cmd.Context(), connect.NewRequest(&v1.RevokeJitElevationRequest{
+				TenantId: jitRevokeTenant,
+			}))
+			if err != nil {
+				return err
+			}
+			fmt.Printf("JIT Elevation Revoked (tenant=%s, audit_hash=%s)\n", jitRevokeTenant, res.Msg.GetAuditSeal().GetEntryHash())
+			return nil
+		},
+	}
+	jitRevokeCmd.Flags().StringVar(&jitRevokeTenant, "tenant", "", "Target tenant ID")
+	_ = jitRevokeCmd.MarkFlagRequired("tenant")
+
+	jitCmd.AddCommand(jitReqCmd, jitApproveCmd, jitRevokeCmd)
+
+	// =========================================================================
+	// WORM Merkle Audit Chain Verification (`openmsp audit verify|seal-anchor|proof`)
+	// =========================================================================
 	var auditTenant string
 	var proofSeq int64
 	auditCmd := &cobra.Command{Use: "audit", Short: "Tamper-evident RFC-8785 JCS, OpenBao HMAC & S3 WORM RFC-6962 Merkle audit tools"}
@@ -293,7 +605,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewAuditServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewAuditServiceClient(hc, serverURL, opt)
 			res, err := c.VerifyAuditChain(cmd.Context(), connect.NewRequest(&v1.VerifyAuditChainRequest{
 				TenantId: auditTenant,
 			}))
@@ -314,7 +626,6 @@ func main() {
 			if !res.Msg.WormAnchorsVerified {
 				return fmt.Errorf("tampering or missing WORM proof bundle detected on Merkle anchor id=%d", res.Msg.CorruptedAnchorId)
 			}
-			// If at least one WORM anchor exists, independently verify client-side RFC-6962 inclusion proofs!
 			if res.Msg.VerifiedAnchorCount > 0 && res.Msg.VerifiedEntryCount > 0 {
 				proofRes, pErr := c.GetMerkleProof(cmd.Context(), connect.NewRequest(&v1.GetMerkleProofRequest{
 					TenantId:  auditTenant,
@@ -340,7 +651,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewAuditServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewAuditServiceClient(hc, serverURL, opt)
 			res, err := c.SealMerkleAnchor(cmd.Context(), connect.NewRequest(&v1.SealMerkleAnchorRequest{
 				TenantId: auditTenant,
 			}))
@@ -367,7 +678,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			c := openmspv1connect.NewAuditServiceClient(http.DefaultClient, serverURL, opt)
+			c := openmspv1connect.NewAuditServiceClient(hc, serverURL, opt)
 			res, err := c.GetMerkleProof(cmd.Context(), connect.NewRequest(&v1.GetMerkleProofRequest{
 				TenantId:  auditTenant,
 				TenantSeq: proofSeq,
@@ -392,7 +703,7 @@ func main() {
 
 	auditCmd.AddCommand(auditVerifyCmd, auditSealCmd, auditProofCmd)
 
-	rootCmd.AddCommand(devCmd, tenantsCmd, triageCmd, applyCmd, jitCmd, auditCmd)
+	rootCmd.AddCommand(devCmd, tenantsCmd, triageCmd, blueprintCmd, applyCmd, jitCmd, auditCmd)
 	if err := rootCmd.ExecuteContext(context.Background()); err != nil {
 		os.Exit(1)
 	}

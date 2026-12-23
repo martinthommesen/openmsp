@@ -14,10 +14,11 @@ import (
 )
 
 // SessionContext carries transaction-scoped PostgreSQL GUC parameters (`SET LOCAL` / `set_config(..., true)`)
-// evaluated by the `FORCE ROW LEVEL SECURITY` policies in `001`..`003`.
+// evaluated by the `FORCE ROW LEVEL SECURITY` policies in `001`..`006`.
 type SessionContext struct {
 	ProviderID                  string
 	ScopeMode                   string
+	ActorRole                   string
 	ActorPseudonymID            string
 	AuthorizedTenantIDs         []string
 	WriteTenantID               string
@@ -122,7 +123,7 @@ func (s *Store) Close() {
 	}
 }
 
-// WithTx executes `fn` inside an ACID transaction with all 6 RLS session GUCs
+// WithTx executes `fn` inside an ACID transaction with all 7 RLS session GUCs
 // bound strictly to the transaction (`set_config(..., is_local => true)`), making it
 // 100% safe under PgBouncer `pool_mode = transaction`.
 func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.Tx) error) error {
@@ -145,6 +146,7 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 	if scope == "" {
 		scope = "deny"
 	}
+	actorRole := strings.TrimSpace(sess.ActorRole)
 	providerID := strings.TrimSpace(sess.ProviderID)
 	if providerID != "" && !id.IsUUID(providerID) {
 		providerID = ""
@@ -165,7 +167,8 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 			set_config('app.current_actor_pseudonym', $3, true),
 			set_config('app.authorized_tenant_ids', $4, true),
 			set_config('app.write_tenant_id', $5, true),
-			set_config('app.requester_visible_work_item_ids', $6, true)
+			set_config('app.requester_visible_work_item_ids', $6, true),
+			set_config('app.current_actor_role', $7, true)
 	`,
 		providerID,
 		scope,
@@ -173,6 +176,7 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 		formatUUIDArrayLiteral(sess.AuthorizedTenantIDs),
 		writeTenantID,
 		formatUUIDArrayLiteral(sess.RequesterVisibleWorkItemIDs),
+		actorRole,
 	)
 	if err != nil {
 		return fmt.Errorf("postgres: set transaction-local RLS GUCs: %w", err)

@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+# =============================================================================
+# OpenMSP v1.0.0 Production GA — Live k3d + Helm 1.0.0 Smoke Gate
+# =============================================================================
+# Self-bootstraps SHA-256-verified `kubectl`, `helm`, and `k3d` into
+# `~/.local/bin` when absent, validates Helm `k3d-dev` & fail-closed
+# `production-ha` guardrails, builds all 5 production container images, deploys
+# the stack into an ephemeral `k3d` Kubernetes cluster, verifies `/livez`,
+# `/readyz`, `/auth/config`, isolated `:9090/metrics`, ConnectRPC, SCIM 2.0,
+# TMF621/TMF635 signed usage statements, and Web Nginx proxying, and tears down
+# cleanly on exit.
+# =============================================================================
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOCAL_BIN="${HOME}/.local/bin"
+mkdir -p "${LOCAL_BIN}"
+export PATH="${LOCAL_BIN}:${PATH}"
+
+KUBECTL_VERSION="${OPENMSP_KUBECTL_VERSION:-v1.31.4}"
+HELM_VERSION="${OPENMSP_HELM_VERSION:-v3.16.4}"
+K3D_VERSION="${OPENMSP_K3D_VERSION:-v5.8.3}"
+K3S_IMAGE="${OPENMSP_K3S_IMAGE:-rancher/k3s:v1.32.2-k3s1}"
+CLUSTER_NAME="${OPENMSP_K3D_CLUSTER:-openmsp-v1-smoke-$$}"
+NAMESPACE="${OPENMSP_K3D_NAMESPACE:-openmsp}"
+IMAGE_TAG="${OPENMSP_IMAGE_TAG:-1.0.0}"
+REGISTRY="ghcr.io/martinthommesen"
+
+UNAME_M="$(uname -m)"
+case "${UNAME_M}" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *)
+    echo "Unsupported CPU architecture: ${UNAME_M}" >&2
+    exit 1
+    ;;
+esac
+
+PF_PIDS=()
+CLUSTER_CREATED=0
+DOCKER_NET=""
+DOCKER_CONTAINERS=()
+SEAWEED_TMP_DIR=""
+KUBECONFIG_FILE="$(mktemp)"
+export KUBECONFIG="${KUBECONFIG_FILE}"
+
+cleanup() {
+  local exit_code=$?
+  for pid in "${PF_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+  if [[ "${#DOCKER_CONTAINERS[@]}" -gt 0 ]]; then
+    if [[ "${exit_code}" -ne 0 ]]; then
+      echo "=== Container topology smoke failed (exit=${exit_code}); dumping container logs ===" >&2
+      for cname in "${DOCKER_CONTAINERS[@]}"; do
+        echo "--- Logs for ${cname} ---" >&2
+        docker logs --tail 60 "${cname}" >&2 || true
+      done
+    fi
+    docker rm -f "${DOCKER_CONTAINERS[@]}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${DOCKER_NET}" ]]; then
+    docker network rm "${DOCKER_NET}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${SEAWEED_TMP_DIR}" && -d "${SEAWEED_TMP_DIR}" ]]; then
+    rm -rf "${SEAWEED_TMP_DIR}" || true
+  fi
+  if [[ "${CLUSTER_CREATED}" -eq 1 ]]; then
+    if [[ "${exit_code}" -ne 0 ]]; then
+      echo "=== Smoke failed (exit=${exit_code}); dumping cluster diagnostics ===" >&2
+      kubectl -n "${NAMESPACE}" get pods,jobs,pvc,svc -o wide >&2 || true
+      kubectl -n "${NAMESPACE}" get events --sort-by=.lastTimestamp | tail -n 40 >&2 || true
+      for pod in $(kubectl -n "${NAMESPACE}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
+        echo "--- Logs for ${pod} ---" >&2
+        kubectl -n "${NAMESPACE}" logs "${pod}" --all-containers=true --tail=60 >&2 || true
+      done
+    fi
+    echo "Tearing down ephemeral k3d cluster ${CLUSTER_NAME}..."
+    k3d cluster delete "${CLUSTER_NAME}" >/dev/null 2>&1 || true
+  fi
+  rm -f "${KUBECONFIG_FILE}"
+}
+trap cleanup EXIT
+
+ensure_kubectl() {
+  if command -v kubectl >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Installing SHA-256-verified kubectl ${KUBECTL_VERSION} (${ARCH}) into ${LOCAL_BIN}..."
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  curl -fsSL -o "${tmpdir}/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl"
+  curl -fsSL -o "${tmpdir}/kubectl.sha256" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl.sha256"
+  echo "$(cat "${tmpdir}/kubectl.sha256")  ${tmpdir}/kubectl" | sha256sum -c - >/dev/null
+  install -m 0755 "${tmpdir}/kubectl" "${LOCAL_BIN}/kubectl"
+  rm -rf "${tmpdir}"
+}
+
+ensure_helm() {
+  if command -v helm >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Installing SHA-256-verified helm ${HELM_VERSION} (${ARCH}) into ${LOCAL_BIN}..."
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  local archive="helm-${HELM_VERSION}-linux-${ARCH}.tar.gz"
+  curl -fsSL -o "${tmpdir}/${archive}" "https://get.helm.sh/${archive}"
+  curl -fsSL -o "${tmpdir}/${archive}.sha256sum" "https://get.helm.sh/${archive}.sha256sum"
+  (cd "${tmpdir}" && sha256sum -c "${archive}.sha256sum" >/dev/null)
+  tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}"
+  install -m 0755 "${tmpdir}/linux-${ARCH}/helm" "${LOCAL_BIN}/helm"
+  rm -rf "${tmpdir}"
+}
+
+ensure_k3d() {
+  if command -v k3d >/dev/null 2>&1 && k3d version 2>/dev/null | grep -Fq "${K3D_VERSION}"; then
+    return 0
+  fi
+  echo "Installing SHA-256-verified k3d ${K3D_VERSION} (${ARCH}) into ${LOCAL_BIN}..."
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  local bin_name="k3d-linux-${ARCH}"
+  curl -fsSL -o "${tmpdir}/${bin_name}" "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/${bin_name}"
+  curl -fsSL -o "${tmpdir}/checksums.txt" "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/checksums.txt"
+  local expected_sha
+  expected_sha="$(awk -v target="${bin_name}" '$2 == target || $2 == "./" target || $2 == "_dist/" target { print $1; exit }' "${tmpdir}/checksums.txt")"
+  if [[ -z "${expected_sha}" ]]; then
+    echo "Failed to locate ${bin_name} in k3d checksums.txt" >&2
+    rm -rf "${tmpdir}"
+    exit 1
+  fi
+  echo "${expected_sha}  ${tmpdir}/${bin_name}" | sha256sum -c - >/dev/null
+  install -m 0755 "${tmpdir}/${bin_name}" "${LOCAL_BIN}/k3d"
+  rm -rf "${tmpdir}"
+}
+
+ensure_kubectl
+ensure_helm
+ensure_k3d
+
+echo "=== 1. Validating Helm 1.0.0 Chart (--strict + ODA parity + production-ha fail-closed gates) ==="
+helm lint --strict "${REPO_ROOT}/deploy/helm/openmsp"
+helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" --set global.profile=k3d-dev >/dev/null
+diff -u \
+  <(grep -vE '^[[:space:]]*(#|---|$)' "${REPO_ROOT}/deploy/oda-canvas/openmsp-oda-component.yaml") \
+  <(helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" -n openmsp -s templates/oda-component.yaml --set global.odaCanvas.emitComponentCRD=true | grep -vE '^[[:space:]]*(#|---|$)')
+if helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
+  --set global.profile=production-ha \
+  --set secrets.existingSecretName=openmsp-prod-secrets \
+  --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
+  --set bootstrapJob.initialProvider.slug=nordic-msp \
+  --set bootstrapJob.initialProvider.name=NordicCloudMSP \
+  --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 \
+  --set objectStore.deploySeaweedFsInCluster=false \
+  --set objectStore.externalS3Endpoint=http://insecure-s3.internal:8333 >/dev/null 2>&1; then
+  echo "Expected production-ha with non-HTTPS externalS3Endpoint to fail closed!" >&2
+  exit 1
+fi
+
+echo "=== 2. Building all 5 OpenMSP v${IMAGE_TAG} production container images ==="
+APP_IMAGES=(
+  "${REGISTRY}/openmsp-bootstrap:${IMAGE_TAG}"
+  "${REGISTRY}/openmsp-control-plane:${IMAGE_TAG}"
+  "${REGISTRY}/openmsp-worker-ts:${IMAGE_TAG}"
+  "${REGISTRY}/openmsp-edge-worker:${IMAGE_TAG}"
+  "${REGISTRY}/openmsp-web:${IMAGE_TAG}"
+)
+DOCKER_BUILD_OPTS=()
+K3D_EXTRA_ARGS=()
+if [[ -n "${SSL_CERT_FILE:-}" && -f "${SSL_CERT_FILE}" ]]; then
+  DOCKER_BUILD_OPTS+=(--secret "id=host_ca_bundle,src=${SSL_CERT_FILE}")
+  K3D_EXTRA_ARGS+=(--volume "${SSL_CERT_FILE}:/etc/ssl/certs/ca-certificates.crt@all")
+fi
+docker build "${DOCKER_BUILD_OPTS[@]}" -f "${REPO_ROOT}/deploy/docker/Dockerfile.bootstrap" -t "${REGISTRY}/openmsp-bootstrap:${IMAGE_TAG}" "${REPO_ROOT}"
+docker build "${DOCKER_BUILD_OPTS[@]}" -f "${REPO_ROOT}/deploy/docker/Dockerfile.control-plane" -t "${REGISTRY}/openmsp-control-plane:${IMAGE_TAG}" "${REPO_ROOT}"
+docker build "${DOCKER_BUILD_OPTS[@]}" -f "${REPO_ROOT}/deploy/docker/Dockerfile.worker-ts" -t "${REGISTRY}/openmsp-worker-ts:${IMAGE_TAG}" "${REPO_ROOT}"
+docker build "${DOCKER_BUILD_OPTS[@]}" -f "${REPO_ROOT}/deploy/docker/Dockerfile.edge-worker" -t "${REGISTRY}/openmsp-edge-worker:${IMAGE_TAG}" "${REPO_ROOT}"
+docker build "${DOCKER_BUILD_OPTS[@]}" -f "${REPO_ROOT}/deploy/docker/Dockerfile.web" -t "${REGISTRY}/openmsp-web:${IMAGE_TAG}" "${REPO_ROOT}"
+
+echo "=== 3. Pre-pulling backing service images on host Docker daemon ==="
+USE_REAL_K3D=0
+if [[ -d /proc/sys/kernel/keys || "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  USE_REAL_K3D=1
+fi
+BACKING_IMAGES=(
+  "pgvector/pgvector:pg17"
+  "nats:2.10.24-alpine"
+  "authzed/spicedb:v1.39.1"
+  "quay.io/openbao/openbao:2.1.0"
+  "neo4j:5.26-community"
+  "chrislusf/seaweedfs:3.80"
+  "temporalio/auto-setup:1.26.2"
+)
+PREPULL_IMAGES=("${BACKING_IMAGES[@]}")
+if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
+  PREPULL_IMAGES+=("${K3S_IMAGE}")
+fi
+PULL_PIDS=()
+for img in "${PREPULL_IMAGES[@]}"; do
+  if ! docker image inspect "${img}" >/dev/null 2>&1; then
+    docker pull -q "${img}" >/dev/null &
+    PULL_PIDS+=("$!")
+  fi
+done
+for pid in "${PULL_PIDS[@]:-}"; do
+  if [[ -n "${pid}" ]]; then
+    wait "${pid}"
+  fi
+done
+
+allocate_unique_smoke_ports() {
+  local ports_str
+  ports_str="$(python3 -c 'import socket
+socks = [socket.socket() for _ in range(4)]
+for s in socks:
+    s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in socks))
+for s in socks:
+    s.close()')"
+  read -r CP_PORT METRICS_PORT WEB_PORT WORKER_HEALTH_PORT <<<"${ports_str}"
+}
+
+wait_http_ok() {
+  local url="$1"
+  local label="$2"
+  for _ in $(seq 1 60); do
+    if curl -fsS "${url}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Timed out waiting for ${label} at ${url}" >&2
+  return 1
+}
+
+if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
+  echo "=== 4. Creating ephemeral k3d cluster ${CLUSTER_NAME} & importing images ==="
+  CLUSTER_CREATED=1
+  k3d cluster create "${CLUSTER_NAME}" \
+    --image "${K3S_IMAGE}" \
+    --agents 0 \
+    --wait \
+    --timeout 180s \
+    --k3s-arg "--disable=traefik@server:0" \
+    "${K3D_EXTRA_ARGS[@]}"
+
+  k3d image import "${APP_IMAGES[@]}" "${BACKING_IMAGES[@]}" -c "${CLUSTER_NAME}"
+
+  echo "=== 5. Installing OpenMSP Helm chart v${IMAGE_TAG} into namespace ${NAMESPACE} ==="
+  helm install openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
+    --namespace "${NAMESPACE}" \
+    --create-namespace \
+    --set global.profile=k3d-dev \
+    --set embeddings.deployInCluster=false \
+    --set zitadel.deployInCluster=false \
+    --set postgresql.devStorageSize=1Gi \
+    --set nats.storageSize=1Gi \
+    --set neo4j.storageSize=2Gi \
+    --set objectStore.storageSize=1Gi \
+    --set neo4j.resources.requests.cpu=100m \
+    --set neo4j.resources.requests.memory=384Mi \
+    --set neo4j.memory.heapInitial=128m \
+    --set neo4j.memory.heapMax=256m \
+    --set neo4j.memory.pagecache=128m \
+    --wait \
+    --timeout 7m
+
+  echo "=== 6. Verifying Bootstrap Job completion & Pod readiness ==="
+  kubectl -n "${NAMESPACE}" wait --for=condition=complete job -l app.kubernetes.io/name=openmsp-bootstrap --timeout=120s
+  kubectl -n "${NAMESPACE}" get pods -o wide
+
+  allocate_unique_smoke_ports
+  kubectl -n "${NAMESPACE}" port-forward svc/openmsp-control-plane "${CP_PORT}:8080" "${METRICS_PORT}:9090" >/dev/null 2>&1 &
+  PF_PIDS+=("$!")
+  kubectl -n "${NAMESPACE}" port-forward svc/openmsp-web "${WEB_PORT}:80" >/dev/null 2>&1 &
+  PF_PIDS+=("$!")
+  kubectl -n "${NAMESPACE}" port-forward deploy/openmsp-worker-ts "${WORKER_HEALTH_PORT}:8081" >/dev/null 2>&1 &
+  PF_PIDS+=("$!")
+else
+  echo "=== 4. Host microVM kernel lacks CONFIG_KEYS (/proc/sys/kernel/keys); validating rendered Helm manifests & launching Helm-equivalent Docker network topology ==="
+  helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
+    --namespace "${NAMESPACE}" \
+    --set global.profile=k3d-dev \
+    --set embeddings.deployInCluster=false \
+    --set zitadel.deployInCluster=false >/dev/null
+
+  DOCKER_NET="openmsp-v1-smoke-net-$$"
+  docker network create "${DOCKER_NET}" >/dev/null
+
+  PG_SUPER_PW="openmsp-smoke-pg-super"
+  PG_APP_PW="openmsp-smoke-pg-app"
+  PG_WAL_PW="openmsp-smoke-pg-wal"
+  BAO_TOK="openmsp-smoke-bao-root"
+  SPICE_PSK="openmsp-smoke-spicedb-psk-100"
+  NEO_PW="openmsp-smoke-neo4j-secret"
+  S3_AK="openmsp-smoke-s3-ak"
+  S3_SK="openmsp-smoke-s3-secret-key-01234567"
+
+  start_net_container() {
+    local cname="$1"
+    shift
+    docker run -d --name "${cname}" --network "${DOCKER_NET}" "$@" >/dev/null
+    DOCKER_CONTAINERS+=("${cname}")
+  }
+
+  start_net_container "openmsp-pg-dev-$$" \
+    --network-alias openmsp-pg-dev \
+    -e POSTGRES_DB=openmsp_core \
+    -e POSTGRES_PASSWORD="${PG_SUPER_PW}" \
+    pgvector/pgvector:pg17 \
+    postgres -c wal_level=logical -c max_replication_slots=8 -c max_wal_senders=8
+
+  start_net_container "openmsp-nats-$$" \
+    --network-alias openmsp-nats \
+    nats:2.10.24-alpine -js
+
+  start_net_container "openmsp-openbao-$$" \
+    --network-alias openmsp-openbao \
+    --user 100:1000 \
+    -e BAO_DEV_ROOT_TOKEN_ID="${BAO_TOK}" \
+    quay.io/openbao/openbao:2.1.0 \
+    server -dev -dev-listen-address=0.0.0.0:8200
+
+  start_net_container "openmsp-neo4j-$$" \
+    --network-alias openmsp-neo4j-projector-0.openmsp-neo4j-projector \
+    -e "NEO4J_AUTH=neo4j/${NEO_PW}" \
+    -e NEO4J_server_memory_heap_initial__size=128m \
+    -e NEO4J_server_memory_heap_max__size=256m \
+    -e NEO4J_server_memory_pagecache_size=64m \
+    neo4j:5.26-community
+
+  SEAWEED_TMP_DIR="$(mktemp -d)"
+  chmod 0755 "${SEAWEED_TMP_DIR}"
+  cat > "${SEAWEED_TMP_DIR}/s3.json" <<EOF
+{"identities":[{"name":"openmsp-s3","credentials":[{"accessKey":"${S3_AK}","secretKey":"${S3_SK}"}],"actions":["Admin","Read","List","Tagging","Write"]}]}
+EOF
+  chmod 0644 "${SEAWEED_TMP_DIR}/s3.json"
+
+  # Provision ephemeral X.509 CA + :8443 server cert + worker-ts SPIFFE X.509-SVID (zero static worker PSKs!)
+  TLS_DIR="${SEAWEED_TMP_DIR}/tls"
+  mkdir -p "${TLS_DIR}/server" "${TLS_DIR}/worker"
+  chmod 0755 "${TLS_DIR}" "${TLS_DIR}/server" "${TLS_DIR}/worker"
+  openssl ecparam -name prime256v1 -genkey -noout -out "${TLS_DIR}/ca.key"
+  openssl req -x509 -new -key "${TLS_DIR}/ca.key" -days 2 -subj "/CN=openmsp-smoke-internal-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -out "${TLS_DIR}/ca.crt" >/dev/null 2>&1
+  openssl ecparam -name prime256v1 -genkey -noout -out "${TLS_DIR}/server/tls.key"
+  openssl req -new -key "${TLS_DIR}/server/tls.key" -subj "/CN=openmsp-control-plane" -out "${TLS_DIR}/server.csr" >/dev/null 2>&1
+  cat > "${TLS_DIR}/server.ext" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:openmsp-control-plane,DNS:localhost,IP:127.0.0.1
+EOF
+  openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.crt" -CAkey "${TLS_DIR}/ca.key" -CAcreateserial \
+    -days 2 -extfile "${TLS_DIR}/server.ext" -out "${TLS_DIR}/server/tls.crt" >/dev/null 2>&1
+  cp "${TLS_DIR}/ca.crt" "${TLS_DIR}/server/ca.crt"
+
+  openssl ecparam -name prime256v1 -genkey -noout -out "${TLS_DIR}/worker/tls.key"
+  openssl req -new -key "${TLS_DIR}/worker/tls.key" -subj "/CN=openmsp-worker-ts" -out "${TLS_DIR}/worker.csr" >/dev/null 2>&1
+  cat > "${TLS_DIR}/worker.ext" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=URI:spiffe://openmsp.local/ns/${NAMESPACE}/sa/openmsp-worker-ts
+EOF
+  openssl x509 -req -in "${TLS_DIR}/worker.csr" -CA "${TLS_DIR}/ca.crt" -CAkey "${TLS_DIR}/ca.key" -CAcreateserial \
+    -days 2 -extfile "${TLS_DIR}/worker.ext" -out "${TLS_DIR}/worker/tls.crt" >/dev/null 2>&1
+  cp "${TLS_DIR}/ca.crt" "${TLS_DIR}/worker/ca.crt"
+  chmod 0644 "${TLS_DIR}/server/"* "${TLS_DIR}/worker/"*
+
+  start_net_container "openmsp-seaweedfs-$$" \
+    --network-alias openmsp-seaweedfs \
+    --user 65532:65532 \
+    --read-only \
+    --tmpfs /data:rw,uid=65532,gid=65532 \
+    --tmpfs /tmp:rw,uid=65532,gid=65532 \
+    -v "${SEAWEED_TMP_DIR}/s3.json:/var/run/seaweedfs/s3.json:ro" \
+    chrislusf/seaweedfs:3.80 \
+    server -dir=/data -ip=0.0.0.0 -s3 -s3.port=8333 -s3.config=/var/run/seaweedfs/s3.json
+
+  echo "Waiting for PostgreSQL 17 & Neo4j 5.26 readiness..."
+  for _ in $(seq 1 60); do
+    if docker exec "openmsp-pg-dev-$$" pg_isready -U postgres -d openmsp_core >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  echo "Running SpiceDB Postgres schema migration initContainer check (spicedb migrate head)..."
+  docker run --rm --network "${DOCKER_NET}" \
+    --user 65532:65532 --read-only --tmpfs /tmp \
+    -e SPICEDB_DATASTORE_ENGINE=postgres \
+    -e "PGPASSWORD=${PG_SUPER_PW}" \
+    -e "SPICEDB_DATASTORE_CONN_URI=postgres://postgres@openmsp-pg-dev:5432/openmsp_core?sslmode=disable" \
+    authzed/spicedb:v1.39.1 migrate head --skip-release-check=true >/dev/null
+
+  start_net_container "openmsp-spicedb-$$" \
+    --network-alias openmsp-spicedb \
+    --user 65532:65532 --read-only --tmpfs /tmp \
+    -e SPICEDB_DATASTORE_ENGINE=postgres \
+    -e "PGPASSWORD=${PG_SUPER_PW}" \
+    -e "SPICEDB_DATASTORE_CONN_URI=postgres://postgres@openmsp-pg-dev:5432/openmsp_core?sslmode=disable" \
+    -e "SPICEDB_GRPC_PRESHARED_KEY=${SPICE_PSK}" \
+    authzed/spicedb:v1.39.1 serve --skip-release-check=true
+
+  start_net_container "openmsp-temporal-$$" \
+    --network-alias openmsp-temporal \
+    -e DB=postgres12 \
+    -e DB_PORT=5432 \
+    -e POSTGRES_USER=postgres \
+    -e "POSTGRES_PWD=${PG_SUPER_PW}" \
+    -e POSTGRES_SEEDS=openmsp-pg-dev \
+    -e DEFAULT_NAMESPACE=openmsp-system \
+    temporalio/auto-setup:1.26.2
+
+  for _ in $(seq 1 120); do
+    if docker exec "openmsp-neo4j-$$" cypher-shell -u neo4j -p "${NEO_PW}" "RETURN 1;" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  echo "=== 5. Executing built openmsp-bootstrap:${IMAGE_TAG} container (--user 65532:65532 --read-only) ==="
+  docker run --rm --network "${DOCKER_NET}" \
+    --user 65532:65532 --read-only --tmpfs /tmp \
+    -e OPENMSP_PG_CORE_HOST=openmsp-pg-dev \
+    -e OPENMSP_PG_DATABASE=openmsp_core \
+    -e "OPENMSP_PG_SUPER_PASSWORD=${PG_SUPER_PW}" \
+    -e "OPENMSP_PG_APP_PASSWORD=${PG_APP_PW}" \
+    -e "OPENMSP_PG_WAL_PASSWORD=${PG_WAL_PW}" \
+    -e OPENMSP_NATS_URL=nats://openmsp-nats:4222 \
+    -e OPENMSP_OPENBAO_ADDR=http://openmsp-openbao:8200 \
+    -e "OPENMSP_OPENBAO_TOKEN=${BAO_TOK}" \
+    -e OPENMSP_SPICEDB_ADDR=openmsp-spicedb:50051 \
+    -e "OPENMSP_SPICEDB_PSK=${SPICE_PSK}" \
+    -e OPENMSP_NEO4J_PROJECTOR_COUNT=1 \
+    -e OPENMSP_NEO4J_HEADLESS_SVC=openmsp-neo4j-projector \
+    -e "OPENMSP_NEO4J_PASSWORD=${NEO_PW}" \
+    -e OPENMSP_OBJECT_STORE_DRIVER=s3 \
+    -e OPENMSP_S3_INTERNAL_ENDPOINT=http://openmsp-seaweedfs:8333 \
+    -e OPENMSP_S3_PUBLIC_ENDPOINT=http://localhost:8333 \
+    -e OPENMSP_S3_REGION=eu-north-1 \
+    -e OPENMSP_S3_ATTACHMENTS_BUCKET=openmsp-attachments \
+    -e OPENMSP_S3_AUDIT_WORM_BUCKET=openmsp-audit-worm \
+    -e "OPENMSP_S3_ACCESS_KEY=${S3_AK}" \
+    -e "OPENMSP_S3_SECRET_KEY=${S3_SK}" \
+    "${REGISTRY}/openmsp-bootstrap:${IMAGE_TAG}" \
+    bootstrap --profile=k3d-dev --iam-mode=bundled-zitadel --temporal-namespace=openmsp-system
+
+  echo "=== 6. Launching built openmsp-control-plane:${IMAGE_TAG}, openmsp-worker-ts:${IMAGE_TAG} (:8443 SPIFFE mTLS), and openmsp-web:${IMAGE_TAG} ==="
+  allocate_unique_smoke_ports
+  start_net_container "openmsp-control-plane-$$" \
+    --network-alias openmsp-control-plane \
+    --user 65532:65532 --read-only --tmpfs /tmp \
+    -p "127.0.0.1:${CP_PORT}:8080" \
+    -p "127.0.0.1:${METRICS_PORT}:9090" \
+    -v "${TLS_DIR}/server:/var/run/secrets/openmsp-internal-tls:ro" \
+    -e OPENMSP_PROFILE=k3d-dev \
+    -e OPENMSP_DOMAIN=openmsp.local \
+    -e OPENMSP_INTERNAL_WORKER_ADDR=:8443 \
+    -e OPENMSP_INTERNAL_TLS_CERT_FILE=/var/run/secrets/openmsp-internal-tls/tls.crt \
+    -e OPENMSP_INTERNAL_TLS_KEY_FILE=/var/run/secrets/openmsp-internal-tls/tls.key \
+    -e OPENMSP_INTERNAL_TLS_CA_FILE=/var/run/secrets/openmsp-internal-tls/ca.crt \
+    -e OPENMSP_PG_HOST=openmsp-pg-dev \
+    -e OPENMSP_PG_REPLICATION_HOST=openmsp-pg-dev \
+    -e OPENMSP_PG_DATABASE=openmsp_core \
+    -e OPENMSP_PG_ROLE=openmsp_app \
+    -e "OPENMSP_PG_PASSWORD=${PG_APP_PW}" \
+    -e "OPENMSP_PG_WAL_PASSWORD=${PG_WAL_PW}" \
+    -e OPENMSP_NATS_URL=nats://openmsp-nats:4222 \
+    -e OPENMSP_OPENBAO_ADDR=http://openmsp-openbao:8200 \
+    -e "OPENMSP_OPENBAO_TOKEN=${BAO_TOK}" \
+    -e OPENMSP_SPICEDB_ADDR=openmsp-spicedb:50051 \
+    -e "OPENMSP_SPICEDB_PSK=${SPICE_PSK}" \
+    -e OPENMSP_NEO4J_PROJECTOR_COUNT=1 \
+    -e OPENMSP_NEO4J_HEADLESS_SVC=openmsp-neo4j-projector \
+    -e "OPENMSP_NEO4J_PASSWORD=${NEO_PW}" \
+    -e OPENMSP_TEMPORAL_ADDR=openmsp-temporal:7233 \
+    -e OPENMSP_TEMPORAL_NAMESPACE=openmsp-system \
+    -e OPENMSP_OBJECT_STORE_DRIVER=s3 \
+    -e OPENMSP_S3_INTERNAL_ENDPOINT=http://openmsp-seaweedfs:8333 \
+    -e OPENMSP_S3_PUBLIC_ENDPOINT=http://localhost:8333 \
+    -e OPENMSP_S3_REGION=eu-north-1 \
+    -e OPENMSP_S3_ATTACHMENTS_BUCKET=openmsp-attachments \
+    -e OPENMSP_S3_AUDIT_WORM_BUCKET=openmsp-audit-worm \
+    -e "OPENMSP_S3_ACCESS_KEY=${S3_AK}" \
+    -e "OPENMSP_S3_SECRET_KEY=${S3_SK}" \
+    "${REGISTRY}/openmsp-control-plane:${IMAGE_TAG}"
+
+  start_net_container "openmsp-worker-ts-$$" \
+    --network-alias openmsp-worker-ts \
+    --user 65532:65532 --read-only --tmpfs /tmp \
+    -p "127.0.0.1:${WORKER_HEALTH_PORT}:8081" \
+    -v "${TLS_DIR}/worker:/var/run/secrets/openmsp-worker-spiffe:ro" \
+    -e OPENMSP_PROFILE=k3d-dev \
+    -e OPENMSP_WORKER_HEALTH_PORT=8081 \
+    -e OPENMSP_TEMPORAL_ADDR=openmsp-temporal:7233 \
+    -e OPENMSP_TEMPORAL_NAMESPACE=openmsp-system \
+    -e OPENMSP_CONTROL_PLANE_URL=https://openmsp-control-plane:8443 \
+    -e OPENMSP_CONTROL_PLANE_INTERNAL_URL=https://openmsp-control-plane:8443 \
+    -e OPENMSP_INTERNAL_TLS_CERT_FILE=/var/run/secrets/openmsp-worker-spiffe/tls.crt \
+    -e OPENMSP_INTERNAL_TLS_KEY_FILE=/var/run/secrets/openmsp-worker-spiffe/tls.key \
+    -e OPENMSP_INTERNAL_TLS_CA_FILE=/var/run/secrets/openmsp-worker-spiffe/ca.crt \
+    -e NODE_EXTRA_CA_CERTS=/var/run/secrets/openmsp-worker-spiffe/ca.crt \
+    "${REGISTRY}/openmsp-worker-ts:${IMAGE_TAG}"
+
+  start_net_container "openmsp-web-$$" \
+    --network-alias openmsp-web \
+    --user 101:101 --read-only \
+    --tmpfs /tmp:rw,uid=101,gid=101 \
+    --tmpfs /var/cache/nginx:rw,uid=101,gid=101 \
+    --tmpfs /var/run:rw,uid=101,gid=101 \
+    -p "127.0.0.1:${WEB_PORT}:8080" \
+    "${REGISTRY}/openmsp-web:${IMAGE_TAG}"
+
+  # Verify openmsp-edge-worker:1.0.0 entrypoint loads cleanly under --user 65532:65532 --read-only
+  docker run --rm --user 65532:65532 --read-only --tmpfs /tmp \
+    --entrypoint node "${REGISTRY}/openmsp-edge-worker:${IMAGE_TAG}" \
+    -e "import('/app/dist/index.js').then(() => process.exit(0))"
+fi
+
+echo "=== 7. Verifying live Control-Plane (:8080), Isolated Metrics (:9090), Worker-TS (:8081), SCIM 2.0, On-Call, TMF v5 & Web (:80) ==="
+wait_http_ok "http://127.0.0.1:${CP_PORT}/livez" "Control-Plane /livez"
+wait_http_ok "http://127.0.0.1:${CP_PORT}/readyz" "Control-Plane /readyz"
+wait_http_ok "http://127.0.0.1:${WORKER_HEALTH_PORT}/readyz" "Worker-TS /readyz (Temporal openmsp-system connected)"
+wait_http_ok "http://127.0.0.1:${WEB_PORT}/healthz" "Web Nginx /healthz"
+
+AUTH_CFG="$(curl -fsS "http://127.0.0.1:${CP_PORT}/auth/config")"
+echo "${AUTH_CFG}" | jq -e '.profile == "k3d-dev" and .dev_token_endpoint_enabled == true' >/dev/null
+
+# Negative isolation check: Prometheus /metrics MUST NOT be exposed on public :8080!
+PUBLIC_METRICS_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CP_PORT}/metrics")"
+if [[ "${PUBLIC_METRICS_CODE}" != "404" ]]; then
+  echo "Expected 404 on public :8080/metrics (isolated strictly to :9090), got ${PUBLIC_METRICS_CODE}" >&2
+  exit 1
+fi
+
+METRICS_BODY="$(curl -fsS "http://127.0.0.1:${METRICS_PORT}/metrics")"
+for metric in \
+  "openmsp_rpc_requests_total" \
+  "openmsp_wal_relay_lag_bytes" \
+  "openmsp_neo4j_projector_lag_seq" \
+  "openmsp_sla_active_breaches" \
+  "openmsp_worm_unanchored_entries" \
+  "openmsp_oncall_active_pages"; do
+  if ! grep -q "${metric}" <<<"${METRICS_BODY}"; then
+    echo "Missing expected Prometheus metric ${metric} on :9090/metrics" >&2
+    exit 1
+  fi
+done
+
+# Mint signed dev JWT for MSP Lead SRE Astrid
+DEV_JWT="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/auth/dev/token" \
+  -H "Content-Type: application/json" \
+  -d '{"actor_id":"e416eb9b-6c54-598b-9f1a-4144b94a17be","role":"msp_lead"}' | jq -r '.access_token')"
+if [[ -z "${DEV_JWT}" || "${DEV_JWT}" == "null" ]]; then
+  echo "Failed to mint signed dev JWT from live Control Plane" >&2
+  exit 1
+fi
+
+# ConnectRPC PartyService.ListAuthorizedTenants
+TENANTS_JSON="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/ListAuthorizedTenants" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d '{}')"
+FJORD_ID="$(echo "${TENANTS_JSON}" | jq -r '.tenants[0].id')"
+if [[ -z "${FJORD_ID}" || "${FJORD_ID}" == "null" ]]; then
+  echo "Expected seeded tenant from live Postgres + SpiceDB cluster, got: ${TENANTS_JSON}" >&2
+  exit 1
+fi
+
+# SCIM 2.0 ServiceProviderConfig, root /scim/v2 JSON 404 via Nginx, & canonical SCIM group-to-role mapping
+UNAUTH_SCIM_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CP_PORT}/scim/v2/ServiceProviderConfig")"
+if [[ "${UNAUTH_SCIM_CODE}" != "401" ]]; then
+  echo "Expected 401 on unauthenticated /scim/v2/ServiceProviderConfig, got ${UNAUTH_SCIM_CODE}" >&2
+  exit 1
+fi
+SCIM_TOKEN="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/CreateScimToken" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"description\":\"k3d smoke SCIM token\"}" | jq -r '.plaintextBearerToken')"
+if [[ -z "${SCIM_TOKEN}" || "${SCIM_TOKEN}" == "null" ]]; then
+  echo "Failed to mint SCIM 2.0 bearer token via PartyService/CreateScimToken" >&2
+  exit 1
+fi
+curl -fsS "http://127.0.0.1:${CP_PORT}/scim/v2/ServiceProviderConfig" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" | jq -e '.patch.supported == true' >/dev/null
+curl -fsS "http://127.0.0.1:${WEB_PORT}/scim/v2/ServiceProviderConfig" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" | jq -e '.patch.supported == true' >/dev/null
+SCIM_ROOT_BODY="$(curl -fsS "http://127.0.0.1:${WEB_PORT}/scim/v2" -H "Authorization: Bearer ${SCIM_TOKEN}")"
+echo "${SCIM_ROOT_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig" and .patch.supported == true' >/dev/null
+SCIM_404_BODY="$(curl -s "http://127.0.0.1:${WEB_PORT}/scim/v2/UnknownResource" -H "Authorization: Bearer ${SCIM_TOKEN}")"
+echo "${SCIM_404_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:api:messages:2.0:Error" and .status == "404"' >/dev/null
+
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertScimGroupRoleMapping" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"scimGroupKey\":\"Entra-Tenant-Admins\",\"spicedbRelation\":\"client_admin\"}" \
+  | jq -e '.mapping.spicedbRelation == "client_admin"' >/dev/null
+
+# Live On-Call Team resolution + UpsertOnCallSchedule
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertTeam" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"slug\":\"smoke-oncall-sre\",\"displayName\":\"Smoke On-Call SRE\"}" >/dev/null
+TEAMS_JSON="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/ListTeams" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\"}")"
+SMOKE_TEAM_ID="$(echo "${TEAMS_JSON}" | jq -r '.teams[0].id')"
+if [[ -z "${SMOKE_TEAM_ID}" || "${SMOKE_TEAM_ID}" == "null" ]]; then
+  echo "Expected at least one team for tenant ${FJORD_ID}, got: ${TEAMS_JSON}" >&2
+  exit 1
+fi
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.OperationsService/UpsertOnCallSchedule" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"teamId\":\"${SMOKE_TEAM_ID}\",\"name\":\"Smoke Primary Rotation\",\"ianaTimezone\":\"Europe/Oslo\",\"layers\":[{\"name\":\"Primary\",\"rotationIntervalHours\":24,\"handoffHourLocal\":9,\"participantPseudonymIds\":[\"e416eb9b-6c54-598b-9f1a-4144b94a17be\"]}]}" \
+  | jq -e '.schedule.teamId == "'"${SMOKE_TEAM_ID}"'"' >/dev/null
+
+# TMF621 TroubleTicket v5 & OpenBao-HMAC-signed TMF635 Usage Management v5
+curl -fsS "http://127.0.0.1:${CP_PORT}/tmf-api/troubleTicket/v5/troubleTicket" \
+  -H "Authorization: Bearer ${DEV_JWT}" | jq -e 'type == "array"' >/dev/null
+
+USAGE_HEADERS="$(mktemp)"
+USAGE_JSON="$(curl -fsS -D "${USAGE_HEADERS}" -X POST "http://127.0.0.1:${CP_PORT}/tmf-api/usageManagement/v5/usage" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"billingPeriod\":\"2026-12\"}")"
+echo "${USAGE_JSON}" | jq -e '.["@type"] == "Usage" and .status == "rated"' >/dev/null
+grep -qi "^X-OpenMSP-Transit-HMAC:" "${USAGE_HEADERS}"
+rm -f "${USAGE_HEADERS}"
+
+# Web SPA index + ADR 0009 Content-Security-Policy header
+WEB_HEADERS="$(mktemp)"
+curl -fsS -D "${WEB_HEADERS}" "http://127.0.0.1:${WEB_PORT}/on-call" >/dev/null
+grep -qi "^Content-Security-Policy:" "${WEB_HEADERS}"
+rm -f "${WEB_HEADERS}"
+
+echo "=== OpenMSP v${IMAGE_TAG} k3d + Helm live cluster smoke PASSED ==="

@@ -37,6 +37,13 @@ service PartyService {
 
   rpc RequestJitElevation(RequestJitElevationRequest) returns (RequestJitElevationResponse);
   rpc RevokeJitElevation(RevokeJitElevationRequest) returns (RevokeJitElevationResponse);
+
+  rpc CreateScimToken(CreateScimTokenRequest) returns (CreateScimTokenResponse);
+  rpc ListScimTokens(ListScimTokensRequest) returns (ListScimTokensResponse);
+  rpc RevokeScimToken(RevokeScimTokenRequest) returns (RevokeScimTokenResponse);
+  rpc UpsertScimGroupRoleMapping(UpsertScimGroupRoleMappingRequest) returns (UpsertScimGroupRoleMappingResponse);
+  rpc ListScimGroupRoleMappings(ListScimGroupRoleMappingsRequest) returns (ListScimGroupRoleMappingsResponse);
+  rpc DeleteScimGroupRoleMapping(DeleteScimGroupRoleMappingRequest) returns (DeleteScimGroupRoleMappingResponse);
 }
 
 message Provider {
@@ -47,6 +54,8 @@ message Provider {
   string root_infra_tenant_id = 5;
   google.protobuf.Timestamp created_at = 6;
   google.protobuf.Timestamp updated_at = 7;
+  string oidc_web_client_id = 8;
+  string zitadel_project_id = 9;
 }
 
 message Tenant {
@@ -83,6 +92,7 @@ message Team {
   string display_name = 4;
   string paging_webhook = 5;
   google.protobuf.Timestamp created_at = 6;
+  string paging_webhook_secret_ref_uri = 7;
 }
 
 message PartyRole {
@@ -218,6 +228,7 @@ message UpsertTeamRequest {
   string slug = 3;
   string display_name = 4;
   string paging_webhook = 5;
+  string paging_webhook_secret_ref_uri = 6;
 }
 
 message UpsertTeamResponse {
@@ -376,3 +387,84 @@ message InitiateTenantOffboardingResponse {
   string temporal_offboarding_workflow_id = 2;
   AuditSeal audit_seal = 3;
 }
+
+message ScimToken {
+  string id = 1;
+  string tenant_id = 2;
+  string description = 3;
+  string token_prefix = 4;
+  string created_by_pseudonym_id = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  google.protobuf.Timestamp last_used_at = 7;
+  google.protobuf.Timestamp revoked_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message CreateScimTokenRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string description = 3;
+  int64 ttl_seconds = 4; // 0 = non-expiring until explicitly revoked
+}
+
+message CreateScimTokenResponse {
+  ScimToken token = 1;
+  string plaintext_bearer_token = 2;
+  AuditSeal audit_seal = 3;
+}
+
+message ListScimTokensRequest {
+  string tenant_id = 1;
+}
+
+message ListScimTokensResponse {
+  repeated ScimToken tokens = 1;
+}
+
+message RevokeScimTokenRequest {
+  string tenant_id = 1;
+  string token_id = 2;
+}
+
+message RevokeScimTokenResponse {
+  AuditSeal audit_seal = 1;
+}
+
+message ScimGroupRoleMapping {
+  string id = 1;
+  string tenant_id = 2;
+  string scim_group_key = 3;
+  string spicedb_relation = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message UpsertScimGroupRoleMappingRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string scim_group_key = 3;
+  string spicedb_relation = 4;
+}
+
+message UpsertScimGroupRoleMappingResponse {
+  ScimGroupRoleMapping mapping = 1;
+  AuditSeal audit_seal = 2;
+}
+
+message ListScimGroupRoleMappingsRequest {
+  string tenant_id = 1;
+}
+
+message ListScimGroupRoleMappingsResponse {
+  repeated ScimGroupRoleMapping mappings = 1;
+}
+
+message DeleteScimGroupRoleMappingRequest {
+  string tenant_id = 1;
+  string mapping_id = 2;
+}
+
+message DeleteScimGroupRoleMappingResponse {
+  AuditSeal audit_seal = 1;
+}
+

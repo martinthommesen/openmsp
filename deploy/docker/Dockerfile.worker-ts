@@ -11,7 +11,12 @@ COPY packages/ui/package.json ./packages/ui/package.json
 COPY workers/worker-ts/package.json ./workers/worker-ts/package.json
 COPY workers/edge-worker/package.json ./workers/edge-worker/package.json
 COPY apps/web/package.json ./apps/web/package.json
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=secret,id=host_ca_bundle,target=/tmp/host-ca-bundle.crt,required=false \
+    if [ -s /tmp/host-ca-bundle.crt ]; then \
+      NODE_EXTRA_CA_CERTS=/tmp/host-ca-bundle.crt SSL_CERT_FILE=/tmp/host-ca-bundle.crt npm_config_cafile=/tmp/host-ca-bundle.crt pnpm install --frozen-lockfile; \
+    else \
+      pnpm install --frozen-lockfile; \
+    fi
 COPY packages/rpc-contracts/ ./packages/rpc-contracts/
 COPY packages/blueprint-sdk/ ./packages/blueprint-sdk/
 COPY packages/connector-sdk/ ./packages/connector-sdk/
