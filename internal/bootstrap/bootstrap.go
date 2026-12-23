@@ -22,6 +22,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
+	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	opaPolicy "github.com/martinthommesen/openmsp/policies/opa"
 	"github.com/martinthommesen/openmsp/schemas"
@@ -59,6 +60,15 @@ type Options struct {
 	Neo4jBoltURIs []string
 	Neo4jUsername string
 	Neo4jPassword string
+
+	// Optional SeaweedFS / S3 WORM & Attachment Bucket Provisioning (`M4`)
+	S3InternalEndpoint   string
+	S3Region             string
+	S3AccessKey          string
+	S3SecretKey          string
+	S3AttachmentsBucket  string
+	S3AuditWORMBucket    string
+	S3AllowedCORSOrigins []string
 
 	// Shared application-layer internal TLS CA bundle (`OPENMSP_INTERNAL_TLS_CA_FILE`)
 	InternalTLSCACertFile string
@@ -204,6 +214,40 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	logger.Info("bootstrap_stage_completed", "stage", 5, "name", "neo4j-constraints")
 
+	// Stage 5b: SeaweedFS / S3 Attachment & Object-Lock WORM Bucket Bootstrap (when configured)
+	if strings.TrimSpace(opts.S3InternalEndpoint) != "" {
+		corsOrigins := opts.S3AllowedCORSOrigins
+		if len(corsOrigins) == 0 && !isProd {
+			corsOrigins = []string{
+				"http://localhost:5173",
+				"http://127.0.0.1:5173",
+				"http://localhost:3000",
+				"http://127.0.0.1:3000",
+				"http://localhost:8080",
+				"http://openmsp.local",
+				"https://openmsp.local",
+			}
+		}
+		s3Client, s3Err := storage.NewS3Client(storage.S3Config{
+			InternalEndpoint:   opts.S3InternalEndpoint,
+			PublicEndpoint:     opts.S3InternalEndpoint,
+			Region:             opts.S3Region,
+			AccessKeyID:        opts.S3AccessKey,
+			SecretAccessKey:    opts.S3SecretKey,
+			AttachmentsBucket:  opts.S3AttachmentsBucket,
+			AuditWORMBucket:    opts.S3AuditWORMBucket,
+			InternalTLSCAFile:  opts.InternalTLSCACertFile,
+			AllowedCORSOrigins: corsOrigins,
+		})
+		if s3Err != nil {
+			return Result{}, fmt.Errorf("stage 5b (s3 client init): %w", s3Err)
+		}
+		if bErr := s3Client.EnsureBuckets(ctx); bErr != nil {
+			return Result{}, fmt.Errorf("stage 5b (s3 ensure buckets): %w", bErr)
+		}
+		logger.Info("bootstrap_stage_completed", "stage", "5b", "name", "s3-worm-buckets")
+	}
+
 	// Stage 6: Profile-Aware Baseline & Demo Seeding via NOBYPASSRLS `openmsp_app` Store!
 	pgStore, err := postgres.NewStore(ctx, opts.PostgresAppDSN, kmsProvider)
 	if err != nil {
@@ -291,6 +335,17 @@ func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken, natsCr
 	})
 	if err != nil {
 		return fmt.Errorf("CreateOrUpdateKeyValue %s: %w", JetStreamLeaderBucket, err)
+	}
+
+	_, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:      "openmsp_browser_cache_nonces",
+		Description: "OpenMSP volatile per-subject browser AES-256-GCM cache key nonces (12h TTL)",
+		TTL:         12 * time.Hour,
+		Storage:     jetstream.MemoryStorage,
+		Replicas:    replicas,
+	})
+	if err != nil {
+		return fmt.Errorf("CreateOrUpdateKeyValue openmsp_browser_cache_nonces: %w", err)
 	}
 	return nil
 }

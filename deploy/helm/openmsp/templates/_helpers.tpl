@@ -37,6 +37,31 @@ Validate global.profile and mandatory production-ha secret bindings strictly!
 {{- if and .Values.edgeWorker.enabled (not .Values.edgeWorker.capabilityEd25519PublicKey) -}}
 {{- fail "production-ha profile with edgeWorker.enabled=true requires edgeWorker.capabilityEd25519PublicKey (refusing unpinned TOFU in production)" -}}
 {{- end -}}
+{{- if and (not .Values.objectStore.deploySeaweedFsInCluster) (not .Values.objectStore.externalS3Endpoint) -}}
+{{- fail "production-ha profile with objectStore.deploySeaweedFsInCluster=false requires objectStore.externalS3Endpoint (S3 Object Lock WORM endpoint)" -}}
+{{- end -}}
+{{- if and .Values.objectStore.externalS3Endpoint (not (hasPrefix "https://" (lower .Values.objectStore.externalS3Endpoint))) -}}
+{{- fail "production-ha profile requires objectStore.externalS3Endpoint to use https://" -}}
+{{- end -}}
+{{- if and .Values.objectStore.publicS3Endpoint (not (hasPrefix "https://" (lower .Values.objectStore.publicS3Endpoint))) -}}
+{{- fail "production-ha profile requires objectStore.publicS3Endpoint to use https://" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openmsp.s3InternalEndpoint" -}}
+{{- coalesce .Values.objectStore.externalS3Endpoint (ternary "https://openmsp-seaweedfs:8334" "http://openmsp-seaweedfs:8333" (eq .Values.global.profile "production-ha")) -}}
+{{- end -}}
+
+{{- define "openmsp.s3PublicEndpoint" -}}
+{{- if .Values.objectStore.publicS3Endpoint -}}
+{{- .Values.objectStore.publicS3Endpoint -}}
+{{- else if .Values.objectStore.externalS3Endpoint -}}
+{{- .Values.objectStore.externalS3Endpoint -}}
+{{- else if eq .Values.global.profile "production-ha" -}}
+{{- printf "https://s3.%s" .Values.global.domain -}}
+{{- else -}}
+{{- printf "http://s3.%s" .Values.global.domain -}}
 {{- end -}}
 {{- end -}}
 

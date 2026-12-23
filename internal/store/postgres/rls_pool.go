@@ -126,7 +126,14 @@ func (s *Store) Close() {
 // bound strictly to the transaction (`set_config(..., is_local => true)`), making it
 // 100% safe under PgBouncer `pool_mode = transaction`.
 func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.Tx) error) error {
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	return s.WithTxOptions(ctx, sess, pgx.TxOptions{}, fn)
+}
+
+// WithTxOptions executes `fn` inside an ACID transaction opened with `opts` (for example,
+// `pgx.TxOptions{IsoLevel: pgx.RepeatableRead}`) so PostgreSQL 17 sets transaction isolation
+// on `BEGIN` BEFORE any `SELECT set_config(...)` RLS GUC query executes.
+func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx.TxOptions, fn func(tx pgx.Tx) error) error {
+	tx, err := s.Pool.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}

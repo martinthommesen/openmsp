@@ -43,6 +43,8 @@ service AuditService {
   rpc ListAuditEntries(ListAuditEntriesRequest) returns (ListAuditEntriesResponse);
   rpc VerifyAuditChain(VerifyAuditChainRequest) returns (VerifyAuditChainResponse);
   rpc ListMerkleAnchors(ListMerkleAnchorsRequest) returns (ListMerkleAnchorsResponse);
+  rpc SealMerkleAnchor(SealMerkleAnchorRequest) returns (SealMerkleAnchorResponse);
+  rpc GetMerkleProof(GetMerkleProofRequest) returns (GetMerkleProofResponse);
 }
 
 message ConnectorBinding {
@@ -287,6 +289,7 @@ message MerkleAnchorView {
   string openbao_transit_sig = 6;
   string worm_object_uri = 7;
   google.protobuf.Timestamp anchored_at = 8;
+  string worm_bundle_sha256 = 9;
 }
 
 message ListAuditEntriesRequest {
@@ -312,6 +315,9 @@ message VerifyAuditChainResponse {
   bool openbao_hmacs_verified = 2;
   int64 verified_entry_count = 3;
   int64 first_corrupted_seq = 4;
+  bool worm_anchors_verified = 5;
+  int64 verified_anchor_count = 6;
+  int64 corrupted_anchor_id = 7;
 }
 
 message ListMerkleAnchorsRequest {
@@ -322,4 +328,35 @@ message ListMerkleAnchorsRequest {
 message ListMerkleAnchorsResponse {
   repeated MerkleAnchorView anchors = 1;
   PageResponse page = 2;
+}
+
+message SealMerkleAnchorRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  int32 max_batch_entries = 3;
+}
+
+message SealMerkleAnchorResponse {
+  MerkleAnchorView anchor = 1;
+  bool no_unanchored_entries = 2;
+}
+
+message MerkleProofStep {
+  string sibling_hash_sha256 = 1;
+  bool sibling_is_left = 2;
+}
+
+message GetMerkleProofRequest {
+  string tenant_id = 1;
+  int64 tenant_seq = 2;
+}
+
+message GetMerkleProofResponse {
+  MerkleAnchorView anchor = 1;
+  int64 tenant_seq = 2;
+  string entry_hash_sha256 = 3;
+  string leaf_hash_sha256 = 4;
+  repeated MerkleProofStep proof_path = 5;
+  bool proof_verified = 6;
+  bool worm_object_verified = 7;
 }

@@ -19,6 +19,7 @@ type Evaluator struct {
 	env        *cel.Env
 	guardCache sync.Map // expr string -> cel.Program
 	routeCache sync.Map // expr string -> cel.Program
+	prioCache  sync.Map // expr string -> cel.Program
 }
 
 func NewEvaluator() (*Evaluator, error) {
@@ -156,4 +157,59 @@ func (e *Evaluator) EvalTeamRoute(expr string, ctx EvalContext) (string, error) 
 	}
 	s, _ := out.Value().(string)
 	return s, nil
+}
+
+func (e *Evaluator) compilePriorityProgram(expr string) (cel.Program, error) {
+	if len(expr) > MaxCELExprBytes {
+		return nil, fmt.Errorf("CEL priority expr exceeds %d-byte cost guard", MaxCELExprBytes)
+	}
+	if cached, ok := e.prioCache.Load(expr); ok {
+		return cached.(cel.Program), nil
+	}
+	ast, issues := e.env.Compile(expr)
+	if issues != nil && issues.Err() != nil {
+		return nil, fmt.Errorf("compile CEL priority expr: %w", issues.Err())
+	}
+	if ast.OutputType() != cel.IntType {
+		return nil, fmt.Errorf("CEL priority expr must return int, got %s", ast.OutputType())
+	}
+	prg, err := e.env.Program(ast, cel.CostLimit(MaxCELCostLimit))
+	if err != nil {
+		return nil, err
+	}
+	e.prioCache.Store(expr, prg)
+	return prg, nil
+}
+
+func (e *Evaluator) ValidatePriorityExpr(expr string) error {
+	if expr == "" {
+		return nil
+	}
+	_, err := e.compilePriorityProgram(expr)
+	return err
+}
+
+func (e *Evaluator) EvalPriorityCalc(expr string, ctx EvalContext) (int32, error) {
+	if expr == "" {
+		return 0, nil
+	}
+	prg, err := e.compilePriorityProgram(expr)
+	if err != nil {
+		return 0, err
+	}
+	out, _, err := prg.Eval(ctx.activation())
+	if err != nil {
+		return 0, err
+	}
+	v, ok := out.Value().(int64)
+	if !ok {
+		return 0, fmt.Errorf("unexpected CEL priority output %T", out.Value())
+	}
+	if v < 1 {
+		v = 1
+	}
+	if v > 5 {
+		v = 5
+	}
+	return int32(v), nil
 }

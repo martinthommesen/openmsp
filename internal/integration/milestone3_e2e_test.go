@@ -1382,6 +1382,19 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// PROOF E: Multi-Item Topological DAG `SERVICE_ORDER`, Partial-Wave Sibling
 	//          Reverse-Order Saga Rollback (`C-06`) & Encrypted `Failure` Stack Traces (`H-03`)
 	// =========================================================================
+	for _, bpKey := range []string{"bp-vpc", "bp-pg", "bp-redis"} {
+		if _, bErr := catClient.ApplyBlueprint(ctx, connect.NewRequest(&v1.ApplyBlueprintRequest{
+			Key:          bpKey,
+			MajorVersion: 1,
+			MinorVersion: 0,
+			Kind:         v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
+			Status:       v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+			Title:        "Saga Test Blueprint " + bpKey,
+			JsonSchema:   `{"type":"object","properties":{"environment":{"type":"string"},"simulateFailure":{"type":"boolean"}}}`,
+		})); bErr != nil {
+			t.Fatalf("ApplyBlueprint(%s): %v", bpKey, bErr)
+		}
+	}
 	soRollbackRes, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantOsloLogisticsID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,

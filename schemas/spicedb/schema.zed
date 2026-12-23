@@ -108,7 +108,7 @@ definition tenant_org {
     // compliance_auditor without JIT only receives `read_audit_chain_metadata`!
     permission read_audit_ledger_full = msp_operator + client_admin
     permission read_audit_chain_metadata =
-        read_audit_ledger_full + provider->audit_hash_chain_metadata
+        read_audit_ledger_full + client_it_staff + client_approver + provider->audit_hash_chain_metadata
 
     permission execute_as_tenant_agent = active_agent
 }

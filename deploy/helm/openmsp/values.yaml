@@ -1,5 +1,5 @@
 # =============================================================================
-# OpenMSP Hardened Master Helm Values (v0.4.0)
+# OpenMSP Hardened Master Helm Values (v0.5.0)
 # Deploys a 100% self-contained in-cluster stack in `k3d-dev` and supports
 # external/operator HA endpoints + CloudNativePG split clusters in `production-ha`.
 # =============================================================================
@@ -13,6 +13,7 @@ global:
     externalIssuerUrl: ""
     jwksUrl: ""
     oidcAudience: "openmsp-api"
+    oidcClientId: "openmsp-web"
   odaCanvas:
     emitComponentCRD: false
     componentName: openmsp-core-operations
@@ -30,7 +31,13 @@ global:
     samplingRatio: 0.25
 
 secrets:
-  # MANDATORY in `production-ha`: pre-existing Kubernetes Secret containing platform credentials & KMS keys
+  # MANDATORY in `production-ha`: pre-existing Kubernetes Secret containing platform credentials & KMS keys:
+  #   postgres-superuser-password, postgres-platform-password, postgres-app-password, postgres-wal-password,
+  #   neo4j-auth, neo4j-password, spicedb-preshared-key, openbao-token, nats-auth-token,
+  #   seaweedfs-s3-access-key, seaweedfs-s3-secret-key, edge-token-aead-key, openbao-transit-hmac-key,
+  #   capability-signing-key, capability-ed25519-private-key, pseudonym-email-pepper, zitadel-masterkey.
+  # CloudNativePG `production-ha` clusters also reference Kubernetes basic-auth Secrets:
+  #   `openmsp-pg-core-app`, `openmsp-pg-core-super` (when enableCoreSuperuserAccess=true), and `openmsp-pg-platform-app`.
   existingSecretName: ""
   # MANDATORY in `production-ha` when `controlPlane.edgeGateway.enabled` is true: SPIRE / cert-manager TLS Secret (`tls.crt`, `tls.key`, `ca.crt`)
   edgeMtlsSecretName: ""
@@ -51,7 +58,7 @@ bootstrapJob:
   enabled: true
   image:
     name: openmsp-bootstrap
-    tag: "0.4.0"
+    tag: "0.5.0"
   # MANDATORY in `production-ha` when `bootstrapJob.enabled=true`
   initialProvider:
     id: ""
@@ -63,7 +70,7 @@ bootstrapJob:
 controlPlane:
   image:
     name: openmsp-control-plane
-    tag: "0.4.0"
+    tag: "0.5.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -90,7 +97,7 @@ controlPlane:
 workerTs:
   image:
     name: openmsp-worker-ts
-    tag: "0.4.0"
+    tag: "0.5.0"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -130,7 +137,7 @@ edgeWorker:
   enabled: false
   image:
     name: openmsp-edge-worker
-    tag: "0.4.0"
+    tag: "0.5.0"
   replicas: 1
   edgeGatewayUrl: "https://openmsp-edge-gateway:8444"
   tlsServerName: ""
@@ -167,7 +174,7 @@ embeddings:
 web:
   image:
     name: openmsp-web
-    tag: "0.4.0"
+    tag: "0.5.0"
   replicas:
     k3dDev: 1
     productionHa: 2
@@ -252,5 +259,8 @@ objectStore:
   image: "chrislusf/seaweedfs:3.80"
   storageSize: 20Gi
   externalS3Endpoint: ""
+  publicS3Endpoint: ""
+  region: "eu-north-1"
   attachmentsBucket: "openmsp-attachments"
   wormAuditBucket: "openmsp-audit-worm"
+  maxAttachmentBytes: 26214400

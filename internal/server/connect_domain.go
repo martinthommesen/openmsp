@@ -21,6 +21,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
@@ -77,6 +78,10 @@ func (s *ControlPlaneServer) Handler() http.Handler {
 	mount(openmspv1connect.NewEventHubServiceHandler(s, opts...))
 	mount(openmspv1connect.NewAuditServiceHandler(s, opts...))
 
+	if s.State != nil && s.State.MemObjectStore != nil && s.State.Config.Profile != "production-ha" {
+		mux.Handle("/dev-s3/", s.State.MemObjectStore.ServePresignedHTTP("/dev-s3"))
+	}
+
 	s.mountAuthEndpoints(mux)
 	s.mountTemporalAndCodecEndpoints(mux)
 	s.mountTMFFacadeAndProbes(mux)
@@ -89,14 +94,37 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 			return
 		}
+		clientID := strings.TrimSpace(s.State.Config.OIDCClientID)
+		if clientID == "" {
+			clientID = "openmsp-web"
+		}
 		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"profile":                         s.State.Config.Profile,
-			"oidc_issuer":                     s.State.Config.OIDCIssuer,
-			"oidc_audience":                   s.State.Config.OIDCAudience,
-			"dev_token_endpoint_enabled":      s.State.TokenAuth.CanMintDevTokens(),
-			"capability_ed25519_active_kid":   s.State.Capabilities.ActiveKID(),
-			"capability_ed25519_public_key":   s.State.Capabilities.Ed25519PublicKeyBase64URL(),
-			"capability_ed25519_public_keys":  s.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
+			"profile":                        s.State.Config.Profile,
+			"oidc_issuer":                    s.State.Config.OIDCIssuer,
+			"oidc_audience":                  s.State.Config.OIDCAudience,
+			"oidc_client_id":                 clientID,
+			"dev_token_endpoint_enabled":     s.State.TokenAuth.CanMintDevTokens(),
+			"operator_console_enabled":       s.State.Config.IsOperatorConsoleEnabled(),
+			"client_portal_enabled":          s.State.Config.IsClientPortalEnabled(),
+			"capability_ed25519_active_kid":  s.State.Capabilities.ActiveKID(),
+			"capability_ed25519_public_key":  s.State.Capabilities.Ed25519PublicKeyBase64URL(),
+			"capability_ed25519_public_keys": s.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
+		})
+	})
+
+	mux.HandleFunc("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
+			return
+		}
+		caller, err := s.State.AuthenticateHeader(r.Header)
+		if err != nil {
+			writeTMFError(w, http.StatusUnauthorized, "401", "unauthenticated")
+			return
+		}
+		s.State.RotateBrowserCacheNonce(r.Context(), caller.SubjectID)
+		writeTMFJSON(w, http.StatusOK, map[string]any{
+			"revoked": true,
 		})
 	})
 
@@ -116,8 +144,13 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 				writeTMFError(w, http.StatusBadRequest, "400", "invalid JSON token request")
 				return
 			}
+			roleTrimmed := strings.TrimSpace(req.Role)
+			if roleTrimmed == "system_temporal_worker" || roleTrimmed == "agent_worker" {
+				writeTMFError(w, http.StatusForbidden, "403", "service roles cannot be minted via /auth/dev/token")
+				return
+			}
 			canonicalActor := id.CanonicalOrV5("actor", req.ActorID)
-			jwt, err := s.State.TokenAuth.MintDevToken(canonicalActor, req.Role, req.BoundTenantID, time.Hour, time.Now().UTC())
+			jwt, err := s.State.TokenAuth.MintDevToken(canonicalActor, roleTrimmed, req.BoundTenantID, time.Hour, time.Now().UTC())
 			if err != nil {
 				writeTMFError(w, http.StatusBadRequest, "400", err.Error())
 				return
@@ -127,7 +160,7 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 				"token_type":   "Bearer",
 				"expires_in":   3600,
 				"actor_id":     canonicalActor,
-				"role":         req.Role,
+				"role":         roleTrimmed,
 				"tenant_id":    req.BoundTenantID,
 			})
 		})
@@ -684,6 +717,9 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 		}
 		finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 		if req.Msg.ShredOpenbaoTransitKek {
+			if err := s.State.PurgeTenantS3Attachments(ctx, sess, t.Id); err != nil {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
 			if err := s.State.PGStore.ShredTenant(ctx, sess, t.Id); err != nil {
 				return nil, connect.NewError(connect.CodeInternal, err)
 			}
@@ -728,6 +764,36 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 
 	t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 	if req.Msg.ShredOpenbaoTransitKek {
+		if s.State.ObjectStore != nil {
+			keySet := make(map[string]bool)
+			listed, lErr := s.State.ObjectStore.ListObjects(ctx, s.State.ObjectStore.AttachmentsBucket(), fmt.Sprintf("tenants/%s/attachments/", t.Id))
+			if lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, lErr)
+			}
+			for _, item := range listed {
+				if strings.TrimSpace(item.Key) != "" {
+					keySet[item.Key] = true
+				}
+			}
+			for attID, att := range s.State.attachments {
+				if att != nil && att.TenantId == t.Id {
+					if k := strings.TrimSpace(s.State.attachmentKeys[attID]); k != "" {
+						keySet[k] = true
+					}
+				}
+			}
+			for k := range keySet {
+				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, dErr)
+				}
+			}
+		}
+		for attID, att := range s.State.attachments {
+			if att != nil && att.TenantId == t.Id {
+				delete(s.State.attachments, attID)
+				delete(s.State.attachmentKeys, attID)
+			}
+		}
 		if s.State.KMS != nil {
 			if err := s.State.KMS.ShredTenantKEK(ctx, t.Id); err != nil {
 				return nil, connect.NewError(connect.CodeInternal, err)
@@ -1352,6 +1418,27 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 		if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, sess, tenantID, subID); rErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
 		}
+		provID, _ := s.State.ProviderIDs()
+		purgeSess := postgres.SessionContext{
+			ScopeMode:           "system_projector",
+			ProviderID:          provID,
+			AuthorizedTenantIDs: []string{tenantID},
+			WriteTenantID:       tenantID,
+		}
+		subjAtts, lErr := s.State.PGStore.ListSubjectAttachmentObjectKeys(ctx, purgeSess, tenantID, subID)
+		if lErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr list subject attachments failed: %w", lErr))
+		}
+		for _, item := range subjAtts {
+			if s.State.ObjectStore != nil && strings.TrimSpace(item.ObjectStoreKey) != "" {
+				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), item.ObjectStoreKey); dErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", item.ID, dErr))
+				}
+			}
+			if dErr := s.State.PGStore.DeleteAttachment(ctx, purgeSess, tenantID, item.ID); dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
+				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject attachment row %s failed: %w", item.ID, dErr))
+			}
+		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
@@ -1382,6 +1469,17 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 			HoldExpiresAt:              timestamppb.New(*entry.NIS2HoldAt),
 			AuditSeal:                  seal,
 		}), nil
+	}
+	for attID, att := range s.State.attachments {
+		if att != nil && att.TenantId == tenantID && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) == canonSubID {
+			if k := strings.TrimSpace(s.State.attachmentKeys[attID]); s.State.ObjectStore != nil && k != "" {
+				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", attID, dErr))
+				}
+			}
+			delete(s.State.attachments, attID)
+			delete(s.State.attachmentKeys, attID)
+		}
 	}
 	entry.DEK = nil
 	entry.EmailHMAC = ""
@@ -2785,7 +2883,10 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 	if s.State.PGStore == nil {
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
-		wi := s.createWorkItemLocked(caller, msg)
+		wi, lErr := s.createWorkItemLockedWithValidation(ctx, caller, msg)
+		if lErr != nil {
+			return nil, nil, lErr
+		}
 		var seal *v1.AuditSeal
 		if recordAudit {
 			seal = s.State.appendAuditLocked(wi.TenantId, caller, "work_item.created", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
@@ -2805,10 +2906,17 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 	}
 	now := timestamppb.Now()
 	wiID := id.NewV7()
+	explicitPrio := msg.Priority >= 1 && msg.Priority <= 5
 	prio := msg.Priority
 	if prio <= 0 || prio > 5 {
 		prio = 2
 	}
+	calcPrio, routedTeamRef, pinnedOvID, pinnedOvVer, bpErr := s.validateAndEvaluateWorkItemBlueprints(ctx, sess, msg, prio, explicitPrio)
+	if bpErr != nil {
+		return nil, nil, bpErr
+	}
+	prio = calcPrio
+
 	vis := msg.Visibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 		vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -2823,23 +2931,8 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 	}
 
 	teamID := s.State.ResolveTeamIDContext(ctx, sess, msg.TenantId, msg.AssignedTeamId)
-	if teamID == "" && msg.BlueprintId != "" {
-		if bp, bErr := s.State.PGStore.GetBlueprint(ctx, sess, msg.BlueprintId); bErr == nil && bp != nil && bp.GetCelRules().GetTeamRoutingExpr() != "" {
-			fields := map[string]any{}
-			if msg.CustomFieldsJson != "" {
-				_ = json.Unmarshal([]byte(msg.CustomFieldsJson), &fields)
-			}
-			envStr, _ := fields["environment"].(string)
-			if routed, err := s.State.CEL.EvalTeamRoute(bp.CelRules.TeamRoutingExpr, blueprint.EvalContext{
-				Kind:        msg.Kind.String(),
-				Severity:    msg.Severity.String(),
-				Priority:    int64(prio),
-				Environment: envStr,
-				Fields:      fields,
-			}); err == nil && routed != "" {
-				teamID = s.State.ResolveTeamIDContext(ctx, sess, msg.TenantId, routed)
-			}
-		}
+	if teamID == "" && routedTeamRef != "" {
+		teamID = s.State.ResolveTeamIDContext(ctx, sess, msg.TenantId, routedTeamRef)
 	}
 
 	impacted := msg.ImpactedCfsUris
@@ -2902,6 +2995,8 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		PrimaryResourceUri:     msg.PrimaryResourceUri,
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
+		PinnedOverrideId:       pinnedOvID,
+		PinnedOverrideVersion:  pinnedOvVer,
 		CustomFieldsJson:       msg.CustomFieldsJson,
 		SlaPolicyId:            effPolicyID,
 		OrderItems:             orderItems,
@@ -2984,7 +3079,23 @@ func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Contex
 }
 
 func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v1.CreateWorkItemRequest) *v1.WorkItem {
+	wi, _ := s.createWorkItemLockedWithValidation(context.Background(), caller, msg)
+	return wi
+}
+
+func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest) (*v1.WorkItem, error) {
 	now := timestamppb.Now()
+	explicitPrio := msg.Priority >= 1 && msg.Priority <= 5
+	prio := msg.Priority
+	if prio <= 0 || prio > 5 {
+		prio = 2
+	}
+	calcPrio, routedTeamRef, pinnedOvID, pinnedOvVer, bpErr := s.validateAndEvaluateWorkItemBlueprints(ctx, postgres.SessionContext{}, msg, prio, explicitPrio)
+	if bpErr != nil {
+		return nil, bpErr
+	}
+	prio = calcPrio
+
 	wiID := s.State.nextID("wi")
 	prefix := "INC"
 	switch msg.Kind {
@@ -2994,10 +3105,6 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 		prefix = "CHG"
 	case v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM:
 		prefix = "PRB"
-	}
-	prio := msg.Priority
-	if prio <= 0 {
-		prio = 2
 	}
 	vis := msg.Visibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED {
@@ -3012,23 +3119,8 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 	}
 
 	teamID := s.State.ResolveTeamIDLocked(msg.TenantId, msg.AssignedTeamId)
-	if teamID == "" && msg.BlueprintId != "" {
-		if bp, ok := s.State.blueprints[msg.BlueprintId]; ok && bp.GetCelRules().GetTeamRoutingExpr() != "" {
-			fields := map[string]any{}
-			if msg.CustomFieldsJson != "" {
-				_ = json.Unmarshal([]byte(msg.CustomFieldsJson), &fields)
-			}
-			envStr, _ := fields["environment"].(string)
-			if routed, err := s.State.CEL.EvalTeamRoute(bp.CelRules.TeamRoutingExpr, blueprint.EvalContext{
-				Kind:        msg.Kind.String(),
-				Severity:    msg.Severity.String(),
-				Priority:    int64(prio),
-				Environment: envStr,
-				Fields:      fields,
-			}); err == nil && routed != "" {
-				teamID = s.State.ResolveTeamIDLocked(msg.TenantId, routed)
-			}
-		}
+	if teamID == "" && routedTeamRef != "" {
+		teamID = s.State.ResolveTeamIDLocked(msg.TenantId, routedTeamRef)
 	}
 
 	impacted := msg.ImpactedCfsUris
@@ -3091,6 +3183,8 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 		PrimaryResourceUri:     msg.PrimaryResourceUri,
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
+		PinnedOverrideId:       pinnedOvID,
+		PinnedOverrideVersion:  pinnedOvVer,
 		CustomFieldsJson:       msg.CustomFieldsJson,
 		SlaPolicyId:            effPolicyID,
 		OrderItems:             orderItems,
@@ -3105,7 +3199,7 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 	}
 	s.State.workItems[wi.Id] = wi
 	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
-	return wi
+	return wi, nil
 }
 
 func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Request[v1.CreateWorkItemRequest]) (*connect.Response[v1.CreateWorkItemResponse], error) {
@@ -3209,6 +3303,36 @@ func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Reque
 	}), nil
 }
 
+func (s *ControlPlaneServer) validateUpdatedWorkItemCustomFields(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, rawCustomJSON string) (string, error) {
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("custom_fields_json cannot be mutated on dispatched SERVICE_ORDER work items"))
+	}
+	trimmed := strings.TrimSpace(rawCustomJSON)
+	if trimmed == "" {
+		trimmed = "{}"
+	}
+	if strings.TrimSpace(wi.BlueprintId) == "" {
+		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return trimmed, nil
+	}
+	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
+	if rErr != nil {
+		return "", connect.NewError(connect.CodeInternal, rErr)
+	}
+	if bp == nil {
+		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return trimmed, nil
+	}
+	if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(bp.JsonSchema, ov.GetSchemaSubtypePatchJson(), trimmed); vErr != nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, vErr))
+	}
+	return trimmed, nil
+}
+
 func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Request[v1.UpdateWorkItemRequest]) (*connect.Response[v1.UpdateWorkItemResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -3227,7 +3351,17 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
 			return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 		}
+		if req.Msg.CustomFieldsJson != nil {
+			validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, sess, wi, *req.Msg.CustomFieldsJson)
+			if cErr != nil {
+				return nil, cErr
+			}
+			wi.CustomFieldsJson = validatedJSON
+		}
 		oldVis := wi.Visibility
+		if req.Msg.SubUnitId != nil {
+			wi.SubUnitId = strings.TrimSpace(*req.Msg.SubUnitId)
+		}
 		if req.Msg.Title != nil {
 			wi.Title = *req.Msg.Title
 		}
@@ -3252,6 +3386,30 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 			} else {
 				wi.AssigneePseudonymId = id.CanonicalOrV5("actor", *req.Msg.AssigneePseudonymId)
 			}
+		}
+		if req.Msg.PrimaryResourceUri != nil {
+			wi.PrimaryResourceUri = strings.TrimSpace(*req.Msg.PrimaryResourceUri)
+		}
+		if req.Msg.SlaPolicyId != nil {
+			wi.SlaPolicyId = strings.TrimSpace(*req.Msg.SlaPolicyId)
+		}
+		if req.Msg.PlannedStartAt != nil {
+			wi.PlannedStartAt = req.Msg.PlannedStartAt
+		}
+		if req.Msg.PlannedEndAt != nil {
+			wi.PlannedEndAt = req.Msg.PlannedEndAt
+		}
+		if req.Msg.ActualStartAt != nil {
+			wi.ActualStartAt = req.Msg.ActualStartAt
+		}
+		if req.Msg.ActualEndAt != nil {
+			wi.ActualEndAt = req.Msg.ActualEndAt
+		}
+		if req.Msg.ChangeType != nil {
+			wi.ChangeType = strings.TrimSpace(*req.Msg.ChangeType)
+		}
+		if req.Msg.RiskLevel != nil {
+			wi.RiskLevel = strings.TrimSpace(*req.Msg.RiskLevel)
 		}
 		if req.Msg.UpdateImpactedCfsUris {
 			wi.ImpactedCfsUris = append([]string(nil), req.Msg.ReplaceImpactedCfsUris...)
@@ -3288,7 +3446,17 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
 		return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 	}
+	if req.Msg.CustomFieldsJson != nil {
+		validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, postgres.SessionContext{}, wi, *req.Msg.CustomFieldsJson)
+		if cErr != nil {
+			return nil, cErr
+		}
+		wi.CustomFieldsJson = validatedJSON
+	}
 	oldVis := wi.Visibility
+	if req.Msg.SubUnitId != nil {
+		wi.SubUnitId = strings.TrimSpace(*req.Msg.SubUnitId)
+	}
 	if req.Msg.Title != nil {
 		wi.Title = *req.Msg.Title
 	}
@@ -3305,10 +3473,34 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 		wi.Visibility = *req.Msg.Visibility
 	}
 	if req.Msg.AssignedTeamId != nil {
-		wi.AssignedTeamId = *req.Msg.AssignedTeamId
+		wi.AssignedTeamId = s.State.ResolveTeamIDLocked(wi.TenantId, *req.Msg.AssignedTeamId)
 	}
 	if req.Msg.AssigneePseudonymId != nil {
 		wi.AssigneePseudonymId = *req.Msg.AssigneePseudonymId
+	}
+	if req.Msg.PrimaryResourceUri != nil {
+		wi.PrimaryResourceUri = strings.TrimSpace(*req.Msg.PrimaryResourceUri)
+	}
+	if req.Msg.SlaPolicyId != nil {
+		wi.SlaPolicyId = strings.TrimSpace(*req.Msg.SlaPolicyId)
+	}
+	if req.Msg.PlannedStartAt != nil {
+		wi.PlannedStartAt = req.Msg.PlannedStartAt
+	}
+	if req.Msg.PlannedEndAt != nil {
+		wi.PlannedEndAt = req.Msg.PlannedEndAt
+	}
+	if req.Msg.ActualStartAt != nil {
+		wi.ActualStartAt = req.Msg.ActualStartAt
+	}
+	if req.Msg.ActualEndAt != nil {
+		wi.ActualEndAt = req.Msg.ActualEndAt
+	}
+	if req.Msg.ChangeType != nil {
+		wi.ChangeType = strings.TrimSpace(*req.Msg.ChangeType)
+	}
+	if req.Msg.RiskLevel != nil {
+		wi.RiskLevel = strings.TrimSpace(*req.Msg.RiskLevel)
 	}
 	if req.Msg.UpdateImpactedCfsUris {
 		wi.ImpactedCfsUris = append([]string(nil), req.Msg.ReplaceImpactedCfsUris...)
@@ -3330,64 +3522,50 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	}), nil
 }
 
+func canonicalizeTargetLifecycleState(kind v1.WorkItemKind, rawState string) (string, error) {
+	if strings.TrimSpace(rawState) == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("target_lifecycle_state is required"))
+	}
+	sqlState := postgres.ToSQLLifecycleState(kind, rawState)
+	return postgres.FromSQLLifecycleState(sqlState), nil
+}
+
 func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, targetState string) error {
-	if wi.BlueprintId == "" {
+	if strings.TrimSpace(wi.BlueprintId) == "" || s.State.CEL == nil {
 		return nil
 	}
-	var bp *v1.Blueprint
-	var ov *v1.TenantBlueprintOverride
-	if s.State.PGStore != nil {
-		bp, _ = s.State.PGStore.GetBlueprint(ctx, sess, wi.BlueprintId)
-		if bp != nil {
-			if ovs, err := s.State.PGStore.ListTenantBlueprintOverrides(ctx, sess, wi.TenantId); err == nil {
-				for _, item := range ovs {
-					if item.BlueprintKey == bp.Key && item.CompatibleMajorVersion == bp.MajorVersion && item.Enabled {
-						ov = item
-						break
-					}
-				}
-			}
-		}
-	} else {
-		bp = s.State.blueprints[wi.BlueprintId]
-		if bp != nil {
-			if existing, ok := s.State.overrides[overrideKey(wi.TenantId, bp.Key, bp.MajorVersion)]; ok && existing.Enabled {
-				ov = existing
-			}
-		}
+	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
+	if rErr != nil {
+		return connect.NewError(connect.CodeInternal, rErr)
 	}
 	if bp == nil {
 		return nil
 	}
-	fields := map[string]any{}
-	if wi.CustomFieldsJson != "" {
-		_ = json.Unmarshal([]byte(wi.CustomFieldsJson), &fields)
+	fields, _ := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
+	if fields == nil {
+		fields = map[string]any{}
 	}
 	envStr, _ := fields["environment"].(string)
+	fromCanon := postgres.FromSQLLifecycleState(postgres.ToSQLLifecycleState(wi.Kind, wi.LifecycleState))
 	evalCtx := blueprint.EvalContext{
 		Kind:        wi.Kind.String(),
 		Severity:    wi.Severity.String(),
 		Priority:    int64(wi.Priority),
-		FromState:   wi.LifecycleState,
+		FromState:   fromCanon,
 		ToState:     targetState,
 		Environment: envStr,
 		Fields:      fields,
 	}
-	baseGuard := strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr())
-	extGuard := strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr())
-	var combinedGuard string
-	switch {
-	case baseGuard != "" && extGuard != "":
-		combinedGuard = fmt.Sprintf("(%s) && (%s)", baseGuard, extGuard)
-	case baseGuard != "":
-		combinedGuard = baseGuard
-	case extGuard != "":
-		combinedGuard = extGuard
-	}
-	if combinedGuard != "" {
-		allowed, gErr := s.State.CEL.EvalGuard(combinedGuard, evalCtx)
+	if baseGuard := strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr()); baseGuard != "" {
+		allowed, gErr := s.State.CEL.EvalGuard(baseGuard, evalCtx)
 		if gErr != nil || !allowed {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint CEL transition guard rejected %s -> %s", wi.LifecycleState, targetState))
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-1 CEL transition guard rejected %s -> %s", fromCanon, targetState))
+		}
+	}
+	if extGuard := strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr()); extGuard != "" {
+		allowed, gErr := s.State.CEL.EvalGuard(extGuard, evalCtx)
+		if gErr != nil || !allowed {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-2 CEL transition guard rejected %s -> %s", fromCanon, targetState))
 		}
 	}
 	return nil
@@ -3518,12 +3696,16 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
 			return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 		}
-		if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, wi, req.Msg.TargetLifecycleState); gErr != nil {
+		canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, wi, canonicalTarget); gErr != nil {
 			return nil, gErr
 		}
 		now := timestamppb.Now()
 		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, wi)
-		fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
+		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
 		vis := req.Msg.CommentVisibility
 		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -3574,12 +3756,16 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
 		return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 	}
-	if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, req.Msg.TargetLifecycleState); gErr != nil {
+	canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
+	if cErr != nil {
+		return nil, cErr
+	}
+	if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, canonicalTarget); gErr != nil {
 		return nil, gErr
 	}
 	now := timestamppb.Now()
 	calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(wi)
-	fromState := applyWorkItemStateTransitionTimers(wi, req.Msg.TargetLifecycleState, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
+	fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
 	vis := req.Msg.CommentVisibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 		vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -3617,6 +3803,10 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 	if err != nil {
 		return nil, err
 	}
+	canonicalItemState, cErr := canonicalizeTargetLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, req.Msg.TargetItemState)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
 	if s.State.PGStore != nil {
@@ -3629,7 +3819,7 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		anyFailed := false
 		for _, item := range wi.OrderItems {
 			if item.ItemCode == req.Msg.ItemCode {
-				item.ItemState = req.Msg.TargetItemState
+				item.ItemState = canonicalItemState
 				if req.Msg.ProvisionedTargetCfsUri != nil {
 					item.TargetCfsUri = *req.Msg.ProvisionedTargetCfsUri
 				}
@@ -3687,7 +3877,7 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 	anyFailed := false
 	for _, item := range wi.OrderItems {
 		if item.ItemCode == req.Msg.ItemCode {
-			item.ItemState = req.Msg.TargetItemState
+			item.ItemState = canonicalItemState
 			if req.Msg.ProvisionedTargetCfsUri != nil {
 				item.TargetCfsUri = *req.Msg.ProvisionedTargetCfsUri
 			}
@@ -3921,7 +4111,39 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 	if !CanWriteVisibility(caller, vis) {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller cannot upload attachments at requested visibility tier"))
 	}
+
+	safeName := storage.SanitizeAttachmentFilename(req.Msg.Filename)
+	if strings.TrimSpace(req.Msg.Filename) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("filename is required"))
+	}
+	maxBytes := storage.DefaultMaxAttachmentBytes
+	if s.State.ObjectStore != nil && s.State.ObjectStore.MaxAttachmentBytes() > 0 {
+		maxBytes = s.State.ObjectStore.MaxAttachmentBytes()
+	}
+	if req.Msg.ByteSize <= 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("byte_size must be > 0"))
+	}
+	if req.Msg.ByteSize > maxBytes {
+		return nil, connect.NewError(connect.CodeOutOfRange, fmt.Errorf("byte_size %d exceeds maximum attachment limit (%d bytes)", req.Msg.ByteSize, maxBytes))
+	}
+	if !storage.IsValidSHA256Hex(req.Msg.Sha256Digest) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("sha256_digest must be a 64-character hexadecimal SHA-256 hash"))
+	}
+	if storage.IsPredeclaredMIMEDisallowed(req.Msg.ContentType, req.Msg.Filename) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("disallowed active or executable attachment MIME/extension"))
+	}
+	normalizedSHA := strings.ToLower(strings.TrimSpace(req.Msg.Sha256Digest))
+	declaredCT := strings.TrimSpace(req.Msg.ContentType)
+	if declaredCT == "" {
+		declaredCT = "application/octet-stream"
+	}
+
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
+
+	const (
+		maxPendingUploadsPerActor  = 16
+		maxPendingUploadsPerTenant = 128
+	)
 
 	if s.State.PGStore != nil {
 		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
@@ -3929,23 +4151,44 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 			return nil, lErr
 		}
 		sess.WriteTenantID = wi.TenantId
+		actorPending, tenantPending, cErr := s.State.PGStore.CountPendingAttachments(ctx, sess, wi.TenantId, caller.SubjectID)
+		if cErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, cErr)
+		}
+		if actorPending >= maxPendingUploadsPerActor || tenantPending >= maxPendingUploadsPerTenant {
+			return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many unconfirmed pending attachment uploads; confirm or delete existing pending uploads first"))
+		}
+		attID := id.NewV7()
+		objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", wi.TenantId, attID, safeName)
 		att, _, uErr := s.State.PGStore.UpsertAttachment(ctx, sess, &v1.Attachment{
+			Id:                    attID,
 			TenantId:              wi.TenantId,
 			WorkItemId:            wi.Id,
 			Visibility:            vis,
 			UploadStatus:          "pending_upload",
-			Filename:              req.Msg.Filename,
-			ContentType:           req.Msg.ContentType,
+			Filename:              safeName,
+			ContentType:           declaredCT,
 			ByteSize:              req.Msg.ByteSize,
-			Sha256Digest:          req.Msg.Sha256Digest,
+			Sha256Digest:          normalizedSHA,
 			UploadedByPseudonymId: caller.SubjectID,
-		}, "", nil)
+		}, objectKey, nil)
 		if uErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, uErr)
 		}
+		putURL, pErr := s.State.ObjectStore.PresignPutURL(
+			s.State.ObjectStore.AttachmentsBucket(),
+			objectKey,
+			15*time.Minute,
+			req.Msg.ByteSize,
+			normalizedSHA,
+			declaredCT,
+		)
+		if pErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, pErr)
+		}
 		return connect.NewResponse(&v1.CreateAttachmentUploadUrlResponse{
 			AttachmentId:    att.Id,
-			PresignedPutUrl: fmt.Sprintf("https://s3.%s/uploads/%s/%s", s.State.Config.Domain, wi.TenantId, att.Id),
+			PresignedPutUrl: putURL,
 		}), nil
 	}
 
@@ -3958,23 +4201,49 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 	if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 	}
-	attID := s.State.nextID("att")
+	canonCaller := id.CanonicalOrV5("actor", caller.SubjectID)
+	var actorPending, tenantPending int64
+	for _, existing := range s.State.attachments {
+		if existing != nil && existing.TenantId == tenantID && strings.EqualFold(existing.UploadStatus, "PENDING_UPLOAD") {
+			tenantPending++
+			if id.CanonicalOrV5("actor", existing.UploadedByPseudonymId) == canonCaller {
+				actorPending++
+			}
+		}
+	}
+	if actorPending >= maxPendingUploadsPerActor || tenantPending >= maxPendingUploadsPerTenant {
+		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many unconfirmed pending attachment uploads; confirm or delete existing pending uploads first"))
+	}
+	attID := id.NewV7()
+	objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", tenantID, attID, safeName)
 	s.State.attachments[attID] = &v1.Attachment{
 		Id:                    attID,
 		TenantId:              tenantID,
 		WorkItemId:            wi.Id,
 		Visibility:            vis,
 		UploadStatus:          "PENDING_UPLOAD",
-		Filename:              req.Msg.Filename,
-		ContentType:           req.Msg.ContentType,
+		Filename:              safeName,
+		ContentType:           declaredCT,
 		ByteSize:              req.Msg.ByteSize,
-		Sha256Digest:          req.Msg.Sha256Digest,
+		Sha256Digest:          normalizedSHA,
 		UploadedByPseudonymId: caller.SubjectID,
 		CreatedAt:             timestamppb.Now(),
 	}
+	s.State.attachmentKeys[attID] = objectKey
+	putURL, pErr := s.State.ObjectStore.PresignPutURL(
+		s.State.ObjectStore.AttachmentsBucket(),
+		objectKey,
+		15*time.Minute,
+		req.Msg.ByteSize,
+		normalizedSHA,
+		declaredCT,
+	)
+	if pErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, pErr)
+	}
 	return connect.NewResponse(&v1.CreateAttachmentUploadUrlResponse{
 		AttachmentId:    attID,
-		PresignedPutUrl: fmt.Sprintf("https://s3.%s/uploads/%s/%s", s.State.Config.Domain, tenantID, attID),
+		PresignedPutUrl: putURL,
 	}), nil
 }
 
@@ -3983,9 +4252,15 @@ func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *c
 	if err != nil {
 		return nil, err
 	}
+	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermCreateTicketOrOrder, true); err != nil {
 		return nil, err
+	}
+
+	maxBytes := storage.DefaultMaxAttachmentBytes
+	if s.State.ObjectStore != nil && s.State.ObjectStore.MaxAttachmentBytes() > 0 {
+		maxBytes = s.State.ObjectStore.MaxAttachmentBytes()
 	}
 
 	if s.State.PGStore != nil {
@@ -3993,17 +4268,74 @@ func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *c
 		if sErr != nil {
 			return nil, sErr
 		}
-		att, gErr := s.State.PGStore.GetAttachment(ctx, sess, tenantID, req.Msg.AttachmentId)
+		att, objectKey, gErr := s.State.PGStore.GetAttachmentWithObjectKey(ctx, sess, tenantID, req.Msg.AttachmentId)
 		if gErr != nil || att == nil || !CanViewVisibility(caller, att.Visibility) {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 		}
-		att.UploadStatus = "verified"
-		auditIn := s.State.BuildAuditInput(tenantID, caller, "attachment.confirmed", "openmsp://attachment/"+att.Id, map[string]any{"sha256": att.Sha256Digest})
-		updated, sealed, uErr := s.State.PGStore.UpsertAttachment(ctx, sess, att, "", &auditIn)
+		if _, _, wErr := s.loadAuthorizedWorkItemContext(ctx, caller, att.TenantId, att.WorkItemId, PermReadPortal, false, minZed); wErr != nil {
+			return nil, wErr
+		}
+		if !caller.IsMSP() && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) != id.CanonicalOrV5("actor", caller.SubjectID) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only the original uploader or an MSP operator may confirm an attachment upload"))
+		}
+		if att.UploadStatus == "CLEAN_VERIFIED" || att.UploadStatus == "VERIFIED" {
+			return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: att}), nil
+		}
+		if strings.EqualFold(att.UploadStatus, "QUARANTINED") {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment upload was quarantined or expired"))
+		}
+
+		quarantineAndPurge := func(reason error) error {
+			_ = s.State.PGStore.QuarantineAttachment(ctx, sess, tenantID, att.Id, reason.Error())
+			if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey); dErr == nil {
+				_ = s.State.PGStore.DeleteQuarantinedAttachment(ctx, sess, tenantID, att.Id)
+			}
+			_, _ = s.State.AppendAuditContext(ctx, sess, tenantID, caller, "attachment.quarantined_deleted", "openmsp://attachment/"+att.Id, map[string]any{
+				"filename": att.Filename,
+				"reason":   reason.Error(),
+			})
+			return connect.NewError(connect.CodeFailedPrecondition, reason)
+		}
+
+		meta, hErr := s.State.ObjectStore.HeadObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey)
+		if hErr != nil {
+			if errors.Is(hErr, storage.ErrObjectNotFound) {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment bytes have not been uploaded to object storage"))
+			}
+			return nil, connect.NewError(connect.CodeInternal, hErr)
+		}
+		if meta.ContentLength > maxBytes || (att.ByteSize > 0 && meta.ContentLength > 0 && meta.ContentLength != att.ByteSize) {
+			return nil, quarantineAndPurge(fmt.Errorf("uploaded S3 object Content-Length (%d bytes) does not match declared byte_size (%d bytes)", meta.ContentLength, att.ByteSize))
+		}
+
+		rc, _, oErr := s.State.ObjectStore.OpenObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey)
+		if oErr != nil {
+			if errors.Is(oErr, storage.ErrObjectNotFound) {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment bytes have not been uploaded to object storage"))
+			}
+			return nil, connect.NewError(connect.CodeInternal, oErr)
+		}
+		verified, vErr := storage.VerifyUploadedAttachmentStream(rc, att.ByteSize, maxBytes, att.Sha256Digest, att.ContentType, att.Filename)
+		_ = rc.Close()
+		if vErr != nil {
+			return nil, quarantineAndPurge(vErr)
+		}
+
+		auditIn := s.State.BuildAuditInput(tenantID, caller, "attachment.confirmed", "openmsp://attachment/"+att.Id, map[string]any{
+			"sha256":       verified.SHA256Digest,
+			"byte_size":    verified.ByteSize,
+			"content_type": verified.VerifiedContentType,
+		})
+		updated, sealed, uErr := s.State.PGStore.MarkAttachmentVerified(ctx, sess, tenantID, att.Id, verified.VerifiedContentType, verified.ByteSize, &auditIn)
 		if uErr != nil {
+			if errors.Is(uErr, pgx.ErrNoRows) {
+				if latest, lErr := s.State.PGStore.GetAttachment(ctx, sess, tenantID, att.Id); lErr == nil && latest != nil && (latest.UploadStatus == "CLEAN_VERIFIED" || latest.UploadStatus == "VERIFIED") {
+					return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: latest}), nil
+				}
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment upload was concurrently quarantined, reaped, or deleted"))
+			}
 			return nil, connect.NewError(connect.CodeInternal, uErr)
 		}
-		updated.UploadStatus = "CLEAN_VERIFIED"
 		var seal *v1.AuditSeal
 		if sealed != nil {
 			seal = auditEntryToProto(*sealed)
@@ -4011,15 +4343,88 @@ func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *c
 		return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: updated, AuditSeal: seal}), nil
 	}
 
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
+	s.State.mu.RLock()
 	att, ok := s.State.attachments[req.Msg.AttachmentId]
-	if !ok || att.TenantId != tenantID || !CanViewVisibility(caller, att.Visibility) {
+	objectKey := s.State.attachmentKeys[req.Msg.AttachmentId]
+	var clonedAtt *v1.Attachment
+	var parentWorkItemVisible bool
+	if ok && att != nil {
+		clonedAtt = proto.Clone(att).(*v1.Attachment)
+		if wi := s.findWorkItemLocked(tenantID, att.WorkItemId); wi != nil && s.State.CanCallerViewWorkItem(ctx, caller, wi) {
+			parentWorkItemVisible = true
+		}
+	}
+	s.State.mu.RUnlock()
+
+	if clonedAtt == nil || clonedAtt.TenantId != tenantID || !CanViewVisibility(caller, clonedAtt.Visibility) || !parentWorkItemVisible {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 	}
-	att.UploadStatus = "CLEAN_VERIFIED"
-	seal := s.State.appendAuditLocked(tenantID, caller, "attachment.confirmed", "openmsp://attachment/"+att.Id, map[string]any{"sha256": att.Sha256Digest})
-	return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: proto.Clone(att).(*v1.Attachment), AuditSeal: seal}), nil
+	if !caller.IsMSP() && id.CanonicalOrV5("actor", clonedAtt.UploadedByPseudonymId) != id.CanonicalOrV5("actor", caller.SubjectID) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only the original uploader or an MSP operator may confirm an attachment upload"))
+	}
+	if clonedAtt.UploadStatus == "CLEAN_VERIFIED" || clonedAtt.UploadStatus == "VERIFIED" {
+		return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: clonedAtt}), nil
+	}
+	if strings.EqualFold(clonedAtt.UploadStatus, "QUARANTINED") {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment upload was quarantined or expired"))
+	}
+
+	var verified storage.VerifiedObjectResult
+	var vErr error
+	meta, hErr := s.State.ObjectStore.HeadObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey)
+	if hErr != nil {
+		if errors.Is(hErr, storage.ErrObjectNotFound) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment bytes have not been uploaded to object storage"))
+		}
+		return nil, connect.NewError(connect.CodeInternal, hErr)
+	}
+	if meta.ContentLength > maxBytes || (clonedAtt.ByteSize > 0 && meta.ContentLength > 0 && meta.ContentLength != clonedAtt.ByteSize) {
+		vErr = fmt.Errorf("uploaded S3 object Content-Length (%d bytes) does not match declared byte_size (%d bytes)", meta.ContentLength, clonedAtt.ByteSize)
+	} else {
+		rc, _, oErr := s.State.ObjectStore.OpenObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey)
+		if oErr != nil {
+			if errors.Is(oErr, storage.ErrObjectNotFound) {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment bytes have not been uploaded to object storage"))
+			}
+			return nil, connect.NewError(connect.CodeInternal, oErr)
+		}
+		verified, vErr = storage.VerifyUploadedAttachmentStream(rc, clonedAtt.ByteSize, maxBytes, clonedAtt.Sha256Digest, clonedAtt.ContentType, clonedAtt.Filename)
+		_ = rc.Close()
+	}
+
+	s.State.mu.Lock()
+	defer s.State.mu.Unlock()
+	cur, stillExists := s.State.attachments[req.Msg.AttachmentId]
+	if !stillExists || cur == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
+	}
+	if cur.UploadStatus == "CLEAN_VERIFIED" || cur.UploadStatus == "VERIFIED" {
+		return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: proto.Clone(cur).(*v1.Attachment)}), nil
+	}
+	if strings.EqualFold(cur.UploadStatus, "QUARANTINED") {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment upload was concurrently quarantined or reaped"))
+	}
+	if vErr != nil {
+		cur.UploadStatus = "QUARANTINED"
+		if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey); dErr == nil {
+			delete(s.State.attachments, req.Msg.AttachmentId)
+			delete(s.State.attachmentKeys, req.Msg.AttachmentId)
+		}
+		_ = s.State.appendAuditLocked(tenantID, caller, "attachment.quarantined_deleted", "openmsp://attachment/"+req.Msg.AttachmentId, map[string]any{
+			"filename": cur.Filename,
+			"reason":   vErr.Error(),
+		})
+		return nil, connect.NewError(connect.CodeFailedPrecondition, vErr)
+	}
+	cur.UploadStatus = "CLEAN_VERIFIED"
+	cur.ContentType = verified.VerifiedContentType
+	cur.ByteSize = verified.ByteSize
+	seal := s.State.appendAuditLocked(tenantID, caller, "attachment.confirmed", "openmsp://attachment/"+cur.Id, map[string]any{
+		"sha256":       verified.SHA256Digest,
+		"byte_size":    verified.ByteSize,
+		"content_type": verified.VerifiedContentType,
+	})
+	return connect.NewResponse(&v1.ConfirmAttachmentUploadResponse{Attachment: proto.Clone(cur).(*v1.Attachment), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, req *connect.Request[v1.CreateAttachmentDownloadUrlRequest]) (*connect.Response[v1.CreateAttachmentDownloadUrlResponse], error) {
@@ -4038,7 +4443,7 @@ func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, re
 		if sErr != nil {
 			return nil, sErr
 		}
-		att, gErr := s.State.PGStore.GetAttachment(ctx, sess, tenantID, req.Msg.AttachmentId)
+		att, objectKey, gErr := s.State.PGStore.GetAttachmentWithObjectKey(ctx, sess, tenantID, req.Msg.AttachmentId)
 		if gErr != nil || att == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 		}
@@ -4048,9 +4453,16 @@ func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, re
 		if _, _, wErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, att.WorkItemId, PermReadPortal, false, minZed); wErr != nil {
 			return nil, wErr
 		}
+		if att.UploadStatus != "CLEAN_VERIFIED" && att.UploadStatus != "VERIFIED" {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment has not completed magic-byte and SHA-256 verification"))
+		}
+		getURL, pErr := s.State.ObjectStore.PresignGetURL(s.State.ObjectStore.AttachmentsBucket(), objectKey, 5*time.Minute, att.Filename, att.ContentType)
+		if pErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, pErr)
+		}
 		return connect.NewResponse(&v1.CreateAttachmentDownloadUrlResponse{
 			Attachment:      att,
-			PresignedGetUrl: fmt.Sprintf("https://s3.%s/downloads/%s/%s", s.State.Config.Domain, tenantID, att.Id),
+			PresignedGetUrl: getURL,
 		}), nil
 	}
 
@@ -4066,9 +4478,20 @@ func (s *ControlPlaneServer) CreateAttachmentDownloadUrl(ctx context.Context, re
 	if wi := s.findWorkItemLocked(tenantID, att.WorkItemId); wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 	}
+	if att.UploadStatus != "CLEAN_VERIFIED" && att.UploadStatus != "VERIFIED" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("attachment has not completed magic-byte and SHA-256 verification"))
+	}
+	objectKey := s.State.attachmentKeys[att.Id]
+	if objectKey == "" {
+		objectKey = fmt.Sprintf("tenants/%s/attachments/%s/%s", tenantID, att.Id, storage.SanitizeAttachmentFilename(att.Filename))
+	}
+	getURL, pErr := s.State.ObjectStore.PresignGetURL(s.State.ObjectStore.AttachmentsBucket(), objectKey, 5*time.Minute, att.Filename, att.ContentType)
+	if pErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, pErr)
+	}
 	return connect.NewResponse(&v1.CreateAttachmentDownloadUrlResponse{
 		Attachment:      proto.Clone(att).(*v1.Attachment),
-		PresignedGetUrl: fmt.Sprintf("https://s3.%s/downloads/%s/%s", s.State.Config.Domain, tenantID, att.Id),
+		PresignedGetUrl: getURL,
 	}), nil
 }
 
@@ -4100,7 +4523,8 @@ func (s *ControlPlaneServer) ListAttachments(ctx context.Context, req *connect.R
 	defer s.State.mu.RUnlock()
 	var out []*v1.Attachment
 	for _, att := range s.State.attachments {
-		if att.TenantId == wi.TenantId && att.WorkItemId == wi.Id && CanViewVisibility(caller, att.Visibility) {
+		isVerified := att.UploadStatus == "CLEAN_VERIFIED" || att.UploadStatus == "VERIFIED" || att.UploadStatus == "verified"
+		if att.TenantId == wi.TenantId && att.WorkItemId == wi.Id && isVerified && CanViewVisibility(caller, att.Visibility) {
 			out = append(out, proto.Clone(att).(*v1.Attachment))
 		}
 	}
@@ -4113,20 +4537,40 @@ func (s *ControlPlaneServer) DeleteAttachment(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
+	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
+	reqPerm := PermManageWorkItemOps
+	if pErr := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); pErr != nil {
+		if cErr := s.State.CheckPermissionContext(ctx, caller, tenantID, PermCreateTicketOrOrder, true); cErr != nil {
+			return nil, pErr
+		}
+		reqPerm = PermCreateTicketOrOrder
 	}
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+		sess, sErr := s.State.SessionForCallerContext(ctx, caller, reqPerm, tenantID, true)
 		if sErr != nil {
 			return nil, sErr
 		}
-		att, gErr := s.State.PGStore.GetAttachment(ctx, sess, tenantID, req.Msg.AttachmentId)
+		att, objectKey, gErr := s.State.PGStore.GetAttachmentWithObjectKey(ctx, sess, tenantID, req.Msg.AttachmentId)
 		if gErr != nil || att == nil || !CanViewVisibility(caller, att.Visibility) {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 		}
-		if dErr := s.State.PGStore.DeleteAttachment(ctx, sess, tenantID, req.Msg.AttachmentId); dErr != nil {
+		if _, _, wErr := s.loadAuthorizedWorkItemContext(ctx, caller, att.TenantId, att.WorkItemId, PermReadPortal, false, minZed); wErr != nil {
+			return nil, wErr
+		}
+		if reqPerm == PermCreateTicketOrOrder && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) != id.CanonicalOrV5("actor", caller.SubjectID) {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only operators or the original uploader may delete this attachment"))
+		}
+		dErr := s.State.PGStore.DeleteAttachmentWithHook(ctx, sess, tenantID, req.Msg.AttachmentId, func() error {
+			if s.State.ObjectStore != nil && objectKey != "" {
+				return s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey)
+			}
+			return nil
+		})
+		if dErr != nil {
+			if errors.Is(dErr, pgx.ErrNoRows) {
+				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("attachment deletion denied or attachment no longer exists"))
+			}
 			return nil, connect.NewError(connect.CodeInternal, dErr)
 		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "attachment.deleted", "openmsp://attachment/"+req.Msg.AttachmentId, map[string]any{"id": req.Msg.AttachmentId})
@@ -4141,7 +4585,19 @@ func (s *ControlPlaneServer) DeleteAttachment(ctx context.Context, req *connect.
 	if !ok || att.TenantId != tenantID || !CanViewVisibility(caller, att.Visibility) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
 	}
+	if wi := s.findWorkItemLocked(tenantID, att.WorkItemId); wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("attachment not found"))
+	}
+	if reqPerm == PermCreateTicketOrOrder && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) != id.CanonicalOrV5("actor", caller.SubjectID) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only operators or the original uploader may delete this attachment"))
+	}
+	if objectKey := s.State.attachmentKeys[req.Msg.AttachmentId]; s.State.ObjectStore != nil && objectKey != "" {
+		if oErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), objectKey); oErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, oErr)
+		}
+	}
 	delete(s.State.attachments, req.Msg.AttachmentId)
+	delete(s.State.attachmentKeys, req.Msg.AttachmentId)
 	seal := s.State.appendAuditLocked(tenantID, caller, "attachment.deleted", "openmsp://attachment/"+req.Msg.AttachmentId, map[string]any{"id": req.Msg.AttachmentId})
 	return connect.NewResponse(&v1.DeleteAttachmentResponse{AuditSeal: seal}), nil
 }

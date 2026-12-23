@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +34,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -101,22 +105,33 @@ const (
 )
 
 type StateConfig struct {
-	Profile              string
-	Domain               string
-	TMFEnabled           bool
-	TMFBasePath          string
-	CORSAllowedOrigins   []string
-	EdgeTokenAEADKey     []byte
-	TransitHMACKey       []byte
-	CapabilitySigningKey []byte
-	CapabilityEd25519Key string
-	CapabilityKID        string
-	EmailPepper          []byte
-	OIDCIssuer           string
-	OIDCAudience         string
-	OIDCPublicKeyPEM     []byte
-	OIDCJWKSURL          string
-	Drivers              *drivers.Config
+	Profile                string
+	Domain                 string
+	TMFEnabled             bool
+	TMFBasePath            string
+	CORSAllowedOrigins     []string
+	EdgeTokenAEADKey       []byte
+	TransitHMACKey         []byte
+	CapabilitySigningKey   []byte
+	CapabilityEd25519Key   string
+	CapabilityKID          string
+	EmailPepper            []byte
+	OIDCIssuer             string
+	OIDCAudience           string
+	OIDCClientID           string
+	OIDCPublicKeyPEM       []byte
+	OIDCJWKSURL            string
+	OperatorConsoleEnabled *bool
+	ClientPortalEnabled    *bool
+	Drivers                *drivers.Config
+}
+
+func (c StateConfig) IsOperatorConsoleEnabled() bool {
+	return c.OperatorConsoleEnabled == nil || *c.OperatorConsoleEnabled
+}
+
+func (c StateConfig) IsClientPortalEnabled() bool {
+	return c.ClientPortalEnabled == nil || *c.ClientPortalEnabled
 }
 
 func ConfigFromEnv() (StateConfig, error) {
@@ -162,6 +177,9 @@ func ConfigFromEnv() (StateConfig, error) {
 			allowedOrigins = []string{
 				"http://localhost:5173",
 				"http://127.0.0.1:5173",
+				"http://localhost:3000",
+				"http://127.0.0.1:3000",
+				"http://localhost:4173",
 				"http://localhost:8080",
 				"http://" + domain,
 			}
@@ -199,23 +217,35 @@ func ConfigFromEnv() (StateConfig, error) {
 		}
 	}
 
+	parseOptBool := func(envKey string) *bool {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			if parsed, bErr := strconv.ParseBool(raw); bErr == nil {
+				return &parsed
+			}
+		}
+		return nil
+	}
+
 	return StateConfig{
-		Profile:              profile,
-		Domain:               domain,
-		TMFEnabled:           tmfEnabled,
-		TMFBasePath:          tmfBase,
-		CORSAllowedOrigins:   allowedOrigins,
-		EdgeTokenAEADKey:     []byte(os.Getenv("OPENMSP_EDGE_TOKEN_AEAD_KEY")),
-		TransitHMACKey:       []byte(os.Getenv("OPENMSP_TRANSIT_HMAC_KEY")),
-		CapabilitySigningKey: []byte(os.Getenv("OPENMSP_CAPABILITY_SIGNING_KEY")),
-		CapabilityEd25519Key: capEdKey,
-		CapabilityKID:        strings.TrimSpace(os.Getenv("OPENMSP_CAPABILITY_KID")),
-		EmailPepper:          []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
-		OIDCIssuer:           issuer,
-		OIDCAudience:         aud,
-		OIDCPublicKeyPEM:     pubPEM,
-		OIDCJWKSURL:          strings.TrimSpace(os.Getenv("OPENMSP_OIDC_JWKS_URL")),
-		Drivers:              &drvCfg,
+		Profile:                profile,
+		Domain:                 domain,
+		TMFEnabled:             tmfEnabled,
+		TMFBasePath:            tmfBase,
+		CORSAllowedOrigins:     allowedOrigins,
+		EdgeTokenAEADKey:       []byte(os.Getenv("OPENMSP_EDGE_TOKEN_AEAD_KEY")),
+		TransitHMACKey:         []byte(os.Getenv("OPENMSP_TRANSIT_HMAC_KEY")),
+		CapabilitySigningKey:   []byte(os.Getenv("OPENMSP_CAPABILITY_SIGNING_KEY")),
+		CapabilityEd25519Key:   capEdKey,
+		CapabilityKID:          strings.TrimSpace(os.Getenv("OPENMSP_CAPABILITY_KID")),
+		EmailPepper:            []byte(os.Getenv("OPENMSP_EMAIL_PEPPER")),
+		OIDCIssuer:             issuer,
+		OIDCAudience:           aud,
+		OIDCClientID:           firstNonEmptyString(os.Getenv("OPENMSP_OIDC_CLIENT_ID"), "openmsp-web"),
+		OIDCPublicKeyPEM:       pubPEM,
+		OIDCJWKSURL:            strings.TrimSpace(os.Getenv("OPENMSP_OIDC_JWKS_URL")),
+		OperatorConsoleEnabled: parseOptBool("OPENMSP_OPERATOR_CONSOLE_ENABLED"),
+		ClientPortalEnabled:    parseOptBool("OPENMSP_CLIENT_PORTAL_ENABLED"),
+		Drivers:                &drvCfg,
 	}, nil
 }
 
@@ -305,16 +335,26 @@ func ClassifyRegisteredMCPTool(toolName string) string {
 // autonomy engine, CypherGuard SID topology engine, OpenBao-HMAC JCS audit
 // ledger, AEAD Edge token sealer, single-use JTI capability authority, EdDSA/RS256
 // OIDC JWT verifier, SPIFFE mTLS bundle, and bounded JetStream delta ring.
+type browserCacheNonceEntry struct {
+	nonce     string
+	expiresAt time.Time
+}
+
 type State struct {
-	mu             sync.RWMutex
-	Config         StateConfig
-	Drivers        drivers.Config
-	storeEpochID   string
-	jetstreamSeq   atomic.Uint64
-	zedCounter     atomic.Uint64
-	idCounter      atomic.Uint64
-	latestZedToken atomic.Value // string
-	providerIDs    atomic.Pointer[[2]string]
+	mu                 sync.RWMutex
+	Config             StateConfig
+	Drivers            drivers.Config
+	instanceID         string
+	storeEpochID       string
+	browserCacheMu     sync.Mutex
+	browserCacheNonces map[string]browserCacheNonceEntry
+	merkleSealMu       sync.Mutex
+	merkleIdem         map[string]*v1.SealMerkleAnchorResponse
+	jetstreamSeq       atomic.Uint64
+	zedCounter         atomic.Uint64
+	idCounter          atomic.Uint64
+	latestZedToken     atomic.Value // string
+	providerIDs        atomic.Pointer[[2]string]
 
 	emailPepper  []byte
 	KMS          kms.Provider
@@ -324,16 +364,18 @@ type State struct {
 	WALRelay     *streaming.WALRelay
 	Neo4j        *graph.Neo4jRouter
 	Projectors   []*streaming.Neo4jProjector
-	Temporal     *temporal.Bridge
-	Embedder     *rag.Embedder
-	AuditLedger  *audit.Ledger
-	Graph        *graph.Engine
-	OPA          *policy.Engine
-	CEL          *blueprint.Evaluator
-	EdgeSealer   *crypto.EdgeTokenSealer
-	Capabilities *crypto.CapabilityAuthority
-	TokenAuth    *crypto.TokenAuthority
-	SpiffeDev    *crypto.EphemeralSpiffeBundle // populated in k3d-dev & unit tests
+	Temporal       *temporal.Bridge
+	Embedder       *rag.Embedder
+	ObjectStore    storage.ObjectStore
+	MemObjectStore *storage.MemoryObjectStore
+	AuditLedger    *audit.Ledger
+	Graph          *graph.Engine
+	OPA            *policy.Engine
+	CEL            *blueprint.Evaluator
+	EdgeSealer     *crypto.EdgeTokenSealer
+	Capabilities   *crypto.CapabilityAuthority
+	TokenAuth      *crypto.TokenAuthority
+	SpiffeDev      *crypto.EphemeralSpiffeBundle // populated in k3d-dev & unit tests
 
 	AllowLoopbackWebhooksForTest bool
 
@@ -356,6 +398,7 @@ type State struct {
 	workItems           map[string]*v1.WorkItem
 	timelines           map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments         map[string]*v1.Attachment
+	attachmentKeys      map[string]string              // attachmentID -> objectStoreKey
 	links               map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
 	swarmMasters        map[string]string                  // masterWorkItemID -> masterTenantID
 	swarmChildren       map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
@@ -383,6 +426,7 @@ type State struct {
 	relayedLog                    []relayedRingItem
 	minRelayedSeq                 uint64
 	deltaWaitCh                   chan struct{}
+	traceWaitCh                   chan struct{}
 	webhookEventCh                chan webhookTriggerEvent
 	forceConsistentAuthzUntilNano atomic.Int64
 }
@@ -686,10 +730,89 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		AllowDeterministicInDev: !isProd,
 	})
 
+	if cfg.OIDCClientID == "" {
+		cfg.OIDCClientID = "openmsp-web"
+	}
+
+	var objStore storage.ObjectStore
+	var memObjStore *storage.MemoryObjectStore
+	useS3 := strings.EqualFold(strings.TrimSpace(drvCfg.S3ObjectStoreDriver), "s3") ||
+		(strings.TrimSpace(drvCfg.S3ObjectStoreDriver) == "" && strings.TrimSpace(drvCfg.S3InternalEndpoint) != "")
+	if isProd && !useS3 {
+		if neo4jRouter != nil {
+			neo4jRouter.Close(ctx)
+		}
+		if streamBus != nil {
+			streamBus.Close()
+		}
+		if pgStore != nil {
+			pgStore.Close()
+		}
+		_ = authzEngine.Close()
+		return nil, errors.New("server: S3 object storage is mandatory in production-ha (MemoryObjectStore is forbidden)")
+	}
+	if useS3 {
+		pubEndpoint := strings.TrimSpace(drvCfg.S3PublicEndpoint)
+		if pubEndpoint == "" {
+			if isProd {
+				pubEndpoint = "https://s3." + cfg.Domain
+			} else {
+				pubEndpoint = drvCfg.S3InternalEndpoint
+			}
+		}
+		s3Client, s3Err := storage.NewS3Client(storage.S3Config{
+			InternalEndpoint:   drvCfg.S3InternalEndpoint,
+			PublicEndpoint:     pubEndpoint,
+			Region:             drvCfg.S3Region,
+			AccessKeyID:        drvCfg.S3AccessKey,
+			SecretAccessKey:    drvCfg.S3SecretKey,
+			AttachmentsBucket:  drvCfg.S3AttachmentsBucket,
+			AuditWORMBucket:    drvCfg.S3AuditWORMBucket,
+			MaxAttachmentBytes: drvCfg.S3MaxAttachmentBytes,
+			InternalTLSCAFile:  drvCfg.InternalTLSCACertFile,
+			AllowedCORSOrigins: cfg.CORSAllowedOrigins,
+		})
+		if s3Err != nil {
+			if neo4jRouter != nil {
+				neo4jRouter.Close(ctx)
+			}
+			if streamBus != nil {
+				streamBus.Close()
+			}
+			if pgStore != nil {
+				pgStore.Close()
+			}
+			_ = authzEngine.Close()
+			return nil, s3Err
+		}
+		if bErr := s3Client.EnsureBuckets(ctx); bErr != nil {
+			if isProd {
+				if neo4jRouter != nil {
+					neo4jRouter.Close(ctx)
+				}
+				if streamBus != nil {
+					streamBus.Close()
+				}
+				if pgStore != nil {
+					pgStore.Close()
+				}
+				_ = authzEngine.Close()
+				return nil, fmt.Errorf("server: S3 EnsureBuckets failed closed in production-ha: %w", bErr)
+			}
+			slog.Warn("s3_ensure_buckets_warning", "error", bErr)
+		}
+		objStore = s3Client
+	} else {
+		memObjStore = storage.NewMemoryObjectStore("http://localhost:8080/dev-s3", drvCfg.S3MaxAttachmentBytes)
+		objStore = memObjStore
+	}
+
 	s := &State{
 		Config:              cfg,
 		Drivers:             drvCfg,
+		instanceID:          holderID,
 		storeEpochID:        id.DeterministicV5("epoch:openmsp-v03-primary"),
+		browserCacheNonces:  make(map[string]browserCacheNonceEntry),
 		emailPepper:         pepper,
 		KMS:                 kmsProvider,
 		Authz:               authzEngine,
@@ -699,6 +822,8 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		Neo4j:               neo4jRouter,
 		Temporal:            temporalBridge,
 		Embedder:            embedder,
+		ObjectStore:         objStore,
+		MemObjectStore:      memObjStore,
 		AuditLedger:         audit.NewLedger(hmacKey),
 		Graph:               graph.NewEngine(id.DemoTenantSharedInfraID),
 		OPA:                 opaEngine,
@@ -725,6 +850,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		workItems:           make(map[string]*v1.WorkItem),
 		timelines:           make(map[string][]*v1.TimelineEntry),
 		attachments:         make(map[string]*v1.Attachment),
+		attachmentKeys:      make(map[string]string),
 		links:               make(map[string][]*workItemLinkRecord),
 		swarmMasters:        make(map[string]string),
 		swarmChildren:       make(map[string][]*v1.SwarmChildSummary),
@@ -745,6 +871,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		blastCharges:        make(map[string][]blastChargeRecord),
 		provenanceLog:       make(map[string][]*v1.AssertionProvenanceRecord),
 		deltaWaitCh:         make(chan struct{}),
+		traceWaitCh:         make(chan struct{}),
 		webhookEventCh:      make(chan webhookTriggerEvent, 512),
 	}
 	s.zedCounter.Store(100)
@@ -958,6 +1085,12 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 	if err != nil {
 		return CallerPrincipal{}, connect.NewError(connect.CodeUnauthenticated, err)
 	}
+	if s.Config.Profile == "production-ha" && claims.Role == "system_temporal_worker" {
+		return CallerPrincipal{}, connect.NewError(
+			connect.CodeUnauthenticated,
+			errors.New("system_temporal_worker Bearer tokens are forbidden on public :8080 in production-ha (use :8443 SPIFFE mTLS)"),
+		)
+	}
 	return CallerPrincipal{
 		SubjectID:     id.CanonicalOrV5("actor", claims.Subject),
 		Role:          claims.Role,
@@ -965,8 +1098,8 @@ func (s *State) AuthenticateHeader(h http.Header) (CallerPrincipal, error) {
 	}, nil
 }
 
-// AuthenticateRequest accepts either a signed `Authorization: Bearer <jwt>` header OR
-// an in-process `:8443` SPIFFE mTLS `system_temporal_worker` context identity.
+// AuthenticateRequest accepts either an in-process `:8443` SPIFFE mTLS `system_temporal_worker`
+// context identity (when no Bearer header overrides it) OR a signed `Authorization: Bearer <jwt>`.
 func (s *State) AuthenticateRequest(ctx context.Context, h http.Header) (CallerPrincipal, error) {
 	if h != nil && strings.TrimSpace(h.Get("Authorization")) != "" {
 		return s.AuthenticateHeader(h)
@@ -975,6 +1108,172 @@ func (s *State) AuthenticateRequest(ctx context.Context, h http.Header) (CallerP
 		return workerCaller, nil
 	}
 	return s.AuthenticateHeader(h)
+}
+
+func (s *State) InstanceID() string {
+	if s == nil || s.instanceID == "" {
+		return "cp-singleton"
+	}
+	return s.instanceID
+}
+
+// AcquireShortLeaderLease acquires or renews a short-lived NATS KV lease using the per-pod
+// `s.instanceID` (`M4-P0-05`), checking CAS `Update` errors so losing pods never run concurrently.
+func (s *State) AcquireShortLeaderLease(ctx context.Context, leaseKey string) bool {
+	if s == nil || s.StreamBus == nil || s.StreamBus.LeaderKV == nil {
+		return true
+	}
+	holder := leaseKey + "-" + s.InstanceID()
+	if _, kvErr := s.StreamBus.LeaderKV.Create(ctx, leaseKey, []byte(holder)); kvErr == nil {
+		return true
+	}
+	entry, gErr := s.StreamBus.LeaderKV.Get(ctx, leaseKey)
+	if gErr != nil || string(entry.Value()) != holder {
+		return false
+	}
+	if _, uErr := s.StreamBus.LeaderKV.Update(ctx, leaseKey, []byte(holder), entry.Revision()); uErr != nil {
+		return false
+	}
+	return true
+}
+
+const browserCacheNonceTTL = 12 * time.Hour
+
+func browserCacheKVKey(subjectID string) string {
+	clean := strings.TrimSpace(subjectID)
+	var sb strings.Builder
+	sb.WriteString("nonce.")
+	for i := 0; i < len(clean); i++ {
+		b := clean[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+			sb.WriteByte(b)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	return sb.String()
+}
+
+func (s *State) GetOrCreateBrowserCacheNonce(ctx context.Context, subjectID string) (string, error) {
+	canonSub := id.CanonicalOrV5("actor", subjectID)
+	kvKey := browserCacheKVKey(canonSub)
+	if s.StreamBus != nil && s.StreamBus.BrowserCacheKV != nil {
+		if entry, gErr := s.StreamBus.BrowserCacheKV.Get(ctx, kvKey); gErr == nil && len(entry.Value()) > 0 {
+			return string(entry.Value()), nil
+		}
+		raw := make([]byte, 16)
+		if _, rErr := io.ReadFull(rand.Reader, raw); rErr != nil {
+			return "", rErr
+		}
+		cand := hex.EncodeToString(raw)
+		if _, cErr := s.StreamBus.BrowserCacheKV.Create(ctx, kvKey, []byte(cand)); cErr == nil {
+			return cand, nil
+		}
+		if entry, gErr := s.StreamBus.BrowserCacheKV.Get(ctx, kvKey); gErr == nil && len(entry.Value()) > 0 {
+			return string(entry.Value()), nil
+		}
+		return cand, nil
+	}
+
+	now := time.Now().UTC()
+	s.browserCacheMu.Lock()
+	defer s.browserCacheMu.Unlock()
+	if cur, ok := s.browserCacheNonces[canonSub]; ok && now.Before(cur.expiresAt) && cur.nonce != "" {
+		return cur.nonce, nil
+	}
+	raw := make([]byte, 16)
+	if _, rErr := io.ReadFull(rand.Reader, raw); rErr != nil {
+		return "", rErr
+	}
+	cand := hex.EncodeToString(raw)
+	s.browserCacheNonces[canonSub] = browserCacheNonceEntry{
+		nonce:     cand,
+		expiresAt: now.Add(browserCacheNonceTTL),
+	}
+	return cand, nil
+}
+
+func (s *State) RotateBrowserCacheNonce(ctx context.Context, subjectID string) {
+	canonSub := id.CanonicalOrV5("actor", subjectID)
+	if s.StreamBus != nil && s.StreamBus.BrowserCacheKV != nil {
+		_ = s.StreamBus.BrowserCacheKV.Delete(ctx, browserCacheKVKey(canonSub))
+	}
+	s.browserCacheMu.Lock()
+	delete(s.browserCacheNonces, canonSub)
+	s.browserCacheMu.Unlock()
+}
+
+// DeriveBrowserCacheKey derives a deterministic 32-byte `AES-256-GCM` browser cache key per
+// `(storeEpochID, subjectID, volatile 12h NATS KV nonce)` via OpenBao Transit HMAC + HKDF-SHA256
+// (`M4-P0-09`), so sibling tabs and page reloads across any Control Plane pod share the exact
+// same RAM-only key while `POST /auth/logout` or 12h expiry cryptographically shreds disk ciphertexts.
+func (s *State) DeriveBrowserCacheKey(ctx context.Context, subjectID string) ([]byte, error) {
+	canonSub := id.CanonicalOrV5("actor", subjectID)
+	nonce, err := s.GetOrCreateBrowserCacheNonce(ctx, canonSub)
+	if err != nil {
+		return nil, err
+	}
+	ikmFrame := fmt.Sprintf("openmsp.browser-cache-ikm.v1|%s|%s|%s", s.storeEpochID, canonSub, nonce)
+	var ikm []byte
+	if s.KMS != nil {
+		sig, kErr := s.KMS.SignAuditFrame(ctx, []byte(ikmFrame))
+		if kErr != nil {
+			return nil, kErr
+		}
+		ikm = []byte(sig)
+	} else {
+		ikm = []byte(ikmFrame)
+	}
+	// HKDF-SHA256 (RFC 5869) Extract + Expand (L = 32 bytes)
+	extractMAC := hmac.New(sha256.New, []byte("openmsp.browser-cache-salt.v1|"+s.storeEpochID))
+	_, _ = extractMAC.Write(ikm)
+	prk := extractMAC.Sum(nil)
+
+	expandMAC := hmac.New(sha256.New, prk)
+	_, _ = expandMAC.Write([]byte("openmsp.browser-cache-aes256gcm.v1|" + canonSub))
+	_, _ = expandMAC.Write([]byte{0x01})
+	return expandMAC.Sum(nil), nil
+}
+
+// PurgeTenantS3Attachments deletes every S3 attachment object under `tenants/<tenantID>/attachments/`
+// (plus any DB-tracked keys) fail-closed before marking a tenant `shredded` (`M4-P0-02`).
+func (s *State) PurgeTenantS3Attachments(ctx context.Context, sess postgres.SessionContext, tenantID string) error {
+	if s == nil || s.ObjectStore == nil {
+		return nil
+	}
+	keySet := make(map[string]bool)
+	prefix := fmt.Sprintf("tenants/%s/attachments/", tenantID)
+	listed, err := s.ObjectStore.ListObjects(ctx, s.ObjectStore.AttachmentsBucket(), prefix)
+	if err != nil {
+		return fmt.Errorf("list S3 attachments for tenant %s: %w", tenantID, err)
+	}
+	for _, item := range listed {
+		if strings.TrimSpace(item.Key) != "" {
+			keySet[item.Key] = true
+		}
+	}
+	if s.PGStore != nil {
+		dbKeys, kErr := s.PGStore.ListTenantAttachmentObjectKeys(ctx, sess, tenantID)
+		if kErr != nil {
+			return fmt.Errorf("query PostgreSQL attachment keys for tenant %s: %w", tenantID, kErr)
+		}
+		for _, k := range dbKeys {
+			if strings.TrimSpace(k) != "" {
+				keySet[k] = true
+			}
+		}
+	}
+	for k := range keySet {
+		if dErr := s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), k); dErr != nil {
+			return fmt.Errorf("delete S3 attachment %s during tenant shred: %w", k, dErr)
+		}
+	}
+	if s.PGStore != nil {
+		if rErr := s.PGStore.DeleteTenantAttachmentRows(ctx, sess, tenantID); rErr != nil {
+			return fmt.Errorf("delete PostgreSQL attachment rows for tenant %s: %w", tenantID, rErr)
+		}
+	}
+	return nil
 }
 
 func (s *State) nextID(_ string) string {
@@ -2718,21 +3017,7 @@ func (s *State) seedReferenceEnvironment() {
 	}
 	s.emitDeltaLocked(apr1.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr1.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, apr1)
 
-	entries := s.AuditLedger.List(tFjord, 0, 0)
-	if len(entries) > 0 {
-		s.merkleAnchors[tFjord] = []*v1.MerkleAnchorView{
-			{
-				Id:                1,
-				TenantId:          tFjord,
-				FromSeq:           1,
-				ToSeq:             entries[len(entries)-1].TenantSeq,
-				MerkleRootSha256:  entries[len(entries)-1].EntryHash,
-				OpenbaoTransitSig: "vault:v1:hmac-sha256:" + entries[len(entries)-1].OpenBaoTransitHMAC[:32],
-				WormObjectUri:     "s3://openmsp-audit-worm-eu-north/" + tFjord + "/anchor-000001.json",
-				AnchoredAt:        tsNow,
-			},
-		}
-	}
+	_, _, _ = s.SealTenantMerkleAnchorContext(context.Background(), tFjord, DefaultMerkleBatchSize)
 }
 
 // SortedWorkItemsLocked returns authorized work items ordered by Priority ASC, DisplayKey ASC in memory mode.

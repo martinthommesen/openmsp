@@ -1,10 +1,7 @@
 import {
-  JitRoleAccessCharacteristics,
-  K8sNamespaceCharacteristics,
-} from "@openmsp/blueprint-sdk"
-import {
   BlueprintKind,
   DEMO_IDS,
+  type KnowledgeEntrySummary,
   newUuidV7,
   OrderItemAction,
   SeverityLevel,
@@ -16,21 +13,29 @@ import {
   Button,
   ClientPortalBrandScope,
   type ColorSchemePreference,
+  InlineAlert,
   LiveStatusRegion,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useForm } from "@tanstack/react-form"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { Either, Schema } from "effect"
 import React, { useEffect, useId, useState } from "react"
 
+import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
+import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useShellContext } from "../router"
 import {
   approvalsCollection,
+  beginOidcPkceAuthorizeFlow,
+  getControlPlaneAuthConfig,
+  isWorkspaceEligibleRole,
+  JIT_ROLE_FORM_LAYOUT,
+  JIT_ROLE_JSON_SCHEMA,
+  K8S_NAMESPACE_FORM_LAYOUT,
+  K8S_NAMESPACE_JSON_SCHEMA,
   PERSONA_PRESETS,
   runWithResilientRpc,
   upsertCollectionRow,
@@ -157,20 +162,12 @@ const styles = stylex.create({
     borderColor: tokens.borderDefault,
     borderRadius: tokens.radiusMd,
   },
-  formBox: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    paddingTop: "0.5rem",
-    borderTopWidth: "1px",
-    borderTopStyle: "solid",
-    borderTopColor: tokens.borderDefault,
-  },
   cardHeader: {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
     gap: "0.5rem",
+    flexWrap: "wrap",
     paddingBottom: "0.5rem",
     borderBottomWidth: "1px",
     borderBottomStyle: "solid",
@@ -193,6 +190,26 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: tokens.borderDefault,
     backgroundColor: tokens.bgCanvas,
+  },
+  cfsRowSelected: {
+    backgroundColor: tokens.bgSelected,
+    borderColor: tokens.accent,
+  },
+  citationCard: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.375rem",
+    padding: "0.625rem 0.75rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.accent,
+    backgroundColor: tokens.accentSubtle,
+  },
+  citationSnippet: {
+    margin: 0,
+    fontSize: "0.78125rem",
+    color: tokens.textPrimary,
   },
   intentStack: {
     display: "flex",
@@ -227,11 +244,6 @@ const styles = stylex.create({
       outlineColor: tokens.focusRing,
     },
   },
-  fieldGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(10.5rem, 1fr))",
-    gap: "0.625rem",
-  },
   label: {
     display: "flex",
     flexDirection: "column",
@@ -240,18 +252,11 @@ const styles = stylex.create({
     fontWeight: 550,
     color: tokens.textSecondary,
   },
-  noticeBox: {
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.accent,
-    backgroundColor: tokens.accentSubtle,
-    fontSize: "0.78125rem",
-  },
-  errorText: {
-    color: tokens.criticalText,
-    fontSize: "0.75rem",
+  buttonRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.5rem",
+    flexWrap: "wrap",
   },
 })
 
@@ -259,11 +264,17 @@ export function ClientPortal(props: {
   readonly scheme: ColorSchemePreference
   readonly onChangeScheme: (next: ColorSchemePreference) => void
 }) {
-  const { persona, devAuthEnabled, switchPersona } = useShellContext()
+  const { persona, devAuthEnabled, sessionVault, switchPersona, signOut } =
+    useShellContext()
+  const authCfg = getControlPlaneAuthConfig()
+  const personaSelectId = useId()
 
   const orgSelectId = useId()
   const schemeSelectId = useId()
   const intentInputId = useId()
+  const blueprintSelectId = useId()
+  const ticketTitleId = useId()
+  const ticketDescId = useId()
 
   const [tenantId, setTenantId] = useState<string>(
     persona.boundTenantId ?? DEMO_IDS.tenantFjordBank,
@@ -271,6 +282,20 @@ export function ClientPortal(props: {
   const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>(
     DEMO_IDS.blueprintK8sNamespace,
   )
+  const [prefilledBlueprintValues, setPrefilledBlueprintValues] = useState<
+    Record<string, unknown> | undefined
+  >(undefined)
+  const [citedKnowledge, setCitedKnowledge] = useState<
+    ReadonlyArray<KnowledgeEntrySummary>
+  >([])
+  const [showSupportTicketComposer, setShowSupportTicketComposer] =
+    useState(false)
+  const [supportTitle, setSupportTitle] = useState("")
+  const [supportDescription, setSupportDescription] = useState("")
+  const [selectedWorkItemForFiles, setSelectedWorkItemForFiles] = useState<
+    string | null
+  >(null)
+
   const [intentInput, setIntentInput] = useState<string>(
     "Provision a staging Kubernetes namespace for payments-sandbox",
   )
@@ -318,150 +343,39 @@ export function ClientPortal(props: {
   })
 
   const catalogQuery = useQuery({
-    queryKey: ["portal-catalog", persona.actorId, persona.role, effectiveTenantId],
+    queryKey: [
+      "portal-catalog",
+      persona.actorId,
+      persona.role,
+      effectiveTenantId,
+    ],
     enabled: Boolean(effectiveTenantId),
     queryFn: () =>
-      runWithResilientRpc("CatalogService.ResolveEffectiveCatalog", (c, signal) =>
-        c.catalog.resolveEffectiveCatalog(
-          { tenantId: effectiveTenantId },
-          { signal },
-        ),
+      runWithResilientRpc(
+        "CatalogService.ResolveEffectiveCatalog",
+        (c, signal) =>
+          c.catalog.resolveEffectiveCatalog(
+            { tenantId: effectiveTenantId },
+            { signal },
+          ),
       ),
   })
 
   const catalogSpecs = (catalogQuery.data?.effectiveCatalogSpecs ?? []).filter(
     (bp) => bp.kind === BlueprintKind.CATALOG_SPEC,
   )
+  const activeBlueprint =
+    catalogSpecs.find((b) => b.id === selectedBlueprintId) ?? catalogSpecs[0]
 
-  const orderForm = useForm({
-    defaultValues: {
-      blueprintId: DEMO_IDS.blueprintK8sNamespace as string,
-      // K8sNamespaceCharacteristics fields
-      namespaceSlug: "payments-sandbox",
-      environment: "staging" as "dev" | "staging" | "production",
-      cpuQuotaCores: 12,
-      costCenter: "CC-4410",
-      // JitRoleAccessCharacteristics fields
-      roleSlug: "logs-investigator" as
-        | "db-readonly"
-        | "logs-investigator"
-        | "release-approver",
-      durationHours: 4,
-      businessReason: "Investigate checkout gateway latency",
-    },
-    onSubmit: async ({ value }) => {
-      setFormError(null)
-      const targetCfs =
-        cfsQuery.data?.nodes[0]?.sidUri ?? `sid:cfs:${effectiveTenantId}:default`
-
-      let orderTitle: string
-      let orderDescription: string
-      let itemCode: string
-      let charsJson: string
-
-      const activeBp = catalogSpecs.find((b) => b.id === value.blueprintId)
-      const isJitRole =
-        value.blueprintId === DEMO_IDS.blueprintJitRoleAccess ||
-        activeBp?.key === "iam.zitadel.jit-group"
-
-      if (isJitRole) {
-        const validated = Schema.decodeUnknownEither(JitRoleAccessCharacteristics)({
-          role_slug: value.roleSlug,
-          duration_hours: Number(value.durationHours),
-          business_reason: value.businessReason,
-        })
-        if (Either.isLeft(validated)) {
-          setFormError(
-            "Role grant validation failed: duration must be 1 to 24 hours and business reason at least 8 characters.",
-          )
-          return
-        }
-        charsJson = JSON.stringify(validated.right)
-        orderTitle = `Grant ${validated.right.role_slug} Role (${validated.right.duration_hours}h)`
-        orderDescription = `Requested from ${activeTenant?.whiteLabelConfig?.brandName ?? "Service Portal"}: ${validated.right.business_reason}`
-        itemCode = `role-${validated.right.role_slug}`
-      } else {
-        const validated = Schema.decodeUnknownEither(K8sNamespaceCharacteristics)({
-          namespace_slug: value.namespaceSlug,
-          environment: value.environment,
-          cpu_quota_cores: Number(value.cpuQuotaCores),
-          cost_center: value.costCenter,
-        })
-        if (Either.isLeft(validated)) {
-          setFormError(
-            "Namespace validation failed: slug must be 3 to 32 lowercase alphanumeric/hyphen characters, CPU quota 2 to 64 cores, and cost center at least 3 characters.",
-          )
-          return
-        }
-        charsJson = JSON.stringify(validated.right)
-        orderTitle = `Provision Namespace ${validated.right.namespace_slug} (${validated.right.environment})`
-        orderDescription = `Submitted from ${activeTenant?.whiteLabelConfig?.brandName ?? "Service Portal"} under cost center ${validated.right.cost_center}.`
-        itemCode = `ns-${validated.right.namespace_slug}`
-      }
-
-      try {
-        const created = await runWithResilientRpc(
-          "OperationsService.CreateWorkItem",
-          (c, signal) =>
-            c.operations.createWorkItem(
-              {
-                tenantId: effectiveTenantId,
-                kind: WorkItemKind.SERVICE_ORDER,
-                title: orderTitle,
-                descriptionMd: orderDescription,
-                severity: SeverityLevel.MINOR,
-                priority: 3,
-                visibility: VisibilityTier.PUBLIC_REQUESTER,
-                blueprintId: value.blueprintId,
-                customFieldsJson: charsJson,
-                impactedCfsUris: [targetCfs],
-                orderItems: [
-                  {
-                    itemCode,
-                    orderAction: OrderItemAction.ADD,
-                    blueprintId: value.blueprintId,
-                    targetCfsUri: targetCfs,
-                    serviceCharacteristicsJson: charsJson,
-                  },
-                ],
-              },
-              { signal },
-            ),
-        )
-
-        if (created.workItem) {
-          upsertCollectionRow(workItemsCollection, {
-            id: created.workItem.id,
-            displayKey: created.workItem.displayKey,
-            tenantId: created.workItem.tenantId,
-            kind: WorkItemKind.SERVICE_ORDER,
-            title: created.workItem.title,
-            descriptionMd: created.workItem.descriptionTokenizedMd,
-            lifecycleState: created.workItem.lifecycleState,
-            severity: created.workItem.severity,
-            priority: created.workItem.priority,
-            visibility: VisibilityTier.PUBLIC_REQUESTER,
-            assignedTeamId:
-              created.workItem.assignedTeamId || DEMO_IDS.teamPlatformK8s,
-            primaryResourceUri: targetCfs,
-            impactedCfsUris: [targetCfs],
-            slaRemainingSecs: 7200,
-            slaClockRunning: true,
-            orderItemCount: created.workItem.orderItems.length,
-            version: created.workItem.version,
-          })
-          setIntentFeedback(
-            `Submitted Service Order ${created.workItem.displayKey} (${created.workItem.orderItems.length} item queued).`,
-          )
-          setStatusMsg(`Submitted service order ${created.workItem.displayKey}`)
-        }
-      } catch (err) {
-        setFormError(
-          err instanceof Error ? err.message : "Service order submission failed",
-        )
-      }
-    },
-  })
+  useEffect(() => {
+    if (
+      activeBlueprint &&
+      activeBlueprint.id !== selectedBlueprintId &&
+      !catalogSpecs.some((b) => b.id === selectedBlueprintId)
+    ) {
+      setSelectedBlueprintId(activeBlueprint.id)
+    }
+  }, [activeBlueprint, catalogSpecs, selectedBlueprintId])
 
   const handleRouteIntent = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -476,45 +390,161 @@ export function ClientPortal(props: {
           ),
       )
       setIntentFeedback(routed.assistantReplyMd)
+      setCitedKnowledge(routed.citedKnowledge ?? [])
+      if (routed.recommendedWorkItemKind === WorkItemKind.TROUBLE_TICKET) {
+        setShowSupportTicketComposer(true)
+        setSupportTitle(intentInput.slice(0, 96))
+        setSupportDescription(intentInput)
+      }
       if (routed.recommendedBlueprintId) {
-        orderForm.setFieldValue("blueprintId", routed.recommendedBlueprintId)
         setSelectedBlueprintId(routed.recommendedBlueprintId)
       }
-      const parsed = JSON.parse(routed.prefilledFieldsJson) as Record<
-        string,
-        unknown
-      >
-      if (typeof parsed["namespace_slug"] === "string") {
-        orderForm.setFieldValue("namespaceSlug", parsed["namespace_slug"])
-      }
-      if (
-        parsed["environment"] === "dev" ||
-        parsed["environment"] === "staging" ||
-        parsed["environment"] === "production"
-      ) {
-        orderForm.setFieldValue("environment", parsed["environment"])
-      }
-      if (typeof parsed["cpu_quota_cores"] === "number") {
-        orderForm.setFieldValue("cpuQuotaCores", parsed["cpu_quota_cores"])
-      }
-      if (typeof parsed["cost_center"] === "string") {
-        orderForm.setFieldValue("costCenter", parsed["cost_center"])
-      }
-      if (
-        parsed["role_slug"] === "db-readonly" ||
-        parsed["role_slug"] === "logs-investigator" ||
-        parsed["role_slug"] === "release-approver"
-      ) {
-        orderForm.setFieldValue("roleSlug", parsed["role_slug"])
-      }
-      if (typeof parsed["duration_hours"] === "number") {
-        orderForm.setFieldValue("durationHours", parsed["duration_hours"])
-      }
-      if (typeof parsed["business_reason"] === "string") {
-        orderForm.setFieldValue("businessReason", parsed["business_reason"])
+      if (routed.prefilledFieldsJson) {
+        const parsed = JSON.parse(routed.prefilledFieldsJson) as Record<
+          string,
+          unknown
+        >
+        setPrefilledBlueprintValues(parsed)
       }
     } catch {
       // Keep current form values if intent routing fails
+    }
+  }
+
+  const handleSubmitDynamicCatalogOrder = async (
+    validatedFields: Record<string, unknown>,
+  ) => {
+    if (!activeBlueprint) return
+    setFormError(null)
+    const targetCfs =
+      cfsQuery.data?.nodes[0]?.sidUri ?? `sid:cfs:${effectiveTenantId}:default`
+    const charsJson = JSON.stringify(validatedFields)
+    const primarySlug =
+      String(
+        validatedFields["namespace_slug"] ??
+          validatedFields["role_slug"] ??
+          activeBlueprint.key,
+      ) || activeBlueprint.key
+    const orderTitle = `${activeBlueprint.title}: ${primarySlug}`
+    const orderDescription = `Ordered ${activeBlueprint.key}@v${activeBlueprint.majorVersion}.${activeBlueprint.minorVersion} from ${activeTenant?.whiteLabelConfig?.brandName ?? "Service Portal"}.`
+
+    const created = await runWithResilientRpc(
+      "OperationsService.CreateWorkItem",
+      (c, signal) =>
+        c.operations.createWorkItem(
+          {
+            tenantId: effectiveTenantId,
+            kind: WorkItemKind.SERVICE_ORDER,
+            title: orderTitle,
+            descriptionMd: orderDescription,
+            severity: SeverityLevel.MINOR,
+            priority: 3,
+            visibility: VisibilityTier.PUBLIC_REQUESTER,
+            blueprintId: activeBlueprint.id,
+            customFieldsJson: charsJson,
+            impactedCfsUris: [targetCfs],
+            orderItems: [
+              {
+                itemCode: `item-${primarySlug}`,
+                orderAction: OrderItemAction.ADD,
+                blueprintId: activeBlueprint.id,
+                targetCfsUri: targetCfs,
+                serviceCharacteristicsJson: charsJson,
+              },
+            ],
+          },
+          { signal },
+        ),
+    )
+
+    if (created.workItem) {
+      upsertCollectionRow(workItemsCollection, {
+        id: created.workItem.id,
+        displayKey: created.workItem.displayKey,
+        tenantId: created.workItem.tenantId,
+        kind: WorkItemKind.SERVICE_ORDER,
+        title: created.workItem.title,
+        descriptionMd: created.workItem.descriptionTokenizedMd,
+        lifecycleState: created.workItem.lifecycleState,
+        severity: created.workItem.severity,
+        priority: created.workItem.priority,
+        visibility: VisibilityTier.PUBLIC_REQUESTER,
+        assignedTeamId:
+          created.workItem.assignedTeamId || DEMO_IDS.teamPlatformK8s,
+        primaryResourceUri: targetCfs,
+        impactedCfsUris: [targetCfs],
+        slaRemainingSecs: 7200,
+        slaClockRunning: true,
+        orderItemCount: created.workItem.orderItems.length,
+        version: created.workItem.version,
+      })
+      setSelectedWorkItemForFiles(created.workItem.id)
+      setIntentFeedback(
+        `Submitted Service Order ${created.workItem.displayKey} (${created.workItem.orderItems.length} item queued).`,
+      )
+      setStatusMsg(`Submitted service order ${created.workItem.displayKey}`)
+    }
+  }
+
+  const handleCreateSupportTicket = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!supportTitle.trim()) return
+    setFormError(null)
+    try {
+      const targetCfs =
+        cfsQuery.data?.nodes[0]?.sidUri ??
+        `sid:cfs:${effectiveTenantId}:default`
+      const created = await runWithResilientRpc(
+        "OperationsService.CreateWorkItem",
+        (c, signal) =>
+          c.operations.createWorkItem(
+            {
+              tenantId: effectiveTenantId,
+              kind: WorkItemKind.TROUBLE_TICKET,
+              title: supportTitle.trim(),
+              descriptionMd:
+                supportDescription.trim() || supportTitle.trim(),
+              severity: SeverityLevel.MINOR,
+              priority: 3,
+              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              impactedCfsUris: [targetCfs],
+            },
+            { signal },
+          ),
+      )
+      if (created.workItem) {
+        upsertCollectionRow(workItemsCollection, {
+          id: created.workItem.id,
+          displayKey: created.workItem.displayKey,
+          tenantId: created.workItem.tenantId,
+          kind: WorkItemKind.TROUBLE_TICKET,
+          title: created.workItem.title,
+          descriptionMd: created.workItem.descriptionTokenizedMd,
+          lifecycleState: created.workItem.lifecycleState,
+          severity: created.workItem.severity,
+          priority: created.workItem.priority,
+          visibility: VisibilityTier.PUBLIC_REQUESTER,
+          assignedTeamId: created.workItem.assignedTeamId || "",
+          primaryResourceUri: targetCfs,
+          impactedCfsUris: [targetCfs],
+          slaRemainingSecs: 3600,
+          slaClockRunning: true,
+          orderItemCount: 0,
+          version: created.workItem.version,
+        })
+        setSelectedWorkItemForFiles(created.workItem.id)
+        setShowSupportTicketComposer(false)
+        setSupportTitle("")
+        setSupportDescription("")
+        setIntentFeedback(
+          `Opened Support Ticket ${created.workItem.displayKey}. You can attach diagnostic files below.`,
+        )
+        setStatusMsg(`Opened support ticket ${created.workItem.displayKey}`)
+      }
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "Support ticket creation failed",
+      )
     }
   }
 
@@ -531,7 +561,8 @@ export function ClientPortal(props: {
         const approverPreset =
           PERSONA_PRESETS.find(
             (p) =>
-              p.role === "client_approver" && p.boundTenantId === effectiveTenantId,
+              p.role === "client_approver" &&
+              p.boundTenantId === effectiveTenantId,
           ) ?? {
             actorId: newUuidV7(),
             displayName: `Client Production Approver (${activeTenant?.displayName ?? effectiveTenantId})`,
@@ -550,7 +581,8 @@ export function ClientPortal(props: {
               approvalRequestId: aprId,
               expectedPayloadJcsSha256: expectedJcs,
               approved: true,
-              decisionReason: "Client Production Owner co-sign from Service Portal",
+              decisionReason:
+                "Client Production Owner co-sign from Service Portal",
             },
             { signal },
           ),
@@ -582,7 +614,6 @@ export function ClientPortal(props: {
     }
   }
 
-  // Filter strictly by tenant and role visibility (never MSP_INTERNAL; PUBLIC_REQUESTER only for client_requester)
   const clientVisibleItems = (liveWorkItems ?? []).filter((wi) => {
     if (wi.tenantId !== effectiveTenantId) return false
     if (wi.visibility === VisibilityTier.MSP_INTERNAL) return false
@@ -595,6 +626,10 @@ export function ClientPortal(props: {
     return true
   })
 
+  const activeFileWorkItem =
+    clientVisibleItems.find((w) => w.id === selectedWorkItemForFiles) ??
+    clientVisibleItems[0]
+
   const pendingClientApprovals =
     persona.role === "client_requester"
       ? []
@@ -605,10 +640,20 @@ export function ClientPortal(props: {
             apr.status === "PENDING",
         )
 
-  const activeBpMeta = catalogSpecs.find((b) => b.id === selectedBlueprintId)
-  const showJitRoleFields =
-    selectedBlueprintId === DEMO_IDS.blueprintJitRoleAccess ||
-    activeBpMeta?.key === "iam.zitadel.jit-group"
+  const resolvedSchema =
+    activeBlueprint?.jsonSchema && activeBlueprint.jsonSchema.trim() !== ""
+      ? activeBlueprint.jsonSchema
+      : activeBlueprint?.key === "iam.zitadel.jit-group"
+        ? JIT_ROLE_JSON_SCHEMA
+        : K8S_NAMESPACE_JSON_SCHEMA
+
+  const resolvedLayout =
+    activeBlueprint?.uiFormLayoutJson &&
+    activeBlueprint.uiFormLayoutJson.trim() !== ""
+      ? activeBlueprint.uiFormLayoutJson
+      : activeBlueprint?.key === "iam.zitadel.jit-group"
+        ? JIT_ROLE_FORM_LAYOUT
+        : K8S_NAMESPACE_FORM_LAYOUT
 
   return (
     <ClientPortalBrandScope
@@ -644,6 +689,7 @@ export function ClientPortal(props: {
                   onChange={(e) => {
                     setTenantId(e.target.value)
                     setIntentFeedback(null)
+                    setCitedKnowledge([])
                   }}
                   {...stylex.props(styles.select)}
                 >
@@ -656,9 +702,72 @@ export function ClientPortal(props: {
               </div>
             ) : null}
 
-            <Link to="/" {...stylex.props(styles.navLink)}>
-              Operator Console
-            </Link>
+            {devAuthEnabled ? (
+              <div {...stylex.props(styles.inlineControlGroup)}>
+                <label
+                  htmlFor={personaSelectId}
+                  {...stylex.props(styles.inlineControlLabel)}
+                >
+                  Persona
+                </label>
+                <select
+                  id={personaSelectId}
+                  value={persona.actorId}
+                  onChange={(e) => {
+                    const next =
+                      PERSONA_PRESETS.find(
+                        (p) => p.actorId === e.target.value,
+                      ) ?? PERSONA_PRESETS[0]!
+                    void switchPersona(next)
+                  }}
+                  {...stylex.props(styles.select)}
+                >
+                  {PERSONA_PRESETS.map((p) => (
+                    <option key={p.actorId} value={p.actorId}>
+                      {p.displayName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : sessionVault?.oidcAuthenticated ? (
+              <div {...stylex.props(styles.inlineControlGroup)}>
+                <StatusBadge tone="healthy">{persona.displayName}</StatusBadge>
+                <Button compact onClick={() => void signOut()}>
+                  Sign Out
+                </Button>
+              </div>
+            ) : (
+              <Button
+                compact
+                variant="primary"
+                onClick={() => {
+                  void (async () => {
+                    try {
+                      const flow = await beginOidcPkceAuthorizeFlow({
+                        redirectUri: `${window.location.origin}/auth/callback`,
+                        returnToPath: "/portal",
+                      })
+                      window.location.assign(flow.authorizationUrl)
+                    } catch (err) {
+                      setFormError(
+                        err instanceof Error
+                          ? err.message
+                          : "OIDC sign-in failed to start",
+                      )
+                    }
+                  })()
+                }}
+              >
+                Sign in with OIDC
+              </Button>
+            )}
+
+            {isWorkspaceEligibleRole(persona.role) &&
+            authCfg.operator_console_enabled !== false ? (
+              <Link to="/triage" {...stylex.props(styles.navLink)}>
+                Operator Console
+              </Link>
+            ) : null}
 
             <div {...stylex.props(styles.inlineControlGroup)}>
               <label
@@ -685,13 +794,23 @@ export function ClientPortal(props: {
 
         <main {...stylex.props(styles.container)}>
           {intentFeedback ? (
-            <div role="status" {...stylex.props(styles.noticeBox)}>
-              {intentFeedback}
-            </div>
+            <InlineAlert
+              tone="healthy"
+              message={intentFeedback}
+              onDismiss={() => setIntentFeedback(null)}
+            />
+          ) : null}
+
+          {formError ? (
+            <InlineAlert
+              tone="error"
+              message={formError}
+              onDismiss={() => setFormError(null)}
+            />
           ) : null}
 
           <div {...stylex.props(styles.gridTwo)}>
-            {/* Left Column: Subscribed Services + Production Co-Sign Queue + Active Requests */}
+            {/* Left Column: Subscribed Services + Prod Co-Sign Queue + Active Requests & Attachments */}
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
                 <h2 {...stylex.props(styles.cardTitle)}>Subscribed Services</h2>
@@ -711,7 +830,9 @@ export function ClientPortal(props: {
                   <div key={cfs.sidUri} {...stylex.props(styles.cfsRow)}>
                     <div>
                       <strong>{cfs.displayName}</strong>
-                      <div {...stylex.props(styles.domainText)}>{cfs.sidUri}</div>
+                      <div {...stylex.props(styles.domainText)}>
+                        {cfs.sidUri}
+                      </div>
                     </div>
                     <StatusBadge
                       tone={hasActiveIncident ? "critical" : "healthy"}
@@ -772,231 +893,229 @@ export function ClientPortal(props: {
                   Tickets &amp; Service Orders ({clientVisibleItems.length})
                 </h3>
               </div>
-              {clientVisibleItems.map((wi) => (
-                <div key={wi.id} {...stylex.props(styles.cfsRow)}>
-                  <div>
-                    <strong>
-                      {wi.displayKey}: {wi.title}
-                    </strong>
-                    <div {...stylex.props(styles.domainText)}>
-                      {wi.kind === WorkItemKind.SERVICE_ORDER
-                        ? `Service Order (${wi.orderItemCount} items)`
-                        : "Support Ticket"}
+
+              {clientVisibleItems.map((wi) => {
+                const isSelected = activeFileWorkItem?.id === wi.id
+                return (
+                  <div
+                    key={wi.id}
+                    onClick={() => setSelectedWorkItemForFiles(wi.id)}
+                    {...stylex.props(
+                      styles.cfsRow,
+                      isSelected && styles.cfsRowSelected,
+                    )}
+                  >
+                    <div>
+                      <strong>
+                        {wi.displayKey}: {wi.title}
+                      </strong>
+                      <div {...stylex.props(styles.domainText)}>
+                        {wi.kind === WorkItemKind.SERVICE_ORDER
+                          ? `Service Order (${wi.orderItemCount} items)`
+                          : "Support Ticket"}
+                      </div>
+                    </div>
+                    <div {...stylex.props(styles.buttonRow)}>
+                      <StatusBadge
+                        tone={
+                          wi.lifecycleState === "RESOLVED"
+                            ? "healthy"
+                            : "neutral"
+                        }
+                      >
+                        {wi.lifecycleState}
+                      </StatusBadge>
+                      <Button
+                        compact
+                        onClick={() => setSelectedWorkItemForFiles(wi.id)}
+                      >
+                        Files
+                      </Button>
                     </div>
                   </div>
-                  <StatusBadge
-                    tone={wi.lifecycleState === "RESOLVED" ? "healthy" : "neutral"}
-                  >
-                    {wi.lifecycleState}
-                  </StatusBadge>
-                </div>
-              ))}
+                )
+              })}
+
+              {activeFileWorkItem ? (
+                <WorkItemAttachmentsPanel
+                  tenantId={activeFileWorkItem.tenantId}
+                  workItemId={activeFileWorkItem.id}
+                  persona={persona}
+                  onStatusMessage={(msg) => setStatusMsg(msg)}
+                />
+              ) : null}
             </section>
 
-            {/* Right Column: Conversational Intake + Dynamic Blueprint Catalog Ordering */}
+            {/* Right Column: RAG Conversational Deflection + Dynamic Blueprint Catalog Ordering */}
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.cardTitle)}>Service Catalog</h2>
+                <h2 {...stylex.props(styles.cardTitle)}>
+                  Conversational Intake &amp; Catalog
+                </h2>
+                <Button
+                  compact
+                  onClick={() =>
+                    setShowSupportTicketComposer((prev) => !prev)
+                  }
+                >
+                  {showSupportTicketComposer
+                    ? "Order From Catalog"
+                    : "Open Support Ticket"}
+                </Button>
               </div>
 
-              <form onSubmit={handleRouteIntent} {...stylex.props(styles.intentStack)}>
-                <label htmlFor={intentInputId} {...stylex.props(styles.label)}>
-                  <span>Describe what you need provisioned or granted</span>
-                </label>
-                <div {...stylex.props(styles.intentRow)}>
-                  <div {...stylex.props(styles.intentInputWrap)}>
+              <search>
+                <form
+                  onSubmit={handleRouteIntent}
+                  {...stylex.props(styles.intentStack)}
+                >
+                  <label
+                    htmlFor={intentInputId}
+                    {...stylex.props(styles.label)}
+                  >
+                    <span>
+                      Describe your request or issue for instant knowledge
+                      matching
+                    </span>
+                  </label>
+                  <div {...stylex.props(styles.intentRow)}>
+                    <div {...stylex.props(styles.intentInputWrap)}>
+                      <input
+                        id={intentInputId}
+                        type="search"
+                        value={intentInput}
+                        onChange={(e) => setIntentInput(e.target.value)}
+                        {...stylex.props(styles.input)}
+                      />
+                    </div>
+                    <Button type="submit" variant="secondary">
+                      Find Solution or Blueprint
+                    </Button>
+                  </div>
+                </form>
+              </search>
+
+              {citedKnowledge.length > 0 ? (
+                <>
+                  {citedKnowledge.map((cite) => (
+                    <article
+                      key={cite.id}
+                      {...stylex.props(styles.citationCard)}
+                    >
+                      <div {...stylex.props(styles.buttonRow)}>
+                        <strong>{cite.title}</strong>
+                        <StatusBadge tone="accent">
+                          Match {Math.round(cite.similarityScore * 100)}%
+                        </StatusBadge>
+                      </div>
+                      <p {...stylex.props(styles.citationSnippet)}>
+                        {cite.snippetMd}
+                      </p>
+                      <div {...stylex.props(styles.buttonRow)}>
+                        <Button
+                          compact
+                          variant="primary"
+                          onClick={() => {
+                            setCitedKnowledge([])
+                            setShowSupportTicketComposer(false)
+                            setIntentFeedback(
+                              `Deflected request via knowledge article "${cite.title}".`,
+                            )
+                            setStatusMsg("Resolved via knowledge article")
+                          }}
+                        >
+                          Resolved by Article
+                        </Button>
+                        <Button
+                          compact
+                          onClick={() => {
+                            setShowSupportTicketComposer(true)
+                            setSupportTitle(intentInput.slice(0, 96))
+                            setSupportDescription(intentInput)
+                          }}
+                        >
+                          Still Need Support Ticket
+                        </Button>
+                      </div>
+                    </article>
+                  ))}
+                </>
+              ) : null}
+
+              {showSupportTicketComposer ? (
+                <form
+                  onSubmit={handleCreateSupportTicket}
+                  {...stylex.props(styles.intentStack)}
+                >
+                  <label
+                    htmlFor={ticketTitleId}
+                    {...stylex.props(styles.label)}
+                  >
+                    <span>Support Ticket Summary</span>
                     <input
-                      id={intentInputId}
-                      value={intentInput}
-                      onChange={(e) => setIntentInput(e.target.value)}
+                      id={ticketTitleId}
+                      type="text"
+                      required
+                      value={supportTitle}
+                      onChange={(e) => setSupportTitle(e.target.value)}
+                      placeholder="API gateway timeout in staging"
                       {...stylex.props(styles.input)}
                     />
+                  </label>
+                  <label htmlFor={ticketDescId} {...stylex.props(styles.label)}>
+                    <span>Impact &amp; Reproduction Details</span>
+                    <input
+                      id={ticketDescId}
+                      type="text"
+                      value={supportDescription}
+                      onChange={(e) => setSupportDescription(e.target.value)}
+                      placeholder="Include request IDs or affected endpoints"
+                      {...stylex.props(styles.input)}
+                    />
+                  </label>
+                  <div>
+                    <Button type="submit" variant="primary">
+                      Create Support Ticket
+                    </Button>
                   </div>
-                  <Button type="submit" variant="secondary">
-                    Match Blueprint
-                  </Button>
-                </div>
-              </form>
+                </form>
+              ) : (
+                <>
+                  <label
+                    htmlFor={blueprintSelectId}
+                    {...stylex.props(styles.label)}
+                  >
+                    <span>Catalog Blueprint</span>
+                    <select
+                      id={blueprintSelectId}
+                      value={activeBlueprint?.id ?? selectedBlueprintId}
+                      onChange={(e) => {
+                        setSelectedBlueprintId(e.target.value)
+                        setPrefilledBlueprintValues(undefined)
+                        setFormError(null)
+                      }}
+                      {...stylex.props(styles.select)}
+                    >
+                      {catalogSpecs.map((bp) => (
+                        <option key={bp.id} value={bp.id}>
+                          {bp.title} (v{bp.majorVersion}.{bp.minorVersion})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  void orderForm.handleSubmit()
-                }}
-                {...stylex.props(styles.formBox)}
-              >
-                <orderForm.Field
-                  name="blueprintId"
-                  children={(field) => (
-                    <label {...stylex.props(styles.label)}>
-                      <span>Catalog Blueprint</span>
-                      <select
-                        value={field.state.value}
-                        onChange={(e) => {
-                          field.handleChange(e.target.value)
-                          setSelectedBlueprintId(e.target.value)
-                          setFormError(null)
-                        }}
-                        {...stylex.props(styles.select)}
-                      >
-                        {catalogSpecs.map((bp) => (
-                          <option key={bp.id} value={bp.id}>
-                            {bp.title} (v{bp.majorVersion}.{bp.minorVersion})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                />
-
-                {showJitRoleFields ? (
-                  <div {...stylex.props(styles.fieldGrid)}>
-                    <orderForm.Field
-                      name="roleSlug"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Role</span>
-                          <select
-                            value={field.state.value}
-                            onChange={(e) =>
-                              field.handleChange(
-                                e.target.value as
-                                  | "db-readonly"
-                                  | "logs-investigator"
-                                  | "release-approver",
-                              )
-                            }
-                            {...stylex.props(styles.select)}
-                          >
-                            <option value="db-readonly">db-readonly</option>
-                            <option value="logs-investigator">logs-investigator</option>
-                            <option value="release-approver">release-approver</option>
-                          </select>
-                        </label>
-                      )}
+                  {activeBlueprint ? (
+                    <DynamicBlueprintForm
+                      blueprintKey={activeBlueprint.key}
+                      jsonSchema={resolvedSchema}
+                      uiFormLayoutJson={resolvedLayout}
+                      prefilledValues={prefilledBlueprintValues}
+                      submitLabel="Submit Service Order"
+                      onSubmitValidated={handleSubmitDynamicCatalogOrder}
                     />
-
-                    <orderForm.Field
-                      name="durationHours"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Duration (1 to 24 hours)</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={24}
-                            value={field.state.value}
-                            onChange={(e) =>
-                              field.handleChange(Number(e.target.value))
-                            }
-                            {...stylex.props(styles.input)}
-                          />
-                        </label>
-                      )}
-                    />
-
-                    <orderForm.Field
-                      name="businessReason"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Business Reason</span>
-                          <input
-                            required
-                            minLength={8}
-                            value={field.state.value}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                            {...stylex.props(styles.input)}
-                          />
-                        </label>
-                      )}
-                    />
-                  </div>
-                ) : (
-                  <div {...stylex.props(styles.fieldGrid)}>
-                    <orderForm.Field
-                      name="namespaceSlug"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Namespace Slug</span>
-                          <input
-                            required
-                            value={field.state.value}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                            {...stylex.props(styles.input)}
-                          />
-                        </label>
-                      )}
-                    />
-
-                    <orderForm.Field
-                      name="environment"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Environment</span>
-                          <select
-                            value={field.state.value}
-                            onChange={(e) =>
-                              field.handleChange(
-                                e.target.value as "dev" | "staging" | "production",
-                              )
-                            }
-                            {...stylex.props(styles.select)}
-                          >
-                            <option value="dev">dev</option>
-                            <option value="staging">staging</option>
-                            <option value="production">production</option>
-                          </select>
-                        </label>
-                      )}
-                    />
-
-                    <orderForm.Field
-                      name="cpuQuotaCores"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>CPU Quota (2 to 64 cores)</span>
-                          <input
-                            type="number"
-                            min={2}
-                            max={64}
-                            value={field.state.value}
-                            onChange={(e) =>
-                              field.handleChange(Number(e.target.value))
-                            }
-                            {...stylex.props(styles.input)}
-                          />
-                        </label>
-                      )}
-                    />
-
-                    <orderForm.Field
-                      name="costCenter"
-                      children={(field) => (
-                        <label {...stylex.props(styles.label)}>
-                          <span>Cost Center</span>
-                          <input
-                            required
-                            value={field.state.value}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                            {...stylex.props(styles.input)}
-                          />
-                        </label>
-                      )}
-                    />
-                  </div>
-                )}
-
-                {formError ? (
-                  <div role="alert" {...stylex.props(styles.errorText)}>
-                    {formError}
-                  </div>
-                ) : null}
-
-                <Button type="submit" variant="primary">
-                  Submit Service Order
-                </Button>
-              </form>
+                  ) : null}
+                </>
+              )}
             </section>
           </div>
         </main>

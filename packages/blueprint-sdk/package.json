@@ -1,6 +1,6 @@
 {
   "name": "@openmsp/blueprint-sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "files": [
     "dist"

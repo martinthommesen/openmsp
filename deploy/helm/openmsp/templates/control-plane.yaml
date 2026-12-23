@@ -58,8 +58,14 @@ spec:
               value: {{ $issuerUrl | quote }}
             - name: OPENMSP_OIDC_AUDIENCE
               value: {{ .Values.global.iam.oidcAudience | quote }}
+            - name: OPENMSP_OIDC_CLIENT_ID
+              value: {{ .Values.global.iam.oidcClientId | quote }}
             - name: OPENMSP_CORS_ALLOWED_ORIGINS
-              value: {{ printf "https://%s,http://%s,http://localhost:5173,http://localhost:8080" .Values.global.domain .Values.global.domain | quote }}
+              value: {{ printf "https://%s,http://%s,http://localhost:3000,http://localhost:5173,http://localhost:8080" .Values.global.domain .Values.global.domain | quote }}
+            - name: OPENMSP_OPERATOR_CONSOLE_ENABLED
+              value: {{ .Values.web.surfaces.operatorConsoleEnabled | toString | quote }}
+            - name: OPENMSP_CLIENT_PORTAL_ENABLED
+              value: {{ .Values.web.surfaces.clientPortalEnabled | toString | quote }}
             - name: OPENMSP_OPA_MODE
               value: {{ .Values.controlPlane.opa.mode | quote }}
             - name: OPENMSP_TMF_ENABLED
@@ -122,8 +128,30 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: openbao-token
-            - name: OPENMSP_S3_ENDPOINT
-              value: {{ coalesce .Values.objectStore.externalS3Endpoint "http://openmsp-seaweedfs:8333" | quote }}
+            - name: OPENMSP_OBJECT_STORE_DRIVER
+              value: "s3"
+            - name: OPENMSP_S3_INTERNAL_ENDPOINT
+              value: {{ include "openmsp.s3InternalEndpoint" . | quote }}
+            - name: OPENMSP_S3_PUBLIC_ENDPOINT
+              value: {{ include "openmsp.s3PublicEndpoint" . | quote }}
+            - name: OPENMSP_S3_REGION
+              value: {{ .Values.objectStore.region | quote }}
+            - name: OPENMSP_S3_ATTACHMENTS_BUCKET
+              value: {{ .Values.objectStore.attachmentsBucket | quote }}
+            - name: OPENMSP_S3_AUDIT_WORM_BUCKET
+              value: {{ .Values.objectStore.wormAuditBucket | quote }}
+            - name: OPENMSP_S3_MAX_ATTACHMENT_BYTES
+              value: {{ .Values.objectStore.maxAttachmentBytes | toString | quote }}
+            - name: OPENMSP_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: seaweedfs-s3-access-key
+            - name: OPENMSP_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: seaweedfs-s3-secret-key
             - name: OPENMSP_EMBEDDING_ENDPOINT
               value: {{ coalesce .Values.embeddings.externalEndpoint "http://openmsp-embeddings:8080" | quote }}
             - name: OPENMSP_EMBEDDING_MODEL

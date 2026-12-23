@@ -14,6 +14,9 @@ var PostgresMilestone2Hardening string
 //go:embed postgres/004_milestone3_rag_sla_and_webhooks.sql
 var PostgresMilestone3RAGSLAWebhooks string
 
+//go:embed postgres/005_milestone4_trace_wal_s3_and_worm.sql
+var PostgresMilestone4TraceWALS3WORM string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -31,5 +34,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "002_milestone2_wal_and_quorum.sql", SQL: PostgresMilestone2WALAndQuorum},
 		{Version: "003_milestone2_hardening.sql", SQL: PostgresMilestone2Hardening},
 		{Version: "004_milestone3_rag_sla_and_webhooks.sql", SQL: PostgresMilestone3RAGSLAWebhooks},
+		{Version: "005_milestone4_trace_wal_s3_and_worm.sql", SQL: PostgresMilestone4TraceWALS3WORM},
 	}
 }

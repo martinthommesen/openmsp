@@ -2,11 +2,9 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +14,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
@@ -46,6 +45,9 @@ func (s *ControlPlaneServer) validateBlueprintCEL(rules *v1.BlueprintCelRules) e
 	if err := s.State.CEL.ValidateRouteExpr(rules.TeamRoutingExpr); err != nil {
 		return fmt.Errorf("invalid team_routing_expr: %w", err)
 	}
+	if err := s.State.CEL.ValidatePriorityExpr(rules.PriorityCalcExpr); err != nil {
+		return fmt.Errorf("invalid priority_calc_expr: %w", err)
+	}
 	return nil
 }
 
@@ -63,6 +65,9 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	}
 	if strings.TrimSpace(req.Msg.Key) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("blueprint key is required"))
+	}
+	if _, sErr := blueprint.ParseAndValidateSchemaSpec(req.Msg.JsonSchema); sErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
 	}
 	if err := s.validateBlueprintCEL(req.Msg.CelRules); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -277,6 +282,28 @@ func (s *ControlPlaneServer) findBaseBlueprintLocked(tenantID, bpKey string, maj
 	return nil
 }
 
+func overlayEffectiveBlueprintCEL(base *v1.BlueprintCelRules, ext *v1.BlueprintCelRules) *v1.BlueprintCelRules {
+	if ext == nil {
+		return base
+	}
+	var out *v1.BlueprintCelRules
+	if base != nil {
+		out = proto.Clone(base).(*v1.BlueprintCelRules)
+	} else {
+		out = &v1.BlueprintCelRules{}
+	}
+	if p := strings.TrimSpace(ext.PriorityCalcExpr); p != "" {
+		out.PriorityCalcExpr = p
+	}
+	if r := strings.TrimSpace(ext.TeamRoutingExpr); r != "" {
+		out.TeamRoutingExpr = r
+	}
+	if g := strings.TrimSpace(ext.TransitionGuardExpr); g != "" {
+		out.TransitionGuardExpr = g
+	}
+	return out
+}
+
 func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.ApplyTenantBlueprintOverrideRequest]) (*connect.Response[v1.ApplyTenantBlueprintOverrideResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -284,6 +311,9 @@ func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, r
 	}
 	if err := s.validateBlueprintCEL(req.Msg.CelGuardExtensions); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if _, sErr := blueprint.MergeLayer2Schema("", req.Msg.SchemaSubtypePatchJson); sErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
@@ -297,12 +327,20 @@ func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, r
 			return nil, sErr
 		}
 		if bps, lErr := s.State.PGStore.ListBlueprints(ctx, sess); lErr == nil {
+			var matchedBase *v1.Blueprint
 			for _, bp := range bps {
 				if bp.Key == req.Msg.BlueprintKey && bp.MajorVersion == req.Msg.CompatibleMajorVersion && (bp.OwnerTenantId == "" || bp.OwnerTenantId == tenantID) {
-					if req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && *req.Msg.AutonomyCap > bp.MaxAutonomyTier {
-						return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Layer-2 autonomy_cap cannot exceed Layer-1 max_autonomy_tier"))
+					if isBetterBlueprintVersion(bp, matchedBase) {
+						matchedBase = bp
 					}
-					break
+				}
+			}
+			if matchedBase != nil {
+				if req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && *req.Msg.AutonomyCap > matchedBase.MaxAutonomyTier {
+					return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Layer-2 autonomy_cap cannot exceed Layer-1 max_autonomy_tier"))
+				}
+				if _, mErr := blueprint.MergeLayer2Schema(matchedBase.JsonSchema, req.Msg.SchemaSubtypePatchJson); mErr != nil {
+					return nil, connect.NewError(connect.CodeInvalidArgument, mErr)
 				}
 			}
 		}
@@ -333,9 +371,12 @@ func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, r
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
 	baseBP := s.findBaseBlueprintLocked(tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion)
-	if baseBP != nil && req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		if *req.Msg.AutonomyCap > baseBP.MaxAutonomyTier {
+	if baseBP != nil {
+		if req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && *req.Msg.AutonomyCap > baseBP.MaxAutonomyTier {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Layer-2 autonomy_cap cannot exceed Layer-1 max_autonomy_tier"))
+		}
+		if _, mErr := blueprint.MergeLayer2Schema(baseBP.JsonSchema, req.Msg.SchemaSubtypePatchJson); mErr != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, mErr)
 		}
 	}
 	k := overrideKey(tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion)
@@ -499,6 +540,10 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 				if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
 					eff.MaxAutonomyTier = ov.AutonomyCap
 				}
+				if mergedJSON, mErr := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson); mErr == nil && mergedJSON != "" {
+					eff.JsonSchema = mergedJSON
+				}
+				eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
 			}
 			out = append(out, eff)
 		}
@@ -525,6 +570,10 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 			if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
 				eff.MaxAutonomyTier = ov.AutonomyCap
 			}
+			if mergedJSON, mErr := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson); mErr == nil && mergedJSON != "" {
+				eff.JsonSchema = mergedJSON
+			}
+			eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
 		}
 		out = append(out, eff)
 	}
@@ -1473,6 +1522,9 @@ func (s *ControlPlaneServer) GetAgentExecution(ctx context.Context, req *connect
 	if err != nil {
 		return nil, err
 	}
+	if !caller.IsMSP() && !caller.IsWorker() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("agent executions are msp_internal and restricted to MSP operators and machine workers"))
+	}
 	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
@@ -1502,6 +1554,9 @@ func (s *ControlPlaneServer) ListAgentExecutions(ctx context.Context, req *conne
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
+	}
+	if !caller.IsMSP() && !caller.IsWorker() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("agent executions are msp_internal and restricted to MSP operators and machine workers"))
 	}
 	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
@@ -1536,14 +1591,14 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 	if err != nil {
 		return nil, err
 	}
+	if !caller.IsMSP() && !caller.IsWorker() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or machine workers may cancel active agent executions"))
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
 	if s.State.PGStore != nil {
-		if !caller.IsMSP() && !caller.IsWorker() {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or machine workers may cancel active agent executions"))
-		}
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 		if sErr != nil {
 			return nil, sErr
@@ -1588,6 +1643,7 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 	}
 	clonedEx := proto.Clone(ex).(*v1.AgentExecution)
 	seal := s.State.appendAuditLocked(tenantID, caller, "agent.execution_cancelled", "openmsp://agent_exec/"+ex.Id, map[string]any{"reason": req.Msg.Reason})
+	s.State.notifyTraceUpdatedLocked()
 	s.State.mu.Unlock()
 	if strings.TrimSpace(clonedEx.TemporalWorkflowId) != "" && s.State.Temporal != nil {
 		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
@@ -2684,6 +2740,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 		if ex, hasEx := s.State.agentExecs[apr.AgentExecutionId]; hasEx {
 			ex.Status = "REJECTED_BY_QUORUM"
 			ex.CompletedAt = now
+			s.State.notifyTraceUpdatedLocked()
 		}
 		if apr.SubjectKind == "JIT_BREAK_GLASS" {
 			delete(s.State.jitGrants, apr.TenantId+"|"+apr.RequesterPseudonymId)
@@ -2784,6 +2841,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 							Timestamp:           now,
 						})
 					}
+					s.State.notifyTraceUpdatedLocked()
 				}
 				if wi, hasWI := s.State.workItems[apr.WorkItemId]; hasWI {
 					s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], &v1.TimelineEntry{
@@ -3306,6 +3364,7 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 		latest = cf.StepIndex
 	}
 	s.State.agentTraces[ex.Id] = existing
+	s.State.notifyTraceUpdatedLocked()
 	return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: latest}), nil
 }
 
@@ -3314,45 +3373,24 @@ func (s *ControlPlaneServer) StreamAgentTrace(ctx context.Context, req *connect.
 	if err != nil {
 		return err
 	}
+	if !caller.IsMSP() && !caller.IsWorker() {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("agent execution traces are msp_internal and restricted to MSP operators and machine workers"))
+	}
 	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return err
 	}
-	var frames []*v1.AgentTraceFrame
+	var sess postgres.SessionContext
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
+		var sErr error
+		sess, sErr = s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
 		if sErr != nil {
 			return sErr
 		}
-		if _, gErr := s.State.PGStore.GetAgentExecution(ctx, sess, tenantID, req.Msg.AgentExecutionId); gErr != nil {
-			return connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
-		}
-		var lErr error
-		frames, lErr = s.State.PGStore.ListAgentTraceFrames(ctx, sess, tenantID, req.Msg.AgentExecutionId, req.Msg.SinceStepIndex)
-		if lErr != nil {
-			return connect.NewError(connect.CodeInternal, lErr)
-		}
-	} else {
-		s.State.mu.RLock()
-		ex, ok := s.State.agentExecs[req.Msg.AgentExecutionId]
-		if !ok || ex.TenantId != tenantID {
-			s.State.mu.RUnlock()
-			return connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
-		}
-		for _, f := range s.State.agentTraces[ex.Id] {
-			if f.StepIndex > req.Msg.SinceStepIndex {
-				frames = append(frames, proto.Clone(f).(*v1.AgentTraceFrame))
-			}
-		}
-		s.State.mu.RUnlock()
 	}
-	for _, f := range frames {
-		if err := stream.Send(&v1.StreamAgentTraceResponse{Frame: f}); err != nil {
-			return err
-		}
-	}
-	return nil
+	catchupOnce := strings.EqualFold(strings.TrimSpace(req.Header().Get("X-OpenMSP-Stream-Mode")), "catchup_once")
+	return s.streamLiveAgentTrace(ctx, caller, sess, tenantID, req.Msg.AgentExecutionId, req.Msg.SinceStepIndex, catchupOnce, stream)
 }
 
 // =============================================================================
@@ -3367,8 +3405,8 @@ func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, re
 	if caller.Role == "compliance_auditor" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor does not subscribe to operational sync caches"))
 	}
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+	key, err := s.State.DeriveBrowserCacheKey(ctx, caller.SubjectID)
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&v1.IssueBrowserCacheSessionKeyResponse{
@@ -4330,6 +4368,28 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 	return connect.NewResponse(&v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: count}), nil
 }
 
+func (s *ControlPlaneServer) resolveAuditTargetTenantFenced(ctx context.Context, caller CallerPrincipal, requestedTenantID string) (string, error) {
+	if caller.Role == "client_requester" || caller.Role == "agent_worker" {
+		return "", connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not authorized to access AuditService", caller.Role))
+	}
+	raw := strings.TrimSpace(requestedTenantID)
+	if caller.IsClientRole() {
+		bound := strings.TrimSpace(caller.BoundTenantID)
+		if bound == "" {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("client JWT missing bound tenant_id"))
+		}
+		if raw == "" {
+			return bound, nil
+		}
+		resolved := s.State.ResolveTenantIDContext(ctx, raw)
+		if resolved != bound {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("cross-tenant audit access denied"))
+		}
+		return bound, nil
+	}
+	return s.State.ResolveTenantIDContext(ctx, raw), nil
+}
+
 func (s *ControlPlaneServer) canInspectAuditTenantContext(ctx context.Context, caller CallerPrincipal, tenantID string, minZed string) (tenant *v1.Tenant, exists bool, canFull bool, canMeta bool, err error) {
 	if s.State.PGStore == nil && s.State.Drivers.Authz != drivers.AuthzSpiceDB {
 		s.State.mu.RLock()
@@ -4337,9 +4397,9 @@ func (s *ControlPlaneServer) canInspectAuditTenantContext(ctx context.Context, c
 		if ex {
 			tenant = proto.Clone(t).(*v1.Tenant)
 		}
-		_, full, isAud := s.canInspectAuditTenantLocked(caller, tenantID)
+		_, full, metaOnly := s.canInspectAuditTenantLocked(caller, tenantID)
 		s.State.mu.RUnlock()
-		return tenant, ex, full, full || isAud, nil
+		return tenant, ex, full, full || metaOnly, nil
 	}
 
 	t, ex, _ := s.State.LookupTenantInternal(ctx, tenantID)
@@ -4403,10 +4463,13 @@ func (s *ControlPlaneServer) canInspectAuditTenantContext(ctx context.Context, c
 	if caller.IsMSP() || (caller.Role == "client_admin" && caller.BoundTenantID == t.Id) {
 		return tenant, true, true, true, nil
 	}
+	if (caller.Role == "client_it_staff" || caller.Role == "client_approver") && caller.BoundTenantID == t.Id {
+		return tenant, true, false, true, nil
+	}
 	return tenant, true, false, false, nil
 }
 
-func (s *ControlPlaneServer) canInspectAuditTenantLocked(caller CallerPrincipal, tenantID string) (exists bool, canFull bool, isAuditor bool) {
+func (s *ControlPlaneServer) canInspectAuditTenantLocked(caller CallerPrincipal, tenantID string) (exists bool, canFull bool, canMetaOnly bool) {
 	_, exists = s.State.tenants[tenantID]
 	if !exists {
 		return false, false, false
@@ -4417,6 +4480,9 @@ func (s *ControlPlaneServer) canInspectAuditTenantLocked(caller CallerPrincipal,
 	if (caller.IsMSP() || caller.Role == "client_admin") && s.State.CanAccessTenantLocked(caller, tenantID) {
 		return true, true, false
 	}
+	if (caller.Role == "client_it_staff" || caller.Role == "client_approver") && s.State.CanAccessTenantLocked(caller, tenantID) {
+		return true, false, true
+	}
 	return true, false, false
 }
 
@@ -4425,8 +4491,11 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
+	tenantID, fErr := s.resolveAuditTargetTenantFenced(ctx, caller, req.Msg.TenantId)
+	if fErr != nil {
+		return nil, fErr
+	}
 	minZed := ExtractMinZedToken(req.Header())
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	tenant, exists, canFull, canMeta, authErr := s.canInspectAuditTenantContext(ctx, caller, tenantID, minZed)
 	if authErr != nil {
 		return nil, authErr
@@ -4445,8 +4514,12 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
+		scope := postgres.MapRoleToScopeMode(caller.Role)
+		if canMeta && scope == "client_approver" {
+			scope = "compliance_auditor"
+		}
 		sess := postgres.SessionContext{
-			ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
+			ScopeMode:           scope,
 			ProviderID:          provID,
 			ActorPseudonymID:    caller.SubjectID,
 			AuthorizedTenantIDs: []string{tenant.Id},
@@ -4485,8 +4558,11 @@ func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
+	tenantID, fErr := s.resolveAuditTargetTenantFenced(ctx, caller, req.Msg.TenantId)
+	if fErr != nil {
+		return nil, fErr
+	}
 	minZed := ExtractMinZedToken(req.Header())
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	tenant, exists, canFull, canMeta, authErr := s.canInspectAuditTenantContext(ctx, caller, tenantID, minZed)
 	if authErr != nil {
 		return nil, authErr
@@ -4494,16 +4570,14 @@ func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.
 	if !exists || tenant == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 	}
-	ownClientVerify := (caller.Role == "client_admin" || caller.Role == "client_it_staff" || caller.Role == "client_approver") && caller.BoundTenantID == tenant.Id
-	if !canFull && !canMeta && !ownClientVerify {
+	if !canFull && !canMeta {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("audit verification denied"))
 	}
 
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
 		scope := postgres.MapRoleToScopeMode(caller.Role)
-		if ownClientVerify && scope == "client_approver" {
-			// Allow client_approver to verify cryptographic hash chain without reading decrypted forensic payloads
+		if canMeta && scope == "client_approver" {
 			scope = "compliance_auditor"
 		}
 		sess := postgres.SessionContext{
@@ -4512,23 +4586,37 @@ func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.
 			ActorPseudonymID:    caller.SubjectID,
 			AuthorizedTenantIDs: []string{tenant.Id},
 		}
-		intact, hmacOK, count, firstBad, vErr := s.State.PGStore.VerifyAuditChain(ctx, sess, tenant.Id)
+		intact, hmacOK, count, firstBad, snapshotHashes, vErr := s.State.PGStore.VerifyAuditChainWithSnapshot(ctx, sess, tenant.Id)
 		if vErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, vErr)
+		}
+		wormOK, wormCount, badAnchorID, wErr := s.State.VerifyTenantWORMAnchorsWithSnapshotContext(ctx, sess, tenant.Id, snapshotHashes)
+		if wErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, wErr)
 		}
 		return connect.NewResponse(&v1.VerifyAuditChainResponse{
 			ChainIntact:          intact,
 			OpenbaoHmacsVerified: hmacOK,
 			VerifiedEntryCount:   count,
 			FirstCorruptedSeq:    firstBad,
+			WormAnchorsVerified:  wormOK,
+			VerifiedAnchorCount:  wormCount,
+			CorruptedAnchorId:    badAnchorID,
 		}), nil
 	}
 	intact, hmacOK, count, firstBad := s.State.AuditLedger.VerifyChain(tenant.Id)
+	wormOK, wormCount, badAnchorID, wErr := s.State.VerifyTenantWORMAnchorsContext(ctx, postgres.SessionContext{}, tenant.Id)
+	if wErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, wErr)
+	}
 	return connect.NewResponse(&v1.VerifyAuditChainResponse{
 		ChainIntact:          intact,
 		OpenbaoHmacsVerified: hmacOK,
 		VerifiedEntryCount:   count,
 		FirstCorruptedSeq:    firstBad,
+		WormAnchorsVerified:  wormOK,
+		VerifiedAnchorCount:  wormCount,
+		CorruptedAnchorId:    badAnchorID,
 	}), nil
 }
 
@@ -4537,8 +4625,11 @@ func (s *ControlPlaneServer) ListMerkleAnchors(ctx context.Context, req *connect
 	if err != nil {
 		return nil, err
 	}
+	tenantID, fErr := s.resolveAuditTargetTenantFenced(ctx, caller, req.Msg.TenantId)
+	if fErr != nil {
+		return nil, fErr
+	}
 	minZed := ExtractMinZedToken(req.Header())
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	tenant, exists, canFull, canMeta, authErr := s.canInspectAuditTenantContext(ctx, caller, tenantID, minZed)
 	if authErr != nil {
 		return nil, authErr
@@ -4551,8 +4642,12 @@ func (s *ControlPlaneServer) ListMerkleAnchors(ctx context.Context, req *connect
 	}
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
+		scope := postgres.MapRoleToScopeMode(caller.Role)
+		if canMeta && scope == "client_approver" {
+			scope = "compliance_auditor"
+		}
 		sess := postgres.SessionContext{
-			ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
+			ScopeMode:           scope,
 			ProviderID:          provID,
 			ActorPseudonymID:    caller.SubjectID,
 			AuthorizedTenantIDs: []string{tenant.Id},

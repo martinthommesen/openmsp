@@ -48,6 +48,7 @@ func main() {
 				len(schemas.PostgresMilestone2WALAndQuorum) < 256 ||
 				len(schemas.PostgresMilestone2Hardening) < 256 ||
 				len(schemas.PostgresMilestone3RAGSLAWebhooks) < 256 ||
+				len(schemas.PostgresMilestone4TraceWALS3WORM) < 256 ||
 				len(schemas.Neo4jSidConstraints) < 256 ||
 				len(schemas.SpiceDBSchemaZed) < 256 {
 				return errors.New("embedded OpenMSP SQL/Cypher/SpiceDB schema artifacts are missing or truncated")
@@ -128,6 +129,12 @@ func main() {
 				Neo4jBoltURIs:         drvCfg.Neo4jBoltURIs,
 				Neo4jUsername:         drvCfg.Neo4jUsername,
 				Neo4jPassword:         drvCfg.Neo4jPassword,
+				S3InternalEndpoint:    drvCfg.S3InternalEndpoint,
+				S3Region:              drvCfg.S3Region,
+				S3AccessKey:           drvCfg.S3AccessKey,
+				S3SecretKey:           drvCfg.S3SecretKey,
+				S3AttachmentsBucket:   drvCfg.S3AttachmentsBucket,
+				S3AuditWORMBucket:     drvCfg.S3AuditWORMBucket,
 				InternalTLSCACertFile: drvCfg.InternalTLSCACertFile,
 				InitialProviderID:     os.Getenv("OPENMSP_INITIAL_PROVIDER_ID"),
 				InitialProviderSlug:   os.Getenv("OPENMSP_INITIAL_PROVIDER_SLUG"),

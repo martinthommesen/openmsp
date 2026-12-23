@@ -1988,9 +1988,17 @@ func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenan
 //  3. 13-field length-prefixed SHA-256 `entry_hash` (`audit.ComputeEntryHash`),
 //  4. OpenBao Transit HMAC (`openmsp-audit-root`) over `FormatChainHMACFrame(entry_hash)`!
 func (s *Store) VerifyAuditChain(ctx context.Context, sess SessionContext, tenantID string) (chainIntact bool, hmacsVerified bool, count int64, firstCorruptedSeq int64, err error) {
+	intact, hmacOK, cnt, firstBad, _, vErr := s.VerifyAuditChainWithSnapshot(ctx, sess, tenantID)
+	return intact, hmacOK, cnt, firstBad, vErr
+}
+
+// VerifyAuditChainWithSnapshot executes `VerifyAuditChain` inside a single REPEATABLE READ transaction
+// and returns the verified `entryHashes` slice (`1`-indexed at `seq-1`) so `VerifyTenantWORMAnchorsWithSnapshotContext`
+// verifies WORM anchors against the exact consistent point-in-time `audit_ledger` snapshot (`M4-P1-05`).
+func (s *Store) VerifyAuditChainWithSnapshot(ctx context.Context, sess SessionContext, tenantID string) (chainIntact bool, hmacsVerified bool, count int64, firstCorruptedSeq int64, entryHashes []string, err error) {
 	var headSeq int64
 	var entries []audit.Entry
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	err = s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		if hErr := tx.QueryRow(ctx, `SELECT app.get_audit_head_seq($1::UUID)`, tenantID).Scan(&headSeq); hErr != nil {
 			return hErr
 		}
@@ -2022,37 +2030,40 @@ func (s *Store) VerifyAuditChain(ctx context.Context, sess SessionContext, tenan
 		return rows.Err()
 	})
 	if err != nil {
-		return false, false, 0, 0, err
+		return false, false, 0, 0, nil, err
 	}
 
 	expectedPrev := audit.GenesisPrevHash
+	entryHashes = make([]string, 0, len(entries))
 	for idx, e := range entries {
 		expectedSeq := int64(idx + 1)
 		storedSum := sha256.Sum256([]byte(e.TenantKEKForensicEnvelope))
 		expectedStoredSHA := hex.EncodeToString(storedSum[:])
 		if e.TenantSeq != expectedSeq || e.PrevHash != expectedPrev || e.StoredPayloadSHA256 != expectedStoredSHA {
-			return false, false, int64(idx), expectedSeq, nil
+			return false, false, int64(idx), expectedSeq, nil, nil
 		}
 		if audit.ComputeEntryHash(e) != e.EntryHash {
-			return false, false, int64(idx), e.TenantSeq, nil
+			return false, false, int64(idx), e.TenantSeq, nil, nil
 		}
 		validHMAC, vErr := s.KMS.VerifyAuditFrame(ctx, audit.FormatChainHMACFrame(e.EntryHash), e.OpenBaoTransitHMAC)
 		if vErr != nil || !validHMAC {
-			return true, false, int64(idx), e.TenantSeq, vErr
+			return true, false, int64(idx), e.TenantSeq, nil, vErr
 		}
 		expectedPrev = e.EntryHash
+		entryHashes = append(entryHashes, e.EntryHash)
 	}
 	if int64(len(entries)) != headSeq {
-		return false, false, int64(len(entries)), int64(len(entries)) + 1, nil
+		return false, false, int64(len(entries)), int64(len(entries)) + 1, nil, nil
 	}
-	return true, true, int64(len(entries)), 0, nil
+	return true, true, int64(len(entries)), 0, entryHashes, nil
 }
 
 func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.MerkleAnchorView, error) {
 	var out []*v1.MerkleAnchorView
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig, worm_object_uri, anchored_at
+			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig,
+			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
 			  FROM public.audit_merkle_anchors
 			 WHERE tenant_id = $1::UUID
 			 ORDER BY id DESC
@@ -2064,7 +2075,10 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 		for rows.Next() {
 			var m v1.MerkleAnchorView
 			var anchoredAt time.Time
-			if err := rows.Scan(&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256, &m.OpenbaoTransitSig, &m.WormObjectUri, &anchoredAt); err != nil {
+			if err := rows.Scan(
+				&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256,
+				&m.OpenbaoTransitSig, &m.WormObjectUri, &m.WormBundleSha256, &anchoredAt,
+			); err != nil {
 				return err
 			}
 			m.AnchoredAt = timestamppb.New(anchoredAt)
@@ -2073,6 +2087,286 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 		return rows.Err()
 	})
 	return out, err
+}
+
+// SealMerkleAnchorWithUpload serializes per-tenant Merkle sealing across all Control Plane pods
+// using `pg_advisory_xact_lock`, reads contiguous unanchored `audit_ledger` hashes plus the terminal
+// entry's deterministic `occurred_epoch_us`, invokes `uploadFn(fromSeq, toSeq, hashes, terminalEpochUS)`
+// to sign & upload the WORM bundle, and inserts the contiguous `audit_merkle_anchors` row (`M4-P0-05`).
+func (s *Store) SealMerkleAnchorWithUpload(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID string,
+	maxEntries int,
+	uploadFn func(fromSeq, toSeq int64, hashes []string, terminalEpochUS int64) (*v1.MerkleAnchorView, error),
+) (*v1.MerkleAnchorView, bool, error) {
+	if maxEntries <= 0 {
+		maxEntries = 256
+	}
+	var saved v1.MerkleAnchorView
+	var anchoredAt time.Time
+	var nonePending bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, lErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('merkle_anchor:' || $1::TEXT))`, tenantID); lErr != nil {
+			return lErr
+		}
+		var lastAnchored int64
+		if qErr := tx.QueryRow(ctx, `
+			SELECT COALESCE(MAX(to_seq), 0)
+			  FROM public.audit_merkle_anchors
+			 WHERE tenant_id = $1::UUID
+		`, tenantID).Scan(&lastAnchored); qErr != nil {
+			return qErr
+		}
+		rows, qErr := tx.Query(ctx, `
+			SELECT tenant_seq, entry_hash, occurred_epoch_us
+			  FROM public.audit_ledger
+			 WHERE tenant_id = $1::UUID
+			   AND tenant_seq > $2
+			 ORDER BY tenant_seq ASC
+			 LIMIT $3
+		`, tenantID, lastAnchored, maxEntries)
+		if qErr != nil {
+			return qErr
+		}
+		var (
+			fromSeq         int64
+			hashes          []string
+			terminalEpochUS int64
+		)
+		expected := lastAnchored + 1
+		for rows.Next() {
+			var seq, occUS int64
+			var eh string
+			if sErr := rows.Scan(&seq, &eh, &occUS); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			if seq != expected {
+				rows.Close()
+				return fmt.Errorf("audit_ledger sequence gap at tenant %s: expected %d, got %d", tenantID, expected, seq)
+			}
+			if fromSeq == 0 {
+				fromSeq = seq
+			}
+			hashes = append(hashes, eh)
+			terminalEpochUS = occUS
+			expected++
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return rErr
+		}
+		rows.Close()
+
+		if len(hashes) == 0 {
+			nonePending = true
+			return nil
+		}
+		toSeq := fromSeq + int64(len(hashes)) - 1
+		prepared, uErr := uploadFn(fromSeq, toSeq, hashes, terminalEpochUS)
+		if uErr != nil {
+			return uErr
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO public.audit_merkle_anchors (
+				tenant_id, from_seq, to_seq, merkle_root_sha256,
+				openbao_transit_sig, worm_object_uri, worm_bundle_sha256
+			) VALUES (
+				$1::UUID, $2, $3, $4,
+				$5, $6, $7
+			)
+			RETURNING id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+			          openbao_transit_sig, worm_object_uri, worm_bundle_sha256, anchored_at
+		`,
+			tenantID, fromSeq, toSeq, prepared.MerkleRootSha256,
+			prepared.OpenbaoTransitSig, prepared.WormObjectUri, prepared.WormBundleSha256,
+		).Scan(
+			&saved.Id, &saved.TenantId, &saved.FromSeq, &saved.ToSeq, &saved.MerkleRootSha256,
+			&saved.OpenbaoTransitSig, &saved.WormObjectUri, &saved.WormBundleSha256, &anchoredAt,
+		)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if nonePending {
+		return nil, true, nil
+	}
+	saved.AnchoredAt = timestamppb.New(anchoredAt)
+	return &saved, false, nil
+}
+
+func (s *Store) ListUnanchoredAuditEntryHashes(ctx context.Context, sess SessionContext, tenantID string, maxEntries int) (fromSeq int64, hashes []string, err error) {
+	if maxEntries <= 0 {
+		maxEntries = 256
+	}
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var lastAnchored int64
+		if qErr := tx.QueryRow(ctx, `
+			SELECT COALESCE(MAX(to_seq), 0)
+			  FROM public.audit_merkle_anchors
+			 WHERE tenant_id = $1::UUID
+		`, tenantID).Scan(&lastAnchored); qErr != nil {
+			return qErr
+		}
+		rows, qErr := tx.Query(ctx, `
+			SELECT tenant_seq, entry_hash
+			  FROM public.audit_ledger
+			 WHERE tenant_id = $1::UUID
+			   AND tenant_seq > $2
+			 ORDER BY tenant_seq ASC
+			 LIMIT $3
+		`, tenantID, lastAnchored, maxEntries)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		expected := lastAnchored + 1
+		for rows.Next() {
+			var seq int64
+			var eh string
+			if sErr := rows.Scan(&seq, &eh); sErr != nil {
+				return sErr
+			}
+			if seq != expected {
+				return fmt.Errorf("audit_ledger sequence gap at tenant %s: expected %d, got %d", tenantID, expected, seq)
+			}
+			if fromSeq == 0 {
+				fromSeq = seq
+			}
+			hashes = append(hashes, eh)
+			expected++
+		}
+		return rows.Err()
+	})
+	return fromSeq, hashes, err
+}
+
+func (s *Store) ListAuditEntryHashesInRange(ctx context.Context, sess SessionContext, tenantID string, fromSeq, toSeq int64) ([]string, error) {
+	var out []string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, isoErr := tx.Exec(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`); isoErr != nil {
+			return isoErr
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT tenant_seq, entry_hash
+			  FROM public.audit_ledger
+			 WHERE tenant_id = $1::UUID
+			   AND tenant_seq >= $2
+			   AND tenant_seq <= $3
+			 ORDER BY tenant_seq ASC
+		`, tenantID, fromSeq, toSeq)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		expected := fromSeq
+		for rows.Next() {
+			var seq int64
+			var eh string
+			if sErr := rows.Scan(&seq, &eh); sErr != nil {
+				return sErr
+			}
+			if seq != expected {
+				return fmt.Errorf("audit_ledger gap in range [%d, %d] at %d", fromSeq, toSeq, expected)
+			}
+			out = append(out, eh)
+			expected++
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) InsertMerkleAnchor(ctx context.Context, sess SessionContext, anchor *v1.MerkleAnchorView) (*v1.MerkleAnchorView, error) {
+	var saved v1.MerkleAnchorView
+	var anchoredAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			INSERT INTO public.audit_merkle_anchors (
+				tenant_id, from_seq, to_seq, merkle_root_sha256,
+				openbao_transit_sig, worm_object_uri, worm_bundle_sha256
+			) VALUES (
+				$1::UUID, $2, $3, $4,
+				$5, $6, $7
+			)
+			ON CONFLICT (tenant_id, from_seq) DO NOTHING
+			RETURNING id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+			          openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+		`,
+			anchor.TenantId, anchor.FromSeq, anchor.ToSeq, anchor.MerkleRootSha256,
+			anchor.OpenbaoTransitSig, anchor.WormObjectUri, anchor.WormBundleSha256,
+		).Scan(
+			&saved.Id, &saved.TenantId, &saved.FromSeq, &saved.ToSeq, &saved.MerkleRootSha256,
+			&saved.OpenbaoTransitSig, &saved.WormObjectUri, &saved.WormBundleSha256, &anchoredAt,
+		)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return tx.QueryRow(ctx, `
+				SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+				       openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+				  FROM public.audit_merkle_anchors
+				 WHERE tenant_id = $1::UUID AND from_seq = $2
+			`, anchor.TenantId, anchor.FromSeq).Scan(
+				&saved.Id, &saved.TenantId, &saved.FromSeq, &saved.ToSeq, &saved.MerkleRootSha256,
+				&saved.OpenbaoTransitSig, &saved.WormObjectUri, &saved.WormBundleSha256, &anchoredAt,
+			)
+		}
+		return qErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	saved.AnchoredAt = timestamppb.New(anchoredAt)
+	return &saved, nil
+}
+
+func (s *Store) GetMerkleAnchorAndEntryForSeq(ctx context.Context, sess SessionContext, tenantID string, seq int64) (*v1.MerkleAnchorView, audit.Entry, error) {
+	var m v1.MerkleAnchorView
+	var anchoredAt time.Time
+	var e audit.Entry
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if aErr := tx.QueryRow(ctx, `
+			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+			       openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+			  FROM public.audit_merkle_anchors
+			 WHERE tenant_id = $1::UUID
+			   AND from_seq <= $2
+			   AND to_seq >= $2
+			 ORDER BY id ASC
+			 LIMIT 1
+		`, tenantID, seq).Scan(
+			&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256,
+			&m.OpenbaoTransitSig, &m.WormObjectUri, &m.WormBundleSha256, &anchoredAt,
+		); aErr != nil {
+			return aErr
+		}
+		return tx.QueryRow(ctx, `
+			SELECT tenant_id::TEXT, tenant_seq, actor_pseudonym_id::TEXT, actor_kind,
+			       action, target_uri, spicedb_zed_token, opa_decision_id, trace_id,
+			       jcs_payload_sha256, stored_payload_sha256, tenant_kek_forensic_envelope::TEXT,
+			       openbao_transit_hmac, occurred_epoch_us, prev_hash, entry_hash
+			  FROM public.audit_ledger
+			 WHERE tenant_id = $1::UUID AND tenant_seq = $2
+		`, tenantID, seq).Scan(
+			&e.TenantID, &e.TenantSeq, &e.ActorPseudonymID, &e.ActorKind,
+			&e.Action, &e.TargetURI, &e.SpiceDBZedToken, &e.OPADecisionID, &e.TraceID,
+			&e.JCSPayloadSHA256, &e.StoredPayloadSHA256, &e.TenantKEKForensicEnvelope,
+			&e.OpenBaoTransitHMAC, &e.OccurredEpochUS, &e.PrevHash, &e.EntryHash,
+		)
+	})
+	if err != nil {
+		return nil, audit.Entry{}, err
+	}
+	m.AnchoredAt = timestamppb.New(anchoredAt)
+	return &m, e, nil
+}
+
+func (s *Store) GetMerkleAnchorContainingSeq(ctx context.Context, sess SessionContext, tenantID string, seq int64) (*v1.MerkleAnchorView, string, error) {
+	m, e, err := s.GetMerkleAnchorAndEntryForSeq(ctx, sess, tenantID, seq)
+	if err != nil {
+		return nil, "", err
+	}
+	return m, e.EntryHash, nil
 }
 
 // ConsumeCapabilityJTI atomically claims a single-use capability JTI in PostgreSQL,

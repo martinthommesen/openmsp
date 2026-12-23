@@ -85,6 +85,17 @@ type Config struct {
 	EmbeddingEndpoint string
 	EmbeddingModel    string
 	EmbeddingAPIKey   string
+
+	// Split-Endpoint S3 SigV4 Attachments & Object Lock WORM Store (`M4`)
+	S3ObjectStoreDriver  string // "" | "s3" | "memory"
+	S3InternalEndpoint   string
+	S3PublicEndpoint     string
+	S3Region             string
+	S3AccessKey          string
+	S3SecretKey          string
+	S3AttachmentsBucket  string
+	S3AuditWORMBucket    string
+	S3MaxAttachmentBytes int64
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -325,6 +336,28 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		EmbeddingEndpoint:      strings.TrimSpace(getenv("OPENMSP_EMBEDDING_ENDPOINT")),
 		EmbeddingModel:         firstNonEmpty(getenv("OPENMSP_EMBEDDING_MODEL"), "BAAI/bge-m3"),
 		EmbeddingAPIKey:        strings.TrimSpace(getenv("OPENMSP_EMBEDDING_API_KEY")),
+		S3ObjectStoreDriver:    strings.ToLower(strings.TrimSpace(getenv("OPENMSP_OBJECT_STORE_DRIVER"))),
+		S3InternalEndpoint:     firstNonEmpty(getenv("OPENMSP_S3_INTERNAL_ENDPOINT"), getenv("OPENMSP_S3_ENDPOINT")),
+		S3PublicEndpoint:       firstNonEmpty(getenv("OPENMSP_S3_PUBLIC_ENDPOINT"), getenv("OPENMSP_S3_EXTERNAL_ENDPOINT")),
+		S3Region:               firstNonEmpty(getenv("OPENMSP_S3_REGION"), "us-east-1"),
+		S3AccessKey:            strings.TrimSpace(getenv("OPENMSP_S3_ACCESS_KEY")),
+		S3SecretKey:            strings.TrimSpace(getenv("OPENMSP_S3_SECRET_KEY")),
+		S3AttachmentsBucket:    firstNonEmpty(getenv("OPENMSP_S3_ATTACHMENTS_BUCKET"), "openmsp-attachments"),
+		S3AuditWORMBucket:      firstNonEmpty(getenv("OPENMSP_S3_AUDIT_WORM_BUCKET"), "openmsp-audit-worm"),
+	}
+	if cfg.S3ObjectStoreDriver == "" {
+		if isProd || strings.TrimSpace(cfg.S3InternalEndpoint) != "" {
+			cfg.S3ObjectStoreDriver = "s3"
+		} else {
+			cfg.S3ObjectStoreDriver = "memory"
+		}
+	}
+	if rawMax := strings.TrimSpace(getenv("OPENMSP_S3_MAX_ATTACHMENT_BYTES")); rawMax != "" {
+		parsedMax, pErr := strconv.ParseInt(rawMax, 10, 64)
+		if pErr != nil || parsedMax <= 0 {
+			return Config{}, fmt.Errorf("invalid OPENMSP_S3_MAX_ATTACHMENT_BYTES %q", rawMax)
+		}
+		cfg.S3MaxAttachmentBytes = parsedMax
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -442,6 +475,34 @@ func (c Config) Validate() error {
 		}
 		if strings.Contains(strings.ToLower(c.PostgresReplicationDSN), "sslmode=disable") {
 			return errors.New("drivers: sslmode=disable on OPENMSP_PG_REPLICATION_DSN is forbidden in production-ha")
+		}
+	}
+
+	s3Drv := strings.ToLower(strings.TrimSpace(c.S3ObjectStoreDriver))
+	if s3Drv != "" && s3Drv != "s3" && s3Drv != "memory" {
+		return fmt.Errorf("drivers: unsupported OPENMSP_OBJECT_STORE_DRIVER %q", c.S3ObjectStoreDriver)
+	}
+	if isProd && s3Drv != "s3" {
+		return errors.New("drivers: OPENMSP_OBJECT_STORE_DRIVER=s3 is mandatory in production-ha (memory object storage is forbidden)")
+	}
+	if s3Drv == "s3" || (s3Drv == "" && strings.TrimSpace(c.S3InternalEndpoint) != "") {
+		if strings.TrimSpace(c.S3InternalEndpoint) == "" || strings.TrimSpace(c.S3AccessKey) == "" || strings.TrimSpace(c.S3SecretKey) == "" {
+			return errors.New("drivers: OPENMSP_S3_INTERNAL_ENDPOINT, OPENMSP_S3_ACCESS_KEY, and OPENMSP_S3_SECRET_KEY are required when S3 object storage is enabled")
+		}
+		if isProd {
+			if c.S3SecretKey == "dev-seaweed-s3-change-in-prod" {
+				return errors.New("drivers: default dev OPENMSP_S3_SECRET_KEY is forbidden in production-ha")
+			}
+			intEP := strings.ToLower(strings.TrimSpace(c.S3InternalEndpoint))
+			isInClusterSeaweedNoInternalCA := strings.TrimSpace(c.InternalTLSCACertFile) == "" &&
+				(strings.HasPrefix(intEP, "http://openmsp-seaweedfs:") || strings.HasPrefix(intEP, "http://openmsp-seaweedfs."))
+			if !strings.HasPrefix(intEP, "https://") && !isInClusterSeaweedNoInternalCA {
+				return errors.New("drivers: https:// OPENMSP_S3_INTERNAL_ENDPOINT is mandatory in production-ha (plaintext http:// is only allowed for in-cluster openmsp-seaweedfs when internalTLS is disabled)")
+			}
+			pub := strings.ToLower(strings.TrimSpace(c.S3PublicEndpoint))
+			if pub == "" || !strings.HasPrefix(pub, "https://") {
+				return errors.New("drivers: https:// OPENMSP_S3_PUBLIC_ENDPOINT is mandatory in production-ha when S3 is enabled")
+			}
 		}
 	}
 

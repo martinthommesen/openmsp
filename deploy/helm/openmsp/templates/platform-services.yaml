@@ -475,6 +475,13 @@ spec:
 ---
 # Apache-2.0 SeaweedFS S3 + Object Lock WORM Store (Attachments & Audit Merkle Anchors)
 {{- if .Values.objectStore.deploySeaweedFsInCluster }}
+{{- $s3AllowedOrigins := printf "https://%s,http://%s,http://localhost:3000,http://localhost:5173,http://localhost:8080" .Values.global.domain .Values.global.domain -}}
+{{- $seaweedArgs := list "server" "-dir=/data" "-master.volumeSizeLimitMB=256" "-volume.max=64" "-s3" "-s3.port=8333" "-s3.config=/var/run/seaweedfs/s3.json" (printf "-s3.allowedOrigins=%s" $s3AllowedOrigins) -}}
+{{- if $isProd -}}
+{{- $seaweedArgs = append $seaweedArgs "-s3.port.https=8334" -}}
+{{- $seaweedArgs = append $seaweedArgs "-s3.cert.file=/var/run/secrets/openmsp-internal-tls/tls.crt" -}}
+{{- $seaweedArgs = append $seaweedArgs "-s3.key.file=/var/run/secrets/openmsp-internal-tls/tls.key" -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -486,6 +493,10 @@ spec:
   ports:
     - name: s3
       port: 8333
+    {{- if $isProd }}
+    - name: s3-https
+      port: 8334
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -507,21 +518,54 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+      initContainers:
+        - name: render-s3-iam
+          image: {{ .Values.objectStore.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 0077
+              awk 'BEGIN {
+                ak = ENVIRON["SEAWEED_S3_ACCESS_KEY"]
+                sk = ENVIRON["SEAWEED_S3_SECRET_KEY"]
+                gsub(/[[:cntrl:]]/, "", ak)
+                gsub(/[[:cntrl:]]/, "", sk)
+                gsub(/\\/, "\\\\", ak); gsub(/"/, "\\\"", ak)
+                gsub(/\\/, "\\\\", sk); gsub(/"/, "\\\"", sk)
+                printf "{\"identities\":[{\"name\":\"openmsp-s3\",\"credentials\":[{\"accessKey\":\"%s\",\"secretKey\":\"%s\"}],\"actions\":[\"Admin\",\"Read\",\"List\",\"Tagging\",\"Write\"]}]}\n", ak, sk
+              }' > /var/run/seaweedfs/s3.json
+          env:
+            - name: SEAWEED_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: seaweedfs-s3-access-key
+            - name: SEAWEED_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: seaweedfs-s3-secret-key
+          volumeMounts:
+            - name: s3-iam-config
+              mountPath: /var/run/seaweedfs
       containers:
         - name: seaweedfs
           image: {{ .Values.objectStore.image | quote }}
           securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-          args: ["server", "-dir=/data", "-s3", "-s3.port=8333"]
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          args: {{ $seaweedArgs | toJson }}
           ports:
             - name: s3
               containerPort: 8333
+            {{- if $isProd }}
+            - name: s3-https
+              containerPort: 8334
+            {{- end }}
           readinessProbe:
             tcpSocket:
-              port: 8333
+              port: {{ ternary 8334 8333 $isProd }}
             initialDelaySeconds: 5
           resources:
             requests:
@@ -533,6 +577,26 @@ spec:
           volumeMounts:
             - name: s3-data
               mountPath: /data
+            - name: s3-iam-config
+              mountPath: /var/run/seaweedfs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $isProd }}
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: s3-iam-config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if $isProd }}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: s3-data

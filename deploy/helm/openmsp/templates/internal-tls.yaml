@@ -81,6 +81,9 @@ spec:
     - "*.openmsp-neo4j-projector"
     - {{ printf "openmsp-neo4j-projector.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "*.openmsp-neo4j-projector.%s.svc.cluster.local" $ns | quote }}
+    - openmsp-seaweedfs
+    - {{ printf "openmsp-seaweedfs.%s.svc" $ns | quote }}
+    - {{ printf "openmsp-seaweedfs.%s.svc.cluster.local" $ns | quote }}
   issuerRef:
     name: openmsp-internal-ca-issuer
     kind: Issuer

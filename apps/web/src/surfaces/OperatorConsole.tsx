@@ -1,28 +1,27 @@
 import {
-  Button,
-  type ColorSchemePreference,
-  KbdShortcut,
-  LiveStatusRegion,
-  ModalDialog,
-  ResponsiveTableRegion,
-  SortableTh,
-  StatusBadge,
-  VisuallyHidden,
-} from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
-import {
-  AutonomyTier,
+  type AgentTraceFrame,
   DEMO_IDS,
-  JitGrantState,
   SeverityLevel,
   TracePhase,
   VisibilityTier,
   WorkItemKind,
 } from "@openmsp/rpc-contracts"
+import {
+  Button,
+  InlineAlert,
+  KbdShortcut,
+  LiveStatusRegion,
+  ModalDialog,
+  ResponsiveTableRegion,
+  SlideOverDrawer,
+  SortableTh,
+  StatusBadge,
+  VisuallyHidden,
+} from "@openmsp/ui"
+import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
 import {
   createColumnHelper,
   flexRender,
@@ -35,13 +34,13 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
+import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useShellContext } from "../router"
 import {
   alarmsCollection,
   approvalsCollection,
-  type BrowserRamSessionVault,
   getClients,
-  PERSONA_PRESETS,
   refreshCollectionsFromStream,
   runWithResilientRpc,
   upsertCollectionRow,
@@ -51,17 +50,21 @@ import {
 
 const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 
-/**
- * Safe React inline Markdown token renderer (`**bold**` and `` `code` ``)
- * without `dangerouslySetInnerHTML`.
- */
 function renderInlineMarkdown(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
   return parts.map((segment, idx) => {
-    if (segment.startsWith("**") && segment.endsWith("**") && segment.length > 4) {
+    if (
+      segment.startsWith("**") &&
+      segment.endsWith("**") &&
+      segment.length > 4
+    ) {
       return <strong key={idx}>{segment.slice(2, -2)}</strong>
     }
-    if (segment.startsWith("`") && segment.endsWith("`") && segment.length > 2) {
+    if (
+      segment.startsWith("`") &&
+      segment.endsWith("`") &&
+      segment.length > 2
+    ) {
       return (
         <code key={idx} {...stylex.props(styles.inlineCode)}>
           {segment.slice(1, -1)}
@@ -77,106 +80,6 @@ const styles = stylex.create({
     display: "flex",
     flexDirection: "column",
     minHeight: "100dvh",
-  },
-  topBar: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    paddingBlock: "0.625rem",
-    paddingInline: "1rem",
-    backgroundColor: tokens.bgSurface,
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  brandCluster: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-  },
-  appTitle: {
-    margin: 0,
-    fontSize: "0.9375rem",
-    fontWeight: 700,
-    letterSpacing: "-0.01em",
-  },
-  controlCluster: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  inlineControlGroup: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-  },
-  inlineControlLabel: {
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    whiteSpace: "nowrap",
-  },
-  select: {
-    minHeight: "2rem",
-    paddingBlock: "0.25rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.78125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.125rem",
-    paddingBlock: "0.375rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  textarea: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "5.25rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    resize: "vertical",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
   },
   mainBody: {
     display: "flex",
@@ -209,6 +112,79 @@ const styles = stylex.create({
     color: tokens.textSecondary,
     fontSize: "0.75rem",
     flexWrap: "wrap",
+  },
+  filterBar: {
+    display: "flex",
+    alignItems: "flex-end",
+    gap: "0.625rem",
+    flexWrap: "wrap",
+  },
+  filterField: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    fontSize: "0.75rem",
+    fontWeight: 550,
+    color: tokens.textSecondary,
+    flex: "1 1 13rem",
+  },
+  select: {
+    minHeight: "2rem",
+    paddingBlock: "0.25rem",
+    paddingInline: "0.625rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgSurface,
+    color: tokens.textPrimary,
+    fontFamily: tokens.fontSans,
+    fontSize: "0.78125rem",
+    ":focus-visible": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineColor: tokens.focusRing,
+    },
+  },
+  input: {
+    boxSizing: "border-box",
+    width: "100%",
+    minHeight: "2rem",
+    paddingBlock: "0.3125rem",
+    paddingInline: "0.625rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgSurface,
+    color: tokens.textPrimary,
+    fontFamily: tokens.fontSans,
+    fontSize: "0.8125rem",
+    ":focus-visible": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineColor: tokens.focusRing,
+    },
+  },
+  textarea: {
+    boxSizing: "border-box",
+    width: "100%",
+    minHeight: "5.25rem",
+    padding: "0.5rem 0.625rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgCanvas,
+    color: tokens.textPrimary,
+    fontFamily: tokens.fontMono,
+    fontSize: "0.75rem",
+    resize: "vertical",
+    ":focus-visible": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineColor: tokens.focusRing,
+    },
   },
   table: {
     width: "100%",
@@ -335,6 +311,17 @@ const styles = stylex.create({
     gap: "0.5rem",
     flexWrap: "wrap",
   },
+  inlineControlGroup: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.375rem",
+  },
+  inlineControlLabel: {
+    fontSize: "0.75rem",
+    fontWeight: 550,
+    color: tokens.textSecondary,
+    whiteSpace: "nowrap",
+  },
   quorumBox: {
     display: "flex",
     flexDirection: "column",
@@ -345,30 +332,6 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: tokens.warningBorder,
     backgroundColor: tokens.warningBg,
-  },
-  errorBanner: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusMd,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.criticalBorder,
-    backgroundColor: tokens.criticalBg,
-    color: tokens.criticalText,
-  },
-  infoBanner: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusMd,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.healthyBorder,
-    backgroundColor: tokens.healthyBg,
-    color: tokens.healthyText,
   },
   codeBlock: {
     margin: 0,
@@ -384,34 +347,6 @@ const styles = stylex.create({
     overflowX: "auto",
     whiteSpace: "pre-wrap",
     wordBreak: "break-all",
-  },
-  navLink: {
-    display: "inline-flex",
-    alignItems: "center",
-    minHeight: "2rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    color: tokens.textPrimary,
-    textDecoration: "none",
-    fontSize: "0.78125rem",
-    fontWeight: 550,
-    ":hover": {
-      backgroundColor: tokens.bgSubtle,
-    },
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  paletteList: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    marginTop: "0.625rem",
   },
   fieldLabel: {
     display: "flex",
@@ -429,24 +364,11 @@ const formatDuration = (secs: number) => {
   return `${m}m ${String(s).padStart(2, "0")}s`
 }
 
-const formatTierShort = (tier: AutonomyTier | undefined) => {
-  switch (tier) {
-    case AutonomyTier.AUTONOMY_TIER_0_OBSERVE:
-      return "Tier 0 Observe"
-    case AutonomyTier.AUTONOMY_TIER_1_SUPERVISED:
-      return "Tier 1 Supervised"
-    case AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT:
-      return "Tier 2 Autopilot"
-    case AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS:
-      return "Tier 3 Autonomous"
-    default:
-      return "Disabled"
-  }
-}
-
 const severityTone = (sev: SeverityLevel) => {
-  if (sev === SeverityLevel.CRITICAL || sev === SeverityLevel.MAJOR) return "critical" as const
-  if (sev === SeverityLevel.MINOR || sev === SeverityLevel.WARNING) return "warning" as const
+  if (sev === SeverityLevel.CRITICAL || sev === SeverityLevel.MAJOR)
+    return "critical" as const
+  if (sev === SeverityLevel.MINOR || sev === SeverityLevel.WARNING)
+    return "warning" as const
   return "healthy" as const
 }
 
@@ -458,48 +380,45 @@ const visibilityLabel = (v: VisibilityTier) => {
 
 const columnHelper = createColumnHelper<WorkItemRow>()
 
-export function OperatorConsole(props: {
-  readonly scheme: ColorSchemePreference
-  readonly onChangeScheme: (next: ColorSchemePreference) => void
-  readonly sessionVault: BrowserRamSessionVault | null
+export function OperatorConsole(props?: {
+  readonly initialSelectedItemId?: string
+  readonly initialSearchQuery?: string
+  readonly onSearchSync?: (next: {
+    readonly q: string
+    readonly item: string
+  }) => void
 }) {
   const queryClient = useQueryClient()
-  const { persona, devAuthEnabled, switchPersona } = useShellContext()
+  const { persona, selectedTenantId } = useShellContext()
 
   const headingId = useId()
   const tableCaptionId = useId()
-  const personaSelectId = useId()
-  const tenantSelectId = useId()
-  const schemeSelectId = useId()
+  const searchInputId = useId()
   const noteVisSelectId = useId()
   const noteTextareaId = useId()
-  const paletteInputId = useId()
-  const jitTicketInputId = useId()
-  const jitReasonInputId = useId()
   const modifyPayloadId = useId()
 
   const tableContainerRef = useRef<HTMLDivElement | null>(null)
   const quorumSectionRef = useRef<HTMLDivElement | null>(null)
 
-  const [selectedTenantId, setSelectedTenantId] = useState<string>("ALL")
-  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>(
-    DEMO_IDS.workItemFjordBank1042,
+  const [searchFilter, setSearchFilter] = useState<string>(
+    props?.initialSearchQuery ?? "",
   )
-  const [sorting, setSorting] = useState<SortingState>([{ id: "priority", desc: false }])
+  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>(
+    props?.initialSelectedItemId || DEMO_IDS.workItemFjordBank1042,
+  )
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "priority", desc: false },
+  ])
   const [liveStatus, setLiveStatus] = useState<string>("")
 
-  // Modals (all native HTML5 <dialog> via @openmsp/ui ModalDialog)
-  const [paletteOpen, setPaletteOpen] = useState(false)
-  const [paletteQuery, setPaletteQuery] = useState("")
-  const [jitModalTenantId, setJitModalTenantId] = useState<string | null>(null)
-  const [jitTicketKey, setJitTicketKey] = useState("ND-SEC-881")
-  const [jitReason, setJitReason] = useState(
-    "Investigate sovereign airgap alert ND-SEC-881",
-  )
   const [modifyModalAprId, setModifyModalAprId] = useState<string | null>(null)
   const [modifiedPayloadDraft, setModifiedPayloadDraft] = useState("")
+  const [traceDrawerOpen, setTraceDrawerOpen] = useState(false)
+  const [liveDrawerFrames, setLiveDrawerFrames] = useState<
+    ReadonlyArray<AgentTraceFrame>
+  >([])
 
-  // Timeline composer
   const [noteBody, setNoteBody] = useState("")
   const [noteVisibility, setNoteVisibility] = useState<VisibilityTier>(
     VisibilityTier.TENANT_INTERNAL,
@@ -510,6 +429,12 @@ export function OperatorConsole(props: {
   } | null>(null)
 
   useEffect(() => {
+    if (props?.initialSelectedItemId) {
+      setSelectedWorkItemId(props.initialSelectedItemId)
+    }
+  }, [props?.initialSelectedItemId])
+
+  useEffect(() => {
     if (persona.role === "client_requester") {
       setNoteVisibility(VisibilityTier.PUBLIC_REQUESTER)
     } else if (
@@ -517,11 +442,6 @@ export function OperatorConsole(props: {
       noteVisibility === VisibilityTier.MSP_INTERNAL
     ) {
       setNoteVisibility(VisibilityTier.TENANT_INTERNAL)
-    }
-    if (persona.boundTenantId) {
-      setSelectedTenantId(persona.boundTenantId)
-    } else {
-      setSelectedTenantId("ALL")
     }
   }, [persona])
 
@@ -545,6 +465,7 @@ export function OperatorConsole(props: {
   }, [tenants])
 
   const filteredItems = useMemo(() => {
+    const needle = searchFilter.trim().toLowerCase()
     return (liveWorkItems ?? []).filter((item) => {
       if (selectedTenantId !== "ALL" && item.tenantId !== selectedTenantId) {
         return false
@@ -568,12 +489,25 @@ export function OperatorConsole(props: {
       ) {
         return false
       }
+      if (
+        needle !== "" &&
+        !`${item.displayKey} ${item.title} ${item.primaryResourceUri}`
+          .toLowerCase()
+          .includes(needle)
+      ) {
+        return false
+      }
       return true
     })
-  }, [liveWorkItems, selectedTenantId, persona])
+  }, [liveWorkItems, selectedTenantId, persona, searchFilter])
 
   const activeWorkItem =
     filteredItems.find((w) => w.id === selectedWorkItemId) ?? filteredItems[0]
+
+  const selectWorkItem = (itemId: string) => {
+    setSelectedWorkItemId(itemId)
+    props?.onSearchSync?.({ q: searchFilter, item: itemId })
+  }
 
   const columns = useMemo(
     () => [
@@ -581,7 +515,9 @@ export function OperatorConsole(props: {
         header: "Key",
         sortingFn: (a, b) =>
           collator.compare(a.original.displayKey, b.original.displayKey),
-        cell: (info) => <span {...stylex.props(styles.monoKey)}>{info.getValue()}</span>,
+        cell: (info) => (
+          <span {...stylex.props(styles.monoKey)}>{info.getValue()}</span>
+        ),
       }),
       columnHelper.accessor("tenantId", {
         header: "Tenant",
@@ -609,13 +545,17 @@ export function OperatorConsole(props: {
       }),
       columnHelper.accessor("title", {
         header: "Summary",
-        sortingFn: (a, b) => collator.compare(a.original.title, b.original.title),
+        sortingFn: (a, b) =>
+          collator.compare(a.original.title, b.original.title),
         cell: (info) => info.getValue(),
       }),
       columnHelper.accessor("lifecycleState", {
         header: "State",
         sortingFn: (a, b) =>
-          collator.compare(a.original.lifecycleState, b.original.lifecycleState),
+          collator.compare(
+            a.original.lifecycleState,
+            b.original.lifecycleState,
+          ),
         cell: (info) => (
           <StatusBadge
             tone={info.getValue() === "RESOLVED" ? "healthy" : "neutral"}
@@ -665,10 +605,8 @@ export function OperatorConsole(props: {
       ? totalSize - (virtualRows[virtualRows.length - 1]?.end ?? 0)
       : 0
 
-  const anyModalOpen =
-    paletteOpen || jitModalTenantId !== null || modifyModalAprId !== null
+  const anyModalOpen = modifyModalAprId !== null || traceDrawerOpen
 
-  // Active Incident Queries (all scoped by persona.actorId & persona.role)
   const timelineQuery = useQuery({
     queryKey: [
       "timeline",
@@ -679,14 +617,16 @@ export function OperatorConsole(props: {
     ],
     enabled: Boolean(activeWorkItem),
     queryFn: () =>
-      runWithResilientRpc("OperationsService.ListTimelineEntries", (c, signal) =>
-        c.operations.listTimelineEntries(
-          {
-            tenantId: activeWorkItem!.tenantId,
-            workItemId: activeWorkItem!.id,
-          },
-          { signal },
-        ),
+      runWithResilientRpc(
+        "OperationsService.ListTimelineEntries",
+        (c, signal) =>
+          c.operations.listTimelineEntries(
+            {
+              tenantId: activeWorkItem!.tenantId,
+              workItemId: activeWorkItem!.id,
+            },
+            { signal },
+          ),
       ),
   })
 
@@ -698,7 +638,9 @@ export function OperatorConsole(props: {
       activeWorkItem?.tenantId,
       activeWorkItem?.primaryResourceUri,
     ],
-    enabled: Boolean(activeWorkItem?.primaryResourceUri) && persona.role !== "client_requester",
+    enabled:
+      Boolean(activeWorkItem?.primaryResourceUri) &&
+      persona.role !== "client_requester",
     queryFn: () =>
       runWithResilientRpc("TopologyService.GetBlastRadius", (c, signal) =>
         c.topology.getBlastRadius(
@@ -719,18 +661,22 @@ export function OperatorConsole(props: {
       activeWorkItem?.tenantId,
       activeWorkItem?.primaryResourceUri,
     ],
-    enabled: Boolean(activeWorkItem?.primaryResourceUri) && persona.role !== "client_requester",
+    enabled:
+      Boolean(activeWorkItem?.primaryResourceUri) &&
+      persona.role !== "client_requester",
     queryFn: () =>
-      runWithResilientRpc("TopologyService.CorrelateRecentChanges", (c, signal) =>
-        c.topology.correlateRecentChanges(
-          {
-            tenantId: activeWorkItem!.tenantId,
-            originSidUri: activeWorkItem!.primaryResourceUri,
-            lookbackSeconds: 7200,
-            maxHops: 4,
-          },
-          { signal },
-        ),
+      runWithResilientRpc(
+        "TopologyService.CorrelateRecentChanges",
+        (c, signal) =>
+          c.topology.correlateRecentChanges(
+            {
+              tenantId: activeWorkItem!.tenantId,
+              originSidUri: activeWorkItem!.primaryResourceUri,
+              lookbackSeconds: 7200,
+              maxHops: 4,
+            },
+            { signal },
+          ),
       ),
   })
 
@@ -756,24 +702,65 @@ export function OperatorConsole(props: {
           ),
       )
       const first = list.executions[0]
-      if (!first) return { execution: null, frames: [] }
-      const frames = []
+      if (!first) return { execution: null, frames: [] as Array<AgentTraceFrame> }
+      const frames: Array<AgentTraceFrame> = []
       try {
         for await (const msg of getClients().intelligence.streamAgentTrace(
           {
             tenantId: first.tenantId,
             agentExecutionId: first.id,
           },
-          { signal },
+          {
+            signal,
+            headers: { "X-OpenMSP-Stream-Mode": "catchup_once" },
+          },
         )) {
           if (msg.frame) frames.push(msg.frame)
         }
       } catch {
-        // Aborted or stream closed cleanly
+        // Stream closed cleanly
       }
       return { execution: first, frames }
     },
   })
+
+  // On-demand live WAL-to-JetStream `StreamAgentTrace` tailing inside SlideOverDrawer
+  useEffect(() => {
+    const exec = agentExecQuery.data?.execution
+    if (!traceDrawerOpen || !exec) {
+      return
+    }
+    const ctrl = new AbortController()
+    setLiveDrawerFrames(agentExecQuery.data?.frames ?? [])
+    void (async () => {
+      try {
+        const collected = new Map<string, AgentTraceFrame>()
+        for (const f of agentExecQuery.data?.frames ?? []) {
+          collected.set(String(f.stepIndex), f)
+        }
+        for await (const msg of getClients().intelligence.streamAgentTrace(
+          {
+            tenantId: exec.tenantId,
+            agentExecutionId: exec.id,
+          },
+          { signal: ctrl.signal },
+        )) {
+          if (ctrl.signal.aborted) return
+          if (msg.frame) {
+            collected.set(String(msg.frame.stepIndex), msg.frame)
+            setLiveDrawerFrames(
+              Array.from(collected.values()).sort(
+                (a, b) => Number(a.stepIndex) - Number(b.stepIndex),
+              ),
+            )
+          }
+        }
+      } catch {
+        // Closed on drawer close or terminal execution status
+      }
+    })()
+    return () => ctrl.abort()
+  }, [traceDrawerOpen, agentExecQuery.data?.execution?.id])
 
   const activeApproval = (liveApprovals ?? []).find(
     (a) => a.workItemId === activeWorkItem?.id,
@@ -785,21 +772,23 @@ export function OperatorConsole(props: {
   const handleTransitionState = async (targetState: string, reason: string) => {
     if (!activeWorkItem) return
     try {
-      await runWithResilientRpc("OperationsService.TransitionWorkItem", (c, signal) =>
-        c.operations.transitionWorkItem(
-          {
-            tenantId: activeWorkItem.tenantId,
-            workItemId: activeWorkItem.id,
-            targetLifecycleState: targetState,
-            statusChangeReason: reason,
-            commentMd: `Transitioned to ${targetState}: ${reason}`,
-            commentVisibility:
-              persona.role === "client_requester"
-                ? VisibilityTier.PUBLIC_REQUESTER
-                : VisibilityTier.TENANT_INTERNAL,
-          },
-          { signal },
-        ),
+      await runWithResilientRpc(
+        "OperationsService.TransitionWorkItem",
+        (c, signal) =>
+          c.operations.transitionWorkItem(
+            {
+              tenantId: activeWorkItem.tenantId,
+              workItemId: activeWorkItem.id,
+              targetLifecycleState: targetState,
+              statusChangeReason: reason,
+              commentMd: `Transitioned to ${targetState}: ${reason}`,
+              commentVisibility:
+                persona.role === "client_requester"
+                  ? VisibilityTier.PUBLIC_REQUESTER
+                  : VisibilityTier.TENANT_INTERNAL,
+            },
+            { signal },
+          ),
       )
       upsertCollectionRow(workItemsCollection, {
         ...activeWorkItem,
@@ -809,24 +798,52 @@ export function OperatorConsole(props: {
           targetState !== "RESOLVED" &&
           targetState !== "CLOSED",
       })
-      setLiveStatus(`${activeWorkItem.displayKey} transitioned to ${targetState}`)
+      setLiveStatus(
+        `${activeWorkItem.displayKey} transitioned to ${targetState}`,
+      )
       await queryClient.invalidateQueries({ queryKey: ["timeline"] })
     } catch (err) {
       setBannerState({
         tone: "error",
-        message: err instanceof Error ? err.message : "State transition rejected",
+        message:
+          err instanceof Error ? err.message : "State transition rejected",
       })
     }
   }
 
-  // Keyboard Triage Shortcuts: J / K / A / S / Cmd+K (with modifier & modal guards)
+  const handleCancelAgentExecution = async () => {
+    const exec = agentExecQuery.data?.execution
+    if (!exec) return
+    try {
+      await runWithResilientRpc(
+        "IntelligenceService.CancelAgentExecution",
+        (c, signal) =>
+          c.intelligence.cancelAgentExecution(
+            {
+              tenantId: exec.tenantId,
+              agentExecutionId: exec.id,
+              reason: "Operator invoked Flight Recorder kill switch",
+            },
+            { signal },
+          ),
+      )
+      setLiveStatus(`Cancelled agent execution ${exec.id}`)
+      setBannerState({
+        tone: "info",
+        message: `Cancelled agent workflow ${exec.temporalWorkflowId} and sealed kill-switch audit entry.`,
+      })
+      await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
+    } catch (err) {
+      setBannerState({
+        tone: "error",
+        message:
+          err instanceof Error ? err.message : "Failed to cancel execution",
+      })
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
-        e.preventDefault()
-        setPaletteOpen((prev) => !prev)
-        return
-      }
       if (anyModalOpen || e.metaKey || e.ctrlKey || e.altKey) {
         return
       }
@@ -852,93 +869,40 @@ export function OperatorConsole(props: {
             : Math.max(0, baseIdx - 1)
         const target = rows[nextIdx]?.original
         if (target) {
-          setSelectedWorkItemId(target.id)
+          selectWorkItem(target.id)
           rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" })
           setLiveStatus(`Selected ${target.displayKey}`)
         }
       } else if (e.key === "s") {
         quorumSectionRef.current?.scrollIntoView({ behavior: "smooth" })
       } else if (e.key === "a" && activeWorkItem) {
-        void handleTransitionState("IN_PROGRESS", "Acknowledged via keyboard shortcut")
+        void handleTransitionState(
+          "IN_PROGRESS",
+          "Acknowledged via keyboard shortcut",
+        )
       }
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [rows, activeWorkItem, anyModalOpen, rowVirtualizer])
 
-  const handleTenantSelect = (nextTenantId: string) => {
-    if (nextTenantId !== "ALL") {
-      const tenant = tenants.find((t) => t.id === nextTenantId)
-      if (
-        persona.role === "msp_operator" &&
-        tenant?.autonomyGovernance?.requireJitForMsp
-      ) {
-        setJitModalTenantId(nextTenantId)
-        return
-      }
-    }
-    setSelectedTenantId(nextTenantId)
-  }
-
-  const handleRequestJit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!jitModalTenantId) return
-    try {
-      const res = await runWithResilientRpc(
-        "PartyService.RequestJitElevation",
-        (c, signal) =>
-          c.party.requestJitElevation(
-            {
-              tenantId: jitModalTenantId,
-              verifiedWorkItemId: jitTicketKey,
-              durationSeconds: 1800,
-              justification: jitReason,
-            },
-            { signal },
-          ),
-      )
-      const isPending = res.state !== JitGrantState.ACTIVE
-      setLiveStatus(
-        isPending
-          ? `JIT break-glass approval queued for ${res.tenantId}`
-          : `JIT break-glass active for ${res.tenantId}`,
-      )
-      setBannerState({
-        tone: "info",
-        message: isPending
-          ? `JIT Break-Glass pending approval (${res.pendingApprovalRequestId}) on ${res.tenantId}.`
-          : `JIT Break-Glass granted on ${res.tenantId} (audit seal ${res.auditSeal?.entryHash.slice(0, 14) ?? "verified"}).`,
-      })
-      if (!isPending) {
-        setSelectedTenantId(jitModalTenantId)
-      }
-      setJitModalTenantId(null)
-      await queryClient.invalidateQueries({ queryKey: ["tenants"] })
-      await refreshCollectionsFromStream()
-    } catch (err) {
-      setBannerState({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "JIT break-glass verification failed",
-      })
-    }
-  }
-
   const handleAppendNote = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!activeWorkItem || !noteBody.trim()) return
     try {
-      await runWithResilientRpc("OperationsService.AppendTimelineEntry", (c, signal) =>
-        c.operations.appendTimelineEntry(
-          {
-            tenantId: activeWorkItem.tenantId,
-            workItemId: activeWorkItem.id,
-            entryType: "OPERATOR_NOTE",
-            visibility: noteVisibility,
-            bodyMd: noteBody.trim(),
-          },
-          { signal },
-        ),
+      await runWithResilientRpc(
+        "OperationsService.AppendTimelineEntry",
+        (c, signal) =>
+          c.operations.appendTimelineEntry(
+            {
+              tenantId: activeWorkItem.tenantId,
+              workItemId: activeWorkItem.id,
+              entryType: "OPERATOR_NOTE",
+              visibility: noteVisibility,
+              bodyMd: noteBody.trim(),
+            },
+            { signal },
+          ),
       )
       setNoteBody("")
       setLiveStatus("Posted timeline note")
@@ -946,7 +910,8 @@ export function OperatorConsole(props: {
     } catch (err) {
       setBannerState({
         tone: "error",
-        message: err instanceof Error ? err.message : "Failed to post timeline note",
+        message:
+          err instanceof Error ? err.message : "Failed to post timeline note",
       })
     }
   }
@@ -1021,172 +986,29 @@ export function OperatorConsole(props: {
     }
   }
 
-  const handleVerifyAuditLedger = async () => {
-    const targetTenant = activeWorkItem?.tenantId ?? DEMO_IDS.tenantFjordBank
-    try {
-      const res = await runWithResilientRpc(
-        "AuditService.VerifyAuditChain",
-        (c, signal) =>
-          c.audit.verifyAuditChain({ tenantId: targetTenant }, { signal }),
-      )
-      setBannerState({
-        tone: res.chainIntact && res.openbaoHmacsVerified ? "info" : "error",
-        message: `Audit Ledger (${targetTenant}): Chain intact=${String(res.chainIntact)}, OpenBao Transit HMACs verified=${String(res.openbaoHmacsVerified)}, entries=${String(res.verifiedEntryCount)}.`,
-      })
-    } catch (err) {
-      setBannerState({
-        tone: "error",
-        message: err instanceof Error ? err.message : "Audit verification failed",
-      })
-    }
-  }
-
-  const impactedCount = (blastQuery.data?.authorizedImpactedServices ?? []).length
+  const impactedCount = (blastQuery.data?.authorizedImpactedServices ?? [])
+    .length
   const isCurrentPersonaModifier =
     Boolean(activeApproval?.lastModifierPseudonymId) &&
     activeApproval?.lastModifierPseudonymId === persona.actorId
+  const currentExecution = agentExecQuery.data?.execution
+  const canCancelExecution =
+    Boolean(currentExecution) &&
+    currentExecution?.status !== "COMPLETED" &&
+    currentExecution?.status !== "CANCELLED"
 
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={liveStatus} />
-
-      <header {...stylex.props(styles.topBar)}>
-        <div {...stylex.props(styles.brandCluster)}>
-          <h1 {...stylex.props(styles.appTitle)}>OpenMSP Command Console</h1>
-          <StatusBadge
-            tone={
-              props.sessionVault === null
-                ? "neutral"
-                : props.sessionVault.connectionMode === "live-connectrpc"
-                  ? "accent"
-                  : "neutral"
-            }
-          >
-            {props.sessionVault === null
-              ? "Connecting Sync"
-              : props.sessionVault.connectionMode === "live-connectrpc"
-                ? "ConnectRPC Live"
-                : "Offline Demo Fallback"}
-          </StatusBadge>
-          <StatusBadge
-            tone={props.sessionVault?.cryptoKeyPresent ? "healthy" : "neutral"}
-          >
-            {props.sessionVault?.cryptoKeyPresent
-              ? "RAM AES-256-GCM Vault"
-              : "RAM Vault Pending"}
-          </StatusBadge>
-        </div>
-
-        <div {...stylex.props(styles.controlCluster)}>
-          {devAuthEnabled ? (
-            <div {...stylex.props(styles.inlineControlGroup)}>
-              <label
-                htmlFor={personaSelectId}
-                {...stylex.props(styles.inlineControlLabel)}
-              >
-                Persona
-              </label>
-              <select
-                id={personaSelectId}
-                value={persona.actorId}
-                onChange={(e) => {
-                  const next =
-                    PERSONA_PRESETS.find((p) => p.actorId === e.target.value) ??
-                    PERSONA_PRESETS[0]!
-                  void switchPersona(next)
-                }}
-                {...stylex.props(styles.select)}
-              >
-                {PERSONA_PRESETS.map((p) => (
-                  <option key={p.actorId} value={p.actorId}>
-                    {p.displayName}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : (
-            <StatusBadge tone="neutral">{persona.displayName}</StatusBadge>
-          )}
-
-          <div {...stylex.props(styles.inlineControlGroup)}>
-            <label
-              htmlFor={tenantSelectId}
-              {...stylex.props(styles.inlineControlLabel)}
-            >
-              Tenant
-            </label>
-            <select
-              id={tenantSelectId}
-              value={selectedTenantId}
-              onChange={(e) => handleTenantSelect(e.target.value)}
-              {...stylex.props(styles.select)}
-            >
-              {persona.role === "msp_operator" ? (
-                <option value="ALL">All Authorized Tenants</option>
-              ) : null}
-              {tenants.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.displayName} ({formatTierShort(t.defaultAutonomyTier)}
-                  {t.autonomyGovernance?.requireJitForMsp ? ", JIT Lockbox" : ""})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {persona.role === "msp_operator" ? (
-            <Button compact onClick={handleVerifyAuditLedger}>
-              Verify Audit Chain
-            </Button>
-          ) : null}
-
-          <Button compact onClick={() => setPaletteOpen(true)}>
-            Commands <KbdShortcut keys="⌘K" />
-          </Button>
-
-          <Link to="/portal" {...stylex.props(styles.navLink)}>
-            Client Portal
-          </Link>
-
-          <div {...stylex.props(styles.inlineControlGroup)}>
-            <label
-              htmlFor={schemeSelectId}
-              {...stylex.props(styles.inlineControlLabel)}
-            >
-              Theme
-            </label>
-            <select
-              id={schemeSelectId}
-              value={props.scheme}
-              onChange={(e) =>
-                props.onChangeScheme(e.target.value as ColorSchemePreference)
-              }
-              {...stylex.props(styles.select)}
-            >
-              <option value="system">System</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-            </select>
-          </div>
-        </div>
-      </header>
+      <OperatorShellHeader onBannerMessage={setBannerState} />
 
       <main {...stylex.props(styles.mainBody)}>
         {bannerState ? (
-          <div
-            role={bannerState.tone === "error" ? "alert" : "status"}
-            {...stylex.props(
-              bannerState.tone === "error"
-                ? styles.errorBanner
-                : styles.infoBanner,
-            )}
-          >
-            <div {...stylex.props(styles.sectionBar)}>
-              <span>{bannerState.message}</span>
-              <Button compact onClick={() => setBannerState(null)}>
-                Dismiss
-              </Button>
-            </div>
-          </div>
+          <InlineAlert
+            tone={bannerState.tone === "error" ? "error" : "healthy"}
+            message={bannerState.message}
+            onDismiss={() => setBannerState(null)}
+          />
         ) : null}
 
         <section
@@ -1209,6 +1031,32 @@ export function OperatorConsole(props: {
               </span>
             </div>
           </div>
+
+          <search>
+            <div {...stylex.props(styles.filterBar)}>
+              <label
+                htmlFor={searchInputId}
+                {...stylex.props(styles.filterField)}
+              >
+                <span>Filter incidents &amp; service orders</span>
+                <input
+                  id={searchInputId}
+                  type="search"
+                  value={searchFilter}
+                  onChange={(e) => {
+                    const nextQ = e.target.value
+                    setSearchFilter(nextQ)
+                    props?.onSearchSync?.({
+                      q: nextQ,
+                      item: selectedWorkItemId,
+                    })
+                  }}
+                  placeholder="Filter by display key, summary, or SID URI"
+                  {...stylex.props(styles.input)}
+                />
+              </label>
+            </div>
+          </search>
 
           <ResponsiveTableRegion
             ariaLabelledBy={tableCaptionId}
@@ -1264,15 +1112,18 @@ export function OperatorConsole(props: {
                     <tr
                       key={row.id}
                       tabIndex={0}
-                      aria-selected={isSelected}
-                      onClick={() => setSelectedWorkItemId(row.original.id)}
+                      data-selected={isSelected ? "true" : undefined}
+                      onClick={() => selectWorkItem(row.original.id)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault()
-                          setSelectedWorkItemId(row.original.id)
+                          selectWorkItem(row.original.id)
                         }
                       }}
-                      {...stylex.props(styles.tr, isSelected && styles.trSelected)}
+                      {...stylex.props(
+                        styles.tr,
+                        isSelected && styles.trSelected,
+                      )}
                     >
                       {row.getVisibleCells().map((cell) => (
                         <td key={cell.id} {...stylex.props(styles.td)}>
@@ -1300,7 +1151,7 @@ export function OperatorConsole(props: {
 
         {activeWorkItem ? (
           <div {...stylex.props(styles.threePaneGrid)}>
-            {/* Pane 1: 3-Tier Timeline & SLA Controls */}
+            {/* Pane 1: 3-Tier Timeline, SLA Controls & Verified S3 Attachments */}
             <section {...stylex.props(styles.pane)}>
               <div {...stylex.props(styles.paneHeader)}>
                 <h3 {...stylex.props(styles.paneTitle)}>
@@ -1396,7 +1247,10 @@ export function OperatorConsole(props: {
                 ))}
               </div>
 
-              <form onSubmit={handleAppendNote} {...stylex.props(styles.formStack)}>
+              <form
+                onSubmit={handleAppendNote}
+                {...stylex.props(styles.formStack)}
+              >
                 <div {...stylex.props(styles.sectionBar)}>
                   <div {...stylex.props(styles.inlineControlGroup)}>
                     <label
@@ -1409,7 +1263,9 @@ export function OperatorConsole(props: {
                       id={noteVisSelectId}
                       value={noteVisibility}
                       onChange={(e) =>
-                        setNoteVisibility(Number(e.target.value) as VisibilityTier)
+                        setNoteVisibility(
+                          Number(e.target.value) as VisibilityTier,
+                        )
                       }
                       {...stylex.props(styles.select)}
                     >
@@ -1432,7 +1288,10 @@ export function OperatorConsole(props: {
                     Post Note
                   </Button>
                 </div>
-                <label htmlFor={noteTextareaId} {...stylex.props(styles.fieldLabel)}>
+                <label
+                  htmlFor={noteTextareaId}
+                  {...stylex.props(styles.fieldLabel)}
+                >
                   <span>Note</span>
                   <textarea
                     id={noteTextareaId}
@@ -1443,12 +1302,21 @@ export function OperatorConsole(props: {
                   />
                 </label>
               </form>
+
+              <WorkItemAttachmentsPanel
+                tenantId={activeWorkItem.tenantId}
+                workItemId={activeWorkItem.id}
+                persona={persona}
+                onStatusMessage={(msg) => setLiveStatus(msg)}
+              />
             </section>
 
             {/* Pane 2: Interactive SID Blast-Radius & Change Correlation Graph */}
             <section {...stylex.props(styles.pane)}>
               <div {...stylex.props(styles.paneHeader)}>
-                <h3 {...stylex.props(styles.paneTitle)}>Topology Blast Radius</h3>
+                <h3 {...stylex.props(styles.paneTitle)}>
+                  Topology Blast Radius
+                </h3>
                 <StatusBadge tone={impactedCount > 0 ? "critical" : "neutral"}>
                   {impactedCount} Services Impacted
                 </StatusBadge>
@@ -1472,9 +1340,16 @@ export function OperatorConsole(props: {
                 <h3 {...stylex.props(styles.paneTitle)}>
                   Flight Recorder &amp; Quorum
                 </h3>
-                <StatusBadge tone="accent">
-                  {agentExecQuery.data?.execution?.status ?? "IDLE"}
-                </StatusBadge>
+                <div {...stylex.props(styles.buttonRow)}>
+                  <StatusBadge tone="accent">
+                    {currentExecution?.status ?? "IDLE"}
+                  </StatusBadge>
+                  {currentExecution ? (
+                    <Button compact onClick={() => setTraceDrawerOpen(true)}>
+                      Live Trace
+                    </Button>
+                  ) : null}
+                </div>
               </div>
 
               {activeApproval ? (
@@ -1490,7 +1365,8 @@ export function OperatorConsole(props: {
                             : "warning"
                       }
                     >
-                      {activeApproval.status} ({activeApproval.decisionCount} votes)
+                      {activeApproval.status} ({activeApproval.decisionCount}{" "}
+                      votes)
                     </StatusBadge>
                   </div>
                   <div>
@@ -1534,7 +1410,9 @@ export function OperatorConsole(props: {
                       <Button
                         compact
                         onClick={() => {
-                          setModifiedPayloadDraft(activeApproval.currentPayloadJson)
+                          setModifiedPayloadDraft(
+                            activeApproval.currentPayloadJson,
+                          )
                           setModifyModalAprId(activeApproval.id)
                         }}
                       >
@@ -1583,142 +1461,104 @@ export function OperatorConsole(props: {
         ) : null}
       </main>
 
-      {/* Native <dialog> 1: Command Palette (Cmd+K) */}
-      <ModalDialog
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        title="Command Palette"
-      >
-        <search>
-          <label htmlFor={paletteInputId} {...stylex.props(styles.fieldLabel)}>
-            <span>Filter work items or audit commands</span>
-            <input
-              id={paletteInputId}
-              type="search"
-              autoFocus
-              value={paletteQuery}
-              onChange={(e) => setPaletteQuery(e.target.value)}
-              {...stylex.props(styles.input)}
-            />
-          </label>
-        </search>
-        <div {...stylex.props(styles.paletteList)}>
-          {filteredItems
-            .filter((item) =>
-              `${item.displayKey} ${item.title}`
-                .toLowerCase()
-                .includes(paletteQuery.toLowerCase()),
-            )
-            .map((item) => (
-              <Button
-                key={item.id}
-                onClick={() => {
-                  setSelectedWorkItemId(item.id)
-                  setPaletteOpen(false)
-                }}
-              >
-                Inspect {item.displayKey}: {item.title}
-              </Button>
-            ))}
-          {persona.role === "msp_operator" ? (
-            <Button
-              onClick={() => {
-                setPaletteOpen(false)
-                void handleVerifyAuditLedger()
-              }}
-            >
-              Verify RFC-8785 JCS + OpenBao HMAC Audit Chain
-            </Button>
-          ) : null}
-        </div>
-      </ModalDialog>
-
-      {/* Native <dialog> 2: Ticket-Verified / Customer Lockbox JIT Break-Glass */}
-      <ModalDialog
-        open={jitModalTenantId !== null}
-        onClose={() => setJitModalTenantId(null)}
-        allowBackdropDismiss={false}
-        title="Request JIT Break-Glass Elevation"
-      >
-        <form onSubmit={handleRequestJit} {...stylex.props(styles.formStack)}>
-          <p
-            id={`${jitTicketInputId}-hint`}
-            {...stylex.props(styles.descriptionText)}
-          >
-            Tenant{" "}
-            <strong>
-              {tenantNameById.get(jitModalTenantId ?? "") ?? jitModalTenantId}
-            </strong>{" "}
-            enforces zero standing MSP privileges. Enter an active incident key
-            (such as <code {...stylex.props(styles.inlineCode)}>ND-SEC-881</code>)
-            to open a time-boxed, audit-sealed grant.
-          </p>
-          <label htmlFor={jitTicketInputId} {...stylex.props(styles.fieldLabel)}>
-            <span>Active Ticket or Alarm Key</span>
-            <input
-              id={jitTicketInputId}
-              aria-describedby={`${jitTicketInputId}-hint`}
-              required
-              autoFocus
-              value={jitTicketKey}
-              onChange={(e) => setJitTicketKey(e.target.value)}
-              {...stylex.props(styles.input)}
-            />
-          </label>
-          <label htmlFor={jitReasonInputId} {...stylex.props(styles.fieldLabel)}>
-            <span>Forensic Justification (at least 10 characters)</span>
-            <textarea
-              id={jitReasonInputId}
-              required
-              minLength={10}
-              value={jitReason}
-              onChange={(e) => setJitReason(e.target.value)}
-              {...stylex.props(styles.textarea)}
-            />
-          </label>
-          <div {...stylex.props(styles.buttonRow)}>
-            <Button type="submit" variant="primary">
-              Request 30m JIT Elevation
-            </Button>
-            <Button onClick={() => setJitModalTenantId(null)}>Cancel</Button>
-          </div>
-        </form>
-      </ModalDialog>
-
-      {/* Native <dialog> 3: Modify & Re-Validate MCP Payload (Decision #4 Four-Eyes Rule) */}
+      {/* Modify Payload & Re-Validate Modal */}
       <ModalDialog
         open={modifyModalAprId !== null}
         onClose={() => setModifyModalAprId(null)}
         allowBackdropDismiss={false}
-        title="Modify Payload & Re-Validate Policy"
+        title="Modify Proposed Tool Payload"
       >
-        <div {...stylex.props(styles.formStack)}>
-          <p {...stylex.props(styles.descriptionText)}>
-            Saving a modified JSON payload re-runs CypherGuard blast-radius and OPA
-            Rego v1 checks, resets prior votes, and records you as co-author so
-            independent approvers must sign the updated digest.
-          </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            void handleDecideApproval(true, modifiedPayloadDraft)
+          }}
+          {...stylex.props(styles.formStack)}
+        >
           <label htmlFor={modifyPayloadId} {...stylex.props(styles.fieldLabel)}>
-            <span>MCP Tool Input JSON</span>
+            <span>JSON Tool Input (re-hashed as RFC 8785 JCS)</span>
             <textarea
               id={modifyPayloadId}
               autoFocus
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={modifiedPayloadDraft}
               onChange={(e) => setModifiedPayloadDraft(e.target.value)}
               {...stylex.props(styles.textarea)}
             />
           </label>
           <div {...stylex.props(styles.buttonRow)}>
-            <Button
-              variant="primary"
-              onClick={() => handleDecideApproval(true, modifiedPayloadDraft)}
-            >
-              Save Modified Payload &amp; Reset Votes
+            <Button type="submit" variant="primary">
+              Re-Validate &amp; Reset Quorum
             </Button>
             <Button onClick={() => setModifyModalAprId(null)}>Cancel</Button>
           </div>
-        </div>
+        </form>
       </ModalDialog>
+
+      {/* On-Demand Live WAL-to-JetStream Agent Flight Recorder Drawer */}
+      <SlideOverDrawer
+        open={traceDrawerOpen}
+        onClose={() => setTraceDrawerOpen(false)}
+        title={`Agent Flight Recorder (${currentExecution?.temporalWorkflowId ?? "idle"})`}
+        headerActions={
+          canCancelExecution && persona.role === "msp_operator" ? (
+            <Button
+              compact
+              variant="danger"
+              onClick={() => void handleCancelAgentExecution()}
+            >
+              Kill Execution
+            </Button>
+          ) : undefined
+        }
+      >
+        {currentExecution ? (
+          <>
+            <div {...stylex.props(styles.sectionBar)}>
+              <StatusBadge tone="accent">{currentExecution.status}</StatusBadge>
+              <span {...stylex.props(styles.monoKey)}>
+                {currentExecution.llmProviderModel}
+              </span>
+            </div>
+            {currentExecution.rootCauseTokenizedMd ? (
+              <p {...stylex.props(styles.descriptionText)}>
+                {renderInlineMarkdown(currentExecution.rootCauseTokenizedMd)}
+              </p>
+            ) : null}
+            {liveDrawerFrames.map((frame) => (
+              <div
+                key={String(frame.stepIndex)}
+                {...stylex.props(styles.timelineCard)}
+              >
+                <div {...stylex.props(styles.timelineMeta)}>
+                  <span>Step {String(frame.stepIndex)}</span>
+                  <StatusBadge
+                    tone={
+                      frame.phase === TracePhase.COMPLETE
+                        ? "healthy"
+                        : frame.phase === TracePhase.ERROR
+                          ? "critical"
+                          : frame.phase === TracePhase.AWAITING_APPROVAL
+                            ? "warning"
+                            : "neutral"
+                    }
+                  >
+                    {TracePhase[frame.phase]}
+                  </StatusBadge>
+                </div>
+                <div>{renderInlineMarkdown(frame.summary)}</div>
+                {frame.tokenizedDetailJson ? (
+                  <pre {...stylex.props(styles.codeBlock)}>
+                    {frame.tokenizedDetailJson}
+                  </pre>
+                ) : null}
+              </div>
+            ))}
+          </>
+        ) : null}
+      </SlideOverDrawer>
     </div>
   )
 }

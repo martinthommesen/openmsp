@@ -431,6 +431,159 @@ const styles = stylex.create({
     whiteSpace: "nowrap",
     borderWidth: 0,
   },
+  drawerOverlay: {
+    boxSizing: "border-box",
+    width: "100%",
+    height: "100%",
+    display: "flex",
+    justifyContent: "flex-end",
+    backgroundColor: tokens.bgOverlay,
+    overscrollBehavior: "contain",
+  },
+  drawerPanel: {
+    boxSizing: "border-box",
+    width: "min(34rem, 94vw)",
+    height: "100%",
+    display: "flex",
+    flexDirection: "column",
+    backgroundColor: tokens.bgSurface,
+    borderLeftWidth: "1px",
+    borderLeftStyle: "solid",
+    borderLeftColor: tokens.borderStrong,
+    overflow: "hidden",
+  },
+  drawerBody: {
+    flex: 1,
+    overflowY: "auto",
+    overscrollBehavior: "contain",
+    padding: "1rem",
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+  },
+  drawerHeaderActions: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.5rem",
+  },
+  progressWrap: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    width: "100%",
+  },
+  progressHeader: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "0.5rem",
+    fontSize: "0.75rem",
+    fontWeight: 550,
+    color: tokens.textSecondary,
+    fontVariantNumeric: "tabular-nums",
+  },
+  progressEl: {
+    inlineSize: "100%",
+    blockSize: "0.5rem",
+    accentColor: tokens.accent,
+    borderRadius: tokens.radiusSm,
+    overflow: "hidden",
+  },
+  tabList: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.25rem",
+    flexWrap: "nowrap",
+    overflowX: "auto",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: tokens.borderDefault,
+  },
+  tabButton: {
+    boxSizing: "border-box",
+    flex: "none",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.375rem",
+    minHeight: "2.25rem",
+    paddingBlock: "0.375rem",
+    paddingInline: "0.75rem",
+    marginBottom: "-1px",
+    borderTopWidth: 0,
+    borderLeftWidth: 0,
+    borderRightWidth: 0,
+    borderBottomWidth: "2px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "transparent",
+    backgroundColor: "transparent",
+    color: tokens.textSecondary,
+    fontFamily: tokens.fontSans,
+    fontSize: "0.78125rem",
+    fontWeight: 550,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+    ":hover": {
+      color: tokens.textPrimary,
+      backgroundColor: tokens.bgSubtle,
+    },
+    ":focus-visible": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineOffset: "-2px",
+      outlineColor: tokens.focusRing,
+    },
+  },
+  tabButtonSelected: {
+    color: tokens.textPrimary,
+    fontWeight: 650,
+    borderBottomColor: tokens.accent,
+  },
+  tabPanel: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    paddingTop: "0.75rem",
+    ":focus-visible": {
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineColor: tokens.focusRing,
+    },
+  },
+  tabPanelHidden: {
+    display: "none",
+  },
+  alertBase: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "0.75rem",
+    flexWrap: "wrap",
+    padding: "0.625rem 0.75rem",
+    borderRadius: tokens.radiusMd,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    fontSize: "0.8125rem",
+  },
+  alertError: {
+    backgroundColor: tokens.criticalBg,
+    borderColor: tokens.criticalBorder,
+    color: tokens.criticalText,
+  },
+  alertWarning: {
+    backgroundColor: tokens.warningBg,
+    borderColor: tokens.warningBorder,
+    color: tokens.warningText,
+  },
+  alertHealthy: {
+    backgroundColor: tokens.healthyBg,
+    borderColor: tokens.healthyBorder,
+    color: tokens.healthyText,
+  },
+  alertInfo: {
+    backgroundColor: tokens.bgSubtle,
+    borderColor: tokens.borderStrong,
+    color: tokens.textPrimary,
+  },
 })
 
 export function AppThemeRoot(props: {
@@ -550,8 +703,8 @@ export function KbdShortcut(props: { readonly keys: string }) {
  *   - Imperative `showModal()` / `close()` for top-layer focus trapping & Escape handling
  *   - `closedby="any"` (or `"closerequest"` for form modals) + drag-safe pointerdown/up
  *     backdrop light-dismiss fallback so selecting text inside inputs never dismisses early
- *   - Post-`showModal()` focus handoff to `[autofocus]` descendants
- *   - `overscrollBehavior: "contain"` without `100vw` horizontal scrollbar overflow
+ *   - Post-`showModal()` focus handoff to `[autofocus], [data-autofocus]` descendants
+ *   - Single-fire close notification guard so programmatic `close()` never double-invokes `onClose`
  */
 export function ModalDialog(props: {
   readonly open: boolean
@@ -563,28 +716,41 @@ export function ModalDialog(props: {
   const allowBackdrop = props.allowBackdropDismiss ?? true
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const pointerStartedOutsideRef = useRef(false)
+  const closingProgrammaticallyRef = useRef(false)
   const titleId = useId()
 
   useEffect(() => {
     const dialog = dialogRef.current
     if (!dialog) return
     if (props.open && !dialog.open) {
+      closingProgrammaticallyRef.current = false
       if (typeof dialog.showModal === "function") {
         dialog.showModal()
       } else {
         dialog.setAttribute("open", "")
       }
       queueMicrotask(() => {
-        const autoTarget = dialog.querySelector<HTMLElement>("[autofocus]")
-        autoTarget?.focus()
+        const autoTarget = dialog.querySelector<HTMLElement>(
+          "[autofocus], [data-autofocus]",
+        )
+        if (autoTarget) {
+          autoTarget.focus()
+        } else {
+          closeBtnRef.current?.focus()
+        }
       })
     } else if (!props.open && dialog.open) {
+      closingProgrammaticallyRef.current = true
       if (typeof dialog.close === "function") {
         dialog.close()
       } else {
         dialog.removeAttribute("open")
       }
+      queueMicrotask(() => {
+        closingProgrammaticallyRef.current = false
+      })
     }
   }, [props.open])
 
@@ -611,7 +777,15 @@ export function ModalDialog(props: {
         e.preventDefault()
         props.onClose()
       }}
-      onClose={props.onClose}
+      onClose={() => {
+        if (closingProgrammaticallyRef.current) {
+          closingProgrammaticallyRef.current = false
+          return
+        }
+        if (props.open) {
+          props.onClose()
+        }
+      }}
       {...stylex.props(styles.dialogReset)}
     >
       {props.open ? (
@@ -641,9 +815,18 @@ export function ModalDialog(props: {
               <h2 id={titleId} {...stylex.props(styles.dialogTitle)}>
                 {props.title}
               </h2>
-              <Button compact variant="secondary" onClick={props.onClose}>
+              <button
+                ref={closeBtnRef}
+                type="button"
+                onClick={props.onClose}
+                {...stylex.props(
+                  styles.buttonBase,
+                  styles.buttonSecondary,
+                  styles.buttonCompact,
+                )}
+              >
                 Close
-              </Button>
+              </button>
             </div>
             <div {...stylex.props(styles.dialogBody)}>{props.children}</div>
           </div>
@@ -737,3 +920,318 @@ export function LiveStatusRegion(props: { readonly message: string }) {
     </div>
   )
 }
+
+/**
+ * Top-layer HTML5 `<dialog>` right-side slide-over drawer (`showModal()` / `close()`),
+ * providing native inert background, Escape dismissal, safe Close-button initial focus,
+ * and opener focus restoration.
+ */
+export function SlideOverDrawer(props: {
+  readonly open: boolean
+  readonly onClose: () => void
+  readonly title: string
+  readonly headerActions?: React.ReactNode
+  readonly children: React.ReactNode
+}) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null)
+  const pointerStartedOutsideRef = useRef(false)
+  const closingProgrammaticallyRef = useRef(false)
+  const titleId = useId()
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (props.open && !dialog.open) {
+      closingProgrammaticallyRef.current = false
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal()
+      } else {
+        dialog.setAttribute("open", "")
+      }
+      queueMicrotask(() => {
+        const autoTarget = dialog.querySelector<HTMLElement>(
+          "[autofocus], [data-autofocus]",
+        )
+        if (autoTarget) {
+          autoTarget.focus()
+        } else {
+          closeBtnRef.current?.focus()
+        }
+      })
+    } else if (!props.open && dialog.open) {
+      closingProgrammaticallyRef.current = true
+      if (typeof dialog.close === "function") {
+        dialog.close()
+      } else {
+        dialog.removeAttribute("open")
+      }
+      queueMicrotask(() => {
+        closingProgrammaticallyRef.current = false
+      })
+    }
+  }, [props.open])
+
+  const isPointOutsidePanel = (clientX: number, clientY: number): boolean => {
+    const panel = panelRef.current
+    if (!panel) return false
+    const rect = panel.getBoundingClientRect()
+    return !(
+      rect.top <= clientY &&
+      clientY <= rect.top + rect.height &&
+      rect.left <= clientX &&
+      clientX <= rect.left + rect.width
+    )
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      {...({
+        closedby: "any",
+      } as React.DialogHTMLAttributes<HTMLDialogElement>)}
+      onCancel={(e) => {
+        e.preventDefault()
+        props.onClose()
+      }}
+      onClose={() => {
+        if (closingProgrammaticallyRef.current) {
+          closingProgrammaticallyRef.current = false
+          return
+        }
+        if (props.open) {
+          props.onClose()
+        }
+      }}
+      {...stylex.props(styles.dialogReset)}
+    >
+      {props.open ? (
+        <div
+          onPointerDown={(e) => {
+            pointerStartedOutsideRef.current = isPointOutsidePanel(
+              e.clientX,
+              e.clientY,
+            )
+          }}
+          onPointerUp={(e) => {
+            if (
+              pointerStartedOutsideRef.current &&
+              isPointOutsidePanel(e.clientX, e.clientY)
+            ) {
+              pointerStartedOutsideRef.current = false
+              props.onClose()
+            } else {
+              pointerStartedOutsideRef.current = false
+            }
+          }}
+          {...stylex.props(styles.drawerOverlay)}
+        >
+          <div ref={panelRef} {...stylex.props(styles.drawerPanel)}>
+            <div {...stylex.props(styles.dialogHeader)}>
+              <h2 id={titleId} {...stylex.props(styles.dialogTitle)}>
+                {props.title}
+              </h2>
+              <div {...stylex.props(styles.drawerHeaderActions)}>
+                {props.headerActions}
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  onClick={props.onClose}
+                  {...stylex.props(
+                    styles.buttonBase,
+                    styles.buttonSecondary,
+                    styles.buttonCompact,
+                  )}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <div {...stylex.props(styles.drawerBody)}>{props.children}</div>
+          </div>
+        </div>
+      ) : null}
+    </dialog>
+  )
+}
+
+/**
+ * Semantic native `<progress>` bar with explicit label association.
+ * Omits `value` when `indeterminate` is true and never embeds fallback text inside `<progress>`.
+ */
+export function ProgressBar(props: {
+  readonly label: string
+  readonly value?: number
+  readonly max?: number
+  readonly indeterminate?: boolean
+}) {
+  const progressId = useId()
+  const max = props.max ?? 100
+  const clamped =
+    props.value !== undefined
+      ? Math.max(0, Math.min(max, Math.round(props.value)))
+      : undefined
+  const pct =
+    !props.indeterminate && clamped !== undefined && max > 0
+      ? Math.round((clamped / max) * 100)
+      : null
+
+  return (
+    <div {...stylex.props(styles.progressWrap)}>
+      <div {...stylex.props(styles.progressHeader)}>
+        <label htmlFor={progressId}>{props.label}</label>
+        {pct !== null ? <span>{pct}%</span> : null}
+      </div>
+      {props.indeterminate ? (
+        <progress id={progressId} max={max} {...stylex.props(styles.progressEl)} />
+      ) : (
+        <progress
+          id={progressId}
+          value={clamped ?? 0}
+          max={max}
+          {...stylex.props(styles.progressEl)}
+        />
+      )}
+    </div>
+  )
+}
+
+export interface TabItem<Id extends string = string> {
+  readonly id: Id
+  readonly label: string
+  readonly count?: number
+}
+
+/**
+ * WAI-ARIA in-page Tabs (`role="tablist"` + roving-tabindex Left/Right/Home/End)
+ * strictly for switching views within a single page (never for URL navigation).
+ */
+export function TabBar<Id extends string>(props: {
+  readonly ariaLabel: string
+  readonly idPrefix: string
+  readonly tabs: ReadonlyArray<TabItem<Id>>
+  readonly activeTab: Id
+  readonly onSelectTab: (tabId: Id) => void
+}) {
+  const buttonRefs = useRef<Map<Id, HTMLButtonElement>>(new Map())
+  const effectiveActiveId = props.tabs.some((t) => t.id === props.activeTab)
+    ? props.activeTab
+    : props.tabs[0]?.id
+
+  const moveFocusAndActivate = (nextIdx: number) => {
+    const target = props.tabs[nextIdx]
+    if (!target) return
+    props.onSelectTab(target.id)
+    const btn = buttonRefs.current.get(target.id)
+    btn?.focus()
+    if (typeof btn?.scrollIntoView === "function") {
+      btn.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }
+
+  return (
+    <div
+      role="tablist"
+      aria-label={props.ariaLabel}
+      {...stylex.props(styles.tabList)}
+    >
+      {props.tabs.map((tab, idx) => {
+        const isSelected = tab.id === effectiveActiveId
+        return (
+          <button
+            key={tab.id}
+            ref={(el) => {
+              if (el) buttonRefs.current.set(tab.id, el)
+              else buttonRefs.current.delete(tab.id)
+            }}
+            id={`${props.idPrefix}-tab-${tab.id}`}
+            type="button"
+            role="tab"
+            aria-selected={isSelected}
+            aria-controls={`${props.idPrefix}-panel-${tab.id}`}
+            tabIndex={isSelected ? 0 : -1}
+            onClick={() => props.onSelectTab(tab.id)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight") {
+                e.preventDefault()
+                moveFocusAndActivate((idx + 1) % props.tabs.length)
+              } else if (e.key === "ArrowLeft") {
+                e.preventDefault()
+                moveFocusAndActivate(
+                  (idx - 1 + props.tabs.length) % props.tabs.length,
+                )
+              } else if (e.key === "Home") {
+                e.preventDefault()
+                moveFocusAndActivate(0)
+              } else if (e.key === "End") {
+                e.preventDefault()
+                moveFocusAndActivate(props.tabs.length - 1)
+              }
+            }}
+            {...stylex.props(
+              styles.tabButton,
+              isSelected && styles.tabButtonSelected,
+            )}
+          >
+            <span>{tab.label}</span>
+            {tab.count !== undefined ? (
+              <StatusBadge tone={isSelected ? "accent" : "neutral"}>
+                {tab.count}
+              </StatusBadge>
+            ) : null}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+export function TabPanel<Id extends string>(props: {
+  readonly idPrefix: string
+  readonly tabId: Id
+  readonly activeTab: Id
+  readonly children: React.ReactNode
+}) {
+  const isActive = props.tabId === props.activeTab
+  return (
+    <div
+      id={`${props.idPrefix}-panel-${props.tabId}`}
+      role="tabpanel"
+      aria-labelledby={`${props.idPrefix}-tab-${props.tabId}`}
+      tabIndex={isActive ? 0 : undefined}
+      hidden={!isActive}
+      {...stylex.props(styles.tabPanel, !isActive && styles.tabPanelHidden)}
+    >
+      {props.children}
+    </div>
+  )
+}
+
+export function InlineAlert(props: {
+  readonly tone: "error" | "warning" | "healthy" | "info"
+  readonly message: string
+  readonly onDismiss?: () => void
+}) {
+  return (
+    <div
+      role={props.tone === "error" ? "alert" : "status"}
+      {...stylex.props(
+        styles.alertBase,
+        props.tone === "error" && styles.alertError,
+        props.tone === "warning" && styles.alertWarning,
+        props.tone === "healthy" && styles.alertHealthy,
+        props.tone === "info" && styles.alertInfo,
+      )}
+    >
+      <span>{props.message}</span>
+      {props.onDismiss ? (
+        <Button compact variant="secondary" onClick={props.onDismiss}>
+          Dismiss
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+

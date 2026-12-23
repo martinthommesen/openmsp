@@ -341,6 +341,15 @@ func (l *Ledger) computeHMAC(entryHash string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// VerifyEntryHMAC verifies an in-memory Ledger entry's HMAC against the Ledger's Transit key.
+func (l *Ledger) VerifyEntryHMAC(e Entry) bool {
+	if l == nil {
+		return false
+	}
+	expectedHMAC := l.computeHMAC(e.EntryHash)
+	return hmac.Equal([]byte(e.OpenBaoTransitHMAC), []byte(expectedHMAC))
+}
+
 func (l *Ledger) Append(in AppendInput) (Entry, error) {
 	if in.TenantID == "" || in.ActorPseudonymID == "" {
 		return Entry{}, fmt.Errorf("tenant_id and actor_pseudonym_id are required")

@@ -716,28 +716,125 @@ func (s *Store) UpsertAttachment(ctx context.Context, sess SessionContext, att *
 	return att, sealed, nil
 }
 
-func (s *Store) GetAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) (*v1.Attachment, error) {
+type ExpiredPendingAttachment struct {
+	ID             string
+	TenantID       string
+	ObjectStoreKey string
+	CreatedAt      time.Time
+}
+
+func (s *Store) GetAttachmentWithObjectKey(ctx context.Context, sess SessionContext, tenantID, attachmentID string) (*v1.Attachment, string, error) {
 	var att v1.Attachment
-	var visStr, statStr string
+	var visStr, statStr, objectKey string
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT id::TEXT, tenant_id::TEXT, work_item_id::TEXT, visibility::TEXT, upload_status,
-			       filename, content_type, byte_size, sha256_digest, uploaded_by_pseudonym::TEXT, created_at
+			       filename, COALESCE(verified_content_type, content_type), byte_size, sha256_digest,
+			       object_store_key, uploaded_by_pseudonym::TEXT, created_at
 			  FROM public.work_item_attachments
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID
 		`, tenantID, attachmentID).Scan(
 			&att.Id, &att.TenantId, &att.WorkItemId, &visStr, &statStr,
-			&att.Filename, &att.ContentType, &att.ByteSize, &att.Sha256Digest, &att.UploadedByPseudonymId, &createdAt,
+			&att.Filename, &att.ContentType, &att.ByteSize, &att.Sha256Digest,
+			&objectKey, &att.UploadedByPseudonymId, &createdAt,
 		)
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	att.Visibility = FromSQLVisibility(visStr)
-	att.UploadStatus = strings.ToUpper(statStr)
+	if statStr == "verified" {
+		att.UploadStatus = "CLEAN_VERIFIED"
+	} else {
+		att.UploadStatus = strings.ToUpper(statStr)
+	}
 	att.CreatedAt = timestamppb.New(createdAt)
-	return &att, nil
+	return &att, objectKey, nil
+}
+
+func (s *Store) GetAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) (*v1.Attachment, error) {
+	att, _, err := s.GetAttachmentWithObjectKey(ctx, sess, tenantID, attachmentID)
+	return att, err
+}
+
+func (s *Store) CountPendingAttachments(ctx context.Context, sess SessionContext, tenantID, uploaderPseudonymID string) (actorCount int64, tenantCount int64, err error) {
+	actorUUID := uploaderPseudonymID
+	if !id.IsUUID(actorUUID) {
+		actorUUID = id.CanonicalOrV5("actor", actorUUID)
+	}
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT
+				COUNT(*) FILTER (WHERE uploaded_by_pseudonym = $2::UUID),
+				COUNT(*)
+			  FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID
+			   AND upload_status = 'pending_upload'
+		`, tenantID, actorUUID).Scan(&actorCount, &tenantCount)
+	})
+	return actorCount, tenantCount, err
+}
+
+func (s *Store) MarkAttachmentVerified(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, attachmentID, verifiedContentType string,
+	verifiedBytes int64,
+	auditIn *AuditAppendInput,
+) (*v1.Attachment, *audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		tag, uErr := tx.Exec(ctx, `
+			UPDATE public.work_item_attachments
+			   SET upload_status         = 'verified',
+			       verified_at           = now(),
+			       verified_content_type = $3,
+			       content_type          = $3,
+			       byte_size             = $4,
+			       quarantine_reason     = NULL
+			 WHERE tenant_id = $1::UUID
+			   AND id = $2::UUID
+			   AND upload_status = 'pending_upload'
+		`, tenantID, attachmentID, verifiedContentType, verifiedBytes)
+		if uErr != nil {
+			return uErr
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	att, err := s.GetAttachment(ctx, sess, tenantID, attachmentID)
+	return att, sealed, err
+}
+
+func (s *Store) QuarantineAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID, reason string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE public.work_item_attachments
+			   SET upload_status     = 'quarantined',
+			       quarantine_reason = $3
+			 WHERE tenant_id = $1::UUID
+			   AND id = $2::UUID
+			   AND upload_status = 'pending_upload'
+		`, tenantID, attachmentID, reason)
+		return err
+	})
 }
 
 func (s *Store) ListAttachments(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.Attachment, error) {
@@ -745,9 +842,9 @@ func (s *Store) ListAttachments(ctx context.Context, sess SessionContext, tenant
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT id::TEXT, tenant_id::TEXT, work_item_id::TEXT, visibility::TEXT, upload_status,
-			       filename, content_type, byte_size, sha256_digest, uploaded_by_pseudonym::TEXT, created_at
+			       filename, COALESCE(verified_content_type, content_type), byte_size, sha256_digest, uploaded_by_pseudonym::TEXT, created_at
 			  FROM public.work_item_attachments
-			 WHERE tenant_id = $1::UUID AND work_item_id = $2::UUID
+			 WHERE tenant_id = $1::UUID AND work_item_id = $2::UUID AND upload_status = 'verified'
 			 ORDER BY created_at ASC
 		`, tenantID, workItemID)
 		if err != nil {
@@ -765,7 +862,11 @@ func (s *Store) ListAttachments(ctx context.Context, sess SessionContext, tenant
 				return err
 			}
 			att.Visibility = FromSQLVisibility(visStr)
-			att.UploadStatus = strings.ToUpper(statStr)
+			if statStr == "verified" {
+				att.UploadStatus = "CLEAN_VERIFIED"
+			} else {
+				att.UploadStatus = strings.ToUpper(statStr)
+			}
 			att.CreatedAt = timestamppb.New(createdAt)
 			out = append(out, &att)
 		}
@@ -775,10 +876,155 @@ func (s *Store) ListAttachments(ctx context.Context, sess SessionContext, tenant
 }
 
 func (s *Store) DeleteAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) error {
+	return s.DeleteAttachmentWithHook(ctx, sess, tenantID, attachmentID, nil)
+}
+
+// DeleteAttachmentWithHook verifies RLS DELETE authorization (`RowsAffected() > 0`) BEFORE invoking
+// `beforeCommit` (S3 `DeleteObject`), rolling back the PostgreSQL DELETE if S3 deletion fails so
+// neither orphaned S3 blobs nor zombie DB rows can ever occur (`M4-P0-03`, `M4-P2-01`).
+func (s *Store) DeleteAttachmentWithHook(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, attachmentID string,
+	beforeCommit func() error,
+) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.work_item_attachments WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, attachmentID)
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, attachmentID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if beforeCommit != nil {
+			if hErr := beforeCommit(); hErr != nil {
+				return hErr
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) DeleteQuarantinedAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID
+			   AND id = $2::UUID
+			   AND upload_status = 'quarantined'
+		`, tenantID, attachmentID)
 		return err
 	})
+}
+
+// ClaimExpiredPendingAttachments atomically transitions expired `pending_upload` rows to `'quarantined'`
+// using `FOR UPDATE SKIP LOCKED` (`M4-P1-02`) so concurrent `ConfirmAttachmentUpload` calls cannot
+// mark them `'verified'` while the reaper deletes their S3 blobs, and includes previously quarantined
+// rows whose earlier S3 delete experienced a transient error (`M4-P2-01`).
+func (s *Store) ClaimExpiredPendingAttachments(ctx context.Context, sess SessionContext, olderThan time.Time, limit int) ([]ExpiredPendingAttachment, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []ExpiredPendingAttachment
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			WITH claimed AS (
+				SELECT id
+				  FROM public.work_item_attachments
+				 WHERE (
+				       (upload_status = 'pending_upload' AND created_at <= $1)
+				       OR upload_status = 'quarantined'
+				 )
+				 ORDER BY created_at ASC, id ASC
+				 LIMIT $2
+				   FOR UPDATE SKIP LOCKED
+			)
+			UPDATE public.work_item_attachments a
+			   SET upload_status     = 'quarantined',
+			       quarantine_reason = COALESCE(a.quarantine_reason, 'expired_pending_upload')
+			  FROM claimed
+			 WHERE a.id = claimed.id
+			 RETURNING a.id::TEXT, a.tenant_id::TEXT, a.object_store_key, a.created_at
+		`, olderThan.UTC(), limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item ExpiredPendingAttachment
+			if sErr := rows.Scan(&item.ID, &item.TenantID, &item.ObjectStoreKey, &item.CreatedAt); sErr != nil {
+				return sErr
+			}
+			out = append(out, item)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) ListExpiredPendingAttachments(ctx context.Context, sess SessionContext, olderThan time.Time, limit int) ([]ExpiredPendingAttachment, error) {
+	return s.ClaimExpiredPendingAttachments(ctx, sess, olderThan, limit)
+}
+
+func (s *Store) ListTenantAttachmentObjectKeys(ctx context.Context, sess SessionContext, tenantID string) ([]string, error) {
+	var keys []string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT object_store_key
+			  FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID
+		`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k string
+			if sErr := rows.Scan(&k); sErr != nil {
+				return sErr
+			}
+			if strings.TrimSpace(k) != "" {
+				keys = append(keys, k)
+			}
+		}
+		return rows.Err()
+	})
+	return keys, err
+}
+
+func (s *Store) DeleteTenantAttachmentRows(ctx context.Context, sess SessionContext, tenantID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM public.work_item_attachments WHERE tenant_id = $1::UUID`, tenantID)
+		return err
+	})
+}
+
+func (s *Store) ListSubjectAttachmentObjectKeys(ctx context.Context, sess SessionContext, tenantID, subjectPseudonymID string) ([]ExpiredPendingAttachment, error) {
+	var out []ExpiredPendingAttachment
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, object_store_key, created_at
+			  FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID
+			   AND uploaded_by_pseudonym = $2::UUID
+		`, tenantID, subjectPseudonymID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item ExpiredPendingAttachment
+			if sErr := rows.Scan(&item.ID, &item.TenantID, &item.ObjectStoreKey, &item.CreatedAt); sErr != nil {
+				return sErr
+			}
+			out = append(out, item)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *Store) UpsertWorkItemLink(ctx context.Context, sess SessionContext, tenantID string, link *v1.WorkItemLink) (*v1.WorkItemLink, error) {

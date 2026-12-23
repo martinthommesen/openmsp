@@ -93,6 +93,12 @@ const (
 	// AuditServiceListMerkleAnchorsProcedure is the fully-qualified name of the AuditService's
 	// ListMerkleAnchors RPC.
 	AuditServiceListMerkleAnchorsProcedure = "/openmsp.v1.AuditService/ListMerkleAnchors"
+	// AuditServiceSealMerkleAnchorProcedure is the fully-qualified name of the AuditService's
+	// SealMerkleAnchor RPC.
+	AuditServiceSealMerkleAnchorProcedure = "/openmsp.v1.AuditService/SealMerkleAnchor"
+	// AuditServiceGetMerkleProofProcedure is the fully-qualified name of the AuditService's
+	// GetMerkleProof RPC.
+	AuditServiceGetMerkleProofProcedure = "/openmsp.v1.AuditService/GetMerkleProof"
 )
 
 // ConnectorServiceClient is a client for the openmsp.v1.ConnectorService service.
@@ -622,6 +628,8 @@ type AuditServiceClient interface {
 	ListAuditEntries(context.Context, *connect.Request[v1.ListAuditEntriesRequest]) (*connect.Response[v1.ListAuditEntriesResponse], error)
 	VerifyAuditChain(context.Context, *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error)
 	ListMerkleAnchors(context.Context, *connect.Request[v1.ListMerkleAnchorsRequest]) (*connect.Response[v1.ListMerkleAnchorsResponse], error)
+	SealMerkleAnchor(context.Context, *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error)
+	GetMerkleProof(context.Context, *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error)
 }
 
 // NewAuditServiceClient constructs a client for the openmsp.v1.AuditService service. By default, it
@@ -653,6 +661,18 @@ func NewAuditServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(auditServiceMethods.ByName("ListMerkleAnchors")),
 			connect.WithClientOptions(opts...),
 		),
+		sealMerkleAnchor: connect.NewClient[v1.SealMerkleAnchorRequest, v1.SealMerkleAnchorResponse](
+			httpClient,
+			baseURL+AuditServiceSealMerkleAnchorProcedure,
+			connect.WithSchema(auditServiceMethods.ByName("SealMerkleAnchor")),
+			connect.WithClientOptions(opts...),
+		),
+		getMerkleProof: connect.NewClient[v1.GetMerkleProofRequest, v1.GetMerkleProofResponse](
+			httpClient,
+			baseURL+AuditServiceGetMerkleProofProcedure,
+			connect.WithSchema(auditServiceMethods.ByName("GetMerkleProof")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -661,6 +681,8 @@ type auditServiceClient struct {
 	listAuditEntries  *connect.Client[v1.ListAuditEntriesRequest, v1.ListAuditEntriesResponse]
 	verifyAuditChain  *connect.Client[v1.VerifyAuditChainRequest, v1.VerifyAuditChainResponse]
 	listMerkleAnchors *connect.Client[v1.ListMerkleAnchorsRequest, v1.ListMerkleAnchorsResponse]
+	sealMerkleAnchor  *connect.Client[v1.SealMerkleAnchorRequest, v1.SealMerkleAnchorResponse]
+	getMerkleProof    *connect.Client[v1.GetMerkleProofRequest, v1.GetMerkleProofResponse]
 }
 
 // ListAuditEntries calls openmsp.v1.AuditService.ListAuditEntries.
@@ -678,11 +700,23 @@ func (c *auditServiceClient) ListMerkleAnchors(ctx context.Context, req *connect
 	return c.listMerkleAnchors.CallUnary(ctx, req)
 }
 
+// SealMerkleAnchor calls openmsp.v1.AuditService.SealMerkleAnchor.
+func (c *auditServiceClient) SealMerkleAnchor(ctx context.Context, req *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error) {
+	return c.sealMerkleAnchor.CallUnary(ctx, req)
+}
+
+// GetMerkleProof calls openmsp.v1.AuditService.GetMerkleProof.
+func (c *auditServiceClient) GetMerkleProof(ctx context.Context, req *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error) {
+	return c.getMerkleProof.CallUnary(ctx, req)
+}
+
 // AuditServiceHandler is an implementation of the openmsp.v1.AuditService service.
 type AuditServiceHandler interface {
 	ListAuditEntries(context.Context, *connect.Request[v1.ListAuditEntriesRequest]) (*connect.Response[v1.ListAuditEntriesResponse], error)
 	VerifyAuditChain(context.Context, *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error)
 	ListMerkleAnchors(context.Context, *connect.Request[v1.ListMerkleAnchorsRequest]) (*connect.Response[v1.ListMerkleAnchorsResponse], error)
+	SealMerkleAnchor(context.Context, *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error)
+	GetMerkleProof(context.Context, *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error)
 }
 
 // NewAuditServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -710,6 +744,18 @@ func NewAuditServiceHandler(svc AuditServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(auditServiceMethods.ByName("ListMerkleAnchors")),
 		connect.WithHandlerOptions(opts...),
 	)
+	auditServiceSealMerkleAnchorHandler := connect.NewUnaryHandler(
+		AuditServiceSealMerkleAnchorProcedure,
+		svc.SealMerkleAnchor,
+		connect.WithSchema(auditServiceMethods.ByName("SealMerkleAnchor")),
+		connect.WithHandlerOptions(opts...),
+	)
+	auditServiceGetMerkleProofHandler := connect.NewUnaryHandler(
+		AuditServiceGetMerkleProofProcedure,
+		svc.GetMerkleProof,
+		connect.WithSchema(auditServiceMethods.ByName("GetMerkleProof")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/openmsp.v1.AuditService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AuditServiceListAuditEntriesProcedure:
@@ -718,6 +764,10 @@ func NewAuditServiceHandler(svc AuditServiceHandler, opts ...connect.HandlerOpti
 			auditServiceVerifyAuditChainHandler.ServeHTTP(w, r)
 		case AuditServiceListMerkleAnchorsProcedure:
 			auditServiceListMerkleAnchorsHandler.ServeHTTP(w, r)
+		case AuditServiceSealMerkleAnchorProcedure:
+			auditServiceSealMerkleAnchorHandler.ServeHTTP(w, r)
+		case AuditServiceGetMerkleProofProcedure:
+			auditServiceGetMerkleProofHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -737,4 +787,12 @@ func (UnimplementedAuditServiceHandler) VerifyAuditChain(context.Context, *conne
 
 func (UnimplementedAuditServiceHandler) ListMerkleAnchors(context.Context, *connect.Request[v1.ListMerkleAnchorsRequest]) (*connect.Response[v1.ListMerkleAnchorsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.AuditService.ListMerkleAnchors is not implemented"))
+}
+
+func (UnimplementedAuditServiceHandler) SealMerkleAnchor(context.Context, *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.AuditService.SealMerkleAnchor is not implemented"))
+}
+
+func (UnimplementedAuditServiceHandler) GetMerkleProof(context.Context, *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.AuditService.GetMerkleProof is not implemented"))
 }

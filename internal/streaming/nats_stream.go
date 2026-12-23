@@ -62,9 +62,10 @@ type NATSBusConfig struct {
 // NATSStreamBus wraps a NATS JetStream connection, the `OPENMSP_WAL` durable stream,
 // and the `openmsp_leaders` KV lease bucket.
 type NATSStreamBus struct {
-	Conn     *nats.Conn
-	JS       jetstream.JetStream
-	LeaderKV jetstream.KeyValue
+	Conn           *nats.Conn
+	JS             jetstream.JetStream
+	LeaderKV       jetstream.KeyValue
+	BrowserCacheKV jetstream.KeyValue
 }
 
 func ConnectNATSStreamBus(ctx context.Context, natsURL, natsToken, credsFile string) (*NATSStreamBus, error) {
@@ -107,13 +108,13 @@ func ConnectNATSStreamBusWithOptions(ctx context.Context, cfg NATSBusConfig) (*N
 
 	// Ensure stream & KV bucket exist (idempotent with openmsp-bootstrap)
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:        bootstrap.JetStreamWALStreamName,
-		Subjects:    []string{"openmsp.>"},
-		Retention:   jetstream.LimitsPolicy,
-		Storage:     jetstream.FileStorage,
-		Replicas:    replicas,
-		Duplicates:  1 * time.Hour,
-		MaxAge:      7 * 24 * time.Hour,
+		Name:       bootstrap.JetStreamWALStreamName,
+		Subjects:   []string{"openmsp.>"},
+		Retention:  jetstream.LimitsPolicy,
+		Storage:    jetstream.FileStorage,
+		Replicas:   replicas,
+		Duplicates: 1 * time.Hour,
+		MaxAge:     7 * 24 * time.Hour,
 	}); err != nil {
 		nc.Close()
 		return nil, fmt.Errorf("streaming: ensure stream %s: %w", bootstrap.JetStreamWALStreamName, err)
@@ -128,10 +129,21 @@ func ConnectNATSStreamBusWithOptions(ctx context.Context, cfg NATSBusConfig) (*N
 		nc.Close()
 		return nil, fmt.Errorf("streaming: ensure KV %s: %w", bootstrap.JetStreamLeaderBucket, err)
 	}
+	browserKV, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   "openmsp_browser_cache_nonces",
+		TTL:      12 * time.Hour,
+		Storage:  jetstream.MemoryStorage,
+		Replicas: replicas,
+	})
+	if err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("streaming: ensure KV openmsp_browser_cache_nonces: %w", err)
+	}
 	return &NATSStreamBus{
-		Conn:     nc,
-		JS:       js,
-		LeaderKV: kv,
+		Conn:           nc,
+		JS:             js,
+		LeaderKV:       kv,
+		BrowserCacheKV: browserKV,
 	}, nil
 }
 
@@ -352,8 +364,9 @@ func (b *NATSStreamBus) FetchAuthorizedDeltas(
 
 	targetLastSeq := info.State.LastSeq
 	cfg := jetstream.OrderedConsumerConfig{
-		FilterSubjects: SyncFilterSubjects,
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
+		FilterSubjects:    SyncFilterSubjects,
+		DeliverPolicy:     jetstream.DeliverAllPolicy,
+		InactiveThreshold: 15 * time.Second,
 	}
 	if afterSeq > 0 {
 		cfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
@@ -363,6 +376,13 @@ func (b *NATSStreamBus) FetchAuthorizedDeltas(
 	if err != nil {
 		return nil, afterSeq, err
 	}
+	defer func() {
+		if info := cons.CachedInfo(); info != nil && info.Name != "" {
+			delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = stream.DeleteConsumer(delCtx, info.Name)
+			cancel()
+		}
+	}()
 
 	var out []*v1.EntityDelta
 	highestSeq := afterSeq

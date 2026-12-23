@@ -16,6 +16,7 @@ yaml = helm(
     set=[
         'global.profile=k3d-dev',
         'global.imageRegistry=localhost:5111',
+        'objectStore.publicS3Endpoint=http://localhost:8333',
     ],
 )
 k8s_yaml(yaml)
@@ -24,7 +25,11 @@ k8s_yaml(yaml)
 k8s_resource('openmsp-pg-dev', labels=['1-data-plane'])
 k8s_resource('openmsp-nats', labels=['1-data-plane'])
 k8s_resource('openmsp-neo4j-projector', labels=['1-data-plane'])
-k8s_resource('openmsp-seaweedfs', labels=['1-data-plane'])
+k8s_resource(
+    'openmsp-seaweedfs',
+    labels=['1-data-plane'],
+    port_forwards=['8333:8333'],
+)
 k8s_resource('openmsp-openbao', labels=['2-security-and-workflow'])
 k8s_resource(
     'openmsp-spicedb',

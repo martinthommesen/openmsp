@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/spf13/cobra"
 )
@@ -247,10 +248,46 @@ func main() {
 	jitCmd.AddCommand(jitReqCmd)
 
 	var auditTenant string
-	auditCmd := &cobra.Command{Use: "audit", Short: "Tamper-evident RFC-8785 JCS + OpenBao HMAC audit ledger tools"}
+	var proofSeq int64
+	auditCmd := &cobra.Command{Use: "audit", Short: "Tamper-evident RFC-8785 JCS, OpenBao HMAC & S3 WORM RFC-6962 Merkle audit tools"}
+	verifyMerkleProofClientSide := func(p *v1.GetMerkleProofResponse) error {
+		if p == nil || p.Anchor == nil {
+			return errors.New("server returned empty Merkle proof or anchor")
+		}
+		if !p.ProofVerified || !p.WormObjectVerified {
+			return fmt.Errorf("server reported Merkle inclusion proof failure (proof_verified=%v, worm_verified=%v)",
+				p.ProofVerified, p.WormObjectVerified)
+		}
+		fromSeq := p.Anchor.FromSeq
+		toSeq := p.Anchor.ToSeq
+		if fromSeq < 1 || toSeq < fromSeq || p.TenantSeq < fromSeq || p.TenantSeq > toSeq {
+			return fmt.Errorf("Merkle proof sequence %d outside anchor range [%d, %d]", p.TenantSeq, fromSeq, toSeq)
+		}
+		expectedLeafHex, lErr := audit.MerkleLeafHash(p.EntryHashSha256)
+		if lErr != nil {
+			return fmt.Errorf("compute client-side RFC-6962 leaf hash: %w", lErr)
+		}
+		if !strings.EqualFold(expectedLeafHex, strings.TrimSpace(p.LeafHashSha256)) {
+			return fmt.Errorf("client-side RFC-6962 leaf hash mismatch (expected %s, got %s)", expectedLeafHex, p.LeafHashSha256)
+		}
+		steps := make([]audit.ProofStep, len(p.ProofPath))
+		for i, st := range p.ProofPath {
+			steps[i] = audit.ProofStep{
+				SiblingHashSHA256: st.GetSiblingHashSha256(),
+				SiblingIsLeft:     st.GetSiblingIsLeft(),
+			}
+		}
+		leafIdx := p.TenantSeq - fromSeq
+		treeSize := toSeq - fromSeq + 1
+		if !audit.VerifyInclusionProofAt(p.EntryHashSha256, p.Anchor.MerkleRootSha256, leafIdx, treeSize, steps) {
+			return fmt.Errorf("client-side RFC-6962 VerifyInclusionProofAt failed for seq=%d (leaf=%d/%d)", p.TenantSeq, leafIdx, treeSize)
+		}
+		return nil
+	}
+
 	auditVerifyCmd := &cobra.Command{
 		Use:   "verify",
-		Short: "Cryptographically verify a tenant's SHA-256 hash chain and OpenBao Transit HMACs",
+		Short: "Cryptographically verify a tenant's SHA-256 hash chain, OpenBao Transit HMACs, and S3 Object Lock WORM Merkle anchors",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opt, err := clientOpts(cmd.Context())
 			if err != nil {
@@ -263,16 +300,97 @@ func main() {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Tenant: %s | Chain Intact: %v | OpenBao HMACs Verified: %v | Entries Verified: %d\n",
-				auditTenant, res.Msg.ChainIntact, res.Msg.OpenbaoHmacsVerified, res.Msg.VerifiedEntryCount)
+			fmt.Printf("Tenant: %s | Chain Intact: %v | OpenBao HMACs Verified: %v | Entries Verified: %d | WORM Anchors Verified: %v | Anchors Checked: %d\n",
+				auditTenant,
+				res.Msg.ChainIntact,
+				res.Msg.OpenbaoHmacsVerified,
+				res.Msg.VerifiedEntryCount,
+				res.Msg.WormAnchorsVerified,
+				res.Msg.VerifiedAnchorCount,
+			)
 			if !res.Msg.ChainIntact || !res.Msg.OpenbaoHmacsVerified {
-				return fmt.Errorf("tampering detected at sequence %d", res.Msg.FirstCorruptedSeq)
+				return fmt.Errorf("tampering detected in audit_ledger at sequence %d", res.Msg.FirstCorruptedSeq)
+			}
+			if !res.Msg.WormAnchorsVerified {
+				return fmt.Errorf("tampering or missing WORM proof bundle detected on Merkle anchor id=%d", res.Msg.CorruptedAnchorId)
+			}
+			// If at least one WORM anchor exists, independently verify client-side RFC-6962 inclusion proofs!
+			if res.Msg.VerifiedAnchorCount > 0 && res.Msg.VerifiedEntryCount > 0 {
+				proofRes, pErr := c.GetMerkleProof(cmd.Context(), connect.NewRequest(&v1.GetMerkleProofRequest{
+					TenantId:  auditTenant,
+					TenantSeq: 1,
+				}))
+				if pErr != nil {
+					return fmt.Errorf("fetch RFC-6962 Merkle inclusion proof for seq=1: %w", pErr)
+				}
+				if cErr := verifyMerkleProofClientSide(proofRes.Msg); cErr != nil {
+					return fmt.Errorf("RFC-6962 Merkle inclusion proof failed for seq=1: %w", cErr)
+				}
 			}
 			return nil
 		},
 	}
 	auditVerifyCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug to verify")
-	auditCmd.AddCommand(auditVerifyCmd)
+
+	auditSealCmd := &cobra.Command{
+		Use:   "seal-anchor",
+		Short: "Seal unanchored audit_ledger entries into an OpenBao-signed RFC-6962 S3 Object Lock WORM Merkle anchor",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opt, err := clientOpts(cmd.Context())
+			if err != nil {
+				return err
+			}
+			c := openmspv1connect.NewAuditServiceClient(http.DefaultClient, serverURL, opt)
+			res, err := c.SealMerkleAnchor(cmd.Context(), connect.NewRequest(&v1.SealMerkleAnchorRequest{
+				TenantId: auditTenant,
+			}))
+			if err != nil {
+				return err
+			}
+			if res.Msg.NoUnanchoredEntries || res.Msg.Anchor == nil {
+				fmt.Printf("Tenant %s: all audit_ledger entries are already anchored in WORM storage\n", auditTenant)
+				return nil
+			}
+			a := res.Msg.Anchor
+			fmt.Printf("Sealed WORM Merkle Anchor id=%d range=[%d..%d] root=%s uri=%s\n",
+				a.Id, a.FromSeq, a.ToSeq, a.MerkleRootSha256, a.WormObjectUri)
+			return nil
+		},
+	}
+	auditSealCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug to anchor")
+
+	auditProofCmd := &cobra.Command{
+		Use:   "proof",
+		Short: "Fetch and verify the RFC-6962 WORM Merkle inclusion proof for a specific tenant_seq",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opt, err := clientOpts(cmd.Context())
+			if err != nil {
+				return err
+			}
+			c := openmspv1connect.NewAuditServiceClient(http.DefaultClient, serverURL, opt)
+			res, err := c.GetMerkleProof(cmd.Context(), connect.NewRequest(&v1.GetMerkleProofRequest{
+				TenantId:  auditTenant,
+				TenantSeq: proofSeq,
+			}))
+			if err != nil {
+				return err
+			}
+			p := res.Msg
+			clientErr := verifyMerkleProofClientSide(p)
+			clientOK := clientErr == nil
+			fmt.Printf("Seq: %d | Anchor: #%d [%d..%d] | Hops: %d | Proof Verified: %v | WORM Verified: %v | Root: %s\n",
+				p.TenantSeq, p.GetAnchor().GetId(), p.GetAnchor().GetFromSeq(), p.GetAnchor().GetToSeq(),
+				len(p.ProofPath), p.ProofVerified && clientOK, p.WormObjectVerified, p.GetAnchor().GetMerkleRootSha256())
+			if clientErr != nil {
+				return clientErr
+			}
+			return nil
+		},
+	}
+	auditProofCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug")
+	auditProofCmd.Flags().Int64Var(&proofSeq, "seq", 1, "Audit ledger tenant_seq to verify")
+
+	auditCmd.AddCommand(auditVerifyCmd, auditSealCmd, auditProofCmd)
 
 	rootCmd.AddCommand(devCmd, tenantsCmd, triageCmd, applyCmd, jitCmd, auditCmd)
 	if err := rootCmd.ExecuteContext(context.Background()); err != nil {

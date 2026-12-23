@@ -35,6 +35,16 @@ spec:
         certificateRefs:
           - name: {{ .Values.global.gatewayApi.tlsSecretName | quote }}
     {{- end }}
+    {{- if .Values.objectStore.deploySeaweedFsInCluster }}
+    - name: s3-https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ printf "s3.%s" .Values.global.domain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: {{ .Values.global.gatewayApi.tlsSecretName | quote }}
+    {{- end }}
     {{- end }}
     - name: edge-mtls-passthrough
       protocol: TLS
@@ -74,8 +84,14 @@ spec:
             type: PathPrefix
             value: /openapi/
         - path:
+            type: Exact
+            value: /auth/config
+        - path:
+            type: Exact
+            value: /auth/logout
+        - path:
             type: PathPrefix
-            value: /auth/
+            value: /auth/dev/
         - path:
             type: PathPrefix
             value: /codec/
@@ -89,6 +105,24 @@ spec:
       backendRefs:
         - name: openmsp-web
           port: 80
+{{- if .Values.objectStore.deploySeaweedFsInCluster }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: openmsp-seaweedfs-s3
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: openmsp-gateway
+      sectionName: {{ ternary "s3-https" "web-http" $isProd }}
+  hostnames:
+    - {{ printf "s3.%s" .Values.global.domain | quote }}
+  rules:
+    - backendRefs:
+        - name: openmsp-seaweedfs
+          port: 8333
+{{- end }}
 {{- if and $isProd (eq .Values.global.iam.mode "bundled-zitadel") }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
@@ -169,6 +203,10 @@ spec:
           podSelector:
             matchLabels:
               gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: openmsp-gateway
         - podSelector:
             matchExpressions:
               - key: app.kubernetes.io/name
@@ -224,6 +262,10 @@ spec:
           podSelector:
             matchLabels:
               gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: openmsp-gateway
       ports:
         - protocol: TCP
           port: 8080
@@ -447,6 +489,10 @@ spec:
           podSelector:
             matchLabels:
               gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: openmsp-gateway
         - podSelector:
             matchExpressions:
               - key: app.kubernetes.io/name
@@ -456,7 +502,7 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# 2.10 SeaweedFS S3/WORM `:8333` reachable ONLY by control-plane, bootstrap, and CNPG PITR
+# 2.10 SeaweedFS S3/WORM `:8333` (Gateway SigV4 presigned PUT/GET) & `:8334` (East-West HTTPS in production-ha)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -470,6 +516,20 @@ spec:
     - Ingress
   ingress:
     - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: ["traefik", "envoy-gateway", "envoy", "istio-ingressgateway"]
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: openmsp-gateway
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              gateway.networking.k8s.io/gateway-name: openmsp-gateway
         - podSelector:
             matchExpressions:
               - key: app.kubernetes.io/name
@@ -478,6 +538,10 @@ spec:
       ports:
         - protocol: TCP
           port: 8333
+        {{- if $isProd }}
+        - protocol: TCP
+          port: 8334
+        {{- end }}
 ---
 # 2.11 TEI Embeddings `:8080` reachable ONLY by control-plane and worker-ts
 apiVersion: networking.k8s.io/v1
@@ -502,18 +566,14 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# 2.12 Control-Plane, Worker-TS & Edge-Worker Cloud IMDS Egress Fence: blocks cloud IMDS/link-local at the CNI layer!
+# 2.12 Namespace-Wide Cloud IMDS Egress Fence: blocks cloud IMDS/link-local for ALL pods at the CNI layer!
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: restrict-worker-ts-imds-egress
   namespace: {{ .Release.Namespace }}
 spec:
-  podSelector:
-    matchExpressions:
-      - key: app.kubernetes.io/name
-        operator: In
-        values: ["openmsp-control-plane", "openmsp-worker-ts", "openmsp-edge-worker"]
+  podSelector: {}
   policyTypes:
     - Egress
   egress:

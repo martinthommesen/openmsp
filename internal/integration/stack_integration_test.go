@@ -42,7 +42,7 @@ type ephemeralContainer struct {
 
 func startContainer(t *testing.T, name, containerPort, image string, env []string, cmdArgs []string) ephemeralContainer {
 	t.Helper()
-	_ = exec.Command("docker", "rm", "-f", name).Run()
+	_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
 
 	args := []string{"run", "-d", "--name", name, "-p", "127.0.0.1::" + containerPort}
 	for _, e := range env {
@@ -56,7 +56,7 @@ func startContainer(t *testing.T, name, containerPort, image string, env []strin
 		t.Fatalf("docker run %s (%s) failed: %v\n%s", name, image, err, string(out))
 	}
 	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "-f", name).Run()
+		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
 	})
 
 	portOut, err := exec.Command("docker", "port", name, containerPort+"/tcp").CombinedOutput()

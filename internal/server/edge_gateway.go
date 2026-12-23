@@ -321,6 +321,7 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 				if ex, ok := g.State.agentExecs[task.AgentExecutionID]; ok && ex.TenantId == tenantID {
 					ex.Status = "FAILED"
 					ex.CompletedAt = timestamppb.New(now)
+					g.State.notifyTraceUpdatedLocked()
 					if wfID := strings.TrimSpace(ex.TemporalWorkflowId); wfID != "" {
 						lapsedDispatches = append(lapsedDispatches, temporal.WALDispatchEnvelope{
 							DispatchKind: "signal_edge",
@@ -555,6 +556,7 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 					Timestamp:           tsNow,
 				})
 			}
+			g.State.notifyTraceUpdatedLocked()
 		}
 	}
 
