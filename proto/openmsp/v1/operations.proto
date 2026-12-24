@@ -146,12 +146,20 @@ message WorkItemLink {
   google.protobuf.Timestamp created_at = 4;
 }
 
+enum AttachmentUploadStatus {
+  ATTACHMENT_UPLOAD_STATUS_UNSPECIFIED = 0;
+  ATTACHMENT_UPLOAD_STATUS_PENDING_UPLOAD = 1;
+  ATTACHMENT_UPLOAD_STATUS_VERIFIED = 2;
+  ATTACHMENT_UPLOAD_STATUS_QUARANTINED = 3;
+  ATTACHMENT_UPLOAD_STATUS_PENDING_DELETE = 4;
+}
+
 message Attachment {
   string id = 1;
   string tenant_id = 2;
   string work_item_id = 3;
   VisibilityTier visibility = 4;
-  string upload_status = 5;
+  AttachmentUploadStatus upload_status = 5;
   string filename = 6;
   string content_type = 7;
   int64 byte_size = 8;
@@ -555,6 +563,8 @@ message CreateAttachmentUploadUrlRequest {
 message CreateAttachmentUploadUrlResponse {
   string attachment_id = 1;
   string presigned_put_url = 2;
+  // A retry after successful confirmation returns the verified file instead of a PUT URL.
+  Attachment already_verified = 3;
 }
 
 message ConfirmAttachmentUploadRequest {
@@ -575,6 +585,7 @@ message CreateAttachmentDownloadUrlRequest {
 message CreateAttachmentDownloadUrlResponse {
   Attachment attachment = 1;
   string presigned_get_url = 2;
+  google.protobuf.Timestamp expires_at = 3;
 }
 
 message ListAttachmentsRequest {
@@ -585,6 +596,10 @@ message ListAttachmentsRequest {
 
 message ListAttachmentsResponse {
   repeated Attachment attachments = 1;
+  // Hints for controls on this ticket. Each operation checks current permissions again.
+  repeated VisibilityTier upload_visibilities = 2;
+  int64 max_upload_bytes = 3;
+  repeated string deletable_attachment_ids = 4;
 }
 
 message DeleteAttachmentRequest {
@@ -594,6 +609,8 @@ message DeleteAttachmentRequest {
 
 message DeleteAttachmentResponse {
   AuditSeal audit_seal = 1;
+  // The file is hidden. The reaper will retry an interrupted storage delete.
+  bool cleanup_pending = 2;
 }
 
 message LinkWorkItemsRequest {

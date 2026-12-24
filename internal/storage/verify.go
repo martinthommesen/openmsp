@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/martinthommesen/openmsp/schemas/attachments"
 )
 
 var (
@@ -27,24 +29,6 @@ var (
 	hex64Pattern         = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	activeMarkupTagRegex = regexp.MustCompile(`(?i)<\s*(!doctype\s+html|\?xml-stylesheet|html\b|head\b|body\b|script\b|svg\b|iframe\b|object\b|embed\b|applet\b|math\b|meta\b|link\b|style\b|form\b|base\b|xsl:)|(?i)\bon(load|error|click|dblclick|mouseover|mouseenter|mousedown|mouseup|focus|blur|change|submit|input|keydown|keyup|keypress|toggle|animationstart|transitionend)\s*=|(?i)(javascript|vbscript)\s*:`)
 )
-
-// AllowedAttachmentExtensions defines OpenMSP's strict operational attachment extension allowlist.
-var AllowedAttachmentExtensions = map[string]bool{
-	".pdf":  true,
-	".png":  true,
-	".jpg":  true,
-	".jpeg": true,
-	".webp": true,
-	".zip":  true,
-	".gz":   true,
-	".tgz":  true,
-	".json": true,
-	".yaml": true,
-	".yml":  true,
-	".csv":  true,
-	".txt":  true,
-	".log":  true,
-}
 
 type VerifiedObjectResult struct {
 	VerifiedContentType string
@@ -110,24 +94,6 @@ func SanitizeAttachmentFilename(raw string) string {
 	return cleaned
 }
 
-// IsPredeclaredMIMEDisallowed enforces the strict operational extension allowlist and blocks
-// active browser XSS / executable MIME types up-front before minting a presigned PUT URL.
-func IsPredeclaredMIMEDisallowed(declaredContentType, filename string) bool {
-	ct := strings.ToLower(strings.TrimSpace(strings.Split(declaredContentType, ";")[0]))
-	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
-	if ext == "" || !AllowedAttachmentExtensions[ext] {
-		return true
-	}
-	switch ct {
-	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/javascript",
-		"application/javascript", "application/x-javascript", "text/xml", "application/xml",
-		"application/x-msdownload", "application/x-executable", "application/x-sh",
-		"application/java-archive", "application/vnd.android.package-archive":
-		return true
-	}
-	return false
-}
-
 func containsActiveMarkupSample(sample []byte) bool {
 	return activeMarkupTagRegex.Match(sample)
 }
@@ -145,12 +111,13 @@ func isBinaryAllowedMIME(mime string) bool {
 // and returns the canonical verified MIME type from OpenMSP's strict allowlist:
 //   - Binary signatures: PDF, PNG, JPEG, WebP, ZIP, GZIP
 //   - UTF-8 structured/log text (strictly NUL-free, valid UTF-8, and free of HTML/SVG/XML/JS markup):
-//     `application/json`, `application/x-yaml`, `text/csv`, `text/plain`
+//     `application/json`, `application/yaml`, `text/csv`, `text/plain`
 func DetectAllowedMagicMIME(head []byte, declaredContentType, filename string) (string, error) {
 	if len(head) == 0 {
 		return "", ErrAttachmentEmpty
 	}
-	if IsPredeclaredMIMEDisallowed(declaredContentType, filename) {
+	expected := attachments.MediaType(filename, declaredContentType)
+	if expected == "" {
 		return "", fmt.Errorf("%w: extension or declared MIME outside operational allowlist", ErrDisallowedAttachmentMIME)
 	}
 
@@ -163,27 +130,13 @@ func DetectAllowedMagicMIME(head []byte, declaredContentType, filename string) (
 		return "", fmt.Errorf("%w: executable binary header forbidden", ErrDisallowedAttachmentMIME)
 	}
 
-	// 1. Magic-byte verified binary formats
-	if bytes.HasPrefix(head, []byte("%PDF-")) {
-		return "application/pdf", nil
-	}
-	if bytes.HasPrefix(head, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
-		return "image/png", nil
-	}
-	if bytes.HasPrefix(head, []byte{0xff, 0xd8, 0xff}) {
-		return "image/jpeg", nil
-	}
-	if len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
-		return "image/webp", nil
-	}
-	if bytes.HasPrefix(head, []byte{'P', 'K', 0x03, 0x04}) || bytes.HasPrefix(head, []byte{'P', 'K', 0x05, 0x06}) {
-		return "application/zip", nil
-	}
-	if len(head) >= 3 && head[0] == 0x1f && head[1] == 0x8b && head[2] == 0x08 {
-		return "application/gzip", nil
+	if detected := detectBinaryFormat(head); detected != "" || isBinaryAllowedMIME(expected) {
+		if detected != expected {
+			return "", fmt.Errorf("%w: file signature does not match extension", ErrDisallowedAttachmentMIME)
+		}
+		return detected, nil
 	}
 
-	// 2. Safe UTF-8 text formats (JSON, YAML, CSV, TXT/LOG) — reject NUL bytes, invalid UTF-8, or HTML/SVG/XML/JS!
 	if bytes.IndexByte(head, 0x00) >= 0 {
 		return "", fmt.Errorf("%w: unrecognized binary signature", ErrDisallowedAttachmentMIME)
 	}
@@ -198,18 +151,30 @@ func DetectAllowedMagicMIME(head []byte, declaredContentType, filename string) (
 		return "", fmt.Errorf("%w: active HTML/SVG/XML/Script markup forbidden", ErrDisallowedAttachmentMIME)
 	}
 
-	ct := strings.ToLower(strings.TrimSpace(strings.Split(declaredContentType, ";")[0]))
-	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
-	switch {
-	case ct == "application/json" || ext == ".json":
-		return "application/json", nil
-	case ct == "application/x-yaml" || ct == "text/yaml" || ext == ".yaml" || ext == ".yml":
-		return "application/x-yaml", nil
-	case ct == "text/csv" || ext == ".csv":
-		return "text/csv", nil
-	default:
-		return "text/plain", nil
+	return expected, nil
+}
+
+func detectBinaryFormat(head []byte) string {
+	if bytes.HasPrefix(head, []byte("%PDF-")) {
+		return "application/pdf"
 	}
+	if bytes.HasPrefix(head, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return "image/png"
+	}
+	if bytes.HasPrefix(head, []byte{0xff, 0xd8, 0xff}) {
+		return "image/jpeg"
+	}
+	if len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
+		return "image/webp"
+	}
+	if bytes.HasPrefix(head, []byte{'P', 'K', 0x03, 0x04}) || bytes.HasPrefix(head, []byte{'P', 'K', 0x05, 0x06}) {
+		return "application/zip"
+	}
+	if len(head) >= 3 && head[0] == 0x1f && head[1] == 0x8b && head[2] == 0x08 {
+		return "application/gzip"
+	}
+
+	return ""
 }
 
 // VerifyUploadedAttachmentStream streams an uploaded S3 object in bounded 32 KiB chunks,
@@ -372,4 +337,12 @@ func VerifyUploadedAttachmentStream(
 		ByteSize:            total,
 		SHA256Digest:        actualHex,
 	}, nil
+}
+
+// IsInvalidAttachment distinguishes a rejected payload from a temporary
+// failure while reading it. Only evidence about the bytes permits quarantine.
+func IsInvalidAttachment(err error) bool {
+	return errors.Is(err, ErrAttachmentEmpty) || errors.Is(err, ErrAttachmentTooLarge) ||
+		errors.Is(err, ErrAttachmentSizeMismatch) || errors.Is(err, ErrAttachmentDigestMismatch) ||
+		errors.Is(err, ErrDisallowedAttachmentMIME)
 }

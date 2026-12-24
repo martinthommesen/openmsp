@@ -1,3 +1,5 @@
+import { createDemoCommand } from "./demo_commands"
+import { demoAttachments } from "./demo_attachments"
 import { demoPage, demoWorkItemPage } from "./demo_pages"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
@@ -18,7 +20,6 @@ import {
   ApprovalRequestSummarySchema,
   ApprovalDecisionRecordSchema,
   AssertionKind,
-  type Attachment,
   AuditService,
   AutonomyTier,
   type BusinessCalendar,
@@ -431,25 +432,6 @@ export const createDemoFallbackClients = (
   )
   const visibleApprovals = () =>
     visibleCollections().approvals.map((apr) => localApprovals.get(apr.id)!)
-  const localAttachments = new Map<string, Attachment>([
-    [
-      "23a9df4b-1b4c-5f0d-8e1a-100000000801",
-      {
-        $typeName: "openmsp.v1.Attachment",
-        id: "23a9df4b-1b4c-5f0d-8e1a-100000000801",
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: DEMO_IDS.workItemFjordBank1042,
-        visibility: VisibilityTier.TENANT_INTERNAL,
-        uploadStatus: "verified",
-        filename: "cnpg-pg-stat-activity.txt",
-        contentType: "text/plain",
-        byteSize: 4128n,
-        sha256Digest:
-          "4f91a2c3b4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
-        uploadedByPseudonymId: DEMO_IDS.actorAstrid,
-      },
-    ],
-  ])
   const localCalendars: Array<BusinessCalendar> = [
     {
       $typeName: "openmsp.v1.BusinessCalendar",
@@ -556,47 +538,7 @@ export const createDemoFallbackClients = (
       sourceConnector: "argocd-gitops",
     },
   ]
-  const commandReceipts = new Map<
-    string,
-    { payload: string; response: unknown }
-  >()
-  function demoCommand<T>(
-    req: {
-      readonly $typeName: string
-      tenantId: string
-      idempotencyKey: string
-    },
-    apply: () => T,
-  ): T {
-    if (!req.idempotencyKey)
-      throw new ConnectError(
-        "An idempotency key is required",
-        Code.InvalidArgument,
-      )
-    const key = JSON.stringify([
-      req.$typeName,
-      req.tenantId,
-      hooks.getCurrentPersona().actorId,
-      req.idempotencyKey,
-    ])
-    const payload = JSON.stringify(req, (_, value) =>
-      typeof value === "bigint" ? value.toString() : value,
-    )
-    const saved = commandReceipts.get(key)
-    if (saved) {
-      if (saved.payload !== payload)
-        throw new ConnectError(
-          "Request key reused with different data",
-          Code.AlreadyExists,
-        )
-      return saved.response as T
-    }
-    const response = apply()
-    if (commandReceipts.size >= 512)
-      commandReceipts.delete(commandReceipts.keys().next().value!)
-    commandReceipts.set(key, { payload, response })
-    return response
-  }
+  const demoCommand = createDemoCommand(hooks.getCurrentPersona)
   function bindingIndex(req: {
     tenantId: string
     connectorBindingId: string
@@ -1619,73 +1561,7 @@ export const createDemoFallbackClients = (
         localWorkItems.set(id, created)
         return { workItem: toWorkItemProto(created) }
       },
-      listAttachments: (req) => {
-        const persona = hooks.getCurrentPersona()
-        return {
-          attachments: Array.from(localAttachments.values()).filter(
-            (a) =>
-              a.tenantId === req.tenantId &&
-              a.workItemId === req.workItemId &&
-              a.uploadStatus === "verified" &&
-              (isMspRole(persona.role) ||
-                a.visibility !== VisibilityTier.MSP_INTERNAL) &&
-              (persona.role !== "client_requester" ||
-                a.visibility === VisibilityTier.PUBLIC_REQUESTER),
-          ),
-        }
-      },
-      createAttachmentUploadUrl: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const id = newUuidV7()
-        localAttachments.set(id, {
-          $typeName: "openmsp.v1.Attachment",
-          id,
-          tenantId: req.tenantId,
-          workItemId: req.workItemId,
-          visibility: req.visibility || VisibilityTier.PUBLIC_REQUESTER,
-          uploadStatus: "pending_upload",
-          filename: req.filename,
-          contentType: req.contentType,
-          byteSize: req.byteSize,
-          sha256Digest: req.sha256Digest,
-          uploadedByPseudonymId: persona.actorId,
-        })
-        return {
-          attachmentId: id,
-          presignedPutUrl: `openmsp-offline-s3://openmsp-attachments/${req.tenantId}/${id}/${encodeURIComponent(req.filename)}`,
-        }
-      },
-      confirmAttachmentUpload: (req) => {
-        const existing = localAttachments.get(req.attachmentId)
-        if (!existing) {
-          throw new Error("Attachment not found")
-        }
-        const verified: Attachment = {
-          ...existing,
-          uploadStatus: "verified",
-        }
-        localAttachments.set(req.attachmentId, verified)
-        return {
-          attachment: verified,
-          auditSeal: { entryHash: verified.sha256Digest.slice(0, 32) },
-        }
-      },
-      createAttachmentDownloadUrl: (req) => {
-        const existing = localAttachments.get(req.attachmentId)
-        if (!existing) {
-          throw new Error("Attachment not found")
-        }
-        return {
-          attachment: existing,
-          presignedGetUrl: `openmsp-offline-s3://openmsp-attachments/${existing.tenantId}/${existing.id}/${encodeURIComponent(existing.filename)}`,
-        }
-      },
-      deleteAttachment: (req) => {
-        localAttachments.delete(req.attachmentId)
-        return {
-          auditSeal: { entryHash: "d31e7ea77ac8901234567890abcdef12" },
-        }
-      },
+      ...demoAttachments(hooks.getCurrentPersona, findVisibleTicket, demoCommand),
       listOnCallSchedules: (req) => ({
         schedules: localOnCallSchedules.filter(
           (s) =>
@@ -1923,7 +1799,7 @@ export const createDemoFallbackClients = (
     })
 
     service(CatalogService, {
-      ...demoCatalog(hooks.getCurrentPersona, hasGrant),
+      ...demoCatalog(hooks.getCurrentPersona, hasGrant, demoCommand),
       listBusinessCalendars: (req) => ({
         calendars: localCalendars.filter(
           (c) => !req.tenantId || c.tenantId === req.tenantId,

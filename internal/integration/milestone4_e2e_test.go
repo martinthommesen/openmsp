@@ -541,8 +541,8 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConfirmAttachmentUpload: %v", err)
 	}
-	if st := confRes.Msg.Attachment.GetUploadStatus(); st != "CLEAN_VERIFIED" && st != "verified" {
-		t.Fatalf("expected upload_status=CLEAN_VERIFIED, got %q", st)
+	if st := confRes.Msg.Attachment.GetUploadStatus(); st != v1.AttachmentUploadStatus_ATTACHMENT_UPLOAD_STATUS_VERIFIED {
+		t.Fatalf("expected upload_status=VERIFIED, got %q", st)
 	}
 
 	// CreateAttachmentDownloadUrl returns presigned GET on S3PublicEndpoint with Content-Disposition: attachment

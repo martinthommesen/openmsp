@@ -1,497 +1,394 @@
-import { isMspRole } from "../runtime/persona"
-import { type Attachment, VisibilityTier } from "@openmsp/rpc-contracts"
-import { Button, InlineAlert, ProgressBar, StatusBadge } from "@openmsp/ui"
+import { type Attachment, type VisibilityTier } from "@openmsp/rpc-contracts"
+import { Button, InlineAlert, ModalDialog, ProgressBar } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useRef, useState } from "react"
-
-import { ui } from "./workspace.styles"
+import { useId, useLayoutEffect, useRef, useState } from "react"
 import {
-  type ActivePersona,
   formatAttachmentByteSize,
-  isSafeAttachmentDownloadUrl,
-  runWithResilientRpc,
-  uploadVerifiedWorkItemAttachment,
-  validateAttachmentFileBeforeRead,
-} from "../runtime/openmsp_data"
+  attachmentAccept,
+} from "../runtime/attachments"
+import {
+  audiences,
+  ticketFilesKey,
+  type TicketFilesProps,
+  useTicketFiles,
+} from "../runtime/useTicketFiles"
+import { ui } from "./workspace.styles"
 
 const styles = stylex.create({
-  box: {
+  panel: {
     display: "flex",
     flexDirection: "column",
-    gap: "0.5rem",
-    paddingTop: "0.5rem",
+    gap: "0.625rem",
+    minInlineSize: 0,
+    inlineSize: "100%",
     borderTopWidth: "1px",
     borderTopStyle: "solid",
     borderTopColor: tokens.borderDefault,
+    paddingBlockStart: "0.625rem",
+    overflowWrap: "anywhere",
   },
-  title: {
-    margin: 0,
-    fontSize: "0.78125rem",
+  heading: {
+    fontSize: "0.875rem",
+    lineHeight: 1.4,
     fontWeight: 650,
+    margin: 0,
   },
-  fileInput: {
-    fontSize: "0.75rem",
-    color: tokens.textPrimary,
-  },
-  downloadBanner: {
+  rows: {
+    listStyleType: "none",
+    padding: 0,
+    margin: 0,
     display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
+    flexDirection: "column",
     gap: "0.625rem",
-    flexWrap: "wrap",
-    padding: "0.5rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.healthyBorder,
-    backgroundColor: tokens.healthyBg,
-    color: tokens.healthyText,
-    fontSize: "0.78125rem",
   },
-  downloadLink: {
+  name: {
+    display: "block",
+    fontSize: "0.8125rem",
+    lineHeight: 1.5,
+    fontWeight: 600,
+  },
+  picker: {
+    position: "relative",
     display: "inline-flex",
     alignItems: "center",
-    minHeight: "1.75rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
+    justifyContent: "center",
+    backgroundColor: tokens.bgSurface,
     borderWidth: "1px",
+    borderColor: tokens.borderStrong,
     borderStyle: "solid",
-    borderColor: tokens.accent,
-    backgroundColor: tokens.accent,
-    color: tokens.accentFg,
-    textDecoration: "none",
-    fontSize: "0.75rem",
+    borderRadius: tokens.radiusSm,
+    color: tokens.textPrimary,
+    fontSize: "0.8125rem",
     fontWeight: 600,
-    ":focus-visible": {
+    paddingInline: "0.6875rem",
+    minBlockSize: {
+      default: "2.125rem",
+      "@media (pointer: coarse)": "2.75rem",
+    },
+    ":hover": { borderColor: tokens.accent },
+    ":focus-within": {
+      outlineColor: tokens.focusRing,
       outlineWidth: "2px",
       outlineStyle: "solid",
       outlineOffset: "2px",
-      outlineColor: tokens.focusRing,
     },
   },
-  list: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
+  input: {
+    position: "absolute",
+    inset: 0,
+    inlineSize: "100%",
+    blockSize: "100%",
+    opacity: 0,
+    cursor: "pointer",
   },
-  itemRow: {
-    display: "flex",
+  help: { flex: "1 1 11rem", lineHeight: 1.45 },
+  link: {
+    display: "inline-flex",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    padding: "0.4375rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    fontSize: "0.75rem",
-  },
-  meta: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.6875rem",
-    color: tokens.textSecondary,
+    minBlockSize: { default: "2rem", "@media (pointer: coarse)": "2.75rem" },
+    color: tokens.accent,
+    fontWeight: 650,
+    fontSize: "0.8125rem",
+    textUnderlineOffset: "0.2em",
+    ":focus-visible": {
+      outlineColor: tokens.focusRing,
+      outlineWidth: "2px",
+      outlineStyle: "solid",
+      outlineOffset: "2px",
+    },
   },
 })
 
-const canPersonaDeleteAttachment = (
-  persona: ActivePersona,
-  att: Attachment,
-): boolean => {
-  if (isMspRole(persona.role)) {
-    return true
-  }
-  if (att.visibility === VisibilityTier.MSP_INTERNAL) {
-    return false
-  }
-  if (persona.role === "client_admin" || persona.role === "client_it_staff") {
-    return true
-  }
-  return (
-    att.uploadedByPseudonymId !== "" &&
-    att.uploadedByPseudonymId === persona.actorId
-  )
+export function WorkItemAttachmentsPanel(props: TicketFilesProps) {
+  return <TicketFiles key={JSON.stringify(ticketFilesKey(props))} {...props} />
 }
 
-interface ScopedDownloadLink {
-  readonly scopeKey: string
-  readonly attachmentId: string
-  readonly filename: string
-  readonly url: string
-}
-
-export function WorkItemAttachmentsPanel(props: {
-  readonly tenantId: string
-  readonly workItemId: string
-  readonly persona: ActivePersona
-  readonly onStatusMessage?: (msg: string) => void
-}) {
-  const queryClient = useQueryClient()
-  const fileInputId = useId()
-  const visSelectId = useId()
-
-  // W07: Scope download links, errors, and upload state strictly by (actorId, tenantId, workItemId)
-  const scopeKey = `${props.persona.actorId}|${props.tenantId}|${props.workItemId}`
-  const scopeKeyRef = useRef(scopeKey)
-  scopeKeyRef.current = scopeKey
-
-  const [visibility, setVisibility] = useState<VisibilityTier>(
-    props.persona.role === "client_requester"
-      ? VisibilityTier.PUBLIC_REQUESTER
-      : VisibilityTier.TENANT_INTERNAL,
-  )
-  const [uploadPctByScope, setUploadPctByScope] = useState<
-    Record<string, number | null>
-  >({})
-  const [errorByScope, setErrorByScope] = useState<
-    Record<string, string | null>
-  >({})
-  const [downloadByScope, setDownloadByScope] = useState<
-    Record<string, ScopedDownloadLink | null>
-  >({})
-
-  useEffect(() => {
-    if (props.persona.role === "client_requester") {
-      setVisibility(VisibilityTier.PUBLIC_REQUESTER)
-    } else if (
-      !isMspRole(props.persona.role) &&
-      visibility === VisibilityTier.MSP_INTERNAL
-    ) {
-      setVisibility(VisibilityTier.TENANT_INTERNAL)
-    }
-  }, [props.persona.role, visibility])
-
-  const uploadPct = uploadPctByScope[scopeKey] ?? null
-  const errorMsg = errorByScope[scopeKey] ?? null
-  const scopedDownload = downloadByScope[scopeKey] ?? null
-  const downloadHref =
-    scopedDownload && scopedDownload.scopeKey === scopeKey
-      ? scopedDownload
-      : null
-
-  const attachmentsQuery = useQuery({
-    queryKey: [
-      "attachments",
-      props.persona.actorId,
-      props.persona.role,
-      props.tenantId,
-      props.workItemId,
-    ],
-    enabled: Boolean(props.tenantId) && Boolean(props.workItemId),
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "OperationsService.ListAttachments",
-        (c, rpcSignal) =>
-          c.operations.listAttachments(
-            {
-              tenantId: props.tenantId,
-              workItemId: props.workItemId,
-            },
-            { signal: rpcSignal },
-          ),
-        { signal },
-      ),
+function TicketFiles(props: TicketFilesProps) {
+  const state = useTicketFiles(props)
+  const { files, draft, query, stage, demo, pending } = state
+  const [deleteId, setDeleteId] = useState("")
+  const candidate = files.find((a) => a.id === deleteId && state.canDelete(a))
+  const heading = useId()
+  const help = useId()
+  const picker = useRef<HTMLInputElement>(null)
+  const title = useRef<HTMLHeadingElement>(null)
+  // Keep keyboard focus in place when a focused control is replaced
+  // (a link becomes ready or expires) or disappears after a mutation.
+  const lastControl = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    const prior = lastControl.current
+    if (
+      !prior ||
+      document.activeElement !== document.body ||
+      (prior.isConnected && !prior.matches(":disabled"))
+    )
+      return
+    const next = prior.id ? document.getElementById(prior.id) : null
+    const target = next && !next.matches(":disabled") ? next : title.current
+    target?.focus({ preventScroll: true })
   })
-
-  const attachments = attachmentsQuery.data?.attachments ?? []
-
-  const setScopeError = (targetScope: string, msg: string | null) => {
-    setErrorByScope((prev) => ({ ...prev, [targetScope]: msg }))
+  const review = draft && state.allowed.includes(draft.visibility)
+  function discard() {
+    state.choose(undefined)
+    picker.current?.focus()
   }
-
-  const handleFileSelected = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const file = e.target.files?.[0]
-    e.target.value = ""
-    if (!file) return
-
-    const capturedScope = scopeKey
-    const capturedTenantId = props.tenantId
-    const capturedWorkItemId = props.workItemId
-    const capturedVisibility =
-      props.persona.role === "client_requester"
-        ? VisibilityTier.PUBLIC_REQUESTER
-        : visibility
-
-    setScopeError(capturedScope, null)
-    setDownloadByScope((prev) => ({ ...prev, [capturedScope]: null }))
-
-    try {
-      // Validate file size (<= 25 MiB), extension allowlist, and MIME BEFORE reading bytes into heap
-      const { normalizedContentType } = validateAttachmentFileBeforeRead(file)
-      setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: 5 }))
-      const buf = await file.arrayBuffer()
-      const verified = await uploadVerifiedWorkItemAttachment({
-        tenantId: capturedTenantId,
-        workItemId: capturedWorkItemId,
-        filename: file.name,
-        contentType: normalizedContentType,
-        bytes: new Uint8Array(buf),
-        visibility: capturedVisibility,
-        runRpc: runWithResilientRpc,
-        onProgressPercent: (pct) =>
-          setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: pct })),
-      })
-      if (scopeKeyRef.current === capturedScope) {
-        props.onStatusMessage?.(
-          `Verified S3 attachment ${verified.filename} (SHA-256 ${verified.sha256Digest.slice(0, 12)})`,
-        )
-      }
-      await queryClient.invalidateQueries({
-        queryKey: [
-          "attachments",
-          props.persona.actorId,
-          props.persona.role,
-          capturedTenantId,
-          capturedWorkItemId,
-        ],
-      })
-    } catch (err) {
-      setScopeError(
-        capturedScope,
-        err instanceof Error
-          ? err.message
-          : "Verified attachment upload failed.",
-      )
-    } finally {
-      setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: null }))
-    }
+  function remove(file: Attachment) {
+    setDeleteId("")
+    void state.remove(file)
   }
-
-  const handleDownload = async (attachmentId: string, filename: string) => {
-    const capturedScope = scopeKey
-    const capturedTenantId = props.tenantId
-    setScopeError(capturedScope, null)
-    try {
-      const res = await runWithResilientRpc(
-        "OperationsService.CreateAttachmentDownloadUrl",
-        (c, signal) =>
-          c.operations.createAttachmentDownloadUrl(
-            {
-              tenantId: capturedTenantId,
-              attachmentId,
-            },
-            { signal },
-          ),
-      )
-      if (!isSafeAttachmentDownloadUrl(res.presignedGetUrl)) {
-        throw new Error("Received unsafe attachment download URL scheme.")
-      }
-      // W07: Discard late response if user switched items, tenants, or personas while in flight
-      if (scopeKeyRef.current !== capturedScope) {
-        return
-      }
-      setDownloadByScope((prev) => ({
-        ...prev,
-        [capturedScope]: {
-          scopeKey: capturedScope,
-          attachmentId,
-          filename,
-          url: res.presignedGetUrl,
-        },
-      }))
-      props.onStatusMessage?.(`Generated download link for ${filename}`)
-    } catch (err) {
-      if (scopeKeyRef.current !== capturedScope) {
-        return
-      }
-      setScopeError(
-        capturedScope,
-        err instanceof Error ? err.message : "Download link request failed.",
-      )
-    }
-  }
-
-  const handleDelete = async (attachmentId: string, filename: string) => {
-    const capturedScope = scopeKey
-    const capturedTenantId = props.tenantId
-    const capturedWorkItemId = props.workItemId
-    setScopeError(capturedScope, null)
-    try {
-      await runWithResilientRpc(
-        "OperationsService.DeleteAttachment",
-        (c, signal) =>
-          c.operations.deleteAttachment(
-            {
-              tenantId: capturedTenantId,
-              attachmentId,
-            },
-            { signal },
-          ),
-      )
-      setDownloadByScope((prev) =>
-        prev[capturedScope]?.attachmentId === attachmentId
-          ? { ...prev, [capturedScope]: null }
-          : prev,
-      )
-      if (scopeKeyRef.current === capturedScope) {
-        props.onStatusMessage?.(`Deleted attachment ${filename}`)
-      }
-      await queryClient.invalidateQueries({
-        queryKey: [
-          "attachments",
-          props.persona.actorId,
-          props.persona.role,
-          capturedTenantId,
-          capturedWorkItemId,
-        ],
-      })
-    } catch (err) {
-      if (scopeKeyRef.current !== capturedScope) {
-        return
-      }
-      setScopeError(
-        capturedScope,
-        err instanceof Error ? err.message : "Delete attachment failed.",
-      )
-    }
-  }
-
-  const safeHttpDownloadUrl =
-    downloadHref &&
-    (downloadHref.url.startsWith("https://") ||
-      downloadHref.url.startsWith("http://"))
-      ? downloadHref.url
-      : null
 
   return (
-    <div {...stylex.props(styles.box)}>
+    <section
+      aria-labelledby={heading}
+      {...stylex.props(styles.panel)}
+      onFocusCapture={(event) => {
+        lastControl.current = event.target
+      }}
+      onBlurCapture={(event) => {
+        if (
+          event.relatedTarget &&
+          !event.currentTarget.contains(event.relatedTarget)
+        )
+          lastControl.current = null
+      }}
+    >
       <div {...stylex.props(ui.rowBetween)}>
-        <h3 {...stylex.props(styles.title)}>
-          Verified Attachments (
-          {attachmentsQuery.isPending ? "..." : attachments.length})
+        <h3
+          id={heading}
+          ref={title}
+          tabIndex={-1}
+          {...stylex.props(styles.heading)}
+        >
+          Files for {props.displayKey}
         </h3>
-        <StatusBadge tone="neutral">SHA-256 + MIME Verified</StatusBadge>
+        <Button
+          compact
+          aria-disabled={pending || query.isFetching}
+          onClick={() => {
+            if (!pending && !query.isFetching) void query.refetch()
+          }}
+        >
+          {query.isFetching ? "Loading files…" : "Refresh files"}
+        </Button>
       </div>
-
-      {attachmentsQuery.isError ? (
+      {query.isError && (
         <InlineAlert
           tone="error"
-          message={
-            attachmentsQuery.error instanceof Error
-              ? attachmentsQuery.error.message
-              : "Failed to load work item attachments."
-          }
+          message="Couldn’t load files for this ticket. Refresh files to try again."
         />
-      ) : null}
-
-      {errorMsg ? (
-        <InlineAlert
-          tone="error"
-          message={errorMsg}
-          onDismiss={() => setScopeError(scopeKey, null)}
-        />
-      ) : null}
-
-      {uploadPct !== null ? (
-        <ProgressBar label="Uploading & verifying SHA-256" value={uploadPct} />
-      ) : null}
-
-      {downloadHref ? (
-        <div role="status" {...stylex.props(styles.downloadBanner)}>
-          <span>Signed attachment download ready: {downloadHref.filename}</span>
-          <div {...stylex.props(ui.control)}>
-            {safeHttpDownloadUrl ? (
-              <a
-                href={safeHttpDownloadUrl}
-                download={downloadHref.filename}
-                target="_blank"
-                rel="noopener noreferrer"
-                {...stylex.props(styles.downloadLink)}
-              >
-                Save {downloadHref.filename}
-              </a>
-            ) : (
-              <StatusBadge tone="healthy">Offline Verified Preview</StatusBadge>
-            )}
-            <Button
-              compact
-              variant="secondary"
-              onClick={() =>
-                setDownloadByScope((prev) => ({ ...prev, [scopeKey]: null }))
-              }
-            >
-              Dismiss
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      <div {...stylex.props(ui.fieldRow)}>
-        <label htmlFor={fileInputId} {...stylex.props(ui.label, ui.grow)}>
-          <span>Attach diagnostic log, PDF, or screenshot</span>
-          <input
-            id={fileInputId}
-            type="file"
-            accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.log,.json,.yaml,.yml,.csv,.zip,.gz,.tgz"
-            onChange={(e) => void handleFileSelected(e)}
-            {...stylex.props(styles.fileInput)}
-          />
-        </label>
-
-        {props.persona.role !== "client_requester" ? (
-          <label htmlFor={visSelectId} {...stylex.props(ui.label, ui.grow)}>
-            <span>Attachment Visibility</span>
-            <select
-              id={visSelectId}
-              value={visibility}
-              onChange={(e) =>
-                setVisibility(Number(e.target.value) as VisibilityTier)
-              }
-              {...stylex.props(ui.field)}
-            >
-              {isMspRole(props.persona.role) ? (
-                <option value={VisibilityTier.MSP_INTERNAL}>
-                  MSP Internal Only
-                </option>
-              ) : null}
-              <option value={VisibilityTier.TENANT_INTERNAL}>
-                Tenant IT Staff
-              </option>
-              <option value={VisibilityTier.PUBLIC_REQUESTER}>
-                Public Requester
-              </option>
-            </select>
-          </label>
-        ) : null}
-      </div>
-
-      {attachments.length > 0 ? (
-        <div {...stylex.props(styles.list)}>
-          {attachments.map((att) => (
-            <div key={att.id} {...stylex.props(styles.itemRow)}>
-              <div>
-                <strong>{att.filename}</strong>
-                <div {...stylex.props(styles.meta)}>
-                  {formatAttachmentByteSize(att.byteSize)} | SHA-256{" "}
-                  {att.sha256Digest.slice(0, 14)}...
+      )}
+      {query.isSuccess && !files.length && (
+        <p {...stylex.props(ui.meta)}>No files attached.</p>
+      )}
+      {demo && (
+        <p {...stylex.props(ui.meta)}>
+          Demo files show names and sizes only. Their contents stay on this
+          device.
+        </p>
+      )}
+      {files.length > 0 && (
+        <ul role="list" {...stylex.props(styles.rows)}>
+          {files.map((file) => {
+            const link =
+              state.activeLink?.id === file.id ? state.activeLink : undefined
+            return (
+              <li key={file.id} {...stylex.props(ui.rowBetween)}>
+                <div {...stylex.props(ui.grow)}>
+                  <strong {...stylex.props(styles.name)}>
+                    <bdi>{file.filename}</bdi>
+                  </strong>
+                  <div {...stylex.props(ui.meta)}>
+                    {formatAttachmentByteSize(file.byteSize)} ·{" "}
+                    {audiences.get(file.visibility)}
+                  </div>
                 </div>
-              </div>
-              <div {...stylex.props(ui.control)}>
-                <Button
-                  compact
-                  onClick={() => void handleDownload(att.id, att.filename)}
-                >
-                  Download
-                </Button>
-                {canPersonaDeleteAttachment(props.persona, att) ? (
-                  <Button
-                    compact
-                    variant="danger"
-                    onClick={() => void handleDelete(att.id, att.filename)}
+                <div {...stylex.props(ui.actions)}>
+                  {link ? (
+                    <a
+                      href={link.url}
+                      download={file.filename}
+                      referrerPolicy="no-referrer"
+                      rel="noreferrer"
+                      target="_blank"
+                      id={`${heading}-download-${file.id}`}
+                      aria-label={`Save file ${file.filename}`}
+                      onClick={(event) => {
+                        if (Date.now() >= link.expires) {
+                          event.preventDefault()
+                          void state.prepareDownload(file)
+                        }
+                      }}
+                      {...stylex.props(styles.link)}
+                    >
+                      Save file
+                    </a>
+                  ) : (
+                    !demo && (
+                      <Button
+                        compact
+                        aria-disabled={pending}
+                        id={`${heading}-download-${file.id}`}
+                        aria-label={`Download ${file.filename}`}
+                        onClick={() => void state.prepareDownload(file)}
+                      >
+                        Download
+                      </Button>
+                    )
+                  )}
+                  {state.canDelete(file) && (
+                    <Button
+                      compact
+                      disabled={pending}
+                      aria-label={`Delete ${file.filename}`}
+                      onClick={() => setDeleteId(file.id)}
+                    >
+                      Delete
+                    </Button>
+                  )}
+                </div>
+                {link && (
+                  <span {...stylex.props(ui.meta, ui.full)}>
+                    Save before {new Date(link.expires).toLocaleTimeString()}.
+                    Keep this link private.
+                  </span>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {state.canUpload && (
+        <>
+          <div {...stylex.props(ui.actions)}>
+            <label {...stylex.props(styles.picker)}>
+              {draft ? "Change file" : "Choose file"}
+              <input
+                type="file"
+                ref={picker}
+                accept={attachmentAccept}
+                aria-describedby={help}
+                disabled={pending}
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0]
+                  if (file) state.choose(file)
+                  e.currentTarget.value = ""
+                }}
+                {...stylex.props(styles.input)}
+              />
+            </label>
+            <span id={help} {...stylex.props(ui.meta, styles.help)}>
+              PDF, images, logs, data files or archives up to{" "}
+              {formatAttachmentByteSize(state.limit)}.
+            </span>
+          </div>
+          {draft && (
+            <div {...stylex.props(ui.listItem)}>
+              <span {...stylex.props(styles.name)}>
+                <bdi>{draft.file.name}</bdi> ·{" "}
+                {formatAttachmentByteSize(draft.file.size)}
+              </span>
+              {state.allowed.length > 1 ? (
+                <label {...stylex.props(ui.label)}>
+                  Who can see this file?
+                  <select
+                    disabled={pending}
+                    value={review ? draft.visibility : ""}
+                    onChange={(e) =>
+                      state.setVisibility(
+                        Number(e.currentTarget.value) as VisibilityTier,
+                      )
+                    }
+                    {...stylex.props(ui.field)}
                   >
-                    Delete
+                    {!review && (
+                      <option value="" disabled>
+                        Choose an audience
+                      </option>
+                    )}
+                    {state.allowed.map((tier) => (
+                      <option key={tier} value={tier}>
+                        {audiences.get(tier)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : review ? (
+                <p {...stylex.props(ui.meta)}>
+                  {audiences.get(draft.visibility)} can see this file.
+                </p>
+              ) : (
+                <p role="alert" {...stylex.props(ui.error)}>
+                  Your access changed. Choose the file again.
+                </p>
+              )}
+              {stage ? (
+                <div {...stylex.props(ui.formStack)}>
+                  <ProgressBar indeterminate label={stage} />
+                  {stage !== "Verifying file" && (
+                    <Button
+                      id={`${heading}-transfer`}
+                      compact
+                      onClick={state.stopUpload}
+                    >
+                      Stop upload
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div {...stylex.props(ui.actions)}>
+                  <Button
+                    variant="primary"
+                    id={`${heading}-transfer`}
+                    disabled={pending || !review}
+                    onClick={() => void state.upload()}
+                  >
+                    {demo ? "Add sample file" : "Upload file"}
                   </Button>
-                ) : null}
-              </div>
+                  <Button disabled={pending} onClick={discard}>
+                    Discard
+                  </Button>
+                </div>
+              )}
             </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
+          )}
+        </>
+      )}
+      {state.error && (
+        <InlineAlert
+          tone="error"
+          message={state.error}
+          onDismiss={state.clearMessage}
+        />
+      )}
+      <div role="status" {...stylex.props(ui.meta)}>
+        {state.notice}
+      </div>
+      {candidate && (
+        <ModalDialog
+          open
+          onClose={() => setDeleteId("")}
+          title={`Delete file from ${props.displayKey}?`}
+        >
+          <div {...stylex.props(ui.formStack)}>
+            <p {...stylex.props(ui.description)}>
+              This permanently removes{" "}
+              <strong>
+                <bdi>{candidate.filename}</bdi>
+              </strong>{" "}
+              for everyone who can see it on this ticket.
+            </p>
+            <div {...stylex.props(ui.actions)}>
+              <Button data-autofocus onClick={() => setDeleteId("")}>
+                Cancel
+              </Button>
+              <Button variant="danger" onClick={() => remove(candidate)}>
+                Delete file
+              </Button>
+            </div>
+          </div>
+        </ModalDialog>
+      )}
+    </section>
   )
 }

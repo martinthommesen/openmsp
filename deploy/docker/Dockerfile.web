@@ -20,6 +20,7 @@ RUN --mount=type=secret,id=host_ca_bundle,target=/tmp/host-ca-bundle.crt,require
 COPY packages/rpc-contracts/ ./packages/rpc-contracts/
 COPY packages/blueprint-sdk/ ./packages/blueprint-sdk/
 COPY packages/ui/ ./packages/ui/
+COPY schemas/attachments/formats.json ./schemas/attachments/formats.json
 COPY apps/web/ ./apps/web/
 ARG VITE_OPENMSP_DEMO_MODE=false
 ENV VITE_OPENMSP_DEMO_MODE=${VITE_OPENMSP_DEMO_MODE}

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/attachment"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
@@ -246,17 +248,31 @@ func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := "tenants/" + tenant + "/attachments/report.txt"
-	att, _, err := db.UpsertAttachment(ctx, sess, &v1.Attachment{TenantId: tenant, WorkItemId: item.Msg.WorkItem.Id, UploadedByPseudonymId: actor.SubjectID, UploadStatus: "VERIFIED", Filename: "report.txt", ContentType: "text/plain", ByteSize: 1, Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER}, key, nil)
-	if err != nil {
+	att := &v1.Attachment{Id: id.NewV7(), TenantId: tenant, WorkItemId: item.Msg.WorkItem.Id, UploadedByPseudonymId: actor.SubjectID,
+		UploadStatus: attachment.Pending, Filename: "report.txt", ContentType: "text/plain", ByteSize: 1, Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER}
+	key := attachment.Key(tenant, att.Id)
+	if err := db.ReserveAttachment(ctx, sess, att); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.TransitionAttachment(ctx, sess, att, attachment.Verified, "text/plain", nil); err != nil {
 		t.Fatal(err)
 	}
 	bucket := state.ObjectStore.AttachmentsBucket()
 	if err := state.ObjectStore.PutObject(ctx, bucket, key, []byte("a"), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
+	cp := NewControlPlaneServer(state)
+	request := connect.NewRequest(&v1.CreateAttachmentUploadUrlRequest{TenantId: tenant, WorkItemId: item.Msg.WorkItem.Id,
+		IdempotencyKey: "before-retirement", Filename: "output.log", ByteSize: 1, ContentType: "text/plain",
+		Sha256Digest: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"})
+	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("renewed a grant during offboarding: %v", err)
 	}
 	db.KMS = unavailableTenantShred{state.KMS}
 	if err := db.CompleteTenantShred(ctx, sess, tenant, state.purgeTenantAttachments); err == nil {
@@ -265,8 +281,8 @@ func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
 	if _, err := state.ObjectStore.HeadObject(ctx, bucket, key); !errors.Is(err, storage.ErrObjectNotFound) {
 		t.Fatalf("attachment remained available: %v", err)
 	}
-	if _, stored, err := db.GetAttachmentWithObjectKey(ctx, sess, tenant, att.Id); err != nil || stored != key {
-		t.Fatalf("lost reference before commit: %q %v", stored, err)
+	if stored, err := db.GetAttachment(ctx, sess, tenant, att.Id); err != nil || stored.ObjectKey != key {
+		t.Fatalf("lost reference before commit: %q %v", stored.ObjectKey, err)
 	}
 	db.KMS = state.KMS
 	if err := db.CompleteTenantShred(ctx, sess, tenant, state.purgeTenantAttachments); err != nil {
@@ -274,5 +290,16 @@ func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
 	}
 	if _, err := db.GetAttachment(ctx, sess, tenant, att.Id); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("attachment not retired: %v", err)
+	}
+	// The signer cannot recall an already issued PUT. The final sweep
+	// must still find its key after the tenant leaves the directory.
+	if err := state.ObjectStore.PutObject(ctx, bucket, key, []byte("a"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReapExpiredPendingAttachmentsAt(ctx, time.Now().Add(2*time.Hour), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ObjectStore.HeadObject(ctx, bucket, key); !errors.Is(err, storage.ErrObjectNotFound) {
+		t.Fatalf("late PUT remained after offboarding: %v", err)
 	}
 }

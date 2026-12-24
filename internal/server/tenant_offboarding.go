@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/attachment"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -158,7 +159,7 @@ func (s *State) shredTenantLocked(ctx context.Context, tenant string) error {
 	var tracked []string
 	for attID, att := range s.attachments {
 		if att != nil && att.TenantId == tenant {
-			tracked = append(tracked, s.attachmentKeys[attID])
+			tracked = append(tracked, attachment.Key(tenant, attID))
 		}
 	}
 	if err := s.purgeTenantAttachments(ctx, tenant, tracked); err != nil {
@@ -173,10 +174,9 @@ func (s *State) shredTenantLocked(ctx context.Context, tenant string) error {
 	if err := s.KMS.ShredTenantKEK(ctx, tenant); err != nil {
 		return err
 	}
-	for attID, att := range s.attachments {
+	for _, att := range s.attachments {
 		if att != nil && att.TenantId == tenant {
-			delete(s.attachments, attID)
-			delete(s.attachmentKeys, attID)
+			s.retireAttachmentLocked(att)
 		}
 	}
 	for _, entry := range s.subjects[tenant] {

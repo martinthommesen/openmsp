@@ -204,6 +204,9 @@ func (s *Store) ListTenants(ctx context.Context, sess SessionContext) ([]*v1.Ten
 func (s *Store) BeginTenantOffboarding(ctx context.Context, sess SessionContext, tenantID string) error {
 	// Authorize and fence the tenant before submitting any external deletion.
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockAttachmentReservations(ctx, tx, tenantID); err != nil {
+			return err
+		}
 		var isRoot bool
 		var status string
 		if err := tx.QueryRow(ctx, `

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/attachment"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/graph"
@@ -796,23 +797,23 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 
 	// 4. B19: Two-phase attachment pending_delete hides attachment BEFORE S3 delete and reaper finishes interrupted deletes!
 	attID := id.NewV7()
-	if _, _, err := st.UpsertAttachment(ctx, sess, &v1.Attachment{
+	pending := &v1.Attachment{
 		Id: attID, TenantId: tid, WorkItemId: activeWI.Id,
 		Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
 		Filename:   "diag.log", ContentType: "text/plain", ByteSize: 128,
-		UploadStatus:          "PENDING_UPLOAD",
-		UploadedByPseudonymId: actorID,
-	}, "tenants/"+tid+"/diag.log", nil); err != nil {
-		t.Fatalf("UpsertAttachment: %v", err)
+		UploadStatus: attachment.Pending, UploadedByPseudonymId: actorID,
 	}
-	if _, _, err := st.MarkAttachmentVerified(ctx, sess, tid, attID, "text/plain", 128, nil); err != nil {
-		t.Fatalf("MarkAttachmentVerified: %v", err)
+	if err := st.ReserveAttachment(ctx, sess, pending); err != nil {
+		t.Fatal(err)
 	}
-	// Simulate S3 delete failure during DeleteAttachmentWithHook -> row MUST be hidden (pending_delete) and claimable by reaper!
-	if err := st.DeleteAttachmentWithHook(ctx, sess, tid, attID, func() error {
-		return errors.New("simulated S3 503")
-	}); err == nil {
-		t.Fatal("expected simulated S3 error")
+	verified, _, err := st.TransitionAttachment(ctx, sess, pending, attachment.Verified, "text/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Interrupt deletion after the transition and before object storage responds.
+	removing, _, err := st.TransitionAttachment(ctx, sess, verified.Attachment, attachment.Deleting, "", nil)
+	if err != nil || removing.ObjectKey != attachment.Key(tid, attID) {
+		t.Fatalf("delete intent: %v %v", removing, err)
 	}
 	visible, err := st.ListAttachments(ctx, sess, tid, activeWI.Id)
 	if err != nil || len(visible) != 0 {

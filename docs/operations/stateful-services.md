@@ -75,6 +75,31 @@ With writers stopped, restore the verified `pinned_effective_schema` in a transa
 
 For the PostgreSQL tests install Docker, OpenSSL, Go, Node.js and pnpm. Run `pnpm install --frozen-lockfile` and `pnpm --filter "@openmsp/worker-ts..." build` before `scripts/test-postgres.sh -v`. The recovery test launches three Node.js processes and stops the first while a simulated Argo CD sync is in flight. It uses a disposable pgvector database and separate owner and application credentials.
 
+## Ticket files
+
+Before applying [migration 036](../../schemas/postgres/036_attachment_lifecycle.sql), pause new reservations. Let the last signed PUTs expire (15 minutes) and drain in-flight uploads. Finish pending confirmations or allow the existing cleanup worker to retire them after 30 minutes. Back up PostgreSQL. Deploy the migration, control plane, web client and regenerated RPC clients together, then reload open consoles. `Attachment.upload_status` now uses an enum. The migration normalizes existing pending deletions and preserves verified objects at their current keys.
+
+In the portal, select **Files** on a ticket. In triage, open a ticket. Choose a file, review its name and audience, then select **Upload file**. The most restrictive available audience is selected first. The browser uses the lower of 25 MiB and the server limit. The [format list](../../schemas/attachments/formats.json) defines extensions and recognized browser types. The embedded demo stores sample metadata in memory and does not offer downloads.
+
+- Configure `OPENMSP_S3_PUBLIC_ENDPOINT` for browser access over HTTPS. Local development can use loopback HTTP from an HTTP page. Allow the web origin to send PUT requests with `Content-Type` and `X-Amz-Content-Sha256` directly to that endpoint. Keep redirects off the signed path. Use `OPENMSP_S3_INTERNAL_ENDPOINT` for server reads and deletes.
+- The reservation limit is 16 pending files per uploader per tenant and 128 across the tenant. Retry an unchanged reservation with the same idempotency key. The server checks current access and returns a fresh PUT valid for up to 15 minutes within the 30-minute reservation. A completed retry returns `already_verified` and no write URL. Start a new reservation for an expired or rejected upload.
+- Confirmation checks size, digest, binary signature or text format, and the filename extension. Retry a temporary storage read failure. A rejected file is quarantined before removal. These checks do not scan malware or inspect archive entries.
+- Only verified files appear. Download links expire in five minutes. Anyone holding a link can use it until it expires or the object is removed. Keep links out of logs, tickets and chat.
+- Deletion hides the file and records the audit entry in one transaction. `cleanup_pending` indicates the worker must finish removal. The reaper retries interrupted deletes and expires unconfirmed uploads after 30 minutes. For new keys it also checks for late writes an hour after reservation, including after subject erasure and tenant retirement. Set the storage upload deadline so writes finish within that window.
+
+If cleanup falls behind, inspect `attachment_orphan_reaper` warnings and the control plane's storage access. Check the oldest outstanding work from a maintenance session with the appropriate row access. Leave the rows in place so retries retain the object references.
+
+```sql
+SELECT upload_status, count(*), min(created_at) AS oldest
+FROM work_item_attachments
+WHERE upload_status IN ('quarantined', 'pending_delete')
+   OR (upload_status = 'pending_upload' AND created_at <= now() - interval '30 minutes')
+GROUP BY upload_status;
+
+SELECT count(*) AS overdue, min(due_at) AS oldest
+FROM attachment_cleanup WHERE due_at <= now();
+```
+
 ## SLA calendars
 
 A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Tickets created without a policy stay on continuous time if a policy is later added.

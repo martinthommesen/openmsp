@@ -4,6 +4,7 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "noEmit": true,
+    "resolveJsonModule": true,
     "paths": {
       "@openmsp/ui": ["../../packages/ui/src/index.ts"],
       "@openmsp/ui/tokens.stylex": ["../../packages/ui/src/tokens.stylex.ts"]

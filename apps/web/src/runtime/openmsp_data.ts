@@ -1136,7 +1136,7 @@ export const runWithResilientRpc = async <A>(
   fn: (clients: OpenMspClients, signal: AbortSignal) => Promise<A>,
   options?: CallRpcOptions | AbortSignal,
 ): Promise<A> => {
-  if (isDemoModeEnabled() && !customTestClients && !loadedDemoClients) {
+  if (usingDemoClients() && !loadedDemoClients) {
     await ensureDemoClientsLoaded()
   }
   const result = await Effect.runPromise(
@@ -1494,6 +1494,11 @@ export const projectCfsHealthFromProto = (
 const entityTombstones = new Map<string, Change>()
 const revokedTenants = new Set<string>()
 let syncSession = new AbortController()
+
+// Direct-to-storage fetches need the same logout and role-switch
+// cancellation as Connect requests.
+export const sessionSignal = () => syncSession.signal
+export const usingDemoClients = () => isDemoModeEnabled() && !customTestClients
 let syncTail = Promise.resolve()
 
 function endSyncSession() {
@@ -2874,7 +2879,7 @@ const runBootstrapSyncEngineOnce =
       errorMessage: null,
     })
 
-    if (isDemoModeEnabled() && !customTestClients) {
+    if (usingDemoClients()) {
       devAuthEnabled = true
       await ensureDemoClientsLoaded()
       signal.throwIfAborted()
@@ -3089,7 +3094,7 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
   if (currentPersona.role === "compliance_auditor") {
     return
   }
-  if (isDemoModeEnabled() && !customTestClients) {
+  if (usingDemoClients()) {
     await ensureDemoClientsLoaded()
     return
   }

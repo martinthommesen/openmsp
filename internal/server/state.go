@@ -416,7 +416,7 @@ type State struct {
 	orderJournals           map[string]serviceorder.Journal
 	timelines               map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments             map[string]*v1.Attachment
-	attachmentKeys          map[string]string                  // attachmentID -> objectStoreKey
+	retiredAttachments      map[string]time.Time
 	links                   map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
 	swarmMasters            map[string]string                  // masterWorkItemID -> masterTenantID
 	swarmChildren           map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
@@ -924,7 +924,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		orderJournals:           make(map[string]serviceorder.Journal),
 		timelines:               make(map[string][]*v1.TimelineEntry),
 		attachments:             make(map[string]*v1.Attachment),
-		attachmentKeys:          make(map[string]string),
+		retiredAttachments:      make(map[string]time.Time),
 		links:                   make(map[string][]*workItemLinkRecord),
 		swarmMasters:            make(map[string]string),
 		swarmChildren:           make(map[string][]*v1.SwarmChildSummary),
@@ -2109,8 +2109,10 @@ func CanViewVisibility(caller CallerPrincipal, vis v1.VisibilityTier) bool {
 		return caller.IsMSP()
 	case v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL:
 		return caller.IsMSP() || caller.Role == "client_admin" || caller.Role == "client_it_staff" || caller.Role == "client_approver" || caller.IsWorker()
-	default:
+	case v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER:
 		return caller.IsMSP() || caller.IsClientRole() || caller.IsWorker()
+	default:
+		return false
 	}
 }
 

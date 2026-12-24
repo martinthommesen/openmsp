@@ -107,6 +107,9 @@ var PostgresTenantSettings string
 //go:embed postgres/035_override_history.sql
 var PostgresOverrideHistory string
 
+//go:embed postgres/036_attachment_lifecycle.sql
+var PostgresAttachmentLifecycle string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -162,5 +165,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "033_alarm_versions.sql", SQL: PostgresAlarmVersions},
 		{Version: "034_tenant_settings.sql", SQL: PostgresTenantSettings},
 		{Version: "035_override_history.sql", SQL: PostgresOverrideHistory},
+		{Version: "036_attachment_lifecycle.sql", SQL: PostgresAttachmentLifecycle},
 	}
 }

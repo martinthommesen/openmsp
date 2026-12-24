@@ -5,6 +5,7 @@ import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { Code, ConnectError } from "@connectrpc/connect"
 import {
   DeltaKind,
+  AttachmentUploadStatus,
   DEMO_IDS,
   type EntityDelta,
   EntityDeltaSchema,
@@ -978,6 +979,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     let capturedPutHeaders: Record<string, string> = {}
     const payload = new TextEncoder().encode("2026-12-22 INFO clean log\n")
     await uploadVerifiedWorkItemAttachment({
+      signal: new AbortController().signal,
+      demo: false,
+      idempotencyKey: "first",
       tenantId: DEMO_IDS.tenantFjordBank,
       workItemId: DEMO_IDS.workItemFjordBank1042,
       filename: "clean.log",
@@ -996,15 +1000,20 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
                 sha256Digest: string
               }) => ({
                 attachmentId: "att-test-1",
-                presignedPutUrl:
-                  "https://s3.openmsp.example/openmsp-attachments/tenants/t1/attachments/att-test-1/clean.log",
+                presignedPutUrl: `https://s3.openmsp.example/openmsp-attachments/tenants/${DEMO_IDS.tenantFjordBank}/attachments/att-test-1`,
                 expectedSha256: req.sha256Digest,
               }),
               confirmAttachmentUpload: async () => ({
                 attachment: {
                   id: "att-test-1",
                   filename: "clean.log",
-                  sha256Digest: capturedPutHeaders["X-Amz-Content-Sha256"] ?? "",
+                  uploadStatus: AttachmentUploadStatus.VERIFIED,
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  workItemId: DEMO_IDS.workItemFjordBank1042,
+                  byteSize: BigInt(payload.byteLength),
+                  visibility: VisibilityTier.TENANT_INTERNAL,
+                  sha256Digest:
+                    capturedPutHeaders["X-Amz-Content-Sha256"] ?? "",
                 },
               }),
             },
@@ -1267,6 +1276,18 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     const capturedDecisions: Array<Record<string, unknown>> = []
     const capturedTransitions: Array<Record<string, unknown>> = []
     let resolveDelayedDownload!: (url: string) => void
+    let canceledDownload = false
+    const sampleFile = (id: string) => ({
+      id: `att-${id}`,
+      tenantId: DEMO_IDS.tenantFjordBank,
+      workItemId: id,
+      filename: `diag-${id.slice(0, 6)}.log`,
+      byteSize: 128n,
+      uploadStatus: AttachmentUploadStatus.VERIFIED,
+      sha256Digest: "ab".repeat(32),
+      visibility: VisibilityTier.TENANT_INTERNAL,
+      uploadedByPseudonymId: DEMO_IDS.actorAstrid,
+    })
 
     setCustomRpcClientsForTests({
       party: {
@@ -1288,23 +1309,22 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       operations: {
         listTimelineEntries: async () => ({ entries: [] }),
         listAttachments: async (req: { workItemId: string }) => ({
-          attachments: [
-            {
-              id: `att-${req.workItemId}`,
-              tenantId: DEMO_IDS.tenantFjordBank,
-              workItemId: req.workItemId,
-              filename: `diag-${req.workItemId.slice(0, 6)}.log`,
-              byteSize: 128n,
-              sha256Digest: "abcd1234abcd1234abcd1234",
-              visibility: VisibilityTier.TENANT_INTERNAL,
-              uploadedByPseudonymId: DEMO_IDS.actorAstrid,
-            },
-          ],
+          attachments: [sampleFile(req.workItemId)],
         }),
-        createAttachmentDownloadUrl: async () =>
-          new Promise<{ presignedGetUrl: string }>((resolve) => {
+        createAttachmentDownloadUrl: async (
+          _: unknown,
+          opts: { signal: AbortSignal },
+        ) =>
+          new Promise((resolve) => {
+            opts.signal.addEventListener("abort", () => {
+              canceledDownload = true
+            })
             resolveDelayedDownload = (url: string) =>
-              resolve({ presignedGetUrl: url })
+              resolve({
+                attachment: sampleFile(DEMO_IDS.workItemFjordBank1042),
+                expiresAt: timestampFromMs(Date.now() + 300000),
+                presignedGetUrl: url,
+              })
           }),
         transitionWorkItem: async (req: Record<string, unknown>) => {
           capturedTransitions.push(req)
@@ -1313,7 +1333,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               id: String(req["workItemId"]),
               tenantId: String(req["tenantId"]),
               displayKey: "FB-INC-1042",
-              title: "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
+              title:
+                "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
               lifecycleState: "COMPLETED",
               severity: SeverityLevel.CRITICAL,
               priority: 1,
@@ -1346,7 +1367,10 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       },
       intelligence: {
         listAgentExecutions: async () => {
-          throw new ConnectError("Execution store unavailable", Code.Unavailable)
+          throw new ConnectError(
+            "Execution store unavailable",
+            Code.Unavailable,
+          )
         },
         decideApprovalRequest: async (req: Record<string, unknown>) => {
           capturedDecisions.push(req)
@@ -1360,8 +1384,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               mcpToolName: "argocd.rollbackToRevision",
               currentPayloadJson: String(req["modifiedPayloadJson"] ?? "{}"),
               version: 2n,
-              subjectKind:"AGENT_MCP_ACTION",
-              modifierPseudonymIds:[DEMO_IDS.actorAstrid],
+              subjectKind: "AGENT_MCP_ACTION",
+              modifierPseudonymIds: [DEMO_IDS.actorAstrid],
               currentPayloadJcsSha256: "new-jcs-sha256-hash",
               status: "PENDING",
               lastModifierPseudonymId: DEMO_IDS.actorAstrid,
@@ -1390,7 +1414,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       defaultOptions: { queries: { retry: false } },
     })
     const history = createMemoryHistory({
-      initialEntries: [`/triage?item=${DEMO_IDS.workItemFjordBank1042}&q=FB-INC-1042`],
+      initialEntries: [
+        `/triage?item=${DEMO_IDS.workItemFjordBank1042}&q=FB-INC-1042`,
+      ],
     })
     const router = createRouter({
       routeTree: createOpenMspRouteTree(),
@@ -1433,22 +1459,24 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     await act(async () => {
       modifyBtn.click()
     })
-    const amendSubmitBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Save and reset votes"),
+    const amendSubmitBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Save and reset votes"),
     ) as HTMLButtonElement
     expect(amendSubmitBtn).toBeDefined()
     expect(amendSubmitBtn.disabled).toBe(true)
 
-    const modalTextarea = host.querySelector<HTMLTextAreaElement>(
-      'dialog textarea',
-    )!
+    const modalTextarea =
+      host.querySelector<HTMLTextAreaElement>("dialog textarea")!
     const original = JSON.parse(modalTextarea.value) as Record<string, string>
     expect(modalTextarea.getAttribute("aria-invalid")).toBe("false")
     await act(async () => {
-      setNativeInputValue(modalTextarea, JSON.stringify({
-        ...original,
-        expected_current_revision: "something-else",
-      }))
+      setNativeInputValue(
+        modalTextarea,
+        JSON.stringify({
+          ...original,
+          expected_current_revision: "something-else",
+        }),
+      )
     })
     expect(amendSubmitBtn.disabled).toBe(true)
     expect(modalTextarea.getAttribute("aria-invalid")).toBe("true")
@@ -1555,7 +1583,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(progress?.textContent).toContain("iam-route-opt-logs")
     const orderRow = host.querySelector("tr[data-selected=true]")!
     await act(async () => {
-      orderRow.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }))
+      orderRow.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "a", bubbles: true }),
+      )
     })
     expect(capturedTransitions).toHaveLength(1)
     expect(host.textContent).toContain("Fulfillment manages order status")
@@ -1565,7 +1595,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(noteAreaAfterSwitch.value).toBe("")
 
     // W20: Focusing queue row and pressing "j" updates aria-selected AND real DOM focus!
-    const tbodyRows = Array.from(host.querySelectorAll("tbody tr")) as Array<HTMLTableRowElement>
+    const tbodyRows = Array.from(
+      host.querySelectorAll("tbody tr"),
+    ) as Array<HTMLTableRowElement>
     expect(tbodyRows.length).toBeGreaterThanOrEqual(2)
     await act(async () => {
       tbodyRows[0]!.click()
@@ -1593,6 +1625,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       root.render(
         <QueryClientProvider client={queryClient}>
           <WorkItemAttachmentsPanel
+            displayKey="Ticket"
             tenantId={DEMO_IDS.tenantFjordBank}
             workItemId={DEMO_IDS.workItemFjordBank1042}
             persona={PERSONA_PRESETS[0]!}
@@ -1612,6 +1645,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       root.render(
         <QueryClientProvider client={queryClient}>
           <WorkItemAttachmentsPanel
+            displayKey="Ticket"
             tenantId={DEMO_IDS.tenantFjordBank}
             workItemId={DEMO_IDS.workItemOsloOrder2018}
             persona={PERSONA_PRESETS[0]!}
@@ -1621,9 +1655,10 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     })
     await act(async () => {
       resolveDelayedDownload("https://s3.openmsp.example/ticket-a-secret.log")
-      await new Promise((r) => setTimeout(r, 20))
     })
-    expect(host.textContent).not.toContain("Signed attachment download ready")
+    expect(canceledDownload).toBe(true)
+    expect(host.querySelector('a[href*="ticket-a-secret"]')).toBeNull()
+    expect(host.textContent).not.toContain("Download ready for")
 
     // W20: BlastRadiusGraph renders accessible textual Dependency Relationships list with zero arrows/em dashes
     await act(async () => {
@@ -1640,7 +1675,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             }),
             create(SidGraphNodeSchema, {
               tenantId: DEMO_IDS.tenantFjordBank,
-              sidUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
+              sidUri:
+                "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
               sidLayer: SidEntityLayer.RESOURCE,
               subtype: "Deployment",
               displayName: "deploy/checkout-api",
@@ -1652,7 +1688,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               sourceUri: "sid:cfs:fjordbank:payments",
               predicate: "DEPENDS_ON",
               objectTenantId: DEMO_IDS.tenantFjordBank,
-              targetUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
+              targetUri:
+                "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             }),
           ]}
           impactedServices={[]}

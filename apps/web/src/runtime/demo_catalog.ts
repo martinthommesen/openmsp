@@ -1,3 +1,4 @@
+import type { DemoCommand } from "./demo_commands"
 import {
   starterBlueprints,
   conjoinNormalizedProperties,
@@ -103,6 +104,7 @@ function demoPreview(bp: Blueprint, ov: TenantBlueprintOverride): Blueprint {
 export function demoCatalog(
   persona: () => ActivePersona,
   hasGrant: () => boolean,
+  execute: DemoCommand,
 ) {
   const localBlueprints: Array<Blueprint> = starterBlueprints().map((entry) =>
     create(BlueprintSchema, {
@@ -153,30 +155,8 @@ export function demoCatalog(
     )
       throw new ConnectError("Tenant access required", Code.PermissionDenied)
   }
-  const receipts = new Map<string, { payload: string; result: unknown }>()
-  function command<T>(
-    req: { $typeName: string; idempotencyKey: string },
-    write: () => T,
-  ): T {
-    if (!req.idempotencyKey) return write()
-    const key = JSON.stringify([
-      persona().actorId,
-      req.$typeName,
-      req.idempotencyKey,
-    ])
-    const payload = canonicalizeJsonForCompare(req)
-    const prior = receipts.get(key)
-    if (prior) {
-      if (prior.payload !== payload)
-        throw new ConnectError(
-          "This request key was already used",
-          Code.AlreadyExists,
-        )
-      return prior.result as T
-    }
-    const result = write()
-    receipts.set(key, { payload, result })
-    return result
+  function command<T>(req: Parameters<DemoCommand>[0], write: () => T) {
+    return req.idempotencyKey ? execute(req, write) : write()
   }
   const findOverride = (req: {
     tenantId: string

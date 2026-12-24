@@ -135,7 +135,7 @@ func TestMilestone4VerifiedAttachmentsXSSBlockOrphanReaperAndWORMMerkleProofs(t 
 	if err != nil {
 		t.Fatalf("ConfirmAttachmentUpload: %v", err)
 	}
-	if confRes.Msg.Attachment.UploadStatus != "CLEAN_VERIFIED" || confRes.Msg.Attachment.ContentType != "application/pdf" {
+	if confRes.Msg.Attachment.UploadStatus != v1.AttachmentUploadStatus_ATTACHMENT_UPLOAD_STATUS_VERIFIED || confRes.Msg.Attachment.ContentType != "application/pdf" {
 		t.Fatalf("unexpected confirmed attachment: %+v", confRes.Msg.Attachment)
 	}
 

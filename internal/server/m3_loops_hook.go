@@ -1030,126 +1030,6 @@ func rankMemoryKnowledgeEntriesHybridRRF(
 // 5. Background Ticker Loops (`State.StartBackgroundLoops`)
 // =============================================================================
 
-const PendingAttachmentOrphanTTL = 30 * time.Minute
-
-// ReapExpiredPendingAttachmentsAt deletes unconfirmed `pending_upload` S3 objects and PostgreSQL
-// attachment rows older than `ttl` (default 30m) across authorized tenants.
-func (s *State) ReapExpiredPendingAttachmentsAt(ctx context.Context, now time.Time, ttl time.Duration) (int, error) {
-	if s == nil {
-		return 0, nil
-	}
-	if !s.AcquireShortLeaderLease(ctx, "attachment_reaper_leader") {
-		return 0, nil
-	}
-	if ttl <= 0 {
-		ttl = PendingAttachmentOrphanTTL
-	}
-	cutoff := now.UTC().Add(-ttl)
-
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		if prov, pErr := s.ProviderMetadata(ctx); pErr == nil && prov != nil && prov.Id != "" {
-			provID = prov.Id
-		}
-		tenants, err := s.PGStore.ListTenants(ctx, postgres.SessionContext{
-			ScopeMode:  "system_projector",
-			ProviderID: provID,
-		})
-		if err != nil {
-			return 0, err
-		}
-		var tenantIDs []string
-		for _, t := range tenants {
-			if t != nil && t.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
-				tenantIDs = append(tenantIDs, t.Id)
-			}
-		}
-		if len(tenantIDs) == 0 {
-			return 0, nil
-		}
-		sess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: tenantIDs,
-		}
-		expired, lErr := s.PGStore.ClaimExpiredPendingAttachments(ctx, sess, cutoff, 100)
-		if lErr != nil {
-			return 0, lErr
-		}
-		reaped := 0
-		var firstErr error
-		for _, item := range expired {
-			if s.ObjectStore != nil && item.ObjectStoreKey != "" {
-				if oErr := s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), item.ObjectStoreKey); oErr != nil {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("delete expired S3 attachment %s (%s): %w", item.ID, item.ObjectStoreKey, oErr)
-					}
-					continue
-				}
-			}
-			delSess := sess
-			delSess.WriteTenantID = item.TenantID
-			if dErr := s.PGStore.DeleteQuarantinedAttachment(ctx, delSess, item.TenantID, item.ID); dErr != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("delete expired pending attachment %s: %w", item.ID, dErr)
-				}
-				continue
-			}
-			reaped++
-		}
-		return reaped, firstErr
-	}
-
-	type memExpired struct {
-		id  string
-		key string
-	}
-	var toReap []memExpired
-	s.mu.Lock()
-	for id, att := range s.attachments {
-		if att == nil {
-			continue
-		}
-		st := strings.ToUpper(strings.TrimSpace(att.UploadStatus))
-		if st != "PENDING_UPLOAD" && st != "QUARANTINED" {
-			continue
-		}
-		if st == "QUARANTINED" || (att.CreatedAt != nil && !att.CreatedAt.AsTime().After(cutoff)) {
-			att.UploadStatus = "QUARANTINED"
-			toReap = append(toReap, memExpired{id: id, key: s.attachmentKeys[id]})
-		}
-	}
-	s.mu.Unlock()
-
-	if len(toReap) == 0 {
-		return 0, nil
-	}
-	var deletedIDs []string
-	var firstErr error
-	for _, item := range toReap {
-		if s.ObjectStore != nil && item.key != "" {
-			if oErr := s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), item.key); oErr != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("delete expired S3 attachment %s (%s): %w", item.id, item.key, oErr)
-				}
-				continue
-			}
-		}
-		deletedIDs = append(deletedIDs, item.id)
-	}
-	s.mu.Lock()
-	reaped := 0
-	for _, attID := range deletedIDs {
-		if att, ok := s.attachments[attID]; ok && strings.EqualFold(att.UploadStatus, "QUARANTINED") {
-			delete(s.attachments, attID)
-			delete(s.attachmentKeys, attID)
-			reaped++
-		}
-	}
-	s.mu.Unlock()
-	return reaped, firstErr
-}
-
 func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.WaitGroup, logger *slog.Logger) {
 	if s == nil {
 		return
@@ -1251,7 +1131,7 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 				return
 			case now := <-ticker.C:
 				rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				if _, err := s.ReapExpiredPendingAttachmentsAt(rCtx, now, PendingAttachmentOrphanTTL); err != nil && ctx.Err() == nil {
+				if _, err := s.ReapExpiredPendingAttachmentsAt(rCtx, now, 0); err != nil && ctx.Err() == nil {
 					logger.Warn("attachment_orphan_reaper tick error", "error", err)
 				}
 				if _, err := s.RollupPendingMerkleAnchors(rCtx); err != nil && ctx.Err() == nil {

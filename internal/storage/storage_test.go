@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/martinthommesen/openmsp/schemas/attachments"
 )
 
 func TestSigV4PresigningPinnedHeadersAndSplitEndpoints(t *testing.T) {
@@ -73,10 +75,10 @@ func TestSanitizeFilenameAndFullStreamMarkupAndExtensionAllowlist(t *testing.T) 
 	}
 
 	// Disallowed executable/archive extensions (.jar, .apk, .html) MUST be rejected
-	if !IsPredeclaredMIMEDisallowed("application/zip", "exploit.jar") {
+	if attachments.MediaType("exploit.jar", "application/zip") != "" {
 		t.Fatal("expected .jar extension to be disallowed")
 	}
-	if !IsPredeclaredMIMEDisallowed("application/zip", "app.apk") {
+	if attachments.MediaType("app.apk", "application/zip") != "" {
 		t.Fatal("expected .apk extension to be disallowed")
 	}
 
@@ -217,5 +219,30 @@ func TestMemoryObjectStorePinnedPutSignedGetAndWORMImmutability(t *testing.T) {
 	wormData, meta, err := mem.GetWORMObject(ctx, wormURI)
 	if err != nil || meta.ObjectLockMode != "COMPLIANCE" || string(wormData) != `{"merkle_root":"abc"}` {
 		t.Fatalf("unexpected GetWORMObject result: err=%v meta=%+v data=%s", err, meta, string(wormData))
+	}
+}
+
+func TestAttachmentFormatMustMatchContent(t *testing.T) {
+	for _, tc := range []struct{ filename, declared, contents, want string }{
+		{"logs.txt", "text/plain", "%PDF-1.7", ""},
+		{"export.pdf", "application/pdf", "plain text", ""},
+		{"export.pdf", "image/png", "%PDF-1.7", ""},
+		{"export.png", "", "%PDF-1.7", ""},
+		{"report.PDF", "application/octet-stream", "%PDF-1.7", "application/pdf"},
+		{"report.yaml", "text/x-yaml", "name: result", "application/yaml"},
+		{"log.csv", "text/plain; charset=utf-8", "time,event\n", "text/csv"},
+		{"report.log", "text/x-log", "2026-12-21 notice", "text/plain"},
+		{"report.zip", "application/x-zip-compressed", "PK\x03\x04", "application/zip"},
+	} {
+		t.Run(tc.filename+" "+tc.declared, func(t *testing.T) {
+			mime, err := DetectAllowedMagicMIME([]byte(tc.contents), tc.declared, tc.filename)
+			if tc.want == "" {
+				if !errors.Is(err, ErrDisallowedAttachmentMIME) {
+					t.Fatalf("accepted as %q: %v", mime, err)
+				}
+			} else if err != nil || mime != tc.want {
+				t.Fatalf("got %q: %v, want %q", mime, err, tc.want)
+			}
+		})
 	}
 }

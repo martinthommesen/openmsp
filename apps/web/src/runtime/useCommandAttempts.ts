@@ -1,3 +1,4 @@
+import { commandPayload } from "./json_compare"
 import { newUuidV7 } from "@openmsp/rpc-contracts"
 import { useLayoutEffect, useReducer, useRef } from "react"
 
@@ -34,9 +35,7 @@ export function useCommandAttempts(owner: string) {
   ): Promise<Result | undefined> {
     const previous = attempts.current.get(slot)
     if (previous?.controller) return
-    const payload = JSON.stringify(request, (_, value) =>
-      typeof value === "bigint" ? value.toString() : value,
-    )
+    const payload = commandPayload(request)
     const controller = new AbortController()
     const attempt: Attempt = {
       payload,
@@ -63,5 +62,13 @@ export function useCommandAttempts(owner: string) {
     }
   }
 
-  return { pending, run }
+  function cancel(slot: string) {
+    const attempt = attempts.current.get(slot)
+    if (!attempt?.controller) return
+    attempt.controller.abort()
+    attempt.controller = undefined
+    update()
+  }
+
+  return { pending, run, cancel }
 }

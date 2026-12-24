@@ -132,6 +132,7 @@ docker_build(
         'pnpm-workspace.yaml',
         'tsconfig.base.json',
         'deploy/docker/nginx-web.conf',
+        'schemas/attachments/formats.json',
         'packages',
         'workers/worker-ts/package.json',
         'workers/edge-worker/package.json',

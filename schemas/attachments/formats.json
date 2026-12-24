@@ -1,0 +1,13 @@
+[
+  { "extensions": [".pdf"], "type": "application/pdf" },
+  { "extensions": [".png"], "type": "image/png" },
+  { "extensions": [".jpg", ".jpeg"], "type": "image/jpeg", "aliases": ["image/pjpeg"] },
+  { "extensions": [".webp"], "type": "image/webp" },
+  { "extensions": [".zip"], "type": "application/zip", "aliases": ["application/x-zip-compressed"] },
+  { "extensions": [".gz", ".tgz"], "type": "application/gzip", "aliases": ["application/x-gzip", "application/x-compressed-tar"] },
+  { "extensions": [".json"], "type": "application/json", "aliases": ["text/json", "text/plain"] },
+  { "extensions": [".yaml", ".yml"], "type": "application/yaml", "aliases": ["application/x-yaml", "text/yaml", "text/x-yaml", "text/plain"] },
+  { "extensions": [".csv"], "type": "text/csv", "aliases": ["application/csv", "text/plain", "application/vnd.ms-excel"] },
+  { "extensions": [".txt"], "type": "text/plain" },
+  { "extensions": [".log"], "type": "text/plain", "aliases": ["text/x-log"] }
+]

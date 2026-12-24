@@ -1005,11 +1005,10 @@ export function OperatorConsole(props?: {
               </form>
 
               <WorkItemAttachmentsPanel
-                key={`${persona.actorId}|${activeWorkItem.tenantId}|${activeWorkItem.id}`}
+                displayKey={activeWorkItem.displayKey}
                 tenantId={activeWorkItem.tenantId}
                 workItemId={activeWorkItem.id}
                 persona={persona}
-                onStatusMessage={(msg) => setLiveStatus(msg)}
               />
             </section>
 

@@ -678,10 +678,6 @@ export function ClientPortal() {
     return true
   })
 
-  const activeFileWorkItem =
-    clientVisibleItems.find((w) => w.id === selectedWorkItemForFiles) ??
-    clientVisibleItems[0]
-
   const pendingClientApprovals =
     persona.role === "client_requester"
       ? []
@@ -892,7 +888,7 @@ export function ClientPortal() {
                 ) : null}
 
                 {clientVisibleItems.map((wi) => {
-                  const isSelected = activeFileWorkItem?.id === wi.id
+                  const isSelected = selectedWorkItemForFiles === wi.id
                   return (
                     <div
                       key={wi.id}
@@ -919,26 +915,28 @@ export function ClientPortal() {
                         </StatusBadge>
                         <Button
                           compact
-                          aria-pressed={isSelected}
+                          aria-expanded={isSelected}
                           aria-label={`Files for ${wi.displayKey}`}
-                          onClick={() => setSelectedWorkItemForFiles(wi.id)}
+                          onClick={() =>
+                            setSelectedWorkItemForFiles(
+                              isSelected ? null : wi.id,
+                            )
+                          }
                         >
                           Files
                         </Button>
                       </div>
+                      {isSelected && (
+                        <WorkItemAttachmentsPanel
+                          tenantId={wi.tenantId}
+                          workItemId={wi.id}
+                          displayKey={wi.displayKey}
+                          persona={persona}
+                        />
+                      )}
                     </div>
                   )
                 })}
-
-                {activeFileWorkItem ? (
-                  <WorkItemAttachmentsPanel
-                    key={`${persona.actorId}|${activeFileWorkItem.tenantId}|${activeFileWorkItem.id}`}
-                    tenantId={activeFileWorkItem.tenantId}
-                    workItemId={activeFileWorkItem.id}
-                    persona={persona}
-                    onStatusMessage={(msg) => setStatusMsg(msg)}
-                  />
-                ) : null}
 
                 {usageStatementsQuery.isError &&
                 persona.role !== "client_requester" ? (

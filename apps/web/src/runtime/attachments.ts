@@ -1,226 +1,225 @@
-import { computeBytesSha256Hex } from "./digest"
+import formats from "../../../../schemas/attachments/formats.json"
 import {
   type Attachment,
+  AttachmentUploadStatus,
   type OpenMspClients,
-  VisibilityTier,
+  type VisibilityTier,
 } from "@openmsp/rpc-contracts"
+import { computeBytesSha256Hex } from "./digest"
 
-export const MAX_BROWSER_ATTACHMENT_BYTES = 25 * 1024 * 1024 // 25 MiB
+export const MAX_BROWSER_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
-export const ALLOWED_ATTACHMENT_CONTENT_TYPES: ReadonlyArray<string> = [
-  "application/pdf",
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "text/plain",
-  "application/json",
-  "application/yaml",
-  "text/yaml",
-  "text/csv",
-  "application/zip",
-  "application/gzip",
-  "application/x-gzip",
-]
+// Browser MIME guesses vary by OS, particularly for logs and archives.
+// Send a stable type with the signed request. Storage checks the bytes.
+const fileTypes = new Map(
+  formats.flatMap((format) =>
+    format.extensions.map((ext) => [ext, format] as const),
+  ),
+)
 
-export const ALLOWED_ATTACHMENT_EXTENSIONS: ReadonlyArray<string> = [
-  ".pdf",
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".zip",
-  ".gz",
-  ".tgz",
-  ".json",
-  ".yaml",
-  ".yml",
-  ".csv",
-  ".txt",
-  ".log",
-]
-
-const EXTENSION_DEFAULT_CONTENT_TYPE: Readonly<Record<string, string>> = {
-  ".pdf": "application/pdf",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".zip": "application/zip",
-  ".gz": "application/gzip",
-  ".tgz": "application/gzip",
-  ".json": "application/json",
-  ".yaml": "application/yaml",
-  ".yml": "application/yaml",
-  ".csv": "text/csv",
-  ".txt": "text/plain",
-  ".log": "text/plain",
-}
-
-const DISALLOWED_EXECUTABLE_MIME_TYPES = new Set<string>([
-  "image/svg+xml",
-  "text/html",
-  "application/xhtml+xml",
-  "text/xml",
-  "application/xml",
-  "text/javascript",
-  "application/javascript",
-  "application/x-javascript",
-])
-
-export const extractAttachmentExtension = (filename: string): string => {
-  const trimmed = filename.trim().toLowerCase()
-  const dot = trimmed.lastIndexOf(".")
-  if (dot <= 0 || dot === trimmed.length - 1) {
-    return ""
-  }
-  return trimmed.slice(dot)
-}
-
-/**
- * Validates file size, extension allowlist, and MIME safety BEFORE calling `file.arrayBuffer()`
- * so oversized or executable files fail fast without allocating huge browser heap buffers.
- */
-export const validateAttachmentFileBeforeRead = (
-  file: {
-    readonly name: string
-    readonly size: number
-    readonly type: string
-  },
-  maxBytes = MAX_BROWSER_ATTACHMENT_BYTES,
-): { readonly normalizedContentType: string } => {
-  if (file.size <= 0) {
-    throw new Error("Attachment file cannot be empty.")
-  }
-  if (file.size > maxBytes) {
-    throw new Error("Attachment exceeds the 25 MiB maximum file size.")
-  }
-  const ext = extractAttachmentExtension(file.name)
-  if (!ext || !ALLOWED_ATTACHMENT_EXTENSIONS.includes(ext)) {
-    throw new Error(
-      `Unsupported attachment extension (${ext || "none"}). Allowed: ${ALLOWED_ATTACHMENT_EXTENSIONS.join(", ")}.`,
-    )
-  }
-  const rawType = file.type.trim().toLowerCase().split(";")[0]!.trim()
-  if (DISALLOWED_EXECUTABLE_MIME_TYPES.has(rawType)) {
-    throw new Error(
-      `Disallowed executable markup MIME type (${rawType}); use PNG, WebP, PDF, archives, or plain text logs.`,
-    )
-  }
-  const normalizedContentType =
-    rawType && rawType !== "application/octet-stream"
-      ? rawType
-      : (EXTENSION_DEFAULT_CONTENT_TYPE[ext] ?? "application/octet-stream")
-  return { normalizedContentType }
-}
-
-export const isSafeAttachmentDownloadUrl = (rawUrl: string): boolean => {
-  const trimmed = rawUrl.trim()
-  if (trimmed === "") return false
-  if (trimmed.startsWith("openmsp-offline-s3://")) return true
-  try {
-    const u = new URL(trimmed)
-    return u.protocol === "https:" || u.protocol === "http:"
-  } catch {
-    return false
-  }
-}
+export const attachmentAccept = Array.from(fileTypes.keys()).join(",")
 
 export const formatAttachmentByteSize = (bytes: bigint | number): string => {
-  const n = typeof bytes === "bigint" ? Number(bytes) : bytes
+  const n = Number(bytes)
   if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`
-  return `${(n / (1024 * 1024)).toFixed(2)} MiB`
+  const scale = n < 1024 * 1024 ? 1024 : 1024 * 1024
+  return `${Number((n / scale).toFixed(2))} ${scale === 1024 ? "KiB" : "MiB"}`
 }
 
-export interface UploadVerifiedAttachmentParams {
+export function validateAttachmentFileBeforeRead(
+  file: Pick<File, "name" | "size" | "type">,
+  maxBytes = MAX_BROWSER_ATTACHMENT_BYTES,
+) {
+  if (!Number.isSafeInteger(file.size) || file.size <= 0) {
+    throw new Error("Choose a file that isn’t empty.")
+  }
+  const limit = Math.min(maxBytes, MAX_BROWSER_ATTACHMENT_BYTES)
+  if (file.size > limit) {
+    throw new Error(
+      `Choose a file of ${formatAttachmentByteSize(limit)} or less.`,
+    )
+  }
+  const name = file.name.trim().toLowerCase()
+  const dot = name.lastIndexOf(".")
+  const format = dot > 0 && fileTypes.get(name.slice(dot))
+  if (!format) {
+    throw new Error(
+      `Unsupported attachment extension. Choose one of ${attachmentAccept.replaceAll(",", ", ")}.`,
+    )
+  }
+  const type = file.type.split(";", 1)[0]!.trim().toLowerCase()
+  if (
+    type &&
+    type !== "application/octet-stream" &&
+    format.type !== type &&
+    !format.aliases?.includes(type)
+  ) {
+    throw new Error(
+      "The file type doesn’t match its extension. Choose a different file.",
+    )
+  }
+  return { normalizedContentType: format.type }
+}
+
+export function storageUrl(raw: string) {
+  const url = URL.canParse(raw) ? new URL(raw) : null
+  const local =
+    url?.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+    globalThis.location?.protocol !== "https:"
+  if (
+    !url ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    (!local && url.protocol !== "https:")
+  ) {
+    throw new Error(
+      "The storage link is invalid. Refresh the ticket and try again.",
+    )
+  }
+  return url.href
+}
+
+export interface TicketScope {
   readonly tenantId: string
   readonly workItemId: string
+}
+
+export function verifiedTicketFile(
+  a: Attachment | undefined,
+  scope: TicketScope,
+): a is Attachment {
+  return (
+    !!a?.id &&
+    a.tenantId === scope.tenantId &&
+    a.workItemId === scope.workItemId &&
+    a.uploadStatus === AttachmentUploadStatus.VERIFIED
+  )
+}
+
+export type UploadStage =
+  "Reading file" | "Preparing upload" | "Uploading file" | "Verifying file"
+
+interface UploadParams extends TicketScope {
+  readonly idempotencyKey: string
   readonly filename: string
   readonly contentType: string
   readonly bytes: Uint8Array
   readonly visibility: VisibilityTier
+  readonly signal: AbortSignal
+  readonly demo: boolean
   readonly runRpc: <A>(
     procedure: string,
     fn: (clients: OpenMspClients, signal: AbortSignal) => Promise<A>,
+    signal: AbortSignal,
   ) => Promise<A>
-  readonly onProgressPercent?: (pct: number) => void
+  readonly onStage?: (stage: UploadStage) => void
   readonly fetchImpl?: typeof fetch
 }
 
-/**
- * Executes OpenMSP's 2-Phase Verified S3 SigV4 Attachment Upload:
- *   1. Validates extension, size (<= 25 MiB), and MIME allowlist,
- *   2. Computes WebCrypto SHA-256 over the raw attachment bytes,
- *   3. Requests a SigV4-pinned presigned `PUT` URL from `OperationsService.CreateAttachmentUploadUrl`,
- *   4. Uploads bytes directly to S3 / SeaweedFS with pinned `Content-Type` and `X-Amz-Content-Sha256`,
- *   5. Calls `OperationsService.ConfirmAttachmentUpload` so the Control Plane streams
- *      and verifies magic-byte MIME safety + SHA-256 digest before marking `verified`.
- */
-export const uploadVerifiedWorkItemAttachment = async (
-  params: UploadVerifiedAttachmentParams,
-): Promise<Attachment> => {
-  const { normalizedContentType } = validateAttachmentFileBeforeRead({
-    name: params.filename,
-    size: params.bytes.byteLength,
-    type: params.contentType,
-  })
-
-  params.onProgressPercent?.(10)
-  const sha256Digest = await computeBytesSha256Hex(params.bytes)
-  params.onProgressPercent?.(25)
-
-  const initRes = await params.runRpc(
+export async function uploadVerifiedWorkItemAttachment(
+  params: UploadParams,
+): Promise<Attachment> {
+  const {
+    tenantId,
+    workItemId,
+    visibility,
+    filename,
+    bytes,
+    idempotencyKey,
+    signal,
+    runRpc,
+  } = params
+  signal.throwIfAborted()
+  const { normalizedContentType: contentType } =
+    validateAttachmentFileBeforeRead({
+      name: filename,
+      size: bytes.byteLength,
+      type: params.contentType,
+    })
+  const sha256Digest = await computeBytesSha256Hex(bytes)
+  signal.throwIfAborted()
+  const byteSize = BigInt(bytes.byteLength)
+  params.onStage?.("Preparing upload")
+  const grant = await runRpc(
     "OperationsService.CreateAttachmentUploadUrl",
-    (c, signal) =>
+    (c, rpcSignal) =>
       c.operations.createAttachmentUploadUrl(
         {
-          tenantId: params.tenantId,
-          workItemId: params.workItemId,
-          visibility: params.visibility,
-          filename: params.filename,
-          contentType: normalizedContentType,
-          byteSize: BigInt(params.bytes.byteLength),
+          tenantId,
+          workItemId,
+          idempotencyKey,
+          filename,
+          visibility,
+          contentType,
           sha256Digest,
+          byteSize,
         },
-        { signal },
+        { signal: rpcSignal },
       ),
+    signal,
   )
-
-  params.onProgressPercent?.(45)
-
-  // Offline embedded fallback uses `openmsp-offline-s3://` synthetic URIs
-  if (!initRes.presignedPutUrl.startsWith("openmsp-offline-s3://")) {
-    const fetchFn = params.fetchImpl ?? globalThis.fetch
-    const putRes = await fetchFn(initRes.presignedPutUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": normalizedContentType,
-        "X-Amz-Content-Sha256": sha256Digest,
-      },
-      body: params.bytes as BodyInit,
-    })
-    if (!putRes.ok) {
-      throw new Error(`Direct S3 PUT failed with HTTP ${putRes.status}`)
+  signal.throwIfAborted()
+  const { attachmentId, presignedPutUrl } = grant
+  if (!attachmentId)
+    throw new Error("The server did not reserve the file. Try again.")
+  let file = grant.alreadyVerified
+  if (!file) {
+    if (params.demo) {
+      if (!presignedPutUrl.startsWith("openmsp-offline-s3://"))
+        throw new Error("Invalid demo upload.")
+    } else {
+      const url = storageUrl(presignedPutUrl)
+      if (
+        !new URL(url).pathname.endsWith(
+          `/tenants/${encodeURIComponent(tenantId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        )
+      ) {
+        throw new Error(
+          "The upload link belongs to another file. Refresh the ticket.",
+        )
+      }
+      params.onStage?.("Uploading file")
+      const result = await (params.fetchImpl ?? globalThis.fetch)(url, {
+        method: "PUT",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        redirect: "error",
+        headers: {
+          "Content-Type": contentType,
+          "X-Amz-Content-Sha256": sha256Digest,
+        },
+        body: bytes as BodyInit,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+      })
+      if (!result.ok)
+        throw new Error("Storage could not accept this file. Retry the upload.")
     }
+    signal.throwIfAborted()
+    params.onStage?.("Verifying file")
+    const confirmed = await runRpc(
+      "OperationsService.ConfirmAttachmentUpload",
+      (c, rpcSignal) =>
+        c.operations.confirmAttachmentUpload(
+          { tenantId, attachmentId },
+          { signal: rpcSignal },
+        ),
+      signal,
+    )
+    signal.throwIfAborted()
+    file = confirmed.attachment
   }
-
-  params.onProgressPercent?.(80)
-
-  const confirmed = await params.runRpc(
-    "OperationsService.ConfirmAttachmentUpload",
-    (c, signal) =>
-      c.operations.confirmAttachmentUpload(
-        {
-          tenantId: params.tenantId,
-          attachmentId: initRes.attachmentId,
-        },
-        { signal },
-      ),
-  )
-  params.onProgressPercent?.(100)
-
-  if (!confirmed.attachment) {
-    throw new Error("Attachment verification did not return a verified record.")
+  if (
+    !verifiedTicketFile(file, params) ||
+    file.id !== attachmentId ||
+    file.sha256Digest !== sha256Digest ||
+    file.byteSize !== byteSize ||
+    file.visibility !== visibility
+  ) {
+    throw new Error(
+      "Could not verify this upload. Refresh the ticket’s files before retrying.",
+    )
   }
-  return confirmed.attachment
+  return file
 }

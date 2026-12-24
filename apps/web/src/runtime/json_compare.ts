@@ -12,3 +12,12 @@ export const canonicalizeJsonForCompare = (value: unknown): string => {
   }
   return JSON.stringify(value)
 }
+
+// Protobuf JSON represents 64-bit fields as decimal strings. Compare a
+// draft by value even when a map has been rebuilt in a different order.
+export function commandPayload(value: object) {
+  const json = JSON.stringify(value, (_, entry) =>
+    typeof entry === "bigint" ? entry.toString() : entry,
+  )
+  return canonicalizeJsonForCompare(JSON.parse(json))
+}
