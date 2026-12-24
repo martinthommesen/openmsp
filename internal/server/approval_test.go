@@ -40,7 +40,7 @@ func TestPostgresAgentActionReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenant.DefaultAutonomyTier = v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED
-	if err := st.PGStore.UpsertTenant(ctx, sess, tenant); err != nil {
+	if err := st.PGStore.UpdateTenant(ctx, sess, tenant, tenant.Version); err != nil {
 		t.Fatal(err)
 	}
 	ex, err := st.PGStore.CreateOrGetAgentExecution(ctx, sess, &v1.AgentExecution{

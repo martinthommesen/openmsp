@@ -58,6 +58,9 @@ func (s *State) registerSubject(ctx context.Context, sess postgres.SessionContex
 }
 
 func (s *State) registerSubjectLocked(tenant string, r subject.Registration, expected int64) (*v1.ResolvedSubject, error) {
+	if err := s.checkDirectoryLocked(tenant); err != nil {
+		return nil, err
+	}
 	if s.subjects[tenant] == nil {
 		s.subjects[tenant] = make(map[string]*subjectVaultEntry)
 	}

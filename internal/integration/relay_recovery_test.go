@@ -64,7 +64,7 @@ func TestLiveRelayRecoveryPreservesCommitOrder(t *testing.T) {
 	defer st.Close()
 	provider, tid := id.NewV7(), id.NewV7()
 	sess := postgres.SessionContext{ScopeMode: "platform_admin", ActorPseudonymID: id.NewV7(), ProviderID: provider, WriteTenantID: tid, AuthorizedTenantIDs: []string{tid}}
-	must(st.UpsertProviderAndRootTenant(ctx, sess, &v1.Provider{Id: provider, RootInfraTenantId: tid, Slug: "ordering", DisplayName: "Operations"}, &v1.Tenant{Id: tid, ProviderId: provider, Slug: "root", DisplayName: "Root", IsProviderRootInfra: true, Status: v1.TenantStatus_TENANT_STATUS_ACTIVE}))
+	must(st.BootstrapProvider(ctx, sess, &v1.Provider{Id: provider, RootInfraTenantId: tid, Slug: "ordering", DisplayName: "Operations"}, &v1.Tenant{Id: tid, ProviderId: provider, Slug: "root", DisplayName: "Root", IsProviderRootInfra: true, Status: v1.TenantStatus_TENANT_STATUS_ACTIVE}, nil))
 	bus, err := streaming.ConnectNATSStreamBus(ctx, "nats://"+js.HostPort, "", "")
 	must(err)
 	defer bus.Close()

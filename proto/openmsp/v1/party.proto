@@ -404,7 +404,7 @@ message InitiateTenantOffboardingRequest {
 
 message InitiateTenantOffboardingResponse {
   TenantStatus status = 1;
-  string temporal_offboarding_workflow_id = 2;
+  reserved 2;
   AuditSeal audit_seal = 3;
 }
 

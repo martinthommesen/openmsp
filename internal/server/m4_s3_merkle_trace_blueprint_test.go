@@ -684,6 +684,7 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 		t.Fatalf("expected 1 S3 attachment before ShredTenant, got %d", len(objsBefore))
 	}
 	if _, err := partyAstrid.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
+		IdempotencyKey:         "retire-tenant",
 		TenantId:               shredTID,
 		ExpectedVersion:        shredTenantRes.Msg.Tenant.Version,
 		ShredOpenbaoTransitKek: true,

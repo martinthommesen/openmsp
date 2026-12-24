@@ -125,7 +125,7 @@ func checkTenantSettings(t *testing.T, cp *ControlPlaneServer, token string) {
 	if active.ZitadelOrgId != "" || read(active.Id).ZitadelOrgId != "" {
 		t.Fatal("identity binding not cleared")
 	}
-	off, err := cp.InitiateTenantOffboarding(ctx, v101AuthReq(&v1.InitiateTenantOffboardingRequest{IdempotencyKey: id.NewV7(), TenantId: active.Id}, token))
+	off, err := cp.InitiateTenantOffboarding(ctx, v101AuthReq(&v1.InitiateTenantOffboardingRequest{IdempotencyKey: id.NewV7(), TenantId: active.Id, ExpectedVersion: active.Version}, token))
 	if err != nil || off.Msg.Status != v1.TenantStatus_TENANT_STATUS_OFFBOARDING {
 		t.Fatalf("offboarding: %v, %v", off, err)
 	}

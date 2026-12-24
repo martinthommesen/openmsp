@@ -32,6 +32,9 @@ type subjectKey struct {
 // enrollment waits for the winning insert, then uses the committed row.
 // A failed first enrollment rolls back the reservation with the profile.
 func lockSubject(ctx context.Context, tx pgx.Tx, tenant string, r subject.Registration) (subjectKey, bool, error) {
+	if err := lockDirectoryWriter(ctx, tx, tenant); err != nil {
+		return subjectKey{}, false, err
+	}
 	candidate := r.CandidateID()
 	args := []any{tenant, candidate, nullableString(r.ExternalID), nullableString(r.EmailHMAC)}
 	tag, err := tx.Exec(ctx, `INSERT INTO public.subject_encryption_keys

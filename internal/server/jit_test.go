@@ -45,7 +45,7 @@ func TestPostgresJITGrantBoundToApprovedRequest(t *testing.T) {
 	}
 	org.AutonomyGovernance.RequireJitForMsp = true
 	org.AutonomyGovernance.JitApprovalMode = v1.JitApprovalMode_JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL
-	if err := st.PGStore.UpsertTenant(ctx, sess, org); err != nil {
+	if err := st.PGStore.UpdateTenant(ctx, sess, org, org.Version); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Authz.UpsertRelationships(ctx, []authz.Relationship{
@@ -258,7 +258,7 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 			t.Fatal(err)
 		}
 		org.AutonomyGovernance.MaxJitDurationSecs = 60
-		if err := st.PGStore.UpsertTenant(ctx, sess, org); err != nil {
+		if err := st.PGStore.UpdateTenant(ctx, sess, org, org.Version); err != nil {
 			t.Fatal(err)
 		}
 	}

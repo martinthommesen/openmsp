@@ -465,7 +465,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	defer pgStore.Close()
 
-	res, err := seedProfileBaseline(ctx, opts, pgStore, kmsProvider, spiceEngine)
+	res, err := seedProfileBaseline(ctx, opts, pgStore, spiceEngine)
 	if err != nil {
 		return Result{}, fmt.Errorf("stage 6 (profile seeding): %w", err)
 	}
@@ -617,7 +617,7 @@ func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admi
 	return spice.UpsertRelationships(ctx, rels)
 }
 
-func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, kmsProv kms.Provider, spice authz.Engine) (Result, error) {
+func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, spice authz.Engine) (Result, error) {
 	isProd := opts.Profile == "production-ha"
 
 	var provID, provSlug, provName, rootTenantID, adminID string
@@ -645,10 +645,6 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			rootTenantID = id.CanonicalOrV5("tenant", rootTenantID)
 		}
 		adminID = id.CanonicalOrV5("actor", firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID))
-	}
-
-	if err := kmsProv.EnsureTenantKEK(ctx, rootTenantID); err != nil {
-		return Result{}, err
 	}
 
 	adminSess := postgres.SessionContext{
@@ -844,6 +840,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		},
 	}
 	for _, dt := range demoTenants {
+		dt.Status = v1.TenantStatus_TENANT_STATUS_ACTIVE
 		sess := adminSess
 		sess.WriteTenantID = dt.Id
 		if err := store.EnsureTenantIfMissing(ctx, sess, dt); err != nil {

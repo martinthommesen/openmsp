@@ -363,9 +363,8 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("D05 GetTenant(Oslo): %v", err)
 	}
 	osloBeforeBoot.DisplayName = "Oslo Logistics AS (Operator Edited)"
-	osloBeforeBoot.Version++
-	if err := pgStore.UpsertTenant(ctx, d05Sess, osloBeforeBoot); err != nil {
-		t.Fatalf("D05 UpsertTenant(Oslo): %v", err)
+	if err := pgStore.UpdateTenant(ctx, d05Sess, osloBeforeBoot, osloBeforeBoot.Version); err != nil {
+		t.Fatalf("D05 UpdateTenant(Oslo): %v", err)
 	}
 	starterBP, err := pgStore.GetBlueprint(ctx, d05Sess, id.DemoBlueprintK8sNamespaceID)
 	if err != nil || starterBP == nil {
@@ -1284,7 +1283,13 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("SealTenantEnvelope(Bergen): %v", err)
 	}
 
+	reviewedTenant, err := leadPartyA.GetTenant(ctx, connect.NewRequest(&v1.GetTenantRequest{TenantId: id.DemoTenantBergenEnergyID}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	offRes, err := leadPartyA.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
+		ExpectedVersion:        reviewedTenant.Msg.Tenant.Version,
+		IdempotencyKey:         "retire-bergen",
 		TenantId:               id.DemoTenantBergenEnergyID,
 		ShredOpenbaoTransitKek: true,
 	}))

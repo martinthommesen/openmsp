@@ -662,7 +662,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 				SpicedbRelation:  rel,
 			})
 			if uErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, uErr)
+				return nil, uErr
 			}
 			if s.State.Authz != nil {
 				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
@@ -680,6 +680,9 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
+		if err := s.State.checkDirectoryLocked(tenantID); err != nil {
+			return nil, err
+		}
 		pr := &v1.PartyRole{
 			Id:               s.State.nextID("pr"),
 			TenantId:         tenantID,

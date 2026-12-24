@@ -81,6 +81,9 @@ func (s *ControlPlaneServer) updateSCIMUser(ctx context.Context, w http.Response
 // Validate immutable IDs and the directory snapshot before changing either
 // the profile or the team. A retry of POST cannot overwrite an existing entry.
 func (s *State) stageIdentityLocked(rec *scim.Identity) (int, error) {
+	if err := s.checkDirectoryLocked(rec.TenantID); err != nil {
+		return -1, err
+	}
 	index := -1
 	for i, existing := range s.scimExternalIds[rec.TenantID] {
 		if existing.ResourceKind != rec.ResourceKind {

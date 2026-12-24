@@ -34,6 +34,10 @@ func (s *Store) InsertScimToken(ctx context.Context, sess SessionContext, tok *v
 	}
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, tok.TenantId); err != nil {
+			return err
+		}
+
 		return tx.QueryRow(ctx, `
 			INSERT INTO public.scim_tokens (
 				id, tenant_id, description, token_prefix, token_sha256,
@@ -182,6 +186,10 @@ func (s *Store) UpsertScimGroupRoleMapping(ctx context.Context, sess SessionCont
 	}
 	var createdAt, updatedAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, m.TenantId); err != nil {
+			return err
+		}
+
 		return tx.QueryRow(ctx, `
 			INSERT INTO public.scim_group_role_mappings (id, tenant_id, scim_group_key, spicedb_relation)
 			VALUES ($1::UUID, $2::UUID, $3, $4)
@@ -283,6 +291,10 @@ func (s *Store) SaveSCIMGroup(ctx context.Context, sess SessionContext, rec scim
 		return rec, err
 	}
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, rec.TenantID); err != nil {
+			return err
+		}
+
 		base, fallback := rec.TeamSlugs()
 		_, err := tx.Exec(ctx, `INSERT INTO public.teams(id,tenant_id,slug,display_name)
             VALUES ($1,$2,

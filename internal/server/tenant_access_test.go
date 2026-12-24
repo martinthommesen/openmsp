@@ -41,7 +41,7 @@ func TestPostgresEmbeddedTenantAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	org.AutonomyGovernance.RequireJitForMsp = true
-	if err := st.PGStore.UpsertTenant(ctx, sess, org); err != nil {
+	if err := st.PGStore.UpdateTenant(ctx, sess, org, org.Version); err != nil {
 		t.Fatal(err)
 	}
 	check(lead, PermReadOperational, false)

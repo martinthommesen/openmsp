@@ -1616,7 +1616,12 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Finally: Crypto-shred Bergen Energy (`InitiateTenantOffboarding`) and prove BOTH `/codec/decode`
 	// returns `410 Gone` AND OpenBao KV v2 `secret/tenants/<bergen>/*` is recursively destroyed (`H-02`)!
+	reviewedTenant, err := partyClient.GetTenant(ctx, connect.NewRequest(&v1.GetTenantRequest{TenantId: id.DemoTenantBergenEnergyID}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := partyClient.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
+		ExpectedVersion:        reviewedTenant.Msg.Tenant.Version,
 		IdempotencyKey:         "m3-shred-bergen",
 		TenantId:               id.DemoTenantBergenEnergyID,
 		ShredOpenbaoTransitKek: true,

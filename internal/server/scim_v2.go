@@ -237,7 +237,7 @@ func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.R
 			}
 			saved, iErr := s.State.PGStore.InsertScimToken(ctx, sess, tok, shaHex)
 			if iErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, iErr)
+				return nil, iErr
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.token_created", "openmsp://scim_token/"+saved.Id, map[string]any{"description": desc, "prefix": prefix})
 			if aErr != nil {
@@ -252,6 +252,9 @@ func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.R
 
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
+		if err := s.State.checkDirectoryLocked(tenantID); err != nil {
+			return nil, err
+		}
 		s.State.scimTokens[tenantID] = append(s.State.scimTokens[tenantID], &memScimTokenRecord{
 			Meta:        proto.Clone(tok).(*v1.ScimToken),
 			TokenSHA256: shaHex,
@@ -381,7 +384,7 @@ func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req
 			}
 			saved, uErr := s.State.PGStore.UpsertScimGroupRoleMapping(ctx, sess, m)
 			if uErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, uErr)
+				return nil, uErr
 			}
 			if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID); rErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, rErr)
@@ -394,6 +397,10 @@ func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req
 		}
 
 		s.State.mu.Lock()
+		if err := s.State.checkDirectoryLocked(tenantID); err != nil {
+			s.State.mu.Unlock()
+			return nil, err
+		}
 		var savedMapping *v1.ScimGroupRoleMapping
 		for idx, existing := range s.State.scimGroupMappings[tenantID] {
 			if existing.ScimGroupKey == grpKey && existing.SpicedbRelation == rel {

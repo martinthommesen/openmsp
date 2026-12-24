@@ -327,35 +327,6 @@ func (s *Store) UpdateProvider(ctx context.Context, sess SessionContext, provide
 	return &prov, nil
 }
 
-func (s *Store) UpsertProviderAndRootTenant(ctx context.Context, sess SessionContext, prov *v1.Provider, rootTenant *v1.Tenant) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.providers (
-				id, slug, display_name, zitadel_instance_id, root_infra_tenant_id,
-				oidc_web_client_id, zitadel_project_id
-			)
-			VALUES ($1::UUID, $2, $3, $4, $5::UUID, $6, $7)
-			ON CONFLICT (id) DO UPDATE
-			   SET display_name = EXCLUDED.display_name,
-			       zitadel_instance_id = COALESCE(EXCLUDED.zitadel_instance_id, public.providers.zitadel_instance_id),
-			       oidc_web_client_id = COALESCE(EXCLUDED.oidc_web_client_id, public.providers.oidc_web_client_id),
-			       zitadel_project_id = COALESCE(EXCLUDED.zitadel_project_id, public.providers.zitadel_project_id),
-			       updated_at = now()
-		`,
-			prov.Id, prov.Slug, prov.DisplayName, nullableString(prov.ZitadelInstanceId), nullableUUID(prov.RootInfraTenantId),
-			nullableString(prov.OidcWebClientId), nullableString(prov.ZitadelProjectId),
-		); err != nil {
-			return fmt.Errorf("upsert provider: %w", err)
-		}
-		if rootTenant != nil {
-			if err := insertTenantTx(ctx, tx, rootTenant, refreshExistingTenant); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 // BootstrapProvider applies the initial provider relationships while the root
 // policy is locked. The callback must be idempotent in case the commit fails.
 // A failed first write leaves the initial administrator eligible for retry.
@@ -391,7 +362,7 @@ func (s *Store) BootstrapProvider(ctx context.Context, sess SessionContext, prov
 			}
 		}
 		if rootTenant != nil {
-			if err := insertTenantTx(ctx, tx, rootTenant, ignoreExistingTenant); err != nil {
+			if err := s.insertTenantTx(ctx, tx, rootTenant, ignoreExistingTenant); err != nil {
 				return err
 			}
 			if reconcile != nil {
@@ -566,6 +537,10 @@ func (s *Store) UpsertPartyRole(ctx context.Context, sess SessionContext, pr *v1
 	}
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, pr.TenantId); err != nil {
+			return err
+		}
+
 		// Ensure pseudonymous subject anchor exists so `party_roles` FK succeeds cleanly!
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.subject_encryption_keys (tenant_id, subject_pseudonym_id, key_state)

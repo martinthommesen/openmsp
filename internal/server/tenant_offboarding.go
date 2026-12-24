@@ -4,110 +4,104 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/attachment"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/tenancy"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"time"
 )
 
 func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req *connect.Request[v1.InitiateTenantOffboardingRequest]) (*connect.Response[v1.InitiateTenantOffboardingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	m := req.Msg
+	scope, err := s.State.tenantScope(ctx, req.Header(), m.TenantId, PermManageTenantAdmin, true)
 	if err != nil {
 		return nil, err
 	}
-	if caller.Role != "msp_lead" {
+	if scope.caller.Role != "msp_lead" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("msp_lead role required for tenant offboarding"))
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
+	if strings.TrimSpace(m.IdempotencyKey) == "" || m.ExpectedVersion < 1 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("idempotency key and reviewed tenant version are required"))
 	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceInitiateTenantOffboardingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.InitiateTenantOffboardingResponse, error) {
-		if s.State.PGStore != nil {
-			t, exists, err := s.State.LookupTenantInternal(ctx, tenantID)
+	tenant, caller, sess := scope.tenant, scope.caller, scope.session
+	return runIdempotent(ctx, s.State, caller, tenant, openmspv1connect.PartyServiceInitiateTenantOffboardingProcedure, m.IdempotencyKey, m, func(ctx context.Context) (*v1.InitiateTenantOffboardingResponse, error) {
+		const action = "tenant.offboarding_initiated"
+		target := "openmsp://tenant/" + tenant
+		fields := map[string]any{"shred_kek": m.ShredOpenbaoTransitKek, "expected_version": m.ExpectedVersion}
+		if db := s.State.PGStore; db != nil {
+			if err := db.BeginTenantOffboarding(ctx, sess, tenant, m.ExpectedVersion, m.ShredOpenbaoTransitKek); err != nil {
+				return nil, err
+			}
+			seal, err := s.State.AppendAuditContext(ctx, sess, tenant, caller, action, target, fields)
 			if err != nil {
 				return nil, err
 			}
-			if !exists || t == nil {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
-			}
-			if t.IsProviderRootInfra {
-				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("provider root_infra tenant cannot be offboarded or shredded"))
-			}
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, t.Id, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if !slices.Contains(sess.AuthorizedTenantIDs, t.Id) {
-				return nil, tenantAccessDenied(t.Id)
-			}
-			wfID := "wf-offboard-" + t.Id
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
-			if err := s.State.PGStore.BeginTenantOffboarding(ctx, sess, t.Id); err != nil {
-				return nil, err
-			}
-			if req.Msg.ShredOpenbaoTransitKek {
-				teams, err := s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
+			status := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
+			if m.ShredOpenbaoTransitKek {
+				teams, err := db.ListTeamsByTenant(ctx, sess, tenant)
 				if err != nil {
 					return nil, err
 				}
-				if err := s.State.retireTenantAccess(ctx, t.Id, teams); err != nil {
+				if err := s.State.retireTenantAccess(ctx, tenant, teams); err != nil {
 					return nil, err
 				}
-				if err := s.State.submitDelivery(ctx, t.Id, commandDelivery{Action: "shred_tenant"}); err != nil {
+				if err := s.State.submitDelivery(ctx, tenant, commandDelivery{Action: "shred_tenant"}); err != nil {
 					return nil, err
 				}
-				finalStatus = v1.TenantStatus_TENANT_STATUS_SHREDDED
+				status = v1.TenantStatus_TENANT_STATUS_SHREDDED
 			}
-			return &v1.InitiateTenantOffboardingResponse{
-				Status:                        finalStatus,
-				TemporalOffboardingWorkflowId: wfID,
-				AuditSeal:                     seal,
-			}, nil
+			return &v1.InitiateTenantOffboardingResponse{Status: status, AuditSeal: seal}, nil
 		}
 
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
-		t, ok := s.State.tenants[tenantID]
-		if !ok {
+		t := s.State.tenants[tenant]
+		if t == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 		}
 		if t.IsProviderRootInfra {
-			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("provider root_infra tenant cannot be offboarded or shredded"))
+			return nil, tenancy.ErrProtectedTenant
 		}
-		wfID := "wf-offboard-" + t.Id
-		seal := s.State.appendAuditLocked(t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
-
+		if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
+			return nil, tenancy.ErrDirectoryClosed
+		}
+		if t.Version != m.ExpectedVersion {
+			return nil, postgres.ErrVersionConflict
+		}
+		if m.ShredOpenbaoTransitKek {
+			now := time.Now().UTC()
+			for _, entry := range s.State.subjects[tenant] {
+				if !entry.Resolved.GetIsShredded() && entry.NIS2HoldAt != nil && now.Before(*entry.NIS2HoldAt) {
+					return nil, tenancy.ErrForensicHold
+				}
+			}
+		}
+		seal := s.State.appendAuditLocked(tenant, caller, action, target, fields)
 		if t.Status != v1.TenantStatus_TENANT_STATUS_OFFBOARDING {
 			t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 			t.Version++
 			t.UpdatedAt = timestamppb.Now()
 		}
-		if req.Msg.ShredOpenbaoTransitKek {
-			if err := s.State.shredTenantLocked(ctx, t.Id); err != nil {
+		if m.ShredOpenbaoTransitKek {
+			if err := s.State.shredTenantLocked(ctx, tenant); err != nil {
 				return nil, err
 			}
 			t.Status = v1.TenantStatus_TENANT_STATUS_SHREDDED
 			t.Version++
 			t.UpdatedAt = timestamppb.Now()
-			s.State.emitDeltaLocked(t.Id, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, "*", 0, v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE, nil)
+			s.State.emitDeltaLocked(tenant, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, "*", 0, v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE, nil)
 		}
-		return &v1.InitiateTenantOffboardingResponse{
-			Status:                        t.Status,
-			TemporalOffboardingWorkflowId: wfID,
-			AuditSeal:                     seal,
-		}, nil
+		return &v1.InitiateTenantOffboardingResponse{Status: t.Status, AuditSeal: seal}, nil
 	})
+}
+
+func (s *State) checkDirectoryLocked(tenant string) error {
+	return tenancy.CheckDirectory(s.tenants[tenant].GetStatus())
 }
 
 func (s *State) retireTenantAccess(ctx context.Context, tenant string, teams []*v1.Team) error {
@@ -184,6 +178,9 @@ func (s *State) shredTenantLocked(ctx context.Context, tenant string) error {
 		clear(entry.DEK)
 	}
 	delete(s.subjects, tenant)
+	delete(s.scimExternalIds, tenant)
+	delete(s.scimTokens, tenant)
+	delete(s.scimGroupMappings, tenant)
 	for key, grant := range s.jitGrants {
 		if grant.TenantID == tenant {
 			delete(s.jitGrants, key)

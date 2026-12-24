@@ -26,6 +26,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/subject"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
+	"github.com/martinthommesen/openmsp/internal/tenancy"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -76,6 +77,8 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
+	case errors.Is(err, tenancy.ErrProtectedTenant), errors.Is(err, tenancy.ErrForensicHold), errors.Is(err, tenancy.ErrDirectoryClosed):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, subject.ErrIdentityConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, subject.ErrErased), errors.Is(err, postgres.ErrKnowledgeReference), errors.Is(err, postgres.ErrReceiptRedacted):

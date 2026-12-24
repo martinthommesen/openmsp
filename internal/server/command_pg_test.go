@@ -132,14 +132,14 @@ func TestPostgresDeliveryCompletesTenantOffboarding(t *testing.T) {
 	if err := state.ObjectStore.PutObject(ctx, bucket, key, []byte("example"), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.PGStore.BeginTenantOffboarding(ctx, sess, sess.AuthorizedTenantIDs[1]); err == nil {
+	if err := state.PGStore.BeginTenantOffboarding(ctx, sess, sess.AuthorizedTenantIDs[1], 1, true); err == nil {
 		t.Fatal("offboarded provider root")
 	}
 	if err := state.KMS.EnsureTenantKEK(ctx, tenant); err != nil {
 		t.Fatal(err)
 	}
 	_, err := runIdempotent(ctx, state, caller, tenant, "offboard", "key", &v1.Tenant{Id: tenant}, func(ctx context.Context) (*v1.Tenant, error) {
-		if err := state.PGStore.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
+		if err := state.PGStore.BeginTenantOffboarding(ctx, sess, tenant, 1, true); err != nil {
 			return nil, err
 		}
 		if err := state.submitDelivery(ctx, tenant, commandDelivery{Action: "delete_attachment", ObjectKey: key}); err != nil {
@@ -283,7 +283,7 @@ func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
 	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
+	if err := db.BeginTenantOffboarding(ctx, sess, tenant, 1, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {

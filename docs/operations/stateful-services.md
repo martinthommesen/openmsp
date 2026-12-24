@@ -142,7 +142,13 @@ Check the first failed request for each affected tenant. Related authorization r
 
 `CreateTenant` defaults to supervised execution. Omitting `autonomy_governance` on creation sets the Tier 2 service limit to 1, Tier 3 per-call limit to 3, shared hourly budget to 5 and minimum confidence thresholds to 0.85 and 0.92. A supplied governance object replaces the entire policy. Supply all intended limits, protected resources, denied tools and JIT controls. Zero budget or zero minimum confidence pauses unattended changes. See [agent policy](../architecture/02-extensibility-and-connectors.md).
 
-An MSP lead starts retirement with `InitiateTenantOffboarding`. Offboarding locks settings and prevents worker and codec access. The tenant cannot return to active service. Setting `shred_openbao_transit_kek` requests irreversible key destruction and attachment deletion. Leave it unset to remain in offboarding until a separate command requests destruction. If key retirement fails after files have been deleted, the database retains the object references for retry. Retrying cannot restore deleted objects.
+An MSP lead can retire a customer tenant. Provider root tenants cannot be retired. Record the tenant UUID and review the current `GetTenant` result. Send its version as `expected_version` and a unique `idempotency_key` to `InitiateTenantOffboarding`. Reuse that key only for retries of the identical request. On `ABORTED`, review the new tenant record first.
+
+- Leave `shred_openbao_transit_kek` unset to start offboarding without destroying keys. This step is irreversible. It closes the directory to new profiles, SCIM provisioning and grants, locks settings and blocks worker and codec access. To request destruction later, read the new version and submit a second command with a new key.
+- Set `shred_openbao_transit_kek` only when cleared to delete attachments, destroy the tenant key and remove SCIM identities, mappings and credentials. An unexpired forensic hold on any active subject blocks destruction, including during recovery. Wait for the hold to expire. Retained billing facts and audit entries remain subject to their own retention policies.
+- Record the returned `status` and `audit_seal`. The control plane uses the [command delivery queue](#command-retries-and-external-delivery) for destruction. If key retirement fails after file deletion, object references remain available for retry. Retrying cannot restore deleted files.
+
+Before upgrading, reconcile pending `shred_tenant` deliveries with retention obligations. Recovery rechecks holds before deleting any files or keys. Review SCIM data retained for previously shredded tenants separately under your deletion policy. Bootstrap provisions a key only on tenant creation. It will not replace a lost key or reseed an offboarding or shredded demo tenant. Disable demo seeding on a retained installation.
 
 ### Audit verification after offboarding
 

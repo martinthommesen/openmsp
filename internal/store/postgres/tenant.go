@@ -28,33 +28,25 @@ func tenantWriteError(err error) error {
 }
 
 const (
-	ignoreExistingTenant  = "ON CONFLICT (id) DO NOTHING"
-	refreshExistingTenant = `ON CONFLICT (id) DO UPDATE
-		   SET display_name = EXCLUDED.display_name,
-		       status = EXCLUDED.status,
-		       zitadel_org_id = COALESCE(EXCLUDED.zitadel_org_id, public.tenants.zitadel_org_id),
-		       default_autonomy_tier = EXCLUDED.default_autonomy_tier,
-		       llm_routing_policy = EXCLUDED.llm_routing_policy,
-		       autonomy_governance = EXCLUDED.autonomy_governance,
-		       white_label_config = EXCLUDED.white_label_config,
-		       version = EXCLUDED.version,
-		       updated_at = now()`
-	tenantColumns = `id::text, provider_id::text, slug, display_name, is_provider_root_infra,
+	ignoreExistingTenant = "ON CONFLICT (id) DO NOTHING"
+	tenantColumns        = `id::text, provider_id::text, slug, display_name, is_provider_root_infra,
         status, COALESCE(zitadel_org_id, ''), openbao_transit_kek_name,
         default_autonomy_tier::text, llm_routing_policy, autonomy_governance,
         white_label_config, version, created_at, updated_at`
 )
 
-func insertTenantTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant, conflictClause string) error {
-	if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
-		return errors.New("cannot initialize a shredded tenant")
+// A retry must not create a fresh key for an existing tenant. Reserve
+// the identity first and keep initialization in the insert transaction.
+func (s *Store) insertTenantTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant, conflictClause string) error {
+	if err := tenancy.CheckDirectory(t.Status); err != nil {
+		return err
 	}
 	if t.AutonomyGovernance != nil {
 		if err := tenancy.ValidateGovernance(t.AutonomyGovernance); err != nil {
 			return err
 		}
 	}
-	_, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
         INSERT INTO public.tenants (
             id, provider_id, slug, display_name, is_provider_root_infra, status,
             zitadel_org_id, openbao_transit_kek_name, default_autonomy_tier,
@@ -64,16 +56,22 @@ func insertTenantTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant, conflictClause
         `+conflictClause, t.Id, t.ProviderId, t.Slug, t.DisplayName, t.IsProviderRootInfra,
 		ToSQLTenantStatus(t.Status), nullableString(t.ZitadelOrgId), "tenant-kek-"+t.Id,
 		execution.AutonomyTierName(t.DefaultAutonomyTier), t.LlmRoutingPolicy, t.AutonomyGovernance, t.WhiteLabelConfig, max(int64(1), t.Version))
-	return tenantWriteError(err)
-}
-
-// Reserve the unique tenant identity before creating any external key.
-func (s *Store) CreateTenant(ctx context.Context, sess SessionContext, t *v1.Tenant) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if err := insertTenantTx(ctx, tx, t, ""); err != nil {
+	if err != nil {
+		return tenantWriteError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM public.tenants WHERE id=$1 AND provider_id=$2`, t.Id, t.ProviderId).Scan(&status); err != nil {
 			return err
 		}
-		return s.KMS.EnsureTenantKEK(ctx, t.Id)
+		return tenancy.CheckDirectory(FromSQLTenantStatus(status))
+	}
+	return s.KMS.EnsureTenantKEK(ctx, t.Id)
+}
+
+func (s *Store) CreateTenant(ctx context.Context, sess SessionContext, t *v1.Tenant) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return s.insertTenantTx(ctx, tx, t, "")
 	})
 }
 
@@ -103,20 +101,8 @@ func (s *Store) UpdateTenant(ctx context.Context, sess SessionContext, t *v1.Ten
 }
 
 func (s *Store) EnsureTenantIfMissing(ctx context.Context, sess SessionContext, t *v1.Tenant) error {
-	if err := s.KMS.EnsureTenantKEK(ctx, t.Id); err != nil {
-		return fmt.Errorf("ensure tenant KEK: %w", err)
-	}
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return insertTenantTx(ctx, tx, t, ignoreExistingTenant)
-	})
-}
-
-func (s *Store) UpsertTenant(ctx context.Context, sess SessionContext, t *v1.Tenant) error {
-	if err := s.KMS.EnsureTenantKEK(ctx, t.Id); err != nil {
-		return fmt.Errorf("ensure tenant KEK: %w", err)
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return insertTenantTx(ctx, tx, t, refreshExistingTenant)
+		return s.insertTenantTx(ctx, tx, t, ignoreExistingTenant)
 	})
 }
 
@@ -199,28 +185,70 @@ func (s *Store) ListTenants(ctx context.Context, sess SessionContext) ([]*v1.Ten
 	return out, err
 }
 
-// The offboarding transition fences ordinary settings changes before any
-// external cleanup. A later request may finish shredding without reopening.
-func (s *Store) BeginTenantOffboarding(ctx context.Context, sess SessionContext, tenantID string) error {
-	// Authorize and fence the tenant before submitting any external deletion.
+// A new profile or SCIM identity may introduce a hold. Serialize retirement
+// with these writes without requiring tenant UPDATE rights from directory workers.
+func lockDirectoryWriter(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('directory:'||$1::uuid::text,0))`, tenantID); err != nil {
+		return err
+	}
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM public.tenants WHERE id=$1`, tenantID).Scan(&status); err != nil {
+		return err
+	}
+	return tenancy.CheckDirectory(FromSQLTenantStatus(status))
+}
+
+func lockTenantRetirement(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('directory:'||$1::uuid::text,0))`, tenantID)
+	return err
+}
+
+func checkTenantHolds(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.subject_encryption_keys
+        WHERE tenant_id=$1 AND key_state='active' AND erasure_hold_until>clock_timestamp())`, tenantID).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return tenancy.ErrForensicHold
+	}
+	return nil
+}
+
+func (s *Store) BeginTenantOffboarding(ctx context.Context, sess SessionContext, tenantID string, expected int64, shred bool) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockTenantRetirement(ctx, tx, tenantID); err != nil {
+			return err
+		}
 		if err := lockAttachmentReservations(ctx, tx, tenantID); err != nil {
 			return err
 		}
 		var isRoot bool
+		var version int64
 		var status string
 		if err := tx.QueryRow(ctx, `
-			SELECT is_provider_root_infra, status
+			SELECT is_provider_root_infra, status, version
 			  FROM public.tenants
 			 WHERE id = $1::UUID
 			   FOR UPDATE
-		`, tenantID).Scan(&isRoot, &status); err != nil {
+		`, tenantID).Scan(&isRoot, &status, &version); err != nil {
 			return err
 		}
 		if isRoot {
-			return errors.New("provider root_infra tenant cannot be offboarded or shredded")
+			return tenancy.ErrProtectedTenant
 		}
-		if status == "shredded" || status == "offboarding" {
+		if status == "shredded" {
+			return tenancy.ErrDirectoryClosed
+		}
+		if expected <= 0 || version != expected {
+			return ErrVersionConflict
+		}
+		if shred {
+			if err := checkTenantHolds(ctx, tx, tenantID); err != nil {
+				return err
+			}
+		}
+		if status == "offboarding" {
 			return nil
 		}
 		tag, err := tx.Exec(ctx, `
@@ -241,6 +269,9 @@ func (s *Store) BeginTenantOffboarding(ctx context.Context, sess SessionContext,
 
 func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, tenantID string, purgeAttachments func(context.Context, string, []string) error) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockTenantRetirement(ctx, tx, tenantID); err != nil {
+			return err
+		}
 		var status string
 		if err := tx.QueryRow(ctx, `SELECT status FROM public.tenants WHERE id=$1 AND NOT is_provider_root_infra FOR UPDATE`, tenantID).Scan(&status); err != nil {
 			return err
@@ -250,6 +281,19 @@ func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, te
 		}
 		if status != "offboarding" {
 			return errors.New("tenant is not awaiting offboarding")
+		}
+		// Check again before external effects, including recovery of queued deliveries.
+		if err := checkTenantHolds(ctx, tx, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM public.scim_external_identities WHERE tenant_id=$1`, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM public.scim_group_role_mappings WHERE tenant_id=$1`, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM public.scim_tokens WHERE tenant_id=$1`, tenantID); err != nil {
+			return err
 		}
 		// Retain the exact object keys on rollback. Repeating an external
 		// delete is safe even when a previous attempt reached the bucket.
@@ -274,8 +318,10 @@ func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, te
 			       email_hmac_sha256 = NULL,
 			       wrapped_dek_ciphertext = NULL,
 			       encrypted_profile_jwe = NULL,
+			       profile_version = profile_version + CASE WHEN key_state='active' THEN 1 ELSE 0 END,
+			       is_external_guest = false,
 			       key_state = 'shredded',
-			       shredded_at = now()
+			       shredded_at = COALESCE(shredded_at,now())
 			 WHERE tenant_id = $1::UUID
 		`, tenantID); err != nil {
 			return err

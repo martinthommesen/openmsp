@@ -545,7 +545,12 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 	if err != nil {
 		t.Fatalf("UpdateTenant(SUSPENDED): %v", err)
 	}
+	reviewedTenant, err := partyClient.GetTenant(ctx, connect.NewRequest(&v1.GetTenantRequest{TenantId: id.DemoTenantOsloLogisticsID}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = partyClient.InitiateTenantOffboarding(ctx, connect.NewRequest(&v1.InitiateTenantOffboardingRequest{
+		ExpectedVersion:        reviewedTenant.Msg.Tenant.Version,
 		IdempotencyKey:         "shred-oslo-m3",
 		TenantId:               id.DemoTenantOsloLogisticsID,
 		ShredOpenbaoTransitKek: true,
