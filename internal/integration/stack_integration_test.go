@@ -567,7 +567,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		},
 		ExpiresAt: timestamppb.New(time.Now().UTC().Add(30 * time.Minute)),
 	}
-	if err := pgStore.CreateApprovalRequest(ctx, adminFjordSess, aprSummary, "idem-sql-quorum-1"); err != nil {
+	if err := pgStore.CreateApprovalRequest(ctx, adminFjordSess, aprSummary); err != nil {
 		t.Fatalf("CreateApprovalRequest: %v", err)
 	}
 	if err := pgStore.CastApprovalDecision(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.DemoActorAgentID, initialSHA, false, true, "Initial v1 approval"); err != nil {
@@ -900,11 +900,18 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// `defense-ciso` (`client_admin` of Nordic Defense) approves the Lockbox request on Pod B!
+	proposal, err := cisoIntelB.GetApprovalRequest(ctx, connect.NewRequest(&v1.GetApprovalRequestRequest{
+		TenantId: id.DemoTenantNordicDefenseID, ApprovalRequestId: jitPending.Msg.PendingApprovalRequestId,
+	}))
+	if err != nil {
+		t.Fatalf("inspect lockbox request: %v", err)
+	}
 	lockboxDec, err := cisoIntelB.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		ApprovalRequestId: jitPending.Msg.PendingApprovalRequestId,
-		TenantId:          id.DemoTenantNordicDefenseID,
-		Approved:          true,
-		DecisionReason:    "Customer Lockbox co-signed for 15m sovereign WireGuard diagnostics",
+		ApprovalRequestId:        jitPending.Msg.PendingApprovalRequestId,
+		ExpectedPayloadJcsSha256: proposal.Msg.Approval.CurrentPayloadJcsSha256,
+		TenantId:                 id.DemoTenantNordicDefenseID,
+		Approved:                 true,
+		DecisionReason:           "Customer Lockbox co-signed for 15m sovereign WireGuard diagnostics",
 	}))
 	if err != nil || !lockboxDec.Msg.QuorumFullySatisfied {
 		t.Fatalf("DecideApprovalRequest(Customer Lockbox JIT) on Pod B failed: err=%v res=%+v", err, lockboxDec)

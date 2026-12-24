@@ -310,12 +310,19 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 
 	astridApproveOpt, _ := bearerOption(t, state, id.DemoActorAstridID, "msp_operator", "")
 	intelMSPClient := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, astridApproveOpt)
+	proposal, err := intelMSPClient.GetApprovalRequest(ctx, connect.NewRequest(&v1.GetApprovalRequestRequest{
+		TenantId: id.DemoTenantOsloLogisticsID, ApprovalRequestId: approvalID,
+	}))
+	if err != nil {
+		t.Fatalf("inspect approval: %v", err)
+	}
 	decideResp, err := intelMSPClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		IdempotencyKey:    "decide-oslo-m3h-msp",
-		TenantId:          id.DemoTenantOsloLogisticsID,
-		ApprovalRequestId: approvalID,
-		Approved:          true,
-		DecisionReason:    "MSP approved rollback",
+		IdempotencyKey:           "decide-oslo-m3h-msp",
+		TenantId:                 id.DemoTenantOsloLogisticsID,
+		ApprovalRequestId:        approvalID,
+		ExpectedPayloadJcsSha256: proposal.Msg.Approval.CurrentPayloadJcsSha256,
+		Approved:                 true,
+		DecisionReason:           "MSP approved rollback",
 	}))
 	if err != nil {
 		t.Fatalf("DecideApprovalRequest(MSP): %v", err)
@@ -324,11 +331,12 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 		osloApproverOpt, _ := bearerOption(t, state, id.DemoActorHenrikID, "client_approver", id.DemoTenantOsloLogisticsID)
 		intelApproverClient := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, osloApproverOpt)
 		decideResp, err = intelApproverClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-			IdempotencyKey:    "decide-oslo-m3h-client",
-			TenantId:          id.DemoTenantOsloLogisticsID,
-			ApprovalRequestId: approvalID,
-			Approved:          true,
-			DecisionReason:    "Client co-signed rollback",
+			IdempotencyKey:           "decide-oslo-m3h-client",
+			TenantId:                 id.DemoTenantOsloLogisticsID,
+			ApprovalRequestId:        approvalID,
+			ExpectedPayloadJcsSha256: proposal.Msg.Approval.CurrentPayloadJcsSha256,
+			Approved:                 true,
+			DecisionReason:           "Client co-signed rollback",
 		}))
 		if err != nil {
 			t.Fatalf("DecideApprovalRequest(Client): %v", err)

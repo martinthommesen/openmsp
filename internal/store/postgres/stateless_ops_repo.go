@@ -23,17 +23,6 @@ import (
 // Unified Work Items, Order Items, SLA Timers, Timelines, Attachments, Links & Swarms
 // =============================================================================
 
-func (s *Store) VerifyOpenWorkItemForJIT(ctx context.Context, sess SessionContext, providerID, tenantID, workItemID string) (bool, error) {
-	if !id.IsUUID(workItemID) {
-		return false, nil
-	}
-	var ok bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT app.verify_open_work_item_for_jit($1::UUID, $2::UUID, $3::UUID)`, providerID, tenantID, workItemID).Scan(&ok)
-	})
-	return ok, err
-}
-
 // Updates leave existing pins untouched. Creation supplies one pin per
 // blueprint, including offerings used only on child order lines.
 type ruleColumns struct {
@@ -1966,11 +1955,12 @@ func FromSQLApprovalSubjectKind(sqlKind string) string {
 	}
 }
 
-func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary, idempotencyKey string) error {
-	return s.CreateApprovalRequestWithAudit(ctx, sess, apr, "", idempotencyKey, false, nil)
+func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary) error {
+	_, err := s.CreateApprovalRequestWithAudit(ctx, sess, apr, false, nil)
+	return err
 }
 
-func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary, sqlSubjectKindOverride, idempotencyKey string, emitWAL bool, auditIn *AuditAppendInput) error {
+func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess SessionContext, apr *v1.ApprovalRequestSummary, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
 	if apr.Id == "" || !id.IsUUID(apr.Id) {
 		apr.Id = id.NewV7()
 	}
@@ -1978,15 +1968,15 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		apr.RequesterPseudonymId = id.CanonicalOrV5("actor", apr.RequesterPseudonymId)
 	}
 	sqlSubjectKind := ToSQLApprovalSubjectKind(apr.SubjectKind)
-	if strings.TrimSpace(sqlSubjectKindOverride) != "" {
-		sqlSubjectKind = ToSQLApprovalSubjectKind(sqlSubjectKindOverride)
+	if apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign() {
+		sqlSubjectKind = "jit_msp_peer"
 	}
 	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	var sealed *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		expiresAt := time.Now().UTC().Add(45 * time.Minute)
 		if apr.ExpiresAt != nil {
 			expiresAt = apr.ExpiresAt.AsTime()
@@ -2008,10 +1998,9 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		if reqCFS == nil {
 			reqCFS = []string{}
 		}
-		if idempotencyKey == "" {
-			idempotencyKey = "apr-idem-" + apr.Id
-		}
-		requestedID := apr.Id
+		// RPC keys are scoped to actor and method in the command ledger.
+		// The approval row must never reuse another actor's operation.
+		idempotencyKey := "approval-" + apr.Id
 		var createdAt time.Time
 		err := tx.QueryRow(ctx, `
 			INSERT INTO public.approval_requests (
@@ -2029,8 +2018,6 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 				$15, $16::JSONB, $17::JSONB,
 				'pending', $18, $19
 			)
-			ON CONFLICT (tenant_id, idempotency_key) DO UPDATE
-			   SET idempotency_key = public.approval_requests.idempotency_key
 			RETURNING id::TEXT, created_at
 		`,
 			apr.Id, apr.TenantId, sqlSubjectKind, nullableUUID(apr.WorkItemId), nullableUUID(apr.AgentExecutionId),
@@ -2044,7 +2031,7 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		if err != nil {
 			return err
 		}
-		if apr.AgentExecutionId != "" && apr.Id == requestedID {
+		if apr.AgentExecutionId != "" {
 			if err := UpdateAgentExecutionStatusTx(ctx, tx, apr.TenantId, apr.AgentExecutionId, "AWAITING_HUMAN_APPROVAL", nil); err != nil {
 				return err
 			}
@@ -2071,12 +2058,15 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 			}
 		}
 		if preAudit != nil {
-			if _, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit); aErr != nil {
+			entry, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
 				return aErr
 			}
+			sealed = &entry
 		}
 		return nil
 	})
+	return sealed, err
 }
 
 func hydrateApprovalDecisionsTx(ctx context.Context, tx pgx.Tx, items []*v1.ApprovalRequestSummary) error {

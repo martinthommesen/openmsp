@@ -2524,10 +2524,7 @@ export const createDemoFallbackClients = (
           sha256:
             "6c4c07e939a00676c19f911880a29e37881ef0b04e67969e32f02b922d97e4ab",
         }
-        if (
-          req.expectedPayloadJcsSha256 &&
-          req.expectedPayloadJcsSha256 !== currentPayload.sha256
-        ) {
+        if (req.expectedPayloadJcsSha256 !== currentPayload.sha256) {
           throw new ConnectError(
             `Approval payload revision conflict: expected ${req.expectedPayloadJcsSha256}, current ${currentPayload.sha256}`,
             Code.Aborted,

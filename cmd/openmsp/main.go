@@ -458,6 +458,17 @@ func main() {
 	// =========================================================================
 	jitCmd := &cobra.Command{Use: "jit", Short: "Ticket-verified & Customer Lockbox JIT break-glass access"}
 
+	var jitKey string
+	jitCmd.PersistentFlags().StringVar(&jitKey, "idempotency-key", "", "Use the same key and arguments to retry a timed-out request, decision or revocation")
+	commandKey := func() string {
+		if key := strings.TrimSpace(jitKey); key != "" {
+			return key
+		}
+		key := id.NewV7()
+		fmt.Fprintf(os.Stderr, "Retry this command with --idempotency-key %s if the response is lost.\n", key)
+		return key
+	}
+
 	var jitTenant, jitTicket, jitReason string
 	var jitDuration int32
 	jitReqCmd := &cobra.Command{
@@ -470,6 +481,7 @@ func main() {
 			}
 			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.RequestJitElevation(cmd.Context(), connect.NewRequest(&v1.RequestJitElevationRequest{
+				IdempotencyKey:     commandKey(),
 				TenantId:           jitTenant,
 				VerifiedWorkItemId: jitTicket,
 				DurationSeconds:    jitDuration,
@@ -480,7 +492,7 @@ func main() {
 			}
 			expStr := "pending_lockbox"
 			if res.Msg.ExpiresAt != nil && res.Msg.ExpiresAt.IsValid() {
-				expStr = res.Msg.ExpiresAt.AsTime().Format("15:04:05Z")
+				expStr = res.Msg.ExpiresAt.AsTime().UTC().Format(time.RFC3339)
 			}
 			fmt.Printf("JIT Grant State: %s (tenant=%s, pending_approval_id=%s, expires=%s, audit_hash=%s)\n",
 				res.Msg.State.String(), res.Msg.TenantId, res.Msg.PendingApprovalRequestId, expStr, res.Msg.GetAuditSeal().GetEntryHash())
@@ -488,7 +500,7 @@ func main() {
 		},
 	}
 	jitReqCmd.Flags().StringVar(&jitTenant, "tenant", "", "Target tenant ID")
-	jitReqCmd.Flags().StringVar(&jitTicket, "ticket", "", "Verified ticket or incident key")
+	jitReqCmd.Flags().StringVar(&jitTicket, "ticket", "", "Active ticket key, ticket ID or alarm ID")
 	jitReqCmd.Flags().StringVar(&jitReason, "reason", "", "Forensic justification recorded in tamper-evident ledger")
 	jitReqCmd.Flags().Int32Var(&jitDuration, "duration", 1800, "Elevation duration in seconds")
 	_ = jitReqCmd.MarkFlagRequired("tenant")
@@ -524,19 +536,28 @@ func main() {
 				if !jitInteractiveConfirm || !isInteractiveStdin() {
 					return fmt.Errorf("--expected-sha256 is required to prevent TOCTOU payload swaps (pass --expected-sha256 %s after verifying the payload above, or run interactively with --interactive-confirm)", apr.GetCurrentPayloadJcsSha256())
 				}
-				fmt.Fprint(os.Stderr, "Type APPROVE to bind and submit decision: ")
+				choice := "APPROVE"
+				if !jitApproveDecision {
+					choice = "REJECT"
+				}
+				fmt.Fprintf(os.Stderr, "Type %s to submit this decision. ", choice)
 				line, rErr := bufio.NewReader(os.Stdin).ReadString('\n')
-				if rErr != nil || strings.TrimSpace(line) != "APPROVE" {
+				if rErr != nil || strings.TrimSpace(line) != choice {
 					return errors.New("interactive approval confirmation aborted")
 				}
 				expectedSHA = apr.GetCurrentPayloadJcsSha256()
 			}
+			reason := strings.TrimSpace(jitApproveReason)
+			if reason == "" {
+				return errors.New("--reason is required for a temporary access decision")
+			}
 			res, err := ic.DecideApprovalRequest(cmd.Context(), connect.NewRequest(&v1.DecideApprovalRequestRequest{
+				IdempotencyKey:           commandKey(),
 				TenantId:                 jitApproveTenant,
 				ApprovalRequestId:        jitApprovalID,
 				ExpectedPayloadJcsSha256: expectedSHA,
 				Approved:                 jitApproveDecision,
-				DecisionReason:           jitApproveReason,
+				DecisionReason:           reason,
 			}))
 			if err != nil {
 				return err
@@ -551,14 +572,15 @@ func main() {
 	jitApproveCmd.Flags().StringVar(&jitExpectedSHA, "expected-sha256", "", "Expected JCS payload SHA-256 (required unless --interactive-confirm is used on a TTY)")
 	jitApproveCmd.Flags().BoolVar(&jitInteractiveConfirm, "interactive-confirm", false, "Prompt interactively on a TTY after displaying the payload summary and JCS SHA-256")
 	jitApproveCmd.Flags().BoolVar(&jitApproveDecision, "approved", true, "Set --approved=false to reject")
-	jitApproveCmd.Flags().StringVar(&jitApproveReason, "reason", "Customer Lockbox / peer JIT verification approved", "Decision reason")
+	jitApproveCmd.Flags().StringVar(&jitApproveReason, "reason", "", "Reason for approving or rejecting the request")
 	_ = jitApproveCmd.MarkFlagRequired("tenant")
 	_ = jitApproveCmd.MarkFlagRequired("approval-id")
+	_ = jitApproveCmd.MarkFlagRequired("reason")
 
 	var jitRevokeTenant string
 	jitRevokeCmd := &cobra.Command{
 		Use:   "revoke",
-		Short: "Immediately revoke active JIT elevation for the caller in the target tenant",
+		Short: "Revoke your temporary access (client administrators revoke all active grants in their tenant)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opt, err := clientOpts(cmd.Context())
 			if err != nil {
@@ -566,7 +588,8 @@ func main() {
 			}
 			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.RevokeJitElevation(cmd.Context(), connect.NewRequest(&v1.RevokeJitElevationRequest{
-				TenantId: jitRevokeTenant,
+				IdempotencyKey: commandKey(),
+				TenantId:       jitRevokeTenant,
 			}))
 			if err != nil {
 				return err

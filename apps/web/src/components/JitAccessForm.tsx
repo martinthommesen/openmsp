@@ -166,11 +166,11 @@ export function JitAccessForm(props: Props) {
       const revoked = await commands.run(
         "access",
         { tenantId },
-        async (_, signal) => {
+        async (body, signal) => {
           await runWithResilientRpc(
             "PartyService.RevokeJitElevation",
             (c, rpcSignal) =>
-              c.party.revokeJitElevation({ tenantId }, { signal: rpcSignal }),
+              c.party.revokeJitElevation(body, { signal: rpcSignal }),
             signal,
           )
           await Promise.all([

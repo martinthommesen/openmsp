@@ -1181,7 +1181,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	fjordWIID := ingestedRes.Msg.CorrelatedWorkItemId
 
 	// Wait for Temporal `incidentTriageWorkflow` to pause on Four-Eyes Quorum ApprovalRequest!
-	var pendingAprID string
+	var pendingAprID, reviewedSHA string
 	waitReady("FjordBank Four-Eyes ApprovalRequest creation by Temporal worker", 35*time.Second, func() error {
 		listRes, lErr := intelClient.ListApprovalRequests(ctx, connect.NewRequest(&v1.ListApprovalRequestsRequest{
 			TenantIds: []string{id.DemoTenantFjordBankID},
@@ -1192,7 +1192,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		}
 		for _, a := range listRes.Msg.Items {
 			if a.WorkItemId == fjordWIID {
-				pendingAprID = a.Id
+				pendingAprID, reviewedSHA = a.Id, a.CurrentPayloadJcsSha256
 				return nil
 			}
 		}
@@ -1201,10 +1201,11 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Vote 1: MSP Lead Astrid approves
 	vote1, err := intelClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		ApprovalRequestId: pendingAprID,
-		TenantId:          id.DemoTenantFjordBankID,
-		Approved:          true,
-		DecisionReason:    "MSP Lead verified rollback SHA 7f3d901",
+		ApprovalRequestId:        pendingAprID,
+		ExpectedPayloadJcsSha256: reviewedSHA,
+		TenantId:                 id.DemoTenantFjordBankID,
+		Approved:                 true,
+		DecisionReason:           "MSP Lead verified rollback SHA 7f3d901",
 	}))
 	if err != nil || vote1.Msg.QuorumFullySatisfied {
 		t.Fatalf("expected Vote 1 to await Client Production co-sign, got err=%v res=%+v", err, vote1)
@@ -1213,10 +1214,11 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// Vote 2: FjordBank Client Admin Henrik co-signs -> satisfies Four-Eyes Quorum, mints dual-signed Ed25519
 	// capability token, enqueues AEAD-sealed EdgeTask for `no-oslo-edge-1`, and signals `openmsp.approval.decided`!
 	vote2, err := henrikIntelClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
-		ApprovalRequestId: pendingAprID,
-		TenantId:          id.DemoTenantFjordBankID,
-		Approved:          true,
-		DecisionReason:    "FjordBank Client Admin co-signed emergency production rollback",
+		ApprovalRequestId:        pendingAprID,
+		ExpectedPayloadJcsSha256: reviewedSHA,
+		TenantId:                 id.DemoTenantFjordBankID,
+		Approved:                 true,
+		DecisionReason:           "FjordBank Client Admin co-signed emergency production rollback",
 	}))
 	if err != nil || !vote2.Msg.QuorumFullySatisfied || vote2.Msg.QueuedEdgeTaskId == "" {
 		t.Fatalf("expected Vote 2 to satisfy quorum and enqueue EDGE_MTLS task, got err=%v res=%+v", err, vote2)

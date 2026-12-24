@@ -278,12 +278,10 @@ type subjectVaultEntry struct {
 }
 
 type jitElevationGrant struct {
-	TenantID          string
-	SubjectID         string
-	ApprovalRequestID string
-	DurationSeconds   int
-	State             v1.JitGrantState
-	ExpiresAt         time.Time
+	TenantID  string
+	SubjectID string
+	State     v1.JitGrantState
+	ExpiresAt time.Time
 }
 
 type blastChargeRecord struct {
@@ -2046,10 +2044,12 @@ func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrinci
 		if fullyConsistent || tok == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
 			mode = authz.ConsistencyFullyConsistent
 		}
-		if wiIDs, zed, lErr := s.Authz.LookupAuthorizedResources(ctx, authz.TypeWorkItem, authz.TypeUser, caller.SubjectID, "view", mode, tok, time.Now().UTC()); lErr == nil {
-			s.RecordZedToken(zed)
-			sess.RequesterVisibleWorkItemIDs = wiIDs
+		wiIDs, zed, lErr := s.Authz.LookupAuthorizedResources(ctx, authz.TypeWorkItem, authz.TypeUser, caller.SubjectID, "view", mode, tok, time.Now().UTC())
+		if lErr != nil {
+			return postgres.SessionContext{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("load requester ticket visibility: %w", lErr))
 		}
+		s.RecordZedToken(zed)
+		sess.RequesterVisibleWorkItemIDs = wiIDs
 	}
 	return sess, nil
 }
@@ -2484,7 +2484,7 @@ func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) b
 		if t.GetAutonomyGovernance().GetRequireJitForMsp() {
 			gk := tenantID + "|" + caller.SubjectID
 			g, ok := s.jitGrants[gk]
-			if !ok || g.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE || time.Now().UTC().After(g.ExpiresAt) {
+			if !ok || g.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE || !time.Now().Before(g.ExpiresAt) {
 				return false
 			}
 		}

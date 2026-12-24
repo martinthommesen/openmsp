@@ -347,6 +347,7 @@ message RequestJitElevationResponse {
   string tenant_id = 1;
   JitGrantState state = 2;
   string pending_approval_request_id = 3;
+  // The decision deadline while pending, or the access deadline once active.
   google.protobuf.Timestamp expires_at = 4;
   ConsistencyMetadata consistency = 5;
   AuditSeal audit_seal = 6;
@@ -354,6 +355,7 @@ message RequestJitElevationResponse {
 
 message RevokeJitElevationRequest {
   string tenant_id = 1;
+  string idempotency_key = 2;
 }
 
 message RevokeJitElevationResponse {

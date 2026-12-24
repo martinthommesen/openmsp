@@ -254,6 +254,7 @@ message DecideApprovalRequestRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string approval_request_id = 3;
+  // Required for approvals, rejections and amendments. Copy it from the reviewed proposal.
   string expected_payload_jcs_sha256 = 4;
   bool approved = 5;
   optional string modified_payload_json = 6;

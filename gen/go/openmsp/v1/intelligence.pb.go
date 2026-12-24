@@ -2030,15 +2030,16 @@ func (x *GetApprovalRequestResponse) GetApproval() *ApprovalRequestSummary {
 }
 
 type DecideApprovalRequestRequest struct {
-	state                    protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey           string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId                 string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	ApprovalRequestId        string                 `protobuf:"bytes,3,opt,name=approval_request_id,json=approvalRequestId,proto3" json:"approval_request_id,omitempty"`
-	ExpectedPayloadJcsSha256 string                 `protobuf:"bytes,4,opt,name=expected_payload_jcs_sha256,json=expectedPayloadJcsSha256,proto3" json:"expected_payload_jcs_sha256,omitempty"`
-	Approved                 bool                   `protobuf:"varint,5,opt,name=approved,proto3" json:"approved,omitempty"`
-	ModifiedPayloadJson      *string                `protobuf:"bytes,6,opt,name=modified_payload_json,json=modifiedPayloadJson,proto3,oneof" json:"modified_payload_json,omitempty"`
-	DecisionReason           string                 `protobuf:"bytes,7,opt,name=decision_reason,json=decisionReason,proto3" json:"decision_reason,omitempty"`
-	AmendOnly                bool                   `protobuf:"varint,8,opt,name=amend_only,json=amendOnly,proto3" json:"amend_only,omitempty"`
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey    string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId          string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	ApprovalRequestId string                 `protobuf:"bytes,3,opt,name=approval_request_id,json=approvalRequestId,proto3" json:"approval_request_id,omitempty"`
+	// Required for approvals, rejections and amendments. Copy it from the reviewed proposal.
+	ExpectedPayloadJcsSha256 string  `protobuf:"bytes,4,opt,name=expected_payload_jcs_sha256,json=expectedPayloadJcsSha256,proto3" json:"expected_payload_jcs_sha256,omitempty"`
+	Approved                 bool    `protobuf:"varint,5,opt,name=approved,proto3" json:"approved,omitempty"`
+	ModifiedPayloadJson      *string `protobuf:"bytes,6,opt,name=modified_payload_json,json=modifiedPayloadJson,proto3,oneof" json:"modified_payload_json,omitempty"`
+	DecisionReason           string  `protobuf:"bytes,7,opt,name=decision_reason,json=decisionReason,proto3" json:"decision_reason,omitempty"`
+	AmendOnly                bool    `protobuf:"varint,8,opt,name=amend_only,json=amendOnly,proto3" json:"amend_only,omitempty"`
 	unknownFields            protoimpl.UnknownFields
 	sizeCache                protoimpl.SizeCache
 }

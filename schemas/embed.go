@@ -86,6 +86,9 @@ var PostgresIncidentResolution string
 //go:embed postgres/028_service_order_operations.sql
 var PostgresServiceOrderOperations string
 
+//go:embed postgres/029_jit_evidence.sql
+var PostgresJITEvidence string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -134,5 +137,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "026_provider_operations.sql", SQL: PostgresProviderOperations},
 		{Version: "027_incident_resolution.sql", SQL: PostgresIncidentResolution},
 		{Version: "028_service_order_operations.sql", SQL: PostgresServiceOrderOperations},
+		{Version: "029_jit_evidence.sql", SQL: PostgresJITEvidence},
 	}
 }

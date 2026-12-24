@@ -19,6 +19,7 @@ import (
 // These requests describe repeatable changes. Never persist credentials,
 // bearer tokens, or relative grant durations in a delivery.
 type commandDelivery struct {
+	EventID       string               `json:"event_id,omitempty"`
 	Role          string               `json:"role,omitempty"`
 	Alarm         string               `json:"alarm,omitempty"`
 	SLA           *sla.Escalation      `json:"sla,omitempty"`
@@ -75,6 +76,12 @@ func (s *State) deliverCommand(ctx context.Context, tenant string, raw []byte) e
 
 func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDelivery) error {
 	switch d.Action {
+	case "jit_tombstone":
+		if s.StreamBus == nil || d.EventID == "" {
+			return errors.New("cannot publish temporary access revocation")
+		}
+		_, err := s.StreamBus.PublishScopeTombstone(ctx, d.EventID, tenant, "jit_revoked")
+		return err
 	case "evaluate_page":
 		return s.evaluatePage(ctx, tenant, d)
 	case "delete_attachment":

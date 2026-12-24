@@ -974,6 +974,8 @@ export type DecideApprovalRequestRequest = Message<"openmsp.v1.DecideApprovalReq
   approvalRequestId: string;
 
   /**
+   * Required for approvals, rejections and amendments. Copy it from the reviewed proposal.
+   *
    * @generated from field: string expected_payload_jcs_sha256 = 4;
    */
   expectedPayloadJcsSha256: string;

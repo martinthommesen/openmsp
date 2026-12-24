@@ -2352,22 +2352,13 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 					CreatedAt:                          timestamppb.New(now),
 				}
 				auditIn := s.State.BuildAuditInput(tenantID, caller, "agent.action_evaluated", "openmsp://mcp/"+req.Msg.McpToolName, auditPayload)
-				if cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, sess, apr, "", req.Msg.IdempotencyKey, true, &auditIn); cErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, cErr)
+				sealed, cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, sess, apr, true, &auditIn)
+				if cErr != nil {
+					return nil, mapStoreErrorToConnect(cErr)
 				}
-
 				resp.ApprovalRequestId = apr.Id
 				resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
-				resp.AuditSeal = &v1.AuditSeal{
-					TenantId:         tenantID,
-					ActorPseudonymId: caller.SubjectID,
-					ActorKind:        postgres.ToSQLAuditActorKind(caller.Role),
-					Action:           "agent.action_evaluated",
-					TargetUri:        "openmsp://mcp/" + req.Msg.McpToolName,
-					JcsPayloadSha256: payloadJCSHash,
-					TraceId:          auditIn.TraceID,
-				}
-
+				resp.AuditSeal = auditEntryToProto(*sealed)
 			default:
 				resp.Outcome = v1.PolicyOutcome_POLICY_OUTCOME_DENY
 				seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "agent.action_evaluated", "openmsp://mcp/"+req.Msg.McpToolName, auditPayload)
@@ -2931,6 +2922,9 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(req.Msg.ExpectedPayloadJcsSha256) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected_payload_jcs_sha256 from the reviewed proposal is required"))
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceDecideApprovalRequestProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.DecideApprovalRequestResponse, error) {
@@ -2962,7 +2956,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("approval request is already %s", apr.Status))
 		}
-		if apr.ExpiresAt != nil && nowTime.After(apr.ExpiresAt.AsTime()) {
+		if apr.ExpiresAt != nil && !nowTime.Before(apr.ExpiresAt.AsTime()) {
 			apr.Status = "EXPIRED"
 			apr.ResolvedAt = timestamppb.New(nowTime)
 			s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, int64(len(apr.Decisions)+1), v1.DeltaKind_DELTA_KIND_UPSERT, apr)
@@ -2978,7 +2972,11 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not eligible to approve this quorum (shared_infra_escalation=%v)", caller.Role, sharedInfraEscalation))
 		}
 
-		if req.Msg.ExpectedPayloadJcsSha256 != "" && req.Msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
+		if apr.SubjectKind == "JIT_BREAK_GLASS" && apr.GetQuorum().GetRequireClientProdCosign() != isEligibleClient {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("temporary access requires the designated approver role"))
+		}
+		if req.Msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("payload JCS SHA-256 mismatch (payload was modified since inspection)"))
 		}
@@ -3110,6 +3108,12 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			DecisionReason:           req.Msg.DecisionReason,
 			DecidedAt:                now,
 		}
+		if req.Msg.Approved && apr.SubjectKind == "JIT_BREAK_GLASS" {
+			if err := s.approveJIT(ctx, apr, nowTime); err != nil {
+				s.State.mu.Unlock()
+				return nil, err
+			}
+		}
 		apr.Decisions = append(apr.Decisions, decRec)
 
 		var (
@@ -3127,9 +3131,6 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 				ex.CompletedAt = now
 				s.State.notifyTraceUpdatedLocked()
 			}
-			if apr.SubjectKind == "JIT_BREAK_GLASS" {
-				delete(s.State.jitGrants, apr.TenantId+"|"+apr.RequesterPseudonymId)
-			}
 		} else {
 			quorumSatisfied = evaluateQuorumCompletion(apr)
 			if quorumSatisfied {
@@ -3137,21 +3138,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 				apr.ResolvedAt = now
 				apr.Quorum.SatisfiedCfsUris = append([]string(nil), apr.Quorum.AllProductionCfsUris...)
 
-				if apr.SubjectKind == "JIT_BREAK_GLASS" {
-					gk := apr.TenantId + "|" + apr.RequesterPseudonymId
-					dur := 1800
-					if g, hasG := s.State.jitGrants[gk]; hasG && g.DurationSeconds > 0 {
-						dur = g.DurationSeconds
-					}
-					s.State.jitGrants[gk] = &jitElevationGrant{
-						TenantID:          apr.TenantId,
-						SubjectID:         apr.RequesterPseudonymId,
-						ApprovalRequestID: apr.Id,
-						DurationSeconds:   dur,
-						State:             v1.JitGrantState_JIT_GRANT_STATE_ACTIVE,
-						ExpiresAt:         nowTime.Add(time.Duration(dur) * time.Second),
-					}
-				} else {
+				if apr.SubjectKind != "JIT_BREAK_GLASS" {
 					cb := preResolvedCB
 					cbID := ""
 					if cb != nil {
@@ -3313,7 +3300,10 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 	}
 
 	apr, _, modifierIDs, gErr := s.State.PGStore.GetApprovalRequestWithMeta(ctx, sysSess, tenantID, msg.ApprovalRequestId)
-	if gErr != nil || apr == nil {
+	if gErr != nil {
+		return nil, mapStoreErrorToConnect(gErr)
+	}
+	if apr == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
 	}
 
@@ -3339,10 +3329,13 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 	if apr.Status != "PENDING" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("approval request is already %s", apr.Status))
 	}
-	if apr.ExpiresAt != nil && nowTime.After(apr.ExpiresAt.AsTime()) {
+	if apr.ExpiresAt != nil && !nowTime.Before(apr.ExpiresAt.AsTime()) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("approval request has expired"))
 	}
-	if msg.ExpectedPayloadJcsSha256 != "" && msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
+	if apr.SubjectKind == "JIT_BREAK_GLASS" && apr.GetQuorum().GetRequireClientProdCosign() != isEligibleClient {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("temporary access requires the designated approver role"))
+	}
+	if msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("payload JCS SHA-256 mismatch (payload was modified since inspection)"))
 	}
 
@@ -3647,27 +3640,8 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			updatedApr.Quorum.SatisfiedCfsUris = append([]string(nil), updatedApr.Quorum.AllProductionCfsUris...)
 		}
 		if updatedApr.SubjectKind == "JIT_BREAK_GLASS" {
-			var parsed struct {
-				RequesterSubjectID   string `json:"requester_subject_id"`
-				VerifiedWorkItemID   string `json:"verified_work_item_id"`
-				DurationSeconds      int    `json:"duration_seconds"`
-				MaxAllowedCeilingSec int    `json:"max_allowed_ceiling_sec"`
-			}
-			_ = json.Unmarshal([]byte(updatedApr.CurrentPayloadJson), &parsed)
-			reqSub := id.CanonicalOrV5("actor", firstNonEmptyString(parsed.RequesterSubjectID, updatedApr.RequesterPseudonymId))
-			verifiedWI := firstNonEmptyString(parsed.VerifiedWorkItemID, updatedApr.WorkItemId)
-			dur := parsed.DurationSeconds
-			if dur <= 0 {
-				dur = 1800
-			}
-			maxCeiling := parsed.MaxAllowedCeilingSec
-			if maxCeiling < dur {
-				maxCeiling = max(dur, 3600)
-			}
-			if s.State.Authz != nil {
-				if err := s.State.grantJIT(ctx, tenantID, reqSub, verifiedWI, nowTime.Add(time.Duration(dur)*time.Second), nowTime.Add(time.Duration(maxCeiling)*time.Second)); err != nil {
-					return nil, err
-				}
+			if err := s.approveJIT(ctx, updatedApr, nowTime); err != nil {
+				return nil, err
 			}
 		}
 	}
