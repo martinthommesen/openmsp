@@ -6,6 +6,10 @@ Do not add backward compatibility. Use one current contract. Do not introduce le
 
 When a change requires a one-time migration, reissue, or reset of development data or running workflows, describe the required steps and consequences for operators. Keep those steps separate from normal runtime behavior. Never discard existing data silently.
 
+## Check current guidance
+
+Use the TanStack and Modern Web Guidance plugins when working on OpenMSP. Trace each change to the affected browser behavior, framework APIs and server contracts. Look up the relevant TanStack guides for the installed packages, including their version-specific implementation notes, and search Modern Web Guidance for each affected web pattern. Read the matching guides before choosing an approach. Check advice against the lockfile, generated types, browser support and tests. If a source is unavailable or disagrees with the installed version, say what you verified and where uncertainty remains.
+
 ## Design for the next reader
 
 Apply these principles to every change, including tests, documentation, migrations, user interfaces and operational messages.
