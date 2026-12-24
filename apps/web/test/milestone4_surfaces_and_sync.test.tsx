@@ -27,7 +27,7 @@ import {
 } from "@tanstack/react-router"
 import React, { act } from "react"
 import { createRoot } from "react-dom/client"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { BlastRadiusGraph } from "../src/components/BlastRadiusGraph"
 import { DynamicBlueprintForm } from "../src/components/DynamicBlueprintForm"
@@ -51,7 +51,6 @@ import {
   inspectPersistedTokenLeakage,
   K8S_NAMESPACE_FORM_LAYOUT,
   K8S_NAMESPACE_JSON_SCHEMA,
-  loadSealedDurableCursors,
   MultiTabSyncCoordinator,
   PERSONA_PRESETS,
   type PortableCursorSnapshot,
@@ -61,7 +60,7 @@ import {
   refreshOidcRamSessionSilently,
   registerUiQueryCachePurgeListener,
   sanitizeInternalReturnPath,
-  sealDurableCursorIfEligible,
+  setActiveRpcPersona,
   serializeRowWithBigInt,
   setControlPlaneAuthConfig,
   setCustomRpcClientsForTests,
@@ -382,9 +381,11 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       _lockName,
       signal,
       heldCallback,
+      onQueued,
     ) => {
       if (signal.aborted) return
       if (lockBusy) {
+        onQueued()
         await new Promise<void>((resolve, reject) => {
           const wake = () => resolve()
           waiters.push(wake)
@@ -443,74 +444,106 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       }>,
     ) => {
       let streamCalls = 0
+      const applyDelta = async (
+        d: EntityDelta,
+      ): Promise<PortableRowSnapshot | null> => {
+        if (d.kind === DeltaKind.TOMBSTONE_SCOPE) {
+          for (const [k, r] of rowsMap.entries()) {
+            if (r.tenantId === d.tenantId) rowsMap.delete(k)
+          }
+          await applyEntityDelta(d)
+          return {
+            collection: "work-items",
+            kind: "tombstone_scope",
+            tenantId: d.tenantId,
+            entityId: "",
+            ephemeralRamOnly: true,
+          }
+        }
+        if (d.payload.case === "workItem" && d.payload.value) {
+          const wi = d.payload.value
+          const row: WorkItemRow = {
+            id: wi.id,
+            displayKey: wi.displayKey,
+            tenantId: wi.tenantId,
+            kind: wi.kind,
+            title: wi.title,
+            descriptionMd: wi.descriptionTokenizedMd,
+            lifecycleState: wi.lifecycleState,
+            severity: wi.severity,
+            priority: wi.priority,
+            visibility: wi.visibility,
+            assignedTeamId: wi.assignedTeamId,
+            primaryResourceUri: wi.primaryResourceUri,
+            impactedCfsUris: wi.impactedCfsUris,
+            slaRemainingSecs: 1800,
+            slaClockRunning: true,
+            orderItemCount: 0,
+            version: wi.version,
+            ephemeralRamOnly: d.ephemeralRamOnly,
+          }
+          rowsMap.set(row.id, row)
+          return {
+            collection: "work-items",
+            kind: "upsert",
+            tenantId: row.tenantId,
+            entityId: row.id,
+            ephemeralRamOnly: d.ephemeralRamOnly,
+            serializedRowJson: serializeRowWithBigInt(row),
+          }
+        }
+        return null
+      }
+      const applyRow = async (snap: PortableRowSnapshot) => {
+        if (snap.kind === "tombstone_scope") {
+          for (const [k, r] of rowsMap.entries()) {
+            if (r.tenantId === snap.tenantId) rowsMap.delete(k)
+          }
+          return
+        }
+        if (snap.kind === "upsert" && snap.serializedRowJson) {
+          const row = deserializeRowWithBigInt<WorkItemRow>(
+            snap.serializedRowJson,
+          )
+          rowsMap.set(row.id, row)
+        }
+      }
       return {
         getActorId: () => DEMO_IDS.actorAstrid,
         getStoreEpochId: getEpoch,
-        isEphemeralTenant: (tid: string) => ephemeralTenants.has(tid),
-        applyDeltaAndProjectRow: async (
-          d: EntityDelta,
-        ): Promise<PortableRowSnapshot | null> => {
-          if (d.kind === DeltaKind.TOMBSTONE_SCOPE) {
-            for (const [k, r] of rowsMap.entries()) {
-              if (r.tenantId === d.tenantId) rowsMap.delete(k)
-            }
-            await applyEntityDelta(d)
-            return {
-              collection: "work-items",
-              kind: "tombstone_scope",
-              tenantId: d.tenantId,
-              entityId: "",
-              ephemeralRamOnly: true,
-            }
+        commitStreamBatch: async (chunk: {
+          deltas: ReadonlyArray<EntityDelta>
+          updatedCursors: ReadonlyArray<ScopeCollectionCursor>
+        }) => {
+          const projectedRows: PortableRowSnapshot[] = []
+          const tombstonedTenants = new Set<string>()
+          for (const d of chunk.deltas) {
+            const row = await applyDelta(d)
+            if (row) projectedRows.push(row)
+            if (d.kind === DeltaKind.TOMBSTONE_SCOPE)
+              tombstonedTenants.add(d.tenantId)
           }
-          if (d.payload.case === "workItem" && d.payload.value) {
-            const wi = d.payload.value
-            const row: WorkItemRow = {
-              id: wi.id,
-              displayKey: wi.displayKey,
-              tenantId: wi.tenantId,
-              kind: wi.kind,
-              title: wi.title,
-              descriptionMd: wi.descriptionTokenizedMd,
-              lifecycleState: wi.lifecycleState,
-              severity: wi.severity,
-              priority: wi.priority,
-              visibility: wi.visibility,
-              assignedTeamId: wi.assignedTeamId,
-              primaryResourceUri: wi.primaryResourceUri,
-              impactedCfsUris: wi.impactedCfsUris,
-              slaRemainingSecs: 1800,
-              slaClockRunning: true,
-              orderItemCount: 0,
-              version: wi.version,
-              ephemeralRamOnly: d.ephemeralRamOnly,
-            }
-            rowsMap.set(row.id, row)
-            return {
-              collection: "work-items",
-              kind: "upsert",
-              tenantId: row.tenantId,
-              entityId: row.id,
-              ephemeralRamOnly: d.ephemeralRamOnly,
-              serializedRowJson: serializeRowWithBigInt(row),
-            }
-          }
-          return null
-        },
-        applyProjectedFollowerRow: async (snap: PortableRowSnapshot) => {
-          if (snap.kind === "tombstone_scope") {
-            for (const [k, r] of rowsMap.entries()) {
-              if (r.tenantId === snap.tenantId) rowsMap.delete(k)
-            }
-            return
-          }
-          if (snap.kind === "upsert" && snap.serializedRowJson) {
-            const row = deserializeRowWithBigInt<WorkItemRow>(
-              snap.serializedRowJson,
-            )
-            rowsMap.set(row.id, row)
+          const committedCursors = chunk.updatedCursors
+            .filter((c) => !tombstonedTenants.has(c.tenantId))
+            .map((c) => ({
+              tenantId: c.tenantId,
+              collection: c.collection,
+              lastJetstreamSeq: String(c.lastJetstreamSeq),
+              ephemeralRamOnly: ephemeralTenants.has(c.tenantId),
+            }))
+          return {
+            projectedRows,
+            committedCursors,
+            tombstonedTenants,
+            resetRequired: false,
           }
         },
+        applyFollowerBatch: async (
+          rows: ReadonlyArray<PortableRowSnapshot>,
+        ) => {
+          for (const row of rows) await applyRow(row)
+        },
+        restoreOnTakeover: async () => null,
         onEpochOrResetRequired: async (observedEpoch?: string) => {
           epochResetCount++
           const nextEpoch = observedEpoch ?? "epoch-2"
@@ -541,7 +574,6 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             collection: SyncCollection.WORK_ITEMS,
             lastJetstreamSeq: "42",
           }
-          await sealDurableCursorIfEligible(freshCursor)
           return {
             storeEpochId: nextEpoch,
             rows: [
@@ -572,15 +604,6 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             }
           }
         },
-        sealDurableCursor: (cur: {
-          readonly tenantId: string
-          readonly collection: SyncCollection
-          readonly lastJetstreamSeq: string
-        }) => {
-          if (ephemeralTenants.has(cur.tenantId)) return Promise.resolve()
-          return sealDurableCursorIfEligible(cur)
-        },
-        loadSealedDurableCursors,
         openDeltaStream: (
           cursors: ReadonlyArray<ScopeCollectionCursor>,
           signal: AbortSignal,
@@ -760,9 +783,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       ),
     })
 
-    tabA.start()
-    tabB.start()
-    await new Promise((r) => setTimeout(r, 100))
+    await tabA.start()
+    await tabB.start()
+    await vi.waitFor(() => expect(tabBEpoch).toBe("epoch-2"))
 
     // W04: Both leader Tab A AND follower Tab B converged to epoch-2, stale gen-1 row discarded, ephemeral purged!
     expect(tabA.isLeader).toBe(true)
@@ -797,7 +820,11 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
 
     // Close Tab A -> Tab B promotes to leader on epoch-2 and resumes StreamDeltas from seq 42!
     tabA.stop()
-    await new Promise((r) => setTimeout(r, 60))
+    await vi.waitFor(() =>
+      expect(openedStreamCursorsByTab.some((x) => x.tab === "tab-B")).toBe(
+        true,
+      ),
+    )
     expect(tabB.isLeader).toBe(true)
     const tabBOpened = openedStreamCursorsByTab.find((x) => x.tab === "tab-B")!
     expect(tabBOpened.epoch).toBe("epoch-2")
@@ -832,10 +859,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         },
       },
     })
-    tabA2.start()
+    await tabA2.start()
     tabB.broadcastSessionPurged("signed_out")
-    await new Promise((r) => setTimeout(r, 25))
-    expect(tabAPurged).toBe(true)
+    await vi.waitFor(() => expect(tabAPurged).toBe(true))
     expect(tabBPurged).toBe(false)
 
     unsubPurge()
@@ -1200,6 +1226,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         issueBrowserCacheSessionKey: async () => ({
           aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
           storeEpochId: "epoch-ui-1",
+          tenantScopes: [
+            { tenantId: DEMO_IDS.tenantFjordBank, ephemeralRamOnly: false },
+          ],
         }),
         streamDeltas: async function* () {
           yield { deltas: [], updatedCursors: [] }
@@ -1304,9 +1333,14 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     })
     expect(capturedTransitions.length).toBe(1)
     expect(capturedTransitions[0]?.["expectedVersion"]).toBe(2n)
-    expect(workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)?.lifecycleState).toBe(
-      "COMPLETED",
-    )
+    await act(async () => {
+      await vi.waitFor(() =>
+        expect(
+          workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)
+            ?.lifecycleState,
+        ).toBe("COMPLETED"),
+      )
+    })
 
     // W07: Note draft on FB-INC-1042 does NOT leak onto OL-ORD-2018 when switching via W19 route navigation!
     const noteArea = host.querySelector<HTMLTextAreaElement>(
@@ -1443,7 +1477,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
   it("enforces ClientPortal W02 503 draft preservation, W07 org-scoped drafts, W15 requester CFS + optional service + terminal states + vanished reconciliation, and W06/W16 router guards", async () => {
     const maja = PERSONA_PRESETS.find((p) => p.role === "client_requester")!
     await purgeAllSessionStateOnUnauthorizedOrLogout({ broadcast: false })
-    await switchActivePersonaAndPurgeCaches(maja)
+    setActiveRpcPersona(maja)
 
     let cfsQueriedByRequester = false
     const capturedCreateWorkItems: Array<Record<string, unknown>> = []
@@ -1454,6 +1488,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         issueBrowserCacheSessionKey: async () => ({
           aes256GcmKeyMaterial: new Uint8Array(32).fill(5),
           storeEpochId: "epoch-portal-req-1",
+          tenantScopes: [
+            { tenantId: DEMO_IDS.tenantOsloLogistics, ephemeralRamOnly: false },
+          ],
         }),
         streamDeltas: async function* () {
           yield { deltas: [], updatedCursors: [] }

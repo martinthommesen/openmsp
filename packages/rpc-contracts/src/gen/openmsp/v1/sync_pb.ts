@@ -18,7 +18,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file openmsp/v1/sync.proto.
  */
 export const file_openmsp_v1_sync: GenFile = /*@__PURE__*/
-  fileDesc("ChVvcGVubXNwL3YxL3N5bmMucHJvdG8SCm9wZW5tc3AudjEiSAoiSXNzdWVCcm93c2VyQ2FjaGVTZXNzaW9uS2V5UmVxdWVzdBIiChpicm93c2VyX2RldmljZV9maW5nZXJwcmludBgBIAEoCSKUAQojSXNzdWVCcm93c2VyQ2FjaGVTZXNzaW9uS2V5UmVzcG9uc2USHwoXYWVzMjU2X2djbV9rZXlfbWF0ZXJpYWwYASABKAwSNAoQbGVhc2VfZXhwaXJlc19hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFgoOc3RvcmVfZXBvY2hfaWQYAyABKAkikgEKFVNjb3BlQ29sbGVjdGlvbkN1cnNvchIRCgl0ZW5hbnRfaWQYASABKAkSLgoKY29sbGVjdGlvbhgCIAEoDjIaLm9wZW5tc3AudjEuU3luY0NvbGxlY3Rpb24SGgoSbGFzdF9qZXRzdHJlYW1fc2VxGAMgASgEEhoKEmVwaGVtZXJhbF9yYW1fb25seRgEIAEoCCKPAQoQQ2ZzSGVhbHRoU3VtbWFyeRIRCgl0ZW5hbnRfaWQYASABKAkSDwoHY2ZzX3VyaRgCIAEoCRIQCghjZnNfbmFtZRgDIAEoCRIUCgxoZWFsdGhfc3RhdGUYBCABKAkSGgoSYWN0aXZlX2FsYXJtX2NvdW50GAUgASgFEhMKC3NsYV9hdF9yaXNrGAYgASgIIsEBChxCb290c3RyYXBTeW5jU25hcHNob3RSZXF1ZXN0EhIKCnRlbmFudF9pZHMYASADKAkSOgoWc3Vic2NyaWJlZF9jb2xsZWN0aW9ucxgCIAMoDjIaLm9wZW5tc3AudjEuU3luY0NvbGxlY3Rpb24SHwoXZXhwZWN0ZWRfc3RvcmVfZXBvY2hfaWQYAyABKAkSMAoLY29uc2lzdGVuY3kYBCABKAsyGy5vcGVubXNwLnYxLlJlYWRDb25zaXN0ZW5jeSLXAgodQm9vdHN0cmFwU3luY1NuYXBzaG90UmVzcG9uc2USFgoOc3RvcmVfZXBvY2hfaWQYASABKAkSMgoHY3Vyc29ycxgCIAMoCzIhLm9wZW5tc3AudjEuU2NvcGVDb2xsZWN0aW9uQ3Vyc29yEigKCndvcmtfaXRlbXMYAyADKAsyFC5vcGVubXNwLnYxLldvcmtJdGVtEiEKBmFsYXJtcxgEIAMoCzIRLm9wZW5tc3AudjEuQWxhcm0SNQoJYXBwcm92YWxzGAUgAygLMiIub3Blbm1zcC52MS5BcHByb3ZhbFJlcXVlc3RTdW1tYXJ5EjAKCmNmc19oZWFsdGgYBiADKAsyHC5vcGVubXNwLnYxLkNmc0hlYWx0aFN1bW1hcnkSNAoLY29uc2lzdGVuY3kYByABKAsyHy5vcGVubXNwLnYxLkNvbnNpc3RlbmN5TWV0YWRhdGEixgEKE1N0cmVhbURlbHRhc1JlcXVlc3QSHwoXZXhwZWN0ZWRfc3RvcmVfZXBvY2hfaWQYASABKAkSMgoHY3Vyc29ycxgCIAMoCzIhLm9wZW5tc3AudjEuU2NvcGVDb2xsZWN0aW9uQ3Vyc29yEh4KFmxhc3Rfc3BpY2VkYl96ZWRfdG9rZW4YAyABKAkSOgoWc3Vic2NyaWJlZF9jb2xsZWN0aW9ucxgEIAMoDjIaLm9wZW5tc3AudjEuU3luY0NvbGxlY3Rpb24isQQKC0VudGl0eURlbHRhEhUKDWpldHN0cmVhbV9zZXEYASABKAQSEQoJdGVuYW50X2lkGAIgASgJEi4KCmNvbGxlY3Rpb24YAyABKA4yGi5vcGVubXNwLnYxLlN5bmNDb2xsZWN0aW9uEhEKCWVudGl0eV9pZBgEIAEoCRIWCg5lbnRpdHlfdmVyc2lvbhgFIAEoAxIjCgRraW5kGAYgASgOMhUub3Blbm1zcC52MS5EZWx0YUtpbmQSGgoSZXBoZW1lcmFsX3JhbV9vbmx5GAcgASgIEikKCXdvcmtfaXRlbRgIIAEoCzIULm9wZW5tc3AudjEuV29ya0l0ZW1IABIiCgVhbGFybRgJIAEoCzIRLm9wZW5tc3AudjEuQWxhcm1IABI2CghhcHByb3ZhbBgKIAEoCzIiLm9wZW5tc3AudjEuQXBwcm92YWxSZXF1ZXN0U3VtbWFyeUgAEjIKCmNmc19oZWFsdGgYCyABKAsyHC5vcGVubXNwLnYxLkNmc0hlYWx0aFN1bW1hcnlIABIuCgplbWl0dGVkX2F0GAwgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBI0Cg1lbnZlbG9wZV9raW5kGA0gASgOMh0ub3Blbm1zcC52MS5EZWx0YUVudmVsb3BlS2luZBIwCgpzbGFfdGltZXJzGA4gAygLMhwub3Blbm1zcC52MS5TbGFUaW1lclNuYXBzaG90QgkKB3BheWxvYWQisQEKFFN0cmVhbURlbHRhc1Jlc3BvbnNlEicKBmRlbHRhcxgBIAMoCzIXLm9wZW5tc3AudjEuRW50aXR5RGVsdGESOgoPdXBkYXRlZF9jdXJzb3JzGAIgAygLMiEub3Blbm1zcC52MS5TY29wZUNvbGxlY3Rpb25DdXJzb3ISNAoLY29uc2lzdGVuY3kYAyABKAsyHy5vcGVubXNwLnYxLkNvbnNpc3RlbmN5TWV0YWRhdGEqrAEKDlN5bmNDb2xsZWN0aW9uEh8KG1NZTkNfQ09MTEVDVElPTl9VTlNQRUNJRklFRBAAEh4KGlNZTkNfQ09MTEVDVElPTl9XT1JLX0lURU1TEAESGgoWU1lOQ19DT0xMRUNUSU9OX0FMQVJNUxACEh0KGVNZTkNfQ09MTEVDVElPTl9BUFBST1ZBTFMQAxIeChpTWU5DX0NPTExFQ1RJT05fQ0ZTX0hFQUxUSBAEKq4BCglEZWx0YUtpbmQSGgoWREVMVEFfS0lORF9VTlNQRUNJRklFRBAAEhUKEURFTFRBX0tJTkRfVVBTRVJUEAESFQoRREVMVEFfS0lORF9ERUxFVEUQAhIeChpERUxUQV9LSU5EX1RPTUJTVE9ORV9TQ09QRRADEh0KGURFTFRBX0tJTkRfUkVTRVRfUkVRVUlSRUQQBBIYChRERUxUQV9LSU5EX0hFQVJUQkVBVBAFKq8BChFEZWx0YUVudmVsb3BlS2luZBIjCh9ERUxUQV9FTlZFTE9QRV9LSU5EX1VOU1BFQ0lGSUVEEAASIwofREVMVEFfRU5WRUxPUEVfS0lORF9SRUNPUkRfRlVMTBABEiYKIkRFTFRBX0VOVkVMT1BFX0tJTkRfUkVDT1JEX1BPSU5URVIQAhIoCiRERUxUQV9FTlZFTE9QRV9LSU5EX1NMQV9USU1FUl9VUERBVEUQAzLQAgoLU3luY1NlcnZpY2USfgobSXNzdWVCcm93c2VyQ2FjaGVTZXNzaW9uS2V5Ei4ub3Blbm1zcC52MS5Jc3N1ZUJyb3dzZXJDYWNoZVNlc3Npb25LZXlSZXF1ZXN0Gi8ub3Blbm1zcC52MS5Jc3N1ZUJyb3dzZXJDYWNoZVNlc3Npb25LZXlSZXNwb25zZRJsChVCb290c3RyYXBTeW5jU25hcHNob3QSKC5vcGVubXNwLnYxLkJvb3RzdHJhcFN5bmNTbmFwc2hvdFJlcXVlc3QaKS5vcGVubXNwLnYxLkJvb3RzdHJhcFN5bmNTbmFwc2hvdFJlc3BvbnNlElMKDFN0cmVhbURlbHRhcxIfLm9wZW5tc3AudjEuU3RyZWFtRGVsdGFzUmVxdWVzdBogLm9wZW5tc3AudjEuU3RyZWFtRGVsdGFzUmVzcG9uc2UwAUKkAQoOY29tLm9wZW5tc3AudjFCCVN5bmNQcm90b1ABWj5naXRodWIuY29tL21hcnRpbnRob21tZXNlbi9vcGVubXNwL2dlbi9nby9vcGVubXNwL3YxO29wZW5tc3B2MaICA09YWKoCCk9wZW5tc3AuVjHKAgpPcGVubXNwXFYx4gIWT3Blbm1zcFxWMVxHUEJNZXRhZGF0YeoCC09wZW5tc3A6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp, file_openmsp_v1_common, file_openmsp_v1_intelligence, file_openmsp_v1_operations]);
+  fileDesc("ChVvcGVubXNwL3YxL3N5bmMucHJvdG8SCm9wZW5tc3AudjEiSAoiSXNzdWVCcm93c2VyQ2FjaGVTZXNzaW9uS2V5UmVxdWVzdBIiChpicm93c2VyX2RldmljZV9maW5nZXJwcmludBgBIAEoCSLIAQojSXNzdWVCcm93c2VyQ2FjaGVTZXNzaW9uS2V5UmVzcG9uc2USHwoXYWVzMjU2X2djbV9rZXlfbWF0ZXJpYWwYASABKAwSNAoQbGVhc2VfZXhwaXJlc19hdBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASFgoOc3RvcmVfZXBvY2hfaWQYAyABKAkSMgoNdGVuYW50X3Njb3BlcxgEIAMoCzIbLm9wZW5tc3AudjEuU3luY1RlbmFudFNjb3BlIkAKD1N5bmNUZW5hbnRTY29wZRIRCgl0ZW5hbnRfaWQYASABKAkSGgoSZXBoZW1lcmFsX3JhbV9vbmx5GAIgASgIIpIBChVTY29wZUNvbGxlY3Rpb25DdXJzb3ISEQoJdGVuYW50X2lkGAEgASgJEi4KCmNvbGxlY3Rpb24YAiABKA4yGi5vcGVubXNwLnYxLlN5bmNDb2xsZWN0aW9uEhoKEmxhc3RfamV0c3RyZWFtX3NlcRgDIAEoBBIaChJlcGhlbWVyYWxfcmFtX29ubHkYBCABKAgijwEKEENmc0hlYWx0aFN1bW1hcnkSEQoJdGVuYW50X2lkGAEgASgJEg8KB2Nmc191cmkYAiABKAkSEAoIY2ZzX25hbWUYAyABKAkSFAoMaGVhbHRoX3N0YXRlGAQgASgJEhoKEmFjdGl2ZV9hbGFybV9jb3VudBgFIAEoBRITCgtzbGFfYXRfcmlzaxgGIAEoCCLBAQocQm9vdHN0cmFwU3luY1NuYXBzaG90UmVxdWVzdBISCgp0ZW5hbnRfaWRzGAEgAygJEjoKFnN1YnNjcmliZWRfY29sbGVjdGlvbnMYAiADKA4yGi5vcGVubXNwLnYxLlN5bmNDb2xsZWN0aW9uEh8KF2V4cGVjdGVkX3N0b3JlX2Vwb2NoX2lkGAMgASgJEjAKC2NvbnNpc3RlbmN5GAQgASgLMhsub3Blbm1zcC52MS5SZWFkQ29uc2lzdGVuY3ki1wIKHUJvb3RzdHJhcFN5bmNTbmFwc2hvdFJlc3BvbnNlEhYKDnN0b3JlX2Vwb2NoX2lkGAEgASgJEjIKB2N1cnNvcnMYAiADKAsyIS5vcGVubXNwLnYxLlNjb3BlQ29sbGVjdGlvbkN1cnNvchIoCgp3b3JrX2l0ZW1zGAMgAygLMhQub3Blbm1zcC52MS5Xb3JrSXRlbRIhCgZhbGFybXMYBCADKAsyES5vcGVubXNwLnYxLkFsYXJtEjUKCWFwcHJvdmFscxgFIAMoCzIiLm9wZW5tc3AudjEuQXBwcm92YWxSZXF1ZXN0U3VtbWFyeRIwCgpjZnNfaGVhbHRoGAYgAygLMhwub3Blbm1zcC52MS5DZnNIZWFsdGhTdW1tYXJ5EjQKC2NvbnNpc3RlbmN5GAcgASgLMh8ub3Blbm1zcC52MS5Db25zaXN0ZW5jeU1ldGFkYXRhIt8BChNTdHJlYW1EZWx0YXNSZXF1ZXN0Eh8KF2V4cGVjdGVkX3N0b3JlX2Vwb2NoX2lkGAEgASgJEjIKB2N1cnNvcnMYAiADKAsyIS5vcGVubXNwLnYxLlNjb3BlQ29sbGVjdGlvbkN1cnNvchIeChZsYXN0X3NwaWNlZGJfemVkX3Rva2VuGAMgASgJEjoKFnN1YnNjcmliZWRfY29sbGVjdGlvbnMYBCADKA4yGi5vcGVubXNwLnYxLlN5bmNDb2xsZWN0aW9uEhcKD3Jlc3VtZV9zbmFwc2hvdBgFIAEoCCKxBAoLRW50aXR5RGVsdGESFQoNamV0c3RyZWFtX3NlcRgBIAEoBBIRCgl0ZW5hbnRfaWQYAiABKAkSLgoKY29sbGVjdGlvbhgDIAEoDjIaLm9wZW5tc3AudjEuU3luY0NvbGxlY3Rpb24SEQoJZW50aXR5X2lkGAQgASgJEhYKDmVudGl0eV92ZXJzaW9uGAUgASgDEiMKBGtpbmQYBiABKA4yFS5vcGVubXNwLnYxLkRlbHRhS2luZBIaChJlcGhlbWVyYWxfcmFtX29ubHkYByABKAgSKQoJd29ya19pdGVtGAggASgLMhQub3Blbm1zcC52MS5Xb3JrSXRlbUgAEiIKBWFsYXJtGAkgASgLMhEub3Blbm1zcC52MS5BbGFybUgAEjYKCGFwcHJvdmFsGAogASgLMiIub3Blbm1zcC52MS5BcHByb3ZhbFJlcXVlc3RTdW1tYXJ5SAASMgoKY2ZzX2hlYWx0aBgLIAEoCzIcLm9wZW5tc3AudjEuQ2ZzSGVhbHRoU3VtbWFyeUgAEi4KCmVtaXR0ZWRfYXQYDCABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEjQKDWVudmVsb3BlX2tpbmQYDSABKA4yHS5vcGVubXNwLnYxLkRlbHRhRW52ZWxvcGVLaW5kEjAKCnNsYV90aW1lcnMYDiADKAsyHC5vcGVubXNwLnYxLlNsYVRpbWVyU25hcHNob3RCCQoHcGF5bG9hZCKxAQoUU3RyZWFtRGVsdGFzUmVzcG9uc2USJwoGZGVsdGFzGAEgAygLMhcub3Blbm1zcC52MS5FbnRpdHlEZWx0YRI6Cg91cGRhdGVkX2N1cnNvcnMYAiADKAsyIS5vcGVubXNwLnYxLlNjb3BlQ29sbGVjdGlvbkN1cnNvchI0Cgtjb25zaXN0ZW5jeRgDIAEoCzIfLm9wZW5tc3AudjEuQ29uc2lzdGVuY3lNZXRhZGF0YSqsAQoOU3luY0NvbGxlY3Rpb24SHwobU1lOQ19DT0xMRUNUSU9OX1VOU1BFQ0lGSUVEEAASHgoaU1lOQ19DT0xMRUNUSU9OX1dPUktfSVRFTVMQARIaChZTWU5DX0NPTExFQ1RJT05fQUxBUk1TEAISHQoZU1lOQ19DT0xMRUNUSU9OX0FQUFJPVkFMUxADEh4KGlNZTkNfQ09MTEVDVElPTl9DRlNfSEVBTFRIEAQqrgEKCURlbHRhS2luZBIaChZERUxUQV9LSU5EX1VOU1BFQ0lGSUVEEAASFQoRREVMVEFfS0lORF9VUFNFUlQQARIVChFERUxUQV9LSU5EX0RFTEVURRACEh4KGkRFTFRBX0tJTkRfVE9NQlNUT05FX1NDT1BFEAMSHQoZREVMVEFfS0lORF9SRVNFVF9SRVFVSVJFRBAEEhgKFERFTFRBX0tJTkRfSEVBUlRCRUFUEAUqrwEKEURlbHRhRW52ZWxvcGVLaW5kEiMKH0RFTFRBX0VOVkVMT1BFX0tJTkRfVU5TUEVDSUZJRUQQABIjCh9ERUxUQV9FTlZFTE9QRV9LSU5EX1JFQ09SRF9GVUxMEAESJgoiREVMVEFfRU5WRUxPUEVfS0lORF9SRUNPUkRfUE9JTlRFUhACEigKJERFTFRBX0VOVkVMT1BFX0tJTkRfU0xBX1RJTUVSX1VQREFURRADMtACCgtTeW5jU2VydmljZRJ+ChtJc3N1ZUJyb3dzZXJDYWNoZVNlc3Npb25LZXkSLi5vcGVubXNwLnYxLklzc3VlQnJvd3NlckNhY2hlU2Vzc2lvbktleVJlcXVlc3QaLy5vcGVubXNwLnYxLklzc3VlQnJvd3NlckNhY2hlU2Vzc2lvbktleVJlc3BvbnNlEmwKFUJvb3RzdHJhcFN5bmNTbmFwc2hvdBIoLm9wZW5tc3AudjEuQm9vdHN0cmFwU3luY1NuYXBzaG90UmVxdWVzdBopLm9wZW5tc3AudjEuQm9vdHN0cmFwU3luY1NuYXBzaG90UmVzcG9uc2USUwoMU3RyZWFtRGVsdGFzEh8ub3Blbm1zcC52MS5TdHJlYW1EZWx0YXNSZXF1ZXN0GiAub3Blbm1zcC52MS5TdHJlYW1EZWx0YXNSZXNwb25zZTABQqQBCg5jb20ub3Blbm1zcC52MUIJU3luY1Byb3RvUAFaPmdpdGh1Yi5jb20vbWFydGludGhvbW1lc2VuL29wZW5tc3AvZ2VuL2dvL29wZW5tc3AvdjE7b3Blbm1zcHYxogIDT1hYqgIKT3Blbm1zcC5WMcoCCk9wZW5tc3BcVjHiAhZPcGVubXNwXFYxXEdQQk1ldGFkYXRh6gILT3Blbm1zcDo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp, file_openmsp_v1_common, file_openmsp_v1_intelligence, file_openmsp_v1_operations]);
 
 /**
  * @generated from message openmsp.v1.IssueBrowserCacheSessionKeyRequest
@@ -57,6 +57,14 @@ export type IssueBrowserCacheSessionKeyResponse = Message<"openmsp.v1.IssueBrows
    * @generated from field: string store_epoch_id = 3;
    */
   storeEpochId: string;
+
+  /**
+   * Active data grants are narrower than the tenant directory. Check these
+   * before unsealing any rows from a previous browser session.
+   *
+   * @generated from field: repeated openmsp.v1.SyncTenantScope tenant_scopes = 4;
+   */
+  tenantScopes: SyncTenantScope[];
 };
 
 /**
@@ -65,6 +73,28 @@ export type IssueBrowserCacheSessionKeyResponse = Message<"openmsp.v1.IssueBrows
  */
 export const IssueBrowserCacheSessionKeyResponseSchema: GenMessage<IssueBrowserCacheSessionKeyResponse> = /*@__PURE__*/
   messageDesc(file_openmsp_v1_sync, 1);
+
+/**
+ * @generated from message openmsp.v1.SyncTenantScope
+ */
+export type SyncTenantScope = Message<"openmsp.v1.SyncTenantScope"> & {
+  /**
+   * @generated from field: string tenant_id = 1;
+   */
+  tenantId: string;
+
+  /**
+   * @generated from field: bool ephemeral_ram_only = 2;
+   */
+  ephemeralRamOnly: boolean;
+};
+
+/**
+ * Describes the message openmsp.v1.SyncTenantScope.
+ * Use `create(SyncTenantScopeSchema)` to create a new message.
+ */
+export const SyncTenantScopeSchema: GenMessage<SyncTenantScope> = /*@__PURE__*/
+  messageDesc(file_openmsp_v1_sync, 2);
 
 /**
  * Keyed by `(tenant_id, collection)` so single-collection views never skip
@@ -103,7 +133,7 @@ export type ScopeCollectionCursor = Message<"openmsp.v1.ScopeCollectionCursor"> 
  * Use `create(ScopeCollectionCursorSchema)` to create a new message.
  */
 export const ScopeCollectionCursorSchema: GenMessage<ScopeCollectionCursor> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 2);
+  messageDesc(file_openmsp_v1_sync, 3);
 
 /**
  * @generated from message openmsp.v1.CfsHealthSummary
@@ -145,7 +175,7 @@ export type CfsHealthSummary = Message<"openmsp.v1.CfsHealthSummary"> & {
  * Use `create(CfsHealthSummarySchema)` to create a new message.
  */
 export const CfsHealthSummarySchema: GenMessage<CfsHealthSummary> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 3);
+  messageDesc(file_openmsp_v1_sync, 4);
 
 /**
  * @generated from message openmsp.v1.BootstrapSyncSnapshotRequest
@@ -177,7 +207,7 @@ export type BootstrapSyncSnapshotRequest = Message<"openmsp.v1.BootstrapSyncSnap
  * Use `create(BootstrapSyncSnapshotRequestSchema)` to create a new message.
  */
 export const BootstrapSyncSnapshotRequestSchema: GenMessage<BootstrapSyncSnapshotRequest> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 4);
+  messageDesc(file_openmsp_v1_sync, 5);
 
 /**
  * @generated from message openmsp.v1.BootstrapSyncSnapshotResponse
@@ -224,7 +254,7 @@ export type BootstrapSyncSnapshotResponse = Message<"openmsp.v1.BootstrapSyncSna
  * Use `create(BootstrapSyncSnapshotResponseSchema)` to create a new message.
  */
 export const BootstrapSyncSnapshotResponseSchema: GenMessage<BootstrapSyncSnapshotResponse> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 5);
+  messageDesc(file_openmsp_v1_sync, 6);
 
 /**
  * @generated from message openmsp.v1.StreamDeltasRequest
@@ -249,6 +279,15 @@ export type StreamDeltasRequest = Message<"openmsp.v1.StreamDeltasRequest"> & {
    * @generated from field: repeated openmsp.v1.SyncCollection subscribed_collections = 4;
    */
   subscribedCollections: SyncCollection[];
+
+  /**
+   * Resume an authorized working set. A missing scope or changed storage
+   * policy requires a fresh snapshot, even for a collection with no events.
+   * Raw event consumers can instead replay a partial set of cursors.
+   *
+   * @generated from field: bool resume_snapshot = 5;
+   */
+  resumeSnapshot: boolean;
 };
 
 /**
@@ -256,7 +295,7 @@ export type StreamDeltasRequest = Message<"openmsp.v1.StreamDeltasRequest"> & {
  * Use `create(StreamDeltasRequestSchema)` to create a new message.
  */
 export const StreamDeltasRequestSchema: GenMessage<StreamDeltasRequest> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 6);
+  messageDesc(file_openmsp_v1_sync, 7);
 
 /**
  * @generated from message openmsp.v1.EntityDelta
@@ -347,7 +386,7 @@ export type EntityDelta = Message<"openmsp.v1.EntityDelta"> & {
  * Use `create(EntityDeltaSchema)` to create a new message.
  */
 export const EntityDeltaSchema: GenMessage<EntityDelta> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 7);
+  messageDesc(file_openmsp_v1_sync, 8);
 
 /**
  * Buf STANDARD `RPC_RESPONSE_STANDARD_NAME` compliant response wrapper
@@ -376,7 +415,7 @@ export type StreamDeltasResponse = Message<"openmsp.v1.StreamDeltasResponse"> & 
  * Use `create(StreamDeltasResponseSchema)` to create a new message.
  */
 export const StreamDeltasResponseSchema: GenMessage<StreamDeltasResponse> = /*@__PURE__*/
-  messageDesc(file_openmsp_v1_sync, 8);
+  messageDesc(file_openmsp_v1_sync, 9);
 
 /**
  * @generated from enum openmsp.v1.SyncCollection

@@ -46,6 +46,15 @@ import {
   type WebLockAcquireFn,
 } from "./leader_sync"
 import {
+  ProjectionBatch,
+  type Change,
+  type SyncRow,
+  type CollectionName,
+  collections,
+  collectionName,
+  upsert,
+} from "./sync_batch"
+import {
   clearOidcRamSession,
   type ControlPlaneAuthConfig,
   decodeControlPlaneAuthConfig,
@@ -186,6 +195,7 @@ export interface ApprovalRow {
 export interface CfsHealthRow {
   readonly id: string
   readonly tenantId: string
+  readonly version?: bigint
   readonly cfsUri: string
   readonly cfsName: string
   readonly healthState: string
@@ -343,7 +353,7 @@ export const JIT_ROLE_FORM_LAYOUT = JSON.stringify({
 })
 
 // =============================================================================
-// RAM-Only AES-256-GCM Session Key + Partitioned Atomic IndexedDB Cache (W13)
+// RAM-Only AES-256-GCM Session Key + Partitioned Atomic IndexedDB Cache
 // =============================================================================
 
 export interface BrowserRamSessionVault {
@@ -356,11 +366,7 @@ export interface BrowserRamSessionVault {
 }
 
 export type BrowserSessionLifecycle =
-  | "PENDING"
-  | "AUTHENTICATED"
-  | "EXPIRED"
-  | "ERROR"
-  | "SIGNED_OUT"
+  "PENDING" | "AUTHENTICATED" | "EXPIRED" | "ERROR" | "SIGNED_OUT"
 
 export interface BrowserSessionState {
   readonly status: BrowserSessionLifecycle
@@ -373,12 +379,7 @@ export interface BrowserSessionState {
 }
 
 export type SyncHealthStatus =
-  | "LOADING"
-  | "LIVE"
-  | "STALE"
-  | "SYNC_ERROR"
-  | "VERIFIED_EMPTY"
-  | "DEMO"
+  "LOADING" | "LIVE" | "STALE" | "SYNC_ERROR" | "VERIFIED_EMPTY" | "DEMO"
 
 export interface SyncRuntimeStatus {
   readonly status: SyncHealthStatus
@@ -394,11 +395,7 @@ export interface EncryptedEnvelopeRecord {
   readonly cacheKey: string
   readonly tenantId: string
   readonly collection:
-    | "work-items"
-    | "alarms"
-    | "approvals"
-    | "cfs-health"
-    | "__cursor__"
+    "work-items" | "alarms" | "approvals" | "cfs-health" | "__cursor__"
   readonly entityId: string
   readonly storeEpochId: string
   readonly actorId: string
@@ -413,7 +410,6 @@ export type UiQueryCachePurgeScope =
 let activeRamCryptoKey: CryptoKey | null = null
 let activeStoreEpochId = ""
 const ephemeralTenantIds = new Set<string>()
-const ephemeralRowKeysByTenant = new Map<string, Set<string>>()
 const inMemoryEncryptedEnvelopeMirror = new Map<
   string,
   EncryptedEnvelopeRecord
@@ -454,8 +450,7 @@ export const markTenantEphemeralInRam = (tenantId: string) => {
   }
 }
 export const isTenantEphemeralInRam = (tenantId: string): boolean =>
-  ephemeralTenantIds.has(tenantId) ||
-  (ephemeralRowKeysByTenant.get(tenantId)?.size ?? 0) > 0
+  ephemeralTenantIds.has(tenantId)
 
 export const buildIdbCacheKey = (
   actorId: string,
@@ -578,7 +573,8 @@ export const readAllIdbEnvelopes = async (): Promise<
           reject(err instanceof Error ? err : new Error(String(err)))
         }
       },
-    ).catch(() => [] as ReadonlyArray<EncryptedEnvelopeRecord>)
+    )
+    inMemoryEncryptedEnvelopeMirror.clear()
     for (const rec of records) {
       if (rec && typeof rec.cacheKey === "string") {
         inMemoryEncryptedEnvelopeMirror.set(rec.cacheKey, rec)
@@ -588,15 +584,13 @@ export const readAllIdbEnvelopes = async (): Promise<
   return Array.from(inMemoryEncryptedEnvelopeMirror.values())
 }
 
-/**
- * W13: Commits all encrypted row envelopes and cursor envelopes in ONE single
- * IndexedDB `readwrite` transaction and strictly rejects on BOTH `tx.onerror`
- * and `tx.onabort`. The in-memory mirror is updated ONLY after `tx.oncomplete`!
- */
+// Commit rows and checkpoints together. The mirror advances only after
+// IndexedDB confirms that the entire transaction completed.
 export const commitEncryptedBatchAtomically = async (ops: {
   readonly puts?: ReadonlyArray<EncryptedEnvelopeRecord>
   readonly deletes?: ReadonlyArray<string>
   readonly clearAll?: boolean
+  readonly signal?: AbortSignal
 }): Promise<void> => {
   const puts = ops.puts ?? []
   const deletes = ops.deletes ?? []
@@ -606,14 +600,27 @@ export const commitEncryptedBatchAtomically = async (ops: {
   }
 
   const db = await openEncryptedIdb()
+  ops.signal?.throwIfAborted()
   if (db) {
     await new Promise<void>((resolve, reject) => {
       try {
         const tx = db.transaction(IDB_STORE_NAME, "readwrite")
         const store = tx.objectStore(IDB_STORE_NAME)
+        const cancel = () => {
+          try {
+            tx.abort()
+          } catch (err) {
+            if (!(
+              err instanceof DOMException && err.name === "InvalidStateError"
+            ))
+              throw err
+          }
+        }
+        ops.signal?.addEventListener("abort", cancel, { once: true })
         let settled = false
         const fail = (err: unknown) => {
           if (settled) return
+          ops.signal?.removeEventListener("abort", cancel)
           settled = true
           reject(
             err instanceof Error
@@ -623,6 +630,7 @@ export const commitEncryptedBatchAtomically = async (ops: {
         }
         tx.oncomplete = () => {
           if (settled) return
+          ops.signal?.removeEventListener("abort", cancel)
           settled = true
           resolve()
         }
@@ -631,14 +639,15 @@ export const commitEncryptedBatchAtomically = async (ops: {
         tx.onabort = () =>
           fail(tx.error ?? new Error("IndexedDB write transaction aborted"))
 
-        if (clearAll) {
-          store.clear()
-        }
-        for (const key of deletes) {
-          store.delete(key)
-        }
-        for (const env of puts) {
-          store.put(env)
+        try {
+          if (clearAll) store.clear()
+          for (const key of deletes) store.delete(key)
+          for (const env of puts) store.put(env)
+        } catch (err) {
+          // A synchronous DataError after enqueuing deletes does not itself
+          // roll back the transaction.
+          cancel()
+          fail(err)
         }
       } catch (err) {
         sharedIdbPromise = null
@@ -647,6 +656,7 @@ export const commitEncryptedBatchAtomically = async (ops: {
     })
   }
 
+  ops.signal?.throwIfAborted()
   if (clearAll) {
     inMemoryEncryptedEnvelopeMirror.clear()
   }
@@ -657,12 +667,6 @@ export const commitEncryptedBatchAtomically = async (ops: {
     inMemoryEncryptedEnvelopeMirror.set(env.cacheKey, env)
   }
 }
-
-const putIdbEnvelope = async (env: EncryptedEnvelopeRecord): Promise<void> =>
-  commitEncryptedBatchAtomically({ puts: [env] })
-
-const deleteIdbEnvelope = async (cacheKey: string): Promise<void> =>
-  commitEncryptedBatchAtomically({ deletes: [cacheKey] })
 
 const clearAllIdbEnvelopes = async (): Promise<void> =>
   commitEncryptedBatchAtomically({ clearAll: true })
@@ -728,93 +732,6 @@ const encryptEnvelopeRecord = async (params: {
   }
 }
 
-/**
- * Encrypts a non-ephemeral sync row with the non-extractable RAM WebCrypto
- * `AES-256-GCM` session key. Rows marked `ephemeralRamOnly === true` (JIT Break-Glass
- * / Customer Lockbox) strictly bypass disk persistence and stay in volatile JS RAM!
- */
-export const sealSyncRowIfDurable = async (params: {
-  readonly collection: "work-items" | "alarms" | "approvals" | "cfs-health"
-  readonly tenantId: string
-  readonly entityId: string
-  readonly ephemeralRamOnly: boolean
-  readonly row: unknown
-}): Promise<void> => {
-  const cacheKey = buildIdbCacheKey(
-    currentPersona.actorId,
-    activeStoreEpochId,
-    params.tenantId,
-    params.collection,
-    params.entityId,
-  )
-  if (params.ephemeralRamOnly || isTenantEphemeralInRam(params.tenantId)) {
-    markTenantEphemeralInRam(params.tenantId)
-    const set =
-      ephemeralRowKeysByTenant.get(params.tenantId) ?? new Set<string>()
-    set.add(cacheKey)
-    ephemeralRowKeysByTenant.set(params.tenantId, set)
-    await deleteIdbEnvelope(cacheKey)
-    return
-  }
-
-  const env = await encryptEnvelopeRecord({
-    collection: params.collection,
-    tenantId: params.tenantId,
-    entityId: params.entityId,
-    payload: params.row,
-  })
-  if (env) {
-    await putIdbEnvelope(env)
-  }
-}
-
-export const sealDurableCursorIfEligible = async (
-  cursor: PortableCursorSnapshot,
-): Promise<void> => {
-  if (isTenantEphemeralInRam(cursor.tenantId)) {
-    return
-  }
-  const entityId = `${cursor.tenantId}:${cursor.collection}`
-  const env = await encryptEnvelopeRecord({
-    collection: "__cursor__",
-    tenantId: cursor.tenantId,
-    entityId,
-    payload: cursor,
-  })
-  if (env) {
-    await putIdbEnvelope(env)
-  }
-}
-
-export const loadSealedDurableCursors = async (): Promise<
-  ReadonlyArray<PortableCursorSnapshot>
-> => {
-  const envelopes = await readAllIdbEnvelopes()
-  const out: Array<PortableCursorSnapshot> = []
-  const corruptKeys: Array<string> = []
-  for (const env of envelopes) {
-    if (
-      env.collection === "__cursor__" &&
-      env.actorId === currentPersona.actorId &&
-      env.storeEpochId === activeStoreEpochId &&
-      !isTenantEphemeralInRam(env.tenantId)
-    ) {
-      const cur = await unsealEncryptedEnvelope<PortableCursorSnapshot>(env)
-      if (cur) {
-        out.push(cur)
-      } else {
-        corruptKeys.push(env.cacheKey)
-      }
-    }
-  }
-  if (corruptKeys.length > 0) {
-    await commitEncryptedBatchAtomically({ deletes: corruptKeys }).catch(
-      () => {},
-    )
-  }
-  return out
-}
-
 export const unsealEncryptedEnvelope = async <T>(
   env: EncryptedEnvelopeRecord,
 ): Promise<T | null> => {
@@ -847,7 +764,7 @@ export const unsealEncryptedEnvelope = async <T>(
 }
 
 // =============================================================================
-// Reactive Session & Sync Status Store (W02, W14, W16)
+// Reactive Session & Sync Status Store
 // =============================================================================
 
 let currentPersona: ActivePersona = PERSONA_PRESETS[0]!
@@ -889,7 +806,7 @@ const ensureDemoClientsLoaded = async (): Promise<OpenMspClients> => {
   loadedDemoClients = mod.createDemoFallbackClients({
     getCurrentPersona: () => currentPersona,
     onJitWorkItemUnlocked: (row) => {
-      void mergeWorkItemRowMonotonic(row, { ephemeralRamOnly: true })
+      void projectMutation("work-items", { ...row, ephemeralRamOnly: true })
     },
     onJitTenantRevoked: (tenantId) => purgeTenantScopeFromClient(tenantId),
     getWorkItemRow: (id) => workItemsCollection.get(id),
@@ -904,7 +821,7 @@ const ensureDemoClientsLoaded = async (): Promise<OpenMspClients> => {
 }
 
 /**
- * Explicit opt-in demo mode toggle strictly for unit tests (`W02`, `W22`).
+ * Explicit opt-in demo mode toggle strictly for unit tests.
  * Production runtimes NEVER auto-enable demo mode on HTTP 503 or unreachable APIs.
  */
 export const enableTestDemoMode = async (enabled: boolean): Promise<void> => {
@@ -1232,7 +1149,10 @@ const liveWebClients = makeClientsFromTransport(
         try {
           return await next(req)
         } catch (err) {
-          if (err instanceof ConnectError && err.code === Code.Unauthenticated) {
+          if (
+            err instanceof ConnectError &&
+            err.code === Code.Unauthenticated
+          ) {
             await purgeAllSessionStateOnUnauthorizedOrLogout({
               broadcast: true,
               reason: "expired",
@@ -1256,7 +1176,7 @@ export const getClients = (): OpenMspClients => {
 }
 
 /**
- * Executes a ConnectRPC call with optional `AbortSignal` / `timeoutMs` (`W23`),
+ * Executes a ConnectRPC call with optional `AbortSignal` / `timeoutMs`,
  * strictly fail-closed in production (NEVER auto-enabling demo mode on HTTP 503!).
  */
 export const runWithResilientRpc = async <A>(
@@ -1285,7 +1205,7 @@ export const runWithResilientRpc = async <A>(
 }
 
 // =============================================================================
-// Typed ConnectRPC Read/Write Wrappers Forwarding AbortSignal (W23 & Peer Contract)
+// Typed ConnectRPC Read/Write Wrappers Forwarding AbortSignal
 // =============================================================================
 
 export const getKnowledgeEntry = (
@@ -1524,12 +1444,13 @@ export const listAuditLedger = async (
 }
 
 // =============================================================================
-// SLA Timer Normalization & Monotonic Version-Aware Projector (W05, W12)
+// SLA Timer Normalization & Monotonic Version-Aware Projector
 // =============================================================================
 
-const protoTimestampToMs = (
-  ts?: { readonly seconds: bigint; readonly nanos: number },
-): number | null => {
+const protoTimestampToMs = (ts?: {
+  readonly seconds: bigint
+  readonly nanos: number
+}): number | null => {
   if (!ts) return null
   const ms = Number(ts.seconds) * 1000 + Math.floor(ts.nanos / 1_000_000)
   return Number.isFinite(ms) && ms > 0 ? ms : null
@@ -1551,7 +1472,7 @@ export interface NormalizedSlaProjection {
 /**
  * Normalizes SLA timer `metricKind` case-insensitively (`"resolution"`, `"RESOLUTION"`,
  * `"first_response"`) and accurately computes remaining seconds without fabricating
- * a fake 30-minute timer when none is attached (`W05`).
+ * a fake 30-minute timer when none is attached.
  */
 export const extractSlaStateFromTimers = (
   timers: ReadonlyArray<SlaTimerSnapshot>,
@@ -1632,56 +1553,13 @@ export const computeLiveSlaRemainingSecs = (
     return Math.max(0, Math.ceil((row.slaProjectedBreachAtMs - nowMs) / 1000))
   }
   if (row.slaSnapshotAtMs !== undefined) {
-    const elapsed = Math.max(0, Math.floor((nowMs - row.slaSnapshotAtMs) / 1000))
+    const elapsed = Math.max(
+      0,
+      Math.floor((nowMs - row.slaSnapshotAtMs) / 1000),
+    )
     return Math.max(0, row.slaRemainingSecs - elapsed)
   }
   return Math.max(0, row.slaRemainingSecs)
-}
-
-interface EntityTombstoneMark {
-  readonly version: bigint
-  readonly seq: bigint
-}
-
-const entityTombstones = new Map<string, EntityTombstoneMark>()
-const tombstoneKey = (
-  col: "work-items" | "alarms" | "approvals" | "cfs-health",
-  id: string,
-) => `${col}:${id}`
-
-const isBlockedByNewerTombstone = (
-  col: "work-items" | "alarms" | "approvals" | "cfs-health",
-  id: string,
-  version: bigint,
-  seq: bigint,
-): boolean => {
-  const mark = entityTombstones.get(tombstoneKey(col, id))
-  if (!mark) return false
-  if (mark.version > 0n && version > 0n) {
-    if (mark.version > version) return true
-    if (mark.version === version && mark.seq > 0n && seq > 0n && mark.seq >= seq) {
-      return true
-    }
-    if (version > mark.version) {
-      entityTombstones.delete(tombstoneKey(col, id))
-      return false
-    }
-  }
-  if (mark.seq > 0n && seq > 0n && mark.seq >= seq) {
-    return true
-  }
-  if (seq > mark.seq) {
-    entityTombstones.delete(tombstoneKey(col, id))
-  }
-  return false
-}
-
-const approvalStatusRank = (status: string): number => {
-  const s = status.trim().toUpperCase()
-  if (s === "APPROVED" || s === "REJECTED" || s === "EXPIRED" || s === "CANCELLED") {
-    return 2
-  }
-  return 1
 }
 
 export const projectWorkItemFromProto = (
@@ -1794,213 +1672,63 @@ export const projectCfsHealthFromProto = (
     opts?.ephemeralRamOnly ?? isTenantEphemeralInRam(cfs.tenantId),
 })
 
-/**
- * Pure monotonic comparator shared by `BootstrapSyncSnapshot`, `StreamDeltas`,
- * manual refreshes, mutation responses, and follower `BroadcastChannel` writes (`W05`, `W12`).
- */
-export const mergeEntityVersion = <T extends { readonly id: string }>(
-  collection: "work-items" | "alarms" | "approvals" | "cfs-health",
-  existing: T | undefined,
-  incoming: T,
-): T | null => {
-  const incVersion =
-    "version" in incoming && typeof incoming.version === "bigint"
-      ? incoming.version
-      : 0n
-  const incSeq =
-    "lastSeq" in incoming && typeof incoming.lastSeq === "bigint"
-      ? incoming.lastSeq
-      : 0n
+const entityTombstones = new Map<string, Change>()
+const revokedTenants = new Set<string>()
+let syncSession = new AbortController()
+let syncTail = Promise.resolve()
 
-  if (isBlockedByNewerTombstone(collection, incoming.id, incVersion, incSeq)) {
-    return null
-  }
-  if (!existing) {
-    return incoming
-  }
-
-  const extVersion =
-    "version" in existing && typeof existing.version === "bigint"
-      ? existing.version
-      : 0n
-  const extSeq =
-    "lastSeq" in existing && typeof existing.lastSeq === "bigint"
-      ? existing.lastSeq
-      : 0n
-
-  if (collection === "work-items") {
-    if (extVersion > incVersion) {
-      return null
-    }
-    if (extVersion === incVersion && extSeq > 0n && incSeq > 0n && extSeq > incSeq) {
-      return null
-    }
-    return incoming
-  }
-
-  if (collection === "alarms") {
-    if (extVersion > 0n && incVersion > 0n && extVersion > incVersion) {
-      return null
-    }
-    const extUpd = (existing as unknown as AlarmRow).updatedAtMs ?? 0
-    const incUpd = (incoming as unknown as AlarmRow).updatedAtMs ?? 0
-    if (extUpd > 0 && incUpd > 0 && extUpd > incUpd) {
-      return null
-    }
-    if (extSeq > 0n && incSeq > 0n && extSeq > incSeq) {
-      return null
-    }
-    return incoming
-  }
-
-  if (collection === "approvals") {
-    if (extVersion > 0n && incVersion > 0n && extVersion > incVersion) {
-      return null
-    }
-    if (extSeq > 0n && incSeq > 0n && extSeq > incSeq) {
-      return null
-    }
-    const extApr = existing as unknown as ApprovalRow
-    const incApr = incoming as unknown as ApprovalRow
-    // If same payload digest and neither has higher version/seq, never regress terminal status or vote count
-    if (
-      extApr.currentPayloadJcsSha256 === incApr.currentPayloadJcsSha256 &&
-      extVersion === incVersion &&
-      (extSeq === 0n || incSeq === 0n)
-    ) {
-      if (approvalStatusRank(extApr.status) > approvalStatusRank(incApr.status)) {
-        return null
-      }
-      if (
-        extApr.status === incApr.status &&
-        extApr.decisionCount > incApr.decisionCount
-      ) {
-        return null
-      }
-    }
-    return incoming
-  }
-
-  // cfs-health
-  if (extSeq > 0n && incSeq > 0n && extSeq > incSeq) {
-    return null
-  }
-  return incoming
+function endSyncSession() {
+  syncSession.abort()
+  syncSession = new AbortController()
+  syncTail = Promise.resolve()
+  revokedTenants.clear()
+  rowCounts.clear()
+  inFlightEpochRecoveryPromise = null
+  inFlightBootstrapPromise = null
 }
 
-const mergeWorkItemRowMonotonic = async (
-  row: WorkItemRow,
-  opts?: { readonly ephemeralRamOnly?: boolean; readonly skipPersist?: boolean },
-): Promise<WorkItemRow | null> => {
-  const effectiveEphemeral =
-    opts?.ephemeralRamOnly ??
-    (Boolean(row.ephemeralRamOnly) || isTenantEphemeralInRam(row.tenantId))
-  if (effectiveEphemeral) {
-    markTenantEphemeralInRam(row.tenantId)
-  }
-  const normalizedRow: WorkItemRow = {
-    ...row,
-    ephemeralRamOnly: effectiveEphemeral,
-  }
-  const accepted = mergeEntityVersion(
-    "work-items",
-    workItemsCollection.get(row.id),
-    normalizedRow,
+// All readers of the live projection queue their whole read-modify-write cycle.
+// A failed materialization leaves the next job free to retry from the last commit.
+function enqueueSync<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const { signal } = syncSession
+  const next = syncTail.then(() => {
+    signal.throwIfAborted()
+    return job(signal)
+  })
+  syncTail = next.then(
+    () => {},
+    () => {},
   )
-  if (!accepted) {
-    return null
-  }
-  upsertCollectionRow(workItemsCollection, accepted)
-  if (!opts?.skipPersist) {
-    await sealSyncRowIfDurable({
-      collection: "work-items",
-      tenantId: accepted.tenantId,
-      entityId: accepted.id,
-      ephemeralRamOnly: effectiveEphemeral,
-      row: accepted,
-    })
-  }
-  return accepted
+  return next
 }
 
-/**
- * Routes `TransitionWorkItem`, `UpdateWorkItem`, and `CreateWorkItem` responses
- * through the single monotonic version-aware projector (`W05`, `W12`).
- */
-export const projectWorkItemMutationResponse = async (
+async function projectMutation<T extends WorkItemRow | ApprovalRow>(
+  name: "work-items" | "approvals",
+  row: T,
+): Promise<T | null> {
+  return enqueueSync(async (signal) => {
+    if (!activeRamCryptoKey || !grantedTenants.has(row.tenantId)) return null
+    if (row.ephemeralRamOnly) await markRamOnly(row.tenantId, signal)
+    const batch = newBatch()
+    if (!batch.stage(upsert(name, row))) return null
+    const committed = await commitProjection(signal, batch, [])
+    activeTabSyncCoordinator?.broadcastProjectedRows(
+      committed.projectedRows,
+      [],
+    )
+    return row
+  })
+}
+
+export const projectWorkItemMutationResponse = (
   wi: WorkItem,
   opts?: { readonly ephemeralRamOnly?: boolean },
-): Promise<WorkItemRow | null> => {
-  const row = projectWorkItemFromProto(wi, opts)
-  const accepted = await mergeWorkItemRowMonotonic(row, opts)
-  if (accepted && activeTabSyncCoordinator) {
-    activeTabSyncCoordinator.broadcastProjectedRows(
-      [
-        {
-          collection: "work-items",
-          kind: "upsert",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          ephemeralRamOnly: Boolean(accepted.ephemeralRamOnly),
-          serializedRowJson: serializeRowWithBigInt(accepted),
-          entityVersion: accepted.version.toString(),
-        },
-      ],
-      [],
-    )
-  }
-  return accepted
-}
+) => projectMutation("work-items", projectWorkItemFromProto(wi, opts))
 
-/**
- * Routes `DecideApprovalRequest` responses through the single monotonic projector (`W05`, `W12`).
- */
-export const projectApprovalMutationResponse = async (
+export const projectApprovalMutationResponse = (
   apr: ApprovalRequestSummary,
   opts?: { readonly ephemeralRamOnly?: boolean },
-): Promise<ApprovalRow | null> => {
-  const effectiveEphemeral =
-    opts?.ephemeralRamOnly ?? isTenantEphemeralInRam(apr.tenantId)
-  const row = projectApprovalFromProto(apr, {
-    ephemeralRamOnly: effectiveEphemeral,
-  })
-  const accepted = mergeEntityVersion(
-    "approvals",
-    approvalsCollection.get(row.id),
-    row,
-  )
-  if (!accepted) {
-    return null
-  }
-  upsertCollectionRow(approvalsCollection, accepted)
-  await sealSyncRowIfDurable({
-    collection: "approvals",
-    tenantId: accepted.tenantId,
-    entityId: accepted.id,
-    ephemeralRamOnly: effectiveEphemeral,
-    row: accepted,
-  })
-  if (activeTabSyncCoordinator) {
-    activeTabSyncCoordinator.broadcastProjectedRows(
-      [
-        {
-          collection: "approvals",
-          kind: "upsert",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          ephemeralRamOnly: effectiveEphemeral,
-          serializedRowJson: serializeRowWithBigInt(accepted),
-        },
-      ],
-      [],
-    )
-  }
-  return accepted
-}
-
-// =============================================================================
-// Composite Sync Cursors, Atomic Delta Batching & Multi-Tab Coordination
-// =============================================================================
+) => projectMutation("approvals", projectApprovalFromProto(apr, opts))
 
 const syncCursors = new Map<string, ScopeCollectionCursor>()
 let activeStreamAbort: AbortController | null = null
@@ -2009,12 +1737,7 @@ let inFlightBootstrapPromise: Promise<BrowserRamSessionVault> | null = null
 let inFlightEpochRecoveryPromise: Promise<EpochResetRecoveryResult> | null =
   null
 
-const SUBSCRIBED_OPERATOR_COLLECTIONS: ReadonlyArray<SyncCollection> = [
-  SyncCollection.WORK_ITEMS,
-  SyncCollection.ALARMS,
-  SyncCollection.APPROVALS,
-  SyncCollection.CFS_HEALTH,
-]
+const SUBSCRIBED_OPERATOR_COLLECTIONS = Object.values(collections)
 
 const cursorMapKey = (tenantId: string, col: SyncCollection): string =>
   `${tenantId}|${col}`
@@ -2035,22 +1758,11 @@ const advanceCursorMonotonicInMemory = (
     tenantId: cur.tenantId,
     collection: cur.collection,
     lastJetstreamSeq: seq,
+    ephemeralRamOnly: Boolean(cur.ephemeralRamOnly),
   })
   syncCursors.set(key, protoCursor)
   activeTabSyncCoordinator?.recordCursor(protoCursor)
   return true
-}
-
-const getMergedCursors = (): ReadonlyArray<ScopeCollectionCursor> => {
-  const merged = new Map<string, ScopeCollectionCursor>(syncCursors)
-  for (const cur of activeTabSyncCoordinator?.getCursors() ?? []) {
-    const key = cursorMapKey(cur.tenantId, cur.collection)
-    const existing = merged.get(key)
-    if (!existing || cur.lastJetstreamSeq > existing.lastJetstreamSeq) {
-      merged.set(key, cur)
-    }
-  }
-  return Array.from(merged.values())
 }
 
 const wipeAllLocalCollections = () => {
@@ -2067,17 +1779,19 @@ const wipeAllLocalCollections = () => {
     cfsHealthCollection.delete(key)
   }
   entityTombstones.clear()
+  rowCounts.clear()
 }
 
 /**
  * Cryptographically purges the active browser RAM AES-256-GCM key, OIDC RAM tokens,
  * TanStack DB collections, IndexedDB ciphertext envelopes, React Query caches, and
- * BroadcastChannel/storage follower tabs on HTTP `401` / `Code.Unauthenticated` or logout (`W16`).
+ * BroadcastChannel/storage follower tabs on HTTP `401` / `Code.Unauthenticated` or logout.
  */
 export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
   readonly broadcast?: boolean
   readonly reason?: OidcSessionPurgeReason
 }): Promise<void> => {
+  endSyncSession()
   const reason: OidcSessionPurgeReason = opts?.reason ?? "signed_out"
   activeStreamAbort?.abort()
   activeStreamAbort = null
@@ -2094,16 +1808,14 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
   activeRamCryptoKey = null
   activeStoreEpochId = ""
   ephemeralTenantIds.clear()
-  ephemeralRowKeysByTenant.clear()
+  grantedTenants.clear()
   syncCursors.clear()
   wipeAllLocalCollections()
   notifyUiQueryCachePurge({ type: "all" })
   await clearAllIdbEnvelopes().catch(() => {})
 
   const nextStatus: BrowserSessionLifecycle =
-    reason === "expired" || reason === "unauthorized"
-      ? "EXPIRED"
-      : "SIGNED_OUT"
+    reason === "expired" || reason === "unauthorized" ? "EXPIRED" : "SIGNED_OUT"
   updateSessionState({
     status: nextStatus,
     oidcAuthenticated: false,
@@ -2196,1163 +1908,754 @@ export const applyOidcCallbackSession = async (
   return currentPersona
 }
 
-/**
- * Hydrates previously sealed durable rows and JetStream cursors from `IndexedDB`
- * (`IDBObjectStore.getAll()`) strictly partitioned by `(actorId, storeEpochId, tenantId)`.
- * Envelopes from stale epochs or unseal failures are pruned cleanly (`W13`).
- */
-export const hydrateCollectionsAndCursorsFromEncryptedIdb =
-  async (): Promise<void> => {
-    if (!activeRamCryptoKey) {
-      return
-    }
-    const envelopes = await readAllIdbEnvelopes()
-    const keysToDelete: Array<string> = []
-    for (const env of envelopes) {
-      if (env.actorId !== currentPersona.actorId) {
-        continue
-      }
-      if (env.storeEpochId !== activeStoreEpochId) {
-        keysToDelete.push(env.cacheKey)
-        continue
-      }
-      if (isTenantEphemeralInRam(env.tenantId)) {
-        keysToDelete.push(env.cacheKey)
-        continue
-      }
-      if (env.collection === "__cursor__") {
-        const cur = await unsealEncryptedEnvelope<PortableCursorSnapshot>(env)
-        if (!cur) {
-          keysToDelete.push(env.cacheKey)
-          continue
-        }
-        advanceCursorMonotonicInMemory(cur)
-      } else if (env.collection === "work-items") {
-        const row = await unsealEncryptedEnvelope<WorkItemRow>(env)
-        if (!row || row.ephemeralRamOnly) {
-          keysToDelete.push(env.cacheKey)
-          continue
-        }
-        const accepted = mergeEntityVersion(
-          "work-items",
-          workItemsCollection.get(row.id),
-          row,
-        )
-        if (accepted) {
-          upsertCollectionRow(workItemsCollection, accepted)
-        }
-      } else if (env.collection === "alarms") {
-        const row = await unsealEncryptedEnvelope<AlarmRow>(env)
-        if (!row || row.ephemeralRamOnly) {
-          keysToDelete.push(env.cacheKey)
-          continue
-        }
-        const accepted = mergeEntityVersion(
-          "alarms",
-          alarmsCollection.get(row.id),
-          row,
-        )
-        if (accepted) {
-          upsertCollectionRow(alarmsCollection, accepted)
-        }
-      } else if (env.collection === "approvals") {
-        const row = await unsealEncryptedEnvelope<ApprovalRow>(env)
-        if (!row || row.ephemeralRamOnly) {
-          keysToDelete.push(env.cacheKey)
-          continue
-        }
-        const accepted = mergeEntityVersion(
-          "approvals",
-          approvalsCollection.get(row.id),
-          row,
-        )
-        if (accepted) {
-          upsertCollectionRow(approvalsCollection, accepted)
-        }
-      } else if (env.collection === "cfs-health") {
-        const row = await unsealEncryptedEnvelope<CfsHealthRow>(env)
-        if (!row || row.ephemeralRamOnly) {
-          keysToDelete.push(env.cacheKey)
-          continue
-        }
-        const accepted = mergeEntityVersion(
-          "cfs-health",
-          cfsHealthCollection.get(row.id),
-          row,
-        )
-        if (accepted) {
-          upsertCollectionRow(cfsHealthCollection, accepted)
-        }
-      }
-    }
-    if (keysToDelete.length > 0) {
-      await commitEncryptedBatchAtomically({ deletes: keysToDelete }).catch(
-        () => {},
-      )
-    }
-  }
+let grantedTenants = new Set<string>()
 
-/**
- * Purges every row for an evicted tenant scope (`TOMBSTONE_SCOPE` on mid-stream
- * JIT Break-Glass expiry or revocation) across RAM collections, IndexedDB envelopes,
- * composite cursors, and UI React Query caches.
- */
-export const purgeTenantScopeFromClient = async (
-  tenantId: string,
-): Promise<void> => {
-  const keysToDelete: Array<string> = []
-  for (const [id, row] of workItemsCollection.entries()) {
-    if (row.tenantId === tenantId) {
-      workItemsCollection.delete(id)
-      keysToDelete.push(
-        buildIdbCacheKey(
-          currentPersona.actorId,
-          activeStoreEpochId,
-          tenantId,
-          "work-items",
-          id,
-        ),
-      )
-    }
-  }
-  for (const [id, row] of alarmsCollection.entries()) {
-    if (row.tenantId === tenantId) {
-      alarmsCollection.delete(id)
-      keysToDelete.push(
-        buildIdbCacheKey(
-          currentPersona.actorId,
-          activeStoreEpochId,
-          tenantId,
-          "alarms",
-          id,
-        ),
-      )
-    }
-  }
-  for (const [id, row] of approvalsCollection.entries()) {
-    if (row.tenantId === tenantId) {
-      approvalsCollection.delete(id)
-      keysToDelete.push(
-        buildIdbCacheKey(
-          currentPersona.actorId,
-          activeStoreEpochId,
-          tenantId,
-          "approvals",
-          id,
-        ),
-      )
-    }
-  }
-  for (const [id, row] of cfsHealthCollection.entries()) {
-    if (row.tenantId === tenantId) {
-      cfsHealthCollection.delete(id)
-      keysToDelete.push(
-        buildIdbCacheKey(
-          currentPersona.actorId,
-          activeStoreEpochId,
-          tenantId,
-          "cfs-health",
-          id,
-        ),
-      )
-    }
-  }
-  ephemeralRowKeysByTenant.delete(tenantId)
-  for (const k of Array.from(syncCursors.keys())) {
-    if (k.startsWith(`${tenantId}|`)) {
-      syncCursors.delete(k)
-    }
-  }
-  activeTabSyncCoordinator?.clearCursorsForTenant(tenantId)
-  const envelopes = await readAllIdbEnvelopes()
-  for (const env of envelopes) {
-    if (env.tenantId === tenantId) {
-      keysToDelete.push(env.cacheKey)
-    }
-  }
-  if (keysToDelete.length > 0) {
-    await commitEncryptedBatchAtomically({
-      deletes: Array.from(new Set(keysToDelete)),
-    }).catch(() => {})
-  }
-  notifyUiQueryCachePurge({ type: "tenant", tenantId })
+function coversAllScopes(
+  cursors: Iterable<ScopeCollectionCursor | PortableCursorSnapshot>,
+  grants: ReadonlySet<string>,
+) {
+  const keys = new Set(
+    Array.from(cursors, (c) => cursorMapKey(c.tenantId, c.collection)),
+  )
+  return (
+    grants.size > 0 &&
+    keys.size === grants.size * SUBSCRIBED_OPERATOR_COLLECTIONS.length &&
+    Array.from(grants).every((tenantId) =>
+      SUBSCRIBED_OPERATOR_COLLECTIONS.every((col) =>
+        keys.has(cursorMapKey(tenantId, col)),
+      ),
+    )
+  )
 }
 
-interface PreparedDeltaAction {
-  readonly applyRam: () => void
-  readonly idbPut?: EncryptedEnvelopeRecord
-  readonly idbDeleteKey?: string
-  readonly snapshot?: PortableRowSnapshot
-  readonly tombstoneTenantId?: string
-  readonly resetRequired?: boolean
+// Verify the complete snapshot before exposing any cached row. A partial
+// checkpoint cannot recover an older row outside the retained stream window.
+async function restoreCheckpoint(signal: AbortSignal) {
+  if (!activeRamCryptoKey) return null
+  let envelopes: ReadonlyArray<EncryptedEnvelopeRecord>
+  try {
+    envelopes = await readAllIdbEnvelopes()
+  } catch {
+    // No cached progress can be trusted if the transaction failed.
+    signal.throwIfAborted()
+    return null
+  }
+  const remove: string[] = []
+  const cursors = new Map<string, SealedCheckpoint>()
+  let valid = true
+  const batch = newBatch(true)
+  for (const env of envelopes) {
+    signal.throwIfAborted()
+    if (env.actorId !== currentPersona.actorId) continue
+    if (
+      env.storeEpochId !== activeStoreEpochId ||
+      !grantedTenants.has(env.tenantId) ||
+      isTenantEphemeralInRam(env.tenantId)
+    ) {
+      remove.push(env.cacheKey)
+      continue
+    }
+    if (
+      env.cacheKey !==
+      buildIdbCacheKey(
+        env.actorId,
+        env.storeEpochId,
+        env.tenantId,
+        env.collection,
+        env.entityId,
+      )
+    ) {
+      valid = false
+      continue
+    }
+    if (env.collection === "__cursor__") {
+      const cur = await unsealEncryptedEnvelope<SealedCheckpoint>(env)
+      if (
+        !cur ||
+        cur.role !== currentPersona.role ||
+        cur.tenantId !== env.tenantId ||
+        cur.ephemeralRamOnly ||
+        cur.tenantId + ":" + cur.collection !== env.entityId ||
+        !/^\d+$/.test(cur.lastJetstreamSeq) ||
+        !Number.isSafeInteger(cur.rowCount)
+      ) {
+        valid = false
+        continue
+      }
+      cursors.set(cursorMapKey(cur.tenantId, cur.collection), cur)
+    } else {
+      const row = await unsealEncryptedEnvelope<SyncRow>(env)
+      if (
+        !row ||
+        row.ephemeralRamOnly ||
+        row.tenantId !== env.tenantId ||
+        row.id !== env.entityId ||
+        !Object.hasOwn(collections, env.collection)
+      ) {
+        valid = false
+        continue
+      }
+      batch.stage(upsert(env.collection, row))
+    }
+  }
+  signal.throwIfAborted()
+  if (remove.length)
+    await commitEncryptedBatchAtomically({ deletes: remove, signal })
+  const counts = updateCounts(batch, true)
+  for (const [key, cur] of cursors)
+    if (cur.rowCount !== (counts.get(key) ?? 0)) valid = false
+  if (!valid || !coversAllScopes(cursors.values(), grantedTenants)) return null
+  for (const [key, previous] of syncCursors) {
+    const cached = cursors.get(key)
+    if (!cached || BigInt(cached.lastJetstreamSeq) < previous.lastJetstreamSeq)
+      return null
+  }
+  const committed = await commitProjection(
+    signal,
+    batch,
+    Array.from(cursors.values()),
+    {
+      replace: true,
+      follower: true,
+    },
+  )
+  return {
+    storeEpochId: activeStoreEpochId,
+    rows: committed.projectedRows,
+    cursors: committed.committedCursors,
+  }
+}
+
+async function deleteTenantEnvelopes(tenantId: string, signal: AbortSignal) {
+  const actorId = currentPersona.actorId
+  const records = await readAllIdbEnvelopes()
+  signal.throwIfAborted()
+  const deletes = records
+    .filter((e) => e.actorId === actorId && e.tenantId === tenantId)
+    .map((e) => e.cacheKey)
+  if (deletes.length) await commitEncryptedBatchAtomically({ deletes, signal })
+}
+
+async function evictTenant(tenantId: string, signal: AbortSignal) {
+  revokedTenants.add(tenantId)
+  grantedTenants.delete(tenantId)
+  for (const col of Object.values(rowCollections)) {
+    for (const [id, row] of col.entries())
+      if (row.tenantId === tenantId) col.delete(id)
+  }
+  for (const [key, change] of entityTombstones)
+    if (change.tenantId === tenantId) entityTombstones.delete(key)
+  for (const col of SUBSCRIBED_OPERATOR_COLLECTIONS) {
+    const key = cursorMapKey(tenantId, col)
+    syncCursors.delete(key)
+    rowCounts.delete(key)
+  }
+  activeTabSyncCoordinator?.clearCursorsForTenant(tenantId)
+  notifyUiQueryCachePurge({ type: "tenant", tenantId })
+  await deleteTenantEnvelopes(tenantId, signal)
+}
+
+export const purgeTenantScopeFromClient = (tenantId: string) =>
+  enqueueSync((signal) => evictTenant(tenantId, signal))
+
+const rowCollections = {
+  "work-items": workItemsCollection,
+  alarms: alarmsCollection,
+  approvals: approvalsCollection,
+  "cfs-health": cfsHealthCollection,
+}
+
+function readRow(collection: CollectionName, id: string) {
+  return rowCollections[collection].get(id)
+}
+
+const newBatch = (replace = false) =>
+  new ProjectionBatch(
+    replace ? () => undefined : readRow,
+    replace ? new Map() : entityTombstones,
+  )
+
+function applyChanges(batch: ProjectionBatch) {
+  for (const [key, change] of batch.changes) {
+    const { collection, id, row } = change
+    if (!row) {
+      entityTombstones.set(key, change)
+      deleteCollectionRowIfPresent(rowCollections[collection], id)
+      continue
+    }
+    entityTombstones.delete(key)
+    switch (collection) {
+      case "work-items":
+        upsertCollectionRow(workItemsCollection, row as WorkItemRow)
+        break
+      case "alarms":
+        upsertCollectionRow(alarmsCollection, row as AlarmRow)
+        break
+      case "approvals":
+        upsertCollectionRow(approvalsCollection, row as ApprovalRow)
+        break
+      case "cfs-health":
+        upsertCollectionRow(cfsHealthCollection, row as CfsHealthRow)
+        break
+    }
+  }
+}
+
+function portableChange(change: Change): PortableRowSnapshot {
+  const { row, seq, version, tenantId, id, collection } = change
+  return {
+    collection,
+    kind: row ? "upsert" : "delete",
+    tenantId,
+    entityId: id,
+    ephemeralRamOnly: Boolean(
+      row?.ephemeralRamOnly || isTenantEphemeralInRam(tenantId),
+    ),
+    serializedRowJson: row ? serializeRowWithBigInt(row) : undefined,
+    entityVersion: version.toString(),
+    jetstreamSeq: seq.toString(),
+  }
+}
+
+async function stageDelta(
+  batch: ProjectionBatch,
+  d: EntityDelta,
+  signal: AbortSignal,
+) {
+  const { tenantId, entityVersion: version, jetstreamSeq: seq } = d
+  const collection = collectionName(d.collection)
+  const id =
+    collection === "cfs-health" && !d.entityId.startsWith(tenantId + "|")
+      ? tenantId + "|" + d.entityId
+      : d.entityId
+  const cursor = syncCursors.get(cursorMapKey(tenantId, d.collection))
+  if (cursor && seq > 0n && seq <= cursor.lastJetstreamSeq) return
+
+  if (d.kind === DeltaKind.DELETE) {
+    batch.stage({ collection, id, tenantId, version, seq })
+    return
+  }
+  const opts = {
+    ephemeralRamOnly: isTenantEphemeralInRam(tenantId),
+    entityVersion: version || undefined,
+    jetstreamSeq: seq,
+  }
+  const { payload } = d
+  let row: SyncRow
+  if (collection === "work-items") {
+    const previous = batch.current(collection, tenantId, id)
+    if (
+      previous &&
+      ((version && previous.version > version) || (seq && previous.seq >= seq))
+    )
+      return
+    const timer = d.envelopeKind === DeltaEnvelopeKind.SLA_TIMER_UPDATE
+    if (timer && previous?.row) {
+      const existing = previous.row as WorkItemRow
+      row = {
+        ...existing,
+        ...extractSlaStateFromTimers(d.slaTimers),
+        version: version || existing.version,
+        lastSeq: seq,
+        ephemeralRamOnly: opts.ephemeralRamOnly,
+      }
+    } else if (
+      payload.case === "workItem" &&
+      d.envelopeKind !== DeltaEnvelopeKind.RECORD_POINTER &&
+      !isBlankWorkItemStub(payload.value)
+    ) {
+      row = projectWorkItemFromProto(payload.value, opts)
+    } else {
+      let fetched
+      try {
+        fetched = await getClients().operations.getWorkItem(
+          { tenantId, idOrDisplayKey: id },
+          { signal },
+        )
+      } catch (cause) {
+        if (cause instanceof ConnectError) {
+          if (cause.code === Code.NotFound)
+            throw new ConnectError(
+              "Work item no longer exists, refreshing the working set",
+              Code.FailedPrecondition,
+            )
+          throw cause
+        }
+        throw new Error("Failed to fetch a referenced work item", { cause })
+      }
+      if (
+        !fetched.workItem ||
+        isBlankWorkItemStub(fetched.workItem) ||
+        fetched.workItem.version < version
+      ) {
+        throw new Error("Referenced work item is missing or behind the stream")
+      }
+      row = projectWorkItemFromProto(fetched.workItem, opts)
+    }
+  } else if (collection === "alarms" && payload.case === "alarm") {
+    row = projectAlarmFromProto(payload.value, opts)
+  } else if (collection === "approvals" && payload.case === "approval") {
+    row = projectApprovalFromProto(payload.value, opts)
+  } else if (collection === "cfs-health" && payload.case === "cfsHealth") {
+    row = {
+      ...projectCfsHealthFromProto(payload.value, opts),
+      version: opts.entityVersion,
+    }
+  } else {
+    throw new ConnectError(
+      "A record requires a fresh snapshot",
+      Code.FailedPrecondition,
+    )
+  }
+  if (row.tenantId !== tenantId || row.id !== id)
+    throw new Error("Sync record does not match its reference")
+  batch.stage(upsert(collection, row))
+}
+
+function portableCursor(cur: ScopeCollectionCursor): PortableCursorSnapshot {
+  return {
+    tenantId: cur.tenantId,
+    collection: cur.collection,
+    lastJetstreamSeq: cur.lastJetstreamSeq.toString(),
+    ephemeralRamOnly: isTenantEphemeralInRam(cur.tenantId),
+  }
+}
+
+// An encrypted count per checkpoint lets hydration detect a missing envelope,
+// including a missing last row, without storing any plaintext row manifest.
+interface SealedCheckpoint extends PortableCursorSnapshot {
+  readonly rowCount: number
+  readonly role: ActivePersona["role"]
+}
+
+const rowCounts = new Map<string, number>()
+function updateCounts(batch: ProjectionBatch, replace = false) {
+  const counts = replace ? new Map<string, number>() : new Map(rowCounts)
+  for (const change of batch.changes.values()) {
+    const key = cursorMapKey(change.tenantId, collections[change.collection])
+    const existed = !replace && !!readRow(change.collection, change.id)
+    const delta = Number(!!change.row) - Number(existed)
+    counts.set(key, (counts.get(key) ?? 0) + delta)
+  }
+  return counts
+}
+
+async function sealCheckpoint(cur: PortableCursorSnapshot, rowCount: number) {
+  const payload: SealedCheckpoint = {
+    ...cur,
+    role: currentPersona.role,
+    rowCount,
+  }
+  return encryptEnvelopeRecord({
+    tenantId: cur.tenantId,
+    collection: "__cursor__",
+    entityId: cur.tenantId + ":" + cur.collection,
+    payload,
+  })
+}
+
+async function commitProjection(
+  signal: AbortSignal,
+  batch: ProjectionBatch,
+  cursors: ReadonlyArray<PortableCursorSnapshot>,
+  options: { replace?: boolean; follower?: boolean } = {},
+) {
+  const counts = updateCounts(batch, options.replace)
+  const checkpoints = new Map<string, PortableCursorSnapshot>()
+  for (const cur of cursors) {
+    const key = cursorMapKey(cur.tenantId, cur.collection)
+    const stored = options.replace ? undefined : syncCursors.get(key)
+    const previous = checkpoints.get(key) ?? stored
+    if (
+      !previous ||
+      BigInt(cur.lastJetstreamSeq) > BigInt(previous.lastJetstreamSeq)
+    )
+      checkpoints.set(key, cur)
+  }
+  const puts: EncryptedEnvelopeRecord[] = []
+  const deletes: string[] = []
+  signal.throwIfAborted()
+  // Only the active stream owner writes the shared cache. A slower tab
+  // may have fetched its snapshot before the owner's newest commit.
+  if (
+    !options.follower &&
+    (!activeTabSyncCoordinator || activeTabSyncCoordinator.isLeader)
+  ) {
+    for (const { collection, id, tenantId, row } of batch.changes.values()) {
+      if (isTenantEphemeralInRam(tenantId) || row?.ephemeralRamOnly) continue
+      const scope = cursorMapKey(tenantId, collections[collection])
+      const cur = syncCursors.get(scope)
+      if (
+        !options.replace &&
+        cur &&
+        !checkpoints.has(scope) &&
+        counts.get(scope) !== (rowCounts.get(scope) ?? 0)
+      )
+        checkpoints.set(scope, portableCursor(cur))
+      if (!row) {
+        deletes.push(
+          buildIdbCacheKey(
+            currentPersona.actorId,
+            activeStoreEpochId,
+            tenantId,
+            collection,
+            id,
+          ),
+        )
+        continue
+      }
+      const env = await encryptEnvelopeRecord({
+        collection,
+        entityId: id,
+        tenantId,
+        payload: row,
+      })
+      signal.throwIfAborted()
+      if (env) puts.push(env)
+    }
+    for (const [key, cur] of checkpoints) {
+      if (isTenantEphemeralInRam(cur.tenantId) || cur.ephemeralRamOnly) continue
+      const env = await sealCheckpoint(cur, counts.get(key) ?? 0)
+      signal.throwIfAborted()
+      if (env) puts.push(env)
+    }
+    await commitEncryptedBatchAtomically({
+      puts,
+      deletes,
+      clearAll: options.replace,
+      signal,
+    })
+    signal.throwIfAborted()
+  }
+  if (options.replace) {
+    wipeAllLocalCollections()
+    syncCursors.clear()
+    activeTabSyncCoordinator?.clearAllCursors()
+  }
+  rowCounts.clear()
+  for (const [key, count] of counts) rowCounts.set(key, count)
+  applyChanges(batch)
+  for (const cur of checkpoints.values()) advanceCursorMonotonicInMemory(cur)
+  return {
+    projectedRows: Array.from(batch.changes.values(), portableChange),
+    committedCursors: Array.from(checkpoints.values()),
+  }
 }
 
 const isBlankWorkItemStub = (wi: WorkItem): boolean =>
-  wi.version === 0n &&
-  wi.title.trim() === "" &&
-  wi.displayKey.trim() === "" &&
-  wi.lifecycleState.trim() === ""
+  wi.version === 0n && !wi.title && !wi.displayKey && !wi.lifecycleState
 
-const prepareEntityDeltaAction = async (
-  d: EntityDelta,
-): Promise<PreparedDeltaAction | null> => {
-  if (d.ephemeralRamOnly && d.tenantId) {
-    markTenantEphemeralInRam(d.tenantId)
-  }
-  if (d.kind === DeltaKind.HEARTBEAT || d.kind === DeltaKind.UNSPECIFIED) {
-    return null
-  }
+async function markRamOnly(tenantId: string, signal: AbortSignal) {
+  if (isTenantEphemeralInRam(tenantId)) return
+  markTenantEphemeralInRam(tenantId)
+  await deleteTenantEnvelopes(tenantId, signal)
+}
 
-  if (d.kind === DeltaKind.RESET_REQUIRED) {
-    return {
-      resetRequired: true,
-      applyRam: () => {
-        wipeAllLocalCollections()
-        ephemeralTenantIds.clear()
-        ephemeralRowKeysByTenant.clear()
-        syncCursors.clear()
-        notifyUiQueryCachePurge({ type: "all" })
-      },
-      snapshot: {
-        collection: "work-items",
-        kind: "reset_required",
-        tenantId: "",
-        entityId: "",
-        ephemeralRamOnly: false,
-      },
+export const commitStreamBatchAtomically = (
+  chunk: StreamBatchChunk,
+): Promise<AtomicStreamBatchCommitResult> =>
+  enqueueSync(async (signal) => {
+    const tombstonedTenants = new Set<string>()
+    const projectedRows: PortableRowSnapshot[] = []
+    if (chunk.deltas.some((d) => d.kind === DeltaKind.RESET_REQUIRED)) {
+      wipeAllLocalCollections()
+      syncCursors.clear()
+      activeTabSyncCoordinator?.clearAllCursors()
+      await commitEncryptedBatchAtomically({ clearAll: true, signal })
+      notifyUiQueryCachePurge({ type: "all" })
+      return {
+        projectedRows: [
+          {
+            kind: "reset_required",
+            collection: "work-items",
+            tenantId: "",
+            entityId: "",
+            ephemeralRamOnly: false,
+          },
+        ],
+        committedCursors: [],
+        resetRequired: true,
+        tombstonedTenants,
+      }
     }
-  }
-
-  if (d.kind === DeltaKind.TOMBSTONE_SCOPE) {
-    return {
-      tombstoneTenantId: d.tenantId || undefined,
-      applyRam: () => {
-        if (d.tenantId) {
-          markTenantEphemeralInRam(d.tenantId)
-        }
-      },
-      snapshot: {
-        collection: "work-items",
+    for (const d of chunk.deltas) {
+      if (d.kind === DeltaKind.TOMBSTONE_SCOPE && d.tenantId)
+        tombstonedTenants.add(d.tenantId)
+    }
+    for (const tenantId of tombstonedTenants) {
+      await evictTenant(tenantId, signal)
+      signal.throwIfAborted()
+      projectedRows.push({
         kind: "tombstone_scope",
-        tenantId: d.tenantId,
+        collection: "work-items",
+        tenantId,
         entityId: "",
         ephemeralRamOnly: true,
-      },
-    }
-  }
-
-  if (d.kind === DeltaKind.DELETE) {
-    const colName: "work-items" | "alarms" | "approvals" | "cfs-health" =
-      d.collection === SyncCollection.ALARMS
-        ? "alarms"
-        : d.collection === SyncCollection.APPROVALS
-          ? "approvals"
-          : d.collection === SyncCollection.CFS_HEALTH
-            ? "cfs-health"
-            : "work-items"
-
-    // Monotonic delete check: ignore stale delete if live row already has a newer version!
-    if (colName === "work-items") {
-      const existing = workItemsCollection.get(d.entityId)
-      if (existing && d.entityVersion > 0n && existing.version > d.entityVersion) {
-        return null
-      }
-      if (
-        existing &&
-        existing.lastSeq !== undefined &&
-        d.jetstreamSeq > 0n &&
-        existing.lastSeq > d.jetstreamSeq
-      ) {
-        return null
-      }
-    }
-
-    const idbDeleteKey = buildIdbCacheKey(
-      currentPersona.actorId,
-      activeStoreEpochId,
-      d.tenantId,
-      colName,
-      d.entityId,
-    )
-    return {
-      idbDeleteKey,
-      applyRam: () => {
-        entityTombstones.set(tombstoneKey(colName, d.entityId), {
-          version: d.entityVersion,
-          seq: d.jetstreamSeq,
-        })
-        if (colName === "work-items") {
-          deleteCollectionRowIfPresent(workItemsCollection, d.entityId)
-        } else if (colName === "alarms") {
-          deleteCollectionRowIfPresent(alarmsCollection, d.entityId)
-        } else if (colName === "approvals") {
-          deleteCollectionRowIfPresent(approvalsCollection, d.entityId)
-        } else {
-          deleteCollectionRowIfPresent(cfsHealthCollection, d.entityId)
-        }
-      },
-      snapshot: {
-        collection: colName,
-        kind: "delete",
-        tenantId: d.tenantId,
-        entityId: d.entityId,
-        ephemeralRamOnly: d.ephemeralRamOnly,
-        entityVersion: d.entityVersion.toString(),
-        jetstreamSeq: d.jetstreamSeq.toString(),
-      },
-    }
-  }
-
-  const effectiveEphemeral =
-    d.ephemeralRamOnly || isTenantEphemeralInRam(d.tenantId)
-
-  // W05 / W12: SLA_TIMER_UPDATE merges updated timers onto existing WorkItem without wiping title/version
-  if (
-    d.collection === SyncCollection.WORK_ITEMS &&
-    (d.envelopeKind === DeltaEnvelopeKind.SLA_TIMER_UPDATE ||
-      (d.slaTimers.length > 0 && d.payload.case !== "workItem"))
-  ) {
-    const existing = workItemsCollection.get(d.entityId)
-    if (existing) {
-      if (
-        d.entityVersion > 0n &&
-        existing.version > d.entityVersion
-      ) {
-        return null
-      }
-      const sla = extractSlaStateFromTimers(d.slaTimers)
-      const merged: WorkItemRow = {
-        ...existing,
-        slaRemainingSecs: sla.slaRemainingSecs,
-        slaClockRunning: sla.slaClockRunning,
-        slaHasTimer: sla.slaHasTimer,
-        slaMetricKind: sla.slaMetricKind,
-        slaTargetDurationSecs: sla.slaTargetDurationSecs,
-        slaAccumulatedActiveSecs: sla.slaAccumulatedActiveSecs,
-        slaLastResumedAtMs: sla.slaLastResumedAtMs,
-        slaProjectedBreachAtMs: sla.slaProjectedBreachAtMs,
-        slaBreached: sla.slaBreached,
-        slaSnapshotAtMs: sla.slaSnapshotAtMs,
-        version:
-          d.entityVersion > existing.version
-            ? d.entityVersion
-            : existing.version,
-        lastSeq:
-          d.jetstreamSeq > (existing.lastSeq ?? 0n)
-            ? d.jetstreamSeq
-            : existing.lastSeq,
-      }
-      const idbPut = effectiveEphemeral
-        ? undefined
-        : ((await encryptEnvelopeRecord({
-            collection: "work-items",
-            tenantId: merged.tenantId,
-            entityId: merged.id,
-            payload: merged,
-          })) ?? undefined)
-      return {
-        idbPut,
-        applyRam: () => {
-          upsertCollectionRow(workItemsCollection, merged)
-        },
-        snapshot: {
-          collection: "work-items",
-          kind: "upsert",
-          tenantId: merged.tenantId,
-          entityId: merged.id,
-          ephemeralRamOnly: effectiveEphemeral,
-          serializedRowJson: serializeRowWithBigInt(merged),
-          entityVersion: merged.version.toString(),
-          jetstreamSeq: d.jetstreamSeq.toString(),
-        },
-      }
-    }
-    // Fall through to point GetWorkItem fetch if item isn't cached yet
-  }
-
-  // W05 / W12: RECORD_POINTER (or blank v0 shell) resolves via point GetWorkItem fetch instead of storing blank v0!
-  const isWorkItemPointer =
-    d.collection === SyncCollection.WORK_ITEMS &&
-    (d.envelopeKind === DeltaEnvelopeKind.RECORD_POINTER ||
-      d.payload.case !== "workItem" ||
-      (d.payload.value !== undefined && isBlankWorkItemStub(d.payload.value)))
-
-  if (isWorkItemPointer && d.tenantId && d.entityId) {
-    try {
-      const fetched = await getClients().operations.getWorkItem({
-        tenantId: d.tenantId,
-        idOrDisplayKey: d.entityId,
       })
-      if (!fetched.workItem) {
-        return null
+    }
+    for (const cursor of chunk.updatedCursors) {
+      if (
+        activeTabSyncCoordinator &&
+        !grantedTenants.has(cursor.tenantId) &&
+        !tombstonedTenants.has(cursor.tenantId)
+      ) {
+        throw new ConnectError(
+          "Tenant access changed, refreshing the working set",
+          Code.FailedPrecondition,
+        )
       }
-      const row = projectWorkItemFromProto(fetched.workItem, {
-        ephemeralRamOnly: effectiveEphemeral,
-        jetstreamSeq: d.jetstreamSeq,
-      })
-      const accepted = mergeEntityVersion(
-        "work-items",
-        workItemsCollection.get(row.id),
-        row,
-      )
-      if (!accepted) return null
-      const idbPut = effectiveEphemeral
-        ? undefined
-        : ((await encryptEnvelopeRecord({
-            collection: "work-items",
-            tenantId: accepted.tenantId,
-            entityId: accepted.id,
-            payload: accepted,
-          })) ?? undefined)
-      return {
-        idbPut,
-        applyRam: () => {
-          if (effectiveEphemeral) {
-            markTenantEphemeralInRam(accepted.tenantId)
-          }
-          upsertCollectionRow(workItemsCollection, accepted)
-        },
-        snapshot: {
-          collection: "work-items",
-          kind: "upsert",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          ephemeralRamOnly: effectiveEphemeral,
-          serializedRowJson: serializeRowWithBigInt(accepted),
-          entityVersion: accepted.version.toString(),
-          jetstreamSeq: d.jetstreamSeq.toString(),
-        },
+    }
+    for (const item of [...chunk.updatedCursors, ...chunk.deltas]) {
+      if (
+        item.ephemeralRamOnly &&
+        item.tenantId &&
+        !tombstonedTenants.has(item.tenantId)
+      ) {
+        await markRamOnly(item.tenantId, signal)
+        signal.throwIfAborted()
       }
-    } catch {
-      // Never store a blank v0 placeholder when pointer hydration fails
-      return null
     }
-  }
-
-  // DeltaKind.UPSERT RECORD_FULL
-  if (d.payload.case === "workItem" && d.payload.value) {
-    const wi = d.payload.value
-    if (effectiveEphemeral) {
-      markTenantEphemeralInRam(wi.tenantId)
+    const batch = newBatch()
+    for (const d of chunk.deltas.toSorted((a, b) =>
+      a.jetstreamSeq < b.jetstreamSeq
+        ? -1
+        : a.jetstreamSeq > b.jetstreamSeq
+          ? 1
+          : 0,
+    )) {
+      if (d.kind !== DeltaKind.UPSERT && d.kind !== DeltaKind.DELETE) continue
+      if (tombstonedTenants.has(d.tenantId) || revokedTenants.has(d.tenantId))
+        continue
+      if (activeTabSyncCoordinator && !grantedTenants.has(d.tenantId))
+        throw new ConnectError(
+          "Unrecognized sync scope",
+          Code.FailedPrecondition,
+        )
+      await stageDelta(batch, d, signal)
+      signal.throwIfAborted()
     }
-    const row = projectWorkItemFromProto(wi, {
-      ephemeralRamOnly: effectiveEphemeral,
-      jetstreamSeq: d.jetstreamSeq,
-    })
-    const accepted = mergeEntityVersion(
-      "work-items",
-      workItemsCollection.get(row.id),
-      row,
-    )
-    if (!accepted) {
-      return null
-    }
-    const idbPut = effectiveEphemeral
-      ? undefined
-      : ((await encryptEnvelopeRecord({
-          collection: "work-items",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          payload: accepted,
-        })) ?? undefined)
+    const cursors = chunk.updatedCursors
+      .filter((cur) => !revokedTenants.has(cur.tenantId))
+      .map(portableCursor)
+    const committed = await commitProjection(signal, batch, cursors)
     return {
-      idbPut,
-      applyRam: () => {
-        upsertCollectionRow(workItemsCollection, accepted)
-      },
-      snapshot: {
-        collection: "work-items",
-        kind: "upsert",
-        tenantId: accepted.tenantId,
-        entityId: accepted.id,
-        ephemeralRamOnly: effectiveEphemeral,
-        serializedRowJson: serializeRowWithBigInt(accepted),
-        entityVersion: accepted.version.toString(),
-        jetstreamSeq: d.jetstreamSeq.toString(),
-      },
-    }
-  }
-
-  if (d.payload.case === "alarm" && d.payload.value) {
-    const al = d.payload.value
-    if (effectiveEphemeral) {
-      markTenantEphemeralInRam(al.tenantId)
-    }
-    const row = projectAlarmFromProto(al, {
-      ephemeralRamOnly: effectiveEphemeral,
-      entityVersion: d.entityVersion > 0n ? d.entityVersion : undefined,
-      jetstreamSeq: d.jetstreamSeq,
-    })
-    const accepted = mergeEntityVersion(
-      "alarms",
-      alarmsCollection.get(row.id),
-      row,
-    )
-    if (!accepted) {
-      return null
-    }
-    const idbPut = effectiveEphemeral
-      ? undefined
-      : ((await encryptEnvelopeRecord({
-          collection: "alarms",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          payload: accepted,
-        })) ?? undefined)
-    return {
-      idbPut,
-      applyRam: () => {
-        upsertCollectionRow(alarmsCollection, accepted)
-      },
-      snapshot: {
-        collection: "alarms",
-        kind: "upsert",
-        tenantId: accepted.tenantId,
-        entityId: accepted.id,
-        ephemeralRamOnly: effectiveEphemeral,
-        serializedRowJson: serializeRowWithBigInt(accepted),
-        entityVersion: d.entityVersion.toString(),
-        jetstreamSeq: d.jetstreamSeq.toString(),
-      },
-    }
-  }
-
-  if (d.payload.case === "approval" && d.payload.value) {
-    const apr = d.payload.value
-    if (effectiveEphemeral) {
-      markTenantEphemeralInRam(apr.tenantId)
-    }
-    const row = projectApprovalFromProto(apr, {
-      ephemeralRamOnly: effectiveEphemeral,
-      entityVersion: d.entityVersion > 0n ? d.entityVersion : undefined,
-      jetstreamSeq: d.jetstreamSeq,
-    })
-    const accepted = mergeEntityVersion(
-      "approvals",
-      approvalsCollection.get(row.id),
-      row,
-    )
-    if (!accepted) {
-      return null
-    }
-    const idbPut = effectiveEphemeral
-      ? undefined
-      : ((await encryptEnvelopeRecord({
-          collection: "approvals",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          payload: accepted,
-        })) ?? undefined)
-    return {
-      idbPut,
-      applyRam: () => {
-        upsertCollectionRow(approvalsCollection, accepted)
-      },
-      snapshot: {
-        collection: "approvals",
-        kind: "upsert",
-        tenantId: accepted.tenantId,
-        entityId: accepted.id,
-        ephemeralRamOnly: effectiveEphemeral,
-        serializedRowJson: serializeRowWithBigInt(accepted),
-        entityVersion: d.entityVersion.toString(),
-        jetstreamSeq: d.jetstreamSeq.toString(),
-      },
-    }
-  }
-
-  if (d.payload.case === "cfsHealth" && d.payload.value) {
-    const cfs = d.payload.value
-    if (effectiveEphemeral) {
-      markTenantEphemeralInRam(cfs.tenantId)
-    }
-    const row = projectCfsHealthFromProto(cfs, {
-      ephemeralRamOnly: effectiveEphemeral,
-      jetstreamSeq: d.jetstreamSeq,
-    })
-    const accepted = mergeEntityVersion(
-      "cfs-health",
-      cfsHealthCollection.get(row.id),
-      row,
-    )
-    if (!accepted) {
-      return null
-    }
-    const idbPut = effectiveEphemeral
-      ? undefined
-      : ((await encryptEnvelopeRecord({
-          collection: "cfs-health",
-          tenantId: accepted.tenantId,
-          entityId: accepted.id,
-          payload: accepted,
-        })) ?? undefined)
-    return {
-      idbPut,
-      applyRam: () => {
-        upsertCollectionRow(cfsHealthCollection, accepted)
-      },
-      snapshot: {
-        collection: "cfs-health",
-        kind: "upsert",
-        tenantId: accepted.tenantId,
-        entityId: accepted.id,
-        ephemeralRamOnly: effectiveEphemeral,
-        serializedRowJson: serializeRowWithBigInt(accepted),
-        jetstreamSeq: d.jetstreamSeq.toString(),
-      },
-    }
-  }
-
-  return null
-}
-
-/**
- * W13: Commits every row upsert/delete AND updated cursor in a stream batch inside
- * ONE atomic IndexedDB transaction. If the transaction fails or aborts, NO cursors
- * advance in IndexedDB or memory!
- */
-export const commitStreamBatchAtomically = async (
-  chunk: StreamBatchChunk,
-): Promise<AtomicStreamBatchCommitResult> => {
-  const actions: Array<PreparedDeltaAction> = []
-  const tombstonedTenants = new Set<string>()
-  let resetRequired = false
-
-  for (const d of chunk.deltas) {
-    const action = await prepareEntityDeltaAction(d)
-    if (!action) continue
-    if (action.resetRequired) {
-      resetRequired = true
-    }
-    if (action.tombstoneTenantId) {
-      tombstonedTenants.add(action.tombstoneTenantId)
-    }
-    actions.push(action)
-  }
-
-  if (resetRequired) {
-    for (const a of actions) {
-      if (a.resetRequired) a.applyRam()
-    }
-    await clearAllIdbEnvelopes()
-    return {
-      projectedRows: actions
-        .map((a) => a.snapshot)
-        .filter((s): s is PortableRowSnapshot => Boolean(s)),
-      committedCursors: [],
-      resetRequired: true,
+      ...committed,
+      projectedRows: projectedRows.concat(committed.projectedRows),
+      resetRequired: false,
       tombstonedTenants,
     }
-  }
-
-  const puts: Array<EncryptedEnvelopeRecord> = []
-  const deletes: Array<string> = []
-  for (const a of actions) {
-    if (a.idbPut && !tombstonedTenants.has(a.idbPut.tenantId)) {
-      puts.push(a.idbPut)
-    }
-    if (a.idbDeleteKey) {
-      deletes.push(a.idbDeleteKey)
-    }
-  }
-
-  const committedCursors: Array<PortableCursorSnapshot> = []
-  for (const cur of chunk.updatedCursors) {
-    if (
-      tombstonedTenants.has(cur.tenantId) ||
-      isTenantEphemeralInRam(cur.tenantId)
-    ) {
-      continue
-    }
-    const snap: PortableCursorSnapshot = {
-      tenantId: cur.tenantId,
-      collection: cur.collection,
-      lastJetstreamSeq: cur.lastJetstreamSeq.toString(),
-    }
-    const existing = syncCursors.get(cursorMapKey(cur.tenantId, cur.collection))
-    if (!existing || cur.lastJetstreamSeq > existing.lastJetstreamSeq) {
-      const env = await encryptEnvelopeRecord({
-        collection: "__cursor__",
-        tenantId: cur.tenantId,
-        entityId: `${cur.tenantId}:${cur.collection}`,
-        payload: snap,
-      })
-      if (env) {
-        puts.push(env)
-      }
-    }
-    committedCursors.push(snap)
-  }
-
-  // Single atomic IndexedDB commit of BOTH entity rows AND updated cursors!
-  await commitEncryptedBatchAtomically({ puts, deletes })
-
-  // Only AFTER IDB commit succeeds, apply RAM collections, tombstones, and advance cursors!
-  for (const a of actions) {
-    a.applyRam()
-  }
-  for (const tid of tombstonedTenants) {
-    await purgeTenantScopeFromClient(tid)
-  }
-  for (const cur of committedCursors) {
-    advanceCursorMonotonicInMemory(cur)
-  }
-
-  return {
-    projectedRows: actions
-      .map((a) => a.snapshot)
-      .filter((s): s is PortableRowSnapshot => Boolean(s)),
-    committedCursors,
-    resetRequired: false,
-    tombstonedTenants,
-  }
-}
-
-export const applyEntityDeltaAndProject = async (
-  d: EntityDelta,
-): Promise<PortableRowSnapshot | null> => {
-  const action = await prepareEntityDeltaAction(d)
-  if (!action) return null
-  if (action.resetRequired) {
-    action.applyRam()
-    await clearAllIdbEnvelopes()
-    return action.snapshot ?? null
-  }
-  if (action.tombstoneTenantId) {
-    action.applyRam()
-    await purgeTenantScopeFromClient(action.tombstoneTenantId)
-    return action.snapshot ?? null
-  }
-  await commitEncryptedBatchAtomically({
-    puts: action.idbPut ? [action.idbPut] : [],
-    deletes: action.idbDeleteKey ? [action.idbDeleteKey] : [],
   })
-  action.applyRam()
-  return action.snapshot ?? null
-}
 
-export const projectEntityDelta = applyEntityDeltaAndProject
-
-/**
- * Applies a single `EntityDelta` from `SyncService.StreamDeltas` honoring
- * `UPSERT` monotonic versioning, `DELETE`, `TOMBSTONE_SCOPE`, `RESET_REQUIRED`,
- * `DeltaEnvelopeKind`, and `ephemeralRamOnly` disk-bypass rules.
- */
 export const applyEntityDelta = async (d: EntityDelta): Promise<void> => {
-  await applyEntityDeltaAndProject(d)
+  await commitStreamBatchAtomically({ deltas: [d], updatedCursors: [] })
 }
 
-const applyProjectedFollowerRowToSingleton = async (
-  snap: PortableRowSnapshot,
-): Promise<void> => {
-  if (snap.ephemeralRamOnly && snap.tenantId) {
-    markTenantEphemeralInRam(snap.tenantId)
-  }
-  if (snap.kind === "reset_required") {
-    wipeAllLocalCollections()
-    ephemeralTenantIds.clear()
-    ephemeralRowKeysByTenant.clear()
-    syncCursors.clear()
-    notifyUiQueryCachePurge({ type: "all" })
-    return
-  }
-  if (snap.kind === "tombstone_scope") {
-    if (snap.tenantId) {
-      markTenantEphemeralInRam(snap.tenantId)
-      await purgeTenantScopeFromClient(snap.tenantId)
+function applyFollowerBatch(
+  rows: ReadonlyArray<PortableRowSnapshot>,
+  cursors: ReadonlyArray<PortableCursorSnapshot>,
+  epoch: string,
+  replace = false,
+) {
+  return enqueueSync(async (signal) => {
+    if (!replace && epoch !== activeStoreEpochId) return
+    if (replace) {
+      wipeAllLocalCollections()
+      syncCursors.clear()
+      revokedTenants.clear()
+      notifyUiQueryCachePurge({ type: "all" })
+      await fetchAndImportBrowserSessionKey(signal)
+      if (epoch !== activeStoreEpochId)
+        throw new Error("Follower received a different session epoch")
+      if (
+        (grantedTenants.size || cursors.length) &&
+        !coversAllScopes(cursors, grantedTenants)
+      )
+        throw new Error("Broadcast snapshot does not cover current grants")
     }
-    return
-  }
-  if (snap.kind === "delete") {
-    const version = snap.entityVersion ? BigInt(snap.entityVersion) : 0n
-    const seq = snap.jetstreamSeq ? BigInt(snap.jetstreamSeq) : 0n
-    if (snap.collection === "work-items") {
-      const existing = workItemsCollection.get(snap.entityId)
-      if (existing && version > 0n && existing.version > version) {
-        return
+    for (const cur of cursors) {
+      if (!grantedTenants.has(cur.tenantId))
+        throw new Error("Broadcast cursor outside current grants")
+    }
+    for (const cur of cursors)
+      if (cur.ephemeralRamOnly) markTenantEphemeralInRam(cur.tenantId)
+    const batch = newBatch(replace)
+    for (const snap of rows) {
+      const { tenantId, entityId: id, collection } = snap
+      if (snap.kind === "tombstone_scope") {
+        await evictTenant(tenantId, signal)
+        signal.throwIfAborted()
+        continue
       }
-      entityTombstones.set(tombstoneKey("work-items", snap.entityId), {
-        version,
-        seq,
-      })
-      deleteCollectionRowIfPresent(workItemsCollection, snap.entityId)
-    } else if (snap.collection === "alarms") {
-      entityTombstones.set(tombstoneKey("alarms", snap.entityId), {
-        version,
-        seq,
-      })
-      deleteCollectionRowIfPresent(alarmsCollection, snap.entityId)
-    } else if (snap.collection === "approvals") {
-      entityTombstones.set(tombstoneKey("approvals", snap.entityId), {
-        version,
-        seq,
-      })
-      deleteCollectionRowIfPresent(approvalsCollection, snap.entityId)
-    } else {
-      entityTombstones.set(tombstoneKey("cfs-health", snap.entityId), {
-        version,
-        seq,
-      })
-      deleteCollectionRowIfPresent(cfsHealthCollection, snap.entityId)
+      if (revokedTenants.has(tenantId) || !grantedTenants.has(tenantId))
+        continue
+      if (snap.ephemeralRamOnly) markTenantEphemeralInRam(tenantId)
+      const seq = BigInt(snap.jetstreamSeq ?? 0)
+      if (
+        !replace &&
+        seq &&
+        (syncCursors.get(cursorMapKey(tenantId, collections[collection]))
+          ?.lastJetstreamSeq ?? 0n) >= seq
+      )
+        continue
+      const version = BigInt(snap.entityVersion ?? 0)
+      if (snap.kind === "delete")
+        batch.stage({ collection, tenantId, id, seq, version })
+      if (snap.kind === "upsert" && snap.serializedRowJson) {
+        const row = deserializeRowWithBigInt<SyncRow>(snap.serializedRowJson)
+        if (row.tenantId !== tenantId || row.id !== id)
+          throw new Error("Invalid broadcast row identity")
+        batch.stage({
+          collection,
+          tenantId,
+          id,
+          seq,
+          version: version || row.version || 0n,
+          row: { ...row, ephemeralRamOnly: isTenantEphemeralInRam(tenantId) },
+        })
+      }
     }
-    return
-  }
-  if (!snap.serializedRowJson) return
-  if (snap.collection === "work-items") {
-    const row = deserializeRowWithBigInt<WorkItemRow>(snap.serializedRowJson)
-    if (row.ephemeralRamOnly) {
-      markTenantEphemeralInRam(row.tenantId)
-    }
-    const accepted = mergeEntityVersion(
-      "work-items",
-      workItemsCollection.get(row.id),
-      row,
+    await commitProjection(
+      signal,
+      batch,
+      cursors.filter((cur) => !revokedTenants.has(cur.tenantId)),
+      { replace, follower: true },
     )
-    if (accepted) upsertCollectionRow(workItemsCollection, accepted)
-  } else if (snap.collection === "alarms") {
-    const row = deserializeRowWithBigInt<AlarmRow>(snap.serializedRowJson)
-    if (row.ephemeralRamOnly) {
-      markTenantEphemeralInRam(row.tenantId)
-    }
-    const accepted = mergeEntityVersion(
-      "alarms",
-      alarmsCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(alarmsCollection, accepted)
-  } else if (snap.collection === "approvals") {
-    const row = deserializeRowWithBigInt<ApprovalRow>(snap.serializedRowJson)
-    if (row.ephemeralRamOnly) {
-      markTenantEphemeralInRam(row.tenantId)
-    }
-    const accepted = mergeEntityVersion(
-      "approvals",
-      approvalsCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(approvalsCollection, accepted)
-  } else {
-    const row = deserializeRowWithBigInt<CfsHealthRow>(snap.serializedRowJson)
-    if (row.ephemeralRamOnly) {
-      markTenantEphemeralInRam(row.tenantId)
-    }
-    const accepted = mergeEntityVersion(
-      "cfs-health",
-      cfsHealthCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(cfsHealthCollection, accepted)
-  }
-}
-
-/**
- * W03: Installs an authoritative SQL snapshot (`BootstrapSyncSnapshotResponse`)
- * paired with per-`(tenantId, collection)` watermark cursors inside ONE atomic
- * IndexedDB commit, reconciling away stale rows not present in the snapshot.
- */
-export const installBootstrapSyncSnapshot = async (
-  resp: BootstrapSyncSnapshotResponse,
-  opts?: { readonly replaceExisting?: boolean },
-): Promise<{
-  readonly projectedRows: ReadonlyArray<PortableRowSnapshot>
-  readonly cursors: ReadonlyArray<PortableCursorSnapshot>
-  readonly itemCount: number
-}> => {
-  if (resp.storeEpochId && resp.storeEpochId.trim() !== "") {
-    activeStoreEpochId = resp.storeEpochId.trim()
-  }
-
-  const puts: Array<EncryptedEnvelopeRecord> = []
-  const projectedRows: Array<PortableRowSnapshot> = []
-  const workItemRows: Array<WorkItemRow> = []
-  const alarmRows: Array<AlarmRow> = []
-  const approvalRows: Array<ApprovalRow> = []
-  const cfsRows: Array<CfsHealthRow> = []
-
-  const nowMs = Date.now()
-  for (const wi of resp.workItems ?? []) {
-    const row = projectWorkItemFromProto(wi, { nowMs })
-    workItemRows.push(row)
-    if (!row.ephemeralRamOnly) {
-      const env = await encryptEnvelopeRecord({
-        collection: "work-items",
-        tenantId: row.tenantId,
-        entityId: row.id,
-        payload: row,
-      })
-      if (env) puts.push(env)
-    }
-    projectedRows.push({
-      collection: "work-items",
-      kind: "upsert",
-      tenantId: row.tenantId,
-      entityId: row.id,
-      ephemeralRamOnly: Boolean(row.ephemeralRamOnly),
-      serializedRowJson: serializeRowWithBigInt(row),
-      entityVersion: row.version.toString(),
-    })
-  }
-  for (const al of resp.alarms ?? []) {
-    const row = projectAlarmFromProto(al)
-    alarmRows.push(row)
-    if (!row.ephemeralRamOnly) {
-      const env = await encryptEnvelopeRecord({
-        collection: "alarms",
-        tenantId: row.tenantId,
-        entityId: row.id,
-        payload: row,
-      })
-      if (env) puts.push(env)
-    }
-    projectedRows.push({
-      collection: "alarms",
-      kind: "upsert",
-      tenantId: row.tenantId,
-      entityId: row.id,
-      ephemeralRamOnly: Boolean(row.ephemeralRamOnly),
-      serializedRowJson: serializeRowWithBigInt(row),
-    })
-  }
-  for (const apr of resp.approvals ?? []) {
-    const row = projectApprovalFromProto(apr)
-    approvalRows.push(row)
-    if (!row.ephemeralRamOnly) {
-      const env = await encryptEnvelopeRecord({
-        collection: "approvals",
-        tenantId: row.tenantId,
-        entityId: row.id,
-        payload: row,
-      })
-      if (env) puts.push(env)
-    }
-    projectedRows.push({
-      collection: "approvals",
-      kind: "upsert",
-      tenantId: row.tenantId,
-      entityId: row.id,
-      ephemeralRamOnly: Boolean(row.ephemeralRamOnly),
-      serializedRowJson: serializeRowWithBigInt(row),
-    })
-  }
-  for (const cfs of resp.cfsHealth ?? []) {
-    const row = projectCfsHealthFromProto(cfs)
-    cfsRows.push(row)
-    if (!row.ephemeralRamOnly) {
-      const env = await encryptEnvelopeRecord({
-        collection: "cfs-health",
-        tenantId: row.tenantId,
-        entityId: row.id,
-        payload: row,
-      })
-      if (env) puts.push(env)
-    }
-    projectedRows.push({
-      collection: "cfs-health",
-      kind: "upsert",
-      tenantId: row.tenantId,
-      entityId: row.id,
-      ephemeralRamOnly: Boolean(row.ephemeralRamOnly),
-      serializedRowJson: serializeRowWithBigInt(row),
-    })
-  }
-
-  const portableCursors: Array<PortableCursorSnapshot> = []
-  for (const cur of resp.cursors ?? []) {
-    if (isTenantEphemeralInRam(cur.tenantId)) continue
-    const snap: PortableCursorSnapshot = {
-      tenantId: cur.tenantId,
-      collection: cur.collection,
-      lastJetstreamSeq: cur.lastJetstreamSeq.toString(),
-    }
-    const env = await encryptEnvelopeRecord({
-      collection: "__cursor__",
-      tenantId: cur.tenantId,
-      entityId: `${cur.tenantId}:${cur.collection}`,
-      payload: snap,
-    })
-    if (env) puts.push(env)
-    portableCursors.push(snap)
-  }
-
-  await commitEncryptedBatchAtomically({
-    clearAll: opts?.replaceExisting === true,
-    puts,
   })
+}
 
-  if (opts?.replaceExisting) {
-    wipeAllLocalCollections()
-    syncCursors.clear()
-  }
-  for (const row of workItemRows) {
-    const accepted = mergeEntityVersion(
-      "work-items",
-      workItemsCollection.get(row.id),
-      row,
+async function installSnapshot(
+  resp: BootstrapSyncSnapshotResponse,
+  signal: AbortSignal,
+) {
+  if (resp.storeEpochId !== activeStoreEpochId)
+    throw new Error("Snapshot and session key belong to different epochs")
+  const tenants = new Set(resp.cursors.map((c) => c.tenantId))
+  if (tenants.size && !coversAllScopes(resp.cursors, tenants))
+    throw new Error("Incomplete sync snapshot")
+  const positions = new Map<string, bigint>()
+  for (const cur of resp.cursors) {
+    if (cur.ephemeralRamOnly) markTenantEphemeralInRam(cur.tenantId)
+    positions.set(
+      cursorMapKey(cur.tenantId, cur.collection),
+      cur.lastJetstreamSeq,
     )
-    if (accepted) upsertCollectionRow(workItemsCollection, accepted)
   }
-  for (const row of alarmRows) {
-    const accepted = mergeEntityVersion(
-      "alarms",
-      alarmsCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(alarmsCollection, accepted)
+  const batch = newBatch(true)
+  const nowMs = Date.now()
+  const stage = (name: CollectionName, row: SyncRow) => {
+    const seq = positions.get(cursorMapKey(row.tenantId, collections[name]))
+    if (seq === undefined) throw new Error("Snapshot row has no storage policy")
+    batch.stage(upsert(name, { ...row, lastSeq: seq }))
   }
-  for (const row of approvalRows) {
-    const accepted = mergeEntityVersion(
-      "approvals",
-      approvalsCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(approvalsCollection, accepted)
-  }
-  for (const row of cfsRows) {
-    const accepted = mergeEntityVersion(
-      "cfs-health",
-      cfsHealthCollection.get(row.id),
-      row,
-    )
-    if (accepted) upsertCollectionRow(cfsHealthCollection, accepted)
-  }
-  for (const cur of portableCursors) {
-    advanceCursorMonotonicInMemory(cur)
-  }
-
+  for (const wi of resp.workItems)
+    stage("work-items", projectWorkItemFromProto(wi, { nowMs }))
+  for (const alarm of resp.alarms) stage("alarms", projectAlarmFromProto(alarm))
+  for (const approval of resp.approvals)
+    stage("approvals", projectApprovalFromProto(approval))
+  for (const service of resp.cfsHealth)
+    stage("cfs-health", projectCfsHealthFromProto(service))
+  const committed = await commitProjection(
+    signal,
+    batch,
+    resp.cursors.map(portableCursor),
+    { replace: true },
+  )
+  grantedTenants = tenants
+  revokedTenants.clear()
   return {
-    projectedRows,
-    cursors: portableCursors,
-    itemCount: workItemRows.length + alarmRows.length + approvalRows.length,
+    projectedRows: committed.projectedRows,
+    cursors: committed.committedCursors,
   }
 }
 
-const fetchAndImportBrowserSessionKey = async (): Promise<{
-  readonly storeEpochId: string
-}> => {
+async function fetchAndImportBrowserSessionKey(signal: AbortSignal) {
   const authCfg = getControlPlaneAuthConfig()
   const keyRes = await runWithResilientRpc(
     "SyncService.IssueBrowserCacheSessionKey",
-    (c, signal) =>
+    (c, rpcSignal) =>
       c.sync.issueBrowserCacheSessionKey(
         {
           browserDeviceFingerprint: `openmsp-web-v101-${authCfg.profile}`,
         },
-        { signal },
+        { signal: rpcSignal },
       ),
+    { signal },
   )
-
-  activeStoreEpochId = keyRes.storeEpochId
-
-  if (
-    typeof globalThis.crypto?.subtle !== "undefined" &&
-    keyRes.aes256GcmKeyMaterial.byteLength === 32
-  ) {
-    const keyBytes = new Uint8Array(keyRes.aes256GcmKeyMaterial)
-    activeRamCryptoKey = await globalThis.crypto.subtle.importKey(
+  signal.throwIfAborted()
+  const keyBytes = keyRes.aes256GcmKeyMaterial
+  let key: CryptoKey
+  try {
+    key = await globalThis.crypto.subtle.importKey(
       "raw",
-      keyBytes,
+      new Uint8Array(keyBytes),
       { name: "AES-GCM" },
       false,
       ["encrypt", "decrypt"],
     )
+  } finally {
     keyBytes.fill(0)
   }
-  return { storeEpochId: keyRes.storeEpochId }
-}
-
-const fetchAuthoritativeBootstrapSnapshot = async (
-  signal?: AbortSignal,
-): Promise<{
-  readonly supported: boolean
-  readonly projectedRows: ReadonlyArray<PortableRowSnapshot>
-  readonly cursors: ReadonlyArray<PortableCursorSnapshot>
-  readonly itemCount: number
-}> => {
-  try {
-    const snap = await runWithResilientRpc(
-      "SyncService.BootstrapSyncSnapshot",
-      (c, rpcSignal) =>
-        c.sync.bootstrapSyncSnapshot(
-          {
-            tenantIds: currentPersona.boundTenantId
-              ? [currentPersona.boundTenantId]
-              : [],
-            subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
-            expectedStoreEpochId: activeStoreEpochId,
-          },
-          { signal: rpcSignal },
-        ),
-      signal ? { signal } : undefined,
+  signal.throwIfAborted()
+  activeRamCryptoKey = key
+  activeStoreEpochId = keyRes.storeEpochId
+  grantedTenants = new Set()
+  ephemeralTenantIds.clear()
+  for (const scope of keyRes.tenantScopes) {
+    if (
+      currentPersona.boundTenantId &&
+      currentPersona.boundTenantId !== scope.tenantId
     )
-    const hasAuthoritativePayload =
-      Boolean(snap.storeEpochId) ||
-      (snap.cursors?.length ?? 0) > 0 ||
-      (snap.workItems?.length ?? 0) > 0 ||
-      (snap.alarms?.length ?? 0) > 0 ||
-      (snap.approvals?.length ?? 0) > 0
-    const installed = await installBootstrapSyncSnapshot(snap, {
-      replaceExisting: hasAuthoritativePayload,
-    })
-    return {
-      supported: true,
-      ...installed,
-    }
-  } catch (err) {
-    const code =
-      err instanceof ConnectError
-        ? err.code
-        : typeof (err as { code?: unknown })?.code === "number"
-          ? ((err as { code: number }).code as Code)
-          : null
-    if (code === Code.Unimplemented) {
-      return {
-        supported: false,
-        projectedRows: [],
-        cursors: [],
-        itemCount: 0,
-      }
-    }
-    throw err
+      continue
+    grantedTenants.add(scope.tenantId)
+    if (scope.ephemeralRamOnly) markTenantEphemeralInRam(scope.tenantId)
   }
+  return { storeEpochId: activeStoreEpochId }
 }
 
-/**
- * W04: Handles `DELTA_KIND_RESET_REQUIRED` or `store_epoch_id` mismatch:
- * wipes stale epoch cache, fetches a NEW `IssueBrowserCacheSessionKey` (updating
- * `activeStoreEpochId` + RAM AES key), installs a fresh `BootstrapSyncSnapshot`,
- * and returns the new epoch/rows/cursors for leader & follower convergence.
- */
+async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {
+  const snap = await runWithResilientRpc(
+    "SyncService.BootstrapSyncSnapshot",
+    (c, rpcSignal) =>
+      c.sync.bootstrapSyncSnapshot(
+        {
+          tenantIds: currentPersona.boundTenantId
+            ? [currentPersona.boundTenantId]
+            : [],
+          subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
+          expectedStoreEpochId: activeStoreEpochId,
+        },
+        { signal: rpcSignal },
+      ),
+    { signal },
+  )
+  signal.throwIfAborted()
+  return installSnapshot(snap, signal)
+}
+
+// Stream resets invalidate both the session policy and the projection. All
+// concurrent recovery callers share one ordered snapshot and key refresh.
 export const handleSyncResetAndRebootstrap = async (
   observedStoreEpochId?: string,
 ): Promise<EpochResetRecoveryResult> => {
   if (inFlightEpochRecoveryPromise !== null) {
     return inFlightEpochRecoveryPromise
   }
-  const run = async (): Promise<EpochResetRecoveryResult> => {
+  const run = async (
+    signal: AbortSignal,
+  ): Promise<EpochResetRecoveryResult> => {
     activeStreamAbort?.abort()
     activeStreamAbort = null
 
-    const previousEpoch = activeStoreEpochId
     wipeAllLocalCollections()
-    ephemeralTenantIds.clear()
-    ephemeralRowKeysByTenant.clear()
     syncCursors.clear()
+    activeTabSyncCoordinator?.clearAllCursors()
     notifyUiQueryCachePurge({ type: "all" })
-
-    const keyInfo = await fetchAndImportBrowserSessionKey()
-    // If key endpoint returned a fresh epoch use it; otherwise if server observed a newer
-    // epoch in consistency metadata and key endpoint returned the old one, adopt observed epoch.
-    if (
-      observedStoreEpochId &&
-      observedStoreEpochId !== previousEpoch &&
-      keyInfo.storeEpochId === previousEpoch
-    ) {
-      activeStoreEpochId = observedStoreEpochId
-    }
-
-    await clearAllIdbEnvelopes().catch(() => {})
-
-    const snap = await fetchAuthoritativeBootstrapSnapshot()
+    if (!activeTabSyncCoordinator || activeTabSyncCoordinator.isLeader)
+      await commitEncryptedBatchAtomically({ clearAll: true, signal })
+    await fetchAndImportBrowserSessionKey(signal)
+    if (observedStoreEpochId && observedStoreEpochId !== activeStoreEpochId)
+      throw new Error("Waiting for the current session epoch")
+    const snap = await fetchAuthoritativeBootstrapSnapshot(signal)
     const totalCount =
       workItemsCollection.size +
       alarmsCollection.size +
@@ -3385,7 +2688,7 @@ export const handleSyncResetAndRebootstrap = async (
     }
   }
 
-  const p = run().finally(() => {
+  const p = enqueueSync(run).finally(() => {
     if (inFlightEpochRecoveryPromise === p) {
       inFlightEpochRecoveryPromise = null
     }
@@ -3401,36 +2704,32 @@ export const createSingletonTabSyncCoordinator = (opts?: {
 }): MultiTabSyncCoordinator =>
   new MultiTabSyncCoordinator({
     tabId: opts?.tabId ?? newUuidV7(),
+    channelName:
+      "openmsp-sync:" +
+      JSON.stringify([
+        currentPersona.actorId,
+        currentPersona.role,
+        currentPersona.boundTenantId,
+      ]),
     channelFactory: opts?.channelFactory,
     acquireLock: opts?.acquireLock,
     adapter: {
       getActorId: () => currentPersona.actorId,
       getStoreEpochId: () => activeStoreEpochId,
-      isEphemeralTenant: (tenantId) => isTenantEphemeralInRam(tenantId),
-      applyDeltaAndProjectRow: async (d) => applyEntityDeltaAndProject(d),
-      applyProjectedFollowerRow: applyProjectedFollowerRowToSingleton,
-      sealDurableCursor: sealDurableCursorIfEligible,
-      loadSealedDurableCursors,
+      applyFollowerBatch,
       commitStreamBatch: commitStreamBatchAtomically,
-      onEpochOrResetRequired: (observedEpoch) =>
-        handleSyncResetAndRebootstrap(observedEpoch),
-      onRemoteEpochReset: async (msg) => {
-        wipeAllLocalCollections()
-        ephemeralTenantIds.clear()
-        ephemeralRowKeysByTenant.clear()
-        syncCursors.clear()
-        await fetchAndImportBrowserSessionKey().catch(() => {})
-        if (msg.storeEpochId) {
-          activeStoreEpochId = msg.storeEpochId
-        }
-        for (const row of msg.rows) {
-          await applyProjectedFollowerRowToSingleton(row)
-        }
-        for (const cur of msg.cursors) {
-          advanceCursorMonotonicInMemory(cur)
-        }
-        notifyUiQueryCachePurge({ type: "all" })
-      },
+      restoreOnTakeover: () =>
+        enqueueSync(async (signal) => {
+          const epoch = activeStoreEpochId
+          await fetchAndImportBrowserSessionKey(signal)
+          if (epoch !== activeStoreEpochId) return null
+          // The previous lock holder may have committed durable data just
+          // before closing, without getting a chance to broadcast the batch.
+          return restoreCheckpoint(signal)
+        }),
+      onEpochOrResetRequired: handleSyncResetAndRebootstrap,
+      onRemoteEpochReset: (msg) =>
+        applyFollowerBatch(msg.rows, msg.cursors, msg.storeEpochId, true),
       onSyncStateChange: (update) => {
         if (isDemoModeEnabled()) {
           updateSyncStatus({
@@ -3467,6 +2766,7 @@ export const createSingletonTabSyncCoordinator = (opts?: {
         getClients().sync.streamDeltas(
           {
             expectedStoreEpochId: activeStoreEpochId,
+            resumeSnapshot: true,
             cursors: [...cursors],
             subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
           },
@@ -3482,12 +2782,13 @@ export const createSingletonTabSyncCoordinator = (opts?: {
 
 /**
  * Reconciles the complete requester ticket list from `OperationsService.ListWorkItems`,
- * upserting live records monotonically AND removing vanished items (`W15`).
+ * upserting live records monotonically and removing vanished items.
  */
 export const reconcileRequesterWorkItems = async (
   tenantId?: string,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<WorkItemRow>> => {
+  const generation = syncSession.signal
   const targetTenants = tenantId
     ? [tenantId]
     : currentPersona.boundTenantId
@@ -3506,60 +2807,34 @@ export const reconcileRequesterWorkItems = async (
     signal ? { signal } : undefined,
   )
 
-  const returnedIds = new Set<string>()
-  const puts: Array<EncryptedEnvelopeRecord> = []
-  const deletes: Array<string> = []
-  const projected: Array<WorkItemRow> = []
-  const nowMs = Date.now()
-
-  for (const wi of listed.items) {
-    returnedIds.add(wi.id)
-    const row = projectWorkItemFromProto(wi, { nowMs, ephemeralRamOnly: false })
-    projected.push(row)
-    const env = await encryptEnvelopeRecord({
-      collection: "work-items",
-      tenantId: row.tenantId,
-      entityId: row.id,
-      payload: row,
-    })
-    if (env) puts.push(env)
-  }
-
-  // Reconcile vanished items for the queried tenant scope(s)!
-  const vanishedIds: Array<string> = []
-  for (const [id, existing] of workItemsCollection.entries()) {
-    const inQueriedScope =
-      targetTenants.length === 0 || targetTenants.includes(existing.tenantId)
-    if (inQueriedScope && !returnedIds.has(id)) {
-      vanishedIds.push(id)
-      deletes.push(
-        buildIdbCacheKey(
-          currentPersona.actorId,
-          activeStoreEpochId,
-          existing.tenantId,
-          "work-items",
-          id,
-        ),
-      )
-    }
-  }
-
-  await commitEncryptedBatchAtomically({ puts, deletes })
-
-  for (const id of vanishedIds) {
-    deleteCollectionRowIfPresent(workItemsCollection, id)
-  }
-  for (const row of projected) {
-    const accepted = mergeEntityVersion(
-      "work-items",
-      workItemsCollection.get(row.id),
-      row,
+  generation.throwIfAborted()
+  signal?.throwIfAborted()
+  const projected = await enqueueSync(async (session) => {
+    signal?.throwIfAborted()
+    const batch = newBatch()
+    const returnedIds = new Set(listed.items.map((wi) => wi.id))
+    const nowMs = Date.now()
+    const rows = listed.items.map((wi) =>
+      projectWorkItemFromProto(wi, { nowMs }),
     )
-    if (accepted) {
-      upsertCollectionRow(workItemsCollection, accepted)
+    for (const row of rows) batch.stage(upsert("work-items", row))
+    for (const [id, existing] of workItemsCollection.entries()) {
+      if (
+        (!targetTenants.length || targetTenants.includes(existing.tenantId)) &&
+        !returnedIds.has(id)
+      ) {
+        batch.stage({
+          collection: "work-items",
+          tenantId: existing.tenantId,
+          id,
+          version: existing.version,
+          seq: 0n,
+        })
+      }
     }
-  }
-
+    await commitProjection(session, batch, [])
+    return rows
+  })
   updateSyncStatus({
     status: isDemoModeEnabled()
       ? "DEMO"
@@ -3586,10 +2861,13 @@ export const switchActivePersonaAndPurgeCaches = async (
   activeTabSyncCoordinator?.stop()
   activeTabSyncCoordinator = null
 
+  endSyncSession()
   currentPersona = next
   activeBearerJwt = null
+  activeStoreEpochId = ""
+  activeRamCryptoKey = null
   ephemeralTenantIds.clear()
-  ephemeralRowKeysByTenant.clear()
+  grantedTenants.clear()
   syncCursors.clear()
   wipeAllLocalCollections()
   notifyUiQueryCachePurge({ type: "all" })
@@ -3600,52 +2878,11 @@ export const switchActivePersonaAndPurgeCaches = async (
   })
 
   if (isDemoModeEnabled()) {
-    const mod = await ensureDemoModuleLoaded()
     await ensureDemoClientsLoaded()
-    const seeded = mod.getSeededDemoCollectionsForPersona(next)
-    const puts: Array<EncryptedEnvelopeRecord> = []
-    for (const wi of seeded.workItems) {
-      upsertCollectionRow(workItemsCollection, wi)
-      const env = await encryptEnvelopeRecord({
-        collection: "work-items",
-        tenantId: wi.tenantId,
-        entityId: wi.id,
-        payload: wi,
-      })
-      if (env) puts.push(env)
-    }
-    for (const al of seeded.alarms) {
-      upsertCollectionRow(alarmsCollection, al)
-    }
-    for (const apr of seeded.approvals) {
-      upsertCollectionRow(approvalsCollection, apr)
-    }
-    if (puts.length > 0) {
-      await commitEncryptedBatchAtomically({ puts }).catch(() => {})
-    }
-    updateSyncStatus({
-      status: "DEMO",
-      connectionMode: "embedded-demo",
-      lastSyncedAtMs: Date.now(),
-      errorMessage: null,
-    })
-    return
+  } else {
+    await ensureSignedBearerJwtForPersona(next)
   }
-
-  await ensureSignedBearerJwtForPersona(next)
-  if (currentPersona.role === "compliance_auditor") {
-    return
-  }
-  await refreshCollectionsFromStream()
-  if (currentPersona.role !== "client_requester") {
-    activeTabSyncCoordinator = createSingletonTabSyncCoordinator()
-    for (const cur of syncCursors.values()) {
-      if (!isTenantEphemeralInRam(cur.tenantId)) {
-        activeTabSyncCoordinator.recordCursor(cur)
-      }
-    }
-    activeTabSyncCoordinator.start()
-  }
+  await bootstrapSyncEngine({ force: true })
 }
 
 export const setActiveRpcPersona = (persona: ActivePersona) => {
@@ -3653,70 +2890,184 @@ export const setActiveRpcPersona = (persona: ActivePersona) => {
   updateSessionState({ persona })
 }
 
-const hasAllSubscribedCollectionCursors = (): boolean => {
-  if (syncCursors.size === 0) return false
-  const colsPresent = new Set<SyncCollection>()
-  for (const cur of syncCursors.values()) {
-    if (cur.lastJetstreamSeq > 0n) {
-      colsPresent.add(cur.collection)
-    }
-  }
-  return (
-    colsPresent.has(SyncCollection.WORK_ITEMS) &&
-    colsPresent.has(SyncCollection.ALARMS) &&
-    colsPresent.has(SyncCollection.APPROVALS)
-  )
-}
-
-const runBootstrapSyncEngineOnce = async (): Promise<BrowserRamSessionVault> => {
-  updateSyncStatus({
-    status: "LOADING",
-    errorMessage: null,
-  })
-  updateSessionState({
-    status: "PENDING",
-    errorMessage: null,
-  })
-
-  if (isDemoModeEnabled() && !customTestClients) {
-    devAuthEnabled = true
-    await ensureDemoClientsLoaded()
-    const keyInfo = await fetchAndImportBrowserSessionKey()
-    await hydrateCollectionsAndCursorsFromEncryptedIdb()
-    if (workItemsCollection.size === 0) {
-      await fetchAuthoritativeBootstrapSnapshot()
-    }
-    const vault: BrowserRamSessionVault = {
-      storeEpochId: keyInfo.storeEpochId,
-      cryptoKeyPresent: activeRamCryptoKey !== null,
-      connectionMode: "embedded-fallback",
-      devAuthEnabled: true,
-      encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
-      oidcAuthenticated: true,
-    }
+const runBootstrapSyncEngineOnce =
+  async (): Promise<BrowserRamSessionVault> => {
+    activeTabSyncCoordinator?.stop()
+    activeTabSyncCoordinator = null
+    activeStreamAbort?.abort()
+    activeStreamAbort = null
+    activeStoreEpochId = ""
+    activeRamCryptoKey = null
+    grantedTenants.clear()
+    ephemeralTenantIds.clear()
+    wipeAllLocalCollections()
+    syncCursors.clear()
+    const { signal } = syncSession
     updateSyncStatus({
-      status: "DEMO",
-      connectionMode: "embedded-demo",
-      lastSyncedAtMs: Date.now(),
+      status: "LOADING",
       errorMessage: null,
     })
     updateSessionState({
-      status: "AUTHENTICATED",
-      oidcAuthenticated: true,
+      status: "PENDING",
       errorMessage: null,
-      vault,
     })
-    return vault
-  }
 
-  // Live mode (fail-closed: NEVER auto-enables embedded demo mode on 503!)
-  if (!customTestClients) {
-    const probe = await probeControlPlaneAuthConfig()
-    if (!probe.ok) {
+    if (isDemoModeEnabled() && !customTestClients) {
+      devAuthEnabled = true
+      await ensureDemoClientsLoaded()
+      await fetchAndImportBrowserSessionKey(signal)
+      await enqueueSync(fetchAuthoritativeBootstrapSnapshot)
+      const vault: BrowserRamSessionVault = {
+        storeEpochId: activeStoreEpochId,
+        cryptoKeyPresent: activeRamCryptoKey !== null,
+        connectionMode: "embedded-fallback",
+        devAuthEnabled: true,
+        encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
+        oidcAuthenticated: true,
+      }
+      updateSyncStatus({
+        status: "DEMO",
+        connectionMode: "embedded-demo",
+        lastSyncedAtMs: Date.now(),
+        errorMessage: null,
+      })
+      updateSessionState({
+        status: "AUTHENTICATED",
+        oidcAuthenticated: true,
+        errorMessage: null,
+        vault,
+      })
+      return vault
+    }
+
+    // Live mode (fail-closed: NEVER auto-enables embedded demo mode on 503!)
+    if (!customTestClients) {
+      const probe = await probeControlPlaneAuthConfig()
+      signal.throwIfAborted()
+      if (!probe.ok) {
+        wipeAllLocalCollections()
+        const msg =
+          probe.errorMessage ??
+          "OpenMSP control plane is currently unavailable. Retry when connectivity returns."
+        updateSyncStatus({
+          status: "SYNC_ERROR",
+          connectionMode: "disconnected",
+          errorMessage: msg,
+        })
+        updateSessionState({
+          status: "ERROR",
+          oidcAuthenticated: false,
+          errorMessage: msg,
+          vault: null,
+        })
+        throw new Error(msg)
+      }
+    } else {
+      devAuthEnabled = true
+    }
+
+    const oidcSession = getOidcRamSession()
+    if (!devAuthEnabled && !oidcSession && !activeBearerJwt) {
       wipeAllLocalCollections()
+      const unauthVault: BrowserRamSessionVault = {
+        storeEpochId: "",
+        cryptoKeyPresent: false,
+        connectionMode: "live-connectrpc",
+        devAuthEnabled: false,
+        encryptedSnapshotsCount: 0,
+        oidcAuthenticated: false,
+      }
+      updateSyncStatus({
+        status: "LOADING",
+        connectionMode: "disconnected",
+        errorMessage: null,
+      })
+      updateSessionState({
+        status: "SIGNED_OUT",
+        oidcAuthenticated: false,
+        errorMessage: null,
+        vault: unauthVault,
+      })
+      return unauthVault
+    }
+
+    if (currentPersona.role === "compliance_auditor") {
+      wipeAllLocalCollections()
+      const auditorVault: BrowserRamSessionVault = {
+        storeEpochId: "",
+        cryptoKeyPresent: false,
+        connectionMode: "live-connectrpc",
+        devAuthEnabled,
+        encryptedSnapshotsCount: 0,
+        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+      }
+      updateSyncStatus({
+        status: "VERIFIED_EMPTY",
+        connectionMode: "live-connectrpc",
+        lastSyncedAtMs: Date.now(),
+        errorMessage: null,
+      })
+      updateSessionState({
+        status: "AUTHENTICATED",
+        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        errorMessage: null,
+        vault: auditorVault,
+      })
+      return auditorVault
+    }
+
+    try {
+      if (currentPersona.role === "client_requester") {
+        await fetchAndImportBrowserSessionKey(signal)
+        // Requester lists are always read from the server and never resume
+        // operational checkpoints from another role or a prior grant.
+        await commitEncryptedBatchAtomically({ clearAll: true, signal })
+        await reconcileRequesterWorkItems(undefined, signal)
+      } else {
+        const coordinator = createSingletonTabSyncCoordinator()
+        activeTabSyncCoordinator = coordinator
+        await coordinator.start(async () => {
+          await fetchAndImportBrowserSessionKey(signal)
+          await enqueueSync(async (current) => {
+            if (!(await restoreCheckpoint(current)))
+              await fetchAuthoritativeBootstrapSnapshot(current)
+          })
+        })
+        signal.throwIfAborted()
+        const totalRows =
+          workItemsCollection.size +
+          alarmsCollection.size +
+          approvalsCollection.size
+        updateSyncStatus({
+          status: totalRows > 0 ? "LIVE" : "VERIFIED_EMPTY",
+          connectionMode: "live-connectrpc",
+          lastSyncedAtMs: Date.now(),
+          errorMessage: null,
+          usingPollingFallback: activeTabSyncCoordinator.isUsingPollingFallback,
+        })
+      }
+
+      const vault: BrowserRamSessionVault = {
+        storeEpochId: activeStoreEpochId,
+        cryptoKeyPresent: activeRamCryptoKey !== null,
+        connectionMode: "live-connectrpc",
+        devAuthEnabled,
+        encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
+        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+      }
+      updateSessionState({
+        status: "AUTHENTICATED",
+        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        errorMessage: null,
+        vault,
+      })
+      return vault
+    } catch (err) {
+      signal.throwIfAborted()
       const msg =
-        probe.errorMessage ??
-        "OpenMSP control plane is currently unavailable. Retry when connectivity returns."
+        err instanceof Error
+          ? err.message
+          : "Failed to initialize encrypted sync session."
       updateSyncStatus({
         status: "SYNC_ERROR",
         connectionMode: "disconnected",
@@ -3724,134 +3075,12 @@ const runBootstrapSyncEngineOnce = async (): Promise<BrowserRamSessionVault> => 
       })
       updateSessionState({
         status: "ERROR",
-        oidcAuthenticated: false,
         errorMessage: msg,
         vault: null,
       })
-      throw new Error(msg)
+      throw err
     }
-  } else {
-    devAuthEnabled = true
   }
-
-  const oidcSession = getOidcRamSession()
-  if (!devAuthEnabled && !oidcSession && !activeBearerJwt) {
-    wipeAllLocalCollections()
-    const unauthVault: BrowserRamSessionVault = {
-      storeEpochId: "",
-      cryptoKeyPresent: false,
-      connectionMode: "live-connectrpc",
-      devAuthEnabled: false,
-      encryptedSnapshotsCount: 0,
-      oidcAuthenticated: false,
-    }
-    updateSyncStatus({
-      status: "LOADING",
-      connectionMode: "disconnected",
-      errorMessage: null,
-    })
-    updateSessionState({
-      status: "SIGNED_OUT",
-      oidcAuthenticated: false,
-      errorMessage: null,
-      vault: unauthVault,
-    })
-    return unauthVault
-  }
-
-  if (currentPersona.role === "compliance_auditor") {
-    wipeAllLocalCollections()
-    const auditorVault: BrowserRamSessionVault = {
-      storeEpochId: "",
-      cryptoKeyPresent: false,
-      connectionMode: "live-connectrpc",
-      devAuthEnabled,
-      encryptedSnapshotsCount: 0,
-      oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
-    }
-    updateSyncStatus({
-      status: "VERIFIED_EMPTY",
-      connectionMode: "live-connectrpc",
-      lastSyncedAtMs: Date.now(),
-      errorMessage: null,
-    })
-    updateSessionState({
-      status: "AUTHENTICATED",
-      oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
-      errorMessage: null,
-      vault: auditorVault,
-    })
-    return auditorVault
-  }
-
-  try {
-    const keyInfo = await fetchAndImportBrowserSessionKey()
-    await hydrateCollectionsAndCursorsFromEncryptedIdb()
-
-    if (currentPersona.role === "client_requester") {
-      await reconcileRequesterWorkItems()
-    } else {
-      // W03 & W12: Bootstrap cold starts or missing-collection cursors via authoritative
-      // SQL BootstrapSyncSnapshot BEFORE starting live StreamDeltas from the returned watermark.
-      if (!hasAllSubscribedCollectionCursors()) {
-        await fetchAuthoritativeBootstrapSnapshot()
-      }
-
-      activeTabSyncCoordinator?.stop()
-      activeTabSyncCoordinator = createSingletonTabSyncCoordinator()
-      for (const cur of syncCursors.values()) {
-        if (!isTenantEphemeralInRam(cur.tenantId)) {
-          activeTabSyncCoordinator.recordCursor(cur)
-        }
-      }
-      activeTabSyncCoordinator.start()
-
-      const totalRows =
-        workItemsCollection.size +
-        alarmsCollection.size +
-        approvalsCollection.size
-      updateSyncStatus({
-        status: totalRows > 0 ? "LIVE" : "VERIFIED_EMPTY",
-        connectionMode: "live-connectrpc",
-        lastSyncedAtMs: Date.now(),
-        errorMessage: null,
-        usingPollingFallback: activeTabSyncCoordinator.isUsingPollingFallback,
-      })
-    }
-
-    const vault: BrowserRamSessionVault = {
-      storeEpochId: keyInfo.storeEpochId,
-      cryptoKeyPresent: activeRamCryptoKey !== null,
-      connectionMode: "live-connectrpc",
-      devAuthEnabled,
-      encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
-      oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
-    }
-    updateSessionState({
-      status: "AUTHENTICATED",
-      oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
-      errorMessage: null,
-      vault,
-    })
-    return vault
-  } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.message
-        : "Failed to initialize encrypted sync session."
-    updateSyncStatus({
-      status: "SYNC_ERROR",
-      connectionMode: "disconnected",
-      errorMessage: msg,
-    })
-    updateSessionState({
-      status: "ERROR",
-      errorMessage: msg,
-      vault: null,
-    })
-    throw err
-  }
-}
 
 /**
  * Bootstraps the RAM-only WebCrypto AES-256-GCM session key, discovers `/auth/config`,
@@ -3865,6 +3094,7 @@ export const bootstrapSyncEngine = async (opts?: {
   if (!opts?.force && inFlightBootstrapPromise !== null) {
     return inFlightBootstrapPromise
   }
+  endSyncSession()
   const p = runBootstrapSyncEngineOnce().finally(() => {
     if (inFlightBootstrapPromise === p) {
       inFlightBootstrapPromise = null
@@ -3906,15 +3136,16 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
   }
 
   try {
-    if (!hasAllSubscribedCollectionCursors()) {
-      await fetchAuthoritativeBootstrapSnapshot(controller.signal)
+    if (!coversAllScopes(syncCursors.values(), grantedTenants)) {
+      await enqueueSync(fetchAuthoritativeBootstrapSnapshot)
       if (controller.signal.aborted) return
     }
 
     const stream = getClients().sync.streamDeltas(
       {
         expectedStoreEpochId: activeStoreEpochId,
-        cursors: [...getMergedCursors()],
+        resumeSnapshot: true,
+        cursors: Array.from(syncCursors.values()),
         subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
       },
       {
@@ -3936,12 +3167,16 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
       )
       if (hasReset || epochMismatch) {
         controller.abort()
-        await handleSyncResetAndRebootstrap(observedEpoch || undefined)
+        const recovery = await handleSyncResetAndRebootstrap(
+          observedEpoch || undefined,
+        )
+        if (activeTabSyncCoordinator?.isLeader)
+          activeTabSyncCoordinator.broadcastReset(recovery)
         return
       }
       const committed = await commitStreamBatchAtomically(chunk)
       if (
-        activeTabSyncCoordinator &&
+        activeTabSyncCoordinator?.isLeader &&
         (committed.projectedRows.length > 0 ||
           committed.committedCursors.length > 0)
       ) {
@@ -3970,7 +3205,9 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
           ? ((err as { code: number }).code as Code)
           : null
     if (connectCode === Code.FailedPrecondition) {
-      await handleSyncResetAndRebootstrap()
+      const recovery = await handleSyncResetAndRebootstrap()
+      if (activeTabSyncCoordinator?.isLeader)
+        activeTabSyncCoordinator.broadcastReset(recovery)
       return
     }
     updateSyncStatus({

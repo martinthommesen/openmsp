@@ -12,6 +12,7 @@ export interface PortableCursorSnapshot {
   readonly tenantId: string
   readonly collection: SyncCollection
   readonly lastJetstreamSeq: string
+  readonly ephemeralRamOnly?: boolean
 }
 
 export interface PortableRowSnapshot {
@@ -43,13 +44,6 @@ export type SyncBroadcastMessage =
       readonly cursors: ReadonlyArray<PortableCursorSnapshot>
     }
   | {
-      readonly type: "CURSOR_HEARTBEAT"
-      readonly sourceTabId: string
-      readonly actorId: string
-      readonly storeEpochId: string
-      readonly cursors: ReadonlyArray<PortableCursorSnapshot>
-    }
-  | {
       readonly type: "SESSION_PURGED"
       readonly sourceTabId: string
       readonly reason?: "expired" | "signed_out" | "unauthorized"
@@ -65,6 +59,7 @@ export type WebLockAcquireFn = (
   lockName: string,
   signal: AbortSignal,
   heldCallback: (leaderSignal: AbortSignal) => Promise<void>,
+  onQueued: () => void,
 ) => Promise<void>
 
 export const defaultBrowserBroadcastChannelFactory = (
@@ -83,8 +78,7 @@ export const defaultBrowserBroadcastChannelFactory = (
     },
     get onmessage() {
       return ch.onmessage as
-        | ((event: { readonly data: SyncBroadcastMessage }) => void)
-        | null
+        ((event: { readonly data: SyncBroadcastMessage }) => void) | null
     },
     close: () => ch.close(),
   }
@@ -93,19 +87,24 @@ export const defaultBrowserBroadcastChannelFactory = (
 export const defaultNavigatorWebLockAcquire: WebLockAcquireFn | null =
   typeof globalThis.navigator !== "undefined" &&
   typeof globalThis.navigator.locks?.request === "function"
-    ? async (lockName, signal, heldCallback) => {
-        try {
-          await globalThis.navigator.locks.request(
-            lockName,
-            { mode: "exclusive", signal },
-            async () => {
-              if (signal.aborted) return
-              await heldCallback(signal)
-            },
-          )
-        } catch {
-          // Aborted lock wait on tab close or persona switch
-        }
+    ? async (lockName, signal, heldCallback, onQueued) => {
+        const locks = globalThis.navigator.locks
+        // Decide write ownership before opening the cache. A follower can
+        // finish loading while waiting to inherit the stream.
+        const acquired = await locks.request(
+          lockName,
+          { ifAvailable: true },
+          async (lock) => {
+            if (!lock) return false
+            if (!signal.aborted) await heldCallback(signal)
+            return true
+          },
+        )
+        if (acquired || signal.aborted) return
+        onQueued()
+        await locks.request(lockName, { signal }, async () => {
+          if (!signal.aborted) await heldCallback(signal)
+        })
       }
     : null
 
@@ -138,15 +137,11 @@ export interface SyncTransportHealthUpdate {
 export interface MultiTabSyncAdapter {
   readonly getActorId: () => string
   readonly getStoreEpochId: () => string
-  readonly isEphemeralTenant: (tenantId: string) => boolean
-  readonly applyDeltaAndProjectRow: (
-    delta: EntityDelta,
-  ) => Promise<PortableRowSnapshot | null>
-  readonly applyProjectedFollowerRow: (row: PortableRowSnapshot) => Promise<void>
-  readonly sealDurableCursor: (cursor: PortableCursorSnapshot) => Promise<void>
-  readonly loadSealedDurableCursors: () => Promise<
-    ReadonlyArray<PortableCursorSnapshot>
-  >
+  readonly applyFollowerBatch: (
+    rows: ReadonlyArray<PortableRowSnapshot>,
+    cursors: ReadonlyArray<PortableCursorSnapshot>,
+    epoch: string,
+  ) => Promise<void>
   readonly openDeltaStream: (
     cursors: ReadonlyArray<ScopeCollectionCursor>,
     signal: AbortSignal,
@@ -154,13 +149,14 @@ export interface MultiTabSyncAdapter {
   readonly onRemoteSessionPurged: (
     reason?: "expired" | "signed_out" | "unauthorized",
   ) => Promise<void>
-  readonly commitStreamBatch?: (
+  readonly commitStreamBatch: (
     chunk: StreamBatchChunk,
   ) => Promise<AtomicStreamBatchCommitResult>
-  readonly onEpochOrResetRequired?: (
+  readonly restoreOnTakeover: () => Promise<EpochResetRecoveryResult | null>
+  readonly onEpochOrResetRequired: (
     observedStoreEpochId?: string,
-  ) => Promise<EpochResetRecoveryResult | void>
-  readonly onRemoteEpochReset?: (msg: {
+  ) => Promise<EpochResetRecoveryResult>
+  readonly onRemoteEpochReset: (msg: {
     readonly storeEpochId: string
     readonly rows: ReadonlyArray<PortableRowSnapshot>
     readonly cursors: ReadonlyArray<PortableCursorSnapshot>
@@ -227,6 +223,7 @@ export class MultiTabSyncCoordinator {
         tenantId: c.tenantId,
         collection: c.collection,
         lastJetstreamSeq: BigInt(c.lastJetstreamSeq),
+        ephemeralRamOnly: Boolean(c.ephemeralRamOnly),
       }),
     )
   }
@@ -245,6 +242,7 @@ export class MultiTabSyncCoordinator {
       tenantId: cur.tenantId,
       collection: cur.collection,
       lastJetstreamSeq: seqBig.toString(),
+      ephemeralRamOnly: Boolean(cur.ephemeralRamOnly),
     })
     return true
   }
@@ -276,50 +274,95 @@ export class MultiTabSyncCoordinator {
     })
   }
 
-  start(): void {
+  async start(initialize?: () => Promise<void>): Promise<void> {
     this.stop()
-    const ch = this.channelFactory(this.channelName)
-    this.channel = ch
-    if (ch) {
-      ch.onmessage = (ev) => {
-        void this.handleBroadcastMessage(ev.data)
-      }
-    }
-
     const ctrl = new AbortController()
     this.loopAbort = ctrl
-
-    // W14: When navigator.locks is unavailable, run a continuing bounded direct sync loop
-    // instead of returning early without syncing.
-    if (!this.acquireLock) {
-      this.usingFallbackLoop = true
-      this.isLeaderTab = true
-      this.adapter.onSyncStateChange?.({
-        status: "CONNECTING",
-        usingPollingFallback: true,
-      })
-      void (async () => {
-        try {
-          await this.hydrateDurableCursorsBeforeStreaming()
-          await this.runPersistentLeaderStream(ctrl.signal)
-        } finally {
-          this.isLeaderTab = false
+    const ch = this.channelFactory(this.channelName)
+    this.channel = ch
+    // Subscribe before starting the snapshot. Delivery is ordered behind it,
+    // so a follower cannot skip a write that raced its initial read.
+    let assignRole!: (leader: boolean) => void
+    let rejectRole!: (reason: unknown) => void
+    const role = new Promise<boolean>((resolve, reject) => {
+      assignRole = resolve
+      rejectRole = reject
+    })
+    ctrl.signal.addEventListener("abort", () => assignRole(false), {
+      once: true,
+    })
+    const initialized = role.then(async (leader) => {
+      ctrl.signal.throwIfAborted()
+      this.isLeaderTab = leader
+      await initialize?.()
+    })
+    let ready = initialized
+    if (ch) {
+      ch.onmessage = ({ data }) => {
+        if (!data || data.sourceTabId === this.tabId || ctrl.signal.aborted)
+          return
+        if (data.type === "SESSION_PURGED") {
+          this.clearAllCursors()
+          void this.adapter.onRemoteSessionPurged(data.reason)
+          return
         }
-      })()
-      return
+        ready = ready
+          .then(async () => {
+            if (
+              ctrl.signal.aborted ||
+              data.actorId !== this.adapter.getActorId()
+            )
+              return
+            await this.receive(data, ctrl.signal)
+          })
+          .catch((err) => {
+            if (!ctrl.signal.aborted) this.reportError(err)
+          })
+      }
     }
-
-    this.usingFallbackLoop = false
-    const lockName = `openmsp:sync-leader:${this.adapter.getActorId()}`
-    void this.acquireLock(lockName, ctrl.signal, async (leaderSignal) => {
+    this.usingFallbackLoop = !this.acquireLock || !ch
+    const lead = async (signal: AbortSignal) => {
+      assignRole(true)
+      await initialized
+      await ready
+      if (signal.aborted || ctrl.signal.aborted) return
+      // On takeover the persisted projection can differ from the follower's
+      // snapshot or manual refresh. Re-establish a complete durable base.
+      const takingOver = !this.isLeaderTab
       this.isLeaderTab = true
       try {
-        await this.hydrateDurableCursorsBeforeStreaming()
-        await this.runPersistentLeaderStream(leaderSignal)
+        await this.runPersistentLeaderStream(signal, takingOver)
       } finally {
-        this.isLeaderTab = false
+        if (this.loopAbort === ctrl) this.isLeaderTab = false
       }
+    }
+    const startStream = async () => {
+      if (this.acquireLock && ch) {
+        const name =
+          "openmsp:sync-leader:" +
+          this.channelName +
+          ":" +
+          this.adapter.getActorId()
+        await this.acquireLock(name, ctrl.signal, lead, () => assignRole(false))
+      } else {
+        this.adapter.onSyncStateChange?.({
+          status: "CONNECTING",
+          usingPollingFallback: true,
+        })
+        await lead(ctrl.signal)
+      }
+    }
+    void startStream().catch((err) => {
+      if (ctrl.signal.aborted) return
+      rejectRole(err)
+      this.reportError(err, "SYNC_ERROR")
     })
+    try {
+      await initialized
+    } catch (err) {
+      if (this.loopAbort === ctrl) this.stop()
+      throw err
+    }
   }
 
   stop(): void {
@@ -345,94 +388,62 @@ export class MultiTabSyncCoordinator {
     })
   }
 
-  private async hydrateDurableCursorsBeforeStreaming(): Promise<void> {
-    const sealed = await this.adapter.loadSealedDurableCursors()
-    for (const cur of sealed) {
-      if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-        this.recordCursor(cur)
-      }
-    }
+  broadcastReset(recovery: EpochResetRecoveryResult) {
+    this.clearAllCursors()
+    for (const cursor of recovery.cursors) this.recordCursor(cursor)
+    this.channel?.postMessage({
+      type: "EPOCH_RESET",
+      sourceTabId: this.tabId,
+      actorId: this.adapter.getActorId(),
+      ...recovery,
+    })
   }
 
-  private async handleBroadcastMessage(
-    msg: SyncBroadcastMessage,
-  ): Promise<void> {
-    if (!msg || msg.sourceTabId === this.tabId) {
-      return
-    }
-    if (msg.type === "SESSION_PURGED") {
-      this.clearAllCursors()
-      await this.adapter.onRemoteSessionPurged(msg.reason)
-      return
-    }
-    if (msg.actorId !== this.adapter.getActorId()) {
-      return
-    }
+  private async receive(
+    msg: Exclude<SyncBroadcastMessage, { type: "SESSION_PURGED" }>,
+    signal: AbortSignal,
+  ) {
     if (msg.type === "EPOCH_RESET") {
+      await this.adapter.onRemoteEpochReset(msg)
+      if (signal.aborted || msg.storeEpochId !== this.adapter.getStoreEpochId())
+        return
       this.clearAllCursors()
-      if (this.adapter.onRemoteEpochReset) {
-        await this.adapter.onRemoteEpochReset({
-          storeEpochId: msg.storeEpochId,
-          rows: msg.rows,
-          cursors: msg.cursors,
-        })
-      } else {
-        for (const row of msg.rows) {
-          await this.adapter.applyProjectedFollowerRow(row)
-        }
-      }
-      for (const cur of msg.cursors) {
-        if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-          this.recordCursor(cur)
-        }
-      }
-      this.adapter.onSyncStateChange?.({
-        status: "LIVE",
-        lastSyncedAtMs: Date.now(),
-        usingPollingFallback: this.usingFallbackLoop,
-      })
-      return
+    } else {
+      if (msg.storeEpochId !== this.adapter.getStoreEpochId()) return
+      await this.adapter.applyFollowerBatch(
+        msg.rows,
+        msg.cursors,
+        msg.storeEpochId,
+      )
+      if (signal.aborted || msg.storeEpochId !== this.adapter.getStoreEpochId())
+        return
     }
-    if (msg.storeEpochId !== this.adapter.getStoreEpochId()) {
-      return
-    }
-    if (msg.type === "TAB_DELTAS") {
-      let resetInBatch = false
-      const tombstonedTenants = new Set<string>()
-      for (const row of msg.rows) {
-        if (row.kind === "reset_required") {
-          resetInBatch = true
-          this.clearAllCursors()
-        } else if (row.kind === "tombstone_scope") {
-          if (row.tenantId) {
-            tombstonedTenants.add(row.tenantId)
-            this.clearCursorsForTenant(row.tenantId)
-          }
-        }
-        await this.adapter.applyProjectedFollowerRow(row)
-      }
-      if (!resetInBatch) {
-        for (const cur of msg.cursors) {
-          if (
-            !tombstonedTenants.has(cur.tenantId) &&
-            !this.adapter.isEphemeralTenant(cur.tenantId)
-          ) {
-            this.recordCursor(cur)
-          }
-        }
-      }
-      this.adapter.onSyncStateChange?.({
-        status: "LIVE",
-        lastSyncedAtMs: Date.now(),
-        usingPollingFallback: this.usingFallbackLoop,
-      })
-    } else if (msg.type === "CURSOR_HEARTBEAT") {
-      for (const cur of msg.cursors) {
-        if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-          this.recordCursor(cur)
-        }
-      }
-    }
+    const removed = new Set(
+      msg.rows
+        .filter((row) => row.kind === "tombstone_scope")
+        .map((row) => row.tenantId),
+    )
+    for (const tid of removed) this.clearCursorsForTenant(tid)
+    for (const cursor of msg.cursors)
+      if (!removed.has(cursor.tenantId)) this.recordCursor(cursor)
+    this.reportLive()
+  }
+
+  private reportLive() {
+    this.adapter.onSyncStateChange?.({
+      status: "LIVE",
+      lastSyncedAtMs: Date.now(),
+      usingPollingFallback: this.usingFallbackLoop,
+    })
+  }
+
+  private reportError(err: unknown, status: "STALE" | "SYNC_ERROR" = "STALE") {
+    this.adapter.onSyncStateChange?.({
+      status,
+      errorMessage:
+        err instanceof Error ? err.message : "Sync stream interrupted",
+      usingPollingFallback: this.usingFallbackLoop,
+    })
   }
 
   private async sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -450,261 +461,89 @@ export class MultiTabSyncCoordinator {
     })
   }
 
-  private async runPersistentLeaderStream(signal: AbortSignal): Promise<void> {
+  private async runPersistentLeaderStream(
+    signal: AbortSignal,
+    takingOver: boolean,
+  ): Promise<void> {
+    let recovering = takingOver
     let attempt = 0
-    let hasSyncedOnce = false
-
+    let live = false
+    let observedEpoch: string | undefined
     while (!signal.aborted) {
       const gen = ++this.streamGeneration
-      const streamAbort = new AbortController()
-      const onParentAbort = () => streamAbort.abort()
-      signal.addEventListener("abort", onParentAbort, { once: true })
-
-      let resetTriggered = false
+      const stream = new AbortController()
+      const abort = () => stream.abort()
+      signal.addEventListener("abort", abort, { once: true })
       try {
-        const stream = this.adapter.openDeltaStream(
+        if (recovering) {
+          const tryCache = takingOver
+          takingOver = false
+          const restored = tryCache
+            ? await this.adapter.restoreOnTakeover()
+            : null
+          const recovery =
+            restored ??
+            (await this.adapter.onEpochOrResetRequired(observedEpoch))
+          if (signal.aborted || gen !== this.streamGeneration) return
+          this.broadcastReset(recovery)
+          recovering = false
+          observedEpoch = undefined
+        }
+        const epoch = this.adapter.getStoreEpochId()
+        for await (const chunk of this.adapter.openDeltaStream(
           this.getCursors(),
-          streamAbort.signal,
-        )
-        for await (const chunk of stream) {
-          if (signal.aborted || gen !== this.streamGeneration) {
-            return
-          }
-
-          const currentEpoch = this.adapter.getStoreEpochId()
-          const observedEpoch = chunk.consistency?.storeEpochId?.trim() ?? ""
-          const epochMismatch =
-            observedEpoch !== "" &&
-            currentEpoch !== "" &&
-            observedEpoch !== currentEpoch
-          const hasResetDelta = chunk.deltas.some(
-            (d) => d.kind === DeltaKind.RESET_REQUIRED,
-          )
-
-          // W04: Immediately terminate the old stream generation, NEVER reset backoff
-          // on repeated reset chunks, refresh the session key + epoch + snapshot, and
-          // reconnect with the new storeEpochId.
-          if (hasResetDelta || epochMismatch) {
-            resetTriggered = true
-            this.streamGeneration++
-            streamAbort.abort()
-            this.clearAllCursors()
-            this.adapter.onSyncStateChange?.({
-              status: "STALE",
-              errorMessage:
-                "Sync stream reset required; refreshing session epoch and snapshot",
-              usingPollingFallback: this.usingFallbackLoop,
-            })
-
-            if (this.adapter.onEpochOrResetRequired) {
-              const recovery = await this.adapter.onEpochOrResetRequired(
-                observedEpoch || undefined,
-              )
-              if (signal.aborted) return
-              if (recovery) {
-                for (const cur of recovery.cursors) {
-                  if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-                    this.recordCursor(cur)
-                  }
-                }
-                this.channel?.postMessage({
-                  type: "EPOCH_RESET",
-                  sourceTabId: this.tabId,
-                  actorId: this.adapter.getActorId(),
-                  storeEpochId: recovery.storeEpochId,
-                  rows: recovery.rows,
-                  cursors: recovery.cursors,
-                })
-              } else {
-                await this.hydrateDurableCursorsBeforeStreaming()
-                this.channel?.postMessage({
-                  type: "EPOCH_RESET",
-                  sourceTabId: this.tabId,
-                  actorId: this.adapter.getActorId(),
-                  storeEpochId: this.adapter.getStoreEpochId(),
-                  rows: [],
-                  cursors: this.getCursors().map((c) => ({
-                    tenantId: c.tenantId,
-                    collection: c.collection,
-                    lastJetstreamSeq: c.lastJetstreamSeq.toString(),
-                  })),
-                })
-              }
-            } else {
-              for (const d of chunk.deltas) {
-                if (d.kind === DeltaKind.RESET_REQUIRED) {
-                  const snap = await this.adapter.applyDeltaAndProjectRow(d)
-                  if (snap) {
-                    this.channel?.postMessage({
-                      type: "TAB_DELTAS",
-                      sourceTabId: this.tabId,
-                      actorId: this.adapter.getActorId(),
-                      storeEpochId: this.adapter.getStoreEpochId(),
-                      rows: [snap],
-                      cursors: [],
-                    })
-                  }
-                }
-              }
-            }
+          stream.signal,
+        )) {
+          if (signal.aborted || gen !== this.streamGeneration) return
+          if (epoch !== this.adapter.getStoreEpochId()) break
+          const observed = chunk.consistency?.storeEpochId?.trim()
+          if (
+            (observed && observed !== epoch) ||
+            chunk.deltas.some((d) => d.kind === DeltaKind.RESET_REQUIRED)
+          ) {
+            observedEpoch = observed
+            recovering = true
+            this.reportError(new Error("Refreshing the active sync snapshot"))
             break
           }
-
-          let projectedRows: ReadonlyArray<PortableRowSnapshot> = []
-          let updatedPortable: ReadonlyArray<PortableCursorSnapshot> = []
-
-          if (this.adapter.commitStreamBatch) {
-            const committed = await this.adapter.commitStreamBatch(chunk)
-            if (signal.aborted || gen !== this.streamGeneration) return
-            for (const tid of committed.tombstonedTenants) {
-              this.clearCursorsForTenant(tid)
-            }
-            for (const cur of committed.committedCursors) {
-              if (
-                !committed.tombstonedTenants.has(cur.tenantId) &&
-                !this.adapter.isEphemeralTenant(cur.tenantId)
-              ) {
-                this.recordCursor(cur)
-              }
-            }
-            projectedRows = committed.projectedRows
-            updatedPortable = committed.committedCursors
-          } else {
-            const tombstonedTenantsInChunk = new Set<string>()
-            const rowAccumulator: Array<PortableRowSnapshot> = []
-            for (const d of chunk.deltas) {
-              if (d.kind === DeltaKind.TOMBSTONE_SCOPE && d.tenantId) {
-                tombstonedTenantsInChunk.add(d.tenantId)
-                this.clearCursorsForTenant(d.tenantId)
-              }
-              const snap = await this.adapter.applyDeltaAndProjectRow(d)
-              if (snap) {
-                rowAccumulator.push(snap)
-              }
-            }
-
-            const cursorAccumulator: Array<PortableCursorSnapshot> = []
-            for (const cur of chunk.updatedCursors) {
-              if (tombstonedTenantsInChunk.has(cur.tenantId)) {
-                this.clearCursorsForTenant(cur.tenantId)
-                continue
-              }
-              const snap: PortableCursorSnapshot = {
-                tenantId: cur.tenantId,
-                collection: cur.collection,
-                lastJetstreamSeq: cur.lastJetstreamSeq.toString(),
-              }
-              if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-                const existing = this.cursors.get(
-                  cursorKey(cur.tenantId, cur.collection),
-                )
-                const shouldAdvance =
-                  !existing ||
-                  BigInt(existing.lastJetstreamSeq) < cur.lastJetstreamSeq
-                if (shouldAdvance) {
-                  await this.adapter.sealDurableCursor(snap)
-                  this.recordCursor(cur)
-                }
-                cursorAccumulator.push(snap)
-              }
-            }
-            projectedRows = rowAccumulator
-            updatedPortable = cursorAccumulator
-          }
-
+          const committed = await this.adapter.commitStreamBatch(chunk)
+          if (signal.aborted || gen !== this.streamGeneration) return
+          for (const tid of committed.tombstonedTenants)
+            this.clearCursorsForTenant(tid)
+          for (const cur of committed.committedCursors)
+            if (!committed.tombstonedTenants.has(cur.tenantId))
+              this.recordCursor(cur)
+          this.broadcastProjectedRows(
+            committed.projectedRows,
+            committed.committedCursors,
+          )
+          live = true
           attempt = 0
-          hasSyncedOnce = true
-          this.adapter.onSyncStateChange?.({
-            status: "LIVE",
-            lastSyncedAtMs: Date.now(),
-            usingPollingFallback: this.usingFallbackLoop,
-          })
-
-          if (projectedRows.length > 0 || updatedPortable.length > 0) {
-            this.channel?.postMessage({
-              type: "TAB_DELTAS",
-              sourceTabId: this.tabId,
-              actorId: this.adapter.getActorId(),
-              storeEpochId: this.adapter.getStoreEpochId(),
-              rows: projectedRows,
-              cursors: updatedPortable,
-            })
-          }
+          this.reportLive()
         }
       } catch (err) {
         if (signal.aborted) return
-        if (!resetTriggered) {
-          const connectCode =
-            err instanceof ConnectError
-              ? err.code
-              : typeof (err as { code?: unknown })?.code === "number"
-                ? ((err as { code: number }).code as Code)
-                : null
-          if (connectCode === Code.Unauthenticated) {
+        if (err instanceof ConnectError) {
+          if (err.code === Code.Unauthenticated) {
             this.clearAllCursors()
             await this.adapter.onRemoteSessionPurged("unauthorized")
             return
           }
-          if (connectCode === Code.PermissionDenied) {
-            this.adapter.onSyncStateChange?.({
-              status: "SYNC_ERROR",
-              errorMessage:
-                err instanceof Error ? err.message : "Sync permission denied",
-              usingPollingFallback: this.usingFallbackLoop,
-            })
+          if (err.code === Code.PermissionDenied) {
+            this.reportError(err, "SYNC_ERROR")
             return
           }
-          if (
-            connectCode === Code.FailedPrecondition &&
-            this.adapter.onEpochOrResetRequired
-          ) {
-            resetTriggered = true
-            this.clearAllCursors()
-            try {
-              const recovery = await this.adapter.onEpochOrResetRequired()
-              if (recovery) {
-                for (const cur of recovery.cursors) {
-                  if (!this.adapter.isEphemeralTenant(cur.tenantId)) {
-                    this.recordCursor(cur)
-                  }
-                }
-                this.channel?.postMessage({
-                  type: "EPOCH_RESET",
-                  sourceTabId: this.tabId,
-                  actorId: this.adapter.getActorId(),
-                  storeEpochId: recovery.storeEpochId,
-                  rows: recovery.rows,
-                  cursors: recovery.cursors,
-                })
-              }
-            } catch (recoveryErr) {
-              this.adapter.onSyncStateChange?.({
-                status: hasSyncedOnce ? "STALE" : "SYNC_ERROR",
-                errorMessage:
-                  recoveryErr instanceof Error
-                    ? recoveryErr.message
-                    : "Epoch recovery failed",
-                usingPollingFallback: this.usingFallbackLoop,
-              })
-            }
-          } else {
-            this.adapter.onSyncStateChange?.({
-              status: hasSyncedOnce ? "STALE" : "SYNC_ERROR",
-              errorMessage:
-                err instanceof Error ? err.message : "Sync stream disconnected",
-              usingPollingFallback: this.usingFallbackLoop,
-            })
-          }
+          if (err.code === Code.FailedPrecondition) recovering = true
         }
+        this.reportError(err, live ? "STALE" : "SYNC_ERROR")
       } finally {
-        signal.removeEventListener("abort", onParentAbort)
+        signal.removeEventListener("abort", abort)
+        stream.abort()
       }
-
       if (signal.aborted) return
-      attempt++
       const exp = Math.min(
         this.maxBackoffMs,
-        this.baseBackoffMs * 2 ** Math.min(attempt - 1, 5),
+        this.baseBackoffMs * 2 ** Math.min(attempt++, 5),
       )
       const jitter = Math.floor(Math.random() * Math.max(25, exp * 0.25))
       await this.sleepWithAbort(exp + jitter, signal)

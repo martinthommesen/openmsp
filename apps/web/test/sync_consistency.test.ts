@@ -1,0 +1,430 @@
+import { create } from "@bufbuild/protobuf"
+import { Code, ConnectError } from "@connectrpc/connect"
+import {
+  AlarmSchema,
+  ApprovalRequestSummarySchema,
+  BootstrapSyncSnapshotResponseSchema,
+  CfsHealthSummarySchema,
+  DeltaEnvelopeKind,
+  DeltaKind,
+  EntityDeltaSchema,
+  ScopeCollectionCursorSchema,
+  SyncCollection,
+  WorkItemSchema,
+  type EntityDelta,
+  type ScopeCollectionCursor,
+  type WorkItem,
+} from "@openmsp/rpc-contracts"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type {
+  BroadcastChannelLike,
+  PortableCursorSnapshot,
+} from "../src/runtime/leader_sync"
+import {
+  alarmsCollection,
+  approvalsCollection,
+  bootstrapSyncEngine,
+  cfsHealthCollection,
+  commitEncryptedBatchAtomically,
+  commitStreamBatchAtomically,
+  createSingletonTabSyncCoordinator,
+  enableTestDemoMode,
+  handleSyncResetAndRebootstrap,
+  inspectEncryptedEnvelopeMirror,
+  PERSONA_PRESETS,
+  purgeAllSessionStateOnUnauthorizedOrLogout,
+  serializeRowWithBigInt,
+  setActiveRpcPersona,
+  setCustomRpcClientsForTests,
+  unsealEncryptedEnvelope,
+  workItemsCollection,
+} from "../src/runtime/openmsp_data"
+
+const tenantId = "tenant-a"
+const coll = SyncCollection.WORK_ITEMS
+const work = (version: bigint, title: string) =>
+  create(WorkItemSchema, { tenantId, id: "item", title, version })
+const cursor = (lastJetstreamSeq: bigint, collection: SyncCollection = coll) =>
+  create(ScopeCollectionCursorSchema, {
+    tenantId,
+    collection,
+    lastJetstreamSeq,
+  })
+const delta = (jetstreamSeq: bigint, entityVersion: bigint, title?: string) =>
+  create(EntityDeltaSchema, {
+    tenantId,
+    collection: coll,
+    jetstreamSeq,
+    entityId: "item",
+    entityVersion,
+    kind: title ? DeltaKind.UPSERT : DeltaKind.DELETE,
+    payload: title
+      ? { case: "workItem", value: work(entityVersion, title) }
+      : undefined,
+  })
+const commit = (deltas: EntityDelta[], seq: bigint) =>
+  commitStreamBatchAtomically({ deltas, updatedCursors: [cursor(seq)] })
+const stored = () =>
+  inspectEncryptedEnvelopeMirror().filter(
+    (e) => e.collection === "work-items" && e.tenantId === tenantId,
+  )
+const checkpoint = async () => {
+  const env = inspectEncryptedEnvelopeMirror().find(
+    (e) => e.entityId === tenantId + ":" + coll,
+  )!
+  return (await unsealEncryptedEnvelope<PortableCursorSnapshot>(env))
+    ?.lastJetstreamSeq
+}
+const boot = () => bootstrapSyncEngine({ force: true })
+function fixture() {
+  const tenantScopes = [{ tenantId, ephemeralRamOnly: false }]
+  const getWorkItem = vi.fn<() => Promise<{ workItem: WorkItem }>>()
+  const snapshot = vi.fn(async () =>
+    create(BootstrapSyncSnapshotResponseSchema, {
+      storeEpochId: "test",
+      workItems: tenantScopes.map(({ tenantId: tid }) => ({
+        ...work(3n, "original"),
+        tenantId: tid,
+        id: tid === tenantId ? "item" : "other",
+      })),
+      cursors: tenantScopes.flatMap((scope) =>
+        [
+          coll,
+          SyncCollection.ALARMS,
+          SyncCollection.APPROVALS,
+          SyncCollection.CFS_HEALTH,
+        ].map((collection) => ({ ...cursor(10n, collection), ...scope })),
+      ),
+    }),
+  )
+  const open = vi.fn()
+  setCustomRpcClientsForTests({
+    operations: { getWorkItem },
+    sync: {
+      issueBrowserCacheSessionKey: async () => ({
+        aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
+        storeEpochId: "test",
+        tenantScopes,
+      }),
+      bootstrapSyncSnapshot: snapshot,
+      streamDeltas: async function* (
+        req: { cursors: ScopeCollectionCursor[]; resumeSnapshot: boolean },
+        { signal }: { signal: AbortSignal },
+      ) {
+        open(req.cursors, req.resumeSnapshot)
+        if (!signal.aborted)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          )
+      },
+    },
+  } as never)
+  return { tenantScopes, snapshot, getWorkItem, open }
+}
+
+beforeEach(async () => {
+  await enableTestDemoMode(false)
+  setActiveRpcPersona(PERSONA_PRESETS[0]!)
+})
+afterEach(async () => {
+  await purgeAllSessionStateOnUnauthorizedOrLogout()
+  setCustomRpcClientsForTests(null)
+})
+
+describe("authoritative sync checkpoints", () => {
+  it("uses a separate checkpoint for every grant and excludes RAM-only scopes before the first seal and on reset", async () => {
+    const { tenantScopes, snapshot, open } = fixture()
+    await boot()
+    await boot()
+    expect(snapshot).toHaveBeenCalledTimes(1)
+    tenantScopes.push({ tenantId: "tenant-b", ephemeralRamOnly: false })
+    await boot()
+    expect(snapshot).toHaveBeenCalledTimes(2)
+    expect(workItemsCollection.get("other")?.tenantId).toBe("tenant-b")
+    expect(
+      inspectEncryptedEnvelopeMirror().filter((e) => e.tenantId === "tenant-b"),
+    ).toHaveLength(5)
+    tenantScopes[1]!.ephemeralRamOnly = true
+    await boot()
+    await vi.waitFor(() => expect(open.mock.calls.at(-1)?.[0]).toHaveLength(8))
+    expect(open.mock.calls.at(-1)?.[1]).toBe(true)
+    for (const reset of [false, true]) {
+      if (reset) await handleSyncResetAndRebootstrap()
+      expect(workItemsCollection.get("other")?.ephemeralRamOnly).toBe(true)
+      expect(
+        inspectEncryptedEnvelopeMirror().some((e) => e.tenantId === "tenant-b"),
+      ).toBe(false)
+      expect(stored()).toHaveLength(1)
+    }
+    tenantScopes.pop()
+    await boot()
+    expect(workItemsCollection.has("other")).toBe(false)
+  })
+
+  it.each(["missing", "corrupt", "missing-cursor"])(
+    "repairs a %s cache entry from a new snapshot",
+    async (damage) => {
+      const { snapshot } = fixture()
+      await boot()
+      const row = stored()[0]!
+      const service = inspectEncryptedEnvelopeMirror().find(
+        (e) => e.entityId === tenantId + ":" + SyncCollection.CFS_HEALTH,
+      )!
+      await commitEncryptedBatchAtomically(
+        damage === "corrupt"
+          ? { puts: [{ ...row, ciphertextBase64: "eA==" }] }
+          : {
+              deletes: [damage === "missing" ? row.cacheKey : service.cacheKey],
+            },
+      )
+      await boot()
+      expect(snapshot).toHaveBeenCalledTimes(2)
+      expect(workItemsCollection.get("item")?.title).toBe("original")
+    },
+  )
+
+  it("folds same-batch patches, deletion and reinsertion into the final durable row", async () => {
+    const { snapshot } = fixture()
+    await boot()
+    const timer = create(EntityDeltaSchema, {
+      tenantId,
+      entityId: "item",
+      collection: coll,
+      kind: DeltaKind.UPSERT,
+      jetstreamSeq: 12n,
+      entityVersion: 4n,
+      envelopeKind: DeltaEnvelopeKind.SLA_TIMER_UPDATE,
+      slaTimers: [
+        {
+          metricKind: "resolution",
+          targetDurationSecs: 7200,
+          clockRunning: true,
+        },
+      ],
+    })
+    const result = await commit([delta(11n, 4n, "changed"), timer], 12n)
+    expect(result.projectedRows).toHaveLength(1)
+    await boot()
+    expect(workItemsCollection.get("item")).toMatchObject({
+      version: 4n,
+      title: "changed",
+      slaTargetDurationSecs: 7200,
+    })
+    await commit([delta(13n, 5n, "departing"), delta(14n, 5n)], 14n)
+    expect(stored()).toHaveLength(0)
+    await boot()
+    expect(workItemsCollection.has("item")).toBe(false)
+    await commit([delta(15n, 6n), delta(16n, 7n, "back")], 16n)
+    await boot()
+    expect(workItemsCollection.get("item")?.title).toBe("back")
+    expect(snapshot).toHaveBeenCalledOnce()
+    expect(await checkpoint()).toBe("16")
+  })
+
+  it("retries failed pointers and serializes overlapping refreshes without publishing a partial batch", async () => {
+    const { getWorkItem } = fixture()
+    await boot()
+    const pointer = create(EntityDeltaSchema, {
+      ...delta(12n, 5n),
+      kind: DeltaKind.UPSERT,
+      envelopeKind: DeltaEnvelopeKind.RECORD_POINTER,
+    })
+    getWorkItem.mockRejectedValueOnce(
+      new ConnectError("temporarily unavailable", Code.Unavailable),
+    )
+    await expect(
+      commit([delta(11n, 4n, "partial"), pointer], 12n),
+    ).rejects.toThrow("temporarily unavailable")
+    expect(await checkpoint()).toBe("10")
+    expect(workItemsCollection.get("item")?.title).toBe("original")
+    await boot()
+    let release!: (response: { workItem: WorkItem }) => void
+    getWorkItem.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
+    )
+    const older = commit([pointer], 12n)
+    await vi.waitFor(() => expect(getWorkItem).toHaveBeenCalledTimes(2))
+    const newer = commit([delta(13n, 6n, "latest")], 13n)
+    release({ workItem: work(5n, "restored") })
+    await Promise.all([older, newer])
+    await commit([delta(12n, 6n)], 12n)
+    await boot()
+    expect(workItemsCollection.get("item")?.title).toBe("latest")
+    expect(await checkpoint()).toBe("13")
+  })
+
+  it("fails closed on an unrecognized scope and discards pending point reads after logout", async () => {
+    const { getWorkItem } = fixture()
+    await boot()
+    const other = create(ScopeCollectionCursorSchema, {
+      ...cursor(11n),
+      tenantId: "another",
+    })
+    await expect(
+      commitStreamBatchAtomically({ deltas: [], updatedCursors: [other] }),
+    ).rejects.toMatchObject({ code: Code.FailedPrecondition })
+    expect(await checkpoint()).toBe("10")
+    let release!: (response: { workItem: WorkItem }) => void
+    getWorkItem.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
+    )
+    const pointer = create(EntityDeltaSchema, {
+      ...delta(12n, 5n),
+      kind: DeltaKind.UPSERT,
+      envelopeKind: DeltaEnvelopeKind.RECORD_POINTER,
+    })
+    const pending = commit([pointer], 12n)
+    await vi.waitFor(() => expect(getWorkItem).toHaveBeenCalledOnce())
+    await purgeAllSessionStateOnUnauthorizedOrLogout()
+    release({ workItem: work(5n, "no longer visible") })
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+    expect(workItemsCollection.size).toBe(0)
+    expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
+  })
+
+  it("buffers broadcasts during startup and discards stale deletes across all collections", async () => {
+    fixture()
+    await boot()
+    const channel: BroadcastChannelLike = {
+      onmessage: null,
+      close() {},
+      postMessage() {},
+    }
+    const follower = createSingletonTabSyncCoordinator({
+      channelFactory: () => channel,
+      acquireLock: async (_name, _signal, _held, queued) => queued(),
+    })
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const ready = follower.start(() => held)
+    const broadcast = (
+      rows: Extract<
+        Parameters<BroadcastChannelLike["postMessage"]>[0],
+        { type: "TAB_DELTAS" }
+      >["rows"],
+    ) => {
+      channel.onmessage!({
+        data: {
+          type: "TAB_DELTAS",
+          actorId: PERSONA_PRESETS[0]!.actorId,
+          storeEpochId: "test",
+          sourceTabId: "other",
+          rows,
+          cursors: [],
+        },
+      })
+    }
+    const original = workItemsCollection.get("item")!
+    broadcast([
+      {
+        tenantId,
+        entityId: "item",
+        kind: "upsert",
+        collection: "work-items",
+        ephemeralRamOnly: false,
+        jetstreamSeq: "11",
+        serializedRowJson: serializeRowWithBigInt({
+          ...original,
+          title: "buffered",
+          lastSeq: 11n,
+          version: 4n,
+        }),
+      },
+    ])
+    expect(workItemsCollection.get("item")?.title).toBe("original")
+    finish()
+    await ready
+    await vi.waitFor(() =>
+      expect(workItemsCollection.get("item")?.title).toBe("buffered"),
+    )
+    const entries = [
+      {
+        col: SyncCollection.ALARMS,
+        name: "alarms",
+        payload: {
+          case: "alarm",
+          value: create(AlarmSchema, { tenantId, id: "a" }),
+        },
+        id: "a",
+      },
+      {
+        col: SyncCollection.APPROVALS,
+        name: "approvals",
+        payload: {
+          case: "approval",
+          value: create(ApprovalRequestSummarySchema, { tenantId, id: "p" }),
+        },
+        id: "p",
+      },
+      {
+        col: SyncCollection.CFS_HEALTH,
+        name: "cfs-health",
+        payload: {
+          case: "cfsHealth",
+          value: create(CfsHealthSummarySchema, { tenantId, cfsUri: "s" }),
+        },
+        id: "s",
+      },
+    ] as const
+    const deltas = entries.map(({ col, payload, id }) =>
+      create(EntityDeltaSchema, {
+        tenantId,
+        collection: col,
+        entityId: id,
+        kind: DeltaKind.UPSERT,
+        jetstreamSeq: 14n,
+        entityVersion: 7n,
+        payload,
+      }),
+    )
+    await commitStreamBatchAtomically({ deltas, updatedCursors: [] })
+    await commitStreamBatchAtomically({
+      deltas: entries.map(({ col, id }) =>
+        create(EntityDeltaSchema, {
+          tenantId,
+          collection: col,
+          entityId: id,
+          kind: DeltaKind.DELETE,
+          jetstreamSeq: 15n,
+          entityVersion: 6n,
+        }),
+      ),
+      updatedCursors: [],
+    })
+    broadcast(
+      entries.map(({ name, id }) => ({
+        tenantId,
+        collection: name,
+        entityId: id === "s" ? tenantId + "|s" : id,
+        kind: "delete",
+        entityVersion: "7",
+        jetstreamSeq: "13",
+        ephemeralRamOnly: false,
+      })),
+    )
+    broadcast([
+      {
+        tenantId,
+        entityId: "item",
+        kind: "delete",
+        collection: "work-items",
+        ephemeralRamOnly: false,
+        entityVersion: "5",
+        jetstreamSeq: "16",
+      },
+    ])
+    await vi.waitFor(() => expect(workItemsCollection.has("item")).toBe(false))
+    expect(alarmsCollection.has("a")).toBe(true)
+    expect(approvalsCollection.has("p")).toBe(true)
+    expect(cfsHealthCollection.has(tenantId + "|s")).toBe(true)
+    follower.stop()
+  })
+})

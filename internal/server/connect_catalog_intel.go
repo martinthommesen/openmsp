@@ -4046,12 +4046,32 @@ func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, re
 	if caller.Role == "compliance_auditor" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor does not subscribe to operational sync caches"))
 	}
+	perm := PermReadOperational
+	if caller.Role == "client_requester" {
+		perm = PermReadPortal
+	}
+	auth, err := s.State.AuthorizedTenantMapContext(ctx, caller, perm, false, ExtractMinZedToken(req.Header()))
+	if err != nil {
+		return nil, err
+	}
+	ephemeral, err := s.resolveEphemeralTenantMap(ctx, auth)
+	if err != nil {
+		return nil, err
+	}
+	scopes := make([]*v1.SyncTenantScope, 0, len(ephemeral))
+	for tid, ramOnly := range ephemeral {
+		if auth[tid] {
+			scopes = append(scopes, &v1.SyncTenantScope{TenantId: tid, EphemeralRamOnly: ramOnly})
+		}
+	}
+	sort.Slice(scopes, func(i, j int) bool { return scopes[i].TenantId < scopes[j].TenantId })
 	key, err := s.State.DeriveBrowserCacheKey(ctx, caller.SubjectID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&v1.IssueBrowserCacheSessionKeyResponse{
 		Aes256GcmKeyMaterial: key,
+		TenantScopes:         scopes,
 		LeaseExpiresAt:       timestamppb.New(time.Now().UTC().Add(15 * time.Minute)),
 		StoreEpochId:         s.State.storeEpochID,
 	}), nil

@@ -185,6 +185,9 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
         issueBrowserCacheSessionKey: async () => ({
           aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
           storeEpochId: "epoch-snap-v1",
+          tenantScopes: [
+            { tenantId: DEMO_IDS.tenantFjordBank, ephemeralRamOnly: false },
+          ],
         }),
         bootstrapSyncSnapshot: async () => {
           snapshotCalled = true
@@ -204,6 +207,11 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
               create(ScopeCollectionCursorSchema, {
                 tenantId: DEMO_IDS.tenantFjordBank,
                 collection: SyncCollection.APPROVALS,
+                lastJetstreamSeq: 55n,
+              }),
+              create(ScopeCollectionCursorSchema, {
+                tenantId: DEMO_IDS.tenantFjordBank,
+                collection: SyncCollection.CFS_HEALTH,
                 lastJetstreamSeq: 55n,
               }),
             ],
@@ -581,11 +589,18 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
       adapter: {
         getActorId: () => DEMO_IDS.actorAstrid,
         getStoreEpochId: () => "epoch-fallback",
-        isEphemeralTenant: () => false,
-        applyDeltaAndProjectRow: async () => null,
-        applyProjectedFollowerRow: async () => {},
-        sealDurableCursor: async () => {},
-        loadSealedDurableCursors: async () => [],
+        commitStreamBatch: async () => ({
+          projectedRows: [],
+          committedCursors: [],
+          resetRequired: false,
+          tombstonedTenants: new Set<string>(),
+        }),
+        applyFollowerBatch: async () => {},
+        onRemoteEpochReset: async () => {},
+        restoreOnTakeover: async () => null,
+        onEpochOrResetRequired: async () => {
+          throw new Error("Unexpected reset")
+        },
         openDeltaStream: async function* (_cursors, signal) {
           streamOpenedCount++
           yield { deltas: [], updatedCursors: [] }

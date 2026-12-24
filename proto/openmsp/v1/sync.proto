@@ -50,6 +50,14 @@ message IssueBrowserCacheSessionKeyResponse {
   bytes aes256_gcm_key_material = 1;
   google.protobuf.Timestamp lease_expires_at = 2;
   string store_epoch_id = 3;
+  // Active data grants are narrower than the tenant directory. Check these
+  // before unsealing any rows from a previous browser session.
+  repeated SyncTenantScope tenant_scopes = 4;
+}
+
+message SyncTenantScope {
+  string tenant_id = 1;
+  bool ephemeral_ram_only = 2;
 }
 
 // Keyed by `(tenant_id, collection)` so single-collection views never skip
@@ -94,6 +102,10 @@ message StreamDeltasRequest {
   repeated ScopeCollectionCursor cursors = 2;
   string last_spicedb_zed_token = 3;
   repeated SyncCollection subscribed_collections = 4;
+  // Resume an authorized working set. A missing scope or changed storage
+  // policy requires a fresh snapshot, even for a collection with no events.
+  // Raw event consumers can instead replay a partial set of cursors.
+  bool resume_snapshot = 5;
 }
 
 message EntityDelta {

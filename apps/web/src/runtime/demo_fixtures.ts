@@ -47,7 +47,6 @@ import {
   SidEntityLayer,
   type SlaPolicy,
   SlaTimerSnapshotSchema,
-  SyncCollection,
   SyncService,
   type Team,
   type TenantBlueprintOverride,
@@ -2669,6 +2668,13 @@ export const createDemoFallbackClients = (
 
     service(SyncService, {
       issueBrowserCacheSessionKey: () => ({
+        tenantScopes: Array.from(
+          new Set(SEEDED_WORK_ITEMS.map((item) => item.tenantId)),
+          (tenantId) => ({
+            tenantId,
+            ephemeralRamOnly: tenantId === DEMO_IDS.tenantNordicDefense,
+          }),
+        ),
         aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
         storeEpochId: DEMO_STORE_EPOCH_ID,
       }),
@@ -2725,31 +2731,24 @@ export const createDemoFallbackClients = (
             activeAlarmCount: 2,
             slaAtRisk: true,
           }),
-        ].filter((c) => matchTenant(c.tenantId))
-        const tenants = Array.from(
-          new Set([
-            ...workItems.map((w) => w.tenantId),
-            ...alarms.map((a) => a.tenantId),
-            ...approvals.map((a) => a.tenantId),
-          ]),
+        ].filter(
+          (c) => persona.role === "msp_operator" && matchTenant(c.tenantId),
         )
-        const cursors = tenants.flatMap((tid) => [
-          create(ScopeCollectionCursorSchema, {
-            tenantId: tid,
-            collection: SyncCollection.WORK_ITEMS,
-            lastJetstreamSeq: 10n,
-          }),
-          create(ScopeCollectionCursorSchema, {
-            tenantId: tid,
-            collection: SyncCollection.ALARMS,
-            lastJetstreamSeq: 10n,
-          }),
-          create(ScopeCollectionCursorSchema, {
-            tenantId: tid,
-            collection: SyncCollection.APPROVALS,
-            lastJetstreamSeq: 10n,
-          }),
-        ])
+        const tenants = new Set(
+          [...workItems, ...alarms, ...approvals, ...cfsHealth].map(
+            (row) => row.tenantId,
+          ),
+        )
+        const cursors = Array.from(tenants).flatMap((tenantId) =>
+          req.subscribedCollections.map((collection) =>
+            create(ScopeCollectionCursorSchema, {
+              tenantId,
+              collection,
+              lastJetstreamSeq: 10n,
+              ephemeralRamOnly: tenantId === DEMO_IDS.tenantNordicDefense,
+            }),
+          ),
+        )
         return {
           storeEpochId: DEMO_STORE_EPOCH_ID,
           cursors,

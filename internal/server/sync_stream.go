@@ -209,6 +209,7 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 	cols, selected := syncCollections(req.Msg.SubscribedCollections)
 	positions := make(syncPositions)
 	previous := make(map[string]bool)
+	initialPolicy := make(map[syncScope]bool)
 	for _, cursor := range req.Msg.Cursors {
 		if cursor == nil || !selected[cursor.Collection] {
 			continue
@@ -221,7 +222,9 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 			continue
 		}
 		previous[tid] = true
-		positions[syncScope{tid, cursor.Collection}] = cursor.LastJetstreamSeq
+		scope := syncScope{tid, cursor.Collection}
+		positions[scope] = cursor.LastJetstreamSeq
+		initialPolicy[scope] = cursor.EphemeralRamOnly
 	}
 	once := req.Header().Get("X-OpenMSP-Stream-Mode") == "catchup_once"
 	ticker := time.NewTicker(15 * time.Second)
@@ -240,6 +243,18 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 			return err
 		}
 		if first {
+			if req.Msg.ResumeSnapshot {
+				for tid, active := range auth {
+					if !active {
+						continue
+					}
+					for _, col := range cols {
+						if saved, ok := initialPolicy[syncScope{tid, col}]; !ok || saved != ephemeral[tid] {
+							return sendControl(v1.DeltaKind_DELTA_KIND_RESET_REQUIRED)
+						}
+					}
+				}
+			}
 			scanned = positions.floor(auth, cols)
 		} else {
 			for tid, ok := range auth {
