@@ -1,20 +1,8 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- if .Values.bootstrapJob.enabled }}
-{{- $isProd := eq .Values.global.profile "production-ha" -}}
-{{- $secretName := include "openmsp.secretName" . -}}
-{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
-{{- $seedDemo := eq (include "openmsp.bootstrapSeedDemo" .) "true" -}}
-{{- $deployZitadel := eq (include "openmsp.deployBundledZitadel" .) "true" -}}
-{{- $inClusterZitadelStage2b := and $deployZitadel (ne .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey "") -}}
-{{- $zitadelAdminUrl := coalesce .Values.bootstrapJob.zitadelBootstrap.adminUrl (ternary (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) "" $inClusterZitadelStage2b) -}}
-{{- $zitadelHostHeader := coalesce .Values.bootstrapJob.zitadelBootstrap.hostHeader (ternary (ternary (printf "auth.%s" .Values.global.domain) .Values.global.domain $isProd) "" $inClusterZitadelStage2b) -}}
-{{- $zitadelRedirectUris := include "openmsp.zitadelRedirectUris" . -}}
-{{- $zitadelPostLogoutUris := include "openmsp.zitadelPostLogoutUris" . -}}
-{{- $hashPayload := printf "%s|%s|%s|%s|%s|%s|%s|%s|%v|%v|%s|%s|%s|%s|%s|%s|%v|%s|%s" .Chart.Version .Chart.AppVersion .Values.bootstrapJob.image.name .Values.bootstrapJob.image.tag .Values.global.profile .Values.global.domain .Values.global.iam.mode .Values.temporal.namespace .Values.temporal.deployInCluster $seedDemo (toJson .Values.bootstrapJob.initialProvider) (toJson .Values.bootstrapJob.zitadelBootstrap) $zitadelAdminUrl $zitadelHostHeader $zitadelRedirectUris $zitadelPostLogoutUris .Values.zitadel.deployInCluster $secretName $internalTlsSecret -}}
-{{- $cfgHash := sha256sum $hashPayload | trunc 8 -}}
-# Content-hashed Job name (incorporating chart version, admin/provider identity, Zitadel inputs,
-# seedDemo mode, and profile) so GitOps upgrades cleanly create a new Job without immutable-field
-# errors, while omitting ttlSecondsAfterFinished by default so reconcilers never recreate finished Jobs.
+{{- $pod := include "openmsp.bootstrapPod" . -}}
+{{- $cfgHash := sha256sum (toJson (list .Chart.Version .Chart.AppVersion ($pod | fromYaml))) | trunc 16 -}}
+# Job pod templates are immutable. Changes to the rendered template get a fresh name.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -30,243 +18,257 @@ spec:
   ttlSecondsAfterFinished: {{ int64 .Values.bootstrapJob.ttlSecondsAfterFinished }}
   {{- end }}
   template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: openmsp-bootstrap
-    spec:
-      serviceAccountName: openmsp-bootstrap
-      automountServiceAccountToken: false
-      restartPolicy: OnFailure
+    {{- $pod | nindent 4 }}
+{{- end }}
+
+{{- define "openmsp.bootstrapPod" -}}
+{{- $isProd := eq .Values.global.profile "production-ha" -}}
+{{- $secretName := include "openmsp.secretName" . -}}
+{{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
+{{- $seedDemo := eq (include "openmsp.bootstrapSeedDemo" .) "true" -}}
+{{- $deployZitadel := eq (include "openmsp.deployBundledZitadel" .) "true" -}}
+{{- $inClusterZitadelStage2b := and $deployZitadel (ne .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey "") -}}
+{{- $zitadelAdminUrl := coalesce .Values.bootstrapJob.zitadelBootstrap.adminUrl (ternary (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) "" $inClusterZitadelStage2b) -}}
+{{- $zitadelHostHeader := coalesce .Values.bootstrapJob.zitadelBootstrap.hostHeader (ternary (ternary (printf "auth.%s" .Values.global.domain) .Values.global.domain $isProd) "" $inClusterZitadelStage2b) -}}
+{{- $zitadelRedirectUris := include "openmsp.zitadelRedirectUris" . -}}
+{{- $zitadelPostLogoutUris := include "openmsp.zitadelPostLogoutUris" . -}}
+metadata:
+  labels:
+    app.kubernetes.io/name: openmsp-bootstrap
+spec:
+  serviceAccountName: openmsp-bootstrap
+  automountServiceAccountToken: false
+  restartPolicy: OnFailure
+  securityContext:
+    {{- include "openmsp.podSecurityContext" . | nindent 4 }}
+  {{- if and $isProd .Values.openbao.deployInCluster .Values.openbao.waitForReadyBeforeBootstrap }}
+  initContainers:
+    - name: wait-openbao-ready
+      image: {{ .Values.openbao.image | quote }}
       securityContext:
-        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
-      {{- if and $isProd .Values.openbao.deployInCluster .Values.openbao.waitForReadyBeforeBootstrap }}
-      initContainers:
-        - name: wait-openbao-ready
-          image: {{ .Values.openbao.image | quote }}
-          securityContext:
-            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              attempts=0
-              until bao status >/dev/null 2>&1; do
-                attempts=$((attempts + 1))
-                if [ "${attempts}" -ge 60 ]; then
-                  echo "ERROR: Bundled OpenBao at ${BAO_ADDR} is not initialized and unsealed after 180s. Configure openbao.autoUnseal (transit/awskms/gcpckms/azurekeyvault) and run 'bao operator init' (or disable bundled OpenBao via openbao.deployInCluster=false + openbao.externalAddress)." >&2
-                  bao status >&2 || true
-                  exit 1
-                fi
-                sleep 3
-              done
-          env:
-            - name: BAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress "https://openmsp-openbao:8200" | quote }}
-            - name: BAO_CACERT
-              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-            - name: internal-tls
-              mountPath: /var/run/secrets/openmsp-internal-tls
-              readOnly: true
-      {{- end }}
-      containers:
-        - name: bootstrap
-          image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.bootstrapJob.image) | quote }}
-          securityContext:
-            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
-          args:
-            - "bootstrap"
-            - "--profile={{ .Values.global.profile }}"
-            - "--iam-mode={{ .Values.global.iam.mode }}"
-            - "--temporal-namespace={{ .Values.temporal.namespace }}"
-            {{- if $seedDemo }}
-            - "--seed-demo"
-            {{- end }}
-          env:
-            - name: OPENMSP_PROFILE
-              value: {{ .Values.global.profile | quote }}
-            - name: OPENMSP_BOOTSTRAP_SEED_DEMO
-              value: {{ $seedDemo | toString | quote }}
-            - name: OPENMSP_PG_HOST
-              value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
-            - name: OPENMSP_PG_CORE_HOST
-              value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
-            - name: OPENMSP_PG_DATABASE
-              value: "openmsp_core"
-            - name: OPENMSP_PG_ROLE
-              value: "openmsp_app"
-            - name: OPENMSP_PG_PLATFORM_HOST
-              value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
-            - name: OPENMSP_PG_PLATFORM_DATABASE
-              value: "openmsp_core"
-            - name: OPENMSP_PG_PLATFORM_USER
-              value: {{ ternary "openmsp_platform" "postgres" $isProd | quote }}
-            - name: OPENMSP_PG_PLATFORM_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: {{ ternary "postgres-platform-password" "postgres-superuser-password" $isProd }}
-            - name: OPENMSP_PG_SUPER_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: postgres-superuser-password
-            - name: OPENMSP_PG_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: postgres-app-password
-            - name: OPENMSP_PG_APP_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: postgres-app-password
-            - name: OPENMSP_PG_WAL_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: postgres-wal-password
-            - name: OPENMSP_NATS_URL
-              value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
-            {{- if $isProd }}
-            - name: OPENMSP_NATS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: nats-auth-token
-            {{- end }}
-            - name: OPENMSP_OPENBAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
-            - name: OPENMSP_OPENBAO_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: openbao-token
-            - name: OPENMSP_SPICEDB_ADDR
-              value: {{ coalesce .Values.spicedb.externalAddress "openmsp-spicedb:50051" | quote }}
-            - name: OPENMSP_SPICEDB_PSK
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: spicedb-preshared-key
-            - name: OPENMSP_TEMPORAL_ADDR
-              value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
-            - name: OPENMSP_TEMPORAL_DEPLOY_IN_CLUSTER
-              value: {{ .Values.temporal.deployInCluster | toString | quote }}
-            - name: OPENMSP_TEMPORAL_DB_NAME
-              value: "temporal"
-            - name: OPENMSP_TEMPORAL_VISIBILITY_DB_NAME
-              value: "temporal_visibility"
-            - name: OPENMSP_NEO4J_PROJECTOR_COUNT
-              value: {{ printf "%d" (int64 (ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd)) | quote }}
-            - name: OPENMSP_NEO4J_HEADLESS_SVC
-              value: "openmsp-neo4j-projector"
-            - name: OPENMSP_NEO4J_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: neo4j-password
-            - name: OPENMSP_EMAIL_PEPPER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: pseudonym-email-pepper
-            - name: OPENMSP_OBJECT_STORE_DRIVER
-              value: "s3"
-            - name: OPENMSP_S3_INTERNAL_ENDPOINT
-              value: {{ include "openmsp.s3InternalEndpoint" . | quote }}
-            - name: OPENMSP_S3_PUBLIC_ENDPOINT
-              value: {{ include "openmsp.s3PublicEndpoint" . | quote }}
-            - name: OPENMSP_S3_REGION
-              value: {{ .Values.objectStore.region | quote }}
-            - name: OPENMSP_S3_ATTACHMENTS_BUCKET
-              value: {{ .Values.objectStore.attachmentsBucket | quote }}
-            - name: OPENMSP_S3_AUDIT_WORM_BUCKET
-              value: {{ .Values.objectStore.wormAuditBucket | quote }}
-            - name: OPENMSP_S3_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: seaweedfs-s3-access-key
-            - name: OPENMSP_S3_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: seaweedfs-s3-secret-key
-            {{- if .Values.bootstrapJob.initialProvider.id }}
-            - name: OPENMSP_INITIAL_PROVIDER_ID
-              value: {{ .Values.bootstrapJob.initialProvider.id | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.initialProvider.slug }}
-            - name: OPENMSP_INITIAL_PROVIDER_SLUG
-              value: {{ .Values.bootstrapJob.initialProvider.slug | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.initialProvider.name }}
-            - name: OPENMSP_INITIAL_PROVIDER_NAME
-              value: {{ .Values.bootstrapJob.initialProvider.name | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.initialProvider.rootTenantId }}
-            - name: OPENMSP_INITIAL_ROOT_TENANT_ID
-              value: {{ .Values.bootstrapJob.initialProvider.rootTenantId | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.initialProvider.adminSubjectId }}
-            - name: OPENMSP_INITIAL_ADMIN_SUBJECT_ID
-              value: {{ .Values.bootstrapJob.initialProvider.adminSubjectId | quote }}
-            {{- end }}
-            {{- if $zitadelAdminUrl }}
-            - name: OPENMSP_ZITADEL_ADMIN_URL
-              value: {{ $zitadelAdminUrl | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey }}
-            - name: OPENMSP_ZITADEL_ADMIN_PAT
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: {{ .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey | quote }}
-            {{- end }}
-            {{- if $zitadelHostHeader }}
-            - name: OPENMSP_ZITADEL_HOST_HEADER
-              value: {{ $zitadelHostHeader | quote }}
-            {{- end }}
-            {{- if .Values.bootstrapJob.zitadelBootstrap.publicOrigin }}
-            - name: OPENMSP_PUBLIC_ORIGIN
-              value: {{ .Values.bootstrapJob.zitadelBootstrap.publicOrigin | quote }}
-            {{- end }}
-            {{- if $zitadelRedirectUris }}
-            - name: OPENMSP_ZITADEL_REDIRECT_URIS
-              value: {{ $zitadelRedirectUris | quote }}
-            {{- end }}
-            {{- if $zitadelPostLogoutUris }}
-            - name: OPENMSP_ZITADEL_POST_LOGOUT_URIS
-              value: {{ $zitadelPostLogoutUris | quote }}
-            {{- end }}
-            {{- if $isProd }}
-            - name: OPENMSP_INTERNAL_TLS_CA_FILE
-              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
-            {{- end }}
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-            {{- if $isProd }}
-            - name: internal-tls
-              mountPath: /var/run/secrets/openmsp-internal-tls
-              readOnly: true
-            {{- end }}
-          resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
-      volumes:
+        {{- include "openmsp.containerSecurityContext" . | nindent 8 }}
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          attempts=0
+          until bao status >/dev/null 2>&1; do
+            attempts=$((attempts + 1))
+            if [ "${attempts}" -ge 60 ]; then
+              echo "ERROR: Bundled OpenBao at ${BAO_ADDR} is not initialized and unsealed after 180s. Configure openbao.autoUnseal (transit/awskms/gcpckms/azurekeyvault) and run 'bao operator init' (or disable bundled OpenBao via openbao.deployInCluster=false + openbao.externalAddress)." >&2
+              bao status >&2 || true
+              exit 1
+            fi
+            sleep 3
+          done
+      env:
+        - name: BAO_ADDR
+          value: {{ coalesce .Values.openbao.externalAddress "https://openmsp-openbao-client:8200" | quote }}
+        - name: BAO_CACERT
+          value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+      volumeMounts:
         - name: tmp
-          emptyDir: {}
+          mountPath: /tmp
+        - name: internal-tls
+          mountPath: /var/run/secrets/openmsp-internal-tls
+          readOnly: true
+  {{- end }}
+  containers:
+    - name: bootstrap
+      image: {{ include "openmsp.image" (dict "registry" .Values.global.imageRegistry "image" .Values.bootstrapJob.image) | quote }}
+      securityContext:
+        {{- include "openmsp.containerSecurityContext" . | nindent 8 }}
+      args:
+        - "bootstrap"
+        - "--profile={{ .Values.global.profile }}"
+        - "--iam-mode={{ .Values.global.iam.mode }}"
+        - "--temporal-namespace={{ .Values.temporal.namespace }}"
+        {{- if $seedDemo }}
+        - "--seed-demo"
+        {{- end }}
+      env:
+        - name: OPENMSP_PROFILE
+          value: {{ .Values.global.profile | quote }}
+        - name: OPENMSP_BOOTSTRAP_SEED_DEMO
+          value: {{ $seedDemo | toString | quote }}
+        - name: OPENMSP_PG_HOST
+          value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
+        - name: OPENMSP_PG_CORE_HOST
+          value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
+        - name: OPENMSP_PG_DATABASE
+          value: "openmsp_core"
+        - name: OPENMSP_PG_ROLE
+          value: "openmsp_app"
+        - name: OPENMSP_PG_PLATFORM_HOST
+          value: {{ ternary "openmsp-pg-platform-rw" "openmsp-pg-dev" $isProd | quote }}
+        - name: OPENMSP_PG_PLATFORM_DATABASE
+          value: "openmsp_core"
+        - name: OPENMSP_PG_PLATFORM_USER
+          value: {{ ternary "openmsp_platform" "postgres" $isProd | quote }}
+        - name: OPENMSP_PG_PLATFORM_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: {{ ternary "postgres-platform-password" "postgres-superuser-password" $isProd }}
+        - name: OPENMSP_PG_SUPER_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: postgres-superuser-password
+        - name: OPENMSP_PG_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: postgres-app-password
+        - name: OPENMSP_PG_APP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: postgres-app-password
+        - name: OPENMSP_PG_WAL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: postgres-wal-password
+        - name: OPENMSP_NATS_URL
+          value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats-client:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
+        {{- if $isProd }}
+        - name: OPENMSP_NATS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: nats-auth-token
+        {{- end }}
+        - name: OPENMSP_OPENBAO_ADDR
+          value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao-client:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
+        - name: OPENMSP_OPENBAO_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: openbao-token
+        - name: OPENMSP_SPICEDB_ADDR
+          value: {{ coalesce .Values.spicedb.externalAddress "openmsp-spicedb:50051" | quote }}
+        - name: OPENMSP_SPICEDB_PSK
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: spicedb-preshared-key
+        - name: OPENMSP_TEMPORAL_ADDR
+          value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
+        - name: OPENMSP_TEMPORAL_DEPLOY_IN_CLUSTER
+          value: {{ .Values.temporal.deployInCluster | toString | quote }}
+        - name: OPENMSP_TEMPORAL_DB_NAME
+          value: "temporal"
+        - name: OPENMSP_TEMPORAL_VISIBILITY_DB_NAME
+          value: "temporal_visibility"
+        - name: OPENMSP_NEO4J_PROJECTOR_COUNT
+          value: {{ printf "%d" (int64 (ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd)) | quote }}
+        - name: OPENMSP_NEO4J_HEADLESS_SVC
+          value: "openmsp-neo4j-projector"
+        - name: OPENMSP_NEO4J_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: neo4j-password
+        - name: OPENMSP_EMAIL_PEPPER
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: pseudonym-email-pepper
+        - name: OPENMSP_OBJECT_STORE_DRIVER
+          value: "s3"
+        - name: OPENMSP_S3_INTERNAL_ENDPOINT
+          value: {{ include "openmsp.s3InternalEndpoint" . | quote }}
+        - name: OPENMSP_S3_PUBLIC_ENDPOINT
+          value: {{ include "openmsp.s3PublicEndpoint" . | quote }}
+        - name: OPENMSP_S3_REGION
+          value: {{ .Values.objectStore.region | quote }}
+        - name: OPENMSP_S3_ATTACHMENTS_BUCKET
+          value: {{ .Values.objectStore.attachmentsBucket | quote }}
+        - name: OPENMSP_S3_AUDIT_WORM_BUCKET
+          value: {{ .Values.objectStore.wormAuditBucket | quote }}
+        - name: OPENMSP_S3_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: seaweedfs-s3-access-key
+        - name: OPENMSP_S3_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: seaweedfs-s3-secret-key
+        {{- if .Values.bootstrapJob.initialProvider.id }}
+        - name: OPENMSP_INITIAL_PROVIDER_ID
+          value: {{ .Values.bootstrapJob.initialProvider.id | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.initialProvider.slug }}
+        - name: OPENMSP_INITIAL_PROVIDER_SLUG
+          value: {{ .Values.bootstrapJob.initialProvider.slug | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.initialProvider.name }}
+        - name: OPENMSP_INITIAL_PROVIDER_NAME
+          value: {{ .Values.bootstrapJob.initialProvider.name | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.initialProvider.rootTenantId }}
+        - name: OPENMSP_INITIAL_ROOT_TENANT_ID
+          value: {{ .Values.bootstrapJob.initialProvider.rootTenantId | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.initialProvider.adminSubjectId }}
+        - name: OPENMSP_INITIAL_ADMIN_SUBJECT_ID
+          value: {{ .Values.bootstrapJob.initialProvider.adminSubjectId | quote }}
+        {{- end }}
+        {{- if $zitadelAdminUrl }}
+        - name: OPENMSP_ZITADEL_ADMIN_URL
+          value: {{ $zitadelAdminUrl | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey }}
+        - name: OPENMSP_ZITADEL_ADMIN_PAT
+          valueFrom:
+            secretKeyRef:
+              name: {{ $secretName }}
+              key: {{ .Values.bootstrapJob.zitadelBootstrap.adminPatSecretKey | quote }}
+        {{- end }}
+        {{- if $zitadelHostHeader }}
+        - name: OPENMSP_ZITADEL_HOST_HEADER
+          value: {{ $zitadelHostHeader | quote }}
+        {{- end }}
+        {{- if .Values.bootstrapJob.zitadelBootstrap.publicOrigin }}
+        - name: OPENMSP_PUBLIC_ORIGIN
+          value: {{ .Values.bootstrapJob.zitadelBootstrap.publicOrigin | quote }}
+        {{- end }}
+        {{- if $zitadelRedirectUris }}
+        - name: OPENMSP_ZITADEL_REDIRECT_URIS
+          value: {{ $zitadelRedirectUris | quote }}
+        {{- end }}
+        {{- if $zitadelPostLogoutUris }}
+        - name: OPENMSP_ZITADEL_POST_LOGOUT_URIS
+          value: {{ $zitadelPostLogoutUris | quote }}
+        {{- end }}
+        {{- if $isProd }}
+        - name: OPENMSP_INTERNAL_TLS_CA_FILE
+          value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+        {{- end }}
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         {{- if $isProd }}
         - name: internal-tls
-          secret:
-            secretName: {{ $internalTlsSecret | quote }}
+          mountPath: /var/run/secrets/openmsp-internal-tls
+          readOnly: true
         {{- end }}
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+  volumes:
+    - name: tmp
+      emptyDir: {}
+    {{- if $isProd }}
+    - name: internal-tls
+      secret:
+        secretName: {{ $internalTlsSecret | quote }}
+    {{- end }}
 {{- end }}

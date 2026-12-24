@@ -641,6 +641,28 @@ func day1Layer1Blueprints(providerID string) []*v1.Blueprint {
 	}
 }
 
+// Only the first installation appoints an administrator. Later reconciliations
+// follow the persisted root policy, including suspension and JIT requirements.
+func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admin string, initial, allowGlobal, demo bool) (string, error) {
+	parent := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: root, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provider}
+	global := parent
+	global.Relation = "provider_global_access_enabled"
+	agent := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: root, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID}
+	rels := []authz.Relationship{parent}
+	if initial {
+		rels = append(rels, authz.Relationship{ResourceType: authz.TypeProviderOrg, ResourceID: provider, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: admin})
+	}
+	if allowGlobal {
+		rels = append(rels, global)
+		if initial && demo {
+			rels = append(rels, agent)
+		}
+	} else if _, err := spice.DeleteRelationships(ctx, []authz.Relationship{global, agent}); err != nil {
+		return "", fmt.Errorf("remove standing root access: %w", err)
+	}
+	return spice.UpsertRelationships(ctx, rels)
+}
+
 func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, kmsProv kms.Provider, spice authz.Engine) (Result, error) {
 	isProd := opts.Profile == "production-ha"
 
@@ -730,13 +752,14 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		OpenbaoTransitKekName: "tenant-kek-" + rootTenantID,
 		DefaultAutonomyTier:   v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
 	}
-	// D05: Strictly non-destructive insert-if-missing so re-runs/upgrades NEVER overwrite
-	// operator-edited provider metadata, root tenant governance, status, or version!
-	if err := store.EnsureProviderAndRootTenantIfMissing(ctx, adminSess, prov, rootTenant); err != nil {
+	var rootZed string
+	if err := store.BootstrapProvider(ctx, adminSess, prov, rootTenant, func(initial, permitted bool) error {
+		var err error
+		rootZed, err = reconcileRoot(ctx, spice, provID, rootTenantID, adminID, initial, permitted, opts.SeedDemo && !isProd)
+		return err
+	}); err != nil {
 		return Result{}, err
 	}
-	// D05: Strictly non-destructive starter blueprint insert-if-missing so operator/GitOps
-	// managed blueprints (gitops_managed, gitops_manifest_sha256, content, minor, status) are preserved!
 	for _, bp := range day1Layer1Blueprints(provID) {
 		if err := store.EnsureStarterBlueprintIfMissing(ctx, adminSess, bp); err != nil {
 			return Result{}, err
@@ -744,14 +767,6 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}
 
 	rootOnlyResult := func() (Result, error) {
-		zed, err := spice.UpsertRelationships(ctx, []authz.Relationship{
-			{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: adminID},
-			{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
-			{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
-		})
-		if err != nil {
-			return Result{}, err
-		}
 		epoch, err := store.GetStoreEpochID(ctx)
 		if err != nil {
 			return Result{}, err
@@ -763,7 +778,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			OIDCWebClientID:   zitadelRes.WebClientID,
 			ZitadelProjectID:  zitadelRes.ProjectID,
 			SeededTenants:     1,
-			LatestZedToken:    zed,
+			LatestZedToken:    rootZed,
 		}, nil
 	}
 
@@ -1060,13 +1075,8 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	defenseAdminID := id.DeterministicV5("actor:defense-ciso")
 	cfsPaymentsObj := authz.SafeObjectID("cfs:"+tFjord, "sid:cfs:fjordbank:instant-payments")
 	seedRels := []authz.Relationship{
-		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "global_triage_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
 		{ResourceType: authz.TypeProviderOrg, ResourceID: provID, Relation: "compliance_auditor", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAuditorID},
-
-		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: rootTenantID, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
 
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},

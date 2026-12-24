@@ -444,8 +444,15 @@ func (s *Store) UpsertProviderAndRootTenant(ctx context.Context, sess SessionCon
 // tenant governance policies, status, white-label settings, and versions are NEVER overwritten;
 // only blank Zitadel/OIDC client IDs on an existing provider row are backfilled when provided.
 func (s *Store) EnsureProviderAndRootTenantIfMissing(ctx context.Context, sess SessionContext, prov *v1.Provider, rootTenant *v1.Tenant) error {
+	return s.BootstrapProvider(ctx, sess, prov, rootTenant, nil)
+}
+
+// BootstrapProvider applies the initial provider relationships while the root
+// policy is locked. The callback must be idempotent in case the commit fails.
+// A failed first write leaves the initial administrator eligible for retry.
+func (s *Store) BootstrapProvider(ctx context.Context, sess SessionContext, prov *v1.Provider, rootTenant *v1.Tenant, reconcile func(newProvider, allowGlobal bool) error) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+		created, err := tx.Exec(ctx, `
 			INSERT INTO public.providers (
 				id, slug, display_name, zitadel_instance_id, root_infra_tenant_id,
 				oidc_web_client_id, zitadel_project_id
@@ -455,7 +462,8 @@ func (s *Store) EnsureProviderAndRootTenantIfMissing(ctx context.Context, sess S
 		`,
 			prov.Id, prov.Slug, prov.DisplayName, nullableString(prov.ZitadelInstanceId), nullableUUID(prov.RootInfraTenantId),
 			nullableString(prov.OidcWebClientId), nullableString(prov.ZitadelProjectId),
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("ensure provider: %w", err)
 		}
 		if strings.TrimSpace(prov.OidcWebClientId) != "" || strings.TrimSpace(prov.ZitadelProjectId) != "" {
@@ -476,6 +484,19 @@ func (s *Store) EnsureProviderAndRootTenantIfMissing(ctx context.Context, sess S
 		if rootTenant != nil {
 			if err := insertTenantIfMissingTx(ctx, tx, rootTenant); err != nil {
 				return err
+			}
+			if reconcile != nil {
+				var permitted bool
+				// Serialize with governance edits and reject a mismatched provider/root pair.
+				err := tx.QueryRow(ctx, `
+					SELECT t.status = 'active' AND NOT COALESCE((t.autonomy_governance->>'require_jit_for_msp')::boolean, false)
+					  FROM public.providers p JOIN public.tenants t ON p.root_infra_tenant_id = t.id AND p.id = t.provider_id
+					 WHERE p.id = $1 AND t.id = $2 AND t.is_provider_root_infra
+					   FOR UPDATE OF t`, prov.Id, rootTenant.Id).Scan(&permitted)
+				if err != nil {
+					return fmt.Errorf("read root tenant governance: %w", err)
+				}
+				return reconcile(created.RowsAffected() == 1, permitted)
 			}
 		}
 		return nil

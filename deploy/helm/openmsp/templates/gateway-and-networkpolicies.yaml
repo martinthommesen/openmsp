@@ -303,7 +303,9 @@ spec:
                   - openmsp-bootstrap
                   - openmsp-spicedb
                   - openmsp-temporal
+                  {{- if $deployZitadel }}
                   - openmsp-zitadel
+                  {{- end }}
                   - postgresql
                   - pgbouncer
         - namespaceSelector: {}

@@ -6,6 +6,8 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 
 ---
 
+For a production installation or upgrade, follow the [stateful service runbook](docs/operations/stateful-services.md) before enabling bootstrap.
+
 ## Why OpenMSP? (First-Principles Contrast)
 
 | Dimension | Legacy Platforms (ServiceNow / Legacy PSA) | OpenMSP |

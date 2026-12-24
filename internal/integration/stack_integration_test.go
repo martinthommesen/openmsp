@@ -1689,6 +1689,38 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("M2-Q7 VIOLATION! Expected production-ha bootstrap to seed ONLY 1 root shared-infra tenant (zero demo customers), got %d", prodRes.SeededTenants)
 	}
 
+	// A profile reconciliation must follow the stored policy even if the initial
+	// administrator in the deployment configuration subsequently changes.
+	engine, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{Endpoint: spiceC.HostPort, PresharedKey: spicePSK, Insecure: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	rootCheck := authz.CheckRequest{ResourceType: authz.TypeTenantOrg, ResourceID: prodRes.RootInfraTenantID, Permission: "msp_operator", SubjectType: authz.TypeUser, SubjectID: validProdOpts.InitialPlatformAdmin, Consistency: authz.ConsistencyFullyConsistent}
+	if ok, _, err := engine.CheckPermission(ctx, rootCheck); err != nil || !ok {
+		t.Fatalf("initial root policy: allowed %v, error %v", ok, err)
+	}
+	prodConn, err := pgx.Connect(ctx, prodSuperDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = prodConn.Exec(ctx, `UPDATE public.tenants SET autonomy_governance='{"require_jit_for_msp":true}', version=version+1 WHERE id=$1`, prodRes.RootInfraTenantID)
+	_ = prodConn.Close(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validProdOpts.InitialPlatformAdmin = id.NewV7()
+	if _, err := bootstrap.Run(ctx, validProdOpts); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := engine.CheckPermission(ctx, rootCheck); err != nil || ok {
+		t.Fatalf("JIT root policy: allowed %v, error %v", ok, err)
+	}
+	adminCheck := authz.CheckRequest{ResourceType: authz.TypeProviderOrg, ResourceID: prodRes.ProviderID, Permission: "administer_platform", SubjectType: authz.TypeUser, SubjectID: validProdOpts.InitialPlatformAdmin, Consistency: authz.ConsistencyFullyConsistent}
+	if ok, _, err := engine.CheckPermission(ctx, adminCheck); err != nil || ok {
+		t.Fatalf("unexpected new administrator: allowed %v, error %v", ok, err)
+	}
+
 	// =========================================================================
 	// PHASE 7: Live PostgreSQL 17 `B23` Upgrade Matrix
 	//   (A) Pre-006 catalog with multi-minor `1.0` + `1.1` -> fixed `006` -> `007`

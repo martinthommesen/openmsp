@@ -61,6 +61,7 @@ jobs:
 
       - name: Validate Helm 1.0.1 templates (--strict, k3d-dev & fail-closed production-ha matrix)
         run: |
+          set -euo pipefail
           helm lint --strict deploy/helm/openmsp
           DEV_RENDER="$(helm template openmsp deploy/helm/openmsp --set global.profile=k3d-dev)"
           grep -Fq 'value: "26214400"' <<<"${DEV_RENDER}"
@@ -188,20 +189,6 @@ jobs:
             echo "Unimplemented TMF634/TMF651 found in rendered ODA Component (D08)!"
             exit 1
           fi
-          NO_ZITADEL_RENDER="$(helm template openmsp deploy/helm/openmsp \
-            --set global.profile=production-ha \
-            --set secrets.existingSecretName=openmsp-prod-secrets \
-            --set secrets.edgeMtlsSecretName=openmsp-edge-spiffe-tls \
-            --set bootstrapJob.initialProvider.slug=nordic-msp \
-            --set bootstrapJob.initialProvider.name=NordicCloudMSP \
-            --set bootstrapJob.initialProvider.adminSubjectId=oidc-admin-1 \
-            --set zitadel.deployInCluster=false \
-            --set global.iam.externalIssuerUrl=https://idp.example.com \
-            --set global.iam.jwksUrl=https://idp.example.com/oauth/v2/keys)"
-          if grep -Fq 'openmsp-zitadel' <<<"${NO_ZITADEL_RENDER}"; then
-            echo "Unexpected openmsp-zitadel reference when zitadel.deployInCluster=false (D20)!"
-            exit 1
-          fi
           EDGE_9444_RENDER="$(helm template openmsp deploy/helm/openmsp \
             --set global.profile=k3d-dev \
             --set controlPlane.edgeGateway.port=9444 \
@@ -209,12 +196,9 @@ jobs:
             --set edgeWorker.spiffeSecretName=openmsp-edge-client-tls)"
           grep -Fq 'value: ":9444"' <<<"${EDGE_9444_RENDER}"
           grep -Fq 'value: "https://openmsp-edge-gateway:9444"' <<<"${EDGE_9444_RENDER}"
-          SAMP0="$(helm template openmsp deploy/helm/openmsp --set global.telemetry.samplingRatio=0 --set workerTs.connectors.gitops.kubernetes=false)"
-          SAMP1="$(helm template openmsp deploy/helm/openmsp --set global.telemetry.samplingRatio=1 --set workerTs.connectors.gitops.kubernetes=true)"
-          if [ "${SAMP0}" = "${SAMP1}" ]; then
-            echo "Expected samplingRatio and kubernetes connector toggles to produce distinct renders (D18)!"
-            exit 1
-          fi
+          python3 -m pip install PyYAML==6.0.3
+          python3 scripts/check-chart.py
+          python3 scripts/check-stateful-images.py
 
   docker-build-smoke:
     name: Multi-Stage Dockerfile Build Smoke (5 Images + Pre-Bundled V8 Isolate)

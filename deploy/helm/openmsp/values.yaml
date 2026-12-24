@@ -318,13 +318,9 @@ openbao:
       clientId: ""
       vaultName: ""
       keyName: ""
-  # Optional non-prod/starter auto-init helper Job for bundled Raft OpenBao (default: false).
-  # Only enable in controlled staging/ephemeral environments with auto-unseal configured; in production,
-  # initialize OpenBao out-of-band with operator recovery key custody.
+  # Initialization requires operator custody of the recovery material. Enabling this option fails rendering.
   autoInit:
     enabled: false
-    recoveryShares: 3
-    recoveryThreshold: 2
 
 objectStore:
   # Apache-2.0 SeaweedFS S3 + Object Lock WORM (zero AGPLv3 MinIO copyleft!)

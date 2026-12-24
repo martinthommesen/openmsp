@@ -211,6 +211,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   clusterIP: None
+  {{- if $isProd }}
+  # The StatefulSet needs DNS before it can elect a leader.
+  publishNotReadyAddresses: true
+  {{- end }}
   selector:
     app.kubernetes.io/name: openmsp-openbao
   ports:
@@ -219,6 +223,20 @@ spec:
     - name: cluster
       port: 8201
 ---
+{{- if $isProd }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-openbao-client
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-openbao
+  ports:
+    - name: https
+      port: 8200
+---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -226,6 +244,9 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   serviceName: openmsp-openbao
+  {{- if $isProd }}
+  podManagementPolicy: Parallel
+  {{- end }}
   replicas: {{ ternary 3 1 $isProd }}
   selector:
     matchLabels:
@@ -261,7 +282,7 @@ spec:
             capabilities:
               drop:
                 - ALL
-          args: {{ ternary (list "server" "-config=/openbao/config/openbao.hcl") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
+          args: {{ ternary (list "server") (list "server" "-dev" "-dev-listen-address=0.0.0.0:8200") $isProd | toJson }}
           {{- if $isProd }}
           env:
             - name: POD_NAME
@@ -340,67 +361,6 @@ spec:
           requests:
             storage: {{ .Values.openbao.storageSize }}
   {{- end }}
-{{- if and $isProd .Values.openbao.autoInit.enabled }}
----
-# Optional starter auto-init helper Job for bundled Raft OpenBao (opt-in via openbao.autoInit.enabled=true).
-# Initializes pod-0 only if uninitialized; requires configured auto-unseal (transit/awskms/gcpckms/azurekeyvault).
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: openmsp-openbao-autoinit
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/name: openmsp-openbao
-    app.kubernetes.io/part-of: openmsp
-spec:
-  backoffLimit: 6
-  activeDeadlineSeconds: 240
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: openmsp-openbao
-    spec:
-      serviceAccountName: openmsp-stateful
-      automountServiceAccountToken: false
-      restartPolicy: OnFailure
-      securityContext:
-        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
-      containers:
-        - name: openbao-autoinit
-          image: {{ .Values.openbao.image | quote }}
-          securityContext:
-            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              until bao status -format=json >/tmp/bao-status.json 2>/dev/null || [ -s /tmp/bao-status.json ]; do
-                sleep 2
-              done
-              if grep -q '"initialized": true' /tmp/bao-status.json || grep -q '"initialized":true' /tmp/bao-status.json; then
-                echo "OpenBao Raft cluster is already initialized."
-                exit 0
-              fi
-              bao operator init -recovery-shares={{ int64 .Values.openbao.autoInit.recoveryShares }} -recovery-threshold={{ int64 .Values.openbao.autoInit.recoveryThreshold }} >/dev/null
-              echo "OpenBao Raft cluster initialized via auto-unseal."
-          env:
-            - name: BAO_ADDR
-              value: {{ printf "https://openmsp-openbao-0.openmsp-openbao.%s.svc.cluster.local:8200" .Release.Namespace | quote }}
-            - name: BAO_CACERT
-              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-            - name: internal-tls
-              mountPath: /var/run/secrets/openmsp-internal-tls
-              readOnly: true
-      volumes:
-        - name: tmp
-          emptyDir: {}
-        - name: internal-tls
-          secret:
-            secretName: {{ $internalTlsSecret | quote }}
-{{- end }}
 {{- end }}
 ---
 {{- if .Values.temporal.deployInCluster }}

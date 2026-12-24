@@ -70,11 +70,15 @@ spec:
     - {{ printf "openmsp-control-plane.%s.svc" $ns | quote }}
     - {{ printf "openmsp-control-plane.%s.svc.cluster.local" $ns | quote }}
     - openmsp-openbao
+    - openmsp-openbao-client
+    - {{ printf "openmsp-openbao-client.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "*.openmsp-openbao.%s.svc.cluster.local" $ns | quote }}
     - openmsp-spicedb
     - {{ printf "openmsp-spicedb.%s.svc.cluster.local" $ns | quote }}
     - openmsp-nats
+    - openmsp-nats-client
+    - {{ printf "openmsp-nats-client.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "openmsp-nats.%s.svc.cluster.local" $ns | quote }}
     - {{ printf "*.openmsp-nats.%s.svc.cluster.local" $ns | quote }}
     - openmsp-neo4j-projector

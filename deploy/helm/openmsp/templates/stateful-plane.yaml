@@ -303,6 +303,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   clusterIP: None
+  {{- if $isProd }}
+  # The StatefulSet needs DNS before it can elect a leader.
+  publishNotReadyAddresses: true
+  {{- end }}
   selector:
     app.kubernetes.io/name: openmsp-nats
   ports:
@@ -313,6 +317,20 @@ spec:
     - name: monitor
       port: 8222
 ---
+{{- if $isProd }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: openmsp-nats-client
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: openmsp-nats
+  ports:
+    - name: client
+      port: 4222
+---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -320,6 +338,9 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   serviceName: openmsp-nats
+  {{- if $isProd }}
+  podManagementPolicy: Parallel
+  {{- end }}
   replicas: {{ ternary 3 1 $isProd }}
   selector:
     matchLabels:
@@ -369,12 +390,18 @@ spec:
               containerPort: 6222
             - name: monitor
               containerPort: 8222
-          readinessProbe:
+          startupProbe:
             httpGet:
               path: /healthz?js-enabled-only=true
               port: 8222
-            initialDelaySeconds: 3
             periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8222
+            periodSeconds: 5
+            failureThreshold: 2
           resources:
             requests:
               cpu: 100m

@@ -122,6 +122,9 @@ Single-source value helpers supporting canonical values.yaml paths plus shorthan
 Validate global.profile and mandatory production-ha secret & topology bindings strictly!
 */}}
 {{- define "openmsp.validateProfile" -}}
+{{- if .Values.openbao.autoInit.enabled -}}
+{{- fail "openbao.autoInit.enabled is unsupported. Initialize pod 0 under operator custody, store the recovery shares and supply a scoped openbao-token before enabling bootstrap." -}}
+{{- end -}}
 {{- $edgeEnabled := eq (include "openmsp.edgeGatewayEnabled" .) "true" -}}
 {{- $edgePort := int64 (include "openmsp.edgeGatewayPort" .) -}}
 {{- $deployZitadel := eq (include "openmsp.deployBundledZitadel" .) "true" -}}

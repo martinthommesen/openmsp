@@ -104,7 +104,7 @@ spec:
                   name: {{ $secretName }}
                   key: postgres-wal-password
             - name: OPENMSP_NATS_URL
-              value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
+              value: {{ coalesce .Values.nats.externalUrl (ternary "tls://openmsp-nats-client:4222" "nats://openmsp-nats:4222" $isProd) | quote }}
             {{- if $isProd }}
             - name: OPENMSP_NATS_TOKEN
               valueFrom:
@@ -133,7 +133,7 @@ spec:
                   name: {{ $secretName }}
                   key: spicedb-preshared-key
             - name: OPENMSP_OPENBAO_ADDR
-              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
+              value: {{ coalesce .Values.openbao.externalAddress (ternary "https://openmsp-openbao-client:8200" "http://openmsp-openbao:8200" $isProd) | quote }}
             - name: OPENMSP_OPENBAO_TOKEN
               valueFrom:
                 secretKeyRef:
