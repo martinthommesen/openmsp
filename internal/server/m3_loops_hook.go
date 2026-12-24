@@ -1017,6 +1017,8 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID
 		}
 
 		var attemptedAtomic, deliveredAtomic atomic.Int32
+		var resultMu sync.Mutex
+		var resultErr error
 		sem := make(chan struct{}, 4)
 		var wg sync.WaitGroup
 
@@ -1030,7 +1032,7 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID
 			claimed, cErr := s.PGStore.ClaimPendingWebhookDeliveries(ctx, sess, tid, now, 16)
 			if cErr != nil {
 				wg.Wait()
-				return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), cErr
+				return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), errors.Join(resultErr, cErr)
 			}
 			for _, item := range claimed {
 				itemCopy := item
@@ -1047,22 +1049,26 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID
 						itemCopy.TMFAPICode, itemCopy.HMACSecretRefURI, itemCopy.CEType,
 						itemCopy.JetStreamSeq, itemCopy.EventPayloadJSON, now,
 					)
-					if ok {
-						deliveredAtomic.Add(1)
-					}
 					nextAt := now.Add(webhookBackoffDuration(nextAttemptNum))
 					// Persist attempt outcome under an uncanceled bounded context so completed HTTP POSTs are never orphaned!
 					completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					_ = s.PGStore.CompleteWebhookDeliveryAttempt(
+					writeErr := s.PGStore.CompleteWebhookDeliveryAttempt(
 						completeCtx, sessCopy, itemCopy.TenantID, itemCopy.DeliveryID,
 						ok, status, errStr, nextAttemptNum, MaxWebhookDeliveryAttempts, nextAt,
 					)
 					cancel()
+					if writeErr != nil {
+						resultMu.Lock()
+						resultErr = errors.Join(resultErr, writeErr)
+						resultMu.Unlock()
+					} else if ok {
+						deliveredAtomic.Add(1)
+					}
 				}()
 			}
 		}
 		wg.Wait()
-		return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), nil
+		return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), resultErr
 	}
 
 	s.mu.Lock()
@@ -1078,6 +1084,8 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID
 		}
 		if (item.Record.Status == "pending" || item.Record.Status == "REQUEUED") &&
 			(item.Record.NextAttemptAt == nil || !item.Record.NextAttemptAt.AsTime().After(now)) {
+			// Reserve the memory delivery before dropping the lock for HTTP.
+			item.Record.NextAttemptAt = timestamppb.New(now.Add(30 * time.Second))
 			due = append(due, item)
 		}
 	}

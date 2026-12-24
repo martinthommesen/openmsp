@@ -4839,7 +4839,7 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceReplayDeadLetterDeliveriesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ReplayDeadLetterDeliveriesResponse, error) {
+	res, err := runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceReplayDeadLetterDeliveriesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ReplayDeadLetterDeliveriesResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -4851,9 +4851,6 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 			cnt, rErr := s.State.PGStore.ReplayDeadLetterDeliveries(ctx, sess, tenantID, req.Msg.SubscriptionId)
 			if rErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, rErr)
-			}
-			if cnt > 0 {
-				_, _, _ = s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC())
 			}
 			return &v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: cnt}, nil
 		}
@@ -4873,11 +4870,17 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 			}
 		}
 		s.State.mu.Unlock()
-		if count > 0 {
-			_, _, _ = s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC())
-		}
 		return &v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: count}, nil
 	})
+	if err != nil || res.Msg.RequeuedCount == 0 {
+		return res, err
+	}
+	// A replay commits its queue changes and response first. Parallel HTTP
+	// completions must each acquire a separate database transaction.
+	if _, _, err := s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC()); err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("deliveries requeued, retry with the same key: %w", err))
+	}
+	return res, nil
 }
 
 func (s *ControlPlaneServer) resolveAuditTargetTenantFenced(ctx context.Context, caller CallerPrincipal, requestedTenantID string) (string, error) {
