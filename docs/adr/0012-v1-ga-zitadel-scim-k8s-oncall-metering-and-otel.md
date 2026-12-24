@@ -39,6 +39,7 @@ Following Milestone 4 (`v0.5.0`), OpenMSP delivered its full multi-tenant kernel
 
 ### 5. GitOps Blueprint-as-Code CLI & Server-Side Layer-1 Drift Lock
 - `cmd/openmsp` adds `openmsp blueprint compile|lint|diff|apply|export` (compiling `@openmsp/blueprint-sdk` Effect `Schema` `.ts` modules via Node 22 `--experimental-strip-types` as well as `.yaml` and `.json`) and `openmsp jit request|approve|revoke`.
+- A published revision keeps its original schema, form layout, CEL rules, fulfillment workflow, autonomy tier and descriptive fields. Publish edits under a new minor version. An identical retry retains the original UUID and creation time. Releasing a GitOps lock only changes management of the targeted major. Deprecation preserves content and is permanent.
 - Blueprints applied with `gitops_managed = true` stamp a deterministic RFC-8785 JCS `gitops_manifest_sha256`. Non-GitOps Layer-1 mutations fail closed with `CodeFailedPrecondition` unless `break_gitops_lock = true` is explicitly supplied (sealing `blueprint.gitops_lock_broken` in the WORM audit chain), while tenant `client_admin` Layer-2 overrides compose freely.
 
 ### 6. OpenTelemetry (`OTLP` + Isolated `:9090/metrics`), TMF v5 CTK & Live `k3d` Helm `1.0.0` Gate

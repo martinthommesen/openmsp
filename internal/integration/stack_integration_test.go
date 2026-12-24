@@ -371,6 +371,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	starterBP.GitopsManaged = true
 	starterBP.GitopsManifestSha256 = strings.Repeat("b", 64)
+	starterBP.MinorVersion++
 	starterBP.Title = "Managed Namespace (GitOps Locked)"
 	if err := pgStore.UpsertBlueprint(ctx, d05Sess, starterBP); err != nil {
 		t.Fatalf("D05 UpsertBlueprint(starter): %v", err)
@@ -386,7 +387,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if err != nil || osloAfterBoot.DisplayName != "Oslo Logistics AS (Operator Edited)" || osloAfterBoot.Version != osloBeforeBoot.Version {
 		t.Fatalf("D05 VIOLATION: repeat bootstrap reset edited tenant: got %+v err=%v", osloAfterBoot, err)
 	}
-	starterAfterBoot, err := pgStore.GetBlueprint(ctx, d05Sess, id.DemoBlueprintK8sNamespaceID)
+	starterAfterBoot, err := pgStore.GetBlueprint(ctx, d05Sess, starterBP.Id)
 	if err != nil || !starterAfterBoot.GitopsManaged || starterAfterBoot.GitopsManifestSha256 != strings.Repeat("b", 64) || starterAfterBoot.Title != "Managed Namespace (GitOps Locked)" {
 		t.Fatalf("D05 VIOLATION: repeat bootstrap clobbered gitops_managed starter blueprint: got %+v err=%v", starterAfterBoot, err)
 	}

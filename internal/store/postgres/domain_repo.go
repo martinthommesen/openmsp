@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -1299,86 +1300,32 @@ func blueprintSQLStatus(st v1.BlueprintStatus) string {
 	}
 }
 
-func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint) error {
-	major := max(int32(1), bp.MajorVersion)
-	minor := max(int32(0), bp.MinorVersion)
-	if err := lockBlueprintKeyTx(ctx, tx, bp.ProviderId, bp.OwnerTenantId, bp.Key); err != nil {
-		return err
-	}
-
+// Called with the key advisory lock held and the stored revisions locked.
+func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint, existing []*v1.Blueprint) error {
+	major, minor := bp.MajorVersion, bp.MinorVersion
 	ownerUUID := nullableUUID(bp.OwnerTenantId)
-
-	// Check whether this exact immutable `(provider_id, owner_tenant_id, key, major_version, minor_version)`
-	// revision already exists. If so, keep its existing UUID; otherwise ensure the new minor revision
-	// receives a distinct UUID so prior minor rows remain immutable (`B07`, `B23`).
-	var existingSameMinorID string
-	sameMinorErr := tx.QueryRow(ctx, `
-		SELECT id::TEXT
-		  FROM public.blueprints
-		 WHERE provider_id = $1::UUID
-		   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
-		   AND key = $3
-		   AND major_version = $4
-		   AND minor_version = $5
-	`, bp.ProviderId, ownerUUID, bp.Key, major, minor).Scan(&existingSameMinorID)
-	if sameMinorErr != nil && !errors.Is(sameMinorErr, pgx.ErrNoRows) {
-		return sameMinorErr
-	}
-
-	if existingSameMinorID != "" {
-		bp.Id = existingSameMinorID
-	} else {
-		needFreshID := bp.Id == "" || !id.IsUUID(bp.Id)
-		if !needFreshID {
-			var idInUse bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.blueprints WHERE id = $1::UUID)`, bp.Id).Scan(&idInUse); err != nil {
+	for _, prev := range existing {
+		if prev.MajorVersion == major && prev.MinorVersion == minor {
+			if prev.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_DRAFT {
+				_, err := tx.Exec(ctx, `
+					UPDATE public.blueprints SET status=$2, gitops_managed=$3,
+					       gitops_manifest_sha256=$4, gitops_source_ref=$5 WHERE id=$1::uuid`,
+					bp.Id, blueprintSQLStatus(bp.Status), bp.GitopsManaged, nullableString(bp.GitopsManifestSha256), nullableString(bp.GitopsSourceRef))
 				return err
 			}
-			if idInUse {
-				needFreshID = true
-			}
+			break
 		}
-		if needFreshID {
-			ownerTag := strings.TrimSpace(bp.OwnerTenantId)
-			var seedKey string
-			if minor == 0 {
-				if ownerTag != "" {
-					seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTag, bp.Key, major)
-				} else {
-					seedKey = fmt.Sprintf("blueprint:%s@v%d", bp.Key, major)
-				}
-			} else {
-				if ownerTag != "" {
-					seedKey = fmt.Sprintf("blueprint:%s:%s@v%d.%d", ownerTag, bp.Key, major, minor)
-				} else {
-					seedKey = fmt.Sprintf("blueprint:%s@v%d.%d", bp.Key, major, minor)
-				}
-			}
-			cand := id.DeterministicV5(seedKey)
-			var candInUse bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.blueprints WHERE id = $1::UUID)`, cand).Scan(&candInUse); err != nil {
-				return err
-			}
-			if candInUse {
-				cand = id.NewV7()
-			}
-			bp.Id = cand
+		if prev.Id == bp.Id {
+			bp.Id = blueprint.RevisionID(bp.OwnerTenantId, bp.Key, major, minor)
 		}
 	}
-
-	// Determine whether this revision is the highest minor in `(provider_id, owner_tenant_id, key, major_version)`.
-	var maxExistingMinor int32 = -1
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(minor_version), -1)
-		  FROM public.blueprints
-		 WHERE provider_id = $1::UUID
-		   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
-		   AND key = $3
-		   AND major_version = $4
-	`, bp.ProviderId, ownerUUID, bp.Key, major).Scan(&maxExistingMinor); err != nil {
-		return err
+	isLatest := true
+	for _, prev := range existing {
+		if prev.MajorVersion == major && prev.MinorVersion > minor {
+			isLatest = false
+			break
+		}
 	}
-	isLatest := minor >= maxExistingMinor
 	if isLatest {
 		if _, err := tx.Exec(ctx, `
 			UPDATE public.blueprints
@@ -1422,6 +1369,7 @@ func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint) error {
 		       gitops_managed = EXCLUDED.gitops_managed,
 		       gitops_manifest_sha256 = EXCLUDED.gitops_manifest_sha256,
 		       is_latest_in_major = EXCLUDED.is_latest_in_major
+		WHERE public.blueprints.status='draft'
 		RETURNING id::TEXT, created_at
 	`,
 		bp.Id, bp.ProviderId, ownerUUID, bp.Key, major, minor,
@@ -1503,9 +1451,8 @@ func (s *Store) EnsureStarterBlueprintIfMissing(ctx context.Context, sess Sessio
 }
 
 func (s *Store) UpsertBlueprint(ctx context.Context, sess SessionContext, bp *v1.Blueprint) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return upsertBlueprintTx(ctx, tx, bp)
-	})
+	_, err := s.ApplyBlueprintAtomic(ctx, sess, bp, nil)
+	return err
 }
 
 // ApplyBlueprintAtomic acquires `pg_advisory_xact_lock` on `(provider_id, owner_tenant_id, key)`
@@ -1583,6 +1530,9 @@ func (s *Store) ApplyBlueprintAtomicWithAudit(
 				return lErr
 			}
 		}
+		if err := blueprint.PreparePublication(existing, bp); err != nil {
+			return err
+		}
 		if brokeLock {
 			// Strictly scope `break_gitops_lock` to `(provider_id, owner_tenant_id, key, major_version)` (`W30`)!
 			if _, cErr := tx.Exec(ctx, `
@@ -1598,7 +1548,7 @@ func (s *Store) ApplyBlueprintAtomicWithAudit(
 				return cErr
 			}
 		}
-		if uErr := upsertBlueprintTx(ctx, tx, bp); uErr != nil {
+		if uErr := upsertBlueprintTx(ctx, tx, bp, existing); uErr != nil {
 			return uErr
 		}
 		if preAudit != nil {
@@ -1639,7 +1589,9 @@ func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
 	}
 	if len(celRaw) > 0 {
 		bp.CelRules = &v1.BlueprintCelRules{}
-		_ = json.Unmarshal(celRaw, bp.CelRules)
+		if err := json.Unmarshal(celRaw, bp.CelRules); err != nil {
+			return nil, fmt.Errorf("decode blueprint rules: %w", err)
+		}
 	}
 	bp.CreatedAt = timestamppb.New(createdAt)
 	return &bp, nil

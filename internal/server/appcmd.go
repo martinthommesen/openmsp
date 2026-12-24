@@ -16,6 +16,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -72,7 +73,7 @@ func mapStoreErrorToConnect(err error) error {
 	switch {
 	case errors.Is(err, postgres.ErrVersionConflict):
 		return connect.NewError(connect.CodeAborted, err)
-	case errors.Is(err, postgres.ErrIdempotencyConflict):
+	case errors.Is(err, postgres.ErrIdempotencyConflict), errors.Is(err, blueprint.ErrRevisionConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, postgres.ErrIdempotencyInFlight):
 		return connect.NewError(connect.CodeAborted, err)

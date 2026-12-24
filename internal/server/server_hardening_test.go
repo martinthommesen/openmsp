@@ -836,7 +836,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		MinorVersion:    0,
 		Kind:            v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
 		Status:          v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-		Title:           "Unlocked v1",
+		Title:           "Locked v1",
 		JsonSchema:      `{"type":"object"}`,
 		BreakGitopsLock: true,
 	}, leadJWT)); err != nil {

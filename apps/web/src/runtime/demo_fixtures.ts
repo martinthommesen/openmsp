@@ -1,3 +1,4 @@
+import { canonicalizeJsonForCompare } from "./json_compare"
 import { create } from "@bufbuild/protobuf"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
@@ -272,19 +273,20 @@ export const getSeededDemoCollectionsForPersona = (
   return { workItems, alarms, approvals }
 }
 
-const canonicalizeJsonForCompare = (value: unknown): string => {
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalizeJsonForCompare).join(",")}]`
-  }
-  if (typeof value === "object" && value !== null) {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
-    )
-    return `{${entries
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJsonForCompare(v)}`)
-      .join(",")}}`
-  }
-  return JSON.stringify(value)
+function blueprintContent(bp: Blueprint) {
+  return canonicalizeJsonForCompare({
+    title: bp.title,
+    description: bp.description,
+    kind: bp.kind,
+    schema: JSON.parse(bp.jsonSchema.trim() || "{}"),
+    layout: JSON.parse(bp.uiFormLayoutJson.trim() || "{}"),
+    visibility: bp.celRules?.uiVisibilityExpr.trim() ?? "",
+    priority: bp.celRules?.priorityCalcExpr.trim() ?? "",
+    routing: bp.celRules?.teamRoutingExpr.trim() ?? "",
+    transition: bp.celRules?.transitionGuardExpr.trim() ?? "",
+    workflow: bp.fulfillmentWorkflowName.trim(),
+    tier: bp.maxAutonomyTier,
+  })
 }
 
 export interface DemoRuntimeHooks {
@@ -1906,22 +1908,6 @@ export const createDemoFallbackClients = (
             Code.FailedPrecondition,
           )
         }
-        if (req.breakGitopsLock) {
-          for (let i = 0; i < localBlueprints.length; i++) {
-            const b = localBlueprints[i]!
-            if (
-              b.ownerTenantId === req.ownerTenantId &&
-              b.key === req.key &&
-              b.majorVersion === major
-            ) {
-              localBlueprints[i] = {
-                ...b,
-                gitopsManaged: false,
-                gitopsManifestSha256: "",
-              }
-            }
-          }
-        }
         const exactIdx = localBlueprints.findIndex(
           (b) =>
             b.ownerTenantId === req.ownerTenantId &&
@@ -1953,6 +1939,36 @@ export const createDemoFallbackClients = (
           gitopsManifestSha256: req.breakGitopsLock
             ? ""
             : req.gitopsManifestSha256,
+        }
+        const existing = localBlueprints[exactIdx]
+        if (
+          existing &&
+          existing.status !== BlueprintStatus.DRAFT &&
+          (created.status === BlueprintStatus.DRAFT ||
+            (existing.status === BlueprintStatus.DEPRECATED &&
+              created.status !== existing.status) ||
+            blueprintContent(existing) !== blueprintContent(created))
+        ) {
+          throw new ConnectError(
+            "Published content is immutable. Publish changes under a new minor version.",
+            Code.AlreadyExists,
+          )
+        }
+        if (req.breakGitopsLock) {
+          for (let i = 0; i < localBlueprints.length; i++) {
+            const b = localBlueprints[i]!
+            if (
+              b.ownerTenantId === req.ownerTenantId &&
+              b.key === req.key &&
+              b.majorVersion === major
+            ) {
+              localBlueprints[i] = {
+                ...b,
+                gitopsManaged: false,
+                gitopsManifestSha256: "",
+              }
+            }
+          }
         }
         if (exactIdx >= 0) {
           localBlueprints[exactIdx] = created

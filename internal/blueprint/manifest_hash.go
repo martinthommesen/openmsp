@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"google.golang.org/protobuf/proto"
 )
 
 // CanonicalSchemaJCS validates and canonicalizes a JSON Schema object string into RFC-8785 JCS.
@@ -69,38 +70,16 @@ func ComputeBlueprintProtoManifestSHA256(bp *v1.Blueprint) (string, error) {
 	if bp == nil {
 		return "", errors.New("blueprint is nil")
 	}
-	normSchema := strings.TrimSpace(bp.JsonSchema)
-	if normSchema != "" {
-		c, err := CanonicalSchemaJCS(normSchema)
-		if err != nil {
-			return "", err
-		}
-		normSchema = c
+	normSchema, err := CanonicalSchemaJCS(bp.JsonSchema)
+	if err != nil {
+		return "", err
 	}
 	normLayout, err := CanonicalUIFormLayoutJCS(bp.UiFormLayoutJson)
 	if err != nil {
 		return "", err
 	}
-	kind := bp.Kind
-	if kind == v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED {
-		kind = v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC
-	}
-	status := bp.Status
-	if status == v1.BlueprintStatus_BLUEPRINT_STATUS_UNSPECIFIED {
-		status = v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED
-	}
-	tier := bp.MaxAutonomyTier
-	if tier == v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		tier = v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT
-	}
-	major := bp.MajorVersion
-	if major <= 0 {
-		major = 1
-	}
-	minor := bp.MinorVersion
-	if minor < 0 {
-		minor = 0
-	}
+	bp = proto.Clone(bp).(*v1.Blueprint)
+	ApplyDefaults(bp)
 	var cel canonicalCelEnvelope
 	if bp.CelRules != nil {
 		cel = canonicalCelEnvelope{
@@ -113,17 +92,17 @@ func ComputeBlueprintProtoManifestSHA256(bp *v1.Blueprint) (string, error) {
 	envelope := map[string]any{
 		"key":                       strings.TrimSpace(bp.Key),
 		"owner_tenant_id":           strings.TrimSpace(bp.OwnerTenantId),
-		"major_version":             major,
-		"minor_version":             minor,
-		"kind":                      kind.String(),
-		"status":                    status.String(),
+		"major_version":             bp.MajorVersion,
+		"minor_version":             bp.MinorVersion,
+		"kind":                      bp.Kind.String(),
+		"status":                    bp.Status.String(),
 		"title":                     bp.Title,
 		"description":               bp.Description,
 		"json_schema":               normSchema,
 		"ui_form_layout_json":       normLayout,
 		"cel_rules":                 cel,
 		"fulfillment_workflow_name": strings.TrimSpace(bp.FulfillmentWorkflowName),
-		"max_autonomy_tier":         tier.String(),
+		"max_autonomy_tier":         bp.MaxAutonomyTier.String(),
 	}
 	_, shaHex, err := audit.CanonicalizeJCS(envelope)
 	return shaHex, err

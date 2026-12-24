@@ -683,7 +683,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       kind: BlueprintKind.CATALOG_SPEC,
       status: BlueprintStatus.PUBLISHED,
       title: "Payments Ledger v2.4",
-      description: "Managed v2.4 ledger spec",
+      description: "",
       jsonSchema: '{"type":"object","properties":{"shard_count":{"type":"integer"}}}',
       uiFormLayoutJson: '{"sections":[{"title":"Ledger Shards","fields":["shard_count"]}]}',
       celRules: {
@@ -691,7 +691,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         uiVisibilityExpr: "true",
         priorityCalcExpr: "1",
         teamRoutingExpr: '"payments-sre"',
-        transitionGuardExpr: "true",
+        transitionGuardExpr: "",
       },
       fulfillmentWorkflowName: "FulfillLedgerWorkflow",
       maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
@@ -711,6 +711,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         }),
         listTenantBlueprintOverrides: () => ({ overrides: [] }),
         applyBlueprint: (req) => {
+          expect(req.description).toBe("")
+          expect(req.celRules?.transitionGuardExpr).toBe("")
           appliedBlueprints.push({
             ownerTenantId: req.ownerTenantId,
             key: req.key,

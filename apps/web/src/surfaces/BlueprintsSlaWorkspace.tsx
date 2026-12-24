@@ -304,10 +304,10 @@ function editorValues(revision?: Blueprint) {
     bpDescription: revision?.description ?? "",
     bpSchema: revision?.jsonSchema ?? '{"type":"object","properties":{}}',
     bpFormLayoutJson: revision?.uiFormLayoutJson ?? "",
-    bpUiVisibilityCel: revision?.celRules?.uiVisibilityExpr ?? "true",
+    bpUiVisibilityCel: revision?.celRules?.uiVisibilityExpr ?? "",
     bpPriorityCel: revision?.celRules?.priorityCalcExpr ?? "",
     bpTeamRoutingCel: revision?.celRules?.teamRoutingExpr ?? "",
-    bpTransitionGuardCel: revision?.celRules?.transitionGuardExpr ?? "true",
+    bpTransitionGuardCel: revision?.celRules?.transitionGuardExpr ?? "",
     bpFulfillmentWorkflow: revision?.fulfillmentWorkflowName ?? "",
     bpMaxAutonomyTier:
       revision?.maxAutonomyTier ??
@@ -647,17 +647,15 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
               minorVersion: safeMinor,
               kind: bpKind,
               status: bpStatus,
-              title: bpTitle.trim(),
-              description:
-                bpDescription.trim() ||
-                `Declarative catalog blueprint ${bpKey.trim()}`,
+              title: bpTitle,
+              description: bpDescription,
               jsonSchema: bpSchema,
               uiFormLayoutJson: bpFormLayoutJson,
               celRules: {
-                uiVisibilityExpr: bpUiVisibilityCel || "true",
+                uiVisibilityExpr: bpUiVisibilityCel,
                 priorityCalcExpr: bpPriorityCel,
                 teamRoutingExpr: bpTeamRoutingCel,
-                transitionGuardExpr: bpTransitionGuardCel || "true",
+                transitionGuardExpr: bpTransitionGuardCel,
               },
               fulfillmentWorkflowName: bpFulfillmentWorkflow,
               maxAutonomyTier: bpMaxAutonomyTier,
@@ -675,10 +673,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       const msg = `Published ${bpKey.trim()}@v${pubMajor}.${pubMinor} (${bpOwnerTenantId ? tenantNameById(bpOwnerTenantId) : "Provider-Wide"}).`
       setStatusMsg(msg)
       setBanner({ tone: "healthy", message: msg })
-      await queryClient.invalidateQueries({ queryKey: ["studio-catalog"] })
-      await queryClient.invalidateQueries({
-        queryKey: ["studio-all-blueprints"],
-      })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["studio-catalog"] }),
+        queryClient.invalidateQueries({ queryKey: ["studio-all-blueprints"] }),
+        queryClient.invalidateQueries({ queryKey: ["portal-catalog"] }),
+      ])
     } catch (err) {
       setPendingGitopsConfirm(false)
       setBanner({
@@ -1279,6 +1278,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         <input
                           id={bpMinorId}
                           name="minorVersion"
+                          aria-describedby={bpMinorId + "-hint"}
                           type="number"
                           min={0}
                           required
@@ -1295,6 +1295,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         />
                       </label>
                     </div>
+                    <p
+                      id={bpMinorId + "-hint"}
+                      {...stylex.props(styles.metaText)}
+                    >
+                      Choose a new minor version to change published content.
+                      Unlocking GitOps keeps published revisions intact.
+                    </p>
 
                     <label
                       htmlFor={bpKeyId}
@@ -1454,6 +1461,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         }}
                         {...stylex.props(styles.input)}
                       >
+                        <option value={AutonomyTier.AUTONOMY_TIER_DISABLED}>
+                          Disabled
+                        </option>
                         <option value={AutonomyTier.AUTONOMY_TIER_0_OBSERVE}>
                           Tier 0 Observe Only
                         </option>

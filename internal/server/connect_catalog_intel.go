@@ -132,70 +132,37 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	}
 
 	return runIdempotent(ctx, s.State, caller, auditTenant, openmspv1connect.CatalogServiceApplyBlueprintProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ApplyBlueprintResponse, error) {
-		major := req.Msg.MajorVersion
-		if major <= 0 {
-			major = 1
-		}
-		minor := req.Msg.MinorVersion
-		if minor < 0 {
-			minor = 0
-		}
-		var seedKey string
-		if minor == 0 {
-			if ownerTenant != "" {
-				seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTenant, key, major)
-			} else {
-				seedKey = fmt.Sprintf("blueprint:%s@v%d", key, major)
-			}
-		} else {
-			if ownerTenant != "" {
-				seedKey = fmt.Sprintf("blueprint:%s:%s@v%d.%d", ownerTenant, key, major, minor)
-			} else {
-				seedKey = fmt.Sprintf("blueprint:%s@v%d.%d", key, major, minor)
-			}
-		}
-		bpID := id.DeterministicV5(seedKey)
-		status := req.Msg.Status
-		if status == v1.BlueprintStatus_BLUEPRINT_STATUS_UNSPECIFIED {
-			status = v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED
-		}
-		kind := req.Msg.Kind
-		if kind == v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED {
-			kind = v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC
-		}
-		tier := req.Msg.MaxAutonomyTier
-		if tier == v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-			tier = v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT
-		}
 		gitopsManaged := req.Msg.GitopsManaged
 		gitopsSHA256 := strings.ToLower(strings.TrimSpace(req.Msg.GitopsManifestSha256))
-		if req.Msg.BreakGitopsLock {
+		if !req.Msg.GitopsManaged || req.Msg.BreakGitopsLock {
 			gitopsManaged = false
 			gitopsSHA256 = ""
 		}
 
 		bp := &v1.Blueprint{
-			Id:                      bpID,
 			ProviderId:              provID,
 			OwnerTenantId:           ownerTenant,
 			Key:                     key,
-			MajorVersion:            major,
-			MinorVersion:            minor,
-			Kind:                    kind,
-			Status:                  status,
+			MajorVersion:            req.Msg.MajorVersion,
+			MinorVersion:            req.Msg.MinorVersion,
+			Kind:                    req.Msg.Kind,
+			Status:                  req.Msg.Status,
 			Title:                   req.Msg.Title,
 			Description:             req.Msg.Description,
 			JsonSchema:              req.Msg.JsonSchema,
 			UiFormLayoutJson:        req.Msg.UiFormLayoutJson,
 			CelRules:                proto.Clone(req.Msg.CelRules).(*v1.BlueprintCelRules),
 			FulfillmentWorkflowName: req.Msg.FulfillmentWorkflowName,
-			MaxAutonomyTier:         tier,
+			MaxAutonomyTier:         req.Msg.MaxAutonomyTier,
 			GitopsSourceRef:         req.Msg.GitopsSourceRef,
 			GitopsManaged:           gitopsManaged,
 			GitopsManifestSha256:    gitopsSHA256,
 			CreatedAt:               timestamppb.Now(),
 		}
 
+		blueprint.ApplyDefaults(bp)
+		major, minor := bp.MajorVersion, bp.MinorVersion
+		bp.Id = blueprint.RevisionID(ownerTenant, key, major, minor)
 		computedManifestSHA, hErr := blueprint.ComputeBlueprintProtoManifestSHA256(bp)
 		if hErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("canonicalize blueprint manifest: %w", hErr))
@@ -217,21 +184,6 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 			for _, ex := range existingVersions {
 				if ex == nil {
 					continue
-				}
-				// B28: Under serialized advisory lock on `(provider, owner, key)`, reject conflicting
-				// concurrent publications targeting the exact same `(major, minor)` revision with
-				// different manifest content while allowing idempotent identical retries and minor bumps!
-				if ex.MajorVersion == major && ex.MinorVersion == minor && !req.Msg.BreakGitopsLock {
-					exSHA := strings.ToLower(strings.TrimSpace(ex.GitopsManifestSha256))
-					if exSHA == "" {
-						exSHA, _ = blueprint.ComputeBlueprintProtoManifestSHA256(ex)
-					}
-					if ex.GitopsManaged && req.Msg.GitopsManaged && exSHA != "" && !strings.EqualFold(exSHA, computedManifestSHA) {
-						return false, connect.NewError(
-							connect.CodeAlreadyExists,
-							fmt.Errorf("conflicting GitOps publication for blueprint %q v%d.%d (existing manifest digest %s != %s); increment minor_version or retry identically", key, major, minor, exSHA, computedManifestSHA),
-						)
-					}
 				}
 				if !ex.GitopsManaged {
 					continue
@@ -319,8 +271,11 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 		if lErr != nil {
 			return nil, lErr
 		}
+		if err := blueprint.PreparePublication(existingVersions, bp); err != nil {
+			return nil, mapStoreErrorToConnect(err)
+		}
 		if brokeLock {
-			// W30: Scope break_gitops_lock strictly to matching target major_version!
+			// Scope break_gitops_lock strictly to matching target major_version!
 			for _, ex := range existingVersions {
 				if ex.MajorVersion == major {
 					ex.GitopsManaged = false
@@ -328,7 +283,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 				}
 			}
 		}
-		s.State.blueprints[bpID] = bp
+		s.State.blueprints[bp.Id] = bp
 		auditAction := "blueprint.applied"
 		if brokeLock {
 			auditAction = "blueprint.gitops_lock_broken"

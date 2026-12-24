@@ -1,3 +1,4 @@
+import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import {
   type AgentTraceFrame,
   newUuidV7,
@@ -76,21 +77,6 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     }
     return <React.Fragment key={idx}>{segment}</React.Fragment>
   })
-}
-
-const canonicalizeJsonForCompare = (value: unknown): string => {
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalizeJsonForCompare).join(",")}]`
-  }
-  if (typeof value === "object" && value !== null) {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
-    )
-    return `{${entries
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJsonForCompare(v)}`)
-      .join(",")}}`
-  }
-  return JSON.stringify(value)
 }
 
 interface PinnedModifyApproval {
