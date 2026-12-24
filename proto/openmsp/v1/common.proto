@@ -139,3 +139,12 @@ message AuditSeal {
   string entry_hash = 12;
   string trace_id = 13;
 }
+
+// The enum names are the Temporal queues shared by dispatchers and workers.
+// Allocate a new queue for an incompatible workflow history.
+enum TemporalTaskQueue {
+  TEMPORAL_TASK_QUEUE_UNSPECIFIED = 0;
+  TEMPORAL_TASK_QUEUE_TRIAGE_V2 = 1;
+  TEMPORAL_TASK_QUEUE_CATALOG_V2 = 2;
+  TEMPORAL_TASK_QUEUE_DISCOVERY_V2 = 3;
+}

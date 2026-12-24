@@ -48,11 +48,7 @@ import {
   createOpenMspTemporalActivities,
   isKubernetesConnectorEnabledFromEnv,
 } from "./temporal/activities.js"
-import {
-  TASK_QUEUE_CATALOG,
-  TASK_QUEUE_DISCOVERY,
-  TASK_QUEUE_TRIAGE,
-} from "./temporal/contracts.js"
+import { workerTaskQueues } from "./temporal/queues.js"
 import {
   createHttpTemporalDekKmsClient,
   createInternalControlPlaneFetch,
@@ -702,6 +698,7 @@ export interface RunningTemporalWorkersHandle {
 export const startTemporalWorkers = async (
   params: StartTemporalWorkersParams,
 ): Promise<RunningTemporalWorkersHandle> => {
+  const taskQueues = workerTaskQueues(params.taskQueues)
   const connection = await NativeConnection.connect({
     address: params.temporalAddr,
   })
@@ -811,11 +808,6 @@ export const startTemporalWorkers = async (
   const failureConverterPath = resolveTemporalFailureConverterPath()
   const activityInterceptor = createTenantContextActivityInterceptor()
   const namespace = params.namespace ?? "default"
-  const taskQueues =
-    params.taskQueues && params.taskQueues.length > 0
-      ? params.taskQueues
-      : [TASK_QUEUE_TRIAGE, TASK_QUEUE_CATALOG, TASK_QUEUE_DISCOVERY]
-
   const workers: Array<Worker> = []
   const runPromises: Array<Promise<void>> = []
   let shuttingDown = false
@@ -1019,16 +1011,7 @@ const loadInternalSpiffeMtlsConfigFromEnv = (): {
 
 const parseTaskQueuesEnv = (): ReadonlyArray<string> => {
   const raw = (process.env["OPENMSP_TASK_QUEUES"] ?? "").trim()
-  if (!raw) {
-    return [TASK_QUEUE_TRIAGE, TASK_QUEUE_CATALOG, TASK_QUEUE_DISCOVERY]
-  }
-  const parsed = raw
-    .split(",")
-    .map((q) => q.trim())
-    .filter((q) => q.length > 0)
-  return parsed.length > 0
-    ? parsed
-    : [TASK_QUEUE_TRIAGE, TASK_QUEUE_CATALOG, TASK_QUEUE_DISCOVERY]
+  return workerTaskQueues(raw.split(",").map((q) => q.trim()).filter(Boolean))
 }
 
 export const startWorkerDaemon = Effect.scoped(

@@ -353,7 +353,7 @@ func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis 
 			"dispatchKind": "service_order",
 			"tenantId":     wi.TenantId,
 			"workflowId":   wi.TemporalWorkflowId,
-			"taskQueue":    "openmsp.core.catalog",
+			"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_CATALOG_V2.String(),
 			"workflowName": "serviceOrderFulfillmentWorkflow",
 			"serviceOrderInput": map[string]any{
 				"tenantId":          wi.TenantId,

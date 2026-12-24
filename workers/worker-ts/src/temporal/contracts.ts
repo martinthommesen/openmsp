@@ -4,10 +4,6 @@
  * Node.js Activity workers — it MUST NOT import `node:*` or `effect` runtime I/O modules.
  */
 
-export const TASK_QUEUE_TRIAGE = "openmsp.core.triage"
-export const TASK_QUEUE_CATALOG = "openmsp.core.catalog"
-export const TASK_QUEUE_DISCOVERY = "openmsp.connectors.cloud"
-
 export const SIGNAL_APPROVAL_DECIDED = "openmsp.approval.decided"
 export const SIGNAL_EDGE_COMPLETED = "openmsp.edge.completed"
 export const SIGNAL_ALARM_CORRELATED = "openmsp.alarm.correlated"

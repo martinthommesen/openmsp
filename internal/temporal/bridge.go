@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/streaming"
@@ -20,12 +21,14 @@ import (
 	"google.golang.org/grpc"
 )
 
+var (
+	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V2.String()
+	TaskQueueCatalog   = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_CATALOG_V2.String()
+	TaskQueueDiscovery = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_DISCOVERY_V2.String()
+)
+
 const (
 	DefaultTemporalNamespace = "default"
-
-	TaskQueueTriage    = "openmsp.core.triage"
-	TaskQueueCatalog   = "openmsp.core.catalog"
-	TaskQueueDiscovery = "openmsp.connectors.cloud"
 
 	WorkflowIncidentTriage          = "incidentTriageWorkflow"
 	WorkflowServiceOrderFulfillment = "serviceOrderFulfillmentWorkflow"
@@ -590,10 +593,35 @@ func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatch
 	return b.dispatchWithDeduplication(ctx, env, time.Now().UTC())
 }
 
+// This is the worker generation boundary. A delayed start for another
+// generation must stay pending until an operator drains its matching deployment.
+func workflowRoute(env WALDispatchEnvelope) (queue, workflow string, err error) {
+	switch env.DispatchKind {
+	case "incident_triage":
+		queue, workflow = TaskQueueTriage, WorkflowIncidentTriage
+	case "service_order":
+		queue, workflow = TaskQueueCatalog, WorkflowServiceOrderFulfillment
+	case "connector_discovery":
+		queue, workflow = TaskQueueDiscovery, WorkflowConnectorDiscoverySync
+	case "oncall_escalation":
+		queue, workflow = TaskQueueTriage, WorkflowOnCallEscalation
+	default:
+		return "", "", nil
+	}
+	if (env.TaskQueue != "" && env.TaskQueue != queue) || (env.WorkflowName != "" && env.WorkflowName != workflow) {
+		return "", "", fmt.Errorf("workflow %q on task queue %q requires a matching worker deployment", env.WorkflowName, env.TaskQueue)
+	}
+	return queue, workflow, nil
+}
+
 func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, eventCreatedAt time.Time) (string, error) {
 	tid := strings.TrimSpace(env.TenantID)
 	if tid == "" {
 		return "", ErrMissingPayloadTenantID
+	}
+	tq, wfName, err := workflowRoute(env)
+	if err != nil {
+		return "", err
 	}
 	tc, err := b.tenantClient(ctx, tid)
 	if err != nil {
@@ -611,8 +639,6 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if wfID == "" {
 			wfID = IncidentWorkflowID(tid, env.IncidentInput.WorkItemID)
 		}
-		tq := firstNonEmpty(env.TaskQueue, TaskQueueTriage)
-		wfName := firstNonEmpty(env.WorkflowName, WorkflowIncidentTriage)
 		wr, err := tc.SignalWithStartWorkflow(
 			ctx,
 			wfID,
@@ -645,8 +671,6 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if wfID == "" {
 			wfID = ServiceOrderWorkflowID(tid, env.ServiceOrderInput.WorkItemID)
 		}
-		tq := firstNonEmpty(env.TaskQueue, TaskQueueCatalog)
-		wfName := firstNonEmpty(env.WorkflowName, WorkflowServiceOrderFulfillment)
 		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{
@@ -676,8 +700,6 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if wfID == "" {
 			wfID = ConnectorDiscoveryWorkflowID(tid, env.DiscoveryInput.ConnectorBindingID)
 		}
-		tq := firstNonEmpty(env.TaskQueue, TaskQueueDiscovery)
-		wfName := firstNonEmpty(env.WorkflowName, WorkflowConnectorDiscoverySync)
 		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{
@@ -724,8 +746,6 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if wfID == "" {
 			wfID = OnCallEscalationWorkflowID(tid, env.OnCallInput.PageID)
 		}
-		tq := firstNonEmpty(env.TaskQueue, TaskQueueTriage)
-		wfName := firstNonEmpty(env.WorkflowName, WorkflowOnCallEscalation)
 		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{

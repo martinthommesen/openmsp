@@ -121,10 +121,8 @@ workerTs:
   replicas:
     k3dDev: 1
     productionHa: 3
-  taskQueues:
-    - openmsp.core.triage
-    - openmsp.core.catalog
-    - openmsp.connectors.cloud
+  # Empty polls all queues compiled into this worker. A subset must use current queue names.
+  taskQueues: []
   connectors:
     gitops:
       kubernetes: true

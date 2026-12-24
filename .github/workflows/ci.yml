@@ -55,6 +55,7 @@ jobs:
           pnpm build
           pnpm typecheck
           pnpm test
+          node workers/worker-ts/scripts/replay-triage.mjs
 
       - name: Setup Helm
         uses: azure/setup-helm@v4

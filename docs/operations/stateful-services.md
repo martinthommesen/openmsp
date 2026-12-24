@@ -82,3 +82,14 @@ GROUP BY tenant_id ORDER BY oldest DESC;
 ```
 
 Check the first failed request for each affected tenant. Later requests for that tenant wait for it to protect grant and revoke ordering. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
+
+## Temporal worker cutover
+
+A workflow history belongs to the worker generation that started it. The current queues are the nonzero values of `TemporalTaskQueue` in `proto/openmsp/v1/common.proto`. Leave `workerTs.taskQueues` empty to poll all current queues. An explicit subset must contain only current queue names. The worker rejects incompatible values before connecting.
+
+1. Pause new commands and scheduled starts. Keep the existing control plane, relay, dispatcher and workers running until their outbox and JetStream dispatch backlog are empty. Review unacknowledged starts as well as signals.
+2. In Temporal, inspect running executions in the affected namespace, including triage, on-call, fulfillment and discovery. Finish outstanding approvals, edge tasks and compensation using the matching workers. Stop recurring runs after their current pass. If a run must be cancelled, record its ID and provider outcome and reconcile external work before issuing a replacement. Cancellation does not undo an accepted mutation.
+3. Confirm the previous queues have no open executions or outstanding tasks. Stop the old deployment, back up state, run migrations and deploy the matching dispatcher and worker images. Remove custom queue overrides unless deliberately polling a subset. Verify pollers on all current queues before resuming traffic.
+4. A delayed start for a different queue requires the matching deployment. Keep the event pending while reconciling it. Never change a queued event's target to replay it on a new worker.
+
+Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay exercises an in-flight automatic remediation. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.

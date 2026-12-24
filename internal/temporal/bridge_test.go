@@ -589,3 +589,20 @@ func TestBridgeJetStreamDispatcherBoundsBatchAndExtendsAckHeartbeat(t *testing.T
 		t.Fatalf("expected NakWithDelay(2s) for attempt 3, got naked=%v delay=%s", failMsg.naked, failMsg.nakDelay)
 	}
 }
+
+func TestIncompatibleTaskQueueNeverStartsWorkflow(t *testing.T) {
+	state := &mockTemporalState{}
+	b := newMockBridge(state, nil)
+	tid := id.NewV7()
+	env := WALDispatchEnvelope{DispatchKind: "incident_triage", TenantID: tid, TaskQueue: "openmsp.core.triage", WorkflowName: WorkflowIncidentTriage, IncidentInput: &IncidentTriageWorkflowInput{TenantID: tid, WorkItemID: id.NewV7()}}
+	if err := b.DispatchNow(t.Context(), env); err == nil {
+		t.Fatal("started a workflow on an incompatible task queue")
+	}
+	env.TaskQueue = TaskQueueTriage
+	if err := b.DispatchNow(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.startedWorkflows) != 1 {
+		t.Fatalf("workflow starts: %v", state.startedWorkflows)
+	}
+}

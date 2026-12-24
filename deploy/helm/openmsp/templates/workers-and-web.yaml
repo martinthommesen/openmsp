@@ -43,8 +43,10 @@ spec:
               value: {{ coalesce .Values.temporal.externalAddress "openmsp-temporal:7233" | quote }}
             - name: OPENMSP_TEMPORAL_NAMESPACE
               value: {{ .Values.temporal.namespace | quote }}
+            {{- with .Values.workerTs.taskQueues }}
             - name: OPENMSP_TASK_QUEUES
-              value: {{ join "," .Values.workerTs.taskQueues | quote }}
+              value: {{ join "," . | quote }}
+            {{- end }}
             - name: OPENMSP_CONTROL_PLANE_URL
               value: {{ $internalCpUrl | quote }}
             - name: OPENMSP_CONTROL_PLANE_INTERNAL_URL
