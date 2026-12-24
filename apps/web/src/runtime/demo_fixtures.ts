@@ -1,3 +1,4 @@
+import { demoTopology } from "./demo_topology"
 import { createDemoCommand } from "./demo_commands"
 import { demoAttachments } from "./demo_attachments"
 import { demoPage, demoWorkItemPage } from "./demo_pages"
@@ -19,7 +20,6 @@ import {
   AlarmSchema,
   ApprovalRequestSummarySchema,
   ApprovalDecisionRecordSchema,
-  AssertionKind,
   AuditService,
   AutonomyTier,
   type BusinessCalendar,
@@ -28,10 +28,8 @@ import {
   type ConnectorBinding,
   ConnectorService,
   DEMO_IDS,
-  type EntityAlias,
   type EscalationPolicy,
   EventHubService,
-  FreshnessPolicy,
   type HubSubscription,
   type IncidentPage,
   IntelligenceService,
@@ -55,7 +53,6 @@ import {
   type ScimToken,
   ScopeCollectionCursorSchema,
   SeverityLevel,
-  SidEntityLayer,
   type SlaPolicy,
   SlaTimerSnapshotSchema,
   SyncService,
@@ -520,22 +517,6 @@ export const createDemoFallbackClients = (
       sourceWorkItemId: DEMO_IDS.workItemOsloOrder2018,
       relatedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
       version: 1n,
-    },
-  ]
-  const localAliases: Array<EntityAlias> = [
-    {
-      $typeName: "openmsp.v1.EntityAlias",
-      aliasUri: "prom://eu-north-1/prod-payments/deploy/checkout-api",
-      canonicalSidUri:
-        "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-      sourceConnector: "prometheus-alertmanager",
-    },
-    {
-      $typeName: "openmsp.v1.EntityAlias",
-      aliasUri: "argocd://fjordbank/payments-checkout",
-      canonicalSidUri:
-        "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-      sourceConnector: "argocd-gitops",
     },
   ]
   const demoCommand = createDemoCommand(hooks.getCurrentPersona)
@@ -1169,224 +1150,12 @@ export const createDemoFallbackClients = (
       },
     })
 
-    service(TopologyService, {
-      listPortalServices: (req) => ({
-        services:
-          req.tenantId === DEMO_IDS.tenantFjordBank
-            ? [
-                {
-                  sidUri: "sid:cfs:fjordbank:instant-payments",
-                  displayName: "Vipps & SEPA Instant Checkout",
-                },
-              ]
-            : [],
-      }),
-      getBlastRadius: () => ({
-        authorizedImpactedServices: [
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            cfsUri: "sid:cfs:fjordbank:instant-payments",
-            cfsName: "Vipps & SEPA Instant Checkout",
-            environment: "production",
-            businessCriticality: "mission_critical",
-            slaTier: "platinum",
-            vipSubscriber: true,
-            requireClientProdCosign: true,
-            minHopDistance: 2,
-          },
-        ],
-        redactedSummary: {
-          redactedTenantCount: 0,
-          redactedTotalCfsCount: 0,
-        },
-        subgraphNodes: [
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:party:fjordbank-retail",
-            sidLayer: SidEntityLayer.PARTY,
-            subtype: "OrganizationDivision",
-            displayName: "FjordBank Retail Banking (VIP)",
-          },
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:cfs:fjordbank:instant-payments",
-            sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-            subtype: "PaymentProcessingCFS",
-            displayName: "Vipps & SEPA Instant Checkout",
-            requireClientProdCosign: true,
-          },
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:rfs:fjordbank:payment-gateway",
-            sidLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-            subtype: "MicroserviceMeshRFS",
-            displayName: "Payment Gateway RFS",
-          },
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri:
-              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-            sidLayer: SidEntityLayer.RESOURCE,
-            subtype: "KubernetesDeployment",
-            displayName: "deploy/checkout-api",
-          },
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:resource:rds:payments-pg-primary",
-            sidLayer: SidEntityLayer.RESOURCE,
-            subtype: "CloudNativePGCluster",
-            displayName: "cnpg/payments-pg-primary",
-          },
-          {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:change:argocd:sync-a81f2c9",
-            sidLayer: SidEntityLayer.CHANGE_EVENT,
-            subtype: "ArgoCdSync",
-            displayName: "ArgoCD Sync #a81f2c9 (-7m)",
-          },
-        ],
-        subgraphEdges: [
-          {
-            subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri: "sid:party:fjordbank-retail",
-            predicate: "SUBSCRIBES_TO",
-            objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri: "sid:cfs:fjordbank:instant-payments",
-          },
-          {
-            subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri: "sid:cfs:fjordbank:instant-payments",
-            predicate: "REALIZED_BY",
-            objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri: "sid:rfs:fjordbank:payment-gateway",
-          },
-          {
-            subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri: "sid:rfs:fjordbank:payment-gateway",
-            predicate: "DEPENDS_ON",
-            objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri:
-              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-          },
-          {
-            subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri:
-              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-            predicate: "DEPENDS_ON",
-            objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri: "sid:resource:rds:payments-pg-primary",
-          },
-          {
-            subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri: "sid:change:argocd:sync-a81f2c9",
-            predicate: "MODIFIED",
-            objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri:
-              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-          },
-        ],
-      }),
-      correlateRecentChanges: () => ({
-        changes: [
-          {
-            changeTenantId: DEMO_IDS.tenantFjordBank,
-            changeUri: "sid:change:argocd:sync-a81f2c9",
-            changeKind: "ArgoCdSync",
-            commitOrRunId: "a81f2c9",
-            repoUrl: "https://github.com/fjordbank/payments-gitops",
-            rollbackTarget: "7f3d901",
-            modifiedNodeUris: [
-              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-            ],
-            dependencyHopsFromOrigin: 0,
-            authorIdentityUri: "sid:identity:github:dev-release-bot",
-          },
-        ],
-      }),
-      listNodes: (req) => ({
-        nodes:
-          req.tenantId === DEMO_IDS.tenantOsloLogistics
-            ? [
-                {
-                  tenantId: DEMO_IDS.tenantOsloLogistics,
-                  sidUri: "sid:cfs:oslologistics:fleet-routing",
-                  sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-                  subtype: "LogisticsTelemetryCFS",
-                  displayName: "Nordic Fleet Dispatch API",
-                  freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                },
-              ]
-            : req.tenantId === DEMO_IDS.tenantBergenEnergy
-              ? [
-                  {
-                    tenantId: DEMO_IDS.tenantBergenEnergy,
-                    sidUri: "sid:cfs:bergenenergy:scada-telemetry",
-                    sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-                    subtype: "TelemetryIngestionCFS",
-                    displayName: "Hydro Substation Telemetry Stream",
-                    freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-                  },
-                ]
-              : [
-                  {
-                    tenantId: DEMO_IDS.tenantFjordBank,
-                    sidUri: "sid:cfs:fjordbank:instant-payments",
-                    sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-                    subtype: "PaymentProcessingCFS",
-                    displayName: "Vipps & SEPA Instant Checkout",
-                    requireClientProdCosign: true,
-                    freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                  },
-                  ...(req.sidLayer === SidEntityLayer.UNSPECIFIED ||
-                  req.sidLayer === SidEntityLayer.RESOURCE
-                    ? [
-                        {
-                          tenantId: DEMO_IDS.tenantFjordBank,
-                          sidUri:
-                            "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-                          sidLayer: SidEntityLayer.RESOURCE,
-                          subtype: "KubernetesDeployment",
-                          displayName: "deploy/checkout-api",
-                          freshnessPolicy:
-                            FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-                        },
-                        {
-                          tenantId: DEMO_IDS.tenantFjordBank,
-                          sidUri: "sid:resource:rds:payments-pg-primary",
-                          sidLayer: SidEntityLayer.RESOURCE,
-                          subtype: "CloudNativePGCluster",
-                          displayName: "cnpg/payments-pg-primary",
-                          freshnessPolicy:
-                            FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-                        },
-                      ]
-                    : []),
-                ],
-      }),
-      listEntityAliases: () => ({
-        aliases: localAliases,
-      }),
-      upsertEntityAliases: (req) => {
-        for (const a of req.aliases) {
-          const idx = localAliases.findIndex((x) => x.aliasUri === a.aliasUri)
-          const next: EntityAlias = {
-            $typeName: "openmsp.v1.EntityAlias",
-            aliasUri: a.aliasUri,
-            canonicalSidUri: a.canonicalSidUri,
-            sourceConnector: a.sourceConnector || "operator-studio",
-          }
-          if (idx >= 0) localAliases[idx] = next
-          else localAliases.push(next)
-        }
-        return { upsertedCount: req.aliases.length }
-      },
-      ingestAssertions: (req) => ({
-        acceptedCount: req.assertions.filter(
-          (a) => a.assertionKind !== AssertionKind.UNSPECIFIED,
-        ).length,
-        latestJetstreamSeq: 42n,
-      }),
-    })
+    service(TopologyService, demoTopology(
+      [...SEEDED_WORK_ITEMS, SEEDED_ND_SOVEREIGN_WORK_ITEM],
+      (tenantId) => activeOrganizations().some(tenant => tenant.id === tenantId)
+        ? hooks.getCurrentPersona().role : undefined,
+      demoCommand,
+    ))
 
     service(OperationsService, {
       getWorkItem: (req) => ({

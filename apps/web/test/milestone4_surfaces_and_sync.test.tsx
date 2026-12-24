@@ -1693,7 +1693,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             }),
           ]}
           impactedServices={[]}
-          correlatedChanges={[]}
+          primaryTenantId={DEMO_IDS.tenantFjordBank}
           primaryResourceUri="sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"
         />,
       )

@@ -1971,6 +1971,15 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(blastCalls).toContain("sid:resource:k8s:deploy/from-route-nav")
     })
 
+    await act(async () => {
+      await router.navigate({ to: "/topology", search: { uri: undefined } })
+    })
+    await waitFor(() => {
+      expect(uriInput.value).toBe("")
+      expect(host.textContent).not.toContain("Results for")
+      expect(host.textContent).not.toContain("No known impact")
+    })
+
     await mounted.unmount()
   })
 

@@ -22,7 +22,7 @@ import { AgentActivity } from "../components/AgentActivity"
 import { TriageQueue, severityTone } from "../components/TriageQueue"
 import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
-import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
+import { TopologyImpact } from "../components/TopologyImpact"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
@@ -394,60 +394,6 @@ export function OperatorConsole(props?: {
       ),
   })
 
-  const blastQuery = useQuery({
-    queryKey: [
-      "blast-radius",
-      persona.actorId,
-      persona.role,
-      activeWorkItem?.tenantId,
-      activeWorkItem?.primaryResourceUri,
-    ],
-    enabled:
-      Boolean(activeWorkItem?.primaryResourceUri) &&
-      persona.role !== "client_requester",
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "TopologyService.GetBlastRadius",
-        (c, rpcSignal) =>
-          c.topology.getBlastRadius(
-            {
-              targetTenantId: activeWorkItem!.tenantId,
-              targetSidUris: [activeWorkItem!.primaryResourceUri],
-            },
-            { signal: rpcSignal },
-          ),
-        { signal },
-      ),
-  })
-
-  const changesQuery = useQuery({
-    queryKey: [
-      "recent-changes",
-      persona.actorId,
-      persona.role,
-      activeWorkItem?.tenantId,
-      activeWorkItem?.primaryResourceUri,
-    ],
-    enabled:
-      Boolean(activeWorkItem?.primaryResourceUri) &&
-      persona.role !== "client_requester",
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "TopologyService.CorrelateRecentChanges",
-        (c, rpcSignal) =>
-          c.topology.correlateRecentChanges(
-            {
-              tenantId: activeWorkItem!.tenantId,
-              originSidUri: activeWorkItem!.primaryResourceUri,
-              lookbackSeconds: 7200,
-              maxHops: 4,
-            },
-            { signal: rpcSignal },
-          ),
-        { signal },
-      ),
-  })
-
   const ticketApprovals = useMemo(
     () =>
       (liveApprovals ?? [])
@@ -675,8 +621,6 @@ export function OperatorConsole(props?: {
     }
   }
 
-  const impactedCount = (blastQuery.data?.authorizedImpactedServices ?? [])
-    .length
   const terminal =
     !!activeWorkItem && isTerminalWorkItemState(activeWorkItem.lifecycleState)
   const needsCompletion = activeWorkItem?.kind === WorkItemKind.CHANGE
@@ -1012,75 +956,10 @@ export function OperatorConsole(props?: {
               />
             </section>
 
-            {/* Pane 2: Interactive SID Blast-Radius & Change Correlation Graph */}
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>Topology Blast Radius</h2>
-                {!activeWorkItem.primaryResourceUri ? (
-                  <StatusBadge tone="neutral">No Linked Resource</StatusBadge>
-                ) : blastQuery.isPending ? (
-                  <StatusBadge tone="neutral">Loading Impact</StatusBadge>
-                ) : blastQuery.isError ? (
-                  <StatusBadge tone="critical">Impact Query Failed</StatusBadge>
-                ) : (
-                  <StatusBadge
-                    tone={impactedCount > 0 ? "critical" : "neutral"}
-                  >
-                    {impactedCount} Services Impacted
-                  </StatusBadge>
-                )}
-              </div>
-
-              {blastQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    blastQuery.error instanceof Error
-                      ? blastQuery.error.message
-                      : "Blast radius query failed."
-                  }
-                />
-              ) : null}
-
-              {changesQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    changesQuery.error instanceof Error
-                      ? changesQuery.error.message
-                      : "Change correlation query failed."
-                  }
-                />
-              ) : null}
-
-              {!activeWorkItem.primaryResourceUri ? (
-                <p {...stylex.props(ui.meta)}>
-                  Link a resource to this work item to see affected services and
-                  recent changes.
-                </p>
-              ) : blastQuery.isLoading ? (
-                <p role="status" {...stylex.props(ui.meta)}>
-                  Loading affected services…
-                </p>
-              ) : !blastQuery.isError ? (
-                <BlastRadiusGraph
-                  nodes={blastQuery.data?.subgraphNodes ?? []}
-                  edges={blastQuery.data?.subgraphEdges ?? []}
-                  impactedServices={
-                    blastQuery.data?.authorizedImpactedServices ?? []
-                  }
-                  redactedSummary={blastQuery.data?.redactedSummary}
-                  correlatedChanges={changesQuery.data?.changes ?? []}
-                  primaryResourceUri={activeWorkItem.primaryResourceUri}
-                />
-              ) : (
-                <div {...stylex.props(ui.actions)}>
-                  <Button compact onClick={() => void blastQuery.refetch()}>
-                    Retry Impact Query
-                  </Button>
-                </div>
-              )}
-            </section>
+            <TopologyImpact
+              tenantId={activeWorkItem.tenantId}
+              uri={activeWorkItem.primaryResourceUri}
+            />
 
             <section
               ref={quorumSectionRef}
