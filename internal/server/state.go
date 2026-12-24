@@ -286,22 +286,6 @@ type blastChargeRecord struct {
 	Units     int
 }
 
-type queuedEdgeTask struct {
-	TenantID         string
-	EdgeZone         string
-	AgentExecutionID string
-	RawTokenID       string
-	MutationClass    string
-	IdempotencyKey   string
-	LeaseEpoch       uint64
-	Envelope         *v1.EdgeTaskEnvelope
-	LeasedUntil      time.Time
-	Cancelled        bool
-	Completed        bool
-	Failed           bool
-	LastBeat         time.Time
-}
-
 type workItemLinkRecord struct {
 	TenantID string
 	Link     *v1.WorkItemLink

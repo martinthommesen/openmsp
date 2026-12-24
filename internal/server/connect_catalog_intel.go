@@ -1523,8 +1523,8 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 		ex.Status = "CANCELLED"
 		ex.CompletedAt = timestamppb.Now()
 		for _, et := range s.State.edgeTasks {
-			if et.TenantID == tenantID && et.AgentExecutionID == ex.Id && !et.Completed {
-				et.Cancelled = true
+			if et.TenantID == tenantID && et.AgentExecutionID == ex.Id {
+				et.cancel(ex.CompletedAt.AsTime())
 			}
 		}
 		s.State.expireExecutionApprovalsLocked(ex)

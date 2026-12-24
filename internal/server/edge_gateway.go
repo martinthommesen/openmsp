@@ -18,14 +18,11 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
-	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
-	DefaultEdgeTaskLeaseDuration = 60 * time.Second
-	DefaultEdgeTaskMaxTTL        = 10 * time.Minute
 	MaxEdgeAssertionStreamChunks = 200
 	MaxEdgeAssertionsPerStream   = 50_000
 )
@@ -146,19 +143,7 @@ func ExtractConnectorBindingEndpointAndAuthMode(configJSON string) (endpointURL 
 	return endpointURL, authMode
 }
 
-func (g *EdgeGatewayServer) EnqueueEdgeTask(tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
-	return g.EnqueueEdgeTaskContext(context.Background(), tenantID, edgeZone, agentExecID, rawTokenID, env)
-}
-
-func (g *EdgeGatewayServer) EnqueueEdgeTaskContext(ctx context.Context, tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) error {
-	_, err := g.EnqueueEdgeTaskIdempotentContext(ctx, tenantID, edgeZone, agentExecID, rawTokenID, env)
-	return err
-}
-
-// EnqueueEdgeTaskIdempotentContext validates the target `ConnectorBinding` (`Enabled`, `EDGE_MTLS`,
-// matching `EdgeZone`, and pinned `SecretRefUri`), verifies & idempotently consumes the capability
-// token bound to `(tenant_id, jti, agent_execution_id)`, and deduplicates on `(tenant_id, idempotency_key)`.
-func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context, tenantID, edgeZone, agentExecID, rawTokenID string, env *v1.EdgeTaskEnvelope) (string, error) {
+func (g *EdgeGatewayServer) EnqueueEdgeTask(ctx context.Context, tenantID, edgeZone, agentExecID string, env *v1.EdgeTaskEnvelope) (string, error) {
 	if env == nil {
 		return "", errors.New("edge task envelope is required")
 	}
@@ -184,7 +169,7 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 	if cb.ExecutionPlane != "EDGE_MTLS" {
 		return "", fmt.Errorf("connector binding %q is on plane %q (expected EDGE_MTLS)", cb.Id, cb.ExecutionPlane)
 	}
-	if cb.EdgeZone != "" && cb.EdgeZone != edgeZone {
+	if cb.EdgeZone == "" || cb.EdgeZone != edgeZone {
 		return "", fmt.Errorf("connector binding edge_zone %q does not match requested edge_zone %q", cb.EdgeZone, edgeZone)
 	}
 
@@ -193,8 +178,15 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 		return "", err
 	}
 	now := time.Now().UTC()
-	mutClass := ClassifyRegisteredMCPTool(env.McpToolName)
-	if mutClass != "read_only" {
+	cloned.IdempotencyKey = strings.TrimSpace(cloned.IdempotencyKey)
+	if cloned.ExpireExecutionAt == nil {
+		cloned.ExpireExecutionAt = timestamppb.New(now.Add(execution.EdgeTaskTTL))
+	}
+	task := execution.EdgeTask{TenantID: tenantID, EdgeZone: edgeZone, AgentExecutionID: agentExecID, RawTokenID: id.NewV7(), MutationClass: ClassifyRegisteredMCPTool(env.McpToolName), Envelope: cloned}
+	if err := task.Validate(now); err != nil {
+		return "", err
+	}
+	if task.MutationClass != "read_only" {
 		if env.ActionCapabilityToken == "" {
 			return "", errors.New("mutating edge task requires a single-use action_capability_token")
 		}
@@ -202,341 +194,87 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 		if err != nil {
 			return "", fmt.Errorf("canonicalize edge tool_input_json: %w", err)
 		}
-		if _, err := g.State.ConsumeCapabilityIdempotentContext(ctx, tenantID, agentExecID, cb.Id, env.ActionCapabilityToken, env.McpToolName, jcsSHA, now); err != nil {
+		claims, err := g.State.ConsumeCapabilityIdempotentContext(ctx, tenantID, agentExecID, cb.Id, env.ActionCapabilityToken, env.McpToolName, jcsSHA, now)
+		if err != nil {
 			return "", fmt.Errorf("verify edge capability token: %w", err)
 		}
-	}
-
-	sealed, err := g.State.EdgeSealer.SealWithEpochAt(tenantID, edgeZone, []byte(rawTokenID), 0, now)
-	if err != nil {
-		return "", err
-	}
-	cloned.AeadSealedTaskToken = sealed
-	if cloned.ExpireExecutionAt == nil {
-		cloned.ExpireExecutionAt = timestamppb.New(now.Add(DefaultEdgeTaskMaxTTL))
-	}
-	idemKey := strings.TrimSpace(cloned.IdempotencyKey)
-
-	if g.State.PGStore != nil {
-		return g.State.PGStore.EnqueueEdgeTaskIdempotent(ctx, g.edgeSystemSession(tenantID), tenantID, edgeZone, agentExecID, rawTokenID, mutClass, idemKey, cloned)
-	}
-
-	g.State.mu.Lock()
-	defer g.State.mu.Unlock()
-	return g.State.enqueueEdgeTaskLocked(tenantID, edgeZone, agentExecID, rawTokenID, mutClass, cloned, now), nil
-}
-
-func (s *State) enqueueEdgeTaskLocked(tenantID, edgeZone, agentExecID, rawTokenID, mutClass string, env *v1.EdgeTaskEnvelope, now time.Time) string {
-	idemKey := strings.TrimSpace(env.IdempotencyKey)
-	cutoff := now.Add(-30 * time.Minute)
-	for k, existing := range s.edgeTasks {
-		if (existing.Completed || existing.Cancelled || existing.Failed) && existing.LastBeat.Before(cutoff) {
-			if existing.IdempotencyKey != "" {
-				delete(s.edgeTaskByIdem, existing.TenantID+"|"+existing.IdempotencyKey)
-			}
-			delete(s.edgeTasks, k)
+		if claims.ConnectorBindingVersion != cb.Version {
+			return "", execution.ErrStaleOperation
+		}
+		task.RawTokenID = grantedEdgeTaskID(tenantID, claims.JTI)
+		if expires := time.Unix(claims.ExpiresAtUnix, 0); expires.Before(cloned.ExpireExecutionAt.AsTime()) {
+			cloned.ExpireExecutionAt = timestamppb.New(expires)
 		}
 	}
-	if idemKey != "" {
-		if existingID, ok := s.edgeTaskByIdem[tenantID+"|"+idemKey]; ok {
-			if _, stillExists := s.edgeTasks[existingID]; stillExists {
-				return existingID
-			}
-		}
-	}
-	s.edgeTasks[rawTokenID] = &queuedEdgeTask{
-		TenantID:         tenantID,
-		EdgeZone:         edgeZone,
-		AgentExecutionID: agentExecID,
-		RawTokenID:       rawTokenID,
-		MutationClass:    mutClass,
-		IdempotencyKey:   idemKey,
-		LeaseEpoch:       0,
-		Envelope:         env,
-		LastBeat:         now,
-	}
-	if idemKey != "" {
-		s.edgeTaskByIdem[tenantID+"|"+idemKey] = rawTokenID
-	}
-	return rawTokenID
+	return g.State.enqueueEdgeTask(ctx, task, g.edgeSystemSession(tenantID))
 }
 
 func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request[v1.PollEdgeTaskRequest]) (*connect.Response[v1.PollEdgeTaskResponse], error) {
-	tenantID, spiffeZone, err := g.resolveActiveSpiffeTenant(ctx)
+	tenant, zone, err := g.resolveActiveSpiffeTenant(ctx)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-
-	if g.State.PGStore != nil {
-		env, hasTask, pErr := g.State.PGStore.PollNextEdgeTaskWithEpochSealer(
-			ctx,
-			g.edgeSystemSession(tenantID),
-			tenantID,
-			spiffeZone,
-			now,
-			DefaultEdgeTaskLeaseDuration,
-			func(rawTokenID string, leaseEpoch uint64) ([]byte, error) {
-				return g.State.EdgeSealer.SealWithEpochAt(tenantID, spiffeZone, []byte(rawTokenID), leaseEpoch, now)
-			},
-		)
-		if pErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, pErr)
-		}
-		if !hasTask {
-			return connect.NewResponse(&v1.PollEdgeTaskResponse{HasTask: false}), nil
-		}
-		return connect.NewResponse(&v1.PollEdgeTaskResponse{
-			HasTask: true,
-			Task:    env,
-		}), nil
+	task, err := g.State.pollEdgeTask(ctx, tenant, zone, g.edgeSystemSession(tenant), func(rawID string, epoch uint64) ([]byte, error) {
+		return g.State.EdgeSealer.SealWithEpochAt(tenant, zone, []byte(rawID), epoch, time.Now().UTC())
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	return connect.NewResponse(&v1.PollEdgeTaskResponse{HasTask: task != nil, Task: task}), nil
+}
 
-	g.State.mu.Lock()
-	var lapsedDispatches []dispatch.Envelope
-	var leasedCopy *v1.EdgeTaskEnvelope
+func (g *EdgeGatewayServer) openAttempt(ctx context.Context, token []byte) (crypto.SealedEdgeTaskPayload, error) {
+	tenant, zone, err := g.resolveActiveSpiffeTenant(ctx)
+	if err != nil {
+		return crypto.SealedEdgeTaskPayload{}, err
+	}
+	opened, err := g.State.EdgeSealer.OpenAt(tenant, zone, token, time.Now().UTC(), crypto.DefaultEdgeTokenMaxAge)
+	if err != nil {
+		return crypto.SealedEdgeTaskPayload{}, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("edge task token rejected: %w", err))
+	}
+	return opened, nil
+}
 
-	for _, task := range g.State.edgeTasks {
-		if task.Completed || task.Cancelled || task.Failed {
-			continue
-		}
-		if task.TenantID != tenantID || task.EdgeZone != spiffeZone {
-			continue
-		}
-		if task.Envelope.ExpireExecutionAt != nil && now.After(task.Envelope.ExpireExecutionAt.AsTime()) {
-			task.Cancelled = true
-			continue
-		}
-		if !task.LeasedUntil.IsZero() && now.Before(task.LeasedUntil) {
-			continue
-		}
-		// At-most-once mutating lease safety (`M3H-Q9`):
-		if !task.LeasedUntil.IsZero() && now.After(task.LeasedUntil) && task.MutationClass != "read_only" {
-			task.Failed = true
-			task.LastBeat = now
-			if task.AgentExecutionID != "" {
-				if ex, ok := g.State.agentExecs[task.AgentExecutionID]; ok && ex.TenantId == tenantID {
-					g.State.appendAgentFramesLocked(ex, execution.EdgeReport(spiffeZone, task.Envelope.McpToolName, "LEASE_EXPIRED_UNKNOWN_OUTCOME", false, ex.WorkItemId != ""))
-					if wfID := strings.TrimSpace(ex.TemporalWorkflowId); wfID != "" {
-						lapsedDispatches = append(lapsedDispatches, dispatch.Envelope{
-							DispatchKind: "signal_edge",
-							TenantID:     tenantID,
-							WorkflowID:   wfID,
-							RunID:        ex.TemporalRunId,
-							SignalName:   dispatch.SignalEdgeTaskCompleted,
-							EdgeSignal: &dispatch.EdgeCompletionSignalPayload{
-								TenantID:         tenantID,
-								AgentExecutionID: task.AgentExecutionID,
-								EdgeZone:         spiffeZone,
-								RawTaskTokenID:   task.RawTokenID,
-								MCPToolName:      task.Envelope.McpToolName,
-								Succeeded:        false,
-								Status:           "LEASE_EXPIRED_UNKNOWN_OUTCOME",
-								ErrorMessage:     "mutating edge task heartbeat lease expired; halted without re-leasing to prevent duplicate execution",
-							},
-						})
-					}
-				}
-			}
-			continue
-		}
-		if leasedCopy == nil {
-			task.LeaseEpoch++
-			sealed, sErr := g.State.EdgeSealer.SealWithEpochAt(tenantID, spiffeZone, []byte(task.RawTokenID), task.LeaseEpoch, now)
-			if sErr != nil {
-				g.State.mu.Unlock()
-				return nil, connect.NewError(connect.CodeInternal, sErr)
-			}
-			task.Envelope.AeadSealedTaskToken = sealed
-			task.LastBeat = now
-			task.LeasedUntil = now.Add(DefaultEdgeTaskLeaseDuration)
-			leasedCopy = proto.Clone(task.Envelope).(*v1.EdgeTaskEnvelope)
-		}
+func edgeTaskError(err error) error {
+	code := connect.CodeInternal
+	switch {
+	case errors.Is(err, execution.ErrEdgeNotFound):
+		code = connect.CodeNotFound
+	case errors.Is(err, execution.ErrEdgeCompleted):
+		code = connect.CodeAlreadyExists
+	case errors.Is(err, execution.ErrEdgeInactive):
+		code = connect.CodeFailedPrecondition
 	}
-	g.State.mu.Unlock()
-
-	if g.State.Temporal != nil {
-		for _, env := range lapsedDispatches {
-			_ = g.State.Temporal.DispatchNow(ctx, env)
-		}
-	}
-	if leasedCopy != nil {
-		return connect.NewResponse(&v1.PollEdgeTaskResponse{
-			HasTask: true,
-			Task:    leasedCopy,
-		}), nil
-	}
-	return connect.NewResponse(&v1.PollEdgeTaskResponse{HasTask: false}), nil
+	return connect.NewError(code, err)
 }
 
 func (g *EdgeGatewayServer) HeartbeatEdgeTask(ctx context.Context, req *connect.Request[v1.HeartbeatEdgeTaskRequest]) (*connect.Response[v1.HeartbeatEdgeTaskResponse], error) {
-	tenantID, spiffeZone, err := g.resolveActiveSpiffeTenant(ctx)
+	a, err := g.openAttempt(ctx, req.Msg.AeadSealedTaskToken)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	opened, err := g.State.EdgeSealer.OpenAt(tenantID, spiffeZone, req.Msg.AeadSealedTaskToken, now, crypto.DefaultEdgeTokenMaxAge)
+	until, err := g.State.renewEdgeLease(ctx, g.edgeSystemSession(a.TenantID), a.TenantID, a.EdgeZone, string(a.RawTemporalToken), a.LeaseEpoch)
 	if err != nil {
-		return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("edge task token rejected: %w", err))
+		return nil, edgeTaskError(err)
 	}
-
-	if g.State.PGStore != nil {
-		found, cancelled, hErr := g.State.PGStore.HeartbeatEdgeTaskWithEpoch(ctx, g.edgeSystemSession(tenantID), tenantID, string(opened.RawTemporalToken), opened.LeaseEpoch, now, DefaultEdgeTaskLeaseDuration)
-		if hErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, hErr)
-		}
-		if !found {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("edge task not found"))
-		}
-		return connect.NewResponse(&v1.HeartbeatEdgeTaskResponse{
-			CancelRequested: cancelled,
-		}), nil
+	res := &v1.HeartbeatEdgeTaskResponse{CancelRequested: until.IsZero()}
+	if !until.IsZero() {
+		res.LeasedUntil = timestamppb.New(until)
 	}
-
-	g.State.mu.Lock()
-	defer g.State.mu.Unlock()
-	task, ok := g.State.edgeTasks[string(opened.RawTemporalToken)]
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("edge task not found"))
-	}
-	staleEpoch := opened.LeaseEpoch > 0 && task.LeaseEpoch != opened.LeaseEpoch
-	if !task.Completed && !task.Cancelled && !task.Failed && !staleEpoch {
-		task.LastBeat = now
-		task.LeasedUntil = now.Add(DefaultEdgeTaskLeaseDuration)
-	}
-	return connect.NewResponse(&v1.HeartbeatEdgeTaskResponse{
-		CancelRequested: task.Cancelled || task.Failed || staleEpoch,
-	}), nil
-}
-
-func normalizeEdgeResultStatusLabel(st v1.EdgeTaskResultStatus) (bool, string) {
-	switch st {
-	case v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED:
-		return true, "SUCCEEDED"
-	case v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_PRECONDITION_FAILED_STALE:
-		return false, "PRECONDITION_FAILED_STALE"
-	case v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_CANCELLED:
-		return false, "CANCELLED"
-	case v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_RETRYABLE_ERROR:
-		return false, "RETRYABLE_ERROR"
-	case v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_NON_RETRYABLE_ERROR:
-		return false, "NON_RETRYABLE_ERROR"
-	default:
-		return false, "FAILED"
-	}
+	return connect.NewResponse(res), nil
 }
 
 func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.Request[v1.CompleteEdgeTaskRequest]) (*connect.Response[v1.CompleteEdgeTaskResponse], error) {
-	tenantID, spiffeZone, err := g.resolveActiveSpiffeTenant(ctx)
+	a, err := g.openAttempt(ctx, req.Msg.AeadSealedTaskToken)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	opened, err := g.State.EdgeSealer.OpenAt(tenantID, spiffeZone, req.Msg.AeadSealedTaskToken, now, crypto.DefaultEdgeTokenMaxAge)
+	result, err := execution.ParseEdgeResult(req.Msg)
 	if err != nil {
-		return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("edge task token rejected: %w", err))
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	rawTok := string(opened.RawTemporalToken)
-	succeeded, statusLabel := normalizeEdgeResultStatusLabel(req.Msg.Status)
-
-	if g.State.PGStore != nil {
-		edgeCaller := CallerPrincipal{
-			SubjectID:     id.CanonicalOrV5("actor", "edge-"+spiffeZone),
-			Role:          "agent_worker",
-			BoundTenantID: tenantID,
-		}
-		auditIn := g.State.BuildAuditInput(tenantID, edgeCaller, "edge_task.completed", "openmsp://edge_task/"+rawTok, map[string]any{
-			"edge_zone":   spiffeZone,
-			"status":      statusLabel,
-			"lease_epoch": opened.LeaseEpoch,
-		})
-		cErr := g.State.PGStore.CompleteEdgeTaskWithEpoch(
-			ctx,
-			g.edgeSystemSession(tenantID),
-			tenantID,
-			spiffeZone,
-			rawTok,
-			opened.LeaseEpoch,
-			succeeded,
-			statusLabel,
-			string(req.Msg.OutputSummary),
-			req.Msg.ErrorMessage,
-			now,
-			&auditIn,
-		)
-		if cErr != nil {
-			var stateErr *postgres.EdgeTaskStateError
-			if errors.As(cErr, &stateErr) {
-				switch {
-				case stateErr.NotFound:
-					return nil, connect.NewError(connect.CodeNotFound, stateErr)
-				case stateErr.AlreadyCompleted:
-					return nil, connect.NewError(connect.CodeAlreadyExists, stateErr)
-				default:
-					return nil, connect.NewError(connect.CodeFailedPrecondition, stateErr)
-				}
-			}
-			return nil, connect.NewError(connect.CodeInternal, cErr)
-		}
-		return connect.NewResponse(&v1.CompleteEdgeTaskResponse{}), nil
-	}
-
-	g.State.mu.Lock()
-	task, ok := g.State.edgeTasks[rawTok]
-	if !ok {
-		g.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("edge task not found"))
-	}
-	if task.Completed {
-		g.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("edge task already completed"))
-	}
-	if opened.LeaseEpoch > 0 && task.LeaseEpoch != opened.LeaseEpoch {
-		g.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("edge task lease_epoch fenced (stale worker attempt)"))
-	}
-	if task.Cancelled || task.Failed || (task.Envelope.ExpireExecutionAt != nil && now.After(task.Envelope.ExpireExecutionAt.AsTime())) {
-		g.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("edge task was cancelled or expired"))
-	}
-
-	task.Completed = true
-	task.LastBeat = now
-
-	var memWfID, memRunID string
-	if ex := g.State.agentExecs[task.AgentExecutionID]; ex != nil && ex.TenantId == tenantID {
-		memWfID = strings.TrimSpace(ex.TemporalWorkflowId)
-		memRunID = ex.TemporalRunId
-		g.State.appendAgentFramesLocked(ex, execution.EdgeReport(spiffeZone, task.Envelope.McpToolName, statusLabel, succeeded, ex.WorkItemId != ""))
-	}
-	g.State.appendAuditLocked(tenantID, CallerPrincipal{SubjectID: id.CanonicalOrV5("actor", "edge-"+spiffeZone), Role: "agent_worker", BoundTenantID: tenantID}, "edge_task.completed", "openmsp://edge_task/"+task.RawTokenID, map[string]any{
-		"status":      task.Envelope.McpToolName + ":" + statusLabel,
-		"lease_epoch": opened.LeaseEpoch,
-	})
-	toolName := task.Envelope.McpToolName
-	execIDCopy := task.AgentExecutionID
-	rawTokCopy := task.RawTokenID
-	g.State.mu.Unlock()
-
-	if memWfID != "" && g.State.Temporal != nil {
-		_ = g.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
-			DispatchKind: "signal_edge",
-			TenantID:     tenantID,
-			WorkflowID:   memWfID,
-			RunID:        memRunID,
-			SignalName:   dispatch.SignalEdgeTaskCompleted,
-			EdgeSignal: &dispatch.EdgeCompletionSignalPayload{
-				TenantID:         tenantID,
-				AgentExecutionID: execIDCopy,
-				EdgeZone:         spiffeZone,
-				RawTaskTokenID:   rawTokCopy,
-				MCPToolName:      toolName,
-				Succeeded:        succeeded,
-				Status:           statusLabel,
-				OutputSummary:    string(req.Msg.OutputSummary),
-				ErrorMessage:     req.Msg.ErrorMessage,
-			},
-		})
+	if err := g.State.completeEdgeTask(ctx, g.edgeSystemSession(a.TenantID), a.TenantID, a.EdgeZone, string(a.RawTemporalToken), a.LeaseEpoch, result); err != nil {
+		return nil, edgeTaskError(err)
 	}
 	return connect.NewResponse(&v1.CompleteEdgeTaskResponse{}), nil
 }

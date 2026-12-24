@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -405,7 +407,7 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 
 	// Enqueue mutating Edge task WITHOUT capability token MUST fail!
 	toolInput := `{"target_revision":"7f3d901"}`
-	if err := edgeGw.EnqueueEdgeTask(id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, "temporal-raw-tok-000", &v1.EdgeTaskEnvelope{
+	if _, err := edgeGw.EnqueueEdgeTask(ctx, id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, &v1.EdgeTaskEnvelope{
 		IdempotencyKey:     "idem-no-cap",
 		ConnectorBindingId: id.DemoConnectorFjordBankArgoID,
 		McpToolName:        "argocd.rollbackToRevision",
@@ -429,14 +431,26 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := edgeGw.EnqueueEdgeTask(id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, "temporal-raw-tok-001", &v1.EdgeTaskEnvelope{
+	taskInput := &v1.EdgeTaskEnvelope{
 		IdempotencyKey:        "idem-edge-1",
 		ConnectorBindingId:    id.DemoConnectorFjordBankArgoID,
 		McpToolName:           "argocd.rollbackToRevision",
 		ToolInputJson:         toolInput,
 		ActionCapabilityToken: capTok,
-	}); err != nil {
-		t.Fatalf("EnqueueEdgeTask with valid capability token failed: %v", err)
+	}
+	enqueue := func() (string, error) {
+		return edgeGw.EnqueueEdgeTask(ctx, id.DemoTenantFjordBankID, "no-oslo-dc1", id.DemoAgentExec701ID, taskInput)
+	}
+	taskID, err := enqueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := enqueue(); err != nil || again != taskID {
+		t.Fatalf("grant retry %s: %v", again, err)
+	}
+	taskInput.IdempotencyKey = "another-key"
+	if again, err := enqueue(); !errors.Is(err, postgres.ErrIdempotencyConflict) {
+		t.Fatalf("second task for same grant: %s, %v", again, err)
 	}
 
 	fbWorker := openmspv1connect.NewEdgeGatewayServiceClient(fbHTTPClient, edgeSrv.URL)
@@ -469,16 +483,49 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 		AeadSealedTaskToken: sealedTok,
 		ProgressDetail:      "syncing revision 7f3d901",
 	}))
-	if err != nil || hb.Msg.CancelRequested {
+	if err != nil || hb.Msg.CancelRequested || !hb.Msg.LeasedUntil.AsTime().After(time.Now()) || hb.Msg.LeasedUntil.AsTime().After(pollRes.Msg.Task.ExpireExecutionAt.AsTime()) {
 		t.Fatalf("HeartbeatEdgeTask failed: err=%v hb=%+v", err, hb)
+	}
+	// Simulate a missed lease without a second poll. Neither a late heartbeat
+	// nor a result may revive this attempt.
+	state.mu.Lock()
+	task := state.edgeTasks[taskID]
+	until := task.lease.Until
+	task.lease.Until = time.Now().Add(-time.Millisecond)
+	state.mu.Unlock()
+	checkStopped := func() {
+		t.Helper()
+		hb, err := fbWorker.HeartbeatEdgeTask(ctx, connect.NewRequest(&v1.HeartbeatEdgeTaskRequest{AeadSealedTaskToken: sealedTok}))
+		if err != nil || !hb.Msg.CancelRequested || hb.Msg.LeasedUntil != nil {
+			t.Errorf("expected stop on inactive lease, got %v %v", hb, err)
+		}
+	}
+	checkStopped()
+	if _, err := fbWorker.CompleteEdgeTask(ctx, connect.NewRequest(&v1.CompleteEdgeTaskRequest{AeadSealedTaskToken: sealedTok, Status: v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("missed lease completion: %v", err)
+	}
+	state.mu.Lock()
+	task.lease.Until = until
+	state.mu.Unlock()
+	for _, bad := range []*v1.CompleteEdgeTaskRequest{
+		{AeadSealedTaskToken: sealedTok},
+		{AeadSealedTaskToken: sealedTok, Status: v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED, OutputSummaryJson: "{"},
+		{AeadSealedTaskToken: sealedTok, Status: v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED, OutputSummaryJson: strings.Repeat("é", 8193)},
+		{AeadSealedTaskToken: sealedTok, Status: v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_NON_RETRYABLE_ERROR, ErrorMessage: strings.Repeat("é", 1025)},
+	} {
+		if _, err := fbWorker.CompleteEdgeTask(ctx, connect.NewRequest(bad)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("invalid result: %v", err)
+		}
 	}
 	if _, err := fbWorker.CompleteEdgeTask(ctx, connect.NewRequest(&v1.CompleteEdgeTaskRequest{
 		AeadSealedTaskToken: sealedTok,
 		Status:              v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED,
-		OutputSummary:       []byte("ArgoCD synced payments-checkout to 7f3d901"),
+		OutputSummaryJson:   `{"revision":"7f3d901"}`,
 	})); err != nil {
 		t.Fatalf("CompleteEdgeTask failed: %v", err)
 	}
+
+	checkStopped()
 
 	// Duplicate CompleteEdgeTask MUST be rejected!
 	if _, err := fbWorker.CompleteEdgeTask(ctx, connect.NewRequest(&v1.CompleteEdgeTaskRequest{

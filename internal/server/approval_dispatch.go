@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -31,7 +32,7 @@ type approvalDispatch struct {
 	sealedCapability string
 	edgeID           string
 	zone             string
-	task             *v1.EdgeTaskEnvelope
+	task             *execution.EdgeTask
 	status           string
 	frame            *v1.AgentTraceFrame
 	entry            *v1.TimelineEntry
@@ -85,7 +86,7 @@ func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, 
 
 func (d *approvalDispatch) grant(ctx context.Context, s *State, c *approvalChoice, apr *v1.ApprovalRequestSummary, now time.Time) error {
 	d.jti = id.NewV7()
-	d.expires = now.Add(10 * time.Minute)
+	d.expires = now.Add(execution.EdgeTaskTTL)
 	token, err := s.Capabilities.MintAt(crypto.CapabilityClaims{
 		JTI:                     d.jti,
 		TenantID:                apr.TenantId,
@@ -104,24 +105,20 @@ func (d *approvalDispatch) grant(ctx context.Context, s *State, c *approvalChoic
 		if cb.EdgeZone == "" {
 			return errors.New("the approved connector requires an edge zone")
 		}
-		d.edgeID = id.NewV7()
+		d.edgeID = grantedEdgeTaskID(apr.TenantId, d.jti)
 		d.zone = cb.EdgeZone
-		sealed, err := s.EdgeSealer.SealWithEpochAt(apr.TenantId, d.zone, []byte(d.edgeID), 0, now)
-		if err != nil {
-			return err
-		}
-		d.task = &v1.EdgeTaskEnvelope{
+		env := &v1.EdgeTaskEnvelope{
 			IdempotencyKey:                     "quorum-" + apr.Id,
-			AeadSealedTaskToken:                sealed,
 			McpToolName:                        apr.McpToolName,
 			ToolInputJson:                      apr.CurrentPayloadJson,
 			ActionCapabilityToken:              token,
 			ExpectedTargetPreconditionRevision: apr.ExpectedTargetPreconditionRevision,
-			ExpireExecutionAt:                  timestamppb.New(now.Add(DefaultEdgeTaskMaxTTL)),
+			ExpireExecutionAt:                  timestamppb.New(time.Unix(d.expires.Unix(), 0)),
 		}
-		if err := bindEdgeTask(d.task, cb); err != nil {
+		if err := bindEdgeTask(env, cb); err != nil {
 			return err
 		}
+		d.task = &execution.EdgeTask{TenantID: apr.TenantId, EdgeZone: d.zone, RawTokenID: d.edgeID, AgentExecutionID: apr.AgentExecutionId, MutationClass: ClassifyRegisteredMCPTool(apr.McpToolName), Envelope: env}
 		d.status = "DISPATCHED_TO_EDGE"
 		d.frame.Phase = v1.TracePhase_TRACE_PHASE_ACT_MCP
 		d.frame.Summary = fmt.Sprintf("Approval %s queued task %s for edge zone %s.", apr.Id, d.edgeID, d.zone)
@@ -160,7 +157,7 @@ func (d *approvalDispatch) persist(ctx context.Context, tx pgx.Tx, apr *v1.Appro
 		if !consumed {
 			return errors.New("capability already consumed during approval")
 		}
-		edgeID, err := postgres.EnqueueEdgeTaskTx(ctx, tx, tenant, d.zone, execID, d.edgeID, ClassifyRegisteredMCPTool(apr.McpToolName), d.task.IdempotencyKey, d.task)
+		edgeID, err := postgres.EnqueueEdgeTaskTx(ctx, tx, *d.task)
 		if err != nil {
 			return err
 		}
@@ -204,10 +201,14 @@ func (d *approvalDispatch) persist(ctx context.Context, tx pgx.Tx, apr *v1.Appro
 func (d *approvalDispatch) commitLocked(ctx context.Context, s *State, apr *v1.ApprovalRequestSummary, now time.Time) error {
 	ex := s.agentExecs[apr.AgentExecutionId]
 	if d.task != nil {
-		if s.edgeTaskByIdem[apr.TenantId+"|"+d.task.IdempotencyKey] != "" {
+		existing, err := s.prepareEdgeTaskLocked(*d.task, now)
+		if err != nil {
+			return err
+		}
+		if existing != "" {
 			return errors.New("an edge task already exists for this approval")
 		}
-		if _, err := s.Capabilities.VerifyAndConsumeSingleUse(d.task.ActionCapabilityToken, apr.TenantId, apr.McpToolName, apr.CurrentPayloadJcsSha256, now); err != nil {
+		if _, err := s.Capabilities.VerifyAndConsumeSingleUse(d.task.Envelope.ActionCapabilityToken, apr.TenantId, apr.McpToolName, apr.CurrentPayloadJcsSha256, now); err != nil {
 			return err
 		}
 	}
@@ -215,7 +216,7 @@ func (d *approvalDispatch) commitLocked(ctx context.Context, s *State, apr *v1.A
 		return err
 	}
 	if d.task != nil {
-		s.enqueueEdgeTaskLocked(apr.TenantId, d.zone, ex.Id, d.edgeID, ClassifyRegisteredMCPTool(apr.McpToolName), d.task, now)
+		s.queueEdgeTaskLocked(*d.task, now)
 	}
 	if apr.Status == "APPROVED" {
 		s.approvalGrants[apr.TenantId+"|"+apr.Id] = approvalGrant{sealed: d.sealedCapability, edgeID: d.edgeID}

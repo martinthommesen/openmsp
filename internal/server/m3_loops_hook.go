@@ -1119,6 +1119,24 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 	startDelivery("tmf_webhook_dispatcher", wakeDeliveryCh, s.ProcessPendingWebhooksAt)
 	startDelivery("oncall_outbox_dispatcher", nil, s.ProcessPendingOnCallNotificationsAt)
 
+	wg.Go(func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				tick, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err := s.reapEdgeTasks(tick)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("edge task expiry sweep failed", "error", err)
+				}
+			}
+		}
+	})
+
 	// 3. 30-Minute Unconfirmed S3 Attachment Orphan Reaper & Periodic WORM Merkle Anchor Rollup (`M4`)
 	wg.Add(1)
 	go func() {

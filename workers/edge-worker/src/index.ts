@@ -5,6 +5,8 @@ import * as https from "node:https"
 import * as path from "node:path"
 import { pathToFileURL } from "node:url"
 
+import {ReceiptCache, boundedError, runUnderLease, summarizeEdgeResult} from "./task.js"
+
 import type { MessageInitShape } from "@bufbuild/protobuf"
 import {
   type AllowlistedStdioMcpBinary,
@@ -406,7 +408,7 @@ export interface PendingCompletionReceipt {
   readonly req: {
     readonly aeadSealedTaskToken: Uint8Array
     readonly status: EdgeTaskResultStatus
-    readonly outputSummary: Uint8Array
+    readonly outputSummaryJson: string
     readonly errorMessage: string
   }
   readonly error: string
@@ -465,15 +467,19 @@ export class EdgeReadinessTracker {
       cacheKey,
       req,
       error,
-      recordedAtMs: nowMs,
+      recordedAtMs: this.pendingCompletions.get(cacheKey)?.recordedAtMs ?? nowMs,
     })
   }
 
-  markCompletionAcked(cacheKey: string): void {
+  clearPendingCompletion(cacheKey: string): void {
     this.pendingCompletions.delete(cacheKey)
     if (this.pendingCompletions.size === 0) {
       this.lastCompletionAckError = null
     }
+  }
+
+  canAcceptAnotherTask(): boolean {
+    return this.pendingCompletions.size < this.maxUnackedCompletions
   }
 
   getPendingCompletions(): ReadonlyArray<PendingCompletionReceipt> {
@@ -559,98 +565,17 @@ export type EdgePollCycleResult =
   | { readonly kind: "executed"; readonly outcome: ExecutedEdgeTaskOutcome }
   | { readonly kind: "error"; readonly error: RpcCallError }
 
-const MAX_LOCAL_COMPLETION_CACHE_ENTRIES = 1024
-const LOCAL_COMPLETION_CACHE_TTL_MS = 15 * 60 * 1000
-const recentCompletedEdgeTasks = new Map<
-  string,
-  { readonly outcome: ExecutedEdgeTaskOutcome; readonly expiresAtMs: number }
->()
-const submittedEdgeReceipts = new Map<
-  string,
-  { readonly submitOutput: Record<string, unknown>; readonly expiresAtMs: number }
->()
+const recentCompletedEdgeTasks = new ReceiptCache<ExecutedEdgeTaskOutcome>()
+const submittedEdgeReceipts = new ReceiptCache<Record<string, unknown>>()
 
-const buildCompletionCacheKey = (tenantId: string, task: EdgeTaskEnvelope): string => {
-  const idem = task.idempotencyKey?.trim()
-  if (idem && idem.length > 0) {
-    return `${tenantId}|idem:${idem}`
-  }
-  return `${tenantId}|tok:${Buffer.from(task.aeadSealedTaskToken).toString("base64url")}`
-}
-
-const getCachedEdgeTaskOutcome = (
-  key: string,
-  nowMs: number,
-): ExecutedEdgeTaskOutcome | null => {
-  const hit = recentCompletedEdgeTasks.get(key)
-  if (!hit) {
-    return null
-  }
-  if (hit.expiresAtMs < nowMs) {
-    recentCompletedEdgeTasks.delete(key)
-    return null
-  }
-  return hit.outcome
-}
-
-const recordCachedEdgeTaskOutcome = (
-  key: string,
-  outcome: ExecutedEdgeTaskOutcome,
-  nowMs: number,
-): void => {
-  for (const [k, entry] of recentCompletedEdgeTasks.entries()) {
-    if (entry.expiresAtMs < nowMs) {
-      recentCompletedEdgeTasks.delete(k)
-    }
-  }
-  if (recentCompletedEdgeTasks.size >= MAX_LOCAL_COMPLETION_CACHE_ENTRIES) {
-    const oldestKey = recentCompletedEdgeTasks.keys().next().value
-    if (oldestKey !== undefined) {
-      recentCompletedEdgeTasks.delete(oldestKey)
-    }
-  }
-  recentCompletedEdgeTasks.set(key, {
-    outcome,
-    expiresAtMs: nowMs + LOCAL_COMPLETION_CACHE_TTL_MS,
-  })
-}
-
-const getSubmittedEdgeReceipt = (
-  key: string,
-  nowMs: number,
-): Record<string, unknown> | null => {
-  const hit = submittedEdgeReceipts.get(key)
-  if (!hit) {
-    return null
-  }
-  if (hit.expiresAtMs < nowMs) {
-    submittedEdgeReceipts.delete(key)
-    return null
-  }
-  return hit.submitOutput
-}
-
-const recordSubmittedEdgeReceipt = (
-  key: string,
-  submitOutput: Record<string, unknown>,
-  nowMs: number,
-): void => {
-  for (const [k, entry] of submittedEdgeReceipts.entries()) {
-    if (entry.expiresAtMs < nowMs) {
-      submittedEdgeReceipts.delete(k)
-    }
-  }
-  if (submittedEdgeReceipts.size >= MAX_LOCAL_COMPLETION_CACHE_ENTRIES) {
-    const oldestKey = submittedEdgeReceipts.keys().next().value
-    if (oldestKey !== undefined) {
-      submittedEdgeReceipts.delete(oldestKey)
-    }
-  }
-  submittedEdgeReceipts.set(key, {
-    submitOutput,
-    expiresAtMs: nowMs + LOCAL_COMPLETION_CACHE_TTL_MS,
-  })
-}
+const buildCompletionCacheKey = (tenantId: string, task: EdgeTaskEnvelope) =>
+  JSON.stringify([
+    tenantId,
+    task.connectorBindingId,
+    String(task.connectorBindingVersion),
+    task.mcpToolName,
+    task.idempotencyKey,
+  ])
 
 const withBoundedRpcTimeout = <Res>(
   procedure: string,
@@ -683,12 +608,7 @@ const isTransientCompleteRpcError = (err: RpcCallError): boolean =>
 
 const reportCompleteEdgeTaskWithRetry = (
   rpc: Context.Tag.Service<OpenMspRpc>,
-  req: {
-    readonly aeadSealedTaskToken: Uint8Array
-    readonly status: EdgeTaskResultStatus
-    readonly outputSummary: Uint8Array
-    readonly errorMessage: string
-  },
+  req: PendingCompletionReceipt["req"],
   options?: {
     readonly cacheKey?: string
     readonly readinessTracker?: EdgeReadinessTracker
@@ -708,8 +628,8 @@ const reportCompleteEdgeTaskWithRetry = (
   ).pipe(
     Effect.asVoid,
     Effect.catchIf(
-      // Code 6 (AlreadyExists) & Code 9 (FailedPrecondition / stale lease_epoch) are terminal acks
-      (err) => err.code === 6 || err.code === 9,
+      // Only the same completed epoch can return AlreadyExists.
+      (err) => err.code === 6,
       () => Effect.void,
     ),
     Effect.retry({
@@ -724,20 +644,31 @@ const reportCompleteEdgeTaskWithRetry = (
     Effect.map((res) => {
       if (Either.isRight(res)) {
         if (options?.cacheKey) {
-          options.readinessTracker?.markCompletionAcked(options.cacheKey)
+          options.readinessTracker?.clearPendingCompletion(options.cacheKey)
         }
         return { acked: true }
       }
       const errMsg = `${res.left.procedure} (${res.left.code}): ${res.left.message}`
       if (options?.cacheKey) {
-        options.readinessTracker?.recordUnackedCompletion(options.cacheKey, req, errMsg)
+        // An absent or fenced attempt cannot be acknowledged by retrying it.
+        if (res.left.code === 5 || res.left.code === 9) {
+          options.readinessTracker?.clearPendingCompletion(options.cacheKey)
+        } else {
+          options.readinessTracker?.recordUnackedCompletion(
+            options.cacheKey,
+            req,
+            errMsg,
+          )
+        }
       }
       return { acked: false, error: errMsg }
     }),
   )
 }
 
-const classifyEdgeFailureStatus = (err: unknown): {
+const classifyEdgeFailureStatus = (
+  err: unknown,
+): {
   readonly status: EdgeTaskResultStatus
   readonly message: string
 } => {
@@ -747,7 +678,10 @@ const classifyEdgeFailureStatus = (err: unknown): {
       message: err.message,
     }
   }
-  if (err instanceof ConnectorDiscoveryError || err instanceof KubernetesDiscoveryError) {
+  if (
+    err instanceof ConnectorDiscoveryError ||
+    err instanceof KubernetesDiscoveryError
+  ) {
     return {
       status: err.retryable
         ? EdgeTaskResultStatus.RETRYABLE_ERROR
@@ -1189,20 +1123,8 @@ export const buildEdgeToolRegistry = (
   return merged
 }
 
-/**
- * Executes a single polled `EdgeTaskEnvelope` (`M3-Q5` + `M3H-Q4` + `M3H-Q9` + `K01/K04/K14/K15/K22/K23`):
- *   - Deduplicates against local completion cache (`(tenantId, idempotencyKey)`) AND caches
- *     provider mutation submission receipts so convergence retries never repeat external mutations
- *   - Supports built-in `read_only` `openmsp.discoverTopology` tasks streaming assertions via `StreamEdgeAssertions`
- *   - Verifies the Control Plane's `kid` Ed25519 asymmetric capability signature + RFC-8785 JCS SHA-256 locally
- *   - Leases local customer-VPC secrets (`edge-secret://`, `k8s-secret://`, `edge-openbao://`)
- *   - Verifies live post-mutation convergence (ArgoCD `Synced`+`Healthy`, Kubernetes rollout/replacement readiness)
- *     before reporting `SUCCEEDED`, and propagates `CHANGE_SUBMITTED` for PR/MR tools
- *   - Runs a concurrent `HeartbeatEdgeTask` fiber with bounded RPC timeout that immediately
- *     `Fiber.interrupt`s the tool + convergence fiber if the Control Plane asserts `cancelRequested === true`
- *   - Reports terminal `CompleteEdgeTask` over SPIFFE mTLS `:8444` with bounded timeout and
- *     tracks unacknowledged receipts in `EdgeReadinessTracker` for `/readyz` 503 degradation
- */
+// A cached report may be delivered again. The provider operation itself
+// requires a current lease, including while checking convergence.
 export const executePolledEdgeTask = (
   options: ExecuteEdgeTaskOptions,
 ): Effect.Effect<
@@ -1234,75 +1156,55 @@ export const executePolledEdgeTask = (
 
       const task = options.task
       const cacheKey = buildCompletionCacheKey(options.tenantId, task)
-      const cached = getCachedEdgeTaskOutcome(cacheKey, Date.now())
-      if (cached) {
-        const ack = yield* reportCompleteEdgeTaskWithRetry(
+      const report = (outcome: ExecutedEdgeTaskOutcome) =>
+        reportCompleteEdgeTaskWithRetry(
           rpc,
           {
             aeadSealedTaskToken: task.aeadSealedTaskToken,
-            status: cached.status,
-            outputSummary: cached.outputSummaryJson
-              ? new TextEncoder().encode(cached.outputSummaryJson)
-              : new Uint8Array(),
-            errorMessage: cached.errorMessage,
+            status: outcome.status,
+            outputSummaryJson: outcome.outputSummaryJson,
+            errorMessage: boundedError(outcome.errorMessage),
           },
           { ...completeOpts, cacheKey },
+        ).pipe(
+          Effect.map(({ acked }) => ({ ...outcome, completionAcked: acked })),
         )
-        return { ...cached, completionAcked: ack.acked }
-      }
-
-      let parsedInput: unknown = {}
-      try {
-        parsedInput = JSON.parse(task.toolInputJson || "{}")
-      } catch (parseErr) {
-        const errMsg = `Malformed EdgeTask tool_input_json: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`
-        const ack = yield* reportCompleteEdgeTaskWithRetry(
-          rpc,
-          {
-            aeadSealedTaskToken: task.aeadSealedTaskToken,
-            status: EdgeTaskResultStatus.NON_RETRYABLE_ERROR,
-            outputSummary: new Uint8Array(),
-            errorMessage: errMsg,
-          },
-          { ...completeOpts, cacheKey },
-        )
-        return {
+      const invalid = (errorMessage: string) =>
+        report({
           status: EdgeTaskResultStatus.NON_RETRYABLE_ERROR,
           outputSummaryJson: "",
-          errorMessage: errMsg,
-          completionAcked: ack.acked,
-        }
+          errorMessage,
+        })
+      if (!task.idempotencyKey.trim())
+        return yield* invalid("Missing edge task idempotency key")
+      const cached = recentCompletedEdgeTasks.get(cacheKey)
+      if (cached) return yield* report(cached)
+      let parsedInput: unknown
+      try {
+        parsedInput = JSON.parse(task.toolInputJson || "{}")
+      } catch {
+        return yield* invalid("Malformed edge task tool_input_json")
       }
-
       const isDiscoveryTask = task.mcpToolName === "openmsp.discoverTopology"
       const tool = isDiscoveryTask ? undefined : registry.get(task.mcpToolName)
       if (!isDiscoveryTask && !tool) {
-        const errMsg = `Unregistered Edge MCP tool "${task.mcpToolName}"`
-        const ack = yield* reportCompleteEdgeTaskWithRetry(
-          rpc,
-          {
-            aeadSealedTaskToken: task.aeadSealedTaskToken,
-            status: EdgeTaskResultStatus.NON_RETRYABLE_ERROR,
-            outputSummary: new Uint8Array(),
-            errorMessage: errMsg,
-          },
-          { ...completeOpts, cacheKey },
+        return yield* invalid(
+          `Unregistered Edge MCP tool "${task.mcpToolName}"`,
         )
-        return {
-          status: EdgeTaskResultStatus.NON_RETRYABLE_ERROR,
-          outputSummaryJson: "",
-          errorMessage: errMsg,
-          completionAcked: ack.acked,
-        }
       }
 
-      const ambientTransportOpt = yield* Effect.serviceOption(ConnectorHttpTransportConfig)
+      const ambientTransportOpt = yield* Effect.serviceOption(
+        ConnectorHttpTransportConfig,
+      )
       const transportLayer =
         ambientTransportOpt._tag === "Some"
           ? Layer.succeed(ConnectorHttpTransportConfig, {
               ...ambientTransportOpt.value,
               ...(options.allowLoopbackForLocalTest !== undefined
-                ? { allowLoopbackForLocalTest: options.allowLoopbackForLocalTest }
+                ? {
+                    allowLoopbackForLocalTest:
+                      options.allowLoopbackForLocalTest,
+                  }
                 : {}),
             })
           : options.allowLoopbackForLocalTest
@@ -1342,8 +1244,6 @@ export const executePolledEdgeTask = (
           : {}),
       }
 
-      let cancelledByControlPlane = false
-
       const executionEffect: Effect.Effect<
         unknown,
         unknown,
@@ -1353,16 +1253,17 @@ export const executePolledEdgeTask = (
             tenantId: options.tenantId,
             task,
             parsedInput,
-            allowLoopbackForLocalTest: options.allowLoopbackForLocalTest === true,
+            allowLoopbackForLocalTest:
+              options.allowLoopbackForLocalTest === true,
           })
         : Effect.gen(function* () {
-            const existingSubmitReceipt = getSubmittedEdgeReceipt(cacheKey, Date.now())
+            const existingSubmitReceipt = submittedEdgeReceipts.get(cacheKey)
             const submitOutput =
               existingSubmitReceipt ??
               (yield* executeGatedMcpTool(tool!, toolCtx, parsedInput))
 
             if (isRecord(submitOutput) && tool!.mutationClass !== "read_only") {
-              recordSubmittedEdgeReceipt(cacheKey, submitOutput, Date.now())
+              submittedEdgeReceipts.set(cacheKey, submitOutput)
             }
 
             return yield* verifyEdgeRemediationConvergence({
@@ -1370,114 +1271,84 @@ export const executePolledEdgeTask = (
               toolCtx,
               parsedInput,
               submitOutput,
-              ...(options.convergence ? { convergence: options.convergence } : {}),
+              ...(options.convergence
+                ? { convergence: options.convergence }
+                : {}),
             })
           }).pipe(Effect.provide(transportLayer))
 
-      const toolFiber = yield* Effect.forkScoped(executionEffect)
-
-      const heartbeatLoop = Effect.gen(function* () {
-        while (true) {
-          yield* Effect.sleep(Duration.millis(heartbeatMs))
-          const beatOpt = yield* withBoundedRpcTimeout(
-            "EdgeGatewayService.HeartbeatEdgeTask",
-            heartbeatTimeoutMs,
-            (signal) =>
-              rpc.edgeGateway.heartbeatEdgeTask(
-                {
-                  aeadSealedTaskToken: task.aeadSealedTaskToken,
-                  progressDetail: `executing:${task.mcpToolName}@${options.workerInstanceId}`,
-                },
-                { signal },
-              ),
-          ).pipe(Effect.option)
-
-          if (Option.isSome(beatOpt) && beatOpt.value.cancelRequested) {
-            cancelledByControlPlane = true
-            yield* Fiber.interrupt(toolFiber)
-            return
-          }
-        }
-      })
-
-      const heartbeatFiber = yield* Effect.forkScoped(heartbeatLoop)
-      const exit = yield* Fiber.await(toolFiber)
-      yield* Fiber.interrupt(heartbeatFiber)
-
-      if (cancelledByControlPlane || Exit.isInterrupted(exit)) {
-        const cancelMsg =
-          "EdgeTask execution interrupted due to Control Plane cancelRequested"
-        const outcome: ExecutedEdgeTaskOutcome = {
-          status: EdgeTaskResultStatus.CANCELLED,
-          outputSummaryJson: "",
-          errorMessage: cancelMsg,
-        }
-        submittedEdgeReceipts.delete(cacheKey)
-        recordCachedEdgeTaskOutcome(cacheKey, outcome, Date.now())
-        const ack = yield* reportCompleteEdgeTaskWithRetry(
-          rpc,
-          {
-            aeadSealedTaskToken: task.aeadSealedTaskToken,
-            status: EdgeTaskResultStatus.CANCELLED,
-            outputSummary: new Uint8Array(),
-            errorMessage: cancelMsg,
-          },
-          { ...completeOpts, cacheKey },
-        )
-        return { ...outcome, completionAcked: ack.acked }
-      }
-
-      if (Exit.isSuccess(exit)) {
-        const summaryStr = JSON.stringify(exit.value).slice(0, 16_384)
-        const outcome: ExecutedEdgeTaskOutcome = {
-          status: EdgeTaskResultStatus.SUCCEEDED,
-          outputSummaryJson: summaryStr,
-          errorMessage: "",
-        }
-        submittedEdgeReceipts.delete(cacheKey)
-        recordCachedEdgeTaskOutcome(cacheKey, outcome, Date.now())
-        const ack = yield* reportCompleteEdgeTaskWithRetry(
-          rpc,
-          {
-            aeadSealedTaskToken: task.aeadSealedTaskToken,
-            status: EdgeTaskResultStatus.SUCCEEDED,
-            outputSummary: new TextEncoder().encode(summaryStr),
-            errorMessage: "",
-          },
-          { ...completeOpts, cacheKey },
-        )
-        return { ...outcome, completionAcked: ack.acked }
-      }
-
-      const failureOpt = Cause.failureOption(exit.cause)
-      const classified = Option.isSome(failureOpt)
-        ? classifyEdgeFailureStatus(failureOpt.value)
-        : {
-            status: EdgeTaskResultStatus.NON_RETRYABLE_ERROR,
-            message: Cause.pretty(exit.cause).slice(0, 400),
-          }
-
-      const outcome: ExecutedEdgeTaskOutcome = {
-        status: classified.status,
-        outputSummaryJson: "",
-        errorMessage: classified.message,
-      }
-      if (classified.status !== EdgeTaskResultStatus.RETRYABLE_ERROR) {
-        submittedEdgeReceipts.delete(cacheKey)
-        recordCachedEdgeTaskOutcome(cacheKey, outcome, Date.now())
-      }
-      const ack = yield* reportCompleteEdgeTaskWithRetry(
-        rpc,
-        {
-          aeadSealedTaskToken: task.aeadSealedTaskToken,
-          status: classified.status,
-          outputSummary: new Uint8Array(),
-          errorMessage: classified.message.slice(0, 1024),
-        },
-        { ...completeOpts, cacheKey },
+      const heartbeat = withBoundedRpcTimeout(
+        "EdgeGatewayService.HeartbeatEdgeTask",
+        heartbeatTimeoutMs,
+        (signal) =>
+          rpc.edgeGateway.heartbeatEdgeTask(
+            {
+              aeadSealedTaskToken: task.aeadSealedTaskToken,
+              progressDetail: `executing:${task.mcpToolName}@${options.workerInstanceId}`,
+            },
+            { signal },
+          ),
       )
-
-      return { ...outcome, completionAcked: ack.acked }
+      const attempt = yield* runUnderLease(
+        task.expireExecutionAt,
+        heartbeatMs,
+        heartbeat,
+        executionEffect,
+      )
+      if (attempt.kind !== "finished") {
+        // An interrupted request may already have reached the provider. Leave
+        // any submission receipt intact and never claim convergence.
+        if (attempt.kind === "cancelled")
+          return {
+            status: EdgeTaskResultStatus.CANCELLED,
+            outputSummaryJson: "",
+            errorMessage: "The gateway stopped this edge attempt.",
+            completionAcked: false,
+          }
+        return yield* report({
+          status: EdgeTaskResultStatus.RETRYABLE_ERROR,
+          outputSummaryJson: "",
+          errorMessage:
+            "The edge lease could not be renewed. Verify the provider outcome.",
+        })
+      }
+      const { exit } = attempt
+      let outcome: ExecutedEdgeTaskOutcome
+      if (Exit.isSuccess(exit)) {
+        try {
+          outcome = {
+            status: EdgeTaskResultStatus.SUCCEEDED,
+            outputSummaryJson: summarizeEdgeResult(exit.value),
+            errorMessage: "",
+          }
+        } catch {
+          outcome = {
+            status: EdgeTaskResultStatus.RETRYABLE_ERROR,
+            outputSummaryJson: "",
+            errorMessage:
+              "Cannot encode edge result. Verify the provider outcome.",
+          }
+        }
+      } else {
+        const failure = Cause.failureOption(exit.cause)
+        const error = Option.isSome(failure)
+          ? classifyEdgeFailureStatus(failure.value)
+          : {
+              status: EdgeTaskResultStatus.RETRYABLE_ERROR,
+              message:
+                "The edge operation stopped unexpectedly. Verify the provider outcome.",
+            }
+        outcome = {
+          status: error.status,
+          outputSummaryJson: "",
+          errorMessage: boundedError(error.message),
+        }
+      }
+      if (outcome.status !== EdgeTaskResultStatus.RETRYABLE_ERROR) {
+        submittedEdgeReceipts.delete(cacheKey)
+        recentCompletedEdgeTasks.set(cacheKey, outcome)
+      }
+      return yield* report(outcome)
     }),
   )
 
@@ -1493,6 +1364,13 @@ export const flushPendingEdgeCompletions = (params: {
     const pending = params.readinessTracker.getPendingCompletions()
     let ackedCount = 0
     for (const entry of pending) {
+      // The gateway will no longer open an expired token. Retrying must
+      // not reset the age of a receipt or block the queue permanently.
+      if (Date.now() - entry.recordedAtMs >= 15 * 60_000) {
+        params.readinessTracker.clearPendingCompletion(entry.cacheKey)
+        yield* Console.warn("An edge completion expired without acknowledgement. Check the execution trace.")
+        continue
+      }
       const res = yield* reportCompleteEdgeTaskWithRetry(rpc, entry.req, {
         cacheKey: entry.cacheKey,
         readinessTracker: params.readinessTracker,
@@ -1544,6 +1422,16 @@ export const pollAndExecuteSingleEdgeTask = (params: {
           ? { completeTimeoutMs: params.completeTimeoutMs }
           : {}),
       })
+      if (!params.readinessTracker.canAcceptAnotherTask()) {
+        return {
+          kind: "error" as const,
+          error: new RpcCallError({
+            procedure: "EdgeGatewayService.CompleteEdgeTask",
+            code: 14,
+            message: "Polling paused while the gateway has unacknowledged results.",
+          }),
+        }
+      }
     }
 
     const pollTimeoutMs = params.pollTimeoutMs ?? DEFAULT_EDGE_POLL_TIMEOUT_MS

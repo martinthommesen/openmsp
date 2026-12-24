@@ -128,7 +128,7 @@ message DeleteConnectorBindingResponse {
 }
 
 message EdgeTaskEnvelope {
-  // AES-256-GCM sealed `(spiffe_tenant_id, spiffe_edge_zone, raw_temporal_task_token)`
+  // Issued only at poll and bound to the tenant, edge zone, task ID and lease epoch.
   bytes aead_sealed_task_token = 1;
   string idempotency_key = 2;
   string action_capability_token = 3;
@@ -142,6 +142,7 @@ message EdgeTaskEnvelope {
   string auth_mode = 11;
   // Populated from the authoritative binding. Tool input cannot widen this scope.
   KubernetesScope kubernetes_scope = 12;
+  int64 connector_binding_version = 13;
 }
 
 message PollEdgeTaskRequest {
@@ -160,6 +161,8 @@ message HeartbeatEdgeTaskRequest {
 
 message HeartbeatEdgeTaskResponse {
   bool cancel_requested = 1;
+  // UTC deadline of this attempt. Absent whenever cancellation is requested.
+  google.protobuf.Timestamp leased_until = 2;
 }
 
 enum EdgeTaskResultStatus {
@@ -174,7 +177,9 @@ enum EdgeTaskResultStatus {
 message CompleteEdgeTaskRequest {
   bytes aead_sealed_task_token = 1;
   EdgeTaskResultStatus status = 2;
-  bytes output_summary = 3; // Binary-safe against raw CLI non-UTF-8 output
+  // Optional UTF-8 JSON object, at most 16384 bytes.
+  string output_summary_json = 3;
+  // At most 2048 UTF-8 bytes.
   string error_message = 4;
 }
 

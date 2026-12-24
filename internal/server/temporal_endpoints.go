@@ -24,7 +24,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const approvalCapabilityAADPrefix = "approval:cap:v1|"
@@ -330,16 +329,22 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusForbidden, "403", err.Error())
 			return
 		}
-		rawTaskID := id.NewV7()
-		effectiveTaskID, eErr := s.edgeDispatcher().EnqueueEdgeTaskIdempotentContext(r.Context(), tenantID, edgeZone, strings.TrimSpace(req.AgentExecutionID), rawTaskID, &v1.EdgeTaskEnvelope{
-			IdempotencyKey:                     firstNonEmptyString(req.IdempotencyKey, "auto-edge-"+rawTaskID),
+		if strings.TrimSpace(req.IdempotencyKey) == "" {
+			writeTMFError(w, http.StatusBadRequest, "400", "idempotency_key is required")
+			return
+		}
+		effectiveTaskID, eErr := s.edgeDispatcher().EnqueueEdgeTask(r.Context(), tenantID, edgeZone, strings.TrimSpace(req.AgentExecutionID), &v1.EdgeTaskEnvelope{
+			IdempotencyKey:                     req.IdempotencyKey,
 			ActionCapabilityToken:              strings.TrimSpace(req.ActionCapabilityToken),
 			ConnectorBindingId:                 strings.TrimSpace(req.ConnectorBindingID),
 			McpToolName:                        strings.TrimSpace(req.MCPToolName),
 			ToolInputJson:                      req.ToolInputJSON,
 			ExpectedTargetPreconditionRevision: strings.TrimSpace(req.ExpectedTargetPreconditionRev),
-			ExpireExecutionAt:                  timestamppb.New(time.Now().UTC().Add(DefaultEdgeTaskMaxTTL)),
 		})
+		if errors.Is(eErr, postgres.ErrIdempotencyConflict) {
+			writeTMFError(w, http.StatusConflict, "409", "the task ID or idempotency key belongs to another action")
+			return
+		}
 		if eErr != nil {
 			writeTMFError(w, http.StatusForbidden, "403", eErr.Error())
 			return

@@ -1215,14 +1215,14 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// Enqueue mutating EdgeTask on Pod A -> poll/lease on Pod B -> verify Pod A sees HasTask=false -> complete on Pod A!
-	if err := edgeGwA.EnqueueEdgeTaskContext(ctx, id.DemoTenantFjordBankID, "no-oslo-dc1", fbExec.Msg.Execution.Id, "temporal-cross-pod-tok", &v1.EdgeTaskEnvelope{
+	if _, err := edgeGwA.EnqueueEdgeTask(ctx, id.DemoTenantFjordBankID, "no-oslo-dc1", fbExec.Msg.Execution.Id, &v1.EdgeTaskEnvelope{
 		IdempotencyKey:        "idem-cross-pod-edge-1",
 		ConnectorBindingId:    id.DemoConnectorFjordBankArgoID,
 		McpToolName:           "argocd.rollbackToRevision",
 		ToolInputJson:         edgeToolInput,
 		ActionCapabilityToken: edgeCapTok,
 	}); err != nil {
-		t.Fatalf("EnqueueEdgeTaskContext on Pod A failed: %v", err)
+		t.Fatalf("EnqueueEdgeTask on Pod A failed: %v", err)
 	}
 
 	fbWorkerA := openmspv1connect.NewEdgeGatewayServiceClient(fbHTTPClient, edgeSrvA.URL)
@@ -1236,10 +1236,13 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if err != nil || pollOnA.Msg.HasTask {
 		t.Fatalf("expected Postgres edge_tasks visibility lease on Pod B to prevent duplicate delivery on Pod A, err=%v res=%+v", err, pollOnA)
 	}
+	if hb, err := fbWorkerA.HeartbeatEdgeTask(ctx, connect.NewRequest(&v1.HeartbeatEdgeTaskRequest{AeadSealedTaskToken: pollOnB.Msg.Task.AeadSealedTaskToken})); err != nil || hb.Msg.CancelRequested || !hb.Msg.LeasedUntil.AsTime().After(time.Now()) {
+		t.Fatalf("renew lease from a different pod: %v, %v", hb, err)
+	}
 	if _, err := fbWorkerA.CompleteEdgeTask(ctx, connect.NewRequest(&v1.CompleteEdgeTaskRequest{
 		AeadSealedTaskToken: pollOnB.Msg.Task.AeadSealedTaskToken,
 		Status:              v1.EdgeTaskResultStatus_EDGE_TASK_RESULT_STATUS_SUCCEEDED,
-		OutputSummary:       []byte("Cross-pod EdgeTask completed cleanly"),
+		OutputSummaryJson:   `{"revision":"7f3d901"}`,
 	})); err != nil {
 		t.Fatalf("CompleteEdgeTask on Pod A for task leased on Pod B failed: %v", err)
 	}

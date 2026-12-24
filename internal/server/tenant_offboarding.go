@@ -12,6 +12,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/attachment"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"time"
 )
 
 func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req *connect.Request[v1.InitiateTenantOffboardingRequest]) (*connect.Response[v1.InitiateTenantOffboardingResponse], error) {
@@ -199,8 +200,8 @@ func (s *State) shredTenantLocked(ctx context.Context, tenant string) error {
 		}
 	}
 	for _, task := range s.edgeTasks {
-		if task.TenantID == tenant && !task.Completed && !task.Failed {
-			task.Cancelled = true
+		if task.TenantID == tenant {
+			task.cancel(time.Now().UTC())
 		}
 	}
 	for _, apr := range s.approvals {

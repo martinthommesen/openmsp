@@ -48,8 +48,8 @@ Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. I
 ## 3. AEAD-Sealed `EdgeGateway` & Long-Running Task Heartbeating
 
 1. **Leased edge tasks**
-   - The gateway seals each task identifier with the tenant, edge zone and lease epoch. The worker presents `EdgeTaskEnvelope.aead_sealed_task_token` on heartbeat and completion. The gateway verifies that the current lease belongs to the authenticated tenant and zone.
+   - Each mutation has one task ID derived from its grant. Retries must match the original action and pinned connector version. Polling issues a token bound to the tenant, edge zone, task ID and lease epoch. Only a read can receive another lease after a missed heartbeat.
 2. **Heartbeats and cancellation**
-   - `HeartbeatEdgeTask` extends the lease in the gateway's task store. A cancellation signals the worker to stop. The gateway reports task completion to the workflow. If a mutating attempt loses its lease, inspect the provider before issuing another change.
+   - The worker renews before starting the tool and monitors `leased_until` during execution. A denied, missing or expired renewal interrupts the operation. The store rejects expired results even before a subsequent poll. In PostgreSQL the terminal transition, trace and workflow signal commit together. [Edge recovery](../operations/stateful-services.md#edge-worker-cutover-and-recovery) covers timeouts and reconciliation.
 3. **Single-Source `edgeGateway.{enabled,port}` & Kubernetes `Gateway API` Exposure**:
    - `controlPlane.edgeGateway.enabled` and `controlPlane.edgeGateway.port` drive `OPENMSP_EDGE_ENABLED`, `OPENMSP_EDGE_ADDR`, the `openmsp-edge-gateway` Service, `Gateway`/`TLSRoute` passthrough (`edge.<domain>:443`), `NetworkPolicy` ingress, and the default `openmsp-edge-worker` target URL from one Helm source of truth, while default-deny `NetworkPolicy`s block all non-Control-Plane pods from reaching Temporal `:7233` or Neo4j `:7687`.

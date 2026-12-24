@@ -4,6 +4,7 @@ package dispatch
 import (
 	"strings"
 
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 )
 
@@ -96,10 +97,7 @@ type EdgeCompletionSignalPayload struct {
 	EdgeZone         string `json:"edgeZone"`
 	RawTaskTokenID   string `json:"rawTaskTokenId"`
 	MCPToolName      string `json:"mcpToolName"`
-	Succeeded        bool   `json:"succeeded"`
-	Status           string `json:"status"`
-	OutputSummary    string `json:"outputSummary,omitempty"`
-	ErrorMessage     string `json:"errorMessage,omitempty"`
+	execution.EdgeResult
 }
 
 func (e EdgeCompletionSignalPayload) Envelope(workflowID, runID string) Envelope {

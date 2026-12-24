@@ -5,6 +5,7 @@ import * as http2 from "node:http2"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 
+import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { connectNodeAdapter } from "@connectrpc/connect-node"
 import {
   argoCdRollbackTool,
@@ -313,12 +314,13 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
             heartbeatCount += 1
             return {
               cancelRequested: shouldCancelOnHeartbeat && heartbeatCount >= 2,
+              leasedUntil: timestampFromMs(Date.now() + 60_000),
             }
           },
           completeEdgeTask: (req) => {
             completedResults.push({
               status: req.status,
-              output: new TextDecoder().decode(req.outputSummary),
+              output: req.outputSummaryJson,
               error: req.errorMessage,
             })
             return {}
@@ -399,6 +401,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
 
       // 1. Valid Ed25519 capability + local projected secret + live ArgoCD rollback -> SUCCEEDED!
       queuedTasks.push({
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([1, 2, 3, 4]),
         idempotencyKey: "edge-task-1",
         actionCapabilityToken: validMint.token.pipe((r) => {
@@ -409,6 +413,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       // Set raw capability token string cleanly:
       const { Redacted } = await import("effect")
       queuedTasks[0] = {
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([1, 2, 3, 4]),
         idempotencyKey: "edge-task-1",
         actionCapabilityToken: Redacted.value(validMint.token),
@@ -442,6 +448,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         canonicalInputJson: canonicalizeJcs(argoInput),
       })
       queuedTasks.push({
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([5, 6, 7]),
         idempotencyKey: "edge-task-stale",
         actionCapabilityToken: Redacted.value(staleMint.token),
@@ -479,6 +487,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       heartbeatCount = 0
       shouldCancelOnHeartbeat = true
       queuedTasks.push({
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([9, 9, 9]),
         idempotencyKey: "edge-task-cancel",
         actionCapabilityToken: "",
@@ -506,6 +516,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         expect(outCancel.outcome.status).toBe(EdgeTaskResultStatus.CANCELLED)
       }
       expect(cancelElapsedMs).toBeLessThan(2000)
+      shouldCancelOnHeartbeat = false
 
       // 4. HTTP/2 Client-Streaming StreamEdgeAssertions (600 assertions -> 3 chunks of 250/250/100)
       const sampleAssertions = Array.from({ length: 600 }, (_, i) => ({
@@ -553,6 +564,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       streamedAssertionsCount = 0
       streamedChunksCount = 0
       queuedTasks.push({
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([10, 11, 12]),
         idempotencyKey: "edge-discover-topology-1",
         actionCapabilityToken: "",
@@ -596,6 +609,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           }),
       })
       const dupTask = {
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([42, 42]),
         idempotencyKey: "edge-dedup-once-key",
         actionCapabilityToken: "",
@@ -722,6 +737,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
     // 2. Discriminated idle vs error poll results, bounded RPC timeout, and /readyz 503 degradation
     let pollMode: "idle" | "fail" | "hang" | "task" = "idle"
     let completeShouldFail = false
+    let staleCompletion = false
     const ackedCompletions: Array<EdgeTaskResultStatus> = []
 
     const noopTool = defineMcpTool({
@@ -752,6 +768,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
             return {
               hasTask: true,
               task: {
+                expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+                connectorBindingVersion: 1n,
                 aeadSealedTaskToken: new Uint8Array([7, 7, 7]),
                 idempotencyKey: "k14-unacked-task-1",
                 actionCapabilityToken: "",
@@ -767,8 +785,11 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           }
           return { hasTask: false }
         },
-        heartbeatEdgeTask: () => ({ cancelRequested: false }),
+        heartbeatEdgeTask: () => ({ cancelRequested: false, leasedUntil: timestampFromMs(Date.now() + 60_000) }),
         completeEdgeTask: (req) => {
+          if (staleCompletion) {
+            throw new ConnectError("expired lease", Code.FailedPrecondition)
+          }
           if (completeShouldFail) {
             throw new ConnectError("transient complete outage", Code.Unavailable)
           }
@@ -891,6 +912,16 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           expect(unackedReady.status).toBe(503)
           expect(unackedReady.json["unackedCompletionCount"]).toBe(1)
 
+          // A further outage leaves the pending result queued without leasing more work.
+          pollMode = "task"
+          const whileDown = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(whileDown.kind).toBe("error")
+          expect(pollMode).toBe("task")
+          pollMode = "idle"
           // Once gateway recovers, next poll cycle flushes pending unacked completion -> /readyz returns 200!
           completeShouldFail = false
           const flushCycle = yield* pollAndExecuteSingleEdgeTask({
@@ -903,6 +934,18 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           const readyAfterFlush = yield* Effect.promise(() => checkProbe("/readyz"))
           expect(readyAfterFlush.status).toBe(200)
           expect(readyAfterFlush.json["unackedCompletionCount"]).toBe(0)
+
+          pollMode = "task"
+          staleCompletion = true
+          const stale = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(stale.kind).toBe("executed")
+          if (stale.kind === "executed") expect(stale.outcome.completionAcked).toBe(false)
+          expect(tracker.getPendingCompletions()).toHaveLength(0)
+          expect(ackedCompletions).toHaveLength(1)
         }),
       ),
     )
@@ -1212,7 +1255,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
     const transport = createRouterTransport(({ service }) => {
       service(EdgeGatewayService, {
         pollEdgeTask: () => ({ hasTask: false }),
-        heartbeatEdgeTask: () => ({ cancelRequested: false }),
+        heartbeatEdgeTask: () => ({ cancelRequested: false, leasedUntil: timestampFromMs(Date.now() + 60_000) }),
         completeEdgeTask: () => ({}),
         streamEdgeAssertions: async () => ({
           totalAccepted: 0,
@@ -1244,6 +1287,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         canonicalInputJson: canonicalizeJcs(argoInput),
       })
       const argoTask = {
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([1, 2]),
         idempotencyKey: "edge-k01-argo-retry-1",
         actionCapabilityToken: Redacted.value(argoCap.token),
@@ -1298,6 +1343,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           tenantId: DEMO_IDS.tenantFjordBank,
           workerInstanceId: "edge-conv-1",
           task: {
+            expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+            connectorBindingVersion: 1n,
             aeadSealedTaskToken: new Uint8Array([3, 4]),
             idempotencyKey: "edge-k15-pr-1",
             actionCapabilityToken: Redacted.value(ghCap.token),
@@ -1332,6 +1379,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         canonicalInputJson: canonicalizeJcs(k8sInput),
       })
       const k8sTask = {
+        expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+        connectorBindingVersion: 1n,
         aeadSealedTaskToken: new Uint8Array([5, 6]),
         idempotencyKey: "edge-k22-restart-1",
         actionCapabilityToken: Redacted.value(k8sCap.token),
@@ -1386,6 +1435,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           tenantId: DEMO_IDS.tenantFjordBank,
           workerInstanceId: "edge-conv-1",
           task: {
+            expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+            connectorBindingVersion: 1n,
             aeadSealedTaskToken: new Uint8Array([7, 8]),
             idempotencyKey: "edge-k23-healthy-pod",
             actionCapabilityToken: Redacted.value(healthyCap.token),
@@ -1419,6 +1470,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           tenantId: DEMO_IDS.tenantFjordBank,
           workerInstanceId: "edge-conv-1",
           task: {
+            expireExecutionAt: timestampFromMs(Date.now() + 300_000),
+            connectorBindingVersion: 1n,
             aeadSealedTaskToken: new Uint8Array([9, 10]),
             idempotencyKey: "edge-k23-bad-pod",
             actionCapabilityToken: Redacted.value(badCap.token),

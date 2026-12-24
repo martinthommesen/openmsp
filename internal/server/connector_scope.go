@@ -127,6 +127,7 @@ func bindEdgeTask(env *v1.EdgeTaskEnvelope, cb *v1.ConnectorBinding) error {
 		return err
 	}
 	env.ConnectorBindingId = cb.Id
+	env.ConnectorBindingVersion = cb.Version
 	env.SecretRefUri = cb.SecretRefUri
 	env.KubernetesScope = scope
 	env.ConfiguredEndpointUrl, env.AuthMode = ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)

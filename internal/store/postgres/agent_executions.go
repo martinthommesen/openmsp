@@ -114,15 +114,8 @@ func (s *Store) LockRunningExecution(ctx context.Context, sess SessionContext, t
 	var out *v1.AgentExecution
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var err error
-		out, err = scanAgentExecution(tx.QueryRow(ctx, `SELECT `+agentExecutionColumns+`
-            FROM public.agent_executions WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, execID))
-		if err != nil {
-			return err
-		}
-		if out.CompletedAt != nil || execution.IsTerminal(out.Status) {
-			return execution.ErrAlreadyFinished
-		}
-		return nil
+		out, err = lockRunningExecutionTx(ctx, tx, tenantID, execID)
+		return err
 	})
 	return out, err
 }
@@ -173,4 +166,16 @@ func (s *Store) ReserveBlastUnits(ctx context.Context, sess SessionContext, tena
 		return err
 	})
 	return accepted, err
+}
+
+func lockRunningExecutionTx(ctx context.Context, tx pgx.Tx, tenantID, execID string) (*v1.AgentExecution, error) {
+	out, err := scanAgentExecution(tx.QueryRow(ctx, `SELECT `+agentExecutionColumns+`
+            FROM public.agent_executions WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, execID))
+	if err != nil {
+		return nil, err
+	}
+	if out.CompletedAt != nil || execution.IsTerminal(out.Status) {
+		return nil, execution.ErrAlreadyFinished
+	}
+	return out, nil
 }
