@@ -480,7 +480,7 @@ func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
 		DescriptionTokenizedMd: strings.Repeat("x", 800*1024),
 		Version:                2,
 	})
-	slaPayload := []byte(`{"id":"w-1","tenantId":"` + tenantID + `","metricKind":"resolution","slaEscalation":"warned_75","activeSecs":75,"targetSecs":100}`)
+	slaPayload := []byte(`{"id":"w-1","tenantId":"` + tenantID + `","slaTimers":[{"metricKind":"resolution","warned75Pct":true,"accumulatedActiveSecs":75,"targetDurationSecs":100,"clockRunning":true}]}`)
 
 	outboxRows := []postgres.WALRelayOutboxRow{
 		{
@@ -684,7 +684,7 @@ func TestWALEventEnvelopeKindsPointerResolutionAndSLATimers(t *testing.T) {
 		t.Fatalf("hydrated WorkItem mismatch: title=%q version=%d descLen=%d", hd.GetWorkItem().GetTitle(), hd.GetWorkItem().GetVersion(), len(hd.GetWorkItem().GetDescriptionTokenizedMd()))
 	}
 
-	// 3. SLA timer update event (exact probe shape + uppercase metricKind + breached threshold)
+	// 3. A breach on one SLA metric must not alter another metric in the same update.
 	slaEv := RelayedWALEvent{
 		EventID:            id.NewV7(),
 		EntityType:         "work_item",
@@ -694,7 +694,8 @@ func TestWALEventEnvelopeKindsPointerResolutionAndSLATimers(t *testing.T) {
 		PreviousVisibility: "tenant_internal",
 		Operation:          "state_change",
 		EntityVersion:      3,
-		TokenizedPayload:   []byte(`{"id":"` + smallWI.Id + `","tenantId":"` + tenantID + `","displayKey":"INC-100","metricKind":"RESOLUTION","slaEscalation":"warned_75","activeSecs":80,"targetSecs":100,"projectedBreachAt":"2026-12-23T22:00:00Z"}`),
+		CEType:             "io.openmsp.v1.sla.breached",
+		TokenizedPayload:   []byte(`{"id":"` + smallWI.Id + `","tenantId":"` + tenantID + `","displayKey":"INC-100","slaTimers":[{"metricKind":"resolution","warned75Pct":true,"accumulatedActiveSecs":80,"targetDurationSecs":100,"clockRunning":true,"projectedBreachAt":"2026-12-23T22:00:00Z"},{"metricKind":"first_response","targetDurationSecs":60,"accumulatedActiveSecs":80,"breached":true}]}`),
 	}
 	slaDeltas := WALEventToEntityDeltas(12, slaEv, false)
 	if len(slaDeltas) != 1 {
@@ -707,12 +708,19 @@ func TestWALEventEnvelopeKindsPointerResolutionAndSLATimers(t *testing.T) {
 	if sd.GetWorkItem() != nil || sd.Payload != nil {
 		t.Fatalf("SLA_TIMER_UPDATE must NOT fabricate a WorkItem payload, got %+v", sd.Payload)
 	}
-	if len(sd.SlaTimers) != 1 {
-		t.Fatalf("expected 1 SlaTimerSnapshot, got %d", len(sd.SlaTimers))
+	if sd.EntityVersion != 3 || len(sd.SlaTimers) != 2 || !sd.SlaTimers[1].Breached || sd.SlaTimers[1].ClockRunning {
+		t.Fatalf("unexpected timer delta %v", sd)
 	}
 	tm := sd.SlaTimers[0]
-	if tm.MetricKind != "resolution" || tm.AccumulatedActiveSecs != 80 || tm.TargetDurationSecs != 100 || !tm.Warned_75Pct || tm.Breached || !tm.ClockRunning || tm.ProjectedBreachAt == nil {
+	if tm.MetricKind != "resolution" || tm.AccumulatedActiveSecs != 80 || tm.TargetDurationSecs != 100 || !tm.Warned_75Pct || tm.Warned_90Pct || tm.Breached || !tm.ClockRunning || tm.ProjectedBreachAt == nil {
 		t.Fatalf("unexpected SlaTimerSnapshot: %+v", tm)
+	}
+
+	malformed := slaEv
+	malformed.TokenizedPayload = []byte(`{"slaTimers":[{"targetDurationSecs":"broken"}]}`)
+	recovered := WALEventToEntityDeltas(13, malformed, false)
+	if len(recovered) != 1 || recovered[0].EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_POINTER {
+		t.Fatalf("invalid timer payload must trigger a fresh read, got %v", recovered)
 	}
 
 	// Visibility tightening on SLA delta strips both Payload and SlaTimers on tombstone conversion.

@@ -12,23 +12,24 @@ import (
 	"connectrpc.com/connect"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
 // These requests describe repeatable changes. Never persist credentials,
 // bearer tokens, or relative grant durations in a delivery.
 type commandDelivery struct {
-	Role          string                            `json:"role,omitempty"`
-	Alarm         string                            `json:"alarm,omitempty"`
-	SLA           *postgres.SLATimerEscalationEvent `json:"sla,omitempty"`
-	Action        string                            `json:"action"`
-	Relationships []authz.Relationship              `json:"relationships,omitempty"`
-	Actor         string                            `json:"actor,omitempty"`
-	Ticket        string                            `json:"ticket,omitempty"`
-	ExpiresAt     *time.Time                        `json:"expires_at,omitempty"`
-	MaxAllowedAt  *time.Time                        `json:"max_allowed_at,omitempty"`
-	Team          string                            `json:"team,omitempty"`
-	ObjectKey     string                            `json:"object_key,omitempty"`
+	Role          string               `json:"role,omitempty"`
+	Alarm         string               `json:"alarm,omitempty"`
+	SLA           *sla.Escalation      `json:"sla,omitempty"`
+	Action        string               `json:"action"`
+	Relationships []authz.Relationship `json:"relationships,omitempty"`
+	Actor         string               `json:"actor,omitempty"`
+	Ticket        string               `json:"ticket,omitempty"`
+	ExpiresAt     *time.Time           `json:"expires_at,omitempty"`
+	MaxAllowedAt  *time.Time           `json:"max_allowed_at,omitempty"`
+	Team          string               `json:"team,omitempty"`
+	ObjectKey     string               `json:"object_key,omitempty"`
 }
 
 func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDelivery) error {

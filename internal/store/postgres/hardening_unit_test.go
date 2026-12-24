@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 )
@@ -80,50 +79,6 @@ func TestAgentExecStatusRoundTripDistinctness(t *testing.T) {
 		if got != tc.back {
 			t.Fatalf("FromSQLAgentExecStatus(%q) = %q, want %q", sqlVal, got, tc.back)
 		}
-	}
-}
-
-func TestProjectBusinessDeadlineWeekendHolidayDSTAndClosure(t *testing.T) {
-	monFri := `[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]`
-
-	// 1. Exact B18 repro: Friday 2026-05-15 16:31 UTC with 59 business minutes left -> Monday 2026-05-18 08:30 UTC!
-	fri := time.Date(2026, 5, 15, 16, 31, 0, 0, time.UTC)
-	got := ProjectBusinessDeadline("UTC", monFri, nil, fri, 59*60)
-	want := time.Date(2026, 5, 18, 8, 30, 0, 0, time.UTC)
-	if !got.Equal(want) {
-		t.Fatalf("weekend projection got %s, want %s", got, want)
-	}
-
-	// 2. With Monday 2026-05-18 as a public holiday -> Tuesday 2026-05-19 08:30 UTC!
-	gotHol := ProjectBusinessDeadline("UTC", monFri, []string{"2026-05-18"}, fri, 59*60)
-	wantHol := time.Date(2026, 5, 19, 8, 30, 0, 0, time.UTC)
-	if !gotHol.Equal(wantHol) {
-		t.Fatalf("holiday projection got %s, want %s", gotHol, wantHol)
-	}
-
-	// 3. Injected closure fallback (empty DB calendar fields, custom calc callback like probes_test.go):
-	gotClosure := ProjectDeadlineWithCalculator("", "", nil, fri, 59*60, func(_, _ string, _ []string, from, to time.Time) int32 {
-		return CalculateActiveBusinessSecondsPG("UTC", monFri, nil, from, to)
-	})
-	if !gotClosure.Equal(want) {
-		t.Fatalf("closure projection got %s, want %s", gotClosure, want)
-	}
-
-	// 4. DST spring-forward in Europe/Oslo (2026-03-29 02:00 -> 03:00 CEST):
-	//    Friday 2026-03-27 16:30 CET (+01:00 = 15:30 UTC) + 60m business time -> Monday 2026-03-30 08:30 CEST (+02:00 = 06:30 UTC)!
-	friCET := time.Date(2026, 3, 27, 15, 30, 0, 0, time.UTC)
-	gotDST := ProjectBusinessDeadline("Europe/Oslo", monFri, nil, friCET, 60*60)
-	wantDST := time.Date(2026, 3, 30, 6, 30, 0, 0, time.UTC)
-	if !gotDST.Equal(wantDST) {
-		t.Fatalf("DST projection got %s, want %s", gotDST, wantDST)
-	}
-
-	// 5. Two-week outage accrual (10 business days * 9 hours = 324,000s):
-	startMon := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
-	endFri := time.Date(2026, 6, 12, 17, 0, 0, 0, time.UTC)
-	accrued := CalculateActiveBusinessSecondsPG("UTC", monFri, nil, startMon, endFri)
-	if accrued != 10*9*3600 {
-		t.Fatalf("two-week accrual got %d, want %d", accrued, 10*9*3600)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
@@ -494,12 +495,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				writeTMFConnectError(w, gErr)
 				return
 			}
-			schedule, err := s.State.workItemSLA(ctx, sess, candidate)
-			if err != nil {
-				writeTMFConnectError(w, err)
-				return
-			}
-			fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, schedule)
+			fromState := setWorkItemState(candidate, targetLifecycle, patchTransitionReason, nil, now)
 			tlEntry = &v1.TimelineEntry{
 				TenantId:           candidate.TenantId,
 				WorkItemId:         candidate.Id,
@@ -520,7 +516,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				"fields_updated": hasFieldMut,
 				"source":         "tmf_patch",
 			}
-			if isTerminalWorkItemState(candidate.LifecycleState) {
+			if sla.IsTerminal(candidate.LifecycleState) {
 				autoResolveActor = caller.SubjectID
 				autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
 				buildPageSig = func(pageID, wfID string) []byte {
@@ -634,7 +630,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			"fields_updated": hasFieldMut,
 			"source":         "tmf_patch",
 		}
-		if isTerminalWorkItemState(candidate.LifecycleState) {
+		if sla.IsTerminal(candidate.LifecycleState) {
 			autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
 			for _, pg := range s.State.incidentPages[candidate.TenantId] {
 				if pg == nil || (pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED") || pg.WorkItemId != candidate.Id {

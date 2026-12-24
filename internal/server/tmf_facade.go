@@ -18,6 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -714,7 +715,7 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 				if wi == nil {
 					continue
 				}
-				if isTerminalWorkItemState(wi.LifecycleState) {
+				if sla.IsTerminal(wi.LifecycleState) {
 					continue
 				}
 				for _, tm := range wi.SlaTimers {

@@ -565,7 +565,7 @@ func boundWALPayloadSize(ev RelayedWALEvent) RelayedWALEvent {
 		ev.EnvelopeKind = WALEnvelopeKindRecordPointer
 		return ev
 	}
-	if isSLATimerUpdatePayload(ev, ev.TokenizedPayload) {
+	if isSLATimerUpdate(ev) {
 		ev.EnvelopeKind = WALEnvelopeKindSLATimerUpdate
 		return ev
 	}

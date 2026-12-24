@@ -121,8 +121,7 @@ func legacySubjectProfileAAD(tenantID, subjectID string) []byte {
 }
 
 // preparePreSealedAudit canonicalizes RFC-8785 JCS and encrypts the forensic payload
-// under `tenant-kek-<tenantID>` BEFORE opening a Postgres transaction so zero DB locks
-// are held during payload encryption.
+// under the tenant key. Callers with known inputs can prepare it before taking locks.
 func (s *Store) preparePreSealedAudit(ctx context.Context, in *AuditAppendInput) (*preSealedAuditEnvelope, error) {
 	if in == nil {
 		return nil, nil
@@ -1954,11 +1953,20 @@ func (s *Store) UpsertSlaPolicy(ctx context.Context, sess SessionContext, pol *v
 // ResolveSLASchedule reads the selected targets and their exact business
 // calendar in the same snapshot. An omitted policy chooses the first by name.
 func (s *Store) ResolveSLASchedule(ctx context.Context, sess SessionContext, tenantID, policyID string) (*v1.SlaPolicy, *v1.BusinessCalendar, error) {
+	var pol *v1.SlaPolicy
+	var cal *v1.BusinessCalendar
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		pol, cal, err = resolveSLAScheduleTx(ctx, tx, tenantID, policyID)
+		return err
+	})
+	return pol, cal, err
+}
+func resolveSLAScheduleTx(ctx context.Context, tx pgx.Tx, tenantID, policyID string) (*v1.SlaPolicy, *v1.BusinessCalendar, error) {
 	var pol v1.SlaPolicy
 	var cal v1.BusinessCalendar
 	var matrix []byte
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
             SELECT p.id::text, COALESCE(p.calendar_id::text,''), p.target_matrix, p.pause_on_states,
                    COALESCE(c.id::text,''), COALESCE(c.iana_timezone,''), COALESCE(c.weekly_windows::text,''),
                    ARRAY(SELECT to_char(d,'YYYY-MM-DD') FROM unnest(c.holiday_iso_dates) AS d)
@@ -1966,8 +1974,7 @@ func (s *Store) ResolveSLASchedule(ctx context.Context, sess SessionContext, ten
               LEFT JOIN public.business_calendars c ON c.tenant_id=p.tenant_id AND c.id=p.calendar_id
              WHERE p.tenant_id=$1::uuid AND ($2::text='' OR p.id::text=$2)
              ORDER BY p.name COLLATE "C", p.id LIMIT 1`, tenantID, policyID).Scan(
-			&pol.Id, &pol.CalendarId, &matrix, &pol.PauseOnStates, &cal.Id, &cal.IanaTimezone, &cal.WeeklyWindowsJson, &cal.HolidayIsoDates)
-	})
+		&pol.Id, &pol.CalendarId, &matrix, &pol.PauseOnStates, &cal.Id, &cal.IanaTimezone, &cal.WeeklyWindowsJson, &cal.HolidayIsoDates)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, nil
 	}

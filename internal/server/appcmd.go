@@ -261,15 +261,6 @@ func validateWorkItemLifecycleState(kind v1.WorkItemKind, targetState string) (c
 	return postgres.FromSQLLifecycleState(sqlVal), sqlVal, nil
 }
 
-func isTerminalWorkItemState(state string) bool {
-	switch strings.ToUpper(strings.TrimSpace(state)) {
-	case "RESOLVED", "CLOSED", "CANCELLED", "CANCELED", "COMPLETED", "REJECTED", "FAILED", "ABORTED", "COMPENSATION_FAILED":
-		return true
-	default:
-		return false
-	}
-}
-
 // EnforceReadConsistency evaluates `ReadConsistency` across all read RPCs (`B22`) using explicit
 // body-over-header precedence:
 //  1. Rejects stale/mismatched `expected_store_epoch_id` with `connect.CodeFailedPrecondition`.

@@ -910,7 +910,8 @@ func TestV101Regression_B11_B12_B13_B14_B18_StreamingRingWebhookAndSLA(t *testin
 		EntityID:         workID,
 		Operation:        "state_change",
 		EntityVersion:    1,
-		TokenizedPayload: []byte(`{"id":"w","tenantId":"t","displayKey":"INC-100","metricKind":"resolution","slaEscalation":"warned_75","activeSecs":80,"targetSecs":100}`),
+		CEType:           "io.openmsp.v1.sla.warned_75",
+		TokenizedPayload: []byte(`{"id":"` + workID + `","tenantId":"` + id.DemoTenantOsloLogisticsID + `","slaTimers":[{"metricKind":"resolution","warned75Pct":true,"accumulatedActiveSecs":80,"targetDurationSecs":100}]}`),
 	}
 	slaDeltas := streaming.WALEventToEntityDeltas(10, slaEv, false)
 	if len(slaDeltas) != 1 || slaDeltas[0].EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE ||
@@ -981,7 +982,11 @@ func TestV101Regression_B11_B12_B13_B14_B18_StreamingRingWebhookAndSLA(t *testin
 	fri1631 := time.Date(2026, 5, 15, 16, 31, 0, 0, time.UTC)
 	wantMon0830 := time.Date(2026, 5, 18, 8, 30, 0, 0, time.UTC)
 
-	timers := (slaSchedule{policy: pol, calendar: cal}).initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
+	schedule, scheduleErr := newSLASchedule(pol, cal)
+	if scheduleErr != nil {
+		t.Fatal(scheduleErr)
+	}
+	timers := schedule.initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
 	if len(timers) != 1 || !timers[0].ProjectedBreachAt.AsTime().UTC().Equal(wantMon0830) {
 		t.Fatalf("B18: initial projected breach mismatch: got %+v want %v", timers, wantMon0830)
 	}

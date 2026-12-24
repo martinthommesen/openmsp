@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestTicketCreationUsesPolicyCalendarBeforeFirstTick(t *testing.T) {
@@ -72,4 +73,23 @@ func TestTicketCreationUsesPolicyCalendarBeforeFirstTick(t *testing.T) {
 			check(response.Msg.WorkItem, policy, want)
 		}
 	})
+}
+
+func TestTransitionAccountsForElapsedBusinessTimeBeforeCompletion(t *testing.T) {
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, elapsed := range []time.Duration{time.Hour - time.Second, time.Hour, time.Hour + time.Minute, 10 * 24 * time.Hour} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			wi := &v1.WorkItem{LifecycleState: "OPEN", SlaTimers: []*v1.SlaTimerSnapshot{{MetricKind: "resolution", ClockRunning: true, TargetDurationSecs: 3600, LastResumedAt: timestamppb.New(start)}}}
+			now := timestamppb.New(start.Add(elapsed))
+			applyWorkItemStateTransitionTimers(wi, "RESOLVED", "", nil, now, slaSchedule{})
+			timer := wi.SlaTimers[0]
+			if timer.AccumulatedActiveSecs != int32(elapsed/time.Second) || timer.ClockRunning || timer.Breached != (elapsed >= time.Hour) || !timer.CompletedAt.AsTime().Equal(now.AsTime()) {
+				t.Fatalf("completion lost active time or the breach: %v", timer)
+			}
+			applyWorkItemStateTransitionTimers(wi, "CLOSED", "", nil, timestamppb.New(start.AddDate(0, 1, 0)), slaSchedule{})
+			if !timer.CompletedAt.AsTime().Equal(now.AsTime()) {
+				t.Fatal("later close moved the completion into the next month")
+			}
+		})
+	}
 }

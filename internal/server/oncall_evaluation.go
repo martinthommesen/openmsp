@@ -10,12 +10,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"google.golang.org/protobuf/proto"
 )
 
 func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) error {
-	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 || isTerminalWorkItemState(wi.LifecycleState) {
+	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 || sla.IsTerminal(wi.LifecycleState) {
 		return nil
 	}
 	return s.State.submitDelivery(ctx, wi.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Ticket: wi.Id})
@@ -28,22 +28,22 @@ func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, call
 	return s.State.submitDelivery(ctx, alarm.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Alarm: alarm.Id, Ticket: alarm.WorkItemId})
 }
 
-func slaPageRequest(event postgres.SLATimerEscalationEvent) commandDelivery {
+func slaPageRequest(event sla.Escalation) commandDelivery {
 	return commandDelivery{Action: "evaluate_page", Actor: id.CanonicalOrV5("actor", "system-sla-monitor"), Role: "msp_operator", Ticket: event.WorkItemID, SLA: &event}
 }
 
-func pagesOnSLA(event postgres.SLATimerEscalationEvent) bool {
+func pagesOnSLA(event sla.Escalation) bool {
 	return event.ThresholdKind == "warned_90" || event.ThresholdKind == "breached"
 }
 
-func encodeSLAPage(event postgres.SLATimerEscalationEvent) ([]byte, error) {
+func encodeSLAPage(event sla.Escalation) ([]byte, error) {
 	if !pagesOnSLA(event) {
 		return nil, nil
 	}
 	return json.Marshal(slaPageRequest(event))
 }
 
-func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []postgres.SLATimerEscalationEvent) error {
+func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []sla.Escalation) error {
 	var result error
 	for _, event := range events {
 		if pagesOnSLA(event) {
@@ -80,7 +80,7 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		}
 		s.mu.RUnlock()
 	}
-	if d.Ticket != "" && wi == nil || wi != nil && isTerminalWorkItemState(wi.LifecycleState) {
+	if d.Ticket != "" && wi == nil || wi != nil && sla.IsTerminal(wi.LifecycleState) {
 		return nil
 	}
 	priority := wi.GetPriority()

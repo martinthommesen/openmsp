@@ -20,6 +20,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
@@ -1676,7 +1677,7 @@ func (s *ControlPlaneServer) hasActiveTenantTicketOrAlarmLocked(tenantID, ticket
 		return "", false
 	}
 	if wi := s.findWorkItemLocked(tenantID, ref); wi != nil {
-		if !isTerminalWorkItemState(wi.LifecycleState) {
+		if !sla.IsTerminal(wi.LifecycleState) {
 			return wi.Id, true
 		}
 	}
@@ -3426,7 +3427,7 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 			if err := s.State.SyncWorkItemAuthzTuples(ctx, updatedWI); err != nil {
 				return nil, err
 			}
-			if shouldCheckAutoPage && !isTerminalWorkItemState(updatedWI.LifecycleState) {
+			if shouldCheckAutoPage && !sla.IsTerminal(updatedWI.LifecycleState) {
 				if err := s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI); err != nil {
 					return nil, err
 				}
@@ -3531,7 +3532,7 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 		s.State.mu.Unlock()
 
 		// B25: Trigger on-call escalation when priority promotion or team reassignment qualifies!
-		if shouldCheckAutoPage && !isTerminalWorkItemState(clonedWI.LifecycleState) {
+		if shouldCheckAutoPage && !sla.IsTerminal(clonedWI.LifecycleState) {
 			if err := s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI); err != nil {
 				return nil, err
 			}
@@ -3550,13 +3551,21 @@ func canonicalizeTargetLifecycleState(kind v1.WorkItemKind, rawState string) (st
 }
 
 func applyWorkItemStateTransitionTimers(
+	wi *v1.WorkItem, targetState, reason string, assignee *string, now *timestamppb.Timestamp, schedule slaSchedule,
+) string {
+	for _, timer := range wi.SlaTimers {
+		schedule.clock.Advance(timer, targetState, now.AsTime())
+	}
+	return setWorkItemState(wi, targetState, reason, assignee, now)
+}
+
+// PostgreSQL advances its own timers while holding the work item lock.
+func setWorkItemState(
 	wi *v1.WorkItem,
 	targetState, reason string,
 	assignee *string,
 	now *timestamppb.Timestamp,
-	schedule slaSchedule,
 ) string {
-	calTZ, calWin, calHolidays, pauseStates := schedule.clockRules()
 	fromState := wi.LifecycleState
 	wi.LifecycleState = targetState
 	wi.StatusChangeReason = reason
@@ -3572,59 +3581,6 @@ func applyWorkItemStateTransitionTimers(
 	}
 	if strings.EqualFold(wi.LifecycleState, "CLOSED") {
 		wi.ClosedAt = now
-	}
-	nowWhole := now.AsTime().UTC().Truncate(time.Second)
-	isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
-
-	for _, timer := range wi.SlaTimers {
-		if timer == nil || timer.CompletedAt != nil {
-			continue
-		}
-		metricLower := strings.ToLower(strings.TrimSpace(timer.MetricKind))
-		timer.MetricKind = metricLower
-		isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
-
-		syntheticClock := false
-		if timer.LastResumedAt != nil {
-			resumedWhole := timer.LastResumedAt.AsTime().UTC().Truncate(time.Second)
-			if nowWhole.Sub(resumedWhole) > 7*24*time.Hour || resumedWhole.Sub(nowWhole) > time.Hour {
-				syntheticClock = true
-			} else if timer.ClockRunning && nowWhole.After(resumedWhole) {
-				timer.AccumulatedActiveSecs += CalculateActiveBusinessSeconds(calTZ, calWin, calHolidays, resumedWhole, nowWhole)
-				timer.LastResumedAt = timestamppb.New(nowWhole)
-			}
-		} else if timer.PausedAt != nil {
-			pausedTime := timer.PausedAt.AsTime().UTC()
-			if nowWhole.Sub(pausedTime) > 7*24*time.Hour || pausedTime.Sub(nowWhole) > time.Hour {
-				syntheticClock = true
-			}
-		}
-
-		if isTerm {
-			timer.ClockRunning = false
-			timer.CompletedAt = now
-		} else if isPaused && timer.ClockRunning {
-			if !syntheticClock {
-				timer.ClockRunning = false
-				timer.PausedAt = now
-			}
-		} else if !isPaused && !timer.ClockRunning {
-			if !syntheticClock {
-				timer.ClockRunning = true
-				timer.LastResumedAt = timestamppb.New(nowWhole)
-				timer.PausedAt = nil
-			}
-		}
-		if timer.ClockRunning && !syntheticClock && timer.TargetDurationSecs > 0 {
-			rem := timer.TargetDurationSecs - timer.AccumulatedActiveSecs
-			if rem <= 0 {
-				timer.ProjectedBreachAt = timestamppb.New(nowWhole)
-			} else {
-				timer.ProjectedBreachAt = timestamppb.New(
-					postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, nowWhole, rem, CalculateActiveBusinessSeconds),
-				)
-			}
-		}
 	}
 	wi.Version++
 	wi.UpdatedAt = now
@@ -3659,12 +3615,8 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, gErr
 			}
 			now := timestamppb.Now()
-			schedule, err := s.State.workItemSLA(ctx, sess, wi)
-			if err != nil {
-				return nil, err
-			}
-			wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
-			fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, schedule)
+			wasTerminal := sla.IsTerminal(wi.LifecycleState)
+			fromState := setWorkItemState(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now)
 			wi.Version = expectedVer // UpdateWorkItemCAS checks expectedVer and sets version = expectedVer + 1
 			vis := req.Msg.CommentVisibility
 			if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
@@ -3705,7 +3657,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			if err := s.State.SyncWorkItemAuthzTuples(ctx, updatedWI); err != nil {
 				return nil, err
 			}
-			if wasTerminal && !isTerminalWorkItemState(updatedWI.LifecycleState) {
+			if wasTerminal && !sla.IsTerminal(updatedWI.LifecycleState) {
 				if err := s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI); err != nil {
 					return nil, err
 				}
@@ -3745,7 +3697,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			s.State.mu.Unlock()
 			return nil, gErr
 		}
-		wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
+		wasTerminal := sla.IsTerminal(wi.LifecycleState)
 		now := timestamppb.Now()
 		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
 		if err != nil {
@@ -3785,7 +3737,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			if err := s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState)); err != nil {
 				return nil, err
 			}
-		} else if wasTerminal && !isTerminalWorkItemState(clonedWI.LifecycleState) {
+		} else if wasTerminal && !sla.IsTerminal(clonedWI.LifecycleState) {
 			if err := s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI); err != nil {
 				return nil, err
 			}
@@ -3911,6 +3863,10 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		if wi == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
 		}
+		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
+		if err != nil {
+			return nil, err
+		}
 		var target *v1.ServiceOrderItem
 		for _, item := range wi.OrderItems {
 			if item.ItemCode == req.Msg.ItemCode {
@@ -3926,12 +3882,13 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
 		}
 		parentState, parentReason := reconcileServiceOrderParentState(wi.OrderItems)
-		wi.LifecycleState = parentState
-		if parentReason != "" {
-			wi.StatusChangeReason = parentReason
+		if parentReason == "" {
+			parentReason = wi.StatusChangeReason
 		}
-		wi.Version++
-		wi.UpdatedAt = timestamppb.Now()
+		applyWorkItemStateTransitionTimers(wi, parentState, parentReason, nil, target.UpdatedAt, schedule)
+		if sla.IsTerminal(parentState) && wi.ResolvedAt == nil {
+			wi.ResolvedAt = target.UpdatedAt
+		}
 		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
 		seal := s.State.appendAuditLocked(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
 		return &v1.TransitionServiceOrderItemResponse{

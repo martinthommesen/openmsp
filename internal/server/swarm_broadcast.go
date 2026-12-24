@@ -158,7 +158,7 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 		return false, err
 	}
 	version := child.Version
-	if err := s.prepareSwarmResolution(ctx, sess, child, entry); err != nil {
+	if err := s.prepareSwarmResolution(ctx, child, entry); err != nil {
 		return false, err
 	}
 	_, _, _, err = s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
@@ -187,7 +187,7 @@ func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, masterID 
 			}
 		}
 		if msg.ResolveAllChildren {
-			if err := s.prepareSwarmResolution(ctx, postgres.SessionContext{}, child, entry); err != nil {
+			if err := s.prepareSwarmResolution(ctx, child, entry); err != nil {
 				return false, err
 			}
 			link.LifecycleState = child.LifecycleState
@@ -200,7 +200,7 @@ func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, masterID 
 	return false, nil
 }
 
-func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, sess postgres.SessionContext, child *v1.WorkItem, entry *v1.TimelineEntry) error {
+func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, child *v1.WorkItem, entry *v1.TimelineEntry) error {
 	if child.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("service orders cannot be resolved by a swarm"))
 	}
@@ -208,12 +208,16 @@ func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, sess po
 	if err != nil {
 		return err
 	}
-	schedule, err := s.State.workItemSLA(ctx, sess, child)
-	if err != nil {
-		return err
-	}
 	entry.StatusChangeReason = "Resolved via Major Incident Swarm broadcast"
-	entry.FromLifecycleState = applyWorkItemStateTransitionTimers(child, target, entry.StatusChangeReason, nil, entry.CreatedAt, schedule)
+	if s.State.PGStore == nil {
+		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, child)
+		if err != nil {
+			return err
+		}
+		entry.FromLifecycleState = applyWorkItemStateTransitionTimers(child, target, entry.StatusChangeReason, nil, entry.CreatedAt, schedule)
+	} else {
+		entry.FromLifecycleState = setWorkItemState(child, target, entry.StatusChangeReason, nil, entry.CreatedAt)
+	}
 	entry.ToLifecycleState = child.LifecycleState
 	return nil
 }

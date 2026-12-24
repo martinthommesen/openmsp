@@ -26,6 +26,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
@@ -743,7 +744,7 @@ func (s *ControlPlaneServer) UpsertBusinessCalendar(ctx context.Context, req *co
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	if vErr := ValidateBusinessCalendarSpec(req.Msg.IanaTimezone, req.Msg.WeeklyWindowsJson, req.Msg.HolidayIsoDates); vErr != nil {
+	if _, vErr := sla.ParseCalendar(req.Msg.IanaTimezone, req.Msg.WeeklyWindowsJson, req.Msg.HolidayIsoDates); vErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertBusinessCalendarProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertBusinessCalendarResponse, error) {
@@ -4101,7 +4102,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 			}
 		}
 		for _, wi := range workItems {
-			if wi == nil || isTerminalWorkItemState(wi.LifecycleState) {
+			if wi == nil || sla.IsTerminal(wi.LifecycleState) {
 				continue
 			}
 			atRisk := false

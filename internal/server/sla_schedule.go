@@ -7,21 +7,22 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type slaSchedule struct {
-	policy   *v1.SlaPolicy
-	calendar *v1.BusinessCalendar
+	policy *v1.SlaPolicy
+	clock  sla.Clock
 }
 
-func (s slaSchedule) clockRules() (string, string, []string, []string) {
-	paused := s.policy.GetPauseOnStates()
-	if len(paused) == 0 {
-		paused = []string{"held", "pending"}
+func newSLASchedule(policy *v1.SlaPolicy, calendar *v1.BusinessCalendar) (slaSchedule, error) {
+	clock, err := sla.NewClock(policy, calendar)
+	if err != nil {
+		return slaSchedule{}, connect.NewError(connect.CodeFailedPrecondition, err)
 	}
-	return s.calendar.GetIanaTimezone(), s.calendar.GetWeeklyWindowsJson(), s.calendar.GetHolidayIsoDates(), paused
+	return slaSchedule{policy: policy, clock: clock}, nil
 }
 
 // Existing tickets keep their policy choice, including a 24-hour clock with
@@ -35,10 +36,11 @@ func (s *State) workItemSLA(ctx context.Context, sess postgres.SessionContext, w
 
 // Callers hold the state lock for the in-memory store.
 func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, tenantID, policyID string) (slaSchedule, error) {
-	var out slaSchedule
+	var policy *v1.SlaPolicy
+	var calendar *v1.BusinessCalendar
 	if s.PGStore != nil {
 		var err error
-		out.policy, out.calendar, err = s.PGStore.ResolveSLASchedule(ctx, sess, tenantID, policyID)
+		policy, calendar, err = s.PGStore.ResolveSLASchedule(ctx, sess, tenantID, policyID)
 		if err != nil {
 			return slaSchedule{}, mapStoreErrorToConnect(err)
 		}
@@ -47,26 +49,23 @@ func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, te
 			if policyID != "" && pol.Id != policyID {
 				continue
 			}
-			if out.policy == nil || pol.Name < out.policy.Name || (pol.Name == out.policy.Name && pol.Id < out.policy.Id) {
-				out.policy = pol
+			if policy == nil || pol.Name < policy.Name || (pol.Name == policy.Name && pol.Id < policy.Id) {
+				policy = pol
 			}
 		}
-		if calendarID := out.policy.GetCalendarId(); calendarID != "" {
+		if calendarID := policy.GetCalendarId(); calendarID != "" {
 			for _, cal := range s.calendars[tenantID] {
 				if cal.Id == calendarID {
-					out.calendar = cal
+					calendar = cal
 					break
 				}
 			}
 		}
 	}
-	if policyID != "" && out.policy == nil {
+	if policyID != "" && policy == nil {
 		return slaSchedule{}, connect.NewError(connect.CodeInvalidArgument, errors.New("SLA policy not found for this tenant"))
 	}
-	if out.policy.GetCalendarId() != "" && out.calendar == nil {
-		return slaSchedule{}, connect.NewError(connect.CodeFailedPrecondition, errors.New("SLA policy calendar is unavailable"))
-	}
-	return out, nil
+	return newSLASchedule(policy, calendar)
 }
 
 func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
@@ -75,8 +74,6 @@ func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, now *ti
 		baseNow = now.AsTime().UTC().Truncate(time.Second)
 	}
 	resumedProto := timestamppb.New(baseNow)
-
-	calTZ, calWin, calHolidays, _ := s.clockRules()
 
 	var bestRule *v1.SlaTargetRule
 	bestScore := -1
@@ -107,42 +104,17 @@ func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, now *ti
 		}
 	}
 
-	projectBreach := func(targetSecs int32) *timestamppb.Timestamp {
-		return timestamppb.New(postgres.ProjectBusinessDeadline(calTZ, calWin, calHolidays, baseNow, targetSecs))
-	}
-
 	var out []*v1.SlaTimerSnapshot
-	if bestRule != nil {
-		if bestRule.ResponseTargetSecs > 0 {
-			out = append(out, &v1.SlaTimerSnapshot{
-				MetricKind:            "first_response",
-				TargetDurationSecs:    bestRule.ResponseTargetSecs,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     projectBreach(bestRule.ResponseTargetSecs),
-			})
+	addTimer := func(kind string, seconds int32) {
+		if seconds <= 0 {
+			return
 		}
-		if bestRule.ResolutionTargetSecs > 0 {
-			out = append(out, &v1.SlaTimerSnapshot{
-				MetricKind:            "resolution",
-				TargetDurationSecs:    bestRule.ResolutionTargetSecs,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     projectBreach(bestRule.ResolutionTargetSecs),
-			})
-		}
+		out = append(out, &v1.SlaTimerSnapshot{MetricKind: kind, TargetDurationSecs: seconds, ClockRunning: true, LastResumedAt: resumedProto, ProjectedBreachAt: s.clock.Project(baseNow, seconds)})
 	}
+	addTimer("first_response", bestRule.GetResponseTargetSecs())
+	addTimer("resolution", bestRule.GetResolutionTargetSecs())
 	if len(out) == 0 {
-		out = append(out, &v1.SlaTimerSnapshot{
-			MetricKind:            "resolution",
-			TargetDurationSecs:    3600,
-			AccumulatedActiveSecs: 0,
-			ClockRunning:          true,
-			LastResumedAt:         resumedProto,
-			ProjectedBreachAt:     projectBreach(3600),
-		})
+		addTimer("resolution", 3600)
 	}
 	return out
 }

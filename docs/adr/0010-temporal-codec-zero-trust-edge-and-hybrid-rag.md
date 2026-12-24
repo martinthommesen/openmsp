@@ -36,7 +36,8 @@ Transitioning OpenMSP from control-plane contract verification (Milestone 2) to 
    - Wire `@effect/ai` (`@effect/ai-openai` structured outputs for `vLLM`, `Ollama`, and OpenAI-compatible endpoints) enforcing per-tenant `LlmRoutingPolicy` (`allowed_providers`, `residency_region`, pre-egress PII tokenization, and fail-closed `OBSERVE_ONLY` downgrade when no permitted provider is available).
    - Compute 1024d `BAAI/bge-m3` embeddings strictly over tokenized non-PII markdown, query `knowledge_entries` under per-command RLS with `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` fused with PostgreSQL FTS via Reciprocal Rank Fusion ($k=60$), and re-embed affected entries upon GDPR Art. 17 `ErasePersonalData`.
 7. **Multi-Pod-Safe Business-Calendar SLA Engine & OpenBao-Signed TMF `/hub` Webhooks (`M3-Q8`)**:
-   - Advance `work_item_sla_timers` across tenant business calendars, holidays, and pause states under multi-pod coordination (`FOR UPDATE SKIP LOCKED` / NATS KV lease), emitting idempotent `75%`, `90%`, and `100%` breach events + Audit Seals, and deliver `X-OpenMSP-Signature-256` CloudEvents 1.0 webhooks signed with OpenBao KV v2 secrets (`exponential backoff -> dead_letter` + `ReplayDeadLetterDeliveries`).
+   - Advance `work_item_sla_timers` under the same parent ticket lock used for lifecycle changes. Scan running and paused tickets separately by ticket ID with `FOR UPDATE SKIP LOCKED`. Persist threshold flags, audit, timeline, relay events and pending delivery in one transaction. A tick crossing multiple thresholds delivers the highest one for each metric and marks earlier thresholds as passed.
+   - Deliver `X-OpenMSP-Signature-256` CloudEvents 1.0 webhooks signed with OpenBao KV v2 secrets (`exponential backoff -> dead_letter` + `ReplayDeadLetterDeliveries`).
 
 ## Consequences
 
@@ -72,5 +73,5 @@ Following a 5-agent adversarial security, determinism, database, edge-worker, an
 
 5. **Index-Backed Hybrid RRF, Fail-Safe GDPR Vector `NULL`ing, Whole-Second Paginated SLA Clocks, Hardened `/hub` Webhooks & Pre-Bundled V8 Workflows (`M3H-Q5`, `M3H-Q6`, `M3H-Q10`):**
    - Hybrid RRF uses two index-backed top-K CTEs (`idx_knowledge_entries_hnsw` + `idx_knowledge_entries_fts`) with pre-`LIMIT` SQL `visibility` filtering and `pg_settings`-guarded `hnsw.iterative_scan`; `EraseSubjectPii` runs under tenant-scoped `system_projector` and immediately `NULL`s embeddings if `BAAI/bge-m3` is unreachable.
-   - SLA clocks derive `first_response` and `resolution` targets from `SlaPolicy.TargetRules`, integrate whole-second cursors across overnight/merged windows with paginated fairness, and `/hub` webhooks block `msp_internal` events and private-IP SSRF across all profiles with `UNIQUE (tenant_id, subscription_id, jetstream_seq)`.
+   - SLA clocks derive `first_response` and `resolution` targets from `SlaPolicy.TargetRules`, and integrate whole-second intervals across overnight and merged windows. `/hub` webhooks block `msp_internal` events and private-IP SSRF across all profiles with `UNIQUE (tenant_id, subscription_id, jetstream_seq)`.
    - `Dockerfile.worker-ts` pre-bundles `workflow-bundle.js` at image build time, eliminating runtime Webpack compilations.

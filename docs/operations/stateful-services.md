@@ -69,7 +69,15 @@ To run the PostgreSQL tests locally, use `scripts/test-postgres.sh -v` with Dock
 
 ## SLA calendars
 
-A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Deleting or changing a calendar affects future projections. Migration 012 converts empty SLA target objects to lists. Check any other non-list values in `sla_policies.target_matrix` against the intended targets before upgrading. The migration rejects malformed target sets.
+A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Tickets created without a policy stay on continuous time if a policy is later added.
+
+Use local 24-hour `HH:MM` for each window. Day 1 is Monday and 7 is Sunday. An end earlier than the start crosses midnight. Use `00:00` to `24:00` for a full day. Windows that overlap count once. Holidays exclude their entire local date, including the early hours of a shift started the day before. A repeated hour counts twice and a skipped hour contributes no time. An empty window list keeps the whole week open except for holidays.
+
+Monitoring recalculates open deadlines using the current calendar. Changing it preserves previously accumulated seconds and applies the new hours from the last recorded clock position. Configure specific pause states when only some holds should suspend the clock. An empty list uses all holds. Completion freezes the result even if the ticket reopens. A timer reaching its target exactly is breached.
+
+Before switching releases, stop the old writers, let the relay catch up and reload open consoles. The relay and console use complete, per-ticket timer snapshots at the ticket’s version. A stale local projection without these fields requires a fresh snapshot.
+
+Migration 012 converts empty SLA target objects to lists. Check any other non-list values in `sla_policies.target_matrix` against the intended targets before upgrading. The migration rejects malformed target sets.
 
 ## Execution traces
 

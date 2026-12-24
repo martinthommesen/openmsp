@@ -27,6 +27,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -57,90 +58,11 @@ type memQueuedWebhook struct {
 }
 
 // =============================================================================
-// 1. Business-Calendar Validation, Overnight/Merged Intervals & SLA Seeding
-// =============================================================================
-
-type weeklyWindowSpec struct {
-	Days  []int  `json:"days"`  // ISO 1=Mon..7=Sun (also accepts 0=Sun)
-	Start string `json:"start"` // "HH:MM"
-	End   string `json:"end"`   // "HH:MM"
-}
-
-func parseHHMMMinutes(s string) (int, bool) {
-	parts := strings.Split(strings.TrimSpace(s), ":")
-	if len(parts) != 2 {
-		return 0, false
-	}
-	hh, err1 := strconv.Atoi(parts[0])
-	mm, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil || hh < 0 || hh > 24 || mm < 0 || mm >= 60 {
-		return 0, false
-	}
-	if hh == 24 && mm > 0 {
-		return 0, false
-	}
-	return hh*60 + mm, true
-}
-
-func ValidateBusinessCalendarSpec(ianaTZ, weeklyWindowsJSON string, holidays []string) error {
-	tzTrimmed := strings.TrimSpace(ianaTZ)
-	if tzTrimmed != "" {
-		if _, err := time.LoadLocation(tzTrimmed); err != nil {
-			return fmt.Errorf("invalid IANA timezone %q: %w", ianaTZ, err)
-		}
-	}
-	winTrimmed := strings.TrimSpace(weeklyWindowsJSON)
-	if winTrimmed != "" && winTrimmed != "[]" {
-		var windows []weeklyWindowSpec
-		if err := json.Unmarshal([]byte(winTrimmed), &windows); err != nil {
-			return fmt.Errorf("invalid weekly_windows_json: %w", err)
-		}
-		for idx, w := range windows {
-			if len(w.Days) == 0 {
-				return fmt.Errorf("weekly_windows_json[%d] must specify at least one day (0..7)", idx)
-			}
-			for _, d := range w.Days {
-				if d < 0 || d > 7 {
-					return fmt.Errorf("weekly_windows_json[%d] contains invalid weekday %d (expected 0..7)", idx, d)
-				}
-			}
-			sMin, ok1 := parseHHMMMinutes(w.Start)
-			eMin, ok2 := parseHHMMMinutes(w.End)
-			if !ok1 || !ok2 || sMin == eMin {
-				return fmt.Errorf("weekly_windows_json[%d] has invalid start/end HH:MM window (%q -> %q)", idx, w.Start, w.End)
-			}
-		}
-	}
-	for _, h := range holidays {
-		trimmed := strings.TrimSpace(h)
-		if trimmed == "" {
-			continue
-		}
-		if len(trimmed) < 10 {
-			return fmt.Errorf("invalid holiday ISO date %q (expected YYYY-MM-DD)", h)
-		}
-		if _, err := time.Parse("2006-01-02", trimmed[:10]); err != nil {
-			return fmt.Errorf("invalid holiday ISO date %q: %w", h, err)
-		}
-	}
-	return nil
-}
-
-// CalculateActiveBusinessSeconds integrates active SLA seconds across [from, to)
-// respecting the tenant's IANA timezone, weekly operating windows (including overnight
-// `22:00`–`06:00` shifts, merged overlapping windows, DST shifts, and multi-week outages),
-// and holiday ISO dates (`M3H-Q5`, `B18`).
-func CalculateActiveBusinessSeconds(ianaTZ, weeklyWindowsJSON string, holidays []string, from, to time.Time) int32 {
-	return postgres.CalculateActiveBusinessSecondsPG(ianaTZ, weeklyWindowsJSON, holidays, from, to)
-}
-
-// =============================================================================
 // 2. Multi-Pod-Safe SLA Escalation Ticker (`75%` / `90%` / `breach`)
 // =============================================================================
 
-func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.SLATimerEscalationEvent, error) {
+func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]sla.Escalation, error) {
 	now = now.UTC()
-	tickWhole := now.Truncate(time.Second)
 	sysActor := id.CanonicalOrV5("actor", "system-sla-monitor")
 
 	if s.PGStore != nil {
@@ -149,8 +71,8 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 		if err != nil {
 			return nil, err
 		}
-		var all []postgres.SLATimerEscalationEvent
-		sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
+		var all []sla.Escalation
+		var scanErr error
 		for _, tid := range tenants {
 			sess := postgres.SessionContext{
 				ScopeMode:           "system_projector",
@@ -163,37 +85,33 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 			startCursor := s.slaScanCursors[tid]
 			s.mu.RUnlock()
 
-			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, CalculateActiveBusinessSeconds, encodeSLAPage)
+			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, encodeSLAPage)
 			if tErr != nil {
-				return all, tErr
+				scanErr = errors.Join(scanErr, fmt.Errorf("advance SLA clocks for tenant %s: %w", tid, tErr))
 			}
 
 			s.mu.Lock()
 			if s.slaScanCursors == nil {
 				s.slaScanCursors = make(map[string]postgres.SLAScanCursor)
 			}
-			if nextCursor.Exhausted {
+			if nextCursor == (postgres.SLAScanCursor{}) {
 				delete(s.slaScanCursors, tid)
 			} else {
 				s.slaScanCursors[tid] = nextCursor
 			}
 			s.mu.Unlock()
 
-			for _, ev := range fired {
-				_, _ = s.AppendAuditContext(ctx, sess, tid, sysCaller, "sla."+ev.ThresholdKind, "openmsp://work_item/"+ev.WorkItemID, map[string]any{
-					"display_key": ev.DisplayKey,
-					"metric_kind": ev.MetricKind,
-					"active_secs": ev.ActiveSecs,
-					"target_secs": ev.TargetSecs,
-				})
-				all = append(all, ev)
+			all = append(all, fired...)
+			if ctx.Err() != nil {
+				return all, errors.Join(scanErr, ctx.Err())
 			}
 		}
-		return all, nil
+		return all, scanErr
 	}
 
 	s.mu.Lock()
-	var all []postgres.SLATimerEscalationEvent
+	var all []sla.Escalation
+	var scanErr error
 	sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
 
 	for _, wi := range s.workItems {
@@ -202,127 +120,30 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 		}
 		schedule, err := s.workItemSLA(ctx, postgres.SessionContext{}, wi)
 		if err != nil {
-			s.mu.Unlock()
-			return all, errors.Join(err, s.autoTriggerOnCallForSLAEvents(ctx, all))
+			scanErr = errors.Join(scanErr, err)
+			continue
 		}
-		calTZ, calWin, calHolidays, pauseStates := schedule.clockRules()
-
-		for _, timer := range wi.SlaTimers {
-			if timer == nil || timer.CompletedAt != nil {
-				continue
-			}
-			metricLower := strings.ToLower(strings.TrimSpace(timer.MetricKind))
-			timer.MetricKind = metricLower
-
-			isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
-			isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
-
-			// Fast-skip paused timers whose work item is still paused so paused rows never stall active timers (`B18`).
-			if !timer.ClockRunning && !isTerm && isPaused {
-				continue
-			}
-
-			resumedWhole := tickWhole
-			if timer.LastResumedAt != nil {
-				resumedWhole = timer.LastResumedAt.AsTime().UTC().Truncate(time.Second)
-			}
-			active := timer.AccumulatedActiveSecs
-			cursorAdvanced := false
-			if timer.ClockRunning && tickWhole.After(resumedWhole) {
-				active += CalculateActiveBusinessSeconds(calTZ, calWin, calHolidays, resumedWhole, tickWhole)
-				cursorAdvanced = true
-			}
-
-			if isTerm {
-				timer.AccumulatedActiveSecs = active
-				timer.ClockRunning = false
-				timer.CompletedAt = timestamppb.New(now)
-				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
-				continue
-			}
-			if isPaused && timer.ClockRunning {
-				timer.AccumulatedActiveSecs = active
-				if cursorAdvanced {
-					timer.LastResumedAt = timestamppb.New(tickWhole)
-				}
-				timer.ClockRunning = false
-				timer.PausedAt = timestamppb.New(now)
-				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
-				continue
-			}
-			if !isPaused && !timer.ClockRunning {
-				timer.ClockRunning = true
-				timer.LastResumedAt = timestamppb.New(tickWhole)
-				timer.PausedAt = nil
-				rem := max(int32(0), timer.TargetDurationSecs-active)
-				projBreach := postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, tickWhole, rem, CalculateActiveBusinessSeconds)
-				timer.ProjectedBreachAt = timestamppb.New(projBreach)
-				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
-				continue
-			}
-			if !timer.ClockRunning {
-				continue
-			}
-
-			timer.AccumulatedActiveSecs = active
-			if cursorAdvanced {
-				timer.LastResumedAt = timestamppb.New(tickWhole)
-			}
-			rem := max(int32(0), timer.TargetDurationSecs-active)
-			projBreach := postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, tickWhole, rem, CalculateActiveBusinessSeconds)
-			timer.ProjectedBreachAt = timestamppb.New(projBreach)
-
-			ratio := float64(active) / float64(max(int32(1), timer.TargetDurationSecs))
-			var threshold string
-			if ratio >= 1.0 && !timer.Breached {
-				timer.Warned_75Pct = true
-				timer.Warned_90Pct = true
-				timer.Breached = true
-				threshold = "breached"
-			} else if ratio >= 0.90 && !timer.Warned_90Pct {
-				timer.Warned_75Pct = true
-				timer.Warned_90Pct = true
-				threshold = "warned_90"
-			} else if ratio >= 0.75 && !timer.Warned_75Pct {
-				timer.Warned_75Pct = true
-				threshold = "warned_75"
-			}
-
-			if threshold != "" {
-				s.timelines[wi.Id] = append(s.timelines[wi.Id], &v1.TimelineEntry{
-					Id:                s.nextID("tle"),
-					TenantId:          wi.TenantId,
-					WorkItemId:        wi.Id,
-					EntryType:         "state_transition",
-					Visibility:        v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
-					AuthorPseudonymId: sysActor,
-					AuthorKind:        "system",
-					BodyTokenizedMd:   fmt.Sprintf("SLA `%s` reached **%s** (%ds / %ds active business time).", metricLower, strings.ToUpper(threshold), active, timer.TargetDurationSecs),
-					CreatedAt:         timestamppb.New(now),
-				})
-				// B12: Emit typed SLA_TIMER_UPDATE delta instead of overwriting/replacing the full WorkItem row.
-				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
-				s.appendAuditLocked(wi.TenantId, sysCaller, "sla."+threshold, "openmsp://work_item/"+wi.Id, map[string]any{
-					"display_key": wi.DisplayKey,
-					"metric_kind": metricLower,
-					"active_secs": active,
-					"target_secs": timer.TargetDurationSecs,
-				})
-				all = append(all, postgres.SLATimerEscalationEvent{
-					TenantID:          wi.TenantId,
-					WorkItemID:        wi.Id,
-					DisplayKey:        wi.DisplayKey,
-					MetricKind:        metricLower,
-					ThresholdKind:     threshold,
-					ActiveSecs:        active,
-					TargetSecs:        timer.TargetDurationSecs,
-					ProjectedBreachAt: projBreach,
-				})
-			}
+		step := schedule.clock.Tick(wi, now)
+		if step.Notify {
+			s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
+		}
+		for _, event := range step.Escalations {
+			s.timelines[wi.Id] = append(s.timelines[wi.Id], &v1.TimelineEntry{
+				Id:                s.nextID("tle"),
+				TenantId:          wi.TenantId,
+				WorkItemId:        wi.Id,
+				EntryType:         "state_transition",
+				Visibility:        v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				AuthorPseudonymId: sysActor,
+				AuthorKind:        "system",
+				BodyTokenizedMd:   event.Message(), CreatedAt: timestamppb.New(now),
+			})
+			s.appendAuditLocked(wi.TenantId, sysCaller, "sla."+event.ThresholdKind, "openmsp://work_item/"+wi.Id, event.AuditDetail())
+			all = append(all, event)
 		}
 	}
 	s.mu.Unlock()
-	return all, s.autoTriggerOnCallForSLAEvents(ctx, all)
+	return all, errors.Join(scanErr, s.autoTriggerOnCallForSLAEvents(ctx, all))
 }
 
 // =============================================================================

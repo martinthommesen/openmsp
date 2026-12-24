@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -20,7 +21,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/rag"
-	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -35,7 +36,11 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 	// Friday 16:30 -> Monday 08:30 with Monday marked as holiday -> only 30m (1800s) on Friday!
 	fri1630 := time.Date(2026, 5, 15, 16, 30, 0, 0, loc)
 	mon0830 := time.Date(2026, 5, 18, 8, 30, 0, 0, loc)
-	if got := CalculateActiveBusinessSeconds("Europe/Oslo", winJSON, []string{"2026-05-18"}, fri1630, mon0830); got != 1800 {
+	cal, err := sla.ParseCalendar("Europe/Oslo", winJSON, []string{"2026-05-18"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cal.ActiveSeconds(fri1630, mon0830); got != 1800 {
 		t.Fatalf("expected 1800 active business seconds across weekend + Monday holiday, got %d", got)
 	}
 
@@ -43,7 +48,11 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 	overnightWin := `[{"days":[1],"start":"22:00","end":"06:00"},{"days":[2],"start":"05:00","end":"08:00"}]`
 	mon2100 := time.Date(2026, 6, 1, 21, 0, 0, 0, loc) // Monday
 	tue0900 := time.Date(2026, 6, 2, 9, 0, 0, 0, loc)  // Tuesday -> [22:00 Mon, 08:00 Tue) = 10h = 36000s
-	if got := CalculateActiveBusinessSeconds("Europe/Oslo", overnightWin, nil, mon2100, tue0900); got != 36000 {
+	cal, err = sla.ParseCalendar("Europe/Oslo", overnightWin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cal.ActiveSeconds(mon2100, tue0900); got != 36000 {
 		t.Fatalf("expected 36000 merged overnight business seconds (22:00->08:00), got %d", got)
 	}
 
@@ -132,8 +141,8 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 		t.Fatalf("expected 4x500ms ticks to accumulate exactly 2 whole seconds, got %d", subSecAccum)
 	}
 
-	filterWI := func(evs []postgres.SLATimerEscalationEvent) []postgres.SLATimerEscalationEvent {
-		var out []postgres.SLATimerEscalationEvent
+	filterWI := func(evs []sla.Escalation) []sla.Escalation {
+		var out []sla.Escalation
 		for _, e := range evs {
 			if e.WorkItemID == wiID {
 				out = append(out, e)
@@ -149,14 +158,27 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 		t.Fatalf("expected warned_75 escalation, got err=%v ev=%+v", err, ev75)
 	}
 
+	// Transition under the same virtual clock as the SLA ticks.
+	transitionAt := func(at time.Time, req *v1.TransitionWorkItemRequest) error {
+		var result error
+		synctest.Test(t, func(t *testing.T) {
+			time.Sleep(time.Until(at))
+			token, err := state.TokenAuth.MintDevToken(id.DemoActorAstridID, "msp_operator", "", time.Hour, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, result = NewControlPlaneServer(state).TransitionWorkItem(t.Context(), v101AuthReq(req, token))
+		})
+		return result
+	}
 	// Transition to AWAITING_CLIENT_INFO (normalized to `held` in PauseOnStates!) for 2 hours -> clock MUST NOT advance!
-	_, err = opsClient.TransitionWorkItem(ctx, connect.NewRequest(&v1.TransitionWorkItemRequest{
+	err = transitionAt(t0.Add(46*time.Minute), &v1.TransitionWorkItemRequest{
 		IdempotencyKey:       "m3-sla-pause",
 		TenantId:             id.DemoTenantOsloLogisticsID,
 		WorkItemId:           wiID,
 		TargetLifecycleState: "AWAITING_CLIENT_INFO",
 		StatusChangeReason:   "Awaiting customer logs",
-	}))
+	})
 	if err != nil {
 		t.Fatalf("TransitionWorkItem(AWAITING_CLIENT_INFO): %v", err)
 	}
@@ -168,13 +190,13 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 	}
 
 	// Resume to IN_PROGRESS at t0+166m, then advance +15m (2760 + 900 = 3660s >= 3600s) -> breached!
-	_, err = opsClient.TransitionWorkItem(ctx, connect.NewRequest(&v1.TransitionWorkItemRequest{
+	err = transitionAt(t0.Add(166*time.Minute), &v1.TransitionWorkItemRequest{
 		IdempotencyKey:       "m3-sla-resume",
 		TenantId:             id.DemoTenantOsloLogisticsID,
 		WorkItemId:           wiID,
 		TargetLifecycleState: "IN_PROGRESS",
 		StatusChangeReason:   "Customer logs received",
-	}))
+	})
 	if err != nil {
 		t.Fatalf("TransitionWorkItem(IN_PROGRESS): %v", err)
 	}
@@ -582,7 +604,11 @@ func TestSLABusinessCalendarDeadlineProjectionPausedPrefixAndTypedDelta(t *testi
 	fri1631 := time.Date(2026, 5, 15, 16, 31, 0, 0, time.UTC)
 	wantMon0830 := time.Date(2026, 5, 18, 8, 30, 0, 0, time.UTC)
 
-	timers := (slaSchedule{policy: pol, calendar: cal}).initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
+	schedule, scheduleErr := newSLASchedule(pol, cal)
+	if scheduleErr != nil {
+		t.Fatal(scheduleErr)
+	}
+	timers := schedule.initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
 	if len(timers) != 1 || !timers[0].ProjectedBreachAt.AsTime().Equal(wantMon0830) {
 		t.Fatalf("B18: expected initial projected breach %v, got %+v", wantMon0830, timers)
 	}

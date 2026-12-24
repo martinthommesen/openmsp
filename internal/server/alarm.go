@@ -12,6 +12,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
@@ -171,7 +172,7 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 			if wi.TenantId == al.TenantId &&
 				wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET &&
 				al.AffectedResourceUri != "" && wi.PrimaryResourceUri == al.AffectedResourceUri &&
-				!isTerminalWorkItemState(wi.LifecycleState) {
+				!sla.IsTerminal(wi.LifecycleState) {
 				candidates = append(candidates, wi)
 			}
 		}

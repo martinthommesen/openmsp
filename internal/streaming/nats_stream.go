@@ -621,247 +621,8 @@ func isRecordPointerWALEvent(ev RelayedWALEvent, payload []byte) (eventID string
 	return "", "", false
 }
 
-func isSLATimerUpdatePayload(ev RelayedWALEvent, payload []byte) bool {
-	if strings.EqualFold(strings.TrimSpace(ev.EnvelopeKind), WALEnvelopeKindSLATimerUpdate) {
-		return true
-	}
-	ceLower := strings.ToLower(strings.TrimSpace(ev.CEType))
-	if strings.Contains(ceLower, ".sla.") || strings.HasPrefix(ceLower, "sla.") || strings.Contains(ceLower, "sla_timer") {
-		return true
-	}
-	if len(payload) == 0 {
-		return false
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &obj); err != nil || len(obj) == 0 {
-		return false
-	}
-	// If payload carries a non-empty work item title, treat it as a full record rather than a partial SLA update.
-	if rawTitle, hasTitle := obj["title"]; hasTitle {
-		var title string
-		if json.Unmarshal(rawTitle, &title) == nil && strings.TrimSpace(title) != "" {
-			return false
-		}
-	}
-	hasSLAKey := false
-	for _, k := range []string{
-		"slaEscalation", "sla_escalation",
-		"metricKind", "metric_kind",
-		"targetSecs", "target_secs",
-		"sla_timers", "slaTimers",
-	} {
-		if _, ok := obj[k]; ok {
-			hasSLAKey = true
-			break
-		}
-	}
-	if !hasSLAKey {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(ev.Operation), "state_change") {
-		return true
-	}
-	// Even without operation=="state_change", an object lacking title/description that carries
-	// SLA escalation or timer fields is an SLA timer delta, never a full WorkItem row.
-	_, hasDescCamel := obj["descriptionTokenizedMd"]
-	_, hasDescSnake := obj["description_md"]
-	_, hasDescProtoSnake := obj["description_tokenized_md"]
-	return !hasDescCamel && !hasDescSnake && !hasDescProtoSnake
-}
-
-type flatSLATimerJSON struct {
-	MetricKind           string `json:"metricKind"`
-	MetricKindSnake      string `json:"metric_kind"`
-	SLAEscalation        string `json:"slaEscalation"`
-	SLAEscalationSnake   string `json:"sla_escalation"`
-	ThresholdKind        string `json:"thresholdKind"`
-	ThresholdKindSnake   string `json:"threshold_kind"`
-	EscalationLevel      string `json:"escalationLevel"`
-	EscalationLevelSnake string `json:"escalation_level"`
-	ActiveSecs           *int32 `json:"activeSecs"`
-	ActiveSecsSnake      *int32 `json:"active_secs"`
-	ActiveSeconds        *int32 `json:"activeSeconds"`
-	ActiveSecondsSnake   *int32 `json:"active_seconds"`
-	AccumActiveSecs      *int32 `json:"accumulatedActiveSecs"`
-	AccumActiveSecsSnake *int32 `json:"accumulated_active_secs"`
-	TargetSecs           *int32 `json:"targetSecs"`
-	TargetSecsSnake      *int32 `json:"target_secs"`
-	TargetSeconds        *int32 `json:"targetSeconds"`
-	TargetSecondsSnake   *int32 `json:"target_seconds"`
-	TargetDurSecs        *int32 `json:"targetDurationSecs"`
-	TargetDurSecsSnake   *int32 `json:"target_duration_secs"`
-	ClockRunning         *bool  `json:"clockRunning"`
-	ClockRunningSnake    *bool  `json:"clock_running"`
-	Paused               *bool  `json:"paused"`
-	Warned75             *bool  `json:"warned75Pct"`
-	Warned75Snake        *bool  `json:"warned_75_pct"`
-	Warned90             *bool  `json:"warned90Pct"`
-	Warned90Snake        *bool  `json:"warned_90_pct"`
-	Breached             *bool  `json:"breached"`
-	ProjectedBreachAt    string `json:"projectedBreachAt"`
-	ProjectedBreachAtSnk string `json:"projected_breach_at"`
-	LastResumedAt        string `json:"lastResumedAt"`
-	LastResumedAtSnake   string `json:"last_resumed_at"`
-	PausedAt             string `json:"pausedAt"`
-	PausedAtSnake        string `json:"paused_at"`
-	CompletedAt          string `json:"completedAt"`
-	CompletedAtSnake     string `json:"completed_at"`
-}
-
-func firstNonEmptyWALStr(vals ...string) string {
-	for _, v := range vals {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func firstNonNilInt32(vals ...*int32) (int32, bool) {
-	for _, v := range vals {
-		if v != nil {
-			return *v, true
-		}
-	}
-	return 0, false
-}
-
-func firstNonNilBool(vals ...*bool) (bool, bool) {
-	for _, v := range vals {
-		if v != nil {
-			return *v, true
-		}
-	}
-	return false, false
-}
-
-func normalizeSLAMetricKind(raw string) string {
-	return strings.ToLower(strings.TrimSpace(raw))
-}
-
-func decodeSingleSLATimerSnapshot(raw []byte, ceType string) *v1.SlaTimerSnapshot {
-	snap := &v1.SlaTimerSnapshot{}
-	_ = deltaProtoUnmarshal.Unmarshal(raw, snap)
-
-	var flat flatSLATimerJSON
-	if err := json.Unmarshal(raw, &flat); err != nil {
-		if snap.MetricKind != "" {
-			snap.MetricKind = normalizeSLAMetricKind(snap.MetricKind)
-			return snap
-		}
-		return nil
-	}
-
-	if mk := firstNonEmptyWALStr(flat.MetricKind, flat.MetricKindSnake, snap.MetricKind); mk != "" {
-		snap.MetricKind = normalizeSLAMetricKind(mk)
-	}
-	if active, ok := firstNonNilInt32(
-		flat.AccumActiveSecs, flat.AccumActiveSecsSnake,
-		flat.ActiveSecs, flat.ActiveSecsSnake,
-		flat.ActiveSeconds, flat.ActiveSecondsSnake,
-	); ok {
-		snap.AccumulatedActiveSecs = active
-	}
-	if target, ok := firstNonNilInt32(
-		flat.TargetDurSecs, flat.TargetDurSecsSnake,
-		flat.TargetSecs, flat.TargetSecsSnake,
-		flat.TargetSeconds, flat.TargetSecondsSnake,
-	); ok {
-		snap.TargetDurationSecs = target
-	}
-
-	if running, ok := firstNonNilBool(flat.ClockRunning, flat.ClockRunningSnake); ok {
-		snap.ClockRunning = running
-	} else if flat.Paused != nil {
-		snap.ClockRunning = !*flat.Paused
-	} else if snap.PausedAt == nil && snap.CompletedAt == nil &&
-		firstNonEmptyWALStr(flat.PausedAt, flat.PausedAtSnake, flat.CompletedAt, flat.CompletedAtSnake) == "" {
-		snap.ClockRunning = true
-	}
-
-	if rawTS := firstNonEmptyWALStr(flat.ProjectedBreachAt, flat.ProjectedBreachAtSnk); rawTS != "" {
-		if parsed, err := parseWALTimestamp(rawTS); err == nil {
-			snap.ProjectedBreachAt = timestamppb.New(parsed)
-		}
-	}
-	if rawTS := firstNonEmptyWALStr(flat.LastResumedAt, flat.LastResumedAtSnake); rawTS != "" {
-		if parsed, err := parseWALTimestamp(rawTS); err == nil {
-			snap.LastResumedAt = timestamppb.New(parsed)
-		}
-	}
-	if rawTS := firstNonEmptyWALStr(flat.PausedAt, flat.PausedAtSnake); rawTS != "" {
-		if parsed, err := parseWALTimestamp(rawTS); err == nil {
-			snap.PausedAt = timestamppb.New(parsed)
-		}
-	}
-	if rawTS := firstNonEmptyWALStr(flat.CompletedAt, flat.CompletedAtSnake); rawTS != "" {
-		if parsed, err := parseWALTimestamp(rawTS); err == nil {
-			snap.CompletedAt = timestamppb.New(parsed)
-		}
-	}
-
-	esc := strings.ToLower(firstNonEmptyWALStr(
-		flat.SLAEscalation, flat.SLAEscalationSnake,
-		flat.ThresholdKind, flat.ThresholdKindSnake,
-		flat.EscalationLevel, flat.EscalationLevelSnake,
-		ceType,
-	))
-	switch {
-	case strings.Contains(esc, "breach"):
-		snap.Breached = true
-		snap.Warned_90Pct = true
-		snap.Warned_75Pct = true
-	case strings.Contains(esc, "90"):
-		snap.Warned_90Pct = true
-		snap.Warned_75Pct = true
-	case strings.Contains(esc, "75"):
-		snap.Warned_75Pct = true
-	}
-
-	if w75, ok := firstNonNilBool(flat.Warned75, flat.Warned75Snake); ok {
-		snap.Warned_75Pct = w75
-	}
-	if w90, ok := firstNonNilBool(flat.Warned90, flat.Warned90Snake); ok {
-		snap.Warned_90Pct = w90
-	}
-	if br, ok := firstNonNilBool(flat.Breached); ok {
-		snap.Breached = br
-	}
-
-	if snap.MetricKind == "" && snap.TargetDurationSecs == 0 && snap.AccumulatedActiveSecs == 0 &&
-		!snap.Warned_75Pct && !snap.Warned_90Pct && !snap.Breached && snap.ProjectedBreachAt == nil {
-		return nil
-	}
-	return snap
-}
-
-func decodeSLATimerSnapshots(payload []byte, ceType string) []*v1.SlaTimerSnapshot {
-	if len(payload) == 0 {
-		return nil
-	}
-	var container struct {
-		SLATimersSnake []json.RawMessage `json:"sla_timers"`
-		SLATimersCamel []json.RawMessage `json:"slaTimers"`
-	}
-	var out []*v1.SlaTimerSnapshot
-	if json.Unmarshal(payload, &container) == nil {
-		rawTimers := container.SLATimersSnake
-		if len(rawTimers) == 0 {
-			rawTimers = container.SLATimersCamel
-		}
-		for _, item := range rawTimers {
-			if snap := decodeSingleSLATimerSnapshot(item, ceType); snap != nil {
-				out = append(out, snap)
-			}
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if snap := decodeSingleSLATimerSnapshot(payload, ceType); snap != nil {
-		out = append(out, snap)
-	}
-	return out
+func isSLATimerUpdate(ev RelayedWALEvent) bool {
+	return ev.EntityType == "work_item" && (ev.EnvelopeKind == WALEnvelopeKindSLATimerUpdate || strings.HasPrefix(ev.CEType, "io.openmsp.v1.sla."))
 }
 
 func walEventToEntityDeltaWithResolver(
@@ -939,15 +700,19 @@ func walEventToEntityDeltaWithResolver(
 	}
 
 decodeTypedPayload:
-	// 2. Handle partial SLA timer escalation / tick updates (`B12`).
-	if coll == v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS && isSLATimerUpdatePayload(effectiveEv, payloadBytes) {
+	// A threshold event carries all of the ticket's timers. The event type
+	// cannot tell us which metric crossed a threshold.
+	if isSLATimerUpdate(effectiveEv) {
+		var snapshot v1.WorkItem
+		if err := protojson.Unmarshal(payloadBytes, &snapshot); err != nil || snapshot.Id != ev.EntityID || snapshot.TenantId != ev.TenantID || len(snapshot.SlaTimers) == 0 {
+			d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_POINTER
+			return d
+		}
 		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE
-		d.SlaTimers = decodeSLATimerSnapshots(payloadBytes, effectiveEv.CEType)
-		d.Payload = nil
+		d.SlaTimers = snapshot.SlaTimers
 		return d
 	}
 
-	// 3. Normal full entity record.
 	d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL
 
 	switch coll {

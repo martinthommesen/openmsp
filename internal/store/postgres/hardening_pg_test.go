@@ -17,6 +17,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/metering"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -661,7 +662,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		t.Fatal("D09 violated: expected openmsp_jetstream_slot to have failover = true on PostgreSQL 17")
 	}
 
-	// 2. B18: Friday 16:31 with 59 business minutes left -> Monday 08:30 UTC, EVEN behind 100 paused timers!
+	// 2. B18: Friday 16:31 with 59 business minutes left -> Monday 08:30 UTC, even behind 80 paused timers.
 	fri := time.Date(2026, 5, 15, 16, 30, 0, 0, time.UTC)
 	oldTime := fri.Add(-48 * time.Hour)
 	for i := 0; i < 80; i++ {
@@ -680,8 +681,17 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 			t.Fatalf("seed paused timer %d: %v", i, err)
 		}
 	}
+	calendar, err := st.UpsertBusinessCalendar(ctx, sess, &v1.BusinessCalendar{TenantId: tid, Name: "Mon-Fri", IanaTimezone: "UTC", WeeklyWindowsJson: `[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := &v1.SlaPolicy{TenantId: tid, Name: "Business hours", CalendarId: calendar.Id}
+	if err := st.UpsertSlaPolicy(ctx, sess, pol); err != nil {
+		t.Fatal(err)
+	}
 	activeWI := &v1.WorkItem{
-		TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		SlaPolicyId: pol.Id,
+		TenantId:    tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		Title: "Active Friday Ticket", LifecycleState: "OPEN", Priority: 1,
 		Severity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
 		RequesterPseudonymId: actorID, Version: 1,
@@ -695,10 +705,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	}
 	sysSess := sess
 	sysSess.ScopeMode = "system_projector"
-	monFri := `[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]`
-	if _, _, err := st.AdvanceTenantSLATimersFromCursor(ctx, sysSess, tid, actorID, fri.Add(time.Minute), SLAScanCursor{}, 0, func(_, _ string, _ []string, from, to time.Time) int32 {
-		return CalculateActiveBusinessSecondsPG("UTC", monFri, nil, from, to)
-	}, func(SLATimerEscalationEvent) ([]byte, error) { return nil, errors.New("unexpected threshold") }); err != nil {
+	if _, _, err := st.AdvanceTenantSLATimersFromCursor(ctx, sysSess, tid, actorID, fri.Add(time.Minute), SLAScanCursor{}, 0, func(sla.Escalation) ([]byte, error) { return nil, errors.New("unexpected threshold") }); err != nil {
 		t.Fatalf("AdvanceTenantSLATimers: %v", err)
 	}
 	gotActive, err := st.GetWorkItem(ctx, sess, tid, activeWI.Id)

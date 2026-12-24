@@ -259,27 +259,20 @@ func upsertWorkItemCoreTx(
 		}
 	}
 
+	// Existing timers are advanced under the work item lock. A command's
+	// copy can predate a monitor tick at the same work item version.
+	if expectedPrevVersion > 0 {
+		return nil
+	}
+
 	for _, timer := range wi.SlaTimers {
 		if timer == nil || timer.TargetDurationSecs <= 0 {
 			continue
 		}
-		metric := strings.TrimSpace(timer.MetricKind)
-		if metric != "first_response" && metric != "resolution" {
-			metric = "resolution"
-		}
-		lastResumed := time.Now().UTC()
+		metric := strings.ToLower(strings.TrimSpace(timer.MetricKind))
+		lastResumed := wi.CreatedAt.AsTime()
 		if timer.LastResumedAt != nil {
 			lastResumed = timer.LastResumedAt.AsTime()
-		}
-		var pausedAt, breachAt, completedAt any
-		if timer.PausedAt != nil {
-			pausedAt = timer.PausedAt.AsTime()
-		}
-		if timer.ProjectedBreachAt != nil {
-			breachAt = timer.ProjectedBreachAt.AsTime()
-		}
-		if timer.CompletedAt != nil {
-			completedAt = timer.CompletedAt.AsTime()
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.work_item_sla_timers (
@@ -291,22 +284,12 @@ func upsertWorkItemCoreTx(
 				$6, $7, $8, $9,
 				$10, $11, $12, $13, $14
 			)
-			ON CONFLICT (tenant_id, work_item_id, metric_kind) DO UPDATE
-			   SET accumulated_active_secs = EXCLUDED.accumulated_active_secs,
-			       clock_running = EXCLUDED.clock_running,
-			       last_resumed_at = EXCLUDED.last_resumed_at,
-			       paused_at = EXCLUDED.paused_at,
-			       projected_breach_at = EXCLUDED.projected_breach_at,
-			       warned_75_pct = EXCLUDED.warned_75_pct,
-			       warned_90_pct = EXCLUDED.warned_90_pct,
-			       breached = EXCLUDED.breached,
-			       completed_at = EXCLUDED.completed_at
 		`,
 			id.NewV7(), wi.TenantId, wiID, metric, timer.TargetDurationSecs,
-			timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, pausedAt,
-			breachAt, timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, completedAt,
+			timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, timerTime(timer.PausedAt),
+			timerTime(timer.ProjectedBreachAt), timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, timerTime(timer.CompletedAt),
 		); err != nil {
-			return fmt.Errorf("upsert work_item_sla_timer %s: %w", metric, err)
+			return fmt.Errorf("insert work_item_sla_timer %s: %w", metric, err)
 		}
 	}
 	return nil
@@ -457,12 +440,13 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 	)
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var curVersion int64
+		var oldState string
 		if qErr := tx.QueryRow(ctx, `
-			SELECT version
+			SELECT version, lifecycle_state
 			  FROM public.work_items
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID
 			 FOR UPDATE
-		`, in.WorkItem.TenantId, in.WorkItem.Id).Scan(&curVersion); qErr != nil {
+		`, in.WorkItem.TenantId, in.WorkItem.Id).Scan(&curVersion, &oldState); qErr != nil {
 			return qErr
 		}
 		if curVersion != in.ExpectedVersion {
@@ -472,6 +456,16 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 		in.WorkItem.Version = in.ExpectedVersion + 1
 		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, nil, in.ExpectedVersion); err != nil {
 			return err
+		}
+		wi := in.WorkItem
+		wi.SlaTimers = nil
+		if err := hydrateTimersTx(ctx, tx, []string{wi.Id}, map[string]*v1.WorkItem{wi.Id: wi}); err != nil {
+			return err
+		}
+		if FromSQLLifecycleState(oldState) != wi.LifecycleState {
+			if err := advanceTicketClockTx(ctx, tx, wi, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if in.TimelineEntry != nil {
 			if tErr := AppendTimelineEntryTx(ctx, tx, in.TimelineEntry); tErr != nil {
@@ -583,6 +577,7 @@ func (s *Store) TransitionServiceOrderItemCAS(
 		}
 
 		var updAt time.Time
+		var resolvedAt *time.Time
 		if pErr := tx.QueryRow(ctx, `
 			UPDATE public.work_items
 			   SET lifecycle_state = $3,
@@ -591,8 +586,8 @@ func (s *Store) TransitionServiceOrderItemCAS(
 			       resolved_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled', 'compensation_failed') THEN COALESCE(resolved_at, now()) ELSE resolved_at END,
 			       updated_at = now()
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND version = $5
-			 RETURNING version, updated_at
-		`, tenantID, orderWorkItemID, sqlParentState, newReason, wi.Version).Scan(&wi.Version, &updAt); pErr != nil {
+			 RETURNING version, updated_at, resolved_at
+		`, tenantID, orderWorkItemID, sqlParentState, newReason, wi.Version).Scan(&wi.Version, &updAt, &resolvedAt); pErr != nil {
 			if errors.Is(pErr, pgx.ErrNoRows) {
 				return ErrVersionConflict
 			}
@@ -601,6 +596,12 @@ func (s *Store) TransitionServiceOrderItemCAS(
 		wi.LifecycleState = FromSQLLifecycleState(sqlParentState)
 		wi.StatusChangeReason = newReason
 		wi.UpdatedAt = timestamppb.New(updAt)
+		if resolvedAt != nil {
+			wi.ResolvedAt = timestamppb.New(*resolvedAt)
+		}
+		if err := advanceTicketClockTx(ctx, tx, wi, updAt); err != nil {
+			return err
+		}
 
 		if err := emitWorkItemWALTx(ctx, tx, wi, nil, false); err != nil {
 			return err
@@ -769,6 +770,10 @@ func hydrateWorkItemChildrenTx(ctx context.Context, tx pgx.Tx, items []*v1.WorkI
 	}
 	oRows.Close()
 
+	return hydrateTimersTx(ctx, tx, ids, byID)
+}
+
+func hydrateTimersTx(ctx context.Context, tx pgx.Tx, ids []string, byID map[string]*v1.WorkItem) error {
 	tRows, err := tx.Query(ctx, `
 		SELECT work_item_id::TEXT, metric_kind, target_duration_secs, accumulated_active_secs,
 		       clock_running, last_resumed_at, paused_at, projected_breach_at,
