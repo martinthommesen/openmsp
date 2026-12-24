@@ -107,3 +107,22 @@ func (s *Store) ListAgentExecutions(ctx context.Context, sess SessionContext, te
 	})
 	return out, err
 }
+
+// LockRunningExecution serializes policy decisions with terminal trace frames
+// and cancellation. Call inside the same command as the approval write.
+func (s *Store) LockRunningExecution(ctx context.Context, sess SessionContext, tenantID, execID string) (*v1.AgentExecution, error) {
+	var out *v1.AgentExecution
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanAgentExecution(tx.QueryRow(ctx, `SELECT `+agentExecutionColumns+`
+            FROM public.agent_executions WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, execID))
+		if err != nil {
+			return err
+		}
+		if out.CompletedAt != nil || execution.IsTerminal(out.Status) {
+			return execution.ErrAlreadyFinished
+		}
+		return nil
+	})
+	return out, err
+}

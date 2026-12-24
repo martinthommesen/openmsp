@@ -12,6 +12,9 @@ import {
   DEMO_IDS,
   EventHubService,
   type IncidentPage,
+  IntelligenceService,
+  type DecideApprovalRequestRequest,
+  type ListApprovalRequestsRequest,
   JitGrantState,
   type RequestJitElevationRequest,
   makeClientsFromTransport,
@@ -38,6 +41,7 @@ import {
   bootstrapSyncEngine,
   enableTestDemoMode,
   PERSONA_PRESETS,
+  approvalsCollection,
   setCustomRpcClientsForTests,
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
@@ -403,6 +407,108 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       } finally {
         await mounted.unmount()
       }
+    }
+  })
+
+  it("reviews peer requests in memory without a tenant data grant and retries only the reviewed decision", async () => {
+    const pages: ListApprovalRequestsRequest[] = []
+    const decisions: DecideApprovalRequestRequest[] = []
+    const proposal = {
+      id: "peer-request",
+      tenantId: TENANT_B,
+      version: 1n,
+      subjectKind: "JIT_BREAK_GLASS",
+      status: "PENDING",
+      requesterPseudonymId: "requester",
+      currentPayloadJcsSha256: "reviewed",
+      quorum: { enforceFourEyes: true },
+      currentPayloadJson: JSON.stringify({
+        tenant_id: TENANT_B,
+        requester_subject_id: "requester",
+        verified_ticket_ref: "active-alarm",
+        duration_seconds: 900,
+        justification: "Restore the connection",
+      }),
+      expiresAt: timestampFromDate(new Date(Date.now() + 300_000)),
+    }
+    let resolved = false
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(IntelligenceService, {
+        listApprovalRequests: (req) => {
+          pages.push(req)
+          return {
+            items: resolved ? [] : [proposal],
+            page: { totalCount: resolved ? 0n : 1n },
+          }
+        },
+        decideApprovalRequest: (req) => {
+          decisions.push(req)
+          if (decisions.length === 1)
+            throw new ConnectError("response lost", Code.Unavailable)
+          resolved = true
+          return { approval: { ...proposal, version: 2n, status: "REJECTED" } }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/governance-audit")
+    const { host } = mounted
+    const button = (name: string) =>
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === name,
+      )!
+    try {
+      const tab = await waitFor(() => {
+        const el =
+          host.querySelector<HTMLButtonElement>(
+            '[role="tab"][id$="-tab-jit"]',
+          ) ??
+          Array.from(host.querySelectorAll("button")).find((b) =>
+            b.textContent?.includes("JIT Lockbox & Elevation"),
+          )
+        expect(el).toBeTruthy()
+        return el!
+      })
+      expect(pages).toHaveLength(0)
+      await act(async () => tab.click())
+      await waitFor(() => expect(button("Review access")).toBeTruthy())
+      expect(pages[0]).toMatchObject({
+        forJitPeerReview: true,
+        tenantIds: [],
+        page: { pageSize: 10 },
+      })
+      await act(async () => button("Review access").click())
+      const dialog = host.querySelector("dialog[open]")!
+      for (const text of [
+        "Beta Energy ASA",
+        "Restore the connection",
+        "active-alarm",
+        "15 minutes",
+      ])
+        expect(dialog.textContent).toContain(text)
+      expect(decisions).toHaveLength(0)
+      await act(async () => button("Reject request").click())
+      await waitFor(() => expect(dialog.textContent).toContain("response lost"))
+      await act(async () => button("Reject request").click())
+      await waitFor(() =>
+        expect(host.textContent).toContain("No peer requests are waiting."),
+      )
+      expect(decisions).toHaveLength(2)
+      expect(decisions[0]).toMatchObject({
+        tenantId: TENANT_B,
+        expectedPayloadJcsSha256: "reviewed",
+        approvalRequestId: proposal.id,
+        approved: false,
+      })
+      expect(decisions[1]?.idempotencyKey).toBeTruthy()
+      expect(decisions[1]?.idempotencyKey).toBe(decisions[0]?.idempotencyKey)
+      expect(approvalsCollection.has(proposal.id)).toBe(false)
+      expect(host.querySelector("dialog[open]")).toBeNull()
+    } finally {
+      await mounted.unmount()
     }
   })
 

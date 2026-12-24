@@ -47,9 +47,15 @@ Operators select a restricted tenant in the header or open JIT Lockbox & Elevati
 
 If a response is lost, retry the unchanged form before closing it. The browser keeps the command ID with that draft in memory. Closing the view stops waiting and can discard that ID. It cannot recall a request the server has already accepted. Check access before submitting a new one. Revocation removes the tenant’s rows, cursors and query cache entries and notifies other tabs in the same session.
 
+The **Peer requests** queue on the same governance tab lists pending requests by other operators. Select **All authorized tenants** to review across eligible tenants or use a single tenant in the header to narrow the queue. Peer review uses a separate, memory-only query. Reviewing a request gives no access to the underlying ticket or to the tenant’s synchronized data. The request form has its own explicit tenant selection.
+
+Client approvers and admins review customer lockbox requests in the portal for their own organization. Select **Review access** to check the requester, tenant, ticket or alarm ID, justification, grant duration and decision deadline. Granting access starts the clock immediately. Rejecting an individual request leaves other requests and active grants unchanged.
+
 ### Decisions, drafts and execution history
 
-The portal requires an explicitly signed-in client approver for the current organization. An approver reviews the proposed payload before co-signing. If a proposal changes while it is open, return to the list and review the new revision. Switching a development persona never submits a vote.
+Triage lists each proposal for a ticket. Select **Review change** to inspect the exact action and its required approvals. The portal offers the same review for proposals that require a customer signature. One rejection closes the request. Production co-signing requires both an MSP and a client vote. Approvals must cover all listed production services. Switching a development persona never submits a vote.
+
+Changing a proposal clears its votes. The requester and every editor must leave the decision to independent reviewers. A reviewer who has already voted cannot vote twice on the same revision. If a request changes during review, close the dialog and reopen the current revision. Cancelling or finishing a run expires any still-pending proposals for that execution.
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1916,12 +1917,7 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 				et.Cancelled = true
 			}
 		}
-		for _, apr := range s.State.approvals {
-			if apr.TenantId == tenantID && apr.AgentExecutionId == ex.Id && apr.Status == "PENDING" {
-				apr.Status = "EXPIRED"
-				apr.ResolvedAt = ex.CompletedAt
-			}
-		}
+		s.State.expireExecutionApprovalsLocked(ex)
 		clonedEx := proto.Clone(ex).(*v1.AgentExecution)
 		seal := s.State.appendAuditLocked(tenantID, caller, "agent.execution_cancelled", "openmsp://agent_exec/"+ex.Id, map[string]any{"reason": req.Msg.Reason})
 		s.State.notifyTraceUpdatedLocked()
@@ -2163,12 +2159,12 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			if sErr != nil {
 				return nil, sErr
 			}
-			agentExec, gErr := s.State.PGStore.GetAgentExecution(ctx, sess, tenantID, req.Msg.AgentExecutionId)
-			if gErr != nil || agentExec == nil || agentExec.TenantId != tenantID {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("valid same-tenant agent_execution_id is required"))
+			agentExec, gErr := s.State.PGStore.LockRunningExecution(ctx, sess, tenantID, req.Msg.AgentExecutionId)
+			if gErr != nil {
+				return nil, mapStoreErrorToConnect(gErr)
 			}
-			if agentExec.CompletedAt != nil || execution.IsTerminal(agentExec.Status) {
-				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("agent execution is %s", agentExec.Status))
+			if agentExec.WorkItemId != req.Msg.WorkItemId {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("work item does not match the agent execution"))
 			}
 			tenant, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
 			if !exists || tenant == nil {
@@ -2352,7 +2348,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 					CreatedAt:                          timestamppb.New(now),
 				}
 				auditIn := s.State.BuildAuditInput(tenantID, caller, "agent.action_evaluated", "openmsp://mcp/"+req.Msg.McpToolName, auditPayload)
-				sealed, cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, sess, apr, true, &auditIn)
+				sealed, cErr := s.State.PGStore.CreateApprovalRequest(ctx, sess, apr, &auditIn)
 				if cErr != nil {
 					return nil, mapStoreErrorToConnect(cErr)
 				}
@@ -2377,6 +2373,10 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		if !exists || agentExec.TenantId != tenantID {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("valid same-tenant agent_execution_id is required"))
+		}
+		if agentExec.WorkItemId != req.Msg.WorkItemId {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("work item does not match the agent execution"))
 		}
 		if agentExec.CompletedAt != nil || execution.IsTerminal(agentExec.Status) {
 			s.State.mu.Unlock()
@@ -2433,6 +2433,9 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
 
+		if agentExec.CompletedAt != nil || execution.IsTerminal(agentExec.Status) {
+			return nil, execution.ErrAlreadyFinished
+		}
 		resp := &v1.EvaluateAgentActionResponse{
 			EffectiveTier:         regoStringToAutonomyTier(dec.EffectiveTier),
 			AuthorizedBlastRadius: protoImpacted,
@@ -2515,7 +2518,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			}
 			resp.ApprovalRequestId = aprID
 			resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
-			s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, apr)
+			s.State.emitApprovalLocked(apr)
 
 		default:
 			resp.Outcome = v1.PolicyOutcome_POLICY_OUTCOME_DENY
@@ -2596,164 +2599,6 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 	})
 }
 
-func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("role cannot inspect approval queues"))
-	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	filterT := make(map[string]bool, len(req.Msg.TenantIds))
-	for _, tid := range req.Msg.TenantIds {
-		if resolved := s.State.ResolveTenantIDContext(ctx, tid); resolved != "" {
-			filterT[resolved] = true
-		}
-	}
-
-	var out []*v1.ApprovalRequestSummary
-	if s.State.PGStore != nil {
-		authMap, aErr := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
-		if aErr != nil {
-			return nil, aErr
-		}
-		peerJITMap := make(map[string]bool)
-		if caller.IsMSP() && s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
-			if peerIDs, zed, pErr := s.State.Authz.LookupAuthorizedTenants(ctx, authz.TypeUser, caller.SubjectID, "approve_jit_msp_peer", authz.ConsistencyAtLeastAsFresh, s.State.CurrentZedToken(), time.Now().UTC()); pErr == nil {
-				s.State.RecordZedToken(zed)
-				for _, tid := range peerIDs {
-					peerJITMap[tid] = true
-				}
-			}
-		}
-		combinedMap := make(map[string]bool, len(authMap)+len(peerJITMap))
-		for k, v := range authMap {
-			if v {
-				combinedMap[k] = true
-			}
-		}
-		for k, v := range peerJITMap {
-			if v {
-				combinedMap[k] = true
-			}
-		}
-		if len(combinedMap) > 0 {
-			provID, _ := s.State.ProviderIDs()
-			sess := sessionFromAuthMap(caller, combinedMap, provID, "")
-			items, lErr := s.State.PGStore.ListApprovalRequests(ctx, sess, req.Msg.Status)
-			if lErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, lErr)
-			}
-			for _, apr := range items {
-				if len(filterT) > 0 && !filterT[apr.TenantId] {
-					continue
-				}
-				canSee := authMap[apr.TenantId] || (caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign() && peerJITMap[apr.TenantId])
-				if canSee {
-					out = append(out, apr)
-				}
-			}
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, apr := range s.State.approvals {
-			if len(filterT) > 0 && !filterT[apr.TenantId] {
-				continue
-			}
-			canSee := s.State.CanAccessTenantLocked(caller, apr.TenantId) ||
-				(caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign())
-			if !canSee {
-				continue
-			}
-			if req.Msg.Status != "" && apr.Status != req.Msg.Status {
-				continue
-			}
-			out = append(out, proto.Clone(apr).(*v1.ApprovalRequestSummary))
-		}
-		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
-	}
-
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListApprovalRequestsResponse{
-		Items:       paged,
-		Page:        pageResp,
-		Consistency: s.State.currentConsistency(),
-	}), nil
-}
-
-func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("role cannot inspect approval requests"))
-	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		apr, _, _, gErr := s.State.PGStore.GetApprovalRequestWithMeta(ctx, postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-		}, tenantID, req.Msg.ApprovalRequestId)
-		if gErr != nil || apr == nil {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
-		}
-		allowPeer := false
-		if caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign() {
-			if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
-				ok, zed, _ := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   tenantID,
-					Permission:   "approve_jit_msp_peer",
-					SubjectType:  authz.TypeUser,
-					SubjectID:    caller.SubjectID,
-					Consistency:  authz.ConsistencyAtLeastAsFresh,
-					MinZedToken:  minZed,
-					Now:          time.Now().UTC(),
-				})
-				s.State.RecordZedToken(zed)
-				allowPeer = ok
-			} else {
-				allowPeer = true
-			}
-		}
-		if !allowPeer {
-			if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-				return nil, err
-			}
-		}
-		return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: apr}), nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	apr, ok := s.State.approvals[req.Msg.ApprovalRequestId]
-	if !ok || apr.TenantId != tenantID {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
-	}
-	canSee := s.State.CanAccessTenantLocked(caller, apr.TenantId) ||
-		(caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign())
-	if !canSee {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not authorized to inspect approval request"))
-	}
-	return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: proto.Clone(apr).(*v1.ApprovalRequestSummary)}), nil
-}
-
 func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	ctx context.Context,
 	caller CallerPrincipal,
@@ -2763,8 +2608,11 @@ func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	isEligibleClient bool,
 	now time.Time,
 ) ([]string, error) {
-	if s.State.Drivers.Authz != drivers.AuthzSpiceDB || s.State.Authz == nil {
+	if s.State.Drivers.Authz != drivers.AuthzSpiceDB && !peerJIT(apr) {
 		return append([]string(nil), apr.GetQuorum().GetAllProductionCfsUris()...), nil
+	}
+	if s.State.Authz == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
 	}
 	provID, _ := s.State.ProviderIDs()
 
@@ -2864,39 +2712,6 @@ func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	return satisfied, nil
 }
 
-func evaluateQuorumCompletion(apr *v1.ApprovalRequestSummary) bool {
-	mspApproveCount := 0
-	clientApproveCount := 0
-	satisfiedSet := make(map[string]bool)
-	for _, d := range apr.Decisions {
-		if d.Approved && d.ApprovedPayloadJcsSha256 == apr.CurrentPayloadJcsSha256 {
-			if d.ApproverIsClientRole {
-				clientApproveCount++
-			} else {
-				mspApproveCount++
-			}
-			for _, u := range d.SatisfiedCfsUris {
-				satisfiedSet[u] = true
-			}
-		}
-	}
-	if apr.SubjectKind == "JIT_BREAK_GLASS" {
-		if apr.GetQuorum().GetRequireClientProdCosign() {
-			return clientApproveCount >= 1
-		}
-		return mspApproveCount >= 1
-	}
-	for _, reqCFS := range apr.GetQuorum().GetAllProductionCfsUris() {
-		if !satisfiedSet[reqCFS] {
-			return false
-		}
-	}
-	if apr.GetQuorum().GetRequireClientProdCosign() {
-		return mspApproveCount >= 1 && clientApproveCount >= 1
-	}
-	return (mspApproveCount + clientApproveCount) >= 1
-}
-
 // parseApprovalAmendment enforces W01: amend requests (`amend_only=true` or non-nil
 // `modified_payload_json`) MUST carry a non-blank, valid JSON payload whose canonical JCS
 // digest differs from the current revision and MUST NEVER fall through to record a vote.
@@ -2944,7 +2759,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
 		}
 
-		allowPeerJitApprove := caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign()
+		allowPeerJitApprove := caller.IsMSP() && peerJIT(apr)
 		if !allowPeerJitApprove {
 			if err := s.State.CheckPermissionLocked(caller, tenantID, PermReadOperational); err != nil {
 				s.State.mu.Unlock()
@@ -2959,7 +2774,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 		if apr.ExpiresAt != nil && !nowTime.Before(apr.ExpiresAt.AsTime()) {
 			apr.Status = "EXPIRED"
 			apr.ResolvedAt = timestamppb.New(nowTime)
-			s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, int64(len(apr.Decisions)+1), v1.DeltaKind_DELTA_KIND_UPSERT, apr)
+			s.State.emitApprovalLocked(apr)
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("approval request has expired"))
 		}
@@ -3023,7 +2838,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 
 			s.State.mu.Lock()
 			defer s.State.mu.Unlock()
-			if apr.Status != "PENDING" || apr.CurrentPayloadJcsSha256 != expectedBeforeAmend {
+			if apr.Status != "PENDING" || apr.CurrentPayloadJcsSha256 != expectedBeforeAmend || (apr.ExpiresAt != nil && !time.Now().Before(apr.ExpiresAt.AsTime())) {
 				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("approval status or payload changed concurrently"))
 			}
 			brBytes, _ := json.Marshal(newImpacted)
@@ -3042,8 +2857,11 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			}
 			apr.Decisions = nil
 			apr.LastModifierPseudonymId = caller.SubjectID
+			if !slices.Contains(apr.ModifierPseudonymIds, caller.SubjectID) {
+				apr.ModifierPseudonymIds = append(apr.ModifierPseudonymIds, caller.SubjectID)
+			}
 
-			s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, 2, v1.DeltaKind_DELTA_KIND_UPSERT, apr)
+			s.State.emitApprovalLocked(apr)
 			seal := s.State.appendAuditLocked(apr.TenantId, caller, "approval.payload_modified", "openmsp://approval/"+apr.Id, map[string]any{
 				"new_jcs_sha256": newJCS,
 				"modifier":       caller.SubjectID,
@@ -3061,7 +2879,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 				s.State.mu.Unlock()
 				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("four-eyes violation: requester cannot self-approve"))
 			}
-			if apr.LastModifierPseudonymId != "" && caller.SubjectID == id.CanonicalOrV5("actor", apr.LastModifierPseudonymId) {
+			if slices.Contains(apr.ModifierPseudonymIds, caller.SubjectID) {
 				s.State.mu.Unlock()
 				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("four-eyes violation: payload modifier cannot approve their own edit"))
 			}
@@ -3114,7 +2932,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 				return nil, err
 			}
 		}
-		apr.Decisions = append(apr.Decisions, decRec)
+		execution.RecordDecision(apr, decRec)
 
 		var (
 			quorumSatisfied bool
@@ -3129,14 +2947,14 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			if ex, hasEx := s.State.agentExecs[apr.AgentExecutionId]; hasEx {
 				ex.Status = "APPROVAL_REJECTED"
 				ex.CompletedAt = now
+				s.State.expireExecutionApprovalsLocked(ex)
 				s.State.notifyTraceUpdatedLocked()
 			}
 		} else {
-			quorumSatisfied = evaluateQuorumCompletion(apr)
+			quorumSatisfied = execution.QuorumSatisfied(apr)
 			if quorumSatisfied {
 				apr.Status = "APPROVED"
 				apr.ResolvedAt = now
-				apr.Quorum.SatisfiedCfsUris = append([]string(nil), apr.Quorum.AllProductionCfsUris...)
 
 				if apr.SubjectKind != "JIT_BREAK_GLASS" {
 					cb := preResolvedCB
@@ -3233,7 +3051,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 			}
 		}
 
-		s.State.emitDeltaLocked(apr.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr.Id, int64(len(apr.Decisions)+2), v1.DeltaKind_DELTA_KIND_UPSERT, apr)
+		s.State.emitApprovalLocked(apr)
 		seal := s.State.appendAuditLocked(apr.TenantId, caller, "approval.decided", "openmsp://approval/"+apr.Id, map[string]any{
 			"approved":         req.Msg.Approved,
 			"jcs_sha256":       apr.CurrentPayloadJcsSha256,
@@ -3299,7 +3117,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		WriteTenantID:       tenantID,
 	}
 
-	apr, _, modifierIDs, gErr := s.State.PGStore.GetApprovalRequestWithMeta(ctx, sysSess, tenantID, msg.ApprovalRequestId)
+	apr, gErr := s.State.PGStore.GetApprovalRequest(ctx, sysSess, tenantID, msg.ApprovalRequestId)
 	if gErr != nil {
 		return nil, mapStoreErrorToConnect(gErr)
 	}
@@ -3314,7 +3132,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not eligible to approve this quorum", caller.Role))
 	}
 
-	allowPeerJitApprove := caller.IsMSP() && apr.SubjectKind == "JIT_BREAK_GLASS" && !apr.GetQuorum().GetRequireClientProdCosign()
+	allowPeerJitApprove := caller.IsMSP() && peerJIT(apr)
 	if !allowPeerJitApprove {
 		if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, true); err != nil {
 			return nil, err
@@ -3337,6 +3155,14 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 	}
 	if msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("payload JCS SHA-256 mismatch (payload was modified since inspection)"))
+	}
+
+	var ex *v1.AgentExecution
+	if apr.AgentExecutionId != "" {
+		ex, gErr = s.State.PGStore.LockRunningExecution(ctx, sysSess, tenantID, apr.AgentExecutionId)
+		if gErr != nil {
+			return nil, mapStoreErrorToConnect(gErr)
+		}
 	}
 
 	decisionSess := postgres.SessionContext{
@@ -3363,10 +3189,8 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 		}
 		tainted := true
-		if apr.AgentExecutionId != "" {
-			if ex, eErr := s.State.PGStore.GetAgentExecution(ctx, sysSess, tenantID, apr.AgentExecutionId); eErr == nil && ex != nil {
-				tainted = ex.TaintedUntrustedInput
-			}
+		if ex != nil {
+			tainted = ex.TaintedUntrustedInput
 		}
 		bpInput, ovInput := s.resolveBlueprintAndOverridePostgres(ctx, sysSess, tenantID, apr.WorkItemId)
 		changeFreeze := s.isChangeFreezeActivePostgres(ctx, sysSess, tenantID, nowTime)
@@ -3388,7 +3212,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			"new_jcs_sha256": newJCS,
 			"modifier":       caller.SubjectID,
 		})
-		updatedApr, sealed, mErr := s.State.PGStore.ModifyApprovalPayloadWithAudit(ctx, decisionSess, tenantID, apr.Id, caller.SubjectID, string(canonicalNew), newJCS, true, &auditIn)
+		updatedApr, sealed, mErr := s.State.PGStore.ModifyApprovalPayload(ctx, decisionSess, tenantID, apr.Id, caller.SubjectID, apr.CurrentPayloadJcsSha256, string(canonicalNew), newJCS, &auditIn)
 		if mErr != nil {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, mErr)
 		}
@@ -3408,7 +3232,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		if caller.SubjectID == id.CanonicalOrV5("actor", apr.RequesterPseudonymId) {
 			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("four-eyes violation: requester cannot self-approve"))
 		}
-		for _, modID := range modifierIDs {
+		for _, modID := range apr.ModifierPseudonymIds {
 			if caller.SubjectID == id.CanonicalOrV5("actor", modID) {
 				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("four-eyes violation: payload modifier cannot approve their own edit"))
 			}
@@ -3462,13 +3286,6 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 		msg.Approved,
 		satisfiedCFS,
 		msg.DecisionReason,
-		func(cur *v1.ApprovalRequestSummary, _ string) string {
-			if evaluateQuorumCompletion(cur) {
-				return "approved"
-			}
-			return "pending"
-		},
-		true,
 		&auditIn,
 		func(tx pgx.Tx, resolvedApr *v1.ApprovalRequestSummary, newSQLStatus string) error {
 			if resolvedApr.SubjectKind == "JIT_BREAK_GLASS" {
@@ -3730,6 +3547,7 @@ func (s *State) appendAgentFramesLocked(ex *v1.AgentExecution, frames ...*v1.Age
 			ex.Status = execution.AfterFrame(ex.Status, cf)
 			if execution.IsTerminal(ex.Status) {
 				ex.CompletedAt = timestamppb.Now()
+				s.expireExecutionApprovalsLocked(ex)
 			}
 		}
 	}
@@ -3906,7 +3724,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 				}
 			}
 			if wantCol[v1.SyncCollection_SYNC_COLLECTION_APPROVALS] {
-				rawApprovals, apErr := s.State.PGStore.ListApprovalRequests(ctx, sess, "")
+				rawApprovals, _, apErr := s.State.PGStore.ListApprovalRequests(ctx, sess, postgres.ApprovalList{Operational: tenantList})
 				if apErr != nil {
 					return nil, connect.NewError(connect.CodeInternal, apErr)
 				}

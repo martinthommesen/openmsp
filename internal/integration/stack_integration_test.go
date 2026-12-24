@@ -553,7 +553,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	aprSummary := &v1.ApprovalRequestSummary{
 		Id:                      aprID,
 		TenantId:                id.DemoTenantFjordBankID,
-		SubjectKind:             "AGENT_TOOL_CALL",
+		SubjectKind:             "AGENT_MCP_ACTION",
 		WorkItemId:              id.DemoWorkItemFjordBank1042ID,
 		RequesterPseudonymId:    id.DemoActorAgentID,
 		McpToolName:             "argocd.rollbackToRevision",
@@ -567,32 +567,34 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		},
 		ExpiresAt: timestamppb.New(time.Now().UTC().Add(30 * time.Minute)),
 	}
-	if err := pgStore.CreateApprovalRequest(ctx, adminFjordSess, aprSummary); err != nil {
+	if _, err := pgStore.CreateApprovalRequest(ctx, adminFjordSess, aprSummary, nil); err != nil {
 		t.Fatalf("CreateApprovalRequest: %v", err)
 	}
-	if err := pgStore.CastApprovalDecision(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.DemoActorAgentID, initialSHA, false, true, "Initial v1 approval"); err != nil {
+	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.DemoActorAgentID, initialSHA, false, true, nil, "Initial v1 approval", nil, nil); err != nil {
 		t.Fatalf("CastApprovalDecision initial: %v", err)
 	}
 	// Anti-spoofing guard (`003_milestone2_hardening.sql`): Astrid's session CANNOT spoof Erik as `last_modifier_pseudonym_id`!
 	_, modSHA, _ := audit.CanonicalizeJCS(map[string]any{"revision": "v2-safe"})
-	if err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, `{"revision":"v2-safe"}`, modSHA); err == nil || !strings.Contains(err.Error(), "must match authenticated session actor") {
+	if _, _, err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, `{"revision":"v2-safe"}`, modSHA, nil); err == nil || !strings.Contains(err.Error(), "must match authenticated session actor") {
 		t.Fatalf("expected anti-spoofing trigger to reject mismatched last_modifier_pseudonym_id, got err=%v", err)
 	}
 	// Erik modifies the payload under his own authenticated session -> trigger `trg_reset_decisions_on_payload_mod`
 	// wipes Astrid's v1 vote, AND `trg_enforce_four_eyes_modifier` blocks Erik from approving his own modification!
 	erikFjordSess := adminFjordSess
 	erikFjordSess.ActorPseudonymID = id.DemoActorErikID
-	if err := pgStore.ModifyApprovalPayload(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, `{"revision":"v2-safe"}`, modSHA); err != nil {
+	if _, _, err := pgStore.ModifyApprovalPayload(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, `{"revision":"v2-safe"}`, modSHA, nil); err != nil {
 		t.Fatalf("ModifyApprovalPayload: %v", err)
 	}
 	var remainingVotes int
-	_ = pgStore.WithTx(ctx, erikFjordSess, func(tx pgx.Tx) error {
+	if err := pgStore.WithTx(ctx, erikFjordSess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM public.approval_decisions WHERE approval_request_id = $1::UUID`, aprID).Scan(&remainingVotes)
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if remainingVotes != 0 {
 		t.Fatalf("expected trg_reset_decisions_on_payload_mod to reset prior votes to 0, got %d", remainingVotes)
 	}
-	if err := pgStore.CastApprovalDecision(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.DemoActorAgentID, modSHA, false, true, "Self-approving my own edit"); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
+	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.DemoActorAgentID, modSHA, false, true, nil, "Self-approving my own edit", nil, nil); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
 		t.Fatalf("expected trg_enforce_four_eyes_modifier to reject modifier self-approval, got err=%v", err)
 	}
 

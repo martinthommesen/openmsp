@@ -199,11 +199,17 @@ Deploy the control plane, dispatcher, `TEMPORAL_TASK_QUEUE_CATALOG_V3` workers a
 
 Before migration 029, stop new temporary access requests, resolve pending lockbox and peer requests, then stop old API writers. Pending requests created with a display key do not pin the evidence UUID. Let them expire and submit new requests if necessary. The migration retires the SQL helper that checked ticket status without locking the record. Update the API, CLI and browser client together.
 
+For migration 030, pause approval and execution writers and drain the relay before updating the database. Deploy the API and web client together. Close old tabs and start a new browser session from a fresh sync snapshot. The migration preserves the approval history and initializes each version to one plus the number of retained decisions. It cannot recover past edits or cleared votes. Earlier stream records and local cache rows lack the new version and editor history fields.
+
 An active ticket key, ticket ID or active alarm ID can support temporary access. An alarm may be unlinked. The control plane locks the tenant policy and evidence when it creates the request and checks them again when a peer or customer approves it. If the reference has closed, the alarm link has changed, the requester has lost eligibility, or the policy no longer permits the proposed grant, reject the outdated proposal. Request access again with current evidence.
 
 The API defaults to 1,800 seconds and limits the grant to the tenant’s configured maximum, or 3,600 seconds when unset. While an approval is pending, `expires_at` is the decision deadline. Access starts on approval and lasts for the proposed duration. An operator revokes their own active access. A client administrator revokes every active grant in their tenant.
 
 Use `GetApprovalRequest` to review the proposal. Send its `current_payload_jcs_sha256` as `expected_payload_jcs_sha256` on every vote, rejection or amendment. The CLI requires a reason and displays the proposal before interactive confirmation. For scripted decisions, pass the reviewed digest with `--expected-sha256`. Reuse the CLI’s `--idempotency-key` with identical arguments after a lost response. A replayed revocation does not cancel a later grant.
+
+Use `ListApprovalRequests` with `for_jit_peer_review` to list only unexpired peer requests for other operators. The server checks `tenant_org#approve_jit_msp_peer` independently of operational access. A client lockbox request requires `tenant_org#approve_jit_customer_lockbox`. Pass the returned `page.next_page_token` as `page.page_token` to read the next page. Refresh from the first page after decisions since the queue changes as requests close.
+
+The approval `version` increases on each vote, amendment and resolution. A single vote that resolves a request advances it once. The stream envelope and approval carry the same version. Ignore delayed older records, including votes from before a payload edit. Use the payload digest for the reviewer’s decision so two different reviewers can vote on the same proposal.
 
 ## Paging delivery and recovery
 

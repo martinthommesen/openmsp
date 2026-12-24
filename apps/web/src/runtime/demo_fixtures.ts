@@ -1,14 +1,19 @@
 import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { canonicalizeJsonForCompare } from "./json_compare"
-import { create } from "@bufbuild/protobuf"
-import { timestampFromDate, timestampFromMs } from "@bufbuild/protobuf/wkt"
+import { clone, create } from "@bufbuild/protobuf"
+import {
+  timestampFromDate,
+  timestampFromMs,
+  timestampMs,
+} from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AlarmAckState,
   AlarmLifecycleState,
   AlarmSchema,
   ApprovalRequestSummarySchema,
+  ApprovalDecisionRecordSchema,
   AssertionKind,
   type Attachment,
   AuditService,
@@ -120,7 +125,8 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     displayKey: "OL-ORD-2018",
     tenantId: DEMO_IDS.tenantOsloLogistics,
     kind: WorkItemKind.SERVICE_ORDER,
-    title: "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
+    title:
+      "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
     descriptionMd:
       "Staging namespace and temporary log access for rollout validation.",
     lifecycleState: "COMPLETED",
@@ -214,6 +220,15 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
 export const SEEDED_APPROVALS: ReadonlyArray<ApprovalRow> = [
   {
     id: DEMO_IDS.approvalApr501,
+    version: 1n,
+    subjectKind: "AGENT_MCP_ACTION",
+    requesterPseudonymId: DEMO_IDS.actorAgent,
+    modifierPseudonymIds: [],
+    voterIds: [],
+    requiredServices: ["sid:cfs:fjordbank:instant-payments"],
+    coveredServices: [],
+    createdAtMs: Date.now(),
+    expiresAtMs: Date.now() + 45 * 60_000,
     tenantId: DEMO_IDS.tenantFjordBank,
     workItemId: DEMO_IDS.workItemFjordBank1042,
     agentExecutionId: DEMO_IDS.agentExec701,
@@ -322,28 +337,33 @@ export const createDemoFallbackClients = (
         (item) => item.tenantId !== DEMO_IDS.tenantNordicDefense || hasGrant(),
       ),
     )
-  const localVotes = new Map<
-    string,
-    Array<{
-      readonly actorId: string
-      readonly role: string
-      readonly approved: boolean
-    }>
-  >()
-  const localLastModifier = new Map<string, string>()
-  const localApprovalPayloads = new Map<
-    string,
-    { json: string; sha256: string }
-  >([
-    [
-      DEMO_IDS.approvalApr501,
-      {
-        json: DEMO_INITIAL_APPROVAL_PAYLOAD,
-        sha256:
-          "6c4c07e939a00676c19f911880a29e37881ef0b04e67969e32f02b922d97e4ab",
-      },
-    ],
-  ])
+  const localApprovals = new Map(
+    SEEDED_APPROVALS.map((apr) => [
+      apr.id,
+      create(ApprovalRequestSummarySchema, {
+        id: apr.id,
+        tenantId: apr.tenantId,
+        subjectKind: apr.subjectKind,
+        requesterPseudonymId: apr.requesterPseudonymId,
+        workItemId: apr.workItemId,
+        agentExecutionId: apr.agentExecutionId,
+        mcpToolName: apr.mcpToolName,
+        currentPayloadJson: apr.currentPayloadJson,
+        currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
+        version: apr.version,
+        status: apr.status,
+        createdAt: timestampFromMs(apr.createdAtMs!),
+        expiresAt: timestampFromMs(apr.expiresAtMs!),
+        quorum: {
+          requireClientProdCosign: apr.requireClientProdCosign,
+          enforceFourEyes: true,
+          allProductionCfsUris: [...apr.requiredServices],
+        },
+      }),
+    ]),
+  )
+  const visibleApprovals = () =>
+    visibleCollections().approvals.map((apr) => localApprovals.get(apr.id)!)
   const localAttachments = new Map<string, Attachment>([
     [
       "23a9df4b-1b4c-5f0d-8e1a-100000000801",
@@ -368,9 +388,10 @@ export const createDemoFallbackClients = (
       ...entry,
       providerId: DEMO_IDS.providerNordicCloud,
       gitopsManaged: entry.id === DEMO_IDS.blueprintK8sNamespace,
-      gitopsManifestSha256: entry.id === DEMO_IDS.blueprintK8sNamespace
-        ? "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef"
-        : "",
+      gitopsManifestSha256:
+        entry.id === DEMO_IDS.blueprintK8sNamespace
+          ? "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef"
+          : "",
     }),
   )
   const localOverrides: Array<TenantBlueprintOverride> = [
@@ -496,11 +517,11 @@ export const createDemoFallbackClients = (
       sourceConnector: "argocd-gitops",
     },
   ]
-  const integrationReceipts = new Map<
+  const commandReceipts = new Map<
     string,
     { payload: string; response: unknown }
   >()
-  function integrationCommand<T>(
+  function demoCommand<T>(
     req: {
       readonly $typeName: string
       tenantId: string
@@ -522,7 +543,7 @@ export const createDemoFallbackClients = (
     const payload = JSON.stringify(req, (_, value) =>
       typeof value === "bigint" ? value.toString() : value,
     )
-    const saved = integrationReceipts.get(key)
+    const saved = commandReceipts.get(key)
     if (saved) {
       if (saved.payload !== payload)
         throw new ConnectError(
@@ -532,9 +553,9 @@ export const createDemoFallbackClients = (
       return saved.response as T
     }
     const response = apply()
-    if (integrationReceipts.size >= 512)
-      integrationReceipts.delete(integrationReceipts.keys().next().value!)
-    integrationReceipts.set(key, { payload, response })
+    if (commandReceipts.size >= 512)
+      commandReceipts.delete(commandReceipts.keys().next().value!)
+    commandReceipts.set(key, { payload, response })
     return response
   }
   function bindingIndex(req: {
@@ -640,7 +661,8 @@ export const createDemoFallbackClients = (
       toSeq: 4n,
       merkleRootSha256:
         "e4a8d91c72b6f03519c4e28a7b6d5f4e3c2b1a0987654321fedcba9876543210",
-      openbaoTransitSig: "vault:v1:MEUCIQDfjordbankMerkleRootTransitSigBase64==",
+      openbaoTransitSig:
+        "vault:v1:MEUCIQDfjordbankMerkleRootTransitSigBase64==",
       wormObjectUri: `s3://openmsp-audit-worm/merkle-anchors/${DEMO_IDS.tenantFjordBank}/000000000001-000000000004.jcs.json`,
       wormBundleSha256:
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
@@ -1221,9 +1243,15 @@ export const createDemoFallbackClients = (
 
     service(TopologyService, {
       listPortalServices: (req) => ({
-        services: req.tenantId===DEMO_IDS.tenantFjordBank
-          ? [{sidUri:"sid:cfs:fjordbank:instant-payments",displayName:"Vipps & SEPA Instant Checkout"}]
-          : [],
+        services:
+          req.tenantId === DEMO_IDS.tenantFjordBank
+            ? [
+                {
+                  sidUri: "sid:cfs:fjordbank:instant-payments",
+                  displayName: "Vipps & SEPA Instant Checkout",
+                },
+              ]
+            : [],
       }),
       getBlastRadius: () => ({
         authorizedImpactedServices: [
@@ -1756,8 +1784,7 @@ export const createDemoFallbackClients = (
               scheduleId: s.id,
               scheduleName: s.name,
               teamId: s.teamId,
-              primaryResponderPseudonymId:
-                activeOv?.responderPseudonymId ?? l1,
+              primaryResponderPseudonymId: activeOv?.responderPseudonymId ?? l1,
               secondaryResponderPseudonymId: l2,
               activeOverride: Boolean(activeOv),
               activeOverrideId: activeOv?.id ?? "",
@@ -2162,9 +2189,7 @@ export const createDemoFallbackClients = (
               `${k.title} ${k.bodyTokenizedMarkdown} ${k.entryKind}`.toLowerCase()
             const hit =
               q === "" ||
-              q
-                .split(/\s+/)
-                .some((tok) => tok.length >= 2 && hay.includes(tok))
+              q.split(/\s+/).some((tok) => tok.length >= 2 && hay.includes(tok))
             return {
               id: k.id,
               entryKind: k.entryKind,
@@ -2329,8 +2354,7 @@ export const createDemoFallbackClients = (
         }
         const nextRev =
           existingForPeriod.reduce(
-            (max, s) =>
-              s.statementRevision > max ? s.statementRevision : max,
+            (max, s) => (s.statementRevision > max ? s.statementRevision : max),
             0n,
           ) + 1n
         const stmt: TenantUsageStatement = {
@@ -2509,145 +2533,138 @@ export const createDemoFallbackClients = (
           if (frame.stepIndex > req.sinceStepIndex) yield { frame }
         }
       },
-      decideApprovalRequest: (req) => {
-        const persona = hooks.getCurrentPersona()
-        if (persona.role === "client_requester") {
-          throw new ConnectError(
-            "Permission denied: client_requester cannot vote on approvals",
-            Code.PermissionDenied,
+      listApprovalRequests: (req) => {
+        const items = visibleApprovals().filter(
+          (apr) =>
+            (!req.tenantIds.length || req.tenantIds.includes(apr.tenantId)) &&
+            (!req.status || req.status === apr.status) &&
+            (!req.forJitPeerReview ||
+              (apr.subjectKind === "JIT_BREAK_GLASS" &&
+                !apr.quorum?.requireClientProdCosign &&
+                apr.status === "PENDING" &&
+                apr.requesterPseudonymId !==
+                  hooks.getCurrentPersona().actorId)),
+        )
+        return { items, page: { totalCount: BigInt(items.length) } }
+      },
+      decideApprovalRequest: (req) =>
+        demoCommand(req, () => {
+          const persona = hooks.getCurrentPersona()
+          const apr = visibleApprovals().find(
+            (a) =>
+              a.id === req.approvalRequestId && a.tenantId === req.tenantId,
           )
-        }
-        const currentPayload = localApprovalPayloads.get(
-          req.approvalRequestId,
-        ) ?? {
-          json: DEMO_INITIAL_APPROVAL_PAYLOAD,
-          sha256:
-            "6c4c07e939a00676c19f911880a29e37881ef0b04e67969e32f02b922d97e4ab",
-        }
-        if (req.expectedPayloadJcsSha256 !== currentPayload.sha256) {
-          throw new ConnectError(
-            `Approval payload revision conflict: expected ${req.expectedPayloadJcsSha256}, current ${currentPayload.sha256}`,
-            Code.Aborted,
-          )
-        }
-
-        const existingVotes = localVotes.get(req.approvalRequestId) ?? []
-        let modifier = localLastModifier.get(req.approvalRequestId) ?? ""
-
-        const wantsAmend =
-          req.amendOnly ||
-          (req.modifiedPayloadJson !== undefined &&
-            req.modifiedPayloadJson.trim() !== "")
-        if (wantsAmend) {
-          const trimmed = (req.modifiedPayloadJson ?? "").trim()
-          if (trimmed === "") {
+          const client =
+            persona.role === "client_approver" ||
+            persona.role === "client_admin"
+          if (!apr || (!client && persona.role !== "msp_operator"))
             throw new ConnectError(
-              "Amended payload JSON cannot be empty.",
-              Code.InvalidArgument,
+              "You cannot review this proposal.",
+              Code.PermissionDenied,
             )
-          }
-          let parsedNext: unknown
-          try {
-            parsedNext = JSON.parse(trimmed)
-          } catch {
-            throw new ConnectError(
-              "Amended payload must be valid JSON.",
-              Code.InvalidArgument,
-            )
-          }
-          const parsedCurr = JSON.parse(currentPayload.json) as unknown
           if (
-            canonicalizeJsonForCompare(parsedNext) ===
-            canonicalizeJsonForCompare(parsedCurr)
+            apr.status !== "PENDING" ||
+            !apr.expiresAt ||
+            timestampMs(apr.expiresAt) <= Date.now() ||
+            apr.currentPayloadJcsSha256 !== req.expectedPayloadJcsSha256
+          )
+            throw new ConnectError(
+              "This proposal changed or closed. Review the current revision.",
+              Code.FailedPrecondition,
+            )
+
+          if (req.amendOnly || req.modifiedPayloadJson !== undefined) {
+            if (
+              persona.role === "client_approver" ||
+              apr.subjectKind === "JIT_BREAK_GLASS"
+            )
+              throw new ConnectError(
+                "This request cannot be edited.",
+                Code.PermissionDenied,
+              )
+            const trimmed = (req.modifiedPayloadJson ?? "").trim()
+            if (trimmed === "") {
+              throw new ConnectError(
+                "Amended payload JSON cannot be empty.",
+                Code.InvalidArgument,
+              )
+            }
+            let parsedNext: unknown
+            try {
+              parsedNext = JSON.parse(trimmed)
+            } catch {
+              throw new ConnectError(
+                "Amended payload must be valid JSON.",
+                Code.InvalidArgument,
+              )
+            }
+            const parsedCurr = JSON.parse(apr.currentPayloadJson) as unknown
+            if (
+              canonicalizeJsonForCompare(parsedNext) ===
+              canonicalizeJsonForCompare(parsedCurr)
+            ) {
+              throw new ConnectError(
+                "Amended payload must differ from the current payload.",
+                Code.InvalidArgument,
+              )
+            }
+            const edited = clone(ApprovalRequestSummarySchema, apr)
+            edited.currentPayloadJson = trimmed
+            edited.currentPayloadJcsSha256 = newUuidV7()
+            edited.lastModifierPseudonymId = persona.actorId
+            if (!edited.modifierPseudonymIds.includes(persona.actorId))
+              edited.modifierPseudonymIds.push(persona.actorId)
+            edited.version++
+            if (edited.quorum) edited.quorum.satisfiedCfsUris = []
+            edited.decisions = []
+            localApprovals.set(apr.id, edited)
+            return { quorumFullySatisfied: false, approval: edited }
+          }
+          if (
+            apr.modifierPseudonymIds.includes(persona.actorId) ||
+            apr.requesterPseudonymId === persona.actorId ||
+            apr.decisions.some((d) => d.approverPseudonymId === persona.actorId)
           ) {
             throw new ConnectError(
-              "Amended payload must differ from the current payload.",
-              Code.InvalidArgument,
+              "An independent reviewer is required.",
+              Code.PermissionDenied,
             )
           }
-          modifier = persona.actorId
-          const nextSha = `jcs-rehashed-${trimmed.length}-${Date.now().toString(36)}`
-          localApprovalPayloads.set(req.approvalRequestId, {
-            json: trimmed,
-            sha256: nextSha,
-          })
-          localLastModifier.set(req.approvalRequestId, modifier)
-          localVotes.set(req.approvalRequestId, [])
-          return {
-            quorumFullySatisfied: false,
-            approval: {
-              id: req.approvalRequestId,
-              tenantId: req.tenantId,
-              workItemId: DEMO_IDS.workItemFjordBank1042,
-              agentExecutionId: DEMO_IDS.agentExec701,
-              mcpToolName: "argocd.rollbackToRevision",
-              currentPayloadJson: trimmed,
-              currentPayloadJcsSha256: nextSha,
-              status: "PENDING",
-              lastModifierPseudonymId: modifier,
-              quorum: { requireClientProdCosign: true, enforceFourEyes: true },
-              decisions: [],
-            },
-          }
-        }
-
-        if (req.approved && modifier !== "" && modifier === persona.actorId) {
-          throw new ConnectError(
-            "Four-eyes violation: payload modifier cannot cast an approval vote on their own edit",
-            Code.PermissionDenied,
-          )
-        }
-
-        const deduped = existingVotes.filter(
-          (v) => v.actorId !== persona.actorId,
-        )
-        deduped.push({
-          actorId: persona.actorId,
-          role: persona.role,
-          approved: req.approved,
-        })
-        localVotes.set(req.approvalRequestId, deduped)
-
-        const hasMsp = deduped.some(
-          (v) => v.approved && v.role === "msp_operator",
-        )
-        const hasClient = deduped.some(
-          (v) => v.approved && v.role === "client_approver",
-        )
-        const satisfied = req.approved && hasMsp && hasClient
-        if (satisfied) {
-          agentExecStatus = "COMPLETED"
-        } else if (!req.approved) {
-          agentExecStatus = "APPROVAL_REJECTED"
-        }
-
-        return {
-          quorumFullySatisfied: satisfied,
-          capabilityTokenJti: satisfied ? newUuidV7() : "",
-          approval: {
-            id: req.approvalRequestId,
-            tenantId: req.tenantId,
-            workItemId: DEMO_IDS.workItemFjordBank1042,
-            agentExecutionId: DEMO_IDS.agentExec701,
-            mcpToolName: "argocd.rollbackToRevision",
-            currentPayloadJson: currentPayload.json,
-            currentPayloadJcsSha256: currentPayload.sha256,
-            status: !req.approved
-              ? "REJECTED"
-              : satisfied
-                ? "APPROVED"
-                : "PENDING",
-            lastModifierPseudonymId: modifier,
-            quorum: { requireClientProdCosign: true, enforceFourEyes: true },
-            decisions: deduped.map((v) => ({
+          const satisfied =
+            req.approved &&
+            (!apr.quorum?.requireClientProdCosign ||
+              apr.decisions.some(
+                (d) => d.approved && d.approverIsClientRole !== client,
+              ))
+          if (satisfied) agentExecStatus = "COMPLETED"
+          if (!req.approved) agentExecStatus = "APPROVAL_REJECTED"
+          const services = apr.quorum?.allProductionCfsUris ?? []
+          const approval = clone(ApprovalRequestSummarySchema, apr)
+          approval.version++
+          approval.status = !req.approved
+            ? "REJECTED"
+            : satisfied
+              ? "APPROVED"
+              : "PENDING"
+          if (approval.quorum && req.approved)
+            approval.quorum.satisfiedCfsUris = [...services]
+          approval.decisions.push(
+            create(ApprovalDecisionRecordSchema, {
               id: newUuidV7(),
-              approverPseudonymId: v.actorId,
-              approved: v.approved,
-              approverIsClientRole: v.role !== "msp_operator",
-            })),
-          },
-        }
-      },
+              approverPseudonymId: persona.actorId,
+              approved: req.approved,
+              approverIsClientRole: client,
+              approvedPayloadJcsSha256: apr.currentPayloadJcsSha256,
+              satisfiedCfsUris: services,
+            }),
+          )
+          localApprovals.set(apr.id, approval)
+          return {
+            quorumFullySatisfied: satisfied,
+            capabilityTokenJti: satisfied ? newUuidV7() : "",
+            approval,
+          }
+        }),
       evaluateAgentAction: () => ({
         outcome: PolicyOutcome.REQUIRE_HUMAN_APPROVAL,
       }),
@@ -2658,7 +2675,7 @@ export const createDemoFallbackClients = (
         bindings: localConnectors.filter((b) => b.tenantId === req.tenantId),
       }),
       registerConnectorBinding: (req) =>
-        integrationCommand(req, () => {
+        demoCommand(req, () => {
           if (
             localConnectors.some(
               (b) =>
@@ -2690,7 +2707,7 @@ export const createDemoFallbackClients = (
           return { binding: created }
         }),
       updateConnectorBinding: (req) =>
-        integrationCommand(req, () => {
+        demoCommand(req, () => {
           const idx = bindingIndex(req)
           const prev = localConnectors[idx]!
           const updated: ConnectorBinding = {
@@ -2705,7 +2722,7 @@ export const createDemoFallbackClients = (
           return { binding: updated }
         }),
       deleteConnectorBinding: (req) =>
-        integrationCommand(req, () => {
+        demoCommand(req, () => {
           localConnectors.splice(bindingIndex(req), 1)
           return {}
         }),
@@ -2716,7 +2733,7 @@ export const createDemoFallbackClients = (
         subscriptions: localHubSubs.filter((s) => s.tenantId === req.tenantId),
       }),
       registerHubSubscription: (req) =>
-        integrationCommand(req, () => {
+        demoCommand(req, () => {
           const created: HubSubscription = {
             $typeName: "openmsp.v1.HubSubscription",
             id: newUuidV7(),
@@ -2750,7 +2767,7 @@ export const createDemoFallbackClients = (
         }
       },
       replayDeadLetterDeliveries: (req) =>
-        integrationCommand(req, () => {
+        demoCommand(req, () => {
           requireSubscription(req)
           let count = 0
           for (let i = 0; i < localDeliveries.length; i++) {
@@ -2809,25 +2826,9 @@ export const createDemoFallbackClients = (
               workItemId: al.workItemId,
             }),
           )
-        const approvals = seeded.approvals
-          .filter((apr) => matchTenant(apr.tenantId))
-          .map((apr) =>
-            create(ApprovalRequestSummarySchema, {
-              id: apr.id,
-              tenantId: apr.tenantId,
-              workItemId: apr.workItemId,
-              agentExecutionId: apr.agentExecutionId,
-              mcpToolName: apr.mcpToolName,
-              currentPayloadJson: apr.currentPayloadJson,
-              currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
-              status: apr.status,
-              lastModifierPseudonymId: apr.lastModifierPseudonymId,
-              quorum: {
-                requireClientProdCosign: apr.requireClientProdCosign,
-                enforceFourEyes: true,
-              },
-            }),
-          )
+        const approvals = visibleApprovals().filter((apr) =>
+          matchTenant(apr.tenantId),
+        )
         const cfsHealth = [
           create(CfsHealthSummarySchema, {
             tenantId: DEMO_IDS.tenantFjordBank,
@@ -2924,8 +2925,7 @@ export const createDemoFallbackClients = (
           entries: slice,
           headSeq: BigInt(localAuditHashes.length),
           page: {
-            nextPageToken:
-              nextOffset < ranged.length ? String(nextOffset) : "",
+            nextPageToken: nextOffset < ranged.length ? String(nextOffset) : "",
             totalCount: BigInt(ranged.length),
           },
         }

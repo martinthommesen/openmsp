@@ -1358,6 +1358,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               agentExecutionId: DEMO_IDS.agentExec701,
               mcpToolName: "argocd.rollbackToRevision",
               currentPayloadJson: String(req["modifiedPayloadJson"] ?? "{}"),
+              version: 2n,
+              subjectKind:"AGENT_MCP_ACTION",
+              modifierPseudonymIds:[DEMO_IDS.actorAstrid],
               currentPayloadJcsSha256: "new-jcs-sha256-hash",
               status: "PENDING",
               lastModifierPseudonymId: DEMO_IDS.actorAstrid,
@@ -1913,7 +1916,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     )!
     expect(orgDraftAfterSwitch.value).toBe("")
 
-    // W06 & W16: Verify Aggregate Read-Only indicator, cross-tab storage logout, and bootstrap 503 retry screen!
+    // W06 & W16: Verify aggregate selection, cross-tab storage logout, and bootstrap 503 retry screen!
     const baseTree = createOpenMspRouteTree()
     const history = createMemoryHistory({ initialEntries: ["/triage"] })
     const router = createRouter({ routeTree: baseTree, history })
@@ -1925,7 +1928,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         </QueryClientProvider>,
       )
     })
-    await waitForText(host, "Aggregate Read-Only")
+    await waitForText(host, "All authorized tenants")
+    expect(host.querySelector<HTMLSelectElement>("header select")!.value).toBe("ALL")
 
     // W16: Cross-tab storage event ("openmsp:session-event") immediately signs out this tab!
     await act(async () => {

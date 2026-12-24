@@ -47,10 +47,22 @@ export function useApprovalDecision(actorId: string) {
             "The decision could not be confirmed for this proposal. Retry with the same details.",
           )
         }
-        await projectApprovalMutationResponse(approval)
+        // A peer may review an access request without a tenant cache grant.
+        if (
+          approval.subjectKind !== "JIT_BREAK_GLASS" ||
+          approval.quorum?.requireClientProdCosign
+        )
+          await projectApprovalMutationResponse(approval)
         return response
       },
     )
+    if (
+      result?.approval?.subjectKind === "JIT_BREAK_GLASS" &&
+      !result.approval.quorum?.requireClientProdCosign
+    ) {
+      void query.invalidateQueries({ queryKey: ["jit-peer-requests", actorId] })
+      return result
+    }
     if (result) {
       void query.invalidateQueries({ queryKey: ["agent-executions"] })
       void query.invalidateQueries({ queryKey: ["timeline"] })

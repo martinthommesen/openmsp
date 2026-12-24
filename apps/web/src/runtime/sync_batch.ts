@@ -52,14 +52,6 @@ export function upsert(collection: CollectionName, row: SyncRow): Change {
   }
 }
 
-function statusRank(status: string) {
-  return ["APPROVED", "REJECTED", "EXPIRED", "CANCELLED"].includes(
-    status.trim().toUpperCase(),
-  )
-    ? 2
-    : 1
-}
-
 function supersedes(previous: Change, next: Change) {
   if (previous.tenantId !== next.tenantId)
     throw new Error("Sync row belongs to a different tenant")
@@ -70,28 +62,16 @@ function supersedes(previous: Change, next: Change) {
     return false
   if (!next.row) return next.seq > 0n || next.version >= previous.version
   if (!previous.row) return true
-  if (next.collection === "work-items" && previous.version > next.version)
+  if (
+    (next.collection === "work-items" || next.collection === "approvals") &&
+    previous.version > next.version
+  )
     return false
 
   if (next.collection === "alarms") {
     const before = (previous.row as AlarmRow).updatedAtMs
     const after = (next.row as AlarmRow).updatedAtMs
     if (before && after && before > after) return false
-  }
-  if (next.collection === "approvals") {
-    const before = previous.row as ApprovalRow
-    const after = next.row as ApprovalRow
-    if (
-      before.currentPayloadJcsSha256 === after.currentPayloadJcsSha256 &&
-      !next.seq
-    ) {
-      if (statusRank(before.status) > statusRank(after.status)) return false
-      if (
-        before.status === after.status &&
-        before.decisionCount > after.decisionCount
-      )
-        return false
-    }
   }
   return true
 }

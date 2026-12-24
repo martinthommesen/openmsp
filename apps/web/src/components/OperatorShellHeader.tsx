@@ -391,11 +391,7 @@ export function OperatorShellHeader(props: {
               {...stylex.props(ui.field, styles.tenantSelect)}
             >
               {persona.role === "msp_operator" ? (
-                <option value="ALL">
-                  {selectedTenantId === "ALL"
-                    ? "Aggregate Read-Only · All tenants"
-                    : "All authorized tenants"}
-                </option>
+                <option value="ALL">All authorized tenants</option>
               ) : null}
               {tenants.map((t) => (
                 <option key={t.id} value={t.id}>

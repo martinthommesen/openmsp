@@ -27,8 +27,11 @@ import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useApprovalDecision } from "../runtime/useApprovalDecision"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import { ApprovalInbox } from "../components/ApprovalInbox"
+import { isAccessRequest, sameRevision, useApprovalClock, deadline } from "../runtime/approvals"
 import { useShellContext } from "../router"
 import {
+  type ApprovalRow,
   alarmsCollection,
   approvalsCollection,
   isTerminalWorkItemState,
@@ -60,14 +63,6 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     }
     return <React.Fragment key={idx}>{segment}</React.Fragment>
   })
-}
-
-interface PinnedModifyApproval {
-  readonly approvalRequestId: string
-  readonly tenantId: string
-  readonly expectedPayloadJcsSha256: string
-  readonly originalPayloadJson: string
-  readonly mcpToolName: string
 }
 
 const validateAmendmentDraft = (
@@ -204,17 +199,7 @@ const styles = stylex.create({
     fontSize: "0.6875rem",
     color: tokens.textSecondary,
   },
-  quorumBox: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusMd,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.warningBorder,
-    backgroundColor: tokens.warningBg,
-  },
+
 })
 
 const visibilityLabel = (v: VisibilityTier) => {
@@ -265,11 +250,11 @@ export function OperatorConsole(props?: {
   const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now())
 
   const [pinnedModifyApproval, setPinnedModifyApproval] =
-    useState<PinnedModifyApproval | null>(null)
+    useState<ApprovalRow | null>(null)
   const [modifiedPayloadDraft, setModifiedPayloadDraft] = useState("")
   const amendSubmitting =
     !!pinnedModifyApproval &&
-    decisions.pending(pinnedModifyApproval.approvalRequestId)
+    decisions.pending(pinnedModifyApproval.id)
   const [amendError, setAmendError] = useState("")
 
   const [traceId, setTraceId] = useState("")
@@ -516,19 +501,40 @@ export function OperatorConsole(props?: {
       ),
   })
 
-  // W01: Prefer active PENDING approval for the work item (never letting an older closed approval shadow a newer pending one)
-  const activeApproval = useMemo(() => {
-    if (!activeWorkItem) return undefined
-    const matching = (liveApprovals ?? []).filter(
-      (a) => a.workItemId === activeWorkItem.id,
-    )
-    if (matching.length === 0) return undefined
-    const pending = matching.filter((a) => a.status === "PENDING")
-    if (pending.length > 0) {
-      return pending[pending.length - 1]
-    }
-    return matching[matching.length - 1]
-  }, [liveApprovals, activeWorkItem])
+  const ticketApprovals = useMemo(
+    () =>
+      (liveApprovals ?? [])
+        .filter(
+          (apr) =>
+            apr.workItemId === activeWorkItem?.id &&
+            apr.tenantId === activeWorkItem.tenantId,
+        )
+        .sort(
+          (a, b) =>
+            (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0) ||
+            b.id.localeCompare(a.id),
+        ),
+    [liveApprovals, activeWorkItem],
+  )
+  const proposals = ticketApprovals.filter(
+    (apr) => apr.status === "PENDING" && !isAccessRequest(apr),
+  )
+  const reviews = ticketApprovals.filter(
+    (apr) => apr.status !== "PENDING" || isAccessRequest(apr),
+  )
+  const approvalNow = useApprovalClock(proposals)
+  const canEdit =
+    persona.role === "msp_operator" || persona.role === "client_admin"
+  const editable =
+    pinnedModifyApproval &&
+    canEdit &&
+    proposals.find((apr) => sameRevision(apr, pinnedModifyApproval))
+  const staleDraft =
+    !!pinnedModifyApproval &&
+    (!editable ||
+      !deadline(editable) ||
+      !editable.expiresAtMs ||
+      editable.expiresAtMs <= approvalNow)
 
   const activeAlarms = (liveAlarms ?? []).filter(
     (a) => a.workItemId === activeWorkItem?.id,
@@ -537,7 +543,6 @@ export function OperatorConsole(props?: {
   const transitioning =
     !!activeWorkItem && commands.pending("state:" + activeWorkItem.id)
   const posting = commands.pending("note:" + activeNoteDraftKey)
-  const deciding = !!activeApproval && decisions.pending(activeApproval.id)
 
   const handleTransitionState = async (
     targetState: string,
@@ -671,44 +676,12 @@ export function OperatorConsole(props?: {
     }
   }
 
-  const handleVoteApproval = async (approved: boolean) => {
-    if (!activeApproval || activeApproval.status !== "PENDING" || deciding)
-      return
-    try {
-      const res = await decisions.decide({
-        tenantId: activeApproval.tenantId,
-        approvalRequestId: activeApproval.id,
-        expectedPayloadJcsSha256: activeApproval.currentPayloadJcsSha256,
-        approved,
-        amendOnly: false,
-        decisionReason: approved
-          ? "Approved by " + persona.displayName
-          : "Rejected by " + persona.displayName,
-      })
-      if (!res) return
-      setBannerState({
-        tone: "info",
-        message: !approved
-          ? "Rejected request " + activeApproval.id + "."
-          : res.quorumFullySatisfied
-            ? "Approval complete for " + activeApproval.id + "."
-            : "Vote recorded. Awaiting the remaining approvals.",
-      })
-    } catch (err) {
-      setBannerState({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Approval decision rejected",
-      })
-    }
-  }
-
   const amendValidation = useMemo(
     () =>
       pinnedModifyApproval
         ? validateAmendmentDraft(
             modifiedPayloadDraft,
-            pinnedModifyApproval.originalPayloadJson,
+            pinnedModifyApproval.currentPayloadJson,
           )
         : { valid: false, errorMessage: null },
     [pinnedModifyApproval, modifiedPayloadDraft],
@@ -716,10 +689,18 @@ export function OperatorConsole(props?: {
 
   const handleAmendApprovalPayload = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!pinnedModifyApproval || amendSubmitting) return
+    if (
+      !pinnedModifyApproval ||
+      amendSubmitting ||
+      staleDraft ||
+      !editable ||
+      !editable.expiresAtMs ||
+      editable.expiresAtMs <= Date.now()
+    )
+      return
     const check = validateAmendmentDraft(
       modifiedPayloadDraft,
-      pinnedModifyApproval.originalPayloadJson,
+      pinnedModifyApproval.currentPayloadJson,
     )
     if (!check.valid) {
       setAmendError(check.errorMessage ?? "Invalid payload amendment.")
@@ -731,8 +712,8 @@ export function OperatorConsole(props?: {
     try {
       const res = await decisions.decide({
         tenantId: pinned.tenantId,
-        approvalRequestId: pinned.approvalRequestId,
-        expectedPayloadJcsSha256: pinned.expectedPayloadJcsSha256,
+        approvalRequestId: pinned.id,
+        expectedPayloadJcsSha256: pinned.currentPayloadJcsSha256,
         approved: false,
         amendOnly: true,
         modifiedPayloadJson: trimmedPayload,
@@ -742,9 +723,7 @@ export function OperatorConsole(props?: {
       setBannerState({
         tone: "info",
         message:
-          "Payload amended for " +
-          pinned.approvalRequestId +
-          ". Prior votes were cleared.",
+          "Payload amended for " + pinned.id + ". Prior votes were cleared.",
       })
       setPinnedModifyApproval((current) =>
         current === pinned ? null : current,
@@ -758,9 +737,6 @@ export function OperatorConsole(props?: {
 
   const impactedCount = (blastQuery.data?.authorizedImpactedServices ?? [])
     .length
-  const isCurrentPersonaModifier =
-    Boolean(activeApproval?.lastModifierPseudonymId) &&
-    activeApproval?.lastModifierPseudonymId === persona.actorId
   const terminal =
     !!activeWorkItem && isTerminalWorkItemState(activeWorkItem.lifecycleState)
   const needsCompletion = activeWorkItem?.kind === WorkItemKind.CHANGE
@@ -910,55 +886,62 @@ export function OperatorConsole(props?: {
                 </p>
               )}
               {activeWorkItem.kind === WorkItemKind.SERVICE_ORDER ? (
-                <OrderProgress key={activeWorkItem.id} order={activeWorkItem} expanded />
-              ) : persona.role !== "client_requester" && !terminal && (
-                <div {...stylex.props(ui.actions)}>
-                  {activeWorkItem.lifecycleState !== waitState && (
+                <OrderProgress
+                  key={activeWorkItem.id}
+                  order={activeWorkItem}
+                  expanded
+                />
+              ) : (
+                persona.role !== "client_requester" &&
+                !terminal && (
+                  <div {...stylex.props(ui.actions)}>
+                    {activeWorkItem.lifecycleState !== waitState && (
+                      <Button
+                        compact
+                        disabled={transitioning}
+                        onClick={() =>
+                          void handleTransitionState(
+                            waitState,
+                            "Waiting for customer confirmation",
+                          )
+                        }
+                      >
+                        Await customer
+                      </Button>
+                    )}
+                    {activeWorkItem.lifecycleState !== "IN_PROGRESS" && (
+                      <Button
+                        compact
+                        disabled={transitioning}
+                        onClick={() =>
+                          void handleTransitionState(
+                            "IN_PROGRESS",
+                            "Operator started work",
+                          )
+                        }
+                      >
+                        {activeWorkItem.lifecycleState === waitState
+                          ? "Resume work"
+                          : "Start work"}
+                      </Button>
+                    )}
                     <Button
                       compact
+                      variant="primary"
                       disabled={transitioning}
                       onClick={() =>
                         void handleTransitionState(
-                          waitState,
-                          "Waiting for customer confirmation",
+                          needsCompletion ? "COMPLETED" : "RESOLVED",
+                          needsCompletion
+                            ? "Operator marked work complete"
+                            : "Operator marked the ticket resolved",
                         )
                       }
                     >
-                      Await customer
+                      {needsCompletion ? "Mark complete" : "Mark Resolved"}
                     </Button>
-                  )}
-                  {activeWorkItem.lifecycleState !== "IN_PROGRESS" && (
-                    <Button
-                      compact
-                      disabled={transitioning}
-                      onClick={() =>
-                        void handleTransitionState(
-                          "IN_PROGRESS",
-                          "Operator started work",
-                        )
-                      }
-                    >
-                      {activeWorkItem.lifecycleState === waitState
-                        ? "Resume work"
-                        : "Start work"}
-                    </Button>
-                  )}
-                  <Button
-                    compact
-                    variant="primary"
-                    disabled={transitioning}
-                    onClick={() =>
-                      void handleTransitionState(
-                        needsCompletion ? "COMPLETED" : "RESOLVED",
-                        needsCompletion
-                          ? "Operator marked work complete"
-                          : "Operator marked the ticket resolved",
-                      )
-                    }
-                  >
-                    {needsCompletion ? "Mark complete" : "Mark Resolved"}
-                  </Button>
-                </div>
+                  </div>
+                )
               )}
 
               {activeAlarms.length > 0 ? (
@@ -1027,9 +1010,7 @@ export function OperatorConsole(props?: {
                       id={noteVisSelectId}
                       value={activeNoteVisibility}
                       onChange={(e) => {
-                        const nextVis = Number(
-                          e.target.value,
-                        ) as VisibilityTier
+                        const nextVis = Number(e.target.value) as VisibilityTier
                         if (activeNoteDraftKey) {
                           setNoteVisByKey((prev) => ({
                             ...prev,
@@ -1169,12 +1150,20 @@ export function OperatorConsole(props?: {
             >
               <div {...stylex.props(ui.panelHeader)}>
                 <h2 {...stylex.props(ui.heading)}>
-                  {persona.role === "msp_operator" ? "Agent activity & approvals" : "Approvals"}
+                  {persona.role === "msp_operator"
+                    ? "Agent activity & approvals"
+                    : "Approvals"}
                 </h2>
               </div>
               {persona.role === "msp_operator" && (
                 <AgentActivity
-                  key={persona.actorId + ":" + activeWorkItem.tenantId + ":" + activeWorkItem.id}
+                  key={
+                    persona.actorId +
+                    ":" +
+                    activeWorkItem.tenantId +
+                    ":" +
+                    activeWorkItem.id
+                  }
                   actorId={persona.actorId}
                   tenantId={activeWorkItem.tenantId}
                   workItemId={activeWorkItem.id}
@@ -1184,108 +1173,62 @@ export function OperatorConsole(props?: {
                   setTraceId={setTraceId}
                 />
               )}
-              {!activeApproval && (
+              {!ticketApprovals.length && (
                 <p {...stylex.props(ui.meta)}>
                   No approval requests for this item.
                 </p>
               )}
-              {activeApproval ? (
-                <div {...stylex.props(styles.quorumBox)}>
-                  <div {...stylex.props(styles.sectionBar)}>
+              <ApprovalInbox
+                key={activeWorkItem.id}
+                requests={proposals}
+                canReview={canEdit}
+                onResult={(message) =>
+                  setBannerState({ tone: "info", message })
+                }
+                refreshing={amendSubmitting}
+                onAmend={(apr) => {
+                  setAmendError("")
+                  setPinnedModifyApproval(apr)
+                  setModifiedPayloadDraft(apr.currentPayloadJson)
+                }}
+              />
+              {reviews.map((apr) => (
+                <div key={apr.id} {...stylex.props(ui.rowBetween)}>
+                  <div {...stylex.props(ui.grow)}>
                     <strong>
-                      {activeApproval.mcpToolName || "Approval required"}
+                      {isAccessRequest(apr)
+                        ? "Temporary access"
+                        : apr.mcpToolName}
                     </strong>
-                    <StatusBadge
-                      tone={
-                        activeApproval.status === "APPROVED"
-                          ? "healthy"
-                          : activeApproval.status === "REJECTED"
-                            ? "critical"
-                            : "warning"
-                      }
-                    >
-                      {activeApproval.status} ({activeApproval.decisionCount}{" "}
-                      votes)
-                    </StatusBadge>
+                    <div {...stylex.props(ui.meta)}>{apr.id}</div>
+                    {apr.status === "PENDING" && (
+                      <p {...stylex.props(ui.meta)}>
+                        {apr.requireClientProdCosign
+                          ? "Client approvers can review this request in the portal."
+                          : "MSP peers can review this request in Governance under JIT Lockbox & Elevation."}
+                      </p>
+                    )}
                   </div>
-                  <div>
-                    JCS SHA-256:{" "}
-                    <code {...stylex.props(styles.inlineCode)}>
-                      {activeApproval.currentPayloadJcsSha256.slice(0, 20)}...
-                    </code>
-                  </div>
-                  <div>
-                    Required: MSP SRE +{" "}
-                    {activeApproval.requireClientProdCosign
-                      ? "Client Production Owner"
-                      : "MSP Peer"}
-                  </div>
-                  {activeApproval.lastModifierPseudonymId ? (
-                    <div>
-                      Edited by{" "}
-                      <code {...stylex.props(styles.inlineCode)}>
-                        {activeApproval.lastModifierPseudonymId}
-                      </code>{" "}
-                      (independent approvers required)
-                    </div>
-                  ) : null}
-                  <pre {...stylex.props(ui.codeBlock)}>
-                    {activeApproval.currentPayloadJson}
-                  </pre>
-
-                  {activeApproval.status === "PENDING" &&
-                  persona.role !== "client_requester" ? (
-                    <div {...stylex.props(ui.actions)}>
-                      <Button
-                        compact
-                        variant="primary"
-                        disabled={isCurrentPersonaModifier || deciding}
-                        onClick={() => void handleVoteApproval(true)}
-                      >
-                        {isCurrentPersonaModifier
-                          ? "Edited by You (Co-Signer Needed)"
-                          : `Approve as ${persona.role === "msp_operator" ? "MSP SRE" : "Client Owner"}`}
-                      </Button>
-                      <Button
-                        compact
-                        disabled={deciding}
-                        onClick={() => {
-                          setAmendError("")
-                          setPinnedModifyApproval({
-                            approvalRequestId: activeApproval.id,
-                            tenantId: activeApproval.tenantId,
-                            expectedPayloadJcsSha256:
-                              activeApproval.currentPayloadJcsSha256,
-                            originalPayloadJson:
-                              activeApproval.currentPayloadJson,
-                            mcpToolName: activeApproval.mcpToolName,
-                          })
-                          setModifiedPayloadDraft(
-                            activeApproval.currentPayloadJson,
-                          )
-                        }}
-                      >
-                        Modify Payload
-                      </Button>
-                      <Button
-                        compact
-                        variant="danger"
-                        disabled={deciding}
-                        onClick={() => void handleVoteApproval(false)}
-                      >
-                        Reject
-                      </Button>
-                    </div>
-                  ) : null}
+                  <StatusBadge
+                    tone={
+                      apr.status === "APPROVED"
+                        ? "healthy"
+                        : apr.status === "REJECTED"
+                          ? "critical"
+                          : apr.status === "PENDING"
+                            ? "warning"
+                            : "neutral"
+                    }
+                  >
+                    {apr.status}
+                  </StatusBadge>
                 </div>
-              ) : null}
-
+              ))}
             </section>
           </div>
         ) : null}
       </main>
 
-      {/* W01: Dedicated Amend-Only Modal pinning exact approval ID + JCS SHA-256 */}
       <ModalDialog
         open={pinnedModifyApproval !== null}
         onClose={() => {
@@ -1301,13 +1244,17 @@ export function OperatorConsole(props?: {
         >
           {pinnedModifyApproval ? (
             <p {...stylex.props(ui.meta)}>
-              Pinned approval{" "}
+              {tenants.find((t) => t.id === pinnedModifyApproval.tenantId)
+                ?.displayName || pinnedModifyApproval.tenantId}{" "}
+              · {pinnedModifyApproval.mcpToolName}
+              <br />
+              Proposal{" "}
               <code {...stylex.props(styles.inlineCode)}>
-                {pinnedModifyApproval.approvalRequestId}
+                {pinnedModifyApproval.id}
               </code>{" "}
               (revision{" "}
               <code {...stylex.props(styles.inlineCode)}>
-                {pinnedModifyApproval.expectedPayloadJcsSha256.slice(0, 16)}...
+                {pinnedModifyApproval.currentPayloadJcsSha256.slice(0, 16)}...
               </code>
               ). Submitting an amendment resets votes and never casts an
               approval vote.
@@ -1331,6 +1278,12 @@ export function OperatorConsole(props?: {
               {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
             />
           </label>
+          {staleDraft && (
+            <InlineAlert
+              tone="warning"
+              message="This proposal changed, expired or left the current ticket. Close this draft and review the current request."
+            />
+          )}
           {amendError && <InlineAlert tone="error" message={amendError} />}
           {amendValidation.errorMessage ? (
             <p
@@ -1344,7 +1297,7 @@ export function OperatorConsole(props?: {
             <Button
               type="submit"
               variant="primary"
-              disabled={!amendValidation.valid || amendSubmitting}
+              disabled={!amendValidation.valid || amendSubmitting || staleDraft}
             >
               {amendSubmitting
                 ? "Amending Payload..."

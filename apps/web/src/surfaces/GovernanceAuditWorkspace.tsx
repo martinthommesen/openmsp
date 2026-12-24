@@ -25,6 +25,7 @@ import {
   useDraft,
 } from "../components/TenantWorkspace"
 import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
+import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
@@ -697,16 +698,20 @@ function GovernanceAuditEditor(
           />
         ) : null}
 
-        <WorkspaceHeading
-          title="Governance & Audit"
-          scope={props.scope}
-          onTargetChange={requestTargetTenantChange}
-        />
+        {safeActiveTab === "jit" ? (
+          <h1 {...stylex.props(ui.title)}>Governance &amp; Audit</h1>
+        ) : (
+          <WorkspaceHeading
+            title="Governance & Audit"
+            scope={props.scope}
+            onTargetChange={requestTargetTenantChange}
+          />
+        )}
 
-        {!activeTenantId ? (
+        {!activeTenantId && safeActiveTab !== "jit" ? (
           <InlineAlert
             tone="info"
-            message="Header scope is All Authorized Tenants. Select an explicit Target Tenant above to inspect audit chains, billing statements, SCIM provisioning, or GDPR records."
+            message="Choose a target tenant to inspect audit history, billing statements, SCIM provisioning or GDPR records."
           />
         ) : null}
 
@@ -1183,6 +1188,15 @@ function GovernanceAuditEditor(
                   }}
                 />
               </section>
+              {safeActiveTab === "jit" && (
+                <PeerAccessRequests
+                  tenantId={props.scope.isAggregateScope ? "" : activeTenantId}
+                  onResult={(message) => {
+                    setStatusMsg(message)
+                    setBanner({ tone: "healthy", message })
+                  }}
+                />
+              )}
             </div>
           </TabPanel>
         ) : null}

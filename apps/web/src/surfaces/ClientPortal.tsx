@@ -14,7 +14,6 @@ import {
   ClientPortalBrandScope,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -36,12 +35,11 @@ import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
-import { useApprovalDecision } from "../runtime/useApprovalDecision"
+import { ApprovalInbox } from "../components/ApprovalInbox"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import {
   approvalsCollection,
-  type ApprovalRow,
   workItemKindName,
   workItemStateLabel,
   workItemTone,
@@ -223,9 +221,6 @@ const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
 export function ClientPortal() {
   const { persona } = useShellContext()
   const submissions = useCommandAttempts(persona.actorId)
-  const decisions = useApprovalDecision(persona.actorId)
-  const [review, setReview] = useState<ApprovalRow>()
-  const [decisionError, setDecisionError] = useState("")
   const authCfg = getControlPlaneAuthConfig()
 
   const orgSelectId = useId()
@@ -276,7 +271,12 @@ export function ClientPortal() {
   const { data: liveApprovals } = useLiveQuery(approvalsCollection)
 
   const tenantsQuery = useQuery({
-    queryKey: ["portal-tenants", persona.actorId, persona.role],
+    queryKey: [
+      "portal-tenants",
+      persona.actorId,
+      persona.role,
+      persona.boundTenantId,
+    ],
     queryFn: ({ signal }) =>
       runWithResilientRpc(
         "PartyService.ListAuthorizedTenants",
@@ -287,7 +287,11 @@ export function ClientPortal() {
   })
 
   const portalTenants = (tenantsQuery.data?.tenants ?? []).filter(
-    (t) => !t.isProviderRootInfra && !t.autonomyGovernance?.requireJitForMsp,
+    (t) =>
+      !t.isProviderRootInfra &&
+      (persona.role === "msp_operator"
+        ? !t.autonomyGovernance?.requireJitForMsp
+        : t.id === persona.boundTenantId),
   )
   const activeTenant =
     portalTenants.find((t) => t.id === tenantId) ?? portalTenants[0]
@@ -323,7 +327,6 @@ export function ClientPortal() {
     setSubmittedOrder(undefined)
     setSearching(false)
     setStatusMsg("")
-    setReview(undefined)
     setCitedKnowledge([])
     setIntentFeedback(null)
     setFormError(null)
@@ -682,53 +685,8 @@ export function ClientPortal() {
         )
 
   const canSign =
-    persona.role === "client_approver" &&
+    (persona.role === "client_approver" || persona.role === "client_admin") &&
     persona.boundTenantId === effectiveTenantId
-  const currentReview =
-    review &&
-    pendingClientApprovals.find(
-      (apr) =>
-        apr.id === review.id &&
-        apr.tenantId === review.tenantId &&
-        apr.currentPayloadJcsSha256 === review.currentPayloadJcsSha256 &&
-        apr.currentPayloadJson === review.currentPayloadJson,
-    )
-  const signing = !!review && decisions.pending(review.id)
-  const handleClientCosign = async () => {
-    if (
-      !currentReview ||
-      !canSign ||
-      signing ||
-      currentReview.lastModifierPseudonymId === persona.actorId
-    )
-      return
-    try {
-      setDecisionError("")
-      const res = await decisions.decide({
-        tenantId: currentReview.tenantId,
-        approvalRequestId: currentReview.id,
-        expectedPayloadJcsSha256: currentReview.currentPayloadJcsSha256,
-        approved: true,
-        amendOnly: false,
-        decisionReason:
-          "Client production owner co-signature from the service portal",
-      })
-      if (!res || activeScope.current !== draftScopeKey) return
-      setReview((previous) => (previous === review ? undefined : previous))
-      setIntentFeedback(
-        res.quorumFullySatisfied
-          ? "Approval complete for " + currentReview.id + "."
-          : "Your vote was recorded. Waiting for the remaining approvals.",
-      )
-    } catch (err) {
-      if (activeScope.current === draftScopeKey)
-        setDecisionError(
-          err instanceof Error
-            ? err.message
-            : "Could not confirm the co-signature.",
-        )
-    }
-  }
 
   return (
     <ClientPortalBrandScope
@@ -873,45 +831,18 @@ export function ClientPortal() {
                 <>
                   <div {...stylex.props(ui.panelHeader)}>
                     <h3 {...stylex.props(ui.heading)}>
-                      Production Changes Awaiting Co-Sign
+                      Awaiting client review
                     </h3>
                     <StatusBadge tone="warning">
-                      {pendingClientApprovals.length} Pending
+                      {pendingClientApprovals.length} pending
                     </StatusBadge>
                   </div>
-                  {pendingClientApprovals.map((apr) => {
-                    const blockedByOwnEdit =
-                      Boolean(apr.lastModifierPseudonymId) &&
-                      apr.lastModifierPseudonymId === persona.actorId
-                    return (
-                      <div key={apr.id} {...stylex.props(styles.cfsRow)}>
-                        <div>
-                          <strong>{apr.mcpToolName}</strong>
-                          <div {...stylex.props(styles.domainText)}>
-                            JCS {apr.currentPayloadJcsSha256.slice(0, 16)}...
-                          </div>
-                        </div>
-                        {canSign && !blockedByOwnEdit ? (
-                          <Button
-                            compact
-                            disabled={decisions.pending(apr.id)}
-                            onClick={() => {
-                              setDecisionError("")
-                              setReview(apr)
-                            }}
-                          >
-                            Review change
-                          </Button>
-                        ) : (
-                          <span {...stylex.props(ui.meta)}>
-                            {blockedByOwnEdit
-                              ? "An independent approver must sign your edit."
-                              : "Awaiting a client approver."}
-                          </span>
-                        )}
-                      </div>
-                    )
-                  })}
+                  <ApprovalInbox
+                    key={draftScopeKey}
+                    requests={pendingClientApprovals}
+                    canReview={canSign}
+                    onResult={setIntentFeedback}
+                  />
                 </>
               ) : null}
 
@@ -1362,55 +1293,6 @@ export function ClientPortal() {
             </section>
           </div>
         </main>
-        <ModalDialog
-          open={!!review}
-          title="Review production change"
-          onClose={() => setReview(undefined)}
-          allowBackdropDismiss={false}
-        >
-          {review && (
-            <div {...stylex.props(ui.formStack)}>
-              <strong>
-                {activeTenant?.displayName} · {review.mcpToolName}
-              </strong>
-              <span {...stylex.props(ui.meta)}>Proposal {review.id}</span>
-              <pre {...stylex.props(ui.codeBlock)}>
-                {review.currentPayloadJson}
-              </pre>
-              <p {...stylex.props(ui.description)}>
-                Co-signing this revision may authorize immediate execution.
-              </p>
-              {!currentReview && (
-                <InlineAlert
-                  tone="warning"
-                  message="This proposal changed or closed. Return to the list to review the current revision."
-                />
-              )}
-              {decisionError && (
-                <InlineAlert tone="error" message={decisionError} />
-              )}
-              <div {...stylex.props(ui.actions)}>
-                <Button data-autofocus="" onClick={() => setReview(undefined)}>
-                  Back to list
-                </Button>
-                <Button
-                  variant="primary"
-                  disabled={
-                    !currentReview ||
-                    !canSign ||
-                    signing ||
-                    !review.currentPayloadJson.trim() ||
-                    !review.currentPayloadJcsSha256 ||
-                    currentReview.lastModifierPseudonymId === persona.actorId
-                  }
-                  onClick={() => void handleClientCosign()}
-                >
-                  {signing ? "Signing…" : "Co-sign change"}
-                </Button>
-              </div>
-            </div>
-          )}
-        </ModalDialog>
       </div>
     </ClientPortalBrandScope>
   )

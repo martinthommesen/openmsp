@@ -708,7 +708,7 @@ func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, te
 		if _, err := tx.Exec(ctx, `UPDATE public.edge_tasks SET status = 'cancelled', completed_at = now() WHERE tenant_id = $1::UUID AND status IN ('queued', 'leased')`, tenantID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE public.approval_requests SET status = 'expired', resolved_at = now() WHERE tenant_id = $1::UUID AND status = 'pending'`, tenantID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE public.approval_requests SET status = 'expired', resolved_at = now(), version=version+1 WHERE tenant_id = $1::UUID AND status = 'pending'`, tenantID); err != nil {
 			return err
 		}
 

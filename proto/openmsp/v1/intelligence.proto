@@ -225,6 +225,10 @@ message ApprovalRequestSummary {
   string last_modifier_pseudonym_id = 19;
   string connector_binding_id = 20;
   string expected_target_precondition_revision = 21;
+  // Increments on edits, votes and terminal status changes.
+  int64 version = 22;
+  // All editors are excluded from the independent decision.
+  repeated string modifier_pseudonym_ids = 23;
 }
 
 message ListApprovalRequestsRequest {
@@ -232,6 +236,8 @@ message ListApprovalRequestsRequest {
   string status = 2;
   PageRequest page = 3;
   ReadConsistency consistency = 4;
+  // Pending, unexpired peer requests this operator can review, excluding their own.
+  bool for_jit_peer_review = 5;
 }
 
 message ListApprovalRequestsResponse {

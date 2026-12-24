@@ -177,7 +177,8 @@ export interface WorkItemRow {
   readonly primaryResourceUri: string
   readonly impactedCfsUris: ReadonlyArray<string>
   readonly slaTimers: readonly SlaTimer[]
-  readonly orderItems: readonly Pick<ServiceOrderItem,
+  readonly orderItems: readonly Pick<
+    ServiceOrderItem,
     "itemCode" | "orderAction" | "itemState"
   >[]
   readonly version: bigint
@@ -214,7 +215,15 @@ export interface ApprovalRow {
   readonly decisionCount: number
   readonly status: string
   readonly lastModifierPseudonymId: string
-  readonly version?: bigint
+  readonly subjectKind: string
+  readonly requesterPseudonymId: string
+  readonly modifierPseudonymIds: readonly string[]
+  readonly voterIds: readonly string[]
+  readonly requiredServices: readonly string[]
+  readonly coveredServices: readonly string[]
+  readonly createdAtMs: number | null
+  readonly expiresAtMs: number | null
+  readonly version: bigint
   readonly lastSeq?: bigint
   readonly ephemeralRamOnly?: boolean
 }
@@ -1422,7 +1431,6 @@ export const projectApprovalFromProto = (
   apr: ApprovalRequestSummary,
   opts?: {
     readonly ephemeralRamOnly?: boolean
-    readonly entityVersion?: bigint
     readonly jetstreamSeq?: bigint
   },
 ): ApprovalRow => ({
@@ -1437,7 +1445,15 @@ export const projectApprovalFromProto = (
   decisionCount: apr.decisions?.length ?? 0,
   status: apr.status,
   lastModifierPseudonymId: apr.lastModifierPseudonymId ?? "",
-  version: opts?.entityVersion,
+  subjectKind: apr.subjectKind,
+  requesterPseudonymId: apr.requesterPseudonymId,
+  modifierPseudonymIds: apr.modifierPseudonymIds,
+  voterIds: apr.decisions.map((vote) => vote.approverPseudonymId),
+  requiredServices: apr.quorum?.allProductionCfsUris ?? [],
+  coveredServices: apr.quorum?.satisfiedCfsUris ?? [],
+  createdAtMs: protoTimestampToMs(apr.createdAt),
+  expiresAtMs: protoTimestampToMs(apr.expiresAt),
+  version: apr.version,
   lastSeq: opts?.jetstreamSeq,
   ephemeralRamOnly:
     opts?.ephemeralRamOnly ?? isTenantEphemeralInRam(apr.tenantId),
@@ -1925,6 +1941,16 @@ function portableChange(change: Change): PortableRowSnapshot {
 }
 
 function hasProjectionFields(collection: string, row: SyncRow) {
+  if (collection === "approvals")
+    return (
+      "subjectKind" in row &&
+      typeof row.version === "bigint" &&
+      row.version > 0n &&
+      Array.isArray(row.voterIds) &&
+      Array.isArray(row.modifierPseudonymIds) &&
+      Array.isArray(row.requiredServices) &&
+      Array.isArray(row.coveredServices)
+    )
   return (
     collection !== "work-items" ||
     ("slaTimers" in row &&
@@ -2012,6 +2038,12 @@ async function stageDelta(
   } else if (collection === "alarms" && payload.case === "alarm") {
     row = projectAlarmFromProto(payload.value, opts)
   } else if (collection === "approvals" && payload.case === "approval") {
+    if (version <= 0n || payload.value.version !== version) {
+      throw new ConnectError(
+        "Approval version does not match the stream. A fresh snapshot is required.",
+        Code.FailedPrecondition,
+      )
+    }
     row = projectApprovalFromProto(payload.value, opts)
   } else if (collection === "cfs-health" && payload.case === "cfsHealth") {
     row = {
@@ -2316,7 +2348,8 @@ function applyFollowerBatch(
         if (
           row.tenantId !== tenantId ||
           row.id !== id ||
-          !hasProjectionFields(collection, row)
+          !hasProjectionFields(collection, row) ||
+          (collection === "approvals" && version !== row.version)
         )
           throw new Error("Invalid broadcast row")
         batch.stage({

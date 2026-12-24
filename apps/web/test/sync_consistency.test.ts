@@ -35,6 +35,7 @@ import {
   handleSyncResetAndRebootstrap,
   inspectEncryptedEnvelopeMirror,
   PERSONA_PRESETS,
+  projectApprovalMutationResponse,
   projectWorkItemFromProto,
   projectWorkItemMutationResponse,
   reconcileRequesterWorkItems,
@@ -201,13 +202,9 @@ describe("authoritative sync checkpoints", () => {
       /incomplete list/,
     )
     expect(workItemsCollection.get("item")?.title).toBe("original")
-    listWorkItems
-      .mockResolvedValueOnce(partial)
-      .mockResolvedValueOnce({
-        items: [
-          create(WorkItemSchema, { tenantId, id: "second", version: 3n }),
-        ],
-      })
+    listWorkItems.mockResolvedValueOnce(partial).mockResolvedValueOnce({
+      items: [create(WorkItemSchema, { tenantId, id: "second", version: 3n })],
+    })
     await reconcileRequesterWorkItems(tenantId)
     expect(workItemsCollection.get("item")?.title).toBe("partial")
     expect(workItemsCollection.has("second")).toBe(true)
@@ -440,6 +437,67 @@ describe("authoritative sync checkpoints", () => {
     expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
   })
 
+  it("keeps amended approvals ahead of delayed votes and rejects a mismatched stream revision", async () => {
+    fixture()
+    await boot()
+    const collection = SyncCollection.APPROVALS
+    const current = create(ApprovalRequestSummarySchema, {
+      tenantId,
+      id: "proposal",
+      status: "PENDING",
+      version: 3n,
+      currentPayloadJcsSha256: "amended",
+      modifierPseudonymIds: ["editor"],
+    })
+    const previous = create(ApprovalRequestSummarySchema, {
+      tenantId,
+      id: "proposal",
+      status: "PENDING",
+      version: 2n,
+      currentPayloadJcsSha256: "old",
+      decisions: [{ approverPseudonymId: "reviewer", approved: true }],
+    })
+    const event = (
+      value: typeof current,
+      seq: bigint,
+      entityVersion = value.version,
+    ) =>
+      create(EntityDeltaSchema, {
+        tenantId,
+        collection,
+        entityId: value.id,
+        kind: DeltaKind.UPSERT,
+        jetstreamSeq: seq,
+        entityVersion,
+        payload: { case: "approval", value },
+      })
+    await projectApprovalMutationResponse(current)
+    await commitStreamBatchAtomically({
+      deltas: [event(previous, 12n)],
+      updatedCursors: [cursor(12n, collection)],
+    })
+    expect(approvalsCollection.get(current.id)).toMatchObject({
+      version: 3n,
+      decisionCount: 0,
+      modifierPseudonymIds: ["editor"],
+    })
+    await expect(
+      commitStreamBatchAtomically({
+        deltas: [event(previous, 14n, 4n)],
+        updatedCursors: [cursor(14n, collection)],
+      }),
+    ).rejects.toMatchObject({ code: Code.FailedPrecondition })
+    await commitStreamBatchAtomically({
+      deltas: [event({ ...current, version: 4n, status: "EXPIRED" }, 14n)],
+      updatedCursors: [cursor(14n, collection)],
+    })
+    await projectApprovalMutationResponse(current)
+    expect(approvalsCollection.get(current.id)).toMatchObject({
+      version: 4n,
+      status: "EXPIRED",
+    })
+  })
+
   it("buffers broadcasts during startup and discards stale deletes across all collections", async () => {
     fixture()
     await boot()
@@ -512,7 +570,11 @@ describe("authoritative sync checkpoints", () => {
         name: "approvals",
         payload: {
           case: "approval",
-          value: create(ApprovalRequestSummarySchema, { tenantId, id: "p" }),
+          value: create(ApprovalRequestSummarySchema, {
+            tenantId,
+            id: "p",
+            version: 7n,
+          }),
         },
         id: "p",
       },

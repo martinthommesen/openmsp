@@ -1892,7 +1892,10 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 		return connect.NewError(connect.CodePermissionDenied, errors.New("system_temporal_worker JWT tenant binding mismatch"))
 	}
 
-	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
+	if useSpice && s.Authz == nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+	}
 	if !useSpice && s.PGStore == nil {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
@@ -1955,7 +1958,10 @@ func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPri
 	if perm == PermReadOperational && (caller.Role == "client_requester" || caller.Role == "compliance_auditor") {
 		return map[string]bool{}, nil
 	}
-	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB && s.Authz != nil
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
+	if useSpice && s.Authz == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+	}
 	if !useSpice && s.PGStore == nil {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
@@ -3373,7 +3379,7 @@ func (s *State) seedReferenceEnvironment() {
 	for _, al := range []*v1.Alarm{alm1, alm2, alm3} {
 		s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 	}
-	s.emitDeltaLocked(apr1.TenantId, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, apr1.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, apr1)
+	s.emitApprovalLocked(apr1)
 
 	_, _, _ = s.SealTenantMerkleAnchorContext(context.Background(), tFjord, DefaultMerkleBatchSize)
 }

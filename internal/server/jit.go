@@ -220,14 +220,14 @@ func (s *ControlPlaneServer) RequestJitElevation(ctx context.Context, req *conne
 		if db == nil {
 			if approval != nil {
 				s.State.approvals[approval.Id] = approval
-				s.State.emitDeltaLocked(t.Id, v1.SyncCollection_SYNC_COLLECTION_APPROVALS, approval.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, approval)
+				s.State.emitApprovalLocked(approval)
 			}
 			res.AuditSeal = s.State.appendAuditLocked(t.Id, caller, action, target, fields)
 		} else {
 			sess := sessionFromAuthMap(caller, map[string]bool{t.Id: true}, t.ProviderId, t.Id)
 			if approval != nil {
 				in := s.State.BuildAuditInput(t.Id, caller, action, target, fields)
-				entry, err := db.CreateApprovalRequestWithAudit(ctx, sess, approval, true, &in)
+				entry, err := db.CreateApprovalRequest(ctx, sess, approval, &in)
 				if err != nil {
 					return nil, mapStoreErrorToConnect(err)
 				}

@@ -46,6 +46,12 @@ func TestPostgresJITGrantBoundToApprovedRequest(t *testing.T) {
 	if err := st.PGStore.UpsertTenant(ctx, sess, org); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.Authz.UpsertRelationships(ctx, []authz.Relationship{
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "msp_jit_peer_approver", SubjectType: authz.TypeUser, SubjectID: actor.SubjectID},
+		{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "msp_jit_peer_approver", SubjectType: authz.TypeUser, SubjectID: user},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	exerciseJIT(t, cp, tenant, response.Msg.WorkItem.DisplayKey, operator, lead, user)
 }
 
@@ -106,6 +112,25 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 	long, err := request(ticketRef, 900)
 	if err != nil {
 		t.Fatal(err)
+	}
+	peerPage := func(actor, cursor string) *v1.ListApprovalRequestsResponse {
+		page, err := cp.ListApprovalRequests(ctx, v101AuthReq(&v1.ListApprovalRequestsRequest{
+			TenantIds: []string{tenant}, ForJitPeerReview: true, Page: &v1.PageRequest{PageSize: 1, PageToken: cursor},
+		}, actor))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page.Msg
+	}
+	newest := peerPage(lead, "")
+	if newest.Page.GetTotalCount() != 2 || len(newest.Items) != 1 || newest.Items[0].Id != long.Id || newest.Page.NextPageToken == "" {
+		t.Fatalf("peer page: %v", newest)
+	}
+	if older := peerPage(lead, newest.Page.NextPageToken); len(older.Items) != 1 || older.Items[0].Id != short.Id || older.Page.NextPageToken != "" {
+		t.Fatalf("next peer page: %v", older)
+	}
+	if own := peerPage(operator, ""); len(own.Items) != 0 || own.Page.TotalCount != 0 {
+		t.Fatalf("own proposal in peer queue: %v", own)
 	}
 	assertAccess(0, false)
 	if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{

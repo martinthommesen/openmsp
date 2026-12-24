@@ -18,6 +18,7 @@ import {
   runWithResilientRpc,
 } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import { accessDuration } from "../runtime/time"
 import { ui } from "./workspace.styles"
 
 type Result = { message: string; active: boolean }
@@ -194,6 +195,13 @@ export function JitAccessForm(props: Props) {
     }
   }
 
+  if (!("tenant" in props) && !restricted.length)
+    return (
+      <p {...stylex.props(ui.meta)}>
+        None of your tenants require temporary access.
+      </p>
+    )
+
   return (
     <form onSubmit={request} {...stylex.props(ui.formStack)}>
       {"tenant" in props ? (
@@ -212,11 +220,7 @@ export function JitAccessForm(props: Props) {
             }}
             {...stylex.props(ui.field, ui.full)}
           >
-            <option value="">
-              {restricted.length
-                ? "Choose a tenant"
-                : "No restricted tenants available"}
-            </option>
+            <option value="">Choose a tenant</option>
             {restricted.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.displayName} ({t.id.slice(0, 8)})
@@ -226,11 +230,8 @@ export function JitAccessForm(props: Props) {
         </label>
       )}
       <p {...stylex.props(ui.description)}>
-        Request up to{" "}
-        {durationSeconds % 60
-          ? durationSeconds + " seconds"
-          : durationSeconds / 60 + " minutes"}{" "}
-        of access. The reference and reason are recorded in the audit log.
+        Request up to {accessDuration(durationSeconds)} of access. The reference
+        and reason are recorded in the audit log.
       </p>
       <label htmlFor={id + "-ticket"} {...stylex.props(ui.label)}>
         <span>Active ticket key, ticket ID or alarm ID</span>
