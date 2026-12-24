@@ -1299,18 +1299,14 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       service(AuditService, {
         listAuditEntries: (req) => {
           if (req.tenantId === TENANT_A) {
-            return {
-              entries: [
-                {
-                  seal: {
-                    tenantId: TENANT_A,
-                    tenantSeq: 105n,
-                    action: "work_item.updated",
-                    entryHash: "hash-a-105-abcdef1234567890",
-                  },
-                },
-              ],
-            }
+            const headSeq = 10005n
+            const start = req.descending ? headSeq : req.fromSeq
+            const size = Math.min(req.page?.pageSize || 0, 1000)
+            const entries = Array.from({length: size}, (_, i) => {
+              const tenantSeq = start + (req.descending ? -1n : 1n) * BigInt(i)
+              return { seal: { tenantId: TENANT_A, tenantSeq, action: "work_item.updated", entryHash: "hash-a-" + tenantSeq } }
+            }).filter(entry => !req.toSeq || entry.seal.tenantSeq <= req.toSeq)
+            return { headSeq, entries }
           }
           return {
             entries: [
@@ -1407,15 +1403,23 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     const { host } = mounted
     await selectTargetTenant(host, TENANT_A)
 
-    // W17: Audit Ledger shows seq > 100 (#105) in Latest mode
+    const proofs = () => Array.from(host.querySelectorAll<HTMLButtonElement>('button[aria-label^="Inspect Proof for sequence"]'))
     await waitFor(() => {
-      expect(host.textContent).toContain("#105")
+      expect(host.textContent).toContain("head #10005")
+      expect(proofs()).toHaveLength(100)
     })
-
-    // Start slow proof request on Tenant A, switch to Tenant B before it resolves -> late response MUST be discarded!
-    const inspectBtn = host.querySelector(
-      'button[aria-label="Inspect Proof for sequence 105"]',
-    ) as HTMLButtonElement
+    expect(proofs()[0]?.getAttribute("aria-label")).toBe("Inspect Proof for sequence 9906")
+    expect(proofs()[99]?.getAttribute("aria-label")).toBe("Inspect Proof for sequence 10005")
+    const shift = async (label: string) => {
+      const btn = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.trim() === label)
+      expect(btn?.disabled).toBe(false)
+      await act(async () => { btn!.click() })
+    }
+    await shift("Previous 100")
+    await waitFor(() => expect(proofs()[99]?.getAttribute("aria-label")).toBe("Inspect Proof for sequence 9905"))
+    await shift("Next 100")
+    await waitFor(() => expect(proofs()[0]?.getAttribute("aria-label")).toBe("Inspect Proof for sequence 9906"))
+    const inspectBtn = proofs()[99]!
     await act(async () => {
       inspectBtn.click()
     })

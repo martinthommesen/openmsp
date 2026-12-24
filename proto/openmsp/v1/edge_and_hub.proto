@@ -298,12 +298,16 @@ message ListAuditEntriesRequest {
   string tenant_id = 1;
   int64 from_seq = 2;
   int64 to_seq = 3;
+  // The default window is 100 entries. The server caps pages at 500.
   PageRequest page = 4;
+  bool descending = 5;
 }
 
 message ListAuditEntriesResponse {
   repeated AuditEntryView entries = 1;
   PageResponse page = 2;
+  // The ledger head in the same snapshot as the returned page.
+  int64 head_seq = 3;
 }
 
 message VerifyAuditChainRequest {

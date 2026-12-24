@@ -5202,6 +5202,15 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 		includePayload = true
 	}
 
+	offset, size, _, pageErr := parsePageRequest(req.Msg.Page)
+	if pageErr != nil {
+		return nil, pageErr
+	}
+	if req.Msg.FromSeq < 0 || req.Msg.ToSeq < 0 || (req.Msg.ToSeq > 0 && req.Msg.FromSeq > req.Msg.ToSeq) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid audit sequence range"))
+	}
+	window := audit.Page{FromSeq: req.Msg.FromSeq, ToSeq: req.Msg.ToSeq, Offset: int64(offset), Limit: size, Descending: req.Msg.Descending}
+	var head int64
 	var out []*v1.AuditEntryView
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
@@ -5216,12 +5225,13 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 			AuthorizedTenantIDs: []string{tenant.Id},
 		}
 		var lErr error
-		out, lErr = s.State.PGStore.ListAuditEntries(ctx, sess, tenant.Id, req.Msg.FromSeq, req.Msg.ToSeq, includePayload)
+		out, head, lErr = s.State.PGStore.ListAuditEntriesPaged(ctx, sess, tenant.Id, window, includePayload)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
 	} else {
-		raw := s.State.AuditLedger.List(tenant.Id, req.Msg.FromSeq, req.Msg.ToSeq)
+		raw, seq := s.State.AuditLedger.ListPage(tenant.Id, window)
+		head = seq
 		for _, e := range raw {
 			view := &v1.AuditEntryView{
 				Seal:            auditEntryToProto(e),
@@ -5234,14 +5244,12 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 			out = append(out, view)
 		}
 	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
+	_, _, total := window.Bounds(head)
+	page := &v1.PageResponse{TotalCount: total}
+	if len(out) > 0 && int64(offset+len(out)) < total {
+		page.NextPageToken = encodePageToken(offset + len(out))
 	}
-	return connect.NewResponse(&v1.ListAuditEntriesResponse{
-		Entries: paged,
-		Page:    pageResp,
-	}), nil
+	return connect.NewResponse(&v1.ListAuditEntriesResponse{Entries: out, Page: page, HeadSeq: head}), nil
 }
 
 func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.Request[v1.VerifyAuditChainRequest]) (*connect.Response[v1.VerifyAuditChainResponse], error) {

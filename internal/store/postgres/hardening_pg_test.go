@@ -774,3 +774,27 @@ func TestPGPortalProjectsSubscriptionsWithinScope(t *testing.T) {
 		t.Fatalf("other tenant subscriptions: %v, %v", services, err)
 	}
 }
+
+func TestPGAuditPageReadsOnlyRequestedWindow(t *testing.T) {
+	st, _, tid, actor, sess := openHardeningTestStore(t)
+	ctx := context.Background()
+	const count = 287
+	for i := 0; i < count; i++ {
+		if _, err := st.AppendAuditEntry(ctx, sess, AuditAppendInput{
+			TenantID: tid, ActorPseudonymID: actor, ActorKind: "human", Action: "audit.page.test", TargetURI: "openmsp://audit", ForensicPayload: map[string]any{"i": i},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, offset := range []int{0, 100, 200, 300} {
+		rows, head, err := st.ListAuditEntriesPaged(ctx, sess, tid, audit.Page{Limit: 100, Descending: true, Offset: int64(offset)}, false)
+		if err != nil || head != count || len(rows) != max(0, min(count-offset, 100)) {
+			t.Fatalf("offset %d head %d rows %d err %v", offset, head, len(rows), err)
+		}
+		for i, r := range rows {
+			if r.Seal.TenantSeq != int64(count-offset-i) || r.DecryptedForensicPayloadJson != "" {
+				t.Fatal("unexpected sequence or payload")
+			}
+		}
+	}
+}

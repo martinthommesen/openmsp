@@ -33,6 +33,7 @@ import {
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import {
+  listAuditLedger,
   purgeTenantScopeFromClient,
   refreshCollectionsFromStream,
   runWithResilientRpc,
@@ -499,29 +500,27 @@ function GovernanceAuditEditor(
       "Governance",
     )
 
+  const latest = auditRangeMode === "latest"
   const auditEntriesQuery = useQuery({
     queryKey: [
       "gov-audit-entries",
       persona.actorId,
+      persona.role,
       activeTenantId,
-      auditRangeMode,
-      String(appliedFromSeq),
-      String(appliedToSeq),
+      auditRangeKey,
+      Number(AUDIT_PAGE_WINDOW),
     ],
     enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "AuditService.ListAuditEntries",
-        (c, rpcSignal) =>
-          c.audit.listAuditEntries(
-            {
-              tenantId: activeTenantId,
-              fromSeq: auditRangeMode === "latest" ? 0n : appliedFromSeq,
-              toSeq: auditRangeMode === "latest" ? 0n : appliedToSeq,
-            },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
-          ),
-        querySignal,
+    queryFn: ({ signal }) =>
+      listAuditLedger(
+        {
+          tenantId: activeTenantId,
+          fromSeq: latest ? 0n : appliedFromSeq,
+          toSeq: latest ? 0n : appliedToSeq,
+          descending: latest,
+          pageSize: Number(AUDIT_PAGE_WINDOW),
+        },
+        signal,
       ),
   })
 
@@ -633,27 +632,13 @@ function GovernanceAuditEditor(
       ),
   })
 
-  const rawEntries = activeTenantId
-    ? (auditEntriesQuery.data?.entries ?? [])
-    : []
   const entries = useMemo(() => {
-    if (auditRangeMode === "latest" && rawEntries.length > 100) {
-      return rawEntries.slice(rawEntries.length - 100)
-    }
-    return rawEntries
-  }, [rawEntries, auditRangeMode])
-
-  const highestObservedSeq = useMemo(() => {
-    let maxSeq = 0n
-    for (const e of rawEntries) {
-      const seq = e.seal?.tenantSeq ?? 0n
-      if (seq > maxSeq) maxSeq = seq
-    }
-    for (const a of anchorsQuery.data?.anchors ?? []) {
-      if (a.toSeq > maxSeq) maxSeq = a.toSeq
-    }
-    return maxSeq
-  }, [rawEntries, anchorsQuery.data?.anchors])
+    const page = auditEntriesQuery.data?.entries ?? []
+    return latest ? page.toReversed() : page
+  }, [auditEntriesQuery.data, latest])
+  const highestObservedSeq = auditEntriesQuery.data?.headSeq ?? 0n
+  const firstVisible = entries[0]?.seal?.tenantSeq ?? appliedFromSeq
+  const lastVisible = entries.at(-1)?.seal?.tenantSeq ?? 0n
 
   const anchors = activeTenantId ? (anchorsQuery.data?.anchors ?? []) : []
   const statements = useMemo(() => {
@@ -732,67 +717,55 @@ function GovernanceAuditEditor(
     ? activeTab
     : "audit"
 
+  const applyWindow = (from: bigint, to: bigint) => {
+    setAuditRangeMode("range")
+    setAppliedFromSeq(from)
+    setAppliedToSeq(to)
+    setFromSeqInput(String(from))
+    setToSeqInput(String(to))
+  }
+
   const handleApplyAuditRange = (e: React.FormEvent) => {
     e.preventDefault()
-    const parsedFrom = BigInt(Math.max(1, Number(fromSeqInput) || 1))
-    const parsedToRaw = Number(toSeqInput) || 0
-    const parsedTo =
-      parsedToRaw > 0 ? BigInt(Math.max(Number(parsedFrom), parsedToRaw)) : 0n
-    setAuditRangeMode("range")
-    setAppliedFromSeq(parsedFrom)
-    setAppliedToSeq(parsedTo)
-    setFromSeqInput(String(parsedFrom))
-    setToSeqInput(parsedTo > 0n ? String(parsedTo) : "")
+    const max = 9223372036854775807n
+    const parse = (value: string) =>
+      /^\d{1,19}$/.test(value) ? BigInt(value) : -1n
+    const from = parse(fromSeqInput)
+    const to = toSeqInput ? parse(toSeqInput) : 0n
+    if (
+      from < 1n ||
+      from > max ||
+      to < 0n ||
+      to > max ||
+      (to !== 0n && to < from)
+    ) {
+      setBanner({
+        tone: "error",
+        message: "Enter a valid sequence range starting at 1 or higher.",
+      })
+      return
+    }
+    const end = from + AUDIT_PAGE_WINDOW - 1n
+    applyWindow(from, to > 0n && to < end ? to : end > max ? max : end)
   }
 
   const handleShiftAuditRange = (direction: "prev" | "next" | "latest") => {
     if (direction === "latest") {
       setAuditRangeMode("latest")
-      return
-    }
-    if (auditRangeMode === "latest") {
-      const head =
-        highestObservedSeq > 0n ? highestObservedSeq : AUDIT_PAGE_WINDOW
-      if (direction === "prev") {
-        const nextTo = head > AUDIT_PAGE_WINDOW ? head - AUDIT_PAGE_WINDOW : 1n
-        const nextFrom =
-          nextTo >= AUDIT_PAGE_WINDOW ? nextTo - AUDIT_PAGE_WINDOW + 1n : 1n
-        setAuditRangeMode("range")
-        setAppliedFromSeq(nextFrom)
-        setAppliedToSeq(nextTo)
-        setFromSeqInput(String(nextFrom))
-        setToSeqInput(String(nextTo))
-      } else {
-        const nextFrom = head + 1n
-        const nextTo = nextFrom + AUDIT_PAGE_WINDOW - 1n
-        setAuditRangeMode("range")
-        setAppliedFromSeq(nextFrom)
-        setAppliedToSeq(nextTo)
-        setFromSeqInput(String(nextFrom))
-        setToSeqInput(String(nextTo))
-      }
-      return
-    }
-    if (direction === "prev") {
-      const nextFrom =
-        appliedFromSeq > AUDIT_PAGE_WINDOW
-          ? appliedFromSeq - AUDIT_PAGE_WINDOW
-          : 1n
-      const nextTo = nextFrom + AUDIT_PAGE_WINDOW - 1n
-      setAppliedFromSeq(nextFrom)
-      setAppliedToSeq(nextTo)
-      setFromSeqInput(String(nextFrom))
-      setToSeqInput(String(nextTo))
+      if (latest) void auditEntriesQuery.refetch()
+    } else if (direction === "prev") {
+      applyWindow(
+        firstVisible > AUDIT_PAGE_WINDOW
+          ? firstVisible - AUDIT_PAGE_WINDOW
+          : 1n,
+        firstVisible - 1n,
+      )
     } else {
-      const nextFrom =
-        appliedToSeq > 0n
-          ? appliedToSeq + 1n
-          : appliedFromSeq + AUDIT_PAGE_WINDOW
-      const nextTo = nextFrom + AUDIT_PAGE_WINDOW - 1n
-      setAppliedFromSeq(nextFrom)
-      setAppliedToSeq(nextTo)
-      setFromSeqInput(String(nextFrom))
-      setToSeqInput(String(nextTo))
+      const end = lastVisible + AUDIT_PAGE_WINDOW
+      applyWindow(
+        lastVisible + 1n,
+        end > highestObservedSeq ? highestObservedSeq : end,
+      )
     }
   }
 
@@ -1473,6 +1446,8 @@ function GovernanceAuditEditor(
                     <span>From Seq</span>
                     <input
                       id={auditFromSeqId}
+                      name="fromSeq"
+                      required
                       type="number"
                       min={1}
                       value={fromSeqInput}
@@ -1489,6 +1464,7 @@ function GovernanceAuditEditor(
                     <span>To Seq</span>
                     <input
                       id={auditToSeqId}
+                      name="toSeq"
                       type="number"
                       min={0}
                       placeholder="latest"
@@ -1514,14 +1490,23 @@ function GovernanceAuditEditor(
                   </Button>
                   <Button
                     compact
-                    disabled={!activeTenantId}
+                    disabled={
+                      !activeTenantId ||
+                      auditEntriesQuery.isPending ||
+                      firstVisible <= 1n
+                    }
                     onClick={() => handleShiftAuditRange("prev")}
                   >
                     Previous 100
                   </Button>
                   <Button
                     compact
-                    disabled={!activeTenantId}
+                    disabled={
+                      !activeTenantId ||
+                      auditEntriesQuery.isPending ||
+                      lastVisible === 0n ||
+                      lastVisible >= highestObservedSeq
+                    }
                     onClick={() => handleShiftAuditRange("next")}
                   >
                     Next 100

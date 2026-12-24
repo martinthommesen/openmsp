@@ -2809,14 +2809,16 @@ export const createDemoFallbackClients = (
         const ranged = allEntries.filter(
           (e) => e.seal.tenantSeq >= fromSeq && e.seal.tenantSeq <= toSeq,
         )
-        const pageSize = Math.max(1, Math.min(200, req.page?.pageSize || 100))
+        const pageSize = Math.max(1, Math.min(500, req.page?.pageSize || 100))
         const offset = req.page?.pageToken
           ? Math.max(0, Number.parseInt(req.page.pageToken, 10) || 0)
           : 0
+        if (req.descending) ranged.reverse()
         const slice = ranged.slice(offset, offset + pageSize)
         const nextOffset = offset + slice.length
         return {
           entries: slice,
+          headSeq: BigInt(localAuditHashes.length),
           page: {
             nextPageToken:
               nextOffset < ranged.length ? String(nextOffset) : "",

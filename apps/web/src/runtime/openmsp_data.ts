@@ -1503,7 +1503,7 @@ export const listAuditLedger = async (
   },
   signal?: AbortSignal,
 ) => {
-  const res = await runWithResilientRpc(
+  return runWithResilientRpc(
     "AuditService.ListAuditEntries",
     (c, rpcSignal) =>
       c.audit.listAuditEntries(
@@ -1511,6 +1511,7 @@ export const listAuditLedger = async (
           tenantId: params.tenantId,
           fromSeq: params.fromSeq ?? 0n,
           toSeq: params.toSeq ?? 0n,
+          descending: params.descending ?? false,
           page: {
             pageSize: params.pageSize ?? 100,
             pageToken: params.pageToken ?? "",
@@ -1520,17 +1521,6 @@ export const listAuditLedger = async (
       ),
     signal ? { signal } : undefined,
   )
-  if (!params.descending) {
-    return res
-  }
-  return {
-    ...res,
-    entries: [...res.entries].sort((a, b) => {
-      const sa = a.seal?.tenantSeq ?? 0n
-      const sb = b.seal?.tenantSeq ?? 0n
-      return sb > sa ? 1 : sb < sa ? -1 : 0
-    }),
-  }
 }
 
 // =============================================================================

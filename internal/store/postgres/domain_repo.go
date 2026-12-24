@@ -2501,66 +2501,37 @@ func (s *Store) AppendAuditEntry(ctx context.Context, sess SessionContext, in Au
 	return entry, err
 }
 
-// AuditLedgerQueryOptions controls sequence-range and reverse/latest pagination over `audit_ledger` (`W17`).
-type AuditLedgerQueryOptions struct {
-	FromSeq    int64
-	ToSeq      int64
-	Limit      int
-	Descending bool
-}
-
-func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenantID string, fromSeq, toSeq int64, includeDecryptedForensics bool) ([]*v1.AuditEntryView, error) {
-	items, _, err := s.ListAuditEntriesPaged(ctx, sess, tenantID, AuditLedgerQueryOptions{
-		FromSeq: fromSeq,
-		ToSeq:   toSeq,
-	}, includeDecryptedForensics)
-	return items, err
-}
-
-// ListAuditEntriesPaged queries `public.audit_ledger` supporting arbitrary `[FromSeq, ToSeq]`
-// ranges, reverse/latest inspection (`Descending: true`), and explicit `Limit`, returning both
-// the requested slice and the tenant's current `headSeq` from `app.get_audit_head_seq` (`W17`).
+// ListAuditEntriesPaged bounds rows before loading or decrypting any envelopes.
 func (s *Store) ListAuditEntriesPaged(
 	ctx context.Context,
 	sess SessionContext,
 	tenantID string,
-	opts AuditLedgerQueryOptions,
+	opts audit.Page,
 	includeDecryptedForensics bool,
 ) ([]*v1.AuditEntryView, int64, error) {
 	var entries []audit.Entry
 	var headSeq int64
-	limit := opts.Limit
-	if limit < 0 {
-		limit = 0
-	}
-	if limit > 5000 {
-		limit = 5000
-	}
 	orderSQL := "ORDER BY tenant_seq ASC"
 	if opts.Descending {
 		orderSQL = "ORDER BY tenant_seq DESC"
 	}
-	limitSQL := ""
-	args := []any{tenantID, opts.FromSeq, opts.ToSeq}
-	if limit > 0 {
-		limitSQL = " LIMIT $4"
-		args = append(args, limit)
-	}
-
 	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if hErr := tx.QueryRow(ctx, `SELECT app.get_audit_head_seq($1::UUID)`, tenantID).Scan(&headSeq); hErr != nil {
 			return hErr
 		}
+		first, last, _ := opts.Bounds(headSeq)
+		if first > last {
+			return nil
+		}
 		rows, qErr := tx.Query(ctx, `
-			SELECT tenant_id::TEXT, tenant_seq, actor_pseudonym_id::TEXT, actor_kind,
-			       action, target_uri, spicedb_zed_token, opa_decision_id, trace_id,
-			       jcs_payload_sha256, stored_payload_sha256, tenant_kek_forensic_envelope::TEXT,
-			       openbao_transit_hmac, occurred_epoch_us, prev_hash, entry_hash
-			  FROM public.audit_ledger
-			 WHERE tenant_id = $1::UUID
-			   AND ($2 <= 0 OR tenant_seq >= $2)
-			   AND ($3 <= 0 OR tenant_seq <= $3)
-			 `+orderSQL+limitSQL, args...)
+      SELECT tenant_id::TEXT, tenant_seq, actor_pseudonym_id::TEXT, actor_kind,
+             action, target_uri, spicedb_zed_token, opa_decision_id, trace_id,
+             jcs_payload_sha256, stored_payload_sha256,
+             CASE WHEN $5::BOOLEAN THEN tenant_kek_forensic_envelope::TEXT ELSE '' END,
+             openbao_transit_hmac, occurred_epoch_us, prev_hash, entry_hash
+        FROM public.audit_ledger
+       WHERE tenant_id = $1::UUID AND tenant_seq BETWEEN $2 AND $3
+       `+orderSQL+` LIMIT $4`, tenantID, first, last, last-first+1, includeDecryptedForensics)
 		if qErr != nil {
 			return qErr
 		}
