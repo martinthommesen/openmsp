@@ -40,6 +40,8 @@ Each pending event holds a reference to its payload until JetStream acknowledges
 
 ## Webhook registration boundary
 
+In **Integrations → Webhooks**, select the target tenant and API, then enter the receiver’s HTTPS address. A blank event filter subscribes to all events for that API. Leave the signing reference empty only when the receiver accepts unsigned deliveries. Select a subscription to inspect delivery attempts. **Replay Dead Letters** can immediately resend every dead letter for the selected subscription, including those outside the visible page. Check the tenant and destination before confirming.
+
 Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.

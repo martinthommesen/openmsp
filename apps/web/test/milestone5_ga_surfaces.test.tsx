@@ -496,6 +496,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
   })
 
   it("W06 & W08: enforces aggregate guard + dirty switch prompt, exact EDGE_MTLS/CONTROL_PLANE enum, blank optional inbound & hub HMAC refs, and tenant-scoped OpenBao validation", async () => {
+    const registrationKeys: string[] = []
+    const subscriptionKeys: string[] = []
     const registeredConnectors: Array<{
       tenantId: string
       executionPlane: string
@@ -518,6 +520,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           return { bindings: [] }
         },
         registerConnectorBinding: (req) => {
+          registrationKeys.push(req.idempotencyKey)
           registeredConnectors.push({
             tenantId: req.tenantId,
             executionPlane: req.executionPlane,
@@ -545,6 +548,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listHubSubscriptions: () => ({ subscriptions: [] }),
         listWebhookDeliveries: () => ({ deliveries: [] }),
         registerHubSubscription: (req) => {
+          subscriptionKeys.push(req.idempotencyKey)
           registeredSubs.push({
             tenantId: req.tenantId,
             hmacSecretRefUri: req.hmacSecretRefUri,
@@ -604,6 +608,53 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
     // Submit default Kubernetes preset -> sends EDGE_MTLS with blank inboundHmacRef
     const connForm = () => inboundHmacInput().closest("form")!
+    const submitConnector = () =>
+      act(async () => {
+        connForm().dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        )
+      })
+    const zone = findLabeledControl<HTMLInputElement>(
+      host,
+      "SPIFFE Edge Zone",
+      "input",
+    )
+    const scope = () =>
+      findLabeledControl<HTMLTextAreaElement>(
+        host,
+        "Discovery & Remediation Scope",
+        "textarea",
+      )
+    expect(zone.value).toBe("")
+    expect(scope().value).not.toContain("fjord")
+    expect(scope().getAttribute("aria-invalid")).toBe("false")
+    await submitConnector()
+    expect(registeredConnectors).toHaveLength(0)
+    expect(host.textContent).toContain("SPIFFE Edge Zone is required")
+    await act(async () => {
+      setControlValue(zone, "edge-test")
+      setControlValue(
+        scope(),
+        JSON.stringify({
+          cluster_name: "eu",
+          namespaces: ["NOT VALID"],
+          auth_mode: "in_cluster_service_account",
+        }),
+      )
+    })
+    await submitConnector()
+    expect(registeredConnectors).toHaveLength(0)
+    expect(host.textContent).toContain("valid Kubernetes namespace")
+    await act(async () =>
+      setControlValue(
+        scope(),
+        JSON.stringify({
+          cluster_name: "eu",
+          namespaces: ["team"],
+          auth_mode: "in_cluster_service_account",
+        }),
+      ),
+    )
     await act(async () => {
       connForm().dispatchEvent(
         new Event("submit", { bubbles: true, cancelable: true }),
@@ -634,7 +685,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     const regBtnInvalid = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent?.includes("Register Connector Binding"),
     ) as HTMLButtonElement | undefined
-    expect(regBtnInvalid?.disabled).toBe(true)
+    expect(regBtnInvalid?.disabled).toBe(false)
+    await submitConnector()
+    expect(inboundHmacInput().getAttribute("aria-invalid")).toBe("true")
+    expect(registeredConnectors).toHaveLength(1)
 
     // W06: Switching target tenant while form is dirty prompts confirmation dialog!
     const targetTenantSelect = findLabeledControl<HTMLSelectElement>(
@@ -666,6 +720,19 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       cpPresetBtn?.click()
     })
+    const secret = findLabeledControl<HTMLInputElement>(
+      host,
+      "Secret Reference URI",
+      "input",
+    )
+    expect(secret.value).toBe("")
+    await act(async () => {
+      setControlValue(secret, "openbao://tenants/" + TENANT_B + "/prom-api")
+      setControlValue(
+        scope(),
+        JSON.stringify({ endpoint_url: "https://metrics.example.com" }),
+      )
+    })
     await act(async () => {
       connForm().dispatchEvent(
         new Event("submit", { bubbles: true, cancelable: true }),
@@ -682,7 +749,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
     // W08: Webhook Hub Subscription defaults HMAC secret ref to "" (valid SQL NULL)
     const webhooksTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
-      (el) => el.textContent?.includes("TMF688 Event Hub Webhooks"),
+      (el) => el.textContent?.includes("Webhooks"),
     ) as HTMLButtonElement | undefined
     await act(async () => {
       webhooksTab?.click()
@@ -693,6 +760,35 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       "input",
     )
     expect(hubSecretInput.value).toBe("")
+    const callback = findLabeledControl<HTMLInputElement>(
+      host,
+      "HTTPS Callback URL",
+      "input",
+    )
+    const filter = findLabeledControl<HTMLInputElement>(
+      host,
+      "Event Filter Query",
+      "input",
+    )
+    expect(callback.value).toBe("")
+    expect(filter.value).toBe("")
+    for (const invalid of [
+      "",
+      "http://metrics.example.com",
+      "https://user@events.example.com",
+    ]) {
+      await act(async () => setControlValue(callback, invalid))
+      await act(async () => {
+        callback.form!.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        )
+      })
+      expect(callback.getAttribute("aria-invalid")).toBe("true")
+      expect(registeredSubs).toHaveLength(0)
+    }
+    await act(async () =>
+      setControlValue(callback, "https://events.example.com/hook"),
+    )
     await act(async () => {
       hubSecretInput
         .closest("form")
@@ -706,6 +802,97 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       hmacSecretRefUri: "",
     })
 
+    expect([...registrationKeys, ...subscriptionKeys].every(Boolean)).toBe(true)
+    expect(new Set([...registrationKeys, ...subscriptionKeys]).size).toBe(3)
+    await mounted.unmount()
+  })
+
+  it("loads and replays only the chosen tenant subscription, retaining the request key after a lost reply", async () => {
+    const reads: string[] = []
+    const replays: { subscriptionId: string; tenantId: string; key: string }[] =
+      []
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(ConnectorService, {
+        listConnectorBindings: () => ({ bindings: [] }),
+      })
+      service(EventHubService, {
+        listHubSubscriptions: (req) => ({
+          subscriptions: ["first", "second"].map((id) => ({
+            id,
+            tenantId: req.tenantId,
+            tmfApiCode: "TMF621",
+            callbackUrl: "https://events.example.com/" + id + "?token=private",
+            active: true,
+          })),
+        }),
+        listWebhookDeliveries: (req) => {
+          reads.push(req.subscriptionId)
+          return {
+            deliveries: [
+              {
+                id: 1n,
+                subscriptionId: req.subscriptionId,
+                status: "dead_letter",
+                lastHttpStatus: 503,
+                attemptCount: 3,
+              },
+            ],
+          }
+        },
+        replayDeadLetterDeliveries: (req) => {
+          replays.push({
+            subscriptionId: req.subscriptionId,
+            tenantId: req.tenantId,
+            key: req.idempotencyKey,
+          })
+          if (replays.length === 1)
+            throw new ConnectError("reply lost", Code.Unavailable)
+          return { requeuedCount: 1 }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/integrations")
+    const host = mounted.host
+    const button = (name: string) =>
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === name,
+      )!
+    await selectTargetTenant(host, TENANT_A)
+    await act(async () => {
+      Array.from(host.querySelectorAll('[role="tab"]'))
+        .find((el) => el.textContent?.includes("Webhooks"))
+        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    })
+    const selection = () =>
+      findLabeledControl<HTMLSelectElement>(host, "Subscription", "select")
+    await waitFor(() => expect(selection().options).toHaveLength(3))
+    expect(reads).toEqual([])
+    expect(host.textContent).not.toContain("token=private")
+    await act(async () => setControlValue(selection(), "second"))
+    await waitFor(() => expect(host.textContent).toContain("HTTP 503"))
+    await act(async () => button("Replay Dead Letters").click())
+    expect(replays).toHaveLength(0)
+    expect(button("Confirm replay").closest("dialog")?.textContent).toContain(
+      "events.example.com/second",
+    )
+    await act(async () => button("Confirm replay").click())
+    await waitFor(() => expect(host.textContent).toContain("reply lost"))
+    await act(async () => button("Confirm replay").click())
+    await waitFor(() =>
+      expect(host.textContent).toContain("Requeued 1 delivery."),
+    )
+    expect(replays).toHaveLength(2)
+    expect(replays[0]).toEqual(replays[1])
+    expect(replays[0]).toMatchObject({
+      tenantId: TENANT_A,
+      subscriptionId: "second",
+    })
+    expect(replays[0]?.key).toBeTruthy()
+    expect(new Set(reads)).toEqual(new Set(["second"]))
     await mounted.unmount()
   })
 

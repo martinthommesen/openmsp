@@ -546,12 +546,78 @@ export const createDemoFallbackClients = (
       sourceConnector: "argocd-gitops",
     },
   ]
+  const integrationReceipts = new Map<
+    string,
+    { payload: string; response: unknown }
+  >()
+  function integrationCommand<T>(
+    req: {
+      readonly $typeName: string
+      tenantId: string
+      idempotencyKey: string
+    },
+    apply: () => T,
+  ): T {
+    if (!req.idempotencyKey)
+      throw new ConnectError(
+        "An idempotency key is required",
+        Code.InvalidArgument,
+      )
+    const key = JSON.stringify([
+      req.$typeName,
+      req.tenantId,
+      hooks.getCurrentPersona().actorId,
+      req.idempotencyKey,
+    ])
+    const payload = JSON.stringify(req, (_, value) =>
+      typeof value === "bigint" ? value.toString() : value,
+    )
+    const saved = integrationReceipts.get(key)
+    if (saved) {
+      if (saved.payload !== payload)
+        throw new ConnectError(
+          "Request key reused with different data",
+          Code.AlreadyExists,
+        )
+      return saved.response as T
+    }
+    const response = apply()
+    if (integrationReceipts.size >= 512)
+      integrationReceipts.delete(integrationReceipts.keys().next().value!)
+    integrationReceipts.set(key, { payload, response })
+    return response
+  }
+  function bindingIndex(req: {
+    tenantId: string
+    connectorBindingId: string
+    expectedVersion: bigint
+  }) {
+    const idx = localConnectors.findIndex(
+      (b) => b.id === req.connectorBindingId && b.tenantId === req.tenantId,
+    )
+    if (idx < 0)
+      throw new ConnectError("Connector binding not found", Code.NotFound)
+    if (localConnectors[idx]!.version !== req.expectedVersion)
+      throw new ConnectError("Connector binding changed", Code.Aborted)
+    return idx
+  }
+  function requireSubscription(req: {
+    tenantId: string
+    subscriptionId: string
+  }) {
+    const idx = localHubSubs.findIndex(
+      (s) => s.id === req.subscriptionId && s.tenantId === req.tenantId,
+    )
+    if (idx < 0) throw new ConnectError("Subscription not found", Code.NotFound)
+    return idx
+  }
+
   const localConnectors: Array<ConnectorBinding> = [
     {
       $typeName: "openmsp.v1.ConnectorBinding",
       id: "23a9df4b-1b4c-5f0d-8e1a-500000000101",
       tenantId: DEMO_IDS.tenantFjordBank,
-      connectorType: "argocd.mcp",
+      connectorType: "gitops.argocd",
       name: "FjordBank Prod Payments Edge ArgoCD",
       maxSourcePrio: 90,
       executionPlane: "EDGE_MTLS",
@@ -566,7 +632,7 @@ export const createDemoFallbackClients = (
       $typeName: "openmsp.v1.ConnectorBinding",
       id: "23a9df4b-1b4c-5f0d-8e1a-500000000102",
       tenantId: DEMO_IDS.tenantFjordBank,
-      connectorType: "prometheus.alertmanager",
+      connectorType: "observability.prometheus-alertmanager",
       name: "FjordBank Control Plane Alertmanager",
       maxSourcePrio: 80,
       executionPlane: "CONTROL_PLANE",
@@ -596,7 +662,7 @@ export const createDemoFallbackClients = (
       subscriptionId: "23a9df4b-1b4c-5f0d-8e1a-600000000101",
       jetstreamSeq: 18n,
       attemptCount: 1,
-      status: "DELIVERED",
+      status: "delivered",
       lastHttpStatus: 200,
     },
     {
@@ -605,7 +671,7 @@ export const createDemoFallbackClients = (
       subscriptionId: "23a9df4b-1b4c-5f0d-8e1a-600000000101",
       jetstreamSeq: 19n,
       attemptCount: 5,
-      status: "DEAD_LETTER",
+      status: "dead_letter",
       lastHttpStatus: 503,
     },
   ]
@@ -2613,100 +2679,121 @@ export const createDemoFallbackClients = (
 
     service(ConnectorService, {
       listConnectorBindings: (req) => ({
-        bindings: localConnectors.filter(
-          (b) => !req.tenantId || b.tenantId === req.tenantId,
-        ),
+        bindings: localConnectors.filter((b) => b.tenantId === req.tenantId),
       }),
-      registerConnectorBinding: (req) => {
-        const created: ConnectorBinding = {
-          $typeName: "openmsp.v1.ConnectorBinding",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          connectorType: req.connectorType,
-          name: req.name,
-          maxSourcePrio: req.executionPlane === "EDGE_MTLS" ? 90 : 80,
-          executionPlane: req.executionPlane || "EDGE_MTLS",
-          edgeZone: req.edgeZone,
-          secretRefUri: req.secretRefUri,
-          inboundHmacRef: req.inboundHmacRef,
-          configPayloadJson: req.configPayloadJson || "{}",
-          enabled: true,
-          version: 1n,
-        }
-        localConnectors.push(created)
-        return { binding: created }
-      },
-      updateConnectorBinding: (req) => {
-        const idx = localConnectors.findIndex(
-          (b) => b.id === req.connectorBindingId,
-        )
-        if (idx < 0) throw new Error("Connector binding not found")
-        const prev = localConnectors[idx]!
-        const updated: ConnectorBinding = {
-          ...prev,
-          secretRefUri: req.secretRefUri ?? prev.secretRefUri,
-          inboundHmacRef: req.inboundHmacRef ?? prev.inboundHmacRef,
-          configPayloadJson: req.configPayloadJson ?? prev.configPayloadJson,
-          enabled: req.enabled ?? prev.enabled,
-          version: prev.version + 1n,
-        }
-        localConnectors[idx] = updated
-        return { binding: updated }
-      },
-      deleteConnectorBinding: (req) => {
-        const idx = localConnectors.findIndex(
-          (b) => b.id === req.connectorBindingId,
-        )
-        if (idx >= 0) localConnectors.splice(idx, 1)
-        return {}
-      },
+      registerConnectorBinding: (req) =>
+        integrationCommand(req, () => {
+          if (
+            localConnectors.some(
+              (b) =>
+                b.tenantId === req.tenantId &&
+                b.connectorType === req.connectorType &&
+                b.name === req.name,
+            )
+          )
+            throw new ConnectError(
+              "Choose a different name for this connector type.",
+              Code.AlreadyExists,
+            )
+          const created: ConnectorBinding = {
+            $typeName: "openmsp.v1.ConnectorBinding",
+            id: newUuidV7(),
+            tenantId: req.tenantId,
+            connectorType: req.connectorType,
+            name: req.name,
+            maxSourcePrio: req.executionPlane === "EDGE_MTLS" ? 90 : 80,
+            executionPlane: req.executionPlane || "EDGE_MTLS",
+            edgeZone: req.edgeZone,
+            secretRefUri: req.secretRefUri,
+            inboundHmacRef: req.inboundHmacRef,
+            configPayloadJson: req.configPayloadJson || "{}",
+            enabled: true,
+            version: 1n,
+          }
+          localConnectors.push(created)
+          return { binding: created }
+        }),
+      updateConnectorBinding: (req) =>
+        integrationCommand(req, () => {
+          const idx = bindingIndex(req)
+          const prev = localConnectors[idx]!
+          const updated: ConnectorBinding = {
+            ...prev,
+            secretRefUri: req.secretRefUri ?? prev.secretRefUri,
+            inboundHmacRef: req.inboundHmacRef ?? prev.inboundHmacRef,
+            configPayloadJson: req.configPayloadJson ?? prev.configPayloadJson,
+            enabled: req.enabled ?? prev.enabled,
+            version: prev.version + 1n,
+          }
+          localConnectors[idx] = updated
+          return { binding: updated }
+        }),
+      deleteConnectorBinding: (req) =>
+        integrationCommand(req, () => {
+          localConnectors.splice(bindingIndex(req), 1)
+          return {}
+        }),
     })
 
     service(EventHubService, {
       listHubSubscriptions: (req) => ({
-        subscriptions: localHubSubs.filter(
-          (s) => !req.tenantId || s.tenantId === req.tenantId,
-        ),
+        subscriptions: localHubSubs.filter((s) => s.tenantId === req.tenantId),
       }),
-      registerHubSubscription: (req) => {
-        const created: HubSubscription = {
-          $typeName: "openmsp.v1.HubSubscription",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          tmfApiCode: req.tmfApiCode || "TMF621",
-          callbackUrl: req.callbackUrl,
-          queryFilter: req.queryFilter,
-          active: true,
-        }
-        localHubSubs.push(created)
-        return { subscription: created }
-      },
+      registerHubSubscription: (req) =>
+        integrationCommand(req, () => {
+          const created: HubSubscription = {
+            $typeName: "openmsp.v1.HubSubscription",
+            id: newUuidV7(),
+            tenantId: req.tenantId,
+            tmfApiCode: req.tmfApiCode || "TMF621",
+            callbackUrl: req.callbackUrl,
+            queryFilter: req.queryFilter,
+            active: true,
+          }
+          localHubSubs.push(created)
+          return { subscription: created }
+        }),
       unregisterHubSubscription: (req) => {
-        const idx = localHubSubs.findIndex((s) => s.id === req.subscriptionId)
-        if (idx >= 0) localHubSubs.splice(idx, 1)
+        localHubSubs.splice(requireSubscription(req), 1)
+        for (let i = localDeliveries.length - 1; i >= 0; i--) {
+          if (localDeliveries[i]?.subscriptionId === req.subscriptionId)
+            localDeliveries.splice(i, 1)
+        }
         return {}
       },
-      listWebhookDeliveries: (req) => ({
-        deliveries: localDeliveries.filter(
-          (d) =>
-            (!req.subscriptionId || d.subscriptionId === req.subscriptionId) &&
-            (!req.status || d.status === req.status),
-        ),
-      }),
-      replayDeadLetterDeliveries: (req) => {
-        let count = 0
-        for (let i = 0; i < localDeliveries.length; i++) {
-          const d = localDeliveries[i]!
-          if (
-            d.status === "DEAD_LETTER" &&
-            (!req.subscriptionId || d.subscriptionId === req.subscriptionId)
-          ) {
-            localDeliveries[i] = { ...d, status: "REQUEUED", attemptCount: 0 }
-            count++
-          }
+      listWebhookDeliveries: (req) => {
+        requireSubscription(req)
+        return {
+          deliveries: localDeliveries
+            .filter(
+              (d) =>
+                d.subscriptionId === req.subscriptionId &&
+                (!req.status || d.status === req.status),
+            )
+            .reverse(),
         }
-        return { requeuedCount: count }
       },
+      replayDeadLetterDeliveries: (req) =>
+        integrationCommand(req, () => {
+          requireSubscription(req)
+          let count = 0
+          for (let i = 0; i < localDeliveries.length; i++) {
+            const d = localDeliveries[i]!
+            if (
+              d.status === "dead_letter" &&
+              d.subscriptionId === req.subscriptionId
+            ) {
+              localDeliveries[i] = {
+                ...d,
+                status: "pending",
+                attemptCount: 0,
+                lastHttpStatus: 0,
+              }
+              count++
+            }
+          }
+          return { requeuedCount: count }
+        }),
     })
 
     service(SyncService, {

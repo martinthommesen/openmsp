@@ -1,0 +1,422 @@
+import { Button, InlineAlert } from "@openmsp/ui"
+import * as stylex from "@stylexjs/stylex"
+import { useId, useState } from "react"
+import { runWithResilientRpc } from "../runtime/openmsp_data"
+import {
+  callbackError,
+  readScope,
+  secretError,
+  type ExecutionPlane,
+} from "../runtime/integration_config"
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import type { useDraft } from "./TenantWorkspace"
+import { ValidatedField } from "./ValidatedField"
+import { ui } from "./workspace.styles"
+
+type FormProps = {
+  tenantId: string
+  draft: ReturnType<typeof useDraft>
+  announce: (message: string) => void
+  saved: (id: string) => Promise<void>
+}
+
+const styles = stylex.create({
+  fields: { margin: 0, padding: 0, borderWidth: 0, minInlineSize: 0 },
+})
+
+const edgePreset = {
+  name: "Edge Kubernetes",
+  type: "cloud.kubernetes",
+  plane: "EDGE_MTLS" as ExecutionPlane,
+  zone: "",
+  secret: "",
+  inbound: "",
+  config: JSON.stringify(
+    {
+      cluster_name: "",
+      namespaces: [],
+      auth_mode: "in_cluster_service_account",
+    },
+    null,
+    2,
+  ),
+}
+
+export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
+  const planeId = useId()
+  const [input, setInput] = useState(edgePreset)
+  const [error, setError] = useState("")
+  const [savedName, setSavedName] = useState("")
+  const [revision, reset] = useState(0)
+  const commands = useCommandAttempts(tenantId)
+  const pending = commands.pending("register")
+  const edge = input.plane === "EDGE_MTLS"
+  const kube = input.type.trim() === "cloud.kubernetes"
+  const config = readScope(input.type, input.plane, input.config)
+  const secretProblem =
+    config.local && input.secret.trim()
+      ? "Leave the secret blank when using the local service account."
+      : !edge || input.secret.trim().startsWith("openbao://")
+        ? secretError(tenantId, input.secret)
+        : undefined
+  function edit() {
+    draft.edit()
+    setError("")
+    setSavedName("")
+  }
+  function preset(kind: "kubernetes" | "control") {
+    edit()
+    setInput(
+      kind === "kubernetes"
+        ? edgePreset
+        : {
+            name: "Control-plane telemetry",
+            type: "observability.prometheus-alertmanager",
+            plane: "CONTROL_PLANE",
+            zone: "",
+            inbound: "",
+            secret: "",
+            config: JSON.stringify({ endpoint_url: "" }, null, 2),
+          },
+    )
+    reset((n) => n + 1)
+    announce(
+      kind === "kubernetes"
+        ? "Loaded edge Kubernetes settings. Enter the zone and cluster."
+        : "Loaded telemetry settings. Enter the secret reference and endpoint.",
+    )
+  }
+  function field(key: Exclude<keyof typeof input, "plane">) {
+    return {
+      value: input[key],
+      announce,
+      onChange: (value: string) =>
+        setInput((current) => ({ ...current, [key]: value })),
+    }
+  }
+  async function register(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const form = e.currentTarget
+    if (!tenantId || pending || !form.reportValidity()) return
+    setError("")
+    setSavedName("")
+    try {
+      const binding = await commands.run(
+        "register",
+        {
+          tenantId,
+          connectorType: input.type.trim(),
+          name: input.name.trim(),
+          executionPlane: input.plane,
+          edgeZone: edge ? input.zone.trim() : "",
+          secretRefUri: input.secret.trim(),
+          inboundHmacRef: input.inbound.trim(),
+          configPayloadJson: input.config.trim(),
+        },
+        async (body, signal) => {
+          const { binding } = await runWithResilientRpc(
+            "ConnectorService.RegisterConnectorBinding",
+            (c, rpcSignal) =>
+              c.connector.registerConnectorBinding(body, { signal: rpcSignal }),
+            signal,
+          )
+          if (!binding?.id || binding.tenantId !== tenantId)
+            throw new Error(
+              "The server did not confirm this tenant’s binding. Retry with the same settings.",
+            )
+          return binding
+        },
+      )
+      if (!binding) return
+      form.reset()
+      draft.saved()
+      setSavedName(binding.name)
+      setInput(edgePreset)
+      reset((n) => n + 1)
+      announce("Registered " + binding.name)
+      await saved(binding.id)
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Connector registration failed. Review the values and retry.",
+      )
+    }
+  }
+  return (
+    <section {...stylex.props(ui.panel)}>
+      <div {...stylex.props(ui.panelHeader)}>
+        <h2 {...stylex.props(ui.heading)}>Register a connector</h2>
+      </div>
+      <div {...stylex.props(ui.buttonRow)}>
+        <Button
+          compact
+          disabled={!tenantId || pending}
+          onClick={() => preset("kubernetes")}
+        >
+          Kubernetes SID Preset
+        </Button>
+        <Button
+          compact
+          disabled={!tenantId || pending}
+          onClick={() => preset("control")}
+        >
+          Control Plane Preset
+        </Button>
+      </div>
+      <form
+        onChange={edit}
+        onSubmit={register}
+        aria-busy={pending}
+        {...stylex.props(ui.formStack)}
+      >
+        <fieldset
+          key={revision}
+          disabled={!tenantId || pending}
+          aria-label="Connector settings"
+          {...stylex.props(ui.formStack, styles.fields)}
+        >
+          <ValidatedField label="Binding Name" {...field("name")} />
+          <ValidatedField label="Connector Type" {...field("type")} />
+          <label htmlFor={planeId} {...stylex.props(ui.label)}>
+            Execution Plane
+            <select
+              id={planeId}
+              value={input.plane}
+              onChange={(e) =>
+                setInput({ ...input, plane: e.target.value as ExecutionPlane })
+              }
+              {...stylex.props(ui.field, ui.full)}
+            >
+              <option value="EDGE_MTLS">Edge worker (EDGE_MTLS)</option>
+              <option value="CONTROL_PLANE">
+                Control plane (CONTROL_PLANE)
+              </option>
+            </select>
+          </label>
+          {edge && (
+            <ValidatedField
+              label="SPIFFE Edge Zone"
+              placeholder="e.g. eu-west-1"
+              {...field("zone")}
+            />
+          )}
+          <ValidatedField
+            label="Discovery &amp; Remediation Scope JSON"
+            kind="json"
+            hint={
+              kube
+                ? "Enter the destination cluster and allowed namespaces. An empty list allows all namespaces accessible to the credential."
+                : "Use connector settings only. Keep credentials in the secret store."
+            }
+            problem={config.problem}
+            {...field("config")}
+          />
+          <ValidatedField
+            label="Secret Reference URI"
+            optional={!!config.local}
+            hint={
+              config.local
+                ? "The edge worker uses its local service account. Leave this field blank."
+                : edge
+                  ? "Use an edge secret or a reference for this tenant."
+                  : "Use a reference under openbao://tenants/" +
+                    (tenantId || "<tenant-id>") +
+                    "/"
+            }
+            placeholder={
+              edge && !config.local ? "edge-secret://cluster-token" : undefined
+            }
+            problem={secretProblem}
+            {...field("secret")}
+          />
+          <ValidatedField
+            label="Inbound Webhook HMAC Secret Reference"
+            optional
+            hint={
+              "To verify incoming webhooks, reference a key under openbao://tenants/" +
+              (tenantId || "<tenant-id>") +
+              "/"
+            }
+            problem={secretError(tenantId, input.inbound)}
+            {...field("inbound")}
+          />
+        </fieldset>
+        {error && <InlineAlert tone="error" message={error} />}
+        {savedName && (
+          <InlineAlert
+            tone="healthy"
+            message={"Registered " + savedName + "."}
+          />
+        )}
+        <div>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!tenantId || pending}
+          >
+            {pending ? "Registering…" : "Register Connector Binding"}
+          </Button>
+        </div>
+      </form>
+    </section>
+  )
+}
+
+const apis = [
+  ["TMF621", "Trouble Ticket"],
+  ["TMF632", "Party"],
+  ["TMF633", "Service Catalog"],
+  ["TMF635", "Usage"],
+  ["TMF638", "Service Inventory"],
+  ["TMF639", "Resource Inventory"],
+  ["TMF641", "Service Ordering"],
+  ["TMF642", "Alarm"],
+  ["TMF655", "Change"],
+  ["TMF656", "Service Problem"],
+  ["TMF669", "Party Role"],
+] as const
+
+const emptySubscription = { api: "TMF621", url: "", filter: "", secret: "" }
+
+export function SubscriptionForm({
+  tenantId,
+  draft,
+  announce,
+  saved,
+}: FormProps) {
+  const apiId = useId()
+  const [input, setInput] = useState(emptySubscription)
+  const [error, setError] = useState("")
+  const [savedId, setSavedId] = useState("")
+  const commands = useCommandAttempts(tenantId)
+  const pending = commands.pending("subscribe")
+  function edit() {
+    draft.edit()
+    setError("")
+    setSavedId("")
+  }
+  async function register(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const form = e.currentTarget
+    if (!tenantId || pending || !form.reportValidity()) return
+    setError("")
+    try {
+      const subscription = await commands.run(
+        "subscribe",
+        {
+          tenantId,
+          tmfApiCode: input.api,
+          callbackUrl: input.url.trim(),
+          queryFilter: input.filter.trim(),
+          hmacSecretRefUri: input.secret.trim(),
+        },
+        async (body, signal) => {
+          const { subscription } = await runWithResilientRpc(
+            "EventHubService.RegisterHubSubscription",
+            (c, rpcSignal) =>
+              c.eventHub.registerHubSubscription(body, { signal: rpcSignal }),
+            signal,
+          )
+          if (!subscription?.id || subscription.tenantId !== tenantId)
+            throw new Error(
+              "The server did not confirm this tenant’s subscription. Retry with the same settings.",
+            )
+          return subscription
+        },
+      )
+      if (!subscription) return
+      form.reset()
+      draft.saved()
+      setSavedId(subscription.id)
+      setInput(emptySubscription)
+      announce("Registered webhook for " + subscription.tmfApiCode)
+      await saved(subscription.id)
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Webhook registration failed. Review the values and retry.",
+      )
+    }
+  }
+  return (
+    <section {...stylex.props(ui.panel)}>
+      <div {...stylex.props(ui.panelHeader)}>
+        <h2 {...stylex.props(ui.heading)}>Register a webhook</h2>
+      </div>
+      <form
+        onChange={edit}
+        onSubmit={register}
+        aria-busy={pending}
+        {...stylex.props(ui.formStack)}
+      >
+        <fieldset
+          disabled={!tenantId || pending}
+          aria-label="Webhook settings"
+          {...stylex.props(ui.formStack, styles.fields)}
+        >
+          <label htmlFor={apiId} {...stylex.props(ui.label)}>
+            TMF Open API v5 Code
+            <select
+              id={apiId}
+              value={input.api}
+              onChange={(e) => setInput({ ...input, api: e.target.value })}
+              {...stylex.props(ui.field, ui.full)}
+            >
+              {apis.map(([code, name]) => (
+                <option value={code} key={code}>
+                  {code} {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <ValidatedField
+            label="HTTPS Callback URL"
+            kind="url"
+            placeholder="https://events.example.com/tickets"
+            hint="New events will be sent to this address. Verify the receiving service belongs to the intended tenant."
+            value={input.url}
+            onChange={(url) => setInput({ ...input, url })}
+            announce={announce}
+            problem={callbackError(input.url)}
+          />
+          <ValidatedField
+            label="Event Filter Query"
+            optional
+            hint={"Leave blank to send all " + input.api + " events."}
+            value={input.filter}
+            onChange={(filter) => setInput({ ...input, filter })}
+            announce={announce}
+          />
+          <ValidatedField
+            label="HMAC Signing Secret Reference"
+            optional
+            hint={
+              "Leave blank for unsigned deliveries, or reference a signing key under openbao://tenants/" +
+              (tenantId || "<tenant-id>") +
+              "/"
+            }
+            value={input.secret}
+            onChange={(secret) => setInput({ ...input, secret })}
+            announce={announce}
+            problem={secretError(tenantId, input.secret)}
+          />
+        </fieldset>
+        {error && <InlineAlert tone="error" message={error} />}
+        {savedId && (
+          <InlineAlert tone="healthy" message="Webhook registered." />
+        )}
+        <div>
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!tenantId || pending}
+          >
+            {pending ? "Registering…" : "Register Hub Subscription"}
+          </Button>
+        </div>
+      </form>
+    </section>
+  )
+}
