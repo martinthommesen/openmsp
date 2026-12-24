@@ -85,17 +85,14 @@ Single-source value helpers supporting canonical values.yaml paths plus shorthan
 {{- end -}}
 
 {{- define "openmsp.k8sConnectorEnabled" -}}
-{{- $val := .Values.workerTs.connectors.gitops.kubernetes -}}
-{{- if hasKey .Values "connectors" -}}
-  {{- $c := index .Values "connectors" -}}
-  {{- if and (kindIs "map" $c) (hasKey $c "kubernetes") -}}
-    {{- $k := index $c "kubernetes" -}}
-    {{- if and (kindIs "map" $k) (hasKey $k "enabled") (not (kindIs "invalid" (index $k "enabled"))) -}}
-      {{- $val = index $k "enabled" -}}
-    {{- end -}}
-  {{- end -}}
+{{- $connectors := .Values.workerTs.connectors -}}
+{{- if or (hasKey .Values "connectors") (omit $connectors "gitops") (omit $connectors.gitops "kubernetes") -}}
+  {{- fail "Only workerTs.connectors.gitops.kubernetes is supported. Configure other connectors through tenant bindings." -}}
 {{- end -}}
-{{- if $val -}}true{{- else -}}false{{- end -}}
+{{- if not (kindIs "bool" $connectors.gitops.kubernetes) -}}
+  {{- fail "workerTs.connectors.gitops.kubernetes must be a boolean" -}}
+{{- end -}}
+{{- $connectors.gitops.kubernetes -}}
 {{- end -}}
 
 {{- define "openmsp.deployBundledZitadel" -}}

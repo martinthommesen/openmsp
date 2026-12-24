@@ -126,16 +126,7 @@ workerTs:
     - openmsp.core.catalog
     - openmsp.connectors.cloud
   connectors:
-    observability:
-      prometheus: true
-      grafanaOtel: true
-      datadog: true
-      cloudevents: true
     gitops:
-      github: true
-      gitlab: true
-      argocd: true
-      opentofu: true
       kubernetes: true
   llm:
     k3dDevProvider: ollama-eu-north

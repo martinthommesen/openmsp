@@ -681,7 +681,7 @@ spec:
 {{- $seaweedArgs = append $seaweedArgs "-s3.port.https=8334" -}}
 {{- $seaweedArgs = append $seaweedArgs "-s3.cert.file=/var/run/secrets/openmsp-internal-tls/tls.crt" -}}
 {{- $seaweedArgs = append $seaweedArgs "-s3.key.file=/var/run/secrets/openmsp-internal-tls/tls.key" -}}
-{{- end -}}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:

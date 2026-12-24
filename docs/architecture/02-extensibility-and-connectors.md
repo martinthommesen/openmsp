@@ -15,6 +15,8 @@
 
 ## 2. Taint-Hardened Effect-TS + MCP Connector SDK & Single-Use JTI Tokens
 
+Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. It must be a boolean. The control plane and workers all receive the same setting. Configure individual GitOps providers and observability sources through their tenant bindings and ingestion configuration. Remove any other keys under `workerTs.connectors` before installing the chart. Helm rejects unsupported keys.
+
 1. **Complete Prompt-Injection Taint Enforcement**:
    - Whenever an agent context ingests untrusted external observables (raw logs, external alert strings, Git commit messages, requester free-text), `tainted_untrusted_input = true` pauses **all** LLM-synthesized mutating tool calls (including `low_risk_catalog`!) on `REQUIRE_HUMAN_APPROVAL`, ensuring prompt-injected `confidence: 0.99` scores can never unlock unattended mutations.
 2. **Single-Use `jti` Action Capability Tokens & Three-Phase Verified Remediation**:

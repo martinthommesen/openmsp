@@ -15,15 +15,22 @@ PROD = [
 ]
 
 
-def render(*settings, reject=None):
-    command = BASE + [arg for setting in [*PROD, *settings] for arg in ("--set", setting)]
+def render(*settings, reject=None, profile=PROD):
+    command = BASE + [arg for setting in [*profile, *settings] for arg in ("--set", setting)]
     result = subprocess.run(command, text=True, capture_output=True)
     if reject:
         assert result.returncode and reject in result.stderr, result.stderr
         return
     assert not result.returncode, result.stderr
-    return {(doc["kind"], doc["metadata"]["name"]): doc["spec"]
-            for doc in yaml.safe_load_all(result.stdout) if doc and "spec" in doc}
+    objects = {}
+    for doc in yaml.safe_load_all(result.stdout):
+        if doc is None:
+            continue
+        key = (doc["kind"], doc["metadata"]["name"])
+        assert doc.get("apiVersion"), key
+        assert key not in objects, key
+        objects[key] = doc.get("spec", {})
+    return objects
 
 
 def job(objects):
@@ -39,6 +46,9 @@ def environment(objects, deployment):
 
 
 if __name__ == "__main__":
+    smoke = render("embeddings.deployInCluster=false", "zitadel.deployInCluster=false",
+                   profile=["global.profile=k3d-dev"])
+    assert ("Service", "openmsp-seaweedfs") in smoke
     prod = render()
     old_name, pod = job(prod)
     assert job(render()) == (old_name, pod)
@@ -75,3 +85,10 @@ if __name__ == "__main__":
         objects = render("workerTs.connectors.gitops.kubernetes=" + enabled)
         for name in ("openmsp-control-plane", "openmsp-worker-ts"):
             assert environment(objects, name)["OPENMSP_K8S_CONNECTOR_ENABLED"] == enabled
+
+    for group, keys in {"observability": ("prometheus", "grafanaOtel", "datadog", "cloudevents"),
+                        "gitops": ("github", "gitlab", "argocd", "opentofu")}.items():
+        for key in keys:
+            render(f"workerTs.connectors.{group}.{key}=false", reject="tenant bindings")
+    render("workerTs.connectors.gitops.kubernetes=disabled", reject="must be a boolean")
+    render("connectors.kubernetes.enabled=false", reject="tenant bindings")

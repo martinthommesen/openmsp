@@ -59,22 +59,6 @@ spec:
               value: {{ printf "%d" (int64 .Values.embeddings.dimensions) | quote }}
             - name: OPENMSP_K8S_CONNECTOR_ENABLED
               value: {{ include "openmsp.k8sConnectorEnabled" . | quote }}
-            - name: OPENMSP_CONNECTORS_PROMETHEUS_ENABLED
-              value: {{ .Values.workerTs.connectors.observability.prometheus | toString | quote }}
-            - name: OPENMSP_CONNECTORS_GRAFANA_OTEL_ENABLED
-              value: {{ .Values.workerTs.connectors.observability.grafanaOtel | toString | quote }}
-            - name: OPENMSP_CONNECTORS_DATADOG_ENABLED
-              value: {{ .Values.workerTs.connectors.observability.datadog | toString | quote }}
-            - name: OPENMSP_CONNECTORS_CLOUDEVENTS_ENABLED
-              value: {{ .Values.workerTs.connectors.observability.cloudevents | toString | quote }}
-            - name: OPENMSP_CONNECTORS_GITHUB_ENABLED
-              value: {{ .Values.workerTs.connectors.gitops.github | toString | quote }}
-            - name: OPENMSP_CONNECTORS_GITLAB_ENABLED
-              value: {{ .Values.workerTs.connectors.gitops.gitlab | toString | quote }}
-            - name: OPENMSP_CONNECTORS_ARGOCD_ENABLED
-              value: {{ .Values.workerTs.connectors.gitops.argocd | toString | quote }}
-            - name: OPENMSP_CONNECTORS_OPENTOFU_ENABLED
-              value: {{ .Values.workerTs.connectors.gitops.opentofu | toString | quote }}
             - name: OPENMSP_LLM_PROVIDER_ID
               value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
             - name: OPENMSP_LLM_API_URL
