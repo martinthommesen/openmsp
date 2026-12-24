@@ -157,102 +157,62 @@ export const callRpc = <Res>(
 ): Effect.Effect<Res, RpcCallError> => {
   const callerSignal = isAbortSignalLike(options) ? options : options?.signal
   const timeoutMs = isAbortSignalLike(options) ? undefined : options?.timeoutMs
-  let linkedController: AbortController | undefined
 
   return Effect.tryPromise({
     try: async (effectSignal) => {
-      if (!callerSignal && (timeoutMs === undefined || timeoutMs <= 0)) {
-        return invoke(effectSignal)
+      // An Effect can run repeatedly or concurrently. Each invocation owns its deadline.
+      const signals = [effectSignal]
+      if (callerSignal) signals.push(callerSignal)
+      if (timeoutMs !== undefined && timeoutMs > 0) {
+        signals.push(AbortSignal.timeout(timeoutMs))
       }
-
-      const controller = new AbortController()
-      linkedController = controller
-      const abortFrom = (source: AbortSignal) => {
-        if (!controller.signal.aborted) {
-          controller.abort(source.reason)
-        }
-      }
-
-      if (effectSignal.aborted) {
-        abortFrom(effectSignal)
-      } else if (callerSignal?.aborted) {
-        abortFrom(callerSignal)
-      }
-
-      const onEffectAbort = () => abortFrom(effectSignal)
-      const onCallerAbort = () => {
-        if (callerSignal) {
-          abortFrom(callerSignal)
-        }
-      }
-
-      effectSignal.addEventListener("abort", onEffectAbort, { once: true })
-      callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
-
-      let timer: ReturnType<typeof setTimeout> | undefined
-      if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
-        timer = setTimeout(() => {
-          if (!controller.signal.aborted) {
-            controller.abort(
-              new ConnectError(
-                `RPC ${procedure} timed out after ${timeoutMs}ms`,
-                Code.DeadlineExceeded,
-              ),
-            )
-          }
-        }, timeoutMs)
-      }
-
+      const signal =
+        signals.length === 1 ? effectSignal : AbortSignal.any(signals)
       try {
-        if (controller.signal.aborted) {
-          throw controller.signal.reason instanceof ConnectError
-            ? controller.signal.reason
-            : new ConnectError("request aborted", Code.Canceled)
+        signal.throwIfAborted()
+        const result = await invoke(signal)
+        signal.throwIfAborted()
+        return result
+      } catch (cause) {
+        // Connect can translate an expired deadline to Canceled. Keep the first abort reason.
+        if (!signal.aborted) throw cause
+        if (signal.reason instanceof ConnectError) throw signal.reason
+        if (signal.reason?.name === "TimeoutError") {
+          throw new ConnectError(
+            `RPC ${procedure} timed out`,
+            Code.DeadlineExceeded,
+            undefined,
+            undefined,
+            cause,
+          )
         }
-        return await invoke(controller.signal)
-      } finally {
-        if (timer !== undefined) {
-          clearTimeout(timer)
-        }
-        effectSignal.removeEventListener("abort", onEffectAbort)
-        callerSignal?.removeEventListener("abort", onCallerAbort)
+        throw new ConnectError(
+          "request aborted",
+          Code.Canceled,
+          undefined,
+          undefined,
+          cause,
+        )
       }
     },
-    catch: (cause) => {
-      if (cause instanceof ConnectError) {
-        return new RpcCallError({
-          procedure,
-          code: cause.code,
-          message: cause.rawMessage,
-          cause,
-        })
-      }
-      if (linkedController?.signal.reason instanceof ConnectError) {
-        const reason = linkedController.signal.reason
-        return new RpcCallError({
-          procedure,
-          code: reason.code,
-          message: reason.rawMessage,
-          cause,
-        })
-      }
-      if (
-        (cause instanceof Error && cause.name === "AbortError") ||
-        callerSignal?.aborted
-      ) {
-        return new RpcCallError({
-          procedure,
-          code: Code.Canceled,
-          message: cause instanceof Error ? cause.message : "request aborted",
-          cause,
-        })
-      }
-      return new RpcCallError({
+    catch: (cause) =>
+      new RpcCallError({
         procedure,
-        code: -1,
-        message: cause instanceof Error ? cause.message : String(cause),
+        code:
+          cause instanceof ConnectError
+            ? cause.code
+            : cause instanceof Error && cause.name === "AbortError"
+              ? Code.Canceled
+              : cause instanceof Error && cause.name === "TimeoutError"
+                ? Code.DeadlineExceeded
+                : -1,
+        message:
+          cause instanceof ConnectError
+            ? cause.rawMessage
+            : cause instanceof Error
+              ? cause.message
+              : String(cause),
         cause,
-      })
-    },
+      }),
   })
 }

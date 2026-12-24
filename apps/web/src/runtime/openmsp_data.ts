@@ -1187,21 +1187,19 @@ export const runWithResilientRpc = async <A>(
   if (isDemoModeEnabled() && !customTestClients && !loadedDemoClients) {
     await ensureDemoClientsLoaded()
   }
-  return Effect.runPromise(
-    callRpc(procedure, (signal) => fn(getClients(), signal), options).pipe(
-      Effect.catchAll((err) => {
-        if (err.code === Code.Unauthenticated) {
-          return Effect.promise(() =>
-            purgeAllSessionStateOnUnauthorizedOrLogout({
-              broadcast: true,
-              reason: "expired",
-            }),
-          ).pipe(Effect.andThen(Effect.fail(err)))
-        }
-        return Effect.fail(err)
-      }),
+  const result = await Effect.runPromise(
+    Effect.either(
+      callRpc(procedure, (signal) => fn(getClients(), signal), options),
     ),
   )
+  if (result._tag === "Right") return result.right
+  if (result.left.code === Code.Unauthenticated) {
+    await purgeAllSessionStateOnUnauthorizedOrLogout({
+      broadcast: true,
+      reason: "expired",
+    })
+  }
+  throw result.left
 }
 
 // =============================================================================

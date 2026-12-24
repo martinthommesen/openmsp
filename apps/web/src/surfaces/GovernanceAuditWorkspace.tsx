@@ -49,23 +49,6 @@ const USAGE_PAGE_SIZE = 50
 const currentUtcBillingPeriod = (): string =>
   new Date().toISOString().slice(0, 7)
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const statementRevisionOf = (s: TenantUsageStatement): bigint =>
   s.statementRevision && s.statementRevision > 0n ? s.statementRevision : 1n
 
@@ -380,7 +363,7 @@ function GovernanceAuditEditor(
         (c, rpcSignal) =>
           c.audit.listMerkleAnchors(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -408,7 +391,7 @@ function GovernanceAuditEditor(
                 pageToken: pageParam,
               },
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -430,7 +413,7 @@ function GovernanceAuditEditor(
         (c, rpcSignal) =>
           c.party.listScimTokens(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -450,7 +433,7 @@ function GovernanceAuditEditor(
         (c, rpcSignal) =>
           c.party.listScimGroupRoleMappings(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -468,7 +451,7 @@ function GovernanceAuditEditor(
               tenantId: activeTenantId,
               lookupByEmail: lookupEmail.trim(),
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),

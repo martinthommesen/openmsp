@@ -36,23 +36,6 @@ const DEFAULT_HUB_API = "TMF621"
 const DEFAULT_HUB_URL = "https://pager.fjordbank.no/tmf621-events"
 const DEFAULT_HUB_FILTER = "eventType=TroubleTicketCreateEvent"
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const isValidTenantOpenBaoRef = (tenantId: string, ref: string): boolean => {
   const trimmed = ref.trim()
   if (!trimmed) return true
@@ -148,7 +131,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.connector.listConnectorBindings(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -168,7 +151,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.eventHub.listHubSubscriptions(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -188,7 +171,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.eventHub.listWebhookDeliveries(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),

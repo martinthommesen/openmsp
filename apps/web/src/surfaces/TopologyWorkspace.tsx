@@ -31,23 +31,6 @@ import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 const DEFAULT_ORIGIN_URI = "sid:resource:k8s:deploy/checkout-api"
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const isCompleteTargetUri = (raw: string): boolean => {
   const trimmed = raw.trim()
   if (!trimmed || /\s/.test(trimmed)) return false
@@ -169,7 +152,7 @@ function TopologyEditor(
               tenantId: activeTenantId,
               sidLayer: layerFilter,
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -194,7 +177,7 @@ function TopologyEditor(
               targetTenantId: activeTenantId,
               targetSidUris: [submittedTargetUri.trim()],
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -219,7 +202,7 @@ function TopologyEditor(
               lookbackSeconds: 7200,
               maxHops: 4,
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -239,7 +222,7 @@ function TopologyEditor(
         (c, rpcSignal) =>
           c.topology.listEntityAliases(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),

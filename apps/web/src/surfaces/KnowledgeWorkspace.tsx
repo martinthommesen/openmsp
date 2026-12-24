@@ -24,23 +24,6 @@ import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 const SEARCH_DEBOUNCE_MS = 300
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const styles = stylex.create({
   promoTextarea: {
     minHeight: "12rem",
@@ -157,7 +140,7 @@ function KnowledgeEditor(
               queryText: debouncedQueryText,
               topK: 12,
             },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),

@@ -56,23 +56,6 @@ const EXPLICIT_RESPONDER_RELATIONS = new Set([
   "team_lead",
 ])
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const protoTimestampToMs = (
   ts?: { readonly seconds: bigint; readonly nanos: number } | null,
 ): number | null => {
@@ -359,7 +342,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.party.listTeams(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -379,7 +362,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.party.listPartyRoles(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -399,7 +382,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.operations.listOnCallSchedules(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -422,7 +405,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.operations.listOnCallOverrides(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -439,7 +422,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.operations.resolveCurrentOnCall(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -459,7 +442,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.operations.listEscalationPolicies(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -476,7 +459,7 @@ function OnCallEditor(
         (c, rpcSignal) =>
           c.operations.listIncidentPages(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),

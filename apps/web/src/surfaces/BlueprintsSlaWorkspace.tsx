@@ -69,23 +69,6 @@ const DEFAULT_WEEKLY_WINDOWS: ReadonlyArray<WeeklyWindowDraft> = [
   },
 ]
 
-const linkAbortSignals = (
-  primary: AbortSignal,
-  secondary?: AbortSignal,
-): AbortSignal => {
-  if (!secondary) return primary
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([primary, secondary])
-  }
-  if (primary.aborted) return primary
-  if (secondary.aborted) return secondary
-  const ac = new AbortController()
-  const onAbort = () => ac.abort()
-  primary.addEventListener("abort", onAbort, { once: true })
-  secondary.addEventListener("abort", onAbort, { once: true })
-  return ac.signal
-}
-
 const formatDatetimeLocalInput = (date: Date): string => {
   const pad = (n: number) => String(n).padStart(2, "0")
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
@@ -287,7 +270,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.listBlueprints(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -302,7 +285,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.resolveEffectiveCatalog(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -322,7 +305,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.listTenantBlueprintOverrides(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -342,7 +325,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.listBusinessCalendars(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -357,7 +340,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.listSlaPolicies(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
@@ -372,7 +355,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         (c, rpcSignal) =>
           c.catalog.listMaintenanceWindows(
             { tenantId: activeTenantId },
-            { signal: linkAbortSignals(rpcSignal, querySignal) },
+            { signal: rpcSignal },
           ),
         querySignal,
       ),
