@@ -724,6 +724,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		walRelay, err = streaming.NewWALRelay(streaming.WALRelayConfig{
 			InstanceID:     "cp-wal-" + holderID,
 			ReplicationDSN: drvCfg.PostgresReplicationDSN,
+			SlotName:       drvCfg.WALReplicationSlot,
 			Bus:            streamBus,
 			AppStore:       pgStore,
 		})

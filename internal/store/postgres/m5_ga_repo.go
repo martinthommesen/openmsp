@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -2287,7 +2288,7 @@ type PrometheusFleetMetrics struct {
 // aggregate queries against real tables (`signals_alarms`, `app.get_audit_head_seq(t_id)`,
 // `audit_merkle_anchors`) and slot-scoped logical WAL lag (`D15`, `D25`).
 func (s *Store) ReadPrometheusFleetMetrics(ctx context.Context, providerID string) (PrometheusFleetMetrics, error) {
-	return s.ReadPrometheusFleetMetricsForSlot(ctx, providerID, "openmsp_jetstream_slot")
+	return s.ReadPrometheusFleetMetricsForSlot(ctx, providerID, drivers.DefaultWALSlot)
 }
 
 // ReadPrometheusFleetMetricsForSlot computes fleet gauges and inspects logical replication lag
@@ -2296,7 +2297,7 @@ func (s *Store) ReadPrometheusFleetMetrics(ctx context.Context, providerID strin
 func (s *Store) ReadPrometheusFleetMetricsForSlot(ctx context.Context, providerID, slotName string) (PrometheusFleetMetrics, error) {
 	cleanSlot := strings.TrimSpace(slotName)
 	if cleanSlot == "" {
-		cleanSlot = "openmsp_jetstream_slot"
+		cleanSlot = drivers.DefaultWALSlot
 	}
 	m := PrometheusFleetMetrics{SlotName: cleanSlot}
 	tenants, err := s.ListTenants(ctx, SessionContext{

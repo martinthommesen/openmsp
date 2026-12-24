@@ -297,7 +297,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// =========================================================================
 	// PHASE 1: Full 6-Stage `openmsp-bootstrap` & PostgreSQL 17 FORCE RLS Red-Team
 	// =========================================================================
+	const relaySlot = "stack_events"
 	bootOpts := bootstrap.Options{
+		WALReplicationSlot:   relaySlot,
 		Profile:              "k3d-dev",
 		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
@@ -435,7 +437,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// D15: Real nonzero fleet aggregate metrics executed as `openmsp_app` (`NOBYPASSRLS`)!
-	fleetMetrics, err := pgStore.ReadPrometheusFleetMetricsForSlot(ctx, id.DemoProviderNordicCloudID, streaming.DefaultReplicationSlot)
+	fleetMetrics, err := pgStore.ReadPrometheusFleetMetricsForSlot(ctx, id.DemoProviderNordicCloudID, relaySlot)
 	if err != nil {
 		t.Fatalf("D15 ReadPrometheusFleetMetricsForSlot(openmsp_app): %v", err)
 	}
@@ -611,6 +613,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	relay1, err := streaming.NewWALRelay(streaming.WALRelayConfig{
 		InstanceID:     "relay-leader-1",
 		ReplicationDSN: pgReplDSN,
+		SlotName:       relaySlot,
 		Bus:            bus1,
 		AppStore:       pgStore,
 	})
@@ -620,6 +623,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	relay2, err := streaming.NewWALRelay(streaming.WALRelayConfig{
 		InstanceID:     "relay-standby-2",
 		ReplicationDSN: pgReplDSN,
+		SlotName:       relaySlot,
 		Bus:            bus2,
 		AppStore:       pgStore,
 	})
@@ -719,6 +723,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		Graph:                  drivers.GraphNeo4j,
 		PostgresAppDSN:         pgAppDSN,
 		PostgresReplicationDSN: pgReplDSN,
+		WALReplicationSlot:     relaySlot,
 		NATSURL:                natsURL,
 		SpiceDBAddr:            spiceC.HostPort,
 		SpiceDBPresharedKey:    spicePSK,
@@ -821,13 +826,19 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		})
 	}
 
-	var ckptCount int
-	_ = pgStore.WithTx(ctx, postgres.SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT count(*) FROM public.graph_projector_checkpoints WHERE healthy = true AND last_jetstream_seq >= $1`, int64(expectedGraphSeq)).Scan(&ckptCount)
-	})
-	if ckptCount < 2 {
-		t.Fatalf("expected 2 healthy checkpoints in PostgreSQL graph_projector_checkpoints, got %d", ckptCount)
+	checkpointsReached := func(target uint64) error {
+		var count int
+		if err := pgStore.WithTx(ctx, postgres.SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT count(*) FROM public.graph_projector_checkpoints WHERE healthy AND last_jetstream_seq >= $1 AND store_epoch_id=$2`, int64(target), cpStateA.StoreEpochID()).Scan(&count)
+		}); err != nil {
+			return err
+		}
+		if count < 2 {
+			return fmt.Errorf("found %d checkpoints at %d, expected both projectors", count, target)
+		}
+		return nil
 	}
+	waitReady("initial graph checkpoints", 5*time.Second, func() error { return checkpointsReached(expectedGraphSeq) })
 
 	// -------------------------------------------------------------------------
 	// 3A. Cross-Pod Sovereign Customer Lockbox `JIT_BREAK_GLASS` + Live
@@ -1421,7 +1432,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 				return fmt.Errorf("pod-%d seq=%d < %d (err=%v)", pod.Ordinal, s, newGraphSeq, wErr)
 			}
 		}
-		return nil
+		return checkpointsReached(newGraphSeq)
 	})
 
 	// Verify `GetServiceSubgraph` served from live Neo4j 5.26 returns the compacted 2-node, 1-edge subgraph!
@@ -1788,7 +1799,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	_ = preConn.Close(ctx)
 
-	if err := postgres.ApplyMigrationsWithOptions(ctx, pre006DSN, pgAppPass, pgWALPass, true); err != nil {
+	if err := postgres.ApplyMigrations(ctx, pre006DSN, pgAppPass, pgWALPass, true, "pre006_events"); err != nil {
 		t.Fatalf("B23(A) VIOLATION: pre-006 multi-minor upgrade -> 006 -> 007 failed: %v", err)
 	}
 	preVerify, err := pgx.Connect(ctx, pre006DSN)
@@ -1849,7 +1860,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	_ = legConn.Close(ctx)
 
-	if err := postgres.ApplyMigrationsWithOptions(ctx, legacy006DSN, pgAppPass, pgWALPass, true); err != nil {
+	if err := postgres.ApplyMigrations(ctx, legacy006DSN, pgAppPass, pgWALPass, true, "stored006_events"); err != nil {
 		t.Fatalf("B23(B) VIOLATION: legacy v1.0.0 006 -> 007 upgrade failed: %v", err)
 	}
 	legVerify, err := pgx.Connect(ctx, legacy006DSN)

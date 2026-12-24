@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,22 @@ type (
 	KMSDriver     string
 	GraphDriver   string
 )
+
+const DefaultWALSlot = "openmsp_jetstream_slot"
+
+var slotIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// ResolveWALSlot is shared by bootstrap, the replication connection and metrics.
+func ResolveWALSlot(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return DefaultWALSlot, nil
+	}
+	if !slotIdentifier.MatchString(name) {
+		return "", fmt.Errorf("invalid OPENMSP_WAL_REPLICATION_SLOT %q: expected a lowercase PostgreSQL slot identifier", name)
+	}
+	return name, nil
+}
 
 const (
 	StorageMemory   StorageDriver = "memory"
@@ -51,6 +68,7 @@ type Config struct {
 	// PostgreSQL 17 (RLS application pool + direct primary logical replication + bootstrap + platform)
 	PostgresAppDSN         string
 	PostgresReplicationDSN string
+	WALReplicationSlot     string
 	PostgresBootstrapDSN   string
 	PostgresPlatformDSN    string
 
@@ -389,6 +407,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		Graph:                  graphDrv,
 		PostgresAppDSN:         pgAppDSN,
 		PostgresReplicationDSN: pgReplDSN,
+		WALReplicationSlot:     firstNonEmpty(getenv("OPENMSP_WAL_REPLICATION_SLOT"), DefaultWALSlot),
 		PostgresBootstrapDSN:   pgBootDSN,
 		PostgresPlatformDSN:    pgPlatformDSN,
 		NATSURL:                natsURL,
@@ -450,6 +469,9 @@ func FromEnv(getenv func(string) string) (Config, error) {
 // Validate enforces valid driver enums, fail-closed `production-ha` external-service mandates,
 // and mandatory connection parameters for every enabled external driver.
 func (c Config) Validate() error {
+	if _, err := ResolveWALSlot(c.WALReplicationSlot); err != nil {
+		return err
+	}
 	if c.Profile != "k3d-dev" && c.Profile != "production-ha" {
 		return fmt.Errorf("drivers: invalid profile %q", c.Profile)
 	}

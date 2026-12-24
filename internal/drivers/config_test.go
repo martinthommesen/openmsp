@@ -266,3 +266,17 @@ func TestFromEnvRuntimeFeatureTelemetryOPAAndEmbeddingValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLogicalSlotConfiguration(t *testing.T) {
+	for _, name := range []string{"Team", "bad-name", "a b", strings.Repeat("x", 64)} {
+		if _, err := FromEnv(mapEnv(map[string]string{"OPENMSP_WAL_REPLICATION_SLOT": name})); err == nil {
+			t.Fatalf("expected invalid slot %q", name)
+		}
+	}
+	for key, want := range map[string]string{"": DefaultWALSlot, " team_finance ": "team_finance"} {
+		c, err := FromEnv(mapEnv(map[string]string{"OPENMSP_WAL_REPLICATION_SLOT": key}))
+		if err != nil || c.WALReplicationSlot != want {
+			t.Fatalf("slot %q, want %q, error %v", c.WALReplicationSlot, want, err)
+		}
+	}
+}

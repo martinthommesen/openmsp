@@ -16,13 +16,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
-	DefaultReplicationSlot          = "openmsp_jetstream_slot"
+	DefaultReplicationSlot          = drivers.DefaultWALSlot
 	DefaultPublicationName          = "openmsp_wal_pub"
 	WALRelayLeaderKey               = "wal_relay"
 	MaxJetStreamWALPayloadBytes     = 768 * 1024         // Guard below NATS 1 MiB ErrMaxPayload ceiling
@@ -65,9 +66,11 @@ func NewWALRelay(cfg WALRelayConfig) (*WALRelay, error) {
 	if strings.TrimSpace(cfg.InstanceID) == "" {
 		cfg.InstanceID = "wal-relay-" + id.NewV7()
 	}
-	if strings.TrimSpace(cfg.SlotName) == "" {
-		cfg.SlotName = DefaultReplicationSlot
+	slot, err := drivers.ResolveWALSlot(cfg.SlotName)
+	if err != nil {
+		return nil, err
 	}
+	cfg.SlotName = slot
 	if strings.TrimSpace(cfg.PublicationName) == "" {
 		cfg.PublicationName = DefaultPublicationName
 	}
@@ -185,24 +188,6 @@ func isUnsupportedFailoverOptionErr(err error) bool {
 	return strings.Contains(msg, "syntax error") ||
 		strings.Contains(msg, "unrecognized") ||
 		(strings.Contains(msg, "failover") && strings.Contains(msg, "not supported"))
-}
-
-func isValidPGSlotIdentifier(name string) bool {
-	if name == "" || len(name) > 63 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
 }
 
 // ReconcileOutboxCatchUp idempotently scans committed `public.wal_relay_events` rows at
@@ -347,7 +332,7 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 	if slotErr != nil && !isSlotAlreadyExistsErr(slotErr) {
 		return fmt.Errorf("wal_relay CreateReplicationSlot(%s): %w", r.cfg.SlotName, slotErr)
 	}
-	if !slotRecreated && wantFailover && isValidPGSlotIdentifier(r.cfg.SlotName) {
+	if !slotRecreated && wantFailover {
 		if _, alterErr := conn.Exec(ctx, fmt.Sprintf("ALTER_REPLICATION_SLOT %s (FAILOVER true)", r.cfg.SlotName)).ReadAll(); alterErr != nil {
 			r.cfg.Logger.Warn("wal_relay_alter_slot_failover_skipped",
 				"slot", r.cfg.SlotName,

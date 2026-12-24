@@ -131,6 +131,7 @@ func main() {
 				PostgresAppDSN:             drvCfg.PostgresAppDSN,
 				PostgresAppPassword:        appPass,
 				PostgresWALPassword:        walPass,
+				WALReplicationSlot:         drvCfg.WALReplicationSlot,
 				PlatformPostgresAdminDSN:   drvCfg.PostgresPlatformDSN,
 				TemporalDBOwnerRole:        firstNonEmpty(os.Getenv("OPENMSP_PG_PLATFORM_USER"), "openmsp_platform"),
 				TemporalDBName:             firstNonEmpty(os.Getenv("OPENMSP_TEMPORAL_DB_NAME"), "temporal"),

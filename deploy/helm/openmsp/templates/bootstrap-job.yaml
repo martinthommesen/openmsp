@@ -125,6 +125,8 @@ spec:
             secretKeyRef:
               name: {{ $secretName }}
               key: postgres-app-password
+        - name: OPENMSP_WAL_REPLICATION_SLOT
+          value: {{ .Values.postgresql.walReplicationSlot | quote }}
         - name: OPENMSP_PG_WAL_PASSWORD
           valueFrom:
             secretKeyRef:

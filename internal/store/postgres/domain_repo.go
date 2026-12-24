@@ -439,14 +439,6 @@ func (s *Store) UpsertProviderAndRootTenant(ctx context.Context, sess SessionCon
 	})
 }
 
-// EnsureProviderAndRootTenantIfMissing performs a strictly non-destructive first-install insert
-// for the provider and root infra tenant (`D05`). Existing operator-edited provider display names,
-// tenant governance policies, status, white-label settings, and versions are NEVER overwritten;
-// only blank Zitadel/OIDC client IDs on an existing provider row are backfilled when provided.
-func (s *Store) EnsureProviderAndRootTenantIfMissing(ctx context.Context, sess SessionContext, prov *v1.Provider, rootTenant *v1.Tenant) error {
-	return s.BootstrapProvider(ctx, sess, prov, rootTenant, nil)
-}
-
 // BootstrapProvider applies the initial provider relationships while the root
 // policy is locked. The callback must be idempotent in case the commit fails.
 // A failed first write leaves the initial administrator eligible for retry.

@@ -98,6 +98,8 @@ spec:
               value: {{ ternary "openmsp-pg-core-rw" "openmsp-pg-dev" $isProd | quote }}
             - name: OPENMSP_PG_REPLICATION_ROLE
               value: "openmsp_wal_replicator"
+            - name: OPENMSP_WAL_REPLICATION_SLOT
+              value: {{ .Values.postgresql.walReplicationSlot | quote }}
             - name: OPENMSP_PG_WAL_PASSWORD
               valueFrom:
                 secretKeyRef:

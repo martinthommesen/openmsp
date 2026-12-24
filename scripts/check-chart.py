@@ -64,6 +64,10 @@ if __name__ == "__main__":
             assert all(ref["name"] != "openmsp-zitadel"
                        for rule in spec["rules"] for ref in rule.get("backendRefs", []))
     assert "openmsp-zitadel" not in str(external["NetworkPolicy", "allow-postgres-ingress"])
+    slots = render("postgresql.walReplicationSlot=west_events")
+    assert environment(slots, "openmsp-control-plane")["OPENMSP_WAL_REPLICATION_SLOT"] == "west_events"
+    _, template = job(slots)
+    assert {"name": "OPENMSP_WAL_REPLICATION_SLOT", "value": "west_events"} in template["spec"]["containers"][0]["env"]
     for sample in (0, 1):
         objects = render(f"global.telemetry.samplingRatio={sample}")
         assert float(environment(objects, "openmsp-control-plane")["OPENMSP_OTEL_SAMPLING_RATIO"]) == sample

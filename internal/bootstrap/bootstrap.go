@@ -46,6 +46,7 @@ type Options struct {
 	PostgresAppDSN       string
 	PostgresAppPassword  string
 	PostgresWALPassword  string
+	WALReplicationSlot   string
 
 	// Optional Platform PostgreSQL & Temporal Database Provisioning (`D23`)
 	PlatformPostgresAdminDSN   string
@@ -339,7 +340,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if strings.TrimSpace(opts.PostgresBootstrapDSN) == "" || strings.TrimSpace(opts.PostgresAppDSN) == "" {
 		return Result{}, errors.New("bootstrap: PostgresBootstrapDSN and PostgresAppDSN are required")
 	}
-	if err := postgres.ApplyMigrationsWithOptions(ctx, opts.PostgresBootstrapDSN, opts.PostgresAppPassword, opts.PostgresWALPassword, isProd); err != nil {
+	if err := postgres.ApplyMigrations(ctx, opts.PostgresBootstrapDSN, opts.PostgresAppPassword, opts.PostgresWALPassword, isProd, opts.WALReplicationSlot); err != nil {
 		return Result{}, fmt.Errorf("stage 1 (postgres migrations): %w", err)
 	}
 	logger.Info("bootstrap_stage_completed", "stage", 1, "name", "postgres-migrations")

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -19,7 +18,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -690,11 +688,7 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 				scrapeErr = errors.New("postgres pool not initialized")
 			} else {
 				provID, _ := s.State.ProviderIDs()
-				slotName := strings.TrimSpace(os.Getenv("OPENMSP_WAL_REPLICATION_SLOT"))
-				if slotName == "" {
-					slotName = streaming.DefaultReplicationSlot
-				}
-				fm, err := s.State.PGStore.ReadPrometheusFleetMetricsForSlot(ctx, provID, slotName)
+				fm, err := s.State.PGStore.ReadPrometheusFleetMetricsForSlot(ctx, provID, s.State.Drivers.WALReplicationSlot)
 				if err != nil {
 					scrapeErr = err
 				} else {
@@ -752,8 +746,11 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 		}
 
 		var projectorLagSeq uint64
+		graphOK := true
 		if s.State.StreamBus != nil {
-			if wmSeq, _, hasWM := s.State.StreamBus.GraphAssertionWatermark(ctx); hasWM && len(s.State.Projectors) > 0 {
+			if wmSeq, _, hasWM := s.State.StreamBus.GraphAssertionWatermark(ctx); !hasWM {
+				graphOK = false
+			} else if len(s.State.Projectors) > 0 {
 				reporters := make([]ProjectorSeqReporter, 0, len(s.State.Projectors))
 				for _, p := range s.State.Projectors {
 					if p != nil {
@@ -767,27 +764,28 @@ func (s *ControlPlaneServer) MetricsHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		telemetry.Default().WritePrometheusMetrics(w)
 
-		if scrapeErr != nil {
-			errTotal := s.State.metricsScrapeErrors.Add(1)
-			fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_ok 1 when the latest fleet metrics scrape succeeded, 0 on dependency error.\n# TYPE openmsp_metrics_scrape_ok gauge\nopenmsp_metrics_scrape_ok 0\n")
-			fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_errors_total Total failed fleet metrics scrape attempts.\n# TYPE openmsp_metrics_scrape_errors_total counter\nopenmsp_metrics_scrape_errors_total %d\n", errTotal)
-			fmt.Fprintf(w, "# HELP openmsp_jetstream_seq_current Latest emitted delta sequence.\n# TYPE openmsp_jetstream_seq_current counter\nopenmsp_jetstream_seq_current %d\n", s.State.jetstreamSeq.Load())
+		ok := 1
+		if !graphOK || scrapeErr != nil {
+			ok = 0
+			s.State.metricsScrapeErrors.Add(1)
+		}
+		fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_ok 1 when all configured sources were collected.\n# TYPE openmsp_metrics_scrape_ok gauge\nopenmsp_metrics_scrape_ok %d\n", ok)
+		fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_errors_total Total failed fleet metrics scrape attempts.\n# TYPE openmsp_metrics_scrape_errors_total counter\nopenmsp_metrics_scrape_errors_total %d\n", s.State.metricsScrapeErrors.Load())
+		fmt.Fprintf(w, "# HELP openmsp_jetstream_seq_current Latest emitted delta sequence.\n# TYPE openmsp_jetstream_seq_current counter\nopenmsp_jetstream_seq_current %d\n", s.State.jetstreamSeq.Load())
+		fmt.Fprintf(w, "# HELP openmsp_graph_scrape_ok 1 when graph watermark collection succeeded.\n# TYPE openmsp_graph_scrape_ok gauge\nopenmsp_graph_scrape_ok %d\n", map[bool]int{false: 0, true: 1}[graphOK])
+		if graphOK {
 			fmt.Fprintf(w, "# HELP openmsp_neo4j_projector_lag_seq Unprojected NATS JetStream graph assertion sequence lag.\n# TYPE openmsp_neo4j_projector_lag_seq gauge\nopenmsp_neo4j_projector_lag_seq %d\n", projectorLagSeq)
+		}
+		if scrapeErr != nil {
 			return
 		}
-
 		activePages := s.State.ActiveOpenIncidentPagesCount(ctx)
-		errTotal := s.State.metricsScrapeErrors.Load()
-		fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_ok 1 when the latest fleet metrics scrape succeeded, 0 on dependency error.\n# TYPE openmsp_metrics_scrape_ok gauge\nopenmsp_metrics_scrape_ok 1\n")
-		fmt.Fprintf(w, "# HELP openmsp_metrics_scrape_errors_total Total failed fleet metrics scrape attempts.\n# TYPE openmsp_metrics_scrape_errors_total counter\nopenmsp_metrics_scrape_errors_total %d\n", errTotal)
 		fmt.Fprintf(w, "# HELP openmsp_wal_relay_slot_present 1 when the configured OpenMSP PostgreSQL logical replication slot exists on the active database.\n# TYPE openmsp_wal_relay_slot_present gauge\nopenmsp_wal_relay_slot_present %d\n", walSlotPresent)
 		fmt.Fprintf(w, "# HELP openmsp_tenants_total Active tenants managed by OpenMSP.\n# TYPE openmsp_tenants_total gauge\nopenmsp_tenants_total %d\n", tenantCount)
 		fmt.Fprintf(w, "# HELP openmsp_work_items_total Work items across all tenants.\n# TYPE openmsp_work_items_total gauge\nopenmsp_work_items_total %d\n", wiCount)
 		fmt.Fprintf(w, "# HELP openmsp_alarms_total Active and historical TMF642 alarms.\n# TYPE openmsp_alarms_total gauge\nopenmsp_alarms_total %d\n", alarmCount)
 		fmt.Fprintf(w, "# HELP openmsp_approval_requests_total OPA gated approval requests.\n# TYPE openmsp_approval_requests_total gauge\nopenmsp_approval_requests_total %d\n", aprCount)
-		fmt.Fprintf(w, "# HELP openmsp_jetstream_seq_current Latest emitted delta sequence.\n# TYPE openmsp_jetstream_seq_current counter\nopenmsp_jetstream_seq_current %d\n", s.State.jetstreamSeq.Load())
 		fmt.Fprintf(w, "# HELP openmsp_wal_relay_lag_bytes PostgreSQL logical WAL replication lag in bytes.\n# TYPE openmsp_wal_relay_lag_bytes gauge\nopenmsp_wal_relay_lag_bytes %d\n", walLagBytes)
-		fmt.Fprintf(w, "# HELP openmsp_neo4j_projector_lag_seq Unprojected NATS JetStream graph assertion sequence lag.\n# TYPE openmsp_neo4j_projector_lag_seq gauge\nopenmsp_neo4j_projector_lag_seq %d\n", projectorLagSeq)
 		fmt.Fprintf(w, "# HELP openmsp_sla_active_breaches Active open work items currently in SLA breach.\n# TYPE openmsp_sla_active_breaches gauge\nopenmsp_sla_active_breaches %d\n", activeSlaBreaches)
 		fmt.Fprintf(w, "# HELP openmsp_worm_unanchored_entries Audit ledger entries awaiting S3 WORM RFC-6962 Merkle anchor sealing.\n# TYPE openmsp_worm_unanchored_entries gauge\nopenmsp_worm_unanchored_entries %d\n", wormUnanchored)
 		fmt.Fprintf(w, "# HELP openmsp_oncall_active_pages Open TRIGGERED or ACKNOWLEDGED incident pages across all tenants.\n# TYPE openmsp_oncall_active_pages gauge\nopenmsp_oncall_active_pages %d\n", activePages)

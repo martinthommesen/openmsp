@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/schemas"
 )
 
@@ -114,16 +115,13 @@ func recordAppliedMigrations(ctx context.Context, conn *pgx.Conn, entries []sche
 	return tx.Commit(ctx)
 }
 
-// ApplyMigrations connects using `bootstrapDSN` (the database owner / migration role),
-// applies all unapplied `schemas.OrderedPostgresMigrations()` idempotently with SHA-256
-// checksum verification, and configures passwords for `openmsp_app` and `openmsp_wal_replicator`.
-func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword string) error {
-	return ApplyMigrationsWithOptions(ctx, bootstrapDSN, appPassword, walPassword, false)
-}
-
-// ApplyMigrationsWithOptions executes `ApplyMigrations` and, when `requireLogicalWAL` is true
-// (mandatory in `production-ha`), fails closed if `wal_level` is not `"logical"`.
-func ApplyMigrationsWithOptions(ctx context.Context, bootstrapDSN, appPassword, walPassword string, requireLogicalWAL bool) error {
+// ApplyMigrations verifies the migration ledger, applies pending SQL and
+// provisions the same logical replication slot consumed by the relay.
+func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword string, requireLogicalWAL bool, slotName string) error {
+	slotName, err := drivers.ResolveWALSlot(slotName)
+	if err != nil {
+		return err
+	}
 	conn, err := pgx.Connect(ctx, bootstrapDSN)
 	if err != nil {
 		return fmt.Errorf("postgres bootstrap connect: %w", err)
@@ -231,34 +229,28 @@ func ApplyMigrationsWithOptions(ctx context.Context, bootstrapDSN, appPassword, 
 		return nil
 	}
 
-	// On PostgreSQL 17+ (`server_version_num >= 170000`), create the logical replication slot
-	// with `failover => true` so standby promotion preserves the slot and its flush LSN (`D09`).
-	// Note: replication slot names are cluster-global across databases in PostgreSQL, so the
-	// existence guard must check `slot_name` cluster-wide (while `m5_ga_repo.go` metrics still
-	// filter by `database = current_database()` for `D25`).
-	if _, err := conn.Exec(ctx, `
-		DO $$
-		BEGIN
-			IF NOT EXISTS (
-				SELECT 1
-				  FROM pg_replication_slots
-				 WHERE slot_name = 'openmsp_jetstream_slot'
-			) THEN
-				BEGIN
-					IF current_setting('server_version_num')::INT >= 170000 THEN
-						PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput', false, false, true);
-					ELSE
-						PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput');
-					END IF;
-				EXCEPTION WHEN duplicate_object THEN
-					NULL;
-				END;
-			END IF;
-		END;
-		$$;
-	`); err != nil {
-		return fmt.Errorf("create logical replication slot openmsp_jetstream_slot: %w", err)
+	// Slot names are cluster-wide. Never take over another database's slot.
+	var exists, matches, failover bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_replication_slots WHERE slot_name=$1),
+		 EXISTS(SELECT FROM pg_replication_slots WHERE slot_name=$1 AND database=current_database() AND plugin='pgoutput'),
+		 current_setting('server_version_num')::INT >= 170000`, slotName).Scan(&exists, &matches, &failover); err != nil {
+		return fmt.Errorf("check logical slot: %w", err)
 	}
-
+	if exists {
+		if !matches {
+			return fmt.Errorf("logical slot %q is used by a different database or plugin", slotName)
+		}
+		return nil
+	}
+	createSlot := `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`
+	if failover {
+		createSlot = `SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)`
+	}
+	if _, err := conn.Exec(ctx, createSlot, slotName); err != nil {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42710" {
+			return fmt.Errorf("create logical replication slot %s: %w", slotName, err)
+		}
+	}
 	return nil
 }

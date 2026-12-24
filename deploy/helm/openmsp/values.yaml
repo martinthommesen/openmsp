@@ -218,6 +218,7 @@ web:
       memory: 512Mi
 
 postgresql:
+  walReplicationSlot: openmsp_jetstream_slot
   # CloudNativePG official UID-26 operand image (bundles pgvector + Barman PITR!)
   cnpgOperandImage: "ghcr.io/cloudnative-pg/postgresql:17.2"
   devImage: "pgvector/pgvector:pg17"

@@ -35,8 +35,8 @@ func openHardeningTestStore(t *testing.T) (*Store, string, string, string, Sessi
 	if walPass == "" {
 		walPass = "openmsp_wal_pass"
 	}
-	if err := ApplyMigrationsWithOptions(ctx, adminDSN, appPass, walPass, true); err != nil {
-		t.Fatalf("ApplyMigrationsWithOptions: %v", err)
+	if err := ApplyMigrations(ctx, adminDSN, appPass, walPass, true, ""); err != nil {
+		t.Fatalf("ApplyMigrations: %v", err)
 	}
 	localKMS := kms.NewLocalProvider([]byte("0123456789abcdef0123456789abcdef"))
 	st, err := NewStore(ctx, appDSN, localKMS)
@@ -72,8 +72,8 @@ func openHardeningTestStore(t *testing.T) (*Store, string, string, string, Sessi
 		Status:              v1.TenantStatus_TENANT_STATUS_ACTIVE,
 		Version:             1,
 	}
-	if err := st.EnsureProviderAndRootTenantIfMissing(ctx, adminSess, prov, rootTenant); err != nil {
-		t.Fatalf("EnsureProviderAndRootTenantIfMissing: %v", err)
+	if err := st.BootstrapProvider(ctx, adminSess, prov, rootTenant, nil); err != nil {
+		t.Fatalf("BootstrapProvider: %v", err)
 	}
 	tenantSess := adminSess
 	tenantSess.WriteTenantID = tid

@@ -15,6 +15,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -174,14 +175,18 @@ func (p *Neo4jProjector) currentAppliedOrPodSeq() uint64 {
 	return 0
 }
 
-func (p *Neo4jProjector) recordCheckpointDetached(lastSeq uint64, healthy bool) {
+func (p *Neo4jProjector) recordCheckpointDetached(lastSeq uint64, healthy bool) bool {
 	p.healthy.Store(healthy)
 	if p.cfg.AppStore == nil || p.cfg.StoreEpochID == "" {
-		return
+		return true
 	}
 	cCtx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
 	defer cancel()
-	_ = p.cfg.AppStore.UpsertGraphProjectorCheckpoint(cCtx, p.LeaseKey(), p.cfg.StoreEpochID, lastSeq, healthy)
+	if err := p.cfg.AppStore.UpsertGraphProjectorCheckpoint(cCtx, p.LeaseKey(), p.cfg.StoreEpochID, lastSeq, healthy); err != nil {
+		p.cfg.Logger.Warn("graph checkpoint write failed", "seq", lastSeq, "error", err)
+		return false
+	}
+	return true
 }
 
 func (p *Neo4jProjector) Run(ctx context.Context) error {
@@ -309,8 +314,9 @@ func (p *Neo4jProjector) runLeaderSession(ctx context.Context) error {
 
 	maybeCheckpoint := func(seq uint64) {
 		if seq > lastCheckpointed && (seq-lastCheckpointed >= 16 || time.Since(lastCheckpointTime) >= 500*time.Millisecond) {
-			p.recordCheckpointDetached(seq, true)
-			lastCheckpointed = seq
+			if p.recordCheckpointDetached(seq, true) {
+				lastCheckpointed = seq
+			}
 			lastCheckpointTime = time.Now()
 		}
 	}
@@ -319,7 +325,12 @@ func (p *Neo4jProjector) runLeaderSession(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		msg, nErr := iter.Next()
+		// Bound the wait so a quiet stream also flushes a short final batch.
+		msg, nErr := iter.Next(jetstream.NextMaxWait(500 * time.Millisecond))
+		if errors.Is(nErr, nats.ErrTimeout) {
+			maybeCheckpoint(p.appliedSeq.Load())
+			continue
+		}
 		if nErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
