@@ -892,3 +892,30 @@ func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants ma
 	e.mu.RUnlock()
 	return e.SubgraphForURIs(authorizedTenants, uris)
 }
+
+// PortalService is the public label for a service subscribed by an active
+// party in the same tenant. It deliberately omits topology and attributes.
+type PortalService struct {
+	URI         string
+	DisplayName string
+}
+
+func (e *Engine) PortalServices(tenantID string) []PortalService {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []PortalService
+	for _, edge := range e.edges {
+		if !edge.Active || edge.Predicate != "SUBSCRIBES_TO" || edge.SubjectTenantID != tenantID || edge.ObjectTenantID != tenantID || seen[edge.ObjectURI] {
+			continue
+		}
+		party, service := e.nodes[nodeKey(tenantID, edge.SubjectURI)], e.nodes[nodeKey(tenantID, edge.ObjectURI)]
+		if party == nil || !party.Active || party.SidLayer != "party" || service == nil || !service.Active || service.SidLayer != "customer_facing_service" {
+			continue
+		}
+		seen[edge.ObjectURI] = true
+		out = append(out, PortalService{URI: service.SidURI, DisplayName: service.DisplayName})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].URI < out[j].URI })
+	return out
+}

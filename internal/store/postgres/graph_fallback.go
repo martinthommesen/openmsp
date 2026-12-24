@@ -1066,3 +1066,16 @@ func (s *Store) ListGraphProjectorCheckpoints(ctx context.Context) ([]GraphProje
 	})
 	return out, err
 }
+
+func (s *Store) PortalServices(ctx context.Context, sess SessionContext, tenantID string) ([]graph.PortalService, error) {
+	var services []graph.PortalService
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "SELECT sid_uri,display_name FROM app.portal_services($1::uuid)", tenantID)
+		if err != nil {
+			return err
+		}
+		services, err = pgx.CollectRows(rows, pgx.RowToStructByPos[graph.PortalService])
+		return err
+	})
+	return services, err
+}

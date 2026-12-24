@@ -53,6 +53,9 @@ const (
 	// TopologyServiceListNodesProcedure is the fully-qualified name of the TopologyService's ListNodes
 	// RPC.
 	TopologyServiceListNodesProcedure = "/openmsp.v1.TopologyService/ListNodes"
+	// TopologyServiceListPortalServicesProcedure is the fully-qualified name of the TopologyService's
+	// ListPortalServices RPC.
+	TopologyServiceListPortalServicesProcedure = "/openmsp.v1.TopologyService/ListPortalServices"
 	// TopologyServiceGetBlastRadiusProcedure is the fully-qualified name of the TopologyService's
 	// GetBlastRadius RPC.
 	TopologyServiceGetBlastRadiusProcedure = "/openmsp.v1.TopologyService/GetBlastRadius"
@@ -73,6 +76,7 @@ type TopologyServiceClient interface {
 	ListNodeAssertions(context.Context, *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error)
 	GetNode(context.Context, *connect.Request[v1.GetNodeRequest]) (*connect.Response[v1.GetNodeResponse], error)
 	ListNodes(context.Context, *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error)
+	ListPortalServices(context.Context, *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error)
 	GetBlastRadius(context.Context, *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error)
 	CorrelateRecentChanges(context.Context, *connect.Request[v1.CorrelateRecentChangesRequest]) (*connect.Response[v1.CorrelateRecentChangesResponse], error)
 	GetServiceSubgraph(context.Context, *connect.Request[v1.GetServiceSubgraphRequest]) (*connect.Response[v1.GetServiceSubgraphResponse], error)
@@ -131,6 +135,12 @@ func NewTopologyServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(topologyServiceMethods.ByName("ListNodes")),
 			connect.WithClientOptions(opts...),
 		),
+		listPortalServices: connect.NewClient[v1.ListPortalServicesRequest, v1.ListPortalServicesResponse](
+			httpClient,
+			baseURL+TopologyServiceListPortalServicesProcedure,
+			connect.WithSchema(topologyServiceMethods.ByName("ListPortalServices")),
+			connect.WithClientOptions(opts...),
+		),
 		getBlastRadius: connect.NewClient[v1.GetBlastRadiusRequest, v1.GetBlastRadiusResponse](
 			httpClient,
 			baseURL+TopologyServiceGetBlastRadiusProcedure,
@@ -161,6 +171,7 @@ type topologyServiceClient struct {
 	listNodeAssertions     *connect.Client[v1.ListNodeAssertionsRequest, v1.ListNodeAssertionsResponse]
 	getNode                *connect.Client[v1.GetNodeRequest, v1.GetNodeResponse]
 	listNodes              *connect.Client[v1.ListNodesRequest, v1.ListNodesResponse]
+	listPortalServices     *connect.Client[v1.ListPortalServicesRequest, v1.ListPortalServicesResponse]
 	getBlastRadius         *connect.Client[v1.GetBlastRadiusRequest, v1.GetBlastRadiusResponse]
 	correlateRecentChanges *connect.Client[v1.CorrelateRecentChangesRequest, v1.CorrelateRecentChangesResponse]
 	getServiceSubgraph     *connect.Client[v1.GetServiceSubgraphRequest, v1.GetServiceSubgraphResponse]
@@ -201,6 +212,11 @@ func (c *topologyServiceClient) ListNodes(ctx context.Context, req *connect.Requ
 	return c.listNodes.CallUnary(ctx, req)
 }
 
+// ListPortalServices calls openmsp.v1.TopologyService.ListPortalServices.
+func (c *topologyServiceClient) ListPortalServices(ctx context.Context, req *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error) {
+	return c.listPortalServices.CallUnary(ctx, req)
+}
+
 // GetBlastRadius calls openmsp.v1.TopologyService.GetBlastRadius.
 func (c *topologyServiceClient) GetBlastRadius(ctx context.Context, req *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error) {
 	return c.getBlastRadius.CallUnary(ctx, req)
@@ -225,6 +241,7 @@ type TopologyServiceHandler interface {
 	ListNodeAssertions(context.Context, *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error)
 	GetNode(context.Context, *connect.Request[v1.GetNodeRequest]) (*connect.Response[v1.GetNodeResponse], error)
 	ListNodes(context.Context, *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error)
+	ListPortalServices(context.Context, *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error)
 	GetBlastRadius(context.Context, *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error)
 	CorrelateRecentChanges(context.Context, *connect.Request[v1.CorrelateRecentChangesRequest]) (*connect.Response[v1.CorrelateRecentChangesResponse], error)
 	GetServiceSubgraph(context.Context, *connect.Request[v1.GetServiceSubgraphRequest]) (*connect.Response[v1.GetServiceSubgraphResponse], error)
@@ -279,6 +296,12 @@ func NewTopologyServiceHandler(svc TopologyServiceHandler, opts ...connect.Handl
 		connect.WithSchema(topologyServiceMethods.ByName("ListNodes")),
 		connect.WithHandlerOptions(opts...),
 	)
+	topologyServiceListPortalServicesHandler := connect.NewUnaryHandler(
+		TopologyServiceListPortalServicesProcedure,
+		svc.ListPortalServices,
+		connect.WithSchema(topologyServiceMethods.ByName("ListPortalServices")),
+		connect.WithHandlerOptions(opts...),
+	)
 	topologyServiceGetBlastRadiusHandler := connect.NewUnaryHandler(
 		TopologyServiceGetBlastRadiusProcedure,
 		svc.GetBlastRadius,
@@ -313,6 +336,8 @@ func NewTopologyServiceHandler(svc TopologyServiceHandler, opts ...connect.Handl
 			topologyServiceGetNodeHandler.ServeHTTP(w, r)
 		case TopologyServiceListNodesProcedure:
 			topologyServiceListNodesHandler.ServeHTTP(w, r)
+		case TopologyServiceListPortalServicesProcedure:
+			topologyServiceListPortalServicesHandler.ServeHTTP(w, r)
 		case TopologyServiceGetBlastRadiusProcedure:
 			topologyServiceGetBlastRadiusHandler.ServeHTTP(w, r)
 		case TopologyServiceCorrelateRecentChangesProcedure:
@@ -354,6 +379,10 @@ func (UnimplementedTopologyServiceHandler) GetNode(context.Context, *connect.Req
 
 func (UnimplementedTopologyServiceHandler) ListNodes(context.Context, *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.TopologyService.ListNodes is not implemented"))
+}
+
+func (UnimplementedTopologyServiceHandler) ListPortalServices(context.Context, *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.TopologyService.ListPortalServices is not implemented"))
 }
 
 func (UnimplementedTopologyServiceHandler) GetBlastRadius(context.Context, *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error) {

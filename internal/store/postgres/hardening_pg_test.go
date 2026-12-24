@@ -746,3 +746,31 @@ func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
 		}
 	}
 }
+
+func TestPGPortalProjectsSubscriptionsWithinScope(t *testing.T) {
+	st, _, tid, _, admin := openHardeningTestStore(t)
+	ctx := t.Context()
+	requester := SessionContext{ScopeMode: "client_requester", AuthorizedTenantIDs: []string{tid}, ActorPseudonymID: id.NewV7()}
+	for _, a := range []graph.Assertion{
+		{Kind: "node_upsert", SubjectURI: "sid:party:portal", SubjectLayer: "party"},
+		{Kind: "node_upsert", SubjectURI: "sid:cfs:email", SubjectLayer: "customer_facing_service", Attributes: map[string]any{"display_name": "E-mail"}},
+		{Kind: "node_upsert", SubjectURI: "sid:cfs:private", SubjectLayer: "customer_facing_service"},
+		{Kind: "edge_upsert", SubjectURI: "sid:party:portal", SubjectLayer: "party", Predicate: "SUBSCRIBES_TO", ObjectURI: "sid:cfs:email", ObjectLayer: "customer_facing_service"},
+	} {
+		a.SourceConnector = "portal-test"
+		a.TenantID = tid
+		if err := st.UpsertGraphAssertion(ctx, admin, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if nodes, err := st.ListGraphNodes(ctx, requester, "", tid, "", "", time.Now()); err != nil || len(nodes) != 0 {
+		t.Fatalf("operational nodes: %v, %v", nodes, err)
+	}
+	if services, err := st.PortalServices(ctx, requester, tid); err != nil || len(services) != 1 || services[0].DisplayName != "E-mail" {
+		t.Fatalf("subscriptions: %v, %v", services, err)
+	}
+	requester.AuthorizedTenantIDs = []string{id.NewV7()}
+	if services, err := st.PortalServices(ctx, requester, tid); err != nil || len(services) != 0 {
+		t.Fatalf("other tenant subscriptions: %v, %v", services, err)
+	}
+}

@@ -17,6 +17,7 @@ service TopologyService {
   rpc ListNodeAssertions(ListNodeAssertionsRequest) returns (ListNodeAssertionsResponse);
   rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ListPortalServices(ListPortalServicesRequest) returns (ListPortalServicesResponse);
 
   rpc GetBlastRadius(GetBlastRadiusRequest) returns (GetBlastRadiusResponse);
   rpc CorrelateRecentChanges(CorrelateRecentChangesRequest) returns (CorrelateRecentChangesResponse);
@@ -249,4 +250,21 @@ message GetServiceSubgraphResponse {
   repeated SidGraphNode nodes = 1;
   repeated SidGraphEdge edges = 2;
   ConsistencyMetadata consistency = 3;
+}
+
+// Portal callers may select subscribed services without accessing node
+// attributes, infrastructure, subscriber identity or graph relationships.
+message PortalService {
+  string sid_uri = 1;
+  string display_name = 2;
+}
+
+message ListPortalServicesRequest {
+  string tenant_id = 1;
+  ReadConsistency consistency = 2;
+}
+
+message ListPortalServicesResponse {
+  repeated PortalService services = 1;
+  ConsistencyMetadata consistency = 2;
 }

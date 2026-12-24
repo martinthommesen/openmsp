@@ -5783,3 +5783,34 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 		return &v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}, nil
 	})
 }
+
+func (s *ControlPlaneServer) ListPortalServices(ctx context.Context, req *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error) {
+	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	if err != nil {
+		return nil, err
+	}
+	minZed, err := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if err != nil {
+		return nil, err
+	}
+	tid := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
+	if err := s.State.CheckPermissionContext(ctx, caller, tid, PermReadPortal, false, minZed); err != nil {
+		return nil, err
+	}
+	var services []graph.PortalService
+	if s.State.PGStore != nil {
+		provider, _ := s.State.ProviderIDs()
+		sess := sessionFromAuthMap(caller, map[string]bool{tid: true}, provider, "")
+		services, err = s.State.PGStore.PortalServices(ctx, sess, tid)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	} else {
+		services = s.State.Graph.PortalServices(tid)
+	}
+	response := &v1.ListPortalServicesResponse{Consistency: s.State.currentConsistency()}
+	for _, svc := range services {
+		response.Services = append(response.Services, &v1.PortalService{SidUri: svc.URI, DisplayName: svc.DisplayName})
+	}
+	return connect.NewResponse(response), nil
+}

@@ -602,9 +602,7 @@ export function DynamicBlueprintForm(props: {
       parsedSchemaResult.schema,
       props.prefilledValues,
     )
-    for (const [k, v] of Object.entries(nextBundle.values)) {
-      form.setFieldValue(k, v)
-    }
+    form.reset(nextBundle.values)
     setBranchSelectionByField(nextBundle.branchIndices)
     setTouchedFields({})
     setFieldErrors({})

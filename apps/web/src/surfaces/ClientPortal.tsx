@@ -4,7 +4,7 @@ import {
   newUuidV7,
   OrderItemAction,
   SeverityLevel,
-  SidEntityLayer,
+  type OpenMspClients,
   VisibilityTier,
   WorkItemKind,
 } from "@openmsp/rpc-contracts"
@@ -21,7 +21,15 @@ import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import React, { useCallback, useEffect, useId, useMemo, useState } from "react"
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
@@ -300,10 +308,16 @@ export function ClientPortal(props: {
   const orderServiceSelectId = useId()
 
   const [tenantId, setTenantId] = useState<string>(persona.boundTenantId ?? "")
-  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("")
-  const [prefilledBlueprintValues, setPrefilledBlueprintValues] = useState<
-    Record<string, unknown> | undefined
-  >(undefined)
+  const [selection, setSelection] = useState<{ scope: string; id: string }>()
+  const [suggestion, setSuggestion] = useState<{
+    revision: string
+    fields: Record<string, unknown>
+  }>()
+  const pendingIntent = useRef<AbortController | null>(null)
+  const activeScope = useRef("")
+  const submissions = useRef(
+    new Map<string, { payload: string; key: string }>(),
+  )
   const [citedKnowledge, setCitedKnowledge] = useState<
     ReadonlyArray<KnowledgeEntrySummary>
   >([])
@@ -313,7 +327,6 @@ export function ClientPortal(props: {
     string | null
   >(null)
 
-  // W07: Scope all portal drafts strictly by (actorId, effectiveTenantId)
   const [draftsByScope, setDraftsByScope] = useState<
     Record<string, PortalScopedDraft>
   >({})
@@ -350,9 +363,13 @@ export function ClientPortal(props: {
   )
   const activeTenant =
     portalTenants.find((t) => t.id === tenantId) ?? portalTenants[0]
-  const effectiveTenantId = activeTenant?.id ?? (persona.boundTenantId ?? "")
+  const effectiveTenantId = activeTenant?.id ?? persona.boundTenantId ?? ""
 
-  const draftScopeKey = `${persona.actorId}|${effectiveTenantId}`
+  const draftScopeKey = JSON.stringify([
+    persona.actorId,
+    persona.role,
+    effectiveTenantId,
+  ])
   const currentDraft = draftsByScope[draftScopeKey] ?? DEFAULT_PORTAL_DRAFT
 
   const patchCurrentDraft = useCallback(
@@ -369,25 +386,31 @@ export function ClientPortal(props: {
     [draftScopeKey],
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeScope.current = draftScopeKey
     setSelectedWorkItemForFiles(null)
+    setSuggestion(undefined)
+    setSelection(undefined)
+    setStatusMsg("")
+    setTicketSubmitting(false)
     setCitedKnowledge([])
     setIntentFeedback(null)
     setFormError(null)
-  }, [effectiveTenantId, persona.actorId])
+    return () => {
+      activeScope.current = ""
+    }
+  }, [draftScopeKey])
 
-  // W15: Enable subscribed service (CFS) query for ALL portal personas including client_requester!
   const cfsQuery = useQuery({
     queryKey: ["portal-cfs", persona.actorId, persona.role, effectiveTenantId],
     enabled: Boolean(effectiveTenantId),
     queryFn: ({ signal }) =>
       runWithResilientRpc(
-        "TopologyService.ListNodes",
+        "TopologyService.ListPortalServices",
         (c, rpcSignal) =>
-          c.topology.listNodes(
+          c.topology.listPortalServices(
             {
               tenantId: effectiveTenantId,
-              sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
             },
             { signal: rpcSignal },
           ),
@@ -395,7 +418,7 @@ export function ClientPortal(props: {
       ),
   })
 
-  const subscribedServices = cfsQuery.data?.nodes ?? []
+  const subscribedServices = cfsQuery.data?.services ?? []
 
   // Validate selectedServiceUri belongs to the current tenant's real subscribed services (or "" for no association)
   const validSelectedServiceUri = useMemo(() => {
@@ -483,24 +506,33 @@ export function ClientPortal(props: {
   const catalogSpecs = (catalogQuery.data?.effectiveCatalogSpecs ?? []).filter(
     (bp) => bp.kind === BlueprintKind.CATALOG_SPEC,
   )
+  const selectedBlueprintId =
+    selection?.scope === draftScopeKey ? selection.id : ""
   const activeBlueprint =
     catalogSpecs.find((b) => b.id === selectedBlueprintId) ?? catalogSpecs[0]
+  const revisionFor = (bp: typeof activeBlueprint) =>
+    JSON.stringify([
+      draftScopeKey,
+      bp?.id,
+      bp?.majorVersion,
+      bp?.minorVersion,
+      bp?.jsonSchema,
+    ])
+  const orderRevision = revisionFor(activeBlueprint)
 
-  useEffect(() => {
-    if (
-      activeBlueprint &&
-      activeBlueprint.id !== selectedBlueprintId &&
-      !catalogSpecs.some((b) => b.id === selectedBlueprintId)
-    ) {
-      setSelectedBlueprintId(activeBlueprint.id)
-    }
-  }, [activeBlueprint, catalogSpecs, selectedBlueprintId])
+  useLayoutEffect(
+    () => () => pendingIntent.current?.abort(),
+    [orderRevision, currentDraft.intentInput],
+  )
 
   const handleRouteIntent = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!effectiveTenantId || !currentDraft.intentInput.trim()) return
     const capturedScope = draftScopeKey
     const utterance = currentDraft.intentInput.trim()
+    pendingIntent.current?.abort()
+    const intent = new AbortController()
+    pendingIntent.current = intent
     setFormError(null)
     try {
       const routed = await runWithResilientRpc(
@@ -510,7 +542,9 @@ export function ClientPortal(props: {
             { tenantId: effectiveTenantId, userUtterance: utterance },
             { signal },
           ),
+        { signal: intent.signal },
       )
+      if (intent.signal.aborted) return
       setIntentFeedback(routed.assistantReplyMd)
       setCitedKnowledge(routed.citedKnowledge ?? [])
       if (routed.recommendedWorkItemKind === WorkItemKind.TROUBLE_TICKET) {
@@ -523,17 +557,24 @@ export function ClientPortal(props: {
           capturedScope,
         )
       }
-      if (routed.recommendedBlueprintId) {
-        setSelectedBlueprintId(routed.recommendedBlueprintId)
-      }
-      if (routed.prefilledFieldsJson) {
-        const parsed = JSON.parse(routed.prefilledFieldsJson) as Record<
-          string,
-          unknown
-        >
-        setPrefilledBlueprintValues(parsed)
+      const recommended = routed.recommendedBlueprintId
+        ? catalogSpecs.find((bp) => bp.id === routed.recommendedBlueprintId)
+        : activeBlueprint
+      setSuggestion(undefined)
+      if (recommended) {
+        setSelection({ scope: capturedScope, id: recommended.id })
+        if (routed.prefilledFieldsJson) {
+          const fields: unknown = JSON.parse(routed.prefilledFieldsJson)
+          if (!fields || typeof fields !== "object" || Array.isArray(fields))
+            throw new Error("The suggested fields could not be read.")
+          setSuggestion({
+            revision: revisionFor(recommended),
+            fields: fields as Record<string, unknown>,
+          })
+        }
       }
     } catch (err) {
+      if (intent.signal.aborted) return
       setFormError(
         err instanceof Error
           ? err.message
@@ -542,7 +583,42 @@ export function ClientPortal(props: {
     }
   }
 
-  // W02 & W15: Never fabricate a default CFS URI; preserve form state on failure!
+  // Keep one unresolved command per draft. Losing the response must not
+  // change the server's operation identity when the user retries.
+  const submitWorkItem = async (
+    request: Parameters<OpenMspClients["operations"]["createWorkItem"]>[0],
+    scope: string,
+  ) => {
+    const slot = JSON.stringify([scope, request.kind])
+    const payload = JSON.stringify(request)
+    const previous = submissions.current.get(slot)
+    const attempt =
+      previous?.payload === payload ? previous : { payload, key: newUuidV7() }
+    submissions.current.set(slot, attempt)
+    const created = await runWithResilientRpc(
+      "OperationsService.CreateWorkItem",
+      (c, signal) =>
+        c.operations.createWorkItem(
+          { ...request, idempotencyKey: attempt.key },
+          { signal },
+        ),
+    )
+    if (!created.workItem)
+      throw new Error("The server did not confirm creation. Please retry.")
+    if (activeScope.current !== draftScopeKey) return
+    await projectWorkItemMutationResponse(created.workItem, {
+      ephemeralRamOnly: false,
+    })
+    if (
+      submissions.current.get(slot) !== attempt ||
+      activeScope.current !== draftScopeKey
+    )
+      return
+    submissions.current.delete(slot)
+    setSelectedWorkItemForFiles(created.workItem.id)
+    return created.workItem
+  }
+
   const handleSubmitDynamicCatalogOrder = async (
     validatedFields: Record<string, unknown>,
   ) => {
@@ -561,47 +637,38 @@ export function ClientPortal(props: {
     const orderDescription = `Ordered ${activeBlueprint.key}@v${activeBlueprint.majorVersion}.${activeBlueprint.minorVersion} from ${activeTenant?.whiteLabelConfig?.brandName ?? "Service Portal"}.`
 
     try {
-      const created = await runWithResilientRpc(
-        "OperationsService.CreateWorkItem",
-        (c, signal) =>
-          c.operations.createWorkItem(
+      const item = await submitWorkItem(
+        {
+          tenantId: effectiveTenantId,
+          kind: WorkItemKind.SERVICE_ORDER,
+          title: orderTitle,
+          descriptionMd: orderDescription,
+          severity: SeverityLevel.MINOR,
+          priority: 3,
+          visibility: VisibilityTier.PUBLIC_REQUESTER,
+          blueprintId: activeBlueprint.id,
+          customFieldsJson: charsJson,
+          impactedCfsUris: impactedUris,
+          orderItems: [
             {
-              idempotencyKey: newUuidV7(),
-              tenantId: effectiveTenantId,
-              kind: WorkItemKind.SERVICE_ORDER,
-              title: orderTitle,
-              descriptionMd: orderDescription,
-              severity: SeverityLevel.MINOR,
-              priority: 3,
-              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              itemCode: `item-${primarySlug}`,
+              orderAction: OrderItemAction.ADD,
               blueprintId: activeBlueprint.id,
-              customFieldsJson: charsJson,
-              impactedCfsUris: impactedUris,
-              orderItems: [
-                {
-                  itemCode: `item-${primarySlug}`,
-                  orderAction: OrderItemAction.ADD,
-                  blueprintId: activeBlueprint.id,
-                  targetCfsUri: targetCfs,
-                  serviceCharacteristicsJson: charsJson,
-                },
-              ],
+              targetCfsUri: targetCfs,
+              serviceCharacteristicsJson: charsJson,
             },
-            { signal },
-          ),
+          ],
+        },
+        orderRevision,
       )
-
-      if (created.workItem) {
-        await projectWorkItemMutationResponse(created.workItem, {
-          ephemeralRamOnly: false,
-        })
-        setSelectedWorkItemForFiles(created.workItem.id)
+      if (item) {
         setIntentFeedback(
-          `Submitted Service Order ${created.workItem.displayKey} (${created.workItem.orderItems.length} item queued).`,
+          `Submitted Service Order ${item.displayKey} (${item.orderItems.length} item queued).`,
         )
-        setStatusMsg(`Submitted service order ${created.workItem.displayKey}`)
+        setStatusMsg(`Submitted service order ${item.displayKey}`)
       }
     } catch (err) {
+      if (activeScope.current !== draftScopeKey) return
       const msg =
         err instanceof Error
           ? `${err.message} Your order form inputs have been preserved; retry once the service is available.`
@@ -611,7 +678,6 @@ export function ClientPortal(props: {
     }
   }
 
-  // W02, W07 & W15: Fail-closed on 503 preserving unsent draft; NEVER fabricate default CFS URI!
   const handleCreateSupportTicket = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!effectiveTenantId || ticketSubmitting) return
@@ -627,33 +693,20 @@ export function ClientPortal(props: {
     setFormError(null)
     setTicketSubmitting(true)
     try {
-      const created = await runWithResilientRpc(
-        "OperationsService.CreateWorkItem",
-        (c, signal) =>
-          c.operations.createWorkItem(
-            {
-              idempotencyKey: newUuidV7(),
-              tenantId: effectiveTenantId,
-              kind: WorkItemKind.TROUBLE_TICKET,
-              title: trimmedTitle,
-              descriptionMd: capturedDescription,
-              severity: SeverityLevel.MINOR,
-              priority: 3,
-              visibility: VisibilityTier.PUBLIC_REQUESTER,
-              impactedCfsUris: impactedUris,
-            },
-            { signal },
-          ),
+      const item = await submitWorkItem(
+        {
+          tenantId: effectiveTenantId,
+          kind: WorkItemKind.TROUBLE_TICKET,
+          title: trimmedTitle,
+          descriptionMd: capturedDescription,
+          severity: SeverityLevel.MINOR,
+          priority: 3,
+          visibility: VisibilityTier.PUBLIC_REQUESTER,
+          impactedCfsUris: impactedUris,
+        },
+        capturedScope,
       )
-      if (!created.workItem) {
-        throw new Error(
-          "Server did not confirm ticket creation. Your draft has been preserved; please retry.",
-        )
-      }
-      await projectWorkItemMutationResponse(created.workItem, {
-        ephemeralRamOnly: false,
-      })
-      setSelectedWorkItemForFiles(created.workItem.id)
+      if (!item) return
       setShowSupportTicketComposer(false)
       patchCurrentDraft(
         {
@@ -663,18 +716,18 @@ export function ClientPortal(props: {
         capturedScope,
       )
       setIntentFeedback(
-        `Opened Support Ticket ${created.workItem.displayKey}. You can attach diagnostic files below.`,
+        `Opened Support Ticket ${item.displayKey}. You can attach diagnostic files below.`,
       )
-      setStatusMsg(`Opened support ticket ${created.workItem.displayKey}`)
+      setStatusMsg(`Opened support ticket ${item.displayKey}`)
     } catch (err) {
-      // W02: Preserve supportTitle and supportDescription in composer so user can retry!
+      if (activeScope.current !== capturedScope) return
       setFormError(
         err instanceof Error
           ? `Support ticket could not be submitted (${err.message}). Your draft has been preserved; retry when connectivity returns.`
           : "Support ticket could not be submitted. Your draft has been preserved; retry when connectivity returns.",
       )
     } finally {
-      setTicketSubmitting(false)
+      if (activeScope.current === capturedScope) setTicketSubmitting(false)
     }
   }
 
@@ -688,17 +741,16 @@ export function ClientPortal(props: {
           )
           return
         }
-        const approverPreset =
-          PERSONA_PRESETS.find(
-            (p) =>
-              p.role === "client_approver" &&
-              p.boundTenantId === effectiveTenantId,
-          ) ?? {
-            actorId: newUuidV7(),
-            displayName: `Client Production Approver (${activeTenant?.displayName ?? effectiveTenantId})`,
-            role: "client_approver" as const,
-            boundTenantId: effectiveTenantId,
-          }
+        const approverPreset = PERSONA_PRESETS.find(
+          (p) =>
+            p.role === "client_approver" &&
+            p.boundTenantId === effectiveTenantId,
+        ) ?? {
+          actorId: newUuidV7(),
+          displayName: `Client Production Approver (${activeTenant?.displayName ?? effectiveTenantId})`,
+          role: "client_approver" as const,
+          boundTenantId: effectiveTenantId,
+        }
         await switchPersona(approverPreset)
       }
 
@@ -1127,7 +1179,9 @@ export function ClientPortal(props: {
                       Usage &amp; SLA Statement (
                       {latestUsageStatement.billingPeriod})
                     </h3>
-                    <StatusBadge tone="healthy">OpenBao HMAC Signed</StatusBadge>
+                    <StatusBadge tone="healthy">
+                      OpenBao HMAC Signed
+                    </StatusBadge>
                   </div>
                   <div {...stylex.props(styles.cfsRow)}>
                     <div>
@@ -1165,9 +1219,7 @@ export function ClientPortal(props: {
                 </h2>
                 <Button
                   compact
-                  onClick={() =>
-                    setShowSupportTicketComposer((prev) => !prev)
-                  }
+                  onClick={() => setShowSupportTicketComposer((prev) => !prev)}
                 >
                   {showSupportTicketComposer
                     ? "Order From Catalog"
@@ -1177,6 +1229,8 @@ export function ClientPortal(props: {
 
               <search>
                 <form
+                  method="post"
+                  aria-label="Find a solution"
                   onSubmit={(e) => void handleRouteIntent(e)}
                   {...stylex.props(styles.intentStack)}
                 >
@@ -1193,6 +1247,8 @@ export function ClientPortal(props: {
                     <div {...stylex.props(styles.intentInputWrap)}>
                       <input
                         id={intentInputId}
+                        name="intent"
+                        required
                         type="search"
                         value={currentDraft.intentInput}
                         placeholder="Provision a staging Kubernetes namespace for payments-sandbox"
@@ -1263,6 +1319,8 @@ export function ClientPortal(props: {
 
               {showSupportTicketComposer ? (
                 <form
+                  method="post"
+                  aria-label="Open a support ticket"
                   onSubmit={(e) => void handleCreateSupportTicket(e)}
                   {...stylex.props(styles.intentStack)}
                 >
@@ -1270,9 +1328,10 @@ export function ClientPortal(props: {
                     htmlFor={ticketTitleId}
                     {...stylex.props(styles.label)}
                   >
-                    <span>Support Ticket Summary</span>
+                    <span>Support Ticket Summary (required)</span>
                     <input
                       id={ticketTitleId}
+                      name="title"
                       type="text"
                       required
                       value={currentDraft.supportTitle}
@@ -1287,6 +1346,7 @@ export function ClientPortal(props: {
                     <span>Impact &amp; Reproduction Details</span>
                     <input
                       id={ticketDescId}
+                      name="description"
                       type="text"
                       value={currentDraft.supportDescription}
                       onChange={(e) =>
@@ -1305,6 +1365,7 @@ export function ClientPortal(props: {
                     <span>Affected Subscribed Service (Optional)</span>
                     <select
                       id={ticketServiceSelectId}
+                      name="service"
                       value={validSelectedServiceUri}
                       onChange={(e) =>
                         patchCurrentDraft({
@@ -1379,8 +1440,11 @@ export function ClientPortal(props: {
                       id={blueprintSelectId}
                       value={activeBlueprint?.id ?? selectedBlueprintId}
                       onChange={(e) => {
-                        setSelectedBlueprintId(e.target.value)
-                        setPrefilledBlueprintValues(undefined)
+                        setSelection({
+                          scope: draftScopeKey,
+                          id: e.target.value,
+                        })
+                        setSuggestion(undefined)
                         setFormError(null)
                       }}
                       {...stylex.props(styles.select)}
@@ -1395,10 +1459,15 @@ export function ClientPortal(props: {
 
                   {activeBlueprint ? (
                     <DynamicBlueprintForm
+                      key={orderRevision}
                       blueprintKey={activeBlueprint.key}
                       jsonSchema={resolvedSchema}
                       uiFormLayoutJson={resolvedLayout}
-                      prefilledValues={prefilledBlueprintValues}
+                      prefilledValues={
+                        suggestion?.revision === orderRevision
+                          ? suggestion.fields
+                          : undefined
+                      }
                       submitLabel="Submit Service Order"
                       onSubmitValidated={handleSubmitDynamicCatalogOrder}
                     />

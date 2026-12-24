@@ -1170,6 +1170,11 @@ export const createDemoFallbackClients = (
     })
 
     service(TopologyService, {
+      listPortalServices: (req) => ({
+        services: req.tenantId===DEMO_IDS.tenantFjordBank
+          ? [{sidUri:"sid:cfs:fjordbank:instant-payments",displayName:"Vipps & SEPA Instant Checkout"}]
+          : [],
+      }),
       getBlastRadius: () => ({
         authorizedImpactedServices: [
           {

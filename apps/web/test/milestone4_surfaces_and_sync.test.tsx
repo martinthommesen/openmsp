@@ -1475,10 +1475,10 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         }),
       },
       topology: {
-        listNodes: async () => {
+        listPortalServices: async () => {
           cfsQueriedByRequester = true
           return {
-            nodes: [
+            services: [
               {
                 tenantId: DEMO_IDS.tenantOsloLogistics,
                 sidUri: "sid:cfs:oslologistics:fleet-routing",
@@ -1626,6 +1626,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     const lastCreateReq =
       capturedCreateWorkItems[capturedCreateWorkItems.length - 1]!
     expect(lastCreateReq["impactedCfsUris"]).toEqual([])
+    expect(capturedCreateWorkItems).toHaveLength(2)
+    expect(capturedCreateWorkItems[0]?.idempotencyKey).toBeTruthy()
+    expect(lastCreateReq).toEqual(capturedCreateWorkItems[0])
 
     // W15 direct reconciliation check
     await reconcileRequesterWorkItems(DEMO_IDS.tenantOsloLogistics)
