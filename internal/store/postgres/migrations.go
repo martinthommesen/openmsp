@@ -242,6 +242,11 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 		}
 		return nil
 	}
+	// Persist intent before creation. A crash at any later point leaves a
+	// recoverable marker even if the new slot already exists on restart.
+	if _, err := conn.Exec(ctx, `SET app.current_scope_mode='system_projector'; UPDATE public.store_metadata SET wal_recovery_required=true WHERE singleton_key`); err != nil {
+		return err
+	}
 	createSlot := `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`
 	if failover {
 		createSlot = `SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)`
@@ -252,5 +257,7 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 			return fmt.Errorf("create logical replication slot %s: %w", slotName, err)
 		}
 	}
-	return nil
+	// On a fresh database the slot covers all future writes.
+	_, err = conn.Exec(ctx, `UPDATE public.store_metadata SET wal_recovery_required=false WHERE singleton_key AND NOT EXISTS (SELECT FROM public.wal_relay_pending)`)
+	return err
 }

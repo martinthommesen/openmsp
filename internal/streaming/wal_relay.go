@@ -28,8 +28,6 @@ const (
 	WALRelayLeaderKey               = "wal_relay"
 	MaxJetStreamWALPayloadBytes     = 768 * 1024         // Guard below NATS 1 MiB ErrMaxPayload ceiling
 	DefaultWALPartitionRetainWindow = 8 * 24 * time.Hour // Strictly >= JetStream 7-day MaxAge (`B12`)
-	DefaultOutboxCatchUpOverlap     = 5 * time.Minute    // Safety overlap for leader handoff reconciliation (`D09`)
-	DefaultSlotRecreatedOverlap     = 15 * time.Minute   // Extended overlap (< 1h JetStream dedup window) when slot recreated
 	DefaultOutboxCatchUpBatchSize   = 500
 )
 
@@ -52,7 +50,7 @@ type WALRelay struct {
 	cfg            WALRelayConfig
 	relayedEvents  atomic.Uint64
 	ackedLSN       atomic.Uint64
-	listOutboxFn   func(ctx context.Context, since time.Time, limit int) ([]postgres.WALRelayOutboxRow, error)
+	listOutboxFn   func(ctx context.Context, after, through int64, limit int) ([]postgres.WALRelayOutboxRow, error)
 	publishEventFn func(ctx context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error)
 }
 
@@ -190,52 +188,29 @@ func isUnsupportedFailoverOptionErr(err error) bool {
 		(strings.Contains(msg, "failover") && strings.Contains(msg, "not supported"))
 }
 
-// ReconcileOutboxCatchUp idempotently scans committed `public.wal_relay_events` rows at
-// or after `since` and publishes them to NATS JetStream using `Nats-Msg-Id: event_id`
-// deduplication so standby promotion or slot recreation never strands committed events (`D09`).
-func (r *WALRelay) ReconcileOutboxCatchUp(ctx context.Context, since time.Time) (int, error) {
-	listFn := r.listOutboxFn
-	if listFn == nil && r.cfg.AppStore != nil {
-		listFn = r.cfg.AppStore.ListWALRelayEventsSince
+// ReconcileOutboxCatchUp runs only for a slot gap. Retained slots resume at
+// their confirmed flush position without any competing timestamp scan.
+func (r *WALRelay) ReconcileOutboxCatchUp(ctx context.Context, through int64) (int, error) {
+	list := r.listOutboxFn
+	if list == nil {
+		list = r.cfg.AppStore.ListPendingDeliveries
 	}
-	pubFn := r.publishEventFn
-	if pubFn == nil && r.cfg.Bus != nil {
-		pubFn = r.cfg.Bus.PublishWALEvent
-	}
-	if listFn == nil || pubFn == nil {
-		return 0, nil
-	}
-
-	const batchLimit = DefaultOutboxCatchUpBatchSize
-	cursorSince := since
-	seenAtCursor := make(map[string]struct{})
+	var after int64
 	published := 0
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return published, err
-		}
-		rows, err := listFn(ctx, cursorSince, batchLimit)
+	for after < through {
+		rows, err := list(ctx, after, through, DefaultOutboxCatchUpBatchSize)
 		if err != nil {
-			return published, fmt.Errorf("wal_relay outbox catch-up list since %s: %w", cursorSince.UTC().Format(time.RFC3339Nano), err)
+			return published, fmt.Errorf("read relay deliveries: %w", err)
 		}
 		if len(rows) == 0 {
 			break
 		}
-
-		pageNewRows := 0
+		events := make([]RelayedWALEvent, 0, len(rows))
 		for _, row := range rows {
-			if row.EventID == "" || row.NATSSubject == "" {
-				continue
+			if row.Position <= after || row.Position > through || row.EventID == "" || row.NATSSubject == "" {
+				return published, fmt.Errorf("invalid relay delivery at position %d", row.Position)
 			}
-			rowTS := row.CreatedAt.UTC()
-			if !cursorSince.IsZero() && rowTS.Equal(cursorSince.UTC()) {
-				if _, dup := seenAtCursor[row.EventID]; dup {
-					continue
-				}
-			}
-			pageNewRows++
-
+			after = row.Position
 			ev := RelayedWALEvent{
 				EventID:            row.EventID,
 				TenantID:           row.TenantID,
@@ -249,43 +224,83 @@ func (r *WALRelay) ReconcileOutboxCatchUp(ctx context.Context, since time.Time) 
 				TokenizedPayload:   json.RawMessage(row.TokenizedPayload),
 				CEType:             row.CEType,
 				TraceID:            row.TraceID,
-				CreatedAt:          rowTS.Format(time.RFC3339Nano),
+				CreatedAt:          row.CreatedAt.UTC().Format(time.RFC3339Nano),
 			}
-			if len(ev.TokenizedPayload) == 0 {
-				ev.TokenizedPayload = json.RawMessage("{}")
-			}
-			ev = boundWALPayloadSize(ev)
-
-			ack, pubErr := pubFn(ctx, ev)
-			if pubErr != nil {
-				return published, fmt.Errorf("wal_relay outbox catch-up publish %s: %w", ev.EventID, pubErr)
-			}
-			if ack == nil || !ack.Duplicate {
-				published++
-				r.relayedEvents.Add(1)
-			}
-
-			if cursorSince.IsZero() || rowTS.After(cursorSince.UTC()) {
-				cursorSince = rowTS
-				clear(seenAtCursor)
-			}
-			seenAtCursor[row.EventID] = struct{}{}
+			events = append(events, boundWALPayloadSize(ev))
 		}
-
-		if len(rows) < batchLimit {
-			break
-		}
-		if pageNewRows == 0 {
-			// Guard against pathological batches where >batchLimit rows share an identical timestamp.
-			cursorSince = cursorSince.Add(time.Microsecond)
-			clear(seenAtCursor)
+		n, err := r.publishBatch(ctx, events)
+		published += n
+		if err != nil {
+			return published, err
 		}
 	}
 	return published, nil
 }
 
+// A slot can overlap completed recovery or an unconfirmed ACK. Filter this
+// commit once, retaining the exact order of its remaining changes.
+func (r *WALRelay) publishSlotCommit(ctx context.Context, events []RelayedWALEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	ids := make([]string, len(events))
+	for i, event := range events {
+		ids[i] = event.EventID
+	}
+	pending, err := r.cfg.AppStore.PendingWALIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("read pending relay IDs: %w", err)
+	}
+	remaining := events[:0]
+	for _, event := range events {
+		if pending[event.EventID] {
+			remaining = append(remaining, event)
+		}
+	}
+	_, err = r.publishBatch(ctx, remaining)
+	return err
+}
+
+// Each delivery is retained until JetStream returns a durable receipt.
+// Record successful prefixes even when the next publish fails.
+func (r *WALRelay) publishBatch(ctx context.Context, events []RelayedWALEvent) (int, error) {
+	ids := make([]string, 0, len(events))
+	publish := r.publishEventFn
+	if publish == nil {
+		publish = r.cfg.Bus.PublishWALEvent
+	}
+	published := 0
+	var publishErr error
+	for _, ev := range events {
+		if err := ctx.Err(); err != nil {
+			publishErr = err
+			break
+		}
+		ack, err := publish(ctx, ev)
+		if err != nil {
+			publishErr = fmt.Errorf("publish relay event %s: %w", ev.EventID, err)
+			break
+		}
+		if ack == nil {
+			publishErr = fmt.Errorf("missing JetStream receipt for %s", ev.EventID)
+			break
+		}
+		ids = append(ids, ev.EventID)
+		if !ack.Duplicate {
+			published++
+			r.relayedEvents.Add(1)
+		}
+	}
+	if len(ids) > 0 && r.cfg.AppStore != nil {
+		if err := r.cfg.AppStore.AcknowledgeWAL(ctx, ids); err != nil {
+			return published, errors.Join(publishErr, fmt.Errorf("acknowledge relay events: %w", err))
+		}
+	}
+	return published, publishErr
+}
+
 func (r *WALRelay) runLeaderSession(ctx context.Context) error {
-	// 1. Ensure current & future monthly partitions exist WITHOUT pruning un-drained backlog (`M-01`)
+	// Create partitions before decoding. Prune only after the relay catches up.
 	r.runPartitionMaintenance(ctx, false)
 
 	replDSN, err := ensureReplicationQueryParam(r.cfg.ReplicationDSN)
@@ -307,10 +322,17 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		return fmt.Errorf("wal_relay IdentifySystem: %w", err)
 	}
 
-	// Detect PG17+ so durable logical replication slots are created with `FAILOVER true` (`D09`).
+	// PostgreSQL 17 added synchronized logical failover slots.
 	pgVersionNum := detectPGServerVersionNum(ctx, conn)
 	wantFailover := pgVersionNum >= 170000
 
+	if r.cfg.AppStore == nil {
+		return errors.New("wal_relay: missing outbox store")
+	}
+	needsRecovery, err := r.cfg.AppStore.PrepareRelaySlot(ctx, r.cfg.SlotName)
+	if err != nil {
+		return fmt.Errorf("prepare relay recovery: %w", err)
+	}
 	_, slotErr := pglogrepl.CreateReplicationSlot(ctx, conn, r.cfg.SlotName, "pgoutput", pglogrepl.CreateReplicationSlotOptions{
 		Temporary: false,
 		Mode:      pglogrepl.LogicalReplication,
@@ -341,37 +363,19 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		}
 	}
 
-	// Reconcile any committed `wal_relay_events` outbox rows missed across standby promotion or
-	// slot recreation BEFORE streaming from the slot's consistent point (`D09`).
-	if r.cfg.AppStore != nil || r.listOutboxFn != nil {
-		lookbackSince := time.Now().UTC().Add(-r.cfg.PartitionRetainWindow)
-		if lastTime, hasLast := r.cfg.Bus.LastWALMessageTime(ctx); hasLast && !lastTime.IsZero() {
-			overlap := DefaultOutboxCatchUpOverlap
-			if slotRecreated {
-				overlap = DefaultSlotRecreatedOverlap
-			}
-			lookbackSince = lastTime.Add(-overlap)
+	if slotRecreated || needsRecovery {
+		boundary, err := r.cfg.AppStore.RelayRecoveryBoundary(ctx)
+		if err != nil {
+			return err
 		}
-		reconciled, recErr := r.ReconcileOutboxCatchUp(ctx, lookbackSince)
-		if recErr != nil {
-			if slotRecreated || ctx.Err() != nil {
-				return fmt.Errorf("wal_relay outbox catch-up after slot creation failed: %w", recErr)
-			}
-			r.cfg.Logger.Warn("wal_relay_outbox_catchup_warning",
-				"instance_id", r.cfg.InstanceID,
-				"slot", r.cfg.SlotName,
-				"lookback_since", lookbackSince.Format(time.RFC3339Nano),
-				"error", recErr,
-			)
-		} else if reconciled > 0 || slotRecreated {
-			r.cfg.Logger.Info("wal_relay_outbox_catchup_complete",
-				"instance_id", r.cfg.InstanceID,
-				"slot", r.cfg.SlotName,
-				"slot_recreated", slotRecreated,
-				"lookback_since", lookbackSince.Format(time.RFC3339Nano),
-				"reconciled_events", reconciled,
-			)
+		n, err := r.ReconcileOutboxCatchUp(ctx, boundary)
+		if err != nil {
+			return fmt.Errorf("recover missing relay slot: %w", err)
 		}
+		if err := r.cfg.AppStore.FinishRelayRecovery(ctx); err != nil {
+			return err
+		}
+		r.cfg.Logger.Info("wal_relay_recovered", "slot", r.cfg.SlotName, "through", boundary, "published", n)
 	}
 
 	// Passing `startLSN = 0` (`0/0`) instructs PostgreSQL to resume strictly from the slot's
@@ -513,13 +517,9 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 				commitLSNStr := msg.CommitLSN.String()
 				for i := range pendingTx {
 					pendingTx[i].CommitLSN = commitLSNStr
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					if _, pubErr := r.cfg.Bus.PublishWALEvent(ctx, pendingTx[i]); pubErr != nil {
-						return fmt.Errorf("wal_relay JetStream publish %s failed (LSN NOT acked): %w", pendingTx[i].EventID, pubErr)
-					}
-					r.relayedEvents.Add(1)
+				}
+				if err := r.publishSlotCommit(ctx, pendingTx); err != nil {
+					return err
 				}
 
 				// Every event in the committed transaction received a durable NATS JetStream PubAck!

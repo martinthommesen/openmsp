@@ -575,7 +575,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	st, _, tid, actorID, sess := openHardeningTestStore(t)
 	ctx := context.Background()
 
-	// 1. D09: Verify PG17 logical replication slot has failover = true and ListWALRelayEventsSince reads outbox rows.
+	// 1. D09: Verify PG17 logical replication slot has failover = true and ListPendingDeliveries reads outbox rows.
 	adminConn, err := pgx.Connect(ctx, os.Getenv("OPENMSP_TEST_PG_ADMIN_DSN"))
 	if err != nil {
 		t.Fatalf("admin connect: %v", err)
@@ -722,9 +722,9 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		t.Fatalf("FinalizePendingDeleteAttachment: %v", err)
 	}
 
-	// 5. D09: ListWALRelayEventsSince returns emitted outbox events in order.
-	outbox, err := st.ListWALRelayEventsSince(ctx, time.Now().UTC().Add(-10*time.Minute), 50)
+	// 5. D09: ListPendingDeliveries returns emitted outbox events in order.
+	outbox, err := st.ListPendingDeliveries(ctx, 0, 1<<63-1, 50)
 	if err != nil || len(outbox) == 0 {
-		t.Fatalf("ListWALRelayEventsSince failed: len=%d err=%v", len(outbox), err)
+		t.Fatalf("ListPendingDeliveries failed: len=%d err=%v", len(outbox), err)
 	}
 }

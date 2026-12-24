@@ -21,3 +21,13 @@ For external OpenBao, disable `openbao.deployInCluster`, configure `openbao.exte
 ## Local checks
 
 With Helm, Docker, Python 3, PyYAML and OpenSSL installed, run `python3 scripts/check-chart.py` and `python3 scripts/check-stateful-images.py` at the repository root. The image test uses one disposable Raft node with test-only shares and an isolated JetStream node. It checks listener startup, manual unsealing, Transit across restart and readiness without a leader. Multi-node failover and disruption budgets must be checked on the target Kubernetes version.
+
+## WAL relay cutover
+
+A database with existing relay events requires a coordinated cutover for migration 008. A fresh database needs no intervention.
+
+1. Back up PostgreSQL and JetStream. Pause ingress, workers, scheduled work and all other writers. Keep the current relay running. Record the primary WAL position after the last application write and confirm the configured slot's `confirmed_flush_lsn` has reached it. Check that all expected event IDs have reached their destinations, including workflow dispatch and webhook consumers. If the slot has been lost, reconcile outstanding events from retained backups and domain records first. Do not infer commit order from timestamps or UUIDs.
+2. Stop the relay. With no application writers running, pass `options=-c app.relay_drained=on` in the **migration connection only** (URL query `options=-c%20app.relay_drained%3Don`). Run bootstrap once. The setting attests to the completed drain. Migration 008 retains historical events for pointer resolution, starts an empty delivery queue and rotates the store epoch so readers take fresh snapshots. Remove the connection option after migration.
+3. Restart the relay and then the remaining services. Confirm a new write appears in JetStream, the pending queue drains, and projectors have adopted the new epoch. Use the same `postgresql.walReplicationSlot` value for bootstrap and every control-plane instance. Never replace a slot manually behind the relay. If a slot is missing, let bootstrap or the relay create it and resume the durable recovery.
+
+Each pending event holds a reference to its payload until JetStream acknowledges delivery. Monitor queue depth and disk usage during an outage. Keep prepared transactions disabled for application writers. A crash between publish and acknowledgement can result in redelivery, so every consumer must be idempotent by event ID.

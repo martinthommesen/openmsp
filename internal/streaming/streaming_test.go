@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -523,10 +524,11 @@ func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
 		},
 	}
 
-	relay.listOutboxFn = func(_ context.Context, since time.Time, _ int) ([]postgres.WALRelayOutboxRow, error) {
+	relay.listOutboxFn = func(_ context.Context, after, through int64, _ int) ([]postgres.WALRelayOutboxRow, error) {
 		var res []postgres.WALRelayOutboxRow
-		for _, r := range outboxRows {
-			if !r.CreatedAt.Before(since) {
+		for idx, r := range outboxRows {
+			r.Position = int64(idx + 1)
+			if r.Position > after && r.Position <= through {
 				res = append(res, r)
 			}
 		}
@@ -542,7 +544,7 @@ func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
 		return &jetstream.PubAck{Sequence: uint64(len(publishedByID))}, nil
 	}
 
-	n, err := relay.ReconcileOutboxCatchUp(context.Background(), t0.Add(-time.Minute))
+	n, err := relay.ReconcileOutboxCatchUp(context.Background(), 3)
 	if err != nil {
 		t.Fatalf("ReconcileOutboxCatchUp pass #1 failed: %v", err)
 	}
@@ -560,7 +562,7 @@ func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
 	}
 
 	// Second pass must be 100% idempotent via Nats-Msg-Id deduplication.
-	n2, err := relay.ReconcileOutboxCatchUp(context.Background(), t0.Add(-time.Minute))
+	n2, err := relay.ReconcileOutboxCatchUp(context.Background(), 3)
 	if err != nil {
 		t.Fatalf("ReconcileOutboxCatchUp pass #2 failed: %v", err)
 	}
@@ -787,5 +789,51 @@ func TestNeo4jProjectorAppliedJetStreamSeqAndEpochIsolation(t *testing.T) {
 	}
 	if got := standby.AppliedJetStreamSeq(epochB); got != 0 {
 		t.Fatalf("expected standby projector to return 0 for mismatched epoch, got %d", got)
+	}
+}
+
+func TestRelayRestartsAtTiedTimestampPageBoundaries(t *testing.T) {
+	for _, tc := range []struct{ total, failAt int }{{501, 501}, {1250, 501}, {1250, 1001}} {
+		t.Run(fmt.Sprintf("%d-at-%d", tc.total, tc.failAt), func(t *testing.T) {
+			const subject = "openmsp.tenant.work_items"
+			now := time.Now()
+			rows := make([]postgres.WALRelayOutboxRow, tc.total)
+			for i := range rows {
+				rows[i] = postgres.WALRelayOutboxRow{
+					Position: int64(i + 1), EventID: id.NewV7(), NATSSubject: subject, CreatedAt: now,
+					TokenizedPayload: []byte("{}"),
+				}
+			}
+			sent := map[string]bool{}
+			failed := false
+			interruption := errors.New("lost publisher")
+			relay := &WALRelay{
+				listOutboxFn: func(_ context.Context, after, through int64, limit int) ([]postgres.WALRelayOutboxRow, error) {
+					return rows[after:min(through, after+int64(limit))], nil
+				},
+				publishEventFn: func(_ context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error) {
+					if sent[ev.EventID] {
+						return &jetstream.PubAck{Duplicate: true}, nil
+					}
+					if !failed && len(sent)+1 == tc.failAt {
+						failed = true
+						return nil, interruption
+					}
+					if ev.EventID != rows[len(sent)].EventID {
+						t.Fatalf("delivery %d out of order", len(sent)+1)
+					}
+					sent[ev.EventID] = true
+					return &jetstream.PubAck{Sequence: uint64(len(sent))}, nil
+				},
+			}
+			n, err := relay.ReconcileOutboxCatchUp(t.Context(), int64(tc.total))
+			if n != tc.failAt-1 || !errors.Is(err, interruption) {
+				t.Fatalf("first pass: %d, %v", n, err)
+			}
+			remaining, err := relay.ReconcileOutboxCatchUp(t.Context(), int64(tc.total))
+			if err != nil || n+remaining != tc.total || len(sent) != tc.total {
+				t.Fatalf("recovery: %d + %d deliveries, %v", n, remaining, err)
+			}
+		})
 	}
 }

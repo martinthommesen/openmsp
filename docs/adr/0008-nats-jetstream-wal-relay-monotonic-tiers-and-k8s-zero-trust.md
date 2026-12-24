@@ -17,6 +17,7 @@ A fresh four-agent Round-2 audit of the v0.2 contracts uncovered seven critical 
 ## Decision
 
 1. **PostgreSQL Logical WAL (`pgoutput`) -> NATS JetStream Relay**: A Go WAL relay streams physical commit-LSN-ordered changes into **NATS JetStream** (Apache-2.0, `<30 MiB` RAM in `k3d-dev`, 3-node Raft in `production-ha`) using hierarchical wildcard subjects (`openmsp.<tenant_id>.<collection>`), deduplication headers, KV leader locks for single-writer `graph_snapshots` compaction, and native work-queue retries/DLQs for Temporal dispatch and TMF `/hub` delivery.
+   A retained slot resumes at its last confirmed LSN. For a missing slot, the relay records a recovery marker, creates the replacement and publishes pending deliveries through a fixed high-water mark. A deferred trigger takes a transaction lock during commit and assigns each pending event a distinct position. The relay removes these references only after JetStream acknowledgement, so a restart can resume the same recovery. Overlap with the replacement slot is filtered by pending event ID. An interrupted acknowledgement can cause redelivery. Consumers must deduplicate event IDs beyond JetStream's deduplication window.
 2. **Strictly Monotonic 4-Tier Autonomy Ladder + Client Prod Co-Sign + Customer Lockbox**:
    - `tier_0_observe` (read-only enrichment, zero mutating proposals)
    - `tier_1_supervised` (**100% Human-Supervised Proposals**, zero unattended `ALLOW_AUTO`)
@@ -31,4 +32,4 @@ A fresh four-agent Round-2 audit of the v0.2 contracts uncovered seven critical 
 
 ## Consequences
 
-- Commit ordering is strictly gapless and lock-free across all 200+ tenants, laptop offline caches are cryptographically inert without live auth, regulated customers get zero-auto Tier-1 and Customer Lockbox guarantees, and `helm install` + `tilt up` boots a complete, zero-trust Kubernetes stack out of the box.
+- Serializing the outbox commit phase trades write throughput for a recoverable global order. Online writes can continue throughout slot recovery. In addition, laptop offline caches are cryptographically inert without live auth, regulated customers get zero-auto Tier-1 and Customer Lockbox guarantees, and `helm install` + `tilt up` boots a complete, zero-trust Kubernetes stack out of the box.

@@ -263,38 +263,6 @@ func (b *NATSStreamBus) GraphAssertionWatermark(ctx context.Context) (uint64, ti
 	return raw.Sequence, raw.Time.UTC(), true
 }
 
-// LastWALMessageTime returns the timestamp of the latest message retained on `OPENMSP_WAL`,
-// preferring the earlier of JetStream's timestamp and the message's PostgreSQL `created_at`
-// when available so outbox catch-up handles PG-to-NATS clock skew safely (`D09`).
-func (b *NATSStreamBus) LastWALMessageTime(ctx context.Context) (time.Time, bool) {
-	if b == nil || b.JS == nil {
-		return time.Time{}, false
-	}
-	qCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	stream, err := b.JS.Stream(qCtx, bootstrap.JetStreamWALStreamName)
-	if err != nil {
-		return time.Time{}, false
-	}
-	info, err := stream.Info(qCtx)
-	if err != nil || info == nil || info.State.Msgs == 0 || info.State.LastTime.IsZero() {
-		return time.Time{}, false
-	}
-	lastTime := info.State.LastTime.UTC()
-	if raw, gErr := stream.GetLastMsgForSubject(qCtx, "openmsp.>"); gErr == nil && raw != nil {
-		if !raw.Time.IsZero() && raw.Time.UTC().Before(lastTime) {
-			lastTime = raw.Time.UTC()
-		}
-		var ev RelayedWALEvent
-		if json.Unmarshal(raw.Data, &ev) == nil && strings.TrimSpace(ev.CreatedAt) != "" {
-			if parsed, pErr := parseWALTimestamp(ev.CreatedAt); pErr == nil && parsed.Before(lastTime) {
-				lastTime = parsed
-			}
-		}
-	}
-	return lastTime, true
-}
-
 // ValidateStreamCursorRange verifies that `afterSeq + 1` has not been evicted past `FirstSeq`.
 func ValidateStreamCursorRange(afterSeq, firstSeq, totalMsgs uint64) error {
 	if afterSeq > 0 && totalMsgs > 0 && afterSeq+1 < firstSeq {
