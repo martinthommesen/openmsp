@@ -818,22 +818,29 @@ func TestMerkleWORMReconciliationStorageUnavailabilityConcurrentBoundaryAndPinne
 		t.Fatalf("B01: expected CodeAlreadyExists when reusing IdempotencyKey with different payload, got %v", err)
 	}
 
-	// 3. B20: Concurrent seal advancing past caller's earlier snapshotHashes MUST reconcile cleanly (NOT report false corruption!)
-	allBefore := st.AuditLedger.List(tid, 1, 0)
-	staleSnapshotHashes := make([]string, len(allBefore))
-	for i, e := range allBefore {
-		staleSnapshotHashes[i] = e.EntryHash
+	read := func() (*postgres.AuditVerificationSnapshot, error) {
+		return st.readAuditSnapshot(ctx, postgres.SessionContext{}, tid)
 	}
-	// Append + concurrently seal another entry AFTER staleSnapshotHashes was captured!
+	stale, err := read()
+	if err != nil {
+		t.Fatal(err)
+	}
 	st.mu.Lock()
 	st.appendAuditLocked(tid, CallerPrincipal{SubjectID: id.DemoActorAstridID, Role: "msp_lead"}, "test.b20.concurrent", "openmsp://test/2", map[string]any{"k": "v2"})
 	st.mu.Unlock()
 	if _, _, sErr := st.SealTenantMerkleAnchorContext(ctx, tid, 256); sErr != nil {
 		t.Fatalf("concurrent SealTenantMerkleAnchorContext: %v", sErr)
 	}
-	verified, count, badID, vErr := st.VerifyTenantWORMAnchorsWithSnapshotContext(ctx, postgres.SessionContext{}, tid, staleSnapshotHashes)
-	if vErr != nil || !verified || badID != 0 || count < 2 {
-		t.Fatalf("B20: expected concurrent seal boundary to reconcile cleanly, got verified=%v count=%d badID=%d err=%v", verified, count, badID, vErr)
+	reads := 0
+	result, vErr := st.verifyTenantAudit(ctx, tid, func() (*postgres.AuditVerificationSnapshot, error) {
+		reads++
+		if reads == 1 {
+			return stale, nil
+		}
+		return read()
+	})
+	if vErr != nil || !result.WormAnchorsVerified || result.CorruptedAnchorId != 0 || result.VerifiedAnchorCount < 2 || result.VerifiedEntryCount != stale.Count+1 {
+		t.Fatalf("concurrent seal verification: %v, %v", result, vErr)
 	}
 
 	// 4. B20: Transient WORM S3 list/get timeout MUST return wrapped ErrWORMStorageUnavailable (NOT verified=false, err=nil!)
@@ -842,8 +849,8 @@ func TestMerkleWORMReconciliationStorageUnavailabilityConcurrentBoundaryAndPinne
 		ObjectStore: origStore,
 		getErr:      context.DeadlineExceeded,
 	}
-	verifiedGet, _, _, getErr := st.VerifyTenantWORMAnchorsContext(ctx, postgres.SessionContext{}, tid)
-	if verifiedGet || !errors.Is(getErr, ErrWORMStorageUnavailable) {
+	verifiedGet, getErr := st.verifyTenantAudit(ctx, tid, read)
+	if verifiedGet != nil || !errors.Is(getErr, ErrWORMStorageUnavailable) {
 		t.Fatalf("B20: expected GetWORMObject timeout to return wrapped ErrWORMStorageUnavailable, got verified=%v err=%v", verifiedGet, getErr)
 	}
 	if _, pErr := auditClient.GetMerkleProof(ctx, connect.NewRequest(&v1.GetMerkleProofRequest{
@@ -857,8 +864,8 @@ func TestMerkleWORMReconciliationStorageUnavailabilityConcurrentBoundaryAndPinne
 		ObjectStore: origStore,
 		listErr:     errors.New("s3 503 service unavailable"),
 	}
-	verifiedList, _, _, listErr := st.VerifyTenantWORMAnchorsContext(ctx, postgres.SessionContext{}, tid)
-	if verifiedList || !errors.Is(listErr, ErrWORMStorageUnavailable) {
+	verifiedList, listErr := st.verifyTenantAudit(ctx, tid, read)
+	if verifiedList != nil || !errors.Is(listErr, ErrWORMStorageUnavailable) {
 		t.Fatalf("B20: expected ListWORMObjects 503 to return wrapped ErrWORMStorageUnavailable, got verified=%v err=%v", verifiedList, listErr)
 	}
 	st.ObjectStore = origStore

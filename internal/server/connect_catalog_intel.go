@@ -5197,57 +5197,22 @@ func (s *ControlPlaneServer) VerifyAuditChain(ctx context.Context, req *connect.
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("audit verification denied"))
 	}
 
-	mapWORMVerifyError := func(wErr error) error {
-		if errors.Is(wErr, ErrWORMStorageUnavailable) || errors.Is(wErr, context.DeadlineExceeded) || errors.Is(wErr, context.Canceled) {
-			return connect.NewError(connect.CodeUnavailable, wErr)
-		}
-		return connect.NewError(connect.CodeInternal, wErr)
-	}
-
+	var sess postgres.SessionContext
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
 		scope := postgres.MapRoleToScopeMode(caller.Role)
 		if canMeta && scope == "client_approver" {
 			scope = "compliance_auditor"
 		}
-		sess := postgres.SessionContext{
-			ScopeMode:           scope,
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenant.Id},
-		}
-		snap, vErr := s.State.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenant.Id)
-		if vErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, vErr)
-		}
-		wormOK, wormCount, badAnchorID, wErr := s.State.VerifyTenantWORMAnchorsWithConsistentSnapshotContext(ctx, sess, tenant.Id, snap.EntryHashes, snap.SealedAnchors)
-		if wErr != nil {
-			return nil, mapWORMVerifyError(wErr)
-		}
-		return connect.NewResponse(&v1.VerifyAuditChainResponse{
-			ChainIntact:          snap.ChainIntact,
-			OpenbaoHmacsVerified: snap.HMACsVerified,
-			VerifiedEntryCount:   snap.Count,
-			FirstCorruptedSeq:    snap.FirstCorruptedSeq,
-			WormAnchorsVerified:  wormOK,
-			VerifiedAnchorCount:  wormCount,
-			CorruptedAnchorId:    badAnchorID,
-		}), nil
+		sess = postgres.SessionContext{ScopeMode: scope, ProviderID: provID, ActorPseudonymID: caller.SubjectID, AuthorizedTenantIDs: []string{tenant.Id}}
 	}
-	intact, hmacOK, count, firstBad := s.State.AuditLedger.VerifyChain(tenant.Id)
-	wormOK, wormCount, badAnchorID, wErr := s.State.VerifyTenantWORMAnchorsContext(ctx, postgres.SessionContext{}, tenant.Id)
-	if wErr != nil {
-		return nil, mapWORMVerifyError(wErr)
+	result, err := s.State.verifyTenantAudit(ctx, tenant.Id, func() (*postgres.AuditVerificationSnapshot, error) {
+		return s.State.readAuditSnapshot(ctx, sess, tenant.Id)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return connect.NewResponse(&v1.VerifyAuditChainResponse{
-		ChainIntact:          intact,
-		OpenbaoHmacsVerified: hmacOK,
-		VerifiedEntryCount:   count,
-		FirstCorruptedSeq:    firstBad,
-		WormAnchorsVerified:  wormOK,
-		VerifiedAnchorCount:  wormCount,
-		CorruptedAnchorId:    badAnchorID,
-	}), nil
+	return connect.NewResponse(result), nil
 }
 
 func (s *ControlPlaneServer) ListMerkleAnchors(ctx context.Context, req *connect.Request[v1.ListMerkleAnchorsRequest]) (*connect.Response[v1.ListMerkleAnchorsResponse], error) {

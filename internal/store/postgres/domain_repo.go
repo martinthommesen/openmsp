@@ -2599,39 +2599,16 @@ type AuditVerificationSnapshot struct {
 	FirstCorruptedSeq int64
 	EntryHashes       []string
 	SealedAnchors     []*v1.MerkleAnchorView
+	PendingSeals      []PendingMerkleSealIntent
 }
 
-// VerifyAuditChain verifies:
-//  1. `len(entries) == audit_ledger_heads.last_seq` (catching tail truncation & 0-row RLS filtering!),
-//  2. Sequential `tenant_seq == 1..N`, `prev_hash` linkage, and `stored_payload_sha256`,
-//  3. 13-field length-prefixed SHA-256 `entry_hash` (`audit.ComputeEntryHash`),
-//  4. OpenBao Transit HMAC (`openmsp-audit-root`) over `FormatChainHMACFrame(entry_hash)`!
-func (s *Store) VerifyAuditChain(ctx context.Context, sess SessionContext, tenantID string) (chainIntact bool, hmacsVerified bool, count int64, firstCorruptedSeq int64, err error) {
-	intact, hmacOK, cnt, firstBad, _, vErr := s.VerifyAuditChainWithSnapshot(ctx, sess, tenantID)
-	return intact, hmacOK, cnt, firstBad, vErr
-}
-
-// VerifyAuditChainWithSnapshot executes `VerifyAuditChain` inside a single REPEATABLE READ transaction
-// and returns the verified `entryHashes` slice (`1`-indexed at `seq-1`) so `VerifyTenantWORMAnchorsWithSnapshotContext`
-// verifies WORM anchors against the exact consistent point-in-time `audit_ledger` snapshot (`M4-P1-05`).
-func (s *Store) VerifyAuditChainWithSnapshot(ctx context.Context, sess SessionContext, tenantID string) (chainIntact bool, hmacsVerified bool, count int64, firstCorruptedSeq int64, entryHashes []string, err error) {
-	snap, err := s.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID)
-	if err != nil {
-		if snap != nil {
-			return snap.ChainIntact, snap.HMACsVerified, snap.Count, snap.FirstCorruptedSeq, snap.EntryHashes, err
-		}
-		return false, false, 0, 0, nil, err
-	}
-	return snap.ChainIntact, snap.HMACsVerified, snap.Count, snap.FirstCorruptedSeq, snap.EntryHashes, nil
-}
-
-// VerifyAuditChainAndAnchorsSnapshot reads `app.get_audit_head_seq`, `audit_ledger`, and
-// finalized `SEALED` `audit_merkle_anchors` inside ONE single `REPEATABLE READ` `ReadOnly`
-// transaction so concurrent writes or seals never observe an inconsistent boundary (`B20`).
+// VerifyAuditChainAndAnchorsSnapshot reads the ledger head, entries and
+// pending and sealed ranges at one repeatable-read boundary.
 func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess SessionContext, tenantID string) (*AuditVerificationSnapshot, error) {
 	var headSeq int64
 	var entries []audit.Entry
 	var anchors []*v1.MerkleAnchorView
+	var pending []PendingMerkleSealIntent
 	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if hErr := tx.QueryRow(ctx, `SELECT app.get_audit_head_seq($1::UUID)`, tenantID).Scan(&headSeq); hErr != nil {
 			return hErr
@@ -2669,10 +2646,9 @@ func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess Ses
 
 		aRows, aErr := tx.Query(ctx, `
 			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig,
-			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at, upper(seal_status)
 			  FROM public.audit_merkle_anchors
 			 WHERE tenant_id = $1::UUID
-			   AND upper(seal_status) = 'SEALED'
 			 ORDER BY from_seq ASC, id ASC
 		`, tenantID)
 		if aErr != nil {
@@ -2682,11 +2658,16 @@ func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess Ses
 		for aRows.Next() {
 			var m v1.MerkleAnchorView
 			var anchoredAt time.Time
+			var status string
 			if sErr := aRows.Scan(
 				&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256,
-				&m.OpenbaoTransitSig, &m.WormObjectUri, &m.WormBundleSha256, &anchoredAt,
+				&m.OpenbaoTransitSig, &m.WormObjectUri, &m.WormBundleSha256, &anchoredAt, &status,
 			); sErr != nil {
 				return sErr
+			}
+			if status == "PENDING_SEAL" {
+				pending = append(pending, PendingMerkleSealIntent{ID: m.Id, TenantID: m.TenantId, FromSeq: m.FromSeq, ToSeq: m.ToSeq, MerkleRootSHA: m.MerkleRootSha256})
+				continue
 			}
 			m.AnchoredAt = timestamppb.New(anchoredAt)
 			anchors = append(anchors, &m)
@@ -2699,7 +2680,7 @@ func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess Ses
 
 	snap := &AuditVerificationSnapshot{
 		HeadSeq:       headSeq,
-		SealedAnchors: anchors,
+		SealedAnchors: anchors, PendingSeals: pending,
 	}
 	expectedPrev := audit.GenesisPrevHash
 	entryHashes := make([]string, 0, len(entries))

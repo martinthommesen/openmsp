@@ -472,6 +472,10 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 	if !errors.Is(sealErr, simErr) || firstFrom != 1 || firstTo != 3 {
 		t.Fatalf("expected simulated S3 error after reserving [1..3], got from=%d to=%d err=%v", firstFrom, firstTo, sealErr)
 	}
+	pending, err := st.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tid)
+	if err != nil || len(pending.PendingSeals) != 1 || pending.PendingSeals[0].FromSeq != firstFrom || pending.PendingSeals[0].ToSeq != firstTo || len(pending.SealedAnchors) != 0 {
+		t.Fatalf("verification during upload: %v %v", pending, err)
+	}
 	// Append a 4th entry BEFORE retry -> retry MUST still seal exact [1..3] pending range (`B19`)!
 	if _, err := st.AppendAuditEntry(ctx, sess, AuditAppendInput{
 		TenantID: tid, ActorPseudonymID: actorID, ActorKind: "human",
@@ -497,7 +501,7 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		t.Fatalf("B19 finalize failed: anchor=%+v none=%v err=%v", sealedAnchor, nonePending, err)
 	}
 	snap, err := st.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tid)
-	if err != nil || !snap.ChainIntact || !snap.HMACsVerified || snap.Count != 4 || len(snap.SealedAnchors) != 1 {
+	if err != nil || !snap.ChainIntact || !snap.HMACsVerified || snap.Count != 4 || len(snap.PendingSeals) != 0 || len(snap.SealedAnchors) != 1 {
 		t.Fatalf("B20 snapshot failed: snap=%+v err=%v", snap, err)
 	}
 

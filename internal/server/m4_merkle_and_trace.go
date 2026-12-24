@@ -95,25 +95,24 @@ func expectedWORMMerkleKey(tenantID string, fromSeq, toSeq int64, rootHex string
 	return fmt.Sprintf("tenants/%s/merkle/%012d-%012d-%s.json", tenantID, fromSeq, toSeq, prefix)
 }
 
-func (s *State) verifySingleAuditEntry(ctx context.Context, e audit.Entry) bool {
+func (s *State) verifySingleAuditEntry(ctx context.Context, e audit.Entry) (bool, error) {
 	storedSum := sha256.Sum256([]byte(e.TenantKEKForensicEnvelope))
 	if !strings.EqualFold(e.StoredPayloadSHA256, hex.EncodeToString(storedSum[:])) {
-		return false
+		return false, nil
 	}
 	if !strings.EqualFold(audit.ComputeEntryHash(e), e.EntryHash) {
-		return false
+		return false, nil
 	}
 	if s.PGStore != nil {
 		if s.KMS == nil {
-			return false
+			return false, errors.New("audit KMS provider unavailable")
 		}
-		ok, err := s.KMS.VerifyAuditFrame(ctx, audit.FormatChainHMACFrame(e.EntryHash), e.OpenBaoTransitHMAC)
-		return err == nil && ok
+		return s.KMS.VerifyAuditFrame(ctx, audit.FormatChainHMACFrame(e.EntryHash), e.OpenBaoTransitHMAC)
 	}
 	if s.AuditLedger == nil {
-		return false
+		return false, errors.New("audit ledger unavailable")
 	}
-	return s.AuditLedger.VerifyEntryHMAC(e)
+	return s.AuditLedger.VerifyEntryHMAC(e), nil
 }
 
 // SealTenantMerkleAnchorContext seals any unanchored `audit_ledger` sequences for `tenantID`
@@ -413,230 +412,155 @@ func (s *State) RollupPendingMerkleAnchors(ctx context.Context) (int, error) {
 	return sealedCount, firstErr
 }
 
-// VerifyTenantWORMAnchorsContext verifies every recorded `MerkleAnchorView` AND live S3 WORM
-// object inventory (`ListWORMObjects`) for `tenantID` against a consistent `audit_ledger` snapshot.
-func (s *State) VerifyTenantWORMAnchorsContext(ctx context.Context, sess postgres.SessionContext, tenantID string) (verified bool, count int64, corruptedAnchorID int64, err error) {
-	return s.VerifyTenantWORMAnchorsWithSnapshotContext(ctx, sess, tenantID, nil)
-}
-
-func (s *State) VerifyTenantWORMAnchorsWithSnapshotContext(ctx context.Context, sess postgres.SessionContext, tenantID string, snapshotHashes []string) (verified bool, count int64, corruptedAnchorID int64, err error) {
-	return s.VerifyTenantWORMAnchorsWithConsistentSnapshotContext(ctx, sess, tenantID, snapshotHashes, nil)
-}
-
-func (s *State) VerifyTenantWORMAnchorsWithConsistentSnapshotContext(
-	ctx context.Context,
-	sess postgres.SessionContext,
-	tenantID string,
-	snapshotHashes []string,
-	snapshotAnchors []*v1.MerkleAnchorView,
-) (verified bool, count int64, corruptedAnchorID int64, err error) {
-	if s == nil {
-		return false, 0, 0, errors.New("state is not initialized")
+func (s *State) readAuditSnapshot(ctx context.Context, sess postgres.SessionContext, tenantID string) (*postgres.AuditVerificationSnapshot, error) {
+	if s.PGStore != nil {
+		return s.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID)
 	}
+	// In memory a seal publishes its object before installing the local row.
+	s.merkleSealMu.Lock()
+	defer s.merkleSealMu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap := &postgres.AuditVerificationSnapshot{SealedAnchors: CloneSlice(s.merkleAnchors[tenantID])}
+	snap.ChainIntact, snap.HMACsVerified, snap.Count, snap.FirstCorruptedSeq = s.AuditLedger.VerifyChain(tenantID)
+	for _, e := range s.AuditLedger.List(tenantID, 1, 0) {
+		snap.EntryHashes = append(snap.EntryHashes, e.EntryHash)
+	}
+	return snap, nil
+}
+
+// Verify the object listing against one database snapshot. The listing may
+// include uploads that began after the first read. A single read after the
+// listing covers every visible upload, including seals still in progress.
+func (s *State) verifyTenantAudit(ctx context.Context, tenantID string, read func() (*postgres.AuditVerificationSnapshot, error)) (*v1.VerifyAuditChainResponse, error) {
+	snapshot := func() (*postgres.AuditVerificationSnapshot, error) {
+		snap, err := read()
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read audit verification snapshot: %w", err))
+		}
+		if snap == nil {
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("audit verification snapshot unavailable"))
+		}
+		return snap, nil
+	}
+	snap, err := snapshot()
+	if err != nil {
+		return nil, err
+	}
+	indexed := true
 	if s.ObjectStore == nil {
 		if strings.EqualFold(strings.TrimSpace(s.Drivers.S3ObjectStoreDriver), "s3") || s.Config.Profile == "production-ha" {
-			return false, 0, 0, fmt.Errorf("%w: object storage is required for WORM Merkle anchor verification", ErrWORMStorageUnavailable)
+			return nil, connect.NewError(connect.CodeUnavailable, ErrWORMStorageUnavailable)
 		}
+	} else {
+		listed, err := s.ObjectStore.ListWORMObjects(ctx, fmt.Sprintf("tenants/%s/merkle/", tenantID))
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("%w: list WORM anchors: %w", ErrWORMStorageUnavailable, err))
+		}
+		if !s.allUploadsIndexed(tenantID, snap, listed) {
+			snap, err = snapshot()
+			if err != nil {
+				return nil, err
+			}
+			indexed = s.allUploadsIndexed(tenantID, snap, listed)
+		}
+	}
+	out := &v1.VerifyAuditChainResponse{
+		ChainIntact: snap.ChainIntact, OpenbaoHmacsVerified: snap.HMACsVerified,
+		VerifiedEntryCount: snap.Count, FirstCorruptedSeq: snap.FirstCorruptedSeq,
+	}
+	if s.ObjectStore == nil {
+		out.WormAnchorsVerified = true
+		return out, nil
+	}
+	if !indexed {
+		out.CorruptedAnchorId = -1
+		return out, nil
+	}
+	out.WormAnchorsVerified, out.VerifiedAnchorCount, out.CorruptedAnchorId, err = s.verifySealedAnchors(ctx, tenantID, snap)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	return out, nil
+}
+
+func (s *State) allUploadsIndexed(tenantID string, snap *postgres.AuditVerificationSnapshot, objects []storage.ObjectSummary) bool {
+	keys := make(map[string]bool, len(snap.SealedAnchors)+len(snap.PendingSeals))
+	for _, a := range snap.SealedAnchors {
+		if key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID); ok {
+			keys[key] = true
+		}
+	}
+	for _, p := range snap.PendingSeals {
+		keys[expectedWORMMerkleKey(tenantID, p.FromSeq, p.ToSeq, p.MerkleRootSHA)] = true
+	}
+	for _, obj := range objects {
+		if strings.HasSuffix(obj.Key, ".json") && !keys[obj.Key] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *State) verifySealedAnchors(ctx context.Context, tenantID string, snap *postgres.AuditVerificationSnapshot) (bool, int64, int64, error) {
+	anchors := snap.SealedAnchors
+	dbHashes := snap.EntryHashes
+	if len(anchors) == 0 {
 		return true, 0, 0, nil
 	}
-
-	const maxBoundaryRetries = 2
-	curHashes := snapshotHashes
-	curAnchors := snapshotAnchors
-
-	for attempt := 0; attempt <= maxBoundaryRetries; attempt++ {
-		var anchors []*v1.MerkleAnchorView
-		var dbHashes []string
-		if curAnchors != nil {
-			anchors = CloneSlice(curAnchors)
-			dbHashes = curHashes
-		} else if s.PGStore != nil {
-			if curHashes == nil {
-				snap, sErr := s.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID)
-				if sErr != nil {
-					return false, 0, 0, sErr
-				}
-				anchors = snap.SealedAnchors
-				dbHashes = snap.EntryHashes
-			} else {
-				var lErr error
-				anchors, lErr = s.PGStore.ListMerkleAnchors(ctx, sess, tenantID)
-				if lErr != nil {
-					return false, 0, 0, lErr
-				}
-				dbHashes = curHashes
-			}
-		} else {
-			s.mu.RLock()
-			anchors = CloneSlice(s.merkleAnchors[tenantID])
-			s.mu.RUnlock()
-			dbHashes = curHashes
+	sort.Slice(anchors, func(i, j int) bool {
+		if anchors[i].FromSeq != anchors[j].FromSeq {
+			return anchors[i].FromSeq < anchors[j].FromSeq
 		}
-
-		listedWORM, lErr := s.ObjectStore.ListWORMObjects(ctx, fmt.Sprintf("tenants/%s/merkle/", tenantID))
-		if lErr != nil {
-			return false, 0, 0, fmt.Errorf("%w: list WORM anchors: %w", ErrWORMStorageUnavailable, lErr)
-		}
-
-		anchoredKeys := make(map[string]bool, len(anchors))
-		for _, a := range anchors {
-			key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID)
-			if !ok {
-				return false, 0, a.Id, nil
-			}
-			anchoredKeys[key] = true
-		}
-
-		var unindexedKeys []string
-		for _, obj := range listedWORM {
-			if strings.HasSuffix(obj.Key, ".json") && !anchoredKeys[obj.Key] {
-				unindexedKeys = append(unindexedKeys, obj.Key)
-			}
-		}
-
-		if len(unindexedKeys) > 0 {
-			// Check whether any unindexed WORM objects belong to an active two-phase `PENDING_SEAL`
-			// or a legitimate concurrent seal that committed between our DB snapshot and S3 listing (`B19`, `B20`).
-			pendingKeySet := make(map[string]bool)
-			if s.PGStore != nil {
-				if pSeals, pErr := s.PGStore.ListPendingMerkleSeals(ctx, sess, tenantID); pErr == nil {
-					for _, ps := range pSeals {
-						pendingKeySet[expectedWORMMerkleKey(tenantID, ps.FromSeq, ps.ToSeq, ps.MerkleRootSHA)] = true
-					}
-				}
-			}
-
-			var unexplained []string
-			for _, k := range unindexedKeys {
-				if pendingKeySet[k] {
-					continue
-				}
-				unexplained = append(unexplained, k)
-			}
-
-			if len(unexplained) > 0 && attempt < maxBoundaryRetries {
-				// Re-read anchors once to check if a concurrent seal just finalized them (`B20`).
-				var refreshedAnchors []*v1.MerkleAnchorView
-				var refreshedHashes []string
-				if s.PGStore != nil {
-					if snap, rErr := s.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID); rErr == nil && snap != nil {
-						refreshedAnchors = snap.SealedAnchors
-						refreshedHashes = snap.EntryHashes
-					}
-				} else {
-					s.mu.RLock()
-					refreshedAnchors = CloneSlice(s.merkleAnchors[tenantID])
-					s.mu.RUnlock()
-					entries := s.AuditLedger.List(tenantID, 1, 0)
-					refreshedHashes = make([]string, 0, len(entries))
-					for _, e := range entries {
-						refreshedHashes = append(refreshedHashes, e.EntryHash)
-					}
-				}
-				refreshedKeySet := make(map[string]bool, len(refreshedAnchors))
-				for _, a := range refreshedAnchors {
-					if key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID); ok {
-						refreshedKeySet[key] = true
-					}
-				}
-				boundaryMoved := false
-				for _, k := range unexplained {
-					if refreshedKeySet[k] {
-						boundaryMoved = true
-						break
-					}
-				}
-				if boundaryMoved {
-					curAnchors = refreshedAnchors
-					curHashes = refreshedHashes
-					continue
-				}
-			}
-			if len(unexplained) > 0 {
-				// S3 Object Lock WORM storage contains an anchor bundle whose DB row was deleted or truncated!
-				return false, 0, -1, nil
-			}
-		}
-
-		if len(anchors) == 0 {
-			return true, 0, 0, nil
-		}
-
-		sort.Slice(anchors, func(i, j int) bool {
-			if anchors[i].FromSeq != anchors[j].FromSeq {
-				return anchors[i].FromSeq < anchors[j].FromSeq
-			}
-			return anchors[i].Id < anchors[j].Id
-		})
-		if anchors[0].FromSeq != 1 {
-			return false, 0, anchors[0].Id, nil
-		}
-		for i := 1; i < len(anchors); i++ {
-			if anchors[i].FromSeq != anchors[i-1].ToSeq+1 {
-				return false, int64(i), anchors[i].Id, nil
-			}
-		}
-
-		maxToSeq := anchors[len(anchors)-1].ToSeq
-		if dbHashes == nil {
-			if s.PGStore != nil {
-				var hErr error
-				dbHashes, hErr = s.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenantID, 1, maxToSeq)
-				if hErr != nil {
-					return false, 0, anchors[0].Id, hErr
-				}
-			} else {
-				entries := s.AuditLedger.List(tenantID, 1, maxToSeq)
-				dbHashes = make([]string, 0, len(entries))
-				for _, e := range entries {
-					dbHashes = append(dbHashes, e.EntryHash)
-				}
-			}
-		}
-		if int64(len(dbHashes)) < maxToSeq {
-			if attempt < maxBoundaryRetries {
-				// A concurrent seal may have committed past the caller's earlier snapshotHashes (`B20`);
-				// re-acquire a single consistent snapshot before declaring ledger truncation.
-				curAnchors = nil
-				curHashes = nil
-				continue
-			}
-			return false, 0, anchors[len(anchors)-1].Id, nil
-		}
-
-		for idx, a := range anchors {
-			rawBundle, _, wErr := s.ObjectStore.GetWORMObject(ctx, a.WormObjectUri)
-			if wErr != nil {
-				if isWORMIntegrityError(wErr) {
-					return false, int64(idx), a.Id, nil
-				}
-				return false, int64(idx), a.Id, fmt.Errorf("%w: fetch WORM bundle %s: %w", ErrWORMStorageUnavailable, a.WormObjectUri, wErr)
-			}
-			bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, a.WormBundleSha256, tenantID, a.FromSeq, a.ToSeq, a.MerkleRootSha256)
-			if pErr != nil {
-				return false, int64(idx), a.Id, nil
-			}
-			if strings.TrimSpace(bundle.OpenBaoTransitSig) != strings.TrimSpace(a.OpenbaoTransitSig) {
-				return false, int64(idx), a.Id, nil
-			}
-			sigOK, sErr := s.verifyMerkleRootSignature(ctx, tenantID, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
-			if sErr != nil {
-				return false, int64(idx), a.Id, sErr
-			}
-			if !sigOK {
-				return false, int64(idx), a.Id, nil
-			}
-
-			for i, leafHash := range bundle.LeafEntryHashes {
-				dbIdx := int(a.FromSeq-1) + i
-				if dbIdx < 0 || dbIdx >= len(dbHashes) || !strings.EqualFold(dbHashes[dbIdx], leafHash) {
-					return false, int64(idx), a.Id, nil
-				}
-			}
-		}
-		return true, int64(len(anchors)), 0, nil
+		return anchors[i].Id < anchors[j].Id
+	})
+	if anchors[0].FromSeq != 1 {
+		return false, 0, anchors[0].Id, nil
 	}
-	return false, 0, 0, fmt.Errorf("%w: exceeded concurrent seal reconciliation retries", ErrWORMStorageUnavailable)
+	for i := 1; i < len(anchors); i++ {
+		if anchors[i].FromSeq != anchors[i-1].ToSeq+1 {
+			return false, int64(i), anchors[i].Id, nil
+		}
+	}
+
+	maxToSeq := anchors[len(anchors)-1].ToSeq
+	if int64(len(dbHashes)) < maxToSeq {
+		return false, 0, anchors[len(anchors)-1].Id, nil
+	}
+	for idx, a := range anchors {
+		if _, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID); !ok {
+			return false, int64(idx), a.Id, nil
+		}
+		rawBundle, _, wErr := s.ObjectStore.GetWORMObject(ctx, a.WormObjectUri)
+		if wErr != nil {
+			if isWORMIntegrityError(wErr) {
+				return false, int64(idx), a.Id, nil
+			}
+			return false, int64(idx), a.Id, fmt.Errorf("%w: fetch WORM bundle %s: %w", ErrWORMStorageUnavailable, a.WormObjectUri, wErr)
+		}
+		bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, a.WormBundleSha256, tenantID, a.FromSeq, a.ToSeq, a.MerkleRootSha256)
+		if pErr != nil {
+			return false, int64(idx), a.Id, nil
+		}
+		if strings.TrimSpace(bundle.OpenBaoTransitSig) != strings.TrimSpace(a.OpenbaoTransitSig) {
+			return false, int64(idx), a.Id, nil
+		}
+		sigOK, sErr := s.verifyMerkleRootSignature(ctx, tenantID, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
+		if sErr != nil {
+			return false, int64(idx), a.Id, sErr
+		}
+		if !sigOK {
+			return false, int64(idx), a.Id, nil
+		}
+
+		for i, leafHash := range bundle.LeafEntryHashes {
+			dbIdx := int(a.FromSeq-1) + i
+			if dbIdx < 0 || dbIdx >= len(dbHashes) || !strings.EqualFold(dbHashes[dbIdx], leafHash) {
+				return false, int64(idx), a.Id, nil
+			}
+		}
+	}
+	return true, int64(len(anchors)), 0, nil
 }
 
 func (s *ControlPlaneServer) SealMerkleAnchor(ctx context.Context, req *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error) {
@@ -700,10 +624,9 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	}
 
 	var (
-		anchor      *v1.MerkleAnchorView
-		entry       audit.Entry
-		entryIntact bool
-		sess        postgres.SessionContext
+		anchor *v1.MerkleAnchorView
+		entry  audit.Entry
+		sess   postgres.SessionContext
 	)
 
 	if s.State.PGStore != nil {
@@ -726,7 +649,6 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 			}
 			return nil, connect.NewError(connect.CodeInternal, gErr)
 		}
-		entryIntact = s.State.verifySingleAuditEntry(ctx, entry)
 	} else {
 		s.State.mu.RLock()
 		for _, a := range s.State.merkleAnchors[tenant.Id] {
@@ -744,7 +666,11 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("audit entry not found"))
 		}
 		entry = entries[0]
-		entryIntact = s.State.verifySingleAuditEntry(ctx, entry)
+	}
+
+	entryIntact, err := s.State.verifySingleAuditEntry(ctx, entry)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("verify audit entry: %w", err))
 	}
 
 	if s.State.ObjectStore == nil {
@@ -763,7 +689,10 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, anchor.WormBundleSha256, tenant.Id, anchor.FromSeq, anchor.ToSeq, anchor.MerkleRootSha256)
 	wormOK := pErr == nil && strings.TrimSpace(bundle.OpenBaoTransitSig) == strings.TrimSpace(anchor.OpenbaoTransitSig)
 	if wormOK {
-		sigOK, _ := s.State.verifyMerkleRootSignature(ctx, tenant.Id, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
+		sigOK, err := s.State.verifyMerkleRootSignature(ctx, tenant.Id, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("verify stored signature: %w", err))
+		}
 		wormOK = sigOK
 	}
 
@@ -773,7 +702,10 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	} else {
 		// Query under caller's own authorized `sess` (NEVER `system_projector`) so proof_verified vs worm_object_verified distinguishes DB vs WORM corruption.
 		if s.State.PGStore != nil {
-			leafHashes, _ = s.State.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenant.Id, anchor.FromSeq, anchor.ToSeq)
+			leafHashes, err = s.State.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenant.Id, anchor.FromSeq, anchor.ToSeq)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read audit proof entries: %w", err))
+			}
 		} else {
 			for _, e := range s.State.AuditLedger.List(tenant.Id, anchor.FromSeq, anchor.ToSeq) {
 				leafHashes = append(leafHashes, e.EntryHash)
