@@ -37,3 +37,22 @@ Each pending event holds a reference to its payload until JetStream acknowledges
 Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.
+
+## Blueprint publication and ticket recovery
+
+Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.
+
+Back up the database before bootstrap. Migration 011 preserves stored rules and copies them to lines for the same offering. Run the following check as the migration owner with visibility across tenants.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL app.current_scope_mode = 'system_projector';
+SELECT * FROM app.unresolved_blueprint_pins ORDER BY tenant_id, work_item_id, order_item_id;
+COMMIT;
+```
+
+A null `order_item_id` identifies the ticket itself. Unresolved ticket rules block custom field edits and transitions. For each row, verify the tenant, ticket, offering and exact original rule contents against a trusted creation-time archive. A revision number alone is insufficient because earlier publications could overwrite that revision.
+
+With writers stopped, restore the verified `pinned_effective_schema` in a transaction, following the JSON fields in `internal/blueprint/pin.go`. Include both guard strings, even when empty. Match the blueprint ID, major and minor version and tenant override version columns, and the ticket's pinned override ID and version. Check the view again and verify an edit and transition on a restored copy before reopening traffic. Keep a record of the recovery. Where evidence is missing, retain the original record for inspection and create a replacement under current rules if needed.
+
+To run the PostgreSQL tests locally, use `scripts/test-postgres.sh -v` with Docker, OpenSSL and Go installed. It uses a disposable pgvector database and separate owner and application credentials.

@@ -872,20 +872,12 @@ func TestMerkleWORMReconciliationStorageUnavailabilityConcurrentBoundaryAndPinne
 		CustomFieldsJson: `{"namespace_slug":"fb-pinned","environment":"staging","cpu_quota_cores":8,"cost_center":"CC-200"}`,
 	}
 	st.mu.Lock()
-	_, _, _, _, pinnedSchema, pinErr := cp.validateAndEvaluateWorkItemBlueprintsWithPin(ctx, postgres.SessionContext{}, baseReq, 2, false)
-	if pinErr != nil || pinnedSchema == nil || len(pinnedSchema.PinnedEffectiveSchemaJSON) == 0 {
+	pinnedWI, pinErr := cp.createWorkItemLockedWithValidation(ctx, CallerPrincipal{Role: "msp_operator", SubjectID: id.DemoActorAstridID}, baseReq)
+	if pinErr != nil || !st.workItemPins[pinnedWI.Id][pinnedWI.BlueprintId].Matches(pinnedWI.BlueprintId) {
 		st.mu.Unlock()
-		t.Fatalf("B07: validateAndEvaluateWorkItemBlueprintsWithPin failed: pinned=%+v err=%v", pinnedSchema, pinErr)
+		t.Fatalf("create ticket with a rule snapshot: %v, %v", pinnedWI, pinErr)
 	}
-	pinnedWI := &v1.WorkItem{
-		Id:               id.NewV7(),
-		TenantId:         id.DemoTenantFjordBankID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
-		LifecycleState:   "RESOLVED",
-		BlueprintId:      baseReq.BlueprintId,
-		CustomFieldsJson: baseReq.CustomFieldsJson,
-	}
-	st.workItemPinnedSchemas[pinnedWI.Id] = pinnedSchema
+	pinnedWI.LifecycleState = "RESOLVED"
 
 	// Now publish a stricter tenant override (`cpu_quota_cores <= 4` and block CLOSED transition!)
 	st.overrides[overrideKey(id.DemoTenantFjordBankID, "k8s.namespace.provision", 1)] = &v1.TenantBlueprintOverride{
@@ -902,11 +894,11 @@ func TestMerkleWORMReconciliationStorageUnavailabilityConcurrentBoundaryAndPinne
 	}
 
 	// Editing the pre-existing pinned ticket with cpu_quota_cores=8 and closing it MUST still succeed under its pinned rules!
-	if _, err := cp.validateWorkItemPayloadWithPinnedSchema(ctx, postgres.SessionContext{}, pinnedWI, `{"namespace_slug":"fb-pinned-2","environment":"staging","cpu_quota_cores":8,"cost_center":"CC-200"}`); err != nil {
+	if _, err := cp.validateUpdatedWorkItemCustomFields(ctx, postgres.SessionContext{}, pinnedWI, `{"namespace_slug":"fb-pinned-2","environment":"staging","cpu_quota_cores":8,"cost_center":"CC-200"}`); err != nil {
 		st.mu.Unlock()
 		t.Fatalf("B07: expected pinned ticket payload edit (cpu=8) to honor creation-time pinned schema, got %v", err)
 	}
-	if err := cp.evaluateWorkItemTransitionGuardWithPinnedSchema(ctx, postgres.SessionContext{}, pinnedWI, "CLOSED"); err != nil {
+	if err := cp.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, pinnedWI, "CLOSED"); err != nil {
 		st.mu.Unlock()
 		t.Fatalf("B07: expected pinned ticket CLOSED transition to honor creation-time pinned guard, got %v", err)
 	}

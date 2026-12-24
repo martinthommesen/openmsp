@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -31,26 +32,37 @@ func (s *Store) VerifyOpenWorkItemForJIT(ctx context.Context, sess SessionContex
 	return ok, err
 }
 
-// WorkItemPinnedSchema holds the immutable blueprint & override version metadata captured
-// when a work item or order item is created so subsequent minor releases or override edits
-// never retroactively alter existing tickets (`B07`).
-type WorkItemPinnedSchema struct {
-	BlueprintMajorVersion     int32
-	BlueprintMinorVersion     int32
-	TenantOverrideVersion     int64
-	PinnedEffectiveSchemaJSON []byte
+// Updates leave existing pins untouched. Creation supplies one pin per
+// blueprint, including offerings used only on child order lines.
+type ruleColumns struct {
+	major, minor, override any
+	rules                  []byte
 }
 
-func (s *Store) CreateOrUpsertWorkItem(ctx context.Context, sess SessionContext, wi *v1.WorkItem, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
-	return s.CreateOrUpsertWorkItemWithPrevVis(ctx, sess, wi, nil, emitWAL, auditIn)
+func pinColumns(pins blueprint.Pins, blueprintID string) (ruleColumns, error) {
+	if blueprintID == "" || pins == nil {
+		return ruleColumns{}, nil
+	}
+	pin := pins[blueprintID]
+	if !pin.Matches(blueprintID) {
+		return ruleColumns{}, blueprint.ErrMissingPin
+	}
+	body, err := json.Marshal(pin)
+	if err != nil {
+		return ruleColumns{}, err
+	}
+	out := ruleColumns{major: pin.Major, minor: pin.Minor, rules: body}
+	if pin.OverrideVersion > 0 {
+		out.override = pin.OverrideVersion
+	}
+	return out, nil
 }
 
 func upsertWorkItemCoreTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	wi *v1.WorkItem,
-	pinned *WorkItemPinnedSchema,
-	enforceVersionCAS bool,
+	pins blueprint.Pins,
 	expectedPrevVersion int64,
 ) error {
 	wiID := strings.TrimSpace(wi.Id)
@@ -110,36 +122,15 @@ func upsertWorkItemCoreTx(
 		closedAt = wi.ClosedAt.AsTime()
 	}
 
-	var bpMajor, bpMinor any
-	var ovVer any
-	var pinnedSchema any
-	if pinned != nil {
-		if pinned.BlueprintMajorVersion > 0 {
-			bpMajor = pinned.BlueprintMajorVersion
-		}
-		if pinned.BlueprintMajorVersion > 0 || pinned.BlueprintMinorVersion > 0 {
-			bpMinor = pinned.BlueprintMinorVersion
-		}
-		if pinned.TenantOverrideVersion > 0 {
-			ovVer = pinned.TenantOverrideVersion
-		}
-		if len(pinned.PinnedEffectiveSchemaJSON) > 0 {
-			pinnedSchema = pinned.PinnedEffectiveSchemaJSON
-		}
-	}
-	if ovVer == nil && wi.PinnedOverrideVersion > 0 {
-		ovVer = int64(wi.PinnedOverrideVersion)
+	root, err := pinColumns(pins, wi.BlueprintId)
+	if err != nil {
+		return err
 	}
 
 	var createdAt, updatedAt time.Time
 	var persistedVersion int64
-	if enforceVersionCAS {
-		// Optimistic concurrency CAS (`B02`):
-		//  - New rows insert cleanly with `version = max(1, wi.Version)`.
-		//  - Existing rows update ONLY WHEN `public.work_items.version = $expectedPrev`
-		//    and atomically increment `version = public.work_items.version + 1` in SQL!
-		//  - Zero matched rows on conflict returns `ErrVersionConflict`.
-		err := tx.QueryRow(ctx, `
+	// A create expects no prior version. Updates must match the locked row.
+	err = tx.QueryRow(ctx, `
 			INSERT INTO public.work_items (
 				id, tenant_id, sub_unit_id, kind, display_key, title, description_tokenized_md,
 				lifecycle_state, status_change_reason, severity, priority, visibility,
@@ -186,85 +177,23 @@ func upsertWorkItemCoreTx(
 			 WHERE public.work_items.version = $37
 			RETURNING version, created_at, updated_at
 		`,
-			wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
-			displayKey, wi.Title, wi.DescriptionTokenizedMd,
-			sqlState, wi.StatusChangeReason, ToSQLSeverity(wi.Severity), prio, ToSQLVisibility(wi.Visibility),
-			wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
-			nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
-			nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
-			bpMajor, bpMinor, ovVer, pinnedSchema,
-			jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
-			nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
-			nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
-			expectedPrevVersion,
-		).Scan(&persistedVersion, &createdAt, &updatedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("%w: work_item %s expected version %d", ErrVersionConflict, wiID, expectedPrevVersion)
-		}
-		if err != nil {
-			return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
-		}
-	} else {
-		err := tx.QueryRow(ctx, `
-			INSERT INTO public.work_items (
-				id, tenant_id, sub_unit_id, kind, display_key, title, description_tokenized_md,
-				lifecycle_state, status_change_reason, severity, priority, visibility,
-				requester_pseudonym_id, assigned_team_id, assignee_pseudonym_id,
-				primary_resource_uri, impacted_cfs_uris, blueprint_id, pinned_override_id, pinned_override_version,
-				blueprint_major_version, blueprint_minor_version, tenant_override_version, pinned_effective_schema,
-				custom_fields, planned_start_at, planned_end_at, actual_start_at, actual_end_at,
-				change_type, risk_level, sla_policy_id, temporal_workflow_id, version, resolved_at, closed_at
-			) VALUES (
-				$1::UUID, $2::UUID, $3, $4::work_item_kind, $5, $6, $7,
-				$8, $9, $10::severity_level, $11, $12::visibility_tier,
-				$13::UUID, $14, $15,
-				$16, $17, $18, $19, NULLIF($20, 0),
-				$21, $22, $23, $24::JSONB,
-				$25::JSONB, $26, $27, $28, $29,
-				$30, $31, $32, $33, $34, $35, $36
-			)
-			ON CONFLICT (id) DO UPDATE
-			   SET sub_unit_id = EXCLUDED.sub_unit_id,
-			       title = EXCLUDED.title,
-			       description_tokenized_md = EXCLUDED.description_tokenized_md,
-			       lifecycle_state = EXCLUDED.lifecycle_state,
-			       status_change_reason = EXCLUDED.status_change_reason,
-			       severity = EXCLUDED.severity,
-			       priority = EXCLUDED.priority,
-			       visibility = EXCLUDED.visibility,
-			       assigned_team_id = EXCLUDED.assigned_team_id,
-			       assignee_pseudonym_id = EXCLUDED.assignee_pseudonym_id,
-			       primary_resource_uri = EXCLUDED.primary_resource_uri,
-			       impacted_cfs_uris = EXCLUDED.impacted_cfs_uris,
-			       custom_fields = EXCLUDED.custom_fields,
-			       planned_start_at = EXCLUDED.planned_start_at,
-			       planned_end_at = EXCLUDED.planned_end_at,
-			       actual_start_at = EXCLUDED.actual_start_at,
-			       actual_end_at = EXCLUDED.actual_end_at,
-			       change_type = EXCLUDED.change_type,
-			       risk_level = EXCLUDED.risk_level,
-			       sla_policy_id = EXCLUDED.sla_policy_id,
-			       temporal_workflow_id = COALESCE(EXCLUDED.temporal_workflow_id, public.work_items.temporal_workflow_id),
-			       version = public.work_items.version + 1,
-			       resolved_at = COALESCE(EXCLUDED.resolved_at, public.work_items.resolved_at),
-			       closed_at = COALESCE(EXCLUDED.closed_at, public.work_items.closed_at),
-			       updated_at = now()
-			RETURNING version, created_at, updated_at
-		`,
-			wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
-			displayKey, wi.Title, wi.DescriptionTokenizedMd,
-			sqlState, wi.StatusChangeReason, ToSQLSeverity(wi.Severity), prio, ToSQLVisibility(wi.Visibility),
-			wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
-			nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
-			nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
-			bpMajor, bpMinor, ovVer, pinnedSchema,
-			jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
-			nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
-			nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
-		).Scan(&persistedVersion, &createdAt, &updatedAt)
-		if err != nil {
-			return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
-		}
+		wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
+		displayKey, wi.Title, wi.DescriptionTokenizedMd,
+		sqlState, wi.StatusChangeReason, ToSQLSeverity(wi.Severity), prio, ToSQLVisibility(wi.Visibility),
+		wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
+		nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
+		nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
+		root.major, root.minor, root.override, root.rules,
+		jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
+		nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
+		nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
+		expectedPrevVersion,
+	).Scan(&persistedVersion, &createdAt, &updatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: work_item %s expected version %d", ErrVersionConflict, wiID, expectedPrevVersion)
+	}
+	if err != nil {
+		return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
 	}
 
 	wi.Version = persistedVersion
@@ -300,6 +229,10 @@ func upsertWorkItemCoreTx(
 		if relies == nil {
 			relies = []string{}
 		}
+		line, err := pinColumns(pins, item.BlueprintId)
+		if err != nil {
+			return fmt.Errorf("service order item %s: %w", code, err)
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.service_order_items (
 				id, tenant_id, order_work_item_id, item_code, order_action, item_state,
@@ -317,7 +250,7 @@ func upsertWorkItemCoreTx(
 			       updated_at = now()
 		`,
 			itemID, wi.TenantId, wiID, code, actionStr, itemState,
-			nullableUUID(item.BlueprintId), bpMajor, bpMinor, ovVer, pinnedSchema,
+			nullableUUID(item.BlueprintId), line.major, line.minor, line.override, line.rules,
 			nullableString(item.TargetCfsUri),
 			jsonOrEmptyObject(item.ServiceCharacteristicsJson), relies, nullableString(item.TemporalChildWfId),
 		); err != nil {
@@ -447,45 +380,9 @@ func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis 
 	return nil
 }
 
-// CreateOrUpsertWorkItemWithPrevVis inserts a new work item OR updates an existing work item
-// with SQL optimistic concurrency CAS (`WHERE public.work_items.version = wi.Version - 1` and
-// `SET version = version + 1`), rejecting stale concurrent edits with `ErrVersionConflict` (`B02`).
-func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess SessionContext, wi *v1.WorkItem, prevVis *v1.VisibilityTier, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
-	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
-	if err != nil {
-		return nil, err
-	}
-
-	var sealedEntry *audit.Entry
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		expectedPrev := wi.Version - 1
-		if expectedPrev < 0 {
-			expectedPrev = 0
-		}
-		if err := upsertWorkItemCoreTx(ctx, tx, wi, nil, true, expectedPrev); err != nil {
-			return err
-		}
-		if emitWAL {
-			if err := emitWorkItemWALTx(ctx, tx, wi, prevVis, wi.Version == 1); err != nil {
-				return err
-			}
-		}
-		if preAudit != nil {
-			e, err := s.commitChainBoundAuditTx(ctx, tx, preAudit)
-			if err != nil {
-				return err
-			}
-			sealedEntry = &e
-		}
-		return nil
-	})
-	return sealedEntry, err
-}
-
-// CreateWorkItemAtomicInput drives idempotent, pinned-schema, audit-sealed work item creation (`B01`, `B04`, `B07`).
 type CreateWorkItemAtomicInput struct {
 	WorkItem       *v1.WorkItem
-	PinnedSchema   *WorkItemPinnedSchema
+	Pins           blueprint.Pins
 	IdempotencyKey string
 	ActorID        string
 	RPCMethod      string
@@ -529,7 +426,13 @@ func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, i
 			}
 		}
 
-		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, in.PinnedSchema, true, 0); err != nil {
+		if in.Pins == nil {
+			in.Pins = blueprint.Pins{}
+		}
+		root := in.Pins[in.WorkItem.BlueprintId]
+		in.WorkItem.PinnedOverrideId = root.OverrideID
+		in.WorkItem.PinnedOverrideVersion = root.OverrideVersion
+		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, in.Pins, 0); err != nil {
 			return err
 		}
 		if in.EmitWAL {
@@ -603,7 +506,7 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 		}
 
 		in.WorkItem.Version = in.ExpectedVersion + 1
-		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, nil, true, in.ExpectedVersion); err != nil {
+		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, nil, in.ExpectedVersion); err != nil {
 			return err
 		}
 		if in.TimelineEntry != nil {
@@ -751,33 +654,34 @@ func (s *Store) TransitionServiceOrderItemCAS(
 	return out, sealed, err
 }
 
-// GetWorkItemPinnedSchema retrieves the immutable blueprint version, override version, and
-// resolved JSON schema snapshot pinned onto a work item at creation (`B07`).
-func (s *Store) GetWorkItemPinnedSchema(ctx context.Context, sess SessionContext, tenantID, workItemID string) (WorkItemPinnedSchema, error) {
-	var out WorkItemPinnedSchema
+func (s *Store) GetWorkItemPin(ctx context.Context, sess SessionContext, tenantID, workItemID string) (blueprint.Pin, error) {
+	var out blueprint.Pin
 	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var major, minor *int32
-		var ovVer *int64
-		var schemaBytes []byte
-		if qErr := tx.QueryRow(ctx, `
-			SELECT blueprint_major_version, blueprint_minor_version,
-			       COALESCE(tenant_override_version, pinned_override_version::BIGINT),
-			       pinned_effective_schema
-			  FROM public.work_items
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, workItemID).Scan(&major, &minor, &ovVer, &schemaBytes); qErr != nil {
-			return qErr
+		var payload []byte
+		var id string
+		var major, minor, override int32
+		err := tx.QueryRow(ctx, `
+			SELECT COALESCE(blueprint_id::text,''),COALESCE(blueprint_major_version,0),
+			    COALESCE(blueprint_minor_version,-1),COALESCE(tenant_override_version,0),
+			    CASE WHEN jsonb_typeof(pinned_effective_schema->'base_transition_guard')='string'
+                         AND jsonb_typeof(pinned_effective_schema->'ext_transition_guard')='string'
+                         AND jsonb_typeof(pinned_effective_schema->'minor_version')='number'
+                         AND COALESCE(pinned_effective_schema->>'override_id','')=COALESCE(pinned_override_id::text,'')
+                         AND COALESCE(pinned_override_version,0)=COALESCE(tenant_override_version,0)
+			         THEN pinned_effective_schema END
+			FROM public.work_items WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, workItemID).Scan(&id, &major, &minor, &override, &payload)
+		if err != nil {
+			return err
 		}
-		if major != nil {
-			out.BlueprintMajorVersion = *major
+		if len(payload) == 0 {
+			return blueprint.ErrMissingPin
 		}
-		if minor != nil {
-			out.BlueprintMinorVersion = *minor
+		if err := json.Unmarshal(payload, &out); err != nil {
+			return fmt.Errorf("decode creation-time blueprint: %w", err)
 		}
-		if ovVer != nil {
-			out.TenantOverrideVersion = *ovVer
+		if !out.Matches(id) || out.Major != major || out.Minor != minor || out.OverrideVersion != override {
+			return blueprint.ErrMissingPin
 		}
-		out.PinnedEffectiveSchemaJSON = schemaBytes
 		return nil
 	})
 	return out, err

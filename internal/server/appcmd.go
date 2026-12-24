@@ -79,6 +79,8 @@ func mapStoreErrorToConnect(err error) error {
 		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, postgres.ErrInvalidLifecycleState):
 		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, blueprint.ErrMissingPin):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrPolicyReferencedByPages):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrPolicyArchived):
@@ -537,52 +539,6 @@ func (s *State) recordMemoryResourcePresenceLocked(tenantID, canonicalURI, resou
 		ResourceKind:    resourceKind,
 		FirstObservedAt: observedAt,
 	})
-}
-
-type pinnedEffectiveSchemaBlob struct {
-	BlueprintKey        string `json:"blueprint_key,omitempty"`
-	JsonSchema          string `json:"json_schema,omitempty"`
-	OverridePatchJson   string `json:"override_patch_json,omitempty"`
-	BaseTransitionGuard string `json:"base_transition_guard,omitempty"`
-	ExtTransitionGuard  string `json:"ext_transition_guard,omitempty"`
-}
-
-func buildWorkItemPinnedSchema(bp *v1.Blueprint, ov *v1.TenantBlueprintOverride) *postgres.WorkItemPinnedSchema {
-	if bp == nil {
-		return nil
-	}
-	blob := pinnedEffectiveSchemaBlob{
-		BlueprintKey:        bp.Key,
-		JsonSchema:          bp.JsonSchema,
-		OverridePatchJson:   ov.GetSchemaSubtypePatchJson(),
-		BaseTransitionGuard: strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr()),
-		ExtTransitionGuard:  strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr()),
-	}
-	raw, _ := json.Marshal(blob)
-	var ovVer int64
-	if ov != nil {
-		ovVer = int64(ov.OverrideVersion)
-	}
-	return &postgres.WorkItemPinnedSchema{
-		BlueprintMajorVersion:     bp.MajorVersion,
-		BlueprintMinorVersion:     bp.MinorVersion,
-		TenantOverrideVersion:     ovVer,
-		PinnedEffectiveSchemaJSON: raw,
-	}
-}
-
-func decodeWorkItemPinnedSchema(raw []byte) (pinnedEffectiveSchemaBlob, bool) {
-	if len(raw) == 0 {
-		return pinnedEffectiveSchemaBlob{}, false
-	}
-	var blob pinnedEffectiveSchemaBlob
-	if err := json.Unmarshal(raw, &blob); err != nil {
-		return pinnedEffectiveSchemaBlob{}, false
-	}
-	if blob.JsonSchema == "" && blob.OverridePatchJson == "" && blob.BaseTransitionGuard == "" && blob.ExtTransitionGuard == "" {
-		return pinnedEffectiveSchemaBlob{}, false
-	}
-	return blob, true
 }
 
 func buildOnCallResolveSignalJSON(tenantID, actorSubID, reason string) func(pageID, wfID string) []byte {

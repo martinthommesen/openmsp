@@ -426,7 +426,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		AssignedTeamId:       b05Team.Id,
 		Version:              1,
 	}
-	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, b05Sess, b05WI, false, nil); err != nil {
+	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, b05Sess, postgres.CreateWorkItemAtomicInput{WorkItem: b05WI, EmitWAL: false}); err != nil {
 		t.Fatalf("B05 insert assigned work item: %v", err)
 	}
 	if err := pgStore.DeleteTeam(ctx, b05Sess, id.DemoTenantFjordBankID, b05Team.Id); err != nil {
@@ -467,7 +467,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.DemoActorAstridID,
 		Version:                1,
 	}
-	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, adminFjordSess, mspOnlyWI, true, nil); err != nil {
+	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: mspOnlyWI, EmitWAL: true}); err != nil {
 		t.Fatalf("insert MSP_INTERNAL work item failed: %v", err)
 	}
 
@@ -501,7 +501,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.NewV7(),
 		Version:                1,
 	}
-	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, adminFjordSess, otherEmployeeWI, true, nil); err != nil {
+	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: otherEmployeeWI, EmitWAL: true}); err != nil {
 		t.Fatalf("insert peer employee PUBLIC_REQUESTER work item failed: %v", err)
 	}
 
@@ -694,8 +694,8 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.DemoActorHenrikID,
 		Version:                1,
 	}
-	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, adminFjordSess, postFailoverWI, true, nil); err != nil {
-		t.Fatalf("CreateOrUpsertWorkItem post-failover: %v", err)
+	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: postFailoverWI, EmitWAL: true}); err != nil {
+		t.Fatalf("CreateWorkItemAtomic post-failover: %v", err)
 	}
 
 	waitReady("post-failover pgoutput delta delivery on NATS JetStream", 15*time.Second, func() error {
@@ -1802,6 +1802,13 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		_ = preConn.Close(ctx)
 		t.Fatalf("B23(A) seed pre-006 multi-minor 1.0+1.1: %v", err)
 	}
+	if _, err := preConn.Exec(ctx, `
+		INSERT INTO public.work_items(tenant_id,kind,display_key,title,lifecycle_state,requester_pseudonym_id,blueprint_id)
+		SELECT $1::uuid,'trouble_ticket','OLD-1','Historical ticket','acknowledged',$2::uuid,id
+		  FROM public.blueprints WHERE provider_id=$3::uuid AND key='b23.multi.minor' AND minor_version=0`,
+		b23RootID, id.NewV7(), b23ProvID); err != nil {
+		t.Fatal(err)
+	}
 	_ = preConn.Close(ctx)
 
 	if err := postgres.ApplyMigrations(ctx, pre006DSN, pgAppPass, pgWALPass, true, "pre006_events"); err != nil {
@@ -1825,6 +1832,12 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if err := preVerify.QueryRow(ctx, `SELECT schema_version FROM public.store_metadata WHERE singleton_key = TRUE`).Scan(&b23SchemaVer); err != nil {
 		_ = preVerify.Close(ctx)
 		t.Fatalf("B23(A) verify schema_version: %v", err)
+	}
+	var missing int
+	if err := preVerify.QueryRow(ctx, `
+		SELECT count(*) FROM app.unresolved_blueprint_pins
+		 WHERE tenant_id=$1 AND blueprint_major_version=1 AND blueprint_minor_version=0`, b23RootID).Scan(&missing); err != nil || missing != 1 {
+		t.Fatalf("upgrade must identify missing creation rules, count=%d err=%v", missing, err)
 	}
 	_ = preVerify.Close(ctx)
 	if b23Count != 2 || b23LatestCount != 1 || b23SchemaVer != "1.0.1" {

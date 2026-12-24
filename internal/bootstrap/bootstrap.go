@@ -16,6 +16,7 @@ import (
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
@@ -1041,14 +1042,22 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	for _, wi := range demoWorkItems {
 		sess := adminSess
 		sess.WriteTenantID = wi.TenantId
-		if _, err := store.CreateOrUpsertWorkItem(ctx, sess, wi, true, &postgres.AuditAppendInput{
+		pins := make(blueprint.Pins)
+		if wi.BlueprintId != "" {
+			bp, err := store.GetBlueprint(ctx, sess, wi.BlueprintId)
+			if err != nil {
+				return Result{}, fmt.Errorf("load seed blueprint: %w", err)
+			}
+			pins[bp.Id] = blueprint.Capture(bp, nil)
+		}
+		if _, _, _, err := store.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{WorkItem: wi, Pins: pins, EmitWAL: true, AuditIn: &postgres.AuditAppendInput{
 			TenantID:         wi.TenantId,
 			ActorPseudonymID: adminID,
 			ActorKind:        "human",
 			Action:           "work_item.seeded",
 			TargetURI:        "openmsp://work_item/" + wi.DisplayKey,
 			ForensicPayload:  map[string]any{"display_key": wi.DisplayKey, "state": wi.LifecycleState},
-		}); err != nil {
+		}}); err != nil {
 			return Result{}, err
 		}
 	}

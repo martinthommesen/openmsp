@@ -409,8 +409,8 @@ type State struct {
 	alarms                  map[string]*v1.Alarm
 	alarmDedup              map[string]string // "tenantID|dedupFingerprint" -> alarmID
 	workItems               map[string]*v1.WorkItem
-	workItemPinnedSchemas   map[string]*postgres.WorkItemPinnedSchema // workItemID -> pinned schema (B07)
-	timelines               map[string][]*v1.TimelineEntry            // workItemID -> entries
+	workItemPins            map[string]blueprint.Pins
+	timelines               map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments             map[string]*v1.Attachment
 	attachmentKeys          map[string]string                  // attachmentID -> objectStoreKey
 	links                   map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
@@ -921,7 +921,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		alarms:                  make(map[string]*v1.Alarm),
 		alarmDedup:              make(map[string]string),
 		workItems:               make(map[string]*v1.WorkItem),
-		workItemPinnedSchemas:   make(map[string]*postgres.WorkItemPinnedSchema),
+		workItemPins:            make(map[string]blueprint.Pins),
 		timelines:               make(map[string][]*v1.TimelineEntry),
 		attachments:             make(map[string]*v1.Attachment),
 		attachmentKeys:          make(map[string]string),
@@ -3218,6 +3218,13 @@ func (s *State) seedReferenceEnvironment() {
 		UpdatedAt: tsNow,
 	}
 	s.workItems[wi2.Id] = wi2
+	for _, wi := range []*v1.WorkItem{wi1, wi2} {
+		pins := blueprint.Pins{wi.BlueprintId: blueprint.Capture(s.blueprints[wi.BlueprintId], nil)}
+		for _, item := range wi.OrderItems {
+			pins[item.BlueprintId] = blueprint.Capture(s.blueprints[item.BlueprintId], nil)
+		}
+		s.workItemPins[wi.Id] = pins
+	}
 
 	wi3 := &v1.WorkItem{
 		Id:                     id.DemoWorkItemBergen3009ID,

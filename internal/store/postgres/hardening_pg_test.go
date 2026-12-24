@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
@@ -201,6 +202,10 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	}
 
 	// 3. B01/B07: CreateWorkItemAtomic with idempotency replay, conflict rejection, and pinned schema.
+	ov, err := st.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{TenantId: tid, ProviderId: provID, BlueprintKey: bpKey, CompatibleMajorVersion: 1, OverrideVersion: 3, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	wiIn := &v1.WorkItem{
 		TenantId:             tid,
 		Kind:                 v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
@@ -214,13 +219,8 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 		Version:              1,
 	}
 	created, _, replayed, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{
-		WorkItem: wiIn,
-		PinnedSchema: &WorkItemPinnedSchema{
-			BlueprintMajorVersion:     1,
-			BlueprintMinorVersion:     0,
-			TenantOverrideVersion:     3,
-			PinnedEffectiveSchemaJSON: []byte(`{"type":"object","properties":{"region":{"type":"string"}}}`),
-		},
+		WorkItem:       wiIn,
+		Pins:           blueprint.Pins{bp10ID: blueprint.Capture(bp10, ov)},
 		IdempotencyKey: "create-wi-key-1",
 		ActorID:        actorID,
 		RPCMethod:      "/openmsp.v1.OperationsService/CreateWorkItem",
@@ -254,9 +254,9 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	}); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
-	pinned, err := st.GetWorkItemPinnedSchema(ctx, sess, tid, created.Id)
-	if err != nil || pinned.BlueprintMajorVersion != 1 || pinned.BlueprintMinorVersion != 0 || pinned.TenantOverrideVersion != 3 {
-		t.Fatalf("GetWorkItemPinnedSchema mismatch: %+v err=%v", pinned, err)
+	pinned, err := st.GetWorkItemPin(ctx, sess, tid, created.Id)
+	if err != nil || pinned.OverrideID != ov.Id || created.PinnedOverrideId != ov.Id || created.PinnedOverrideVersion != 3 || pinned.Major != 1 || pinned.Minor != 0 || pinned.OverrideVersion != 3 {
+		t.Fatalf("GetWorkItemPin mismatch: %+v err=%v", pinned, err)
 	}
 
 	// 4. B02: Two stale writers from v1 -> second fails with ErrVersionConflict!
@@ -264,12 +264,12 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	wB, _ := st.GetWorkItem(ctx, sess, tid, created.Id)
 	wA.Title = "Updated"
 	wA.Version++
-	if _, err := st.CreateOrUpsertWorkItem(ctx, sess, wA, true, nil); err != nil {
+	if _, _, _, err := st.UpdateWorkItemCAS(ctx, sess, UpdateWorkItemCASInput{WorkItem: wA, ExpectedVersion: wA.Version - 1, EmitWAL: true}); err != nil {
 		t.Fatalf("writer A v1->v2 failed: %v", err)
 	}
 	wB.Priority = 1
 	wB.Version++
-	if _, err := st.CreateOrUpsertWorkItem(ctx, sess, wB, true, nil); !errors.Is(err, ErrVersionConflict) {
+	if _, _, _, err := st.UpdateWorkItemCAS(ctx, sess, UpdateWorkItemCASInput{WorkItem: wB, ExpectedVersion: wB.Version - 1, EmitWAL: true}); !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("B02 violated: stale writer B should fail with ErrVersionConflict, got %v", err)
 	}
 	gotFinal, _ := st.GetWorkItem(ctx, sess, tid, created.Id)
@@ -609,7 +609,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 				PausedAt: timestamppb.New(oldTime),
 			}},
 		}
-		if _, err := st.CreateOrUpsertWorkItem(ctx, sess, pwi, false, nil); err != nil {
+		if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: pwi, EmitWAL: false}); err != nil {
 			t.Fatalf("seed paused timer %d: %v", i, err)
 		}
 	}
@@ -623,7 +623,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 			ClockRunning: true, LastResumedAt: timestamppb.New(fri),
 		}},
 	}
-	if _, err := st.CreateOrUpsertWorkItem(ctx, sess, activeWI, true, nil); err != nil {
+	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: activeWI, EmitWAL: true}); err != nil {
 		t.Fatalf("seed active timer: %v", err)
 	}
 	sysSess := sess
@@ -652,7 +652,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		PrimaryResourceUri: resURI, Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 		RequesterPseudonymId: actorID, Version: 1,
 	}
-	if _, err := st.CreateOrUpsertWorkItem(ctx, sess, completedOrder, false, nil); err != nil {
+	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: completedOrder, EmitWAL: false}); err != nil {
 		t.Fatalf("seed completed order: %v", err)
 	}
 	if _, err := st.FindEligibleActiveIncidentForAlarm(ctx, sess, tid, resURI); !errors.Is(err, pgx.ErrNoRows) {

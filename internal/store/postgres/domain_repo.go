@@ -1798,7 +1798,9 @@ func (s *Store) ListTenantBlueprintOverrides(ctx context.Context, sess SessionCo
 			}
 			if len(celRaw) > 0 {
 				ov.CelGuardExtensions = &v1.BlueprintCelRules{}
-				_ = json.Unmarshal(celRaw, ov.CelGuardExtensions)
+				if err := json.Unmarshal(celRaw, ov.CelGuardExtensions); err != nil {
+					return fmt.Errorf("decode override rules: %w", err)
+				}
 			}
 			ov.UpdatedAt = timestamppb.New(updatedAt)
 			out = append(out, &ov)

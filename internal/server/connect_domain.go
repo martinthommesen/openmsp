@@ -16,7 +16,6 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/authz"
-	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
@@ -3254,24 +3253,11 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 	}
 	now := timestamppb.Now()
 	wiID := id.NewV7()
-	explicitPrio := msg.Priority >= 1 && msg.Priority <= 5
-	prio := msg.Priority
-	if prio <= 0 || prio > 5 {
-		prio = 2
-	}
-	calcPrio, routedTeamRef, pinnedOvID, pinnedOvVer, bpErr := s.validateAndEvaluateWorkItemBlueprints(ctx, sess, msg, prio, explicitPrio)
+	rules, bpErr := s.validateWorkItemCreation(ctx, sess, msg)
 	if bpErr != nil {
 		return nil, nil, false, bpErr
 	}
-	prio = calcPrio
-
-	// B07: Capture immutable blueprint + override schema snapshot at ticket creation!
-	var pinnedSchema *postgres.WorkItemPinnedSchema
-	if strings.TrimSpace(msg.BlueprintId) != "" {
-		if bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, msg.TenantId, msg.BlueprintId); rErr == nil && bp != nil {
-			pinnedSchema = buildWorkItemPinnedSchema(bp, ov)
-		}
-	}
+	prio, routedTeamRef := rules.priority, rules.routedTeam
 
 	vis := msg.Visibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
@@ -3356,19 +3342,18 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 		PrimaryResourceUri:     msg.PrimaryResourceUri,
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
-		PinnedOverrideId:       pinnedOvID,
-		PinnedOverrideVersion:  pinnedOvVer,
-		CustomFieldsJson:       msg.CustomFieldsJson,
-		SlaPolicyId:            effPolicyID,
-		OrderItems:             orderItems,
-		SlaTimers:              DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
-		PlannedStartAt:         msg.PlannedStartAt,
-		PlannedEndAt:           msg.PlannedEndAt,
-		ChangeType:             msg.ChangeType,
-		RiskLevel:              msg.RiskLevel,
-		Version:                1,
-		CreatedAt:              now,
-		UpdatedAt:              now,
+
+		CustomFieldsJson: msg.CustomFieldsJson,
+		SlaPolicyId:      effPolicyID,
+		OrderItems:       orderItems,
+		SlaTimers:        DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
+		PlannedStartAt:   msg.PlannedStartAt,
+		PlannedEndAt:     msg.PlannedEndAt,
+		ChangeType:       msg.ChangeType,
+		RiskLevel:        msg.RiskLevel,
+		Version:          1,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 
 	var auditPtr *postgres.AuditAppendInput
@@ -3381,7 +3366,7 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 	}
 	storedWI, sealed, replayed, dbErr := s.State.PGStore.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{
 		WorkItem:       wi,
-		PinnedSchema:   pinnedSchema,
+		Pins:           rules.pins,
 		IdempotencyKey: msg.IdempotencyKey,
 		ActorID:        caller.SubjectID,
 		RPCMethod:      openmspv1connect.OperationsServiceCreateWorkItemProcedure,
@@ -3457,23 +3442,12 @@ func (s *ControlPlaneServer) createWorkItemLocked(caller CallerPrincipal, msg *v
 
 func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest) (*v1.WorkItem, error) {
 	now := timestamppb.Now()
-	explicitPrio := msg.Priority >= 1 && msg.Priority <= 5
-	prio := msg.Priority
-	if prio <= 0 || prio > 5 {
-		prio = 2
-	}
-	calcPrio, routedTeamRef, pinnedOvID, pinnedOvVer, bpErr := s.validateAndEvaluateWorkItemBlueprints(ctx, postgres.SessionContext{}, msg, prio, explicitPrio)
+	rules, bpErr := s.validateWorkItemCreation(ctx, postgres.SessionContext{}, msg)
 	if bpErr != nil {
 		return nil, bpErr
 	}
-	prio = calcPrio
-
-	var pinnedSchema *postgres.WorkItemPinnedSchema
-	if strings.TrimSpace(msg.BlueprintId) != "" {
-		if bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, postgres.SessionContext{}, msg.TenantId, msg.BlueprintId); rErr == nil && bp != nil {
-			pinnedSchema = buildWorkItemPinnedSchema(bp, ov)
-		}
-	}
+	prio, routedTeamRef := rules.priority, rules.routedTeam
+	root := rules.pins[msg.BlueprintId]
 
 	wiID := s.State.nextID("wi")
 	prefix := "INC"
@@ -3564,8 +3538,8 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		PrimaryResourceUri:     msg.PrimaryResourceUri,
 		ImpactedCfsUris:        impacted,
 		BlueprintId:            msg.BlueprintId,
-		PinnedOverrideId:       pinnedOvID,
-		PinnedOverrideVersion:  pinnedOvVer,
+		PinnedOverrideId:       root.OverrideID,
+		PinnedOverrideVersion:  root.OverrideVersion,
 		CustomFieldsJson:       msg.CustomFieldsJson,
 		SlaPolicyId:            effPolicyID,
 		OrderItems:             orderItems,
@@ -3579,11 +3553,8 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		UpdatedAt:              now,
 	}
 	s.State.workItems[wi.Id] = wi
-	if pinnedSchema != nil {
-		if s.State.workItemPinnedSchemas == nil {
-			s.State.workItemPinnedSchemas = make(map[string]*postgres.WorkItemPinnedSchema)
-		}
-		s.State.workItemPinnedSchemas[wi.Id] = pinnedSchema
+	if len(rules.pins) > 0 {
+		s.State.workItemPins[wi.Id] = rules.pins
 	}
 	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
 	return wi, nil
@@ -3715,65 +3686,6 @@ func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Reque
 		WorkItem:    wi,
 		Consistency: s.State.currentConsistency(),
 	}), nil
-}
-
-func (s *ControlPlaneServer) loadWorkItemPinnedSchemaBlob(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem) (pinnedEffectiveSchemaBlob, bool) {
-	if wi == nil {
-		return pinnedEffectiveSchemaBlob{}, false
-	}
-	if s.State.PGStore != nil {
-		if ps, err := s.State.PGStore.GetWorkItemPinnedSchema(ctx, sess, wi.TenantId, wi.Id); err == nil {
-			return decodeWorkItemPinnedSchema(ps.PinnedEffectiveSchemaJSON)
-		}
-		return pinnedEffectiveSchemaBlob{}, false
-	}
-	// Memory mode: caller holds `s.State.mu.Lock()`.
-	if ps := s.State.workItemPinnedSchemas[wi.Id]; ps != nil {
-		return decodeWorkItemPinnedSchema(ps.PinnedEffectiveSchemaJSON)
-	}
-	return pinnedEffectiveSchemaBlob{}, false
-}
-
-func (s *ControlPlaneServer) validateUpdatedWorkItemCustomFields(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, rawCustomJSON string) (string, error) {
-	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
-		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("custom_fields_json cannot be mutated on dispatched SERVICE_ORDER work items"))
-	}
-	trimmed := strings.TrimSpace(rawCustomJSON)
-	if trimmed == "" {
-		trimmed = "{}"
-	}
-	// B07: Validate strictly against the ticket's PINNED blueprint + override schema snapshot
-	// captured at creation so newer minor blueprint releases never break existing tickets!
-	if blob, hasPin := s.loadWorkItemPinnedSchemaBlob(ctx, sess, wi); hasPin {
-		if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(blob.JsonSchema, blob.OverridePatchJson, trimmed); vErr != nil {
-			label := blob.BlueprintKey
-			if label == "" {
-				label = wi.BlueprintId
-			}
-			return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("pinned blueprint %s: %w", label, vErr))
-		}
-		return trimmed, nil
-	}
-	if strings.TrimSpace(wi.BlueprintId) == "" {
-		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
-			return "", connect.NewError(connect.CodeInvalidArgument, err)
-		}
-		return trimmed, nil
-	}
-	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
-	if rErr != nil {
-		return "", connect.NewError(connect.CodeInternal, rErr)
-	}
-	if bp == nil {
-		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
-			return "", connect.NewError(connect.CodeInvalidArgument, err)
-		}
-		return trimmed, nil
-	}
-	if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(bp.JsonSchema, ov.GetSchemaSubtypePatchJson(), trimmed); vErr != nil {
-		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, vErr))
-	}
-	return trimmed, nil
 }
 
 func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Request[v1.UpdateWorkItemRequest]) (*connect.Response[v1.UpdateWorkItemResponse], error) {
@@ -3995,62 +3907,6 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 func canonicalizeTargetLifecycleState(kind v1.WorkItemKind, rawState string) (string, error) {
 	canonical, _, err := validateWorkItemLifecycleState(kind, rawState)
 	return canonical, err
-}
-
-func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, targetState string) error {
-	if s.State.CEL == nil {
-		return nil
-	}
-	var baseGuard, extGuard string
-	if blob, hasPin := s.loadWorkItemPinnedSchemaBlob(ctx, sess, wi); hasPin {
-		baseGuard = blob.BaseTransitionGuard
-		extGuard = blob.ExtTransitionGuard
-	} else {
-		if strings.TrimSpace(wi.BlueprintId) == "" {
-			return nil
-		}
-		bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
-		if rErr != nil {
-			return connect.NewError(connect.CodeInternal, rErr)
-		}
-		if bp == nil {
-			return nil
-		}
-		baseGuard = strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr())
-		extGuard = strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr())
-	}
-	if baseGuard == "" && extGuard == "" {
-		return nil
-	}
-
-	fields, _ := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
-	if fields == nil {
-		fields = map[string]any{}
-	}
-	envStr, _ := fields["environment"].(string)
-	fromCanon := postgres.FromSQLLifecycleState(postgres.ToSQLLifecycleState(wi.Kind, wi.LifecycleState))
-	evalCtx := blueprint.EvalContext{
-		Kind:        wi.Kind.String(),
-		Severity:    wi.Severity.String(),
-		Priority:    int64(wi.Priority),
-		FromState:   fromCanon,
-		ToState:     targetState,
-		Environment: envStr,
-		Fields:      fields,
-	}
-	if baseGuard != "" {
-		allowed, gErr := s.State.CEL.EvalGuard(baseGuard, evalCtx)
-		if gErr != nil || !allowed {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-1 CEL transition guard rejected %s -> %s", fromCanon, targetState))
-		}
-	}
-	if extGuard != "" {
-		allowed, gErr := s.State.CEL.EvalGuard(extGuard, evalCtx)
-		if gErr != nil || !allowed {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-2 CEL transition guard rejected %s -> %s", fromCanon, targetState))
-		}
-	}
-	return nil
 }
 
 func applyWorkItemStateTransitionTimers(

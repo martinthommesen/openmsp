@@ -318,6 +318,9 @@ jobs:
             wait "$PID"
           done
 
+      - name: Test migrations and storage with PostgreSQL 17 and row-level security
+        run: scripts/test-postgres.sh -v
+
       - name: Execute live multi-container Docker red-team & v1.0.1 GA E2E suite (-race)
         run: go test -v -count=1 -race -timeout 15m ./internal/integration/...
 

@@ -32,6 +32,9 @@ var PostgresWebhookCutover string
 //go:embed postgres/010_portal_services.sql
 var PostgresPortalServices string
 
+//go:embed postgres/011_blueprint_rules.sql
+var PostgresBlueprintRules string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -62,5 +65,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "008_relay_delivery.sql", SQL: PostgresRelayDelivery},
 		{Version: "009_webhook_cutover.sql", SQL: PostgresWebhookCutover},
 		{Version: "010_portal_services.sql", SQL: PostgresPortalServices},
+		{Version: "011_blueprint_rules.sql", SQL: PostgresBlueprintRules},
 	}
 }
