@@ -17,6 +17,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
@@ -822,30 +823,6 @@ func (s *State) notifyTraceUpdatedLocked() {
 	s.traceWaitCh = make(chan struct{})
 }
 
-func isTerminalTraceExecutionStatus(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "COMPLETED",
-		"COMPLETED_REMEDIATED",
-		"COMPLETED_OBSERVED",
-		"REMEDIATED",
-		"OBSERVED_NO_ACTION",
-		"OBSERVE_ONLY_UNCONFIGURED",
-		"DENIED",
-		"DENIED_BY_POLICY",
-		"REJECTED",
-		"REJECTED_BY_QUORUM",
-		"APPROVAL_REJECTED",
-		"APPROVAL_EXPIRED",
-		"FAILED",
-		"REMEDIATION_FAILED",
-		"CANCELLED",
-		"CANCELLED_BY_OPERATOR":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *ControlPlaneServer) streamLiveAgentTrace(
 	ctx context.Context,
 	caller CallerPrincipal,
@@ -869,7 +846,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 			if lErr != nil {
 				return nil, true, nil, connect.NewError(connect.CodeInternal, lErr)
 			}
-			terminal := ex.CompletedAt != nil || isTerminalTraceExecutionStatus(ex.Status)
+			terminal := ex.CompletedAt != nil || execution.IsTerminal(ex.Status)
 			for _, f := range frames {
 				if f.Phase == v1.TracePhase_TRACE_PHASE_COMPLETE || f.Phase == v1.TracePhase_TRACE_PHASE_ERROR {
 					terminal = true
@@ -885,7 +862,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 		if !ok || ex.TenantId != tenantID {
 			return nil, true, waitCh, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 		}
-		terminal := ex.CompletedAt != nil || isTerminalTraceExecutionStatus(ex.Status)
+		terminal := ex.CompletedAt != nil || execution.IsTerminal(ex.Status)
 		var out []*v1.AgentTraceFrame
 		for _, f := range s.State.agentTraces[ex.Id] {
 			if f.StepIndex > lastSentStep {
@@ -997,7 +974,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 							Status   string `json:"status"`
 							Terminal bool   `json:"terminal"`
 						}
-						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || isTerminalTraceExecutionStatus(payload.Status)) {
+						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || execution.IsTerminal(payload.Status)) {
 							select {
 							case jsTerminalCh <- struct{}{}:
 							default:

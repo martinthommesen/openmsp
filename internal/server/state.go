@@ -421,7 +421,7 @@ type State struct {
 	evalByIdemKey           map[string]*v1.EvaluateAgentActionResponse
 	capConsumeByIdem        map[string]*v1.ConsumeActionCapabilityResponse
 	agentTraces             map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
-	traceFrameSeen          map[string]map[string]int64      // agentExecutionID -> frameID -> stepIndex (B17)
+	traceFrameSeen          map[string]map[string]struct{}
 	approvals               map[string]*v1.ApprovalRequestSummary
 	sealedApprovalCaps      map[string]string // "tenantID|approvalID" -> KMS-sealed capability token
 	connectors              map[string]*v1.ConnectorBinding
@@ -932,7 +932,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		execByIdemKey:           make(map[string]string),
 		evalByIdemKey:           make(map[string]*v1.EvaluateAgentActionResponse),
 		agentTraces:             make(map[string][]*v1.AgentTraceFrame),
-		traceFrameSeen:          make(map[string]map[string]int64),
+		traceFrameSeen:          make(map[string]map[string]struct{}),
 		approvals:               make(map[string]*v1.ApprovalRequestSummary),
 		sealedApprovalCaps:      make(map[string]string),
 		connectors:              make(map[string]*v1.ConnectorBinding),

@@ -420,7 +420,7 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 	// 1. B17: Concurrent trace appends + duplicate frame_id deduplication.
 	ex, err := st.CreateOrGetAgentExecution(ctx, sess, &v1.AgentExecution{
 		TenantId: tid, EffectiveTier: v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED, Status: "RUNNING",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("CreateOrGetAgentExecution: %v", err)
 	}
@@ -430,9 +430,9 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			_, _, aErr := st.AppendAgentTraceFramesAtomic(ctx, sess, tid, ex.Id, "", false, []*v1.AgentTraceFrame{
+			_, aErr := st.AppendAgentTraceFramesAtomic(ctx, sess, tid, ex.Id, []*v1.AgentTraceFrame{
 				{FrameId: fmt.Sprintf("frame-%d", idx), Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: fmt.Sprintf("step %d", idx)},
-			}, nil)
+			})
 			if aErr != nil {
 				errs <- aErr
 			}
@@ -444,9 +444,9 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		t.Fatalf("concurrent trace append error: %v", e)
 	}
 	// Duplicate frame_id retry must NOT add a 9th frame!
-	if _, _, err := st.AppendAgentTraceFramesAtomic(ctx, sess, tid, ex.Id, "", false, []*v1.AgentTraceFrame{
+	if _, err := st.AppendAgentTraceFramesAtomic(ctx, sess, tid, ex.Id, []*v1.AgentTraceFrame{
 		{FrameId: "frame-0", Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "retry duplicate"},
-	}, nil); err != nil {
+	}); err != nil {
 		t.Fatalf("duplicate frame_id retry failed: %v", err)
 	}
 	frames, err := st.ListAgentTraceFrames(ctx, sess, tid, ex.Id, 0)

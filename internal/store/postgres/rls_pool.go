@@ -594,6 +594,8 @@ func FromSQLLifecycleState(sqlState string) string {
 
 func ToSQLAgentExecStatus(status string) string {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "WAITING_CHANGE", "DISPATCHED_TO_EDGE", "APPROVED_READY_FOR_WORKER", "REMEDIATION_FAILED":
+		return strings.ToLower(strings.TrimSpace(status))
 	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL", "AWAITING_HUMAN_QUORUM":
 		return "awaiting_approval"
 	case "OBSERVED_NO_ACTION", "COMPLETED_OBSERVED":
@@ -617,6 +619,8 @@ func ToSQLAgentExecStatus(status string) string {
 
 func FromSQLAgentExecStatus(sqlStatus string) string {
 	switch strings.ToLower(strings.TrimSpace(sqlStatus)) {
+	case "waiting_change", "dispatched_to_edge", "approved_ready_for_worker", "remediation_failed":
+		return strings.ToUpper(strings.TrimSpace(sqlStatus))
 	case "awaiting_approval":
 		return "AWAITING_HUMAN_APPROVAL"
 	case "observed_no_action":

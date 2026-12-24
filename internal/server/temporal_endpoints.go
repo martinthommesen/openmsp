@@ -17,6 +17,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -126,17 +127,6 @@ func (s *ControlPlaneServer) authenticateInternalWorker(r *http.Request, targetT
 	return caller, tenant.Id, http.StatusOK, nil
 }
 
-func isTerminalAgentExecutionStatus(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "CANCELLED", "CANCELLED_BY_OPERATOR", "DENIED_BY_POLICY",
-		"REJECTED_BY_QUORUM", "APPROVAL_REJECTED", "APPROVAL_EXPIRED",
-		"OBSERVED_NO_ACTION", "COMPLETED", "FAILED", "REMEDIATED":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, tenantID, agentExecID string) error {
 	execID := strings.TrimSpace(agentExecID)
 	if execID == "" || !id.IsUUID(execID) {
@@ -153,7 +143,7 @@ func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, te
 		if err != nil || ex == nil || ex.TenantId != tenantID {
 			return errors.New("agent_execution_id not found for tenant")
 		}
-		if isTerminalAgentExecutionStatus(ex.Status) {
+		if ex.CompletedAt != nil || execution.IsTerminal(ex.Status) {
 			return fmt.Errorf("agent_execution_id %q is in terminal state %s", execID, ex.Status)
 		}
 		return nil
@@ -161,15 +151,17 @@ func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, te
 	s.State.mu.RLock()
 	ex, ok := s.State.agentExecs[execID]
 	var status, exTenant string
+	var completed bool
 	if ok && ex != nil {
 		status = ex.Status
+		completed = ex.CompletedAt != nil
 		exTenant = ex.TenantId
 	}
 	s.State.mu.RUnlock()
 	if !ok || exTenant != tenantID {
 		return errors.New("agent_execution_id not found for tenant")
 	}
-	if isTerminalAgentExecutionStatus(status) {
+	if completed || execution.IsTerminal(status) {
 		return fmt.Errorf("agent_execution_id %q is in terminal state %s", execID, status)
 	}
 	return nil

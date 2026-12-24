@@ -20,6 +20,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/policy"
@@ -1769,7 +1770,7 @@ func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *conn
 				Status:                "RUNNING",
 				CreatedAt:             timestamppb.Now(),
 			}
-			stored, cErr := s.State.PGStore.CreateOrGetAgentExecution(ctx, sess, exec, nil)
+			stored, cErr := s.State.PGStore.CreateOrGetAgentExecution(ctx, sess, exec)
 			if cErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, cErr)
 			}
@@ -2175,7 +2176,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			if gErr != nil || agentExec == nil || agentExec.TenantId != tenantID {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("valid same-tenant agent_execution_id is required"))
 			}
-			if isTerminalAgentExecutionStatus(agentExec.Status) {
+			if agentExec.CompletedAt != nil || execution.IsTerminal(agentExec.Status) {
 				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("agent execution is %s", agentExec.Status))
 			}
 			tenant, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
@@ -2363,8 +2364,8 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 				if cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, sess, apr, "", req.Msg.IdempotencyKey, true, &auditIn); cErr != nil {
 					return nil, connect.NewError(connect.CodeInternal, cErr)
 				}
-				_, _, _ = s.State.PGStore.UpdateAgentExecutionStatus(ctx, sess, tenantID, req.Msg.AgentExecutionId, "AWAITING_HUMAN_QUORUM", false, nil, nil)
-				resp.ApprovalRequestId = aprID
+
+				resp.ApprovalRequestId = apr.Id
 				resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
 				resp.AuditSeal = &v1.AuditSeal{
 					TenantId:         tenantID,
@@ -2395,7 +2396,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("valid same-tenant agent_execution_id is required"))
 		}
-		if isTerminalAgentExecutionStatus(agentExec.Status) {
+		if agentExec.CompletedAt != nil || execution.IsTerminal(agentExec.Status) {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("agent execution is %s", agentExec.Status))
 		}
@@ -3618,7 +3619,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			}
 			if newSQLStatus == "rejected" {
 				if resolvedApr.AgentExecutionId != "" {
-					if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "APPROVAL_REJECTED", true, nil); uErr != nil {
+					if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "APPROVAL_REJECTED", nil); uErr != nil {
 						return uErr
 					}
 				}
@@ -3679,7 +3680,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 						return sErr
 					}
 					if resolvedApr.AgentExecutionId != "" {
-						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "DISPATCHED_TO_EDGE", false, []*v1.AgentTraceFrame{
+						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "DISPATCHED_TO_EDGE", []*v1.AgentTraceFrame{
 							{
 								Phase:               v1.TracePhase_TRACE_PHASE_ACT_MCP,
 								Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Minted single-use JTI `%s` and queued AEAD-sealed EdgeTask `%s` for zone `%s`.", resolvedApr.Id, mintedJTI, queuedEdgeID, cb.EdgeZone),
@@ -3699,7 +3700,7 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 						return sErr
 					}
 					if resolvedApr.AgentExecutionId != "" {
-						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "APPROVED_READY_FOR_WORKER", false, []*v1.AgentTraceFrame{
+						if uErr := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenantID, resolvedApr.AgentExecutionId, "APPROVED_READY_FOR_WORKER", []*v1.AgentTraceFrame{
 							{
 								Phase:               v1.TracePhase_TRACE_PHASE_OPA_GATE,
 								Summary:             fmt.Sprintf("Quorum satisfied (`%s`). Sealed single-use JTI `%s` under Tenant KEK for worker redemption.", resolvedApr.Id, mintedJTI),
@@ -3836,47 +3837,6 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 	}), nil
 }
 
-func extractExplicitExecutionStatusFromFrames(currentStatus string, frames []*v1.AgentTraceFrame) (string, bool) {
-	nextStatus := ""
-	markCompleted := false
-	for _, f := range frames {
-		if f == nil {
-			continue
-		}
-		if detail := strings.TrimSpace(f.TokenizedDetailJson); detail != "" && strings.HasPrefix(detail, "{") {
-			var payload map[string]any
-			if json.Unmarshal([]byte(detail), &payload) == nil {
-				for _, key := range []string{"executionStatus", "execution_status", "finalStatus", "final_status"} {
-					if raw, ok := payload[key].(string); ok && strings.TrimSpace(raw) != "" {
-						cand := strings.ToUpper(strings.TrimSpace(raw))
-						switch cand {
-						case "OBSERVED_NO_ACTION", "DENIED_BY_POLICY", "APPROVAL_REJECTED",
-							"APPROVAL_EXPIRED", "CANCELLED", "CANCELLED_BY_OPERATOR",
-							"FAILED", "COMPLETED", "REMEDIATION_FAILED":
-							nextStatus = cand
-							markCompleted = true
-						case "WAITING_CHANGE", "AWAITING_HUMAN_QUORUM", "DISPATCHED_TO_EDGE",
-							"APPROVED_READY_FOR_WORKER", "RUNNING":
-							nextStatus = cand
-							markCompleted = false
-						}
-					}
-				}
-			}
-		}
-		if nextStatus == "" {
-			if f.Phase == v1.TracePhase_TRACE_PHASE_ERROR {
-				nextStatus = "FAILED"
-				markCompleted = true
-			} else if f.Phase == v1.TracePhase_TRACE_PHASE_COMPLETE && !isTerminalAgentExecutionStatus(currentStatus) {
-				nextStatus = "COMPLETED"
-				markCompleted = true
-			}
-		}
-	}
-	return nextStatus, markCompleted
-}
-
 func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -3891,14 +3851,9 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 		if sErr != nil {
 			return nil, sErr
 		}
-		ex, gErr := s.State.PGStore.GetAgentExecution(ctx, sess, tenantID, req.Msg.AgentExecutionId)
-		if gErr != nil || ex == nil {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
-		}
-		nextStatus, markCompleted := extractExplicitExecutionStatusFromFrames(ex.Status, req.Msg.Frames)
-		latest, _, uErr := s.State.PGStore.AppendAgentTraceFramesAtomic(ctx, sess, tenantID, ex.Id, nextStatus, markCompleted, req.Msg.Frames, nil)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+		latest, err := s.State.PGStore.AppendAgentTraceFramesAtomic(ctx, sess, tenantID, req.Msg.AgentExecutionId, req.Msg.Frames)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
 		return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: latest}), nil
 	}
@@ -3910,58 +3865,52 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 	}
 	existing := s.State.agentTraces[ex.Id]
-	if s.State.traceFrameSeen == nil {
-		s.State.traceFrameSeen = make(map[string]map[string]int64)
-	}
 	seen := s.State.traceFrameSeen[ex.Id]
 	if seen == nil {
-		seen = make(map[string]int64)
-		for _, prev := range existing {
-			if prev != nil && strings.TrimSpace(prev.FrameId) != "" {
-				seen[strings.TrimSpace(prev.FrameId)] = prev.StepIndex
+		seen = make(map[string]struct{})
+		for _, prior := range existing {
+			if fid := strings.TrimSpace(prior.GetFrameId()); fid != "" {
+				seen[fid] = struct{}{}
 			}
 		}
 		s.State.traceFrameSeen[ex.Id] = seen
 	}
-
-	latest := int64(len(existing))
-	if len(existing) > 0 && existing[len(existing)-1].StepIndex > latest {
-		latest = existing[len(existing)-1].StepIndex
+	var last int64
+	if len(existing) > 0 {
+		last = existing[len(existing)-1].StepIndex
 	}
+	start := last
 	for _, f := range req.Msg.Frames {
 		if f == nil {
 			continue
 		}
 		fid := strings.TrimSpace(f.FrameId)
 		if fid != "" {
-			if prevStep, dup := seen[fid]; dup {
-				if prevStep > latest {
-					latest = prevStep
-				}
+			if _, dup := seen[fid]; dup {
 				continue
 			}
+			seen[fid] = struct{}{}
 		}
+		last++
 		cf := proto.Clone(f).(*v1.AgentTraceFrame)
 		cf.FrameId = fid
-		cf.StepIndex = int64(len(existing) + 1)
+		cf.StepIndex = last
 		if cf.Timestamp == nil {
 			cf.Timestamp = timestamppb.Now()
 		}
 		existing = append(existing, cf)
-		if fid != "" {
-			seen[fid] = cf.StepIndex
-		}
-		latest = cf.StepIndex
-	}
-	if nextStatus, markCompleted := extractExplicitExecutionStatusFromFrames(ex.Status, req.Msg.Frames); nextStatus != "" {
-		ex.Status = nextStatus
-		if markCompleted && ex.CompletedAt == nil {
-			ex.CompletedAt = timestamppb.Now()
+		if ex.CompletedAt == nil {
+			ex.Status = execution.AfterFrame(ex.Status, cf)
+			if execution.IsTerminal(ex.Status) {
+				ex.CompletedAt = timestamppb.Now()
+			}
 		}
 	}
-	s.State.agentTraces[ex.Id] = existing
-	s.State.notifyTraceUpdatedLocked()
-	return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: latest}), nil
+	if last > start {
+		s.State.agentTraces[ex.Id] = existing
+		s.State.notifyTraceUpdatedLocked()
+	}
+	return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: last}), nil
 }
 
 func (s *ControlPlaneServer) StreamAgentTrace(ctx context.Context, req *connect.Request[v1.StreamAgentTraceRequest], stream *connect.ServerStream[v1.StreamAgentTraceResponse]) error {

@@ -12,6 +12,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -2033,7 +2034,7 @@ func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenan
 // Agent Executions, Traces, Sliding Blast Budget & Idempotency Records
 // =============================================================================
 
-func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionContext, ex *v1.AgentExecution, initialFrame *v1.AgentTraceFrame) (*v1.AgentExecution, error) {
+func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionContext, ex *v1.AgentExecution) (*v1.AgentExecution, error) {
 	if ex.Id == "" || !id.IsUUID(ex.Id) {
 		ex.Id = id.NewV7()
 	}
@@ -2097,13 +2098,6 @@ func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionConte
 		)
 		if err != nil {
 			return err
-		}
-		if initialFrame != nil {
-			_, _ = tx.Exec(ctx, `
-				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
-				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
-				ON CONFLICT (tenant_id, agent_execution_id, step_index) DO NOTHING
-			`, out.TenantId, out.Id, max(int64(1), initialFrame.StepIndex), ToSQLTracePhase(initialFrame.Phase), initialFrame.Summary, jsonOrEmptyObject(initialFrame.TokenizedDetailJson))
 		}
 		return nil
 	})
@@ -2197,150 +2191,73 @@ func (s *Store) ListAgentExecutions(ctx context.Context, sess SessionContext, te
 	return out, err
 }
 
-// appendAgentTraceFramesTx locks the parent `agent_executions` row (`FOR UPDATE`),
-// atomically reserves monotonic `step_index` values from `agent_executions.last_trace_step_index`,
-// deduplicates retries via `frame_id` (`uidx_agent_trace_frames_frame_id`), and NEVER overwrites
-// an existing frame written by a concurrent writer (`B17`).
-func appendAgentTraceFramesTx(ctx context.Context, tx pgx.Tx, tenantID, execID string, frames []*v1.AgentTraceFrame) (int64, error) {
-	if len(frames) == 0 {
-		var curIdx int64
-		_ = tx.QueryRow(ctx, `
-			SELECT last_trace_step_index
-			  FROM public.agent_executions
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, execID).Scan(&curIdx)
-		return curIdx, nil
-	}
-
-	// Lock parent execution row to serialize concurrent frame appends across workers & pods (`B17`).
-	var lastIdx int64
+// The execution lock protects both the position and the outcome. Only an
+// inserted row consumes a step or participates in the status transition.
+func appendAgentTraceFramesTx(ctx context.Context, tx pgx.Tx, tenantID, execID string, frames []*v1.AgentTraceFrame, commandStatus string) (int64, error) {
+	var last int64
+	var status string
+	var completed bool
 	if err := tx.QueryRow(ctx, `
-		SELECT GREATEST(
-			ae.last_trace_step_index,
-			COALESCE((SELECT MAX(tf.step_index) FROM public.agent_trace_frames tf WHERE tf.tenant_id = ae.tenant_id AND tf.agent_execution_id = ae.id), 0)
-		)
-		  FROM public.agent_executions ae
-		 WHERE ae.tenant_id = $1::UUID AND ae.id = $2::UUID
-		 FOR UPDATE
-	`, tenantID, execID).Scan(&lastIdx); err != nil {
-		return 0, fmt.Errorf("lock agent_execution for trace append: %w", err)
+		    SELECT last_trace_step_index, status, completed_at IS NOT NULL
+		      FROM public.agent_executions
+		     WHERE tenant_id=$1::uuid AND id=$2::uuid
+		       FOR UPDATE`, tenantID, execID).Scan(&last, &status, &completed); err != nil {
+		return 0, fmt.Errorf("lock execution for trace append: %w", err)
 	}
-
+	start := last
+	next := FromSQLAgentExecStatus(status)
+	finished := completed || execution.IsTerminal(next)
 	for _, f := range frames {
 		if f == nil {
 			continue
 		}
-		frameID := strings.TrimSpace(f.FrameId)
-		if frameID != "" {
-			var existingStep int64
-			qErr := tx.QueryRow(ctx, `
-				SELECT step_index
-				  FROM public.agent_trace_frames
-				 WHERE tenant_id = $1::UUID
-				   AND agent_execution_id = $2::UUID
-				   AND frame_id = $3
-			`, tenantID, execID, frameID).Scan(&existingStep)
-			if qErr == nil {
-				f.StepIndex = existingStep
-				if existingStep > lastIdx {
-					lastIdx = existingStep
-				}
-				continue
-			}
-			if !errors.Is(qErr, pgx.ErrNoRows) {
-				return 0, qErr
-			}
-		}
-
-		nextStep := lastIdx + 1
-		if f.StepIndex > nextStep {
-			nextStep = f.StepIndex
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.agent_trace_frames (
-				tenant_id, agent_execution_id, step_index, frame_id, phase, summary, tokenized_detail_json
-			) VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6, $7::JSONB)
-			ON CONFLICT DO NOTHING
-		`, tenantID, execID, nextStep, nullableString(frameID), ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
+		tag, err := tx.Exec(ctx, `
+		    INSERT INTO public.agent_trace_frames (
+		        tenant_id, agent_execution_id, step_index, frame_id, phase, summary, tokenized_detail_json
+		    ) VALUES ($1::uuid,$2::uuid,$3,$4,$5,$6,$7::jsonb)
+		    ON CONFLICT (tenant_id,agent_execution_id,frame_id) WHERE frame_id IS NOT NULL DO NOTHING`,
+			tenantID, execID, last+1, nullableString(strings.TrimSpace(f.FrameId)), ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson))
+		if err != nil {
 			return 0, err
 		}
-		f.StepIndex = nextStep
-		lastIdx = nextStep
+		if tag.RowsAffected() == 0 {
+			continue
+		}
+		last++
+		if !finished && commandStatus == "" {
+			next = execution.AfterFrame(next, f)
+		}
 	}
-
+	if last == start && (len(frames) > 0 || commandStatus == "") {
+		return last, nil
+	}
+	if !finished && commandStatus != "" {
+		next = commandStatus
+	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE public.agent_executions
-		   SET last_trace_step_index = GREATEST(last_trace_step_index, $3)
-		 WHERE tenant_id = $1::UUID AND id = $2::UUID
-	`, tenantID, execID, lastIdx); err != nil {
+		    UPDATE public.agent_executions SET last_trace_step_index=$3, status=$4,
+		           completed_at=CASE WHEN $5 THEN COALESCE(completed_at,now()) ELSE completed_at END
+		     WHERE tenant_id=$1::uuid AND id=$2::uuid`, tenantID, execID, last, ToSQLAgentExecStatus(next), execution.IsTerminal(next)); err != nil {
 		return 0, err
 	}
-	return lastIdx, nil
+	return last, nil
 }
 
-// AppendAgentTraceFramesAtomic appends trace frames with atomic range reservation & `frame_id`
-// deduplication and returns the committed `last_trace_step_index` directly (avoiding a full
-// trace re-read on every append `B17`).
-func (s *Store) AppendAgentTraceFramesAtomic(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, execID, status string,
-	markCompleted bool,
-	frames []*v1.AgentTraceFrame,
-	auditIn *AuditAppendInput,
-) (int64, *audit.Entry, error) {
-	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
-	if err != nil {
-		return 0, nil, err
-	}
-	var (
-		committedStep int64
-		sealed        *audit.Entry
-	)
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if strings.TrimSpace(status) != "" {
-			if markCompleted {
-				if _, err := tx.Exec(ctx, `
-					UPDATE public.agent_executions
-					   SET status = $3, completed_at = COALESCE(completed_at, now())
-					 WHERE tenant_id = $1::UUID AND id = $2::UUID
-				`, tenantID, execID, ToSQLAgentExecStatus(status)); err != nil {
-					return err
-				}
-			} else {
-				if _, err := tx.Exec(ctx, `
-					UPDATE public.agent_executions
-					   SET status = $3
-					 WHERE tenant_id = $1::UUID AND id = $2::UUID
-				`, tenantID, execID, ToSQLAgentExecStatus(status)); err != nil {
-					return err
-				}
-			}
-		}
-		var fErr error
-		committedStep, fErr = appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames)
-		if fErr != nil {
-			return fErr
-		}
-		if preAudit != nil {
-			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
-			if aErr != nil {
-				return aErr
-			}
-			sealed = &e
-		}
-		return nil
+func (s *Store) AppendAgentTraceFramesAtomic(ctx context.Context, sess SessionContext, tenantID, execID string, frames []*v1.AgentTraceFrame) (int64, error) {
+	var last int64
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		last, err = appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames, "")
+		return err
 	})
-	return committedStep, sealed, err
+	return last, err
 }
 
-func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionContext, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame, auditIn *AuditAppendInput) (*v1.AgentExecution, *audit.Entry, error) {
-	_, sealed, err := s.AppendAgentTraceFramesAtomic(ctx, sess, tenantID, execID, status, markCompleted, frames, auditIn)
-	if err != nil {
-		return nil, nil, err
-	}
-	ex, err := s.GetAgentExecution(ctx, sess, tenantID, execID)
-	return ex, sealed, err
+// A server decision owns its status. Its trace may contain arbitrary tool
+// input, which must never be interpreted as the worker's execution result.
+func UpdateAgentExecutionStatusTx(ctx context.Context, tx pgx.Tx, tenantID, execID, status string, frames []*v1.AgentTraceFrame) error {
+	_, err := appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames, status)
+	return err
 }
 
 func (s *Store) ListAgentTraceFrames(ctx context.Context, sess SessionContext, tenantID, execID string, sinceStep int64) ([]*v1.AgentTraceFrame, error) {
@@ -2781,6 +2698,7 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		if idempotencyKey == "" {
 			idempotencyKey = "apr-idem-" + apr.Id
 		}
+		requestedID := apr.Id
 		var createdAt time.Time
 		err := tx.QueryRow(ctx, `
 			INSERT INTO public.approval_requests (
@@ -2812,6 +2730,11 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 		).Scan(&apr.Id, &createdAt)
 		if err != nil {
 			return err
+		}
+		if apr.AgentExecutionId != "" && apr.Id == requestedID {
+			if err := UpdateAgentExecutionStatusTx(ctx, tx, apr.TenantId, apr.AgentExecutionId, "AWAITING_HUMAN_QUORUM", nil); err != nil {
+				return err
+			}
 		}
 		apr.CreatedAt = timestamppb.New(createdAt)
 		apr.ExpiresAt = timestamppb.New(expiresAt)
@@ -3266,38 +3189,6 @@ func (s *Store) GetSealedApprovalCapability(ctx context.Context, sess SessionCon
 	return agentExecID, sealedToken, status, err
 }
 
-func UpdateAgentExecutionStatusTx(ctx context.Context, tx pgx.Tx, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame) error {
-	if strings.TrimSpace(execID) == "" {
-		return nil
-	}
-	if strings.TrimSpace(status) != "" {
-		sqlStatus := ToSQLAgentExecStatus(status)
-		if markCompleted {
-			if _, err := tx.Exec(ctx, `
-				UPDATE public.agent_executions
-				   SET status = $3, completed_at = COALESCE(completed_at, now())
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, execID, sqlStatus); err != nil {
-				return err
-			}
-		} else {
-			if _, err := tx.Exec(ctx, `
-				UPDATE public.agent_executions
-				   SET status = $3
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, execID, sqlStatus); err != nil {
-				return err
-			}
-		}
-	}
-	if len(frames) > 0 {
-		if _, err := appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEntry) error {
 	if entry == nil || strings.TrimSpace(entry.WorkItemId) == "" {
 		return nil
@@ -3623,18 +3514,22 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 				continue
 			}
 			var wfID string
-			_ = tx.QueryRow(ctx, `
+			if err := tx.QueryRow(ctx, `
 				SELECT COALESCE(temporal_workflow_id, '')
 				  FROM public.agent_executions
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, lr.agentExecID).Scan(&wfID)
-			_ = UpdateAgentExecutionStatusTx(ctx, tx, tenantID, lr.agentExecID, "FAILED", true, []*v1.AgentTraceFrame{
+			`, tenantID, lr.agentExecID).Scan(&wfID); err != nil {
+				return err
+			}
+			if err := UpdateAgentExecutionStatusTx(ctx, tx, tenantID, lr.agentExecID, "FAILED", []*v1.AgentTraceFrame{
 				{
 					Phase:               v1.TracePhase_TRACE_PHASE_ERROR,
 					Summary:             fmt.Sprintf("Edge Worker (`%s`) heartbeat lease expired during mutating `%s`; halted at-most-once without re-dispatch (`LEASE_EXPIRED_UNKNOWN_OUTCOME`).", edgeZone, lr.toolName),
 					TokenizedDetailJson: `{"plane":"EDGE_MTLS","status":"LEASE_EXPIRED_UNKNOWN_OUTCOME"}`,
 				},
-			})
+			}); err != nil {
+				return err
+			}
 			if strings.TrimSpace(wfID) != "" {
 				sigPayload, _ := json.Marshal(map[string]any{
 					"dispatchKind": "signal_edge",
@@ -3903,33 +3798,26 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 		}
 
 		if agentExecID != "" {
-			_ = tx.QueryRow(ctx, `
+			if err := tx.QueryRow(ctx, `
 				SELECT COALESCE(temporal_workflow_id, ''), COALESCE(temporal_run_id, '')
 				  FROM public.agent_executions
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, agentExecID).Scan(&temporalWorkflowID, &temporalRunID)
+			`, tenantID, agentExecID).Scan(&temporalWorkflowID, &temporalRunID); err != nil {
+				return err
+			}
 
 			nextStatus := "failed"
-			phase := "error"
+			phase := v1.TracePhase_TRACE_PHASE_ERROR
 			summary := fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure (%s): %s", edgeZone, toolName, statusLabel, errMsg)
 			detailBytes, _ := json.Marshal(map[string]string{"plane": "EDGE_MTLS", "status": statusLabel})
 			if succeeded {
 				nextStatus = "completed"
-				phase = "complete"
+				phase = v1.TracePhase_TRACE_PHASE_COMPLETE
 				summary = fmt.Sprintf("Edge Worker (`%s`) completed `%s`: %s", edgeZone, toolName, outputSummary)
 			}
-			_, _ = tx.Exec(ctx, `
-				UPDATE public.agent_executions
-				   SET status = $3, completed_at = $4
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, agentExecID, nextStatus, now)
-			var nextIdx int64
-			_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) + 1 FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, agentExecID).Scan(&nextIdx)
-			_, _ = tx.Exec(ctx, `
-				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
-				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
-			`, tenantID, agentExecID, max(int64(1), nextIdx), phase, summary, detailBytes)
-
+			if err := UpdateAgentExecutionStatusTx(ctx, tx, tenantID, agentExecID, nextStatus, []*v1.AgentTraceFrame{{Phase: phase, Summary: summary, TokenizedDetailJson: string(detailBytes)}}); err != nil {
+				return err
+			}
 			if strings.TrimSpace(temporalWorkflowID) != "" {
 				sigPayload, _ := json.Marshal(map[string]any{
 					"dispatchKind": "signal_edge",

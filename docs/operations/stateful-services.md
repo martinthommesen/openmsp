@@ -60,3 +60,9 @@ To run the PostgreSQL tests locally, use `scripts/test-postgres.sh -v` with Dock
 ## SLA calendars
 
 A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Deleting or changing a calendar affects future projections. Migration 012 converts empty SLA target objects to lists. Check any other non-list values in `sla_policies.target_matrix` against the intended targets before upgrading. The migration rejects malformed target sets.
+
+## Execution traces
+
+Drain existing execution writers before applying migration 013. It reconciles the last step of each execution with its stored frames. Send a stable, unique `frame_id` for each logical step and reuse it on retries. The server assigns the step number and uses `executionStatus` in the frame details for explicit outcomes. A duplicate leaves the execution unchanged. Later diagnostics can extend a completed trace without changing the outcome.
+
+For existing runs, check for rows with a non-null `completed_at` and an active status such as `running` or `awaiting_approval`. Compare those rows to the original trace and workflow result before correcting their status. The migration preserves the recorded outcome and cannot infer missing history.
