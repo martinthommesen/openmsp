@@ -22,6 +22,10 @@ When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mount
 | **`TMF656`** Service Problem | `/serviceProblemManagement/v5/serviceProblem` | `GET` (list/by-ID), `POST`, `PATCH` | `ServiceProblemCreateEvent`, `ServiceProblemStatusChangeEvent` | `POST`/`PATCH` (RFC 7396 & RFC 6902) route through the shared version-guarded command layer. |
 | **`TMF669`** Party Role | `/partyRoleManagement/v5/partyRole` | `GET` (list/by-ID) | Registered `/hub` | Synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can manage `OpenMSPPlatformAdmin`. |
 
+### Tenant-scoped service and resource inventory
+
+TMF638 and TMF639 inventory links include `tenantId`. Follow the returned `href` to read the same service or resource, including when two organizations use the same SID URI. An unscoped lookup with multiple visible matches returns HTTP 409. Choose an organization from the list and retry with its `tenantId`. An explicit inaccessible tenant returns HTTP 404. Send a single URI path segment with percent encoding applied once. Aliases resolve within each tenant.
+
 ### Monthly usage statements
 
 Issue a statement with `CatalogService.GenerateTenantUsageStatement` or `POST /tmf-api/usageManagement/v5/usage` as an MSP operator with access to the tenant. Send an explicit tenant and UTC billing month. An omitted month uses the current UTC month. A request for an open month captures the available data at issuance.

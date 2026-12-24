@@ -161,7 +161,7 @@ func TestPostgresOrderWorkerWebhook(t *testing.T) {
 	if first.AgentExecutionID != denied.AgentExecutionID || first.AgentExecutionID != retry.AgentExecutionID || first.AgentExecutionID == rollback.AgentExecutionID || !rollback.Result.Mutated || posts.Load() != 1 || deletes.Load() != 1 {
 		t.Fatalf("lost idempotency: %d submissions, %d reversals", posts.Load(), deletes.Load())
 	}
-	node, ok, err := w.st.PGStore.GetGraphNode(t.Context(), w.session, "", tenant, target, time.Now())
+	node, ok, err := w.st.PGStore.GetGraphNode(t.Context(), w.session, tenant, target)
 	if err != nil || !ok || len(node.ActiveSources) != 1 || node.ActiveSources["other"].Attributes["display_name"] != "Concurrent writer" {
 		t.Fatalf("concurrent state lost: %v %v", node, err)
 	}
@@ -292,7 +292,7 @@ func TestPostgresOrderWorkerNamespace(t *testing.T) {
 	w.authorize(t, cb)
 	order := createOrder(t, NewControlPlaneServer(w.st), postgresWorkerContext(t, w.session), tenant, bp.Id, "", `{"namespace_slug":"warehouse","environment":"staging","cpu_quota_cores":8,"cost_center":"CC-44"}`, v1.OrderItemAction_ORDER_ITEM_ACTION_ADD)
 	result := w.attempt(t, order, id.NewV7(), false, true, serviceorder.Fulfilled)
-	node, ok, err := w.st.PGStore.GetGraphNode(t.Context(), w.session, "", tenant, order.OrderItems[0].TargetCfsUri, time.Now())
+	node, ok, err := w.st.PGStore.GetGraphNode(t.Context(), w.session, tenant, order.OrderItems[0].TargetCfsUri)
 	if err != nil || !ok {
 		t.Fatalf("missing service: %v", err)
 	}

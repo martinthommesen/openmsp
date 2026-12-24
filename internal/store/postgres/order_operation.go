@@ -60,7 +60,7 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 					return graph.NodeSnapshot{}, false, err
 				}
 			}
-			return getGraphNodeTx(ctx, tx, r.TenantId, target, now)
+			return getGraphNodeTx(ctx, tx, r.TenantId, target)
 		}
 		out, change, err = op.Advance(r, load, previous, now)
 		if err != nil {

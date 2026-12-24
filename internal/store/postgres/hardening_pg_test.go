@@ -316,7 +316,7 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	if err := <-done; err != nil {
 		t.Fatalf("tx2 failed: %v", err)
 	}
-	node, found, err := st.GetGraphNode(ctx, sess, "", tid, uri, marchTime)
+	node, found, err := st.GetGraphNode(ctx, sess, tid, uri)
 	if err != nil || !found || len(node.ActiveSources) != 2 || node.DisplayName != "Router A" {
 		t.Fatalf("B10 violated: found=%v sources=%d display=%q err=%v", found, len(node.ActiveSources), node.DisplayName, err)
 	}
@@ -329,7 +329,7 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	}); err == nil {
 		t.Fatal("expected invalid batch to fail")
 	}
-	if _, exists, _ := st.GetGraphNode(ctx, sess, "", tid, goodURI, marchTime); exists {
+	if _, exists, _ := st.GetGraphNode(ctx, sess, tid, goodURI); exists {
 		t.Fatal("B16 violated: partial batch committed despite later invalid assertion")
 	}
 
@@ -848,7 +848,7 @@ func TestPGPortalProjectsSubscriptionsWithinScope(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if nodes, err := st.ListGraphNodes(ctx, requester, "", tid, "", "", time.Now()); err != nil || len(nodes) != 0 {
+	if nodes, err := st.ListGraphNodes(ctx, requester, graph.NodeFilter{}); err != nil || len(nodes) != 0 {
 		t.Fatalf("operational nodes: %v, %v", nodes, err)
 	}
 	if services, err := st.PortalServices(ctx, requester, tid); err != nil || len(services) != 1 || services[0].DisplayName != "E-mail" {

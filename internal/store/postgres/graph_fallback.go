@@ -653,7 +653,7 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 	return err
 }
 
-func rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype string, reqCosign bool, mergedRaw, sourcesRaw []byte, updatedAt time.Time, now time.Time) graph.NodeSnapshot {
+func rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype string, reqCosign bool, mergedRaw, sourcesRaw []byte, updatedAt time.Time) graph.NodeSnapshot {
 	var merged storedGraphMergedState
 	_ = json.Unmarshal(mergedRaw, &merged)
 	if merged.Attributes == nil {
@@ -695,7 +695,6 @@ func rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype string, reqCosign boo
 	if c, ok := merged.Attributes["business_criticality"].(string); ok && c != "" {
 		crit = strings.ToLower(c)
 	}
-	_ = now
 	return graph.NodeSnapshot{
 		TenantID:                tenantID,
 		SidURI:                  sidURI,
@@ -714,75 +713,66 @@ func rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype string, reqCosign boo
 	}
 }
 
-// GetGraphNode performs an O(1) SQL-pushed-down lookup on `idx_graph_snapshots_uri`
-// under `FORCE ROW LEVEL SECURITY` for read-your-writes TMF638/639 consistency (**M2-Q5**).
-func (s *Store) GetGraphNode(ctx context.Context, sess SessionContext, _ string, tenantID, sidURI string, now time.Time) (graph.NodeSnapshot, bool, error) {
+func (s *Store) GetGraphNode(ctx context.Context, sess SessionContext, tenantID, sidURI string) (graph.NodeSnapshot, bool, error) {
 	var out graph.NodeSnapshot
 	var found bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var err error
-		out, found, err = getGraphNodeTx(ctx, tx, tenantID, sidURI, now)
+		out, found, err = getGraphNodeTx(ctx, tx, tenantID, sidURI)
 		return err
 	})
 	return out, found, err
 }
 
-func getGraphNodeTx(ctx context.Context, tx pgx.Tx, tenantID, sidURI string, now time.Time) (graph.NodeSnapshot, bool, error) {
-	var out graph.NodeSnapshot
-	resolved := resolveAliasURITx(ctx, tx, tenantID, sidURI)
-	var (
-		layerStr, subtype     string
-		reqCosign             bool
-		mergedRaw, sourcesRaw []byte
-		updatedAt             time.Time
-	)
-	err := tx.QueryRow(ctx, `
-			SELECT sid_layer::TEXT, subtype, require_client_prod_cosign, merged_state, active_sources, updated_at
-			  FROM public.graph_snapshots
-			 WHERE tenant_id = $1::UUID AND is_edge = false AND sid_uri = $2
-		`, tenantID, resolved).Scan(&layerStr, &subtype, &reqCosign, &mergedRaw, &sourcesRaw, &updatedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return out, false, nil
-		}
-		return out, false, err
+func getGraphNodeTx(ctx context.Context, tx pgx.Tx, tenantID, sidURI string) (graph.NodeSnapshot, bool, error) {
+	uri := strings.TrimSpace(sidURI)
+	if uri == "" {
+		return graph.NodeSnapshot{}, false, nil
 	}
-	out = rowToNodeSnapshot(tenantID, resolved, layerStr, subtype, reqCosign, mergedRaw, sourcesRaw, updatedAt, now)
-	return out, true, nil
+	items, err := inventoryTx(ctx, tx, []string{tenantID}, graph.NodeFilter{URI: uri})
+	if err != nil || len(items) == 0 {
+		return graph.NodeSnapshot{}, false, err
+	}
+	return items[0], true, nil
 }
 
-// ListGraphNodes pushes `tenant_id`, `sid_layer`, and `subtype` predicates directly down into PostgreSQL.
-func (s *Store) ListGraphNodes(ctx context.Context, sess SessionContext, _ string, tenantID, layerFilter, subtypeFilter string, now time.Time) ([]graph.NodeSnapshot, error) {
+func (s *Store) ListGraphNodes(ctx context.Context, sess SessionContext, filter graph.NodeFilter) ([]graph.NodeSnapshot, error) {
 	var out []graph.NodeSnapshot
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT sid_uri, sid_layer::TEXT, subtype, require_client_prod_cosign, merged_state, active_sources, updated_at
-			  FROM public.graph_snapshots
-			 WHERE tenant_id = $1::UUID
-			   AND is_edge = false
-			   AND ($2 = '' OR sid_layer::TEXT = $2)
-			   AND ($3 = '' OR subtype = $3)
-			 ORDER BY sid_uri ASC
-		`, tenantID, strings.TrimSpace(layerFilter), strings.TrimSpace(subtypeFilter))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var (
-				sidURI, layerStr, subtype string
-				reqCosign                 bool
-				mergedRaw, sourcesRaw     []byte
-				updatedAt                 time.Time
-			)
-			if err := rows.Scan(&sidURI, &layerStr, &subtype, &reqCosign, &mergedRaw, &sourcesRaw, &updatedAt); err != nil {
-				return err
-			}
-			out = append(out, rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype, reqCosign, mergedRaw, sourcesRaw, updatedAt, now))
-		}
-		return rows.Err()
+		var err error
+		out, err = inventoryTx(ctx, tx, sess.AuthorizedTenantIDs, filter)
+		return err
 	})
 	return out, err
+}
+
+// Resolve aliases and read the snapshot in a single statement. The explicit
+// tenant list narrows RLS scope for callers with a wider administrative role.
+func inventoryTx(ctx context.Context, tx pgx.Tx, tenantIDs []string, filter graph.NodeFilter) ([]graph.NodeSnapshot, error) {
+	rows, err := tx.Query(ctx, `
+        SELECT n.tenant_id::text, n.sid_uri,n.sid_layer::text,n.subtype,n.require_client_prod_cosign,n.merged_state,n.active_sources,n.updated_at
+          FROM public.graph_snapshots n
+         WHERE n.tenant_id=ANY($1::uuid[]) AND NOT n.is_edge
+           AND ($2='' OR n.sid_layer::text=$2)
+           AND ($3='' OR n.subtype=$3)
+           AND ($4::text='' OR n.sid_uri=COALESCE(
+               (SELECT a.canonical_sid_uri FROM public.graph_entity_aliases a
+                 WHERE a.tenant_id=n.tenant_id AND a.alias_uri=$4),$4))
+         ORDER BY n.tenant_id,n.sid_uri
+    `, tenantIDs, filter.Layer, filter.Subtype, filter.URI)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (graph.NodeSnapshot, error) {
+		var tenant, uri, layer, subtype string
+		var cosign bool
+		var merged, sources []byte
+		var updated time.Time
+		if err := row.Scan(&tenant, &uri, &layer, &subtype, &cosign, &merged, &sources, &updated); err != nil {
+			return graph.NodeSnapshot{}, err
+		}
+		return rowToNodeSnapshot(tenant, uri, layer, subtype, cosign, merged, sources, updated), nil
+	})
 }
 
 // LoadAllCompactedGraphAssertions loads every compacted node and edge from `public.graph_snapshots`

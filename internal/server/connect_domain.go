@@ -1978,27 +1978,18 @@ func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v
 		return nil, err
 	}
 	now := time.Now().UTC()
-	_, rootInfraID := s.State.ProviderIDs()
-
+	var snap graph.NodeSnapshot
+	var ok bool
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
+		provider, _ := s.State.ProviderIDs()
+		sess := sessionFromAuthMap(caller, map[string]bool{tenantID: true}, provider, "")
+		snap, ok, err = s.State.PGStore.GetGraphNode(ctx, sess, tenantID, req.Msg.SidUri)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
 		}
-		snap, ok, gErr := s.State.PGStore.GetGraphNode(ctx, sess, rootInfraID, tenantID, req.Msg.SidUri, now)
-		if gErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, gErr)
-		}
-		if !ok {
-			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("SID node %q not found", req.Msg.SidUri))
-		}
-		return connect.NewResponse(&v1.GetNodeResponse{
-			Node:        nodeSnapToProto(snap, now),
-			Consistency: s.State.currentConsistency(),
-		}), nil
+	} else {
+		snap, ok = s.State.Graph.GetNode(tenantID, strings.TrimSpace(req.Msg.SidUri))
 	}
-
-	snap, ok := s.State.Graph.GetNode(tenantID, req.Msg.SidUri)
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("SID node %q not found", req.Msg.SidUri))
 	}
@@ -2022,21 +2013,11 @@ func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request
 		return nil, err
 	}
 	now := time.Now().UTC()
-	_, rootInfraID := s.State.ProviderIDs()
-
-	var snaps []graph.NodeSnapshot
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
-		}
-		var lErr error
-		snaps, lErr = s.State.PGStore.ListGraphNodes(ctx, sess, rootInfraID, tenantID, sidLayerToString(req.Msg.SidLayer), req.Msg.Subtype, now)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-	} else {
-		snaps = s.State.Graph.ListNodes(tenantID, sidLayerToString(req.Msg.SidLayer), req.Msg.Subtype)
+	provider, _ := s.State.ProviderIDs()
+	sess := sessionFromAuthMap(caller, map[string]bool{tenantID: true}, provider, "")
+	snaps, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: sidLayerToString(req.Msg.SidLayer), Subtype: strings.TrimSpace(req.Msg.Subtype)})
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]*v1.SidGraphNode, 0, len(snaps))
