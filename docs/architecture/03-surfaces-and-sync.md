@@ -53,9 +53,9 @@ Client approvers and admins review customer lockbox requests in the portal for t
 
 ### Decisions, drafts and execution history
 
-Triage lists each proposal for a ticket. Select **Review change** to inspect the exact action and its required approvals. The portal offers the same review for proposals that require a customer signature. One rejection closes the request. Production co-signing requires both an MSP and a client vote. Approvals must cover all listed production services. Switching a development persona never submits a vote.
+Triage lists each proposal for a ticket. Select **Review change** to inspect the exact action and its required approvals. The portal offers the same review for proposals that require a customer signature. One rejection closes the request. When co-signing is required, each listed production service needs both an MSP and a client vote. The coverage count includes a service only after it has all required approvals. Switching a development persona never submits a vote.
 
-Changing a proposal clears its votes. The requester and every editor must leave the decision to independent reviewers. A reviewer who has already voted cannot vote twice on the same revision. If a request changes during review, close the dialog and reopen the current revision. Cancelling or finishing a run expires any still-pending proposals for that execution.
+Use **Edit proposal** to change the desired result. Keep the listed target resources and the expected current revision. **Save and reset votes** clears previous votes and leaves the request pending. A connector change requires a new evaluation. The requester and every editor must leave the decision to independent reviewers. A reviewer who has already voted cannot vote twice on the same revision. If a request changes during review, close the dialog and reopen the current revision. Cancelling or finishing a run expires any still-pending proposals for that execution.
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 

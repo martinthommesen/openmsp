@@ -41,11 +41,27 @@ export function accessDetails(apr: ApprovalRow) {
   }
 }
 
+function sameScope(left: readonly string[], right: readonly string[]) {
+  return (
+    left.length === right.length && left.every((value, i) => value === right[i])
+  )
+}
+
 export function sameRevision(apr: ApprovalRow, reviewed: ApprovalRow) {
   return (
     apr.id === reviewed.id &&
     apr.tenantId === reviewed.tenantId &&
     apr.subjectKind === reviewed.subjectKind &&
+    apr.agentExecutionId === reviewed.agentExecutionId &&
+    apr.workItemId === reviewed.workItemId &&
+    apr.mcpToolName === reviewed.mcpToolName &&
+    apr.connectorBindingId === reviewed.connectorBindingId &&
+    apr.connectorBindingVersion === reviewed.connectorBindingVersion &&
+    apr.expectedTargetPreconditionRevision ===
+      reviewed.expectedTargetPreconditionRevision &&
+    apr.expiresAtMs === reviewed.expiresAtMs &&
+    sameScope(apr.targetResourceUris, reviewed.targetResourceUris) &&
+    sameScope(apr.requiredServices, reviewed.requiredServices) &&
     apr.currentPayloadJcsSha256 === reviewed.currentPayloadJcsSha256 &&
     apr.currentPayloadJson === reviewed.currentPayloadJson &&
     apr.requireClientProdCosign === reviewed.requireClientProdCosign &&

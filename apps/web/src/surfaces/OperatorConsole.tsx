@@ -1,4 +1,4 @@
-import { canonicalizeJsonForCompare } from "../runtime/json_compare"
+import { validateAmendmentDraft } from "../runtime/approval_payload"
 import {
   WorkItemKind,
   VisibilityTier,
@@ -63,60 +63,6 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     }
     return <React.Fragment key={idx}>{segment}</React.Fragment>
   })
-}
-
-const validateAmendmentDraft = (
-  draft: string,
-  originalJson: string,
-): { readonly valid: boolean; readonly errorMessage: string | null } => {
-  const trimmed = draft.trim()
-  if (trimmed === "") {
-    return {
-      valid: false,
-      errorMessage: "Amended payload JSON cannot be empty.",
-    }
-  }
-  let parsedDraft: unknown
-  try {
-    parsedDraft = JSON.parse(trimmed)
-  } catch {
-    return {
-      valid: false,
-      errorMessage: "Amended payload must be valid JSON.",
-    }
-  }
-  if (
-    typeof parsedDraft !== "object" ||
-    parsedDraft === null ||
-    Array.isArray(parsedDraft)
-  ) {
-    return {
-      valid: false,
-      errorMessage: "Amended payload must be a JSON object.",
-    }
-  }
-  try {
-    const parsedOriginal = JSON.parse(originalJson) as unknown
-    if (
-      canonicalizeJsonForCompare(parsedDraft) ===
-      canonicalizeJsonForCompare(parsedOriginal)
-    ) {
-      return {
-        valid: false,
-        errorMessage:
-          "Modify at least one payload field before amending and resetting quorum.",
-      }
-    }
-  } catch {
-    if (trimmed === originalJson.trim()) {
-      return {
-        valid: false,
-        errorMessage:
-          "Modify at least one payload field before amending and resetting quorum.",
-      }
-    }
-  }
-  return { valid: true, errorMessage: null }
 }
 
 const styles = stylex.create({
@@ -698,14 +644,7 @@ export function OperatorConsole(props?: {
       editable.expiresAtMs <= Date.now()
     )
       return
-    const check = validateAmendmentDraft(
-      modifiedPayloadDraft,
-      pinnedModifyApproval.currentPayloadJson,
-    )
-    if (!check.valid) {
-      setAmendError(check.errorMessage ?? "Invalid payload amendment.")
-      return
-    }
+    if (!amendValidation.valid) return
     const pinned = pinnedModifyApproval
     const trimmedPayload = modifiedPayloadDraft.trim()
     setAmendError("")
@@ -1236,7 +1175,7 @@ export function OperatorConsole(props?: {
           setModifiedPayloadDraft("")
         }}
         allowBackdropDismiss={false}
-        title="Modify Proposed Tool Payload"
+        title="Edit proposal"
       >
         <form
           onSubmit={(e) => void handleAmendApprovalPayload(e)}
@@ -1256,25 +1195,29 @@ export function OperatorConsole(props?: {
               <code {...stylex.props(styles.inlineCode)}>
                 {pinnedModifyApproval.currentPayloadJcsSha256.slice(0, 16)}...
               </code>
-              ). Submitting an amendment resets votes and never casts an
-              approval vote.
+              ). Saving clears all votes. Another reviewer must approve the changes.
+              Keep the same target and expected revision.
             </p>
           ) : null}
           <label htmlFor={modifyPayloadId} {...stylex.props(ui.label)}>
-            <span>JSON Tool Input (re-hashed as RFC 8785 JCS)</span>
+            <span>Tool input (JSON)</span>
             <textarea
               id={modifyPayloadId}
+              rows={7}
               autoFocus
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
               disabled={amendSubmitting}
               value={modifiedPayloadDraft}
-              aria-invalid={!amendValidation.valid ? "true" : "false"}
+              aria-invalid={!!amendValidation.errorMessage}
               aria-describedby={
                 amendValidation.errorMessage ? modifyPayloadErrId : undefined
               }
-              onChange={(e) => setModifiedPayloadDraft(e.target.value)}
+              onChange={(e) => {
+                setAmendError("")
+                setModifiedPayloadDraft(e.target.value)
+              }}
               {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
             />
           </label>
@@ -1288,6 +1231,7 @@ export function OperatorConsole(props?: {
           {amendValidation.errorMessage ? (
             <p
               id={modifyPayloadErrId}
+              role="status"
               {...stylex.props(styles.validationError)}
             >
               {amendValidation.errorMessage}
@@ -1300,8 +1244,8 @@ export function OperatorConsole(props?: {
               disabled={!amendValidation.valid || amendSubmitting || staleDraft}
             >
               {amendSubmitting
-                ? "Amending Payload..."
-                : "Amend Payload & Reset Quorum"}
+                ? "Saving changes..."
+                : "Save and reset votes"}
             </Button>
             <Button
               onClick={() => {

@@ -1,5 +1,7 @@
 import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
+import { validateAmendmentDraft } from "./approval_payload"
+import { computeBytesSha256Hex } from "./digest"
 import { canonicalizeJsonForCompare } from "./json_compare"
 import { clone, create } from "@bufbuild/protobuf"
 import {
@@ -81,6 +83,7 @@ import type {
 
 export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
 
+const paymentsBinding = "23a9df4b-1b4c-5f0d-8e1a-500000000101"
 export const DEMO_INITIAL_APPROVAL_PAYLOAD =
   '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
 
@@ -233,9 +236,15 @@ export const SEEDED_APPROVALS: ReadonlyArray<ApprovalRow> = [
     workItemId: DEMO_IDS.workItemFjordBank1042,
     agentExecutionId: DEMO_IDS.agentExec701,
     mcpToolName: "argocd.rollbackToRevision",
+    connectorBindingId: paymentsBinding,
+    connectorBindingVersion: 1n,
+    expectedTargetPreconditionRevision: "a81f2c9",
+    targetResourceUris: [
+      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
+    ],
     currentPayloadJson: DEMO_INITIAL_APPROVAL_PAYLOAD,
     currentPayloadJcsSha256:
-      "6c4c07e939a00676c19f911880a29e37881ef0b04e67969e32f02b922d97e4ab",
+      "70299ca5de240a879b0d4bac38e24a9249a9d804320f9e7b520f138c96a9ecd5",
     requireClientProdCosign: true,
     decisionCount: 0,
     status: "PENDING",
@@ -348,6 +357,10 @@ export const createDemoFallbackClients = (
         workItemId: apr.workItemId,
         agentExecutionId: apr.agentExecutionId,
         mcpToolName: apr.mcpToolName,
+        connectorBindingId: apr.connectorBindingId,
+        connectorBindingVersion: apr.connectorBindingVersion,
+        expectedTargetPreconditionRevision: apr.expectedTargetPreconditionRevision,
+        targetResourceUris: [...apr.targetResourceUris],
         currentPayloadJson: apr.currentPayloadJson,
         currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
         version: apr.version,
@@ -586,7 +599,7 @@ export const createDemoFallbackClients = (
   const localConnectors: Array<ConnectorBinding> = [
     {
       $typeName: "openmsp.v1.ConnectorBinding",
-      id: "23a9df4b-1b4c-5f0d-8e1a-500000000101",
+      id: paymentsBinding,
       tenantId: DEMO_IDS.tenantFjordBank,
       connectorType: "gitops.argocd",
       name: "FjordBank Prod Payments Edge ArgoCD",
@@ -2547,8 +2560,42 @@ export const createDemoFallbackClients = (
         )
         return { items, page: { totalCount: BigInt(items.length) } }
       },
-      decideApprovalRequest: (req) =>
-        demoCommand(req, () => {
+      decideApprovalRequest: async (req) => {
+        const reviewer = hooks.getCurrentPersona().actorId
+        const modifying = req.amendOnly || req.modifiedPayloadJson !== undefined
+        let amendment: { canonical: string; digest: string } | undefined
+        if (modifying) {
+          const draft = req.modifiedPayloadJson ?? ""
+          const previous = visibleApprovals().find(
+            (item) =>
+              item.id === req.approvalRequestId &&
+              item.tenantId === req.tenantId,
+          )
+          if (
+            previous &&
+            previous.currentPayloadJcsSha256 === req.expectedPayloadJcsSha256
+          ) {
+            const parsed = validateAmendmentDraft(
+              draft,
+              previous.currentPayloadJson,
+            )
+            if (!parsed.valid)
+              throw new ConnectError(
+                parsed.errorMessage ?? "Make a change before saving.",
+                Code.InvalidArgument,
+              )
+            const digest = await computeBytesSha256Hex(
+              new TextEncoder().encode(parsed.canonical),
+            )
+            amendment = { canonical: parsed.canonical, digest }
+          }
+        }
+        if (hooks.getCurrentPersona().actorId !== reviewer)
+          throw new ConnectError(
+            "The reviewer changed. Reopen the proposal.",
+            Code.FailedPrecondition,
+          )
+        return demoCommand(req, () => {
           const persona = hooks.getCurrentPersona()
           const apr = visibleApprovals().find(
             (a) =>
@@ -2573,7 +2620,22 @@ export const createDemoFallbackClients = (
               Code.FailedPrecondition,
             )
 
-          if (req.amendOnly || req.modifiedPayloadJson !== undefined) {
+          if (
+            (modifying || req.approved) &&
+            apr.connectorBindingId &&
+            !localConnectors.some(
+              (b) =>
+                b.tenantId === apr.tenantId &&
+                b.id === apr.connectorBindingId &&
+                b.enabled &&
+                b.version === apr.connectorBindingVersion,
+            )
+          )
+            throw new ConnectError(
+              "The connector changed. Request a new evaluation.",
+              Code.FailedPrecondition,
+            )
+          if (modifying) {
             if (
               persona.role === "client_approver" ||
               apr.subjectKind === "JIT_BREAK_GLASS"
@@ -2582,35 +2644,14 @@ export const createDemoFallbackClients = (
                 "This request cannot be edited.",
                 Code.PermissionDenied,
               )
-            const trimmed = (req.modifiedPayloadJson ?? "").trim()
-            if (trimmed === "") {
+            if (!amendment)
               throw new ConnectError(
-                "Amended payload JSON cannot be empty.",
-                Code.InvalidArgument,
+                "Refresh the proposal.",
+                Code.FailedPrecondition,
               )
-            }
-            let parsedNext: unknown
-            try {
-              parsedNext = JSON.parse(trimmed)
-            } catch {
-              throw new ConnectError(
-                "Amended payload must be valid JSON.",
-                Code.InvalidArgument,
-              )
-            }
-            const parsedCurr = JSON.parse(apr.currentPayloadJson) as unknown
-            if (
-              canonicalizeJsonForCompare(parsedNext) ===
-              canonicalizeJsonForCompare(parsedCurr)
-            ) {
-              throw new ConnectError(
-                "Amended payload must differ from the current payload.",
-                Code.InvalidArgument,
-              )
-            }
             const edited = clone(ApprovalRequestSummarySchema, apr)
-            edited.currentPayloadJson = trimmed
-            edited.currentPayloadJcsSha256 = newUuidV7()
+            edited.currentPayloadJson = amendment.canonical
+            edited.currentPayloadJcsSha256 = amendment.digest
             edited.lastModifierPseudonymId = persona.actorId
             if (!edited.modifierPseudonymIds.includes(persona.actorId))
               edited.modifierPseudonymIds.push(persona.actorId)
@@ -2646,7 +2687,7 @@ export const createDemoFallbackClients = (
             : satisfied
               ? "APPROVED"
               : "PENDING"
-          if (approval.quorum && req.approved)
+          if (approval.quorum && satisfied)
             approval.quorum.satisfiedCfsUris = [...services]
           approval.decisions.push(
             create(ApprovalDecisionRecordSchema, {
@@ -2664,7 +2705,8 @@ export const createDemoFallbackClients = (
             capabilityTokenJti: satisfied ? newUuidV7() : "",
             approval,
           }
-        }),
+        })
+      },
       evaluateAgentAction: () => ({
         outcome: PolicyOutcome.REQUIRE_HUMAN_APPROVAL,
       }),

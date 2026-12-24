@@ -209,6 +209,10 @@ export interface ApprovalRow {
   readonly workItemId: string
   readonly agentExecutionId: string
   readonly mcpToolName: string
+  readonly targetResourceUris: readonly string[]
+  readonly expectedTargetPreconditionRevision: string
+  readonly connectorBindingId: string
+  readonly connectorBindingVersion: bigint
   readonly currentPayloadJson: string
   readonly currentPayloadJcsSha256: string
   readonly requireClientProdCosign: boolean
@@ -1439,6 +1443,10 @@ export const projectApprovalFromProto = (
   workItemId: apr.workItemId,
   agentExecutionId: apr.agentExecutionId,
   mcpToolName: apr.mcpToolName,
+  targetResourceUris: apr.targetResourceUris,
+  expectedTargetPreconditionRevision: apr.expectedTargetPreconditionRevision,
+  connectorBindingId: apr.connectorBindingId,
+  connectorBindingVersion: apr.connectorBindingVersion,
   currentPayloadJson: apr.currentPayloadJson,
   currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
   requireClientProdCosign: apr.quorum?.requireClientProdCosign ?? false,
@@ -1946,6 +1954,10 @@ function hasProjectionFields(collection: string, row: SyncRow) {
       "subjectKind" in row &&
       typeof row.version === "bigint" &&
       row.version > 0n &&
+      typeof row.connectorBindingId === "string" &&
+      typeof row.connectorBindingVersion === "bigint" &&
+      typeof row.expectedTargetPreconditionRevision === "string" &&
+      Array.isArray(row.targetResourceUris) &&
       Array.isArray(row.voterIds) &&
       Array.isArray(row.modifierPseudonymIds) &&
       Array.isArray(row.requiredServices) &&

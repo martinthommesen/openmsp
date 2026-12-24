@@ -233,7 +233,13 @@ const styles = stylex.create({
     borderBottomStyle: "solid",
     borderBottomColor: tokens.borderDefault,
   },
+  dialogClose: {
+    flexShrink: 0,
+    whiteSpace: "nowrap",
+  },
   dialogTitle: {
+    minInlineSize: 0,
+    overflowWrap: "anywhere",
     margin: 0,
     fontSize: "0.875rem",
     fontWeight: 600,
@@ -355,6 +361,8 @@ const styles = stylex.create({
   },
   drawerHeaderActions: {
     display: "inline-flex",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
     alignItems: "center",
     gap: "0.5rem",
   },
@@ -720,6 +728,7 @@ export function ModalDialog(props: {
                   styles.buttonBase,
                   styles.buttonSecondary,
                   styles.buttonCompact,
+                  styles.dialogClose,
                 )}
               >
                 Close
@@ -956,6 +965,7 @@ export function SlideOverDrawer(props: {
                     styles.buttonBase,
                     styles.buttonSecondary,
                     styles.buttonCompact,
+                    styles.dialogClose,
                   )}
                 >
                   Close

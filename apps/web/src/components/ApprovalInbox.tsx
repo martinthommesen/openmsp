@@ -127,6 +127,33 @@ function RequestDetails({
             </div>
           )
         )}
+        {!temporary && request.targetResourceUris.length > 0 && (
+          <div {...stylex.props(styles.wide)}>
+            <dt {...stylex.props(ui.meta)}>Target resources</dt>
+            {request.targetResourceUris.map((uri) => (
+              <dd key={uri} {...stylex.props(styles.value)}>
+                <bdi>{uri}</bdi>
+              </dd>
+            ))}
+          </div>
+        )}
+        {!temporary && request.expectedTargetPreconditionRevision && (
+          <div {...stylex.props(styles.pair)}>
+            <dt {...stylex.props(ui.meta)}>Expected resource revision</dt>
+            <dd {...stylex.props(styles.value)}>
+              <bdi>{request.expectedTargetPreconditionRevision}</bdi>
+            </dd>
+          </div>
+        )}
+        {!temporary && request.connectorBindingId && (
+          <div {...stylex.props(styles.pair)}>
+            <dt {...stylex.props(ui.meta)}>Connector binding</dt>
+            <dd {...stylex.props(styles.value)}>
+              Version {request.connectorBindingVersion.toString()}
+              <div {...stylex.props(ui.meta)}>{request.connectorBindingId}</div>
+            </dd>
+          </div>
+        )}
         {!temporary && request.requiredServices.length > 0 && (
           <div {...stylex.props(styles.wide)}>
             <dt {...stylex.props(ui.meta)}>Production services</dt>
@@ -141,10 +168,12 @@ function RequestDetails({
       {!temporary && (
         <p {...stylex.props(ui.description)}>
           {request.requireClientProdCosign
-            ? "One MSP reviewer and one client approver must agree."
-            : "One independent approval is required."}
-          {request.requiredServices.length > 0 &&
-            " Votes must cover every production service listed."}
+            ? request.requiredServices.length > 0
+              ? "Each production service needs both MSP and client approval."
+              : "One MSP reviewer and one client approver must agree."
+            : request.requiredServices.length > 0
+              ? "Every production service needs independent approval."
+              : "One independent approval is required."}
         </p>
       )}
       {temporary ? (
@@ -329,7 +358,7 @@ export function ApprovalInbox({
                     disabled={!!busy || refreshing}
                     onClick={() => onAmend(apr)}
                   >
-                    Modify Payload
+                    Edit proposal
                   </Button>
                 )}
               {canReview && !reason ? (

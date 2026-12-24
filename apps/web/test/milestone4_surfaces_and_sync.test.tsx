@@ -1423,16 +1423,16 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     })
     expect(capturedTransitions.length).toBe(0)
 
-    // W01: Open Modify Payload modal -> unchanged/empty/whitespace/invalid JSON disables button & blocks submit
+    // W01: Open Edit proposal modal -> unchanged/empty/whitespace/invalid JSON disables button & blocks submit
     const modifyBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Modify Payload",
+      (b) => b.textContent?.trim() === "Edit proposal",
     )!
     expect(modifyBtn).toBeDefined()
     await act(async () => {
       modifyBtn.click()
     })
     const amendSubmitBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Amend Payload & Reset Quorum"),
+      b.textContent?.includes("Save and reset votes"),
     ) as HTMLButtonElement
     expect(amendSubmitBtn).toBeDefined()
     expect(amendSubmitBtn.disabled).toBe(true)
@@ -1440,6 +1440,17 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     const modalTextarea = host.querySelector<HTMLTextAreaElement>(
       'dialog textarea',
     )!
+    const original = JSON.parse(modalTextarea.value) as Record<string, string>
+    expect(modalTextarea.getAttribute("aria-invalid")).toBe("false")
+    await act(async () => {
+      setNativeInputValue(modalTextarea, JSON.stringify({
+        ...original,
+        expected_current_revision: "something-else",
+      }))
+    })
+    expect(amendSubmitBtn.disabled).toBe(true)
+    expect(modalTextarea.getAttribute("aria-invalid")).toBe("true")
+    expect(host.textContent).toContain("requires a new evaluation")
     // Whitespace-only must stay disabled & programmatic submit MUST NOT call decideApprovalRequest
     await act(async () => {
       setNativeInputValue(modalTextarea, "   ")
@@ -1456,7 +1467,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     await act(async () => {
       setNativeInputValue(
         modalTextarea,
-        '{"application":"payments-checkout","target_revision":"9c1e222"}',
+        JSON.stringify({ ...original, target_revision: "9c1e222" }),
       )
     })
     expect(amendSubmitBtn.disabled).toBe(false)
