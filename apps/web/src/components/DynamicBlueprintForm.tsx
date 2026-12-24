@@ -12,7 +12,14 @@ import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useForm } from "@tanstack/react-form"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 
 import { ui } from "./workspace.styles"
 export type BlueprintPropertySpec = NormalizedBlueprintPropertySpec
@@ -74,8 +81,11 @@ export const parseBlueprintLayoutSections = (
         const covered = new Set<string>()
         const sections: Array<ParsedBlueprintFormSection> = []
         for (const sec of decodedSections) {
-          const validFields = sec.fields.filter((f) => schema.properties.has(f))
-          for (const vf of validFields) covered.add(vf)
+          const validFields = sec.fields.filter((f) => {
+            if (covered.has(f) || !schema.properties.has(f)) return false
+            covered.add(f)
+            return true
+          })
           if (validFields.length > 0) {
             sections.push({ title: sec.title, fields: validFields })
           }
@@ -90,15 +100,11 @@ export const parseBlueprintLayoutSections = (
       // Fall back to default flat section
     }
   }
-  return allKeys.length > 0
-    ? [{ title: "Parameters", fields: allKeys }]
-    : []
+  return allKeys.length > 0 ? [{ title: "Parameters", fields: allKeys }] : []
 }
 
 const humanizeFieldKey = (key: string): string =>
-  key
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (ch) => ch.toUpperCase())
+  key.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
 
 const getUnionBranches = (
   spec: NormalizedBlueprintPropertySpec,
@@ -176,43 +182,30 @@ const isOptionalEmptyRawValue = (
   return false
 }
 
-const coerceValueForSpec = (
-  spec: NormalizedBlueprintPropertySpec,
-  rawValue: unknown,
-  branchIdx?: number,
-):
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly error: string } => {
-  const controlSpec = inferEffectiveControlSpec(spec, branchIdx)
-  return coerceBlueprintFieldValue(controlSpec, rawValue)
-}
-
-/**
- * Validates a single blueprint form field against its normalized spec with 1:1
- * Go/SDK parity (boolean arrays, Unicode code-point lengths, `minItems`/`maxItems`/`uniqueItems`,
- * opaque `sid:` RFC 3986 URIs, `oneOf`/`anyOf`, and conjoined `$ref` constraints; `W18`).
- */
-export const validateBlueprintFieldValue = (
-  fieldKey: string,
+// Use the same coercion and error labels for blur, edits and submission.
+function readField(
+  key: string,
   spec: BlueprintPropertySpec,
-  isRequired: boolean,
-  rawValue: unknown,
-  selectedBranchIdx?: number,
-): string | null => {
-  if (!isRequired && isOptionalEmptyRawValue(spec, rawValue)) {
-    return null
-  }
-
-  const coerced = coerceValueForSpec(spec, rawValue, selectedBranchIdx)
-  if (!coerced.ok) {
-    return `Field "${fieldKey}": ${coerced.error}`
-  }
-
-  if (!isRequired && coerced.value === undefined) {
-    return null
-  }
-
-  return validateBlueprintPropertyValue(fieldKey, spec, isRequired, coerced.value)
+  required: boolean,
+  raw: unknown,
+  branch?: number,
+): { error: string | null; value?: unknown } {
+  if (!required && isOptionalEmptyRawValue(spec, raw)) return { error: null }
+  const label = spec.title || humanizeFieldKey(key)
+  const control = inferEffectiveControlSpec(spec, branch)
+  const parsed = coerceBlueprintFieldValue(control, raw)
+  if (!parsed.ok) return { error: parsed.error }
+  const error = validateBlueprintPropertyValue(
+    label,
+    spec,
+    required,
+    parsed.value,
+  )
+  if (error && required && (raw === undefined || raw === null || raw === ""))
+    return {
+      error: control.enum ? "Choose an option." : label + " is required.",
+    }
+  return { error, value: parsed.value }
 }
 
 const formatInitialBranchIndex = (
@@ -227,69 +220,38 @@ const formatInitialBranchIndex = (
   return idx >= 0 ? idx : 0
 }
 
-const buildInitialValues = (
+// TanStack Form interprets dots and brackets as paths. Address controls by
+// their schema position and restore each literal name at the API boundary.
+function buildInitialValues(
   schema: ParsedBlueprintJsonSchema,
   prefilled?: Record<string, unknown>,
-): {
-  readonly values: Record<string, unknown>
-  readonly branchIndices: Record<string, number>
-} => {
+) {
   const values: Record<string, unknown> = {}
-  const branchIndices: Record<string, number> = {}
-  for (const [key, spec] of schema.properties.entries()) {
-    const isReq = schema.required.has(key)
-    if (prefilled && key in prefilled && prefilled[key] !== undefined) {
-      const preVal = prefilled[key]
-      if (hasMixedUnionBranchTypes(spec)) {
-        branchIndices[key] = formatInitialBranchIndex(spec, preVal)
-      }
-      if (
-        spec.type === "array" &&
-        !spec.items?.enum &&
-        Array.isArray(preVal)
-      ) {
-        values[key] = (preVal as Array<unknown>).map(String).join(", ")
-      } else {
-        values[key] = preVal
-      }
-      continue
-    }
-    if (spec.default !== undefined) {
-      if (hasMixedUnionBranchTypes(spec)) {
-        branchIndices[key] = formatInitialBranchIndex(spec, spec.default)
-      }
-      if (
-        spec.type === "array" &&
-        !spec.items?.enum &&
-        Array.isArray(spec.default)
-      ) {
-        values[key] = (spec.default as Array<unknown>).map(String).join(", ")
-      } else {
-        values[key] = spec.default
-      }
-      continue
-    }
-    if (spec.const !== undefined) {
-      values[key] = spec.const
-      continue
-    }
-    const controlSpec = inferEffectiveControlSpec(spec, 0)
-    if (controlSpec.type === "boolean") {
-      values[key] = false
-    } else if (controlSpec.type === "array") {
-      values[key] = controlSpec.items?.enum ? [] : ""
-    } else if (
-      controlSpec.type === "integer" ||
-      controlSpec.type === "number"
-    ) {
-      values[key] = isReq ? String(controlSpec.minimum ?? 1) : ""
-    } else if (spec.enum && spec.enum.length > 0) {
-      values[key] = isReq ? String(spec.enum[0]!) : ""
-    } else {
-      values[key] = ""
-    }
+  const names = new Map<string, string>()
+  const branchIndices: Record<string, number> = Object.create(null)
+  for (const [key, spec] of schema.properties) {
+    const name = "value" + names.size
+    names.set(key, name)
+    const supplied =
+      prefilled && Object.hasOwn(prefilled, key) ? prefilled[key] : undefined
+    const initial = spec.const ?? supplied ?? spec.default
+    const branch = hasMixedUnionBranchTypes(spec)
+      ? formatInitialBranchIndex(spec, initial)
+      : 0
+    branchIndices[key] = branch
+    const control = inferEffectiveControlSpec(spec, branch)
+    if (initial !== undefined) {
+      values[name] =
+        control.type === "array" &&
+        !control.items?.enum &&
+        Array.isArray(initial)
+          ? initial.map(String).join(", ")
+          : initial
+    } else if (control.type === "boolean") values[name] = false
+    else if (control.type === "array" && control.items?.enum) values[name] = []
+    else values[name] = ""
   }
-  return { values, branchIndices }
+  return { values, branchIndices, names }
 }
 
 const describeBranchOption = (
@@ -337,6 +299,8 @@ const styles = stylex.create({
     alignItems: "start",
   },
   fieldStack: {
+    minInlineSize: 0,
+    overflowWrap: "anywhere",
     display: "flex",
     flexDirection: "column",
     gap: "0.25rem",
@@ -387,10 +351,7 @@ const styles = stylex.create({
   },
 })
 
-const isIdentifierField = (
-  key: string,
-  spec: BlueprintPropertySpec,
-): boolean =>
+const isIdentifierField = (key: string, spec: BlueprintPropertySpec): boolean =>
   Boolean(spec.pattern || spec.patterns.length > 0) ||
   spec.format === "uri" ||
   spec.format === "url" ||
@@ -408,14 +369,20 @@ export function DynamicBlueprintForm(props: {
   readonly uiFormLayoutJson?: string
   readonly prefilledValues?: Record<string, unknown>
   readonly submitLabel: string
+  readonly disabled?: boolean
   readonly onSubmitValidated: (
     normalizedPayload: Record<string, unknown>,
   ) => Promise<void> | void
 }) {
   const baseId = useId()
   const controlRefs = useRef<Map<string, HTMLElement>>(new Map())
-  const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({})
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const focusAfterValidation = useRef<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState(new Map<string, string>())
+  useLayoutEffect(() => {
+    const key = focusAfterValidation.current
+    if (key !== null) controlRefs.current.get(key)?.focus()
+    focusAfterValidation.current = null
+  }, [fieldErrors])
   const [branchSelectionByField, setBranchSelectionByField] = useState<
     Record<string, number>
   >({})
@@ -450,70 +417,46 @@ export function DynamicBlueprintForm(props: {
     () =>
       parsedSchemaResult.ok
         ? buildInitialValues(parsedSchemaResult.schema, props.prefilledValues)
-        : { values: {}, branchIndices: {} },
+        : {
+            values: {} as Record<string, unknown>,
+            branchIndices: {},
+            names: new Map<string, string>(),
+          },
     [parsedSchemaResult, props.prefilledValues],
   )
 
   const form = useForm({
     defaultValues: initialBundle.values,
     onSubmit: async ({ value }) => {
-      if (!parsedSchemaResult.ok) return
+      if (!parsedSchemaResult.ok || submitting || props.disabled) return
       setSubmitError(null)
 
-      const nextErrors: Record<string, string> = {}
-      const nextTouched: Record<string, boolean> = {}
-      const coercedPayload: Record<string, unknown> = {}
-      let firstInvalidKey: string | null = null
-
-      for (const [key, spec] of parsedSchemaResult.schema.properties.entries()) {
-        const isReq = parsedSchemaResult.schema.required.has(key)
-        nextTouched[key] = true
-        const rawVal = value[key]
-
-        if (!isReq && isOptionalEmptyRawValue(spec, rawVal)) {
-          continue
-        }
-
-        const branchIdx = branchSelectionByField[key] ?? 0
-        const coerced = coerceValueForSpec(spec, rawVal, branchIdx)
-        if (!coerced.ok) {
-          nextErrors[key] = `Field "${key}": ${coerced.error}`
-          if (!firstInvalidKey) firstInvalidKey = key
-          continue
-        }
-
-        const err = validateBlueprintPropertyValue(
+      const nextErrors = new Map<string, string>()
+      const coercedPayload: Record<string, unknown> = Object.create(null)
+      const { schema } = parsedSchemaResult
+      for (const [key, spec] of schema.properties) {
+        const result = readField(
           key,
           spec,
-          isReq,
-          coerced.value,
+          schema.required.has(key),
+          value[initialBundle.names.get(key)!],
+          branchSelectionByField[key],
         )
-        if (err) {
-          nextErrors[key] = err
-          if (!firstInvalidKey) firstInvalidKey = key
-        } else if (coerced.value !== undefined) {
-          coercedPayload[key] = coerced.value
+        if (result.error) nextErrors.set(key, result.error)
+        else if (result.value !== undefined) coercedPayload[key] = result.value
+      }
+      if (!nextErrors.size) {
+        const check = validateBlueprintPayload(schema, coercedPayload)
+        if (!check.ok) {
+          for (const [key, message] of Object.entries(check.errors))
+            nextErrors.set(key, message)
         }
       }
-
-      if (!firstInvalidKey) {
-        const fullCheck = validateBlueprintPayload(
-          parsedSchemaResult.schema,
-          coercedPayload,
-        )
-        if (!fullCheck.ok) {
-          for (const [k, msg] of Object.entries(fullCheck.errors)) {
-            nextErrors[k] = msg
-            if (!firstInvalidKey) firstInvalidKey = k
-          }
-        }
-      }
-
-      setTouchedFields(nextTouched)
       setFieldErrors(nextErrors)
-
-      if (firstInvalidKey) {
-        controlRefs.current.get(firstInvalidKey)?.focus()
+      if (nextErrors.size) {
+        const key = nextErrors.keys().next().value!
+        if (controlRefs.current.has(key)) focusAfterValidation.current = key
+        else setSubmitError(nextErrors.get(key)!)
         return
       }
 
@@ -532,14 +475,9 @@ export function DynamicBlueprintForm(props: {
 
   useEffect(() => {
     if (!parsedSchemaResult.ok) return
-    const nextBundle = buildInitialValues(
-      parsedSchemaResult.schema,
-      props.prefilledValues,
-    )
-    form.reset(nextBundle.values)
-    setBranchSelectionByField(nextBundle.branchIndices)
-    setTouchedFields({})
-    setFieldErrors({})
+    form.reset(initialBundle.values)
+    setBranchSelectionByField(initialBundle.branchIndices)
+    setFieldErrors(new Map())
     setSubmitError(null)
   }, [props.blueprintKey, props.jsonSchema, props.prefilledValues])
 
@@ -558,52 +496,41 @@ export function DynamicBlueprintForm(props: {
 
   const { schema, sections } = parsedSchemaResult
 
-  const handleFieldBlur = (
+  function validateField(
     key: string,
     spec: BlueprintPropertySpec,
-    val: unknown,
-  ) => {
-    setTouchedFields((prev) => ({ ...prev, [key]: true }))
-    const err = validateBlueprintFieldValue(
+    value: unknown,
+    branch = branchSelectionByField[key],
+  ) {
+    const { error } = readField(
       key,
       spec,
       schema.required.has(key),
-      val,
-      branchSelectionByField[key],
+      value,
+      branch,
     )
-    setFieldErrors((prev) => {
-      const copy = { ...prev }
-      if (err) copy[key] = err
-      else delete copy[key]
-      return copy
+    setFieldErrors((previous) => {
+      if ((previous.get(key) ?? null) === error) return previous
+      const next = new Map(previous)
+      if (error) next.set(key, error)
+      else next.delete(key)
+      return next
     })
   }
 
-  const clearErrorIfValidOnInput = (
+  function checkCorrection(
     key: string,
     spec: BlueprintPropertySpec,
-    val: unknown,
-    overrideBranchIdx?: number,
-  ) => {
-    if (!fieldErrors[key]) return
-    const err = validateBlueprintFieldValue(
-      key,
-      spec,
-      schema.required.has(key),
-      val,
-      overrideBranchIdx ?? branchSelectionByField[key],
-    )
-    if (!err) {
-      setFieldErrors((prev) => {
-        const copy = { ...prev }
-        delete copy[key]
-        return copy
-      })
-    }
+    value: unknown,
+    branch?: number,
+  ) {
+    if (fieldErrors.has(key)) validateField(key, spec, value, branch)
   }
 
   return (
     <form
+      method="post"
+      aria-busy={submitting}
       noValidate
       onSubmit={(e) => {
         e.preventDefault()
@@ -620,22 +547,25 @@ export function DynamicBlueprintForm(props: {
         />
       ) : null}
 
-      {sections.map((section) => (
-        <fieldset key={section.title} {...stylex.props(styles.fieldset)}>
+      {sections.map((section, sectionIndex) => (
+        <fieldset
+          key={sectionIndex}
+          disabled={submitting || props.disabled}
+          {...stylex.props(styles.fieldset)}
+        >
           <legend {...stylex.props(styles.legend)}>{section.title}</legend>
           <div {...stylex.props(styles.fieldGrid)}>
             {section.fields.map((fieldKey) => {
               const spec = schema.properties.get(fieldKey)
               if (!spec) return null
               const isReq = schema.required.has(fieldKey)
-              const controlId = `${baseId}-${fieldKey}`
+              const name = initialBundle.names.get(fieldKey)!
+              const controlId = `${baseId}-${name}`
               const branchSelectId = `${controlId}-branch`
               const descId = `${controlId}-hint`
               const errorId = `${controlId}-error`
               const labelText = spec.title ?? humanizeFieldKey(fieldKey)
-              const activeError = touchedFields[fieldKey]
-                ? fieldErrors[fieldKey]
-                : undefined
+              const activeError = fieldErrors.get(fieldKey)
               const unionBranches = getUnionBranches(spec)
               const mixedUnion = hasMixedUnionBranchTypes(spec)
               const activeBranchIdx = branchSelectionByField[fieldKey] ?? 0
@@ -665,7 +595,7 @@ export function DynamicBlueprintForm(props: {
                 controlSpec.items?.type === "boolean"
 
               return (
-                <form.Field key={fieldKey} name={fieldKey}>
+                <form.Field key={fieldKey} name={name}>
                   {(field) => (
                     <div
                       {...stylex.props(
@@ -695,12 +625,7 @@ export function DynamicBlueprintForm(props: {
                               const nextVal =
                                 nextType === "boolean" ? false : ""
                               field.handleChange(nextVal)
-                              clearErrorIfValidOnInput(
-                                fieldKey,
-                                spec,
-                                nextVal,
-                                nextIdx,
-                              )
+                              checkCorrection(fieldKey, spec, nextVal, nextIdx)
                             }}
                             {...stylex.props(ui.field, ui.full)}
                           >
@@ -725,26 +650,28 @@ export function DynamicBlueprintForm(props: {
                               }}
                               id={controlId}
                               type="checkbox"
-                              checked={Boolean(field.state.value)}
+                              checked={
+                                field.state.value === true ||
+                                field.state.value === "true"
+                              }
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 field.handleChange(e.target.checked)
-                                clearErrorIfValidOnInput(
+                                checkCorrection(
                                   fieldKey,
                                   spec,
                                   e.target.checked,
                                 )
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                             />
-                            <span>{labelText}</span>
+                            <span>
+                              {labelText}
+                              {!isReq ? " (optional)" : ""}
+                            </span>
                           </label>
                           {hasDesc ? (
                             <p id={descId} {...stylex.props(ui.meta)}>
@@ -790,19 +717,17 @@ export function DynamicBlueprintForm(props: {
                                     }}
                                     type="checkbox"
                                     checked={checked}
+                                    aria-invalid={Boolean(activeError)}
+                                    aria-describedby={describedByIds}
                                     onChange={(e) => {
                                       const next = e.target.checked
                                         ? [...currentArr, opt]
                                         : currentArr.filter((x) => x !== opt)
                                       field.handleChange(next)
-                                      clearErrorIfValidOnInput(
-                                        fieldKey,
-                                        spec,
-                                        next,
-                                      )
+                                      checkCorrection(fieldKey, spec, next)
                                     }}
                                     onBlur={() =>
-                                      handleFieldBlur(
+                                      validateField(
                                         fieldKey,
                                         spec,
                                         field.state.value,
@@ -846,6 +771,7 @@ export function DynamicBlueprintForm(props: {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
+                              required={isReq}
                               type="text"
                               placeholder={
                                 isBooleanArray
@@ -861,18 +787,10 @@ export function DynamicBlueprintForm(props: {
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 field.handleChange(e.target.value)
-                                clearErrorIfValidOnInput(
-                                  fieldKey,
-                                  spec,
-                                  e.target.value,
-                                )
+                                checkCorrection(fieldKey, spec, e.target.value)
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                               {...stylex.props(
                                 ui.field,
@@ -887,23 +805,16 @@ export function DynamicBlueprintForm(props: {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
+                              required={isReq}
                               value={String(field.state.value ?? "")}
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 field.handleChange(e.target.value)
-                                clearErrorIfValidOnInput(
-                                  fieldKey,
-                                  spec,
-                                  e.target.value,
-                                )
+                                checkCorrection(fieldKey, spec, e.target.value)
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                               {...stylex.props(
                                 ui.field,
@@ -911,9 +822,9 @@ export function DynamicBlueprintForm(props: {
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             >
-                              {!isReq ? (
-                                <option value="">Not specified</option>
-                              ) : null}
+                              <option value="" disabled={isReq}>
+                                {isReq ? "Choose an option" : "Not specified"}
+                              </option>
                               {stringEnumOptions.map((opt) => (
                                 <option key={opt} value={opt}>
                                   {opt}
@@ -927,6 +838,7 @@ export function DynamicBlueprintForm(props: {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
+                              required={isReq}
                               type="number"
                               inputMode={
                                 controlSpec.type === "integer"
@@ -935,23 +847,17 @@ export function DynamicBlueprintForm(props: {
                               }
                               min={controlSpec.minimum}
                               max={controlSpec.maximum}
-                              step={
-                                controlSpec.type === "integer" ? 1 : "any"
-                              }
+                              step={controlSpec.type === "integer" ? 1 : "any"}
                               value={String(field.state.value ?? "")}
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 const raw = e.target.value
                                 field.handleChange(raw)
-                                clearErrorIfValidOnInput(fieldKey, spec, raw)
+                                checkCorrection(fieldKey, spec, raw)
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                               {...stylex.props(
                                 ui.field,
@@ -965,23 +871,16 @@ export function DynamicBlueprintForm(props: {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
+                              required={isReq}
                               value={String(field.state.value ?? "")}
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 field.handleChange(e.target.value)
-                                clearErrorIfValidOnInput(
-                                  fieldKey,
-                                  spec,
-                                  e.target.value,
-                                )
+                                checkCorrection(fieldKey, spec, e.target.value)
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                               {...stylex.props(
                                 ui.field,
@@ -995,6 +894,7 @@ export function DynamicBlueprintForm(props: {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
+                              required={isReq}
                               type="text"
                               value={String(field.state.value ?? "")}
                               autoCorrect={technicalField ? "off" : undefined}
@@ -1006,18 +906,10 @@ export function DynamicBlueprintForm(props: {
                               aria-describedby={describedByIds}
                               onChange={(e) => {
                                 field.handleChange(e.target.value)
-                                clearErrorIfValidOnInput(
-                                  fieldKey,
-                                  spec,
-                                  e.target.value,
-                                )
+                                checkCorrection(fieldKey, spec, e.target.value)
                               }}
                               onBlur={() =>
-                                handleFieldBlur(
-                                  fieldKey,
-                                  spec,
-                                  field.state.value,
-                                )
+                                validateField(fieldKey, spec, field.state.value)
                               }
                               {...stylex.props(
                                 ui.field,
@@ -1044,9 +936,15 @@ export function DynamicBlueprintForm(props: {
       ))}
 
       <div {...stylex.props(ui.rowBetween)}>
-        <StatusBadge tone="neutral">{props.blueprintKey}</StatusBadge>
-        <Button type="submit" variant="primary" disabled={submitting}>
-          {submitting ? "Submitting..." : props.submitLabel}
+        <span {...stylex.props(ui.meta)}>
+          All fields are required unless marked optional.
+        </span>
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={submitting || props.disabled}
+        >
+          {submitting ? "Submitting…" : props.submitLabel}
         </Button>
       </div>
     </form>

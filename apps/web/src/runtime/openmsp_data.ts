@@ -22,6 +22,7 @@ import {
   makeClientsFromTransport,
   newUuidV7,
   type OpenMspClients,
+  type ServiceOrderItem,
   type ScopeCollectionCursor,
   ScopeCollectionCursorSchema,
   SeverityLevel,
@@ -113,6 +114,14 @@ export const isTerminalWorkItemState = (state: string): boolean =>
 export const workItemTone = (state: string) =>
   terminalStates.get(state.trim().toUpperCase()) ?? "neutral"
 
+export function workItemStateLabel(state: string) {
+  if (state === "COMPENSATION_FAILED") return "Rollback needs review"
+  if (state === "ACKNOWLEDGED") return "Accepted"
+  if (state === "AWAITING_CLIENT_SIGN_OFF") return "Awaiting customer sign-off"
+  const label = state.trim().toLowerCase().replaceAll("_", " ")
+  return label ? label[0]!.toUpperCase() + label.slice(1) : "Unknown"
+}
+
 export function workItemKindName(kind: WorkItemKind) {
   switch (kind) {
     case WorkItemKind.TROUBLE_TICKET:
@@ -168,7 +177,9 @@ export interface WorkItemRow {
   readonly primaryResourceUri: string
   readonly impactedCfsUris: ReadonlyArray<string>
   readonly slaTimers: readonly SlaTimer[]
-  readonly orderItemCount: number
+  readonly orderItems: readonly Pick<ServiceOrderItem,
+    "itemCode" | "orderAction" | "itemState"
+  >[]
   readonly version: bigint
   readonly lastSeq?: bigint
   readonly ephemeralRamOnly?: boolean
@@ -283,90 +294,6 @@ function deleteCollectionRowIfPresent(
     col.delete(id)
   }
 }
-
-// =============================================================================
-// Blueprint Starter Schemas (Used by Blueprint Studio & Client Portal)
-// =============================================================================
-
-export const K8S_NAMESPACE_JSON_SCHEMA = JSON.stringify({
-  type: "object",
-  additionalProperties: false,
-  required: ["namespace_slug", "environment", "cpu_quota_cores", "cost_center"],
-  properties: {
-    namespace_slug: {
-      type: "string",
-      title: "Namespace Slug",
-      minLength: 3,
-      maxLength: 32,
-      pattern: "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-    },
-    environment: {
-      type: "string",
-      title: "Environment",
-      enum: ["dev", "staging", "production"],
-    },
-    cpu_quota_cores: {
-      type: "integer",
-      title: "CPU Quota (Cores)",
-      minimum: 2,
-      maximum: 64,
-    },
-    cost_center: {
-      type: "string",
-      title: "Cost Center",
-      minLength: 3,
-      maxLength: 24,
-    },
-  },
-})
-
-export const K8S_NAMESPACE_FORM_LAYOUT = JSON.stringify({
-  sections: [
-    {
-      title: "Namespace Quota & Isolation",
-      fields: [
-        "namespace_slug",
-        "environment",
-        "cpu_quota_cores",
-        "cost_center",
-      ],
-    },
-  ],
-})
-
-export const JIT_ROLE_JSON_SCHEMA = JSON.stringify({
-  type: "object",
-  additionalProperties: false,
-  required: ["role_slug", "duration_hours", "business_reason"],
-  properties: {
-    role_slug: {
-      type: "string",
-      title: "Zitadel OIDC Role",
-      enum: ["db-readonly", "logs-investigator", "release-approver"],
-    },
-    duration_hours: {
-      type: "integer",
-      title: "Grant Duration (Hours)",
-      minimum: 1,
-      maximum: 24,
-    },
-    business_reason: {
-      type: "string",
-      title: "Business Justification",
-      minLength: 8,
-      maxLength: 240,
-    },
-  },
-})
-
-export const JIT_ROLE_FORM_LAYOUT = JSON.stringify({
-  sections: [
-    {
-      title: "Temporary Access Scope",
-      fields: ["role_slug", "duration_hours", "business_reason"],
-    },
-  ],
-})
 
 // =============================================================================
 // RAM-Only AES-256-GCM Session Key + Partitioned Atomic IndexedDB Cache
@@ -821,12 +748,6 @@ const ensureDemoClientsLoaded = async (): Promise<OpenMspClients> => {
   const mod = await ensureDemoModuleLoaded()
   loadedDemoClients = mod.createDemoFallbackClients({
     getCurrentPersona: () => currentPersona,
-    schemas: {
-      k8sNamespaceJsonSchema: K8S_NAMESPACE_JSON_SCHEMA,
-      k8sNamespaceFormLayout: K8S_NAMESPACE_FORM_LAYOUT,
-      jitRoleJsonSchema: JIT_ROLE_JSON_SCHEMA,
-      jitRoleFormLayout: JIT_ROLE_FORM_LAYOUT,
-    },
   })
   return loadedDemoClients
 }
@@ -1460,7 +1381,11 @@ export const projectWorkItemFromProto = (
     primaryResourceUri: wi.primaryResourceUri,
     impactedCfsUris: [...wi.impactedCfsUris],
     slaTimers: projectSlaTimers(wi.slaTimers, opts?.nowMs),
-    orderItemCount: wi.orderItems?.length ?? 0,
+    orderItems: wi.orderItems.map(({ itemCode, orderAction, itemState }) => ({
+      itemCode,
+      orderAction,
+      itemState,
+    })),
     version: wi.version,
     lastSeq: opts?.jetstreamSeq,
     ephemeralRamOnly:
@@ -2002,7 +1927,10 @@ function portableChange(change: Change): PortableRowSnapshot {
 function hasProjectionFields(collection: string, row: SyncRow) {
   return (
     collection !== "work-items" ||
-    ("slaTimers" in row && Array.isArray(row.slaTimers))
+    ("slaTimers" in row &&
+      Array.isArray(row.slaTimers) &&
+      "orderItems" in row &&
+      Array.isArray(row.orderItems))
   )
 }
 

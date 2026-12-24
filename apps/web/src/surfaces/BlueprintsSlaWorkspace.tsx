@@ -21,6 +21,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useId, useMemo, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
+import { CommandForm } from "../components/CommandForm"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import {
   TenantWorkspace,
@@ -31,6 +32,11 @@ import {
 } from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import {
+  fulfillmentOptions,
+  invalidateEffectiveCatalog,
+} from "../runtime/catalog"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 type StudioTab = "blueprints" | "calendars" | "sla" | "maintenance"
@@ -98,6 +104,7 @@ const isValidHHMM = (raw: string): boolean => {
 }
 
 const styles = stylex.create({
+  select: { ":user-invalid": { borderColor: tokens.criticalText } },
   checkboxLabel: {
     display: "inline-flex",
     alignItems: "center",
@@ -154,6 +161,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const bpMinorId = useId()
   const bpTitleId = useId()
   const bpDescId = useId()
+  const workflowId = useId()
   const bpSchemaId = useId()
   const bpLayoutId = useId()
   const bpCelId = useId()
@@ -200,15 +208,19 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
     bpFulfillmentWorkflow,
     bpMaxAutonomyTier,
   } = editor
+  const fulfillment = fulfillmentOptions.find(
+    (option) => option.name === bpFulfillmentWorkflow,
+  )
+  const commands = useCommandAttempts(activeTenantId)
+  const publishing = commands.pending("blueprint")
   const changeEditor = (patch: Partial<typeof editor>) => {
     setEditor((current) => ({ ...current, ...patch }))
   }
   const [breakGitopsLock, setBreakGitopsLock] = useState(false)
   const [pendingGitopsConfirm, setPendingGitopsConfirm] = useState(false)
 
-  const [overridePatch, setOverridePatch] = useState(
-    '{"properties":{"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":24}}}',
-  )
+  const [overridePatch, setOverridePatch] = useState("")
+  const [overrideTarget, setOverrideTarget] = useState("")
 
   // W09: Business Calendar typed weekly windows state
   const [calName, setCalName] = useState("Nordic Weekday Operations")
@@ -395,6 +407,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       )
   const previewBp = specs.find((s) => s.key === selectedPreviewKey) ?? specs[0]
 
+  const overrideMismatch = Boolean(
+    overrideTarget &&
+    (!previewBp || overrideTarget !== blueprintRevisionId(previewBp)),
+  )
+
   const matchingRevisionsForKeyAndOwner = useMemo(() => {
     const trimmedKey = bpKey.trim()
     if (!trimmedKey) return []
@@ -440,7 +457,14 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   }
 
   const executeApplyBlueprint = async () => {
-    if (!bpKey.trim() || !bpTitle.trim()) return
+    if (publishing || !bpKey.trim() || !bpTitle.trim()) return
+    if (bpKind === BlueprintKind.CATALOG_SPEC && !fulfillment) {
+      setBanner({
+        tone: "error",
+        message: "Choose how to fulfill catalog orders.",
+      })
+      return
+    }
     if (bpOwnerTenantId && bpOwnerTenantId !== activeTenantId) {
       setBanner({
         tone: "error",
@@ -451,34 +475,38 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
     const safeMajor = Math.max(1, Math.trunc(bpMajorVersion || 1))
     const safeMinor = Math.max(0, Math.trunc(bpMinorVersion || 0))
     try {
-      const res = await runWithResilientRpc(
-        "CatalogService.ApplyBlueprint",
-        (c, signal) =>
-          c.catalog.applyBlueprint(
-            {
-              ownerTenantId: bpOwnerTenantId,
-              key: bpKey.trim(),
-              majorVersion: safeMajor,
-              minorVersion: safeMinor,
-              kind: bpKind,
-              status: bpStatus,
-              title: bpTitle,
-              description: bpDescription,
-              jsonSchema: bpSchema,
-              uiFormLayoutJson: bpFormLayoutJson,
-              celRules: {
-                uiVisibilityExpr: bpUiVisibilityCel,
-                priorityCalcExpr: bpPriorityCel,
-                teamRoutingExpr: bpTeamRoutingCel,
-                transitionGuardExpr: bpTransitionGuardCel,
-              },
-              fulfillmentWorkflowName: bpFulfillmentWorkflow,
-              maxAutonomyTier: bpMaxAutonomyTier,
-              breakGitopsLock: isTargetGitopsLocked && breakGitopsLock,
-            },
-            { signal },
+      const res = await commands.run(
+        "blueprint",
+        {
+          ownerTenantId: bpOwnerTenantId,
+          key: bpKey.trim(),
+          majorVersion: safeMajor,
+          minorVersion: safeMinor,
+          kind: bpKind,
+          status: bpStatus,
+          title: bpTitle,
+          description: bpDescription,
+          jsonSchema: bpSchema,
+          uiFormLayoutJson: bpFormLayoutJson,
+          celRules: {
+            uiVisibilityExpr: bpUiVisibilityCel,
+            priorityCalcExpr: bpPriorityCel,
+            teamRoutingExpr: bpTeamRoutingCel,
+            transitionGuardExpr: bpTransitionGuardCel,
+          },
+          fulfillmentWorkflowName: bpFulfillmentWorkflow,
+          maxAutonomyTier: bpMaxAutonomyTier,
+          breakGitopsLock: isTargetGitopsLocked && breakGitopsLock,
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "CatalogService.ApplyBlueprint",
+            (client, rpcSignal) =>
+              client.catalog.applyBlueprint(body, { signal: rpcSignal }),
+            signal,
           ),
       )
+      if (!res) return
       setBreakGitopsLock(false)
       setPendingGitopsConfirm(false)
       blueprintDraft.saved()
@@ -489,9 +517,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       setStatusMsg(msg)
       setBanner({ tone: "healthy", message: msg })
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["studio-catalog"] }),
+        invalidateEffectiveCatalog(queryClient),
         queryClient.invalidateQueries({ queryKey: ["studio-all-blueprints"] }),
-        queryClient.invalidateQueries({ queryKey: ["portal-catalog"] }),
       ])
     } catch (err) {
       setPendingGitopsConfirm(false)
@@ -522,31 +549,47 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
 
   const handleApplyOverride = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!activeTenantId || !previewBp) return
+    if (
+      !activeTenantId ||
+      !previewBp ||
+      overrideMismatch ||
+      !overridePatch.trim()
+    )
+      return
     try {
-      await runWithResilientRpc(
-        "CatalogService.ApplyTenantBlueprintOverride",
-        (c, signal) =>
-          c.catalog.applyTenantBlueprintOverride(
-            {
-              tenantId: activeTenantId,
-              blueprintKey: previewBp.key,
-              compatibleMajorVersion: previewBp.majorVersion,
-              schemaSubtypePatchJson: overridePatch,
-              autonomyCap: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-              enabled: true,
-            },
-            { signal },
+      const res = await commands.run(
+        "override",
+        {
+          tenantId: activeTenantId,
+          blueprintKey: previewBp.key,
+          compatibleMajorVersion: previewBp.majorVersion,
+          schemaSubtypePatchJson: overridePatch,
+          autonomyCap: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+          enabled: true,
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "CatalogService.ApplyTenantBlueprintOverride",
+            (client, rpcSignal) =>
+              client.catalog.applyTenantBlueprintOverride(body, {
+                signal: rpcSignal,
+              }),
+            signal,
           ),
       )
+      if (!res) return
       overrideDraft.saved()
+      setOverrideTarget("")
+      setOverridePatch("")
       setStatusMsg(`Applied Layer-2 tenant override for ${previewBp.key}`)
       setBanner({
         tone: "healthy",
         message: `Applied Layer-2 subtype narrowing override on ${previewBp.key}@v${previewBp.majorVersion} for ${tenantNameById(activeTenantId)}.`,
       })
-      await queryClient.invalidateQueries({ queryKey: ["studio-catalog"] })
-      await queryClient.invalidateQueries({ queryKey: ["studio-overrides"] })
+      await Promise.all([
+        invalidateEffectiveCatalog(queryClient),
+        queryClient.invalidateQueries({ queryKey: ["studio-overrides"] }),
+      ])
     } catch (err) {
       setBanner({
         tone: "error",
@@ -647,20 +690,26 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       .map((s) => s.trim())
       .filter(Boolean)
     try {
-      await runWithResilientRpc(
-        "CatalogService.UpsertBusinessCalendar",
-        (c, signal) =>
-          c.catalog.upsertBusinessCalendar(
-            {
-              tenantId: activeTenantId,
-              name: calName.trim(),
-              ianaTimezone: calTz.trim(),
-              weeklyWindowsJson: serializedWindows,
-              holidayIsoDates: holidays,
-            },
-            { signal },
+      const res = await commands.run(
+        "calendar",
+        {
+          tenantId: activeTenantId,
+          name: calName.trim(),
+          ianaTimezone: calTz.trim(),
+          weeklyWindowsJson: serializedWindows,
+          holidayIsoDates: holidays,
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "CatalogService.UpsertBusinessCalendar",
+            (client, rpcSignal) =>
+              client.catalog.upsertBusinessCalendar(body, {
+                signal: rpcSignal,
+              }),
+            signal,
           ),
       )
+      if (!res) return
       calendarDraft.saved()
       setStatusMsg(`Saved business calendar ${calName}`)
       setBanner({
@@ -680,27 +729,33 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
     e.preventDefault()
     if (!activeTenantId) return
     try {
-      await runWithResilientRpc("CatalogService.UpsertSlaPolicy", (c, signal) =>
-        c.catalog.upsertSlaPolicy(
-          {
-            tenantId: activeTenantId,
-            calendarId: slaSelectedCalendarId,
-            name: slaName.trim(),
-            tierCode: slaTier,
-            targetRules: [
-              {
-                kind: WorkItemKind.TROUBLE_TICKET,
-                priority: 1,
-                responseTargetSecs: 600,
-                resolutionTargetSecs: 3600,
-              },
-            ],
-            pauseOnStates: ["AWAITING_CLIENT_SIGN_OFF"],
-            breachRoutingSpecJson: '{"escalate":"sre-oncall"}',
-          },
-          { signal },
-        ),
+      const res = await commands.run(
+        "sla",
+        {
+          tenantId: activeTenantId,
+          calendarId: slaSelectedCalendarId,
+          name: slaName.trim(),
+          tierCode: slaTier,
+          targetRules: [
+            {
+              kind: WorkItemKind.TROUBLE_TICKET,
+              priority: 1,
+              responseTargetSecs: 600,
+              resolutionTargetSecs: 3600,
+            },
+          ],
+          pauseOnStates: ["AWAITING_CLIENT_SIGN_OFF"],
+          breachRoutingSpecJson: '{"escalate":"sre-oncall"}',
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "CatalogService.UpsertSlaPolicy",
+            (client, rpcSignal) =>
+              client.catalog.upsertSlaPolicy(body, { signal: rpcSignal }),
+            signal,
+          ),
       )
+      if (!res) return
       slaDraft.saved()
       setStatusMsg(`Saved SLA policy ${slaName}`)
       setBanner({
@@ -747,21 +802,27 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
     const startDate = new Date(maintStartsAt)
     const endDate = new Date(maintEndsAt)
     try {
-      await runWithResilientRpc(
-        "CatalogService.UpsertMaintenanceWindow",
-        (c, signal) =>
-          c.catalog.upsertMaintenanceWindow(
-            {
-              tenantId: activeTenantId,
-              title: maintTitle.trim(),
-              windowKind: maintWindowKind,
-              affectedSidUris: [maintUri.trim()],
-              startsAt: timestampFromDate(startDate),
-              endsAt: timestampFromDate(endDate),
-            },
-            { signal },
+      const res = await commands.run(
+        "maintenance",
+        {
+          tenantId: activeTenantId,
+          title: maintTitle.trim(),
+          windowKind: maintWindowKind,
+          affectedSidUris: [maintUri.trim()],
+          startsAt: timestampFromDate(startDate),
+          endsAt: timestampFromDate(endDate),
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "CatalogService.UpsertMaintenanceWindow",
+            (client, rpcSignal) =>
+              client.catalog.upsertMaintenanceWindow(body, {
+                signal: rpcSignal,
+              }),
+            signal,
           ),
       )
+      if (!res) return
       maintenanceDraft.saved()
       setStatusMsg(`Scheduled maintenance window ${maintTitle}`)
       setBanner({
@@ -901,6 +962,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         <Button
                           compact
                           aria-label={`Edit Revision ${bp.key} v${bp.majorVersion}.${bp.minorVersion}`}
+                          disabled={publishing}
                           onClick={() => loadBlueprintRevisionIntoEditor(bp)}
                         >
                           Edit Revision
@@ -908,6 +970,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       ) : null}
                     </div>
                   </div>
+                  {bp.orderUnavailableReason && (
+                    <div {...stylex.props(ui.meta)}>
+                      Ordering unavailable. {bp.orderUnavailableReason}
+                    </div>
+                  )}
                   <span {...stylex.props(ui.mono)}>
                     {bp.key}@v{bp.majorVersion}.{bp.minorVersion}
                     {bp.ownerTenantId
@@ -959,10 +1026,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 </div>
 
                 {isMsp ? (
-                  <form
+                  <CommandForm
+                    pending={commands.pending("blueprint")}
                     onChange={blueprintDraft.edit}
                     onSubmit={handleApplyBlueprintSubmit}
-                    {...stylex.props(ui.formStack)}
                   >
                     <label
                       htmlFor={bpRevisionSelectId}
@@ -1137,6 +1204,48 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       />
                     </label>
 
+                    {bpKind === BlueprintKind.CATALOG_SPEC && (
+                      <div>
+                        <label htmlFor={workflowId} {...stylex.props(ui.label)}>
+                          Order fulfillment
+                          <select
+                            required
+                            name="fulfillmentWorkflowName"
+                            id={workflowId}
+                            aria-describedby={workflowId + "-hint"}
+                            value={fulfillment?.name ?? ""}
+                            onChange={(e) =>
+                              changeEditor({
+                                bpFulfillmentWorkflow: e.target.value,
+                              })
+                            }
+                            {...stylex.props(ui.field, ui.full, styles.select)}
+                          >
+                            <option value="" disabled>
+                              Choose how to fulfill orders
+                            </option>
+                            {fulfillmentOptions.map(({ name, label }) => (
+                              <option key={name} value={name}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <div
+                          id={workflowId + "-hint"}
+                          {...stylex.props(ui.meta)}
+                        >
+                          {fulfillment?.hint ??
+                            (bpFulfillmentWorkflow
+                              ? "This workflow is unavailable. Choose a supported workflow before publishing."
+                              : "Choose inventory only for services that need no provider changes.")}
+                          {fulfillment &&
+                            fulfillment.name !== "recordInventoryWorkflow" &&
+                            " Assign this blueprint key to one control-plane connector per tenant in Integrations."}
+                        </div>
+                      </div>
+                    )}
+
                     <label htmlFor={bpSchemaId} {...stylex.props(ui.label)}>
                       <span>Deterministic JSON Schema</span>
                       <textarea
@@ -1292,23 +1401,43 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         variant="primary"
                         disabled={
                           (isTargetGitopsLocked && !breakGitopsLock) ||
-                          !bpKey.trim() ||
-                          !bpTitle.trim() ||
                           (Boolean(bpOwnerTenantId) &&
                             bpOwnerTenantId !== activeTenantId)
                         }
                       >
-                        Publish Layer-1 Blueprint
+                        {publishing
+                          ? "Publishing…"
+                          : "Publish Layer-1 Blueprint"}
                       </Button>
                     </div>
-                  </form>
+                  </CommandForm>
                 ) : null}
 
-                <form
+                <CommandForm
+                  pending={commands.pending("override")}
                   onChange={overrideDraft.edit}
                   onSubmit={handleApplyOverride}
-                  {...stylex.props(ui.formStack)}
                 >
+                  {overrideMismatch && (
+                    <div {...stylex.props(ui.formStack)}>
+                      <span {...stylex.props(ui.meta)}>
+                        This draft belongs to another revision. Return to that
+                        preview or discard the draft before editing.
+                      </span>
+                      <div>
+                        <Button
+                          type="button"
+                          onClick={() => {
+                            setOverrideTarget("")
+                            setOverridePatch("")
+                            overrideDraft.saved()
+                          }}
+                        >
+                          Discard override draft
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   <label htmlFor={ovPatchId} {...stylex.props(ui.label)}>
                     <span>
                       Layer-2 Subtype Narrowing Patch (
@@ -1320,9 +1449,16 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       autoCorrect="off"
                       autoCapitalize="none"
                       spellCheck={false}
+                      required
+                      disabled={overrideMismatch}
                       value={overridePatch}
                       onChange={(e) => {
                         setOverridePatch(e.target.value)
+                        setOverrideTarget(
+                          e.target.value && previewBp
+                            ? blueprintRevisionId(previewBp)
+                            : "",
+                        )
                       }}
                       {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
                     />
@@ -1330,12 +1466,14 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                   <div>
                     <Button
                       type="submit"
-                      disabled={!activeTenantId || !previewBp}
+                      disabled={
+                        !activeTenantId || !previewBp || overrideMismatch
+                      }
                     >
                       Apply Tenant Override
                     </Button>
                   </div>
-                </form>
+                </CommandForm>
               </section>
             ) : null}
           </div>
@@ -1379,10 +1517,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
             {canManageTenantCatalog ? (
               <section {...stylex.props(ui.panel)}>
                 <h2 {...stylex.props(ui.heading)}>Create Business Calendar</h2>
-                <form
+                <CommandForm
+                  pending={commands.pending("calendar")}
                   onChange={calendarDraft.edit}
                   onSubmit={handleCreateCalendar}
-                  {...stylex.props(ui.formStack)}
                 >
                   <label htmlFor={calNameId} {...stylex.props(ui.label)}>
                     <span>Calendar Name</span>
@@ -1527,7 +1665,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       Save Business Calendar
                     </Button>
                   </div>
-                </form>
+                </CommandForm>
               </section>
             ) : null}
           </div>
@@ -1576,10 +1714,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
             {canManageTenantCatalog ? (
               <section {...stylex.props(ui.panel)}>
                 <h2 {...stylex.props(ui.heading)}>Create SLA Policy</h2>
-                <form
+                <CommandForm
+                  pending={commands.pending("sla")}
                   onChange={slaDraft.edit}
                   onSubmit={handleCreateSla}
-                  {...stylex.props(ui.formStack)}
                 >
                   <label htmlFor={slaNameId} {...stylex.props(ui.label)}>
                     <span>Policy Name</span>
@@ -1637,7 +1775,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       Save SLA Policy
                     </Button>
                   </div>
-                </form>
+                </CommandForm>
               </section>
             ) : null}
           </div>
@@ -1690,10 +1828,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 <h2 {...stylex.props(ui.heading)}>
                   Schedule Maintenance Window
                 </h2>
-                <form
+                <CommandForm
+                  pending={commands.pending("maintenance")}
                   onChange={maintenanceDraft.edit}
                   onSubmit={handleCreateMaint}
-                  {...stylex.props(ui.formStack)}
                 >
                   <label htmlFor={maintTitleId} {...stylex.props(ui.label)}>
                     <span>Window Title</span>
@@ -1797,7 +1935,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       Schedule Maintenance
                     </Button>
                   </div>
-                </form>
+                </CommandForm>
               </section>
             ) : null}
           </div>
@@ -1806,7 +1944,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
 
       <ModalDialog
         open={pendingGitopsConfirm}
-        onClose={() => setPendingGitopsConfirm(false)}
+        onClose={() => {
+          if (!publishing) setPendingGitopsConfirm(false)
+        }}
         title="Confirm GitOps Drift Lock Override"
         allowBackdropDismiss={false}
       >
@@ -1843,12 +1983,14 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
           <div {...stylex.props(ui.buttonRow)}>
             <Button
               data-autofocus="true"
+              disabled={publishing}
               onClick={() => setPendingGitopsConfirm(false)}
             >
               Cancel
             </Button>
             <Button
               variant="danger"
+              disabled={publishing}
               onClick={() => void executeApplyBlueprint()}
             >
               Confirm Break GitOps Lock &amp; Publish v{bpMajorVersion}.

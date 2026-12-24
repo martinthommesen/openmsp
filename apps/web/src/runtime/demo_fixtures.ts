@@ -1,3 +1,4 @@
+import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { canonicalizeJsonForCompare } from "./json_compare"
 import { create } from "@bufbuild/protobuf"
@@ -13,6 +14,7 @@ import {
   AuditService,
   AutonomyTier,
   type Blueprint,
+  BlueprintSchema,
   BlueprintKind,
   BlueprintStatus,
   type BusinessCalendar,
@@ -110,7 +112,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
       "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
     impactedCfsUris: ["sid:cfs:fjordbank:instant-payments"],
     slaTimers: [resolutionTimer(1800, 1410, true)],
-    orderItemCount: 0,
+    orderItems: [],
     version: 2n,
   },
   {
@@ -120,16 +122,20 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     kind: WorkItemKind.SERVICE_ORDER,
     title: "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
     descriptionMd:
-      "Multi-item Service Order submitted from Oslo Logistics Portal; eligible for **Tier 2 Catalog Autopilot**.",
-    lifecycleState: "IN_PROGRESS",
+      "Staging namespace and temporary log access for rollout validation.",
+    lifecycleState: "COMPLETED",
     severity: SeverityLevel.MINOR,
     priority: 3,
     visibility: VisibilityTier.PUBLIC_REQUESTER,
     assignedTeamId: DEMO_IDS.teamPlatformK8s,
     primaryResourceUri: "sid:resource:k8s:ns/staging-dispatch",
     impactedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
-    slaTimers: [resolutionTimer(7200, 6120, true)],
-    orderItemCount: 2,
+    slaTimers: [],
+    orderItems: ["ns-route-opt-stg", "iam-route-opt-logs"].map((itemCode) => ({
+      itemCode,
+      orderAction: OrderItemAction.ADD,
+      itemState: "COMPLETED",
+    })),
     version: 1n,
   },
   {
@@ -149,7 +155,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
       "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer",
     impactedCfsUris: ["sid:cfs:bergenenergy:scada-telemetry"],
     slaTimers: [resolutionTimer(3600, 3506, false)],
-    orderItemCount: 0,
+    orderItems: [],
     version: 2n,
   },
 ]
@@ -170,7 +176,7 @@ export const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
   primaryResourceUri: "sid:resource:hsm:nd-airgap-diode-1",
   impactedCfsUris: ["sid:cfs:nordicdefense:secure-comms"],
   slaTimers: [resolutionTimer(1800, 900, true)],
-  orderItemCount: 0,
+  orderItems: [],
   version: 1n,
   ephemeralRamOnly: true,
 }
@@ -293,12 +299,6 @@ function blueprintContent(bp: Blueprint) {
 
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
-  readonly schemas: {
-    readonly k8sNamespaceJsonSchema: string
-    readonly k8sNamespaceFormLayout: string
-    readonly jitRoleJsonSchema: string
-    readonly jitRoleFormLayout: string
-  }
 }
 
 export const createDemoFallbackClients = (
@@ -363,66 +363,16 @@ export const createDemoFallbackClients = (
       },
     ],
   ])
-  const localBlueprints: Array<Blueprint> = [
-    {
-      $typeName: "openmsp.v1.Blueprint",
-      id: DEMO_IDS.blueprintK8sNamespace,
+  const localBlueprints: Array<Blueprint> = starterBlueprints().map((entry) =>
+    create(BlueprintSchema, {
+      ...entry,
       providerId: DEMO_IDS.providerNordicCloud,
-      ownerTenantId: "",
-      key: "k8s.namespace.provision",
-      majorVersion: 1,
-      minorVersion: 2,
-      kind: BlueprintKind.CATALOG_SPEC,
-      status: BlueprintStatus.PUBLISHED,
-      title: "Provision Isolated Kubernetes Namespace",
-      description:
-        "Creates a NetworkPolicy-isolated namespace, OpenBao ExternalSecret binding, and ArgoCD ApplicationSet target.",
-      jsonSchema: hooks.schemas.k8sNamespaceJsonSchema,
-      uiFormLayoutJson: hooks.schemas.k8sNamespaceFormLayout,
-      celRules: {
-        $typeName: "openmsp.v1.BlueprintCelRules",
-        uiVisibilityExpr: "true",
-        priorityCalcExpr:
-          'custom_fields.environment == "production" ? 2 : 3',
-        teamRoutingExpr: '"platform-k8s"',
-        transitionGuardExpr: "true",
-      },
-      fulfillmentWorkflowName: "FulfillK8sNamespaceWorkflow",
-      maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-      gitopsSourceRef: "gitops://blueprints/k8s-namespace@v1.2",
-      gitopsManaged: true,
-      gitopsManifestSha256:
-        "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef",
-    },
-    {
-      $typeName: "openmsp.v1.Blueprint",
-      id: DEMO_IDS.blueprintJitRoleAccess,
-      providerId: DEMO_IDS.providerNordicCloud,
-      ownerTenantId: "",
-      key: "iam.zitadel.jit-group",
-      majorVersion: 1,
-      minorVersion: 1,
-      kind: BlueprintKind.CATALOG_SPEC,
-      status: BlueprintStatus.PUBLISHED,
-      title: "Time-Boxed Zitadel OIDC Role Grant",
-      description:
-        "Grants temporary OIDC group membership with automatic SpiceDB tuple expiry.",
-      jsonSchema: hooks.schemas.jitRoleJsonSchema,
-      uiFormLayoutJson: hooks.schemas.jitRoleFormLayout,
-      celRules: {
-        $typeName: "openmsp.v1.BlueprintCelRules",
-        uiVisibilityExpr: "true",
-        priorityCalcExpr: "custom_fields.duration_hours > 8 ? 2 : 3",
-        teamRoutingExpr: '"iam-security"',
-        transitionGuardExpr: "true",
-      },
-      fulfillmentWorkflowName: "FulfillZitadelJitGroupWorkflow",
-      maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-      gitopsSourceRef: "gitops://blueprints/iam-zitadel-jit@v1.1",
-      gitopsManaged: false,
-      gitopsManifestSha256: "",
-    },
-  ]
+      gitopsManaged: entry.id === DEMO_IDS.blueprintK8sNamespace,
+      gitopsManifestSha256: entry.id === DEMO_IDS.blueprintK8sNamespace
+        ? "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef"
+        : "",
+    }),
+  )
   const localOverrides: Array<TenantBlueprintOverride> = [
     {
       $typeName: "openmsp.v1.TenantBlueprintOverride",
@@ -966,6 +916,7 @@ export const createDemoFallbackClients = (
       assignedTeamId: row.assignedTeamId,
       primaryResourceUri: row.primaryResourceUri,
       impactedCfsUris: [...row.impactedCfsUris],
+      orderItems: [...row.orderItems],
       version: row.version,
       slaTimers: row.slaTimers.map((t) =>
         create(SlaTimerSnapshotSchema, {
@@ -1582,11 +1533,12 @@ export const createDemoFallbackClients = (
             Code.Aborted,
           )
         }
-        const lifecycleState =
-          existing.kind === WorkItemKind.SERVICE_ORDER &&
-          req.targetLifecycleState === "RESOLVED"
-            ? "COMPLETED"
-            : req.targetLifecycleState
+        if (existing.kind === WorkItemKind.SERVICE_ORDER)
+          throw new ConnectError(
+            "Fulfillment manages order status.",
+            Code.FailedPrecondition,
+          )
+        const lifecycleState = req.targetLifecycleState
         const terminal = isTerminalWorkItemState(lifecycleState)
         const paused =
           lifecycleState.startsWith("AWAITING_") ||
@@ -1634,21 +1586,15 @@ export const createDemoFallbackClients = (
           primaryResourceUri: req.impactedCfsUris[0] ?? "",
           impactedCfsUris: [...req.impactedCfsUris],
           slaTimers: [resolutionTimer(targetSeconds, targetSeconds, true)],
-          orderItemCount: req.orderItems.length,
+          orderItems: req.orderItems.map(({ itemCode, orderAction }) => ({
+            itemCode,
+            orderAction,
+            itemState: "ACKNOWLEDGED",
+          })),
           version: 1n,
         }
         localWorkItems.set(id, created)
-        return {
-          workItem: create(WorkItemSchema, {
-            ...toWorkItemProto(created),
-            orderItems: req.orderItems.map((oi) => ({
-              ...oi,
-              id: newUuidV7(),
-              orderAction: oi.orderAction || OrderItemAction.ADD,
-              itemState: "ACKNOWLEDGED",
-            })),
-          }),
-        }
+        return { workItem: toWorkItemProto(created) }
       },
       listAttachments: (req) => {
         const persona = hooks.getCurrentPersona()
@@ -1983,6 +1929,7 @@ export const createDemoFallbackClients = (
         )
         const created: Blueprint = {
           $typeName: "openmsp.v1.Blueprint",
+          orderUnavailableReason: "",
           id: exactIdx >= 0 ? localBlueprints[exactIdx]!.id : newUuidV7(),
           providerId: DEMO_IDS.providerNordicCloud,
           ownerTenantId: req.ownerTenantId,

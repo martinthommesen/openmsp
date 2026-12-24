@@ -3,6 +3,7 @@ import { RpcCallError, type ConnectorBinding } from "@openmsp/rpc-contracts"
 import { ConnectorForm, SubscriptionForm } from "../components/IntegrationForms"
 import { WebhookDeliveries } from "../components/WebhookDeliveries"
 import { readScope } from "../runtime/integration_config"
+import { invalidateEffectiveCatalog } from "../runtime/catalog"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import {
   Button,
@@ -82,8 +83,12 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
   const owner = [persona.actorId, persona.role, activeTenantId]
   const bindingsKey = ["integrations-connectors", ...owner]
   const subscriptionsKey = ["integrations-hub-subs", ...owner]
-  const refreshBindings = () =>
-    queryClient.invalidateQueries({ queryKey: bindingsKey })
+  const refreshBindings = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: bindingsKey }),
+      invalidateEffectiveCatalog(queryClient),
+    ])
+  }
   const connectorsQuery = useQuery({
     queryKey: bindingsKey,
     enabled: Boolean(activeTenantId),

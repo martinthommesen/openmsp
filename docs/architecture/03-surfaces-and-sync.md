@@ -51,4 +51,12 @@ If a response is lost, retry the unchanged form before closing it. The browser k
 
 The portal requires an explicitly signed-in client approver for the current organization. An approver reviews the proposed payload before co-signing. If a proposal changes while it is open, return to the list and review the new revision. Switching a development persona never submits a vote.
 
-The portal order form and the studio preview use the selected blueprint’s schema. Correct missing or invalid definitions in the catalog before submitting an order. Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
+Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
+
+### Service catalog and order progress
+
+Use **Open a ticket** to report a problem with an existing service. **Place order** requests a new service. A related service links the request to an existing service without changing it. The catalog and studio preview use the same schema and field validation. If the selected revision changes while editing, review the new revision before submitting.
+
+Unavailable services stay visible. **Check availability** refreshes the catalog and **Ask support** opens the ticket form. Operators can check the published workflow and the tenant’s connector in the [fulfillment guide](../operations/service-orders.md).
+
+Expand a service order in the portal or open it in triage to see each item’s action and progress. Fulfillment controls the order state. If rollback fails, check which changes are still in place before requesting the service again.

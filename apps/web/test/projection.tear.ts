@@ -24,7 +24,7 @@ const ticket: WorkItemRow = {
   primaryResourceUri: "",
   impactedCfsUris: [],
   slaTimers: [],
-  orderItemCount: 0,
+  orderItems: [],
 }
 
 const batch = host<ProjectionBatch, Action, boolean, { present: boolean }>({

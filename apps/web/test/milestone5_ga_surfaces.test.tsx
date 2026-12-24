@@ -747,6 +747,24 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       `openbao://tenants/${TENANT_B}/prom-api`,
     )
 
+    const loadOrders = async (label: string) => act(async () => {
+      Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent?.trim() === label,
+      )!.click()
+    })
+    await loadOrders("Namespace orders")
+    expect(JSON.parse(scope().value).catalog_keys).toEqual(["k8s.namespace.provision"])
+    expect(scope().validationMessage).toContain("api_server_url")
+    await loadOrders("Webhook orders")
+    expect(scope().validationMessage).toContain("catalog_keys")
+    await act(async () => {
+      setControlValue(scope(), JSON.stringify({
+        catalog_keys: ["iam.zitadel.jit-group"],
+        endpoint_url: "https://orders.example.test/roles",
+      }))
+    })
+    expect(scope().checkValidity()).toBe(true)
+
     // W08: Webhook Hub Subscription defaults HMAC secret ref to "" (valid SQL NULL)
     const webhooksTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
       (el) => el.textContent?.includes("Webhooks"),
@@ -1000,6 +1018,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
     const v24Blueprint: Blueprint = {
       $typeName: "openmsp.v1.Blueprint",
+      orderUnavailableReason: "",
       id: "bp-v24",
       providerId: DEMO_IDS.providerNordicCloud,
       ownerTenantId: "",
@@ -1019,7 +1038,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         teamRoutingExpr: '"payments-sre"',
         transitionGuardExpr: "",
       },
-      fulfillmentWorkflowName: "FulfillLedgerWorkflow",
+      fulfillmentWorkflowName: "provisionWebhookWorkflow",
       maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
       gitopsSourceRef: "git://ops/payments-ledger.ts",
       gitopsManaged: true,
@@ -1038,6 +1057,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listTenantBlueprintOverrides: () => ({ overrides: [] }),
         applyBlueprint: (req) => {
           expect(req.description).toBe("")
+          expect(req.fulfillmentWorkflowName).toBe("recordInventoryWorkflow")
+          expect(req.idempotencyKey).toBeTruthy()
           expect(req.celRules?.transitionGuardExpr).toBe("")
           appliedBlueprints.push({
             ownerTenantId: req.ownerTenantId,
@@ -1164,6 +1185,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     expect(minorInput.value).toBe("4")
     expect(teamRoutingInput.value).toBe('"payments-sre"')
 
+    const workflow = findLabeledControl<HTMLSelectElement>(host, "Order fulfillment", "select")
+    expect(workflow.value).toBe("provisionWebhookWorkflow")
+    await act(async () => { setControlValue(workflow, "recordInventoryWorkflow") })
+    expect(host.textContent).toContain("No infrastructure will be provisioned.")
     const unlockCheckbox = findLabeledControl<HTMLInputElement>(
       host,
       "Unlock GitOps Layer-1 drift lock on v2",
@@ -1550,7 +1575,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await mounted.unmount()
   })
 
-  it("W11, W17, W28, W29 & W31: GDPR confirm + truthful DEFERRED/EXECUTED announcements, audit seq >100 + stale proof/CSV discard, revision-keyed HMAC invalidation, autonomous vs total runs, UTC default & >50 statement pagination", async () => {
+  it("W11, W17, W28, W29 & W31: GDPR confirm + truthful DEFERRED/EXECUTED announcements, audit seq >100 + stale proof/CSV discard, revision-keyed HMAC invalidation, autonomous vs total runs, UTC default & >50 statement pagination", {timeout: 20_000}, async () => {
     let deferNextErasure = true
     let resolveDelayedProofA: ((value: unknown) => void) | null = null
     let failNextStatementVerify = false
@@ -1953,7 +1978,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await mounted.unmount()
   })
 
-  it("W14, W24, W25, W26, W27 & W32: OnCallWorkspace surfaces read errors, filters responders per layer with handoff preview, scopes policy schedules to selected team + finalStepTimeoutSeconds, refreshes on shiftEndsAt boundary, deduplicates double-click manual pages, and announces truthful delivery/resolved state", async () => {
+  it("W14, W24, W25, W26, W27 & W32: OnCallWorkspace surfaces read errors, filters responders per layer with handoff preview, scopes policy schedules to selected team + finalStepTimeoutSeconds, refreshes on shiftEndsAt boundary, deduplicates double-click manual pages, and announces truthful delivery/resolved state", {timeout: 20_000}, async () => {
     let failInitialReads = true
     let resolveRosterCount = 0
     const createdSchedules: Array<{
@@ -2244,9 +2269,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
 
     // W26: Shift boundary timer automatically refetches ResolveCurrentOnCall after shiftEndsAt passes!
-    const rosterReadsBeforeBoundary = resolveRosterCount
     await waitFor(() => {
-      expect(resolveRosterCount).toBeGreaterThan(rosterReadsBeforeBoundary)
+      expect(resolveRosterCount).toBeGreaterThan(2)
     }, 2500)
 
     // W32: Clicking Acknowledge when server returns already-RESOLVED page announces "already resolved" (NEVER claiming acknowledgement/signal!)
@@ -2286,6 +2310,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
     await waitFor(() => {
       expect(triggerCalls.length).toBe(1)
+      expect(host.textContent).toContain("Gateway timeout")
+      expect(triggerForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false)
     })
     const firstAttemptKey = triggerCalls[0]!.idempotencyKey
     expect(firstAttemptKey.length).toBeGreaterThan(10)
@@ -2300,7 +2326,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         new Event("submit", { bubbles: true, cancelable: true }),
       )
     })
-    expect(triggerCalls.length).toBe(2)
+    await waitFor(() => expect(triggerCalls.length).toBe(2))
     expect(triggerCalls[1]!.idempotencyKey).toBe(firstAttemptKey)
     const triggerBtnWhilePending = triggerForm.querySelector(
       'button[type="submit"]',

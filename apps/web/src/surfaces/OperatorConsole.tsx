@@ -23,6 +23,7 @@ import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useApprovalDecision } from "../runtime/useApprovalDecision"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
@@ -545,6 +546,7 @@ export function OperatorConsole(props?: {
   ) => {
     if (
       !target ||
+      target.kind === WorkItemKind.SERVICE_ORDER ||
       isTerminalWorkItemState(target.lifecycleState) ||
       target.lifecycleState === targetState
     )
@@ -761,9 +763,7 @@ export function OperatorConsole(props?: {
     activeApproval?.lastModifierPseudonymId === persona.actorId
   const terminal =
     !!activeWorkItem && isTerminalWorkItemState(activeWorkItem.lifecycleState)
-  const needsCompletion =
-    activeWorkItem?.kind === WorkItemKind.SERVICE_ORDER ||
-    activeWorkItem?.kind === WorkItemKind.CHANGE
+  const needsCompletion = activeWorkItem?.kind === WorkItemKind.CHANGE
   const waitState =
     activeWorkItem?.kind === WorkItemKind.CHANGE
       ? "WAITING_CUSTOMER"
@@ -909,7 +909,9 @@ export function OperatorConsole(props?: {
                   {renderInlineMarkdown(activeWorkItem.descriptionMd)}
                 </p>
               )}
-              {persona.role !== "client_requester" && !terminal && (
+              {activeWorkItem.kind === WorkItemKind.SERVICE_ORDER ? (
+                <OrderProgress key={activeWorkItem.id} order={activeWorkItem} expanded />
+              ) : persona.role !== "client_requester" && !terminal && (
                 <div {...stylex.props(ui.actions)}>
                   {activeWorkItem.lifecycleState !== waitState && (
                     <Button

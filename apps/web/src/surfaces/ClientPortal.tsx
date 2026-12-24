@@ -1,6 +1,7 @@
 import { formatCompliance } from "../runtime/usage_statement"
 import {
   BlueprintKind,
+  type Blueprint,
   type KnowledgeEntrySummary,
   OrderItemAction,
   SeverityLevel,
@@ -26,7 +27,6 @@ import React, {
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react"
@@ -34,6 +34,7 @@ import React, {
 import { AccountControls } from "../components/AccountControls"
 import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
+import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useApprovalDecision } from "../runtime/useApprovalDecision"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
@@ -42,6 +43,7 @@ import {
   approvalsCollection,
   type ApprovalRow,
   workItemKindName,
+  workItemStateLabel,
   workItemTone,
   getControlPlaneAuthConfig,
   isTerminalWorkItemState,
@@ -163,18 +165,59 @@ const styles = stylex.create({
   },
 })
 
+function ServiceAssociation({
+  label,
+  services,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string
+  services: ReadonlyArray<{ sidUri: string; displayName: string }>
+  value: string
+  disabled: boolean
+  onChange: (uri: string) => void
+}) {
+  const hint = useId()
+  if (!services.length) return null
+  return (
+    <label {...stylex.props(ui.label)}>
+      <span>{label} (optional)</span>
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        aria-describedby={hint}
+        {...stylex.props(ui.field, ui.full)}
+      >
+        <option value="">No specific service</option>
+        {services.map((cfs) => (
+          <option key={cfs.sidUri} value={cfs.sidUri}>
+            {cfs.displayName || cfs.sidUri}
+          </option>
+        ))}
+      </select>
+      <span id={hint} {...stylex.props(ui.meta)}>
+        Links this request to an existing service. The service stays unchanged.
+      </span>
+    </label>
+  )
+}
+
 interface PortalScopedDraft {
   readonly intentInput: string
   readonly supportTitle: string
   readonly supportDescription: string
-  readonly selectedServiceUri: string
+  readonly relatedService: string
+  readonly affectedService: string
 }
 
 const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
   intentInput: "",
   supportTitle: "",
   supportDescription: "",
-  selectedServiceUri: "",
+  relatedService: "",
+  affectedService: "",
 }
 
 export function ClientPortal() {
@@ -190,11 +233,16 @@ export function ClientPortal() {
   const blueprintSelectId = useId()
   const ticketTitleId = useId()
   const ticketDescId = useId()
-  const ticketServiceSelectId = useId()
-  const orderServiceSelectId = useId()
+  const catalogHintId = useId()
 
   const [tenantId, setTenantId] = useState<string>(persona.boundTenantId ?? "")
-  const [selection, setSelection] = useState<{ scope: string; id: string }>()
+  const [selection, setSelection] = useState<{
+    scope: string
+    id: string
+    revision: string
+  }>()
+  const [submittedOrder, setSubmittedOrder] = useState<string>()
+  const [searching, setSearching] = useState(false)
   const [suggestion, setSuggestion] = useState<{
     revision: string
     fields: Record<string, unknown>
@@ -272,6 +320,8 @@ export function ClientPortal() {
     setSelectedWorkItemForFiles(null)
     setSuggestion(undefined)
     setSelection(undefined)
+    setSubmittedOrder(undefined)
+    setSearching(false)
     setStatusMsg("")
     setReview(undefined)
     setCitedKnowledge([])
@@ -301,15 +351,10 @@ export function ClientPortal() {
 
   const subscribedServices = cfsQuery.data?.services ?? []
 
-  // Validate selectedServiceUri belongs to the current tenant's real subscribed services (or "" for no association)
-  const validSelectedServiceUri = useMemo(() => {
-    if (!currentDraft.selectedServiceUri) return ""
-    return subscribedServices.some(
-      (s) => s.sidUri === currentDraft.selectedServiceUri,
-    )
-      ? currentDraft.selectedServiceUri
-      : ""
-  }, [currentDraft.selectedServiceUri, subscribedServices])
+  const serviceFor = (uri: string) =>
+    subscribedServices.some((service) => service.sidUri === uri) ? uri : ""
+  const relatedService = serviceFor(currentDraft.relatedService)
+  const affectedService = serviceFor(currentDraft.affectedService)
 
   const ticketRefresh = useQuery({
     queryKey: [
@@ -368,19 +413,43 @@ export function ClientPortal() {
   const catalogSpecs = (catalogQuery.data?.effectiveCatalogSpecs ?? []).filter(
     (bp) => bp.kind === BlueprintKind.CATALOG_SPEC,
   )
-  const selectedBlueprintId =
-    selection?.scope === draftScopeKey ? selection.id : ""
-  const activeBlueprint =
-    catalogSpecs.find((b) => b.id === selectedBlueprintId) ?? catalogSpecs[0]
-  const revisionFor = (bp: typeof activeBlueprint) =>
+  const revisionFor = (bp: Blueprint | undefined) =>
     JSON.stringify([
       draftScopeKey,
       bp?.id,
       bp?.majorVersion,
       bp?.minorVersion,
       bp?.jsonSchema,
+      bp?.uiFormLayoutJson,
+      bp?.fulfillmentWorkflowName,
     ])
-  const orderRevision = revisionFor(activeBlueprint)
+  const pinned = selection?.scope === draftScopeKey ? selection : undefined
+  const selected = pinned
+    ? catalogSpecs.find((b) => b.id === pinned.id)
+    : (catalogSpecs.find((b) => !b.orderUnavailableReason) ?? catalogSpecs[0])
+  const orderRevision = revisionFor(selected)
+  const catalogChanged = !!pinned && pinned.revision !== orderRevision
+  const activeBlueprint = catalogChanged ? undefined : selected
+  const orderSubmitting = submissions.pending(pinned?.revision ?? orderRevision)
+  const choose = (entry: Blueprint) => {
+    setSelection({
+      scope: draftScopeKey,
+      id: entry.id,
+      revision: revisionFor(entry),
+    })
+    setSubmittedOrder(undefined)
+    setSuggestion(undefined)
+    setFormError(null)
+  }
+  // A background refetch must never switch the service underneath a draft.
+  useLayoutEffect(() => {
+    if (!pinned && selected)
+      setSelection({
+        scope: draftScopeKey,
+        id: selected.id,
+        revision: orderRevision,
+      })
+  }, [pinned, selected, draftScopeKey, orderRevision])
 
   useLayoutEffect(
     () => () => pendingIntent.current?.abort(),
@@ -395,6 +464,7 @@ export function ClientPortal() {
     pendingIntent.current?.abort()
     const intent = new AbortController()
     pendingIntent.current = intent
+    setSearching(true)
     setFormError(null)
     try {
       const routed = await runWithResilientRpc(
@@ -421,10 +491,13 @@ export function ClientPortal() {
       }
       const recommended = routed.recommendedBlueprintId
         ? catalogSpecs.find((bp) => bp.id === routed.recommendedBlueprintId)
-        : activeBlueprint
-      setSuggestion(undefined)
-      if (recommended) {
-        setSelection({ scope: capturedScope, id: recommended.id })
+        : undefined
+      if (
+        recommended &&
+        routed.recommendedWorkItemKind !== WorkItemKind.TROUBLE_TICKET
+      ) {
+        choose(recommended)
+        setShowSupportTicketComposer(false)
         if (routed.prefilledFieldsJson) {
           const fields: unknown = JSON.parse(routed.prefilledFieldsJson)
           if (!fields || typeof fields !== "object" || Array.isArray(fields))
@@ -442,6 +515,8 @@ export function ClientPortal() {
           ? err.message
           : "Conversational intent routing failed. Your input has been preserved.",
       )
+    } finally {
+      if (pendingIntent.current === intent) setSearching(false)
     }
   }
 
@@ -469,10 +544,17 @@ export function ClientPortal() {
   const handleSubmitDynamicCatalogOrder = async (
     validatedFields: Record<string, unknown>,
   ) => {
-    if (!activeBlueprint || !effectiveTenantId) return
+    if (
+      !activeBlueprint ||
+      activeBlueprint.orderUnavailableReason ||
+      !effectiveTenantId ||
+      orderSubmitting ||
+      submittedOrder ||
+      catalogQuery.isError
+    )
+      return
     setFormError(null)
-    const targetCfs = validSelectedServiceUri
-    const impactedUris = targetCfs ? [targetCfs] : []
+    const impactedUris = relatedService ? [relatedService] : []
     const charsJson = JSON.stringify(validatedFields)
     const primarySlug =
       String(
@@ -491,17 +573,15 @@ export function ClientPortal() {
           title: orderTitle,
           descriptionMd: orderDescription,
           severity: SeverityLevel.MINOR,
-          priority: 3,
           visibility: VisibilityTier.PUBLIC_REQUESTER,
           blueprintId: activeBlueprint.id,
           customFieldsJson: charsJson,
           impactedCfsUris: impactedUris,
           orderItems: [
             {
-              itemCode: `item-${primarySlug}`,
+              itemCode: "service",
               orderAction: OrderItemAction.ADD,
               blueprintId: activeBlueprint.id,
-              targetCfsUri: targetCfs,
               serviceCharacteristicsJson: charsJson,
             },
           ],
@@ -509,19 +589,19 @@ export function ClientPortal() {
         orderRevision,
       )
       if (item) {
-        setIntentFeedback(
-          `Submitted Service Order ${item.displayKey} (${item.orderItems.length} item queued).`,
-        )
+        setSubmittedOrder(item.displayKey || item.id)
+        setSuggestion(undefined)
+        patchCurrentDraft({ relatedService: "" })
+        setIntentFeedback(null)
         setStatusMsg(`Submitted service order ${item.displayKey}`)
       }
     } catch (err) {
       if (activeScope.current !== draftScopeKey) return
-      const msg =
-        err instanceof Error
-          ? `${err.message} Your order form inputs have been preserved; retry once the service is available.`
-          : "Service order submission failed. Your form inputs have been preserved."
-      setFormError(msg)
-      throw err
+      throw new Error(
+        "Could not confirm the order. Your entries are saved in this form. " +
+          (err instanceof Error ? err.message : "Try again."),
+        { cause: err },
+      )
     }
   }
 
@@ -534,8 +614,7 @@ export function ClientPortal() {
     const capturedScope = draftScopeKey
     const capturedDescription =
       currentDraft.supportDescription.trim() || trimmedTitle
-    const targetCfs = validSelectedServiceUri
-    const impactedUris = targetCfs ? [targetCfs] : []
+    const impactedUris = affectedService ? [affectedService] : []
 
     setFormError(null)
     try {
@@ -558,6 +637,7 @@ export function ClientPortal() {
         {
           supportTitle: "",
           supportDescription: "",
+          affectedService: "",
         },
         capturedScope,
       )
@@ -761,8 +841,7 @@ export function ClientPortal() {
               !cfsQuery.isError &&
               subscribedServices.length === 0 ? (
                 <p {...stylex.props(ui.meta)}>
-                  No subscribed customer-facing services are currently attached
-                  to this organization.
+                  This organization has no subscriptions yet.
                 </p>
               ) : null}
 
@@ -838,7 +917,7 @@ export function ClientPortal() {
 
               <div {...stylex.props(ui.panelHeader)}>
                 <h3 {...stylex.props(ui.heading)}>
-                  Tickets &amp; Service Orders ({clientVisibleItems.length})
+                  Tickets and orders ({clientVisibleItems.length})
                 </h3>
                 {persona.role === "client_requester" ? (
                   <Button
@@ -854,7 +933,10 @@ export function ClientPortal() {
               {ticketRefresh.isError ? (
                 <InlineAlert
                   tone="error"
-                  message={ticketRefresh.error.message || "Could not refresh support tickets."}
+                  message={
+                    ticketRefresh.error.message ||
+                    "Could not refresh support tickets."
+                  }
                 />
               ) : null}
 
@@ -872,15 +954,17 @@ export function ClientPortal() {
                       <strong>
                         {wi.displayKey}: {wi.title}
                       </strong>
-                      <div {...stylex.props(styles.domainText)}>
-                        {wi.kind === WorkItemKind.SERVICE_ORDER
-                          ? `Service Order (${wi.orderItemCount} items)`
-                          : workItemKindName(wi.kind)}
-                      </div>
+                      {wi.kind === WorkItemKind.SERVICE_ORDER ? (
+                        <OrderProgress order={wi} />
+                      ) : (
+                        <div {...stylex.props(styles.domainText)}>
+                          {workItemKindName(wi.kind)}
+                        </div>
+                      )}
                     </div>
                     <div {...stylex.props(ui.actions)}>
                       <StatusBadge tone={workItemTone(wi.lifecycleState)}>
-                        {wi.lifecycleState}
+                        {workItemStateLabel(wi.lifecycleState)}
                       </StatusBadge>
                       <Button
                         compact
@@ -951,15 +1035,22 @@ export function ClientPortal() {
             <section {...stylex.props(ui.panel)}>
               <div {...stylex.props(ui.panelHeader)}>
                 <h2 {...stylex.props(ui.heading)}>
-                  Conversational Intake &amp; Catalog
+                  {showSupportTicketComposer
+                    ? "Support ticket"
+                    : "Service catalog"}
                 </h2>
                 <Button
                   compact
-                  onClick={() => setShowSupportTicketComposer((prev) => !prev)}
+                  disabled={ticketSubmitting || orderSubmitting}
+                  onClick={() => {
+                    pendingIntent.current?.abort()
+                    setFormError(null)
+                    setShowSupportTicketComposer((prev) => !prev)
+                  }}
                 >
                   {showSupportTicketComposer
-                    ? "Order From Catalog"
-                    : "Open Support Ticket"}
+                    ? "Browse catalog"
+                    : "Open a ticket"}
                 </Button>
               </div>
 
@@ -971,10 +1062,7 @@ export function ClientPortal() {
                   {...stylex.props(styles.intentStack)}
                 >
                   <label htmlFor={intentInputId} {...stylex.props(ui.label)}>
-                    <span>
-                      Describe your request or issue for instant knowledge
-                      matching
-                    </span>
+                    <span>What do you need help with?</span>
                   </label>
                   <div {...stylex.props(styles.intentRow)}>
                     <div {...stylex.props(styles.intentInputWrap)}>
@@ -984,15 +1072,24 @@ export function ClientPortal() {
                         required
                         type="search"
                         value={currentDraft.intentInput}
-                        placeholder="Provision a staging Kubernetes namespace for payments-sandbox"
+                        placeholder="Request a staging namespace"
                         onChange={(e) =>
                           patchCurrentDraft({ intentInput: e.target.value })
                         }
                         {...stylex.props(ui.field, ui.full)}
                       />
                     </div>
-                    <Button type="submit" variant="secondary">
-                      Find Solution or Blueprint
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      disabled={
+                        !currentDraft.intentInput.trim() ||
+                        ticketSubmitting ||
+                        orderSubmitting ||
+                        searching
+                      }
+                    >
+                      {searching ? "Searching…" : "Find help"}
                     </Button>
                   </div>
                 </form>
@@ -1022,7 +1119,7 @@ export function ClientPortal() {
                             setCitedKnowledge([])
                             setShowSupportTicketComposer(false)
                             setIntentFeedback(
-                              `Deflected request via knowledge article "${cite.title}".`,
+                              `Marked “${cite.title}” as helpful. No ticket was opened.`,
                             )
                             setStatusMsg("Resolved via knowledge article")
                           }}
@@ -1089,31 +1186,15 @@ export function ClientPortal() {
                       {...stylex.props(ui.field, ui.textarea)}
                     />
                   </label>
-                  <label
-                    htmlFor={ticketServiceSelectId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>Affected Subscribed Service (Optional)</span>
-                    <select
-                      id={ticketServiceSelectId}
-                      disabled={ticketSubmitting}
-                      name="service"
-                      value={validSelectedServiceUri}
-                      onChange={(e) =>
-                        patchCurrentDraft({
-                          selectedServiceUri: e.target.value,
-                        })
-                      }
-                      {...stylex.props(ui.field)}
-                    >
-                      <option value="">No specific service</option>
-                      {subscribedServices.map((cfs) => (
-                        <option key={cfs.sidUri} value={cfs.sidUri}>
-                          {cfs.displayName} ({cfs.sidUri})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <ServiceAssociation
+                    label="Affected service"
+                    services={subscribedServices}
+                    value={affectedService}
+                    disabled={ticketSubmitting}
+                    onChange={(affectedService) =>
+                      patchCurrentDraft({ affectedService })
+                    }
+                  />
                   <div>
                     <Button
                       type="submit"
@@ -1138,88 +1219,143 @@ export function ClientPortal() {
                     </p>
                   )}
                   {catalogQuery.isSuccess && !catalogSpecs.length && (
-                    <p {...stylex.props(ui.meta)}>
-                      No catalog items are available for this organization.
+                    <p {...stylex.props(ui.description)}>
+                      This organization has no services to order yet. Open a
+                      ticket to request help.
                     </p>
                   )}
-                  {catalogQuery.isError ? (
-                    <InlineAlert
-                      tone="error"
-                      message={
-                        catalogQuery.error instanceof Error
-                          ? catalogQuery.error.message
-                          : "Failed to resolve tenant service catalog."
-                      }
-                    />
-                  ) : null}
-
-                  {!!activeBlueprint && (
-                    <>
-                      <label
-                        htmlFor={orderServiceSelectId}
-                        {...stylex.props(ui.label)}
+                  {catalogQuery.isError && (
+                    <div {...stylex.props(ui.formStack)}>
+                      <InlineAlert
+                        tone="error"
+                        message="We couldn’t check the latest service catalog. Refresh it before placing an order."
+                      />
+                      <Button
+                        disabled={catalogQuery.isFetching}
+                        onClick={() => void catalogQuery.refetch()}
                       >
-                        <span>Target Subscribed Service (Optional)</span>
-                        <select
-                          id={orderServiceSelectId}
-                          value={validSelectedServiceUri}
-                          onChange={(e) =>
-                            patchCurrentDraft({
-                              selectedServiceUri: e.target.value,
-                            })
-                          }
-                          {...stylex.props(ui.field)}
-                        >
-                          <option value="">No specific service</option>
-                          {subscribedServices.map((cfs) => (
-                            <option key={cfs.sidUri} value={cfs.sidUri}>
-                              {cfs.displayName} ({cfs.sidUri})
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
+                        {catalogQuery.isFetching
+                          ? "Refreshing…"
+                          : "Refresh catalog"}
+                      </Button>
+                    </div>
+                  )}
+                  {catalogSpecs.length > 0 && (
+                    <>
                       <label
                         htmlFor={blueprintSelectId}
                         {...stylex.props(ui.label)}
                       >
-                        <span>Catalog Blueprint</span>
+                        <span>Service to order</span>
                         <select
                           id={blueprintSelectId}
-                          value={activeBlueprint?.id ?? selectedBlueprintId}
+                          value={activeBlueprint?.id ?? ""}
+                          disabled={orderSubmitting}
                           onChange={(e) => {
-                            setSelection({
-                              scope: draftScopeKey,
-                              id: e.target.value,
-                            })
-                            setSuggestion(undefined)
-                            setFormError(null)
+                            const next = catalogSpecs.find(
+                              (bp) => bp.id === e.target.value,
+                            )
+                            if (next) choose(next)
                           }}
-                          {...stylex.props(ui.field)}
+                          aria-describedby={catalogHintId}
+                          {...stylex.props(ui.field, ui.full)}
                         >
+                          {catalogChanged && (
+                            <option value="" disabled>
+                              Choose a current service
+                            </option>
+                          )}
                           {catalogSpecs.map((bp) => (
                             <option key={bp.id} value={bp.id}>
-                              {bp.title} (v{bp.majorVersion}.{bp.minorVersion})
+                              {bp.title} · v{bp.majorVersion}.{bp.minorVersion}
+                              {bp.orderUnavailableReason
+                                ? " (unavailable)"
+                                : ""}
                             </option>
                           ))}
                         </select>
                       </label>
+                      <div id={catalogHintId} {...stylex.props(ui.description)}>
+                        {catalogChanged
+                          ? "The offering changed or was removed. Select a service to review the current form."
+                          : activeBlueprint?.description}
+                      </div>
                     </>
                   )}
-                  {activeBlueprint ? (
-                    <DynamicBlueprintForm
-                      key={orderRevision}
-                      blueprintKey={activeBlueprint.key}
-                      jsonSchema={activeBlueprint.jsonSchema}
-                      uiFormLayoutJson={activeBlueprint.uiFormLayoutJson}
-                      prefilledValues={
-                        suggestion?.revision === orderRevision
-                          ? suggestion.fields
-                          : undefined
-                      }
-                      submitLabel="Submit Service Order"
-                      onSubmitValidated={handleSubmitDynamicCatalogOrder}
-                    />
+                  {submittedOrder ? (
+                    <div {...stylex.props(ui.formStack)}>
+                      <InlineAlert
+                        tone="healthy"
+                        message={`Order ${submittedOrder} was submitted. Check its progress in Tickets and orders.`}
+                      />
+                      <Button onClick={() => setSubmittedOrder(undefined)}>
+                        Place another order
+                      </Button>
+                    </div>
+                  ) : activeBlueprint?.orderUnavailableReason ? (
+                    <div {...stylex.props(ui.formStack)}>
+                      <p role="status" {...stylex.props(ui.description)}>
+                        Ordering is unavailable for{" "}
+                        {activeTenant?.displayName || "this organization"}. Ask
+                        support to check the setup for {activeBlueprint.title}.
+                      </p>
+                      <div {...stylex.props(ui.actions)}>
+                        <Button
+                          disabled={catalogQuery.isFetching}
+                          onClick={() => void catalogQuery.refetch()}
+                        >
+                          {catalogQuery.isFetching
+                            ? "Checking…"
+                            : "Check availability"}
+                        </Button>
+                        <Button
+                          onClick={() => {
+                            if (!currentDraft.supportTitle)
+                              patchCurrentDraft({
+                                supportTitle: `Help ordering ${activeBlueprint.title}`,
+                              })
+                            setShowSupportTicketComposer(true)
+                          }}
+                        >
+                          Ask support
+                        </Button>
+                      </div>
+                    </div>
+                  ) : activeBlueprint ? (
+                    <>
+                      {activeBlueprint.fulfillmentWorkflowName ===
+                        "recordInventoryWorkflow" && (
+                        <p {...stylex.props(ui.description)}>
+                          This order records an inventory entry only. It won’t
+                          create or change infrastructure.
+                        </p>
+                      )}
+                      <ServiceAssociation
+                        label="Related service"
+                        value={relatedService}
+                        services={subscribedServices}
+                        disabled={orderSubmitting}
+                        onChange={(relatedService) =>
+                          patchCurrentDraft({ relatedService })
+                        }
+                      />
+                      <DynamicBlueprintForm
+                        key={orderRevision}
+                        blueprintKey={activeBlueprint.key}
+                        jsonSchema={activeBlueprint.jsonSchema}
+                        uiFormLayoutJson={activeBlueprint.uiFormLayoutJson}
+                        prefilledValues={
+                          suggestion?.revision === orderRevision
+                            ? suggestion.fields
+                            : undefined
+                        }
+                        submitLabel="Place order"
+                        disabled={
+                          catalogQuery.isError || orderSubmitting || searching
+                        }
+                        onSubmitValidated={handleSubmitDynamicCatalogOrder}
+                      />
+                    </>
                   ) : null}
                 </>
               )}

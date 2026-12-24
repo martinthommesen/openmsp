@@ -1,3 +1,4 @@
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { protoTimestampToMs } from "../runtime/time"
 import { timestampFromDate } from "@bufbuild/protobuf/wkt"
 import { type IncidentPage, newUuidV7 } from "@openmsp/rpc-contracts"
@@ -34,7 +35,6 @@ type StepTargetKind = "schedule" | "team_lead" | "subject"
 type Step2TargetKind = StepTargetKind | "none"
 
 const LIVE_POLL_INTERVAL_MS = 10_000
-const MAX_TIMEOUT_MS = 2_147_000_000
 
 const NON_RESPONDER_RELATIONS = new Set([
   "active_agent",
@@ -257,7 +257,8 @@ function OnCallEditor(
   )
   const [pageSummary, setPageSummary] = useState("")
   const [selectedPolicyId, setSelectedPolicyId] = useState("")
-  const [isTriggeringPage, setIsTriggeringPage] = useState(false)
+  const trigger = useCommandAttempts(JSON.stringify([persona.actorId,persona.role,activeTenantId]))
+  const isTriggeringPage = trigger.pending("manual-page")
   const [pendingPageActionIds, setPendingPageActionIds] = useState<
     ReadonlySet<string>
   >(new Set())
@@ -307,14 +308,6 @@ function OnCallEditor(
     readonly tone: "info" | "warning" | "error" | "healthy"
     readonly message: string
   } | null>(null)
-
-  // W27: Synchronous lock + deterministic per-attempt idempotency key
-  const triggerInFlightRef = useRef(false)
-  const manualPageIdempotencyKeyRef = useRef<string>("")
-
-  useEffect(() => {
-    manualPageIdempotencyKeyRef.current = ""
-  }, [selectedPolicyId, pageSummary])
 
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(
@@ -472,41 +465,54 @@ function OnCallEditor(
   )
   const pages = activeTenantId ? (pagesQuery.data?.pages ?? []) : []
 
-  // W26: Schedule exact refresh at the earliest upcoming shiftEndsAt or override boundary!
+  // A slow request or render can cross the shift boundary. Refresh a
+  // stale response once and let normal polling handle a stuck backend.
+  const lastBoundary = useRef({ scope: "", time: 0 })
   useEffect(() => {
     if (!activeTenantId) return
-    const nowMs = Date.now()
-    let earliestBoundaryMs: number | null = null
-    const consider = (ms: number | null) => {
-      if (ms !== null && ms > nowMs) {
-        if (earliestBoundaryMs === null || ms < earliestBoundaryMs) {
-          earliestBoundaryMs = ms
-        }
-      }
+    const scope = JSON.stringify([
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ])
+    const after =
+      scope === lastBoundary.current.scope ? lastBoundary.current.time : 0
+    const deadlines: number[] = []
+    const consider = (time: number | null, since = 0) => {
+      if (time !== null && time > after && time > since) deadlines.push(time)
     }
-    for (const r of responders) {
-      consider(protoTimestampToMs(r.shiftEndsAt))
+    for (const responder of rosterQuery.data?.responders ?? [])
+      consider(protoTimestampToMs(responder.shiftEndsAt))
+    for (const ov of overridesQuery.data?.overrides ?? []) {
+      consider(protoTimestampToMs(ov.startsAt), overridesQuery.dataUpdatedAt)
+      consider(protoTimestampToMs(ov.endsAt), overridesQuery.dataUpdatedAt)
     }
-    for (const ov of overrides) {
-      consider(protoTimestampToMs(ov.startsAt))
-      consider(protoTimestampToMs(ov.endsAt))
-    }
-    if (earliestBoundaryMs === null) return
-    const delayMs = Math.max(
-      50,
-      Math.min(MAX_TIMEOUT_MS, earliestBoundaryMs - nowMs + 250),
+    if (!deadlines.length) return
+    const deadline = deadlines.reduce((a, b) => Math.min(a, b))
+    const delay = deadline - Date.now()
+    if (delay > LIVE_POLL_INTERVAL_MS) return
+    const timer = window.setTimeout(
+      () => {
+        lastBoundary.current = { scope, time: Math.max(deadline, Date.now()) }
+        for (const key of ["oncall-roster", "oncall-overrides", "oncall-pages"])
+          void queryClient.invalidateQueries({
+            queryKey: [key, persona.actorId, persona.role, activeTenantId],
+            exact: true,
+          })
+      },
+      Math.max(0, delay) + 50,
     )
-    const timer = window.setTimeout(() => {
-      void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["oncall-roster"] }),
-        queryClient.invalidateQueries({ queryKey: ["oncall-overrides"] }),
-        queryClient.invalidateQueries({ queryKey: ["oncall-pages"] }),
-      ])
-    }, delayMs)
-    return () => {
-      window.clearTimeout(timer)
-    }
-  }, [activeTenantId, responders, overrides, queryClient])
+    return () => window.clearTimeout(timer)
+  }, [
+    activeTenantId,
+    persona.actorId,
+    persona.role,
+    rosterQuery.data,
+    rosterQuery.dataUpdatedAt,
+    overridesQuery.data,
+    overridesQuery.dataUpdatedAt,
+    queryClient,
+  ])
 
   const activeSchedTeamId =
     schedTeamId && teams.some((t) => t.id === schedTeamId)
@@ -680,48 +686,37 @@ function OnCallEditor(
       }
       return
     }
-    if (triggerInFlightRef.current || isTriggeringPage) {
-      return
-    }
-    triggerInFlightRef.current = true
-    setIsTriggeringPage(true)
-
-    if (!manualPageIdempotencyKeyRef.current) {
-      manualPageIdempotencyKeyRef.current = newUuidV7()
-    }
-    const idempotencyKey = manualPageIdempotencyKeyRef.current
-
+    const summary = pageSummary.trim()
     try {
-      const res = await runWithResilientRpc(
-        "OperationsService.TriggerIncidentPage",
-        (c, signal) =>
-          c.operations.triggerIncidentPage(
-            {
-              idempotencyKey,
-              tenantId: activeTenantId,
-              escalationPolicyId: activePolicyId,
-              summary: pageSummary.trim(),
-              triggerReason: "manual_operator_page",
-            },
+      const res = await trigger.run(
+        "manual-page",
+        {
+          tenantId: activeTenantId,
+          escalationPolicyId: activePolicyId,
+          summary,
+          triggerReason: "manual_operator_page",
+        },
+        (command, signal) =>
+          runWithResilientRpc(
+            "OperationsService.TriggerIncidentPage",
+            (c, rpcSignal) =>
+              c.operations.triggerIncidentPage(command, { signal: rpcSignal }),
             { signal },
           ),
       )
-      // Reset idempotency key after confirmed success so a fresh future intent starts a new page.
-      manualPageIdempotencyKeyRef.current = ""
+      if (!res) return
+      setPageSummary("")
+      setSelectedPolicyId("")
       pageDraft.saved()
-      const outcome = describeTriggerOutcome(res.page, pageSummary.trim())
+      const outcome = describeTriggerOutcome(res.page, summary)
       setStatusMsg(outcome.message)
       setBanner({ tone: outcome.tone, message: outcome.message })
       await invalidateAllOnCall()
     } catch (err) {
-      // Preserve manualPageIdempotencyKeyRef on failure so retrying the same form deduplicates server-side!
       const msg =
         err instanceof Error ? err.message : "Failed to trigger incident page"
       setStatusMsg(msg)
       setBanner({ tone: "error", message: msg })
-    } finally {
-      triggerInFlightRef.current = false
-      setIsTriggeringPage(false)
     }
   }
 
@@ -1303,6 +1298,7 @@ function OnCallEditor(
 
               {canManageOnCall ? (
                 <form
+                  method="post"
                   onChange={pageDraft.edit}
                   onSubmit={handleTriggerPage}
                   {...stylex.props(ui.formStack)}
@@ -1314,6 +1310,7 @@ function OnCallEditor(
                     <span>Escalation Policy</span>
                     <select
                       id={pagePolicySelectId}
+                      disabled={isTriggeringPage}
                       name="escalationPolicyId"
                       required
                       value={activePolicyId}
@@ -1338,6 +1335,7 @@ function OnCallEditor(
                     <span>Incident Page Summary</span>
                     <input
                       id={pageSummaryId}
+                      disabled={isTriggeringPage}
                       name="summary"
                       type="text"
                       required

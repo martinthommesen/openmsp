@@ -1,4 +1,4 @@
-import { SeverityLevel } from "@openmsp/rpc-contracts"
+import { SeverityLevel, WorkItemKind } from "@openmsp/rpc-contracts"
 import {
   ResponsiveTableRegion,
   SortableTh,
@@ -27,6 +27,7 @@ import React, {
 } from "react"
 
 import {
+  workItemStateLabel,
   workItemTone,
   workItemKindName,
   type WorkItemRow,
@@ -222,7 +223,7 @@ export function TriageQueue({
           ),
         cell: (info) => (
           <StatusBadge tone={workItemTone(info.getValue())}>
-            {info.getValue()}
+            {workItemStateLabel(info.getValue())}
           </StatusBadge>
         ),
       }),
@@ -362,7 +363,9 @@ export function TriageQueue({
       !e.repeat
     ) {
       e.preventDefault()
-      onAcknowledge(activeWorkItem)
+      if (activeWorkItem.kind === WorkItemKind.SERVICE_ORDER)
+        setLiveStatus("Fulfillment manages order status automatically.")
+      else onAcknowledge(activeWorkItem)
     }
   }
 

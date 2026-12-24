@@ -1,4 +1,8 @@
-import { parseKubernetesScope } from "@openmsp/rpc-contracts"
+import {
+  kubernetesName,
+  kubernetesNamespace,
+  parseKubernetesScope,
+} from "@openmsp/rpc-contracts"
 
 export type ExecutionPlane = "EDGE_MTLS" | "CONTROL_PLANE"
 
@@ -39,6 +43,87 @@ export function callbackError(raw: string) {
   return "Enter a full HTTPS address without embedded credentials or a fragment."
 }
 
+function catalogProblem(
+  type: string,
+  plane: ExecutionPlane,
+  cfg: Record<string, unknown>,
+) {
+  const keys = cfg["catalog_keys"]
+  if (keys === undefined && type !== "catalog.webhook") return
+  if (type !== "cloud.kubernetes" && type !== "catalog.webhook")
+    return "Only cloud.kubernetes and catalog.webhook support catalog_keys."
+  if (plane !== "CONTROL_PLANE")
+    return "Choose the control plane for catalog orders."
+  if (
+    !Array.isArray(keys) ||
+    !keys.length ||
+    keys.some((key) => typeof key !== "string" || !key || key !== key.trim()) ||
+    new Set(keys).size !== keys.length
+  )
+    return "Set catalog_keys to a list of distinct blueprint keys."
+
+  const webhook = type === "catalog.webhook"
+  const endpoint = webhook ? "endpoint_url" : "api_server_url"
+  const url = cfg[endpoint]
+  if (
+    typeof url !== "string" ||
+    !url.startsWith("https://") ||
+    url.trim() !== url
+  )
+    return "Use an HTTPS address for " + endpoint + "."
+  if (webhook) return
+
+  const namespace = cfg["argo_namespace"]
+  if (
+    typeof namespace !== "string" ||
+    !kubernetesNamespace.test(namespace) ||
+    namespace === "default" ||
+    namespace === "openmsp" ||
+    namespace.startsWith("kube-")
+  )
+    return "Set argo_namespace to the namespace running Argo CD."
+  if (
+    Array.isArray(cfg["namespaces"]) &&
+    cfg["namespaces"].length &&
+    !cfg["namespaces"].includes(namespace)
+  )
+    return "Include argo_namespace in the list of allowed namespaces."
+  if (
+    Array.isArray(cfg["namespaces"]) &&
+    cfg["namespaces"].length &&
+    !cfg["namespaces"].some(
+      (n) =>
+        typeof n === "string" &&
+        n !== namespace &&
+        n !== "default" &&
+        n !== "openmsp" &&
+        !n.startsWith("kube-"),
+    )
+  )
+    return "Add at least one allowed target namespace alongside argo_namespace."
+  const project = cfg["argo_project"]
+  if (typeof project !== "string" || !kubernetesName.test(project))
+    return "Set argo_project to the Argo CD project name."
+  const repo = cfg["argo_repo_url"]
+  if (
+    typeof repo !== "string" ||
+    !repo.startsWith("https://") ||
+    repo !== repo.trim()
+  )
+    return "Set argo_repo_url to an HTTPS repository address."
+  for (const key of ["argo_revision", "argo_path"]) {
+    const value = cfg[key]
+    if (typeof value !== "string" || !value || value.trim() !== value)
+      return "Enter a value for " + key + "."
+  }
+  const store = cfg["cluster_secret_store"]
+  if (
+    (store !== undefined || keys.includes("k8s.namespace.provision")) &&
+    (typeof store !== "string" || !kubernetesName.test(store))
+  )
+    return "Set cluster_secret_store to a ClusterSecretStore name for namespace orders."
+}
+
 export function readScope(
   connectorType: string,
   plane: ExecutionPlane,
@@ -51,7 +136,17 @@ export function readScope(
   } catch {
     return { problem: "Enter one JSON object enclosed in braces." }
   }
+  const type = connectorType.trim()
+  if (
+    (type === "cloud.kubernetes" || type === "catalog.webhook") &&
+    Object.keys(cfg).some((key) => !/^[a-z0-9_]+$/.test(key))
+  )
+    return { problem: "Use lowercase configuration keys with underscores." }
+  const catalog = "catalog_keys" in cfg
+  const problem = catalogProblem(type, plane, cfg)
+  if (problem) return { problem, catalog }
   for (const key of [
+    "argo_repo_url",
     "api_server_url",
     "endpoint_url",
     "server",
@@ -72,6 +167,7 @@ export function readScope(
         throw new Error()
     } catch {
       return {
+        catalog,
         problem:
           "Set " +
           key +
@@ -100,5 +196,5 @@ export function readScope(
         "Use in_cluster_service_account or kubeconfig_bearer_secret for Kubernetes.",
     }
   const { error, scope } = parseKubernetesScope(cfg)
-  return { problem: error, scope, local }
+  return { problem: error, scope, local, catalog }
 }

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { create } from "@bufbuild/protobuf"
+import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { Code, ConnectError } from "@connectrpc/connect"
 import {
   DeltaKind,
@@ -50,8 +51,6 @@ import {
   getSessionState,
   inspectEncryptedEnvelopeMirror,
   inspectPersistedTokenLeakage,
-  K8S_NAMESPACE_FORM_LAYOUT,
-  K8S_NAMESPACE_JSON_SCHEMA,
   MultiTabSyncCoordinator,
   PERSONA_PRESETS,
   type PortableCursorSnapshot,
@@ -562,7 +561,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             primaryResourceUri: wi.primaryResourceUri,
             impactedCfsUris: wi.impactedCfsUris,
             slaTimers: [],
-            orderItemCount: 0,
+            orderItems: [],
             version: wi.version,
             ephemeralRamOnly: d.ephemeralRamOnly,
           }
@@ -648,7 +647,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             primaryResourceUri: "",
             impactedCfsUris: [],
             slaTimers: [],
-            orderItemCount: 0,
+            orderItems: [],
             version: 1n,
           }
           rowsMap.set(freshRow.id, freshRow)
@@ -1016,12 +1015,55 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(capturedPutHeaders["X-Amz-Content-Sha256"]).toMatch(/^[0-9a-f]{64}$/)
   })
 
+  it("keeps literal property names through editing and renders each field once", async () => {
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    let submitted: Record<string, unknown> | undefined
+    const field = "service.name[0]"
+    try {
+      await act(async () => {
+        root.render(
+          <DynamicBlueprintForm
+            blueprintKey="inventory"
+            jsonSchema={JSON.stringify({
+              type: "object",
+              properties: { [field]: { type: "string", title: "Name" }, enabled: { type: "boolean" } },
+              required: [field],
+            })}
+            uiFormLayoutJson={JSON.stringify({
+              sections: [
+                { title: "Options", fields: [field, field] },
+                { title: "Options", fields: [field, "enabled"] },
+              ],
+            })}
+            prefilledValues={{ [field]: "Original", enabled: false }}
+            submitLabel="Save order"
+            onSubmitValidated={(data) => { submitted = data }}
+          />,
+        )
+      })
+      const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
+      expect(inputs).toHaveLength(1)
+      expect(inputs[0]?.value).toBe("Original")
+      await act(async () => { setNativeInputValue(inputs[0]!, "Updated") })
+      await act(async () => {
+        host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      })
+      expect(submitted).toEqual({ [field]: "Updated", enabled: false })
+    } finally {
+      await act(async () => root.unmount())
+      host.remove()
+    }
+  })
+
   it("validates DynamicBlueprintForm with W18 Go/SDK parity: boolean arrays, Unicode code points, opaque sid: URIs, oneOf variants, and fail-closed unsupported keywords", async () => {
     const host = document.createElement("div")
     document.body.appendChild(host)
     const root = createRoot(host)
     let submittedPayload: Record<string, unknown> | null = null
 
+    const namespace = starterBlueprints().find(bp => bp.id === DEMO_IDS.blueprintK8sNamespace)!
     await act(async () => {
       root.render(
         <div>
@@ -1038,8 +1080,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
           <TabPanel idPrefix="m4-test" tabId="form" activeTab="form">
             <DynamicBlueprintForm
               blueprintKey="k8s.namespace.provision"
-              jsonSchema={K8S_NAMESPACE_JSON_SCHEMA}
-              uiFormLayoutJson={K8S_NAMESPACE_FORM_LAYOUT}
+              jsonSchema={namespace.jsonSchema}
+              uiFormLayoutJson={namespace.uiFormLayoutJson}
               prefilledValues={{
                 namespace_slug: "BAD_UPPER",
                 environment: "staging",
@@ -1068,7 +1110,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(slugInput).not.toBeNull()
     // Before blur/submit, untouched fields must NOT show premature errors
     expect(slugInput.getAttribute("aria-invalid")).toBe("false")
-    expect(slugInput.getAttribute("aria-describedby")).toBeNull()
+    const hintId = slugInput.getAttribute("aria-describedby")!
+    expect(host.querySelector(`#${CSS.escape(hintId)}`)?.textContent).toContain("lowercase")
 
     // Submit with invalid uppercase slug -> sets aria-invalid="true" & aria-describedby
     const formEl = host.querySelector("form")!
@@ -1078,11 +1121,14 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       )
     })
     expect(slugInput.getAttribute("aria-invalid")).toBe("true")
-    const errId = slugInput.getAttribute("aria-describedby")
+    const ids = slugInput.getAttribute("aria-describedby")!.split(" ")
+    expect(ids).toContain(hintId)
+    const errId = ids.find((id) => id !== hintId)
     expect(errId).toBeTruthy()
     expect(host.querySelector(`#${CSS.escape(errId!)}`)?.textContent).toContain(
-      "pattern",
+      "Check the format shown for Namespace name.",
     )
+    expect(document.activeElement).toBe(slugInput)
     expect(submittedPayload).toBeNull()
 
     // Fix slug value and re-submit -> clears error and invokes onSubmitValidated
@@ -1487,6 +1533,16 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       })
     })
     await waitForText(host, "OL-ORD-2018 Timeline")
+    const progress = host.querySelector<HTMLDetailsElement>("details[open]")
+    expect(progress?.textContent).toContain("Service order · 2 items")
+    expect(progress?.textContent).toContain("ns-route-opt-stg")
+    expect(progress?.textContent).toContain("iam-route-opt-logs")
+    const orderRow = host.querySelector("tr[data-selected=true]")!
+    await act(async () => {
+      orderRow.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }))
+    })
+    expect(capturedTransitions).toHaveLength(1)
+    expect(host.textContent).toContain("Fulfillment manages order status")
     const noteAreaAfterSwitch = host.querySelector<HTMLTextAreaElement>(
       'textarea[placeholder="Diagnostic finding or client update"]',
     )!
@@ -1719,7 +1775,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       primaryResourceUri: "",
       impactedCfsUris: [],
       slaTimers: [],
-      orderItemCount: 0,
+      orderItems: [],
       version: 1n,
     }
     upsertCollectionRow(workItemsCollection, vanishedRow)
@@ -1762,7 +1818,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
 
     // Open support ticket composer
     const openTicketBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Open Support Ticket",
+      (b) => b.textContent?.trim() === "Open a ticket",
     )!
     await act(async () => {
       openTicketBtn.click()
@@ -1828,7 +1884,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     })
     await waitForText(host, "Organization")
     const openSupportBtn2 = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Open Support Ticket",
+      (b) => b.textContent?.trim() === "Open a ticket",
     )!
     await act(async () => {
       openSupportBtn2.click()
@@ -1964,7 +2020,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         path: "/governance-audit",
         expectedText: "S3 Object Lock WORM Merkle Anchors",
       },
-      { path: "/portal", expectedText: "Conversational Intake & Catalog" },
+      { path: "/portal", expectedText: "Service catalog" },
       { path: "/auth/callback", expectedText: "OIDC Session Handshake" },
     ]
 
@@ -1993,7 +2049,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         </QueryClientProvider>,
       )
     })
-    await waitForText(host, "Conversational Intake & Catalog")
+    await waitForText(host, "Service catalog")
     expect(host.textContent).not.toContain("OpenMSP Command Console")
 
     await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)

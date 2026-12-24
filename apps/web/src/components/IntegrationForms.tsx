@@ -42,6 +42,51 @@ const edgePreset = {
   ),
 }
 
+const controlPlane = {
+  plane: "CONTROL_PLANE" as ExecutionPlane,
+  zone: "",
+  secret: "",
+  inbound: "",
+}
+
+const connectorPresets = {
+  "Kubernetes SID Preset": edgePreset,
+  "Control Plane Preset": {
+    ...controlPlane,
+    name: "Control-plane telemetry",
+    type: "observability.prometheus-alertmanager",
+    config: JSON.stringify({ endpoint_url: "" }, null, 2),
+  },
+  "Namespace orders": {
+    ...controlPlane,
+    name: "Kubernetes namespace orders",
+    type: "cloud.kubernetes",
+    config: JSON.stringify(
+      {
+        catalog_keys: ["k8s.namespace.provision"],
+        cluster_name: "",
+        namespaces: ["argocd"],
+        api_server_url: "",
+        auth_mode: "kubeconfig_bearer_secret",
+        cluster_secret_store: "",
+        argo_namespace: "argocd",
+        argo_project: "",
+        argo_repo_url: "",
+        argo_revision: "",
+        argo_path: "",
+      },
+      null,
+      2,
+    ),
+  },
+  "Webhook orders": {
+    ...controlPlane,
+    name: "Catalog webhook",
+    type: "catalog.webhook",
+    config: JSON.stringify({ catalog_keys: [""], endpoint_url: "" }, null, 2),
+  },
+}
+
 export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
   const planeId = useId()
   const [input, setInput] = useState(edgePreset)
@@ -64,26 +109,12 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
     setError("")
     setSavedName("")
   }
-  function preset(kind: "kubernetes" | "control") {
+  function preset(next: typeof edgePreset) {
     edit()
-    setInput(
-      kind === "kubernetes"
-        ? edgePreset
-        : {
-            name: "Control-plane telemetry",
-            type: "observability.prometheus-alertmanager",
-            plane: "CONTROL_PLANE",
-            zone: "",
-            inbound: "",
-            secret: "",
-            config: JSON.stringify({ endpoint_url: "" }, null, 2),
-          },
-    )
+    setInput(next)
     reset((n) => n + 1)
     announce(
-      kind === "kubernetes"
-        ? "Loaded edge Kubernetes settings. Enter the zone and cluster."
-        : "Loaded telemetry settings. Enter the secret reference and endpoint.",
+      "Loaded " + next.name + " settings. Review the scope before registering.",
     )
   }
   function field(key: Exclude<keyof typeof input, "plane">) {
@@ -149,20 +180,16 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
         <h2 {...stylex.props(ui.heading)}>Register a connector</h2>
       </div>
       <div {...stylex.props(ui.buttonRow)}>
-        <Button
-          compact
-          disabled={!tenantId || pending}
-          onClick={() => preset("kubernetes")}
-        >
-          Kubernetes SID Preset
-        </Button>
-        <Button
-          compact
-          disabled={!tenantId || pending}
-          onClick={() => preset("control")}
-        >
-          Control Plane Preset
-        </Button>
+        {Object.entries(connectorPresets).map(([label, settings]) => (
+          <Button
+            key={label}
+            compact
+            disabled={!tenantId || pending}
+            onClick={() => preset(settings)}
+          >
+            {label}
+          </Button>
+        ))}
       </div>
       <form
         onChange={edit}
@@ -205,9 +232,13 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
             label="Discovery &amp; Remediation Scope JSON"
             kind="json"
             hint={
-              kube
-                ? "Enter the destination cluster and allowed namespaces. An empty list allows all namespaces accessible to the credential."
-                : "Use connector settings only. Keep credentials in the secret store."
+              input.type.trim() === "catalog.webhook"
+                ? "List the exact blueprint keys in catalog_keys. The HTTPS endpoint must confirm each order and support rollback."
+                : kube && !edge && config.catalog
+                  ? "Add the allowed target namespaces alongside the Argo CD namespace. An empty list permits all accessible namespaces. Use a dedicated project and a repository revision you trust."
+                  : kube
+                    ? "Enter the destination cluster and allowed namespaces. An empty list allows all namespaces accessible to the credential."
+                    : "Use connector settings only. Keep credentials in the secret store."
             }
             problem={config.problem}
             {...field("config")}

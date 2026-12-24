@@ -1136,16 +1136,16 @@ const checkNumericConstraints = (
   num: number,
 ): string | null => {
   if (spec.minimum !== undefined && num < spec.minimum) {
-    return `Field "${name}" must be >= ${spec.minimum}`
+    return `${name} must be at least ${spec.minimum}`
   }
   if (spec.maximum !== undefined && num > spec.maximum) {
-    return `Field "${name}" must be <= ${spec.maximum}`
+    return `${name} must be at most ${spec.maximum}`
   }
   if (spec.exclusiveMinimum !== undefined && num <= spec.exclusiveMinimum) {
-    return `Field "${name}" must be > ${spec.exclusiveMinimum}`
+    return `${name} must be greater than ${spec.exclusiveMinimum}`
   }
   if (spec.exclusiveMaximum !== undefined && num >= spec.exclusiveMaximum) {
-    return `Field "${name}" must be < ${spec.exclusiveMaximum}`
+    return `${name} must be less than ${spec.exclusiveMaximum}`
   }
   return null
 }
@@ -1270,14 +1270,16 @@ const validateNormalizedScalarValue = (
       }
       const codePoints = countUnicodeCodePoints(val)
       if (spec.minLength !== undefined && codePoints < spec.minLength) {
-        return `Field "${name}" must be at least ${spec.minLength} characters`
+        return `${name} must be at least ${spec.minLength} characters`
       }
       if (spec.maxLength !== undefined && codePoints > spec.maxLength) {
-        return `Field "${name}" must be at most ${spec.maxLength} characters`
+        return `${name} must be at most ${spec.maxLength} characters`
       }
       for (const pat of spec.patterns) {
         if (!new RegExp(pat).test(val)) {
-          return `Field "${name}" does not match pattern "${pat}"`
+          return spec.description
+            ? `Check the format shown for ${name}.`
+            : `${name} must match the pattern "${pat}"`
         }
       }
       switch (spec.format) {
@@ -1316,7 +1318,7 @@ const validateNormalizedScalarValue = (
     }
     case "integer": {
       if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
-        return `Field "${name}" must be an integer`
+        return `${name} must be a whole number`
       }
       return checkNumericConstraints(name, spec, val)
     }
@@ -1522,8 +1524,8 @@ export const validateBlueprintPayload = (
       ? (schemaOrJson as NormalizedBlueprintSchema)
       : parseAndNormalizeBlueprintSchema(schemaOrJson as string | Record<string, unknown>)
 
-  const errors: Record<string, string> = {}
-  const normalized: Record<string, unknown> = {}
+  const errors: Record<string, string> = Object.create(null)
+  const normalized: Record<string, unknown> = Object.create(null)
 
   if (!schema.additionalProperties) {
     for (const key of Object.keys(payload)) {
