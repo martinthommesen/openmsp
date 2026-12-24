@@ -1,0 +1,176 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/id"
+)
+
+// Different fingerprints for the same resource can arrive together. Hold the
+// resource lock through ticket creation and the ticket row lock through linking.
+// Resolution takes that same row lock before inspecting active alarms.
+func incidentForAlarmTx(ctx context.Context, tx pgx.Tx, tenant, uri string) (string, error) {
+	if uri == "" {
+		return "", pgx.ErrNoRows
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('incident:' || $1::text || ':' || $2,0))`, tenant, uri); err != nil {
+		return "", err
+	}
+	var ticket string
+	err := tx.QueryRow(ctx, `
+      SELECT id::text FROM public.work_items
+       WHERE tenant_id=$1 AND kind='trouble_ticket' AND primary_resource_uri=$2
+         AND lifecycle_state NOT IN ('resolved','closed','cancelled','completed','rejected','failed','aborted','compensation_failed')
+       ORDER BY priority, created_at, id
+       LIMIT 1 FOR UPDATE`, tenant, uri).Scan(&ticket)
+	return ticket, err
+}
+
+// IngestAlarm publishes the alarm only after the ticket is known. An active,
+// unlinked alarm is eligible for correlation even on a repeated fingerprint.
+func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, openTicket func(context.Context, *v1.Alarm) (string, error)) (*v1.Alarm, bool, error) {
+	if openTicket != nil {
+		if c, ok := ctx.Value(commandKey{}).(*commandTx); !ok || c.store != s || c.delivering {
+			return nil, false, errors.New("alarm correlation requires a command transaction")
+		}
+	}
+	var stored *v1.Alarm
+	var repeated bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		stored, repeated, err = reserveAlarmTx(ctx, tx, al, rawPayloadJSON)
+		if err != nil {
+			return err
+		}
+		active := stored.SuppressedByMaintId == "" && stored.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+		dispatch := active && !repeated
+		if active && stored.WorkItemId == "" {
+			ticket, err := incidentForAlarmTx(ctx, tx, stored.TenantId, stored.AffectedResourceUri)
+			if errors.Is(err, pgx.ErrNoRows) && openTicket != nil {
+				ticket, err = openTicket(ctx, stored)
+			}
+			if err != nil {
+				return fmt.Errorf("correlate incident: %w", err)
+			}
+			stored, err = scanAlarmRow(tx.QueryRow(ctx, `
+                UPDATE public.signals_alarms SET work_item_id=$3, updated_at=clock_timestamp()
+                 WHERE tenant_id=$1 AND id=$2 AND work_item_id IS NULL
+                 RETURNING `+alarmSelectCols, stored.TenantId, stored.Id, ticket).Scan)
+			if err != nil {
+				return fmt.Errorf("link incident: %w", err)
+			}
+			dispatch = true
+		}
+		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+			TenantID: stored.TenantId, NATSSubject: fmt.Sprintf("openmsp.%s.alarms", stored.TenantId),
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, EntityType: "alarm", EntityID: stored.Id,
+			EntityVersion: 1, Operation: "upsert", PayloadJSON: MarshalProtoWALPayload(stored), CEType: "io.openmsp.v1.alarm.upserted",
+		}); err != nil {
+			return err
+		}
+		if dispatch {
+			return emitTriageTx(ctx, tx, stored)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return stored, repeated, nil
+}
+
+func reserveAlarmTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm, raw []byte) (*v1.Alarm, bool, error) {
+	fp := strings.TrimSpace(al.DedupFingerprint)
+	if fp == "" {
+		fp = al.ExternalAlarmId + "|" + al.AffectedResourceUri
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('alarm_dedup:' || $1::text || ':' || $2,0))`, al.TenantId, fp); err != nil {
+		return nil, false, err
+	}
+	var found string
+	err := tx.QueryRow(ctx, `
+        SELECT id::text FROM public.signals_alarms
+         WHERE tenant_id=$1 AND dedup_fingerprint=$2 AND alarm_state IN ('raised','updated')
+         ORDER BY raised_at,id LIMIT 1 FOR UPDATE`, al.TenantId, fp).Scan(&found)
+	if err == nil {
+		stored, err := scanAlarmRow(tx.QueryRow(ctx, `
+           UPDATE public.signals_alarms SET
+               perceived_severity=$3::severity_level,
+               alarm_state=CASE WHEN $4 THEN 'cleared' ELSE 'updated' END,
+               specific_problem=$5, suppressed_by_maint=$6::uuid,
+               cleared_at=CASE WHEN $4 THEN now() END,
+               source_connector_binding_id=COALESCE(source_connector_binding_id,$7::uuid), updated_at=now()
+            WHERE tenant_id=$1 AND id=$2 RETURNING `+alarmSelectCols,
+			al.TenantId, found, ToSQLSeverity(al.PerceivedSeverity), al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED, al.SpecificProblem, nullableUUID(al.SuppressedByMaintId), nullableUUID(al.SourceConnectorBindingId)).Scan)
+		return stored, true, err
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, err
+	}
+	alarmID := al.Id
+	if !id.IsUUID(alarmID) {
+		alarmID = id.NewV7()
+	}
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	stored, err := scanAlarmRow(tx.QueryRow(ctx, `
+        INSERT INTO public.signals_alarms (
+            id,tenant_id,connector_binding_id,external_alarm_id,dedup_fingerprint,
+            alarm_type,perceived_severity,alarm_state,ack_state,probable_cause,
+            specific_problem,is_root_cause,correlated_alarm_ids,affected_resource_uri,
+            proposed_repair,suppressed_by_maint,tokenized_payload,work_item_id,source_connector_binding_id,cleared_at
+        ) VALUES (
+            $1,$2,$3,$4,$5,COALESCE(NULLIF($6,''),'operationalViolation'),$7::severity_level,$8,$9,COALESCE(NULLIF($10,''),'unspecified'),
+            $11,$12,COALESCE($13::uuid[], '{}'),$14,$15,$16,$17::jsonb,$18,$19,CASE WHEN $8='cleared' THEN now() END
+        ) RETURNING `+alarmSelectCols,
+		alarmID, al.TenantId, nullableUUID(al.ConnectorBindingId), al.ExternalAlarmId, fp, strings.TrimSpace(al.AlarmType),
+		ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState), ToSQLAlarmAckState(al.AckState),
+		strings.TrimSpace(al.ProbableCause), al.SpecificProblem, al.IsRootCause, al.CorrelatedAlarmIds, al.AffectedResourceUri, nullableString(al.ProposedRepair),
+		nullableUUID(al.SuppressedByMaintId), raw, nullableUUID(al.WorkItemId), nullableUUID(al.SourceConnectorBindingId)).Scan)
+	return stored, false, err
+}
+
+func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {
+	wfID := "wf-triage-" + strings.TrimSpace(al.TenantId) + "-" + strings.TrimSpace(al.WorkItemId)
+	wfPayload, err := json.Marshal(map[string]any{
+		"dispatchKind": "incident_triage",
+		"tenantId":     al.TenantId,
+		"workflowId":   wfID,
+		"taskQueue":    "openmsp.core.triage",
+		"workflowName": "incidentTriageWorkflow",
+		"incidentInput": map[string]any{
+			"tenantId":                 al.TenantId,
+			"workItemId":               al.WorkItemId,
+			"alarmId":                  al.Id,
+			"connectorBindingId":       al.ConnectorBindingId,
+			"sourceConnectorBindingId": al.SourceConnectorBindingId,
+			"affectedResourceUri":      al.AffectedResourceUri,
+			"probableCause":            al.ProbableCause,
+			"specificProblem":          al.SpecificProblem,
+			"severity":                 ToSQLSeverity(al.PerceivedSeverity),
+			"taintedUntrustedInput":    true,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = EmitWALRelayEventTx(ctx, tx, WALEventInput{
+		TenantID:      al.TenantId,
+		NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", al.TenantId),
+		Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+		EntityType:    "temporal_dispatch",
+		EntityID:      wfID,
+		EntityVersion: 1,
+		Operation:     "start_workflow",
+		PayloadJSON:   wfPayload,
+		CEType:        "io.openmsp.v1.temporal.start_workflow",
+	})
+	return err
+}

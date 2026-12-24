@@ -4,8 +4,10 @@ import * as http from "node:http"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf"
 import {
   DEMO_IDS,
+  IngestAlarmRequestSchema,
   isUuid,
   newUuidV7,
   OPENMSP_NAMESPACE_UUID,
@@ -1941,6 +1943,10 @@ describe("@openmsp/connector-sdk", () => {
     expect(prom?.sourceConnectorBindingId).toBe(DEMO_IDS.connectorFjordBankProm)
     expect(prom?.sourceConnectorType).toBe("observability.prometheus-alertmanager")
     expect(prom?.connectorBindingId).toBe("")
+    const wire = toBinary(IngestAlarmRequestSchema, create(IngestAlarmRequestSchema, prom))
+    const received = fromBinary(IngestAlarmRequestSchema, wire)
+    expect(received.sourceConnectorBindingId).toBe(DEMO_IDS.connectorFjordBankProm)
+    expect(received.connectorBindingId).toBe("")
 
     const graf = await Effect.runPromise(
       grafanaOtelConnector.normalizeInboundAlert!(

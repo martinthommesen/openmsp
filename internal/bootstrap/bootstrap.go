@@ -1062,22 +1062,22 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		}
 	}
 
-	if _, _, err := store.UpsertAlarmWithDedup(ctx, fjordSess, &v1.Alarm{
-		Id:                  id.DemoAlarm9001ID,
-		TenantId:            tFjord,
-		ConnectorBindingId:  id.DemoConnectorFjordBankPromID,
-		ExternalAlarmId:     "prom-alert-9001",
-		DedupFingerprint:    "HighErrorRate5xx|sid:resource:k8s:deploy/checkout-api",
-		AlarmType:           "qualityOfServiceAlarm",
-		PerceivedSeverity:   v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
-		AlarmState:          v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
-		AckState:            v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED,
-		ProbableCause:       "connectionPoolExhausted",
-		SpecificProblem:     "HTTP 5xx error rate 38.4% (>2.0% SLO) on checkout-api following ArgoCD sync a81f2c9",
-		IsRootCause:         true,
-		AffectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
-		WorkItemId:          id.DemoWorkItemFjordBank1042ID,
-	}, []byte(`{"alertname":"HighErrorRate5xx"}`), true); err != nil {
+	if _, _, err := store.IngestAlarm(ctx, fjordSess, &v1.Alarm{
+		Id:                       id.DemoAlarm9001ID,
+		TenantId:                 tFjord,
+		SourceConnectorBindingId: id.DemoConnectorFjordBankPromID,
+		ExternalAlarmId:          "prom-alert-9001",
+		DedupFingerprint:         "HighErrorRate5xx|sid:resource:k8s:deploy/checkout-api",
+		AlarmType:                "qualityOfServiceAlarm",
+		PerceivedSeverity:        v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
+		AlarmState:               v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
+		AckState:                 v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED,
+		ProbableCause:            "connectionPoolExhausted",
+		SpecificProblem:          "HTTP 5xx error rate 38.4% (>2.0% SLO) on checkout-api following ArgoCD sync a81f2c9",
+		IsRootCause:              true,
+		AffectedResourceUri:      "sid:resource:k8s:deploy/checkout-api",
+		WorkItemId:               id.DemoWorkItemFjordBank1042ID,
+	}, []byte(`{"alertname":"HighErrorRate5xx"}`), nil); err != nil {
 		return Result{}, err
 	}
 

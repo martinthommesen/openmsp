@@ -1121,7 +1121,7 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 		}
 
 		ingested, err := s.ingestAlarmContext(ctx, caller, &v1.IngestAlarmRequest{
-			IdempotencyKey:      "ce-" + ce.ID,
+			IdempotencyKey:      fmt.Sprintf("ce-%d:%s%s", len(ce.Source), ce.Source, ce.ID),
 			TenantId:            tid,
 			ExternalAlarmId:     ce.ID,
 			DedupFingerprint:    fmt.Sprintf("ce-%s-%s", ce.Source, resURI),

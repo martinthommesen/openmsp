@@ -86,7 +86,7 @@ enum OrderItemAction {
 message Alarm {
   string id = 1;
   string tenant_id = 2;
-  string connector_binding_id = 3;
+  string connector_binding_id = 3; // Explicit remediation target, if pinned.
   string external_alarm_id = 4;
   string dedup_fingerprint = 5;
   string alarm_type = 6;
@@ -106,6 +106,7 @@ message Alarm {
   google.protobuf.Timestamp raised_at = 20;
   google.protobuf.Timestamp cleared_at = 21;
   google.protobuf.Timestamp updated_at = 22;
+  string source_connector_binding_id = 23; // Observability connector that reported the alarm.
 }
 
 message ServiceOrderItem {
@@ -217,7 +218,7 @@ message TimelineEntry {
 message IngestAlarmRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
-  string connector_binding_id = 3;
+  string connector_binding_id = 3; // Explicit remediation target, if pinned.
   string external_alarm_id = 4;
   string dedup_fingerprint = 5;
   string alarm_type = 6;
@@ -227,6 +228,7 @@ message IngestAlarmRequest {
   string specific_problem = 10;
   string affected_resource_uri = 11;
   bytes raw_payload = 12; // Binary-safe against non-UTF-8 external webhook bytes
+  string source_connector_binding_id = 13; // Observability connector that reported the alarm.
 }
 
 message IngestAlarmResponse {

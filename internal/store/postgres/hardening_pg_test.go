@@ -652,10 +652,18 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	if _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: completedOrder, EmitWAL: false}); err != nil {
 		t.Fatalf("seed completed order: %v", err)
 	}
-	if _, err := st.FindEligibleActiveIncidentForAlarm(ctx, sess, tid, resURI); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("B03 violated: completed service_order matched as eligible incident: err=%v", err)
+	if err := st.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := incidentForAlarmTx(ctx, tx, tid, resURI)
+		return err
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("completed order eligible for incident: %v", err)
 	}
-
+	liveTicket, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: &v1.WorkItem{
+		TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Title: "Live", LifecycleState: "OPEN", Priority: 2, Severity: v1.SeverityLevel_SEVERITY_LEVEL_MAJOR, Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, PrimaryResourceUri: resURI, RequesterPseudonymId: actorID, Version: 1,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	fp := "fp-" + id.NewV7()[:8]
 	var wg sync.WaitGroup
 	alarmIDs := make([]string, 4)
@@ -664,15 +672,18 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			al, _, uErr := st.UpsertAlarmWithDedup(ctx, sess, &v1.Alarm{
+			al, _, uErr := st.IngestAlarm(ctx, sess, &v1.Alarm{
 				TenantId: tid, ExternalAlarmId: "ext-1", DedupFingerprint: fp,
 				PerceivedSeverity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
 				AlarmState:        v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
 				SpecificProblem:   "CPU spike", AffectedResourceUri: resURI,
-			}, []byte(`{"cpu":99}`), true)
+			}, []byte(`{"cpu":99}`), nil)
 			if uErr != nil {
 				alarmErrs[idx] = uErr
 				return
+			}
+			if al.WorkItemId != liveTicket.Id {
+				t.Errorf("linked %q instead of %q", al.WorkItemId, liveTicket.Id)
 			}
 			alarmIDs[idx] = al.Id
 		}(i)
@@ -680,7 +691,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	wg.Wait()
 	for i, e := range alarmErrs {
 		if e != nil {
-			t.Fatalf("concurrent UpsertAlarmWithDedup[%d]: %v", i, e)
+			t.Fatalf("concurrent IngestAlarm[%d]: %v", i, e)
 		}
 		if alarmIDs[i] != alarmIDs[0] {
 			t.Fatalf("B03 violated: concurrent duplicate alarms minted distinct IDs %q vs %q", alarmIDs[0], alarmIDs[i])

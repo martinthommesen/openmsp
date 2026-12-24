@@ -44,6 +44,9 @@ var PostgresExecutionStatus string
 //go:embed postgres/014_command_delivery.sql
 var PostgresCommandDelivery string
 
+//go:embed postgres/015_alarm_origin.sql
+var PostgresAlarmOrigin string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -78,5 +81,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "012_sla_targets.sql", SQL: PostgresSLATargets},
 		{Version: "013_execution_status.sql", SQL: PostgresExecutionStatus},
 		{Version: "014_command_delivery.sql", SQL: PostgresCommandDelivery},
+		{Version: "015_alarm_origin.sql", SQL: PostgresAlarmOrigin},
 	}
 }

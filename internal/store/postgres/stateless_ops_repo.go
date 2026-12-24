@@ -1655,206 +1655,6 @@ func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionConte
 // TMF642 Alarms (`signals_alarms`)
 // =============================================================================
 
-// FindEligibleActiveIncidentForAlarm deterministically selects the highest-priority, oldest
-// open `trouble_ticket` bound to `affectedResourceURI` (strictly excluding `service_order`
-// and `change` items, as well as any terminal tickets) (`B03`).
-func (s *Store) FindEligibleActiveIncidentForAlarm(ctx context.Context, sess SessionContext, tenantID, affectedResourceURI string) (*v1.WorkItem, error) {
-	uri := strings.TrimSpace(affectedResourceURI)
-	if !id.IsUUID(strings.TrimSpace(tenantID)) || uri == "" {
-		return nil, pgx.ErrNoRows
-	}
-	var out *v1.WorkItem
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		wi, sErr := scanWorkItemBaseRow(tx.QueryRow(ctx, `
-			SELECT `+workItemSelectCols+`
-			  FROM public.work_items
-			 WHERE tenant_id = $1::UUID
-			   AND kind = 'trouble_ticket'
-			   AND primary_resource_uri = $2
-			   AND lifecycle_state NOT IN ('resolved', 'closed', 'cancelled', 'completed', 'rejected', 'aborted', 'compensation_failed')
-			 ORDER BY priority ASC, created_at ASC, id ASC
-			 LIMIT 1
-		`, tenantID, uri).Scan)
-		if sErr != nil {
-			return sErr
-		}
-		if err := hydrateWorkItemChildrenTx(ctx, tx, []*v1.WorkItem{wi}); err != nil {
-			return err
-		}
-		out = wi
-		return nil
-	})
-	return out, err
-}
-
-func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, emitWAL bool) (*v1.Alarm, bool, error) {
-	if al.Id == "" || !id.IsUUID(al.Id) {
-		al.Id = id.NewV7()
-	}
-	if len(rawPayloadJSON) == 0 {
-		rawPayloadJSON = []byte("{}")
-	}
-	alarmType := strings.TrimSpace(al.AlarmType)
-	if alarmType == "" {
-		alarmType = "operationalViolation"
-	}
-	probCause := strings.TrimSpace(al.ProbableCause)
-	if probCause == "" {
-		probCause = "unspecified"
-	}
-	dedup := strings.TrimSpace(al.DedupFingerprint)
-	if dedup == "" {
-		dedup = al.ExternalAlarmId + "|" + al.AffectedResourceUri
-		al.DedupFingerprint = dedup
-	}
-	corr := al.CorrelatedAlarmIds
-	if corr == nil {
-		corr = []string{}
-	}
-
-	var deduplicated bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		// Serialize simultaneous first-arrival notifications with identical `(tenant_id, dedup_fingerprint)`
-		// so concurrent alarm ingestion NEVER creates duplicate active alarm rows (`B03`).
-		if _, lErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('alarm_dedup:' || $1::TEXT || ':' || $2, 0))`, al.TenantId, dedup); lErr != nil {
-			return fmt.Errorf("lock alarm dedup key: %w", lErr)
-		}
-
-		var existingID string
-		var existingWorkItemID string
-		var raisedAt time.Time
-		err := tx.QueryRow(ctx, `
-			SELECT id::TEXT, COALESCE(work_item_id::TEXT, ''), raised_at
-			  FROM public.signals_alarms
-			 WHERE tenant_id = $1::UUID
-			   AND dedup_fingerprint = $2
-			   AND alarm_state IN ('raised', 'updated')
-			 ORDER BY raised_at ASC, id ASC
-			 LIMIT 1
-			   FOR UPDATE
-		`, al.TenantId, dedup).Scan(&existingID, &existingWorkItemID, &raisedAt)
-		if err == nil && existingID != "" {
-			deduplicated = true
-			al.Id = existingID
-			if strings.TrimSpace(al.WorkItemId) == "" && existingWorkItemID != "" {
-				al.WorkItemId = existingWorkItemID
-			}
-			if al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-				al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
-			}
-			var clearedAt any
-			if al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-				now := time.Now().UTC()
-				clearedAt = now
-				al.ClearedAt = timestamppb.New(now)
-			}
-			var updatedAt time.Time
-			var persistedWorkItemID string
-			if uErr := tx.QueryRow(ctx, `
-				UPDATE public.signals_alarms
-				   SET perceived_severity = $3::severity_level,
-				       alarm_state = $4,
-				       specific_problem = $5,
-				       work_item_id = COALESCE(work_item_id, $6::UUID),
-				       suppressed_by_maint = COALESCE($7::UUID, suppressed_by_maint),
-				       cleared_at = COALESCE($8, cleared_at),
-				       updated_at = now()
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-				 RETURNING COALESCE(work_item_id::TEXT, ''), updated_at
-			`,
-				al.TenantId, al.Id, ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState),
-				al.SpecificProblem, nullableUUID(al.WorkItemId), nullableUUID(al.SuppressedByMaintId), clearedAt,
-			).Scan(&persistedWorkItemID, &updatedAt); uErr != nil {
-				return uErr
-			}
-			al.WorkItemId = persistedWorkItemID
-			al.RaisedAt = timestamppb.New(raisedAt)
-			al.UpdatedAt = timestamppb.New(updatedAt)
-		} else {
-			var raised, updated time.Time
-			if iErr := tx.QueryRow(ctx, `
-				INSERT INTO public.signals_alarms (
-					id, tenant_id, connector_binding_id, external_alarm_id, dedup_fingerprint,
-					alarm_type, perceived_severity, alarm_state, ack_state, probable_cause,
-					specific_problem, is_root_cause, correlated_alarm_ids, affected_resource_uri,
-					proposed_repair, suppressed_by_maint, tokenized_payload, work_item_id
-				) VALUES (
-					$1::UUID, $2::UUID, $3, $4, $5,
-					$6, $7::severity_level, $8, $9, $10,
-					$11, $12, $13::UUID[], $14,
-					$15, $16, $17::JSONB, $18
-				)
-				RETURNING raised_at, updated_at
-			`,
-				al.Id, al.TenantId, nullableUUID(al.ConnectorBindingId), al.ExternalAlarmId, dedup,
-				alarmType, ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState),
-				ToSQLAlarmAckState(al.AckState), probCause, al.SpecificProblem, al.IsRootCause,
-				corr, al.AffectedResourceUri, nullableString(al.ProposedRepair),
-				nullableUUID(al.SuppressedByMaintId), rawPayloadJSON, nullableUUID(al.WorkItemId),
-			).Scan(&raised, &updated); iErr != nil {
-				return iErr
-			}
-			al.AlarmType = alarmType
-			al.ProbableCause = probCause
-			al.RaisedAt = timestamppb.New(raised)
-			al.UpdatedAt = timestamppb.New(updated)
-		}
-
-		if emitWAL {
-			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-				TenantID:      al.TenantId,
-				NATSSubject:   fmt.Sprintf("openmsp.%s.alarms", al.TenantId),
-				Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
-				EntityType:    "alarm",
-				EntityID:      al.Id,
-				EntityVersion: 1,
-				Operation:     "upsert",
-				PayloadJSON:   MarshalProtoWALPayload(al),
-				CEType:        "io.openmsp.v1.alarm.upserted",
-			}); wErr != nil {
-				return wErr
-			}
-
-			if !deduplicated && strings.TrimSpace(al.SuppressedByMaintId) == "" && strings.TrimSpace(al.WorkItemId) != "" && al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-				wfID := "wf-triage-" + strings.TrimSpace(al.TenantId) + "-" + strings.TrimSpace(al.WorkItemId)
-				wfPayload, _ := json.Marshal(map[string]any{
-					"dispatchKind": "incident_triage",
-					"tenantId":     al.TenantId,
-					"workflowId":   wfID,
-					"taskQueue":    "openmsp.core.triage",
-					"workflowName": "incidentTriageWorkflow",
-					"incidentInput": map[string]any{
-						"tenantId":              al.TenantId,
-						"workItemId":            al.WorkItemId,
-						"alarmId":               al.Id,
-						"connectorBindingId":    al.ConnectorBindingId,
-						"affectedResourceUri":   al.AffectedResourceUri,
-						"probableCause":         al.ProbableCause,
-						"specificProblem":       al.SpecificProblem,
-						"severity":              ToSQLSeverity(al.PerceivedSeverity),
-						"taintedUntrustedInput": true,
-					},
-				})
-				if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-					TenantID:      al.TenantId,
-					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", al.TenantId),
-					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
-					EntityType:    "temporal_dispatch",
-					EntityID:      wfID,
-					EntityVersion: 1,
-					Operation:     "start_workflow",
-					PayloadJSON:   wfPayload,
-					CEType:        "io.openmsp.v1.temporal.start_workflow",
-				}); wErr != nil {
-					return wErr
-				}
-			}
-		}
-		return nil
-	})
-	return al, deduplicated, err
-}
-
 func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
 	var (
 		al                       v1.Alarm
@@ -1863,7 +1663,7 @@ func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
 		raisedAt, updatedAt      time.Time
 	)
 	if err := scan(
-		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
+		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.SourceConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
 		&al.AlarmType, &sevStr, &stateStr, &ackStr, &al.AckActorPseudonymId, &ackAt,
 		&al.ProbableCause, &al.SpecificProblem, &al.IsRootCause, &al.CorrelatedAlarmIds,
 		&al.AffectedResourceUri, &al.ProposedRepair, &al.SuppressedByMaintId, &al.WorkItemId,
@@ -1886,7 +1686,7 @@ func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
 }
 
 const alarmSelectCols = `
-	id::TEXT, tenant_id::TEXT, COALESCE(connector_binding_id::TEXT, ''), external_alarm_id, dedup_fingerprint,
+	id::TEXT, tenant_id::TEXT, COALESCE(connector_binding_id::TEXT, ''), COALESCE(source_connector_binding_id::text,''), external_alarm_id, dedup_fingerprint,
 	alarm_type, perceived_severity::TEXT, alarm_state, ack_state, COALESCE(ack_actor_pseudonym::TEXT, ''), ack_at,
 	probable_cause, specific_problem, is_root_cause,
 	ARRAY(SELECT u::TEXT FROM unnest(correlated_alarm_ids) AS u),

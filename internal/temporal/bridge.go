@@ -113,15 +113,16 @@ type WALDispatchEnvelope struct {
 }
 
 type IncidentTriageWorkflowInput struct {
-	TenantID            string `json:"tenantId"`
-	WorkItemID          string `json:"workItemId"`
-	AlarmID             string `json:"alarmId"`
-	ConnectorBindingID  string `json:"connectorBindingId"`
-	AffectedResourceURI string `json:"affectedResourceUri"`
-	ProbableCause       string `json:"probableCause"`
-	SpecificProblem     string `json:"specificProblem"`
-	Severity            string `json:"severity"`
-	TaintedUntrusted    bool   `json:"taintedUntrustedInput"`
+	SourceConnectorBindingID string `json:"sourceConnectorBindingId"`
+	TenantID                 string `json:"tenantId"`
+	WorkItemID               string `json:"workItemId"`
+	AlarmID                  string `json:"alarmId"`
+	ConnectorBindingID       string `json:"connectorBindingId"`
+	AffectedResourceURI      string `json:"affectedResourceUri"`
+	ProbableCause            string `json:"probableCause"`
+	SpecificProblem          string `json:"specificProblem"`
+	Severity                 string `json:"severity"`
+	TaintedUntrusted         bool   `json:"taintedUntrustedInput"`
 }
 
 type ServiceOrderWorkflowInput struct {
