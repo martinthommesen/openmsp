@@ -47,3 +47,20 @@ func TestTraceAppendDoesNotReplayStatus(t *testing.T) {
 		t.Fatalf("replayed status: %v -> %v", done, replay)
 	}
 }
+
+func TestExecutionIdentityFollowsTemporalRun(t *testing.T) {
+	_, cp, _, _, token := v101StartMemServer(t)
+	ctx := t.Context()
+	create := func(run string) *v1.AgentExecution {
+		t.Helper()
+		res, err := cp.CreateAgentExecution(ctx, v101AuthReq(&v1.CreateAgentExecutionRequest{TenantId: id.DemoTenantFjordBankID, TemporalWorkflowId: "incident", TemporalRunId: run, IdempotencyKey: id.NewV7()}, token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Msg.Execution
+	}
+	first, second := create("attempt-a"), create("attempt-b")
+	if first.Id == second.Id || create("attempt-a").Id != first.Id || create("attempt-b").Id != second.Id {
+		t.Fatalf("unstable run identity: %s, %s", first.Id, second.Id)
+	}
+}

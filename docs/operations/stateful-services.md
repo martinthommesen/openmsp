@@ -152,6 +152,12 @@ Finish all in-flight pod deletions with the worker that started them before depl
 
 A replacement needs a new UID and all desired members ready under the same controller generation. StatefulSets must restore the original ordinal and DaemonSets must restore the pod on the original node. A concurrent rollout or a changed desired count requires fresh assessment.
 
+## Agent execution history
+
+A tenant, Temporal workflow ID and run ID identify one execution. Retrying that run keeps the execution ID, trace and outcome. Starting another run creates a new execution even when the same incident or discovery schedule reuses the workflow ID. Use both Temporal IDs when locating a run. The API lists the newest executions first.
+
+Stop dispatch and drain active runs before applying migration 025. It replaces the workflow uniqueness constraint under an exclusive lock. Restart the control plane and workers together. Existing rows retain the last recorded run ID. Earlier runs that shared an execution cannot be separated reliably from that trace. Preserve Temporal history for those investigations.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

@@ -1748,54 +1748,56 @@ func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *conn
 	}
 
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceCreateAgentExecutionProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateAgentExecutionResponse, error) {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			t, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
-			if !exists || t == nil {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
-			}
-			exec := &v1.AgentExecution{
-				Id:                    id.NewV7(),
-				TenantId:              tenantID,
-				WorkItemId:            req.Msg.WorkItemId,
-				TemporalWorkflowId:    req.Msg.TemporalWorkflowId,
-				TemporalRunId:         req.Msg.TemporalRunId,
-				EffectiveTier:         t.DefaultAutonomyTier,
-				TaintedUntrustedInput: req.Msg.TaintedUntrustedInput,
-				LlmProviderModel:      req.Msg.LlmProviderModel,
-				Status:                "RUNNING",
-				CreatedAt:             timestamppb.Now(),
-			}
-			stored, cErr := s.State.PGStore.CreateOrGetAgentExecution(ctx, sess, exec)
-			if cErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, cErr)
-			}
-			return &v1.CreateAgentExecutionResponse{Execution: stored}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		t := s.State.tenants[tenantID]
-		if t == nil {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
-		}
-		exec := &v1.AgentExecution{
-			Id:                    s.State.nextID("agt-exec"),
+		ex := &v1.AgentExecution{
 			TenantId:              tenantID,
 			WorkItemId:            req.Msg.WorkItemId,
 			TemporalWorkflowId:    req.Msg.TemporalWorkflowId,
 			TemporalRunId:         req.Msg.TemporalRunId,
-			EffectiveTier:         t.DefaultAutonomyTier,
 			TaintedUntrustedInput: req.Msg.TaintedUntrustedInput,
 			LlmProviderModel:      req.Msg.LlmProviderModel,
 			Status:                "RUNNING",
-			CreatedAt:             timestamppb.Now(),
 		}
-		s.State.agentExecs[exec.Id] = exec
-		return &v1.CreateAgentExecutionResponse{Execution: proto.Clone(exec).(*v1.AgentExecution)}, nil
+		if s.State.PGStore != nil {
+			sess, err := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
+			if err != nil {
+				return nil, err
+			}
+			tenant, err := s.State.PGStore.GetTenantByIDOrSlug(ctx, sess, tenantID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
+			}
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+			ex.EffectiveTier = tenant.DefaultAutonomyTier
+			stored, err := s.State.PGStore.CreateOrGetAgentExecution(ctx, sess, ex)
+			if errors.Is(err, execution.ErrRunConflict) {
+				return nil, connect.NewError(connect.CodeAlreadyExists, err)
+			}
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+			return &v1.CreateAgentExecutionResponse{Execution: stored}, nil
+		}
+		execution.Prepare(ex)
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		tenant := s.State.tenants[tenantID]
+		if tenant == nil {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
+		}
+		for _, current := range s.State.agentExecs {
+			if current.TenantId == tenantID && current.TemporalWorkflowId == ex.TemporalWorkflowId && current.TemporalRunId == ex.TemporalRunId {
+				if err := execution.CheckRun(current, ex); err != nil {
+					return nil, connect.NewError(connect.CodeAlreadyExists, err)
+				}
+				return &v1.CreateAgentExecutionResponse{Execution: proto.Clone(current).(*v1.AgentExecution)}, nil
+			}
+		}
+		ex.EffectiveTier = tenant.DefaultAutonomyTier
+		ex.CreatedAt = timestamppb.Now()
+		s.State.agentExecs[ex.Id] = ex
+		return &v1.CreateAgentExecutionResponse{Execution: proto.Clone(ex).(*v1.AgentExecution)}, nil
 	})
 }
 
@@ -1864,7 +1866,12 @@ func (s *ControlPlaneServer) ListAgentExecutions(ctx context.Context, req *conne
 			}
 		}
 		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+		sort.Slice(out, func(i, j int) bool {
+			if cmp := out[i].CreatedAt.AsTime().Compare(out[j].CreatedAt.AsTime()); cmp != 0 {
+				return cmp > 0
+			}
+			return out[i].Id > out[j].Id
+		})
 	}
 	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
 	if pErr != nil {

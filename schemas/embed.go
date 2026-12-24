@@ -74,6 +74,9 @@ var PostgresWorkloadAliases string
 //go:embed postgres/024_delivery_history.sql
 var PostgresDeliveryHistory string
 
+//go:embed postgres/025_execution_runs.sql
+var PostgresExecutionRuns string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -118,5 +121,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "022_usage_facts.sql", SQL: PostgresUsageFacts},
 		{Version: "023_workload_aliases.sql", SQL: PostgresWorkloadAliases},
 		{Version: "024_delivery_history.sql", SQL: PostgresDeliveryHistory},
+		{Version: "025_execution_runs.sql", SQL: PostgresExecutionRuns},
 	}
 }
