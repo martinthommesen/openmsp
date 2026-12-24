@@ -176,6 +176,10 @@ const styles = stylex.create({
     backgroundColor: "transparent",
     color: tokens.textPrimary,
     overscrollBehavior: "contain",
+    "::backdrop": {
+      overflow: "hidden",
+      overscrollBehavior: "contain",
+    },
   },
   dialogOverlay: {
     boxSizing: "border-box",
@@ -679,9 +683,9 @@ export function ModalDialog(props: {
         >
           <div ref={panelRef} {...stylex.props(styles.dialogPanel)}>
             <div {...stylex.props(styles.dialogHeader)}>
-              <h2 id={titleId} {...stylex.props(styles.dialogTitle)}>
+              <h1 id={titleId} {...stylex.props(styles.dialogTitle)}>
                 {props.title}
-              </h2>
+              </h1>
               <button
                 ref={closeBtnRef}
                 type="button"

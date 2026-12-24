@@ -7,7 +7,6 @@ import {
   Button,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   ResponsiveTableRegion,
   SortableTh,
   StatusBadge,
@@ -16,9 +15,14 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, { useEffect, useId, useState } from "react"
 
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
@@ -48,8 +52,7 @@ const isCompleteTargetUri = (raw: string): boolean => {
   if (trimmed.startsWith("sid:")) {
     const parts = trimmed.split(":")
     return (
-      parts.length >= 4 &&
-      parts.slice(1).every((seg) => seg.trim().length > 0)
+      parts.length >= 4 && parts.slice(1).every((seg) => seg.trim().length > 0)
     )
   }
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]+$/.test(trimmed)
@@ -211,42 +214,21 @@ const styles = stylex.create({
 export function TopologyWorkspace(props: {
   readonly initialTargetUri?: string
 }) {
-  const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
+  return (
+    <TenantWorkspace>
+      {(scope) => <TopologyEditor {...props} scope={scope} />}
+    </TenantWorkspace>
   )
+}
 
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
+function TopologyEditor(
+  props: { readonly scope: TenantScope } & {
+    readonly initialTargetUri?: string
+  },
+) {
+  const { activeTenantId, isAggregateScope } = props.scope
+  const queryClient = useQueryClient()
+  const { persona, authorizedTenants } = useShellContext()
 
   const targetTenantSelectId = useId()
   const targetUriId = useId()
@@ -280,15 +262,12 @@ export function TopologyWorkspace(props: {
     readonly message: string
   } | null>(null)
 
-  const isFormDirty = aliasUri.trim() !== "" || assertUri.trim() !== ""
-
-  const resetFormDrafts = () => {
-    setAliasUri("")
-    setCanonicalUri(DEFAULT_ORIGIN_URI)
-    setSourceConnector("argocd-gitops")
-    setAssertUri("")
-    setAssertSubtype("KubernetesDeployment")
-  }
+  const isFormDirty =
+    aliasUri.trim() !== "" ||
+    assertUri.trim() !== "" ||
+    canonicalUri !== DEFAULT_ORIGIN_URI ||
+    sourceConnector !== "argocd-gitops" ||
+    assertSubtype !== "KubernetesDeployment"
 
   // W19: Sync target URI whenever route search params (?uri=...) change.
   useEffect(() => {
@@ -303,64 +282,11 @@ export function TopologyWorkspace(props: {
     }
   }, [props.initialTargetUri])
 
-  const prevTenantRef = useRef(activeTenantId)
-  const isDirtyRef = useRef(isFormDirty)
-  isDirtyRef.current = isFormDirty
-
-  useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      if (hadPrev && isDirtyRef.current) {
-        resetFormDrafts()
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved SID assertion and alias drafts were discarded.",
-        })
-      }
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (isFormDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetFormDrafts()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded topology drafts and switched target tenant")
-  }
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(props.scope, isFormDirty, "Topology")
 
   const nodesQuery = useQuery({
-    queryKey: [
-      "topology-nodes",
-      persona.actorId,
-      activeTenantId,
-      layerFilter,
-    ],
+    queryKey: ["topology-nodes", persona.actorId, activeTenantId, layerFilter],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -428,7 +354,12 @@ export function TopologyWorkspace(props: {
   })
 
   const aliasesQuery = useQuery({
-    queryKey: ["topology-aliases", persona.actorId, activeTenantId],
+    queryKey: [
+      "topology-aliases",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -553,7 +484,10 @@ export function TopologyWorkspace(props: {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -663,7 +597,11 @@ export function TopologyWorkspace(props: {
                     {...stylex.props(styles.input)}
                   />
                 </label>
-                <Button type="submit" variant="primary" disabled={!activeTenantId}>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={!activeTenantId}
+                >
                   Inspect Blast Radius
                 </Button>
               </form>
@@ -701,8 +639,12 @@ export function TopologyWorkspace(props: {
             ) : null}
 
             <BlastRadiusGraph
-              nodes={activeTenantId ? (blastQuery.data?.subgraphNodes ?? []) : []}
-              edges={activeTenantId ? (blastQuery.data?.subgraphEdges ?? []) : []}
+              nodes={
+                activeTenantId ? (blastQuery.data?.subgraphNodes ?? []) : []
+              }
+              edges={
+                activeTenantId ? (blastQuery.data?.subgraphEdges ?? []) : []
+              }
               impactedServices={
                 activeTenantId
                   ? (blastQuery.data?.authorizedImpactedServices ?? [])
@@ -953,29 +895,7 @@ export function TopologyWorkspace(props: {
         </section>
       </main>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved Topology Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.metaText)}>
-          You have unsaved SID assertion or alias drafts for{" "}
-          {tenantNameById(activeTenantId)}. Switching Target Tenant to{" "}
-          {tenantNameById(pendingTenantSwitch ?? "")} will discard them.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

@@ -452,12 +452,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     ])
 
     // W08: Inbound HMAC ref defaults to blank "" and is editable
-    const inboundHmacInput = findLabeledControl<HTMLInputElement>(
+    const inboundHmacInput = () => findLabeledControl<HTMLInputElement>(
       host,
       "Inbound Webhook HMAC Secret Reference",
       "input",
     )
-    expect(inboundHmacInput.value).toBe("")
+    expect(inboundHmacInput().value).toBe("")
 
     // Select Target Tenant A explicitly
     await selectTargetTenant(host, TENANT_A)
@@ -466,9 +466,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
 
     // Submit default Kubernetes preset -> sends EDGE_MTLS with blank inboundHmacRef
-    const connForm = inboundHmacInput.closest("form")!
+    const connForm = () => inboundHmacInput().closest("form")!
     await act(async () => {
-      connForm.dispatchEvent(
+      connForm().dispatchEvent(
         new Event("submit", { bubbles: true, cancelable: true }),
       )
     })
@@ -485,7 +485,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     // Non-tenant-qualified inbound HMAC ref is rejected client-side
     await act(async () => {
       setControlValue(
-        inboundHmacInput,
+        inboundHmacInput(),
         "openbao://transit/hmac/default-connector",
       )
     })
@@ -518,8 +518,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       discardBtn?.click()
     })
     await waitFor(() => {
-      expect(targetTenantSelect.value).toBe(TENANT_B)
-      expect(inboundHmacInput.value).toBe("")
+      expect(findLabeledControl<HTMLSelectElement>(host, "Target Tenant", "select").value).toBe(TENANT_B)
+      expect(inboundHmacInput().value).toBe("")
     })
 
     // Control plane preset on Tenant B submits CONTROL_PLANE with tenant-scoped secret
@@ -530,7 +530,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       cpPresetBtn?.click()
     })
     await act(async () => {
-      connForm.dispatchEvent(
+      connForm().dispatchEvent(
         new Event("submit", { bubbles: true, cancelable: true }),
       )
     })
@@ -572,6 +572,87 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await mounted.unmount()
   })
 
+  it("keeps tenant-owned revisions and incident drafts inside a single tenant", async () => {
+    const writes: string[] = []
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(OperationsService, {
+        listEscalationPolicies: req => ({
+          policies: [{ tenantId: req.tenantId, id: "operations", name: "Operations" }],
+        }),
+        triggerIncidentPage: req => { writes.push(req.tenantId); return {} },
+      })
+      service(CatalogService, {
+        listBlueprints: () => ({
+          blueprints: [{ id: "a-only", key: "scope.private", ownerTenantId: TENANT_A, majorVersion: 2, minorVersion: 4, title: "A confidential service", jsonSchema: '{"type":"object"}' }],
+        }),
+        applyBlueprint: req => { writes.push(req.ownerTenantId); return {} },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/on-call")
+    const { host } = mounted
+    const field = (label: string) => findLabeledControl<HTMLInputElement>(host, label, "input")
+    const select = (label: string) => findLabeledControl<HTMLSelectElement>(host, label, "select")
+    const header = () => host.querySelector("header")!
+    const changeHeader = async (tenant: string) => act(async () => {
+      setControlValue(findLabeledControl<HTMLSelectElement>(header(), "Tenant", "select"), tenant)
+    })
+    const choose = async (label: string) => {
+      const button = Array.from(host.querySelectorAll<HTMLButtonElement>("dialog[open] button")).find(b => b.textContent?.includes(label))
+      expect(button).toBeDefined()
+      await act(async () => { button!.click() })
+    }
+    await selectTargetTenant(host, TENANT_A)
+    await waitFor(() => expect(select("Escalation Policy").options.length).toBe(2))
+    await act(async () => {
+      setControlValue(field("Incident Page Summary"), "Tenant A outage")
+      setControlValue(select("Escalation Policy"), "operations")
+    })
+    await changeHeader(TENANT_B)
+    await choose("Keep Editing")
+    expect(select("Target Tenant").value).toBe(TENANT_A)
+    expect(field("Incident Page Summary").value).toBe("Tenant A outage")
+    await selectTargetTenant(host, TENANT_B)
+    await choose("Discard Drafts")
+    expect(select("Target Tenant").value).toBe(TENANT_B)
+    expect(field("Incident Page Summary").value).toBe("")
+    expect(select("Escalation Policy").value).toBe("")
+    await act(async () => { setControlValue(field("Incident Page Summary"), "Tenant B outage") })
+    await changeHeader(TENANT_A)
+    await choose("Discard Drafts")
+    expect(field("Incident Page Summary").value).toBe("")
+    expect(select("Escalation Policy").value).toBe("")
+    expect(field("Incident Page Summary").closest("form")?.querySelector<HTMLButtonElement>('[type="submit"]')?.disabled).toBe(true)
+
+    await act(async () => { await mounted.router.navigate({ to: "/blueprints-sla" }) })
+    await selectTargetTenant(host, TENANT_A)
+    const revision = await waitFor(() => {
+      const option = Array.from(select("Load Existing Blueprint Revision").options)
+        .find(o => o.textContent?.includes("scope.private"))
+      expect(option).toBeDefined()
+      return option!.value
+    })
+    await act(async () => { setControlValue(select("Load Existing Blueprint Revision"), revision) })
+    expect(field("Blueprint Title").value).toBe("A confidential service")
+    expect(select("Owner Scope").value).toBe("tenant")
+    await changeHeader(TENANT_B)
+    await choose("Discard Drafts")
+    expect(select("Target Tenant").value).toBe(TENANT_B)
+    expect(field("Blueprint Key").value).toBe("")
+    expect(field("Blueprint Title").value).toBe("")
+    expect(field("Minor Version").value).toBe("0")
+    expect(select("Load Existing Blueprint Revision").value).toBe("")
+    expect(host.textContent).not.toContain("scope.private")
+    await act(async () => {
+      field("Blueprint Key").closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(writes).toEqual([])
+    await mounted.unmount()
+  })
+
   it("W09 & W30: submits typed weekly calendar windows, explicit SLA calendar + 4 SQL tiers, SQL maintenance kinds + timestamps, and loads exact v2.4 blueprint revision on GitOps unlock", async () => {
     const appliedBlueprints: Array<{
       ownerTenantId: string
@@ -585,6 +666,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     const savedCalendars: Array<{ weeklyWindowsJson: string }> = []
     const savedSlas: Array<{ calendarId: string; tierCode: string }> = []
     const savedMaint: Array<{
+      icalRrule: string
       windowKind: string
       hasStartsAt: boolean
       hasEndsAt: boolean
@@ -696,6 +778,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listMaintenanceWindows: () => ({ windows: [] }),
         upsertMaintenanceWindow: (req) => {
           savedMaint.push({
+            icalRrule: req.icalRrule,
             windowKind: req.windowKind,
             hasStartsAt: Boolean(req.startsAt),
             hasEndsAt: Boolean(req.endsAt),
@@ -893,6 +976,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       "Ends At",
       "input",
     )
+    await act(async () => {
+      setControlValue(findLabeledControl<HTMLInputElement>(host, "Window Title", "input"), "Network upgrade")
+      setControlValue(findLabeledControl<HTMLInputElement>(host, "Affected SID URI", "input"), "sid:rfs:alpha:gateway")
+    })
     // Invalid range (endsAt <= startsAt) disables submit
     await act(async () => {
       setControlValue(startsInput, "2027-01-10T10:00")
@@ -917,6 +1004,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(savedMaint.length).toBe(1)
     })
     expect(savedMaint[0]).toEqual({
+      icalRrule: "",
       windowKind: "change_freeze",
       hasStartsAt: true,
       hasEndsAt: true,
@@ -1829,6 +1917,13 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       "input",
     )
     const triggerForm = summaryInput.closest("form")!
+    const policy = findLabeledControl<HTMLSelectElement>(host, "Escalation Policy", "select")
+    expect(policy.value).toBe("")
+    expect(summaryInput.value).toBe("")
+    await act(async () => {
+      setControlValue(policy, POL_OPS)
+      setControlValue(summaryInput, "A service needs help")
+    })
     failNextTrigger = true
     await act(async () => {
       triggerForm.dispatchEvent(

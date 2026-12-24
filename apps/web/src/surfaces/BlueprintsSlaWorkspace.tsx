@@ -18,13 +18,18 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, { useId, useMemo, useState } from "react"
 
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+  useDraft,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import {
-  K8S_NAMESPACE_FORM_LAYOUT,
   K8S_NAMESPACE_JSON_SCHEMA,
   runWithResilientRpc,
 } from "../runtime/openmsp_data"
@@ -40,7 +45,10 @@ interface WeeklyWindowDraft {
   readonly end: string
 }
 
-const ISO_WEEKDAYS: ReadonlyArray<{ readonly iso: number; readonly label: string }> = [
+const ISO_WEEKDAYS: ReadonlyArray<{
+  readonly iso: number
+  readonly label: string
+}> = [
   { iso: 1, label: "Mon" },
   { iso: 2, label: "Tue" },
   { iso: 3, label: "Wed" },
@@ -81,7 +89,10 @@ const formatDatetimeLocalInput = (date: Date): string => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-const defaultMaintenanceRange = (): { readonly start: string; readonly end: string } => {
+const defaultMaintenanceRange = (): {
+  readonly start: string
+  readonly end: string
+} => {
   const start = new Date()
   start.setMinutes(0, 0, 0)
   start.setHours(start.getHours() + 1)
@@ -280,45 +291,44 @@ const styles = stylex.create({
   },
 })
 
+function editorValues(revision?: Blueprint) {
+  return {
+    selectedRevisionId: revision ? blueprintRevisionId(revision) : "",
+    bpOwnerTenantId: revision?.ownerTenantId ?? "",
+    bpKey: revision?.key ?? "",
+    bpMajorVersion: revision?.majorVersion ?? 1,
+    bpMinorVersion: revision?.minorVersion ?? 0,
+    bpKind: revision?.kind ?? BlueprintKind.CATALOG_SPEC,
+    bpStatus: revision?.status ?? BlueprintStatus.PUBLISHED,
+    bpTitle: revision?.title ?? "",
+    bpDescription: revision?.description ?? "",
+    bpSchema: revision?.jsonSchema ?? '{"type":"object","properties":{}}',
+    bpFormLayoutJson: revision?.uiFormLayoutJson ?? "",
+    bpUiVisibilityCel: revision?.celRules?.uiVisibilityExpr ?? "true",
+    bpPriorityCel: revision?.celRules?.priorityCalcExpr ?? "",
+    bpTeamRoutingCel: revision?.celRules?.teamRoutingExpr ?? "",
+    bpTransitionGuardCel: revision?.celRules?.transitionGuardExpr ?? "true",
+    bpFulfillmentWorkflow: revision?.fulfillmentWorkflowName ?? "",
+    bpMaxAutonomyTier:
+      revision?.maxAutonomyTier ??
+      AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+  }
+}
+
 export function BlueprintsSlaWorkspace() {
+  return (
+    <TenantWorkspace>
+      {(scope) => <BlueprintsSlaEditor scope={scope} />}
+    </TenantWorkspace>
+  )
+}
+
+function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
+  const { activeTenantId, isAggregateScope } = props.scope
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
+  const { persona, authorizedTenants } = useShellContext()
   const isMsp = persona.role === "msp_operator"
   const canManageTenantCatalog = isMsp || persona.role === "client_admin"
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
-  )
-
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
 
   const tabPrefix = useId()
   const targetTenantSelectId = useId()
@@ -355,34 +365,29 @@ export function BlueprintsSlaWorkspace() {
     "k8s.namespace.provision",
   )
 
-  // Blueprint editor state (W30: tracks exact ownerTenantId, major, minor, layout, routing, autonomy, CEL)
-  const [selectedRevisionId, setSelectedRevisionId] = useState("")
-  const [bpOwnerTenantId, setBpOwnerTenantId] = useState("")
-  const [bpKey, setBpKey] = useState("redis.cache.provision")
-  const [bpMajorVersion, setBpMajorVersion] = useState(1)
-  const [bpMinorVersion, setBpMinorVersion] = useState(0)
-  const [bpKind, setBpKind] = useState<BlueprintKind>(BlueprintKind.CATALOG_SPEC)
-  const [bpStatus, setBpStatus] = useState<BlueprintStatus>(
-    BlueprintStatus.PUBLISHED,
-  )
-  const [bpTitle, setBpTitle] = useState("Provision Managed Valkey Cluster")
-  const [bpDescription, setBpDescription] = useState(
-    "Declarative catalog blueprint redis.cache.provision",
-  )
-  const [bpSchema, setBpSchema] = useState(K8S_NAMESPACE_JSON_SCHEMA)
-  const [bpFormLayoutJson, setBpFormLayoutJson] = useState(
-    K8S_NAMESPACE_FORM_LAYOUT,
-  )
-  const [bpUiVisibilityCel, setBpUiVisibilityCel] = useState("true")
-  const [bpPriorityCel, setBpPriorityCel] = useState(
-    'custom_fields.environment == "production" ? 2 : 3',
-  )
-  const [bpTeamRoutingCel, setBpTeamRoutingCel] = useState('"platform-k8s"')
-  const [bpTransitionGuardCel, setBpTransitionGuardCel] = useState("true")
-  const [bpFulfillmentWorkflow, setBpFulfillmentWorkflow] = useState("")
-  const [bpMaxAutonomyTier, setBpMaxAutonomyTier] = useState<AutonomyTier>(
-    AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-  )
+  const [editor, setEditor] = useState(() => editorValues())
+  const {
+    selectedRevisionId,
+    bpOwnerTenantId,
+    bpKey,
+    bpMajorVersion,
+    bpMinorVersion,
+    bpKind,
+    bpStatus,
+    bpTitle,
+    bpDescription,
+    bpSchema,
+    bpFormLayoutJson,
+    bpUiVisibilityCel,
+    bpPriorityCel,
+    bpTeamRoutingCel,
+    bpTransitionGuardCel,
+    bpFulfillmentWorkflow,
+    bpMaxAutonomyTier,
+  } = editor
+  const changeEditor = (patch: Partial<typeof editor>) => {
+    setEditor((current) => ({ ...current, ...patch }))
+  }
   const [breakGitopsLock, setBreakGitopsLock] = useState(false)
   const [pendingGitopsConfirm, setPendingGitopsConfirm] = useState(false)
 
@@ -393,9 +398,9 @@ export function BlueprintsSlaWorkspace() {
   // W09: Business Calendar typed weekly windows state
   const [calName, setCalName] = useState("Nordic Weekday Operations")
   const [calTz, setCalTz] = useState("Europe/Oslo")
-  const [calWindows, setCalWindows] = useState<ReadonlyArray<WeeklyWindowDraft>>(
-    DEFAULT_WEEKLY_WINDOWS,
-  )
+  const [calWindows, setCalWindows] = useState<
+    ReadonlyArray<WeeklyWindowDraft>
+  >(DEFAULT_WEEKLY_WINDOWS)
   const [calHolidaysText, setCalHolidaysText] = useState("2026-05-17")
 
   // W09: SLA Policy explicit calendar selector & 4 SQL-valid tiers
@@ -403,101 +408,43 @@ export function BlueprintsSlaWorkspace() {
   const [slaSelectedCalendarId, setSlaSelectedCalendarId] = useState("")
   const [slaTier, setSlaTier] = useState<SlaTierCode>("gold")
 
-  // W09: Maintenance Window SQL-valid kinds + explicit start/end timestamps
-  const [maintTitle, setMaintTitle] = useState(
-    "Quarterly Istio Mesh mTLS Root Rotation",
+  const [maintTitle, setMaintTitle] = useState("")
+  const [maintWindowKind, setMaintWindowKind] = useState<MaintenanceWindowKind>(
+    "maintenance_suppress_alarms",
   )
-  const [maintWindowKind, setMaintWindowKind] =
-    useState<MaintenanceWindowKind>("maintenance_suppress_alarms")
-  const [maintUri, setMaintUri] = useState(
-    "sid:rfs:fjordbank:payment-gateway",
-  )
+  const [maintUri, setMaintUri] = useState("")
   const [maintStartsAt, setMaintStartsAt] = useState(initialMaint.start)
   const [maintEndsAt, setMaintEndsAt] = useState(initialMaint.end)
 
-  const [formDirty, setFormDirty] = useState(false)
+  const blueprintDraft = useDraft()
+  const overrideDraft = useDraft()
+  const calendarDraft = useDraft()
+  const slaDraft = useDraft()
+  const maintenanceDraft = useDraft()
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
     readonly message: string
   } | null>(null)
 
-  const resetTenantDrafts = () => {
-    setOverridePatch(
-      '{"properties":{"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":24}}}',
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(
+      props.scope,
+      blueprintDraft.dirty ||
+        overrideDraft.dirty ||
+        calendarDraft.dirty ||
+        slaDraft.dirty ||
+        maintenanceDraft.dirty,
+      "Studio",
     )
-    setCalName("Nordic Weekday Operations")
-    setCalTz("Europe/Oslo")
-    setCalWindows(DEFAULT_WEEKLY_WINDOWS)
-    setCalHolidaysText("2026-05-17")
-    setSlaName("Gold Managed Platform SLA")
-    setSlaSelectedCalendarId("")
-    setSlaTier("gold")
-    const range = defaultMaintenanceRange()
-    setMaintTitle("Quarterly Istio Mesh mTLS Root Rotation")
-    setMaintWindowKind("maintenance_suppress_alarms")
-    setMaintUri("sid:rfs:fjordbank:payment-gateway")
-    setMaintStartsAt(range.start)
-    setMaintEndsAt(range.end)
-    setBreakGitopsLock(false)
-    setPendingGitopsConfirm(false)
-    setFormDirty(false)
-  }
-
-  const prevTenantRef = useRef(activeTenantId)
-  const formDirtyRef = useRef(formDirty)
-  formDirtyRef.current = formDirty
-
-  useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      setSlaSelectedCalendarId("")
-      if (hadPrev && formDirtyRef.current) {
-        resetTenantDrafts()
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved catalog, calendar, SLA, and maintenance drafts were discarded.",
-        })
-      }
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (formDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetTenantDrafts()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded drafts and switched target tenant")
-  }
 
   const allBlueprintsQuery = useQuery({
-    queryKey: ["studio-all-blueprints", persona.actorId, activeTenantId],
+    queryKey: [
+      "studio-all-blueprints",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: persona.role !== "compliance_auditor",
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -512,7 +459,7 @@ export function BlueprintsSlaWorkspace() {
   })
 
   const effectiveCatalogQuery = useQuery({
-    queryKey: ["studio-catalog", persona.actorId, activeTenantId],
+    queryKey: ["studio-catalog", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -527,7 +474,12 @@ export function BlueprintsSlaWorkspace() {
   })
 
   const overridesQuery = useQuery({
-    queryKey: ["studio-overrides", persona.actorId, activeTenantId],
+    queryKey: [
+      "studio-overrides",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -542,7 +494,12 @@ export function BlueprintsSlaWorkspace() {
   })
 
   const calendarsQuery = useQuery({
-    queryKey: ["studio-calendars", persona.actorId, activeTenantId],
+    queryKey: [
+      "studio-calendars",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -557,7 +514,7 @@ export function BlueprintsSlaWorkspace() {
   })
 
   const slaQuery = useQuery({
-    queryKey: ["studio-sla", persona.actorId, activeTenantId],
+    queryKey: ["studio-sla", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -572,7 +529,7 @@ export function BlueprintsSlaWorkspace() {
   })
 
   const maintQuery = useQuery({
-    queryKey: ["studio-maint", persona.actorId, activeTenantId],
+    queryKey: ["studio-maint", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -586,6 +543,8 @@ export function BlueprintsSlaWorkspace() {
       ),
   })
 
+  const inScope = (bp: Blueprint) =>
+    !bp.ownerTenantId || bp.ownerTenantId === activeTenantId
   const allRevisions = useMemo(() => {
     const map = new Map<string, Blueprint>()
     for (const bp of allBlueprintsQuery.data?.blueprints ?? []) {
@@ -596,28 +555,30 @@ export function BlueprintsSlaWorkspace() {
         map.set(blueprintRevisionId(bp), bp)
       }
     }
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.key !== b.key) return a.key.localeCompare(b.key)
-      if (a.ownerTenantId !== b.ownerTenantId) {
-        return a.ownerTenantId.localeCompare(b.ownerTenantId)
-      }
-      if (a.majorVersion !== b.majorVersion) {
-        return b.majorVersion - a.majorVersion
-      }
-      return b.minorVersion - a.minorVersion
-    })
+    return Array.from(map.values())
+      .filter(inScope)
+      .sort((a, b) => {
+        if (a.key !== b.key) return a.key.localeCompare(b.key)
+        if (a.ownerTenantId !== b.ownerTenantId) {
+          return a.ownerTenantId.localeCompare(b.ownerTenantId)
+        }
+        if (a.majorVersion !== b.majorVersion) {
+          return b.majorVersion - a.majorVersion
+        }
+        return b.minorVersion - a.minorVersion
+      })
   }, [
+    activeTenantId,
     allBlueprintsQuery.data?.blueprints,
     effectiveCatalogQuery.data?.effectiveCatalogSpecs,
   ])
 
   const specs = activeTenantId
-    ? (effectiveCatalogQuery.data?.effectiveCatalogSpecs ?? [])
+    ? (effectiveCatalogQuery.data?.effectiveCatalogSpecs ?? []).filter(inScope)
     : (allBlueprintsQuery.data?.blueprints ?? []).filter(
         (b) => !b.ownerTenantId,
       )
-  const previewBp =
-    specs.find((s) => s.key === selectedPreviewKey) ?? specs[0]
+  const previewBp = specs.find((s) => s.key === selectedPreviewKey) ?? specs[0]
 
   const matchingRevisionsForKeyAndOwner = useMemo(() => {
     const trimmedKey = bpKey.trim()
@@ -650,44 +611,28 @@ export function BlueprintsSlaWorkspace() {
 
   const isTargetGitopsLocked = managedRevisionsForKeyAndOwner.length > 0
 
-  // W30: Load exact (ownerTenantId, key, majorVersion, minorVersion) into editor preserving all fields.
-  const loadBlueprintRevisionIntoEditor = (bp: Blueprint) => {
-    setSelectedRevisionId(blueprintRevisionId(bp))
-    setBpOwnerTenantId(bp.ownerTenantId)
-    setBpKey(bp.key)
-    setBpMajorVersion(bp.majorVersion)
-    setBpMinorVersion(bp.minorVersion)
-    setBpKind(bp.kind || BlueprintKind.CATALOG_SPEC)
-    setBpStatus(bp.status || BlueprintStatus.PUBLISHED)
-    setBpTitle(bp.title)
-    setBpDescription(bp.description)
-    setBpSchema(bp.jsonSchema)
-    setBpFormLayoutJson(bp.uiFormLayoutJson)
-    setBpUiVisibilityCel(bp.celRules?.uiVisibilityExpr ?? "true")
-    setBpPriorityCel(bp.celRules?.priorityCalcExpr ?? "")
-    setBpTeamRoutingCel(bp.celRules?.teamRoutingExpr ?? "")
-    setBpTransitionGuardCel(bp.celRules?.transitionGuardExpr ?? "true")
-    setBpFulfillmentWorkflow(bp.fulfillmentWorkflowName ?? "")
-    setBpMaxAutonomyTier(
-      bp.maxAutonomyTier || AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-    )
+  const loadBlueprintRevisionIntoEditor = (bp?: Blueprint) => {
+    if (bp?.ownerTenantId && bp.ownerTenantId !== activeTenantId) return
+    setEditor(editorValues(bp))
     setBreakGitopsLock(false)
     setPendingGitopsConfirm(false)
-    setFormDirty(true)
+    blueprintDraft.edit()
     setStatusMsg(
-      `Loaded exact blueprint revision ${bp.key}@v${bp.majorVersion}.${bp.minorVersion} (${bp.ownerTenantId ? "tenant-owned" : "provider-wide"}) into editor`,
+      bp
+        ? `Loaded ${bp.key}@v${bp.majorVersion}.${bp.minorVersion} (${bp.ownerTenantId ? "tenant-owned" : "provider-wide"}) into editor`
+        : "Started a new blueprint",
     )
   }
 
   const executeApplyBlueprint = async () => {
-    if (bpOwnerTenantId && !activeTenantId) {
+    if (!bpKey.trim() || !bpTitle.trim()) return
+    if (bpOwnerTenantId && bpOwnerTenantId !== activeTenantId) {
       setBanner({
         tone: "error",
-        message: "Select an explicit Target Tenant before publishing a tenant-owned blueprint.",
+        message: "The blueprint owner must match the target tenant.",
       })
       return
     }
-    const targetOwner = bpOwnerTenantId ? activeTenantId : ""
     const safeMajor = Math.max(1, Math.trunc(bpMajorVersion || 1))
     const safeMinor = Math.max(0, Math.trunc(bpMinorVersion || 0))
     try {
@@ -696,7 +641,7 @@ export function BlueprintsSlaWorkspace() {
         (c, signal) =>
           c.catalog.applyBlueprint(
             {
-              ownerTenantId: targetOwner,
+              ownerTenantId: bpOwnerTenantId,
               key: bpKey.trim(),
               majorVersion: safeMajor,
               minorVersion: safeMinor,
@@ -723,11 +668,11 @@ export function BlueprintsSlaWorkspace() {
       )
       setBreakGitopsLock(false)
       setPendingGitopsConfirm(false)
-      setFormDirty(false)
+      blueprintDraft.saved()
       const pubMajor = res.blueprint?.majorVersion ?? safeMajor
       const pubMinor = res.blueprint?.minorVersion ?? safeMinor
       setSelectedPreviewKey(res.blueprint?.key ?? bpKey.trim())
-      const msg = `Published ${bpKey.trim()}@v${pubMajor}.${pubMinor} (${targetOwner ? tenantNameById(targetOwner) : "Provider-Wide"}).`
+      const msg = `Published ${bpKey.trim()}@v${pubMajor}.${pubMinor} (${bpOwnerTenantId ? tenantNameById(bpOwnerTenantId) : "Provider-Wide"}).`
       setStatusMsg(msg)
       setBanner({ tone: "healthy", message: msg })
       await queryClient.invalidateQueries({ queryKey: ["studio-catalog"] })
@@ -780,7 +725,7 @@ export function BlueprintsSlaWorkspace() {
             { signal },
           ),
       )
-      setFormDirty(false)
+      overrideDraft.saved()
       setStatusMsg(`Applied Layer-2 tenant override for ${previewBp.key}`)
       setBanner({
         tone: "healthy",
@@ -836,7 +781,7 @@ export function BlueprintsSlaWorkspace() {
         return { ...w, days: nextDays }
       }),
     )
-    setFormDirty(true)
+    calendarDraft.edit()
   }
 
   const handleUpdateWindowTime = (
@@ -847,7 +792,7 @@ export function BlueprintsSlaWorkspace() {
     setCalWindows((prev) =>
       prev.map((w) => (w.id === winId ? { ...w, [field]: value } : w)),
     )
-    setFormDirty(true)
+    calendarDraft.edit()
   }
 
   const handleAddCalendarWindow = () => {
@@ -860,12 +805,12 @@ export function BlueprintsSlaWorkspace() {
         end: "13:00",
       },
     ])
-    setFormDirty(true)
+    calendarDraft.edit()
   }
 
   const handleRemoveCalendarWindow = (winId: string) => {
     setCalWindows((prev) => prev.filter((w) => w.id !== winId))
-    setFormDirty(true)
+    calendarDraft.edit()
   }
 
   const handleCreateCalendar = async (e: React.FormEvent) => {
@@ -902,7 +847,7 @@ export function BlueprintsSlaWorkspace() {
             { signal },
           ),
       )
-      setFormDirty(false)
+      calendarDraft.saved()
       setStatusMsg(`Saved business calendar ${calName}`)
       setBanner({
         tone: "healthy",
@@ -921,30 +866,28 @@ export function BlueprintsSlaWorkspace() {
     e.preventDefault()
     if (!activeTenantId) return
     try {
-      await runWithResilientRpc(
-        "CatalogService.UpsertSlaPolicy",
-        (c, signal) =>
-          c.catalog.upsertSlaPolicy(
-            {
-              tenantId: activeTenantId,
-              calendarId: slaSelectedCalendarId,
-              name: slaName.trim(),
-              tierCode: slaTier,
-              targetRules: [
-                {
-                  kind: WorkItemKind.TROUBLE_TICKET,
-                  priority: 1,
-                  responseTargetSecs: 600,
-                  resolutionTargetSecs: 3600,
-                },
-              ],
-              pauseOnStates: ["AWAITING_CLIENT_SIGN_OFF"],
-              breachRoutingSpecJson: '{"escalate":"sre-oncall"}',
-            },
-            { signal },
-          ),
+      await runWithResilientRpc("CatalogService.UpsertSlaPolicy", (c, signal) =>
+        c.catalog.upsertSlaPolicy(
+          {
+            tenantId: activeTenantId,
+            calendarId: slaSelectedCalendarId,
+            name: slaName.trim(),
+            tierCode: slaTier,
+            targetRules: [
+              {
+                kind: WorkItemKind.TROUBLE_TICKET,
+                priority: 1,
+                responseTargetSecs: 600,
+                resolutionTargetSecs: 3600,
+              },
+            ],
+            pauseOnStates: ["AWAITING_CLIENT_SIGN_OFF"],
+            breachRoutingSpecJson: '{"escalate":"sre-oncall"}',
+          },
+          { signal },
+        ),
       )
-      setFormDirty(false)
+      slaDraft.saved()
       setStatusMsg(`Saved SLA policy ${slaName}`)
       setBanner({
         tone: "healthy",
@@ -976,7 +919,12 @@ export function BlueprintsSlaWorkspace() {
 
   const handleCreateMaint = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!activeTenantId || maintenanceTimeError) {
+    if (
+      !activeTenantId ||
+      !maintTitle.trim() ||
+      !maintUri.trim() ||
+      maintenanceTimeError
+    ) {
       if (maintenanceTimeError) {
         setBanner({ tone: "error", message: maintenanceTimeError })
       }
@@ -996,12 +944,11 @@ export function BlueprintsSlaWorkspace() {
               affectedSidUris: [maintUri.trim()],
               startsAt: timestampFromDate(startDate),
               endsAt: timestampFromDate(endDate),
-              icalRrule: "FREQ=MONTHLY;BYDAY=1SU",
             },
             { signal },
           ),
       )
-      setFormDirty(false)
+      maintenanceDraft.saved()
       setStatusMsg(`Scheduled maintenance window ${maintTitle}`)
       setBanner({
         tone: "healthy",
@@ -1012,9 +959,7 @@ export function BlueprintsSlaWorkspace() {
       setBanner({
         tone: "error",
         message:
-          err instanceof Error
-            ? err.message
-            : "Maintenance window save failed",
+          err instanceof Error ? err.message : "Maintenance window save failed",
       })
     }
   }
@@ -1030,7 +975,10 @@ export function BlueprintsSlaWorkspace() {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -1114,11 +1062,7 @@ export function BlueprintsSlaWorkspace() {
           ]}
         />
 
-        <TabPanel
-          idPrefix={tabPrefix}
-          tabId="blueprints"
-          activeTab={activeTab}
-        >
+        <TabPanel idPrefix={tabPrefix} tabId="blueprints" activeTab={activeTab}>
           <div {...stylex.props(styles.twoCol)}>
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
@@ -1230,6 +1174,7 @@ export function BlueprintsSlaWorkspace() {
 
                 {isMsp ? (
                   <form
+                    onChange={blueprintDraft.edit}
                     onSubmit={handleApplyBlueprintSubmit}
                     {...stylex.props(styles.formStack)}
                   >
@@ -1240,16 +1185,14 @@ export function BlueprintsSlaWorkspace() {
                       <span>Load Existing Blueprint Revision</span>
                       <select
                         id={bpRevisionSelectId}
+                        name="revision"
                         value={selectedRevisionId}
                         onChange={(e) => {
                           const nextId = e.target.value
-                          setSelectedRevisionId(nextId)
                           const found = allRevisions.find(
                             (b) => blueprintRevisionId(b) === nextId,
                           )
-                          if (found) {
-                            loadBlueprintRevisionIntoEditor(found)
-                          }
+                          loadBlueprintRevisionIntoEditor(found)
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -1279,13 +1222,17 @@ export function BlueprintsSlaWorkspace() {
                         <span>Owner Scope</span>
                         <select
                           id={bpOwnerScopeId}
+                          name="ownerScope"
+                          disabled={Boolean(selectedRevisionId)}
                           value={bpOwnerTenantId ? "tenant" : "provider"}
                           onChange={(e) => {
-                            setBpOwnerTenantId(
-                              e.target.value === "tenant" ? activeTenantId : "",
-                            )
+                            changeEditor({
+                              bpOwnerTenantId:
+                                e.target.value === "tenant"
+                                  ? activeTenantId
+                                  : "",
+                            })
                             setBreakGitopsLock(false)
-                            setFormDirty(true)
                           }}
                           {...stylex.props(styles.input)}
                         >
@@ -1307,15 +1254,18 @@ export function BlueprintsSlaWorkspace() {
                         <span>Major Version</span>
                         <input
                           id={bpMajorId}
+                          name="majorVersion"
                           type="number"
                           min={1}
                           required
                           value={bpMajorVersion}
                           onChange={(e) => {
-                            setBpMajorVersion(
-                              Math.max(1, Number(e.target.value) || 1),
-                            )
-                            setFormDirty(true)
+                            changeEditor({
+                              bpMajorVersion: Math.max(
+                                1,
+                                Number(e.target.value) || 1,
+                              ),
+                            })
                           }}
                           {...stylex.props(styles.input)}
                         />
@@ -1328,15 +1278,18 @@ export function BlueprintsSlaWorkspace() {
                         <span>Minor Version</span>
                         <input
                           id={bpMinorId}
+                          name="minorVersion"
                           type="number"
                           min={0}
                           required
                           value={bpMinorVersion}
                           onChange={(e) => {
-                            setBpMinorVersion(
-                              Math.max(0, Number(e.target.value) || 0),
-                            )
-                            setFormDirty(true)
+                            changeEditor({
+                              bpMinorVersion: Math.max(
+                                0,
+                                Number(e.target.value) || 0,
+                              ),
+                            })
                           }}
                           {...stylex.props(styles.input)}
                         />
@@ -1350,6 +1303,7 @@ export function BlueprintsSlaWorkspace() {
                       <span>Blueprint Key</span>
                       <input
                         id={bpKeyId}
+                        name="key"
                         type="text"
                         required
                         autoCorrect="off"
@@ -1358,9 +1312,8 @@ export function BlueprintsSlaWorkspace() {
                         value={bpKey}
                         onChange={(e) => {
                           const nextKey = e.target.value
-                          setBpKey(nextKey)
+                          changeEditor({ bpKey: nextKey })
                           setBreakGitopsLock(false)
-                          setFormDirty(true)
                           const exactMatches = allRevisions.filter(
                             (b) =>
                               b.key === nextKey.trim() &&
@@ -1381,12 +1334,12 @@ export function BlueprintsSlaWorkspace() {
                       <span>Blueprint Title</span>
                       <input
                         id={bpTitleId}
+                        name="title"
                         type="text"
                         required
                         value={bpTitle}
                         onChange={(e) => {
-                          setBpTitle(e.target.value)
-                          setFormDirty(true)
+                          changeEditor({ bpTitle: e.target.value })
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -1402,8 +1355,7 @@ export function BlueprintsSlaWorkspace() {
                         type="text"
                         value={bpDescription}
                         onChange={(e) => {
-                          setBpDescription(e.target.value)
-                          setFormDirty(true)
+                          changeEditor({ bpDescription: e.target.value })
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -1421,8 +1373,7 @@ export function BlueprintsSlaWorkspace() {
                         spellCheck={false}
                         value={bpSchema}
                         onChange={(e) => {
-                          setBpSchema(e.target.value)
-                          setFormDirty(true)
+                          changeEditor({ bpSchema: e.target.value })
                         }}
                         {...stylex.props(styles.codeArea)}
                       />
@@ -1440,8 +1391,7 @@ export function BlueprintsSlaWorkspace() {
                         spellCheck={false}
                         value={bpFormLayoutJson}
                         onChange={(e) => {
-                          setBpFormLayoutJson(e.target.value)
-                          setFormDirty(true)
+                          changeEditor({ bpFormLayoutJson: e.target.value })
                         }}
                         {...stylex.props(styles.codeArea)}
                       />
@@ -1461,8 +1411,7 @@ export function BlueprintsSlaWorkspace() {
                           spellCheck={false}
                           value={bpPriorityCel}
                           onChange={(e) => {
-                            setBpPriorityCel(e.target.value)
-                            setFormDirty(true)
+                            changeEditor({ bpPriorityCel: e.target.value })
                           }}
                           {...stylex.props(styles.input)}
                         />
@@ -1481,8 +1430,7 @@ export function BlueprintsSlaWorkspace() {
                           spellCheck={false}
                           value={bpTeamRoutingCel}
                           onChange={(e) => {
-                            setBpTeamRoutingCel(e.target.value)
-                            setFormDirty(true)
+                            changeEditor({ bpTeamRoutingCel: e.target.value })
                           }}
                           {...stylex.props(styles.input)}
                         />
@@ -1498,10 +1446,11 @@ export function BlueprintsSlaWorkspace() {
                         id={bpAutonomyId}
                         value={bpMaxAutonomyTier}
                         onChange={(e) => {
-                          setBpMaxAutonomyTier(
-                            Number(e.target.value) as AutonomyTier,
-                          )
-                          setFormDirty(true)
+                          changeEditor({
+                            bpMaxAutonomyTier: Number(
+                              e.target.value,
+                            ) as AutonomyTier,
+                          })
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -1542,7 +1491,9 @@ export function BlueprintsSlaWorkspace() {
                             Warning: target major v{bpMajorVersion} differs from
                             managed major(s){" "}
                             {otherMajorManagedRevisions
-                              .map((m) => `v${m.majorVersion}.${m.minorVersion}`)
+                              .map(
+                                (m) => `v${m.majorVersion}.${m.minorVersion}`,
+                              )
                               .join(", ")}
                             . Load an existing revision above before unlocking.
                           </p>
@@ -1574,7 +1525,10 @@ export function BlueprintsSlaWorkspace() {
                         variant="primary"
                         disabled={
                           (isTargetGitopsLocked && !breakGitopsLock) ||
-                          (Boolean(bpOwnerTenantId) && !activeTenantId)
+                          !bpKey.trim() ||
+                          !bpTitle.trim() ||
+                          (Boolean(bpOwnerTenantId) &&
+                            bpOwnerTenantId !== activeTenantId)
                         }
                       >
                         Publish Layer-1 Blueprint
@@ -1584,6 +1538,7 @@ export function BlueprintsSlaWorkspace() {
                 ) : null}
 
                 <form
+                  onChange={overrideDraft.edit}
                   onSubmit={handleApplyOverride}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1604,7 +1559,6 @@ export function BlueprintsSlaWorkspace() {
                       value={overridePatch}
                       onChange={(e) => {
                         setOverridePatch(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.codeArea)}
                     />
@@ -1623,11 +1577,7 @@ export function BlueprintsSlaWorkspace() {
           </div>
         </TabPanel>
 
-        <TabPanel
-          idPrefix={tabPrefix}
-          tabId="calendars"
-          activeTab={activeTab}
-        >
+        <TabPanel idPrefix={tabPrefix} tabId="calendars" activeTab={activeTab}>
           <div {...stylex.props(styles.twoCol)}>
             <section {...stylex.props(styles.card)}>
               <h2 {...stylex.props(styles.heading)}>Business Calendars</h2>
@@ -1668,6 +1618,7 @@ export function BlueprintsSlaWorkspace() {
                   Create Business Calendar
                 </h2>
                 <form
+                  onChange={calendarDraft.edit}
                   onSubmit={handleCreateCalendar}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1683,15 +1634,11 @@ export function BlueprintsSlaWorkspace() {
                       value={calName}
                       onChange={(e) => {
                         setCalName(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
                   </label>
-                  <label
-                    htmlFor={calTzId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={calTzId} {...stylex.props(styles.fieldLabel)}>
                     <span>IANA Timezone</span>
                     <input
                       id={calTzId}
@@ -1703,7 +1650,6 @@ export function BlueprintsSlaWorkspace() {
                       value={calTz}
                       onChange={(e) => {
                         setCalTz(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1802,7 +1748,6 @@ export function BlueprintsSlaWorkspace() {
                       value={calHolidaysText}
                       onChange={(e) => {
                         setCalHolidaysText(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1876,6 +1821,7 @@ export function BlueprintsSlaWorkspace() {
               <section {...stylex.props(styles.card)}>
                 <h2 {...stylex.props(styles.heading)}>Create SLA Policy</h2>
                 <form
+                  onChange={slaDraft.edit}
                   onSubmit={handleCreateSla}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1891,7 +1837,6 @@ export function BlueprintsSlaWorkspace() {
                       value={slaName}
                       onChange={(e) => {
                         setSlaName(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1906,13 +1851,10 @@ export function BlueprintsSlaWorkspace() {
                       value={slaSelectedCalendarId}
                       onChange={(e) => {
                         setSlaSelectedCalendarId(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
-                      <option value="">
-                        None (24x7 continuous SLA clock)
-                      </option>
+                      <option value="">None (24x7 continuous SLA clock)</option>
                       {calendars.map((cal) => (
                         <option key={cal.id} value={cal.id}>
                           {cal.name} ({cal.ianaTimezone})
@@ -1930,7 +1872,6 @@ export function BlueprintsSlaWorkspace() {
                       value={slaTier}
                       onChange={(e) => {
                         setSlaTier(e.target.value as SlaTierCode)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -1991,7 +1932,8 @@ export function BlueprintsSlaWorkspace() {
                     <StatusBadge tone="warning">{win.windowKind}</StatusBadge>
                   </div>
                   <span {...stylex.props(styles.mono)}>
-                    {win.affectedSidUris.join(", ")} | {win.icalRrule}
+                    {win.affectedSidUris.join(", ")} |{" "}
+                    {win.icalRrule || "One-off"}
                   </span>
                 </div>
               ))}
@@ -2002,6 +1944,7 @@ export function BlueprintsSlaWorkspace() {
                   Schedule Maintenance Window
                 </h2>
                 <form
+                  onChange={maintenanceDraft.edit}
                   onSubmit={handleCreateMaint}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2012,12 +1955,12 @@ export function BlueprintsSlaWorkspace() {
                     <span>Window Title</span>
                     <input
                       id={maintTitleId}
+                      name="title"
                       type="text"
                       required
                       value={maintTitle}
                       onChange={(e) => {
                         setMaintTitle(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2029,12 +1972,12 @@ export function BlueprintsSlaWorkspace() {
                     <span>Window Kind</span>
                     <select
                       id={maintKindId}
+                      name="windowKind"
                       value={maintWindowKind}
                       onChange={(e) => {
                         setMaintWindowKind(
                           e.target.value as MaintenanceWindowKind,
                         )
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2053,6 +1996,7 @@ export function BlueprintsSlaWorkspace() {
                     <span>Affected SID URI</span>
                     <input
                       id={maintUriId}
+                      name="affectedSidUri"
                       type="text"
                       required
                       autoCorrect="off"
@@ -2061,7 +2005,6 @@ export function BlueprintsSlaWorkspace() {
                       value={maintUri}
                       onChange={(e) => {
                         setMaintUri(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2074,12 +2017,12 @@ export function BlueprintsSlaWorkspace() {
                       <span>Starts At</span>
                       <input
                         id={maintStartsAtId}
+                        name="startsAt"
                         type="datetime-local"
                         required
                         value={maintStartsAt}
                         onChange={(e) => {
                           setMaintStartsAt(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -2091,12 +2034,12 @@ export function BlueprintsSlaWorkspace() {
                       <span>Ends At</span>
                       <input
                         id={maintEndsAtId}
+                        name="endsAt"
                         type="datetime-local"
                         required
                         value={maintEndsAt}
                         onChange={(e) => {
                           setMaintEndsAt(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -2112,7 +2055,10 @@ export function BlueprintsSlaWorkspace() {
                       type="submit"
                       variant="primary"
                       disabled={
-                        !activeTenantId || Boolean(maintenanceTimeError)
+                        !activeTenantId ||
+                        !maintTitle.trim() ||
+                        !maintUri.trim() ||
+                        Boolean(maintenanceTimeError)
                       }
                     >
                       Schedule Maintenance
@@ -2179,29 +2125,7 @@ export function BlueprintsSlaWorkspace() {
         </div>
       </ModalDialog>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved Studio Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.metaText)}>
-          You have unsaved studio form changes for{" "}
-          {tenantNameById(activeTenantId)}. Switching Target Tenant to{" "}
-          {tenantNameById(pendingTenantSwitch ?? "")} will discard them.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

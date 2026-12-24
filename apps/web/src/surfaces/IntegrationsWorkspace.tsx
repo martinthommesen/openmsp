@@ -2,7 +2,6 @@ import {
   Button,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   StatusBadge,
   TabBar,
   TabPanel,
@@ -10,8 +9,14 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, { useId, useMemo, useState } from "react"
 
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+  useDraft,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
@@ -204,44 +209,19 @@ const styles = stylex.create({
 })
 
 export function IntegrationsWorkspace() {
+  return (
+    <TenantWorkspace>
+      {(scope) => <IntegrationsEditor scope={scope} />}
+    </TenantWorkspace>
+  )
+}
+
+function IntegrationsEditor(props: { readonly scope: TenantScope }) {
+  const { activeTenantId, isAggregateScope } = props.scope
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
+  const { persona, authorizedTenants } = useShellContext()
   const canManageIntegrations =
     persona.role === "msp_operator" || persona.role === "client_admin"
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
-  )
-
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
 
   const tabPrefix = useId()
   const targetTenantSelectId = useId()
@@ -271,7 +251,8 @@ export function IntegrationsWorkspace() {
   const [hubCallbackUrl, setHubCallbackUrl] = useState(DEFAULT_HUB_URL)
   const [hubFilter, setHubFilter] = useState(DEFAULT_HUB_FILTER)
   const [hubHmacSecret, setHubHmacSecret] = useState("")
-  const [formDirty, setFormDirty] = useState(false)
+  const connectorDraft = useDraft()
+  const webhookDraft = useDraft()
   const [submittingConn, setSubmittingConn] = useState(false)
   const [submittingHub, setSubmittingHub] = useState(false)
   const [statusMsg, setStatusMsg] = useState("")
@@ -280,74 +261,20 @@ export function IntegrationsWorkspace() {
     readonly message: string
   } | null>(null)
 
-  const resetFormDrafts = () => {
-    setConnName(DEFAULT_CONN_NAME)
-    setConnType(DEFAULT_CONN_TYPE)
-    setConnPlane(DEFAULT_CONN_PLANE)
-    setConnZone(DEFAULT_CONN_ZONE)
-    setConnSecret("")
-    setConnInboundHmacRef("")
-    setConnConfigJson(DEFAULT_CONN_CONFIG)
-    setHubApiCode(DEFAULT_HUB_API)
-    setHubCallbackUrl(DEFAULT_HUB_URL)
-    setHubFilter(DEFAULT_HUB_FILTER)
-    setHubHmacSecret("")
-    setFormDirty(false)
-  }
-
-  const prevTenantRef = useRef(activeTenantId)
-  const formDirtyRef = useRef(formDirty)
-  formDirtyRef.current = formDirty
-
-  useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      if (hadPrev && formDirtyRef.current) {
-        resetFormDrafts()
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved connector and webhook drafts were discarded to prevent cross-tenant writes.",
-        })
-      }
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (formDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetFormDrafts()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded drafts and switched target tenant")
-  }
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(
+      props.scope,
+      connectorDraft.dirty || webhookDraft.dirty,
+      "Integration",
+    )
 
   const connectorsQuery = useQuery({
-    queryKey: ["integrations-connectors", persona.actorId, activeTenantId],
+    queryKey: [
+      "integrations-connectors",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -362,7 +289,12 @@ export function IntegrationsWorkspace() {
   })
 
   const hubSubsQuery = useQuery({
-    queryKey: ["integrations-hub-subs", persona.actorId, activeTenantId],
+    queryKey: [
+      "integrations-hub-subs",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -377,7 +309,12 @@ export function IntegrationsWorkspace() {
   })
 
   const deliveriesQuery = useQuery({
-    queryKey: ["integrations-deliveries", persona.actorId, activeTenantId],
+    queryKey: [
+      "integrations-deliveries",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -408,7 +345,10 @@ export function IntegrationsWorkspace() {
     connPlane !== "CONTROL_PLANE" ||
     isValidTenantOpenBaoRef(activeTenantId, connSecret)
   const k8sControlPlaneError = useMemo(() => {
-    if (connPlane !== "CONTROL_PLANE" || connType.trim() !== "cloud.kubernetes") {
+    if (
+      connPlane !== "CONTROL_PLANE" ||
+      connType.trim() !== "cloud.kubernetes"
+    ) {
       return null
     }
     if (!connSecret.trim()) {
@@ -436,7 +376,7 @@ export function IntegrationsWorkspace() {
     setConnSecret("")
     setConnInboundHmacRef("")
     setConnConfigJson(DEFAULT_CONN_CONFIG)
-    setFormDirty(true)
+    connectorDraft.edit()
     setStatusMsg("Loaded Kubernetes Live SID & Remediation EDGE_MTLS preset")
   }
 
@@ -450,7 +390,7 @@ export function IntegrationsWorkspace() {
     )
     setConnInboundHmacRef("")
     setConnConfigJson('{"endpoint_url":"https://prom.example.com"}')
-    setFormDirty(true)
+    connectorDraft.edit()
     setStatusMsg("Loaded CONTROL_PLANE telemetry connector preset")
   }
 
@@ -501,7 +441,7 @@ export function IntegrationsWorkspace() {
             { signal },
           ),
       )
-      setFormDirty(false)
+      connectorDraft.saved()
       setStatusMsg(`Registered connector ${res.binding?.name ?? connName}`)
       setBanner({
         tone: "healthy",
@@ -609,7 +549,7 @@ export function IntegrationsWorkspace() {
             { signal },
           ),
       )
-      setFormDirty(false)
+      webhookDraft.saved()
       setStatusMsg(`Registered TMF /hub webhook ${res.subscription?.id ?? ""}`)
       setBanner({
         tone: "healthy",
@@ -666,7 +606,10 @@ export function IntegrationsWorkspace() {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -740,11 +683,7 @@ export function IntegrationsWorkspace() {
           ]}
         />
 
-        <TabPanel
-          idPrefix={tabPrefix}
-          tabId="connectors"
-          activeTab={activeTab}
-        >
+        <TabPanel idPrefix={tabPrefix} tabId="connectors" activeTab={activeTab}>
           <div {...stylex.props(styles.twoCol)}>
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
@@ -820,7 +759,11 @@ export function IntegrationsWorkspace() {
                         disabled={!activeTenantId}
                         aria-label={`${b.enabled ? "Pause Connector" : "Enable Connector"} ${b.name}`}
                         onClick={() =>
-                          void handleToggleConnector(b.id, b.version, !b.enabled)
+                          void handleToggleConnector(
+                            b.id,
+                            b.version,
+                            !b.enabled,
+                          )
                         }
                       >
                         {b.enabled ? "Pause Connector" : "Enable Connector"}
@@ -857,6 +800,7 @@ export function IntegrationsWorkspace() {
                 </div>
 
                 <form
+                  onChange={connectorDraft.edit}
                   onSubmit={handleRegisterConnector}
                   {...stylex.props(styles.formStack)}
                 >
@@ -872,7 +816,6 @@ export function IntegrationsWorkspace() {
                       value={connName}
                       onChange={(e) => {
                         setConnName(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -892,7 +835,6 @@ export function IntegrationsWorkspace() {
                       value={connType}
                       onChange={(e) => {
                         setConnType(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -907,7 +849,6 @@ export function IntegrationsWorkspace() {
                       value={connPlane}
                       onChange={(e) => {
                         setConnPlane(e.target.value as ExecutionPlane)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -935,7 +876,6 @@ export function IntegrationsWorkspace() {
                         value={connZone}
                         onChange={(e) => {
                           setConnZone(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -964,7 +904,6 @@ export function IntegrationsWorkspace() {
                       value={connSecret}
                       onChange={(e) => {
                         setConnSecret(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -980,7 +919,9 @@ export function IntegrationsWorkspace() {
                     htmlFor={connInboundHmacId}
                     {...stylex.props(styles.fieldLabel)}
                   >
-                    <span>Inbound Webhook HMAC Secret Reference (Optional)</span>
+                    <span>
+                      Inbound Webhook HMAC Secret Reference (Optional)
+                    </span>
                     <span
                       id={connInboundHmacHintId}
                       {...stylex.props(styles.hintText)}
@@ -1002,7 +943,6 @@ export function IntegrationsWorkspace() {
                       value={connInboundHmacRef}
                       onChange={(e) => {
                         setConnInboundHmacRef(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1028,7 +968,6 @@ export function IntegrationsWorkspace() {
                       value={connConfigJson}
                       onChange={(e) => {
                         setConnConfigJson(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1159,6 +1098,7 @@ export function IntegrationsWorkspace() {
                 </div>
 
                 <form
+                  onChange={webhookDraft.edit}
                   onSubmit={handleRegisterHubSub}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1172,7 +1112,6 @@ export function IntegrationsWorkspace() {
                       value={hubApiCode}
                       onChange={(e) => {
                         setHubApiCode(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -1201,7 +1140,6 @@ export function IntegrationsWorkspace() {
                       value={hubCallbackUrl}
                       onChange={(e) => {
                         setHubCallbackUrl(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1220,7 +1158,6 @@ export function IntegrationsWorkspace() {
                       value={hubFilter}
                       onChange={(e) => {
                         setHubFilter(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1250,7 +1187,6 @@ export function IntegrationsWorkspace() {
                       value={hubHmacSecret}
                       onChange={(e) => {
                         setHubHmacSecret(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1282,30 +1218,7 @@ export function IntegrationsWorkspace() {
         </TabPanel>
       </main>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved Integration Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.emptyText)}>
-          You have unsaved form changes for {tenantNameById(activeTenantId)}.
-          Switching Target Tenant to {tenantNameById(pendingTenantSwitch ?? "")}{" "}
-          will discard those drafts so they cannot be submitted to the wrong
-          tenant.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

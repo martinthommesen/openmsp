@@ -1,13 +1,9 @@
 import { timestampFromDate } from "@bufbuild/protobuf/wkt"
-import {
-  type IncidentPage,
-  newUuidV7,
-} from "@openmsp/rpc-contracts"
+import { type IncidentPage, newUuidV7 } from "@openmsp/rpc-contracts"
 import {
   Button,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   ResponsiveTableRegion,
   SortableTh,
   StatusBadge,
@@ -20,6 +16,12 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+  useDraft,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
@@ -116,11 +118,15 @@ const computeNextHandoffPreviewMs = (
 const describeTriggerOutcome = (
   page: IncidentPage | undefined,
   fallbackSummary: string,
-): { readonly tone: "healthy" | "warning" | "error" | "info"; readonly message: string } => {
+): {
+  readonly tone: "healthy" | "warning" | "error" | "info"
+  readonly message: string
+} => {
   if (!page) {
     return {
       tone: "error",
-      message: "Trigger RPC completed without returning a page record. Refresh to verify state.",
+      message:
+        "Trigger RPC completed without returning a page record. Refresh to verify state.",
     }
   }
   const summary = page.summary || fallbackSummary
@@ -165,7 +171,10 @@ const describeAckOrResolveOutcome = (
   page: IncidentPage | undefined,
   requestedResolve: boolean,
   fallbackId: string,
-): { readonly tone: "healthy" | "warning" | "info"; readonly message: string } => {
+): {
+  readonly tone: "healthy" | "warning" | "info"
+  readonly message: string
+} => {
   const label = page?.summary || fallbackId
   const returnedStatus = (page?.status || "").trim().toUpperCase()
 
@@ -376,46 +385,23 @@ const styles = stylex.create({
 })
 
 export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
+  return (
+    <TenantWorkspace>
+      {(scope) => <OnCallEditor {...props} scope={scope} />}
+    </TenantWorkspace>
+  )
+}
+
+function OnCallEditor(
+  props: { readonly scope: TenantScope } & { readonly initialTab?: OnCallTab },
+) {
+  const { activeTenantId, isAggregateScope } = props.scope
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
+  const { persona, authorizedTenants } = useShellContext()
   const canManageOnCall =
     persona.role === "msp_operator" ||
     persona.role === "client_admin" ||
     persona.role === "client_it_staff"
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
-  )
-
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
 
   const tabPrefix = useId()
   const targetTenantSelectId = useId()
@@ -449,9 +435,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   const [activeTab, setActiveTab] = useState<OnCallTab>(
     props.initialTab ?? "pages",
   )
-  const [pageSummary, setPageSummary] = useState(
-    "Database replica lag exceeded 30s in eu-north-1",
-  )
+  const [pageSummary, setPageSummary] = useState("")
   const [selectedPolicyId, setSelectedPolicyId] = useState("")
   const [isTriggeringPage, setIsTriggeringPage] = useState(false)
   const [pendingPageActionIds, setPendingPageActionIds] = useState<
@@ -485,8 +469,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   const [polStep1ScheduleId, setPolStep1ScheduleId] = useState("")
   const [polStep1SubjectId, setPolStep1SubjectId] = useState("")
   const [polStep1DelaySecs, setPolStep1DelaySecs] = useState(0)
-  const [polStep2Kind, setPolStep2Kind] =
-    useState<Step2TargetKind>("team_lead")
+  const [polStep2Kind, setPolStep2Kind] = useState<Step2TargetKind>("team_lead")
   const [polStep2ScheduleId, setPolStep2ScheduleId] = useState("")
   const [polStep2SubjectId, setPolStep2SubjectId] = useState("")
   const [polStep2DelaySecs, setPolStep2DelaySecs] = useState(300)
@@ -495,7 +478,10 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   const [polAutoMaxPriority, setPolAutoMaxPriority] = useState(2)
   const [polTriggerOnSlaWarning, setPolTriggerOnSlaWarning] = useState(true)
 
-  const [formDirty, setFormDirty] = useState(false)
+  const pageDraft = useDraft()
+  const scheduleDraft = useDraft()
+  const overrideDraft = useDraft()
+  const policyDraft = useDraft()
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
@@ -506,83 +492,22 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   const triggerInFlightRef = useRef(false)
   const manualPageIdempotencyKeyRef = useRef<string>("")
 
-  const resetFormDrafts = () => {
-    setSelectedPolicyId("")
-    setSchedTeamId("")
-    setPrimaryLayerIds([])
-    setSecondaryLayerIds([])
-    setPrimaryCandidateId("")
-    setSecondaryCandidateId("")
-    setOvScheduleId("")
-    setOvResponderId("")
-    setPolTeamId("")
-    setPolStep1ScheduleId("")
-    setPolStep1SubjectId("")
-    setPolStep2ScheduleId("")
-    setPolStep2SubjectId("")
-    manualPageIdempotencyKeyRef.current = ""
-    setFormDirty(false)
-  }
-
-  const prevTenantRef = useRef(activeTenantId)
-  const formDirtyRef = useRef(formDirty)
-  formDirtyRef.current = formDirty
-
-  useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      const hadDirty = formDirtyRef.current
-      resetFormDrafts()
-      if (hadPrev && hadDirty) {
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved on-call schedule, override, and escalation policy drafts were discarded.",
-        })
-      }
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  // Reset per-attempt idempotency key when operator changes manual page intent.
   useEffect(() => {
     manualPageIdempotencyKeyRef.current = ""
-  }, [activeTenantId, selectedPolicyId, pageSummary])
+  }, [selectedPolicyId, pageSummary])
 
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (formDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetFormDrafts()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded on-call drafts and switched target tenant")
-  }
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(
+      props.scope,
+      pageDraft.dirty ||
+        scheduleDraft.dirty ||
+        overrideDraft.dirty ||
+        policyDraft.dirty,
+      "On-Call",
+    )
 
   const teamsQuery = useQuery({
-    queryKey: ["oncall-teams", persona.actorId, activeTenantId],
+    queryKey: ["oncall-teams", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -597,7 +522,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   })
 
   const partyRolesQuery = useQuery({
-    queryKey: ["oncall-party-roles", persona.actorId, activeTenantId],
+    queryKey: [
+      "oncall-party-roles",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -612,7 +542,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   })
 
   const schedulesQuery = useQuery({
-    queryKey: ["oncall-schedules", persona.actorId, activeTenantId],
+    queryKey: [
+      "oncall-schedules",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -628,7 +563,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
 
   // W26: Continuing live poll on overrides, roster, and active incident pages
   const overridesQuery = useQuery({
-    queryKey: ["oncall-overrides", persona.actorId, activeTenantId],
+    queryKey: [
+      "oncall-overrides",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     refetchInterval: activeTenantId ? LIVE_POLL_INTERVAL_MS : false,
     refetchOnWindowFocus: true,
@@ -645,7 +585,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   })
 
   const rosterQuery = useQuery({
-    queryKey: ["oncall-roster", persona.actorId, activeTenantId],
+    queryKey: ["oncall-roster", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     refetchInterval: activeTenantId ? LIVE_POLL_INTERVAL_MS : false,
     refetchOnWindowFocus: true,
@@ -662,7 +602,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   })
 
   const policiesQuery = useQuery({
-    queryKey: ["oncall-policies", persona.actorId, activeTenantId],
+    queryKey: [
+      "oncall-policies",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -677,7 +622,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   })
 
   const pagesQuery = useQuery({
-    queryKey: ["oncall-pages", persona.actorId, activeTenantId],
+    queryKey: ["oncall-pages", persona.actorId, persona.role, activeTenantId],
     enabled: Boolean(activeTenantId),
     refetchInterval: activeTenantId ? LIVE_POLL_INTERVAL_MS : false,
     refetchOnWindowFocus: true,
@@ -754,7 +699,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   const activePolicyId =
     selectedPolicyId && activePolicies.some((p) => p.id === selectedPolicyId)
       ? selectedPolicyId
-      : (activePolicies[0]?.id ?? "")
+      : ""
   const activeOverrideScheduleId =
     ovScheduleId && schedules.some((s) => s.id === ovScheduleId)
       ? ovScheduleId
@@ -847,7 +792,9 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
 
   const formatResponderLabel = (pseudonymId: string): string => {
     if (!pseudonymId) return "Unassigned"
-    return responderLabelMap.get(pseudonymId) ?? `${pseudonymId.slice(0, 12)}...`
+    return (
+      responderLabelMap.get(pseudonymId) ?? `${pseudonymId.slice(0, 12)}...`
+    )
   }
 
   const activeOvResponderId =
@@ -907,7 +854,8 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
       if (!activePolicyId) {
         setBanner({
           tone: "error",
-          message: "Create an active escalation policy before triggering a page.",
+          message:
+            "Select an active escalation policy before triggering a page.",
         })
       }
       return
@@ -940,6 +888,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
       )
       // Reset idempotency key after confirmed success so a fresh future intent starts a new page.
       manualPageIdempotencyKeyRef.current = ""
+      pageDraft.saved()
       const outcome = describeTriggerOutcome(res.page, pageSummary.trim())
       setStatusMsg(outcome.message)
       setBanner({ tone: outcome.tone, message: outcome.message })
@@ -1000,11 +949,9 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
     if (layer === "primary") {
       setPrimaryLayerIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
     } else {
-      setSecondaryLayerIds((prev) =>
-        prev.includes(id) ? prev : [...prev, id],
-      )
+      setSecondaryLayerIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
     }
-    setFormDirty(true)
+    scheduleDraft.edit()
   }
 
   const moveResponderInLayer = (
@@ -1026,7 +973,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
     } else {
       setSecondaryLayerIds(updater)
     }
-    setFormDirty(true)
+    scheduleDraft.edit()
   }
 
   const removeResponderFromLayer = (
@@ -1038,7 +985,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
     } else {
       setSecondaryLayerIds((prev) => prev.filter((item) => item !== id))
     }
-    setFormDirty(true)
+    scheduleDraft.edit()
   }
 
   const handleCreateSchedule = async (e: React.FormEvent) => {
@@ -1104,7 +1051,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
             { signal },
           ),
       )
-      setFormDirty(false)
+      scheduleDraft.saved()
       setStatusMsg(`Saved on-call schedule ${res.schedule?.name ?? schedName}`)
       setBanner({
         tone: "healthy",
@@ -1145,7 +1092,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
             { signal },
           ),
       )
-      setFormDirty(false)
+      overrideDraft.saved()
       setStatusMsg("Activated time-boxed on-call override")
       setBanner({
         tone: "healthy",
@@ -1232,7 +1179,10 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
     }> = [
       {
         stepNumber: 1,
-        delaySeconds: Math.max(0, Math.min(86400, Math.trunc(polStep1DelaySecs || 0))),
+        delaySeconds: Math.max(
+          0,
+          Math.min(86400, Math.trunc(polStep1DelaySecs || 0)),
+        ),
         targetKind: polStep1Kind,
         targetId: step1TargetId,
       },
@@ -1286,7 +1236,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
             { signal },
           ),
       )
-      setFormDirty(false)
+      policyDraft.saved()
       setStatusMsg(`Saved escalation policy ${res.policy?.name ?? polName}`)
       setBanner({
         tone: "healthy",
@@ -1297,9 +1247,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
       setBanner({
         tone: "error",
         message:
-          err instanceof Error
-            ? err.message
-            : "Escalation policy save failed",
+          err instanceof Error ? err.message : "Escalation policy save failed",
       })
     }
   }
@@ -1320,7 +1268,8 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
     (r) => !validSecondaryLayerIds.includes(r.id),
   )
   const effectivePrimaryCandidateId =
-    primaryCandidateId && primaryAddable.some((r) => r.id === primaryCandidateId)
+    primaryCandidateId &&
+    primaryAddable.some((r) => r.id === primaryCandidateId)
       ? primaryCandidateId
       : (primaryAddable[0]?.id ?? "")
   const effectiveSecondaryCandidateId =
@@ -1332,7 +1281,10 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -1418,12 +1370,8 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                 <h2 {...stylex.props(styles.heading)}>
                   Incident Pages &amp; Durable Escalations ({pages.length})
                 </h2>
-                <StatusBadge
-                  tone={pagesQuery.isError ? "critical" : "accent"}
-                >
-                  {pagesQuery.isError
-                    ? "Pages Sync Error"
-                    : "Live Poll (10s)"}
+                <StatusBadge tone={pagesQuery.isError ? "critical" : "accent"}>
+                  {pagesQuery.isError ? "Pages Sync Error" : "Live Poll (10s)"}
                 </StatusBadge>
               </div>
 
@@ -1470,15 +1418,23 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                   <thead>
                     <tr>
                       <SortableTh label="Summary" sortDirection="none" />
-                      <SortableTh label="Status & Delivery" sortDirection="none" />
-                      <SortableTh label="Step & Responder" sortDirection="none" />
+                      <SortableTh
+                        label="Status & Delivery"
+                        sortDirection="none"
+                      />
+                      <SortableTh
+                        label="Step & Responder"
+                        sortDirection="none"
+                      />
                       <SortableTh label="Actions" sortDirection="none" />
                     </tr>
                   </thead>
                   <tbody>
                     {pages.map((p) => {
                       const actionPending = pendingPageActionIds.has(p.id)
-                      const deliveryLabel = (p.deliveryStatus || "").toUpperCase()
+                      const deliveryLabel = (
+                        p.deliveryStatus || ""
+                      ).toUpperCase()
                       return (
                         <tr key={p.id} {...stylex.props(styles.tr)}>
                           <td {...stylex.props(styles.td)}>
@@ -1517,8 +1473,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                           </td>
                           <td {...stylex.props(styles.td)}>
                             L{p.currentStep}
-                            {p.currentCycle > 0 ? ` (C${p.currentCycle})` : ""}:{" "}
-                            {formatResponderLabel(p.currentResponderPseudonymId)}
+                            {p.currentCycle > 0
+                              ? ` (C${p.currentCycle})`
+                              : ""}:{" "}
+                            {formatResponderLabel(
+                              p.currentResponderPseudonymId,
+                            )}
                           </td>
                           <td {...stylex.props(styles.td)}>
                             {canManageOnCall ? (
@@ -1560,6 +1520,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
 
               {canManageOnCall ? (
                 <form
+                  onChange={pageDraft.edit}
                   onSubmit={handleTriggerPage}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1570,16 +1531,19 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                     <span>Escalation Policy</span>
                     <select
                       id={pagePolicySelectId}
+                      name="escalationPolicyId"
+                      required
                       value={activePolicyId}
                       onChange={(e) => {
                         setSelectedPolicyId(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
-                      {activePolicies.length === 0 ? (
-                        <option value="">No active escalation policies</option>
-                      ) : null}
+                      <option value="">
+                        {activePolicies.length
+                          ? "Select an escalation policy"
+                          : "No active escalation policies"}
+                      </option>
                       {activePolicies.map((pol) => (
                         <option key={pol.id} value={pol.id}>
                           {pol.name}
@@ -1594,12 +1558,12 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                     <span>Incident Page Summary</span>
                     <input
                       id={pageSummaryId}
+                      name="summary"
                       type="text"
                       required
                       value={pageSummary}
                       onChange={(e) => {
                         setPageSummary(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1632,9 +1596,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                 <StatusBadge
                   tone={rosterQuery.isError ? "critical" : "healthy"}
                 >
-                  {rosterQuery.isError
-                    ? "Roster Read Failed"
-                    : "Live Rotation"}
+                  {rosterQuery.isError ? "Roster Read Failed" : "Live Rotation"}
                 </StatusBadge>
               </div>
 
@@ -1696,8 +1658,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                     </div>
                     {shiftEndMs ? (
                       <div {...stylex.props(styles.mono)}>
-                        Next Handoff:{" "}
-                        {formatTimestampInZone(shiftEndMs, "UTC")}
+                        Next Handoff: {formatTimestampInZone(shiftEndMs, "UTC")}
                       </div>
                     ) : null}
                   </div>
@@ -1821,6 +1782,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                 ) : null}
 
                 <form
+                  onChange={scheduleDraft.edit}
                   onSubmit={handleCreateSchedule}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1836,7 +1798,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         setSchedTeamId(e.target.value)
                         setPrimaryLayerIds([])
                         setSecondaryLayerIds([])
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -1862,7 +1823,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={schedName}
                       onChange={(e) => {
                         setSchedName(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1881,7 +1841,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={schedTz}
                       onChange={(e) => {
                         setSchedTz(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1899,7 +1858,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={schedIntervalHours}
                       onChange={(e) => {
                         setSchedIntervalHours(Number(e.target.value) || 168)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1917,7 +1875,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={schedHandoffHour}
                       onChange={(e) => {
                         setSchedHandoffHour(Number(e.target.value) || 0)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2170,6 +2127,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                 </div>
 
                 <form
+                  onChange={overrideDraft.edit}
                   onSubmit={handleCreateOverride}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2183,7 +2141,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={activeOverrideScheduleId}
                       onChange={(e) => {
                         setOvScheduleId(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2207,7 +2164,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={activeOvResponderId}
                       onChange={(e) => {
                         setOvResponderId(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2234,7 +2190,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={ovDurationHours}
                       onChange={(e) => {
                         setOvDurationHours(Number(e.target.value) || 4)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2251,7 +2206,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={ovReason}
                       onChange={(e) => {
                         setOvReason(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2321,6 +2275,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                   Create Escalation Policy
                 </h2>
                 <form
+                  onChange={policyDraft.edit}
                   onSubmit={handleCreatePolicy}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2336,7 +2291,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         setPolTeamId(e.target.value)
                         setPolStep1ScheduleId("")
                         setPolStep2ScheduleId("")
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2362,7 +2316,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={polName}
                       onChange={(e) => {
                         setPolName(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2379,7 +2332,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={polStep1Kind}
                       onChange={(e) => {
                         setPolStep1Kind(e.target.value as StepTargetKind)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2405,7 +2357,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         value={activePolStep1ScheduleId}
                         onChange={(e) => {
                           setPolStep1ScheduleId(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -2432,7 +2383,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         value={activePolStep1SubjectId}
                         onChange={(e) => {
                           setPolStep1SubjectId(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -2469,7 +2419,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         setPolStep1DelaySecs(
                           Math.max(0, Number(e.target.value) || 0),
                         )
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2485,7 +2434,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={polStep2Kind}
                       onChange={(e) => {
                         setPolStep2Kind(e.target.value as Step2TargetKind)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2512,7 +2460,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         value={activePolStep2ScheduleId}
                         onChange={(e) => {
                           setPolStep2ScheduleId(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -2539,7 +2486,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         value={activePolStep2SubjectId}
                         onChange={(e) => {
                           setPolStep2SubjectId(e.target.value)
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       >
@@ -2568,7 +2514,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                           setPolStep2DelaySecs(
                             Math.max(1, Number(e.target.value) || 300),
                           )
-                          setFormDirty(true)
                         }}
                         {...stylex.props(styles.input)}
                       />
@@ -2592,7 +2537,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         setPolFinalStepTimeoutSecs(
                           Math.max(1, Number(e.target.value) || 300),
                         )
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2613,7 +2557,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                         setPolRepeatCycles(
                           Math.max(0, Number(e.target.value) || 0),
                         )
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2634,7 +2577,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       value={polAutoMaxPriority}
                       onChange={(e) => {
                         setPolAutoMaxPriority(Number(e.target.value) || 0)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2649,7 +2591,6 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
                       checked={polTriggerOnSlaWarning}
                       onChange={(e) => {
                         setPolTriggerOnSlaWarning(e.target.checked)
-                        setFormDirty(true)
                       }}
                     />
                     <span>Auto-trigger page on SLA breach warning</span>
@@ -2675,29 +2616,7 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
         </TabPanel>
       </main>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved On-Call Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.metaText)}>
-          You have unsaved on-call schedule, override, or escalation policy
-          changes for {tenantNameById(activeTenantId)}. Switching Target Tenant
-          to {tenantNameById(pendingTenantSwitch ?? "")} will discard them.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

@@ -24,6 +24,12 @@ import {
 } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+  useDraft,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import {
@@ -341,42 +347,22 @@ const formatSignedStatementCsv = (s: TenantUsageStatement): string => {
 export function GovernanceAuditWorkspace(props: {
   readonly initialTab?: GovernanceTab
 }) {
+  return (
+    <TenantWorkspace>
+      {(scope) => <GovernanceAuditEditor {...props} scope={scope} />}
+    </TenantWorkspace>
+  )
+}
+
+function GovernanceAuditEditor(
+  props: { readonly scope: TenantScope } & {
+    readonly initialTab?: GovernanceTab
+  },
+) {
+  const { activeTenantId, isAggregateScope } = props.scope
   const queryClient = useQueryClient()
   const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
     useShellContext()
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
-  )
-
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
 
   const tabPrefix = useId()
   const targetTenantSelectId = useId()
@@ -459,7 +445,11 @@ export function GovernanceAuditWorkspace(props: {
     string | null
   >(null)
 
-  const [formDirty, setFormDirty] = useState(false)
+  const statementDraft = useDraft()
+  const tokenDraft = useDraft()
+  const mappingDraft = useDraft()
+  const jitDraft = useDraft()
+  const erasureDraft = useDraft()
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
@@ -475,51 +465,17 @@ export function GovernanceAuditWorkspace(props: {
       : `${String(appliedFromSeq)}..${String(appliedToSeq)}`
 
   const activeTenantRef = useRef(activeTenantId)
-  activeTenantRef.current = activeTenantId
   const auditRangeKeyRef = useRef(auditRangeKey)
   auditRangeKeyRef.current = auditRangeKey
   const proofReqSeqRef = useRef(0)
   const tenantGenRef = useRef(0)
   const verifyReqTokenRef = useRef<Map<string, number>>(new Map())
 
-  const resetDraftsAndTransientScope = () => {
-    setActiveProofState(null)
-    setExportedCsvState(null)
-    setVerifiedStatementKeys(new Set())
-    setSelectedStatementKey("")
-    setIssuedPlaintextScimToken(null)
-    setPendingNewRevisionPeriod(null)
-    setPendingErasureSubject(null)
-    setGdprRef("")
-    setLookupEmail("")
-    setBillingPeriodInput(currentUtcBillingPeriod())
-    setScimTokenDesc("Okta Workforce SCIM 2.0 Directory Sync")
-    setScimGroupKey("SecOps-Tenant-Admins")
-    setScimRelation("client_admin")
-    setFormDirty(false)
-    proofReqSeqRef.current += 1
-    tenantGenRef.current += 1
-    verifyReqTokenRef.current.clear()
-  }
-
-  const prevTenantRef = useRef(activeTenantId)
-  const formDirtyRef = useRef(formDirty)
-  formDirtyRef.current = formDirty
-
-  // W17 & W28: Immediately clear proofs, CSV previews, HMAC verified badges, and discard stale requests on tenant/persona switch.
   useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      const hadDirty = formDirtyRef.current
-      resetDraftsAndTransientScope()
-      if (hadPrev && hadDirty) {
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved governance drafts, Merkle proofs, CSV previews, and verification states were cleared.",
-        })
-      }
+    activeTenantRef.current = activeTenantId
+    return () => {
+      activeTenantRef.current = ""
+      tenantGenRef.current += 1
     }
   }, [activeTenantId])
 
@@ -532,37 +488,16 @@ export function GovernanceAuditWorkspace(props: {
     setIssuedPlaintextScimToken(null)
   }, [activeTenantId, activeTab, persona.actorId])
 
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (formDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetDraftsAndTransientScope()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded governance drafts and switched target tenant")
-  }
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(
+      props.scope,
+      statementDraft.dirty ||
+        tokenDraft.dirty ||
+        mappingDraft.dirty ||
+        jitDraft.dirty ||
+        erasureDraft.dirty,
+      "Governance",
+    )
 
   const auditEntriesQuery = useQuery({
     queryKey: [
@@ -591,7 +526,12 @@ export function GovernanceAuditWorkspace(props: {
   })
 
   const anchorsQuery = useQuery({
-    queryKey: ["gov-merkle-anchors", persona.actorId, activeTenantId],
+    queryKey: [
+      "gov-merkle-anchors",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -607,7 +547,12 @@ export function GovernanceAuditWorkspace(props: {
 
   // W31: Infinite cursor-based pagination via nextPageToken so >50 billing periods remain accessible.
   const usageStatementsQuery = useInfiniteQuery({
-    queryKey: ["gov-usage-statements", persona.actorId, activeTenantId],
+    queryKey: [
+      "gov-usage-statements",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: Boolean(activeTenantId),
     initialPageParam: "",
     queryFn: ({ pageParam, signal: querySignal }) =>
@@ -631,7 +576,12 @@ export function GovernanceAuditWorkspace(props: {
   })
 
   const scimTokensQuery = useQuery({
-    queryKey: ["gov-scim-tokens", persona.actorId, activeTenantId],
+    queryKey: [
+      "gov-scim-tokens",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: canManageScim && Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -646,7 +596,12 @@ export function GovernanceAuditWorkspace(props: {
   })
 
   const scimMappingsQuery = useQuery({
-    queryKey: ["gov-scim-mappings", persona.actorId, activeTenantId],
+    queryKey: [
+      "gov-scim-mappings",
+      persona.actorId,
+      persona.role,
+      activeTenantId,
+    ],
     enabled: canManageScim && Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -661,12 +616,7 @@ export function GovernanceAuditWorkspace(props: {
   })
 
   const subjectsQuery = useQuery({
-    queryKey: [
-      "gov-subjects",
-      persona.actorId,
-      activeTenantId,
-      lookupEmail,
-    ],
+    queryKey: ["gov-subjects", persona.actorId, activeTenantId, lookupEmail],
     enabled: isMsp && Boolean(activeTenantId),
     queryFn: ({ signal: querySignal }) =>
       runWithResilientRpc(
@@ -725,7 +675,8 @@ export function GovernanceAuditWorkspace(props: {
     if (statements.length === 0) return undefined
     if (selectedStatementKey) {
       const found = statements.find(
-        (s) => statementVerificationKey(activeTenantId, s) === selectedStatementKey,
+        (s) =>
+          statementVerificationKey(activeTenantId, s) === selectedStatementKey,
       )
       if (found) return found
     }
@@ -786,9 +737,7 @@ export function GovernanceAuditWorkspace(props: {
     const parsedFrom = BigInt(Math.max(1, Number(fromSeqInput) || 1))
     const parsedToRaw = Number(toSeqInput) || 0
     const parsedTo =
-      parsedToRaw > 0
-        ? BigInt(Math.max(Number(parsedFrom), parsedToRaw))
-        : 0n
+      parsedToRaw > 0 ? BigInt(Math.max(Number(parsedFrom), parsedToRaw)) : 0n
     setAuditRangeMode("range")
     setAppliedFromSeq(parsedFrom)
     setAppliedToSeq(parsedTo)
@@ -802,7 +751,8 @@ export function GovernanceAuditWorkspace(props: {
       return
     }
     if (auditRangeMode === "latest") {
-      const head = highestObservedSeq > 0n ? highestObservedSeq : AUDIT_PAGE_WINDOW
+      const head =
+        highestObservedSeq > 0n ? highestObservedSeq : AUDIT_PAGE_WINDOW
       if (direction === "prev") {
         const nextTo = head > AUDIT_PAGE_WINDOW ? head - AUDIT_PAGE_WINDOW : 1n
         const nextFrom =
@@ -857,9 +807,7 @@ export function GovernanceAuditWorkspace(props: {
       )
       if (activeTenantRef.current !== reqTenant) return
       const allOk =
-        res.chainIntact &&
-        res.openbaoHmacsVerified &&
-        res.wormAnchorsVerified
+        res.chainIntact && res.openbaoHmacsVerified && res.wormAnchorsVerified
       setStatusMsg("Completed cryptographic audit & WORM Merkle verification")
       setBanner({
         tone: allOk ? "healthy" : "error",
@@ -942,7 +890,9 @@ export function GovernanceAuditWorkspace(props: {
         seq,
         proof: res,
       })
-      setStatusMsg(`Loaded RFC-6962 inclusion proof for sequence ${String(seq)}`)
+      setStatusMsg(
+        `Loaded RFC-6962 inclusion proof for sequence ${String(seq)}`,
+      )
     } catch (err) {
       if (
         reqSeq !== proofReqSeqRef.current ||
@@ -983,7 +933,7 @@ export function GovernanceAuditWorkspace(props: {
       )
       if (activeTenantRef.current !== reqTenant) return
       setPendingNewRevisionPeriod(null)
-      setFormDirty(false)
+      statementDraft.saved()
       // W28: Immediately invalidate prior HMAC verification badges for this tenant/statement on regeneration.
       const created = res.statement
       if (created) {
@@ -1090,8 +1040,7 @@ export function GovernanceAuditWorkspace(props: {
         !res.statement ||
         (res.statement.jcsStatementSha256 === stmt.jcsStatementSha256 &&
           statementRevisionOf(res.statement) === statementRevisionOf(stmt))
-      const ok =
-        res.signatureValid && res.jcsDigestValid && returnedMatchesRow
+      const ok = res.signatureValid && res.jcsDigestValid && returnedMatchesRow
       setVerifiedStatementKeys((prev) => {
         const next = new Set(prev)
         for (const existing of prev) {
@@ -1184,7 +1133,7 @@ export function GovernanceAuditWorkspace(props: {
           ),
       )
       setIssuedPlaintextScimToken(res.plaintextBearerToken)
-      setFormDirty(false)
+      tokenDraft.saved()
       setStatusMsg("Issued SHA-256-hashed SCIM 2.0 bearer token")
       setBanner({
         tone: "healthy",
@@ -1241,7 +1190,7 @@ export function GovernanceAuditWorkspace(props: {
             { signal },
           ),
       )
-      setFormDirty(false)
+      mappingDraft.saved()
       setStatusMsg(`Saved SCIM group mapping for ${scimGroupKey.trim()}`)
       await queryClient.invalidateQueries({ queryKey: ["gov-scim-mappings"] })
     } catch (err) {
@@ -1304,7 +1253,7 @@ export function GovernanceAuditWorkspace(props: {
             : `Customer Lockbox request ${res.pendingApprovalRequestId} queued on ${res.tenantId}.`,
       })
       if (res.state === JitGrantState.ACTIVE) {
-        setSelectedTenantId(targetJit)
+        requestHeaderTenantChange(targetJit)
       }
       await queryClient.invalidateQueries({ queryKey: ["tenants"] })
       await refreshCollectionsFromStream()
@@ -1371,6 +1320,7 @@ export function GovernanceAuditWorkspace(props: {
             { signal },
           ),
       )
+      erasureDraft.saved()
       setPendingErasureSubject(null)
       const isDeferred =
         Boolean(res.deferredByNis2ForensicHold) || !res.dekShredded
@@ -1386,8 +1336,7 @@ export function GovernanceAuditWorkspace(props: {
       await queryClient.invalidateQueries({ queryKey: ["gov-subjects"] })
     } catch (err) {
       setPendingErasureSubject(null)
-      const msg =
-        err instanceof Error ? err.message : "GDPR erasure rejected"
+      const msg = err instanceof Error ? err.message : "GDPR erasure rejected"
       setStatusMsg(msg)
       setBanner({ tone: "error", message: msg })
     } finally {
@@ -1414,7 +1363,10 @@ export function GovernanceAuditWorkspace(props: {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -1477,11 +1429,7 @@ export function GovernanceAuditWorkspace(props: {
           tabs={availableTabs}
         />
 
-        <TabPanel
-          idPrefix={tabPrefix}
-          tabId="audit"
-          activeTab={safeActiveTab}
-        >
+        <TabPanel idPrefix={tabPrefix} tabId="audit" activeTab={safeActiveTab}>
           <div {...stylex.props(styles.twoCol)}>
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
@@ -1932,6 +1880,7 @@ export function GovernanceAuditWorkspace(props: {
                   Generate Billing Period Statement
                 </h2>
                 <form
+                  onChange={statementDraft.edit}
                   onSubmit={handleGenerateStatementSubmit}
                   {...stylex.props(styles.formStack)}
                 >
@@ -1952,7 +1901,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={billingPeriodInput}
                       onChange={(e) => {
                         setBillingPeriodInput(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -1975,11 +1923,7 @@ export function GovernanceAuditWorkspace(props: {
         </TabPanel>
 
         {canManageScim ? (
-          <TabPanel
-            idPrefix={tabPrefix}
-            tabId="scim"
-            activeTab={safeActiveTab}
-          >
+          <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
             <div {...stylex.props(styles.twoCol)}>
               <section {...stylex.props(styles.card)}>
                 <div {...stylex.props(styles.cardHeader)}>
@@ -2038,6 +1982,7 @@ export function GovernanceAuditWorkspace(props: {
                 ))}
 
                 <form
+                  onChange={tokenDraft.edit}
                   onSubmit={handleCreateScimToken}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2053,7 +1998,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={scimTokenDesc}
                       onChange={(e) => {
                         setScimTokenDesc(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2112,6 +2056,7 @@ export function GovernanceAuditWorkspace(props: {
                 ))}
 
                 <form
+                  onChange={mappingDraft.edit}
                   onSubmit={handleUpsertScimMapping}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2130,7 +2075,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={scimGroupKey}
                       onChange={(e) => {
                         setScimGroupKey(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2145,7 +2089,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={scimRelation}
                       onChange={(e) => {
                         setScimRelation(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2189,6 +2132,7 @@ export function GovernanceAuditWorkspace(props: {
                   Request Ticket-Verified JIT / Customer Lockbox
                 </h2>
                 <form
+                  onChange={jitDraft.edit}
                   onSubmit={handleRequestJit}
                   {...stylex.props(styles.formStack)}
                 >
@@ -2202,7 +2146,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={jitTargetTenant}
                       onChange={(e) => {
                         setJitTargetTenant(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     >
@@ -2236,7 +2179,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={jitTicket}
                       onChange={(e) => {
                         setJitTicket(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2254,7 +2196,6 @@ export function GovernanceAuditWorkspace(props: {
                       value={jitJustification}
                       onChange={(e) => {
                         setJitJustification(e.target.value)
-                        setFormDirty(true)
                       }}
                       {...stylex.props(styles.input)}
                     />
@@ -2344,7 +2285,7 @@ export function GovernanceAuditWorkspace(props: {
                     value={gdprRef}
                     onChange={(e) => {
                       setGdprRef(e.target.value)
-                      setFormDirty(true)
+                      erasureDraft.edit()
                     }}
                     {...stylex.props(styles.input)}
                   />
@@ -2500,30 +2441,7 @@ export function GovernanceAuditWorkspace(props: {
         ) : null}
       </ModalDialog>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved Governance Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.metaText)}>
-          You have unsaved governance form changes for{" "}
-          {tenantNameById(activeTenantId)}. Switching Target Tenant to{" "}
-          {tenantNameById(pendingTenantSwitch ?? "")} will discard those drafts
-          and clear tenant-scoped verification proofs.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

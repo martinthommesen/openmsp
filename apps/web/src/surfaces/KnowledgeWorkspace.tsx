@@ -1,7 +1,4 @@
-import {
-  type KnowledgeEntry,
-  VisibilityTier,
-} from "@openmsp/rpc-contracts"
+import { type KnowledgeEntry, VisibilityTier } from "@openmsp/rpc-contracts"
 import {
   Button,
   InlineAlert,
@@ -12,8 +9,13 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 
+import {
+  TenantWorkspace,
+  type TenantScope,
+  useTenantSwitch,
+} from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
@@ -212,42 +214,19 @@ const visibilityText = (v: VisibilityTier) => {
 }
 
 export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
-  const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
-
-  const isAggregateScope =
-    selectedTenantId === "ALL" && !persona.boundTenantId
-  const [explicitTargetTenantId, setExplicitTargetTenantId] = useState("")
-  const [pendingTenantSwitch, setPendingTenantSwitch] = useState<string | null>(
-    null,
+  return (
+    <TenantWorkspace>
+      {(scope) => <KnowledgeEditor {...props} scope={scope} />}
+    </TenantWorkspace>
   )
+}
 
-  const activeTenantId = useMemo(() => {
-    if (persona.boundTenantId) return persona.boundTenantId
-    if (!isAggregateScope) {
-      if (
-        authorizedTenants.length === 0 ||
-        authorizedTenants.some((t) => t.id === selectedTenantId)
-      ) {
-        return selectedTenantId
-      }
-      return ""
-    }
-    if (
-      explicitTargetTenantId &&
-      authorizedTenants.some((t) => t.id === explicitTargetTenantId)
-    ) {
-      return explicitTargetTenantId
-    }
-    return ""
-  }, [
-    persona.boundTenantId,
-    isAggregateScope,
-    authorizedTenants,
-    selectedTenantId,
-    explicitTargetTenantId,
-  ])
+function KnowledgeEditor(
+  props: { readonly scope: TenantScope } & { readonly initialQuery?: string },
+) {
+  const { activeTenantId, isAggregateScope } = props.scope
+  const queryClient = useQueryClient()
+  const { persona, authorizedTenants } = useShellContext()
 
   const targetTenantSelectId = useId()
   const searchInputId = useId()
@@ -294,17 +273,9 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
   const isFormDirty =
     entryTitle.trim() !== "" ||
     entryBody.trim() !== "" ||
+    entryKind !== "RUNBOOK" ||
+    entryVisibility !== VisibilityTier.TENANT_INTERNAL ||
     promotionCandidate !== null
-
-  const resetFormDrafts = () => {
-    setEntryTitle("")
-    setEntryKind("RUNBOOK")
-    setEntryVisibility(VisibilityTier.TENANT_INTERNAL)
-    setEntryBody("")
-    setPromotionCandidate(null)
-    setLoadingPromotionId(null)
-    promoLoadSeqRef.current += 1
-  }
 
   // W19: Sync search input & executed query whenever route query parameters change.
   useEffect(() => {
@@ -325,59 +296,8 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
     }
   }, [queryText, debouncedQueryText])
 
-  const prevTenantRef = useRef(activeTenantId)
-  const isDirtyRef = useRef(isFormDirty)
-  isDirtyRef.current = isFormDirty
-
-  useEffect(() => {
-    if (prevTenantRef.current !== activeTenantId) {
-      const hadPrev = prevTenantRef.current !== ""
-      prevTenantRef.current = activeTenantId
-      promoLoadSeqRef.current += 1
-      setPromotionCandidate(null)
-      setLoadingPromotionId(null)
-      if (hadPrev && isDirtyRef.current) {
-        resetFormDrafts()
-        setBanner({
-          tone: "warning",
-          message:
-            "Target tenant changed. Unsaved knowledge drafts and pending promotion reviews were discarded.",
-        })
-      }
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    if (!isAggregateScope) {
-      setExplicitTargetTenantId("")
-    }
-  }, [isAggregateScope])
-
-  const requestTargetTenantChange = (nextTenantId: string) => {
-    if (nextTenantId === activeTenantId) return
-    if (isFormDirty) {
-      setPendingTenantSwitch(nextTenantId)
-      return
-    }
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(nextTenantId)
-    } else if (nextTenantId) {
-      setSelectedTenantId(nextTenantId)
-    }
-  }
-
-  const confirmTargetTenantSwitch = () => {
-    if (pendingTenantSwitch === null) return
-    const next = pendingTenantSwitch
-    setPendingTenantSwitch(null)
-    resetFormDrafts()
-    if (isAggregateScope) {
-      setExplicitTargetTenantId(next)
-    } else if (next) {
-      setSelectedTenantId(next)
-    }
-    setStatusMsg("Discarded knowledge drafts and switched target tenant")
-  }
+  const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
+    useTenantSwitch(props.scope, isFormDirty, "Knowledge")
 
   const searchQuery = useQuery({
     queryKey: [
@@ -413,7 +333,12 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
 
   const handleSaveRunbook = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!activeTenantId || !entryTitle.trim() || !entryBody.trim() || savingEntry) {
+    if (
+      !activeTenantId ||
+      !entryTitle.trim() ||
+      !entryBody.trim() ||
+      savingEntry
+    ) {
       return
     }
     setSavingEntry(true)
@@ -444,9 +369,7 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
       setBanner({
         tone: "error",
         message:
-          err instanceof Error
-            ? err.message
-            : "Failed to save knowledge entry",
+          err instanceof Error ? err.message : "Failed to save knowledge entry",
       })
     } finally {
       setSavingEntry(false)
@@ -471,7 +394,10 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
             { signal },
           ),
       )
-      if (seq !== promoLoadSeqRef.current || activeTenantRef.current !== reqTenant) {
+      if (
+        seq !== promoLoadSeqRef.current ||
+        activeTenantRef.current !== reqTenant
+      ) {
         return
       }
       const fullEntry = res.entry
@@ -576,7 +502,10 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
   return (
     <div {...stylex.props(styles.page)}>
       <LiveStatusRegion message={statusMsg} />
-      <OperatorShellHeader onBannerMessage={(msg) => setBanner(msg)} />
+      <OperatorShellHeader
+        onTenantChange={requestHeaderTenantChange}
+        onBannerMessage={(msg) => setBanner(msg)}
+      />
 
       <main {...stylex.props(styles.main)}>
         {banner ? (
@@ -912,29 +841,7 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
         ) : null}
       </ModalDialog>
 
-      <ModalDialog
-        open={pendingTenantSwitch !== null}
-        onClose={() => setPendingTenantSwitch(null)}
-        title="Discard Unsaved Knowledge Drafts?"
-        allowBackdropDismiss={false}
-      >
-        <p {...stylex.props(styles.metaText)}>
-          You have unsaved knowledge drafts for {tenantNameById(activeTenantId)}
-          . Switching Target Tenant to{" "}
-          {tenantNameById(pendingTenantSwitch ?? "")} will discard them.
-        </p>
-        <div {...stylex.props(styles.buttonRow)}>
-          <Button
-            data-autofocus="true"
-            onClick={() => setPendingTenantSwitch(null)}
-          >
-            Keep Editing
-          </Button>
-          <Button variant="danger" onClick={confirmTargetTenantSwitch}>
-            Discard Drafts &amp; Switch
-          </Button>
-        </div>
-      </ModalDialog>
+      {switchDialog}
     </div>
   )
 }

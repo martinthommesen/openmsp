@@ -220,6 +220,7 @@ const formatTierShort = (tier: AutonomyTier | undefined) => {
 }
 
 export function OperatorShellHeader(props: {
+  readonly onTenantChange?: (tenantId: string, after?: () => void) => void
   readonly onBannerMessage?: (banner: {
     readonly tone: "info" | "error"
     readonly message: string
@@ -283,6 +284,14 @@ export function OperatorShellHeader(props: {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [])
 
+  const requestTenant = (tenantId: string, after?: () => void) => {
+    if (props.onTenantChange) props.onTenantChange(tenantId, after)
+    else {
+      setSelectedTenantId(tenantId)
+      after?.()
+    }
+  }
+
   const handleTenantSelect = (nextTenantId: string) => {
     if (nextTenantId !== "ALL") {
       const tenant = tenants.find((t) => t.id === nextTenantId)
@@ -294,7 +303,7 @@ export function OperatorShellHeader(props: {
         return
       }
     }
-    setSelectedTenantId(nextTenantId)
+    requestTenant(nextTenantId)
   }
 
   const handleRequestJit = async (e: React.FormEvent) => {
@@ -322,7 +331,7 @@ export function OperatorShellHeader(props: {
           : `JIT Break-Glass granted on ${res.tenantId} (audit seal ${res.auditSeal?.entryHash.slice(0, 14) ?? "verified"}).`,
       })
       if (!isPending) {
-        setSelectedTenantId(jitModalTenantId)
+        requestTenant(jitModalTenantId)
       }
       setJitModalTenantId(null)
       await queryClient.invalidateQueries({ queryKey: ["tenants"] })
@@ -593,17 +602,21 @@ export function OperatorShellHeader(props: {
                     onClick={() => {
                       setPaletteOpen(false)
                       setPaletteQuery("")
+                      const openItem = () => {
+                        void navigate({
+                          to: "/triage",
+                          search: { item: wi.id, q: "" },
+                        })
+                      }
                       if (
                         persona.role === "msp_operator" &&
                         selectedTenantId !== "ALL" &&
                         selectedTenantId !== wi.tenantId
                       ) {
-                        setSelectedTenantId("ALL")
+                        requestTenant("ALL", openItem)
+                      } else {
+                        openItem()
                       }
-                      void navigate({
-                        to: "/triage",
-                        search: { item: wi.id, q: "" },
-                      })
                     }}
                   >
                     {wi.displayKey}: {wi.title}
