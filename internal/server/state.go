@@ -29,6 +29,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
@@ -420,8 +421,7 @@ type State struct {
 	swarmMasters            map[string]string                  // masterWorkItemID -> masterTenantID
 	swarmChildren           map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
 	agentExecs              map[string]*v1.AgentExecution
-	execByIdemKey           map[string]string // "tenantID|idemKey" -> execID
-	evalByIdemKey           map[string]*v1.EvaluateAgentActionResponse
+	providerOperations      map[string]execution.ProviderOperation
 	agentTraces             map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
 	traceFrameSeen          map[string]map[string]struct{}
 	approvals               map[string]*v1.ApprovalRequestSummary
@@ -927,8 +927,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		swarmMasters:            make(map[string]string),
 		swarmChildren:           make(map[string][]*v1.SwarmChildSummary),
 		agentExecs:              make(map[string]*v1.AgentExecution),
-		execByIdemKey:           make(map[string]string),
-		evalByIdemKey:           make(map[string]*v1.EvaluateAgentActionResponse),
+		providerOperations:      make(map[string]execution.ProviderOperation),
 		agentTraces:             make(map[string][]*v1.AgentTraceFrame),
 		traceFrameSeen:          make(map[string]map[string]struct{}),
 		approvals:               make(map[string]*v1.ApprovalRequestSummary),

@@ -1,3 +1,4 @@
+import { providerJournal } from "./provider_journal.js"
 import * as http from "node:http"
 import type { AddressInfo } from "node:net"
 
@@ -336,7 +337,16 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
 
   it("K01, K04, K10, K15: verifies ArgoCD convergence strictly, prevents duplicate POSTs on trace failure retry, keeps PR rollbacks in WAITING_CHANGE, and clears all correlated alarms propagating errors", async () => {
     let argoPostCount = 0
-    let argoLiveStatus: { syncStatus: string; revision: string; health: string } = {
+    let bindingVersion = 1n
+    let observedId = ""
+    let postedId = ""
+    let failNextRecord = false
+    const journal = providerJournal()
+    let argoLiveStatus: {
+      syncStatus: string
+      revision: string
+      health: string
+    } = {
       syncStatus: "Synced",
       revision: "a81f2c9",
       health: "Healthy",
@@ -347,7 +357,21 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
+            metadata: { name: "checkout" },
             status: {
+              ...(observedId
+                ? {
+                    operationState: {
+                      phase: "Succeeded",
+                      operation: {
+                        sync: { revision: "7654321" },
+                        info: [
+                          { name: "openmsp-operation-id", value: observedId },
+                        ],
+                      },
+                    },
+                  }
+                : {}),
               sync: {
                 status: argoLiveStatus.syncStatus,
                 revision: argoLiveStatus.revision,
@@ -358,8 +382,12 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         )
         return
       }
-      if (req.method === "POST" && req.url === "/api/v1/applications/checkout/sync") {
+      if (
+        req.method === "POST" &&
+        req.url === "/api/v1/applications/checkout/sync"
+      ) {
         argoPostCount += 1
+        postedId = String(req.headers["x-openmsp-idempotency-key"] ?? "")
         // After submit, ArgoCD starts Progressing with old revision initially
         argoLiveStatus = {
           syncStatus: "OutOfSync",
@@ -391,7 +419,10 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         )
         return
       }
-      if (req.method === "POST" && req.url === "/repos/fjordbank/gitops/pulls") {
+      if (
+        req.method === "POST" &&
+        req.url === "/repos/fjordbank/gitops/pulls"
+      ) {
         res.writeHead(201, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
@@ -417,8 +448,11 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
             id: req.connectorBindingId,
             tenantId: req.tenantId,
             connectorType:
-              req.connectorBindingId === "gh-bind" ? "gitops.github" : "gitops.argocd",
+              req.connectorBindingId === "gh-bind"
+                ? "gitops.github"
+                : "gitops.argocd",
             name: "Binding",
+            version: bindingVersion,
             enabled: true,
             executionPlane: "CONTROL_PLANE",
             secretRefUri: `openbao://tenants/${req.tenantId}/gitops`,
@@ -427,6 +461,17 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         }),
       })
       service(IntelligenceService, {
+        ...journal,
+        recordProviderOutcome: (req) => {
+          if (failNextRecord) {
+            failNextRecord = false
+            throw new ConnectError(
+              "receipt storage unavailable",
+              Code.Unavailable,
+            )
+          }
+          return journal.recordProviderOutcome(req)
+        },
         consumeActionCapability: () => ({
           consumed: true,
           capabilityTokenJti: "jti-k04",
@@ -434,7 +479,10 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         appendAgentTraceFrames: (req) => {
           if (failNextTraceAppend) {
             failNextTraceAppend = false
-            throw new ConnectError("transient trace rpc outage", Code.Unavailable)
+            throw new ConnectError(
+              "transient trace rpc outage",
+              Code.Unavailable,
+            )
           }
           for (const f of req.frames) {
             traceEvents.push({ phase: f.phase, frameId: f.frameId })
@@ -446,7 +494,10 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         clearAlarm: (req) => {
           if (failAlarmClearOnce) {
             failAlarmClearOnce = false
-            throw new ConnectError("transient clearAlarm outage", Code.Unavailable)
+            throw new ConnectError(
+              "transient clearAlarm outage",
+              Code.Unavailable,
+            )
           }
           clearedAlarms.push(req.alarmId)
           return {}
@@ -458,21 +509,23 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       })
     })
 
-    const acts = createOpenMspTemporalActivities({
-      runtimeLayer: Layer.mergeAll(
-        Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
-        makeUnconfiguredObserveOnlyReasoningLayer(),
-        makeScopedMemorySecretVaultLayer({
-          [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`]: {
-            token: "live-tok",
-          },
-        }),
-      ),
-      controlPlaneUrl: "http://127.0.0.1:8080",
-      getBearerToken: () => "tok",
-      allowLoopbackForLocalTest: true,
-    })
+    const runtime = () =>
+      createOpenMspTemporalActivities({
+        runtimeLayer: Layer.mergeAll(
+          Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
+          makeUnconfiguredObserveOnlyReasoningLayer(),
+          makeScopedMemorySecretVaultLayer({
+            [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`]: {
+              token: "live-tok",
+            },
+          }),
+        ),
+        controlPlaneUrl: "http://127.0.0.1:8080",
+        getBearerToken: () => "tok",
+        allowLoopbackForLocalTest: true,
+      })
 
+    const acts = runtime()
     try {
       const argoInputJson = JSON.stringify({
         application: "checkout",
@@ -481,24 +534,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         expected_current_revision: "a81f2c9",
       })
 
-      // K04: Attempt 1 submits POST /sync (count=1), then AppendAgentTraceFrames fails transiently!
-      await expect(
-        acts.submitProviderRemediationActivity({
-          tenantId: DEMO_IDS.tenantFjordBank,
-          workItemId: DEMO_IDS.workItemFjordBank1042,
-          agentExecutionId: "exec-k04-1",
-          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
-          mcpToolName: argoCdRollbackTool.name,
-          toolInputJson: argoInputJson,
-          actionCapabilityToken: "cap-tok-1",
-          capabilityTokenJti: "jti-k04",
-        }),
-      ).rejects.toThrow(/transient trace rpc outage/)
-      expect(argoPostCount).toBe(1)
-
-      // Attempt 2 retries submitProviderRemediationActivity -> receipt cache returns cached receipt WITHOUT a 2nd POST!
-      const subOut = await acts.submitProviderRemediationActivity({
+      const retryInput = {
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k04-1",
@@ -508,24 +544,51 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         toolInputJson: argoInputJson,
         actionCapabilityToken: "cap-tok-1",
         capabilityTokenJti: "jti-k04",
-      })
+      }
+      await expect(
+        acts.submitProviderRemediationActivity(retryInput),
+      ).rejects.toThrow(/transient trace rpc outage/)
+      expect(argoPostCount).toBe(1)
+
+      // Another process has neither the first worker's heap nor its trace acknowledgement.
+      const subOut =
+        await runtime().submitProviderRemediationActivity(retryInput)
+      await expect(
+        runtime().submitProviderRemediationActivity({
+          ...retryInput,
+          capabilityTokenJti: "changed-authorization",
+          toolInputJson: argoInputJson.replace("7f3d901", "7654321"),
+        }),
+      ).rejects.toThrow(/changed provider intent/)
       expect(argoPostCount).toBe(1) // STRICTLY ONE external POST!
       expect(subOut.outcome).toBe("SUBMITTED")
 
+      const verifyRequest = {
+        ...retryInput,
+        submission: subOut,
+        correlatedAlarmIds: ["alarm-1", "alarm-2"],
+      }
+      await expect(
+        acts.verifyRemediationConvergenceActivity({
+          ...verifyRequest,
+          toolInputJson: argoInputJson.replace("7f3d901", "7654321"),
+        }),
+      ).rejects.toThrow(/receipt does not match/)
+      await expect(
+        acts.verifyRemediationConvergenceActivity({
+          ...verifyRequest,
+          submission: { ...subOut, targetRevision: "7654321" },
+        }),
+      ).rejects.toThrow(/receipt does not match/)
+      bindingVersion = 2n
+      await expect(
+        acts.verifyRemediationConvergenceActivity(verifyRequest),
+      ).rejects.toThrow(/Connector changed/)
+      bindingVersion = 1n
       // K01: Progressing -> verifyRemediationConvergenceActivity throws retryable error!
       let progErr: unknown
       try {
-        await acts.verifyRemediationConvergenceActivity({
-          tenantId: DEMO_IDS.tenantFjordBank,
-          workItemId: DEMO_IDS.workItemFjordBank1042,
-          agentExecutionId: "exec-k04-1",
-          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
-          mcpToolName: argoCdRollbackTool.name,
-          toolInputJson: argoInputJson,
-          submission: subOut,
-          correlatedAlarmIds: ["alarm-1", "alarm-2"],
-        })
+        await acts.verifyRemediationConvergenceActivity(verifyRequest)
       } catch (e) {
         progErr = e
       }
@@ -540,17 +603,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       }
       let degErr: unknown
       try {
-        await acts.verifyRemediationConvergenceActivity({
-          tenantId: DEMO_IDS.tenantFjordBank,
-          workItemId: DEMO_IDS.workItemFjordBank1042,
-          agentExecutionId: "exec-k04-1",
-          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
-          mcpToolName: argoCdRollbackTool.name,
-          toolInputJson: argoInputJson,
-          submission: subOut,
-          correlatedAlarmIds: ["alarm-1", "alarm-2"],
-        })
+        await acts.verifyRemediationConvergenceActivity(verifyRequest)
       } catch (e) {
         degErr = e
       }
@@ -563,17 +616,8 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         revision: "7f3d901",
         health: "Healthy",
       }
-      const verOut = await acts.verifyRemediationConvergenceActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: DEMO_IDS.workItemFjordBank1042,
-        agentExecutionId: "exec-k04-1",
-        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-        secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
-        mcpToolName: argoCdRollbackTool.name,
-        toolInputJson: argoInputJson,
-        submission: subOut,
-        correlatedAlarmIds: ["alarm-1", "alarm-2"],
-      })
+      const verOut =
+        await acts.verifyRemediationConvergenceActivity(verifyRequest)
       expect(verOut.converged).toBe(true)
       expect(verOut.outcome).toBe("CONVERGED")
 
@@ -592,7 +636,9 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         }),
       ).rejects.toThrow(/transient clearAlarm outage/)
       expect(workItemStates).toEqual([])
-      expect(traceEvents.some((t) => t.phase === TracePhase.COMPLETE)).toBe(false)
+      expect(traceEvents.some((t) => t.phase === TracePhase.COMPLETE)).toBe(
+        false,
+      )
 
       // Retry finalize -> clears BOTH correlated alarms, resolves WorkItem, then emits COMPLETE!
       const finOut = await acts.finalizeRemediationOutcomeActivity({
@@ -609,7 +655,9 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       expect(finOut.resolved).toBe(true)
       expect(clearedAlarms).toEqual(["alarm-1", "alarm-2"])
       expect(workItemStates).toEqual(["RESOLVED"])
-      expect(traceEvents.some((t) => t.frameId === "exec-k04-1:complete")).toBe(true)
+      expect(traceEvents.some((t) => t.frameId === "exec-k04-1:complete")).toBe(
+        true,
+      )
       expect(argoPostCount).toBe(1) // Still strictly 1 external POST!
 
       // K15: GitHub PR rollback -> CHANGE_SUBMITTED -> WAITING_CHANGE, 0 alarms cleared!
@@ -649,6 +697,37 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       expect(ghFin.resolved).toBe(false)
       expect(clearedAlarms).toEqual([]) // Alarms MUST stay active!
       expect(workItemStates).toEqual(["WAITING_CHANGE"])
+
+      // A second run on this work item can submit its own revision. Lose its
+      // receipt and ensure a healthy but unrelated sync is never accepted.
+      const nextRun = {
+        ...retryInput,
+        agentExecutionId: "exec-k04-2",
+        capabilityTokenJti: "new-grant",
+        toolInputJson: argoInputJson
+          .replace("7f3d901", "7654321")
+          .replace("a81f2c9", "7f3d901"),
+      }
+      failNextRecord = true
+      await expect(
+        runtime().submitProviderRemediationActivity(nextRun),
+      ).rejects.toThrow(/receipt storage unavailable/)
+      expect(argoPostCount).toBe(2)
+      argoLiveStatus = {
+        syncStatus: "Synced",
+        revision: "7654321",
+        health: "Healthy",
+      }
+      observedId = "unrelated"
+      await expect(
+        runtime().submitProviderRemediationActivity(nextRun),
+      ).rejects.toThrow(/Cannot confirm provider operation/)
+      observedId = postedId
+      const recovered =
+        await runtime().submitProviderRemediationActivity(nextRun)
+      expect(recovered.operationId).not.toEqual(subOut.operationId)
+      expect(recovered.targetRevision).toBe("7654321")
+      expect(argoPostCount).toBe(2)
     } finally {
       await upstream.close()
     }
@@ -829,6 +908,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
             tenantId: req.tenantId,
             connectorType: "cloud.kubernetes",
             name: "K8s Prod",
+            version: 1n,
             enabled: true,
             executionPlane: "CONTROL_PLANE",
             secretRefUri: `openbao://tenants/${req.tenantId}/k8s`,
@@ -841,6 +921,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         }),
       })
       service(IntelligenceService, {
+        ...providerJournal(),
         consumeActionCapability: () => ({
           consumed: true,
           capabilityTokenJti: "jti-k8s",

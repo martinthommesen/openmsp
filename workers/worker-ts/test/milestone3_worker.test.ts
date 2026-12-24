@@ -1,3 +1,4 @@
+import { providerJournal } from "./provider_journal.js"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import * as http from "node:http"
 
@@ -1041,6 +1042,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
               tenantId: req.tenantId,
               connectorType: "gitops.argocd",
               name: "ArgoCD",
+              version: 1n,
               enabled: true,
               executionPlane: "CONTROL_PLANE",
               secretRefUri: `openbao://tenants/${req.tenantId}/argocd`,
@@ -1053,6 +1055,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
           correlateRecentChanges: () => ({ changes: [] }),
         })
         service(IntelligenceService, {
+          ...providerJournal(),
           createAgentExecution: (req) => ({
             execution: {
               id: DEMO_IDS.agentExec701,

@@ -226,20 +226,17 @@ export interface SubmitProviderRemediationInput {
 }
 
 export interface SubmitProviderRemediationResult {
+  readonly operationId: string
+  readonly inputDigest: string
+  readonly bindingVersion: string
   readonly tenantId: string
   readonly agentExecutionId: string
   readonly connectorBindingId: string
   readonly mcpToolName: string
   readonly outcome: "SUBMITTED" | "CHANGE_SUBMITTED" | "FAILED"
-  readonly providerReceipt: string
   readonly providerOutputJson: string
-  readonly syncedRevision?: string
   readonly targetRevision?: string
   readonly targetGeneration?: number
-  readonly namespace?: string
-  readonly workloadKind?: "Deployment" | "StatefulSet" | "DaemonSet"
-  readonly workloadName?: string
-  readonly expectedReplicas?: number
   readonly pullRequestUrl?: string
   readonly pullRequestNumber?: number
   readonly awaitingExternalMerge?: boolean

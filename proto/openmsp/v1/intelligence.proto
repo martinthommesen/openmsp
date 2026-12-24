@@ -17,6 +17,10 @@ service IntelligenceService {
 
   rpc EvaluateAgentAction(EvaluateAgentActionRequest) returns (EvaluateAgentActionResponse);
   rpc ConsumeActionCapability(ConsumeActionCapabilityRequest) returns (ConsumeActionCapabilityResponse);
+  // Only the worker that acquired the operation may send a mutation.
+  // A later attempt can read the receipt or reconcile the same operation.
+  rpc ReserveProviderOperation(ReserveProviderOperationRequest) returns (ReserveProviderOperationResponse);
+  rpc RecordProviderOutcome(RecordProviderOutcomeRequest) returns (RecordProviderOutcomeResponse);
   rpc ListApprovalRequests(ListApprovalRequestsRequest) returns (ListApprovalRequestsResponse);
   rpc GetApprovalRequest(GetApprovalRequestRequest) returns (GetApprovalRequestResponse);
   rpc DecideApprovalRequest(DecideApprovalRequestRequest) returns (DecideApprovalRequestResponse);
@@ -146,6 +150,7 @@ message ConsumeActionCapabilityRequest {
   string mcp_tool_name = 3;
   string tool_input_json = 4;
   string action_capability_token = 5;
+  string connector_binding_id = 6;
 }
 
 message ConsumeActionCapabilityResponse {
@@ -154,6 +159,38 @@ message ConsumeActionCapabilityResponse {
   string verified_input_jcs_sha256 = 3;
   AuditSeal audit_seal = 4;
 }
+
+// An execution has one provider operation. A new attempt ID is generated
+// inside each activity invocation, never from the workflow or its history.
+message ReserveProviderOperationRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+  string work_item_id = 3;
+  string connector_binding_id = 4;
+  int64 connector_binding_version = 5;
+  string operation_name = 6;
+  string input_json = 7;
+  string capability_token_jti = 8;
+  string approval_request_id = 9;
+  string expected_precondition_revision = 10;
+  string attempt_id = 11;
+}
+
+message ReserveProviderOperationResponse {
+  string operation_id = 1;
+  bool acquired = 2;
+  // Empty until the provider response or verified reconciliation is recorded.
+  string provider_output_json = 3;
+}
+
+message RecordProviderOutcomeRequest {
+  string tenant_id = 1;
+  string agent_execution_id = 2;
+  string operation_id = 3;
+  string provider_output_json = 4;
+}
+
+message RecordProviderOutcomeResponse {}
 
 message ApprovalDecisionRecord {
   string id = 1;

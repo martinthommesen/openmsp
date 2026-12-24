@@ -69,7 +69,7 @@ A null `order_item_id` identifies the ticket itself. Unresolved ticket rules blo
 
 With writers stopped, restore the verified `pinned_effective_schema` in a transaction, following the JSON fields in `internal/blueprint/pin.go`. Include both guard strings, even when empty. Match the blueprint ID, major and minor version and tenant override version columns, and the ticket's pinned override ID and version. Check the view again and verify an edit and transition on a restored copy before reopening traffic. Keep a record of the recovery. Where evidence is missing, retain the original record for inspection and create a replacement under current rules if needed.
 
-To run the PostgreSQL tests locally, use `scripts/test-postgres.sh -v` with Docker, OpenSSL and Go installed. It uses a disposable pgvector database and separate owner and application credentials.
+For the PostgreSQL tests install Docker, OpenSSL, Go, Node.js and pnpm. Run `pnpm install --frozen-lockfile` and `pnpm --filter "@openmsp/worker-ts..." build` before `scripts/test-postgres.sh -v`. The recovery test launches three Node.js processes and stops the first while a simulated Argo CD sync is in flight. It uses a disposable pgvector database and separate owner and application credentials.
 
 ## SLA calendars
 
@@ -157,6 +157,14 @@ A replacement needs a new UID and all desired members ready under the same contr
 A tenant, Temporal workflow ID and run ID identify one execution. Retrying that run keeps the execution ID, trace and outcome. Starting another run creates a new execution even when the same incident or discovery schedule reuses the workflow ID. Use both Temporal IDs when locating a run. The API lists the newest executions first.
 
 Stop dispatch and drain active runs before applying migration 025. It replaces the workflow uniqueness constraint under an exclusive lock. Restart the control plane and workers together. Existing rows retain the last recorded run ID. Earlier runs that shared an execution cannot be separated reliably from that trace. Preserve Temporal history for those investigations.
+
+### Control-plane remediation receipts
+
+Deploy migration 026 with the control plane and workers after draining earlier submissions. A previous worker’s local receipts cannot be recovered after shutdown. Review outstanding changes at their original providers before resuming dispatch.
+
+The worker reserves one operation per execution before writing. The reservation binds the work item, connector and version, tool, canonical input, approval or capability ID and revision precondition. Only the winning attempt can submit. PostgreSQL keeps the reservation and the validated outcome with the execution. The worker records the outcome before appending the trace. A repeat of the same request uses that outcome, even after worker replacement.
+
+If a response is lost, the retry checks the Argo CD application's operation for the same `openmsp-operation-id` and target revision. For providers without matching evidence, keep the incident open. Check the operation ID from the failure against provider logs, inspect the actual resource and record the result before considering a new approved run. A reservation alone cannot establish whether a request reached the provider. Never clear it to force a retry.
 
 ## Paging delivery and recovery
 

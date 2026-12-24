@@ -106,12 +106,24 @@ export interface ArgoApplicationConvergenceResult {
   readonly syncStatus: string
   readonly healthStatus: string
   readonly operationPhase?: string
+  readonly observedOperationId?: string
   readonly converged: boolean
   readonly outcome: ArgoConvergenceOutcome
   readonly reason?: string
 }
 
+const operationMarker = "openmsp-operation-id"
+
+interface ArgoOperation {
+  readonly sync?: { readonly revision?: string }
+  readonly info?: ReadonlyArray<{
+    readonly name?: string
+    readonly value?: string
+  }>
+}
+
 interface ArgoApplicationPayload {
+  readonly operation?: ArgoOperation
   readonly metadata?: {
     readonly name?: string
     readonly namespace?: string
@@ -135,6 +147,7 @@ interface ArgoApplicationPayload {
       readonly message?: string
     }
     readonly operationState?: {
+      readonly operation?: ArgoOperation
       readonly phase?: string
       readonly message?: string
       readonly startedAt?: string
@@ -394,12 +407,28 @@ export const verifyArgoApplicationConvergence = (
       "Application",
     )
 
-    return evaluateArgoApplicationState(
+    const result = evaluateArgoApplicationState(
       input.application,
       input.expectedRevision,
       parsed,
       "verify",
     )
+    // Argo copies ApplicationSyncRequest.infos into the live operation,
+    // then into status.operationState.operation after the controller picks it up.
+    const operation =
+      parsed.operation ?? parsed.status?.operationState?.operation
+    if (
+      parsed.metadata?.name !== input.application ||
+      operation?.sync?.revision !== input.expectedRevision ||
+      !Array.isArray(operation.info)
+    )
+      return result
+    const markers = operation.info.filter(
+      (entry) => entry?.name === operationMarker,
+    )
+    const observedOperationId =
+      markers.length === 1 ? markers[0]?.value : undefined
+    return observedOperationId ? { ...result, observedOperationId } : result
   })
 
 export interface SubmitArgoApplicationSyncResult {
@@ -535,6 +564,9 @@ export const submitArgoApplicationSync = (
       body: JSON.stringify({
         revision: input.targetRevision,
         prune: input.prune === true,
+        ...(ctx.idempotencyKey
+          ? { infos: [{ name: operationMarker, value: ctx.idempotencyKey }] }
+          : {}),
       }),
     })
 

@@ -51,6 +51,12 @@ const (
 	// IntelligenceServiceConsumeActionCapabilityProcedure is the fully-qualified name of the
 	// IntelligenceService's ConsumeActionCapability RPC.
 	IntelligenceServiceConsumeActionCapabilityProcedure = "/openmsp.v1.IntelligenceService/ConsumeActionCapability"
+	// IntelligenceServiceReserveProviderOperationProcedure is the fully-qualified name of the
+	// IntelligenceService's ReserveProviderOperation RPC.
+	IntelligenceServiceReserveProviderOperationProcedure = "/openmsp.v1.IntelligenceService/ReserveProviderOperation"
+	// IntelligenceServiceRecordProviderOutcomeProcedure is the fully-qualified name of the
+	// IntelligenceService's RecordProviderOutcome RPC.
+	IntelligenceServiceRecordProviderOutcomeProcedure = "/openmsp.v1.IntelligenceService/RecordProviderOutcome"
 	// IntelligenceServiceListApprovalRequestsProcedure is the fully-qualified name of the
 	// IntelligenceService's ListApprovalRequests RPC.
 	IntelligenceServiceListApprovalRequestsProcedure = "/openmsp.v1.IntelligenceService/ListApprovalRequests"
@@ -76,6 +82,10 @@ type IntelligenceServiceClient interface {
 	CancelAgentExecution(context.Context, *connect.Request[v1.CancelAgentExecutionRequest]) (*connect.Response[v1.CancelAgentExecutionResponse], error)
 	EvaluateAgentAction(context.Context, *connect.Request[v1.EvaluateAgentActionRequest]) (*connect.Response[v1.EvaluateAgentActionResponse], error)
 	ConsumeActionCapability(context.Context, *connect.Request[v1.ConsumeActionCapabilityRequest]) (*connect.Response[v1.ConsumeActionCapabilityResponse], error)
+	// Only the worker that acquired the operation may send a mutation.
+	// A later attempt can read the receipt or reconcile the same operation.
+	ReserveProviderOperation(context.Context, *connect.Request[v1.ReserveProviderOperationRequest]) (*connect.Response[v1.ReserveProviderOperationResponse], error)
+	RecordProviderOutcome(context.Context, *connect.Request[v1.RecordProviderOutcomeRequest]) (*connect.Response[v1.RecordProviderOutcomeResponse], error)
 	ListApprovalRequests(context.Context, *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error)
 	GetApprovalRequest(context.Context, *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error)
 	DecideApprovalRequest(context.Context, *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error)
@@ -130,6 +140,18 @@ func NewIntelligenceServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithSchema(intelligenceServiceMethods.ByName("ConsumeActionCapability")),
 			connect.WithClientOptions(opts...),
 		),
+		reserveProviderOperation: connect.NewClient[v1.ReserveProviderOperationRequest, v1.ReserveProviderOperationResponse](
+			httpClient,
+			baseURL+IntelligenceServiceReserveProviderOperationProcedure,
+			connect.WithSchema(intelligenceServiceMethods.ByName("ReserveProviderOperation")),
+			connect.WithClientOptions(opts...),
+		),
+		recordProviderOutcome: connect.NewClient[v1.RecordProviderOutcomeRequest, v1.RecordProviderOutcomeResponse](
+			httpClient,
+			baseURL+IntelligenceServiceRecordProviderOutcomeProcedure,
+			connect.WithSchema(intelligenceServiceMethods.ByName("RecordProviderOutcome")),
+			connect.WithClientOptions(opts...),
+		),
 		listApprovalRequests: connect.NewClient[v1.ListApprovalRequestsRequest, v1.ListApprovalRequestsResponse](
 			httpClient,
 			baseURL+IntelligenceServiceListApprovalRequestsProcedure,
@@ -165,17 +187,19 @@ func NewIntelligenceServiceClient(httpClient connect.HTTPClient, baseURL string,
 
 // intelligenceServiceClient implements IntelligenceServiceClient.
 type intelligenceServiceClient struct {
-	createAgentExecution    *connect.Client[v1.CreateAgentExecutionRequest, v1.CreateAgentExecutionResponse]
-	getAgentExecution       *connect.Client[v1.GetAgentExecutionRequest, v1.GetAgentExecutionResponse]
-	listAgentExecutions     *connect.Client[v1.ListAgentExecutionsRequest, v1.ListAgentExecutionsResponse]
-	cancelAgentExecution    *connect.Client[v1.CancelAgentExecutionRequest, v1.CancelAgentExecutionResponse]
-	evaluateAgentAction     *connect.Client[v1.EvaluateAgentActionRequest, v1.EvaluateAgentActionResponse]
-	consumeActionCapability *connect.Client[v1.ConsumeActionCapabilityRequest, v1.ConsumeActionCapabilityResponse]
-	listApprovalRequests    *connect.Client[v1.ListApprovalRequestsRequest, v1.ListApprovalRequestsResponse]
-	getApprovalRequest      *connect.Client[v1.GetApprovalRequestRequest, v1.GetApprovalRequestResponse]
-	decideApprovalRequest   *connect.Client[v1.DecideApprovalRequestRequest, v1.DecideApprovalRequestResponse]
-	appendAgentTraceFrames  *connect.Client[v1.AppendAgentTraceFramesRequest, v1.AppendAgentTraceFramesResponse]
-	streamAgentTrace        *connect.Client[v1.StreamAgentTraceRequest, v1.StreamAgentTraceResponse]
+	createAgentExecution     *connect.Client[v1.CreateAgentExecutionRequest, v1.CreateAgentExecutionResponse]
+	getAgentExecution        *connect.Client[v1.GetAgentExecutionRequest, v1.GetAgentExecutionResponse]
+	listAgentExecutions      *connect.Client[v1.ListAgentExecutionsRequest, v1.ListAgentExecutionsResponse]
+	cancelAgentExecution     *connect.Client[v1.CancelAgentExecutionRequest, v1.CancelAgentExecutionResponse]
+	evaluateAgentAction      *connect.Client[v1.EvaluateAgentActionRequest, v1.EvaluateAgentActionResponse]
+	consumeActionCapability  *connect.Client[v1.ConsumeActionCapabilityRequest, v1.ConsumeActionCapabilityResponse]
+	reserveProviderOperation *connect.Client[v1.ReserveProviderOperationRequest, v1.ReserveProviderOperationResponse]
+	recordProviderOutcome    *connect.Client[v1.RecordProviderOutcomeRequest, v1.RecordProviderOutcomeResponse]
+	listApprovalRequests     *connect.Client[v1.ListApprovalRequestsRequest, v1.ListApprovalRequestsResponse]
+	getApprovalRequest       *connect.Client[v1.GetApprovalRequestRequest, v1.GetApprovalRequestResponse]
+	decideApprovalRequest    *connect.Client[v1.DecideApprovalRequestRequest, v1.DecideApprovalRequestResponse]
+	appendAgentTraceFrames   *connect.Client[v1.AppendAgentTraceFramesRequest, v1.AppendAgentTraceFramesResponse]
+	streamAgentTrace         *connect.Client[v1.StreamAgentTraceRequest, v1.StreamAgentTraceResponse]
 }
 
 // CreateAgentExecution calls openmsp.v1.IntelligenceService.CreateAgentExecution.
@@ -206,6 +230,16 @@ func (c *intelligenceServiceClient) EvaluateAgentAction(ctx context.Context, req
 // ConsumeActionCapability calls openmsp.v1.IntelligenceService.ConsumeActionCapability.
 func (c *intelligenceServiceClient) ConsumeActionCapability(ctx context.Context, req *connect.Request[v1.ConsumeActionCapabilityRequest]) (*connect.Response[v1.ConsumeActionCapabilityResponse], error) {
 	return c.consumeActionCapability.CallUnary(ctx, req)
+}
+
+// ReserveProviderOperation calls openmsp.v1.IntelligenceService.ReserveProviderOperation.
+func (c *intelligenceServiceClient) ReserveProviderOperation(ctx context.Context, req *connect.Request[v1.ReserveProviderOperationRequest]) (*connect.Response[v1.ReserveProviderOperationResponse], error) {
+	return c.reserveProviderOperation.CallUnary(ctx, req)
+}
+
+// RecordProviderOutcome calls openmsp.v1.IntelligenceService.RecordProviderOutcome.
+func (c *intelligenceServiceClient) RecordProviderOutcome(ctx context.Context, req *connect.Request[v1.RecordProviderOutcomeRequest]) (*connect.Response[v1.RecordProviderOutcomeResponse], error) {
+	return c.recordProviderOutcome.CallUnary(ctx, req)
 }
 
 // ListApprovalRequests calls openmsp.v1.IntelligenceService.ListApprovalRequests.
@@ -241,6 +275,10 @@ type IntelligenceServiceHandler interface {
 	CancelAgentExecution(context.Context, *connect.Request[v1.CancelAgentExecutionRequest]) (*connect.Response[v1.CancelAgentExecutionResponse], error)
 	EvaluateAgentAction(context.Context, *connect.Request[v1.EvaluateAgentActionRequest]) (*connect.Response[v1.EvaluateAgentActionResponse], error)
 	ConsumeActionCapability(context.Context, *connect.Request[v1.ConsumeActionCapabilityRequest]) (*connect.Response[v1.ConsumeActionCapabilityResponse], error)
+	// Only the worker that acquired the operation may send a mutation.
+	// A later attempt can read the receipt or reconcile the same operation.
+	ReserveProviderOperation(context.Context, *connect.Request[v1.ReserveProviderOperationRequest]) (*connect.Response[v1.ReserveProviderOperationResponse], error)
+	RecordProviderOutcome(context.Context, *connect.Request[v1.RecordProviderOutcomeRequest]) (*connect.Response[v1.RecordProviderOutcomeResponse], error)
 	ListApprovalRequests(context.Context, *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error)
 	GetApprovalRequest(context.Context, *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error)
 	DecideApprovalRequest(context.Context, *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error)
@@ -291,6 +329,18 @@ func NewIntelligenceServiceHandler(svc IntelligenceServiceHandler, opts ...conne
 		connect.WithSchema(intelligenceServiceMethods.ByName("ConsumeActionCapability")),
 		connect.WithHandlerOptions(opts...),
 	)
+	intelligenceServiceReserveProviderOperationHandler := connect.NewUnaryHandler(
+		IntelligenceServiceReserveProviderOperationProcedure,
+		svc.ReserveProviderOperation,
+		connect.WithSchema(intelligenceServiceMethods.ByName("ReserveProviderOperation")),
+		connect.WithHandlerOptions(opts...),
+	)
+	intelligenceServiceRecordProviderOutcomeHandler := connect.NewUnaryHandler(
+		IntelligenceServiceRecordProviderOutcomeProcedure,
+		svc.RecordProviderOutcome,
+		connect.WithSchema(intelligenceServiceMethods.ByName("RecordProviderOutcome")),
+		connect.WithHandlerOptions(opts...),
+	)
 	intelligenceServiceListApprovalRequestsHandler := connect.NewUnaryHandler(
 		IntelligenceServiceListApprovalRequestsProcedure,
 		svc.ListApprovalRequests,
@@ -335,6 +385,10 @@ func NewIntelligenceServiceHandler(svc IntelligenceServiceHandler, opts ...conne
 			intelligenceServiceEvaluateAgentActionHandler.ServeHTTP(w, r)
 		case IntelligenceServiceConsumeActionCapabilityProcedure:
 			intelligenceServiceConsumeActionCapabilityHandler.ServeHTTP(w, r)
+		case IntelligenceServiceReserveProviderOperationProcedure:
+			intelligenceServiceReserveProviderOperationHandler.ServeHTTP(w, r)
+		case IntelligenceServiceRecordProviderOutcomeProcedure:
+			intelligenceServiceRecordProviderOutcomeHandler.ServeHTTP(w, r)
 		case IntelligenceServiceListApprovalRequestsProcedure:
 			intelligenceServiceListApprovalRequestsHandler.ServeHTTP(w, r)
 		case IntelligenceServiceGetApprovalRequestProcedure:
@@ -376,6 +430,14 @@ func (UnimplementedIntelligenceServiceHandler) EvaluateAgentAction(context.Conte
 
 func (UnimplementedIntelligenceServiceHandler) ConsumeActionCapability(context.Context, *connect.Request[v1.ConsumeActionCapabilityRequest]) (*connect.Response[v1.ConsumeActionCapabilityResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.IntelligenceService.ConsumeActionCapability is not implemented"))
+}
+
+func (UnimplementedIntelligenceServiceHandler) ReserveProviderOperation(context.Context, *connect.Request[v1.ReserveProviderOperationRequest]) (*connect.Response[v1.ReserveProviderOperationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.IntelligenceService.ReserveProviderOperation is not implemented"))
+}
+
+func (UnimplementedIntelligenceServiceHandler) RecordProviderOutcome(context.Context, *connect.Request[v1.RecordProviderOutcomeRequest]) (*connect.Response[v1.RecordProviderOutcomeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.IntelligenceService.RecordProviderOutcome is not implemented"))
 }
 
 func (UnimplementedIntelligenceServiceHandler) ListApprovalRequests(context.Context, *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error) {

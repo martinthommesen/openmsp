@@ -273,7 +273,7 @@ export async function incidentTriageWorkflow(
         ...(submission.pullRequestUrl
           ? { pullRequestUrl: submission.pullRequestUrl }
           : {}),
-        summary: `Opened revert change request (${submission.pullRequestUrl ?? submission.providerReceipt}) awaiting external merge`,
+        summary: `Opened revert change request (${submission.pullRequestUrl ?? submission.operationId}) awaiting external merge`,
         detailJson: submission.providerOutputJson,
         executionPlane: "CONTROL_PLANE",
       })
@@ -282,7 +282,7 @@ export async function incidentTriageWorkflow(
         workItemId: input.workItemId,
         agentExecutionId: params.agentExecutionId,
         status: "WAITING_CHANGE",
-        detail: submission.pullRequestUrl ?? submission.providerReceipt,
+        detail: submission.pullRequestUrl ?? submission.operationId,
       }
     }
 

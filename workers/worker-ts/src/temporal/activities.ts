@@ -1,6 +1,5 @@
 import { Code } from "@connectrpc/connect"
 import {
-  CapabilityVerifier,
   chunkGraphAssertions,
   type ConnectorDefinition,
   ConnectorDiscoveryError,
@@ -10,10 +9,8 @@ import {
   DAY1_CONNECTOR_REGISTRY,
   DAY1_MCP_TOOLS_BY_NAME,
   type ExecutionPlane,
-  executeGatedMcpTool,
   isValidSidUri,
   KubernetesDiscoveryError,
-  makeRpcCapabilityVerifierLayer,
   type McpToolDefinition,
   MissingCapabilityTokenError,
   SecretResolutionError,
@@ -37,9 +34,10 @@ import {
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import { ApplicationFailure } from "@temporalio/common"
-import { Cause, Effect, Exit, Layer, Option, Redacted, Schema } from "effect"
+import { Cause, Effect, Exit, Layer, Option, Schema } from "effect"
 
-import { parsePropertiesRecord } from "./properties.js"
+import { submitRemediation, verifySubmission } from "./provider_operations.js"
+import { isRecord, parsePropertiesRecord } from "./properties.js"
 import {
   extractEndpointFromBindingConfig,
   extractAuthModeFromBindingConfig,
@@ -55,7 +53,6 @@ import type {
   OpenMspTemporalActivities,
   ServiceOrderPriorSnapshot,
   ServiceOrderProvisionerKind,
-  SubmitProviderRemediationResult,
 } from "./contracts.js"
 import {
   createDefaultServiceOrderProvisioners,
@@ -63,13 +60,6 @@ import {
   resolveProvisionerKind,
   type ServiceOrderProvisioner,
 } from "./provisioners.js"
-
-export interface StoredProviderSubmissionReceipt {
-  readonly state: "ambiguous_in_flight" | "completed"
-  readonly result?: SubmitProviderRemediationResult
-  readonly traced?: boolean
-  readonly startedAtEpochMs: number
-}
 
 export interface TemporalActivityRuntimeOptions {
   readonly runtimeLayer: Layer.Layer<
@@ -84,7 +74,6 @@ export interface TemporalActivityRuntimeOptions {
   readonly serviceOrderProvisioners?: Partial<
     Record<ServiceOrderProvisionerKind, ServiceOrderProvisioner>
   >
-  readonly submissionReceiptStore?: Map<string, StoredProviderSubmissionReceipt>
   readonly priorSnapshotStore?: Map<string, ServiceOrderPriorSnapshot>
   readonly allowLoopbackForLocalTest?: boolean
   readonly k8sConnectorEnabled?: boolean
@@ -94,14 +83,12 @@ export interface TemporalActivityRuntimeOptions {
 const NON_RETRYABLE_RPC_CODES = new Set<number>([
   3, // INVALID_ARGUMENT
   5, // NOT_FOUND
+  6, // ALREADY_EXISTS
   7, // PERMISSION_DENIED
   9, // FAILED_PRECONDITION
   12, // UNIMPLEMENTED
   16, // UNAUTHENTICATED
 ])
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v)
 
 const mapActivityErrorToTemporal = (err: unknown): Error => {
   if (err instanceof ApplicationFailure) {
@@ -229,8 +216,6 @@ export const createOpenMspTemporalActivities = (
   const provisioners = createDefaultServiceOrderProvisioners(
     options.serviceOrderProvisioners,
   )
-  const submissionReceiptStore =
-    options.submissionReceiptStore ?? new Map<string, StoredProviderSubmissionReceipt>()
   const priorSnapshotStore =
     options.priorSnapshotStore ?? new Map<string, ServiceOrderPriorSnapshot>()
 
@@ -727,45 +712,6 @@ export const createOpenMspTemporalActivities = (
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          const ambientVerifier = yield* Effect.serviceOption(CapabilityVerifier)
-          const receiptKey = `${input.tenantId}|${input.agentExecutionId}|${input.approvalRequestId ?? ""}|${input.mcpToolName}`
-          const traceFrameId = `${input.agentExecutionId}:act-mcp:${input.approvalRequestId || "auto"}`
-
-          const emitSubmissionTrace = (res: SubmitProviderRemediationResult) =>
-            appendTraceFrame(rpc, {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              stepIndex: 4n,
-              phase: TracePhase.ACT_MCP,
-              summary:
-                res.outcome === "CHANGE_SUBMITTED"
-                  ? `Submitted external change request via ${input.mcpToolName} (${res.pullRequestUrl ?? res.providerReceipt}) awaiting merge`
-                  : `Submitted ${input.mcpToolName} (${res.providerReceipt}) under single-use JTI ${input.capabilityTokenJti}`,
-              tokenizedDetailJson: JSON.stringify({
-                outcome: res.outcome,
-                providerReceipt: res.providerReceipt,
-                ...(res.targetRevision ? { targetRevision: res.targetRevision } : {}),
-                ...(res.targetGeneration !== undefined
-                  ? { targetGeneration: res.targetGeneration }
-                  : {}),
-                ...(res.pullRequestUrl ? { pullRequestUrl: res.pullRequestUrl } : {}),
-                ...(res.awaitingExternalMerge ? { awaitingExternalMerge: true } : {}),
-              }),
-              frameId: traceFrameId,
-            })
-
-          const existingReceipt = submissionReceiptStore.get(receiptKey)
-          if (existingReceipt?.state === "completed" && existingReceipt.result) {
-            if (!existingReceipt.traced) {
-              yield* emitSubmissionTrace(existingReceipt.result)
-              submissionReceiptStore.set(receiptKey, {
-                ...existingReceipt,
-                traced: true,
-              })
-            }
-            return existingReceipt.result
-          }
-
           if (input.mcpToolName.startsWith("k8s.") && !k8sEnabled) {
             return yield* Effect.fail(
               new ConnectorUnconfiguredError({
@@ -800,387 +746,108 @@ export const createOpenMspTemporalActivities = (
             )
           }
 
-          const binding = yield* loadControlPlaneBinding(
-            input,
-            connectorRegistry,
-          )
-          const configuredEndpoint = extractEndpointFromBindingConfig(
-            binding?.configPayloadJson,
-          )
-          const configuredAuthMode = extractAuthModeFromBindingConfig(
-            binding?.configPayloadJson,
-          )
-          const effectiveSecretRefUri = binding.secretRefUri
-
-          let parsedInput: Record<string, unknown>
-          try {
-            const raw = JSON.parse(input.toolInputJson || "{}") as unknown
-            parsedInput = isRecord(raw) ? raw : {}
-          } catch (err) {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `Invalid toolInputJson: ${err instanceof Error ? err.message : String(err)}`,
-                "InvalidToolInputJson",
-              ),
-            )
-          }
-
-          const toolEndpoint =
-            configuredEndpoint ??
-            (typeof parsedInput["endpoint_url"] === "string"
-              ? parsedInput["endpoint_url"].trim()
-              : undefined)
-
-          // K04: If a previous attempt crashed/lost its HTTP response mid-flight after sending a mutation,
-          // reconcile read-only against the provider BEFORE ever issuing a duplicate POST/PATCH!
-          if (existingReceipt?.state === "ambiguous_in_flight") {
-            const readOnlyCtx = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              executionPlane: "CONTROL_PLANE" as const,
-              secretRefUri: effectiveSecretRefUri,
-              ...bindingKubernetesContext(binding),
-              ...(configuredEndpoint
-                ? { configuredEndpointUrl: configuredEndpoint }
-                : {}),
-              ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
-            }
-
-            if (resolvedTool.name === "argocd.rollbackToRevision") {
-              const app = String(parsedInput["application"] ?? "")
-              const targetRev = String(parsedInput["target_revision"] ?? "")
-              const probeOpt = yield* Effect.scoped(
-                verifyArgoApplicationConvergence(readOnlyCtx, {
-                  application: app,
-                  expectedRevision: targetRev,
-                  ...(toolEndpoint ? { endpointUrl: toolEndpoint } : {}),
-                }),
-              ).pipe(Effect.option)
-              if (
-                Option.isSome(probeOpt) &&
-                (probeOpt.value.observedRevision === targetRev ||
-                  probeOpt.value.operationPhase === "Running" ||
-                  probeOpt.value.operationPhase === "Succeeded" ||
-                  probeOpt.value.converged)
-              ) {
-                const reconciled: SubmitProviderRemediationResult = {
-                  tenantId: input.tenantId,
-                  agentExecutionId: input.agentExecutionId,
-                  connectorBindingId: input.connectorBindingId,
-                  mcpToolName: resolvedTool.name,
-                  outcome: "SUBMITTED",
-                  providerReceipt: `reconciled:argocd:${app}:${targetRev}:${input.agentExecutionId}`,
-                  providerOutputJson: JSON.stringify(probeOpt.value),
-                  syncedRevision: probeOpt.value.observedRevision,
-                  targetRevision: targetRev,
-                }
-                submissionReceiptStore.set(receiptKey, {
-                  state: "completed",
-                  result: reconciled,
-                  traced: false,
-                  startedAtEpochMs: existingReceipt.startedAtEpochMs,
-                })
-                yield* emitSubmissionTrace(reconciled)
-                submissionReceiptStore.set(receiptKey, {
-                  state: "completed",
-                  result: reconciled,
-                  traced: true,
-                  startedAtEpochMs: existingReceipt.startedAtEpochMs,
-                })
-                return reconciled
-              }
-            }
-
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `Refusing duplicate external mutation for "${resolvedTool.name}" after an ambiguous in-flight submission; manual reconciliation required`,
-                "AmbiguousProviderSubmission",
-              ),
-            )
-          }
-
-          // M3H-Q3 / C-07: Zero-token WAL/NATS bus redemption
-          let effectiveCapabilityToken = input.actionCapabilityToken.trim()
-          if (
-            !effectiveCapabilityToken &&
-            input.approvalRequestId &&
-            input.approvalRequestId.trim() !== ""
-          ) {
-            const jwt = yield* Effect.tryPromise({
-              try: async () => (await options.getBearerToken()).trim(),
-              catch: (err) =>
-                new Error(
-                  `Failed to acquire worker Bearer JWT: ${err instanceof Error ? err.message : String(err)}`,
-                ),
-            })
-            const redeemRes = yield* Effect.tryPromise({
-              try: () =>
-                doFetch(`${baseUrl}/internal/v1/kms/capability/redeem`, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
-                  },
-                  signal: AbortSignal.timeout(5_000),
-                  body: JSON.stringify({
-                    tenant_id: input.tenantId,
-                    approval_request_id: input.approvalRequestId!.trim(),
-                    agent_execution_id: input.agentExecutionId,
-                  }),
-                }),
-              catch: (err) =>
-                new Error(
-                  `Capability redeem request failed: ${err instanceof Error ? err.message : String(err)}`,
-                ),
-            })
-            if (!redeemRes.ok) {
-              const errText = yield* Effect.tryPromise({
-                try: () => redeemRes.text(),
-                catch: () => new Error("HTTP error"),
+          const capability = Effect.gen(function* () {
+            let effectiveCapabilityToken = input.actionCapabilityToken.trim()
+            if (
+              !effectiveCapabilityToken &&
+              input.approvalRequestId &&
+              input.approvalRequestId.trim() !== ""
+            ) {
+              const jwt = yield* Effect.tryPromise({
+                try: async () => (await options.getBearerToken()).trim(),
+                catch: (err) =>
+                  new Error(
+                    `Failed to acquire worker Bearer JWT: ${err instanceof Error ? err.message : String(err)}`,
+                  ),
               })
-              const msg = `Capability redeem failed (HTTP ${redeemRes.status}): ${errText.slice(0, 200)}`
-              if (redeemRes.status >= 400 && redeemRes.status < 500) {
-                return yield* Effect.fail(
-                  ApplicationFailure.nonRetryable(msg, "CapabilityRedeemDenied"),
-                )
-              }
-              return yield* Effect.fail(new Error(msg))
-            }
-            const redeemJson = yield* Effect.tryPromise({
-              try: () =>
-                redeemRes.json() as Promise<{ action_capability_token?: string }>,
-              catch: (err) => new Error(String(err)),
-            })
-            effectiveCapabilityToken = (
-              redeemJson.action_capability_token ?? ""
-            ).trim()
-          }
-
-          const verifierLayer = Option.isSome(ambientVerifier)
-            ? Layer.succeed(CapabilityVerifier, ambientVerifier.value)
-            : Layer.provide(
-                makeRpcCapabilityVerifierLayer,
-                Layer.succeed(OpenMspRpc, rpc),
-              )
-
-          const startedAtEpochMs = Date.now()
-          submissionReceiptStore.set(receiptKey, {
-            state: "ambiguous_in_flight",
-            startedAtEpochMs,
-          })
-
-          const rawOutput: unknown = yield* executeGatedMcpTool(
-            resolvedTool,
-            {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              executionPlane: "CONTROL_PLANE",
-              secretRefUri: effectiveSecretRefUri,
-              ...bindingKubernetesContext(binding),
-              ...(configuredEndpoint
-                ? { configuredEndpointUrl: configuredEndpoint }
-                : {}),
-              ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
-              ...(input.expectedPreconditionRevision
-                ? { expectedPreconditionRevision: input.expectedPreconditionRevision }
-                : {}),
-              idempotencyKey: `act-mcp-${input.agentExecutionId}`,
-              actionCapabilityToken: Redacted.make(effectiveCapabilityToken),
-            },
-            parsedInput,
-          ).pipe(
-            Effect.provide(verifierLayer),
-            Effect.tapError((err) =>
-              Effect.sync(() => {
-                // Clean pre-flight / client-side failures never mutated upstream -> clear in-flight marker
-                if (
-                  err instanceof ConnectorUnconfiguredError ||
-                  err instanceof SsrfBlockedUrlError ||
-                  err instanceof SecretResolutionError ||
-                  err instanceof MissingCapabilityTokenError ||
-                  (err instanceof ConnectorToolError && !err.retryable)
-                ) {
-                  submissionReceiptStore.delete(receiptKey)
+              const redeemRes = yield* Effect.tryPromise({
+                try: () =>
+                  doFetch(`${baseUrl}/internal/v1/kms/capability/redeem`, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
+                    },
+                    signal: AbortSignal.timeout(5_000),
+                    body: JSON.stringify({
+                      tenant_id: input.tenantId,
+                      approval_request_id: input.approvalRequestId!.trim(),
+                      agent_execution_id: input.agentExecutionId,
+                    }),
+                  }),
+                catch: (err) =>
+                  new Error(
+                    `Capability redeem request failed: ${err instanceof Error ? err.message : String(err)}`,
+                  ),
+              })
+              if (!redeemRes.ok) {
+                const errText = yield* Effect.tryPromise({
+                  try: () => redeemRes.text(),
+                  catch: () => new Error("HTTP error"),
+                })
+                const msg = `Capability redeem failed (HTTP ${redeemRes.status}): ${errText.slice(0, 200)}`
+                if (redeemRes.status >= 400 && redeemRes.status < 500) {
+                  return yield* Effect.fail(
+                    ApplicationFailure.nonRetryable(
+                      msg,
+                      "CapabilityRedeemDenied",
+                    ),
+                  )
                 }
-              }),
-            ),
+                return yield* Effect.fail(new Error(msg))
+              }
+              const redeemJson = yield* Effect.tryPromise({
+                try: () =>
+                  redeemRes.json() as Promise<{
+                    action_capability_token?: string
+                  }>,
+                catch: (err) => new Error(String(err)),
+              })
+              effectiveCapabilityToken = (
+                redeemJson.action_capability_token ?? ""
+              ).trim()
+            }
+
+            return effectiveCapabilityToken
+          })
+          const submission = yield* submitRemediation(
+            input,
+            resolvedTool,
+            connectorRegistry,
+            capability,
           )
-
-          const outObj = isRecord(rawOutput) ? rawOutput : {}
-          const rawOutcome =
-            typeof outObj["outcome"] === "string" ? outObj["outcome"].trim() : ""
-          const awaitingExternalMerge =
-            outObj["awaitingExternalMerge"] === true ||
-            rawOutcome === "CHANGE_SUBMITTED" ||
-            resolvedTool.name === "catalog.createRollbackPullRequest" ||
-            resolvedTool.name === "catalog.createRevertMergeRequest"
-
-          let submission: SubmitProviderRemediationResult
-
-          if (awaitingExternalMerge) {
-            const pullRequestUrl =
-              typeof outObj["pullRequestUrl"] === "string"
-                ? outObj["pullRequestUrl"]
-                : typeof outObj["webUrl"] === "string"
-                  ? outObj["webUrl"]
-                  : undefined
-            const pullRequestNumber =
-              typeof outObj["pullRequestNumber"] === "number"
-                ? outObj["pullRequestNumber"]
-                : typeof outObj["mergeRequestIid"] === "number"
-                  ? outObj["mergeRequestIid"]
-                  : undefined
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "CHANGE_SUBMITTED",
-              providerReceipt: `${resolvedTool.name}:${pullRequestNumber ?? "change"}:${pullRequestUrl ?? input.agentExecutionId}`,
-              providerOutputJson: JSON.stringify(outObj),
-              ...(pullRequestUrl ? { pullRequestUrl } : {}),
-              ...(pullRequestNumber !== undefined ? { pullRequestNumber } : {}),
-              awaitingExternalMerge: true,
-            }
-          } else if (rawOutcome === "FAILED") {
-            const reason =
-              typeof outObj["reason"] === "string"
-                ? outObj["reason"]
-                : `Provider submission for "${resolvedTool.name}" returned FAILED`
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "FAILED",
-              providerReceipt: `${resolvedTool.name}:failed:${input.agentExecutionId}`,
-              providerOutputJson: JSON.stringify(outObj),
-              failureReason: reason,
-            }
-          } else if (resolvedTool.name === "argocd.rollbackToRevision") {
-            const targetRevision =
-              typeof outObj["targetRevision"] === "string" && outObj["targetRevision"]
-                ? outObj["targetRevision"]
-                : typeof parsedInput["target_revision"] === "string"
-                  ? parsedInput["target_revision"]
-                  : ""
-            const syncedRevision =
-              typeof outObj["syncedRevision"] === "string"
-                ? outObj["syncedRevision"]
-                : typeof outObj["observedRevision"] === "string"
-                  ? outObj["observedRevision"]
-                  : ""
-            const providerOpId =
-              typeof outObj["providerOperationId"] === "string" &&
-              outObj["providerOperationId"]
-                ? outObj["providerOperationId"]
-                : `argocd:${String(outObj["application"] ?? parsedInput["application"] ?? "app")}:${targetRevision}:${input.agentExecutionId}`
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "SUBMITTED",
-              providerReceipt: providerOpId,
-              providerOutputJson: JSON.stringify(outObj),
-              syncedRevision,
+          const {
+            operationId,
+            outcome,
+            pullRequestUrl,
+            targetRevision,
+            targetGeneration,
+          } = submission
+          const summary =
+            outcome === "CHANGE_SUBMITTED"
+              ? "Awaiting merge of " + (pullRequestUrl ?? operationId)
+              : outcome === "FAILED"
+                ? "Provider reported failure for " +
+                  input.mcpToolName +
+                  " (" +
+                  operationId +
+                  ")"
+                : "Submitted " + input.mcpToolName + " (" + operationId + ")"
+          yield* appendTraceFrame(rpc, {
+            tenantId: input.tenantId,
+            agentExecutionId: input.agentExecutionId,
+            stepIndex: 4n,
+            phase: TracePhase.ACT_MCP,
+            summary,
+            tokenizedDetailJson: JSON.stringify({
+              operationId,
+              outcome,
+              pullRequestUrl,
               targetRevision,
-            }
-          } else if (
-            resolvedTool.name === "k8s.rolloutRestart" ||
-            resolvedTool.name === "k8s.rolloutUndo" ||
-            resolvedTool.name === "k8s.scaleWorkload"
-          ) {
-            const namespace = String(
-              outObj["namespace"] ?? parsedInput["namespace"] ?? "",
-            )
-            const workloadKind = (
-              resolvedTool.name === "k8s.rolloutUndo"
-                ? "Deployment"
-                : String(outObj["kind"] ?? parsedInput["kind"] ?? "Deployment")
-            ) as "Deployment" | "StatefulSet" | "DaemonSet"
-            const workloadName = String(
-              resolvedTool.name === "k8s.rolloutUndo"
-                ? (outObj["deploymentName"] ?? parsedInput["deployment_name"] ?? "")
-                : (outObj["name"] ?? parsedInput["name"] ?? ""),
-            )
-            const targetGeneration =
-              typeof outObj["targetGeneration"] === "number"
-                ? outObj["targetGeneration"]
-                : 1
-            const newRv =
-              typeof outObj["newResourceVersion"] === "string"
-                ? outObj["newResourceVersion"]
-                : typeof outObj["resourceVersion"] === "string"
-                  ? outObj["resourceVersion"]
-                  : ""
-            const expectedReplicas =
-              resolvedTool.name === "k8s.scaleWorkload" &&
-              typeof parsedInput["target_replicas"] === "number"
-                ? parsedInput["target_replicas"]
-                : typeof outObj["newReplicas"] === "number"
-                  ? outObj["newReplicas"]
-                  : undefined
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "SUBMITTED",
-              providerReceipt: `k8s:${namespace}/${workloadKind}/${workloadName}:gen=${targetGeneration}:rv=${newRv}`,
-              providerOutputJson: JSON.stringify(outObj),
-              syncedRevision: newRv,
               targetGeneration,
-              namespace,
-              workloadKind,
-              workloadName,
-              ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
-            }
-          } else if (resolvedTool.name === "k8s.deletePod") {
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "SUBMITTED",
-              providerReceipt: `k8s:deletePod:${outObj["namespace"]}/${outObj["deletedPodName"]}:${outObj["deletedPodUid"]}`,
-              providerOutputJson: JSON.stringify(outObj),
-            }
-          } else {
-            submission = {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              connectorBindingId: input.connectorBindingId,
-              mcpToolName: resolvedTool.name,
-              outcome: "SUBMITTED",
-              providerReceipt: `${resolvedTool.name}:${input.agentExecutionId}`,
-              providerOutputJson: JSON.stringify(outObj),
-              ...(typeof outObj["syncedRevision"] === "string"
-                ? { syncedRevision: outObj["syncedRevision"] }
-                : {}),
-            }
-          }
-
-          // Persist provider receipt BEFORE emitting trace frame (`K04`) so a transient trace RPC
-          // failure + Temporal retry returns the cached receipt and NEVER replays the mutation!
-          submissionReceiptStore.set(receiptKey, {
-            state: "completed",
-            result: submission,
-            traced: false,
-            startedAtEpochMs,
+            }),
+            frameId: operationId + ":submission",
           })
-
-          yield* emitSubmissionTrace(submission)
-
-          submissionReceiptStore.set(receiptKey, {
-            state: "completed",
-            result: submission,
-            traced: true,
-            startedAtEpochMs,
-          })
-
           return submission
         }),
       ),
@@ -1190,15 +857,19 @@ export const createOpenMspTemporalActivities = (
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
           const sub = input.submission
+          const parsedInput = yield* verifySubmission(input)
 
-          if (sub.outcome === "CHANGE_SUBMITTED" || sub.awaitingExternalMerge === true) {
+          if (
+            sub.outcome === "CHANGE_SUBMITTED" ||
+            sub.awaitingExternalMerge === true
+          ) {
             return {
               tenantId: input.tenantId,
               agentExecutionId: input.agentExecutionId,
               converged: false,
               outcome: "WAITING_CHANGE" as const,
-              verifiedRevision: sub.pullRequestUrl ?? sub.providerReceipt,
-              summary: `External change request submitted (${sub.pullRequestUrl ?? sub.providerReceipt}); awaiting merge and deployment convergence`,
+              verifiedRevision: sub.pullRequestUrl ?? sub.operationId,
+              summary: `External change request submitted (${sub.pullRequestUrl ?? sub.operationId}); awaiting merge and deployment convergence`,
               detailJson: sub.providerOutputJson,
               recoverableAlarmIds: [],
             }
@@ -1225,7 +896,14 @@ export const createOpenMspTemporalActivities = (
             binding?.configPayloadJson,
           )
           const effectiveSecretRefUri = binding.secretRefUri
-          const parsedInput = parsePropertiesRecord(input.toolInputJson)
+          if (binding.version.toString() !== sub.bindingVersion) {
+            return yield* Effect.fail(
+              ApplicationFailure.nonRetryable(
+                "Connector changed after submission. Check the original provider before resolving the incident.",
+                "ProviderBindingChanged",
+              ),
+            )
+          }
           const explicitEndpoint =
             configuredEndpoint ??
             (typeof parsedInput["endpoint_url"] === "string" &&
@@ -1259,15 +937,19 @@ export const createOpenMspTemporalActivities = (
             rpc.operations &&
             typeof rpc.operations.listAlarms === "function"
           ) {
-            const alarmsOpt = yield* callRpc("OperationsService.ListAlarms", (signal) =>
-              rpc.operations.listAlarms(
-                {
-                  tenantIds: [input.tenantId],
-                  workItemId: input.workItemId,
-                  ...(targetSidUri ? { affectedResourceUri: targetSidUri } : {}),
-                },
-                { signal },
-              ),
+            const alarmsOpt = yield* callRpc(
+              "OperationsService.ListAlarms",
+              (signal) =>
+                rpc.operations.listAlarms(
+                  {
+                    tenantIds: [input.tenantId],
+                    workItemId: input.workItemId,
+                    ...(targetSidUri
+                      ? { affectedResourceUri: targetSidUri }
+                      : {}),
+                  },
+                  { signal },
+                ),
             ).pipe(Effect.option)
             if (Option.isSome(alarmsOpt)) {
               for (const al of alarmsOpt.value.alarms) {
@@ -1285,9 +967,7 @@ export const createOpenMspTemporalActivities = (
           // 1. ArgoCD Rollback Convergence (`K01`): Synced at expectedRevision AND Healthy!
           if (input.mcpToolName === "argocd.rollbackToRevision") {
             const application = String(parsedInput["application"] ?? "")
-            const expectedRevision = String(
-              sub.targetRevision ?? parsedInput["target_revision"] ?? "",
-            )
+            const expectedRevision = String(parsedInput["target_revision"])
             const ver = yield* Effect.scoped(
               verifyArgoApplicationConvergence(toolCtx, {
                 application,
@@ -1332,30 +1012,34 @@ export const createOpenMspTemporalActivities = (
             input.mcpToolName === "k8s.rolloutUndo" ||
             input.mcpToolName === "k8s.scaleWorkload"
           ) {
-            const namespace = String(sub.namespace ?? parsedInput["namespace"] ?? "")
-            const kind = (sub.workloadKind ??
-              (input.mcpToolName === "k8s.rolloutUndo"
-                ? "Deployment"
-                : String(parsedInput["kind"] ?? "Deployment"))) as
-              | "Deployment"
-              | "StatefulSet"
-              | "DaemonSet"
+            const namespace = String(parsedInput["namespace"])
+            const undo = input.mcpToolName === "k8s.rolloutUndo"
+            const kind = undo ? "Deployment" : parsedInput["kind"]
             const name = String(
-              sub.workloadName ??
-                (input.mcpToolName === "k8s.rolloutUndo"
-                  ? (parsedInput["deployment_name"] ?? "")
-                  : (parsedInput["name"] ?? "")),
+              undo ? parsedInput["deployment_name"] : parsedInput["name"],
             )
-            const targetGeneration = sub.targetGeneration ?? 1
+            const targetGeneration = sub.targetGeneration
             const expectedReplicas =
-              input.mcpToolName === "k8s.scaleWorkload"
-                ? (sub.expectedReplicas ??
-                  (typeof parsedInput["target_replicas"] === "number"
-                    ? parsedInput["target_replicas"]
-                    : undefined))
+              input.mcpToolName === "k8s.scaleWorkload" &&
+              typeof parsedInput["target_replicas"] === "number"
+                ? parsedInput["target_replicas"]
                 : undefined
+            if (
+              !targetGeneration ||
+              (kind !== "Deployment" &&
+                kind !== "StatefulSet" &&
+                kind !== "DaemonSet")
+            ) {
+              return yield* Effect.fail(
+                ApplicationFailure.nonRetryable(
+                  "Invalid Kubernetes workload receipt",
+                  "InvalidProviderReceipt",
+                ),
+              )
+            }
             const requirePositiveReplicas =
-              input.mcpToolName !== "k8s.scaleWorkload" || (expectedReplicas ?? 1) > 0
+              input.mcpToolName !== "k8s.scaleWorkload" ||
+              (expectedReplicas ?? 1) > 0
 
             const ver = yield* Effect.scoped(
               verifyKubernetesWorkloadReady(toolCtx, {
@@ -1376,7 +1060,8 @@ export const createOpenMspTemporalActivities = (
                 agentExecutionId: input.agentExecutionId,
                 converged: true,
                 outcome: "CONVERGED" as const,
-                verifiedRevision: ver.resourceVersion || String(ver.observedGeneration),
+                verifiedRevision:
+                  ver.resourceVersion || String(ver.observedGeneration),
                 summary: `Kubernetes ${kind}/${name} in ${namespace} converged: gen=${ver.observedGeneration}, ready=${ver.readyReplicas}/${ver.desiredReplicas}`,
                 detailJson: JSON.stringify(ver),
                 recoverableAlarmIds,
@@ -1444,13 +1129,16 @@ export const createOpenMspTemporalActivities = (
 
           // Fail closed for any tool without positive convergence evidence (NEVER default missing health to Healthy!)
           const subOut = parsePropertiesRecord(sub.providerOutputJson)
-          if (subOut["converged"] === true && subOut["outcome"] === "CONVERGED") {
+          if (
+            subOut["converged"] === true &&
+            subOut["outcome"] === "CONVERGED"
+          ) {
             return {
               tenantId: input.tenantId,
               agentExecutionId: input.agentExecutionId,
               converged: true,
               outcome: "CONVERGED" as const,
-              verifiedRevision: sub.syncedRevision || sub.providerReceipt,
+              verifiedRevision: sub.operationId,
               summary: `Verified convergence for ${input.mcpToolName}`,
               detailJson: sub.providerOutputJson,
               recoverableAlarmIds,

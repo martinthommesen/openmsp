@@ -74,13 +74,13 @@ func mapStoreErrorToConnect(err error) error {
 	switch {
 	case errors.Is(err, postgres.ErrVersionConflict):
 		return connect.NewError(connect.CodeAborted, err)
-	case errors.Is(err, postgres.ErrBindingExists), errors.Is(err, postgres.ErrIdempotencyConflict), errors.Is(err, blueprint.ErrRevisionConflict):
+	case errors.Is(err, execution.ErrOperationConflict), errors.Is(err, postgres.ErrBindingExists), errors.Is(err, postgres.ErrIdempotencyConflict), errors.Is(err, blueprint.ErrRevisionConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, postgres.ErrIdempotencyInFlight):
 		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, postgres.ErrInvalidLifecycleState):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
+	case errors.Is(err, execution.ErrStaleOperation), errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrPolicyReferencedByPages):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

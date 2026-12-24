@@ -2574,13 +2574,16 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 		req.Msg.ActionCapabilityToken,
 		tenantID,
 		req.Msg.AgentExecutionId,
-		"",
+		req.Msg.ConnectorBindingId,
 		req.Msg.McpToolName,
 		jcsSHA,
 		now,
 	)
 	if vErr != nil {
 		return nil, connect.NewError(connect.CodePermissionDenied, vErr)
+	}
+	if preClaims.ConnectorBindingID != "" && preClaims.ConnectorBindingID != req.Msg.ConnectorBindingId {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("capability requires its original connector binding"))
 	}
 	if preClaims.AgentExecutionID != "" && strings.TrimSpace(req.Msg.AgentExecutionId) == "" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("agent_execution_id is required when consuming an execution-bound capability token"))
@@ -2596,7 +2599,7 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 		if err != nil {
 			return nil, err
 		}
-		claims, err := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
+		claims, err := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, req.Msg.ConnectorBindingId, req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
 		if err != nil {
 			return nil, connect.NewError(connect.CodePermissionDenied, err)
 		}

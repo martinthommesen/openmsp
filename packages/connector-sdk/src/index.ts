@@ -457,6 +457,7 @@ export const makeRpcCapabilityVerifierLayer: Layer.Layer<
       verifyAndConsume: ({
         tenantId,
         agentExecutionId,
+        connectorBindingId,
         idempotencyKey,
         mcpToolName,
         mutationClass,
@@ -485,6 +486,7 @@ export const makeRpcCapabilityVerifierLayer: Layer.Layer<
                 {
                   tenantId,
                   agentExecutionId: agentExecutionId ?? "",
+                  connectorBindingId: connectorBindingId ?? "",
                   mcpToolName,
                   toolInputJson: canonicalInputJson,
                   actionCapabilityToken: rawTok,
