@@ -814,12 +814,24 @@ curl -fsS "http://127.0.0.1:${CP_PORT}/tmf-api/troubleTicket/v5/troubleTicket" \
   -H "Authorization: Bearer ${DEV_JWT}" | jq -e 'type == "array"' >/dev/null
 
 USAGE_HEADERS="$(mktemp)"
-USAGE_JSON="$(curl -fsS -D "${USAGE_HEADERS}" -X POST "http://127.0.0.1:${CP_PORT}/tmf-api/usageManagement/v5/usage" \
+issue_usage() {
+  curl -fsS -D "${USAGE_HEADERS}" -X POST "http://127.0.0.1:${CP_PORT}/tmf-api/usageManagement/v5/usage" \
+    -H "Authorization: Bearer ${DEV_JWT}" \
+    -H "Idempotency-Key: smoke-usage-december" \
+    -H "Content-Type: application/json" \
+    -d "{\"tenantId\":\"${FJORD_ID}\",\"billingPeriod\":\"2026-12\"}"
+}
+USAGE_JSON="$(issue_usage)"
+USAGE_ID="$(jq -er 'select(.["@type"] == "Usage" and .status == "rated") | .id' <<<"${USAGE_JSON}")"
+grep -qi "^X-OpenMSP-Transit-HMAC:" "${USAGE_HEADERS}"
+issue_usage | jq -e --arg id "${USAGE_ID}" '.id == $id' >/dev/null
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.CatalogService/VerifyUsageStatementSignature" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"billingPeriod\":\"2026-12\"}")"
-echo "${USAGE_JSON}" | jq -e '.["@type"] == "Usage" and .status == "rated"' >/dev/null
-grep -qi "^X-OpenMSP-Transit-HMAC:" "${USAGE_HEADERS}"
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"statementId\":\"${USAGE_ID}\"}" \
+  | jq -e --arg id "${USAGE_ID}" '.signatureValid and .jcsDigestValid and
+       .statement.id == $id and .computedJcsSha256 == .statement.jcsStatementSha256 and
+       .statement.statementSchema == "openmsp.tmf635.usage_statement.v2"' >/dev/null
 rm -f "${USAGE_HEADERS}"
 
 # Web SPA index + ADR 0009 Content-Security-Policy header
