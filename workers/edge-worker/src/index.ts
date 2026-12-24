@@ -893,6 +893,10 @@ const verifyEdgeRemediationConvergence = (params: {
       )
     }
 
+    const targetSidUri =
+      typeof inputObj["target_sid_uri"] === "string"
+        ? inputObj["target_sid_uri"]
+        : ""
     // 3. Kubernetes workload rollouts (`K22`): verify observedGeneration & replica readiness!
     if (
       params.toolName === "k8s.rolloutRestart" ||
@@ -914,10 +918,6 @@ const verifyEdgeRemediationConvergence = (params: {
         typeof submitObj["targetGeneration"] === "number"
           ? submitObj["targetGeneration"]
           : 1
-      const targetSidUri =
-        typeof inputObj["target_sid_uri"] === "string"
-          ? inputObj["target_sid_uri"]
-          : undefined
       const expectedReplicas =
         params.toolName === "k8s.scaleWorkload" &&
         typeof inputObj["target_replicas"] === "number"
@@ -934,7 +934,7 @@ const verifyEdgeRemediationConvergence = (params: {
             kind,
             name,
             targetGeneration,
-            ...(targetSidUri ? { targetSidUri } : {}),
+            targetSidUri,
             ...(inputEndpoint ? { endpointUrl: inputEndpoint } : {}),
             requirePositiveReplicas,
             ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
@@ -994,6 +994,7 @@ const verifyEdgeRemediationConvergence = (params: {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const ver = yield* Effect.scoped(
           verifyControllerPodReplacementReady(params.toolCtx, {
+            targetSidUri,
             namespace,
             deletedPodName,
             ...(deletedPodUid ? { deletedPodUid } : {}),
@@ -1337,7 +1338,11 @@ export const executePolledEdgeTask = (
         connectorBindingId: task.connectorBindingId,
         executionPlane: "EDGE_MTLS",
         secretRefUri: task.secretRefUri,
-        ...(task.configuredEndpointUrl && task.configuredEndpointUrl.trim() !== ""
+        ...(task.kubernetesScope
+          ? { kubernetesScope: task.kubernetesScope }
+          : {}),
+        ...(task.configuredEndpointUrl &&
+        task.configuredEndpointUrl.trim() !== ""
           ? { configuredEndpointUrl: task.configuredEndpointUrl.trim() }
           : {}),
         ...(taskAuthMode ? { authMode: taskAuthMode } : {}),

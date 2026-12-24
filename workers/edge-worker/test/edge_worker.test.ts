@@ -1279,6 +1279,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         mcpToolName: k8sRolloutRestartTool.name,
         secretRefUri: "edge-secret://vpc",
         configuredEndpointUrl: baseUrl,
+        kubernetesScope: { clusterName: "prod", namespaces: ["payments"] },
         toolInputJson: JSON.stringify(k8sInput),
       } as EdgeTaskEnvelope
 
@@ -1332,6 +1333,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
             mcpToolName: k8sDeletePodTool.name,
             secretRefUri: "edge-secret://vpc",
             configuredEndpointUrl: baseUrl,
+            kubernetesScope: { clusterName: "prod", namespaces: ["payments"] },
             toolInputJson: JSON.stringify(healthyPodInput),
           } as EdgeTaskEnvelope,
           allowLoopbackForLocalTest: true,
@@ -1364,6 +1366,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
             mcpToolName: k8sDeletePodTool.name,
             secretRefUri: "edge-secret://vpc",
             configuredEndpointUrl: baseUrl,
+            kubernetesScope: { clusterName: "prod", namespaces: ["payments"] },
             toolInputJson: JSON.stringify(badPodInput),
           } as EdgeTaskEnvelope,
           allowLoopbackForLocalTest: true,

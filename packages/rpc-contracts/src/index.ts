@@ -29,6 +29,7 @@ export * from "./gen/openmsp/v1/catalog_pb.js"
 export * from "./gen/openmsp/v1/intelligence_pb.js"
 export * from "./gen/openmsp/v1/sync_pb.js"
 export * from "./gen/openmsp/v1/edge_and_hub_pb.js"
+export * from "./kubernetes.js"
 export * from "./ids.js"
 
 export class RpcCallError extends Data.TaggedError("RpcCallError")<{

@@ -10,7 +10,18 @@ import {
   newUuidV7,
   OpenMspRpc,
 } from "@openmsp/rpc-contracts"
-import { Clock, Context, Data, Effect, Layer, Redacted, Schema, Scope } from "effect"
+import {
+  Clock,
+  Context,
+  Data,
+  Effect,
+  Layer,
+  Redacted,
+  Schema,
+  Scope,
+} from "effect"
+
+import { scopedKubernetesTarget, type BoundCluster } from "./sid.js"
 
 export type ExecutionPlane = "CONTROL_PLANE" | "EDGE_MTLS"
 export type ConnectorCategory = "observability" | "gitops" | "cloud" | "identity"
@@ -1299,6 +1310,7 @@ export const resolvePinnedConnectorEndpointUrl = (
 // =============================================================================
 
 export interface ToolExecutionContext {
+  readonly kubernetesScope?: BoundCluster
   readonly tenantId: string
   readonly agentExecutionId?: string
   readonly connectorBindingId: string
@@ -1431,6 +1443,27 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
           toolName: tool.name,
           message:
             "MCP tool failed preflight: must resolve >= 1 canonical target SID URI (sid:<layer>:<id>)",
+          retryable: false,
+        }),
+      )
+    }
+
+    if (
+      tool.name.startsWith("k8s.") &&
+      !targets.every((uri) =>
+        scopedKubernetesTarget(
+          ctx.kubernetesScope,
+          uri,
+          (decoded as { namespace?: unknown }).namespace,
+        ),
+      )
+    ) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName: tool.name,
+          message:
+            "target_sid_uri does not match the binding's Kubernetes cluster and namespace",
           retryable: false,
         }),
       )

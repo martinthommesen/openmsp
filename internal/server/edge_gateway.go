@@ -204,6 +204,10 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 		return "", fmt.Errorf("connector binding edge_zone %q does not match requested edge_zone %q", cb.EdgeZone, edgeZone)
 	}
 
+	cloned := proto.Clone(env).(*v1.EdgeTaskEnvelope)
+	if err := bindEdgeTask(cloned, cb); err != nil {
+		return "", err
+	}
 	now := time.Now().UTC()
 	mutClass := ClassifyRegisteredMCPTool(env.McpToolName)
 	if mutClass != "read_only" {
@@ -223,12 +227,6 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 	if err != nil {
 		return "", err
 	}
-	cfgEndpoint, cfgAuthMode := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
-	cloned := proto.Clone(env).(*v1.EdgeTaskEnvelope)
-	cloned.ConnectorBindingId = cb.Id
-	cloned.SecretRefUri = cb.SecretRefUri
-	cloned.ConfiguredEndpointUrl = cfgEndpoint
-	cloned.AuthMode = cfgAuthMode
 	cloned.AeadSealedTaskToken = sealed
 	if cloned.ExpireExecutionAt == nil {
 		cloned.ExpireExecutionAt = timestamppb.New(now.Add(DefaultEdgeTaskMaxTTL))

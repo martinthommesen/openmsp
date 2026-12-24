@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from "node:fs"
 import type { MessageInitShape } from "@bufbuild/protobuf"
 import {
   AssertionKind,
+  kubernetesName as K8S_NAME_PATTERN,
+  kubernetesNamespace as K8S_NAMESPACE_PATTERN,
   FreshnessPolicy,
   type GraphAssertionInputSchema,
   SidEntityLayer,
@@ -26,14 +28,13 @@ import {
 
 import {
   kubernetesResourceSid,
-  parseKubernetesTarget,
+  scopedKubernetesTarget,
+  type BoundCluster,
   sanitizeCollisionSafeSidSegment as sanitizeSidSegment,
   workloadKinds,
   type WorkloadKind,
 } from "./sid.js"
 
-const K8S_NAME_PATTERN = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/
-const K8S_NAMESPACE_PATTERN = /^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/
 const RESOURCE_VERSION_PATTERN = /^[0-9A-Za-z._:-]{1,64}$/
 
 const DEFAULT_SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -729,6 +730,7 @@ const workloadPlural = (
 }
 
 const verifyWorkloadSidBinding = (params: {
+  readonly scope: BoundCluster | undefined
   readonly connectorId: string
   readonly toolName: string
   readonly targetSidUri: string
@@ -737,7 +739,11 @@ const verifyWorkloadSidBinding = (params: {
   readonly name: string
 }): Effect.Effect<void, ConnectorToolError> =>
   Effect.suspend(() => {
-    const target = parseKubernetesTarget(params.targetSidUri)
+    const target = scopedKubernetesTarget(
+      params.scope,
+      params.targetSidUri,
+      params.namespace,
+    )
     const expected = kubernetesResourceSid(
       target?.cluster ?? "",
       params.namespace,
@@ -758,6 +764,7 @@ const verifyWorkloadSidBinding = (params: {
   })
 
 const verifyPodSidBinding = (params: {
+  readonly scope: BoundCluster | undefined
   readonly connectorId: string
   readonly toolName: string
   readonly targetSidUri: string
@@ -768,8 +775,12 @@ const verifyPodSidBinding = (params: {
   ConnectorToolError
 > =>
   Effect.suspend(() => {
-    const target = parseKubernetesTarget(params.targetSidUri)
-    if (target && target.namespace === params.namespace) {
+    const target = scopedKubernetesTarget(
+      params.scope,
+      params.targetSidUri,
+      params.namespace,
+    )
+    if (target) {
       if (target.prefix !== "pod") {
         return Effect.succeed({
           workloadPrefix: target.prefix,
@@ -1062,6 +1073,7 @@ export const k8sDescribeWorkloadTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       yield* verifyWorkloadSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.describeWorkload",
         targetSidUri: input.target_sid_uri,
@@ -1142,6 +1154,7 @@ export const k8sGetPodLogsTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       yield* verifyPodSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.getPodLogs",
         targetSidUri: input.target_sid_uri,
@@ -1348,7 +1361,7 @@ export const verifyKubernetesWorkloadReady = (
     readonly kind: WorkloadKind
     readonly name: string
     readonly targetGeneration: number
-    readonly targetSidUri?: string
+    readonly targetSidUri: string
     readonly endpointUrl?: string
     readonly requirePositiveReplicas?: boolean
     readonly expectedReplicas?: number
@@ -1359,16 +1372,15 @@ export const verifyKubernetesWorkloadReady = (
   SecretVault | Scope.Scope
 > =>
   Effect.gen(function* () {
-    if (input.targetSidUri) {
-      yield* verifyWorkloadSidBinding({
-        connectorId: ctx.connectorBindingId,
-        toolName: "k8s.verifyWorkloadReady",
-        targetSidUri: input.targetSidUri,
-        namespace: input.namespace,
-        kind: input.kind,
-        name: input.name,
-      })
-    }
+    yield* verifyWorkloadSidBinding({
+      scope: ctx.kubernetesScope,
+      connectorId: ctx.connectorBindingId,
+      toolName: "k8s.verifyWorkloadReady",
+      targetSidUri: input.targetSidUri,
+      namespace: input.namespace,
+      kind: input.kind,
+      name: input.name,
+    })
     const access = yield* resolveKubernetesClusterAccess(ctx, {
       toolName: "k8s.verifyWorkloadReady",
       explicitEndpointUrl: input.endpointUrl,
@@ -1559,6 +1571,7 @@ export const verifyControllerPodReplacementReady = (
   ctx: ToolExecutionContext,
   input: {
     readonly namespace: string
+    readonly targetSidUri: string
     readonly deletedPodName: string
     readonly deletedPodUid?: string
     readonly controllerOwnerKind: "ReplicaSet" | "StatefulSet" | "DaemonSet"
@@ -1571,6 +1584,14 @@ export const verifyControllerPodReplacementReady = (
   SecretVault | Scope.Scope
 > =>
   Effect.gen(function* () {
+    yield* verifyPodSidBinding({
+      scope: ctx.kubernetesScope,
+      connectorId: ctx.connectorBindingId,
+      toolName: "k8s.verifyControllerPodReplacementReady",
+      targetSidUri: input.targetSidUri,
+      namespace: input.namespace,
+      podName: input.deletedPodName,
+    })
     const access = yield* resolveKubernetesClusterAccess(ctx, {
       toolName: "k8s.verifyControllerPodReplacementReady",
       explicitEndpointUrl: input.endpointUrl,
@@ -1702,6 +1723,7 @@ export const k8sDeletePodTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       const sidBinding = yield* verifyPodSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.deletePod",
         targetSidUri: input.target_sid_uri,
@@ -1850,6 +1872,7 @@ export const k8sRolloutRestartTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       yield* verifyWorkloadSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.rolloutRestart",
         targetSidUri: input.target_sid_uri,
@@ -1943,6 +1966,7 @@ export const k8sRolloutUndoTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       yield* verifyWorkloadSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.rolloutUndo",
         targetSidUri: input.target_sid_uri,
@@ -2131,6 +2155,7 @@ export const k8sScaleWorkloadTool = defineMcpTool({
   execute: (ctx, input) =>
     Effect.gen(function* () {
       yield* verifyWorkloadSidBinding({
+        scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.scaleWorkload",
         targetSidUri: input.target_sid_uri,

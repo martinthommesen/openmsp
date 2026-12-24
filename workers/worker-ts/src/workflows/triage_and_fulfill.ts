@@ -42,11 +42,12 @@ import {
   prometheusQueryRangeTool,
 } from "../connectors/observability.js"
 import {
+  bindingKubernetesContext,
   extractAuthModeFromBindingConfig,
   extractEndpointFromBindingConfig,
   isKubernetesConnectorEnabledFromEnv,
   resolveRemediationConnectorBinding,
-} from "../temporal/activities.js"
+} from "../temporal/bindings.js"
 
 const DEFAULT_DAY1_MCP_TOOLS: ReadonlyMap<
   string,
@@ -719,6 +720,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
               )
 
           const toolCtx = {
+            ...bindingKubernetesContext(binding),
             tenantId,
             agentExecutionId: execId,
             connectorBindingId: effectiveBindingId,
@@ -842,6 +844,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
           ) {
             const ver = yield* Effect.scoped(
               verifyKubernetesWorkloadReady(toolCtx, {
+                targetSidUri: expectedResourceUri,
                 namespace: String(
                   outputObj["namespace"] ?? enrichedToolInput["namespace"] ?? "",
                 ),
@@ -879,6 +882,7 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
           } else if (resolvedTool.name === "k8s.deletePod") {
             const ver = yield* Effect.scoped(
               verifyControllerPodReplacementReady(toolCtx, {
+                targetSidUri: expectedResourceUri,
                 namespace: String(
                   outputObj["namespace"] ?? enrichedToolInput["namespace"] ?? "",
                 ),

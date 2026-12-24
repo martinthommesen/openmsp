@@ -482,6 +482,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
     )
 
     const baseCtx = {
+      kubernetesScope: { clusterName: "fjord-prod", namespaces: ["payments"] },
       tenantId: DEMO_IDS.tenantFjordBank,
       connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
       executionPlane: "CONTROL_PLANE" as const,
@@ -820,6 +821,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
     )
     const baseCtx = {
+      kubernetesScope: { clusterName: "fjord-prod", namespaces: ["payments"] },
       tenantId: DEMO_IDS.tenantFjordBank,
       connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
       executionPlane: "CONTROL_PLANE" as const,
@@ -1193,6 +1195,10 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             tenantId: DEMO_IDS.tenantFjordBank,
             agentExecutionId: DEMO_IDS.agentExec701,
             connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            kubernetesScope: {
+              clusterName: longClusterA,
+              namespaces: ["payments"],
+            },
             executionPlane: "CONTROL_PLANE",
             secretRefUri: secretUri,
             configuredEndpointUrl: mockApi.baseUrl,
@@ -1356,6 +1362,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
     )
     const baseCtx = {
+      kubernetesScope: { clusterName: "prod", namespaces: ["payments"] },
       tenantId: DEMO_IDS.tenantFjordBank,
       agentExecutionId: DEMO_IDS.agentExec701,
       connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
@@ -1417,6 +1424,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             kind: "Deployment",
             name: "checkout-api",
             targetGeneration: restartOut.targetGeneration,
+            targetSidUri: restartInput.target_sid_uri,
           }),
         ).pipe(Effect.provide(testLayer)),
       )
@@ -1439,6 +1447,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             kind: "Deployment",
             name: "checkout-api",
             targetGeneration: restartOut.targetGeneration,
+            targetSidUri: restartInput.target_sid_uri,
           }),
         ).pipe(Effect.provide(testLayer)),
       )
@@ -1512,6 +1521,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       const repProg = await Effect.runPromise(
         Effect.scoped(
           verifyControllerPodReplacementReady(baseCtx, {
+            targetSidUri: restartInput.target_sid_uri,
             namespace: "payments",
             deletedPodName: crashDelOut.deletedPodName,
             ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),
@@ -1540,6 +1550,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       const repReady = await Effect.runPromise(
         Effect.scoped(
           verifyControllerPodReplacementReady(baseCtx, {
+            targetSidUri: restartInput.target_sid_uri,
             namespace: "payments",
             deletedPodName: crashDelOut.deletedPodName,
             ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),

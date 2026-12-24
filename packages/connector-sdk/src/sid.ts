@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto"
+import {
+  kubernetesName,
+  kubernetesNamespace,
+  type KubernetesScope,
+} from "@openmsp/rpc-contracts"
 
 // Keep short SID-safe names readable. Longer or normalized names also carry
 // a digest of the original name to distinguish shared prefixes.
@@ -67,4 +72,26 @@ export function parseKubernetesTarget(
     kind === "pod" ? kind : Object.values(prefixes).find((x) => x === kind)
   if (!cluster || !namespace || !prefix || !name) return
   return { cluster, namespace, prefix, name }
+}
+
+export type BoundCluster = Pick<KubernetesScope, "clusterName" | "namespaces">
+
+export function scopedKubernetesTarget(
+  scope: BoundCluster | undefined,
+  targetUri: string,
+  namespace: unknown,
+): KubernetesTarget | undefined {
+  const target = parseKubernetesTarget(targetUri)
+  if (
+    !scope ||
+    !target ||
+    !kubernetesName.test(scope.clusterName) ||
+    target.cluster !== sanitizeCollisionSafeSidSegment(scope.clusterName) ||
+    !kubernetesNamespace.test(target.namespace) ||
+    target.namespace !== namespace ||
+    (scope.namespaces.length > 0 &&
+      !scope.namespaces.includes(target.namespace))
+  )
+    return
+  return target
 }

@@ -1,3 +1,4 @@
+import { parsePropertiesRecord } from "./properties.js"
 import {
   ConnectorToolError,
   ConnectorUnconfiguredError,
@@ -142,20 +143,6 @@ export interface ServiceOrderProvisioner {
     | SsrfBlockedUrlError,
     OpenMspRpc | SecretVault
   >
-}
-
-export const parsePropertiesRecord = (
-  rawJson: string | undefined,
-): Record<string, unknown> => {
-  if (!rawJson || !rawJson.trim()) {
-    return {}
-  }
-  try {
-    const parsed = JSON.parse(rawJson) as unknown
-    return isRecord(parsed) ? { ...parsed } : {}
-  } catch {
-    return {}
-  }
 }
 
 const buildMergedAttributes = (

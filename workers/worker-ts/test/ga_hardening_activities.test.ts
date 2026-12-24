@@ -655,6 +655,8 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
   })
 
   it("K22 & K23: verifies Kubernetes rollout readiness (rejecting 0/2 ready) and fails closed on healthy pod deletion", async () => {
+    let clusterName = "other"
+    let requests = 0
     let deployReadyReplicas = 0
     let deployObservedGen = 3
     let podDeleteCalls = 0
@@ -662,6 +664,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     let replacementReady = false
 
     const mockK8s = await startLoopbackServer((req, res) => {
+      requests++
       if (
         req.method === "GET" &&
         req.url === "/apis/apps/v1/namespaces/payments/deployments/api"
@@ -792,6 +795,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
             executionPlane: "CONTROL_PLANE",
             secretRefUri: `openbao://tenants/${req.tenantId}/k8s`,
             configPayloadJson: JSON.stringify({
+              cluster_name: clusterName,
               api_server_url: mockK8s.url,
               auth_mode: "kubeconfig_bearer_secret",
             }),
@@ -831,7 +835,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         expected_resource_version: "42",
         target_sid_uri: "sid:resource:k8s:prod:payments/deploy/api",
       })
-      const subRestart = await acts.submitProviderRemediationActivity({
+      const attempt = {
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k22",
@@ -841,7 +845,16 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         toolInputJson: restartInputJson,
         actionCapabilityToken: "cap-k22",
         capabilityTokenJti: "jti-k8s",
-      })
+      }
+      await expect(
+        acts.submitProviderRemediationActivity({
+          ...attempt,
+          agentExecutionId: "changed-binding",
+        }),
+      ).rejects.toThrow(/cluster/)
+      expect(requests).toBe(0)
+      clusterName = "prod"
+      const subRestart = await acts.submitProviderRemediationActivity(attempt)
       expect(subRestart.outcome).toBe("SUBMITTED")
       expect(subRestart.targetGeneration).toBe(4)
 

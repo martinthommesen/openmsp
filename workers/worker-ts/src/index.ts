@@ -44,10 +44,8 @@ import {
   makePolicyEnforcingDevReasoningLayer,
   makeUnconfiguredObserveOnlyReasoningLayer,
 } from "./ai/reasoning.js"
-import {
-  createOpenMspTemporalActivities,
-  isKubernetesConnectorEnabledFromEnv,
-} from "./temporal/activities.js"
+import { createOpenMspTemporalActivities } from "./temporal/activities.js"
+import { isKubernetesConnectorEnabledFromEnv } from "./temporal/bindings.js"
 import { workerTaskQueues } from "./temporal/queues.js"
 import {
   createHttpTemporalDekKmsClient,

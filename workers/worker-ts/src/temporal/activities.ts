@@ -39,6 +39,15 @@ import {
 import { ApplicationFailure } from "@temporalio/common"
 import { Cause, Effect, Exit, Layer, Option, Redacted, Schema } from "effect"
 
+import { parsePropertiesRecord } from "./properties.js"
+import {
+  extractEndpointFromBindingConfig,
+  extractAuthModeFromBindingConfig,
+  bindingKubernetesContext,
+  isKubernetesConnectorEnabledFromEnv,
+  resolveRemediationConnectorBinding,
+  loadControlPlaneBinding,
+} from "./bindings.js"
 import { UNCONFIGURED_REASONING_MODEL_ID } from "../ai/reasoning.js"
 import { TriageReasoningModel } from "../workflows/triage_and_fulfill.js"
 import type {
@@ -51,7 +60,6 @@ import type {
 import {
   createDefaultServiceOrderProvisioners,
   normalizeOrderItemAction,
-  parsePropertiesRecord,
   resolveProvisionerKind,
   type ServiceOrderProvisioner,
 } from "./provisioners.js"
@@ -94,59 +102,6 @@ const NON_RETRYABLE_RPC_CODES = new Set<number>([
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v)
-
-export const isKubernetesConnectorEnabledFromEnv = (
-  override?: boolean,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean => {
-  if (override !== undefined) {
-    return override
-  }
-  const raw = (env["OPENMSP_K8S_CONNECTOR_ENABLED"] ?? "").trim().toLowerCase()
-  if (raw === "false" || raw === "0" || raw === "no") {
-    return false
-  }
-  return true
-}
-
-export const extractEndpointFromBindingConfig = (
-  rawJson: string | undefined,
-): string | undefined => {
-  if (!rawJson || !rawJson.trim()) {
-    return undefined
-  }
-  try {
-    const parsed = JSON.parse(rawJson) as Record<string, unknown>
-    const candidate =
-      parsed["api_server_url"] ??
-      parsed["server"] ??
-      parsed["endpoint_url"] ??
-      parsed["url"] ??
-      parsed["otlp_endpoint"]
-    return typeof candidate === "string" && candidate.trim() !== ""
-      ? candidate.trim()
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
-export const extractAuthModeFromBindingConfig = (
-  rawJson: string | undefined,
-): "in_cluster_service_account" | "kubeconfig_bearer_secret" | undefined => {
-  if (!rawJson || !rawJson.trim()) {
-    return undefined
-  }
-  try {
-    const parsed = JSON.parse(rawJson) as Record<string, unknown>
-    const mode = parsed["auth_mode"]
-    return mode === "in_cluster_service_account" || mode === "kubeconfig_bearer_secret"
-      ? mode
-      : undefined
-  } catch {
-    return undefined
-  }
-}
 
 const mapActivityErrorToTemporal = (err: unknown): Error => {
   if (err instanceof ApplicationFailure) {
@@ -227,325 +182,6 @@ export const runEffectActivity = async <A, E, R>(
   }
   throw new Error(String(squashed))
 }
-
-const extractSidTargetHints = (
-  targetResourceUri: string,
-  toolInput: Readonly<Record<string, unknown>>,
-): {
-  readonly cluster?: string
-  readonly namespace?: string
-  readonly application?: string
-  readonly repo?: string
-  readonly projectPath?: string
-} => {
-  const uri = targetResourceUri.trim()
-  let cluster: string | undefined
-  let namespace: string | undefined
-  let application: string | undefined
-
-  // `sid:resource:k8s:<cluster>:<namespace>/<kind>/<name>` or `sid:rfs:argocd:<cluster>:<namespace>/<app>`
-  const k8sOrArgo = /^sid:(?:resource|rfs):(?:k8s|argocd):([^:/]+):([^/]+)\/(.+)$/.exec(
-    uri,
-  )
-  if (k8sOrArgo) {
-    cluster = k8sOrArgo[1]?.trim()
-    namespace = k8sOrArgo[2]?.trim()
-    if (uri.startsWith("sid:rfs:argocd:")) {
-      application = k8sOrArgo[3]?.trim()
-    }
-  } else {
-    // Legacy `sid:resource:k8s:<cluster>:deploy/<name>`
-    const legacyCluster = /^sid:resource:k8s:([^:/]+):(?:deploy|sts|ds|pod)\//.exec(uri)
-    if (legacyCluster) {
-      cluster = legacyCluster[1]?.trim()
-    }
-  }
-
-  if (typeof toolInput["namespace"] === "string" && toolInput["namespace"].trim()) {
-    namespace = toolInput["namespace"].trim()
-  }
-  if (typeof toolInput["application"] === "string" && toolInput["application"].trim()) {
-    application = toolInput["application"].trim()
-  }
-  const repo =
-    typeof toolInput["repo"] === "string" && toolInput["repo"].trim()
-      ? toolInput["repo"].trim()
-      : undefined
-  const projectPath =
-    typeof toolInput["project_path"] === "string" && toolInput["project_path"].trim()
-      ? toolInput["project_path"].trim()
-      : undefined
-
-  return {
-    ...(cluster ? { cluster } : {}),
-    ...(namespace ? { namespace } : {}),
-    ...(application ? { application } : {}),
-    ...(repo ? { repo } : {}),
-    ...(projectPath ? { projectPath } : {}),
-  }
-}
-
-const scoreRemediationBindingCandidate = (
-  binding: ConnectorBinding,
-  targetResourceUri: string,
-  toolInput: Readonly<Record<string, unknown>>,
-): number => {
-  const cfg = parsePropertiesRecord(binding.configPayloadJson)
-  const hints = extractSidTargetHints(targetResourceUri, toolInput)
-  let score = 0
-
-  const sidPrefixes = cfg["target_sid_prefixes"] ?? cfg["sid_prefixes"]
-  if (Array.isArray(sidPrefixes)) {
-    for (const p of sidPrefixes) {
-      if (
-        typeof p === "string" &&
-        p.trim() !== "" &&
-        targetResourceUri.startsWith(p.trim())
-      ) {
-        score += 100
-      }
-    }
-  }
-  if (
-    typeof cfg["target_sid_uri"] === "string" &&
-    cfg["target_sid_uri"].trim() === targetResourceUri.trim()
-  ) {
-    score += 150
-  }
-
-  const cfgCluster =
-    typeof cfg["cluster_name"] === "string" ? cfg["cluster_name"].trim() : ""
-  if (cfgCluster && hints.cluster) {
-    if (cfgCluster.toLowerCase() === hints.cluster.toLowerCase()) {
-      score += 50
-    } else {
-      score -= 10
-    }
-  }
-
-  const cfgNamespaces = cfg["namespaces"] ?? cfg["allowed_namespaces"]
-  if (Array.isArray(cfgNamespaces) && hints.namespace) {
-    const lowerNs = hints.namespace.toLowerCase()
-    const matchesNs = cfgNamespaces.some(
-      (n) => typeof n === "string" && n.trim().toLowerCase() === lowerNs,
-    )
-    score += matchesNs ? 40 : -10
-  }
-
-  const cfgApps = cfg["applications"] ?? (cfg["application"] ? [cfg["application"]] : undefined)
-  if (Array.isArray(cfgApps) && hints.application) {
-    const lowerApp = hints.application.toLowerCase()
-    const matchesApp = cfgApps.some(
-      (a) => typeof a === "string" && a.trim().toLowerCase() === lowerApp,
-    )
-    score += matchesApp ? 60 : -10
-  }
-
-  if (hints.repo) {
-    const cfgOrg = typeof cfg["org"] === "string" ? cfg["org"].trim() : ""
-    const cfgRepo = typeof cfg["repo"] === "string" ? cfg["repo"].trim() : ""
-    if (
-      cfgOrg &&
-      cfgRepo &&
-      `${cfgOrg}/${cfgRepo}`.toLowerCase() === hints.repo.toLowerCase()
-    ) {
-      score += 80
-    }
-  }
-
-  if (
-    hints.projectPath &&
-    typeof cfg["project_path"] === "string" &&
-    cfg["project_path"].trim().toLowerCase() === hints.projectPath.toLowerCase()
-  ) {
-    score += 80
-  }
-
-  return score
-}
-
-export type RemediationBindingResolutionResult =
-  | {
-      readonly ok: true
-      readonly binding?: ConnectorBinding
-      readonly sourceConnectorBindingId: string
-    }
-  | {
-      readonly ok: false
-      readonly reason: string
-      readonly sourceConnectorBindingId: string
-    }
-
-/**
- * Dynamically resolves the authoritative remediation `ConnectorBinding` for
- * `(tenantId, targetResourceUri, proposedToolName)` while preserving observability alert-source
- * bindings strictly for provenance (`K05`). Never relies on alphabetical `binding.name` ordering!
- */
-export const resolveRemediationConnectorBinding = (params: {
-  readonly tenantId: string
-  readonly initialConnectorBindingId: string
-  readonly initialSourceConnectorBindingId?: string
-  readonly initialBinding?: ConnectorBinding
-  readonly targetResourceUri: string
-  readonly proposedToolName: string
-  readonly toolInput: Readonly<Record<string, unknown>>
-  readonly connectorRegistry: ReadonlyArray<ConnectorDefinition<any, any>>
-  readonly k8sConnectorEnabled: boolean
-}): Effect.Effect<RemediationBindingResolutionResult, never, OpenMspRpc> =>
-  Effect.gen(function* () {
-    const rpc = yield* OpenMspRpc
-    const initialId = params.initialConnectorBindingId.trim()
-    let sourceBindingId = (params.initialSourceConnectorBindingId ?? "").trim()
-
-    const compatibleConnectors = params.connectorRegistry.filter(
-      (c) =>
-        c.category !== "observability" &&
-        (params.k8sConnectorEnabled || c.id !== "cloud.kubernetes") &&
-        c.mcpTools.some((t) => t.name === params.proposedToolName),
-    )
-    const compatibleTypes = new Set(compatibleConnectors.map((c) => c.id))
-
-    const initialConnectorDef = params.initialBinding?.connectorType
-      ? params.connectorRegistry.find(
-          (c) => c.id === params.initialBinding!.connectorType,
-        )
-      : undefined
-
-    const initialIsObservability =
-      initialConnectorDef?.category === "observability" ||
-      (params.initialBinding?.connectorType ?? "").startsWith("observability.")
-
-    if (initialIsObservability && initialId && !sourceBindingId) {
-      sourceBindingId = initialId
-    }
-
-    // 1. If caller explicitly pinned a compatible non-observability binding, honour it strictly!
-    if (params.initialBinding && !initialIsObservability) {
-      if (!params.initialBinding.enabled) {
-        return {
-          ok: false as const,
-          reason: "connector_binding_disabled",
-          sourceConnectorBindingId: sourceBindingId,
-        }
-      }
-      if (
-        params.initialBinding.connectorType === "cloud.kubernetes" &&
-        !params.k8sConnectorEnabled
-      ) {
-        return {
-          ok: false as const,
-          reason: "connector_disabled:cloud.kubernetes",
-          sourceConnectorBindingId: sourceBindingId,
-        }
-      }
-      if (
-        params.initialBinding.connectorType &&
-        compatibleTypes.size > 0 &&
-        !compatibleTypes.has(params.initialBinding.connectorType)
-      ) {
-        return {
-          ok: false as const,
-          reason: `tool_connector_type_mismatch:${params.proposedToolName}!=${params.initialBinding.connectorType}`,
-          sourceConnectorBindingId: sourceBindingId,
-        }
-      }
-      return {
-        ok: true as const,
-        binding: params.initialBinding,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    // 2. Otherwise (empty binding from NormalizedInboundAlarm OR observability alert-source binding),
-    //    discover eligible enabled remediation bindings for this tenant via ConnectorService.ListConnectorBindings!
-    if (compatibleTypes.size === 0) {
-      return {
-        ok: false as const,
-        reason: `no_compatible_remediation_connector_for_tool:${params.proposedToolName}`,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    const listOpt =
-      rpc.connector && typeof rpc.connector.listConnectorBindings === "function"
-        ? yield* callRpc("ConnectorService.ListConnectorBindings", (signal) =>
-            rpc.connector.listConnectorBindings(
-              { tenantId: params.tenantId },
-              { signal },
-            ),
-          ).pipe(Effect.option)
-        : Option.none()
-
-    if (Option.isNone(listOpt)) {
-      if (initialIsObservability) {
-        return {
-          ok: false as const,
-          reason: `no_remediation_connector_binding_for_tool:${params.proposedToolName}`,
-          sourceConnectorBindingId: sourceBindingId,
-        }
-      }
-      return {
-        ok: true as const,
-        ...(params.initialBinding ? { binding: params.initialBinding } : {}),
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    const candidates = listOpt.value.bindings.filter(
-      (b) =>
-        b.enabled &&
-        !b.connectorType.startsWith("observability.") &&
-        compatibleTypes.has(b.connectorType),
-    )
-
-    if (candidates.length === 0) {
-      return {
-        ok: false as const,
-        reason: `no_remediation_connector_binding_for_tool:${params.proposedToolName}`,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    if (candidates.length === 1) {
-      return {
-        ok: true as const,
-        binding: candidates[0]!,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    const scored = candidates
-      .map((binding) => ({
-        binding,
-        score: scoreRemediationBindingCandidate(
-          binding,
-          params.targetResourceUri,
-          params.toolInput,
-        ),
-      }))
-      .sort((a, b) => b.score - a.score)
-
-    const best = scored[0]!
-    const runnerUp = scored[1]!
-    if (best.score > runnerUp.score) {
-      return {
-        ok: true as const,
-        binding: best.binding,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    // Multiple bindings qualify with equal specificity (never pick arbitrarily by binding.name!)
-    const tiedIds = scored
-      .filter((s) => s.score === best.score)
-      .map((s) => s.binding.id)
-      .sort()
-    return {
-      ok: false as const,
-      reason: `ambiguous_remediation_connector_bindings:${tiedIds.join(",")}`,
-      sourceConnectorBindingId: sourceBindingId,
-    }
-  })
 
 const parseEdgeOutputMeta = (
   outputSummary: string | undefined,
@@ -1164,58 +800,17 @@ export const createOpenMspTemporalActivities = (
             )
           }
 
-          // Load authoritative ConnectorBinding to pin outbound origin (`C-02`) and verify `CONTROL_PLANE`!
-          const bindingOpt =
-            input.connectorBindingId &&
-            rpc.connector &&
-            typeof rpc.connector.getConnectorBinding === "function"
-              ? yield* callRpc("ConnectorService.GetConnectorBinding", (signal) =>
-                  rpc.connector.getConnectorBinding(
-                    {
-                      tenantId: input.tenantId,
-                      connectorBindingId: input.connectorBindingId,
-                    },
-                    { signal },
-                  ),
-                ).pipe(Effect.option)
-              : Option.none()
-          const binding = Option.isSome(bindingOpt) ? bindingOpt.value.binding : undefined
-          if (binding && (!binding.enabled || binding.executionPlane === "EDGE_MTLS")) {
-            return yield* Effect.fail(
-              new ConnectorToolError({
-                connectorId: input.connectorBindingId,
-                toolName: input.mcpToolName,
-                message: `ConnectorBinding "${input.connectorBindingId}" is disabled or bound to EDGE_MTLS and cannot run on CONTROL_PLANE`,
-                retryable: false,
-              }),
-            )
-          }
-          if (binding?.connectorType) {
-            const ownerConnector = connectorRegistry.find(
-              (c) => c.id === binding.connectorType,
-            )
-            if (
-              ownerConnector &&
-              !ownerConnector.mcpTools.some((t) => t.name === input.mcpToolName)
-            ) {
-              return yield* Effect.fail(
-                new ConnectorToolError({
-                  connectorId: input.connectorBindingId,
-                  toolName: input.mcpToolName,
-                  message: `Tool "${input.mcpToolName}" is incompatible with ConnectorBinding type "${binding.connectorType}"`,
-                  retryable: false,
-                }),
-              )
-            }
-          }
-
+          const binding = yield* loadControlPlaneBinding(
+            input,
+            connectorRegistry,
+          )
           const configuredEndpoint = extractEndpointFromBindingConfig(
             binding?.configPayloadJson,
           )
           const configuredAuthMode = extractAuthModeFromBindingConfig(
             binding?.configPayloadJson,
           )
-          const effectiveSecretRefUri = binding?.secretRefUri || input.secretRefUri
+          const effectiveSecretRefUri = binding.secretRefUri
 
           let parsedInput: Record<string, unknown>
           try {
@@ -1245,7 +840,10 @@ export const createOpenMspTemporalActivities = (
               connectorBindingId: input.connectorBindingId,
               executionPlane: "CONTROL_PLANE" as const,
               secretRefUri: effectiveSecretRefUri,
-              ...(configuredEndpoint ? { configuredEndpointUrl: configuredEndpoint } : {}),
+              ...bindingKubernetesContext(binding),
+              ...(configuredEndpoint
+                ? { configuredEndpointUrl: configuredEndpoint }
+                : {}),
               ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
             }
 
@@ -1380,6 +978,7 @@ export const createOpenMspTemporalActivities = (
               connectorBindingId: input.connectorBindingId,
               executionPlane: "CONTROL_PLANE",
               secretRefUri: effectiveSecretRefUri,
+              ...bindingKubernetesContext(binding),
               ...(configuredEndpoint
                 ? { configuredEndpointUrl: configuredEndpoint }
                 : {}),
@@ -1635,28 +1234,17 @@ export const createOpenMspTemporalActivities = (
             )
           }
 
-          const bindingOpt =
-            input.connectorBindingId &&
-            rpc.connector &&
-            typeof rpc.connector.getConnectorBinding === "function"
-              ? yield* callRpc("ConnectorService.GetConnectorBinding", (signal) =>
-                  rpc.connector.getConnectorBinding(
-                    {
-                      tenantId: input.tenantId,
-                      connectorBindingId: input.connectorBindingId,
-                    },
-                    { signal },
-                  ),
-                ).pipe(Effect.option)
-              : Option.none()
-          const binding = Option.isSome(bindingOpt) ? bindingOpt.value.binding : undefined
+          const binding = yield* loadControlPlaneBinding(
+            input,
+            connectorRegistry,
+          )
           const configuredEndpoint = extractEndpointFromBindingConfig(
             binding?.configPayloadJson,
           )
           const configuredAuthMode = extractAuthModeFromBindingConfig(
             binding?.configPayloadJson,
           )
-          const effectiveSecretRefUri = binding?.secretRefUri || input.secretRefUri
+          const effectiveSecretRefUri = binding.secretRefUri
           const parsedInput = parsePropertiesRecord(input.toolInputJson)
           const explicitEndpoint =
             configuredEndpoint ??
@@ -1671,7 +1259,10 @@ export const createOpenMspTemporalActivities = (
             connectorBindingId: input.connectorBindingId,
             executionPlane: "CONTROL_PLANE" as const,
             secretRefUri: effectiveSecretRefUri,
-            ...(configuredEndpoint ? { configuredEndpointUrl: configuredEndpoint } : {}),
+            ...bindingKubernetesContext(binding),
+            ...(configuredEndpoint
+              ? { configuredEndpointUrl: configuredEndpoint }
+              : {}),
             ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
           }
 
@@ -1792,7 +1383,7 @@ export const createOpenMspTemporalActivities = (
                 kind,
                 name,
                 targetGeneration,
-                ...(targetSidUri ? { targetSidUri } : {}),
+                targetSidUri,
                 ...(explicitEndpoint ? { endpointUrl: explicitEndpoint } : {}),
                 requirePositiveReplicas,
                 ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
@@ -1843,6 +1434,7 @@ export const createOpenMspTemporalActivities = (
 
             const ver = yield* Effect.scoped(
               verifyControllerPodReplacementReady(toolCtx, {
+                targetSidUri,
                 namespace,
                 deletedPodName,
                 ...(sub.deletedPodUid ? { deletedPodUid: sub.deletedPodUid } : {}),

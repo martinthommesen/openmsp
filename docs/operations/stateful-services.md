@@ -130,6 +130,12 @@ Before the cutover, drain remediation and pause discovery. Export aliases and in
 
 Run discovery on both bindings and verify the shared node with `ListNodeAssertions`. Reassert any manually maintained edges under the current names. Use `TopologyService.IngestAssertions` with the original binding and `EDGE_RETIRE` then `NODE_RETIRE` to withdraw the old sources. This closes their metered presence intervals and updates the graph projection. Check affected tickets and recreate pending proposals against the verified identities before resuming automation.
 
+### Kubernetes remediation scope
+
+Set `cluster_name` to the destination’s lowercase DNS name. Set `namespaces` to an array of namespace names to restrict discovery and remediation. An omitted or empty array allows remediation across **all** namespaces permitted by the credential. The discovery setting `include_system_namespaces` does not restrict remediation. Limit the service account’s permissions separately.
+
+Before updating workers, stop new remediation, finish queued edge tasks and verify each configured cluster name against the actual API server and credentials. Correct incomplete bindings and reissue pending proposals. Deploy the control plane and workers together. Edge tasks carry a scope supplied by the control plane. Workers reject tasks without that scope. For each `k8s.*` operation the binding, `target_sid_uri` and input namespace must agree. If no binding matches or the best matches tie, check the incident and select a verified binding explicitly.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

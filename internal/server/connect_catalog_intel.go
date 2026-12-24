@@ -2196,13 +2196,13 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 				if cbErr != nil || cb == nil || cb.TenantId != tenantID || !cb.Enabled {
 					return nil, connect.NewError(connect.CodeNotFound, errors.New("connector_binding_id not found or disabled for tenant"))
 				}
-				if mErr := validateConnectorTypeForTool(cb, req.Msg.McpToolName); mErr != nil {
+				if mErr := validateToolBinding(cb, req.Msg.McpToolName, string(canonicalInput)); mErr != nil {
 					return nil, mErr
 				}
 				resolvedCB = cb
 			} else {
 				var fErr error
-				resolvedCB, fErr = s.findConnectorForToolPostgres(ctx, sysReadSess, tenantID, req.Msg.McpToolName)
+				resolvedCB, fErr = s.findConnectorForToolPostgres(ctx, sysReadSess, tenantID, req.Msg.McpToolName, string(canonicalInput))
 				if fErr != nil {
 					return nil, fErr
 				}
@@ -2404,14 +2404,14 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 				s.State.mu.Unlock()
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("connector_binding_id not found or disabled for tenant"))
 			}
-			if mErr := validateConnectorTypeForTool(cb, req.Msg.McpToolName); mErr != nil {
+			if mErr := validateToolBinding(cb, req.Msg.McpToolName, string(canonicalInput)); mErr != nil {
 				s.State.mu.Unlock()
 				return nil, mErr
 			}
 			resolvedCB = cb
 		} else {
 			var fErr error
-			resolvedCB, fErr = s.findConnectorForToolLocked(tenantID, req.Msg.McpToolName)
+			resolvedCB, fErr = s.findConnectorForToolLocked(tenantID, req.Msg.McpToolName, string(canonicalInput))
 			if fErr != nil {
 				s.State.mu.Unlock()
 				return nil, fErr
@@ -2766,80 +2766,6 @@ func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connec
 	return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: proto.Clone(apr).(*v1.ApprovalRequestSummary)}), nil
 }
 
-func toolMatchesConnectorType(connectorType, toolName string) bool {
-	prefix := strings.ToLower(strings.TrimSpace(strings.Split(toolName, ".")[0]))
-	ct := strings.ToLower(strings.TrimSpace(connectorType))
-	if prefix == "" || ct == "" {
-		return false
-	}
-	switch prefix {
-	case "k8s":
-		return ct == "cloud.kubernetes" || strings.Contains(ct, "kubernetes") || strings.Contains(ct, "k8s")
-	case "catalog":
-		return strings.HasPrefix(ct, "gitops.")
-	default:
-		return strings.Contains(ct, prefix)
-	}
-}
-
-func validateConnectorTypeForTool(cb *v1.ConnectorBinding, toolName string) error {
-	if cb == nil {
-		return nil
-	}
-	if !toolMatchesConnectorType(cb.ConnectorType, toolName) {
-		return connect.NewError(
-			connect.CodeFailedPrecondition,
-			fmt.Errorf("tool_connector_type_mismatch: connector_binding %q (%s) is incompatible with MCP tool %q", cb.Id, cb.ConnectorType, toolName),
-		)
-	}
-	return nil
-}
-
-func (s *ControlPlaneServer) findConnectorForToolLocked(tenantID, toolName string) (*v1.ConnectorBinding, error) {
-	var matches []*v1.ConnectorBinding
-	for _, cb := range s.State.connectors {
-		if cb == nil || cb.TenantId != tenantID || !cb.Enabled {
-			continue
-		}
-		if toolMatchesConnectorType(cb.ConnectorType, toolName) {
-			matches = append(matches, cb)
-		}
-	}
-	if len(matches) == 0 {
-		return nil, nil
-	}
-	if len(matches) > 1 {
-		return nil, connect.NewError(
-			connect.CodeFailedPrecondition,
-			fmt.Errorf("ambiguous connector bindings: %d enabled bindings match MCP tool %q for tenant %q; specify explicit connector_binding_id", len(matches), toolName, tenantID),
-		)
-	}
-	return matches[0], nil
-}
-
-func (s *ControlPlaneServer) findConnectorForToolPostgres(ctx context.Context, sess postgres.SessionContext, tenantID, toolName string) (*v1.ConnectorBinding, error) {
-	cbs, err := s.State.PGStore.ListConnectorBindings(ctx, sess, tenantID)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	var matches []*v1.ConnectorBinding
-	for _, cb := range cbs {
-		if cb != nil && cb.Enabled && toolMatchesConnectorType(cb.ConnectorType, toolName) {
-			matches = append(matches, cb)
-		}
-	}
-	if len(matches) == 0 {
-		return nil, nil
-	}
-	if len(matches) > 1 {
-		return nil, connect.NewError(
-			connect.CodeFailedPrecondition,
-			fmt.Errorf("ambiguous connector bindings: %d enabled bindings match MCP tool %q for tenant %q; specify explicit connector_binding_id", len(matches), toolName, tenantID),
-		)
-	}
-	return matches[0], nil
-}
-
 func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	ctx context.Context,
 	caller CallerPrincipal,
@@ -3161,14 +3087,14 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 					s.State.mu.Unlock()
 					return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("pinned connector_binding_id is missing or disabled"))
 				}
-				if mErr := validateConnectorTypeForTool(pinnedCB, apr.McpToolName); mErr != nil {
+				if mErr := validateToolBinding(pinnedCB, apr.McpToolName, apr.CurrentPayloadJson); mErr != nil {
 					s.State.mu.Unlock()
 					return nil, mErr
 				}
 				preResolvedCB = pinnedCB
 			} else {
 				var fErr error
-				preResolvedCB, fErr = s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName)
+				preResolvedCB, fErr = s.findConnectorForToolLocked(apr.TenantId, apr.McpToolName, apr.CurrentPayloadJson)
 				if fErr != nil {
 					s.State.mu.Unlock()
 					return nil, fErr
@@ -3258,8 +3184,6 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 						edgeZoneCopy := cb.EdgeZone
 						execIDCopy := apr.AgentExecutionId
 						cbIDCopy := cb.Id
-						secretRefCopy := cb.SecretRefUri
-						cfgEndpointCopy, cfgAuthModeCopy := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
 						precondCopy := extractToolPreconditionRevision(apr.CurrentPayloadJson, apr.ExpectedTargetPreconditionRevision)
 						toolCopy := apr.McpToolName
 						payloadCopy := apr.CurrentPayloadJson
@@ -3271,9 +3195,6 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 								McpToolName:                        toolCopy,
 								ToolInputJson:                      payloadCopy,
 								ActionCapabilityToken:              tok,
-								SecretRefUri:                       secretRefCopy,
-								ConfiguredEndpointUrl:              cfgEndpointCopy,
-								AuthMode:                           cfgAuthModeCopy,
 								ExpectedTargetPreconditionRevision: precondCopy,
 								ExpireExecutionAt:                  timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
 							})
@@ -3516,13 +3437,13 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 			if cbErr != nil || pinnedCB == nil || pinnedCB.TenantId != tenantID || !pinnedCB.Enabled {
 				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("pinned connector_binding_id is missing or disabled"))
 			}
-			if mErr := validateConnectorTypeForTool(pinnedCB, apr.McpToolName); mErr != nil {
+			if mErr := validateToolBinding(pinnedCB, apr.McpToolName, apr.CurrentPayloadJson); mErr != nil {
 				return nil, mErr
 			}
 			cb = pinnedCB
 		} else {
 			var fErr error
-			cb, fErr = s.findConnectorForToolPostgres(ctx, sysSess, tenantID, apr.McpToolName)
+			cb, fErr = s.findConnectorForToolPostgres(ctx, sysSess, tenantID, apr.McpToolName, apr.CurrentPayloadJson)
 			if fErr != nil {
 				return nil, fErr
 			}
@@ -3602,22 +3523,21 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 					if sErr != nil {
 						return sErr
 					}
-					cfgEndpoint, cfgAuthMode := ExtractConnectorBindingEndpointAndAuthMode(cb.ConfigPayloadJson)
 					precondRev := extractToolPreconditionRevision(resolvedApr.CurrentPayloadJson, resolvedApr.ExpectedTargetPreconditionRevision)
 					mutClass := ClassifyRegisteredMCPTool(resolvedApr.McpToolName)
-					effEdgeID, eErr := postgres.EnqueueEdgeTaskTx(ctx, tx, tenantID, cb.EdgeZone, resolvedApr.AgentExecutionId, candEdgeID, mutClass, "quorum-"+resolvedApr.Id, &v1.EdgeTaskEnvelope{
+					task := &v1.EdgeTaskEnvelope{
 						IdempotencyKey:                     "quorum-" + resolvedApr.Id,
 						AeadSealedTaskToken:                sealedEdgeTok,
-						ConnectorBindingId:                 cb.Id,
 						McpToolName:                        resolvedApr.McpToolName,
 						ToolInputJson:                      resolvedApr.CurrentPayloadJson,
 						ActionCapabilityToken:              tok,
-						SecretRefUri:                       cb.SecretRefUri,
-						ConfiguredEndpointUrl:              cfgEndpoint,
-						AuthMode:                           cfgAuthMode,
 						ExpectedTargetPreconditionRevision: precondRev,
 						ExpireExecutionAt:                  timestamppb.New(nowTime.Add(DefaultEdgeTaskMaxTTL)),
-					})
+					}
+					if err := bindEdgeTask(task, cb); err != nil {
+						return err
+					}
+					effEdgeID, eErr := postgres.EnqueueEdgeTaskTx(ctx, tx, tenantID, cb.EdgeZone, resolvedApr.AgentExecutionId, candEdgeID, mutClass, "quorum-"+resolvedApr.Id, task)
 					if eErr != nil {
 						return eErr
 					}
@@ -4257,6 +4177,9 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 		}
 	}
 	isK8sConnector := strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes"
+	if _, err := kubernetesScope(cb); err != nil {
+		return err
+	}
 	if authMode != "" && authMode != "in_cluster_service_account" && authMode != "kubeconfig_bearer_secret" {
 		return fmt.Errorf("unsupported auth_mode %q", authMode)
 	}
@@ -4302,11 +4225,6 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 		if authMode != "in_cluster_service_account" {
 			return errors.New("EDGE_MTLS cloud.kubernetes bindings without secret_ref_uri must explicitly set auth_mode = \"in_cluster_service_account\"")
 		}
-		if apiServerURL != "" {
-			return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
-		}
-	} else if isK8sConnector && authMode == "in_cluster_service_account" && apiServerURL != "" {
-		return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
 	}
 	if isK8sConnector && authMode == "in_cluster_service_account" && apiServerURL != "" {
 		return errors.New("in_cluster_service_account bindings are locked to the local cluster API server and cannot set an external api_server_url")
