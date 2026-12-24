@@ -43,6 +43,12 @@ Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. I
 3. **Server-Derived Connector Source Priority & Cross-Tenant Graph Fence**:
    - `EdgeGateway` and `TopologyService` ignore caller-asserted `source_priority` on untrusted edge streams, deriving maximum `source_priority` and allowed `sid_entity_layer`s from the server-side `connector_bindings` record, and merging per-source contributions transactionally so concurrent discoveries never drop a higher-priority source. Cross-tenant `object_tenant_id <> tenant_id` edges are restricted by SQL constraint strictly to the provider's `root_infra_tenant_id` (blocking sibling-tenant blast-radius DoS poisoning).
 
+### Topology identity and impact
+
+Each graph node is identified by its tenant and SID together. Aliases resolve one hop in their own tenant before traversal. PostgreSQL serializes alias changes per tenant and checks every supplied revision and the final set of mappings before writing a batch. Every replacement or recreation assigns a new revision. See the [mapping cutover](../operations/stateful-services.md#topology-mappings-and-impact-checks).
+
+Blast-radius traversal retains the minimum distance to a service and separately records whether any qualifying path crosses a stale node. A fresh short path cannot hide a stale alternative. Both Neo4j and the snapshot traversal carry tenant-qualified endpoints, including when projecting relationship details for the browser. Rooted subgraphs stop at the requested depth. A failed persistent read returns an error if the snapshot cannot be loaded.
+
 ---
 
 ## 3. AEAD-Sealed `EdgeGateway` & Long-Running Task Heartbeating

@@ -52,22 +52,6 @@ func snapshotKeySHA256(isEdge bool, subjectURI, predicate, objectTenantID, objec
 	return hex.EncodeToString(sum[:])
 }
 
-func resolveAliasURITx(ctx context.Context, tx pgx.Tx, tenantID, uri string) string {
-	uri = strings.TrimSpace(uri)
-	if tenantID == "" || uri == "" {
-		return uri
-	}
-	var canonical string
-	if err := tx.QueryRow(ctx, `
-		SELECT canonical_sid_uri
-		  FROM public.graph_entity_aliases
-		 WHERE tenant_id = $1::UUID AND alias_uri = $2
-	`, tenantID, uri).Scan(&canonical); err == nil && canonical != "" {
-		return canonical
-	}
-	return uri
-}
-
 func decodeStoredActiveSources(raw []byte) map[string]storedSourceEntry {
 	out := make(map[string]storedSourceEntry)
 	if len(raw) == 0 {
@@ -98,71 +82,13 @@ func decodeStoredActiveSources(raw []byte) map[string]storedSourceEntry {
 	return out
 }
 
-// UpsertEntityAliases persists SID URI aliases in `graph_entity_aliases` under `FORCE ROW LEVEL SECURITY`.
-func (s *Store) UpsertEntityAliases(ctx context.Context, sess SessionContext, tenantID string, aliases []*v1.EntityAlias) (int32, error) {
-	var count int32
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		for _, al := range aliases {
-			if al == nil || strings.TrimSpace(al.AliasUri) == "" || strings.TrimSpace(al.CanonicalSidUri) == "" {
-				continue
-			}
-			src := firstNonEmptyStr(al.SourceConnector, "manual")
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO public.graph_entity_aliases (tenant_id, alias_uri, canonical_sid_uri, source_connector, updated_at)
-				VALUES ($1::UUID, $2, $3, $4, now())
-				ON CONFLICT (tenant_id, alias_uri) DO UPDATE
-				   SET canonical_sid_uri = EXCLUDED.canonical_sid_uri,
-				       source_connector = EXCLUDED.source_connector,
-				       updated_at = now()
-			`, tenantID, strings.TrimSpace(al.AliasUri), strings.TrimSpace(al.CanonicalSidUri), src); err != nil {
-				return err
-			}
-			count++
-		}
-		return nil
-	})
-	return count, err
-}
-
-func (s *Store) ListEntityAliases(ctx context.Context, sess SessionContext, tenantID, canonicalFilter string) ([]*v1.EntityAlias, error) {
-	var out []*v1.EntityAlias
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT alias_uri, canonical_sid_uri, source_connector, updated_at
-			  FROM public.graph_entity_aliases
-			 WHERE tenant_id = $1::UUID
-			   AND ($2 = '' OR canonical_sid_uri = $2)
-			 ORDER BY alias_uri ASC
-		`, tenantID, strings.TrimSpace(canonicalFilter))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var al v1.EntityAlias
-			var updatedAt time.Time
-			if err := rows.Scan(&al.AliasUri, &al.CanonicalSidUri, &al.SourceConnector, &updatedAt); err != nil {
-				return err
-			}
-			al.UpdatedAt = timestamppb.New(updatedAt)
-			out = append(out, &al)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) DeleteEntityAlias(ctx context.Context, sess SessionContext, tenantID, aliasURI string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.graph_entity_aliases WHERE tenant_id = $1::UUID AND alias_uri = $2`, tenantID, strings.TrimSpace(aliasURI))
-		return err
-	})
-}
-
 func (s *Store) ListNodeAssertions(ctx context.Context, sess SessionContext, tenantID, subjectURI string) ([]*v1.AssertionProvenanceRecord, error) {
 	var out []*v1.AssertionProvenanceRecord
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		resolved := resolveAliasURITx(ctx, tx, tenantID, subjectURI)
+		resolved, err := resolveAliasURITx(ctx, tx, tenantID, subjectURI)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `
 			SELECT assertion_id, assertion_kind, source_connector, source_priority,
 			       freshness_policy, ttl_seconds, attributes::TEXT, valid_from, valid_to, recorded_at
@@ -303,19 +229,10 @@ func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, as
 		seen := make(map[string]lockTarget, len(prepared))
 		for i := range prepared {
 			a := &prepared[i]
-			a.SubjectURI = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
-			objTenant := strings.TrimSpace(a.ObjectTenantID)
-			isEdge := strings.HasPrefix(a.Kind, "edge_")
-			if isEdge {
-				if objTenant == "" {
-					objTenant = a.TenantID
-				}
-				if objTenant == a.TenantID {
-					a.ObjectURI = resolveAliasURITx(ctx, tx, objTenant, a.ObjectURI)
-				}
-				a.ObjectTenantID = objTenant
+			keySHA, err := resolveGraphAssertion(ctx, tx, a)
+			if err != nil {
+				return err
 			}
-			keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
 			dedupKey := a.TenantID + "|" + keySHA
 			seen[dedupKey] = lockTarget{tenantID: a.TenantID, keySHA: keySHA}
 		}
@@ -331,7 +248,7 @@ func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, as
 			}
 		}
 		for i, a := range prepared {
-			if err := UpsertGraphAssertionTx(ctx, tx, a); err != nil {
+			if err := applyLockedGraphAssertionTx(ctx, tx, a); err != nil {
 				return fmt.Errorf("topology batch assertion[%d]: %w", i, err)
 			}
 		}
@@ -343,7 +260,39 @@ func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, as
 	return len(prepared), nil
 }
 
+func resolveGraphAssertion(ctx context.Context, tx pgx.Tx, a *graph.Assertion) (string, error) {
+	var err error
+	a.SubjectURI, err = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
+	if err != nil {
+		return "", err
+	}
+	isEdge := strings.HasPrefix(a.Kind, "edge_")
+	if isEdge {
+		a.ObjectTenantID = firstNonEmptyStr(strings.TrimSpace(a.ObjectTenantID), a.TenantID)
+		if a.ObjectTenantID == a.TenantID {
+			a.ObjectURI, err = resolveAliasURITx(ctx, tx, a.ObjectTenantID, a.ObjectURI)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, a.ObjectTenantID, a.ObjectURI), nil
+}
+
 func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) error {
+	key, err := resolveGraphAssertion(ctx, tx, &a)
+	if err != nil {
+		return err
+	}
+	if err := lockGraphSnapshotKeyTx(ctx, tx, a.TenantID, key); err != nil {
+		return err
+	}
+	return applyLockedGraphAssertionTx(ctx, tx, a)
+}
+
+// The lock was acquired on resolved URIs. Re-reading a mapping here could
+// write to a different snapshot than the one protected by the lock.
+func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) error {
 	if a.Now.IsZero() {
 		a.Now = time.Now().UTC()
 	}
@@ -375,26 +324,10 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 	}
 	sourceConn := firstNonEmptyStr(a.SourceConnector, "manual")
 
-	a.SubjectURI = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
-	objTenant := strings.TrimSpace(a.ObjectTenantID)
-	if strings.HasPrefix(a.Kind, "edge_") {
-		if objTenant == "" {
-			objTenant = a.TenantID
-		}
-		if objTenant == a.TenantID {
-			a.ObjectURI = resolveAliasURITx(ctx, tx, objTenant, a.ObjectURI)
-		}
-	}
-
+	objTenant := a.ObjectTenantID
 	isEdge := strings.HasPrefix(a.Kind, "edge_")
 	keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
 	staleAfterMS := a.Now.Add(time.Duration(ttl) * time.Second).UnixMilli()
-
-	// Serialize concurrent first-time discoveries and concurrent updates/retires for the
-	// exact `(tenant_id, entity_key_sha256)` BEFORE reading `graph_snapshots` (`B10`).
-	if err := lockGraphSnapshotKeyTx(ctx, tx, a.TenantID, keySHA); err != nil {
-		return err
-	}
 
 	var objLayer any
 	if strings.TrimSpace(a.ObjectLayer) != "" {
@@ -875,12 +808,12 @@ func (s *Store) CorrelateFallbackRecentChanges(ctx context.Context, sess Session
 	return eng.CorrelateRecentChanges(tenantID, originURI, authMap, lookback, maxHops, now), nil
 }
 
-func (s *Store) SubgraphForURIsFallback(ctx context.Context, sess SessionContext, rootInfraTenantID string, uris []string, now time.Time) ([]graph.NodeSnapshot, []graph.EdgeSnapshot, error) {
+func (s *Store) BlastSubgraphFallback(ctx context.Context, sess SessionContext, rootInfraTenantID string, refs []graph.NodeRef, now time.Time) ([]graph.NodeSnapshot, []graph.EdgeSnapshot, error) {
 	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID, now)
 	if err != nil {
 		return nil, nil, err
 	}
-	nodes, edges := eng.SubgraphForURIs(authMap, uris)
+	nodes, edges := eng.BlastSubgraph(authMap, refs)
 	return nodes, edges, nil
 }
 
@@ -901,15 +834,17 @@ func (s *Store) hydrateAuthorizedSnapshotEngine(ctx context.Context, sess Sessio
 	}
 
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		aRows, aErr := tx.Query(ctx, `SELECT tenant_id::TEXT, alias_uri, canonical_sid_uri FROM public.graph_entity_aliases`)
-		if aErr == nil {
-			for aRows.Next() {
-				var tid, alias, canon string
-				if aRows.Scan(&tid, &alias, &canon) == nil {
-					eng.UpsertAlias(tid, alias, canon)
-				}
-			}
-			aRows.Close()
+		aRows, err := tx.Query(ctx, "SELECT tenant_id::text, "+aliasColumns+" FROM public.graph_entity_aliases")
+		if err != nil {
+			return err
+		}
+		var tenant string
+		var a graph.Alias
+		if _, err := pgx.ForEachRow(aRows, []any{&tenant, &a.URI, &a.CanonicalURI, &a.Source, &a.Revision, &a.UpdatedAt}, func() error {
+			eng.RestoreAlias(tenant, a)
+			return nil
+		}); err != nil {
+			return err
 		}
 
 		rows, err := tx.Query(ctx, `

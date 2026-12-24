@@ -174,6 +174,23 @@ Stop new edge dispatches, drain queued and leased tasks and check outstanding pr
 - A disconnected zone needs no manual queue reset. The gateway checks for expired tasks on poll and the control plane sweeps every 15 seconds. Read-only attempts can be leased again before the absolute deadline. Unclaimed tasks and overdue reads report `EXPIRED`. An unconfirmed mutation reports `LEASE_EXPIRED_UNKNOWN_OUTCOME` and requires reconciliation, including when both deadlines have passed. Inspect the provider and execution trace before issuing another change. Stopping the worker cannot undo a request already sent.
 - Check `/readyz` for unacknowledged results. Workers retry transient completion failures and pause polling at the configured backlog limit. After 15 minutes the worker retires an unacknowledged receipt and logs a warning. Inspect the execution trace if this happens. A stale lease is final for that attempt and does not count as success. Preserve the workflow fields in a JSON object within 16,384 UTF-8 bytes and limit error text to 2,048 bytes. Oversized results carry `truncated: true`. The queue retains terminal tasks for 30 minutes. Use the execution trace and audit ledger for longer-lived evidence.
 
+## Topology mappings and impact checks
+
+Migration 037 gives each alias a revision and adds an index on its destination. Pause alias writers, back up `graph_entity_aliases` and reserve time for the table rewrite and index creation. Before upgrading, run this query with read access to every tenant to find chains and cycles.
+
+```sql
+SELECT a.tenant_id, a.alias_uri, a.canonical_sid_uri, b.canonical_sid_uri AS next_destination
+FROM public.graph_entity_aliases a
+JOIN public.graph_entity_aliases b
+  ON b.tenant_id = a.tenant_id AND b.alias_uri = a.canonical_sid_uri;
+```
+
+Review the results with the inventory owner and map each external URI directly to the intended canonical SID. Resolve cycles explicitly and rerun the query until it returns no rows. Check that aliases include a URI scheme and canonical destinations start with `sid:<layer>:<identifier>`. Deploy the migrated schema, API and clients together. Reload open editors before enabling writes.
+
+In **Topology**, select a tenant and inspect a node or enter a complete URI. The impact total includes restricted services. Only authorized service details are shown. An unknown target or a failed lookup leaves impact undetermined. Verify the tenant, alias destination and discovery state before approving a change. A stale dependency warrants a fresh discovery run. The change list covers the last two hours within four hops, and a failed change query can be retried independently.
+
+To change a mapping, list the aliases and supply the observed `revision` with the replacement. Omit the revision on create. Delete with `expected_revision`. Each write needs its own `idempotency_key`. Retry a lost reply with the same body and key. After a conflict, re-read the mapping and review the new destination before submitting a fresh command. Deleting an alias leaves the node and its recorded assertions in place.
+
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.

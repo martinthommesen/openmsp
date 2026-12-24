@@ -1125,98 +1125,6 @@ func edgeSnapToProto(e graph.EdgeSnapshot) *v1.SidGraphEdge {
 	}
 }
 
-func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *connect.Request[v1.UpsertEntityAliasesRequest]) (*connect.Response[v1.UpsertEntityAliasesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceUpsertEntityAliasesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertEntityAliasesResponse, error) {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			cnt, uErr := s.State.PGStore.UpsertEntityAliases(ctx, sess, tenantID, req.Msg.Aliases)
-			if uErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, uErr)
-			}
-			return &v1.UpsertEntityAliasesResponse{UpsertedCount: cnt}, nil
-		}
-		for _, al := range req.Msg.Aliases {
-			s.State.Graph.UpsertAlias(tenantID, al.AliasUri, al.CanonicalSidUri)
-		}
-		return &v1.UpsertEntityAliasesResponse{UpsertedCount: int32(len(req.Msg.Aliases))}, nil
-	})
-}
-
-func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
-		return nil, err
-	}
-	var out []*v1.EntityAlias
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		var lErr error
-		out, lErr = s.State.PGStore.ListEntityAliases(ctx, sess, tenantID, req.Msg.CanonicalSidUri)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-	} else {
-		m := s.State.Graph.ListAliases(tenantID, req.Msg.CanonicalSidUri)
-		for alias, canonical := range m {
-			out = append(out, &v1.EntityAlias{AliasUri: alias, CanonicalSidUri: canonical, UpdatedAt: timestamppb.Now()})
-		}
-		sort.Slice(out, func(i, j int) bool { return out[i].AliasUri < out[j].AliasUri })
-	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListEntityAliasesResponse{Aliases: paged, Page: pageResp}), nil
-}
-
-func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if dErr := s.State.PGStore.DeleteEntityAlias(ctx, sess, tenantID, req.Msg.AliasUri); dErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "topology.alias_deleted", req.Msg.AliasUri, map[string]any{"alias_uri": req.Msg.AliasUri})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteEntityAliasResponse{AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	s.State.Graph.DeleteAlias(tenantID, req.Msg.AliasUri)
-	seal := s.State.appendAuditLocked(tenantID, caller, "topology.alias_deleted", req.Msg.AliasUri, map[string]any{"alias_uri": req.Msg.AliasUri})
-	return connect.NewResponse(&v1.DeleteEntityAliasResponse{AuditSeal: seal}), nil
-}
-
 func (s *ControlPlaneServer) IngestAssertions(ctx context.Context, req *connect.Request[v1.IngestAssertionsRequest]) (*connect.Response[v1.IngestAssertionsResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -1571,6 +1479,14 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	if cErr != nil {
 		return nil, cErr
 	}
+	if len(req.Msg.TargetSidUris) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("supply at least one target URI"))
+	}
+	for _, target := range req.Msg.TargetSidUris {
+		if strings.TrimSpace(target) == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target URIs must not be blank"))
+		}
+	}
 	targetTenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TargetTenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, targetTenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -1586,7 +1502,10 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	if err != nil {
 		return nil, err
 	}
-	subNodes, subEdges := s.State.SubgraphForURIsContext(ctx, caller, rootInfraID, authTenants, report.VisitedSubgraphURIs, now)
+	subNodes, subEdges, err := s.State.BlastSubgraphContext(ctx, caller, rootInfraID, authTenants, report.VisitedNodes, now)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the impact graph"))
+	}
 
 	var pNodes []*v1.SidGraphNode
 	for _, n := range subNodes {
@@ -1598,6 +1517,7 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	}
 
 	return connect.NewResponse(&v1.GetBlastRadiusResponse{
+		TargetIsStale:              report.TargetIsStale,
 		AuthorizedImpactedServices: impactedServicesToProto(report.AuthorizedImpacted),
 		RedactedSummary:            blastSummaryToProto(report.RedactedSummary),
 		SubgraphNodes:              pNodes,
@@ -1628,7 +1548,10 @@ func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *co
 	if lookback <= 0 || lookback > 7*24*time.Hour {
 		lookback = 2 * time.Hour
 	}
-	changes := s.State.CorrelateRecentChangesContext(ctx, caller, rootInfraID, tenantID, req.Msg.OriginSidUri, authTenants, lookback, int(req.Msg.MaxHops), time.Now().UTC())
+	changes, err := s.State.CorrelateRecentChangesContext(ctx, caller, rootInfraID, tenantID, req.Msg.OriginSidUri, authTenants, lookback, int(req.Msg.MaxHops), time.Now().UTC())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the recent changes"))
+	}
 	var out []*v1.CorrelatedChangeEvent
 	for _, c := range changes {
 		out = append(out, &v1.CorrelatedChangeEvent{
@@ -1667,7 +1590,10 @@ func (s *ControlPlaneServer) GetServiceSubgraph(ctx context.Context, req *connec
 	}
 	_, rootInfraID := s.State.ProviderIDs()
 	now := time.Now().UTC()
-	nodes, edges := s.State.SubgraphFromRootContext(ctx, caller, rootInfraID, tenantID, req.Msg.RootSidUri, authTenants, int(req.Msg.MaxDepth), now)
+	nodes, edges, err := s.State.SubgraphFromRootContext(ctx, caller, rootInfraID, tenantID, req.Msg.RootSidUri, authTenants, int(req.Msg.MaxDepth), now)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the service graph"))
+	}
 	var pNodes []*v1.SidGraphNode
 	for _, n := range nodes {
 		pNodes = append(pNodes, nodeSnapToProto(n, now))

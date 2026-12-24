@@ -170,7 +170,7 @@ CALL (matched_targets) {
   WITH
     cfs,
     length(path) AS hop_len,
-    [n IN nodes(path) | n.sid_uri] AS p_uris,
+    [n IN nodes(path) WHERE n.tenant_id IN $authorized_tenant_ids | {tenant_id:n.tenant_id, sid_uri:n.sid_uri}] AS path_nodes,
     (
       any(n IN nodes(path) WHERE coalesce(n.stale_after_epoch_ms, 0) <= $now_epoch_ms)
       OR any(rel IN relationships(path) WHERE coalesce(rel.stale_after_epoch_ms, 0) <= $now_epoch_ms)
@@ -179,12 +179,12 @@ CALL (matched_targets) {
     cfs,
     min(hop_len) AS min_hops,
     any(s IN collect(path_stale) WHERE s = true) AS has_stale_hop,
-    REDUCE(uacc = [], lst IN collect(p_uris) | uacc + [u IN lst WHERE NOT (u IN uacc)]) AS cfs_path_uris
+    REDUCE(uacc = [], lst IN collect(path_nodes) | uacc + [u IN lst WHERE NOT (u IN uacc)]) AS cfs_path_nodes
   WITH
     cfs,
     min_hops,
     has_stale_hop,
-    cfs_path_uris,
+    cfs_path_nodes,
     EXISTS {
       MATCH (p:Party {tenant_id: cfs.tenant_id})-[:SUBSCRIBES_TO {active: true}]->(cfs)
       WHERE coalesce(p.active, true) = true AND coalesce(p.is_vip, false) = true
@@ -195,7 +195,7 @@ CALL (matched_targets) {
     cfs,
     min_hops,
     has_stale_hop,
-    cfs_path_uris,
+    cfs_path_nodes,
     has_vip,
     CASE
       WHEN 'platinum' IN sla_tiers THEN 'platinum'
@@ -215,14 +215,14 @@ CALL (matched_targets) {
     require_client_prod_cosign: coalesce(cfs.require_client_prod_cosign, false),
     min_hop_distance: min_hops,
     has_stale_topology_hop: has_stale_hop,
-    path_uris: cfs_path_uris
+    path_nodes: cfs_path_nodes
   }) AS all_cfs_impacts
 }
 RETURN
   found_target_uris,
   target_is_stale,
   [svc IN all_cfs_impacts WHERE svc.tenant_id IN $authorized_tenant_ids] AS authorized_impacted_services,
-  REDUCE(acc = found_target_uris, svc IN [s IN all_cfs_impacts WHERE s.tenant_id IN $authorized_tenant_ids] | acc + [u IN svc.path_uris WHERE NOT (u IN acc)]) AS visited_subgraph_uris,
+  REDUCE(acc = [n IN matched_targets | {tenant_id:n.tenant_id, sid_uri:n.sid_uri}], svc IN [s IN all_cfs_impacts WHERE s.tenant_id IN $authorized_tenant_ids] | acc + [u IN svc.path_nodes WHERE NOT (u IN acc)]) AS visited_nodes,
   size(REDUCE(acc = [], tid IN [svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) | svc.tenant_id] | CASE WHEN tid IN acc THEN acc ELSE acc + tid END)) AS redacted_tenant_count,
   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids)]) AS redacted_total_cfs_count,
   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.environment IN ['production', 'prod', 'live']]) AS redacted_production_cfs_count,
@@ -275,7 +275,7 @@ WHERE coalesce(root.active, true) = true AND root.tenant_id IN $authorized_tenan
 MATCH p = (root)-[*0..%d]-(n:SidNode)
 WHERE ALL(x IN nodes(p) WHERE coalesce(x.active, true) = true AND x.tenant_id IN $authorized_tenant_ids)
   AND ALL(r IN relationships(p) WHERE coalesce(r.active, true) = true)
-RETURN collect(DISTINCT n.sid_uri) AS uris`, depth)
+RETURN collect(DISTINCT {tenant_id:n.tenant_id,sid_uri:n.sid_uri}) AS refs`, depth)
 	}
 	return arr
 }()
@@ -687,8 +687,7 @@ func (p *Neo4jPodClient) ComputeBlastRadius(
 	foundURIs := toStringSlice(recordGet(rec, "found_target_uris"))
 	report.RedactedSummary.UnresolvedTargetCount = max(0, len(dedupTargets)-len(foundURIs))
 	report.TargetIsStale = boolOrFalse(recordGet(rec, "target_is_stale"))
-	report.VisitedSubgraphURIs = toStringSlice(recordGet(rec, "visited_subgraph_uris"))
-	sort.Strings(report.VisitedSubgraphURIs)
+	report.VisitedNodes = toNodeRefs(recordGet(rec, "visited_nodes"))
 
 	if rawList, ok := recordGet(rec, "authorized_impacted_services").([]any); ok {
 		for _, item := range rawList {
@@ -711,7 +710,11 @@ func (p *Neo4jPodClient) ComputeBlastRadius(
 		}
 	}
 	sort.Slice(report.AuthorizedImpacted, func(i, j int) bool {
-		return report.AuthorizedImpacted[i].CFSURI < report.AuthorizedImpacted[j].CFSURI
+		a, b := report.AuthorizedImpacted[i], report.AuthorizedImpacted[j]
+		if a.CFSURI == b.CFSURI {
+			return a.TenantID < b.TenantID
+		}
+		return a.CFSURI < b.CFSURI
 	})
 
 	report.RedactedSummary.RedactedTenantCount = int(int64OrDefault(recordGet(rec, "redacted_tenant_count"), 0))
@@ -815,13 +818,27 @@ func neo4jPropsToNodeSnapshot(props map[string]any) NodeSnapshot {
 	}
 }
 
-// SubgraphForURIs queries authorized SID nodes matching `uris` (plus adjacent authorized
-// ChangeEvent, Party, Agreement, and Alarm context nodes and connecting active edges) from Neo4j (**Hardening-Q4**).
-func (p *Neo4jPodClient) SubgraphForURIs(ctx context.Context, authorizedTenants map[string]bool, uris []string) ([]NodeSnapshot, []EdgeSnapshot, error) {
+func toNodeRefs(value any) []NodeRef {
+	rows, _ := value.([]any)
+	refs := make([]NodeRef, 0, len(rows))
+	for _, raw := range rows {
+		fields, _ := raw.(map[string]any)
+		ref := NodeRef{TenantID: strOrDefault(fields["tenant_id"], ""), URI: strOrDefault(fields["sid_uri"], "")}
+		if ref.URI != "" && ref.TenantID != "" {
+			refs = append(refs, ref)
+		}
+	}
+	sortRefs(refs)
+	return refs
+}
+
+// Include a context hop for impact analysis only. A rooted subgraph is
+// already bounded by the requested depth.
+func (p *Neo4jPodClient) subgraph(ctx context.Context, authorizedTenants map[string]bool, refs []NodeRef, adjacent bool) ([]NodeSnapshot, []EdgeSnapshot, error) {
 	if p.forcedOffline.Load() {
 		return nil, nil, errors.New("neo4j pod forced offline")
 	}
-	if len(uris) == 0 {
+	if len(refs) == 0 {
 		return nil, nil, nil
 	}
 	authList := make([]string, 0, len(authorizedTenants))
@@ -840,13 +857,17 @@ func (p *Neo4jPodClient) SubgraphForURIs(ctx context.Context, authorizedTenants 
 	}()
 
 	rec, err := neo4j.ExecuteRead(ctx, sess, func(tx neo4j.ManagedTransaction) (*neo4j.Record, error) {
+		keys := make([]any, 0, len(refs))
+		for _, ref := range refs {
+			keys = append(keys, map[string]any{"tenant_id": ref.TenantID, "sid_uri": ref.URI})
+		}
 		res, rErr := tx.Run(ctx, `
-			MATCH (base:SidNode)
+            UNWIND $refs AS ref
+            MATCH (base:SidNode {tenant_id:ref.tenant_id, sid_uri:ref.sid_uri})
 			WHERE base.tenant_id IN $authorized_tenant_ids
-			  AND base.sid_uri IN $uris
 			  AND coalesce(base.active, true) = true
 			OPTIONAL MATCH (base)-[adjRel]-(adj:SidNode)
-			WHERE coalesce(adjRel.active, true) = true
+			WHERE $include_adjacent AND coalesce(adjRel.active, true) = true
 			  AND coalesce(adj.active, true) = true
 			  AND adj.tenant_id IN $authorized_tenant_ids
 			  AND (
@@ -874,7 +895,7 @@ func (p *Neo4jPodClient) SubgraphForURIs(ctx context.Context, authorizedTenants 
 			RETURN [n IN inc_nodes | properties(n)] AS node_maps, edge_maps
 		`, map[string]any{
 			"authorized_tenant_ids": authList,
-			"uris":                  uris,
+			"refs":                  keys, "include_adjacent": adjacent,
 		})
 		if rErr != nil {
 			return nil, rErr
@@ -930,13 +951,7 @@ func (p *Neo4jPodClient) SubgraphForURIs(ctx context.Context, authorizedTenants 
 		}
 	}
 
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].SidURI < nodes[j].SidURI })
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].SubjectURI != edges[j].SubjectURI {
-			return edges[i].SubjectURI < edges[j].SubjectURI
-		}
-		return edges[i].ObjectURI < edges[j].ObjectURI
-	})
+	sortSubgraph(nodes, edges)
 	return nodes, edges, nil
 }
 
@@ -963,7 +978,7 @@ func (p *Neo4jPodClient) SubgraphFromRoot(ctx context.Context, tenantID, rootURI
 		_ = sess.Close(ctx)
 	}()
 
-	uris, err := neo4j.ExecuteRead(ctx, sess, func(tx neo4j.ManagedTransaction) ([]string, error) {
+	refs, err := neo4j.ExecuteRead(ctx, sess, func(tx neo4j.ManagedTransaction) ([]NodeRef, error) {
 		res, rErr := tx.Run(ctx, staticSubgraphRootCypherByDepth[maxDepth], map[string]any{
 			"tenant_id":             tenantID,
 			"root_uri":              rootURI,
@@ -976,17 +991,17 @@ func (p *Neo4jPodClient) SubgraphFromRoot(ctx context.Context, tenantID, rootURI
 		if cErr != nil || len(records) == 0 {
 			return nil, cErr
 		}
-		return toStringSlice(recordGet(records[0], "uris")), nil
+		return toNodeRefs(recordGet(records[0], "refs")), nil
 	})
 	if err != nil {
 		p.tripCircuit()
 		return nil, nil, err
 	}
 	p.circuitOpenUntilNano.Store(0)
-	if len(uris) == 0 {
+	if len(refs) == 0 {
 		return nil, nil, nil
 	}
-	return p.SubgraphForURIs(ctx, authorizedTenants, uris)
+	return p.subgraph(ctx, authorizedTenants, refs, false)
 }
 
 func recordGet(rec *neo4j.Record, key string) any {
@@ -1160,12 +1175,12 @@ func (r *Neo4jRouter) CorrelateRecentChanges(
 	return out, err
 }
 
-func (r *Neo4jRouter) SubgraphForURIs(ctx context.Context, authorizedTenants map[string]bool, uris []string) ([]NodeSnapshot, []EdgeSnapshot, error) {
+func (r *Neo4jRouter) BlastSubgraph(ctx context.Context, authorizedTenants map[string]bool, refs []NodeRef) ([]NodeSnapshot, []EdgeSnapshot, error) {
 	var nodes []NodeSnapshot
 	var edges []EdgeSnapshot
 	err := r.withHealthyPod(ctx, func(pod *Neo4jPodClient) error {
 		var pErr error
-		nodes, edges, pErr = pod.SubgraphForURIs(ctx, authorizedTenants, uris)
+		nodes, edges, pErr = pod.subgraph(ctx, authorizedTenants, refs, true)
 		return pErr
 	})
 	return nodes, edges, err

@@ -47,7 +47,11 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 		now := time.Now().UTC()
 		load := func() (graph.NodeSnapshot, bool, error) {
 			target := item.TargetCfsUri
-			if resolveAliasURITx(ctx, tx, r.TenantId, target) != target {
+			resolved, err := resolveAliasURITx(ctx, tx, r.TenantId, target)
+			if err != nil {
+				return graph.NodeSnapshot{}, false, err
+			}
+			if resolved != target {
 				return graph.NodeSnapshot{}, false, execution.ErrStaleOperation
 			}
 			if err := lockGraphSnapshotKeyTx(ctx, tx, r.TenantId, snapshotKeySHA256(false, target, "", "", "")); err != nil {

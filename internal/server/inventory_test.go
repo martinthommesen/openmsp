@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"testing"
 
-	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 )
@@ -52,20 +51,23 @@ func exerciseInventory(t *testing.T, st *State, handler http.Handler, token, fir
 		pair := map[string]string{first: "Office A", second: "Office B"}
 		for tenant, name := range pair {
 			assertion := graph.Assertion{TenantID: tenant, Kind: "node_upsert", SubjectLayer: layer, SubjectURI: sid, SourceConnector: "inventory", Attributes: map[string]any{"display_name": name}}
+			edits := []graph.Alias{{URI: alias, CanonicalURI: sid, Source: "inventory"}}
 			if st.PGStore != nil {
 				provider, _ := st.ProviderIDs()
 				sess := sessionFromAuthMap(CallerPrincipal{SubjectID: id.NewV7(), Role: "msp_lead"}, map[string]bool{tenant: true}, provider, tenant)
 				if err := st.PGStore.UpsertGraphAssertion(t.Context(), sess, assertion); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := st.PGStore.UpsertEntityAliases(t.Context(), sess, tenant, []*v1.EntityAlias{{AliasUri: alias, CanonicalSidUri: sid, SourceConnector: "inventory"}}); err != nil {
+				if err := st.PGStore.SaveAliases(t.Context(), sess, tenant, edits); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				if err := st.Graph.ApplyAssertion(assertion); err != nil {
 					t.Fatal(err)
 				}
-				st.Graph.UpsertAlias(tenant, alias, sid)
+				if err := st.Graph.SaveAliases(tenant, edits); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		type record struct{ ID, Href, Name string }

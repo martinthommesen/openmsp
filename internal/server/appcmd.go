@@ -19,6 +19,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
 	"github.com/martinthommesen/openmsp/internal/execution"
+	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -74,13 +75,13 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
-	case errors.Is(err, postgres.ErrVersionConflict):
+	case errors.Is(err, postgres.ErrVersionConflict), errors.Is(err, graph.ErrStaleAlias):
 		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, postgres.ErrTenantExists), errors.Is(err, execution.ErrOperationConflict), errors.Is(err, postgres.ErrBindingExists), errors.Is(err, postgres.ErrWindowExists), errors.Is(err, postgres.ErrIdempotencyConflict), errors.Is(err, blueprint.ErrRevisionConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, postgres.ErrIdempotencyInFlight):
 		return connect.NewError(connect.CodeAborted, err)
-	case errors.Is(err, postgres.ErrInvalidLifecycleState):
+	case errors.Is(err, postgres.ErrInvalidLifecycleState), errors.Is(err, graph.ErrInvalidAlias):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, serviceorder.ErrReconcile), errors.Is(err, execution.ErrStaleOperation), errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

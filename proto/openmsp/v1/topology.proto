@@ -43,6 +43,8 @@ message EntityAlias {
   string canonical_sid_uri = 2;
   string source_connector = 3;
   google.protobuf.Timestamp updated_at = 4;
+  // Omit when creating. Supply the last observed revision when replacing a mapping.
+  string revision = 5;
 }
 
 message UpsertEntityAliasesRequest {
@@ -69,6 +71,8 @@ message ListEntityAliasesResponse {
 message DeleteEntityAliasRequest {
   string tenant_id = 1;
   string alias_uri = 2;
+  string expected_revision = 3;
+  string idempotency_key = 4;
 }
 
 message DeleteEntityAliasResponse {
@@ -211,6 +215,8 @@ message GetBlastRadiusResponse {
   repeated SidGraphNode subgraph_nodes = 3;
   repeated SidGraphEdge subgraph_edges = 4;
   ConsistencyMetadata consistency = 5;
+  // True for expired targets or when impact came from the fallback snapshot.
+  bool target_is_stale = 6;
 }
 
 message CorrelatedChangeEvent {

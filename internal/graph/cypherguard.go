@@ -1,8 +1,10 @@
 package graph
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -104,11 +106,16 @@ type RedactedBlastSummary struct {
 	UnresolvedTargetCount      int
 }
 
+type NodeRef struct {
+	TenantID string
+	URI      string
+}
+
 type BlastRadiusReport struct {
-	TargetIsStale       bool
-	AuthorizedImpacted  []ImpactedService
-	RedactedSummary     RedactedBlastSummary
-	VisitedSubgraphURIs []string
+	TargetIsStale      bool
+	AuthorizedImpacted []ImpactedService
+	RedactedSummary    RedactedBlastSummary
+	VisitedNodes       []NodeRef
 }
 
 type CorrelatedChange struct {
@@ -183,15 +190,15 @@ type Engine struct {
 	mu                sync.RWMutex
 	rootInfraTenantID string
 	nextAssertionID   int64
-	aliases           map[string]map[string]string // tenantID -> aliasURI -> canonicalURI
-	nodes             map[string]*NodeSnapshot     // "tenantID|sidURI" -> snapshot
-	edges             map[string]*EdgeSnapshot     // "srcTenant|srcURI|pred|dstTenant|dstURI" -> edge
+	aliases           map[string]map[string]Alias
+	nodes             map[string]*NodeSnapshot // "tenantID|sidURI" -> snapshot
+	edges             map[string]*EdgeSnapshot // "srcTenant|srcURI|pred|dstTenant|dstURI" -> edge
 }
 
 func NewEngine(providerRootInfraTenantID string) *Engine {
 	return &Engine{
 		rootInfraTenantID: providerRootInfraTenantID,
-		aliases:           make(map[string]map[string]string),
+		aliases:           make(map[string]map[string]Alias),
 		nodes:             make(map[string]*NodeSnapshot),
 		edges:             make(map[string]*EdgeSnapshot),
 	}
@@ -199,45 +206,6 @@ func NewEngine(providerRootInfraTenantID string) *Engine {
 
 func nodeKey(tenantID, uri string) string {
 	return tenantID + "|" + uri
-}
-
-func (e *Engine) UpsertAlias(tenantID, aliasURI, canonicalURI string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.aliases[tenantID] == nil {
-		e.aliases[tenantID] = make(map[string]string)
-	}
-	e.aliases[tenantID][aliasURI] = canonicalURI
-}
-
-func (e *Engine) ListAliases(tenantID, canonicalFilter string) map[string]string {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	out := make(map[string]string)
-	for alias, canonical := range e.aliases[tenantID] {
-		if canonicalFilter != "" && canonical != canonicalFilter {
-			continue
-		}
-		out[alias] = canonical
-	}
-	return out
-}
-
-func (e *Engine) DeleteAlias(tenantID, aliasURI string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if m := e.aliases[tenantID]; m != nil {
-		delete(m, aliasURI)
-	}
-}
-
-func (e *Engine) resolveURI(tenantID, uri string) string {
-	if m := e.aliases[tenantID]; m != nil {
-		if c, ok := m[uri]; ok {
-			return c
-		}
-	}
-	return uri
 }
 
 type Assertion struct {
@@ -553,18 +521,22 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 		anyStale bool
 	}
 	impactedByKey := make(map[string]*cfsAccum)
-	visitedSet := make(map[string]bool)
+	visitedSet := make(map[NodeRef]bool)
 
 	var report BlastRadiusReport
+	targets := make(map[string]bool, len(targetURIs))
 	for _, rawURI := range targetURIs {
 		resolved := e.resolveURI(targetTenantID, rawURI)
+		if resolved == "" || targets[resolved] {
+			continue
+		}
+		targets[resolved] = true
 		tk := nodeKey(targetTenantID, resolved)
 		targetNode, ok := e.nodes[tk]
 		if !ok || !targetNode.Active {
 			report.RedactedSummary.UnresolvedTargetCount++
 			continue
 		}
-		visitedSet[targetNode.SidURI] = true
 		tStale := targetNode.StaleAfterEpochMS <= nowMS
 		if tStale {
 			report.TargetIsStale = true
@@ -577,7 +549,13 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 			hasStale bool
 		}
 		queue := []qItem{{key: tk, hops: 0, hasStale: tStale}}
-		bestHopSeen := map[string]int{tk: 0}
+		// A longer stale route still matters to an approval decision. Keep
+		// the shortest distance for each freshness state independently.
+		type visit struct {
+			key   string
+			stale bool
+		}
+		seen := map[visit]bool{{tk, tStale}: true}
 
 		for len(queue) > 0 {
 			curr := queue[0]
@@ -586,7 +564,9 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 			if !exists || !n.Active {
 				continue
 			}
-			visitedSet[n.SidURI] = true
+			if authorizedTenants[n.TenantID] {
+				visitedSet[NodeRef{n.TenantID, n.SidURI}] = true
+			}
 			nodeStale := curr.hasStale || (n.StaleAfterEpochMS <= nowMS)
 
 			if n.SidLayer == "customer_facing_service" {
@@ -604,21 +584,21 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 				continue
 			}
 			for _, up := range revAdj[curr.key] {
-				nextHops := curr.hops + 1
-				if prevBest, seen := bestHopSeen[up.srcKey]; !seen || nextHops <= prevBest {
-					bestHopSeen[up.srcKey] = nextHops
-					queue = append(queue, qItem{
-						key:      up.srcKey,
-						hops:     nextHops,
-						hasStale: nodeStale || up.edgeStale,
-					})
+				parent := e.nodes[up.srcKey]
+				if parent == nil || !parent.Active {
+					continue
+				}
+				v := visit{up.srcKey, nodeStale || up.edgeStale || parent.StaleAfterEpochMS <= nowMS}
+				if !seen[v] {
+					seen[v] = true
+					queue = append(queue, qItem{key: up.srcKey, hops: curr.hops + 1, hasStale: v.stale})
 				}
 			}
 		}
 	}
 
 	redactedTenants := make(map[string]bool)
-	for cfsKey, acc := range impactedByKey {
+	for _, acc := range impactedByKey {
 		vip := e.cfsHasVIPSubscriberLocked(acc.node.TenantID, acc.node.SidURI)
 		sla := e.cfsMaxSLATierLocked(acc.node.TenantID, acc.node.SidURI)
 		svc := ImpactedService{
@@ -633,7 +613,6 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 			MinHopDistance:          acc.minHops,
 			HasStaleTopologyHop:     acc.anyStale,
 		}
-		_ = cfsKey
 		if authorizedTenants[acc.node.TenantID] {
 			report.AuthorizedImpacted = append(report.AuthorizedImpacted, svc)
 		} else {
@@ -652,12 +631,13 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 	}
 	report.RedactedSummary.RedactedTenantCount = len(redactedTenants)
 	sort.Slice(report.AuthorizedImpacted, func(i, j int) bool {
-		return report.AuthorizedImpacted[i].CFSURI < report.AuthorizedImpacted[j].CFSURI
+		a, b := report.AuthorizedImpacted[i], report.AuthorizedImpacted[j]
+		return cmp.Or(cmp.Compare(a.CFSURI, b.CFSURI), cmp.Compare(a.TenantID, b.TenantID)) < 0
 	})
 	for u := range visitedSet {
-		report.VisitedSubgraphURIs = append(report.VisitedSubgraphURIs, u)
+		report.VisitedNodes = append(report.VisitedNodes, u)
 	}
-	sort.Strings(report.VisitedSubgraphURIs)
+	sortRefs(report.VisitedNodes)
 	return report
 }
 
@@ -808,64 +788,67 @@ func (e *Engine) CorrelateRecentChanges(originTenantID, originURI string, traver
 	return out
 }
 
-func (e *Engine) SubgraphForURIs(authorizedTenants map[string]bool, uris []string) ([]NodeSnapshot, []EdgeSnapshot) {
+func sortRefs(refs []NodeRef) {
+	slices.SortFunc(refs, func(a, b NodeRef) int { return cmp.Or(cmp.Compare(a.URI, b.URI), cmp.Compare(a.TenantID, b.TenantID)) })
+}
+
+func sortSubgraph(nodes []NodeSnapshot, edges []EdgeSnapshot) {
+	slices.SortFunc(nodes, func(a, b NodeSnapshot) int {
+		return cmp.Or(cmp.Compare(a.SidURI, b.SidURI), cmp.Compare(a.TenantID, b.TenantID))
+	})
+	slices.SortFunc(edges, func(a, b EdgeSnapshot) int {
+		return cmp.Or(cmp.Compare(a.SubjectURI, b.SubjectURI), cmp.Compare(a.SubjectTenantID, b.SubjectTenantID), cmp.Compare(a.ObjectURI, b.ObjectURI), cmp.Compare(a.ObjectTenantID, b.ObjectTenantID), cmp.Compare(a.Predicate, b.Predicate))
+	})
+}
+
+// BlastSubgraph adds just one context hop around the original path. An
+// adjacent node must never become a new origin during map iteration.
+func (e *Engine) BlastSubgraph(authorizedTenants map[string]bool, refs []NodeRef) ([]NodeSnapshot, []EdgeSnapshot) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-
-	uriSet := make(map[string]bool, len(uris))
-	for _, u := range uris {
-		uriSet[u] = true
-	}
-
-	var nodes []NodeSnapshot
-	includedKeys := make(map[string]bool)
-	for k, n := range e.nodes {
-		if !n.Active || !authorizedTenants[n.TenantID] || !uriSet[n.SidURI] {
-			continue
+	base := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		k := nodeKey(r.TenantID, r.URI)
+		if n := e.nodes[k]; n != nil && n.Active && authorizedTenants[r.TenantID] {
+			base[k] = true
 		}
-		nodes = append(nodes, cloneNodeSnapshot(n))
-		includedKeys[k] = true
 	}
-
-	// Also include connected ChangeEvent, Party, and Agreement nodes adjacent to the subgraph
+	extra := make(map[string]bool)
 	for _, edge := range e.edges {
 		if !edge.Active || !authorizedTenants[edge.SubjectTenantID] || !authorizedTenants[edge.ObjectTenantID] {
 			continue
 		}
 		sk := nodeKey(edge.SubjectTenantID, edge.SubjectURI)
 		dk := nodeKey(edge.ObjectTenantID, edge.ObjectURI)
-		if includedKeys[sk] && !includedKeys[dk] {
-			if dn, ok := e.nodes[dk]; ok && dn.Active {
-				nodes = append(nodes, cloneNodeSnapshot(dn))
-				includedKeys[dk] = true
-			}
-		} else if includedKeys[dk] && !includedKeys[sk] {
-			if sn, ok := e.nodes[sk]; ok && sn.Active && (sn.SidLayer == "change_event" || sn.SidLayer == "party" || sn.SidLayer == "alarm") {
-				nodes = append(nodes, cloneNodeSnapshot(sn))
-				includedKeys[sk] = true
+		if base[sk] {
+			extra[dk] = true
+		}
+		if base[dk] {
+			if n := e.nodes[sk]; n != nil && (n.SidLayer == "change_event" || n.SidLayer == "party" || n.SidLayer == "alarm") {
+				extra[sk] = true
 			}
 		}
 	}
+	for k := range extra {
+		if n := e.nodes[k]; n != nil && n.Active {
+			base[k] = true
+		}
+	}
+	return e.subgraphLocked(base)
+}
 
+func (e *Engine) subgraphLocked(included map[string]bool) ([]NodeSnapshot, []EdgeSnapshot) {
+	nodes := make([]NodeSnapshot, 0, len(included))
+	for k := range included {
+		nodes = append(nodes, cloneNodeSnapshot(e.nodes[k]))
+	}
 	var edges []EdgeSnapshot
 	for _, edge := range e.edges {
-		if !edge.Active {
-			continue
-		}
-		sk := nodeKey(edge.SubjectTenantID, edge.SubjectURI)
-		dk := nodeKey(edge.ObjectTenantID, edge.ObjectURI)
-		if includedKeys[sk] && includedKeys[dk] {
+		if edge.Active && included[nodeKey(edge.SubjectTenantID, edge.SubjectURI)] && included[nodeKey(edge.ObjectTenantID, edge.ObjectURI)] {
 			edges = append(edges, *edge)
 		}
 	}
-
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].SidURI < nodes[j].SidURI })
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].SubjectURI != edges[j].SubjectURI {
-			return edges[i].SubjectURI < edges[j].SubjectURI
-		}
-		return edges[i].ObjectURI < edges[j].ObjectURI
-	})
+	sortSubgraph(nodes, edges)
 	return nodes, edges
 }
 
@@ -874,10 +857,10 @@ func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants ma
 		maxDepth = 4
 	}
 	e.mu.RLock()
+	defer e.mu.RUnlock()
 	resolved := e.resolveURI(tenantID, rootURI)
 	startKey := nodeKey(tenantID, resolved)
-	if n, ok := e.nodes[startKey]; !ok || !n.Active {
-		e.mu.RUnlock()
+	if n, ok := e.nodes[startKey]; !ok || !n.Active || !authorizedTenants[tenantID] {
 		return nil, nil
 	}
 
@@ -894,13 +877,14 @@ func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants ma
 
 	dist := map[string]int{startKey: 0}
 	queue := []string{startKey}
-	var uris []string
+	included := make(map[string]bool)
 	for len(queue) > 0 {
 		curr := queue[0]
 		queue = queue[1:]
-		if n, ok := e.nodes[curr]; ok && n.Active {
-			uris = append(uris, n.SidURI)
+		if n := e.nodes[curr]; n == nil || !n.Active {
+			continue
 		}
+		included[curr] = true
 		if dist[curr] >= maxDepth {
 			continue
 		}
@@ -911,8 +895,7 @@ func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants ma
 			}
 		}
 	}
-	e.mu.RUnlock()
-	return e.SubgraphForURIs(authorizedTenants, uris)
+	return e.subgraphLocked(included)
 }
 
 // PortalService is the public label for a service subscribed by an active

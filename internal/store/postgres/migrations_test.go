@@ -84,7 +84,11 @@ func TestWorkloadAliasMigrationLeavesExternalNamesAndUnscopedTargetsIntact(t *te
 			}
 		}
 		for _, r := range rows {
-			if got := resolveAliasURITx(ctx, tx, tenant, r.alias); got != r.want {
+			got, err := resolveAliasURITx(ctx, tx, tenant, r.alias)
+			if err != nil {
+				return err
+			}
+			if got != r.want {
 				t.Errorf("%q resolves to %q, want %q", r.alias, got, r.want)
 			}
 		}

@@ -141,7 +141,7 @@ func TestConcurrentNodeReadWriteNoMapRace(t *testing.T) {
 				for _, snap := range eng.Inventory([]string{"tenant-a"}, NodeFilter{}) {
 					_, _ = json.Marshal(snap.ActiveSources)
 				}
-				nodes, _ := eng.SubgraphForURIs(map[string]bool{"tenant-a": true}, []string{"sid:resource:k8s:deploy/hot"})
+				nodes, _ := eng.BlastSubgraph(map[string]bool{"tenant-a": true}, []NodeRef{{"tenant-a", "sid:resource:k8s:deploy/hot"}})
 				for _, snap := range nodes {
 					_, _ = json.Marshal(snap.ActiveSources)
 				}

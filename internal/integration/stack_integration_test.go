@@ -1532,6 +1532,12 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("Neo4j GetServiceSubgraph failed: err=%v nodes=%d edges=%d", err, len(subLive.Msg.GetNodes()), len(subLive.Msg.GetEdges()))
 	}
 
+	// Two tenants deliberately use the same identifiers. Test the projected
+	// traversal and its database fallback with a caller who can see both.
+	operatorGraph := openmspv1connect.NewTopologyServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
+	checkSharedIDs := seedGraphCollision(t, ctx, operatorGraph)
+	waitReady("tenant-scoped paths on the active graph", 25*time.Second, checkSharedIDs)
+
 	// Test Cross-Pod Stateless Capability JTI Single-Use Consumption (`Hardening-Q1`):
 	// Mint `ALLOW_AUTO` capability token on Pod A -> consume once on Pod A -> replay on Pod B MUST fail!
 	osloAgentOpt := bearerOpt(t, cpStateA, id.DemoActorAgentID, "agent_worker", id.DemoTenantOsloLogisticsID)
@@ -1660,6 +1666,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// (`HasStaleTopologyHop=true`), AND `EvaluateAgentAction` fails closed to `REQUIRE_HUMAN_APPROVAL`!
 	if out, err := exec.Command("docker", "stop", "-t", "1", neo1C.Name).CombinedOutput(); err != nil {
 		t.Fatalf("docker stop neo4j-1 failed: %v (%s)", err, string(out))
+	}
+
+	if err := checkSharedIDs(); err != nil {
+		t.Fatalf("PostgreSQL graph fallback: %v", err)
 	}
 
 	brFallback, err := erikTopoB.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{

@@ -1778,135 +1778,6 @@ func (s *State) CanCallerViewWorkItem(ctx context.Context, caller CallerPrincipa
 	return false
 }
 
-// ComputeBlastRadiusContext falls back to the stale PostgreSQL snapshot
-// when Neo4j lags. An unavailable persistent snapshot is an error. An empty
-// in-process graph cannot tell us which production approvals are required.
-func (s *State) ComputeBlastRadiusContext(
-	ctx context.Context,
-	caller CallerPrincipal,
-	rootInfraID string,
-	targetTenantID string,
-	targetURIs []string,
-	authTenants map[string]bool,
-	now time.Time,
-) (graph.BlastRadiusReport, error) {
-	if rootInfraID == "" {
-		_, rootInfraID = s.ProviderIDs()
-	}
-	if s.Neo4j != nil {
-		if report, err := s.Neo4j.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authTenants, now); err == nil {
-			return report, nil
-		}
-	}
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sess := sessionFromAuthMap(caller, authTenants, provID, "")
-		report, err := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now)
-		if err != nil {
-			return graph.BlastRadiusReport{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("could not load the impact of this action: %w", err))
-		}
-		return report, nil
-	}
-	report := s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now)
-	if s.Neo4j != nil {
-		report = graph.ForceStaleBlastRadiusReport(report)
-	}
-	return report, nil
-}
-
-// CorrelateRecentChangesContext routes `TEMPLATE C` to Neo4j 5.26 when enabled, with
-// automatic fallback to PostgreSQL `graph_snapshots`.
-func (s *State) CorrelateRecentChangesContext(
-	ctx context.Context,
-	caller CallerPrincipal,
-	rootInfraID string,
-	tenantID string,
-	originURI string,
-	authTenants map[string]bool,
-	lookback time.Duration,
-	maxHops int,
-	now time.Time,
-) []graph.CorrelatedChange {
-	if rootInfraID == "" {
-		_, rootInfraID = s.ProviderIDs()
-	}
-	if s.Neo4j != nil {
-		changes, err := s.Neo4j.CorrelateRecentChanges(ctx, tenantID, originURI, authTenants, lookback, maxHops, now)
-		if err == nil {
-			return changes
-		}
-	}
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sess := sessionFromAuthMap(caller, authTenants, provID, "")
-		if fb, fbErr := s.PGStore.CorrelateFallbackRecentChanges(ctx, sess, rootInfraID, tenantID, originURI, lookback, maxHops, now); fbErr == nil {
-			return fb
-		}
-	}
-	return s.Graph.CorrelateRecentChanges(tenantID, originURI, authTenants, lookback, maxHops, now)
-}
-
-// SubgraphForURIsContext serves subgraph nodes/edges from Neo4j 5.26 with automatic fallback
-// to PostgreSQL `graph_snapshots` (`Hardening-Q4`).
-func (s *State) SubgraphForURIsContext(
-	ctx context.Context,
-	caller CallerPrincipal,
-	rootInfraID string,
-	authTenants map[string]bool,
-	uris []string,
-	now time.Time,
-) ([]graph.NodeSnapshot, []graph.EdgeSnapshot) {
-	if len(uris) == 0 {
-		return nil, nil
-	}
-	if rootInfraID == "" {
-		_, rootInfraID = s.ProviderIDs()
-	}
-	if s.Neo4j != nil {
-		if nodes, edges, err := s.Neo4j.SubgraphForURIs(ctx, authTenants, uris); err == nil {
-			return nodes, edges
-		}
-	}
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sess := sessionFromAuthMap(caller, authTenants, provID, "")
-		if nodes, edges, err := s.PGStore.SubgraphForURIsFallback(ctx, sess, rootInfraID, uris, now); err == nil {
-			return nodes, edges
-		}
-	}
-	return s.Graph.SubgraphForURIs(authTenants, uris)
-}
-
-// SubgraphFromRootContext serves `TopologyService.GetServiceSubgraph` from Neo4j 5.26 with
-// automatic fallback to PostgreSQL `graph_snapshots` (`Hardening-Q4`).
-func (s *State) SubgraphFromRootContext(
-	ctx context.Context,
-	caller CallerPrincipal,
-	rootInfraID string,
-	tenantID string,
-	rootURI string,
-	authTenants map[string]bool,
-	maxDepth int,
-	now time.Time,
-) ([]graph.NodeSnapshot, []graph.EdgeSnapshot) {
-	if rootInfraID == "" {
-		_, rootInfraID = s.ProviderIDs()
-	}
-	if s.Neo4j != nil {
-		if nodes, edges, err := s.Neo4j.SubgraphFromRoot(ctx, tenantID, rootURI, authTenants, maxDepth); err == nil {
-			return nodes, edges
-		}
-	}
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sess := sessionFromAuthMap(caller, authTenants, provID, "")
-		if nodes, edges, err := s.PGStore.SubgraphFromRootFallback(ctx, sess, rootInfraID, tenantID, rootURI, maxDepth, now); err == nil {
-			return nodes, edges
-		}
-	}
-	return s.Graph.SubgraphFromRoot(tenantID, rootURI, authTenants, maxDepth)
-}
-
 func (s *State) BuildAuditInput(tenantID string, caller CallerPrincipal, action, targetURI string, payload any) postgres.AuditAppendInput {
 	zedNum := s.zedCounter.Add(1)
 	zedTok := s.CurrentZedToken()
@@ -2599,7 +2470,7 @@ func (s *State) seedReferenceEnvironment() {
 			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, true)
 		}
 	}
-	s.Graph.UpsertAlias(tFjord, "prom://prod-payments/deployment/checkout-api", "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api")
+	s.Graph.RestoreAlias(tFjord, graph.Alias{URI: "prom://prod-payments/deployment/checkout-api", CanonicalURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", Source: "prometheus", Revision: id.NewV7(), UpdatedAt: time.Now().UTC()})
 
 	for _, bp := range blueprint.Starters(s.provider.Id) {
 		bp.CreatedAt = tsNow
