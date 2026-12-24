@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
 func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
@@ -30,7 +32,7 @@ func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
 	var calls atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		pending, err := s.PGStore.ListWebhookDeliveries(r.Context(), sess, tenant, r.Header.Get("X-OpenMSP-Subscription-Id"), "dead_letter")
+		pending, _, err := s.PGStore.ListWebhookDeliveries(r.Context(), sess, tenant, r.Header.Get("X-OpenMSP-Subscription-Id"), "dead_letter", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 50})
 		if err != nil || len(pending) != 0 {
 			t.Errorf("callback before replay committed, remaining dead letters: %d, %v", len(pending), err)
 		}
@@ -67,11 +69,11 @@ func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
 			t.Fatalf("replay: %v, %v", res, err)
 		}
 	}
-	pending, err := s.PGStore.ListWebhookDeliveries(ctx, sess, tenant, other.Id, "pending")
+	pending, _, err := s.PGStore.ListWebhookDeliveries(ctx, sess, tenant, other.Id, "pending", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 50})
 	if err != nil || len(pending) != 1 || pending[0].AttemptCount != 0 {
 		t.Fatalf("unrelated subscription changed during replay: %v, %v", pending, err)
 	}
-	delivered, err := s.PGStore.ListWebhookDeliveries(ctx, sess, tenant, sub.Id, "delivered")
+	delivered, _, err := s.PGStore.ListWebhookDeliveries(ctx, sess, tenant, sub.Id, "delivered", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 50})
 	if err != nil || len(delivered) != total || calls.Load() != total {
 		t.Fatalf("delivered %d of %d, callbacks: %d, %v", len(delivered), total, calls.Load(), err)
 	}
@@ -129,7 +131,7 @@ func TestWebhookTakeoverKeepsSuccessfulReceipt(t *testing.T) {
 					t.Fatalf("enqueue: %d, %v", n, err)
 				}
 				records = func() []*v1.WebhookDeliveryRecord {
-					rows, err := s.PGStore.ListWebhookDeliveries(ctx, sess, sub.TenantId, sub.Id, "")
+					rows, _, err := s.PGStore.ListWebhookDeliveries(ctx, sess, sub.TenantId, sub.Id, "", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 50})
 					if err != nil {
 						t.Fatal(err)
 					}

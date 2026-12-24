@@ -239,6 +239,7 @@ message GetHubSubscriptionResponse {
 message UnregisterHubSubscriptionRequest {
   string tenant_id = 1;
   string subscription_id = 2;
+  string idempotency_key = 3;
 }
 
 message UnregisterHubSubscriptionResponse {
@@ -256,6 +257,8 @@ message ListHubSubscriptionsResponse {
   PageResponse page = 2;
 }
 
+// Supply the subscription and an optional pending, delivered or dead_letter filter.
+// Continue newest-first with the returned page token under the same filter.
 message ListWebhookDeliveriesRequest {
   string tenant_id = 1;
   string subscription_id = 2;

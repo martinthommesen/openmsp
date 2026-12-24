@@ -2394,14 +2394,24 @@ func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, 
 }
 
 func (s *Store) GetHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) (*v1.HubSubscription, error) {
+	return s.lookupHubSubscription(ctx, sess, []string{tenantID}, subID)
+}
+
+// TMF /hub/{id} has no tenant segment. Restrict the lookup to tenants with
+// administration rights in the caller's current session.
+func (s *Store) LookupAuthorizedHubSubscription(ctx context.Context, sess SessionContext, subID string) (*v1.HubSubscription, error) {
+	return s.lookupHubSubscription(ctx, sess, sess.AuthorizedTenantIDs, subID)
+}
+
+func (s *Store) lookupHubSubscription(ctx context.Context, sess SessionContext, tenants []string, subID string) (*v1.HubSubscription, error) {
 	var sub v1.HubSubscription
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
 			SELECT id::TEXT, tenant_id::TEXT, tmf_api_code, callback_url, query_filter, active, created_at
 			  FROM public.tmf_hub_subscriptions
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, subID).Scan(&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter, &sub.Active, &createdAt)
+			 WHERE tenant_id = ANY($1::UUID[]) AND id = $2::UUID
+		`, tenants, subID).Scan(&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter, &sub.Active, &createdAt)
 	})
 	if err != nil {
 		return nil, err
@@ -2437,24 +2447,39 @@ func (s *Store) ListHubSubscriptions(ctx context.Context, sess SessionContext, t
 	return out, err
 }
 
-func (s *Store) DeleteHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.tmf_hub_subscriptions WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, subID)
-		return err
+func (s *Store) DeleteHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) (string, error) {
+	var api string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `DELETE FROM public.tmf_hub_subscriptions
+		 WHERE tenant_id = $1::UUID AND id = $2::UUID RETURNING tmf_api_code`, tenantID, subID).Scan(&api)
 	})
+	return api, err
 }
 
-func (s *Store) ListWebhookDeliveries(ctx context.Context, sess SessionContext, tenantID, subID, statusFilter string) ([]*v1.WebhookDeliveryRecord, error) {
+type DeliveryWindow struct {
+	BeforeID     int64
+	Limit        int
+	IncludeTotal bool
+}
+
+func (s *Store) ListWebhookDeliveries(ctx context.Context, sess SessionContext, tenantID, subID, status string, window DeliveryWindow) ([]*v1.WebhookDeliveryRecord, int64, error) {
 	var out []*v1.WebhookDeliveryRecord
+	var total int64
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if window.IncludeTotal {
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM public.tmf_webhook_deliveries
+			 WHERE tenant_id = $1::UUID AND subscription_id = $2::UUID AND ($3 = '' OR status = $3)`, tenantID, subID, status).Scan(&total); err != nil {
+				return err
+			}
+		}
 		rows, err := tx.Query(ctx, `
-			SELECT id, subscription_id::TEXT, jetstream_seq, attempt_count, status, COALESCE(last_http_status, 0), next_attempt_at
+			SELECT id, subscription_id::TEXT, jetstream_seq, attempt_count, status,
+			       COALESCE(last_http_status, 0), next_attempt_at
 			  FROM public.tmf_webhook_deliveries
-			 WHERE tenant_id = $1::UUID
-			   AND ($2::TEXT = '' OR subscription_id = NULLIF($2::TEXT, '')::UUID)
-			   AND ($3 = '' OR status = $3)
-			 ORDER BY id DESC
-		`, tenantID, strings.TrimSpace(subID), strings.TrimSpace(statusFilter))
+			 WHERE tenant_id = $1::UUID AND subscription_id = $2::UUID
+			   AND ($3 = '' OR status = $3) AND id < $4
+			 ORDER BY id DESC LIMIT $5
+		`, tenantID, subID, status, window.BeforeID, window.Limit)
 		if err != nil {
 			return err
 		}
@@ -2472,7 +2497,7 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, sess SessionContext, 
 		}
 		return rows.Err()
 	})
-	return out, err
+	return out, total, err
 }
 
 func (s *Store) ReplayDeadLetterDeliveries(ctx context.Context, sess SessionContext, tenantID, subID string) (int32, error) {

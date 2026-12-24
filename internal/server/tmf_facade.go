@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/drivers"
@@ -21,7 +22,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const maxTMFBodyBytes = 1 << 20 // 1 MiB
@@ -830,64 +830,14 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 		if tid == "" {
 			tid = caller.BoundTenantID
 		}
-		tid = s.State.ResolveTenantIDContext(ctx, tid)
-		if err := s.State.CheckPermissionContext(ctx, caller, tid, PermManageTenantAdmin, true); err != nil {
+		res, err := s.registerHubSubscription(ctx, caller, &v1.RegisterHubSubscriptionRequest{
+			TenantId: tid, TmfApiCode: tmfCode, CallbackUrl: body.Callback, QueryFilter: body.Query, IdempotencyKey: extractTMFIdempotencyKey(r, ""),
+		})
+		if err != nil {
 			writeTMFConnectError(w, err)
 			return
 		}
-		isProd := s.State.Config.Profile == "production-ha"
-		if vErr := ValidateHubCallbackURLAtRegistration(body.Callback, isProd && !s.State.AllowLoopbackWebhooksForTest, !s.State.AllowLoopbackWebhooksForTest); vErr != nil {
-			writeTMFError(w, http.StatusBadRequest, "400", vErr.Error())
-			return
-		}
-
-		sub := &v1.HubSubscription{
-			Id:          id.NewV7(),
-			TenantId:    tid,
-			TmfApiCode:  tmfCode,
-			CallbackUrl: strings.TrimSpace(body.Callback),
-			QueryFilter: body.Query,
-			Active:      true,
-			CreatedAt:   timestamppb.Now(),
-		}
-		curSeq, seqErr := s.State.webhookStartSequence(ctx)
-		if seqErr != nil {
-			writeTMFError(w, http.StatusServiceUnavailable, "503", "unable to establish webhook registration boundary")
-			return
-		}
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tid, true)
-			if sErr != nil {
-				writeTMFConnectError(w, sErr)
-				return
-			}
-			stored, uErr := s.State.PGStore.UpsertHubSubscription(ctx, sess, sub, "", curSeq)
-			if uErr != nil {
-				writeTMFError(w, http.StatusInternalServerError, "500", uErr.Error())
-				return
-			}
-			if _, aErr := s.State.AppendAuditContext(ctx, sess, tid, caller, "hub.subscribed", "openmsp://hub/"+stored.Id, map[string]any{"tmf_api": tmfCode, "callback": stored.CallbackUrl}); aErr != nil {
-				writeTMFError(w, http.StatusInternalServerError, "500", aErr.Error())
-				return
-			}
-			sub = stored
-		} else {
-
-			s.State.mu.Lock()
-			s.State.hubSubscriptions[sub.Id] = sub
-			if s.State.hubSubCreatedSeq == nil {
-				s.State.hubSubCreatedSeq = make(map[string]uint64)
-			}
-			if s.State.hubSubLastDispatchedSeq == nil {
-				s.State.hubSubLastDispatchedSeq = make(map[string]uint64)
-			}
-			s.State.hubSubCreatedSeq[sub.Id] = curSeq
-			s.State.hubSubLastDispatchedSeq[sub.Id] = curSeq
-			s.State.appendAuditLocked(tid, caller, "hub.subscribed", "openmsp://hub/"+sub.Id, map[string]any{"tmf_api": tmfCode, "callback": sub.CallbackUrl})
-			s.State.mu.Unlock()
-		}
-
-		writeTMFJSON(w, http.StatusCreated, hubSubscriptionToTMF(basePath, hubPath, sub))
+		writeTMFJSON(w, http.StatusCreated, hubSubscriptionToTMF(basePath, hubPath, res.Msg.Subscription))
 	})
 
 	mux.HandleFunc(hubPath+"/", func(w http.ResponseWriter, r *http.Request) {
@@ -900,71 +850,46 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			return
 		}
 		ctx := r.Context()
-		subID, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, hubPath+"/"))
-		if strings.TrimSpace(subID) == "" || strings.Contains(subID, "/") {
+		subID := strings.TrimPrefix(r.URL.Path, hubPath+"/")
+		if !id.IsUUID(subID) {
 			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 			return
 		}
-		if s.State.PGStore != nil {
-			authMap, aErr := s.State.AuthorizedTenantMapContext(ctx, caller, PermManageTenantAdmin, r.Method == http.MethodDelete, ExtractMinZedToken(r.Header))
-			if aErr != nil || len(authMap) == 0 {
-				writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
+		var sub *v1.HubSubscription
+		if db := s.State.PGStore; db != nil {
+			sess, err := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, "", r.Method == http.MethodDelete, ExtractMinZedToken(r.Header))
+			if err != nil {
+				writeTMFConnectError(w, err)
 				return
 			}
-			for tid := range authMap {
-				sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tid, r.Method == http.MethodDelete)
-				if sErr != nil {
-					continue
-				}
-				sub, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tid, subID)
-				if gErr != nil || sub == nil || !strings.EqualFold(sub.TmfApiCode, tmfCode) {
-					continue
-				}
-				if r.Method == http.MethodGet {
-					writeTMFEntity(w, r, http.StatusOK, hubSubscriptionToTMF(basePath, hubPath, sub))
-					return
-				}
-				if dErr := s.State.PGStore.DeleteHubSubscription(ctx, sess, sub.TenantId, subID); dErr != nil {
-					writeTMFError(w, http.StatusInternalServerError, "500", dErr.Error())
-					return
-				}
-				_, _ = s.State.AppendAuditContext(ctx, sess, sub.TenantId, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID, "tmf_api": tmfCode})
-				w.WriteHeader(http.StatusNoContent)
+			sub, err = db.LookupAuthorizedHubSubscription(ctx, sess, subID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				writeTMFConnectError(w, mapStoreErrorToConnect(err))
 				return
 			}
-			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
-			return
-		}
-
-		if r.Method == http.MethodGet {
+		} else {
 			s.State.mu.RLock()
-			sub, exists := s.State.hubSubscriptions[subID]
-			allowed := exists && sub != nil && strings.EqualFold(sub.TmfApiCode, tmfCode) && s.State.CheckPermissionLocked(caller, sub.TenantId, PermManageTenantAdmin) == nil
-			var doc map[string]any
-			if allowed {
-				doc = hubSubscriptionToTMF(basePath, hubPath, sub)
+			stored := s.State.hubSubscriptions[subID]
+			if stored != nil && s.State.CheckPermissionLocked(caller, stored.TenantId, PermManageTenantAdmin) == nil {
+				sub = proto.Clone(stored).(*v1.HubSubscription)
 			}
 			s.State.mu.RUnlock()
-			if !allowed {
-				writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
-				return
-			}
-			writeTMFEntity(w, r, http.StatusOK, doc)
-			return
 		}
-
-		s.State.mu.Lock()
-		sub, exists := s.State.hubSubscriptions[subID]
-		if !exists || sub == nil || !strings.EqualFold(sub.TmfApiCode, tmfCode) || s.State.CheckPermissionLocked(caller, sub.TenantId, PermManageTenantAdmin) != nil {
-			s.State.mu.Unlock()
+		if sub == nil || !strings.EqualFold(sub.TmfApiCode, tmfCode) {
 			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 			return
 		}
-		delete(s.State.hubSubscriptions, subID)
-		delete(s.State.hubSubCreatedSeq, subID)
-		delete(s.State.hubSubLastDispatchedSeq, subID)
-		s.State.appendAuditLocked(sub.TenantId, caller, "hub.unsubscribed", "openmsp://hub/"+subID, map[string]any{"id": subID, "tmf_api": tmfCode})
-		s.State.mu.Unlock()
+		if r.Method == http.MethodGet {
+			writeTMFEntity(w, r, http.StatusOK, hubSubscriptionToTMF(basePath, hubPath, sub))
+			return
+		}
+		_, err := s.unregisterHubSubscription(ctx, caller, &v1.UnregisterHubSubscriptionRequest{
+			TenantId: sub.TenantId, SubscriptionId: subID, IdempotencyKey: extractTMFIdempotencyKey(r, ""),
+		})
+		if err != nil {
+			writeTMFConnectError(w, err)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 }
