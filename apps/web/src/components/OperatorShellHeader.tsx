@@ -1,4 +1,4 @@
-import { AutonomyTier } from "@openmsp/rpc-contracts"
+import { AutonomyTier, type JitAccessTarget } from "@openmsp/rpc-contracts"
 import { Button, KbdShortcut, ModalDialog, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
@@ -211,6 +211,9 @@ export function OperatorShellHeader(props: {
     selectedTenantId,
     setSelectedTenantId,
     authorizedTenants,
+    jitTargets,
+    directoryStatus,
+    refreshDirectory,
     effectiveTenantId,
   } = useShellContext()
 
@@ -225,11 +228,15 @@ export function OperatorShellHeader(props: {
 
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [paletteQuery, setPaletteQuery] = useState("")
-  const [jitModalTenantId, setJitModalTenantId] = useState<string | null>(null)
+  const [request, setRequest] = useState<{
+    actor: string
+    target: JitAccessTarget
+  } | null>(null)
+  const operator = persona.role === "msp_operator"
   const jitTenant =
-    persona.role === "msp_operator"
-      ? authorizedTenants.find((tenant) => tenant.id === jitModalTenantId)
-      : undefined
+    operator && request?.actor === persona.actorId ? request.target : undefined
+  const locked = operator ? jitTargets.filter((t) => !t.active) : []
+  const temporary = new Set(jitTargets.filter((t) => t.active).map((t) => t.id))
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
   const tenants = authorizedTenants
@@ -275,15 +282,10 @@ export function OperatorShellHeader(props: {
   }
 
   const handleTenantSelect = (nextTenantId: string) => {
-    if (nextTenantId !== "ALL") {
-      const tenant = tenants.find((t) => t.id === nextTenantId)
-      if (
-        persona.role === "msp_operator" &&
-        tenant?.autonomyGovernance?.requireJitForMsp
-      ) {
-        setJitModalTenantId(nextTenantId)
-        return
-      }
+    const target = locked.find((t) => t.id === nextTenantId)
+    if (target) {
+      setRequest({ actor: persona.actorId, target })
+      return
     }
     requestTenant(nextTenantId)
   }
@@ -382,26 +384,39 @@ export function OperatorShellHeader(props: {
             </label>
             <select
               id={tenantSelectId}
-              value={
-                persona.role === "msp_operator"
-                  ? selectedTenantId
-                  : effectiveTenantId
-              }
+              value={operator ? selectedTenantId : effectiveTenantId}
+              disabled={!operator && !tenants.length}
               onChange={(e) => handleTenantSelect(e.target.value)}
               {...stylex.props(ui.field, styles.tenantSelect)}
             >
-              {persona.role === "msp_operator" ? (
+              {operator ? (
                 <option value="ALL">All authorized tenants</option>
+              ) : !tenants.length ? (
+                <option value="">
+                  {directoryStatus === "pending"
+                    ? "Loading tenants"
+                    : "No tenants available"}
+                </option>
               ) : null}
               {tenants.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.displayName} ({formatTierShort(t.defaultAutonomyTier)}
-                  {t.autonomyGovernance?.requireJitForMsp
-                    ? ", JIT Lockbox"
-                    : ""}
-                  )
+                  {t.displayName}
+                  {!isAuditor &&
+                    " (" +
+                      formatTierShort(t.defaultAutonomyTier) +
+                      (temporary.has(t.id) ? ", temporary access" : "") +
+                      ")"}
                 </option>
               ))}
+              {locked.length > 0 && (
+                <optgroup label="Request temporary access">
+                  {locked.map((target) => (
+                    <option key={target.id} value={target.id}>
+                      {target.displayName}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
           {compact ? (
@@ -473,6 +488,12 @@ export function OperatorShellHeader(props: {
             </nav>
           </div>
         </div>
+        {directoryStatus === "error" && (
+          <div {...stylex.props(ui.actions)}>
+            <span role="alert">Could not refresh tenant access.</span>
+            <Button onClick={() => void refreshDirectory()}>Retry</Button>
+          </div>
+        )}
       </header>
 
       <ModalDialog
@@ -544,7 +565,7 @@ export function OperatorShellHeader(props: {
 
       <ModalDialog
         open={!!jitTenant}
-        onClose={() => setJitModalTenantId(null)}
+        onClose={() => setRequest(null)}
         allowBackdropDismiss={false}
         title="Request temporary access"
       >
@@ -552,9 +573,9 @@ export function OperatorShellHeader(props: {
           <JitAccessForm
             key={persona.actorId + "|" + jitTenant.id}
             tenant={jitTenant}
-            onClose={() => setJitModalTenantId(null)}
+            onClose={() => setRequest(null)}
             onResult={({ message, active }) => {
-              setJitModalTenantId(null)
+              setRequest(null)
               props.onBannerMessage?.({ tone: "info", message })
               if (active) requestTenant(jitTenant.id)
             }}

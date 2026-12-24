@@ -42,6 +42,7 @@ func TestPostgresJITGrantBoundToApprovedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	org.AutonomyGovernance.RequireJitForMsp = true
 	org.AutonomyGovernance.JitApprovalMode = v1.JitApprovalMode_JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL
 	if err := st.PGStore.UpsertTenant(ctx, sess, org); err != nil {
 		t.Fatal(err)
@@ -105,6 +106,31 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 			t.Fatalf("access at %v: got %v want %v: %v", after, got, want, err)
 		}
 	}
+	checkDirectory := func(want bool) {
+		t.Helper()
+		dir, err := cp.ListAuthorizedTenants(ctx, v101AuthReq(&v1.ListAuthorizedTenantsRequest{}, operator))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var visible, targeted bool
+		for _, org := range dir.Msg.Tenants {
+			if org.Id == tenant {
+				if !org.GetAutonomyGovernance().GetRequireJitForMsp() {
+					t.Fatal("temporary access masked the configured policy")
+				}
+				visible = true
+			}
+		}
+		for _, target := range dir.Msg.JitTargets {
+			if target.Id == tenant && target.Active == want && target.DisplayName != "" && target.MaxJitDurationSecs > 0 {
+				targeted = true
+			}
+		}
+		if visible != want || !targeted {
+			t.Errorf("want temporary access=%v, got visible=%v target=%v", want, visible, targeted)
+		}
+	}
+	checkDirectory(false)
 	short, err := request(ticketRef, 120)
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +169,7 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 	}
 	assertAccess(time.Minute, true)
 	assertAccess(3*time.Minute, false)
+	checkDirectory(true)
 	if err := decide(long, false); err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +206,7 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 		t.Fatalf("approved after resolution: %v", err)
 	}
 	assertAccess(3*time.Minute, false)
+	checkDirectory(true)
 	if err := decide(later, false); err != nil {
 		t.Fatalf("rejected grant had committed a vote: %v", err)
 	}

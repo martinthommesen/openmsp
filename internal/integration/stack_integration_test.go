@@ -856,7 +856,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	astridLeadOpt := bearerOpt(t, cpStateA, id.DemoActorAstridID, "msp_lead", "")
 	auditorOpt := bearerOpt(t, cpStateA, id.DemoActorAuditorID, "compliance_auditor", "")
 	defenseCisoID := id.DeterministicV5("actor:defense-ciso")
-	defenseCisoOpt := bearerOpt(t, cpStateA, defenseCisoID, "client_admin", id.DemoTenantNordicDefenseID)
+	defenseCisoOpt, defenseCisoToken := bearerOptWithToken(t, cpStateA, defenseCisoID, "client_admin", id.DemoTenantNordicDefenseID)
 
 	erikOpsA := openmspv1connect.NewOperationsServiceClient(cpSrvA.Client(), cpSrvA.URL, erikOpt)
 	erikOpsB := openmspv1connect.NewOperationsServiceClient(cpSrvB.Client(), cpSrvB.URL, erikOpt)
@@ -866,6 +866,31 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	cisoIntelB := openmspv1connect.NewIntelligenceServiceClient(cpSrvB.Client(), cpSrvB.URL, defenseCisoOpt)
 	cisoPartyB := openmspv1connect.NewPartyServiceClient(cpSrvB.Client(), cpSrvB.URL, defenseCisoOpt)
 
+	checkErikDirectory := func(want bool) {
+		t.Helper()
+		dir, err := erikPartyA.ListAuthorizedTenants(ctx, connect.NewRequest(&v1.ListAuthorizedTenantsRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var visible, targeted bool
+		for _, org := range dir.Msg.Tenants {
+			if org.Id == id.DemoTenantNordicDefenseID {
+				if !org.GetAutonomyGovernance().GetRequireJitForMsp() {
+					t.Fatal("temporary access masked the configured policy")
+				}
+				visible = true
+			}
+		}
+		for _, target := range dir.Msg.JitTargets {
+			if target.Id == id.DemoTenantNordicDefenseID && target.Active == want && target.DisplayName != "" && target.MaxJitDurationSecs > 0 {
+				targeted = true
+			}
+		}
+		if visible != want || !targeted {
+			t.Errorf("want temporary access=%v, got visible=%v target=%v", want, visible, targeted)
+		}
+	}
+	checkErikDirectory(false)
 	// Without JIT elevation, Erik is DENIED on Nordic Defense on BOTH Pod A and Pod B!
 	if _, err := erikOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
@@ -922,6 +947,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	// Immediately after Pod B writes the `jit_window_active` caveat tuple to SpiceDB,
 	// Erik can read `ND-SEC-881` on Pod B AND create a Trouble Ticket on Pod A!
+	checkErikDirectory(true)
 	ndReadB, err := erikOpsB.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
 		TenantId:       id.DemoTenantNordicDefenseID,
 		IdOrDisplayKey: "ND-SEC-881",
@@ -969,6 +995,15 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		tombstoneCh <- fmt.Errorf("StreamDeltas closed without DELTA_KIND_TOMBSTONE_SCOPE: %v", liveStream.Err())
 	}()
 
+	cisoSync := openmspv1connect.NewSyncServiceClient(cpSrvA.Client(), cpSrvA.URL, defenseCisoOpt)
+	cisoSnapshot, err := cisoSync.BootstrapSyncSnapshot(ctx, connect.NewRequest(&v1.BootstrapSyncSnapshotRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cisoSnapshot.Msg.Cursors) != 4 {
+		t.Fatalf("customer scopes: %v", cisoSnapshot.Msg.Cursors)
+	}
+
 	// Customer CISO revokes all tenant JIT grants on Pod B -> publishes `openmsp.<tenant>.control` tombstone to JetStream!
 	if _, err := cisoPartyB.RevokeJitElevation(ctx, connect.NewRequest(&v1.RevokeJitElevationRequest{
 		TenantId: id.DemoTenantNordicDefenseID,
@@ -985,6 +1020,35 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	streamCancel()
 	_ = liveStream.Close()
+	checkErikDirectory(false)
+
+	customerRead := connect.NewRequest(&v1.StreamDeltasRequest{
+		ExpectedStoreEpochId: cisoSnapshot.Msg.StoreEpochId,
+		Cursors:              cisoSnapshot.Msg.Cursors, ResumeSnapshot: true,
+	})
+	customerRead.Header().Set("X-OpenMSP-Stream-Mode", "catchup_once")
+	customerRead.Header().Set("Authorization", "Bearer "+defenseCisoToken)
+	catchup, err := cisoSync.StreamDeltas(ctx, customerRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catchup.Close()
+	advanced := false
+	for catchup.Receive() {
+		for _, delta := range catchup.Msg().Deltas {
+			if delta.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE || delta.Kind == v1.DeltaKind_DELTA_KIND_RESET_REQUIRED {
+				t.Fatalf("revoking an MSP grant evicted the customer: %v", delta)
+			}
+		}
+		for _, cursor := range catchup.Msg().UpdatedCursors {
+			if cursor.TenantId == id.DemoTenantNordicDefenseID && cursor.LastJetstreamSeq > cisoSnapshot.Msg.Cursors[0].LastJetstreamSeq {
+				advanced = true
+			}
+		}
+	}
+	if catchup.Err() != nil || !advanced {
+		t.Fatalf("customer stream did not advance past the revocation: %v", catchup.Err())
+	}
 
 	if _, err := erikOpsA.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantNordicDefenseID,

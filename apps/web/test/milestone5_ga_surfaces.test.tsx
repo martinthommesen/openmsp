@@ -43,6 +43,7 @@ import {
   enableTestDemoMode,
   PERSONA_PRESETS,
   approvalsCollection,
+  purgeTenantScopeFromClient,
   setCustomRpcClientsForTests,
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
@@ -513,17 +514,153 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     }
   })
 
+  it("separates requestable tenants, keeps granted tenants usable and removes the last scope when a refresh fails", async () => {
+    let revoked = false
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => {
+          if (revoked)
+            throw new ConnectError("Directory unavailable", Code.Unavailable)
+          return {
+            tenants: [
+              {
+                ...FIXTURE_TENANTS[0]!,
+                autonomyGovernance: { requireJitForMsp: true },
+              },
+            ],
+            jitTargets: FIXTURE_TENANTS.map(({ id, displayName }) => ({
+              id,
+              displayName,
+              maxJitDurationSecs: 600,
+              active: id === TENANT_A,
+            })),
+          }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/integrations")
+    const { host } = mounted
+    try {
+      const header = await waitFor(() => {
+        const el = findLabeledControl<HTMLSelectElement>(
+          host,
+          "Tenant",
+          "select",
+        )
+        expect(el.querySelector("optgroup")?.label).toBe(
+          "Request temporary access",
+        )
+        expect(el.querySelector("optgroup")?.textContent).toContain(
+          "Beta Energy",
+        )
+        const target = findLabeledControl<HTMLSelectElement>(
+          host,
+          "Target Tenant",
+          "select",
+        )
+        expect(Array.from(target.options, (o) => o.value)).toEqual([
+          "",
+          TENANT_A,
+        ])
+        return el
+      })
+      await act(async () => setControlValue(header, TENANT_A))
+      await waitFor(() => {
+        expect(host.querySelector("dialog[open]")).toBeNull()
+        expect(header.value).toBe(TENANT_A)
+        expect(header.selectedOptions[0]?.textContent).toContain(
+          "temporary access",
+        )
+      })
+      revoked = true
+      await act(async () => {
+        await purgeTenantScopeFromClient(TENANT_A)
+      })
+      await waitFor(() => {
+        expect(host.textContent).toContain("Could not refresh tenant access")
+        const el = findLabeledControl<HTMLSelectElement>(
+          host,
+          "Tenant",
+          "select",
+        )
+        expect(el.value).toBe("ALL")
+        expect(el.textContent).not.toContain("Alpha Bank")
+        expect(
+          findLabeledControl<HTMLSelectElement>(host, "Target Tenant", "select")
+            .options.length,
+        ).toBe(1)
+      })
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it("parks portal work on revocation until the operator explicitly chooses a different organization", async () => {
+    let revoked = false
+    let lookups = 0
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => {
+          lookups++
+          return { tenants: revoked ? [FIXTURE_TENANTS[1]!] : FIXTURE_TENANTS }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/portal")
+    const { host } = mounted
+    try {
+      await waitFor(() => {
+        expect(
+          findLabeledControl<HTMLSelectElement>(host, "Organization", "select")
+            .value,
+        ).toBe(TENANT_A)
+      })
+      expect(lookups).toBe(1)
+      const input = () =>
+        host.querySelector<HTMLInputElement>('input[type="search"]')
+      await act(async () =>
+        setControlValue(input()!, "Private instructions for Alpha"),
+      )
+      revoked = true
+      await act(async () => {
+        await purgeTenantScopeFromClient(TENANT_A)
+      })
+      const select = await waitFor(() => {
+        expect(host.textContent).toContain(
+          "Access to this organization has ended",
+        )
+        expect(input()).toBeNull()
+        const el = findLabeledControl<HTMLSelectElement>(
+          host,
+          "Organization",
+          "select",
+        )
+        expect(el.value).toBe("")
+        return el
+      })
+      await act(async () => setControlValue(select, TENANT_B))
+      await waitFor(() => {
+        expect(host.querySelector("h1")?.textContent).toContain("Beta Energy")
+        expect(input()?.value).toBe("")
+      })
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
   it("requires fresh access details and retries a lost response without switching on pending approval", async () => {
     const attempts: RequestJitElevationRequest[] = []
     const transport = createRouterTransport(({ service }) => {
       service(PartyService, {
         listAuthorizedTenants: () => ({
-          tenants: FIXTURE_TENANTS.map((t) => ({
-            ...t,
-            autonomyGovernance: {
-              requireJitForMsp: true,
-              maxJitDurationSecs: 900,
-            },
+          tenants: [],
+          jitTargets: FIXTURE_TENANTS.map(({ id, displayName }) => ({
+            id,
+            displayName,
+            maxJitDurationSecs: 900,
+            active: false,
           })),
         }),
         requestJitElevation: (req) => {

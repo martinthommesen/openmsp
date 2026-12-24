@@ -350,6 +350,8 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 	}
 
 	switch perm {
+	case "jit_operator":
+		return subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "jit_operator", subType, subID, now)
 	case "execute_as_tenant_agent":
 		return activeAgent()
 	case "msp_operator":

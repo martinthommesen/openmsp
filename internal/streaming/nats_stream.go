@@ -198,16 +198,15 @@ func (b *NATSStreamBus) PublishWALEvent(ctx context.Context, ev RelayedWALEvent)
 	return b.JS.Publish(ctx, ev.NATSSubject, wire, jetstream.WithMsgID(ev.EventID))
 }
 
-// PublishScopeTombstone publishes an immediate cross-pod control tombstone (`openmsp.<tenantID>.control`)
-// onto NATS JetStream so every stateless control-plane pod's shared fan-out iterator broadcasts
-// `DELTA_KIND_TOMBSTONE_SCOPE` across `WORK_ITEMS`, `ALARMS`, and `APPROVALS` (e.g., on `RevokeJitElevation`).
+// PublishScopeTombstone wakes every pod reading the tenant. The stream
+// handler verifies each caller's access before telling it to drop a scope.
 func (b *NATSStreamBus) PublishScopeTombstone(ctx context.Context, eventID, tenantID, reason string) (uint64, error) {
 	if b == nil || b.JS == nil {
 		return 0, nil
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason":      reason,
-		"collections": []string{"WORK_ITEMS", "ALARMS", "APPROVALS"},
+		"collections": []string{"WORK_ITEMS", "ALARMS", "APPROVALS", "CFS_HEALTH"},
 	})
 	ack, err := b.PublishWALEvent(ctx, RelayedWALEvent{
 		EventID:          eventID,

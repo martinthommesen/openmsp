@@ -1,4 +1,4 @@
-import type { Tenant } from "@openmsp/rpc-contracts"
+import { type TenantDirectory, useTenantDirectory } from "./runtime/useTenantDirectory"
 import {
   AppThemeRoot,
   Button,
@@ -9,7 +9,7 @@ import {
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQueryClient } from "@tanstack/react-query"
 import {
   createRootRoute,
   createRoute,
@@ -45,8 +45,6 @@ import {
   logoutAndShredBrowserSession,
   type OidcPersonaRole,
   PERSONA_PRESETS,
-  registerUiQueryCachePurgeListener,
-  runWithResilientRpc,
   subscribeSessionState,
   subscribeSyncStatus,
   switchActivePersonaAndPurgeCaches,
@@ -169,7 +167,7 @@ const gateStyles = stylex.create({
   },
 })
 
-export interface ShellContextValue {
+export interface ShellContextValue extends TenantDirectory {
   readonly scheme: ColorSchemePreference
   readonly setScheme: (next: ColorSchemePreference) => void
   readonly sessionVault: BrowserRamSessionVault | null
@@ -179,7 +177,6 @@ export interface ShellContextValue {
   readonly devAuthEnabled: boolean
   readonly selectedTenantId: string
   readonly setSelectedTenantId: (tenantId: string) => void
-  readonly authorizedTenants: ReadonlyArray<Tenant>
   readonly isAllTenantsAggregate: boolean
   readonly activeTenantId: string
   readonly effectiveTenantId: string
@@ -221,6 +218,9 @@ const ShellContext = createContext<ShellContextValue>({
   selectedTenantId: "ALL",
   setSelectedTenantId: () => {},
   authorizedTenants: [],
+  jitTargets: [],
+  directoryStatus: "pending",
+  refreshDirectory: async () => false,
   isAllTenantsAggregate: true,
   activeTenantId: "",
   effectiveTenantId: "",
@@ -555,73 +555,42 @@ function RootShell() {
     location.pathname !== "/auth/callback" &&
     sessionState.status === "AUTHENTICATED"
 
-  const tenantsQuery = useQuery({
-    queryKey: ["tenants", persona.actorId, persona.role],
-    enabled: canQueryTenants,
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "PartyService.ListAuthorizedTenants",
-        (c, rpcSignal) =>
-          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
-        { signal },
-      ),
-  })
-
-  const authorizedTenants = tenantsQuery.data?.tenants ?? []
-
-  // W06: Never silently fall back to tenants[0] when MSP operator is in All Authorized Tenants aggregate view!
-  const isAllTenantsAggregate =
-    persona.role === "msp_operator" &&
-    !persona.boundTenantId &&
-    selectedTenantId === "ALL"
-
-  const resolvedSingleTenantId =
-    selectedTenantId !== "ALL" &&
-    (authorizedTenants.length === 0 ||
-      authorizedTenants.some((t) => t.id === selectedTenantId))
-      ? selectedTenantId
-      : persona.boundTenantId
-        ? persona.boundTenantId
-        : persona.role !== "msp_operator"
-          ? (authorizedTenants.find((t) => !t.isProviderRootInfra)?.id ??
-            authorizedTenants[0]?.id ??
-            "")
-          : ""
-
-  const activeTenantId = isAllTenantsAggregate ? "" : resolvedSingleTenantId
-  const effectiveTenantId = activeTenantId
-  const selectedMutationTenantId = activeTenantId
+  const directory = useTenantDirectory(persona, canQueryTenants)
+  const { authorizedTenants, directoryStatus } = directory
+  const operator = persona.role === "msp_operator" && !persona.boundTenantId
+  const requested = persona.boundTenantId ?? selectedTenantId
+  const selected = authorizedTenants.find((tenant) => tenant.id === requested)
+  const activeTenantId =
+    selected?.id ??
+    (operator || persona.boundTenantId
+      ? ""
+      : (authorizedTenants.find((t) => !t.isProviderRootInfra)?.id ??
+        authorizedTenants[0]?.id ??
+        ""))
+  const isAllTenantsAggregate = operator && !activeTenantId
 
   useEffect(() => {
     setSelectedTenantId(persona.boundTenantId ?? "ALL")
   }, [persona.actorId, persona.role, persona.boundTenantId])
 
   useEffect(() => {
-    if (
-      persona.role === "msp_operator" &&
-      !persona.boundTenantId &&
-      selectedTenantId !== "ALL" &&
-      authorizedTenants.length > 0 &&
-      !authorizedTenants.some((t) => t.id === selectedTenantId)
-    ) {
+    if (directoryStatus === "pending" || persona.boundTenantId) return
+    if (operator && !selected && selectedTenantId !== "ALL") {
       setSelectedTenantId("ALL")
-      return
-    }
-    if (
-      persona.role !== "msp_operator" &&
-      resolvedSingleTenantId !== "" &&
-      (selectedTenantId === "ALL" ||
-        (authorizedTenants.length > 0 &&
-          !authorizedTenants.some((t) => t.id === selectedTenantId)))
+    } else if (
+      !operator &&
+      activeTenantId &&
+      activeTenantId !== selectedTenantId
     ) {
-      setSelectedTenantId(resolvedSingleTenantId)
+      setSelectedTenantId(activeTenantId)
     }
   }, [
-    persona.role,
+    directoryStatus,
     persona.boundTenantId,
-    resolvedSingleTenantId,
+    operator,
+    selected,
+    activeTenantId,
     selectedTenantId,
-    authorizedTenants,
   ])
 
   const setScheme = useCallback((next: ColorSchemePreference) => {
@@ -653,20 +622,6 @@ function RootShell() {
   }, [])
 
   useEffect(() => {
-    return registerUiQueryCachePurgeListener((scope) => {
-      if (scope.type === "all") {
-        queryClient.clear()
-      } else {
-        queryClient.removeQueries({
-          predicate: (query) =>
-            Array.isArray(query.queryKey) &&
-            query.queryKey.includes(scope.tenantId),
-        })
-      }
-    })
-  }, [queryClient])
-
-  useEffect(() => {
     if (location.pathname === "/auth/callback") {
       return
     }
@@ -690,15 +645,13 @@ function RootShell() {
     async (next: ActivePersona) => {
       setSelectedTenantId(next.boundTenantId ?? "ALL")
       await switchActivePersonaAndPurgeCaches(next)
-      queryClient.clear()
     },
-    [queryClient],
+    [],
   )
 
   const signOut = useCallback(async () => {
     await logoutAndShredBrowserSession()
-    queryClient.clear()
-  }, [queryClient])
+  }, [])
 
   const notifyOidcSessionReady = useCallback(
     (nextPersona: ActivePersona) => {
@@ -720,11 +673,11 @@ function RootShell() {
         devAuthEnabled: devAuth,
         selectedTenantId,
         setSelectedTenantId,
-        authorizedTenants,
+        ...directory,
         isAllTenantsAggregate,
         activeTenantId,
-        effectiveTenantId,
-        selectedMutationTenantId,
+        effectiveTenantId: activeTenantId,
+        selectedMutationTenantId: activeTenantId,
         switchPersona,
         signOut,
         retryBootstrap,
@@ -733,6 +686,7 @@ function RootShell() {
     >
       <AppThemeRoot scheme={scheme}>
         <GuardedWorkspaceOutlet
+          key={JSON.stringify([persona.actorId,persona.role,persona.boundTenantId])}
           sessionState={sessionState}
           retryBootstrap={retryBootstrap}
         />

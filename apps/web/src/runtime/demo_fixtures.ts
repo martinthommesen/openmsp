@@ -988,85 +988,106 @@ export const createDemoFallbackClients = (
       }),
       listAuthorizedTenants: () => {
         const persona = hooks.getCurrentPersona()
+        const operator = persona.role === "msp_operator"
+        const active = hasGrant()
+        const organizations = [
+          {
+            id: DEMO_IDS.tenantFjordBank,
+            providerId: DEMO_IDS.providerNordicCloud,
+            slug: "fjordbank-asa",
+            displayName: "FjordBank ASA",
+            status: TenantStatus.ACTIVE,
+            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+            autonomyGovernance: {
+              requireClientProductionSignoff: true,
+              requireJitForMsp: false,
+            },
+            whiteLabelConfig: {
+              brandName: "FjordBank Service Hub",
+              customDomain: "service.fjordbank.no",
+              primaryColorHex: "#1D4ED8",
+            },
+          },
+          {
+            id: DEMO_IDS.tenantOsloLogistics,
+            providerId: DEMO_IDS.providerNordicCloud,
+            slug: "oslo-logistics",
+            displayName: "Oslo Logistics AS",
+            status: TenantStatus.ACTIVE,
+            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+            autonomyGovernance: {
+              requireClientProductionSignoff: false,
+              requireJitForMsp: false,
+            },
+            whiteLabelConfig: {
+              brandName: "Oslo Logistics IT Portal",
+              customDomain: "it.oslologistics.no",
+              primaryColorHex: "#0369A1",
+            },
+          },
+          {
+            id: DEMO_IDS.tenantBergenEnergy,
+            providerId: DEMO_IDS.providerNordicCloud,
+            slug: "bergen-energy",
+            displayName: "Bergen Energy Grid",
+            status: TenantStatus.ACTIVE,
+            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
+            autonomyGovernance: {
+              requireClientProductionSignoff: false,
+              requireJitForMsp: false,
+            },
+            whiteLabelConfig: {
+              brandName: "Bergen Grid Operations",
+              customDomain: "support.bergengrid.no",
+              primaryColorHex: "#15803D",
+            },
+          },
+          {
+            id: DEMO_IDS.tenantNordicDefense,
+            providerId: DEMO_IDS.providerNordicCloud,
+            slug: "nordic-defense",
+            displayName: "Nordic Defense Systems",
+            status: TenantStatus.ACTIVE,
+            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
+            autonomyGovernance: {
+              requireClientProductionSignoff: true,
+              requireJitForMsp: true,
+              jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
+              maxJitDurationSecs: 3600,
+            },
+            whiteLabelConfig: {
+              brandName: "Nordic Defense Support",
+              customDomain: "portal.nordicdefense.no",
+              primaryColorHex: "#334155",
+            },
+          },
+        ]
+        const restricted = organizations.find(
+          (t) => t.id === DEMO_IDS.tenantNordicDefense,
+        )!
         return {
-          tenants: [
-            {
-              id: DEMO_IDS.tenantFjordBank,
-              providerId: DEMO_IDS.providerNordicCloud,
-              slug: "fjordbank-asa",
-              displayName: "FjordBank ASA",
-              status: TenantStatus.ACTIVE,
-              defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-              autonomyGovernance: {
-                requireClientProductionSignoff: true,
-                requireJitForMsp: false,
-              },
-              whiteLabelConfig: {
-                brandName: "FjordBank Service Hub",
-                customDomain: "service.fjordbank.no",
-                primaryColorHex: "#1D4ED8",
-              },
-            },
-            {
-              id: DEMO_IDS.tenantOsloLogistics,
-              providerId: DEMO_IDS.providerNordicCloud,
-              slug: "oslo-logistics",
-              displayName: "Oslo Logistics AS",
-              status: TenantStatus.ACTIVE,
-              defaultAutonomyTier:
-                AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-              autonomyGovernance: {
-                requireClientProductionSignoff: false,
-                requireJitForMsp: false,
-              },
-              whiteLabelConfig: {
-                brandName: "Oslo Logistics IT Portal",
-                customDomain: "it.oslologistics.no",
-                primaryColorHex: "#0369A1",
-              },
-            },
-            {
-              id: DEMO_IDS.tenantBergenEnergy,
-              providerId: DEMO_IDS.providerNordicCloud,
-              slug: "bergen-energy",
-              displayName: "Bergen Energy Grid",
-              status: TenantStatus.ACTIVE,
-              defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
-              autonomyGovernance: {
-                requireClientProductionSignoff: false,
-                requireJitForMsp: false,
-              },
-              whiteLabelConfig: {
-                brandName: "Bergen Grid Operations",
-                customDomain: "support.bergengrid.no",
-                primaryColorHex: "#15803D",
-              },
-            },
-            {
-              id: DEMO_IDS.tenantNordicDefense,
-              providerId: DEMO_IDS.providerNordicCloud,
-              slug: "nordic-defense",
-              displayName: "Nordic Defense Systems",
-              status: TenantStatus.ACTIVE,
-              defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
-              autonomyGovernance: {
-                requireClientProductionSignoff: true,
-                requireJitForMsp: !hasGrant(),
-                jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
-                maxJitDurationSecs: 3600,
-              },
-              whiteLabelConfig: {
-                brandName: "Nordic Defense Support",
-                customDomain: "portal.nordicdefense.no",
-                primaryColorHex: "#334155",
-              },
-            },
-          ].filter(
-            (t) =>
-              persona.role === "msp_operator" ||
-              !persona.boundTenantId ||
-              t.id === persona.boundTenantId,
-          ),
+          tenants:
+            persona.role === "compliance_auditor"
+              ? organizations.map(({ id, displayName }) => ({
+                  id,
+                  displayName,
+                }))
+              : organizations.filter((t) =>
+                  operator
+                    ? t.id !== restricted.id || active
+                    : t.id === persona.boundTenantId,
+                ),
+          jitTargets: operator
+            ? [
+                {
+                  id: restricted.id,
+                  displayName: restricted.displayName,
+                  maxJitDurationSecs:
+                    restricted.autonomyGovernance.maxJitDurationSecs,
+                  active,
+                },
+              ]
+            : [],
         }
       },
       requestJitElevation: (req) => {

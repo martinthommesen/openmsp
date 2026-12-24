@@ -107,3 +107,80 @@ func TestSyncAccessChangesRequireNewSnapshotWithStoragePolicy(t *testing.T) {
 		}
 	}
 }
+
+// Scope events wake all readers of the tenant. Only the identity whose
+// permission was withdrawn should discard its data.
+func TestSyncRevocationOnlyWithdrawsTheAffectedGrant(t *testing.T) {
+	st, cp, srv, lead, operator := v101StartMemServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tenant := id.DemoTenantNordicDefenseID
+	client := openmspv1connect.NewSyncServiceClient(srv.Client(), srv.URL)
+	st.mu.Lock()
+	for _, actor := range []string{id.DemoActorAstridID, id.DemoActorErikID} {
+		st.jitGrants[tenant+"|"+actor] = &jitElevationGrant{TenantID: tenant, SubjectID: actor, State: v1.JitGrantState_JIT_GRANT_STATE_ACTIVE, ExpiresAt: time.Now().Add(time.Hour)}
+	}
+	st.mu.Unlock()
+	snapshot := func(token string) *v1.BootstrapSyncSnapshotResponse {
+		t.Helper()
+		before, err := client.BootstrapSyncSnapshot(ctx, v101AuthReq(&v1.BootstrapSyncSnapshotRequest{}, token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range before.Msg.Cursors {
+			if c.TenantId == tenant {
+				return before.Msg
+			}
+		}
+		t.Fatal("missing initial scope")
+		return nil
+	}
+	left, right := snapshot(lead), snapshot(operator)
+	if _, err := cp.RevokeJitElevation(ctx, v101AuthReq(&v1.RevokeJitElevationRequest{TenantId: tenant, IdempotencyKey: id.NewV7()}, operator)); err != nil {
+		t.Fatal(err)
+	}
+	check := func(token string, before *v1.BootstrapSyncSnapshotResponse, revoked bool) {
+		t.Helper()
+		req := v101AuthReq(&v1.StreamDeltasRequest{Cursors: before.Cursors, ExpectedStoreEpochId: before.StoreEpochId, ResumeSnapshot: true}, token)
+		req.Header().Set("X-OpenMSP-Stream-Mode", "catchup_once")
+		stream, err := client.StreamDeltas(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		removals := map[v1.SyncCollection]bool{}
+		advanced := false
+		for stream.Receive() {
+			for _, c := range stream.Msg().UpdatedCursors {
+				if c.TenantId == tenant {
+					advanced = true
+				}
+			}
+			for _, d := range stream.Msg().Deltas {
+				if d.Kind == v1.DeltaKind_DELTA_KIND_RESET_REQUIRED {
+					t.Fatal("unexpected global reset")
+				}
+				if d.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
+					if d.TenantId != tenant || removals[d.Collection] {
+						t.Fatalf("unexpected tombstone %v", d)
+					}
+					removals[d.Collection] = true
+				} else if revoked && d.TenantId == tenant {
+					t.Fatal("received tenant data after revocation")
+				}
+			}
+		}
+		if err := stream.Err(); err != nil {
+			t.Fatal(err)
+		}
+		expected := 0
+		if revoked {
+			expected = 4
+		}
+		if len(removals) != expected || advanced == revoked {
+			t.Errorf("revoked=%v got %d tombstones, cursor advanced=%v", revoked, len(removals), advanced)
+		}
+	}
+	check(lead, left, false)
+	check(operator, right, true)
+}

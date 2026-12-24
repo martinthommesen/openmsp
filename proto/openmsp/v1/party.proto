@@ -146,10 +146,23 @@ message ListAuthorizedTenantsRequest {
   ReadConsistency consistency = 2;
 }
 
+// An operator can request or end temporary access without seeing the
+// tenant's configuration. Active grants also appear in tenants.
+message JitAccessTarget {
+  string id = 1;
+  string display_name = 2;
+  int32 max_jit_duration_secs = 3;
+  bool active = 4;
+}
+
 message ListAuthorizedTenantsResponse {
+  // Accessible tenants, preserving the configured governance policy.
+  // Metadata-only auditors receive only tenant IDs and display names.
   repeated Tenant tenants = 1;
+  // The page counts unique tenants across both lists.
   PageResponse page = 2;
   ConsistencyMetadata consistency = 3;
+  repeated JitAccessTarget jit_targets = 4;
 }
 
 message CreateTenantRequest {

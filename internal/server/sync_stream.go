@@ -3,14 +3,14 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
-	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -39,39 +39,46 @@ func syncCollections(requested []v1.SyncCollection) ([]v1.SyncCollection, map[v1
 	return list, selected
 }
 
-// A missing policy is never permission to persist. Both snapshots and streams
-// must determine storage policy before returning rows or progress.
-func (s *ControlPlaneServer) resolveEphemeralTenantMap(ctx context.Context, auth map[string]bool) (map[string]bool, error) {
-	ephemeral := make(map[string]bool, len(auth))
-	if len(auth) == 0 {
-		return ephemeral, nil
+// Cache policy and authorization must refer to the same tenant settings.
+// Never assume a missing storage policy permits writing to disk.
+func (s *State) syncAccess(ctx context.Context, caller CallerPrincipal, consistent bool, minZed string) (allowed, ephemeral map[string]bool, err error) {
+	perm := PermReadOperational
+	if caller.Role == "client_requester" {
+		perm = PermReadPortal
 	}
-	if s.State.PGStore != nil {
-		provider, _ := s.State.ProviderIDs()
-		tenants, err := s.State.PGStore.ListTenants(ctx, postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider})
-		if err != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("load sync storage policies: %w", err))
-		}
-		for _, t := range tenants {
-			if auth[t.Id] {
-				ephemeral[t.Id] = t.GetAutonomyGovernance().GetRequireJitForMsp()
-			}
-		}
-	} else {
-		s.State.mu.RLock()
-		for tid := range auth {
-			if t := s.State.tenants[tid]; t != nil {
-				ephemeral[tid] = t.GetAutonomyGovernance().GetRequireJitForMsp()
-			}
-		}
-		s.State.mu.RUnlock()
+	name, err := caller.permissionName(perm)
+	if err != nil {
+		return nil, nil, err
 	}
-	for tid, ok := range auth {
-		if _, known := ephemeral[tid]; ok && !known {
-			return nil, connect.NewError(connect.CodeUnavailable, errors.New("tenant storage policy unavailable"))
+	if s.PGStore == nil && s.Drivers.Authz != drivers.AuthzSpiceDB {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		allowed = s.authorizedTenantMapLocked(caller)
+		ephemeral = make(map[string]bool, len(allowed))
+		for tid := range allowed {
+			ephemeral[tid] = s.tenants[tid].GetAutonomyGovernance().GetRequireJitForMsp()
+		}
+		return allowed, ephemeral, nil
+	}
+	tenants, err := s.tenantDirectory(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	allowed, err = s.authorizedTenantSet(ctx, caller, name, consistent, minZed, tenants)
+	if err != nil {
+		return nil, nil, err
+	}
+	ephemeral = make(map[string]bool, len(allowed))
+	for _, t := range tenants {
+		if allowed[t.Id] {
+			ephemeral[t.Id] = t.GetAutonomyGovernance().GetRequireJitForMsp()
 		}
 	}
-	return ephemeral, nil
+	return allowed, ephemeral, nil
+}
+
+func isScopeControl(d *v1.EntityDelta) bool {
+	return d.Kind == v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE
 }
 
 type syncScope struct {
@@ -234,11 +241,7 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 	first := true
 	heartbeat := false
 	for {
-		auth, err := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, "")
-		if err != nil {
-			return err
-		}
-		ephemeral, err := s.resolveEphemeralTenantMap(ctx, auth)
+		auth, ephemeral, err := s.State.syncAccess(ctx, caller, false, "")
 		if err != nil {
 			return err
 		}
@@ -264,6 +267,28 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 				}
 			}
 		}
+		page, wait, err := s.State.syncPage(ctx, caller, auth, ephemeral, scanned, target, first || target > scanned)
+		if errors.Is(err, streaming.ErrCursorOutOfRange) {
+			return sendControl(v1.DeltaKind_DELTA_KIND_RESET_REQUIRED)
+		}
+		if err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
+		// Control events are shared by every identity in the tenant. They
+		// prompt a fresh check, never an unconditional client eviction.
+		// An event may have landed between the first check and the page read.
+		if slices.ContainsFunc(page.Deltas, isScopeControl) {
+			refreshed, storage, err := s.State.syncAccess(ctx, caller, true, "")
+			if err != nil {
+				return err
+			}
+			for tid := range refreshed {
+				if !auth[tid] || storage[tid] != ephemeral[tid] {
+					return sendControl(v1.DeltaKind_DELTA_KIND_RESET_REQUIRED)
+				}
+			}
+			auth, ephemeral = refreshed, storage
+		}
 		var deltas []*v1.EntityDelta
 		for tid, wasAuthorized := range previous {
 			if wasAuthorized && !auth[tid] {
@@ -274,16 +299,9 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 			}
 		}
 		previous, policy = auth, ephemeral
-		page, wait, err := s.State.syncPage(ctx, caller, auth, ephemeral, scanned, target, first || target > scanned)
-		if errors.Is(err, streaming.ErrCursorOutOfRange) {
-			return sendControl(v1.DeltaKind_DELTA_KIND_RESET_REQUIRED)
-		}
-		if err != nil {
-			return connect.NewError(connect.CodeUnavailable, err)
-		}
 		first = false
 		for _, d := range page.Deltas {
-			if selected[d.Collection] && d.JetstreamSeq > positions[syncScope{d.TenantId, d.Collection}] {
+			if !isScopeControl(d) && auth[d.TenantId] && selected[d.Collection] && d.JetstreamSeq > positions[syncScope{d.TenantId, d.Collection}] {
 				deltas = append(deltas, d)
 			}
 		}

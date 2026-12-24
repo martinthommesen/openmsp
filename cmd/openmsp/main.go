@@ -223,6 +223,10 @@ func main() {
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "TENANT ID\tNAME\tAUTONOMY TIER\tJIT LOCKBOX\tPROD CO-SIGN")
 			for _, t := range res.Msg.Tenants {
+				if t.AutonomyGovernance == nil {
+					fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\n", t.Id, t.DisplayName)
+					continue
+				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%v\n",
 					t.Id,
 					t.DisplayName,
@@ -230,6 +234,11 @@ func main() {
 					t.GetAutonomyGovernance().GetRequireJitForMsp(),
 					t.GetAutonomyGovernance().GetRequireClientProductionSignoff(),
 				)
+			}
+			for _, target := range res.Msg.JitTargets {
+				if !target.Active {
+					fmt.Fprintf(tw, "%s\t%s\t-\trequest access\t-\n", target.Id, target.DisplayName)
+				}
 			}
 			return tw.Flush()
 		},

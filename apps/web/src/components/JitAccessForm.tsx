@@ -3,17 +3,15 @@ import { timestampDate } from "@bufbuild/protobuf/wkt"
 import {
   JitGrantState,
   RpcCallError,
-  type Tenant,
+  type JitAccessTarget,
 } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
-import { useQueryClient } from "@tanstack/react-query"
 import React, { useId, useState } from "react"
 
 import { useShellContext } from "../router"
 import {
   activateJitScope,
-  isTenantEphemeralInRam,
   purgeTenantScopeFromClient,
   runWithResilientRpc,
 } from "../runtime/openmsp_data"
@@ -25,30 +23,31 @@ type Result = { message: string; active: boolean }
 type Props = {
   readonly onResult: (result: Result) => void
 } & (
-  | { readonly tenant: Tenant; readonly onClose: () => void }
+  | { readonly tenant: JitAccessTarget; readonly onClose: () => void }
   | { readonly onDirty: (dirty: boolean) => void }
 )
 
 export function JitAccessForm(props: Props) {
-  const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
+  const {
+    persona,
+    selectedTenantId,
+    setSelectedTenantId,
+    jitTargets,
+    directoryStatus,
+    refreshDirectory,
+  } = useShellContext()
   const id = useId()
   const commands = useCommandAttempts(persona.actorId)
   const [selected, setSelected] = useState("")
   const [ticket, setTicket] = useState("")
   const [reason, setReason] = useState("")
   const [error, setError] = useState("")
-  const restricted = authorizedTenants.filter(
-    (t) =>
-      t.autonomyGovernance?.requireJitForMsp || isTenantEphemeralInRam(t.id),
-  )
   const tenant =
-    "tenant" in props ? props.tenant : restricted.find((t) => t.id === selected)
-  const ceiling = tenant?.autonomyGovernance?.maxJitDurationSecs ?? 0
+    "tenant" in props ? props.tenant : jitTargets.find((t) => t.id === selected)
+  const ceiling = tenant?.maxJitDurationSecs ?? 0
   const durationSeconds = ceiling > 0 ? Math.min(1800, ceiling) : 1800
   const pending = commands.pending("access")
-  const ready = !!tenant && !!ticket.trim() && !!reason.trim()
+  const ready = !!tenant && !tenant.active && !!ticket.trim() && !!reason.trim()
 
   const edit = (nextTicket: string, nextReason: string) => {
     setError("")
@@ -56,13 +55,6 @@ export function JitAccessForm(props: Props) {
     setReason(nextReason)
     if ("onDirty" in props) props.onDirty(Boolean(nextTicket || nextReason))
   }
-
-  const refreshTenants = () =>
-    Promise.all(
-      ["tenants", "portal-tenants"].map((key) =>
-        queryClient.invalidateQueries({ queryKey: [key] }),
-      ),
-    )
 
   const request = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -101,10 +93,11 @@ export function JitAccessForm(props: Props) {
               )
             }
             try {
-              await Promise.all([
+              const [, visible] = await Promise.all([
                 activateJitScope(tenantId, signal),
-                refreshTenants(),
+                refreshDirectory(tenantId),
               ])
+              if (!visible) throw new Error("Tenant access not confirmed")
             } catch {
               throw new Error(
                 "The grant was issued, but access could not be refreshed. Retry this request unchanged to check again.",
@@ -160,7 +153,7 @@ export function JitAccessForm(props: Props) {
   }
 
   const revoke = async () => {
-    if (!tenant || pending) return
+    if (!tenant?.active || pending) return
     const tenantId = tenant.id
     setError("")
     try {
@@ -174,10 +167,7 @@ export function JitAccessForm(props: Props) {
               c.party.revokeJitElevation(body, { signal: rpcSignal }),
             signal,
           )
-          await Promise.all([
-            purgeTenantScopeFromClient(tenantId),
-            refreshTenants(),
-          ])
+          await purgeTenantScopeFromClient(tenantId)
           return true
         },
       )
@@ -195,10 +185,14 @@ export function JitAccessForm(props: Props) {
     }
   }
 
-  if (!("tenant" in props) && !restricted.length)
+  if (!("tenant" in props) && !jitTargets.length)
     return (
       <p {...stylex.props(ui.meta)}>
-        None of your tenants require temporary access.
+        {directoryStatus === "pending"
+          ? "Checking temporary access…"
+          : directoryStatus === "error"
+            ? "Temporary access details are unavailable."
+            : "You have no tenants available for temporary access."}
       </p>
     )
 
@@ -221,69 +215,79 @@ export function JitAccessForm(props: Props) {
             {...stylex.props(ui.field, ui.full)}
           >
             <option value="">Choose a tenant</option>
-            {restricted.map((t) => (
+            {jitTargets.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.displayName} ({t.id.slice(0, 8)})
+                {t.active ? " · Active" : ""}
               </option>
             ))}
           </select>
         </label>
       )}
-      <p {...stylex.props(ui.description)}>
-        Request up to {accessDuration(durationSeconds)} of access. The reference
-        and reason are recorded in the audit log.
-      </p>
-      <label htmlFor={id + "-ticket"} {...stylex.props(ui.label)}>
-        <span>Active ticket key, ticket ID or alarm ID</span>
-        <input
-          id={id + "-ticket"}
-          required
-          disabled={!tenant || pending}
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          data-autofocus={"tenant" in props ? "" : undefined}
-          value={ticket}
-          onChange={(e) => edit(e.target.value, reason)}
-          {...stylex.props(ui.field, ui.full)}
-        />
-      </label>
-      <label htmlFor={id + "-reason"} {...stylex.props(ui.label)}>
-        <span>Reason for access</span>
-        <textarea
-          id={id + "-reason"}
-          required
-          disabled={!tenant || pending}
-          autoComplete="off"
-          value={reason}
-          onChange={(e) => edit(ticket, e.target.value)}
-          {...stylex.props(ui.field, ui.textarea)}
-        />
-      </label>
+      {tenant?.active ? (
+        <p {...stylex.props(ui.description)}>
+          Temporary access to {tenant.displayName} is active. Revoking it closes
+          this tenant and clears its local data.
+        </p>
+      ) : (
+        <>
+          <p {...stylex.props(ui.description)}>
+            Request up to {accessDuration(durationSeconds)} of access. The
+            reference and reason are recorded in the audit log.
+          </p>
+          <label htmlFor={id + "-ticket"} {...stylex.props(ui.label)}>
+            <span>Active ticket key, ticket ID or alarm ID</span>
+            <input
+              id={id + "-ticket"}
+              required
+              disabled={!tenant || pending}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              data-autofocus={"tenant" in props ? "" : undefined}
+              value={ticket}
+              onChange={(e) => edit(e.target.value, reason)}
+              {...stylex.props(ui.field, ui.full)}
+            />
+          </label>
+          <label htmlFor={id + "-reason"} {...stylex.props(ui.label)}>
+            <span>Reason for access</span>
+            <textarea
+              id={id + "-reason"}
+              required
+              disabled={!tenant || pending}
+              autoComplete="off"
+              value={reason}
+              onChange={(e) => edit(ticket, e.target.value)}
+              {...stylex.props(ui.field, ui.textarea)}
+            />
+          </label>
+        </>
+      )}
       {error && <InlineAlert tone="error" message={error} />}
       {pending && (
         <p role="status" {...stylex.props(ui.meta)}>
-          Waiting for confirmation. Closing this view will not withdraw the
-          request.
+          Waiting for confirmation. Closing this view will not cancel the
+          operation.
         </p>
       )}
       <div {...stylex.props(ui.actions)}>
-        <Button type="submit" variant="primary" disabled={!ready || pending}>
-          Request access
-        </Button>
-        {"onClose" in props ? (
-          !pending && <Button onClick={props.onClose}>Cancel</Button>
-        ) : (
+        {tenant?.active ? (
           <Button
             variant="danger"
-            disabled={
-              !tenant || pending || tenant.autonomyGovernance?.requireJitForMsp
-            }
+            disabled={pending}
             onClick={() => void revoke()}
           >
             Revoke my access
           </Button>
+        ) : (
+          <Button type="submit" variant="primary" disabled={!ready || pending}>
+            Request access
+          </Button>
+        )}
+        {"onClose" in props && !pending && (
+          <Button onClick={props.onClose}>Cancel</Button>
         )}
       </div>
     </form>

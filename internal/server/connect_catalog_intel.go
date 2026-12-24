@@ -1984,23 +1984,13 @@ func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, re
 	if caller.Role == "compliance_auditor" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor does not subscribe to operational sync caches"))
 	}
-	perm := PermReadOperational
-	if caller.Role == "client_requester" {
-		perm = PermReadPortal
-	}
-	auth, err := s.State.AuthorizedTenantMapContext(ctx, caller, perm, false, ExtractMinZedToken(req.Header()))
-	if err != nil {
-		return nil, err
-	}
-	ephemeral, err := s.resolveEphemeralTenantMap(ctx, auth)
+	_, ephemeral, err := s.State.syncAccess(ctx, caller, true, ExtractMinZedToken(req.Header()))
 	if err != nil {
 		return nil, err
 	}
 	scopes := make([]*v1.SyncTenantScope, 0, len(ephemeral))
 	for tid, ramOnly := range ephemeral {
-		if auth[tid] {
-			scopes = append(scopes, &v1.SyncTenantScope{TenantId: tid, EphemeralRamOnly: ramOnly})
-		}
+		scopes = append(scopes, &v1.SyncTenantScope{TenantId: tid, EphemeralRamOnly: ramOnly})
 	}
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].TenantId < scopes[j].TenantId })
 	key, err := s.State.DeriveBrowserCacheKey(ctx, caller.SubjectID)
@@ -2035,11 +2025,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 		)
 	}
 
-	perm := PermReadOperational
-	if caller.Role == "client_requester" {
-		perm = PermReadPortal
-	}
-	currentAuth, authErr := s.State.AuthorizedTenantMapContext(ctx, caller, perm, false, minZed)
+	currentAuth, ephemeral, authErr := s.State.syncAccess(ctx, caller, true, minZed)
 	if authErr != nil {
 		return nil, authErr
 	}
@@ -2065,10 +2051,6 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 	}
 	sort.Strings(tenantList)
 
-	ephemeral, policyErr := s.resolveEphemeralTenantMap(ctx, requestedTenants)
-	if policyErr != nil {
-		return nil, policyErr
-	}
 	colList, wantCol := syncCollections(req.Msg.SubscribedCollections)
 	if caller.Role == "client_requester" {
 		wantCol = map[v1.SyncCollection]bool{v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS: true}
@@ -2096,11 +2078,8 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 		}
 
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, perm, "", false, minZed)
-			if sErr != nil {
-				return nil, sErr
-			}
-			sess.AuthorizedTenantIDs = tenantList
+			provider, _ := s.State.ProviderIDs()
+			sess := sessionFromAuthMap(caller, requestedTenants, provider, "")
 			if wantCol[v1.SyncCollection_SYNC_COLLECTION_ALARMS] {
 				rawAlarms, aErr := s.State.PGStore.ListAlarms(ctx, sess)
 				if aErr != nil {

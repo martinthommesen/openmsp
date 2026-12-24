@@ -209,6 +209,10 @@ A proposal pins its tenant, ticket, execution, tool, connector revision, resourc
 
 The server checks current policy, impact and required reviewers on edits and affirmative votes. PostgreSQL supplies a stale snapshot when Neo4j is unavailable. If neither source can provide the impact, retry after restoring the graph or its snapshot. A rejection remains possible without a current impact report. Each production service subject to a co-sign needs coverage from both reviewer roles.
 
+Deploy the generated PartyService bindings, CLI and browser with the control plane. In `ListAuthorizedTenants`, `tenants` preserves the configured governance policy throughout a grant. `jit_targets` carries the tenant ID, display name, maximum duration and active grant status. An inactive target is requestable. Only active targets also appear in `tenants`. Page counts refer to distinct tenants across the two lists.
+
+In development with embedded authorization, the PostgreSQL scope follows the same tenant restrictions as memory mode. An MSP operator needs a current grant for a restricted tenant. A system worker needs an approved `active_agent` assignment there. Embedded grants are process-local. Multi-pod deployments use SpiceDB.
+
 An active ticket key, ticket ID or active alarm ID can support temporary access. An alarm may be unlinked. The control plane locks the tenant policy and evidence when it creates the request and checks them again when a peer or customer approves it. If the reference has closed, the alarm link has changed, the requester has lost eligibility, or the policy no longer permits the proposed grant, reject the outdated proposal. Request access again with current evidence.
 
 The API defaults to 1,800 seconds and limits the grant to the tenant’s configured maximum, or 3,600 seconds when unset. While an approval is pending, `expires_at` is the decision deadline. Access starts on approval and lasts for the proposed duration. An operator revokes their own active access. A client administrator revokes every active grant in their tenant.

@@ -219,7 +219,13 @@ const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
 }
 
 export function ClientPortal() {
-  const { persona } = useShellContext()
+  const {
+    persona,
+    authorizedTenants,
+    directoryStatus,
+    refreshDirectory,
+    selectedTenantId,
+  } = useShellContext()
   const submissions = useCommandAttempts(persona.actorId)
   const authCfg = getControlPlaneAuthConfig()
 
@@ -230,7 +236,10 @@ export function ClientPortal() {
   const ticketDescId = useId()
   const catalogHintId = useId()
 
-  const [tenantId, setTenantId] = useState<string>(persona.boundTenantId ?? "")
+  const [tenantId, setTenantId] = useState<string>(
+    persona.boundTenantId ??
+      (selectedTenantId === "ALL" ? "" : selectedTenantId),
+  )
   const [selection, setSelection] = useState<{
     scope: string
     id: string
@@ -261,47 +270,45 @@ export function ClientPortal() {
   const [formError, setFormError] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string>("")
 
-  useEffect(() => {
-    if (persona.boundTenantId) {
-      setTenantId(persona.boundTenantId)
-    }
-  }, [persona.boundTenantId])
-
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
   const { data: liveApprovals } = useLiveQuery(approvalsCollection)
 
-  const tenantsQuery = useQuery({
-    queryKey: [
-      "portal-tenants",
-      persona.actorId,
-      persona.role,
-      persona.boundTenantId,
-    ],
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "PartyService.ListAuthorizedTenants",
-        (c, rpcSignal) =>
-          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
-        { signal },
-      ),
-  })
-
-  const portalTenants = (tenantsQuery.data?.tenants ?? []).filter(
+  const portalTenants = authorizedTenants.filter(
     (t) =>
       !t.isProviderRootInfra &&
-      (persona.role === "msp_operator"
-        ? !t.autonomyGovernance?.requireJitForMsp
-        : t.id === persona.boundTenantId),
+      (persona.role === "msp_operator" || t.id === persona.boundTenantId),
   )
-  const activeTenant =
-    portalTenants.find((t) => t.id === tenantId) ?? portalTenants[0]
-  const effectiveTenantId = activeTenant?.id ?? persona.boundTenantId ?? ""
+  // Pin the initial choice. A refresh or a revocation must not move a
+  // draft into the next available organization.
+  const activeTenant = tenantId
+    ? portalTenants.find((t) => t.id === tenantId)
+    : portalTenants[0]
+  const effectiveTenantId = activeTenant?.id ?? ""
+  useEffect(() => {
+    if (!tenantId && effectiveTenantId) setTenantId(effectiveTenantId)
+  }, [tenantId, effectiveTenantId])
 
   const draftScopeKey = JSON.stringify([
     persona.actorId,
     persona.role,
     effectiveTenantId,
   ])
+  useEffect(() => {
+    if (directoryStatus === "pending") return
+    const visible = new Set(
+      authorizedTenants.map((tenant) =>
+        JSON.stringify([persona.actorId, persona.role, tenant.id]),
+      ),
+    )
+    setDraftsByScope((previous) => {
+      const stale = Object.keys(previous).filter((key) => !visible.has(key))
+      if (!stale.length) return previous
+      const next = { ...previous }
+      for (const key of stale) delete next[key]
+      return next
+    })
+  }, [directoryStatus, authorizedTenants, persona.actorId, persona.role])
+
   const ticketSubmitting = submissions.pending(draftScopeKey)
   const currentDraft = draftsByScope[draftScopeKey] ?? DEFAULT_PORTAL_DRAFT
 
@@ -708,7 +715,8 @@ export function ClientPortal() {
           </div>
 
           <div {...stylex.props(ui.actions)}>
-            {portalTenants.length > 1 ? (
+            {portalTenants.length > 1 ||
+            (portalTenants.length === 1 && !activeTenant) ? (
               <div {...stylex.props(ui.control)}>
                 <label htmlFor={orgSelectId} {...stylex.props(ui.controlLabel)}>
                   Organization
@@ -721,6 +729,9 @@ export function ClientPortal() {
                   }}
                   {...stylex.props(ui.field)}
                 >
+                  {!activeTenant && (
+                    <option value="">Choose an organization</option>
+                  )}
                   {portalTenants.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.displayName}
@@ -741,17 +752,24 @@ export function ClientPortal() {
         </header>
 
         <main {...stylex.props(styles.container)}>
-          {tenantsQuery.isError ? (
-            <InlineAlert
-              tone="error"
-              message={
-                tenantsQuery.error instanceof Error
-                  ? `Unable to load authorized organizations: ${tenantsQuery.error.message}`
-                  : "Unable to load authorized organizations."
-              }
-            />
-          ) : null}
-
+          {directoryStatus === "error" && (
+            <div {...stylex.props(ui.actions)}>
+              <InlineAlert
+                tone="error"
+                message="Could not refresh your organizations."
+              />
+              <Button onClick={() => void refreshDirectory()}>Try again</Button>
+            </div>
+          )}
+          {!activeTenant && directoryStatus !== "error" && (
+            <p role="status" {...stylex.props(ui.description)}>
+              {directoryStatus === "pending"
+                ? "Loading your organizations…"
+                : portalTenants.length
+                  ? "Access to this organization has ended. Choose another organization to continue."
+                  : "You have no organizations available in this portal."}
+            </p>
+          )}
           {intentFeedback ? (
             <InlineAlert
               tone="healthy"
@@ -768,530 +786,539 @@ export function ClientPortal() {
             />
           ) : null}
 
-          <div {...stylex.props(ui.columns)}>
-            {/* Left Column: Subscribed Services + Prod Co-Sign Queue + Active Requests & Attachments */}
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>Subscribed Services</h2>
-                {cfsQuery.isPending ? (
-                  <StatusBadge tone="neutral">Loading</StatusBadge>
-                ) : cfsQuery.isError ? (
-                  <StatusBadge tone="critical">Query Failed</StatusBadge>
-                ) : (
-                  <StatusBadge tone="accent">
-                    {subscribedServices.length} Active
-                  </StatusBadge>
-                )}
-              </div>
-
-              {cfsQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    cfsQuery.error instanceof Error
-                      ? cfsQuery.error.message
-                      : "Failed to load subscribed services."
-                  }
-                />
-              ) : null}
-
-              {!cfsQuery.isPending &&
-              !cfsQuery.isError &&
-              subscribedServices.length === 0 ? (
-                <p {...stylex.props(ui.meta)}>
-                  This organization has no subscriptions yet.
-                </p>
-              ) : null}
-
-              {subscribedServices.map((cfs) => {
-                const hasActiveIncident = clientVisibleItems.some(
-                  (wi) =>
-                    !isTerminalWorkItemState(wi.lifecycleState) &&
-                    wi.kind === WorkItemKind.TROUBLE_TICKET &&
-                    wi.impactedCfsUris.includes(cfs.sidUri),
-                )
-                return (
-                  <div key={cfs.sidUri} {...stylex.props(styles.cfsRow)}>
-                    <div>
-                      <strong>{cfs.displayName}</strong>
-                      <div {...stylex.props(styles.domainText)}>
-                        {cfs.sidUri}
-                      </div>
-                    </div>
-                    <StatusBadge
-                      tone={hasActiveIncident ? "critical" : "healthy"}
-                    >
-                      {hasActiveIncident ? "Degraded" : "Operational"}
+          {activeTenant && (
+            <div {...stylex.props(ui.columns)}>
+              {/* Left Column: Subscribed Services + Prod Co-Sign Queue + Active Requests & Attachments */}
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>Subscribed Services</h2>
+                  {cfsQuery.isPending ? (
+                    <StatusBadge tone="neutral">Loading</StatusBadge>
+                  ) : cfsQuery.isError ? (
+                    <StatusBadge tone="critical">Query Failed</StatusBadge>
+                  ) : (
+                    <StatusBadge tone="accent">
+                      {subscribedServices.length} Active
                     </StatusBadge>
-                  </div>
-                )
-              })}
+                  )}
+                </div>
 
-              {pendingClientApprovals.length > 0 ? (
-                <>
-                  <div {...stylex.props(ui.panelHeader)}>
-                    <h3 {...stylex.props(ui.heading)}>
-                      Awaiting client review
-                    </h3>
-                    <StatusBadge tone="warning">
-                      {pendingClientApprovals.length} pending
-                    </StatusBadge>
-                  </div>
-                  <ApprovalInbox
-                    key={draftScopeKey}
-                    requests={pendingClientApprovals}
-                    canReview={canSign}
-                    onResult={setIntentFeedback}
-                  />
-                </>
-              ) : null}
-
-              <div {...stylex.props(ui.panelHeader)}>
-                <h3 {...stylex.props(ui.heading)}>
-                  Tickets and orders ({clientVisibleItems.length})
-                </h3>
-                {persona.role === "client_requester" ? (
-                  <Button
-                    compact
-                    disabled={ticketRefresh.isFetching}
-                    onClick={() => void ticketRefresh.refetch()}
-                  >
-                    {ticketRefresh.isFetching ? "Refreshing…" : "Refresh"}
-                  </Button>
-                ) : null}
-              </div>
-
-              {ticketRefresh.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    ticketRefresh.error.message ||
-                    "Could not refresh support tickets."
-                  }
-                />
-              ) : null}
-
-              {clientVisibleItems.map((wi) => {
-                const isSelected = activeFileWorkItem?.id === wi.id
-                return (
-                  <div
-                    key={wi.id}
-                    {...stylex.props(
-                      styles.cfsRow,
-                      isSelected && styles.cfsRowSelected,
-                    )}
-                  >
-                    <div>
-                      <strong>
-                        {wi.displayKey}: {wi.title}
-                      </strong>
-                      {wi.kind === WorkItemKind.SERVICE_ORDER ? (
-                        <OrderProgress order={wi} />
-                      ) : (
-                        <div {...stylex.props(styles.domainText)}>
-                          {workItemKindName(wi.kind)}
-                        </div>
-                      )}
-                    </div>
-                    <div {...stylex.props(ui.actions)}>
-                      <StatusBadge tone={workItemTone(wi.lifecycleState)}>
-                        {workItemStateLabel(wi.lifecycleState)}
-                      </StatusBadge>
-                      <Button
-                        compact
-                        aria-pressed={isSelected}
-                        aria-label={`Files for ${wi.displayKey}`}
-                        onClick={() => setSelectedWorkItemForFiles(wi.id)}
-                      >
-                        Files
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
-
-              {activeFileWorkItem ? (
-                <WorkItemAttachmentsPanel
-                  key={`${persona.actorId}|${activeFileWorkItem.tenantId}|${activeFileWorkItem.id}`}
-                  tenantId={activeFileWorkItem.tenantId}
-                  workItemId={activeFileWorkItem.id}
-                  persona={persona}
-                  onStatusMessage={(msg) => setStatusMsg(msg)}
-                />
-              ) : null}
-
-              {usageStatementsQuery.isError &&
-              persona.role !== "client_requester" ? (
-                <InlineAlert
-                  tone="error"
-                  message="Could not load the latest usage statement. Refresh to try again."
-                />
-              ) : null}
-              {latestUsageStatement && persona.role !== "client_requester" ? (
-                <>
-                  <div {...stylex.props(ui.panelHeader)}>
-                    <h3 {...stylex.props(ui.heading)}>
-                      Usage &amp; SLA Statement (
-                      {latestUsageStatement.billingPeriod})
-                    </h3>
-                    <StatusBadge tone="healthy">
-                      OpenBao HMAC Signed
-                    </StatusBadge>
-                  </div>
-                  <div {...stylex.props(styles.cfsRow)}>
-                    <div>
-                      <strong>
-                        SLA Compliance: {formatCompliance(latestUsageStatement)}
-                      </strong>
-                      <div {...stylex.props(styles.domainText)}>
-                        {String(latestUsageStatement.activeSubjectSeats)} active
-                        seats | {String(latestUsageStatement.workItemsTotal)}{" "}
-                        work items |{" "}
-                        {String(latestUsageStatement.slaBreachedMinutesTotal)}m
-                        breached
-                      </div>
-                      <div {...stylex.props(styles.domainText)}>
-                        JCS SHA-256:{" "}
-                        {latestUsageStatement.jcsStatementSha256.slice(0, 18)}
-                        ...
-                      </div>
-                    </div>
-                    <StatusBadge tone="accent">TMF635 v5</StatusBadge>
-                  </div>
-                </>
-              ) : null}
-            </section>
-
-            {/* Right Column: RAG Conversational Deflection + Dynamic Blueprint Catalog Ordering */}
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  {showSupportTicketComposer
-                    ? "Support ticket"
-                    : "Service catalog"}
-                </h2>
-                <Button
-                  compact
-                  disabled={ticketSubmitting || orderSubmitting}
-                  onClick={() => {
-                    pendingIntent.current?.abort()
-                    setFormError(null)
-                    setShowSupportTicketComposer((prev) => !prev)
-                  }}
-                >
-                  {showSupportTicketComposer
-                    ? "Browse catalog"
-                    : "Open a ticket"}
-                </Button>
-              </div>
-
-              <search>
-                <form
-                  method="post"
-                  aria-label="Find a solution"
-                  onSubmit={(e) => void handleRouteIntent(e)}
-                  {...stylex.props(styles.intentStack)}
-                >
-                  <label htmlFor={intentInputId} {...stylex.props(ui.label)}>
-                    <span>What do you need help with?</span>
-                  </label>
-                  <div {...stylex.props(styles.intentRow)}>
-                    <div {...stylex.props(styles.intentInputWrap)}>
-                      <input
-                        id={intentInputId}
-                        name="intent"
-                        required
-                        type="search"
-                        value={currentDraft.intentInput}
-                        placeholder="Request a staging namespace"
-                        onChange={(e) =>
-                          patchCurrentDraft({ intentInput: e.target.value })
-                        }
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </div>
-                    <Button
-                      type="submit"
-                      variant="secondary"
-                      disabled={
-                        !currentDraft.intentInput.trim() ||
-                        ticketSubmitting ||
-                        orderSubmitting ||
-                        searching
-                      }
-                    >
-                      {searching ? "Searching…" : "Find help"}
-                    </Button>
-                  </div>
-                </form>
-              </search>
-
-              {citedKnowledge.length > 0 ? (
-                <>
-                  {citedKnowledge.map((cite) => (
-                    <article
-                      key={cite.id}
-                      {...stylex.props(styles.citationCard)}
-                    >
-                      <div {...stylex.props(ui.actions)}>
-                        <strong>{cite.title}</strong>
-                        <StatusBadge tone="accent">
-                          Match {Math.round(cite.similarityScore * 100)}%
-                        </StatusBadge>
-                      </div>
-                      <p {...stylex.props(styles.citationSnippet)}>
-                        {cite.snippetMd}
-                      </p>
-                      <div {...stylex.props(ui.actions)}>
-                        <Button
-                          compact
-                          variant="primary"
-                          onClick={() => {
-                            setCitedKnowledge([])
-                            setShowSupportTicketComposer(false)
-                            setIntentFeedback(
-                              `Marked “${cite.title}” as helpful. No ticket was opened.`,
-                            )
-                            setStatusMsg("Resolved via knowledge article")
-                          }}
-                        >
-                          Resolved by Article
-                        </Button>
-                        <Button
-                          compact
-                          onClick={() => {
-                            setShowSupportTicketComposer(true)
-                            patchCurrentDraft({
-                              supportTitle: currentDraft.intentInput.slice(
-                                0,
-                                96,
-                              ),
-                              supportDescription: currentDraft.intentInput,
-                            })
-                          }}
-                        >
-                          Still Need Support Ticket
-                        </Button>
-                      </div>
-                    </article>
-                  ))}
-                </>
-              ) : null}
-
-              {showSupportTicketComposer ? (
-                <form
-                  method="post"
-                  aria-label="Open a support ticket"
-                  onSubmit={(e) => void handleCreateSupportTicket(e)}
-                  {...stylex.props(styles.intentStack)}
-                >
-                  <label htmlFor={ticketTitleId} {...stylex.props(ui.label)}>
-                    <span>Support Ticket Summary (required)</span>
-                    <input
-                      id={ticketTitleId}
-                      disabled={ticketSubmitting}
-                      name="title"
-                      type="text"
-                      required
-                      value={currentDraft.supportTitle}
-                      onChange={(e) =>
-                        patchCurrentDraft({ supportTitle: e.target.value })
-                      }
-                      placeholder="API gateway timeout in staging"
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <label htmlFor={ticketDescId} {...stylex.props(ui.label)}>
-                    <span>Impact &amp; Reproduction Details</span>
-                    <textarea
-                      id={ticketDescId}
-                      name="description"
-                      disabled={ticketSubmitting}
-                      value={currentDraft.supportDescription}
-                      onChange={(e) =>
-                        patchCurrentDraft({
-                          supportDescription: e.target.value,
-                        })
-                      }
-                      placeholder="Include request IDs or affected endpoints"
-                      {...stylex.props(ui.field, ui.textarea)}
-                    />
-                  </label>
-                  <ServiceAssociation
-                    label="Affected service"
-                    services={subscribedServices}
-                    value={affectedService}
-                    disabled={ticketSubmitting}
-                    onChange={(affectedService) =>
-                      patchCurrentDraft({ affectedService })
+                {cfsQuery.isError ? (
+                  <InlineAlert
+                    tone="error"
+                    message={
+                      cfsQuery.error instanceof Error
+                        ? cfsQuery.error.message
+                        : "Failed to load subscribed services."
                     }
                   />
-                  <div>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={
-                        ticketSubmitting ||
-                        !effectiveTenantId ||
-                        !currentDraft.supportTitle.trim()
-                      }
-                    >
-                      {ticketSubmitting
-                        ? "Submitting Support Ticket..."
-                        : "Create Support Ticket"}
-                    </Button>
-                  </div>
-                </form>
-              ) : (
-                <>
-                  {catalogQuery.isPending && effectiveTenantId && (
-                    <p role="status" {...stylex.props(ui.meta)}>
-                      Loading catalog…
-                    </p>
-                  )}
-                  {catalogQuery.isSuccess && !catalogSpecs.length && (
-                    <p {...stylex.props(ui.description)}>
-                      This organization has no services to order yet. Open a
-                      ticket to request help.
-                    </p>
-                  )}
-                  {catalogQuery.isError && (
-                    <div {...stylex.props(ui.formStack)}>
-                      <InlineAlert
-                        tone="error"
-                        message="We couldn’t check the latest service catalog. Refresh it before placing an order."
-                      />
-                      <Button
-                        disabled={catalogQuery.isFetching}
-                        onClick={() => void catalogQuery.refetch()}
-                      >
-                        {catalogQuery.isFetching
-                          ? "Refreshing…"
-                          : "Refresh catalog"}
-                      </Button>
-                    </div>
-                  )}
-                  {catalogSpecs.length > 0 && (
-                    <>
-                      <label
-                        htmlFor={blueprintSelectId}
-                        {...stylex.props(ui.label)}
-                      >
-                        <span>Service to order</span>
-                        <select
-                          id={blueprintSelectId}
-                          value={activeBlueprint?.id ?? ""}
-                          disabled={orderSubmitting}
-                          onChange={(e) => {
-                            const next = catalogSpecs.find(
-                              (bp) => bp.id === e.target.value,
-                            )
-                            if (next) choose(next)
-                          }}
-                          aria-describedby={catalogHintId}
-                          {...stylex.props(ui.field, ui.full)}
-                        >
-                          {catalogChanged && (
-                            <option value="" disabled>
-                              Choose a current service
-                            </option>
-                          )}
-                          {catalogSpecs.map((bp) => (
-                            <option key={bp.id} value={bp.id}>
-                              {bp.title} · v{bp.majorVersion}.{bp.minorVersion}
-                              {bp.orderUnavailableReason
-                                ? " (unavailable)"
-                                : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <div id={catalogHintId} {...stylex.props(ui.description)}>
-                        {catalogChanged
-                          ? "The offering changed or was removed. Select a service to review the current form."
-                          : activeBlueprint?.description}
+                ) : null}
+
+                {!cfsQuery.isPending &&
+                !cfsQuery.isError &&
+                subscribedServices.length === 0 ? (
+                  <p {...stylex.props(ui.meta)}>
+                    This organization has no subscriptions yet.
+                  </p>
+                ) : null}
+
+                {subscribedServices.map((cfs) => {
+                  const hasActiveIncident = clientVisibleItems.some(
+                    (wi) =>
+                      !isTerminalWorkItemState(wi.lifecycleState) &&
+                      wi.kind === WorkItemKind.TROUBLE_TICKET &&
+                      wi.impactedCfsUris.includes(cfs.sidUri),
+                  )
+                  return (
+                    <div key={cfs.sidUri} {...stylex.props(styles.cfsRow)}>
+                      <div>
+                        <strong>{cfs.displayName}</strong>
+                        <div {...stylex.props(styles.domainText)}>
+                          {cfs.sidUri}
+                        </div>
                       </div>
-                    </>
-                  )}
-                  {submittedOrder ? (
-                    <div {...stylex.props(ui.formStack)}>
-                      <InlineAlert
-                        tone="healthy"
-                        message={`Order ${submittedOrder} was submitted. Check its progress in Tickets and orders.`}
-                      />
-                      <Button onClick={() => setSubmittedOrder(undefined)}>
-                        Place another order
+                      <StatusBadge
+                        tone={hasActiveIncident ? "critical" : "healthy"}
+                      >
+                        {hasActiveIncident ? "Degraded" : "Operational"}
+                      </StatusBadge>
+                    </div>
+                  )
+                })}
+
+                {pendingClientApprovals.length > 0 ? (
+                  <>
+                    <div {...stylex.props(ui.panelHeader)}>
+                      <h3 {...stylex.props(ui.heading)}>
+                        Awaiting client review
+                      </h3>
+                      <StatusBadge tone="warning">
+                        {pendingClientApprovals.length} pending
+                      </StatusBadge>
+                    </div>
+                    <ApprovalInbox
+                      key={draftScopeKey}
+                      requests={pendingClientApprovals}
+                      canReview={canSign}
+                      onResult={setIntentFeedback}
+                    />
+                  </>
+                ) : null}
+
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h3 {...stylex.props(ui.heading)}>
+                    Tickets and orders ({clientVisibleItems.length})
+                  </h3>
+                  {persona.role === "client_requester" ? (
+                    <Button
+                      compact
+                      disabled={ticketRefresh.isFetching}
+                      onClick={() => void ticketRefresh.refetch()}
+                    >
+                      {ticketRefresh.isFetching ? "Refreshing…" : "Refresh"}
+                    </Button>
+                  ) : null}
+                </div>
+
+                {ticketRefresh.isError ? (
+                  <InlineAlert
+                    tone="error"
+                    message={
+                      ticketRefresh.error.message ||
+                      "Could not refresh support tickets."
+                    }
+                  />
+                ) : null}
+
+                {clientVisibleItems.map((wi) => {
+                  const isSelected = activeFileWorkItem?.id === wi.id
+                  return (
+                    <div
+                      key={wi.id}
+                      {...stylex.props(
+                        styles.cfsRow,
+                        isSelected && styles.cfsRowSelected,
+                      )}
+                    >
+                      <div>
+                        <strong>
+                          {wi.displayKey}: {wi.title}
+                        </strong>
+                        {wi.kind === WorkItemKind.SERVICE_ORDER ? (
+                          <OrderProgress order={wi} />
+                        ) : (
+                          <div {...stylex.props(styles.domainText)}>
+                            {workItemKindName(wi.kind)}
+                          </div>
+                        )}
+                      </div>
+                      <div {...stylex.props(ui.actions)}>
+                        <StatusBadge tone={workItemTone(wi.lifecycleState)}>
+                          {workItemStateLabel(wi.lifecycleState)}
+                        </StatusBadge>
+                        <Button
+                          compact
+                          aria-pressed={isSelected}
+                          aria-label={`Files for ${wi.displayKey}`}
+                          onClick={() => setSelectedWorkItemForFiles(wi.id)}
+                        >
+                          Files
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
+
+                {activeFileWorkItem ? (
+                  <WorkItemAttachmentsPanel
+                    key={`${persona.actorId}|${activeFileWorkItem.tenantId}|${activeFileWorkItem.id}`}
+                    tenantId={activeFileWorkItem.tenantId}
+                    workItemId={activeFileWorkItem.id}
+                    persona={persona}
+                    onStatusMessage={(msg) => setStatusMsg(msg)}
+                  />
+                ) : null}
+
+                {usageStatementsQuery.isError &&
+                persona.role !== "client_requester" ? (
+                  <InlineAlert
+                    tone="error"
+                    message="Could not load the latest usage statement. Refresh to try again."
+                  />
+                ) : null}
+                {latestUsageStatement && persona.role !== "client_requester" ? (
+                  <>
+                    <div {...stylex.props(ui.panelHeader)}>
+                      <h3 {...stylex.props(ui.heading)}>
+                        Usage &amp; SLA Statement (
+                        {latestUsageStatement.billingPeriod})
+                      </h3>
+                      <StatusBadge tone="healthy">
+                        OpenBao HMAC Signed
+                      </StatusBadge>
+                    </div>
+                    <div {...stylex.props(styles.cfsRow)}>
+                      <div>
+                        <strong>
+                          SLA Compliance:{" "}
+                          {formatCompliance(latestUsageStatement)}
+                        </strong>
+                        <div {...stylex.props(styles.domainText)}>
+                          {String(latestUsageStatement.activeSubjectSeats)}{" "}
+                          active seats |{" "}
+                          {String(latestUsageStatement.workItemsTotal)} work
+                          items |{" "}
+                          {String(latestUsageStatement.slaBreachedMinutesTotal)}
+                          m breached
+                        </div>
+                        <div {...stylex.props(styles.domainText)}>
+                          JCS SHA-256:{" "}
+                          {latestUsageStatement.jcsStatementSha256.slice(0, 18)}
+                          ...
+                        </div>
+                      </div>
+                      <StatusBadge tone="accent">TMF635 v5</StatusBadge>
+                    </div>
+                  </>
+                ) : null}
+              </section>
+
+              {/* Right Column: RAG Conversational Deflection + Dynamic Blueprint Catalog Ordering */}
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
+                    {showSupportTicketComposer
+                      ? "Support ticket"
+                      : "Service catalog"}
+                  </h2>
+                  <Button
+                    compact
+                    disabled={ticketSubmitting || orderSubmitting}
+                    onClick={() => {
+                      pendingIntent.current?.abort()
+                      setFormError(null)
+                      setShowSupportTicketComposer((prev) => !prev)
+                    }}
+                  >
+                    {showSupportTicketComposer
+                      ? "Browse catalog"
+                      : "Open a ticket"}
+                  </Button>
+                </div>
+
+                <search>
+                  <form
+                    method="post"
+                    aria-label="Find a solution"
+                    onSubmit={(e) => void handleRouteIntent(e)}
+                    {...stylex.props(styles.intentStack)}
+                  >
+                    <label htmlFor={intentInputId} {...stylex.props(ui.label)}>
+                      <span>What do you need help with?</span>
+                    </label>
+                    <div {...stylex.props(styles.intentRow)}>
+                      <div {...stylex.props(styles.intentInputWrap)}>
+                        <input
+                          id={intentInputId}
+                          name="intent"
+                          required
+                          type="search"
+                          value={currentDraft.intentInput}
+                          placeholder="Request a staging namespace"
+                          onChange={(e) =>
+                            patchCurrentDraft({ intentInput: e.target.value })
+                          }
+                          {...stylex.props(ui.field, ui.full)}
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        disabled={
+                          !currentDraft.intentInput.trim() ||
+                          ticketSubmitting ||
+                          orderSubmitting ||
+                          searching
+                        }
+                      >
+                        {searching ? "Searching…" : "Find help"}
                       </Button>
                     </div>
-                  ) : activeBlueprint?.orderUnavailableReason ? (
-                    <div {...stylex.props(ui.formStack)}>
-                      <p role="status" {...stylex.props(ui.description)}>
-                        Ordering is unavailable for{" "}
-                        {activeTenant?.displayName || "this organization"}. Ask
-                        support to check the setup for {activeBlueprint.title}.
+                  </form>
+                </search>
+
+                {citedKnowledge.length > 0 ? (
+                  <>
+                    {citedKnowledge.map((cite) => (
+                      <article
+                        key={cite.id}
+                        {...stylex.props(styles.citationCard)}
+                      >
+                        <div {...stylex.props(ui.actions)}>
+                          <strong>{cite.title}</strong>
+                          <StatusBadge tone="accent">
+                            Match {Math.round(cite.similarityScore * 100)}%
+                          </StatusBadge>
+                        </div>
+                        <p {...stylex.props(styles.citationSnippet)}>
+                          {cite.snippetMd}
+                        </p>
+                        <div {...stylex.props(ui.actions)}>
+                          <Button
+                            compact
+                            variant="primary"
+                            onClick={() => {
+                              setCitedKnowledge([])
+                              setShowSupportTicketComposer(false)
+                              setIntentFeedback(
+                                `Marked “${cite.title}” as helpful. No ticket was opened.`,
+                              )
+                              setStatusMsg("Resolved via knowledge article")
+                            }}
+                          >
+                            Resolved by Article
+                          </Button>
+                          <Button
+                            compact
+                            onClick={() => {
+                              setShowSupportTicketComposer(true)
+                              patchCurrentDraft({
+                                supportTitle: currentDraft.intentInput.slice(
+                                  0,
+                                  96,
+                                ),
+                                supportDescription: currentDraft.intentInput,
+                              })
+                            }}
+                          >
+                            Still Need Support Ticket
+                          </Button>
+                        </div>
+                      </article>
+                    ))}
+                  </>
+                ) : null}
+
+                {showSupportTicketComposer ? (
+                  <form
+                    method="post"
+                    aria-label="Open a support ticket"
+                    onSubmit={(e) => void handleCreateSupportTicket(e)}
+                    {...stylex.props(styles.intentStack)}
+                  >
+                    <label htmlFor={ticketTitleId} {...stylex.props(ui.label)}>
+                      <span>Support Ticket Summary (required)</span>
+                      <input
+                        id={ticketTitleId}
+                        disabled={ticketSubmitting}
+                        name="title"
+                        type="text"
+                        required
+                        value={currentDraft.supportTitle}
+                        onChange={(e) =>
+                          patchCurrentDraft({ supportTitle: e.target.value })
+                        }
+                        placeholder="API gateway timeout in staging"
+                        {...stylex.props(ui.field, ui.full)}
+                      />
+                    </label>
+                    <label htmlFor={ticketDescId} {...stylex.props(ui.label)}>
+                      <span>Impact &amp; Reproduction Details</span>
+                      <textarea
+                        id={ticketDescId}
+                        name="description"
+                        disabled={ticketSubmitting}
+                        value={currentDraft.supportDescription}
+                        onChange={(e) =>
+                          patchCurrentDraft({
+                            supportDescription: e.target.value,
+                          })
+                        }
+                        placeholder="Include request IDs or affected endpoints"
+                        {...stylex.props(ui.field, ui.textarea)}
+                      />
+                    </label>
+                    <ServiceAssociation
+                      label="Affected service"
+                      services={subscribedServices}
+                      value={affectedService}
+                      disabled={ticketSubmitting}
+                      onChange={(affectedService) =>
+                        patchCurrentDraft({ affectedService })
+                      }
+                    />
+                    <div>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        disabled={
+                          ticketSubmitting ||
+                          !effectiveTenantId ||
+                          !currentDraft.supportTitle.trim()
+                        }
+                      >
+                        {ticketSubmitting
+                          ? "Submitting Support Ticket..."
+                          : "Create Support Ticket"}
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    {catalogQuery.isPending && effectiveTenantId && (
+                      <p role="status" {...stylex.props(ui.meta)}>
+                        Loading catalog…
                       </p>
-                      <div {...stylex.props(ui.actions)}>
+                    )}
+                    {catalogQuery.isSuccess && !catalogSpecs.length && (
+                      <p {...stylex.props(ui.description)}>
+                        This organization has no services to order yet. Open a
+                        ticket to request help.
+                      </p>
+                    )}
+                    {catalogQuery.isError && (
+                      <div {...stylex.props(ui.formStack)}>
+                        <InlineAlert
+                          tone="error"
+                          message="We couldn’t check the latest service catalog. Refresh it before placing an order."
+                        />
                         <Button
                           disabled={catalogQuery.isFetching}
                           onClick={() => void catalogQuery.refetch()}
                         >
                           {catalogQuery.isFetching
-                            ? "Checking…"
-                            : "Check availability"}
-                        </Button>
-                        <Button
-                          onClick={() => {
-                            if (!currentDraft.supportTitle)
-                              patchCurrentDraft({
-                                supportTitle: `Help ordering ${activeBlueprint.title}`,
-                              })
-                            setShowSupportTicketComposer(true)
-                          }}
-                        >
-                          Ask support
+                            ? "Refreshing…"
+                            : "Refresh catalog"}
                         </Button>
                       </div>
-                    </div>
-                  ) : activeBlueprint ? (
-                    <>
-                      {activeBlueprint.fulfillmentWorkflowName ===
-                        "recordInventoryWorkflow" && (
-                        <p {...stylex.props(ui.description)}>
-                          This order records an inventory entry only. It won’t
-                          create or change infrastructure.
+                    )}
+                    {catalogSpecs.length > 0 && (
+                      <>
+                        <label
+                          htmlFor={blueprintSelectId}
+                          {...stylex.props(ui.label)}
+                        >
+                          <span>Service to order</span>
+                          <select
+                            id={blueprintSelectId}
+                            value={activeBlueprint?.id ?? ""}
+                            disabled={orderSubmitting}
+                            onChange={(e) => {
+                              const next = catalogSpecs.find(
+                                (bp) => bp.id === e.target.value,
+                              )
+                              if (next) choose(next)
+                            }}
+                            aria-describedby={catalogHintId}
+                            {...stylex.props(ui.field, ui.full)}
+                          >
+                            {catalogChanged && (
+                              <option value="" disabled>
+                                Choose a current service
+                              </option>
+                            )}
+                            {catalogSpecs.map((bp) => (
+                              <option key={bp.id} value={bp.id}>
+                                {bp.title} · v{bp.majorVersion}.
+                                {bp.minorVersion}
+                                {bp.orderUnavailableReason
+                                  ? " (unavailable)"
+                                  : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <div
+                          id={catalogHintId}
+                          {...stylex.props(ui.description)}
+                        >
+                          {catalogChanged
+                            ? "The offering changed or was removed. Select a service to review the current form."
+                            : activeBlueprint?.description}
+                        </div>
+                      </>
+                    )}
+                    {submittedOrder ? (
+                      <div {...stylex.props(ui.formStack)}>
+                        <InlineAlert
+                          tone="healthy"
+                          message={`Order ${submittedOrder} was submitted. Check its progress in Tickets and orders.`}
+                        />
+                        <Button onClick={() => setSubmittedOrder(undefined)}>
+                          Place another order
+                        </Button>
+                      </div>
+                    ) : activeBlueprint?.orderUnavailableReason ? (
+                      <div {...stylex.props(ui.formStack)}>
+                        <p role="status" {...stylex.props(ui.description)}>
+                          Ordering is unavailable for{" "}
+                          {activeTenant?.displayName || "this organization"}.
+                          Ask support to check the setup for{" "}
+                          {activeBlueprint.title}.
                         </p>
-                      )}
-                      <ServiceAssociation
-                        label="Related service"
-                        value={relatedService}
-                        services={subscribedServices}
-                        disabled={orderSubmitting}
-                        onChange={(relatedService) =>
-                          patchCurrentDraft({ relatedService })
-                        }
-                      />
-                      <DynamicBlueprintForm
-                        key={orderRevision}
-                        blueprintKey={activeBlueprint.key}
-                        jsonSchema={activeBlueprint.jsonSchema}
-                        uiFormLayoutJson={activeBlueprint.uiFormLayoutJson}
-                        prefilledValues={
-                          suggestion?.revision === orderRevision
-                            ? suggestion.fields
-                            : undefined
-                        }
-                        submitLabel="Place order"
-                        disabled={
-                          catalogQuery.isError || orderSubmitting || searching
-                        }
-                        onSubmitValidated={handleSubmitDynamicCatalogOrder}
-                      />
-                    </>
-                  ) : null}
-                </>
-              )}
-            </section>
-          </div>
+                        <div {...stylex.props(ui.actions)}>
+                          <Button
+                            disabled={catalogQuery.isFetching}
+                            onClick={() => void catalogQuery.refetch()}
+                          >
+                            {catalogQuery.isFetching
+                              ? "Checking…"
+                              : "Check availability"}
+                          </Button>
+                          <Button
+                            onClick={() => {
+                              if (!currentDraft.supportTitle)
+                                patchCurrentDraft({
+                                  supportTitle: `Help ordering ${activeBlueprint.title}`,
+                                })
+                              setShowSupportTicketComposer(true)
+                            }}
+                          >
+                            Ask support
+                          </Button>
+                        </div>
+                      </div>
+                    ) : activeBlueprint ? (
+                      <>
+                        {activeBlueprint.fulfillmentWorkflowName ===
+                          "recordInventoryWorkflow" && (
+                          <p {...stylex.props(ui.description)}>
+                            This order records an inventory entry only. It won’t
+                            create or change infrastructure.
+                          </p>
+                        )}
+                        <ServiceAssociation
+                          label="Related service"
+                          value={relatedService}
+                          services={subscribedServices}
+                          disabled={orderSubmitting}
+                          onChange={(relatedService) =>
+                            patchCurrentDraft({ relatedService })
+                          }
+                        />
+                        <DynamicBlueprintForm
+                          key={orderRevision}
+                          blueprintKey={activeBlueprint.key}
+                          jsonSchema={activeBlueprint.jsonSchema}
+                          uiFormLayoutJson={activeBlueprint.uiFormLayoutJson}
+                          prefilledValues={
+                            suggestion?.revision === orderRevision
+                              ? suggestion.fields
+                              : undefined
+                          }
+                          submitLabel="Place order"
+                          disabled={
+                            catalogQuery.isError || orderSubmitting || searching
+                          }
+                          onSubmitValidated={handleSubmitDynamicCatalogOrder}
+                        />
+                      </>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            </div>
+          )}
         </main>
       </div>
     </ClientPortalBrandScope>

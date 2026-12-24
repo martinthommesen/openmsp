@@ -92,10 +92,11 @@ function TargetSelection({ children }: WorkspaceProps) {
     useShellContext()
   const [target, setTarget] = useState("")
   const isAggregateScope = selectedTenantId === "ALL" && !persona.boundTenantId
-  const requested = isAggregateScope ? target : selectedTenantId
-  const activeTenantId =
-    persona.boundTenantId ||
-    (authorizedTenants.some((t) => t.id === requested) ? requested : "")
+  const requested =
+    persona.boundTenantId ?? (isAggregateScope ? target : selectedTenantId)
+  const activeTenantId = authorizedTenants.some((t) => t.id === requested)
+    ? requested
+    : ""
 
   useEffect(() => {
     if (!activeTenantId) setTarget("")

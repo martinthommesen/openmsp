@@ -1108,7 +1108,7 @@ func (s *State) readDeltasSinceLocked(afterSeq uint64) []*v1.EntityDelta {
 }
 
 func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
-	if ev.EntityType == "scope_tombstone" || strings.HasSuffix(ev.NATSSubject, ".control") || strings.HasSuffix(ev.NATSSubject, ".approvals") {
+	if ev.EntityType == "tenant_scope" || strings.HasSuffix(ev.NATSSubject, ".control") || strings.HasSuffix(ev.NATSSubject, ".approvals") {
 		s.forceConsistentAuthzUntilNano.Store(time.Now().Add(6 * time.Second).UnixNano())
 	}
 	s.mu.Lock()
@@ -1825,215 +1825,9 @@ func (s *State) SessionForCallerLocked(caller CallerPrincipal, writeTenantID str
 	return sessionFromAuthMap(caller, s.authorizedTenantMapLocked(caller), provID, writeTenantID)
 }
 
-func permToSpicePermission(perm Permission, caller CallerPrincipal) string {
-	switch perm {
-	case PermReadPortal, PermCreateTicketOrOrder:
-		return "access_client_portal"
-	case PermReadOperational:
-		return "read_operational"
-	case PermManageWorkItemOps:
-		return "triage_operations"
-	case PermManageTenantAdmin:
-		return "manage_layer2_blueprint_overrides"
-	case PermManageConnectors:
-		return "manage_connectors"
-	case PermAgentExecution:
-		if caller.IsWorker() {
-			return "execute_as_tenant_agent"
-		}
-		return "msp_operator"
-	default:
-		return "manage_layer2_blueprint_overrides"
-	}
-}
-
-func callerSubjectType(caller CallerPrincipal) string {
-	if caller.IsWorker() {
-		return authz.TypeAgentPrincipal
-	}
-	return authz.TypeUser
-}
-
-// CheckPermissionContext verifies JWT tenant binding, rejects shredded/nonexistent tenants,
-// and evaluates real SpiceDB Zanzibar (`at_least_as_fresh(zed_token)` on reads, `fully_consistent`
-// on mutations) when `AuthzSpiceDB` is enabled — completely stateless across pods (`Hardening-Q1`/`Q6`).
-func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincipal, tenantID string, perm Permission, fullyConsistent bool, minZedTokens ...string) error {
-	if strings.TrimSpace(tenantID) == "" {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	// Hardening-Q6 role fence before external roundtrips:
-	switch perm {
-	case PermReadOperational:
-		if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot access operational telemetry, topology, alarms, or delta streams", caller.Role))
-		}
-	case PermManageWorkItemOps:
-		if caller.Role == "client_requester" || caller.Role == "client_approver" || caller.Role == "compliance_auditor" {
-			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot execute operator state transitions, topology assertions, or alarm mutations", caller.Role))
-		}
-	case PermManageTenantAdmin, PermManageConnectors:
-		if !caller.IsMSP() && caller.Role != "client_admin" {
-			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not authorized for tenant administration", caller.Role))
-		}
-	case PermAgentExecution:
-		if !caller.IsWorker() && !caller.IsMSP() {
-			return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot drive agent execution workflows", caller.Role))
-		}
-	case PermReadPortal, PermCreateTicketOrOrder:
-		if caller.Role == "compliance_auditor" {
-			return connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor is restricted to AuditService metadata verification"))
-		}
-	}
-
-	if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tenantID {
-		return connect.NewError(connect.CodePermissionDenied, errors.New("JWT tenant binding mismatch"))
-	}
-	if caller.Role == "system_temporal_worker" && caller.BoundTenantID != "" && caller.BoundTenantID != tenantID {
-		return connect.NewError(connect.CodePermissionDenied, errors.New("system_temporal_worker JWT tenant binding mismatch"))
-	}
-
-	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
-	if useSpice && s.Authz == nil {
-		return connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
-	}
-	if !useSpice && s.PGStore == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.CheckPermissionLocked(caller, tenantID, perm)
-	}
-
-	t, exists, err := s.LookupTenantInternal(ctx, tenantID)
-	if err != nil {
-		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("load tenant: %w", err))
-	}
-	if !exists || t == nil {
-		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
-	}
-	if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("tenant %q has been cryptographically shredded", tenantID))
-	}
-
-	if !useSpice {
-		return nil
-	}
-
-	minZed := ""
-	for _, mz := range minZedTokens {
-		if strings.TrimSpace(mz) != "" {
-			minZed = strings.TrimSpace(mz)
-			break
-		}
-	}
-	if minZed == "" {
-		minZed = s.CurrentZedToken()
-	}
-	mode := authz.ConsistencyAtLeastAsFresh
-	if fullyConsistent || minZed == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
-		mode = authz.ConsistencyFullyConsistent
-	}
-	spicePerm := permToSpicePermission(perm, caller)
-	allowed, checkedZed, cErr := s.Authz.CheckPermission(ctx, authz.CheckRequest{
-		ResourceType: authz.TypeTenantOrg,
-		ResourceID:   t.Id,
-		Permission:   spicePerm,
-		SubjectType:  callerSubjectType(caller),
-		SubjectID:    caller.SubjectID,
-		Consistency:  mode,
-		MinZedToken:  minZed,
-		Now:          time.Now().UTC(),
-	})
-	if cErr != nil {
-		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("SpiceDB authorization check failed closed: %w", cErr))
-	}
-	s.RecordZedToken(checkedZed)
-	if !allowed {
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("SpiceDB denied %s on tenant %q", spicePerm, t.Id))
-	}
-	return nil
-}
-
-// AuthorizedTenantMapContext evaluates SpiceDB `LookupAuthorizedTenants` (excluding shredded tenants)
-// when `AuthzSpiceDB` is active, or falls back to in-memory `CanAccessTenantLocked` in memory mode.
-func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPrincipal, perm Permission, fullyConsistent bool, minZedToken string) (map[string]bool, error) {
-	if perm == PermReadOperational && (caller.Role == "client_requester" || caller.Role == "compliance_auditor") {
-		return map[string]bool{}, nil
-	}
-	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
-	if useSpice && s.Authz == nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
-	}
-	if !useSpice && s.PGStore == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.authorizedTenantMapLocked(caller), nil
-	}
-
-	out := make(map[string]bool)
-	if useSpice {
-		minZed := strings.TrimSpace(minZedToken)
-		if minZed == "" {
-			minZed = s.CurrentZedToken()
-		}
-		mode := authz.ConsistencyAtLeastAsFresh
-		if fullyConsistent || minZed == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
-			mode = authz.ConsistencyFullyConsistent
-		}
-		spicePerm := permToSpicePermission(perm, caller)
-		if caller.Role == "compliance_auditor" {
-			spicePerm = "read_audit_chain_metadata"
-		}
-		tids, zed, err := s.Authz.LookupAuthorizedTenants(ctx, callerSubjectType(caller), caller.SubjectID, spicePerm, mode, minZed, time.Now().UTC())
-		if err != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("SpiceDB LookupAuthorizedTenants failed closed: %w", err))
-		}
-		s.RecordZedToken(zed)
-		for _, tid := range tids {
-			if (caller.IsClientRole() || caller.Role == "agent_worker") && caller.BoundTenantID != tid {
-				continue
-			}
-			if caller.Role == "system_temporal_worker" && caller.BoundTenantID != "" && caller.BoundTenantID != tid {
-				continue
-			}
-			out[tid] = true
-		}
-	} else if caller.BoundTenantID != "" {
-		out[caller.BoundTenantID] = true
-	}
-
-	if s.PGStore != nil && len(out) > 0 {
-		provID, _ := s.ProviderIDs()
-		activeTenants, err := s.PGStore.ListTenants(ctx, postgres.SessionContext{
-			ScopeMode:  "system_projector",
-			ProviderID: provID,
-		})
-		if err != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("verify active tenants failed closed: %w", err))
-		}
-		activeSet := make(map[string]bool, len(activeTenants))
-		for _, t := range activeTenants {
-			if t.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
-				activeSet[t.Id] = true
-			}
-		}
-		for tid := range out {
-			if !activeSet[tid] {
-				delete(out, tid)
-			}
-		}
-	}
-	return out, nil
-}
-
-// SessionForCallerContext constructs a transaction-scoped PostgreSQL RLS `SessionContext`
-// populated purely from live SpiceDB `LookupAuthorizedTenants` (never from stale pod RAM!).
+// SessionForCallerContext derives RLS scope from current tenant and work item permissions.
 func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrincipal, perm Permission, writeTenantID string, fullyConsistent bool, minZedTokens ...string) (postgres.SessionContext, error) {
-	minZed := ""
-	for _, mz := range minZedTokens {
-		if strings.TrimSpace(mz) != "" {
-			minZed = strings.TrimSpace(mz)
-			break
-		}
-	}
+	minZed := firstZedToken(minZedTokens)
 	authMap, err := s.AuthorizedTenantMapContext(ctx, caller, perm, fullyConsistent, minZed)
 	if err != nil {
 		return postgres.SessionContext{}, err
@@ -2042,14 +1836,7 @@ func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrinci
 	sess := sessionFromAuthMap(caller, authMap, provID, writeTenantID)
 
 	if caller.Role == "client_requester" && s.Authz != nil {
-		mode := authz.ConsistencyAtLeastAsFresh
-		tok := minZed
-		if tok == "" {
-			tok = s.CurrentZedToken()
-		}
-		if fullyConsistent || tok == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
-			mode = authz.ConsistencyFullyConsistent
-		}
+		mode, tok := s.authzConsistency(fullyConsistent, minZed)
 		wiIDs, zed, lErr := s.Authz.LookupAuthorizedResources(ctx, authz.TypeWorkItem, authz.TypeUser, caller.SubjectID, "view", mode, tok, time.Now().UTC())
 		if lErr != nil {
 			return postgres.SessionContext{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("load requester ticket visibility: %w", lErr))
@@ -2457,91 +2244,6 @@ func (s *State) emitDeltaLocked(tenantID string, coll v1.SyncCollection, entityI
 	return seq
 }
 
-// CanAccessTenantLocked enforces SpiceDB operational data-plane boundaries in memory mode.
-func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) bool {
-	t, exists := s.tenants[tenantID]
-	if !exists || t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
-		return false
-	}
-	if caller.IsClientRole() {
-		return caller.BoundTenantID != "" && caller.BoundTenantID == tenantID
-	}
-	if caller.Role == "agent_worker" {
-		return caller.BoundTenantID != "" && caller.BoundTenantID == tenantID
-	}
-	if caller.Role == "system_temporal_worker" {
-		if caller.BoundTenantID != "" && caller.BoundTenantID != tenantID {
-			return false
-		}
-		if !t.GetAutonomyGovernance().GetRequireJitForMsp() {
-			return true
-		}
-		for _, pr := range s.partyRoles[tenantID] {
-			if pr != nil && pr.Status != "REVOKED" && pr.SpicedbRelation == "active_agent" && id.CanonicalOrV5("actor", pr.EngagedSubjectId) == caller.SubjectID {
-				return true
-			}
-		}
-		return false
-	}
-	if caller.IsMSP() {
-		if t.GetAutonomyGovernance().GetRequireJitForMsp() {
-			gk := tenantID + "|" + caller.SubjectID
-			g, ok := s.jitGrants[gk]
-			if !ok || g.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE || !time.Now().Before(g.ExpiresAt) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-// CheckPermissionLocked enforces fine-grained action authorization aligned 1:1
-// with `schemas/spicedb/schema.zed` in memory mode.
-func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, perm Permission) error {
-	if tenantID == "" {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if _, ok := s.tenants[tenantID]; !ok {
-		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
-	}
-	if !s.CanAccessTenantLocked(caller, tenantID) {
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("access denied for tenant %q (check tenant scope or active JIT break-glass elevation)", tenantID))
-	}
-
-	switch perm {
-	case PermReadPortal, PermCreateTicketOrOrder:
-		return nil
-	case PermReadOperational:
-		if caller.Role == "client_requester" {
-			return connect.NewError(connect.CodePermissionDenied, errors.New("client_requester cannot access operational telemetry, topology, alarms, or delta streams"))
-		}
-		return nil
-	case PermManageWorkItemOps:
-		if caller.Role == "client_requester" || caller.Role == "client_approver" {
-			return connect.NewError(connect.CodePermissionDenied, errors.New("role cannot execute operator state transitions or alarm mutations"))
-		}
-		return nil
-	case PermManageTenantAdmin:
-		if caller.IsMSP() || caller.Role == "client_admin" {
-			return nil
-		}
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q is not authorized for tenant administration", caller.Role))
-	case PermManageConnectors:
-		if caller.IsMSP() || caller.Role == "client_admin" {
-			return nil
-		}
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot mutate connector bindings", caller.Role))
-	case PermAgentExecution:
-		if caller.IsWorker() || caller.IsMSP() {
-			return nil
-		}
-		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q cannot drive agent execution workflows", caller.Role))
-	default:
-		return connect.NewError(connect.CodePermissionDenied, errors.New("unknown permission"))
-	}
-}
-
 func CanViewVisibility(caller CallerPrincipal, vis v1.VisibilityTier) bool {
 	switch vis {
 	case v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL:
@@ -2566,16 +2268,6 @@ func CloneSlice[T proto.Message](in []T) []T {
 		out[i] = proto.Clone(item).(T)
 	}
 	return out
-}
-
-func (s *State) authorizedTenantMapLocked(caller CallerPrincipal) map[string]bool {
-	m := make(map[string]bool)
-	for id := range s.tenants {
-		if s.CanAccessTenantLocked(caller, id) {
-			m[id] = true
-		}
-	}
-	return m
 }
 
 func (s *State) tokenizeTextLocked(tenantID, text string) string {

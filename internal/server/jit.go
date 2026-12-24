@@ -41,14 +41,18 @@ func jitAccessMode(policy *v1.AutonomyGovernancePolicy) v1.JitGrantState {
 	}
 }
 
+func jitDurationLimit(policy *v1.AutonomyGovernancePolicy) int32 {
+	if limit := policy.GetMaxJitDurationSecs(); limit > 0 {
+		return limit
+	}
+	return 3600
+}
+
 func jitDuration(policy *v1.AutonomyGovernancePolicy, seconds int32) int32 {
 	if seconds == 0 {
 		seconds = 1800
 	}
-	if limit := policy.GetMaxJitDurationSecs(); limit > 0 {
-		return min(seconds, limit)
-	}
-	return min(seconds, 3600)
+	return min(seconds, jitDurationLimit(policy))
 }
 
 // Call within the command transaction or with the memory state locked.

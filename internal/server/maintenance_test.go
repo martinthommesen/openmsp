@@ -55,11 +55,19 @@ func TestMaintenanceCommands(t *testing.T) {
 }
 
 func TestPostgresMaintenanceCommands(t *testing.T) {
-	st, sess, actor := postgresCommandState(t)
 	mem, _, _, _, _ := v101StartMemServer(t)
-	st.Config, st.TokenAuth = mem.Config, mem.TokenAuth
-	_, lead := bearerOption(t, st, actor.SubjectID, "client_admin", sess.WriteTenantID)
-	exerciseMaintenance(t, NewControlPlaneServer(st), sess.WriteTenantID, lead)
+	for _, role := range []string{"client_admin", "msp_lead", "msp_operator"} {
+		t.Run(role, func(t *testing.T) {
+			st, sess, actor := postgresCommandState(t)
+			st.Config, st.TokenAuth = mem.Config, mem.TokenAuth
+			bound := ""
+			if role == "client_admin" {
+				bound = sess.WriteTenantID
+			}
+			_, token := bearerOption(t, st, actor.SubjectID, role, bound)
+			exerciseMaintenance(t, NewControlPlaneServer(st), sess.WriteTenantID, token)
+		})
+	}
 }
 
 func exerciseMaintenance(t *testing.T, cp *ControlPlaneServer, tenant, lead string) {

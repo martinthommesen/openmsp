@@ -1029,18 +1029,92 @@ func (x *ListAuthorizedTenantsRequest) GetConsistency() *ReadConsistency {
 	return nil
 }
 
+// An operator can request or end temporary access without seeing the
+// tenant's configuration. Active grants also appear in tenants.
+type JitAccessTarget struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Id                 string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	DisplayName        string                 `protobuf:"bytes,2,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	MaxJitDurationSecs int32                  `protobuf:"varint,3,opt,name=max_jit_duration_secs,json=maxJitDurationSecs,proto3" json:"max_jit_duration_secs,omitempty"`
+	Active             bool                   `protobuf:"varint,4,opt,name=active,proto3" json:"active,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *JitAccessTarget) Reset() {
+	*x = JitAccessTarget{}
+	mi := &file_openmsp_v1_party_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JitAccessTarget) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JitAccessTarget) ProtoMessage() {}
+
+func (x *JitAccessTarget) ProtoReflect() protoreflect.Message {
+	mi := &file_openmsp_v1_party_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JitAccessTarget.ProtoReflect.Descriptor instead.
+func (*JitAccessTarget) Descriptor() ([]byte, []int) {
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *JitAccessTarget) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *JitAccessTarget) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *JitAccessTarget) GetMaxJitDurationSecs() int32 {
+	if x != nil {
+		return x.MaxJitDurationSecs
+	}
+	return 0
+}
+
+func (x *JitAccessTarget) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
 type ListAuthorizedTenantsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tenants       []*Tenant              `protobuf:"bytes,1,rep,name=tenants,proto3" json:"tenants,omitempty"`
-	Page          *PageResponse          `protobuf:"bytes,2,opt,name=page,proto3" json:"page,omitempty"`
-	Consistency   *ConsistencyMetadata   `protobuf:"bytes,3,opt,name=consistency,proto3" json:"consistency,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Accessible tenants, preserving the configured governance policy.
+	// Metadata-only auditors receive only tenant IDs and display names.
+	Tenants []*Tenant `protobuf:"bytes,1,rep,name=tenants,proto3" json:"tenants,omitempty"`
+	// The page counts unique tenants across both lists.
+	Page          *PageResponse        `protobuf:"bytes,2,opt,name=page,proto3" json:"page,omitempty"`
+	Consistency   *ConsistencyMetadata `protobuf:"bytes,3,opt,name=consistency,proto3" json:"consistency,omitempty"`
+	JitTargets    []*JitAccessTarget   `protobuf:"bytes,4,rep,name=jit_targets,json=jitTargets,proto3" json:"jit_targets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListAuthorizedTenantsResponse) Reset() {
 	*x = ListAuthorizedTenantsResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[13]
+	mi := &file_openmsp_v1_party_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1052,7 +1126,7 @@ func (x *ListAuthorizedTenantsResponse) String() string {
 func (*ListAuthorizedTenantsResponse) ProtoMessage() {}
 
 func (x *ListAuthorizedTenantsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[13]
+	mi := &file_openmsp_v1_party_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1065,7 +1139,7 @@ func (x *ListAuthorizedTenantsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAuthorizedTenantsResponse.ProtoReflect.Descriptor instead.
 func (*ListAuthorizedTenantsResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{13}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ListAuthorizedTenantsResponse) GetTenants() []*Tenant {
@@ -1089,6 +1163,13 @@ func (x *ListAuthorizedTenantsResponse) GetConsistency() *ConsistencyMetadata {
 	return nil
 }
 
+func (x *ListAuthorizedTenantsResponse) GetJitTargets() []*JitAccessTarget {
+	if x != nil {
+		return x.JitTargets
+	}
+	return nil
+}
+
 type CreateTenantRequest struct {
 	state               protoimpl.MessageState    `protogen:"open.v1"`
 	IdempotencyKey      string                    `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
@@ -1107,7 +1188,7 @@ type CreateTenantRequest struct {
 
 func (x *CreateTenantRequest) Reset() {
 	*x = CreateTenantRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[14]
+	mi := &file_openmsp_v1_party_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1119,7 +1200,7 @@ func (x *CreateTenantRequest) String() string {
 func (*CreateTenantRequest) ProtoMessage() {}
 
 func (x *CreateTenantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[14]
+	mi := &file_openmsp_v1_party_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1132,7 +1213,7 @@ func (x *CreateTenantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateTenantRequest.ProtoReflect.Descriptor instead.
 func (*CreateTenantRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{14}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CreateTenantRequest) GetIdempotencyKey() string {
@@ -1216,7 +1297,7 @@ type CreateTenantResponse struct {
 
 func (x *CreateTenantResponse) Reset() {
 	*x = CreateTenantResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[15]
+	mi := &file_openmsp_v1_party_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1228,7 +1309,7 @@ func (x *CreateTenantResponse) String() string {
 func (*CreateTenantResponse) ProtoMessage() {}
 
 func (x *CreateTenantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[15]
+	mi := &file_openmsp_v1_party_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1241,7 +1322,7 @@ func (x *CreateTenantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateTenantResponse.ProtoReflect.Descriptor instead.
 func (*CreateTenantResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{15}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CreateTenantResponse) GetTenant() *Tenant {
@@ -1283,7 +1364,7 @@ type UpdateTenantRequest struct {
 
 func (x *UpdateTenantRequest) Reset() {
 	*x = UpdateTenantRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[16]
+	mi := &file_openmsp_v1_party_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1295,7 +1376,7 @@ func (x *UpdateTenantRequest) String() string {
 func (*UpdateTenantRequest) ProtoMessage() {}
 
 func (x *UpdateTenantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[16]
+	mi := &file_openmsp_v1_party_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1308,7 +1389,7 @@ func (x *UpdateTenantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTenantRequest.ProtoReflect.Descriptor instead.
 func (*UpdateTenantRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{16}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *UpdateTenantRequest) GetIdempotencyKey() string {
@@ -1392,7 +1473,7 @@ type UpdateTenantResponse struct {
 
 func (x *UpdateTenantResponse) Reset() {
 	*x = UpdateTenantResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[17]
+	mi := &file_openmsp_v1_party_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1404,7 +1485,7 @@ func (x *UpdateTenantResponse) String() string {
 func (*UpdateTenantResponse) ProtoMessage() {}
 
 func (x *UpdateTenantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[17]
+	mi := &file_openmsp_v1_party_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1417,7 +1498,7 @@ func (x *UpdateTenantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateTenantResponse.ProtoReflect.Descriptor instead.
 func (*UpdateTenantResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{17}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *UpdateTenantResponse) GetTenant() *Tenant {
@@ -1454,7 +1535,7 @@ type UpsertSubUnitRequest struct {
 
 func (x *UpsertSubUnitRequest) Reset() {
 	*x = UpsertSubUnitRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[18]
+	mi := &file_openmsp_v1_party_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1466,7 +1547,7 @@ func (x *UpsertSubUnitRequest) String() string {
 func (*UpsertSubUnitRequest) ProtoMessage() {}
 
 func (x *UpsertSubUnitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[18]
+	mi := &file_openmsp_v1_party_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1479,7 +1560,7 @@ func (x *UpsertSubUnitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertSubUnitRequest.ProtoReflect.Descriptor instead.
 func (*UpsertSubUnitRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{18}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *UpsertSubUnitRequest) GetIdempotencyKey() string {
@@ -1527,7 +1608,7 @@ type UpsertSubUnitResponse struct {
 
 func (x *UpsertSubUnitResponse) Reset() {
 	*x = UpsertSubUnitResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[19]
+	mi := &file_openmsp_v1_party_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1539,7 +1620,7 @@ func (x *UpsertSubUnitResponse) String() string {
 func (*UpsertSubUnitResponse) ProtoMessage() {}
 
 func (x *UpsertSubUnitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[19]
+	mi := &file_openmsp_v1_party_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1552,7 +1633,7 @@ func (x *UpsertSubUnitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertSubUnitResponse.ProtoReflect.Descriptor instead.
 func (*UpsertSubUnitResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{19}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *UpsertSubUnitResponse) GetSubUnit() *SubUnit {
@@ -1579,7 +1660,7 @@ type ListSubUnitsRequest struct {
 
 func (x *ListSubUnitsRequest) Reset() {
 	*x = ListSubUnitsRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[20]
+	mi := &file_openmsp_v1_party_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1591,7 +1672,7 @@ func (x *ListSubUnitsRequest) String() string {
 func (*ListSubUnitsRequest) ProtoMessage() {}
 
 func (x *ListSubUnitsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[20]
+	mi := &file_openmsp_v1_party_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1604,7 +1685,7 @@ func (x *ListSubUnitsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSubUnitsRequest.ProtoReflect.Descriptor instead.
 func (*ListSubUnitsRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{20}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListSubUnitsRequest) GetTenantId() string {
@@ -1631,7 +1712,7 @@ type ListSubUnitsResponse struct {
 
 func (x *ListSubUnitsResponse) Reset() {
 	*x = ListSubUnitsResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[21]
+	mi := &file_openmsp_v1_party_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1643,7 +1724,7 @@ func (x *ListSubUnitsResponse) String() string {
 func (*ListSubUnitsResponse) ProtoMessage() {}
 
 func (x *ListSubUnitsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[21]
+	mi := &file_openmsp_v1_party_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1656,7 +1737,7 @@ func (x *ListSubUnitsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSubUnitsResponse.ProtoReflect.Descriptor instead.
 func (*ListSubUnitsResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{21}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ListSubUnitsResponse) GetSubUnits() []*SubUnit {
@@ -1683,7 +1764,7 @@ type DeleteSubUnitRequest struct {
 
 func (x *DeleteSubUnitRequest) Reset() {
 	*x = DeleteSubUnitRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[22]
+	mi := &file_openmsp_v1_party_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1695,7 +1776,7 @@ func (x *DeleteSubUnitRequest) String() string {
 func (*DeleteSubUnitRequest) ProtoMessage() {}
 
 func (x *DeleteSubUnitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[22]
+	mi := &file_openmsp_v1_party_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1708,7 +1789,7 @@ func (x *DeleteSubUnitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSubUnitRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSubUnitRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{22}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DeleteSubUnitRequest) GetTenantId() string {
@@ -1734,7 +1815,7 @@ type DeleteSubUnitResponse struct {
 
 func (x *DeleteSubUnitResponse) Reset() {
 	*x = DeleteSubUnitResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[23]
+	mi := &file_openmsp_v1_party_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1746,7 +1827,7 @@ func (x *DeleteSubUnitResponse) String() string {
 func (*DeleteSubUnitResponse) ProtoMessage() {}
 
 func (x *DeleteSubUnitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[23]
+	mi := &file_openmsp_v1_party_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1759,7 +1840,7 @@ func (x *DeleteSubUnitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSubUnitResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSubUnitResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{23}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *DeleteSubUnitResponse) GetAuditSeal() *AuditSeal {
@@ -1783,7 +1864,7 @@ type UpsertTeamRequest struct {
 
 func (x *UpsertTeamRequest) Reset() {
 	*x = UpsertTeamRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[24]
+	mi := &file_openmsp_v1_party_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1795,7 +1876,7 @@ func (x *UpsertTeamRequest) String() string {
 func (*UpsertTeamRequest) ProtoMessage() {}
 
 func (x *UpsertTeamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[24]
+	mi := &file_openmsp_v1_party_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1808,7 +1889,7 @@ func (x *UpsertTeamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertTeamRequest.ProtoReflect.Descriptor instead.
 func (*UpsertTeamRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{24}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *UpsertTeamRequest) GetIdempotencyKey() string {
@@ -1863,7 +1944,7 @@ type UpsertTeamResponse struct {
 
 func (x *UpsertTeamResponse) Reset() {
 	*x = UpsertTeamResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[25]
+	mi := &file_openmsp_v1_party_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1875,7 +1956,7 @@ func (x *UpsertTeamResponse) String() string {
 func (*UpsertTeamResponse) ProtoMessage() {}
 
 func (x *UpsertTeamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[25]
+	mi := &file_openmsp_v1_party_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1888,7 +1969,7 @@ func (x *UpsertTeamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertTeamResponse.ProtoReflect.Descriptor instead.
 func (*UpsertTeamResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{25}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *UpsertTeamResponse) GetTeam() *Team {
@@ -1915,7 +1996,7 @@ type ListTeamsRequest struct {
 
 func (x *ListTeamsRequest) Reset() {
 	*x = ListTeamsRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[26]
+	mi := &file_openmsp_v1_party_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1927,7 +2008,7 @@ func (x *ListTeamsRequest) String() string {
 func (*ListTeamsRequest) ProtoMessage() {}
 
 func (x *ListTeamsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[26]
+	mi := &file_openmsp_v1_party_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1940,7 +2021,7 @@ func (x *ListTeamsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTeamsRequest.ProtoReflect.Descriptor instead.
 func (*ListTeamsRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{26}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ListTeamsRequest) GetTenantId() string {
@@ -1967,7 +2048,7 @@ type ListTeamsResponse struct {
 
 func (x *ListTeamsResponse) Reset() {
 	*x = ListTeamsResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[27]
+	mi := &file_openmsp_v1_party_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1979,7 +2060,7 @@ func (x *ListTeamsResponse) String() string {
 func (*ListTeamsResponse) ProtoMessage() {}
 
 func (x *ListTeamsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[27]
+	mi := &file_openmsp_v1_party_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1992,7 +2073,7 @@ func (x *ListTeamsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTeamsResponse.ProtoReflect.Descriptor instead.
 func (*ListTeamsResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{27}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ListTeamsResponse) GetTeams() []*Team {
@@ -2019,7 +2100,7 @@ type DeleteTeamRequest struct {
 
 func (x *DeleteTeamRequest) Reset() {
 	*x = DeleteTeamRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[28]
+	mi := &file_openmsp_v1_party_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2031,7 +2112,7 @@ func (x *DeleteTeamRequest) String() string {
 func (*DeleteTeamRequest) ProtoMessage() {}
 
 func (x *DeleteTeamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[28]
+	mi := &file_openmsp_v1_party_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2044,7 +2125,7 @@ func (x *DeleteTeamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteTeamRequest.ProtoReflect.Descriptor instead.
 func (*DeleteTeamRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{28}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *DeleteTeamRequest) GetTenantId() string {
@@ -2070,7 +2151,7 @@ type DeleteTeamResponse struct {
 
 func (x *DeleteTeamResponse) Reset() {
 	*x = DeleteTeamResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[29]
+	mi := &file_openmsp_v1_party_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2082,7 +2163,7 @@ func (x *DeleteTeamResponse) String() string {
 func (*DeleteTeamResponse) ProtoMessage() {}
 
 func (x *DeleteTeamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[29]
+	mi := &file_openmsp_v1_party_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2095,7 +2176,7 @@ func (x *DeleteTeamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteTeamResponse.ProtoReflect.Descriptor instead.
 func (*DeleteTeamResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{29}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *DeleteTeamResponse) GetAuditSeal() *AuditSeal {
@@ -2119,7 +2200,7 @@ type SetTeamMemberRequest struct {
 
 func (x *SetTeamMemberRequest) Reset() {
 	*x = SetTeamMemberRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[30]
+	mi := &file_openmsp_v1_party_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2131,7 +2212,7 @@ func (x *SetTeamMemberRequest) String() string {
 func (*SetTeamMemberRequest) ProtoMessage() {}
 
 func (x *SetTeamMemberRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[30]
+	mi := &file_openmsp_v1_party_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2144,7 +2225,7 @@ func (x *SetTeamMemberRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetTeamMemberRequest.ProtoReflect.Descriptor instead.
 func (*SetTeamMemberRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{30}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SetTeamMemberRequest) GetIdempotencyKey() string {
@@ -2199,7 +2280,7 @@ type SetTeamMemberResponse struct {
 
 func (x *SetTeamMemberResponse) Reset() {
 	*x = SetTeamMemberResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[31]
+	mi := &file_openmsp_v1_party_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2211,7 +2292,7 @@ func (x *SetTeamMemberResponse) String() string {
 func (*SetTeamMemberResponse) ProtoMessage() {}
 
 func (x *SetTeamMemberResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[31]
+	mi := &file_openmsp_v1_party_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2224,7 +2305,7 @@ func (x *SetTeamMemberResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetTeamMemberResponse.ProtoReflect.Descriptor instead.
 func (*SetTeamMemberResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{31}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SetTeamMemberResponse) GetConsistency() *ConsistencyMetadata {
@@ -2254,7 +2335,7 @@ type UpsertPartyRoleRequest struct {
 
 func (x *UpsertPartyRoleRequest) Reset() {
 	*x = UpsertPartyRoleRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[32]
+	mi := &file_openmsp_v1_party_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2266,7 +2347,7 @@ func (x *UpsertPartyRoleRequest) String() string {
 func (*UpsertPartyRoleRequest) ProtoMessage() {}
 
 func (x *UpsertPartyRoleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[32]
+	mi := &file_openmsp_v1_party_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2279,7 +2360,7 @@ func (x *UpsertPartyRoleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertPartyRoleRequest.ProtoReflect.Descriptor instead.
 func (*UpsertPartyRoleRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{32}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *UpsertPartyRoleRequest) GetIdempotencyKey() string {
@@ -2328,7 +2409,7 @@ type UpsertPartyRoleResponse struct {
 
 func (x *UpsertPartyRoleResponse) Reset() {
 	*x = UpsertPartyRoleResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[33]
+	mi := &file_openmsp_v1_party_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2340,7 +2421,7 @@ func (x *UpsertPartyRoleResponse) String() string {
 func (*UpsertPartyRoleResponse) ProtoMessage() {}
 
 func (x *UpsertPartyRoleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[33]
+	mi := &file_openmsp_v1_party_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2353,7 +2434,7 @@ func (x *UpsertPartyRoleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertPartyRoleResponse.ProtoReflect.Descriptor instead.
 func (*UpsertPartyRoleResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{33}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *UpsertPartyRoleResponse) GetPartyRole() *PartyRole {
@@ -2387,7 +2468,7 @@ type ListPartyRolesRequest struct {
 
 func (x *ListPartyRolesRequest) Reset() {
 	*x = ListPartyRolesRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[34]
+	mi := &file_openmsp_v1_party_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2399,7 +2480,7 @@ func (x *ListPartyRolesRequest) String() string {
 func (*ListPartyRolesRequest) ProtoMessage() {}
 
 func (x *ListPartyRolesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[34]
+	mi := &file_openmsp_v1_party_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2412,7 +2493,7 @@ func (x *ListPartyRolesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPartyRolesRequest.ProtoReflect.Descriptor instead.
 func (*ListPartyRolesRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{34}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ListPartyRolesRequest) GetTenantId() string {
@@ -2439,7 +2520,7 @@ type ListPartyRolesResponse struct {
 
 func (x *ListPartyRolesResponse) Reset() {
 	*x = ListPartyRolesResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[35]
+	mi := &file_openmsp_v1_party_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2451,7 +2532,7 @@ func (x *ListPartyRolesResponse) String() string {
 func (*ListPartyRolesResponse) ProtoMessage() {}
 
 func (x *ListPartyRolesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[35]
+	mi := &file_openmsp_v1_party_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2464,7 +2545,7 @@ func (x *ListPartyRolesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPartyRolesResponse.ProtoReflect.Descriptor instead.
 func (*ListPartyRolesResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{35}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ListPartyRolesResponse) GetPartyRoles() []*PartyRole {
@@ -2491,7 +2572,7 @@ type RevokePartyRoleRequest struct {
 
 func (x *RevokePartyRoleRequest) Reset() {
 	*x = RevokePartyRoleRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[36]
+	mi := &file_openmsp_v1_party_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2503,7 +2584,7 @@ func (x *RevokePartyRoleRequest) String() string {
 func (*RevokePartyRoleRequest) ProtoMessage() {}
 
 func (x *RevokePartyRoleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[36]
+	mi := &file_openmsp_v1_party_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2516,7 +2597,7 @@ func (x *RevokePartyRoleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokePartyRoleRequest.ProtoReflect.Descriptor instead.
 func (*RevokePartyRoleRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{36}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *RevokePartyRoleRequest) GetTenantId() string {
@@ -2543,7 +2624,7 @@ type RevokePartyRoleResponse struct {
 
 func (x *RevokePartyRoleResponse) Reset() {
 	*x = RevokePartyRoleResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[37]
+	mi := &file_openmsp_v1_party_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2555,7 +2636,7 @@ func (x *RevokePartyRoleResponse) String() string {
 func (*RevokePartyRoleResponse) ProtoMessage() {}
 
 func (x *RevokePartyRoleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[37]
+	mi := &file_openmsp_v1_party_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2568,7 +2649,7 @@ func (x *RevokePartyRoleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokePartyRoleResponse.ProtoReflect.Descriptor instead.
 func (*RevokePartyRoleResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{37}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *RevokePartyRoleResponse) GetConsistency() *ConsistencyMetadata {
@@ -2600,7 +2681,7 @@ type UpsertSubjectRequest struct {
 
 func (x *UpsertSubjectRequest) Reset() {
 	*x = UpsertSubjectRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[38]
+	mi := &file_openmsp_v1_party_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2612,7 +2693,7 @@ func (x *UpsertSubjectRequest) String() string {
 func (*UpsertSubjectRequest) ProtoMessage() {}
 
 func (x *UpsertSubjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[38]
+	mi := &file_openmsp_v1_party_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2625,7 +2706,7 @@ func (x *UpsertSubjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertSubjectRequest.ProtoReflect.Descriptor instead.
 func (*UpsertSubjectRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{38}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *UpsertSubjectRequest) GetIdempotencyKey() string {
@@ -2686,7 +2767,7 @@ type UpsertSubjectResponse struct {
 
 func (x *UpsertSubjectResponse) Reset() {
 	*x = UpsertSubjectResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[39]
+	mi := &file_openmsp_v1_party_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2698,7 +2779,7 @@ func (x *UpsertSubjectResponse) String() string {
 func (*UpsertSubjectResponse) ProtoMessage() {}
 
 func (x *UpsertSubjectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[39]
+	mi := &file_openmsp_v1_party_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2711,7 +2792,7 @@ func (x *UpsertSubjectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpsertSubjectResponse.ProtoReflect.Descriptor instead.
 func (*UpsertSubjectResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{39}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *UpsertSubjectResponse) GetSubject() *ResolvedSubject {
@@ -2733,7 +2814,7 @@ type BatchResolveSubjectsRequest struct {
 
 func (x *BatchResolveSubjectsRequest) Reset() {
 	*x = BatchResolveSubjectsRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[40]
+	mi := &file_openmsp_v1_party_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2745,7 +2826,7 @@ func (x *BatchResolveSubjectsRequest) String() string {
 func (*BatchResolveSubjectsRequest) ProtoMessage() {}
 
 func (x *BatchResolveSubjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[40]
+	mi := &file_openmsp_v1_party_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2758,7 +2839,7 @@ func (x *BatchResolveSubjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchResolveSubjectsRequest.ProtoReflect.Descriptor instead.
 func (*BatchResolveSubjectsRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{40}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *BatchResolveSubjectsRequest) GetTenantId() string {
@@ -2791,7 +2872,7 @@ type BatchResolveSubjectsResponse struct {
 
 func (x *BatchResolveSubjectsResponse) Reset() {
 	*x = BatchResolveSubjectsResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[41]
+	mi := &file_openmsp_v1_party_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2803,7 +2884,7 @@ func (x *BatchResolveSubjectsResponse) String() string {
 func (*BatchResolveSubjectsResponse) ProtoMessage() {}
 
 func (x *BatchResolveSubjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[41]
+	mi := &file_openmsp_v1_party_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2816,7 +2897,7 @@ func (x *BatchResolveSubjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BatchResolveSubjectsResponse.ProtoReflect.Descriptor instead.
 func (*BatchResolveSubjectsResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{41}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *BatchResolveSubjectsResponse) GetSubjects() []*ResolvedSubject {
@@ -2839,7 +2920,7 @@ type RequestJitElevationRequest struct {
 
 func (x *RequestJitElevationRequest) Reset() {
 	*x = RequestJitElevationRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[42]
+	mi := &file_openmsp_v1_party_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2851,7 +2932,7 @@ func (x *RequestJitElevationRequest) String() string {
 func (*RequestJitElevationRequest) ProtoMessage() {}
 
 func (x *RequestJitElevationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[42]
+	mi := &file_openmsp_v1_party_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2864,7 +2945,7 @@ func (x *RequestJitElevationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestJitElevationRequest.ProtoReflect.Descriptor instead.
 func (*RequestJitElevationRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{42}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RequestJitElevationRequest) GetIdempotencyKey() string {
@@ -2917,7 +2998,7 @@ type RequestJitElevationResponse struct {
 
 func (x *RequestJitElevationResponse) Reset() {
 	*x = RequestJitElevationResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[43]
+	mi := &file_openmsp_v1_party_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2929,7 +3010,7 @@ func (x *RequestJitElevationResponse) String() string {
 func (*RequestJitElevationResponse) ProtoMessage() {}
 
 func (x *RequestJitElevationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[43]
+	mi := &file_openmsp_v1_party_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2942,7 +3023,7 @@ func (x *RequestJitElevationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestJitElevationResponse.ProtoReflect.Descriptor instead.
 func (*RequestJitElevationResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{43}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *RequestJitElevationResponse) GetTenantId() string {
@@ -2997,7 +3078,7 @@ type RevokeJitElevationRequest struct {
 
 func (x *RevokeJitElevationRequest) Reset() {
 	*x = RevokeJitElevationRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[44]
+	mi := &file_openmsp_v1_party_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3009,7 +3090,7 @@ func (x *RevokeJitElevationRequest) String() string {
 func (*RevokeJitElevationRequest) ProtoMessage() {}
 
 func (x *RevokeJitElevationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[44]
+	mi := &file_openmsp_v1_party_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3022,7 +3103,7 @@ func (x *RevokeJitElevationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeJitElevationRequest.ProtoReflect.Descriptor instead.
 func (*RevokeJitElevationRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{44}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *RevokeJitElevationRequest) GetTenantId() string {
@@ -3049,7 +3130,7 @@ type RevokeJitElevationResponse struct {
 
 func (x *RevokeJitElevationResponse) Reset() {
 	*x = RevokeJitElevationResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[45]
+	mi := &file_openmsp_v1_party_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3061,7 +3142,7 @@ func (x *RevokeJitElevationResponse) String() string {
 func (*RevokeJitElevationResponse) ProtoMessage() {}
 
 func (x *RevokeJitElevationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[45]
+	mi := &file_openmsp_v1_party_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3074,7 +3155,7 @@ func (x *RevokeJitElevationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeJitElevationResponse.ProtoReflect.Descriptor instead.
 func (*RevokeJitElevationResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{45}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *RevokeJitElevationResponse) GetConsistency() *ConsistencyMetadata {
@@ -3103,7 +3184,7 @@ type EraseSubjectPiiRequest struct {
 
 func (x *EraseSubjectPiiRequest) Reset() {
 	*x = EraseSubjectPiiRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[46]
+	mi := &file_openmsp_v1_party_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3115,7 +3196,7 @@ func (x *EraseSubjectPiiRequest) String() string {
 func (*EraseSubjectPiiRequest) ProtoMessage() {}
 
 func (x *EraseSubjectPiiRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[46]
+	mi := &file_openmsp_v1_party_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3128,7 +3209,7 @@ func (x *EraseSubjectPiiRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EraseSubjectPiiRequest.ProtoReflect.Descriptor instead.
 func (*EraseSubjectPiiRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{46}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *EraseSubjectPiiRequest) GetIdempotencyKey() string {
@@ -3171,7 +3252,7 @@ type EraseSubjectPiiResponse struct {
 
 func (x *EraseSubjectPiiResponse) Reset() {
 	*x = EraseSubjectPiiResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[47]
+	mi := &file_openmsp_v1_party_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3183,7 +3264,7 @@ func (x *EraseSubjectPiiResponse) String() string {
 func (*EraseSubjectPiiResponse) ProtoMessage() {}
 
 func (x *EraseSubjectPiiResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[47]
+	mi := &file_openmsp_v1_party_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3196,7 +3277,7 @@ func (x *EraseSubjectPiiResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EraseSubjectPiiResponse.ProtoReflect.Descriptor instead.
 func (*EraseSubjectPiiResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{47}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *EraseSubjectPiiResponse) GetDekShredded() bool {
@@ -3239,7 +3320,7 @@ type InitiateTenantOffboardingRequest struct {
 
 func (x *InitiateTenantOffboardingRequest) Reset() {
 	*x = InitiateTenantOffboardingRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[48]
+	mi := &file_openmsp_v1_party_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3251,7 +3332,7 @@ func (x *InitiateTenantOffboardingRequest) String() string {
 func (*InitiateTenantOffboardingRequest) ProtoMessage() {}
 
 func (x *InitiateTenantOffboardingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[48]
+	mi := &file_openmsp_v1_party_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3264,7 +3345,7 @@ func (x *InitiateTenantOffboardingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InitiateTenantOffboardingRequest.ProtoReflect.Descriptor instead.
 func (*InitiateTenantOffboardingRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{48}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *InitiateTenantOffboardingRequest) GetIdempotencyKey() string {
@@ -3306,7 +3387,7 @@ type InitiateTenantOffboardingResponse struct {
 
 func (x *InitiateTenantOffboardingResponse) Reset() {
 	*x = InitiateTenantOffboardingResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[49]
+	mi := &file_openmsp_v1_party_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3318,7 +3399,7 @@ func (x *InitiateTenantOffboardingResponse) String() string {
 func (*InitiateTenantOffboardingResponse) ProtoMessage() {}
 
 func (x *InitiateTenantOffboardingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[49]
+	mi := &file_openmsp_v1_party_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3331,7 +3412,7 @@ func (x *InitiateTenantOffboardingResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use InitiateTenantOffboardingResponse.ProtoReflect.Descriptor instead.
 func (*InitiateTenantOffboardingResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{49}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *InitiateTenantOffboardingResponse) GetStatus() TenantStatus {
@@ -3372,7 +3453,7 @@ type ScimToken struct {
 
 func (x *ScimToken) Reset() {
 	*x = ScimToken{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[50]
+	mi := &file_openmsp_v1_party_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3384,7 +3465,7 @@ func (x *ScimToken) String() string {
 func (*ScimToken) ProtoMessage() {}
 
 func (x *ScimToken) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[50]
+	mi := &file_openmsp_v1_party_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3397,7 +3478,7 @@ func (x *ScimToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScimToken.ProtoReflect.Descriptor instead.
 func (*ScimToken) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{50}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *ScimToken) GetId() string {
@@ -3475,7 +3556,7 @@ type CreateScimTokenRequest struct {
 
 func (x *CreateScimTokenRequest) Reset() {
 	*x = CreateScimTokenRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[51]
+	mi := &file_openmsp_v1_party_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3487,7 +3568,7 @@ func (x *CreateScimTokenRequest) String() string {
 func (*CreateScimTokenRequest) ProtoMessage() {}
 
 func (x *CreateScimTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[51]
+	mi := &file_openmsp_v1_party_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3500,7 +3581,7 @@ func (x *CreateScimTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateScimTokenRequest.ProtoReflect.Descriptor instead.
 func (*CreateScimTokenRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{51}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *CreateScimTokenRequest) GetIdempotencyKey() string {
@@ -3542,7 +3623,7 @@ type CreateScimTokenResponse struct {
 
 func (x *CreateScimTokenResponse) Reset() {
 	*x = CreateScimTokenResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[52]
+	mi := &file_openmsp_v1_party_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3554,7 +3635,7 @@ func (x *CreateScimTokenResponse) String() string {
 func (*CreateScimTokenResponse) ProtoMessage() {}
 
 func (x *CreateScimTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[52]
+	mi := &file_openmsp_v1_party_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3567,7 +3648,7 @@ func (x *CreateScimTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateScimTokenResponse.ProtoReflect.Descriptor instead.
 func (*CreateScimTokenResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{52}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *CreateScimTokenResponse) GetToken() *ScimToken {
@@ -3600,7 +3681,7 @@ type ListScimTokensRequest struct {
 
 func (x *ListScimTokensRequest) Reset() {
 	*x = ListScimTokensRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[53]
+	mi := &file_openmsp_v1_party_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3612,7 +3693,7 @@ func (x *ListScimTokensRequest) String() string {
 func (*ListScimTokensRequest) ProtoMessage() {}
 
 func (x *ListScimTokensRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[53]
+	mi := &file_openmsp_v1_party_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3625,7 +3706,7 @@ func (x *ListScimTokensRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListScimTokensRequest.ProtoReflect.Descriptor instead.
 func (*ListScimTokensRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{53}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ListScimTokensRequest) GetTenantId() string {
@@ -3644,7 +3725,7 @@ type ListScimTokensResponse struct {
 
 func (x *ListScimTokensResponse) Reset() {
 	*x = ListScimTokensResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[54]
+	mi := &file_openmsp_v1_party_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3656,7 +3737,7 @@ func (x *ListScimTokensResponse) String() string {
 func (*ListScimTokensResponse) ProtoMessage() {}
 
 func (x *ListScimTokensResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[54]
+	mi := &file_openmsp_v1_party_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3669,7 +3750,7 @@ func (x *ListScimTokensResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListScimTokensResponse.ProtoReflect.Descriptor instead.
 func (*ListScimTokensResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{54}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ListScimTokensResponse) GetTokens() []*ScimToken {
@@ -3689,7 +3770,7 @@ type RevokeScimTokenRequest struct {
 
 func (x *RevokeScimTokenRequest) Reset() {
 	*x = RevokeScimTokenRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[55]
+	mi := &file_openmsp_v1_party_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3701,7 +3782,7 @@ func (x *RevokeScimTokenRequest) String() string {
 func (*RevokeScimTokenRequest) ProtoMessage() {}
 
 func (x *RevokeScimTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[55]
+	mi := &file_openmsp_v1_party_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3714,7 +3795,7 @@ func (x *RevokeScimTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeScimTokenRequest.ProtoReflect.Descriptor instead.
 func (*RevokeScimTokenRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{55}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RevokeScimTokenRequest) GetTenantId() string {
@@ -3740,7 +3821,7 @@ type RevokeScimTokenResponse struct {
 
 func (x *RevokeScimTokenResponse) Reset() {
 	*x = RevokeScimTokenResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[56]
+	mi := &file_openmsp_v1_party_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3752,7 +3833,7 @@ func (x *RevokeScimTokenResponse) String() string {
 func (*RevokeScimTokenResponse) ProtoMessage() {}
 
 func (x *RevokeScimTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[56]
+	mi := &file_openmsp_v1_party_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3765,7 +3846,7 @@ func (x *RevokeScimTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeScimTokenResponse.ProtoReflect.Descriptor instead.
 func (*RevokeScimTokenResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{56}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *RevokeScimTokenResponse) GetAuditSeal() *AuditSeal {
@@ -3789,7 +3870,7 @@ type ScimGroupRoleMapping struct {
 
 func (x *ScimGroupRoleMapping) Reset() {
 	*x = ScimGroupRoleMapping{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[57]
+	mi := &file_openmsp_v1_party_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3801,7 +3882,7 @@ func (x *ScimGroupRoleMapping) String() string {
 func (*ScimGroupRoleMapping) ProtoMessage() {}
 
 func (x *ScimGroupRoleMapping) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[57]
+	mi := &file_openmsp_v1_party_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3814,7 +3895,7 @@ func (x *ScimGroupRoleMapping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScimGroupRoleMapping.ProtoReflect.Descriptor instead.
 func (*ScimGroupRoleMapping) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{57}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *ScimGroupRoleMapping) GetId() string {
@@ -3871,7 +3952,7 @@ type UpsertScimGroupRoleMappingRequest struct {
 
 func (x *UpsertScimGroupRoleMappingRequest) Reset() {
 	*x = UpsertScimGroupRoleMappingRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[58]
+	mi := &file_openmsp_v1_party_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3883,7 +3964,7 @@ func (x *UpsertScimGroupRoleMappingRequest) String() string {
 func (*UpsertScimGroupRoleMappingRequest) ProtoMessage() {}
 
 func (x *UpsertScimGroupRoleMappingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[58]
+	mi := &file_openmsp_v1_party_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3896,7 +3977,7 @@ func (x *UpsertScimGroupRoleMappingRequest) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use UpsertScimGroupRoleMappingRequest.ProtoReflect.Descriptor instead.
 func (*UpsertScimGroupRoleMappingRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{58}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *UpsertScimGroupRoleMappingRequest) GetIdempotencyKey() string {
@@ -3937,7 +4018,7 @@ type UpsertScimGroupRoleMappingResponse struct {
 
 func (x *UpsertScimGroupRoleMappingResponse) Reset() {
 	*x = UpsertScimGroupRoleMappingResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[59]
+	mi := &file_openmsp_v1_party_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3949,7 +4030,7 @@ func (x *UpsertScimGroupRoleMappingResponse) String() string {
 func (*UpsertScimGroupRoleMappingResponse) ProtoMessage() {}
 
 func (x *UpsertScimGroupRoleMappingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[59]
+	mi := &file_openmsp_v1_party_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3962,7 +4043,7 @@ func (x *UpsertScimGroupRoleMappingResponse) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use UpsertScimGroupRoleMappingResponse.ProtoReflect.Descriptor instead.
 func (*UpsertScimGroupRoleMappingResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{59}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *UpsertScimGroupRoleMappingResponse) GetMapping() *ScimGroupRoleMapping {
@@ -3988,7 +4069,7 @@ type ListScimGroupRoleMappingsRequest struct {
 
 func (x *ListScimGroupRoleMappingsRequest) Reset() {
 	*x = ListScimGroupRoleMappingsRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[60]
+	mi := &file_openmsp_v1_party_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4000,7 +4081,7 @@ func (x *ListScimGroupRoleMappingsRequest) String() string {
 func (*ListScimGroupRoleMappingsRequest) ProtoMessage() {}
 
 func (x *ListScimGroupRoleMappingsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[60]
+	mi := &file_openmsp_v1_party_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4013,7 +4094,7 @@ func (x *ListScimGroupRoleMappingsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListScimGroupRoleMappingsRequest.ProtoReflect.Descriptor instead.
 func (*ListScimGroupRoleMappingsRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{60}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *ListScimGroupRoleMappingsRequest) GetTenantId() string {
@@ -4032,7 +4113,7 @@ type ListScimGroupRoleMappingsResponse struct {
 
 func (x *ListScimGroupRoleMappingsResponse) Reset() {
 	*x = ListScimGroupRoleMappingsResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[61]
+	mi := &file_openmsp_v1_party_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4044,7 +4125,7 @@ func (x *ListScimGroupRoleMappingsResponse) String() string {
 func (*ListScimGroupRoleMappingsResponse) ProtoMessage() {}
 
 func (x *ListScimGroupRoleMappingsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[61]
+	mi := &file_openmsp_v1_party_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4057,7 +4138,7 @@ func (x *ListScimGroupRoleMappingsResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use ListScimGroupRoleMappingsResponse.ProtoReflect.Descriptor instead.
 func (*ListScimGroupRoleMappingsResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{61}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *ListScimGroupRoleMappingsResponse) GetMappings() []*ScimGroupRoleMapping {
@@ -4077,7 +4158,7 @@ type DeleteScimGroupRoleMappingRequest struct {
 
 func (x *DeleteScimGroupRoleMappingRequest) Reset() {
 	*x = DeleteScimGroupRoleMappingRequest{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[62]
+	mi := &file_openmsp_v1_party_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4089,7 +4170,7 @@ func (x *DeleteScimGroupRoleMappingRequest) String() string {
 func (*DeleteScimGroupRoleMappingRequest) ProtoMessage() {}
 
 func (x *DeleteScimGroupRoleMappingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[62]
+	mi := &file_openmsp_v1_party_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4102,7 +4183,7 @@ func (x *DeleteScimGroupRoleMappingRequest) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use DeleteScimGroupRoleMappingRequest.ProtoReflect.Descriptor instead.
 func (*DeleteScimGroupRoleMappingRequest) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{62}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *DeleteScimGroupRoleMappingRequest) GetTenantId() string {
@@ -4128,7 +4209,7 @@ type DeleteScimGroupRoleMappingResponse struct {
 
 func (x *DeleteScimGroupRoleMappingResponse) Reset() {
 	*x = DeleteScimGroupRoleMappingResponse{}
-	mi := &file_openmsp_v1_party_proto_msgTypes[63]
+	mi := &file_openmsp_v1_party_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4140,7 +4221,7 @@ func (x *DeleteScimGroupRoleMappingResponse) String() string {
 func (*DeleteScimGroupRoleMappingResponse) ProtoMessage() {}
 
 func (x *DeleteScimGroupRoleMappingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_openmsp_v1_party_proto_msgTypes[63]
+	mi := &file_openmsp_v1_party_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4153,7 +4234,7 @@ func (x *DeleteScimGroupRoleMappingResponse) ProtoReflect() protoreflect.Message
 
 // Deprecated: Use DeleteScimGroupRoleMappingResponse.ProtoReflect.Descriptor instead.
 func (*DeleteScimGroupRoleMappingResponse) Descriptor() ([]byte, []int) {
-	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{63}
+	return file_openmsp_v1_party_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *DeleteScimGroupRoleMappingResponse) GetAuditSeal() *AuditSeal {
@@ -4350,18 +4431,31 @@ var file_openmsp_v1_party_proto_rawDesc = []byte{
 	0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1b, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e,
 	0x76, 0x31, 0x2e, 0x52, 0x65, 0x61, 0x64, 0x43, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e,
 	0x63, 0x79, 0x52, 0x0b, 0x63, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x22,
-	0xbe, 0x01, 0x0a, 0x1d, 0x4c, 0x69, 0x73, 0x74, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a,
-	0x65, 0x64, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73,
-	0x65, 0x12, 0x2c, 0x0a, 0x07, 0x74, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x73, 0x18, 0x01, 0x20, 0x03,
-	0x28, 0x0b, 0x32, 0x12, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76, 0x31, 0x2e,
-	0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x52, 0x07, 0x74, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x73, 0x12,
-	0x2c, 0x0a, 0x04, 0x70, 0x61, 0x67, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x18, 0x2e,
-	0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76, 0x31, 0x2e, 0x50, 0x61, 0x67, 0x65, 0x52,
-	0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x52, 0x04, 0x70, 0x61, 0x67, 0x65, 0x12, 0x41, 0x0a,
-	0x0b, 0x63, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x18, 0x03, 0x20, 0x01,
-	0x28, 0x0b, 0x32, 0x1f, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76, 0x31, 0x2e,
-	0x43, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x4d, 0x65, 0x74, 0x61, 0x64,
-	0x61, 0x74, 0x61, 0x52, 0x0b, 0x63, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79,
+	0x8f, 0x01, 0x0a, 0x0f, 0x4a, 0x69, 0x74, 0x41, 0x63, 0x63, 0x65, 0x73, 0x73, 0x54, 0x61, 0x72,
+	0x67, 0x65, 0x74, 0x12, 0x0e, 0x0a, 0x02, 0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52,
+	0x02, 0x69, 0x64, 0x12, 0x21, 0x0a, 0x0c, 0x64, 0x69, 0x73, 0x70, 0x6c, 0x61, 0x79, 0x5f, 0x6e,
+	0x61, 0x6d, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0b, 0x64, 0x69, 0x73, 0x70, 0x6c,
+	0x61, 0x79, 0x4e, 0x61, 0x6d, 0x65, 0x12, 0x31, 0x0a, 0x15, 0x6d, 0x61, 0x78, 0x5f, 0x6a, 0x69,
+	0x74, 0x5f, 0x64, 0x75, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x5f, 0x73, 0x65, 0x63, 0x73, 0x18,
+	0x03, 0x20, 0x01, 0x28, 0x05, 0x52, 0x12, 0x6d, 0x61, 0x78, 0x4a, 0x69, 0x74, 0x44, 0x75, 0x72,
+	0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x65, 0x63, 0x73, 0x12, 0x16, 0x0a, 0x06, 0x61, 0x63, 0x74,
+	0x69, 0x76, 0x65, 0x18, 0x04, 0x20, 0x01, 0x28, 0x08, 0x52, 0x06, 0x61, 0x63, 0x74, 0x69, 0x76,
+	0x65, 0x22, 0xfc, 0x01, 0x0a, 0x1d, 0x4c, 0x69, 0x73, 0x74, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72,
+	0x69, 0x7a, 0x65, 0x64, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f,
+	0x6e, 0x73, 0x65, 0x12, 0x2c, 0x0a, 0x07, 0x74, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x73, 0x18, 0x01,
+	0x20, 0x03, 0x28, 0x0b, 0x32, 0x12, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76,
+	0x31, 0x2e, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x52, 0x07, 0x74, 0x65, 0x6e, 0x61, 0x6e, 0x74,
+	0x73, 0x12, 0x2c, 0x0a, 0x04, 0x70, 0x61, 0x67, 0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32,
+	0x18, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76, 0x31, 0x2e, 0x50, 0x61, 0x67,
+	0x65, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x52, 0x04, 0x70, 0x61, 0x67, 0x65, 0x12,
+	0x41, 0x0a, 0x0b, 0x63, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x18, 0x03,
+	0x20, 0x01, 0x28, 0x0b, 0x32, 0x1f, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73, 0x70, 0x2e, 0x76,
+	0x31, 0x2e, 0x43, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x4d, 0x65, 0x74,
+	0x61, 0x64, 0x61, 0x74, 0x61, 0x52, 0x0b, 0x63, 0x6f, 0x6e, 0x73, 0x69, 0x73, 0x74, 0x65, 0x6e,
+	0x63, 0x79, 0x12, 0x3c, 0x0a, 0x0b, 0x6a, 0x69, 0x74, 0x5f, 0x74, 0x61, 0x72, 0x67, 0x65, 0x74,
+	0x73, 0x18, 0x04, 0x20, 0x03, 0x28, 0x0b, 0x32, 0x1b, 0x2e, 0x6f, 0x70, 0x65, 0x6e, 0x6d, 0x73,
+	0x70, 0x2e, 0x76, 0x31, 0x2e, 0x4a, 0x69, 0x74, 0x41, 0x63, 0x63, 0x65, 0x73, 0x73, 0x54, 0x61,
+	0x72, 0x67, 0x65, 0x74, 0x52, 0x0a, 0x6a, 0x69, 0x74, 0x54, 0x61, 0x72, 0x67, 0x65, 0x74, 0x73,
 	0x22, 0xae, 0x04, 0x0a, 0x13, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x54, 0x65, 0x6e, 0x61, 0x6e,
 	0x74, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x27, 0x0a, 0x0f, 0x69, 0x64, 0x65, 0x6d,
 	0x70, 0x6f, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x5f, 0x6b, 0x65, 0x79, 0x18, 0x01, 0x20, 0x01, 0x28,
@@ -5107,7 +5201,7 @@ func file_openmsp_v1_party_proto_rawDescGZIP() []byte {
 }
 
 var file_openmsp_v1_party_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_openmsp_v1_party_proto_msgTypes = make([]protoimpl.MessageInfo, 64)
+var file_openmsp_v1_party_proto_msgTypes = make([]protoimpl.MessageInfo, 65)
 var file_openmsp_v1_party_proto_goTypes = []any{
 	(JitGrantState)(0),                         // 0: openmsp.v1.JitGrantState
 	(*Provider)(nil),                           // 1: openmsp.v1.Provider
@@ -5123,217 +5217,219 @@ var file_openmsp_v1_party_proto_goTypes = []any{
 	(*GetTenantRequest)(nil),                   // 11: openmsp.v1.GetTenantRequest
 	(*GetTenantResponse)(nil),                  // 12: openmsp.v1.GetTenantResponse
 	(*ListAuthorizedTenantsRequest)(nil),       // 13: openmsp.v1.ListAuthorizedTenantsRequest
-	(*ListAuthorizedTenantsResponse)(nil),      // 14: openmsp.v1.ListAuthorizedTenantsResponse
-	(*CreateTenantRequest)(nil),                // 15: openmsp.v1.CreateTenantRequest
-	(*CreateTenantResponse)(nil),               // 16: openmsp.v1.CreateTenantResponse
-	(*UpdateTenantRequest)(nil),                // 17: openmsp.v1.UpdateTenantRequest
-	(*UpdateTenantResponse)(nil),               // 18: openmsp.v1.UpdateTenantResponse
-	(*UpsertSubUnitRequest)(nil),               // 19: openmsp.v1.UpsertSubUnitRequest
-	(*UpsertSubUnitResponse)(nil),              // 20: openmsp.v1.UpsertSubUnitResponse
-	(*ListSubUnitsRequest)(nil),                // 21: openmsp.v1.ListSubUnitsRequest
-	(*ListSubUnitsResponse)(nil),               // 22: openmsp.v1.ListSubUnitsResponse
-	(*DeleteSubUnitRequest)(nil),               // 23: openmsp.v1.DeleteSubUnitRequest
-	(*DeleteSubUnitResponse)(nil),              // 24: openmsp.v1.DeleteSubUnitResponse
-	(*UpsertTeamRequest)(nil),                  // 25: openmsp.v1.UpsertTeamRequest
-	(*UpsertTeamResponse)(nil),                 // 26: openmsp.v1.UpsertTeamResponse
-	(*ListTeamsRequest)(nil),                   // 27: openmsp.v1.ListTeamsRequest
-	(*ListTeamsResponse)(nil),                  // 28: openmsp.v1.ListTeamsResponse
-	(*DeleteTeamRequest)(nil),                  // 29: openmsp.v1.DeleteTeamRequest
-	(*DeleteTeamResponse)(nil),                 // 30: openmsp.v1.DeleteTeamResponse
-	(*SetTeamMemberRequest)(nil),               // 31: openmsp.v1.SetTeamMemberRequest
-	(*SetTeamMemberResponse)(nil),              // 32: openmsp.v1.SetTeamMemberResponse
-	(*UpsertPartyRoleRequest)(nil),             // 33: openmsp.v1.UpsertPartyRoleRequest
-	(*UpsertPartyRoleResponse)(nil),            // 34: openmsp.v1.UpsertPartyRoleResponse
-	(*ListPartyRolesRequest)(nil),              // 35: openmsp.v1.ListPartyRolesRequest
-	(*ListPartyRolesResponse)(nil),             // 36: openmsp.v1.ListPartyRolesResponse
-	(*RevokePartyRoleRequest)(nil),             // 37: openmsp.v1.RevokePartyRoleRequest
-	(*RevokePartyRoleResponse)(nil),            // 38: openmsp.v1.RevokePartyRoleResponse
-	(*UpsertSubjectRequest)(nil),               // 39: openmsp.v1.UpsertSubjectRequest
-	(*UpsertSubjectResponse)(nil),              // 40: openmsp.v1.UpsertSubjectResponse
-	(*BatchResolveSubjectsRequest)(nil),        // 41: openmsp.v1.BatchResolveSubjectsRequest
-	(*BatchResolveSubjectsResponse)(nil),       // 42: openmsp.v1.BatchResolveSubjectsResponse
-	(*RequestJitElevationRequest)(nil),         // 43: openmsp.v1.RequestJitElevationRequest
-	(*RequestJitElevationResponse)(nil),        // 44: openmsp.v1.RequestJitElevationResponse
-	(*RevokeJitElevationRequest)(nil),          // 45: openmsp.v1.RevokeJitElevationRequest
-	(*RevokeJitElevationResponse)(nil),         // 46: openmsp.v1.RevokeJitElevationResponse
-	(*EraseSubjectPiiRequest)(nil),             // 47: openmsp.v1.EraseSubjectPiiRequest
-	(*EraseSubjectPiiResponse)(nil),            // 48: openmsp.v1.EraseSubjectPiiResponse
-	(*InitiateTenantOffboardingRequest)(nil),   // 49: openmsp.v1.InitiateTenantOffboardingRequest
-	(*InitiateTenantOffboardingResponse)(nil),  // 50: openmsp.v1.InitiateTenantOffboardingResponse
-	(*ScimToken)(nil),                          // 51: openmsp.v1.ScimToken
-	(*CreateScimTokenRequest)(nil),             // 52: openmsp.v1.CreateScimTokenRequest
-	(*CreateScimTokenResponse)(nil),            // 53: openmsp.v1.CreateScimTokenResponse
-	(*ListScimTokensRequest)(nil),              // 54: openmsp.v1.ListScimTokensRequest
-	(*ListScimTokensResponse)(nil),             // 55: openmsp.v1.ListScimTokensResponse
-	(*RevokeScimTokenRequest)(nil),             // 56: openmsp.v1.RevokeScimTokenRequest
-	(*RevokeScimTokenResponse)(nil),            // 57: openmsp.v1.RevokeScimTokenResponse
-	(*ScimGroupRoleMapping)(nil),               // 58: openmsp.v1.ScimGroupRoleMapping
-	(*UpsertScimGroupRoleMappingRequest)(nil),  // 59: openmsp.v1.UpsertScimGroupRoleMappingRequest
-	(*UpsertScimGroupRoleMappingResponse)(nil), // 60: openmsp.v1.UpsertScimGroupRoleMappingResponse
-	(*ListScimGroupRoleMappingsRequest)(nil),   // 61: openmsp.v1.ListScimGroupRoleMappingsRequest
-	(*ListScimGroupRoleMappingsResponse)(nil),  // 62: openmsp.v1.ListScimGroupRoleMappingsResponse
-	(*DeleteScimGroupRoleMappingRequest)(nil),  // 63: openmsp.v1.DeleteScimGroupRoleMappingRequest
-	(*DeleteScimGroupRoleMappingResponse)(nil), // 64: openmsp.v1.DeleteScimGroupRoleMappingResponse
-	(*timestamppb.Timestamp)(nil),              // 65: google.protobuf.Timestamp
-	(TenantStatus)(0),                          // 66: openmsp.v1.TenantStatus
-	(AutonomyTier)(0),                          // 67: openmsp.v1.AutonomyTier
-	(*LlmRoutingPolicy)(nil),                   // 68: openmsp.v1.LlmRoutingPolicy
-	(*AutonomyGovernancePolicy)(nil),           // 69: openmsp.v1.AutonomyGovernancePolicy
-	(*WhiteLabelConfig)(nil),                   // 70: openmsp.v1.WhiteLabelConfig
-	(*ReadConsistency)(nil),                    // 71: openmsp.v1.ReadConsistency
-	(*ConsistencyMetadata)(nil),                // 72: openmsp.v1.ConsistencyMetadata
-	(*PageRequest)(nil),                        // 73: openmsp.v1.PageRequest
-	(*PageResponse)(nil),                       // 74: openmsp.v1.PageResponse
-	(*AuditSeal)(nil),                          // 75: openmsp.v1.AuditSeal
+	(*JitAccessTarget)(nil),                    // 14: openmsp.v1.JitAccessTarget
+	(*ListAuthorizedTenantsResponse)(nil),      // 15: openmsp.v1.ListAuthorizedTenantsResponse
+	(*CreateTenantRequest)(nil),                // 16: openmsp.v1.CreateTenantRequest
+	(*CreateTenantResponse)(nil),               // 17: openmsp.v1.CreateTenantResponse
+	(*UpdateTenantRequest)(nil),                // 18: openmsp.v1.UpdateTenantRequest
+	(*UpdateTenantResponse)(nil),               // 19: openmsp.v1.UpdateTenantResponse
+	(*UpsertSubUnitRequest)(nil),               // 20: openmsp.v1.UpsertSubUnitRequest
+	(*UpsertSubUnitResponse)(nil),              // 21: openmsp.v1.UpsertSubUnitResponse
+	(*ListSubUnitsRequest)(nil),                // 22: openmsp.v1.ListSubUnitsRequest
+	(*ListSubUnitsResponse)(nil),               // 23: openmsp.v1.ListSubUnitsResponse
+	(*DeleteSubUnitRequest)(nil),               // 24: openmsp.v1.DeleteSubUnitRequest
+	(*DeleteSubUnitResponse)(nil),              // 25: openmsp.v1.DeleteSubUnitResponse
+	(*UpsertTeamRequest)(nil),                  // 26: openmsp.v1.UpsertTeamRequest
+	(*UpsertTeamResponse)(nil),                 // 27: openmsp.v1.UpsertTeamResponse
+	(*ListTeamsRequest)(nil),                   // 28: openmsp.v1.ListTeamsRequest
+	(*ListTeamsResponse)(nil),                  // 29: openmsp.v1.ListTeamsResponse
+	(*DeleteTeamRequest)(nil),                  // 30: openmsp.v1.DeleteTeamRequest
+	(*DeleteTeamResponse)(nil),                 // 31: openmsp.v1.DeleteTeamResponse
+	(*SetTeamMemberRequest)(nil),               // 32: openmsp.v1.SetTeamMemberRequest
+	(*SetTeamMemberResponse)(nil),              // 33: openmsp.v1.SetTeamMemberResponse
+	(*UpsertPartyRoleRequest)(nil),             // 34: openmsp.v1.UpsertPartyRoleRequest
+	(*UpsertPartyRoleResponse)(nil),            // 35: openmsp.v1.UpsertPartyRoleResponse
+	(*ListPartyRolesRequest)(nil),              // 36: openmsp.v1.ListPartyRolesRequest
+	(*ListPartyRolesResponse)(nil),             // 37: openmsp.v1.ListPartyRolesResponse
+	(*RevokePartyRoleRequest)(nil),             // 38: openmsp.v1.RevokePartyRoleRequest
+	(*RevokePartyRoleResponse)(nil),            // 39: openmsp.v1.RevokePartyRoleResponse
+	(*UpsertSubjectRequest)(nil),               // 40: openmsp.v1.UpsertSubjectRequest
+	(*UpsertSubjectResponse)(nil),              // 41: openmsp.v1.UpsertSubjectResponse
+	(*BatchResolveSubjectsRequest)(nil),        // 42: openmsp.v1.BatchResolveSubjectsRequest
+	(*BatchResolveSubjectsResponse)(nil),       // 43: openmsp.v1.BatchResolveSubjectsResponse
+	(*RequestJitElevationRequest)(nil),         // 44: openmsp.v1.RequestJitElevationRequest
+	(*RequestJitElevationResponse)(nil),        // 45: openmsp.v1.RequestJitElevationResponse
+	(*RevokeJitElevationRequest)(nil),          // 46: openmsp.v1.RevokeJitElevationRequest
+	(*RevokeJitElevationResponse)(nil),         // 47: openmsp.v1.RevokeJitElevationResponse
+	(*EraseSubjectPiiRequest)(nil),             // 48: openmsp.v1.EraseSubjectPiiRequest
+	(*EraseSubjectPiiResponse)(nil),            // 49: openmsp.v1.EraseSubjectPiiResponse
+	(*InitiateTenantOffboardingRequest)(nil),   // 50: openmsp.v1.InitiateTenantOffboardingRequest
+	(*InitiateTenantOffboardingResponse)(nil),  // 51: openmsp.v1.InitiateTenantOffboardingResponse
+	(*ScimToken)(nil),                          // 52: openmsp.v1.ScimToken
+	(*CreateScimTokenRequest)(nil),             // 53: openmsp.v1.CreateScimTokenRequest
+	(*CreateScimTokenResponse)(nil),            // 54: openmsp.v1.CreateScimTokenResponse
+	(*ListScimTokensRequest)(nil),              // 55: openmsp.v1.ListScimTokensRequest
+	(*ListScimTokensResponse)(nil),             // 56: openmsp.v1.ListScimTokensResponse
+	(*RevokeScimTokenRequest)(nil),             // 57: openmsp.v1.RevokeScimTokenRequest
+	(*RevokeScimTokenResponse)(nil),            // 58: openmsp.v1.RevokeScimTokenResponse
+	(*ScimGroupRoleMapping)(nil),               // 59: openmsp.v1.ScimGroupRoleMapping
+	(*UpsertScimGroupRoleMappingRequest)(nil),  // 60: openmsp.v1.UpsertScimGroupRoleMappingRequest
+	(*UpsertScimGroupRoleMappingResponse)(nil), // 61: openmsp.v1.UpsertScimGroupRoleMappingResponse
+	(*ListScimGroupRoleMappingsRequest)(nil),   // 62: openmsp.v1.ListScimGroupRoleMappingsRequest
+	(*ListScimGroupRoleMappingsResponse)(nil),  // 63: openmsp.v1.ListScimGroupRoleMappingsResponse
+	(*DeleteScimGroupRoleMappingRequest)(nil),  // 64: openmsp.v1.DeleteScimGroupRoleMappingRequest
+	(*DeleteScimGroupRoleMappingResponse)(nil), // 65: openmsp.v1.DeleteScimGroupRoleMappingResponse
+	(*timestamppb.Timestamp)(nil),              // 66: google.protobuf.Timestamp
+	(TenantStatus)(0),                          // 67: openmsp.v1.TenantStatus
+	(AutonomyTier)(0),                          // 68: openmsp.v1.AutonomyTier
+	(*LlmRoutingPolicy)(nil),                   // 69: openmsp.v1.LlmRoutingPolicy
+	(*AutonomyGovernancePolicy)(nil),           // 70: openmsp.v1.AutonomyGovernancePolicy
+	(*WhiteLabelConfig)(nil),                   // 71: openmsp.v1.WhiteLabelConfig
+	(*ReadConsistency)(nil),                    // 72: openmsp.v1.ReadConsistency
+	(*ConsistencyMetadata)(nil),                // 73: openmsp.v1.ConsistencyMetadata
+	(*PageRequest)(nil),                        // 74: openmsp.v1.PageRequest
+	(*PageResponse)(nil),                       // 75: openmsp.v1.PageResponse
+	(*AuditSeal)(nil),                          // 76: openmsp.v1.AuditSeal
 }
 var file_openmsp_v1_party_proto_depIdxs = []int32{
-	65,  // 0: openmsp.v1.Provider.created_at:type_name -> google.protobuf.Timestamp
-	65,  // 1: openmsp.v1.Provider.updated_at:type_name -> google.protobuf.Timestamp
-	66,  // 2: openmsp.v1.Tenant.status:type_name -> openmsp.v1.TenantStatus
-	67,  // 3: openmsp.v1.Tenant.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
-	68,  // 4: openmsp.v1.Tenant.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
-	69,  // 5: openmsp.v1.Tenant.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
-	70,  // 6: openmsp.v1.Tenant.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
-	65,  // 7: openmsp.v1.Tenant.created_at:type_name -> google.protobuf.Timestamp
-	65,  // 8: openmsp.v1.Tenant.updated_at:type_name -> google.protobuf.Timestamp
-	65,  // 9: openmsp.v1.SubUnit.created_at:type_name -> google.protobuf.Timestamp
-	65,  // 10: openmsp.v1.Team.created_at:type_name -> google.protobuf.Timestamp
-	65,  // 11: openmsp.v1.PartyRole.created_at:type_name -> google.protobuf.Timestamp
-	71,  // 12: openmsp.v1.GetProviderRequest.consistency:type_name -> openmsp.v1.ReadConsistency
+	66,  // 0: openmsp.v1.Provider.created_at:type_name -> google.protobuf.Timestamp
+	66,  // 1: openmsp.v1.Provider.updated_at:type_name -> google.protobuf.Timestamp
+	67,  // 2: openmsp.v1.Tenant.status:type_name -> openmsp.v1.TenantStatus
+	68,  // 3: openmsp.v1.Tenant.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
+	69,  // 4: openmsp.v1.Tenant.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
+	70,  // 5: openmsp.v1.Tenant.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
+	71,  // 6: openmsp.v1.Tenant.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
+	66,  // 7: openmsp.v1.Tenant.created_at:type_name -> google.protobuf.Timestamp
+	66,  // 8: openmsp.v1.Tenant.updated_at:type_name -> google.protobuf.Timestamp
+	66,  // 9: openmsp.v1.SubUnit.created_at:type_name -> google.protobuf.Timestamp
+	66,  // 10: openmsp.v1.Team.created_at:type_name -> google.protobuf.Timestamp
+	66,  // 11: openmsp.v1.PartyRole.created_at:type_name -> google.protobuf.Timestamp
+	72,  // 12: openmsp.v1.GetProviderRequest.consistency:type_name -> openmsp.v1.ReadConsistency
 	1,   // 13: openmsp.v1.GetProviderResponse.provider:type_name -> openmsp.v1.Provider
 	1,   // 14: openmsp.v1.UpdateProviderResponse.provider:type_name -> openmsp.v1.Provider
-	71,  // 15: openmsp.v1.GetTenantRequest.consistency:type_name -> openmsp.v1.ReadConsistency
+	72,  // 15: openmsp.v1.GetTenantRequest.consistency:type_name -> openmsp.v1.ReadConsistency
 	2,   // 16: openmsp.v1.GetTenantResponse.tenant:type_name -> openmsp.v1.Tenant
-	72,  // 17: openmsp.v1.GetTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	73,  // 18: openmsp.v1.ListAuthorizedTenantsRequest.page:type_name -> openmsp.v1.PageRequest
-	71,  // 19: openmsp.v1.ListAuthorizedTenantsRequest.consistency:type_name -> openmsp.v1.ReadConsistency
+	73,  // 17: openmsp.v1.GetTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	74,  // 18: openmsp.v1.ListAuthorizedTenantsRequest.page:type_name -> openmsp.v1.PageRequest
+	72,  // 19: openmsp.v1.ListAuthorizedTenantsRequest.consistency:type_name -> openmsp.v1.ReadConsistency
 	2,   // 20: openmsp.v1.ListAuthorizedTenantsResponse.tenants:type_name -> openmsp.v1.Tenant
-	74,  // 21: openmsp.v1.ListAuthorizedTenantsResponse.page:type_name -> openmsp.v1.PageResponse
-	72,  // 22: openmsp.v1.ListAuthorizedTenantsResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	67,  // 23: openmsp.v1.CreateTenantRequest.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
-	68,  // 24: openmsp.v1.CreateTenantRequest.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
-	69,  // 25: openmsp.v1.CreateTenantRequest.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
-	70,  // 26: openmsp.v1.CreateTenantRequest.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
-	2,   // 27: openmsp.v1.CreateTenantResponse.tenant:type_name -> openmsp.v1.Tenant
-	72,  // 28: openmsp.v1.CreateTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 29: openmsp.v1.CreateTenantResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	66,  // 30: openmsp.v1.UpdateTenantRequest.status:type_name -> openmsp.v1.TenantStatus
-	67,  // 31: openmsp.v1.UpdateTenantRequest.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
-	68,  // 32: openmsp.v1.UpdateTenantRequest.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
-	69,  // 33: openmsp.v1.UpdateTenantRequest.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
-	70,  // 34: openmsp.v1.UpdateTenantRequest.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
-	2,   // 35: openmsp.v1.UpdateTenantResponse.tenant:type_name -> openmsp.v1.Tenant
-	72,  // 36: openmsp.v1.UpdateTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 37: openmsp.v1.UpdateTenantResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	3,   // 38: openmsp.v1.UpsertSubUnitResponse.sub_unit:type_name -> openmsp.v1.SubUnit
-	75,  // 39: openmsp.v1.UpsertSubUnitResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	73,  // 40: openmsp.v1.ListSubUnitsRequest.page:type_name -> openmsp.v1.PageRequest
-	3,   // 41: openmsp.v1.ListSubUnitsResponse.sub_units:type_name -> openmsp.v1.SubUnit
-	74,  // 42: openmsp.v1.ListSubUnitsResponse.page:type_name -> openmsp.v1.PageResponse
-	75,  // 43: openmsp.v1.DeleteSubUnitResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	4,   // 44: openmsp.v1.UpsertTeamResponse.team:type_name -> openmsp.v1.Team
-	75,  // 45: openmsp.v1.UpsertTeamResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	73,  // 46: openmsp.v1.ListTeamsRequest.page:type_name -> openmsp.v1.PageRequest
-	4,   // 47: openmsp.v1.ListTeamsResponse.teams:type_name -> openmsp.v1.Team
-	74,  // 48: openmsp.v1.ListTeamsResponse.page:type_name -> openmsp.v1.PageResponse
-	75,  // 49: openmsp.v1.DeleteTeamResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	72,  // 50: openmsp.v1.SetTeamMemberResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 51: openmsp.v1.SetTeamMemberResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	5,   // 52: openmsp.v1.UpsertPartyRoleResponse.party_role:type_name -> openmsp.v1.PartyRole
-	72,  // 53: openmsp.v1.UpsertPartyRoleResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 54: openmsp.v1.UpsertPartyRoleResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	73,  // 55: openmsp.v1.ListPartyRolesRequest.page:type_name -> openmsp.v1.PageRequest
-	5,   // 56: openmsp.v1.ListPartyRolesResponse.party_roles:type_name -> openmsp.v1.PartyRole
-	74,  // 57: openmsp.v1.ListPartyRolesResponse.page:type_name -> openmsp.v1.PageResponse
-	72,  // 58: openmsp.v1.RevokePartyRoleResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 59: openmsp.v1.RevokePartyRoleResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	6,   // 60: openmsp.v1.UpsertSubjectResponse.subject:type_name -> openmsp.v1.ResolvedSubject
-	6,   // 61: openmsp.v1.BatchResolveSubjectsResponse.subjects:type_name -> openmsp.v1.ResolvedSubject
-	0,   // 62: openmsp.v1.RequestJitElevationResponse.state:type_name -> openmsp.v1.JitGrantState
-	65,  // 63: openmsp.v1.RequestJitElevationResponse.expires_at:type_name -> google.protobuf.Timestamp
-	72,  // 64: openmsp.v1.RequestJitElevationResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 65: openmsp.v1.RequestJitElevationResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	72,  // 66: openmsp.v1.RevokeJitElevationResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
-	75,  // 67: openmsp.v1.RevokeJitElevationResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	65,  // 68: openmsp.v1.EraseSubjectPiiResponse.hold_expires_at:type_name -> google.protobuf.Timestamp
-	75,  // 69: openmsp.v1.EraseSubjectPiiResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	66,  // 70: openmsp.v1.InitiateTenantOffboardingResponse.status:type_name -> openmsp.v1.TenantStatus
-	75,  // 71: openmsp.v1.InitiateTenantOffboardingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	65,  // 72: openmsp.v1.ScimToken.expires_at:type_name -> google.protobuf.Timestamp
-	65,  // 73: openmsp.v1.ScimToken.last_used_at:type_name -> google.protobuf.Timestamp
-	65,  // 74: openmsp.v1.ScimToken.revoked_at:type_name -> google.protobuf.Timestamp
-	65,  // 75: openmsp.v1.ScimToken.created_at:type_name -> google.protobuf.Timestamp
-	51,  // 76: openmsp.v1.CreateScimTokenResponse.token:type_name -> openmsp.v1.ScimToken
-	75,  // 77: openmsp.v1.CreateScimTokenResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	51,  // 78: openmsp.v1.ListScimTokensResponse.tokens:type_name -> openmsp.v1.ScimToken
-	75,  // 79: openmsp.v1.RevokeScimTokenResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	65,  // 80: openmsp.v1.ScimGroupRoleMapping.created_at:type_name -> google.protobuf.Timestamp
-	65,  // 81: openmsp.v1.ScimGroupRoleMapping.updated_at:type_name -> google.protobuf.Timestamp
-	58,  // 82: openmsp.v1.UpsertScimGroupRoleMappingResponse.mapping:type_name -> openmsp.v1.ScimGroupRoleMapping
-	75,  // 83: openmsp.v1.UpsertScimGroupRoleMappingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	58,  // 84: openmsp.v1.ListScimGroupRoleMappingsResponse.mappings:type_name -> openmsp.v1.ScimGroupRoleMapping
-	75,  // 85: openmsp.v1.DeleteScimGroupRoleMappingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
-	7,   // 86: openmsp.v1.PartyService.GetProvider:input_type -> openmsp.v1.GetProviderRequest
-	9,   // 87: openmsp.v1.PartyService.UpdateProvider:input_type -> openmsp.v1.UpdateProviderRequest
-	11,  // 88: openmsp.v1.PartyService.GetTenant:input_type -> openmsp.v1.GetTenantRequest
-	13,  // 89: openmsp.v1.PartyService.ListAuthorizedTenants:input_type -> openmsp.v1.ListAuthorizedTenantsRequest
-	15,  // 90: openmsp.v1.PartyService.CreateTenant:input_type -> openmsp.v1.CreateTenantRequest
-	17,  // 91: openmsp.v1.PartyService.UpdateTenant:input_type -> openmsp.v1.UpdateTenantRequest
-	49,  // 92: openmsp.v1.PartyService.InitiateTenantOffboarding:input_type -> openmsp.v1.InitiateTenantOffboardingRequest
-	19,  // 93: openmsp.v1.PartyService.UpsertSubUnit:input_type -> openmsp.v1.UpsertSubUnitRequest
-	21,  // 94: openmsp.v1.PartyService.ListSubUnits:input_type -> openmsp.v1.ListSubUnitsRequest
-	23,  // 95: openmsp.v1.PartyService.DeleteSubUnit:input_type -> openmsp.v1.DeleteSubUnitRequest
-	25,  // 96: openmsp.v1.PartyService.UpsertTeam:input_type -> openmsp.v1.UpsertTeamRequest
-	27,  // 97: openmsp.v1.PartyService.ListTeams:input_type -> openmsp.v1.ListTeamsRequest
-	29,  // 98: openmsp.v1.PartyService.DeleteTeam:input_type -> openmsp.v1.DeleteTeamRequest
-	31,  // 99: openmsp.v1.PartyService.SetTeamMember:input_type -> openmsp.v1.SetTeamMemberRequest
-	33,  // 100: openmsp.v1.PartyService.UpsertPartyRole:input_type -> openmsp.v1.UpsertPartyRoleRequest
-	35,  // 101: openmsp.v1.PartyService.ListPartyRoles:input_type -> openmsp.v1.ListPartyRolesRequest
-	37,  // 102: openmsp.v1.PartyService.RevokePartyRole:input_type -> openmsp.v1.RevokePartyRoleRequest
-	39,  // 103: openmsp.v1.PartyService.UpsertSubject:input_type -> openmsp.v1.UpsertSubjectRequest
-	41,  // 104: openmsp.v1.PartyService.BatchResolveSubjects:input_type -> openmsp.v1.BatchResolveSubjectsRequest
-	47,  // 105: openmsp.v1.PartyService.EraseSubjectPii:input_type -> openmsp.v1.EraseSubjectPiiRequest
-	43,  // 106: openmsp.v1.PartyService.RequestJitElevation:input_type -> openmsp.v1.RequestJitElevationRequest
-	45,  // 107: openmsp.v1.PartyService.RevokeJitElevation:input_type -> openmsp.v1.RevokeJitElevationRequest
-	52,  // 108: openmsp.v1.PartyService.CreateScimToken:input_type -> openmsp.v1.CreateScimTokenRequest
-	54,  // 109: openmsp.v1.PartyService.ListScimTokens:input_type -> openmsp.v1.ListScimTokensRequest
-	56,  // 110: openmsp.v1.PartyService.RevokeScimToken:input_type -> openmsp.v1.RevokeScimTokenRequest
-	59,  // 111: openmsp.v1.PartyService.UpsertScimGroupRoleMapping:input_type -> openmsp.v1.UpsertScimGroupRoleMappingRequest
-	61,  // 112: openmsp.v1.PartyService.ListScimGroupRoleMappings:input_type -> openmsp.v1.ListScimGroupRoleMappingsRequest
-	63,  // 113: openmsp.v1.PartyService.DeleteScimGroupRoleMapping:input_type -> openmsp.v1.DeleteScimGroupRoleMappingRequest
-	8,   // 114: openmsp.v1.PartyService.GetProvider:output_type -> openmsp.v1.GetProviderResponse
-	10,  // 115: openmsp.v1.PartyService.UpdateProvider:output_type -> openmsp.v1.UpdateProviderResponse
-	12,  // 116: openmsp.v1.PartyService.GetTenant:output_type -> openmsp.v1.GetTenantResponse
-	14,  // 117: openmsp.v1.PartyService.ListAuthorizedTenants:output_type -> openmsp.v1.ListAuthorizedTenantsResponse
-	16,  // 118: openmsp.v1.PartyService.CreateTenant:output_type -> openmsp.v1.CreateTenantResponse
-	18,  // 119: openmsp.v1.PartyService.UpdateTenant:output_type -> openmsp.v1.UpdateTenantResponse
-	50,  // 120: openmsp.v1.PartyService.InitiateTenantOffboarding:output_type -> openmsp.v1.InitiateTenantOffboardingResponse
-	20,  // 121: openmsp.v1.PartyService.UpsertSubUnit:output_type -> openmsp.v1.UpsertSubUnitResponse
-	22,  // 122: openmsp.v1.PartyService.ListSubUnits:output_type -> openmsp.v1.ListSubUnitsResponse
-	24,  // 123: openmsp.v1.PartyService.DeleteSubUnit:output_type -> openmsp.v1.DeleteSubUnitResponse
-	26,  // 124: openmsp.v1.PartyService.UpsertTeam:output_type -> openmsp.v1.UpsertTeamResponse
-	28,  // 125: openmsp.v1.PartyService.ListTeams:output_type -> openmsp.v1.ListTeamsResponse
-	30,  // 126: openmsp.v1.PartyService.DeleteTeam:output_type -> openmsp.v1.DeleteTeamResponse
-	32,  // 127: openmsp.v1.PartyService.SetTeamMember:output_type -> openmsp.v1.SetTeamMemberResponse
-	34,  // 128: openmsp.v1.PartyService.UpsertPartyRole:output_type -> openmsp.v1.UpsertPartyRoleResponse
-	36,  // 129: openmsp.v1.PartyService.ListPartyRoles:output_type -> openmsp.v1.ListPartyRolesResponse
-	38,  // 130: openmsp.v1.PartyService.RevokePartyRole:output_type -> openmsp.v1.RevokePartyRoleResponse
-	40,  // 131: openmsp.v1.PartyService.UpsertSubject:output_type -> openmsp.v1.UpsertSubjectResponse
-	42,  // 132: openmsp.v1.PartyService.BatchResolveSubjects:output_type -> openmsp.v1.BatchResolveSubjectsResponse
-	48,  // 133: openmsp.v1.PartyService.EraseSubjectPii:output_type -> openmsp.v1.EraseSubjectPiiResponse
-	44,  // 134: openmsp.v1.PartyService.RequestJitElevation:output_type -> openmsp.v1.RequestJitElevationResponse
-	46,  // 135: openmsp.v1.PartyService.RevokeJitElevation:output_type -> openmsp.v1.RevokeJitElevationResponse
-	53,  // 136: openmsp.v1.PartyService.CreateScimToken:output_type -> openmsp.v1.CreateScimTokenResponse
-	55,  // 137: openmsp.v1.PartyService.ListScimTokens:output_type -> openmsp.v1.ListScimTokensResponse
-	57,  // 138: openmsp.v1.PartyService.RevokeScimToken:output_type -> openmsp.v1.RevokeScimTokenResponse
-	60,  // 139: openmsp.v1.PartyService.UpsertScimGroupRoleMapping:output_type -> openmsp.v1.UpsertScimGroupRoleMappingResponse
-	62,  // 140: openmsp.v1.PartyService.ListScimGroupRoleMappings:output_type -> openmsp.v1.ListScimGroupRoleMappingsResponse
-	64,  // 141: openmsp.v1.PartyService.DeleteScimGroupRoleMapping:output_type -> openmsp.v1.DeleteScimGroupRoleMappingResponse
-	114, // [114:142] is the sub-list for method output_type
-	86,  // [86:114] is the sub-list for method input_type
-	86,  // [86:86] is the sub-list for extension type_name
-	86,  // [86:86] is the sub-list for extension extendee
-	0,   // [0:86] is the sub-list for field type_name
+	75,  // 21: openmsp.v1.ListAuthorizedTenantsResponse.page:type_name -> openmsp.v1.PageResponse
+	73,  // 22: openmsp.v1.ListAuthorizedTenantsResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	14,  // 23: openmsp.v1.ListAuthorizedTenantsResponse.jit_targets:type_name -> openmsp.v1.JitAccessTarget
+	68,  // 24: openmsp.v1.CreateTenantRequest.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
+	69,  // 25: openmsp.v1.CreateTenantRequest.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
+	70,  // 26: openmsp.v1.CreateTenantRequest.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
+	71,  // 27: openmsp.v1.CreateTenantRequest.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
+	2,   // 28: openmsp.v1.CreateTenantResponse.tenant:type_name -> openmsp.v1.Tenant
+	73,  // 29: openmsp.v1.CreateTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 30: openmsp.v1.CreateTenantResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	67,  // 31: openmsp.v1.UpdateTenantRequest.status:type_name -> openmsp.v1.TenantStatus
+	68,  // 32: openmsp.v1.UpdateTenantRequest.default_autonomy_tier:type_name -> openmsp.v1.AutonomyTier
+	69,  // 33: openmsp.v1.UpdateTenantRequest.llm_routing_policy:type_name -> openmsp.v1.LlmRoutingPolicy
+	70,  // 34: openmsp.v1.UpdateTenantRequest.autonomy_governance:type_name -> openmsp.v1.AutonomyGovernancePolicy
+	71,  // 35: openmsp.v1.UpdateTenantRequest.white_label_config:type_name -> openmsp.v1.WhiteLabelConfig
+	2,   // 36: openmsp.v1.UpdateTenantResponse.tenant:type_name -> openmsp.v1.Tenant
+	73,  // 37: openmsp.v1.UpdateTenantResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 38: openmsp.v1.UpdateTenantResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	3,   // 39: openmsp.v1.UpsertSubUnitResponse.sub_unit:type_name -> openmsp.v1.SubUnit
+	76,  // 40: openmsp.v1.UpsertSubUnitResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	74,  // 41: openmsp.v1.ListSubUnitsRequest.page:type_name -> openmsp.v1.PageRequest
+	3,   // 42: openmsp.v1.ListSubUnitsResponse.sub_units:type_name -> openmsp.v1.SubUnit
+	75,  // 43: openmsp.v1.ListSubUnitsResponse.page:type_name -> openmsp.v1.PageResponse
+	76,  // 44: openmsp.v1.DeleteSubUnitResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	4,   // 45: openmsp.v1.UpsertTeamResponse.team:type_name -> openmsp.v1.Team
+	76,  // 46: openmsp.v1.UpsertTeamResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	74,  // 47: openmsp.v1.ListTeamsRequest.page:type_name -> openmsp.v1.PageRequest
+	4,   // 48: openmsp.v1.ListTeamsResponse.teams:type_name -> openmsp.v1.Team
+	75,  // 49: openmsp.v1.ListTeamsResponse.page:type_name -> openmsp.v1.PageResponse
+	76,  // 50: openmsp.v1.DeleteTeamResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	73,  // 51: openmsp.v1.SetTeamMemberResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 52: openmsp.v1.SetTeamMemberResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	5,   // 53: openmsp.v1.UpsertPartyRoleResponse.party_role:type_name -> openmsp.v1.PartyRole
+	73,  // 54: openmsp.v1.UpsertPartyRoleResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 55: openmsp.v1.UpsertPartyRoleResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	74,  // 56: openmsp.v1.ListPartyRolesRequest.page:type_name -> openmsp.v1.PageRequest
+	5,   // 57: openmsp.v1.ListPartyRolesResponse.party_roles:type_name -> openmsp.v1.PartyRole
+	75,  // 58: openmsp.v1.ListPartyRolesResponse.page:type_name -> openmsp.v1.PageResponse
+	73,  // 59: openmsp.v1.RevokePartyRoleResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 60: openmsp.v1.RevokePartyRoleResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	6,   // 61: openmsp.v1.UpsertSubjectResponse.subject:type_name -> openmsp.v1.ResolvedSubject
+	6,   // 62: openmsp.v1.BatchResolveSubjectsResponse.subjects:type_name -> openmsp.v1.ResolvedSubject
+	0,   // 63: openmsp.v1.RequestJitElevationResponse.state:type_name -> openmsp.v1.JitGrantState
+	66,  // 64: openmsp.v1.RequestJitElevationResponse.expires_at:type_name -> google.protobuf.Timestamp
+	73,  // 65: openmsp.v1.RequestJitElevationResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 66: openmsp.v1.RequestJitElevationResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	73,  // 67: openmsp.v1.RevokeJitElevationResponse.consistency:type_name -> openmsp.v1.ConsistencyMetadata
+	76,  // 68: openmsp.v1.RevokeJitElevationResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	66,  // 69: openmsp.v1.EraseSubjectPiiResponse.hold_expires_at:type_name -> google.protobuf.Timestamp
+	76,  // 70: openmsp.v1.EraseSubjectPiiResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	67,  // 71: openmsp.v1.InitiateTenantOffboardingResponse.status:type_name -> openmsp.v1.TenantStatus
+	76,  // 72: openmsp.v1.InitiateTenantOffboardingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	66,  // 73: openmsp.v1.ScimToken.expires_at:type_name -> google.protobuf.Timestamp
+	66,  // 74: openmsp.v1.ScimToken.last_used_at:type_name -> google.protobuf.Timestamp
+	66,  // 75: openmsp.v1.ScimToken.revoked_at:type_name -> google.protobuf.Timestamp
+	66,  // 76: openmsp.v1.ScimToken.created_at:type_name -> google.protobuf.Timestamp
+	52,  // 77: openmsp.v1.CreateScimTokenResponse.token:type_name -> openmsp.v1.ScimToken
+	76,  // 78: openmsp.v1.CreateScimTokenResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	52,  // 79: openmsp.v1.ListScimTokensResponse.tokens:type_name -> openmsp.v1.ScimToken
+	76,  // 80: openmsp.v1.RevokeScimTokenResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	66,  // 81: openmsp.v1.ScimGroupRoleMapping.created_at:type_name -> google.protobuf.Timestamp
+	66,  // 82: openmsp.v1.ScimGroupRoleMapping.updated_at:type_name -> google.protobuf.Timestamp
+	59,  // 83: openmsp.v1.UpsertScimGroupRoleMappingResponse.mapping:type_name -> openmsp.v1.ScimGroupRoleMapping
+	76,  // 84: openmsp.v1.UpsertScimGroupRoleMappingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	59,  // 85: openmsp.v1.ListScimGroupRoleMappingsResponse.mappings:type_name -> openmsp.v1.ScimGroupRoleMapping
+	76,  // 86: openmsp.v1.DeleteScimGroupRoleMappingResponse.audit_seal:type_name -> openmsp.v1.AuditSeal
+	7,   // 87: openmsp.v1.PartyService.GetProvider:input_type -> openmsp.v1.GetProviderRequest
+	9,   // 88: openmsp.v1.PartyService.UpdateProvider:input_type -> openmsp.v1.UpdateProviderRequest
+	11,  // 89: openmsp.v1.PartyService.GetTenant:input_type -> openmsp.v1.GetTenantRequest
+	13,  // 90: openmsp.v1.PartyService.ListAuthorizedTenants:input_type -> openmsp.v1.ListAuthorizedTenantsRequest
+	16,  // 91: openmsp.v1.PartyService.CreateTenant:input_type -> openmsp.v1.CreateTenantRequest
+	18,  // 92: openmsp.v1.PartyService.UpdateTenant:input_type -> openmsp.v1.UpdateTenantRequest
+	50,  // 93: openmsp.v1.PartyService.InitiateTenantOffboarding:input_type -> openmsp.v1.InitiateTenantOffboardingRequest
+	20,  // 94: openmsp.v1.PartyService.UpsertSubUnit:input_type -> openmsp.v1.UpsertSubUnitRequest
+	22,  // 95: openmsp.v1.PartyService.ListSubUnits:input_type -> openmsp.v1.ListSubUnitsRequest
+	24,  // 96: openmsp.v1.PartyService.DeleteSubUnit:input_type -> openmsp.v1.DeleteSubUnitRequest
+	26,  // 97: openmsp.v1.PartyService.UpsertTeam:input_type -> openmsp.v1.UpsertTeamRequest
+	28,  // 98: openmsp.v1.PartyService.ListTeams:input_type -> openmsp.v1.ListTeamsRequest
+	30,  // 99: openmsp.v1.PartyService.DeleteTeam:input_type -> openmsp.v1.DeleteTeamRequest
+	32,  // 100: openmsp.v1.PartyService.SetTeamMember:input_type -> openmsp.v1.SetTeamMemberRequest
+	34,  // 101: openmsp.v1.PartyService.UpsertPartyRole:input_type -> openmsp.v1.UpsertPartyRoleRequest
+	36,  // 102: openmsp.v1.PartyService.ListPartyRoles:input_type -> openmsp.v1.ListPartyRolesRequest
+	38,  // 103: openmsp.v1.PartyService.RevokePartyRole:input_type -> openmsp.v1.RevokePartyRoleRequest
+	40,  // 104: openmsp.v1.PartyService.UpsertSubject:input_type -> openmsp.v1.UpsertSubjectRequest
+	42,  // 105: openmsp.v1.PartyService.BatchResolveSubjects:input_type -> openmsp.v1.BatchResolveSubjectsRequest
+	48,  // 106: openmsp.v1.PartyService.EraseSubjectPii:input_type -> openmsp.v1.EraseSubjectPiiRequest
+	44,  // 107: openmsp.v1.PartyService.RequestJitElevation:input_type -> openmsp.v1.RequestJitElevationRequest
+	46,  // 108: openmsp.v1.PartyService.RevokeJitElevation:input_type -> openmsp.v1.RevokeJitElevationRequest
+	53,  // 109: openmsp.v1.PartyService.CreateScimToken:input_type -> openmsp.v1.CreateScimTokenRequest
+	55,  // 110: openmsp.v1.PartyService.ListScimTokens:input_type -> openmsp.v1.ListScimTokensRequest
+	57,  // 111: openmsp.v1.PartyService.RevokeScimToken:input_type -> openmsp.v1.RevokeScimTokenRequest
+	60,  // 112: openmsp.v1.PartyService.UpsertScimGroupRoleMapping:input_type -> openmsp.v1.UpsertScimGroupRoleMappingRequest
+	62,  // 113: openmsp.v1.PartyService.ListScimGroupRoleMappings:input_type -> openmsp.v1.ListScimGroupRoleMappingsRequest
+	64,  // 114: openmsp.v1.PartyService.DeleteScimGroupRoleMapping:input_type -> openmsp.v1.DeleteScimGroupRoleMappingRequest
+	8,   // 115: openmsp.v1.PartyService.GetProvider:output_type -> openmsp.v1.GetProviderResponse
+	10,  // 116: openmsp.v1.PartyService.UpdateProvider:output_type -> openmsp.v1.UpdateProviderResponse
+	12,  // 117: openmsp.v1.PartyService.GetTenant:output_type -> openmsp.v1.GetTenantResponse
+	15,  // 118: openmsp.v1.PartyService.ListAuthorizedTenants:output_type -> openmsp.v1.ListAuthorizedTenantsResponse
+	17,  // 119: openmsp.v1.PartyService.CreateTenant:output_type -> openmsp.v1.CreateTenantResponse
+	19,  // 120: openmsp.v1.PartyService.UpdateTenant:output_type -> openmsp.v1.UpdateTenantResponse
+	51,  // 121: openmsp.v1.PartyService.InitiateTenantOffboarding:output_type -> openmsp.v1.InitiateTenantOffboardingResponse
+	21,  // 122: openmsp.v1.PartyService.UpsertSubUnit:output_type -> openmsp.v1.UpsertSubUnitResponse
+	23,  // 123: openmsp.v1.PartyService.ListSubUnits:output_type -> openmsp.v1.ListSubUnitsResponse
+	25,  // 124: openmsp.v1.PartyService.DeleteSubUnit:output_type -> openmsp.v1.DeleteSubUnitResponse
+	27,  // 125: openmsp.v1.PartyService.UpsertTeam:output_type -> openmsp.v1.UpsertTeamResponse
+	29,  // 126: openmsp.v1.PartyService.ListTeams:output_type -> openmsp.v1.ListTeamsResponse
+	31,  // 127: openmsp.v1.PartyService.DeleteTeam:output_type -> openmsp.v1.DeleteTeamResponse
+	33,  // 128: openmsp.v1.PartyService.SetTeamMember:output_type -> openmsp.v1.SetTeamMemberResponse
+	35,  // 129: openmsp.v1.PartyService.UpsertPartyRole:output_type -> openmsp.v1.UpsertPartyRoleResponse
+	37,  // 130: openmsp.v1.PartyService.ListPartyRoles:output_type -> openmsp.v1.ListPartyRolesResponse
+	39,  // 131: openmsp.v1.PartyService.RevokePartyRole:output_type -> openmsp.v1.RevokePartyRoleResponse
+	41,  // 132: openmsp.v1.PartyService.UpsertSubject:output_type -> openmsp.v1.UpsertSubjectResponse
+	43,  // 133: openmsp.v1.PartyService.BatchResolveSubjects:output_type -> openmsp.v1.BatchResolveSubjectsResponse
+	49,  // 134: openmsp.v1.PartyService.EraseSubjectPii:output_type -> openmsp.v1.EraseSubjectPiiResponse
+	45,  // 135: openmsp.v1.PartyService.RequestJitElevation:output_type -> openmsp.v1.RequestJitElevationResponse
+	47,  // 136: openmsp.v1.PartyService.RevokeJitElevation:output_type -> openmsp.v1.RevokeJitElevationResponse
+	54,  // 137: openmsp.v1.PartyService.CreateScimToken:output_type -> openmsp.v1.CreateScimTokenResponse
+	56,  // 138: openmsp.v1.PartyService.ListScimTokens:output_type -> openmsp.v1.ListScimTokensResponse
+	58,  // 139: openmsp.v1.PartyService.RevokeScimToken:output_type -> openmsp.v1.RevokeScimTokenResponse
+	61,  // 140: openmsp.v1.PartyService.UpsertScimGroupRoleMapping:output_type -> openmsp.v1.UpsertScimGroupRoleMappingResponse
+	63,  // 141: openmsp.v1.PartyService.ListScimGroupRoleMappings:output_type -> openmsp.v1.ListScimGroupRoleMappingsResponse
+	65,  // 142: openmsp.v1.PartyService.DeleteScimGroupRoleMapping:output_type -> openmsp.v1.DeleteScimGroupRoleMappingResponse
+	115, // [115:143] is the sub-list for method output_type
+	87,  // [87:115] is the sub-list for method input_type
+	87,  // [87:87] is the sub-list for extension type_name
+	87,  // [87:87] is the sub-list for extension extendee
+	0,   // [0:87] is the sub-list for field type_name
 }
 
 func init() { file_openmsp_v1_party_proto_init() }
@@ -5342,14 +5438,14 @@ func file_openmsp_v1_party_proto_init() {
 		return
 	}
 	file_openmsp_v1_common_proto_init()
-	file_openmsp_v1_party_proto_msgTypes[16].OneofWrappers = []any{}
+	file_openmsp_v1_party_proto_msgTypes[17].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_openmsp_v1_party_proto_rawDesc,
 			NumEnums:      1,
-			NumMessages:   64,
+			NumMessages:   65,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

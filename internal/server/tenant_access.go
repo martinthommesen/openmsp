@@ -1,0 +1,349 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"google.golang.org/protobuf/proto"
+)
+
+// An identity's role and tenant binding are upper bounds, including when
+// another role on the same subject would pass the underlying relation check.
+func (caller CallerPrincipal) permissionName(perm Permission) (string, error) {
+	denied := func(reason string) (string, error) {
+		return "", connect.NewError(connect.CodePermissionDenied, fmt.Errorf("role %q %s", caller.Role, reason))
+	}
+	if !caller.IsClientRole() && !caller.IsWorker() && !caller.IsMSP() {
+		return denied("cannot access tenant operations")
+	}
+	switch perm {
+	case PermReadPortal, PermCreateTicketOrOrder:
+		return "access_client_portal", nil
+	case PermReadOperational:
+		if caller.Role == "client_requester" {
+			return denied("cannot access operational telemetry, topology, alarms, or delta streams")
+		}
+		return "read_operational", nil
+	case PermManageWorkItemOps:
+		if caller.Role == "client_requester" || caller.Role == "client_approver" {
+			return denied("cannot execute operator state transitions, topology assertions, or alarm mutations")
+		}
+		return "triage_operations", nil
+	case PermManageTenantAdmin, PermManageConnectors:
+		if !caller.IsMSP() && caller.Role != "client_admin" {
+			return denied("is not authorized for tenant administration")
+		}
+		if perm == PermManageConnectors {
+			return "manage_connectors", nil
+		}
+		return "manage_layer2_blueprint_overrides", nil
+	case PermAgentExecution:
+		if caller.IsWorker() {
+			return "execute_as_tenant_agent", nil
+		}
+		if caller.IsMSP() {
+			return "msp_operator", nil
+		}
+		return denied("cannot drive agent execution workflows")
+	default:
+		return "", connect.NewError(connect.CodePermissionDenied, errors.New("unknown permission"))
+	}
+}
+
+func (caller CallerPrincipal) inTenantScope(tid string) bool {
+	switch {
+	case caller.IsClientRole(), caller.Role == "agent_worker":
+		return caller.BoundTenantID != "" && caller.BoundTenantID == tid
+	case caller.Role == "system_temporal_worker":
+		return caller.BoundTenantID == "" || caller.BoundTenantID == tid
+	default:
+		return caller.IsMSP()
+	}
+}
+
+func callerSubjectType(caller CallerPrincipal) string {
+	if caller.IsWorker() {
+		return authz.TypeAgentPrincipal
+	}
+	return authz.TypeUser
+}
+
+type tenantRequirement uint8
+
+const (
+	denyTenant tenantRequirement = iota
+	allowTenant
+	requireJIT
+	requireActiveAgent
+)
+
+func embeddedTenantRequirement(caller CallerPrincipal, t *v1.Tenant) tenantRequirement {
+	if t == nil || t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED || !caller.inTenantScope(t.Id) {
+		return denyTenant
+	}
+	if t.GetAutonomyGovernance().GetRequireJitForMsp() {
+		if caller.IsMSP() {
+			return requireJIT
+		}
+		if caller.Role == "system_temporal_worker" {
+			return requireActiveAgent
+		}
+	}
+	return allowTenant
+}
+
+func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) bool {
+	switch embeddedTenantRequirement(caller, s.tenants[tenantID]) {
+	case allowTenant:
+		return true
+	case requireJIT:
+		g := s.jitGrants[tenantID+"|"+caller.SubjectID]
+		return g != nil && g.State == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE && time.Now().Before(g.ExpiresAt)
+	case requireActiveAgent:
+		for _, pr := range s.partyRoles[tenantID] {
+			if pr != nil && pr.Status == "ACTIVE" && pr.SpicedbRelation == "active_agent" && id.CanonicalOrV5("actor", pr.EngagedSubjectId) == id.CanonicalOrV5("actor", caller.SubjectID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, perm Permission) error {
+	if strings.TrimSpace(tenantID) == "" {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
+	}
+	if _, err := caller.permissionName(perm); err != nil {
+		return err
+	}
+	if _, ok := s.tenants[tenantID]; !ok {
+		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
+	}
+	if !s.CanAccessTenantLocked(caller, tenantID) {
+		return tenantAccessDenied(tenantID)
+	}
+	return nil
+}
+
+func tenantAccessDenied(tenant string) error {
+	return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("access denied for tenant %q (check tenant scope or active JIT break-glass elevation)", tenant))
+}
+
+func (s *State) authzConsistency(fullyConsistent bool, tokens ...string) (authz.ConsistencyMode, string) {
+	token := firstZedToken(tokens)
+	if token == "" {
+		token = s.CurrentZedToken()
+	}
+	if fullyConsistent || token == "" || s.forceConsistentAuthzUntilNano.Load() > time.Now().UnixNano() {
+		return authz.ConsistencyFullyConsistent, token
+	}
+	return authz.ConsistencyAtLeastAsFresh, token
+}
+
+func firstZedToken(tokens []string) string {
+	for _, value := range tokens {
+		if tok := strings.TrimSpace(value); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+func (s *State) lookupTenantPermission(ctx context.Context, caller CallerPrincipal, permission string, consistent bool, token string) (map[string]bool, error) {
+	if s.Authz == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+	}
+	mode, minZed := s.authzConsistency(consistent, token)
+	ids, zed, err := s.Authz.LookupAuthorizedTenants(ctx, callerSubjectType(caller), caller.SubjectID, permission, mode, minZed, time.Now().UTC())
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("lookup authorized tenants: %w", err))
+	}
+	s.RecordZedToken(zed)
+	allowed := make(map[string]bool, len(ids))
+	for _, tid := range ids {
+		allowed[tid] = true
+	}
+	return allowed, nil
+}
+
+// Read current configuration from the configured provider. PostgreSQL pods
+// never populate the in-memory tenant map.
+func (s *State) tenantDirectory(ctx context.Context) ([]*v1.Tenant, error) {
+	if s.PGStore != nil {
+		provider, _ := s.ProviderIDs()
+		tenants, err := s.PGStore.ListTenants(ctx, postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider})
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read provider tenants: %w", err))
+		}
+		return tenants, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tenants := make([]*v1.Tenant, 0, len(s.tenants))
+	for _, t := range s.tenants {
+		if t != nil && t.Status != v1.TenantStatus_TENANT_STATUS_SHREDDED {
+			tenants = append(tenants, proto.Clone(t).(*v1.Tenant))
+		}
+	}
+	return tenants, nil
+}
+
+// Resolve just the missing evidence for restricted tenants in one batch.
+// A caller can require a JIT grant or an agent assignment, never both.
+func (s *State) embeddedPostgresAccess(ctx context.Context, caller CallerPrincipal, tenants []*v1.Tenant) (map[string]bool, error) {
+	allowed := make(map[string]bool)
+	var restricted []string
+	for _, t := range tenants {
+		switch embeddedTenantRequirement(caller, t) {
+		case allowTenant:
+			allowed[t.Id] = true
+		case requireJIT, requireActiveAgent:
+			restricted = append(restricted, t.Id)
+		}
+	}
+	if len(restricted) == 0 {
+		return allowed, nil
+	}
+	if caller.IsMSP() {
+		grants, err := s.lookupTenantPermission(ctx, caller, "jit_operator", true, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, tid := range restricted {
+			if grants[tid] {
+				allowed[tid] = true
+			}
+		}
+	} else {
+		provider, _ := s.ProviderIDs()
+		assignments, err := s.PGStore.ActiveAgentTenants(ctx, postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider}, restricted, caller.SubjectID)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read active agent assignments: %w", err))
+		}
+		for _, tid := range assignments {
+			allowed[tid] = true
+		}
+	}
+	return allowed, nil
+}
+
+func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincipal, tenantID string, perm Permission, fullyConsistent bool, minZedTokens ...string) error {
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
+	if !useSpice && s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.CheckPermissionLocked(caller, tenantID, perm)
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
+	}
+	spicePerm, err := caller.permissionName(perm)
+	if err != nil {
+		return err
+	}
+	if !caller.inTenantScope(tenantID) {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("JWT tenant binding mismatch"))
+	}
+	t, exists, err := s.LookupTenantInternal(ctx, tenantID)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("load tenant: %w", err))
+	}
+	if !exists || t == nil {
+		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
+	}
+	if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
+		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("tenant %q has been cryptographically shredded", tenantID))
+	}
+
+	if !useSpice {
+		allowed, err := s.embeddedPostgresAccess(ctx, caller, []*v1.Tenant{t})
+		if err != nil {
+			return err
+		}
+		if !allowed[t.Id] {
+			return tenantAccessDenied(t.Id)
+		}
+		return nil
+	}
+	if s.Authz == nil {
+		return connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+	}
+	mode, minZed := s.authzConsistency(fullyConsistent, minZedTokens...)
+	allowed, checkedZed, cErr := s.Authz.CheckPermission(ctx, authz.CheckRequest{
+		ResourceType: authz.TypeTenantOrg,
+		ResourceID:   t.Id,
+		Permission:   spicePerm,
+		SubjectType:  callerSubjectType(caller),
+		SubjectID:    caller.SubjectID,
+		Consistency:  mode,
+		MinZedToken:  minZed,
+		Now:          time.Now().UTC(),
+	})
+	if cErr != nil {
+		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("SpiceDB authorization check failed closed: %w", cErr))
+	}
+	s.RecordZedToken(checkedZed)
+	if !allowed {
+		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("SpiceDB denied %s on tenant %q", spicePerm, t.Id))
+	}
+	return nil
+}
+
+// AuthorizedTenantMapContext is the common scope for list reads and SQL RLS.
+func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPrincipal, perm Permission, fullyConsistent bool, minZedToken string) (map[string]bool, error) {
+	name, err := caller.permissionName(perm)
+	if err != nil {
+		return map[string]bool{}, nil
+	}
+	if s.PGStore == nil && s.Drivers.Authz != drivers.AuthzSpiceDB {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.authorizedTenantMapLocked(caller), nil
+	}
+	tenants, err := s.tenantDirectory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.authorizedTenantSet(ctx, caller, name, fullyConsistent, minZedToken, tenants)
+}
+
+func (s *State) authorizedTenantSet(ctx context.Context, caller CallerPrincipal, permission string, fullyConsistent bool, minZed string, tenants []*v1.Tenant) (map[string]bool, error) {
+	if s.Drivers.Authz != drivers.AuthzSpiceDB {
+		if s.PGStore != nil {
+			return s.embeddedPostgresAccess(ctx, caller, tenants)
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.authorizedTenantMapLocked(caller), nil
+	}
+	granted, err := s.lookupTenantPermission(ctx, caller, permission, fullyConsistent, minZed)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]bool, len(granted))
+	for _, t := range tenants {
+		if caller.inTenantScope(t.Id) && granted[t.Id] {
+			allowed[t.Id] = true
+		}
+	}
+	return allowed, nil
+}
+
+func (s *State) authorizedTenantMapLocked(caller CallerPrincipal) map[string]bool {
+	m := make(map[string]bool)
+	for id := range s.tenants {
+		if s.CanAccessTenantLocked(caller, id) {
+			m[id] = true
+		}
+	}
+	return m
+}

@@ -359,7 +359,7 @@ export interface EncryptedEnvelopeRecord {
 }
 
 export type UiQueryCachePurgeScope =
-  | { readonly type: "all" }
+  | { readonly type: "all"; readonly cause: "session" | "sync" }
   | { readonly type: "tenant"; readonly tenantId: string }
 
 let activeRamCryptoKey: CryptoKey | null = null
@@ -1577,17 +1577,8 @@ const advanceCursorMonotonicInMemory = (
 }
 
 const wipeAllLocalCollections = () => {
-  for (const key of Array.from(workItemsCollection.keys())) {
-    workItemsCollection.delete(key)
-  }
-  for (const key of Array.from(alarmsCollection.keys())) {
-    alarmsCollection.delete(key)
-  }
-  for (const key of Array.from(approvalsCollection.keys())) {
-    approvalsCollection.delete(key)
-  }
-  for (const key of Array.from(cfsHealthCollection.keys())) {
-    cfsHealthCollection.delete(key)
+  for (const collection of Object.values(rowCollections)) {
+    for (const key of Array.from(collection.keys())) collection.delete(key)
   }
   entityTombstones.clear()
   rowCounts.clear()
@@ -1622,7 +1613,7 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
   grantedTenants.clear()
   syncCursors.clear()
   wipeAllLocalCollections()
-  notifyUiQueryCachePurge({ type: "all" })
+  notifyUiQueryCachePurge({ type: "all", cause: "session" })
   await clearAllIdbEnvelopes().catch(() => {})
 
   const nextStatus: BrowserSessionLifecycle =
@@ -2226,7 +2217,7 @@ export const commitStreamBatchAtomically = (
       syncCursors.clear()
       activeTabSyncCoordinator?.clearAllCursors()
       await commitEncryptedBatchAtomically({ clearAll: true, signal })
-      notifyUiQueryCachePurge({ type: "all" })
+      notifyUiQueryCachePurge({ type: "all", cause: "sync" })
       return {
         projectedRows: [
           {
@@ -2320,7 +2311,7 @@ function applyFollowerBatch(
       wipeAllLocalCollections()
       syncCursors.clear()
       revokedTenants.clear()
-      notifyUiQueryCachePurge({ type: "all" })
+      notifyUiQueryCachePurge({ type: "all", cause: "sync" })
       await fetchAndImportBrowserSessionKey(signal)
       if (epoch !== activeStoreEpochId)
         throw new Error("Follower received a different session epoch")
@@ -2529,7 +2520,7 @@ export const handleSyncResetAndRebootstrap = async (
     wipeAllLocalCollections()
     syncCursors.clear()
     activeTabSyncCoordinator?.clearAllCursors()
-    notifyUiQueryCachePurge({ type: "all" })
+    notifyUiQueryCachePurge({ type: "all", cause: "sync" })
     if (!activeTabSyncCoordinator || activeTabSyncCoordinator.isLeader)
       await commitEncryptedBatchAtomically({ clearAll: true, signal })
     await fetchAndImportBrowserSessionKey(signal)
@@ -2764,7 +2755,7 @@ export const switchActivePersonaAndPurgeCaches = async (
   grantedTenants.clear()
   syncCursors.clear()
   wipeAllLocalCollections()
-  notifyUiQueryCachePurge({ type: "all" })
+  notifyUiQueryCachePurge({ type: "all", cause: "session" })
   await clearAllIdbEnvelopes().catch(() => {})
 
   updateSessionState({

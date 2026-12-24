@@ -583,8 +583,8 @@ func (s *Store) GetTenantByIDOrSlug(ctx context.Context, sess SessionContext, id
 				       default_autonomy_tier::TEXT, llm_routing_policy, autonomy_governance,
 				       white_label_config, version, created_at, updated_at
 				  FROM public.tenants
-				 WHERE id = $1::UUID
-			`, trimmed)
+				 WHERE id = $1::UUID AND provider_id = $2::UUID
+			`, trimmed, sess.ProviderID)
 		} else {
 			row = tx.QueryRow(ctx, `
 				SELECT id::TEXT, provider_id::TEXT, slug, display_name, is_provider_root_infra,
@@ -592,9 +592,9 @@ func (s *Store) GetTenantByIDOrSlug(ctx context.Context, sess SessionContext, id
 				       default_autonomy_tier::TEXT, llm_routing_policy, autonomy_governance,
 				       white_label_config, version, created_at, updated_at
 				  FROM public.tenants
-				 WHERE lower(slug) = lower($1)
+				 WHERE lower(slug) = lower($1) AND provider_id = $2::UUID
 				 LIMIT 1
-			`, trimmed)
+			`, trimmed, sess.ProviderID)
 		}
 		var sErr error
 		out, sErr = scanTenantRow(row.Scan)
@@ -612,9 +612,9 @@ func (s *Store) ListTenants(ctx context.Context, sess SessionContext) ([]*v1.Ten
 			       default_autonomy_tier::TEXT, llm_routing_policy, autonomy_governance,
 			       white_label_config, version, created_at, updated_at
 			  FROM public.tenants
-			 WHERE status <> 'shredded'
-			 ORDER BY is_provider_root_infra ASC, display_name ASC
-		`)
+			 WHERE provider_id = $1::UUID AND status <> 'shredded'
+			 ORDER BY is_provider_root_infra ASC, display_name ASC, id ASC
+		`, sess.ProviderID)
 		if err != nil {
 			return err
 		}
@@ -720,7 +720,7 @@ func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, te
 			EntityID:      "*",
 			EntityVersion: 1,
 			Operation:     "delete",
-			PayloadJSON:   []byte(`{"reason":"tenant_shredded","collections":["WORK_ITEMS","ALARMS","APPROVALS"]}`),
+			PayloadJSON:   []byte(`{"reason":"tenant_shredded","collections":["WORK_ITEMS","ALARMS","APPROVALS","CFS_HEALTH"]}`),
 			CEType:        "io.openmsp.v1.scope.tombstoned",
 		}); err != nil {
 			return err
@@ -951,6 +951,25 @@ func (s *Store) UpsertPartyRole(ctx context.Context, sess SessionContext, pr *v1
 	}
 	pr.CreatedAt = timestamppb.New(createdAt)
 	return pr, nil
+}
+
+// ActiveAgentTenants returns explicit worker assignments within the candidate set.
+// Embedded authorization still requires tenant opt-in on restricted tenants.
+func (s *Store) ActiveAgentTenants(ctx context.Context, sess SessionContext, tenantIDs []string, subjectID string) ([]string, error) {
+	var out []string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+            SELECT DISTINCT tenant_id::text FROM public.party_roles
+             WHERE tenant_id = ANY($1::uuid[]) AND engaged_subject_id=$2::uuid
+               AND spicedb_relation='active_agent' AND status='approved'
+        `, tenantIDs, id.CanonicalOrV5("actor", subjectID))
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) ListPartyRoles(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.PartyRole, error) {
