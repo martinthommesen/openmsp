@@ -798,14 +798,15 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// PROOF A: Hybrid pgvector 1024d (`relaxed_order`) + FTS RRF RAG & GDPR Re-Embedding
 	// =========================================================================
 	subjRes, err := partyClient.UpsertSubject(ctx, connect.NewRequest(&v1.UpsertSubjectRequest{
-		TenantId:    id.DemoTenantBergenEnergyID,
-		DisplayName: "Alice Johansen",
-		Email:       "alice.vip@fjordbank.no",
+		IdempotencyKey: "m3-e2e-article-writer",
+		TenantId:       id.DemoTenantBergenEnergyID,
+		DisplayName:    "Alice Johansen",
+		Email:          "alice.vip@fjordbank.no",
 	}))
 	if err != nil {
 		t.Fatalf("UpsertSubject: %v", err)
 	}
-	aliceSubjID := subjRes.Msg.Subject.SubjectPseudonymId
+	aliceSubjID := subjRes.Msg.SubjectPseudonymId
 
 	kbBody := fmt.Sprintf(
 		"When `DB_POOL_MAX` regression occurs after ArgoCD sync `a81f2c9`, roll back to `7f3d901`. Escalation owner: {{pii:%s:email}} or backup.oncall@bergengrid.no.",
@@ -867,13 +868,13 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	}
 	upstreamMu.Unlock()
 	afterErase, err := catClient.GetKnowledgeEntry(ctx, connect.NewRequest(&v1.GetKnowledgeEntryRequest{
-		TenantId: id.DemoTenantBergenEnergyID, KnowledgeEntryId: savedKB.Msg.Entry.Id,
+		TenantId: id.DemoTenantBergenEnergyID, KnowledgeEntryId: savedKB.Msg.KnowledgeEntryId,
 	}))
 	if err != nil {
 		t.Fatalf("Retrieve erased runbook: %v", err)
 	}
 	scrubbed := afterErase.Msg.Entry
-	if scrubbed.Version != savedKB.Msg.Entry.Version+1 ||
+	if scrubbed.Version != savedKB.Msg.Version+1 ||
 		strings.Contains(scrubbed.BodyTokenizedMarkdown, aliceSubjID) ||
 		!strings.Contains(scrubbed.BodyTokenizedMarkdown, "[ERASED_GDPR_ART17]") {
 		t.Fatal("Erasure did not persist a scrubbed version of the original runbook")

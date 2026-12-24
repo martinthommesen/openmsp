@@ -42,7 +42,10 @@ it("limits article search, portal citations and direct reads to the same tenant 
   expect(direct.entry?.id).toBe(results[0]!.id)
   expect(direct.providerDraft).toBeUndefined()
   await expect(
-    catalog.getKnowledgeEntry({ tenantId, knowledgeEntryId: saved.entry!.id }),
+    catalog.getKnowledgeEntry({
+      tenantId,
+      knowledgeEntryId: saved.knowledgeEntryId,
+    }),
   ).rejects.toMatchObject({ code: Code.NotFound })
   await expect(
     catalog.searchKnowledgeEntries({ tenantId: DEMO_IDS.tenantFjordBank }),
@@ -68,8 +71,8 @@ it("replays article commands and protects the reviewed source and its separate p
     bodyMarkdown: "  Verify the primary. {{subject:private}}",
     idempotencyKey: "article",
   }
-  const { entry } = await catalog.upsertKnowledgeEntry(article)
-  const ref = { tenantId, knowledgeEntryId: entry!.id }
+  const entry = await catalog.upsertKnowledgeEntry(article)
+  const ref = { tenantId, knowledgeEntryId: entry.knowledgeEntryId }
   const read = () => catalog.getKnowledgeEntry(ref)
   const initial = await read()
   expect(initial.providerDraft?.title).not.toContain("@")
@@ -79,25 +82,23 @@ it("replays article commands and protects the reviewed source and its separate p
     ...ref,
     idempotencyKey: "changes",
     title: "Recovery steps",
-    expectedVersion: entry!.version,
+    expectedVersion: entry.version,
   }
   const updated = await catalog.upsertKnowledgeEntry(edit)
-  expect((await catalog.upsertKnowledgeEntry(edit)).entry).toEqual(
-    updated.entry,
-  )
-  expect(updated.entry!.version).toBe(entry!.version + 1n)
+  expect(await catalog.upsertKnowledgeEntry(edit)).toEqual(updated)
+  expect(updated.version).toBe(entry.version + 1n)
   const remove = {
     ...ref,
-    expectedVersion: entry!.version,
+    expectedVersion: entry.version,
     idempotencyKey: "delete",
   }
   await expect(catalog.deleteKnowledgeEntry(remove)).rejects.toMatchObject({
     code: Code.Aborted,
   })
   const publish = {
-    knowledgeEntryId: entry!.id,
+    knowledgeEntryId: entry.knowledgeEntryId,
     sourceTenantId: tenantId,
-    expectedSourceVersion: entry!.version,
+    expectedSourceVersion: entry.version,
     idempotencyKey: "share",
     sanitizedTitle: "Review procedure",
     sanitizedBodyMarkdown: "  Check the primary",
@@ -108,12 +109,14 @@ it("replays article commands and protects the reviewed source and its separate p
   const current = {
     ...publish,
     idempotencyKey: "share-new",
-    expectedSourceVersion: updated.entry!.version,
+    expectedSourceVersion: updated.version,
   }
-  const { providerEntry } = await catalog.promoteKnowledgeEntry(current)
-  expect((await catalog.promoteKnowledgeEntry(current)).providerEntry).toEqual(
-    providerEntry,
-  )
+  const shared = await catalog.promoteKnowledgeEntry(current)
+  expect(await catalog.promoteKnowledgeEntry(current)).toEqual(shared)
+  const { entry: providerEntry } = await catalog.getKnowledgeEntry({
+    tenantId,
+    knowledgeEntryId: shared.knowledgeEntryId,
+  })
   expect(providerEntry).toMatchObject({
     tenantId: "",
     visibility: VisibilityTier.MSP_INTERNAL,
@@ -122,7 +125,7 @@ it("replays article commands and protects the reviewed source and its separate p
   const deletion = {
     ...remove,
     idempotencyKey: "delete-current",
-    expectedVersion: updated.entry!.version,
+    expectedVersion: updated.version,
   }
   await catalog.deleteKnowledgeEntry(deletion)
   await catalog.deleteKnowledgeEntry(deletion)

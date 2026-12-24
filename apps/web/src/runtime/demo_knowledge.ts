@@ -200,7 +200,7 @@ export function demoKnowledge(
         })
         if (prior) localKnowledge[localKnowledge.indexOf(prior)] = entry
         else localKnowledge.push(entry)
-        return { entry }
+        return { knowledgeEntryId: entry.id, version: entry.version }
       })
     },
     promoteKnowledgeEntry(req) {
@@ -236,7 +236,10 @@ export function demoKnowledge(
           updatedAt: timestampFromMs(Date.now()),
         })
         localKnowledge.push(providerEntry)
-        return { providerEntry }
+        return {
+          knowledgeEntryId: providerEntry.id,
+          version: providerEntry.version,
+        }
       })
     },
     deleteKnowledgeEntry(req) {

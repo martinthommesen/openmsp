@@ -138,7 +138,7 @@ func (s *ControlPlaneServer) UpsertKnowledgeEntry(ctx context.Context, req *conn
 		if err != nil {
 			return nil, err
 		}
-		return &v1.UpsertKnowledgeEntryResponse{Entry: e, AuditSeal: seal}, nil
+		return &v1.UpsertKnowledgeEntryResponse{KnowledgeEntryId: e.Id, Version: e.Version, AuditSeal: seal}, nil
 	})
 }
 
@@ -176,7 +176,7 @@ func (s *ControlPlaneServer) PromoteKnowledgeEntry(ctx context.Context, req *con
 		if err != nil {
 			return nil, err
 		}
-		return &v1.PromoteKnowledgeEntryResponse{ProviderEntry: e, AuditSeal: seal}, nil
+		return &v1.PromoteKnowledgeEntryResponse{KnowledgeEntryId: e.Id, Version: e.Version, AuditSeal: seal}, nil
 	})
 }
 

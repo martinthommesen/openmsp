@@ -807,6 +807,9 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(req.Msg.IdempotencyKey) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("idempotency key is required"))
+	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubjectProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertSubjectResponse, error) {
 		var hold *time.Time
 		if req.Msg.IsPrivilegedNis2Role {
@@ -833,7 +836,7 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 			if rErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, rErr)
 			}
-			return &v1.UpsertSubjectResponse{Subject: resolved}, nil
+			return &v1.UpsertSubjectResponse{SubjectPseudonymId: resolved.SubjectPseudonymId}, nil
 		}
 
 		s.State.mu.Lock()
@@ -859,7 +862,7 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 			DEK:        []byte(dekHex),
 			NIS2HoldAt: hold,
 		}
-		return &v1.UpsertSubjectResponse{Subject: proto.Clone(resolved).(*v1.ResolvedSubject)}, nil
+		return &v1.UpsertSubjectResponse{SubjectPseudonymId: pid}, nil
 	})
 }
 
@@ -929,6 +932,9 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(req.Msg.IdempotencyKey) == "" || strings.TrimSpace(req.Msg.SubjectPseudonymId) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("idempotency key and subject pseudonym ID are required"))
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceEraseSubjectPiiProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.EraseSubjectPiiResponse, error) {
 		now := time.Now().UTC()

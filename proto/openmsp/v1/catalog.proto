@@ -431,8 +431,11 @@ message UpsertKnowledgeEntryRequest {
 }
 
 message UpsertKnowledgeEntryResponse {
-  KnowledgeEntry entry = 1;
+  // Fetch current content and access through GetKnowledgeEntry.
+  reserved 1;
   AuditSeal audit_seal = 2;
+  string knowledge_entry_id = 3;
+  int64 version = 4;
 }
 
 message GetKnowledgeEntryRequest {
@@ -463,8 +466,11 @@ message PromoteKnowledgeEntryRequest {
 }
 
 message PromoteKnowledgeEntryResponse {
-  KnowledgeEntry provider_entry = 1;
+  // Fetch current content and access through GetKnowledgeEntry.
+  reserved 1;
   AuditSeal audit_seal = 2;
+  string knowledge_entry_id = 3;
+  int64 version = 4;
 }
 
 message DeleteKnowledgeEntryRequest {

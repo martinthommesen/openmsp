@@ -75,7 +75,7 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
-	case errors.Is(err, postgres.ErrKnowledgeReference):
+	case errors.Is(err, postgres.ErrKnowledgeReference), errors.Is(err, postgres.ErrReceiptRedacted):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrVersionConflict), errors.Is(err, graph.ErrStaleAlias):
 		return connect.NewError(connect.CodeAborted, err)

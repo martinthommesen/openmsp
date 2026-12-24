@@ -174,6 +174,25 @@ Stop new edge dispatches, drain queued and leased tasks and check outstanding pr
 - A disconnected zone needs no manual queue reset. The gateway checks for expired tasks on poll and the control plane sweeps every 15 seconds. Read-only attempts can be leased again before the absolute deadline. Unclaimed tasks and overdue reads report `EXPIRED`. An unconfirmed mutation reports `LEASE_EXPIRED_UNKNOWN_OUTCOME` and requires reconciliation, including when both deadlines have passed. Inspect the provider and execution trace before issuing another change. Stopping the worker cannot undo a request already sent.
 - Check `/readyz` for unacknowledged results. Workers retry transient completion failures and pause polling at the configured backlog limit. After 15 minutes the worker retires an unacknowledged receipt and logs a warning. Inspect the execution trace if this happens. A stale lease is final for that attempt and does not count as success. Preserve the workflow fields in a JSON object within 16,384 UTF-8 bytes and limit error text to 2,048 bytes. Oversized results carry `truncated: true`. The queue retains terminal tasks for 30 minutes. Use the execution trace and audit ledger for longer-lived evidence.
 
+## Private command receipts
+
+Stop old control-plane writers and drain outstanding retries before deploying [migration 039](../../schemas/postgres/039_private_command_receipts.sql). Review completed receipts with a database role that can see all command rows. Do not print the response bytes.
+
+```sql
+SELECT rpc_method, status_code, count(*) AS receipts, max(expires_at) AS last_expiry
+FROM public.command_idempotency_ledger
+WHERE rpc_method IN ('/openmsp.v1.PartyService/UpsertSubject',
+                     '/openmsp.v1.CatalogService/UpsertKnowledgeEntry',
+                     '/openmsp.v1.CatalogService/PromoteKnowledgeEntry')
+GROUP BY rpc_method, status_code;
+```
+
+The migration removes the response bytes of old completed requests for those three methods. They may include personal details or obsolete article text. Reconcile any lost responses before upgrading. The migration preserves request hashes, operation IDs, keys and expiry times. Existing domain records and audit entries remain intact. Handle old backups and database logs according to your erasure and retention policy.
+
+An unchanged request against a `REDACTED` receipt returns `FAILED_PRECONDITION` until expiry. Verify the existing subject or article before making a new change. Sending a fresh key without checking could create a duplicate. After migration, confirm that `SELECT count(*) FROM public.command_idempotency_ledger WHERE status_code = 'REDACTED' AND response_bytes IS NOT NULL` returns zero.
+
+Update generated clients together. `UpsertSubject` and `EraseSubjectPii` require an idempotency key. `UpsertSubject` returns `subject_pseudonym_id`. Read the profile through `BatchResolveSubjects`. Article writes return `knowledge_entry_id`, `version` and the audit seal. Read the current article through `GetKnowledgeEntry` with an authorized tenant. A retry returns the original receipt even if the current record has since changed.
+
 ## Knowledge upgrades and erasure
 
 Before [migration 038](../../schemas/postgres/038_knowledge_erasure.sql), pause article writes and erasure requests. Back up the database using the applicable retention and erasure rules. Allow time for the ownership check and index build. Use a database role that can inspect every relevant tenant. This preflight should return no rows.

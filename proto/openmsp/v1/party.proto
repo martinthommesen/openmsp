@@ -327,7 +327,9 @@ message UpsertSubjectRequest {
 }
 
 message UpsertSubjectResponse {
-  ResolvedSubject subject = 1;
+  // Retry receipts must not contain an erased profile.
+  reserved 1;
+  string subject_pseudonym_id = 2;
 }
 
 // Resolves pseudonymous UUIDs OR exact email (via tenant-peppered HMAC blind index).

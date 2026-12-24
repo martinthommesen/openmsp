@@ -120,3 +120,40 @@ func TestCommandRestoresRLSAndRollsBackFailedScopes(t *testing.T) {
 		t.Fatalf("command: %v %v", &out, err)
 	}
 }
+
+func TestRedactedReceiptProtectsCommandUntilExpiry(t *testing.T) {
+	db, _, tenant, actor, session := openHardeningTestStore(t)
+	session.ScopeMode = "system_projector"
+	ctx := t.Context()
+	cmd := Command{TenantID: tenant, ActorID: actor, Method: "/openmsp.v1.PartyService/UpsertSubject", Key: "removed", RequestSHA256: "original"}
+	if err := db.WithTx(ctx, session, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO public.command_idempotency_ledger
+          (tenant_id,actor_id,rpc_method,idempotency_key,request_sha256,status_code)
+          VALUES ($1,$2,$3,$4,$5,'REDACTED')`, tenant, actor, cmd.Method, cmd.Key, cmd.RequestSHA256)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	write := func(context.Context) (proto.Message, error) {
+		calls++
+		return &v1.UpsertSubjectResponse{SubjectPseudonymId: "new"}, nil
+	}
+	out := &v1.UpsertSubjectResponse{}
+	if _, err := db.ExecuteCommand(ctx, session, cmd, write, out); !errors.Is(err, ErrReceiptRedacted) {
+		t.Fatalf("same request: %v", err)
+	}
+	cmd.RequestSHA256 = "changed"
+	if _, err := db.ExecuteCommand(ctx, session, cmd, write, out); !errors.Is(err, ErrIdempotencyConflict) || calls != 0 {
+		t.Fatalf("conflicting request: %v, writes %d", err, calls)
+	}
+	if err := db.WithTx(ctx, session, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.command_idempotency_ledger SET expires_at=now()-interval '1 hour' WHERE tenant_id=$1 AND idempotency_key=$2`, tenant, cmd.Key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecuteCommand(ctx, session, cmd, write, out); err != nil || calls != 1 || out.SubjectPseudonymId != "new" {
+		t.Fatalf("expired receipt: %v, writes %d", err, calls)
+	}
+}

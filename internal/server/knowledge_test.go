@@ -50,7 +50,7 @@ func (c articleClient) create(t *testing.T, title, body string) *v1.KnowledgeEnt
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.Msg.Entry
+	return c.get(t, r.Msg.KnowledgeEntryId)
 }
 
 func (c articleClient) get(t *testing.T, key string) *v1.KnowledgeEntry {
@@ -72,7 +72,7 @@ func TestKnowledgeErasure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			subID := sub.Msg.Subject.SubjectPseudonymId
+			subID := sub.Msg.SubjectPseudonymId
 			entry := c.create(t, "Notify {{subject:"+subID+"}}", "Contact {{pii:"+subID+":email}} after recovery")
 			review, err := c.cp.GetKnowledgeEntry(t.Context(), v101AuthReq(&v1.GetKnowledgeEntryRequest{
 				TenantId: c.tenant, KnowledgeEntryId: entry.Id,
@@ -232,10 +232,10 @@ func TestKnowledgeReview(t *testing.T) {
 				t.Fatalf("edit with unknown source: %v", err)
 			}
 			updated, err := c.cp.UpsertKnowledgeEntry(ctx, v101AuthReq(article(), c.token))
-			if err != nil || updated.Msg.Entry.Version != entry.Version+1 {
+			if err != nil || updated.Msg.Version != entry.Version+1 {
 				t.Fatalf("edit: %v %v", updated, err)
 			}
-			latest := updated.Msg.Entry
+			latest := updated.Msg
 
 			search := func(query string) []*v1.KnowledgeEntrySummary {
 				t.Helper()
@@ -281,7 +281,7 @@ func TestKnowledgeReview(t *testing.T) {
 			if err != nil || !proto.Equal(first, again) {
 				t.Fatalf("publication replay: %v %v", again, err)
 			}
-			shared := c.get(t, first.ProviderEntry.Id)
+			shared := c.get(t, first.KnowledgeEntryId)
 			if shared.TenantId != "" || shared.Id == entry.Id || shared.EntryKind != "provider_shared_runbook" ||
 				shared.Visibility != v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL ||
 				strings.Contains(shared.Title, "{{subject:") || strings.Contains(shared.Title, "@") ||
@@ -331,7 +331,7 @@ func TestKnowledgeErasureKeepsNewerVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid := sub.Msg.Subject.SubjectPseudonymId
+	sid := sub.Msg.SubjectPseudonymId
 	a := c.create(t, "Recover", "Notify {{subject:"+sid+"}}")
 	paused, resume := make(chan struct{}), make(chan struct{})
 	wait := sync.OnceFunc(func() { close(resume) })
@@ -397,5 +397,47 @@ func TestKnowledgeErasureKeepsNewerVector(t *testing.T) {
 	defer st.mu.RUnlock()
 	if got := st.knowledgeEmbeddings[a.Id]; len(got) != rag.EmbeddingDimensions || got[1] != 1 || got[0] != 0 {
 		t.Fatal("a late erasure vector replaced the newer edit")
+	}
+}
+func TestStoredCommandResponsesExcludePrivateText(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := knowledgeClient(t, pg)
+			request := &v1.UpsertSubjectRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), DisplayName: "Unlisted Name", Email: "unlisted@example.test"}
+			enroll := func() proto.Message {
+				res, err := c.cp.UpsertSubject(t.Context(), v101AuthReq(request, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res.Msg
+			}
+			write := &v1.UpsertKnowledgeEntryRequest{
+				TenantId: c.tenant, IdempotencyKey: id.NewV7(), Title: "Unpublished recovery", EntryKind: "runbook",
+				BodyMarkdown: "Instructions withheld", Visibility: v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+			}
+			save := func() proto.Message {
+				res, err := c.cp.UpsertKnowledgeEntry(t.Context(), v101AuthReq(write, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res.Msg
+			}
+			verify := func(label string, reply proto.Message, private ...string) {
+				t.Helper()
+				raw, err := proto.Marshal(reply)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, text := range private {
+					if strings.Contains(string(raw), text) {
+						t.Errorf("%s command receipt retained personal or article content", label)
+					}
+				}
+			}
+			enroll()
+			save()
+			verify("enrollment", enroll(), request.Email, request.DisplayName)
+			verify("article", save(), write.Title, write.BodyMarkdown)
+		})
 	}
 }

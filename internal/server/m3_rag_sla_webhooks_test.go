@@ -313,7 +313,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	if err != nil {
 		t.Fatalf("UpsertSubject: %v", err)
 	}
-	subjID := subjResp.Msg.Subject.SubjectPseudonymId
+	subjID := subjResp.Msg.SubjectPseudonymId
 
 	subj2Resp, err := partyClient.UpsertSubject(ctx, connect.NewRequest(&v1.UpsertSubjectRequest{
 		IdempotencyKey: "m3-rag-subj-2",
@@ -324,7 +324,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	if err != nil {
 		t.Fatalf("UpsertSubject(2): %v", err)
 	}
-	subj2ID := subj2Resp.Msg.Subject.SubjectPseudonymId
+	subj2ID := subj2Resp.Msg.SubjectPseudonymId
 
 	kb1, err := catClient.UpsertKnowledgeEntry(ctx, connect.NewRequest(&v1.UpsertKnowledgeEntryRequest{
 		IdempotencyKey: "m3-kb-1",
@@ -372,7 +372,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	if err != nil || len(searchRes.Msg.Results) < 1 {
 		t.Fatalf("SearchKnowledgeEntries failed: err=%v count=%d", err, len(searchRes.Msg.GetResults()))
 	}
-	if searchRes.Msg.Results[0].Id != kb1.Msg.Entry.Id {
+	if searchRes.Msg.Results[0].Id != kb1.Msg.KnowledgeEntryId {
 		t.Fatalf("expected ArgoCD runbook ranked #1 by Hybrid RRF, got %s (%s)", searchRes.Msg.Results[0].Id, searchRes.Msg.Results[0].Title)
 	}
 
@@ -388,7 +388,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	}
 	afterKB, err := catClient.GetKnowledgeEntry(ctx, connect.NewRequest(&v1.GetKnowledgeEntryRequest{
 		TenantId:         id.DemoTenantOsloLogisticsID,
-		KnowledgeEntryId: kb1.Msg.Entry.Id,
+		KnowledgeEntryId: kb1.Msg.KnowledgeEntryId,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -414,7 +414,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	}
 	afterMSP, err := catClient.GetKnowledgeEntry(ctx, connect.NewRequest(&v1.GetKnowledgeEntryRequest{
 		TenantId:         id.DemoTenantOsloLogisticsID,
-		KnowledgeEntryId: kbMSP.Msg.Entry.Id,
+		KnowledgeEntryId: kbMSP.Msg.KnowledgeEntryId,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -423,7 +423,7 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 		t.Fatalf("expected client_admin GDPR Art. 17 erasure to scrub msp_internal entry title & body, got title=%q body=%q", afterMSP.Msg.Entry.Title, afterMSP.Msg.Entry.BodyTokenizedMarkdown)
 	}
 	state.mu.RLock()
-	_, hasStaleVec := state.knowledgeEmbeddings[kbMSP.Msg.Entry.Id]
+	_, hasStaleVec := state.knowledgeEmbeddings[kbMSP.Msg.KnowledgeEntryId]
 	state.mu.RUnlock()
 	if hasStaleVec {
 		t.Fatal("expected stale unredacted vector to be purged (NULL fallback) when BAAI/bge-m3 fails during GDPR Art. 17 erasure")

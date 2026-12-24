@@ -1825,12 +1825,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             expectedSourceVersion: req.expectedSourceVersion,
           })
           return {
-            providerEntry: {
-              id: "kb-prov-1",
-              title: "[Provider Shared] Long Failover Runbook",
-              bodyTokenizedMarkdown: req.sanitizedBodyMarkdown,
-              version: 1n,
-            },
+            knowledgeEntryId: "kb-prov-1",
+            version: 1n,
           }
         },
       })

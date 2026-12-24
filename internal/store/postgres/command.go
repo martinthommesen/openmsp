@@ -11,6 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var ErrReceiptRedacted = errors.New("the command completed, but its response has been removed for privacy. Check the current record before making another change")
+
 type Command struct {
 	TenantID      string
 	ActorID       string
@@ -129,7 +131,7 @@ func ReserveOrReplayIdempotentCommandTx(
 		   AND actor_id = $2
 		   AND rpc_method = $3
 		   AND idempotency_key = $4
-		   AND expires_at <= now() AND status_code='COMPLETED'
+		   AND expires_at <= now() AND status_code IN ('COMPLETED','REDACTED')
            AND NOT EXISTS (SELECT 1 FROM public.command_deliveries d
                             WHERE d.operation_id=command_idempotency_ledger.operation_id)
 	`, tenantID, normActor, normMethod, key); dErr != nil {
@@ -165,6 +167,9 @@ func ReserveOrReplayIdempotentCommandTx(
 	}
 	if normSHA != "" && storedSHA != "" && storedSHA != normSHA {
 		return nil, false, "", fmt.Errorf("%w: key %q for %s", ErrIdempotencyConflict, key, normMethod)
+	}
+	if storedStatus == "REDACTED" {
+		return nil, false, "", ErrReceiptRedacted
 	}
 	if strings.EqualFold(storedStatus, "COMPLETED") {
 		return storedResp, true, operationID, nil
