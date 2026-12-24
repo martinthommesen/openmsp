@@ -1482,23 +1482,22 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("expected ALLOW_AUTO + ActionCapabilityToken on Pod A, got err=%v msg=%+v", err, evalPodA)
 	}
 
-	consumedOnce, err := osloIntelA.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
+	consume := &v1.ConsumeActionCapabilityRequest{
 		TenantId:              id.DemoTenantOsloLogisticsID,
 		AgentExecutionId:      agentExec.Msg.Execution.Id,
 		McpToolName:           "catalog.provisionNamespace",
 		ToolInputJson:         toolInput,
 		ActionCapabilityToken: evalPodA.Msg.ActionCapabilityToken,
-	}))
-	if err != nil || !consumedOnce.Msg.Consumed {
-		t.Fatalf("first ConsumeActionCapability on Pod A failed: err=%v res=%+v", err, consumedOnce)
 	}
-	if _, err := osloIntelB.ConsumeActionCapability(ctx, connect.NewRequest(&v1.ConsumeActionCapabilityRequest{
-		TenantId:              id.DemoTenantOsloLogisticsID,
-		AgentExecutionId:      agentExec.Msg.Execution.Id,
-		McpToolName:           "catalog.provisionNamespace",
-		ToolInputJson:         toolInput,
-		ActionCapabilityToken: evalPodA.Msg.ActionCapabilityToken,
-	})); connect.CodeOf(err) != connect.CodePermissionDenied {
+	if _, err := osloIntelA.ConsumeActionCapability(ctx, connect.NewRequest(consume)); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected rejection without the selected Argo binding, got %v", err)
+	}
+	consume.ConnectorBindingId = argoBind.Msg.Binding.Id
+	consumedOnce, err := osloIntelA.ConsumeActionCapability(ctx, connect.NewRequest(consume))
+	if err != nil || !consumedOnce.Msg.Consumed {
+		t.Fatalf("first bound ConsumeActionCapability on Pod A failed: err=%v res=%+v", err, consumedOnce)
+	}
+	if _, err := osloIntelB.ConsumeActionCapability(ctx, connect.NewRequest(consume)); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("Hardening-Q1 VIOLATION! Expected cross-pod JTI replay on Pod B to fail with CodePermissionDenied, got %v", err)
 	}
 
