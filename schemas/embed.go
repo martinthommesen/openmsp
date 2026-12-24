@@ -62,6 +62,12 @@ var PostgresSwarmWrites string
 //go:embed postgres/020_webhook_claims.sql
 var PostgresWebhookClaims string
 
+//go:embed postgres/021_usage_documents.sql
+var PostgresUsageDocuments string
+
+//go:embed postgres/022_usage_facts.sql
+var PostgresUsageFacts string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -102,5 +108,7 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "018_delivery_ordering.sql", SQL: PostgresDeliveryOrdering},
 		{Version: "019_swarm_writes.sql", SQL: PostgresSwarmWrites},
 		{Version: "020_webhook_claims.sql", SQL: PostgresWebhookClaims},
+		{Version: "021_usage_documents.sql", SQL: PostgresUsageDocuments},
+		{Version: "022_usage_facts.sql", SQL: PostgresUsageFacts},
 	}
 }

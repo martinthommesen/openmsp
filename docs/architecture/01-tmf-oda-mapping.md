@@ -13,7 +13,7 @@ When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mount
 | **`TMF621`** Trouble Ticket | `/troubleTicket/v5/troubleTicket` | `GET` (list/by-ID), `POST`, `PATCH` | `TroubleTicketCreateEvent`, `TroubleTicketStatusChangeEvent` | Delegates writes to the unified Go command layer; `PATCH` supports RFC 7396 Merge-Patch & RFC 6902 JSON-Patch in one version-guarded transaction. |
 | **`TMF632`** Party Management | `/partyManagement/v5/organization`, `/individual` | `GET` (list/by-ID) | Registered `/hub` | Supports O(1) blind-index email lookup (`?contactMedium.emailAddress=...`) via `email_hmac_sha256` without unwrapping Subject DEKs. |
 | **`TMF633`** Service Catalog | `/serviceCatalogManagement/v5/serviceSpecification` | `GET` (list/by-ID) | Registered `/hub` | Serves published tenant-visible Layer-1/Layer-2 blueprints. |
-| **`TMF635`** Usage Management | `/usageManagement/v5/usage` | `GET` (list/by-ID), `POST` | `UsageCreateEvent`, `UsageStateChangeEvent` | `POST` generates/retrieves immutable revisioned monthly usage statements signed with `X-OpenMSP-Transit-HMAC`. |
+| **`TMF635`** Usage Management | `/usageManagement/v5/usage` | `GET` (list/by-ID), `POST` | `UsageCreateEvent`, `UsageStateChangeEvent` | Issue [monthly usage statements](#monthly-usage-statements) with an idempotency key. Read signed revisions as JSON or CSV. |
 | **`TMF638`** Service Inventory | `/serviceInventory/v5/service` | `GET` (list/by-ID) | `ServiceCreateEvent`, `ServiceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` (synchronous read-your-writes after `TopologyService.AssertTopologyBatch` or `TMF641` fulfillment). Direct `POST`/`PATCH` on `/service` is not exposed; mutations flow through connectors, topology assertions, or `ServiceOrder` provisioners, which fan out graph-change webhook events to `/hub`. |
 | **`TMF639`** Resource Inventory | `/resourceInventory/v5/resource` | `GET` (list/by-ID) | `ResourceCreateEvent`, `ResourceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` with graph-change webhook fan-out on `/resourceInventory/v5/hub`. Direct `POST`/`PATCH` on `/resource` is not exposed. |
 | **`TMF641`** Service Ordering | `/serviceOrdering/v5/serviceOrder` | `GET` (list/by-ID), `POST` | `ServiceOrderCreateEvent`, `ServiceOrderStateChangeEvent` | `POST /tmf-api/serviceOrdering/v5/serviceOrder` creates a multi-item `ServiceOrder` (`1..N` `service_order_items` with `add`/`modify`/`delete`/`noChange` DAG actions) orchestrated by Temporal provisioners. |
@@ -21,6 +21,37 @@ When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mount
 | **`TMF655`** Change Management | `/changeManagement/v5/changeRequest` | `GET` (list/by-ID), `POST`, `PATCH` | `ChangeRequestCreateEvent`, `ChangeRequestStatusChangeEvent` | Backed by work-item change records and GitOps/ArgoCD change correlation. |
 | **`TMF656`** Service Problem | `/serviceProblemManagement/v5/serviceProblem` | `GET` (list/by-ID), `POST`, `PATCH` | `ServiceProblemCreateEvent`, `ServiceProblemStatusChangeEvent` | `POST`/`PATCH` (RFC 7396 & RFC 6902) route through the shared version-guarded command layer. |
 | **`TMF669`** Party Role | `/partyRoleManagement/v5/partyRole` | `GET` (list/by-ID) | Registered `/hub` | Synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can manage `OpenMSPPlatformAdmin`. |
+
+### Monthly usage statements
+
+Issue a statement with `CatalogService.GenerateTenantUsageStatement` or `POST /tmf-api/usageManagement/v5/usage` as an MSP operator with access to the tenant. Send an explicit tenant and UTC billing month. An omitted month uses the current UTC month. A request for an open month captures the available data at issuance.
+
+```http
+POST /tmf-api/usageManagement/v5/usage HTTP/1.1
+Content-Type: application/json
+Idempotency-Key: finance-tenant-a-2026-03-issue-1
+
+{"tenantId":"tenant-a","billingPeriod":"2026-03"}
+```
+
+Use a fresh key per issuance and retry an uncertain outcome with the same key and body. An existing month requires explicit confirmation with `allowNewRevision: true` and a new key. Each revision gets a new ID. Keep the ID, schema, revision and digest with the invoice. After the 72-hour command receipt window, check the list before retrying an uncertain request.
+
+All periods include the first instant of the month and exclude the first instant of the next month. For March, an event at April 1 00:00 UTC belongs to April.
+
+| Metric | What contributes |
+| --- | --- |
+| Active seats | One subject with an active encryption key at the end of the period. The last recorded directory status before the boundary must also be active if present. A SCIM deactivation or deletion ends eligibility. |
+| Work items | Items created in the period, grouped by kind. P1/P2 counts trouble tickets whose opening priority was 1 or 2. Later promotions leave this count unchanged. |
+| SLA | Timers completed in the period, including timers on older work. Compliance is the number met divided by the number completed, rounded down to basis points. An empty denominator stores 10000 and the UI reports no evaluated timers. Breach minutes use the sum of positive seconds over target on breached timers, rounded down once to whole minutes. |
+| Agent runs | Executions created in the period, grouped by effective tier. Only tiers 2 and 3 contribute to the autonomous count. |
+| Model usage | Prompt and completion token counters on trace frames recorded in the period, including frames from older runs. Missing counts add zero. Each accepted counter is 1 to 18 decimal digits. Each total saturates at the signed 64-bit maximum. |
+| Discovered resources | Distinct canonical resource URIs with a positive interval of presence overlapping the period. An interval ending at the period start or beginning at the period end contributes zero. |
+
+The signed schema is `openmsp.tmf635.usage_statement.v2`. Encode the full `TenantUsageStatement` as ProtoJSON with original field names and implicit default values. Omit only `jcs_statement_sha256` and `openbao_transit_hmac`. The 64-bit integers are decimal strings and timestamps are UTC. Hash the RFC 8785 canonical document with SHA-256 and use its lowercase hexadecimal digest. The OpenBao Transit HMAC frame is `openmsp.metering.statement.v2|N:tenant_id|N:billing_period|N:digest`, where each N is the UTF-8 byte length of the following value.
+
+Use `VerifyUsageStatementSignature` with the tenant and statement ID. Check both verification flags, the computed digest and the exact returned statement against the revision being reviewed. HMAC verification relies on the trusted Transit service. It does not provide public-key non-repudiation. The browser and `GET .../usage/{id}?format=csv` export all fields in protobuf order, with `statement_id` for `id`. The signature covers the canonical document. CSV escaping, spreadsheet formatting and the TMF JSON wrapper are outside that document.
+
+For existing clusters follow the [billing cutover](../operations/stateful-services.md#billing-cutover).
 
 ### Additional TMF & ODA Architecture Notes
 

@@ -1,3 +1,4 @@
+import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { canonicalizeJsonForCompare } from "./json_compare"
 import { create } from "@bufbuild/protobuf"
 import { timestampFromDate } from "@bufbuild/protobuf/wkt"
@@ -807,6 +808,18 @@ export const createDemoFallbackClients = (
     },
   ]
   const pageIdempotencyLedger = new Map<string, IncidentPage>()
+  const issuedStatements = new Map<string, TenantUsageStatement>()
+  const statementDates = (period: string, generatedAt: Date) => {
+    const start = new Date(period + "-01T00:00:00Z")
+    const end = new Date(start)
+    end.setUTCMonth(end.getUTCMonth() + 1)
+    return {
+      statementSchema: usageStatementSchema,
+      periodStart: timestampFromDate(start),
+      periodEnd: timestampFromDate(end),
+      generatedAt: timestampFromDate(generatedAt),
+    }
+  }
   const localUsageStatements: Array<TenantUsageStatement> = [
     {
       $typeName: "openmsp.v1.TenantUsageStatement",
@@ -814,6 +827,7 @@ export const createDemoFallbackClients = (
       tenantId: DEMO_IDS.tenantFjordBank,
       providerId: DEMO_IDS.providerNordicCloud,
       billingPeriod: "2026-12",
+      ...statementDates("2026-12", new Date("2027-01-01T00:00:00Z")),
       activeSubjectSeats: 18n,
       workItemsTotal: 24n,
       troubleTicketsCount: 9n,
@@ -844,6 +858,7 @@ export const createDemoFallbackClients = (
       tenantId: DEMO_IDS.tenantOsloLogistics,
       providerId: DEMO_IDS.providerNordicCloud,
       billingPeriod: "2026-12",
+      ...statementDates("2026-12", new Date("2027-01-01T00:00:00Z")),
       activeSubjectSeats: 11n,
       workItemsTotal: 15n,
       troubleTicketsCount: 4n,
@@ -2266,11 +2281,33 @@ export const createDemoFallbackClients = (
         }
         const period =
           req.billingPeriod.trim() || new Date().toISOString().slice(0, 7)
-        if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(period)) {
+        if (!validBillingPeriod(period)) {
           throw new ConnectError(
             "billing_period must follow canonical YYYY-MM UTC calendar month format",
             Code.InvalidArgument,
           )
+        }
+        if (!req.idempotencyKey.trim())
+          throw new ConnectError(
+            "Usage statement issuance requires an idempotency key",
+            Code.InvalidArgument,
+          )
+        const issued = issuedStatements.get(req.idempotencyKey)
+        if (issued) {
+          if (
+            issued.tenantId !== req.tenantId ||
+            issued.billingPeriod !== period ||
+            (issued.statementRevision > 1n && !req.allowNewRevision)
+          ) {
+            throw new ConnectError(
+              "Statement request changed",
+              Code.AlreadyExists,
+            )
+          }
+          return {
+            statement: issued,
+            auditSeal: { entryHash: issued.jcsStatementSha256.slice(0, 32) },
+          }
         }
         const existingForPeriod = localUsageStatements.filter(
           (s) => s.tenantId === req.tenantId && s.billingPeriod === period,
@@ -2293,6 +2330,7 @@ export const createDemoFallbackClients = (
           tenantId: req.tenantId,
           providerId: DEMO_IDS.providerNordicCloud,
           billingPeriod: period,
+          ...statementDates(period, new Date()),
           activeSubjectSeats: 18n,
           workItemsTotal: 25n,
           troubleTicketsCount: 10n,
@@ -2315,7 +2353,11 @@ export const createDemoFallbackClients = (
           openbaoTransitHmac: `vault:v1:hmac-sha256-openmsp-tmf635-${period}-rev${nextRev}-verified`,
           statementRevision: nextRev,
         }
+        issuedStatements.set(req.idempotencyKey, stmt)
         localUsageStatements.unshift(stmt)
+        localUsageStatements.sort((a, b) =>
+          b.billingPeriod.localeCompare(a.billingPeriod),
+        )
         return {
           statement: stmt,
           auditSeal: { entryHash: stmt.jcsStatementSha256.slice(0, 32) },

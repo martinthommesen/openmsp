@@ -16,6 +16,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
+	"github.com/martinthommesen/openmsp/internal/metering"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -367,23 +368,45 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 		t.Fatalf("expected May count=0 after April retire, got %d err=%v", mayAfterRetire.DiscoveredSidResourcesCount, err)
 	}
 
-	// Append-only statement_revision (`W28`):
-	marchMetrics.JcsStatementSha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	marchMetrics.Id = id.NewV7()
+	marchMetrics.StatementRevision = 1
 	marchMetrics.OpenbaoTransitHmac = "vault:v1:rev1"
-	marchMetrics.GeneratedAt = timestamppb.Now()
-	rev1, reused1, err := st.InsertTenantUsageStatementRevision(ctx, sess, marchMetrics, false)
-	if err != nil || reused1 || rev1.StatementRevision != 1 {
-		t.Fatalf("rev1 insert failed: rev=%+v reused=%v err=%v", rev1, reused1, err)
+	marchMetrics.GeneratedAt = timestamppb.New(time.Now().Truncate(time.Second))
+	setDigest := func(doc *v1.TenantUsageStatement) {
+		t.Helper()
+		digest, err := metering.Digest(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc.JcsStatementSha256 = digest
 	}
-	revReuse, reused2, err := st.InsertTenantUsageStatementRevision(ctx, sess, marchMetrics, false)
-	if err != nil || !reused2 || revReuse.Id != rev1.Id {
-		t.Fatalf("expected reuse when allowNewRevision=false: reused=%v id=%q err=%v", reused2, revReuse.Id, err)
+	setDigest(marchMetrics)
+	if err := st.InsertTenantUsageStatementRevision(ctx, sess, marchMetrics); err != nil {
+		t.Fatal(err)
 	}
-	marchMetrics2 := proto.Clone(marchMetrics).(*v1.TenantUsageStatement)
-	marchMetrics2.JcsStatementSha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	rev2, reused3, err := st.InsertTenantUsageStatementRevision(ctx, sess, marchMetrics2, true)
-	if err != nil || reused3 || rev2.StatementRevision != 2 || rev2.Id == rev1.Id {
-		t.Fatalf("expected rev2 with new UUID: rev=%+v reused=%v err=%v", rev2, reused3, err)
+	second := proto.Clone(marchMetrics).(*v1.TenantUsageStatement)
+	second.StatementRevision = 2
+	setDigest(second)
+	if err := st.InsertTenantUsageStatementRevision(ctx, sess, second); !errors.Is(err, ErrVersionConflict) || second.Id != marchMetrics.Id {
+		t.Fatalf("reused statement identity: %v, %v", second, err)
+	}
+	second.Id = id.NewV7()
+	second.StatementRevision = 1
+	setDigest(second)
+	if err := st.InsertTenantUsageStatementRevision(ctx, sess, second); !errors.Is(err, ErrVersionConflict) || second.StatementRevision != 1 {
+		t.Fatalf("stale revision was reassigned: %v, %v", second, err)
+	}
+	second.StatementRevision = 2
+	if err := st.InsertTenantUsageStatementRevision(ctx, sess, second); err == nil {
+		t.Fatal("accepted a digest from another revision")
+	}
+	setDigest(second)
+	if err := st.InsertTenantUsageStatementRevision(ctx, sess, second); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := st.GetTenantUsageStatementByID(ctx, sess, tid, second.Id)
+	if err != nil || !proto.Equal(second, stored) {
+		t.Fatalf("changed statement after insertion: %v, %v", stored, err)
 	}
 
 	// 4. D15 & D25: ReadPrometheusFleetMetrics succeeds as non-superuser openmsp_app against real tables & slot!

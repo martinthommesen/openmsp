@@ -1,3 +1,4 @@
+import { formatCompliance } from "../runtime/usage_statement"
 import {
   BlueprintKind,
   type KnowledgeEntrySummary,
@@ -47,6 +48,7 @@ import {
   isWorkspaceEligibleRole,
   projectWorkItemMutationResponse,
   reconcileRequesterWorkItems,
+  listTenantUsageStatements,
   runWithResilientRpc,
   workItemsCollection,
 } from "../runtime/openmsp_data"
@@ -365,21 +367,17 @@ export function ClientPortal() {
 
   const usageStatementsQuery = useQuery({
     queryKey: [
-      "portal-usage-statements",
+      "usage-statements",
+      effectiveTenantId,
       persona.actorId,
       persona.role,
-      effectiveTenantId,
+      "latest",
     ],
     enabled: Boolean(effectiveTenantId) && persona.role !== "client_requester",
     queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "CatalogService.ListTenantUsageStatements",
-        (c, rpcSignal) =>
-          c.catalog.listTenantUsageStatements(
-            { tenantId: effectiveTenantId },
-            { signal: rpcSignal },
-          ),
-        { signal },
+      listTenantUsageStatements(
+        { tenantId: effectiveTenantId, pageSize: 1 },
+        signal,
       ),
   })
   const latestUsageStatement = usageStatementsQuery.data?.statements[0]
@@ -925,6 +923,13 @@ export function ClientPortal() {
                 />
               ) : null}
 
+              {usageStatementsQuery.isError &&
+              persona.role !== "client_requester" ? (
+                <InlineAlert
+                  tone="error"
+                  message="Could not load the latest usage statement. Refresh to try again."
+                />
+              ) : null}
               {latestUsageStatement && persona.role !== "client_requester" ? (
                 <>
                   <div {...stylex.props(ui.panelHeader)}>
@@ -939,11 +944,7 @@ export function ClientPortal() {
                   <div {...stylex.props(styles.cfsRow)}>
                     <div>
                       <strong>
-                        SLA Compliance:{" "}
-                        {(
-                          latestUsageStatement.slaComplianceBasisPoints / 100
-                        ).toFixed(2)}
-                        %
+                        SLA Compliance: {formatCompliance(latestUsageStatement)}
                       </strong>
                       <div {...stylex.props(styles.domainText)}>
                         {String(latestUsageStatement.activeSubjectSeats)} active

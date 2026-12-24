@@ -265,10 +265,12 @@ func randomSecretOrEnv(existing []byte, isProd bool, name string) ([]byte, error
 }
 
 type subjectVaultEntry struct {
-	Resolved   *v1.ResolvedSubject
-	EmailHMAC  string
-	DEK        []byte
-	NIS2HoldAt *time.Time
+	keyHistory       seatHistory
+	directoryHistory seatHistory
+	Resolved         *v1.ResolvedSubject
+	EmailHMAC        string
+	DEK              []byte
+	NIS2HoldAt       *time.Time
 }
 
 type jitElevationGrant struct {
@@ -409,6 +411,7 @@ type State struct {
 	alarms                  map[string]*v1.Alarm
 	alarmDedup              map[string]string // "tenantID|dedupFingerprint" -> alarmID
 	workItems               map[string]*v1.WorkItem
+	openingPriorities       map[string]int32
 	workItemPins            map[string]blueprint.Pins
 	timelines               map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments             map[string]*v1.Attachment
@@ -2864,6 +2867,9 @@ func (s *State) seedReferenceEnvironment() {
 			DEK:       []byte("dek-henrik-fjordbank-02"),
 		},
 	}
+	for _, entry := range s.subjects[tFjord] {
+		entry.keyHistory.record(now, true)
+	}
 	s.partyRoles[tFjord] = []*v1.PartyRole{
 		{Id: id.DeterministicV5("party-role:" + tFjord + ":astrid-sre"), TenantId: tFjord, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
 		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
@@ -3163,7 +3169,7 @@ func (s *State) seedReferenceEnvironment() {
 		CreatedAt: timestamppb.New(now.Add(-6 * time.Minute)),
 		UpdatedAt: tsNow,
 	}
-	s.workItems[wi1.Id] = wi1
+	s.addWorkItemLocked(wi1)
 
 	wi2 := &v1.WorkItem{
 		Id:                     id.DemoWorkItemOsloOrder2018ID,
@@ -3214,7 +3220,7 @@ func (s *State) seedReferenceEnvironment() {
 		CreatedAt: timestamppb.New(now.Add(-18 * time.Minute)),
 		UpdatedAt: tsNow,
 	}
-	s.workItems[wi2.Id] = wi2
+	s.addWorkItemLocked(wi2)
 	for _, wi := range []*v1.WorkItem{wi1, wi2} {
 		pins := blueprint.Pins{wi.BlueprintId: blueprint.Capture(s.blueprints[wi.BlueprintId], nil)}
 		for _, item := range wi.OrderItems {
@@ -3246,7 +3252,7 @@ func (s *State) seedReferenceEnvironment() {
 		UpdatedAt:  timestamppb.New(now.Add(-22 * time.Minute)),
 		ResolvedAt: timestamppb.New(now.Add(-22 * time.Minute)),
 	}
-	s.workItems[wi3.Id] = wi3
+	s.addWorkItemLocked(wi3)
 
 	// Active sovereign security incident inside JIT-locked Nordic Defense:
 	// Invisible prior to JIT break-glass, while allowing ticket-verified elevation for `ND-SEC-881`!
@@ -3272,7 +3278,7 @@ func (s *State) seedReferenceEnvironment() {
 		CreatedAt: timestamppb.New(now.Add(-3 * time.Minute)),
 		UpdatedAt: tsNow,
 	}
-	s.workItems[wi4.Id] = wi4
+	s.addWorkItemLocked(wi4)
 
 	connFbPromID := id.DemoConnectorFjordBankPromID
 	connFbOtelID := id.DeterministicV5("connector:fb-otel")

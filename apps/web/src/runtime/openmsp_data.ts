@@ -1,3 +1,4 @@
+import { requireSignedStatement } from "./usage_statement"
 import { create } from "@bufbuild/protobuf"
 import { Code, ConnectError } from "@connectrpc/connect"
 import { createConnectTransport } from "@connectrpc/connect-web"
@@ -1289,34 +1290,10 @@ export const promoteKnowledgeEntry = (
     signal ? { signal } : undefined,
   )
 
-export const generateTenantUsageStatement = (
-  params: {
-    readonly idempotencyKey?: string
-    readonly tenantId: string
-    readonly billingPeriod?: string
-    readonly allowNewRevision?: boolean
-  },
-  signal?: AbortSignal,
-) =>
-  runWithResilientRpc(
-    "CatalogService.GenerateTenantUsageStatement",
-    (c, rpcSignal) =>
-      c.catalog.generateTenantUsageStatement(
-        {
-          idempotencyKey: params.idempotencyKey ?? newUuidV7(),
-          tenantId: params.tenantId,
-          billingPeriod: params.billingPeriod ?? "",
-          allowNewRevision: params.allowNewRevision === true,
-        },
-        { signal: rpcSignal },
-      ),
-    signal ? { signal } : undefined,
-  )
-
 export const listTenantUsageStatements = (
   params: {
     readonly tenantId: string
-    readonly pageSize?: number
+    readonly pageSize: number
     readonly pageToken?: string
   },
   signal?: AbortSignal,
@@ -1328,14 +1305,19 @@ export const listTenantUsageStatements = (
         {
           tenantId: params.tenantId,
           page: {
-            pageSize: params.pageSize ?? 50,
+            pageSize: params.pageSize,
             pageToken: params.pageToken ?? "",
           },
         },
         { signal: rpcSignal },
       ),
     signal ? { signal } : undefined,
-  )
+  ).then((response) => {
+    for (const statement of response.statements) {
+      requireSignedStatement(statement, params.tenantId)
+    }
+    return response
+  })
 
 export const verifyUsageStatementSignature = (
   params: {

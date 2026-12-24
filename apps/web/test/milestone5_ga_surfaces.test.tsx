@@ -1367,6 +1367,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     let deferNextErasure = true
     let resolveDelayedProofA: ((value: unknown) => void) | null = null
     let failNextStatementVerify = false
+    const issueKeys: string[] = []
     let currentStatementRev = 1n
     let currentStatementDigest = "digest-rev-1-aaa"
     const generatedReqs: Array<{
@@ -1381,12 +1382,19 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     ): TenantUsageStatement => {
       const year = 2022 + Math.floor(idx / 12)
       const month = String((idx % 12) + 1).padStart(2, "0")
+      const billingPeriod = idx === 0 ? "2026-11" : `${year}-${month}`
+      const start = new Date(billingPeriod + "-01T00:00:00Z")
+      const end = new Date(start)
+      end.setUTCMonth(end.getUTCMonth() + 1)
       return {
         $typeName: "openmsp.v1.TenantUsageStatement",
         id: `stmt-${idx}`,
         tenantId: TENANT_A,
         providerId: DEMO_IDS.providerNordicCloud,
-        billingPeriod: idx === 0 ? "2026-11" : `${year}-${month}`,
+        billingPeriod,
+        periodStart: timestampFromDate(start),
+        periodEnd: timestampFromDate(end),
+        generatedAt: timestampFromDate(end),
         activeSubjectSeats: 12n,
         workItemsTotal: 20n,
         troubleTicketsCount: 10n,
@@ -1408,6 +1416,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         jcsStatementSha256: digest,
         openbaoTransitHmac: `vault:v1:hmac-${digest}`,
         statementRevision: rev,
+        statementSchema: "openmsp.tmf635.usage_statement.v2",
       }
     }
 
@@ -1506,6 +1515,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           }
         },
         generateTenantUsageStatement: (req) => {
+          issueKeys.push(req.idempotencyKey)
+          if (issueKeys.length === 1)
+            throw new ConnectError("Issuance reply lost", Code.Unavailable)
           generatedReqs.push({
             billingPeriod: req.billingPeriod,
             allowNewRevision: req.allowNewRevision,
@@ -1647,6 +1659,16 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       confirmNewRevBtn?.click()
     })
     await waitFor(() => {
+      expect(
+        confirmNewRevBtn?.closest("dialog")?.textContent,
+      ).toContain("Issuance reply lost")
+    })
+    await act(async () => {
+      confirmNewRevBtn?.click()
+    })
+    await waitFor(() => {
+      expect(issueKeys[0]).toBeTruthy()
+      expect(issueKeys).toEqual([issueKeys[0], issueKeys[0]])
       expect(generatedReqs.length).toBe(1)
       expect(generatedReqs[0]).toEqual({
         billingPeriod: "2026-11",

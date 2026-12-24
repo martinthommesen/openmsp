@@ -192,13 +192,18 @@ func TestTMFv5CTKConformanceOTelMetricsAndSignedTMF635(t *testing.T) {
 
 	// 6. TMF635 Usage Management v5 (OpenBao-HMAC-signed JSON + CSV export)
 	billingPeriod := now.Format("2006-01")
-	usgResp, usgRaw := doTMF(
-		http.MethodPost,
-		"/tmf-api/usageManagement/v5/usage",
-		"application/json",
-		"application/json",
-		`{"tenantId":"`+id.DemoTenantFjordBankID+`","billingPeriod":"`+billingPeriod+`"}`,
-	)
+	usagePost := func(body string) (*http.Response, []byte) {
+		t.Helper()
+		return doTMF(http.MethodPost, "/tmf-api/usageManagement/v5/usage", "application/json", "application/json", body)
+	}
+	usageBody := `{"tenantId":"` + id.DemoTenantFjordBankID + `","billingPeriod":"` + billingPeriod + `","idempotencyKey":"issue-month"}`
+	for _, invalid := range []string{"null", "{", usageBody + `{}`, `{"tenantId":"` + id.DemoTenantFjordBankID + `"}`} {
+		resp, body := usagePost(invalid)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("unexpected response to malformed issuance: %d %s", resp.StatusCode, body)
+		}
+	}
+	usgResp, usgRaw := usagePost(usageBody)
 	if usgResp.StatusCode != http.StatusCreated {
 		t.Fatalf("TMF635 POST expected 201, got %d: %s", usgResp.StatusCode, string(usgRaw))
 	}
@@ -206,6 +211,10 @@ func TestTMFv5CTKConformanceOTelMetricsAndSignedTMF635(t *testing.T) {
 	hmacHeader := usgResp.Header.Get("X-OpenMSP-Transit-HMAC")
 	if len(jcsHeader) != 64 || hmacHeader == "" {
 		t.Fatalf("expected signed TMF635 headers, got sha=%q hmac=%q", jcsHeader, hmacHeader)
+	}
+	replay, _ := usagePost(usageBody)
+	if replay.StatusCode != http.StatusCreated || replay.Header.Get("X-OpenMSP-Statement-JCS-SHA256") != jcsHeader {
+		t.Fatal("lost the receipt for repeated statement POST")
 	}
 	var usgDoc map[string]any
 	_ = json.Unmarshal(usgRaw, &usgDoc)
@@ -226,6 +235,19 @@ func TestTMFv5CTKConformanceOTelMetricsAndSignedTMF635(t *testing.T) {
 		t.Fatalf("expected 2 CSV rows (header + statement), got err=%v rows=%d", cErr, len(rows))
 	}
 
+	fields := (&v1.TenantUsageStatement{}).ProtoReflect().Descriptor().Fields()
+	if len(rows[0]) != fields.Len() {
+		t.Fatalf("only %d of %d statement fields in CSV", len(rows[0]), fields.Len())
+	}
+	for i, name := range rows[0] {
+		expected := string(fields.Get(i).Name())
+		if expected == "id" {
+			expected = "statement_id"
+		}
+		if name != expected || rows[1][i] == "" {
+			t.Fatalf("missing or misplaced %s field: %v", expected, rows)
+		}
+	}
 	// Verify signature cryptographically via ConnectRPC CatalogService.VerifyUsageStatementSignature
 	catClient := openmspv1connect.NewCatalogServiceClient(http.DefaultClient, apiSrv.URL, connect.WithInterceptors(
 		connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
@@ -640,8 +662,9 @@ export const blueprint = {
 
 	// 6. TMF635 `href` dereference without `?tenantId=` + CSV attachment security headers (`M5-P1-13`, `M5-P0-10`)
 	genRes, err := leadCat.GenerateTenantUsageStatement(ctx, connect.NewRequest(&v1.GenerateTenantUsageStatementRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		BillingPeriod: now.Format("2006-01"),
+		IdempotencyKey: "usage-href",
+		TenantId:       id.DemoTenantFjordBankID,
+		BillingPeriod:  now.Format("2006-01"),
 	}))
 	if err != nil {
 		t.Fatalf("GenerateTenantUsageStatement: %v", err)

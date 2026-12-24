@@ -3826,9 +3826,8 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 		cf := proto.Clone(f).(*v1.AgentTraceFrame)
 		cf.FrameId = fid
 		cf.StepIndex = last
-		if cf.Timestamp == nil {
-			cf.Timestamp = timestamppb.Now()
-		}
+		// Use receipt time in both stores. Worker timestamps are not a billing clock.
+		cf.Timestamp = timestamppb.Now()
 		existing = append(existing, cf)
 		if ex.CompletedAt == nil {
 			ex.Status = execution.AfterFrame(ex.Status, cf)

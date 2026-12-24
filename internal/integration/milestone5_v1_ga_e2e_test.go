@@ -809,6 +809,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	)
 	usgReq.Header.Set("Authorization", "Bearer "+astridTok)
 	usgReq.Header.Set("Content-Type", "application/json")
+	usgReq.Header.Set("Idempotency-Key", "live-usage-2026-12")
 	usgResp, err := http.DefaultClient.Do(usgReq)
 	if err != nil {
 		t.Fatalf("POST /tmf-api/usageManagement/v5/usage: %v", err)

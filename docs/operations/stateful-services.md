@@ -119,3 +119,14 @@ The API and background processor share a 30-second claim. Acknowledgement, resol
 After five failed deliveries the page shows `DELIVERY_FAILED`. Retries continue with a backoff capped at one minute, and a workflow callback can request an earlier attempt. Check receiver availability, signing credentials and the configured team URL. Queued messages stay bound to their original destination. If it has changed permanently, contact the responder independently, resolve the stale page and create a new page for the current destination.
 
 Before migration 017, drain running escalations as described in the worker cutover. Check any exhausted pages with unconfirmed delivery directly with the responder. The migration retains existing receipts and marks superseded pending operations cancelled. It cannot establish whether an unrecorded final notification was accepted.
+
+## Billing cutover
+
+Migrations 021 and 022 change the signed statement format and the underlying counters. Upgrade the API, web client and billing consumers together.
+
+1. Stop billing and drain writers before bootstrap. Back up PostgreSQL and retain the OpenBao key versions and original exported statements needed for reconciliation. Record counts per tenant and month, statement IDs, revisions, digests and HMACs from `public.tenant_usage_statements` under an authorized maintenance role.
+2. Run bootstrap. Migration 021 preserves the entire original table as `public.tenant_usage_statement_archive`. Only authorized offline maintenance with a role that bypasses row security can read it. Compare it against the backup before issuing replacements. The old rows lack a reliable format identifier. They are unavailable through the live API and the current verifier cannot establish their validity.
+3. Check opening priorities and seat history before recomputing a historical period. Migration 022 takes the opening priority from version 1 work items. Older items with later edits have unknown opening priority and do not count toward P1/P2. The migration seeds stored key creation and shredding times and the latest available SCIM status. Earlier directory changes, deleted directory entries and missing usage facts cannot be reconstructed. Reconcile gaps against retained records before billing.
+4. Restart the upgraded writers. Issue any needed statements using fresh command keys. The new revision sequence starts at 1 per tenant and period. Verify the exact returned document and keep the link between the original evidence and the replacement in the billing system. See the [metric definitions and verification procedure](../architecture/01-tmf-oda-mapping.md#monthly-usage-statements).
+
+A rollback requires the pre-migration backup and corresponding binaries. Preserve any new documents and reconcile activity since the backup first.

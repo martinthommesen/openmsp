@@ -491,10 +491,12 @@ message TenantUsageStatement {
   string openbao_transit_hmac = 26;
   google.protobuf.Timestamp generated_at = 27;
   int64 statement_revision = 28;
+  // Identifies the exact signed document and the definitions of its counters.
+  string statement_schema = 29;
 }
 
 message GenerateTenantUsageStatementRequest {
-  string idempotency_key = 1;
+  string idempotency_key = 1; // Required. Reuse only for a retry of this issuance.
   string tenant_id = 2;
   string billing_period = 3; // Optional "YYYY-MM"; defaults to current UTC month when empty and timestamps omitted
   optional google.protobuf.Timestamp period_start = 4;

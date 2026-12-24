@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -724,50 +726,36 @@ func workItemToTMF656Problem(basePath string, wi *v1.WorkItem) map[string]any {
 	return out
 }
 
-func formatStatementRFC3339(ts interface {
-	IsValid() bool
-	AsTime() time.Time
-}) string {
-	if ts == nil || !ts.IsValid() {
-		return ""
+// The protobuf declaration is the inventory of exported fields. Both CSV
+// writers follow its field order, including the revision and format identifier.
+var usageFields = (&v1.TenantUsageStatement{}).ProtoReflect().Descriptor().Fields()
+
+func usageFieldValue(msg protoreflect.Message, field protoreflect.FieldDescriptor) any {
+	value := msg.Get(field)
+	if field.Kind() == protoreflect.MessageKind {
+		if !msg.Has(field) {
+			return ""
+		}
+		return value.Message().Interface().(*timestamppb.Timestamp).AsTime().UTC().Format(time.RFC3339Nano)
 	}
-	return ts.AsTime().UTC().Format(time.RFC3339)
+	return value.Interface()
 }
 
 func usageStatementToTMF635(basePath string, st *v1.TenantUsageStatement) map[string]any {
-	genDate := time.Now().UTC().Format(time.RFC3339)
-	if st.GeneratedAt != nil && st.GeneratedAt.IsValid() {
-		genDate = st.GeneratedAt.AsTime().UTC().Format(time.RFC3339)
+	msg := st.ProtoReflect()
+	chars := make([]map[string]any, 0, usageFields.Len()-2)
+	for i := 0; i < usageFields.Len(); i++ {
+		field := usageFields.Get(i)
+		if field.Name() == "id" || field.Name() == "tenant_id" {
+			continue
+		}
+		kind, typ := "string", "StringCharacteristic"
+		if field.Kind() == protoreflect.Int32Kind || field.Kind() == protoreflect.Int64Kind {
+			kind, typ = "integer", "IntegerCharacteristic"
+		}
+		chars = append(chars, map[string]any{"name": field.JSONName(), "valueType": kind, "value": usageFieldValue(msg, field), "@type": typ})
 	}
-	pStart := formatStatementRFC3339(st.PeriodStart)
-	pEnd := formatStatementRFC3339(st.PeriodEnd)
-	chars := []map[string]any{
-		{"name": "providerId", "valueType": "string", "value": st.ProviderId, "@type": "StringCharacteristic"},
-		{"name": "billingPeriod", "valueType": "string", "value": st.BillingPeriod, "@type": "StringCharacteristic"},
-		{"name": "periodStart", "valueType": "string", "value": pStart, "@type": "StringCharacteristic"},
-		{"name": "periodEnd", "valueType": "string", "value": pEnd, "@type": "StringCharacteristic"},
-		{"name": "generatedAt", "valueType": "string", "value": genDate, "@type": "StringCharacteristic"},
-		{"name": "activeSubjectSeats", "valueType": "integer", "value": st.ActiveSubjectSeats, "@type": "IntegerCharacteristic"},
-		{"name": "workItemsTotal", "valueType": "integer", "value": st.WorkItemsTotal, "@type": "IntegerCharacteristic"},
-		{"name": "troubleTicketsCount", "valueType": "integer", "value": st.TroubleTicketsCount, "@type": "IntegerCharacteristic"},
-		{"name": "serviceOrdersCount", "valueType": "integer", "value": st.ServiceOrdersCount, "@type": "IntegerCharacteristic"},
-		{"name": "changesCount", "valueType": "integer", "value": st.ChangesCount, "@type": "IntegerCharacteristic"},
-		{"name": "problemsCount", "valueType": "integer", "value": st.ProblemsCount, "@type": "IntegerCharacteristic"},
-		{"name": "p1P2IncidentsCount", "valueType": "integer", "value": st.P1P2IncidentsCount, "@type": "IntegerCharacteristic"},
-		{"name": "slaEvaluatedCount", "valueType": "integer", "value": st.SlaEvaluatedCount, "@type": "IntegerCharacteristic"},
-		{"name": "slaMetCount", "valueType": "integer", "value": st.SlaMetCount, "@type": "IntegerCharacteristic"},
-		{"name": "slaBreachedCount", "valueType": "integer", "value": st.SlaBreachedCount, "@type": "IntegerCharacteristic"},
-		{"name": "slaComplianceBasisPoints", "valueType": "integer", "value": st.SlaComplianceBasisPoints, "@type": "IntegerCharacteristic"},
-		{"name": "slaBreachedMinutesTotal", "valueType": "integer", "value": st.SlaBreachedMinutesTotal, "@type": "IntegerCharacteristic"},
-		{"name": "agentExecutionsTotal", "valueType": "integer", "value": st.AgentExecutionsTotal, "@type": "IntegerCharacteristic"},
-		{"name": "agentTier0Tier1Count", "valueType": "integer", "value": st.AgentTier0Tier1Count, "@type": "IntegerCharacteristic"},
-		{"name": "agentTier2Tier3AutonomousCount", "valueType": "integer", "value": st.AgentTier2Tier3AutonomousCount, "@type": "IntegerCharacteristic"},
-		{"name": "llmPromptTokensTotal", "valueType": "integer", "value": st.LlmPromptTokensTotal, "@type": "IntegerCharacteristic"},
-		{"name": "llmCompletionTokensTotal", "valueType": "integer", "value": st.LlmCompletionTokensTotal, "@type": "IntegerCharacteristic"},
-		{"name": "discoveredSidResourcesCount", "valueType": "integer", "value": st.DiscoveredSidResourcesCount, "@type": "IntegerCharacteristic"},
-		{"name": "jcsStatementSha256", "valueType": "string", "value": st.JcsStatementSha256, "@type": "StringCharacteristic"},
-		{"name": "openbaoTransitHmac", "valueType": "string", "value": st.OpenbaoTransitHmac, "@type": "StringCharacteristic"},
-	}
+	genDate := st.GeneratedAt.AsTime().UTC().Format(time.RFC3339Nano)
 	return map[string]any{
 		"id":                  st.Id,
 		"href":                basePath + "/usageManagement/v5/usage/" + url.PathEscape(st.Id),
@@ -791,26 +779,18 @@ func wantsCSVExport(r *http.Request) bool {
 	return strings.Contains(accept, "text/csv")
 }
 
-// escapeCSVFormulaCell neutralizes CSV spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`)
-// before writing cells to Finance/ERP CSV downloads.
+// Neutralize formula prefixes even when a spreadsheet trims leading spaces.
 func escapeCSVFormulaCell(val string) string {
-	if val == "" {
-		return ""
+	trimmed := strings.TrimLeft(val, " ")
+	if trimmed == "" {
+		return val
 	}
-	switch val[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + val
 	default:
 		return val
 	}
-}
-
-func escapeCSVRecord(cells []string) []string {
-	out := make([]string, len(cells))
-	for i, c := range cells {
-		out[i] = escapeCSVFormulaCell(c)
-	}
-	return out
 }
 
 func writeUsageStatementsCSV(w http.ResponseWriter, statements []*v1.TenantUsageStatement) {
@@ -823,70 +803,31 @@ func writeUsageStatementsCSV(w http.ResponseWriter, statements []*v1.TenantUsage
 	}
 	w.WriteHeader(http.StatusOK)
 	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{
-		"statement_id",
-		"provider_id",
-		"tenant_id",
-		"billing_period",
-		"period_start",
-		"period_end",
-		"generated_at",
-		"active_subject_seats",
-		"work_items_total",
-		"trouble_tickets_count",
-		"service_orders_count",
-		"changes_count",
-		"problems_count",
-		"p1_p2_incidents_count",
-		"sla_evaluated_count",
-		"sla_met_count",
-		"sla_breached_count",
-		"sla_compliance_basis_points",
-		"sla_breached_minutes_total",
-		"agent_executions_total",
-		"agent_tier0_tier1_count",
-		"agent_tier2_tier3_autonomous_count",
-		"llm_prompt_tokens_total",
-		"llm_completion_tokens_total",
-		"discovered_sid_resources_count",
-		"jcs_statement_sha256",
-		"openbao_transit_hmac",
-	})
+	cw.UseCRLF = true
+	defer cw.Flush()
+	cells := make([]string, usageFields.Len())
+	for i := range cells {
+		cells[i] = string(usageFields.Get(i).Name())
+		if cells[i] == "id" {
+			cells[i] = "statement_id"
+		}
+	}
+	if err := cw.Write(cells); err != nil {
+		return
+	}
 	for _, st := range statements {
 		if st == nil {
 			continue
 		}
-		_ = cw.Write(escapeCSVRecord([]string{
-			st.Id,
-			st.ProviderId,
-			st.TenantId,
-			st.BillingPeriod,
-			formatStatementRFC3339(st.PeriodStart),
-			formatStatementRFC3339(st.PeriodEnd),
-			formatStatementRFC3339(st.GeneratedAt),
-			strconv.FormatInt(st.ActiveSubjectSeats, 10),
-			strconv.FormatInt(st.WorkItemsTotal, 10),
-			strconv.FormatInt(st.TroubleTicketsCount, 10),
-			strconv.FormatInt(st.ServiceOrdersCount, 10),
-			strconv.FormatInt(st.ChangesCount, 10),
-			strconv.FormatInt(st.ProblemsCount, 10),
-			strconv.FormatInt(st.P1P2IncidentsCount, 10),
-			strconv.FormatInt(st.SlaEvaluatedCount, 10),
-			strconv.FormatInt(st.SlaMetCount, 10),
-			strconv.FormatInt(st.SlaBreachedCount, 10),
-			strconv.Itoa(int(st.SlaComplianceBasisPoints)),
-			strconv.FormatInt(st.SlaBreachedMinutesTotal, 10),
-			strconv.FormatInt(st.AgentExecutionsTotal, 10),
-			strconv.FormatInt(st.AgentTier0Tier1Count, 10),
-			strconv.FormatInt(st.AgentTier2Tier3AutonomousCount, 10),
-			strconv.FormatInt(st.LlmPromptTokensTotal, 10),
-			strconv.FormatInt(st.LlmCompletionTokensTotal, 10),
-			strconv.FormatInt(st.DiscoveredSidResourcesCount, 10),
-			st.JcsStatementSha256,
-			st.OpenbaoTransitHmac,
-		}))
+		msg := st.ProtoReflect()
+		for i := range cells {
+			cells[i] = escapeCSVFormulaCell(fmt.Sprint(usageFieldValue(msg, usageFields.Get(i))))
+		}
+		if err := cw.Write(cells); err != nil {
+			return
+		}
 	}
-	cw.Flush()
+
 }
 
 func (s *ControlPlaneServer) resolveAuthorizedUsageTenantIDs(ctx context.Context, caller CallerPrincipal, minZed string) ([]string, error) {
@@ -1168,14 +1109,20 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 		switch r.Method {
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
-			var body struct {
-				TenantID      string `json:"tenantId"`
-				BillingPeriod string `json:"billingPeriod"`
-				RelatedParty  []struct {
+			var body *struct {
+				IdempotencyKey   string `json:"idempotencyKey"`
+				AllowNewRevision bool   `json:"allowNewRevision"`
+				TenantID         string `json:"tenantId"`
+				BillingPeriod    string `json:"billingPeriod"`
+				RelatedParty     []struct {
 					ID string `json:"id"`
 				} `json:"relatedParty"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			dec := json.NewDecoder(r.Body)
+			if err := dec.Decode(&body); err != nil || body == nil || dec.Decode(new(any)) != io.EOF {
+				writeTMFError(w, http.StatusBadRequest, "400", "expected a single usage statement request object")
+				return
+			}
 			tid := strings.TrimSpace(body.TenantID)
 			if tid == "" && len(body.RelatedParty) > 0 {
 				tid = strings.TrimSpace(body.RelatedParty[0].ID)
@@ -1184,8 +1131,10 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 				tid = caller.BoundTenantID
 			}
 			genRes, gErr := s.GenerateTenantUsageStatement(ctx, cloneHeaderOntoConnect(&v1.GenerateTenantUsageStatementRequest{
-				TenantId:      tid,
-				BillingPeriod: body.BillingPeriod,
+				TenantId:         tid,
+				BillingPeriod:    body.BillingPeriod,
+				IdempotencyKey:   extractTMFIdempotencyKey(r, body.IdempotencyKey),
+				AllowNewRevision: body.AllowNewRevision,
 			}, r.Header))
 			if gErr != nil {
 				writeTMFConnectError(w, gErr)
@@ -1219,17 +1168,12 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 
 			var allStatements []*v1.TenantUsageStatement
 			for _, targetTID := range tenantIDs {
-				listRes, lErr := s.ListTenantUsageStatements(ctx, cloneHeaderOntoConnect(&v1.ListTenantUsageStatementsRequest{
-					TenantId: targetTID,
-				}, r.Header))
-				if lErr != nil {
-					if tid != "" {
-						writeTMFConnectError(w, lErr)
-						return
-					}
-					continue
+				statements, err := s.listUsageStatements(ctx, caller, targetTID)
+				if err != nil {
+					writeTMFConnectError(w, err)
+					return
 				}
-				allStatements = append(allStatements, listRes.Msg.Statements...)
+				allStatements = append(allStatements, statements...)
 			}
 			if wantsCSVExport(r) {
 				writeUsageStatementsCSV(w, allStatements)

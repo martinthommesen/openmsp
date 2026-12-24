@@ -655,6 +655,9 @@ func (s *ControlPlaneServer) deprovisionSCIMSubject(ctx context.Context, tenantI
 			if rec.ResourceKind == "User" && rec.InternalEntityID == subjectID {
 				rec.Active = false
 				rec.UpdatedAt = time.Now().UTC()
+				if entry := s.State.subjects[tenantID][subjectID]; entry != nil {
+					entry.directoryHistory.record(rec.UpdatedAt, false)
+				}
 				s.State.scimExternalIds[tenantID][idx] = rec
 			}
 			if rec.ResourceKind == "Group" {
@@ -1254,6 +1257,11 @@ func (s *ControlPlaneServer) saveSCIMIdentity(ctx context.Context, sess postgres
 			return postgres.ScimExternalIdentityRecord{}, errors.New("SQLSTATE 23505: duplicate scim_external_id")
 		}
 	}
+	if rec.ResourceKind == "User" {
+		if entry := s.State.subjects[rec.TenantID][rec.InternalEntityID]; entry != nil {
+			entry.directoryHistory.record(now, rec.Active)
+		}
+	}
 	for idx, existing := range list {
 		if existing.ResourceKind == rec.ResourceKind && existing.InternalEntityID == rec.InternalEntityID {
 			rec.ID = existing.ID
@@ -1307,24 +1315,26 @@ func (s *ControlPlaneServer) upsertSubjectForSCIM(ctx context.Context, sess post
 			}
 		}
 	}
-	var existingDEK []byte
-	if cur := s.State.subjects[tenantID][subjectID]; cur != nil && len(cur.DEK) > 0 {
-		existingDEK = cur.DEK
+	entry := s.State.subjects[tenantID][subjectID]
+	if entry == nil {
+		entry = &subjectVaultEntry{}
 	}
-	if len(existingDEK) == 0 {
-		existingDEK = make([]byte, 32)
-		_, _ = io.ReadFull(rand.Reader, existingDEK)
+	if len(entry.DEK) == 0 {
+		dek := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, dek); err != nil {
+			return nil, err
+		}
+		entry.DEK = dek
+		entry.keyHistory.record(time.Now().UTC(), true)
 	}
 	resolved := &v1.ResolvedSubject{
 		SubjectPseudonymId: subjectID,
 		DisplayName:        displayName,
 		Email:              email,
 	}
-	s.State.subjects[tenantID][subjectID] = &subjectVaultEntry{
-		Resolved:  resolved,
-		EmailHMAC: emailHMAC,
-		DEK:       existingDEK,
-	}
+	entry.Resolved = resolved
+	entry.EmailHMAC = emailHMAC
+	s.State.subjects[tenantID][subjectID] = entry
 	return proto.Clone(resolved).(*v1.ResolvedSubject), nil
 }
 

@@ -1473,7 +1473,10 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 			s.State.subjects[tenantID] = make(map[string]*subjectVaultEntry)
 		}
 		pid := s.State.nextID("sub")
-		dekHex, _ := crypto.RandomHexID(16)
+		dekHex, err := crypto.RandomHexID(16)
+		if err != nil {
+			return nil, err
+		}
 		resolved := &v1.ResolvedSubject{
 			SubjectPseudonymId: pid,
 			DisplayName:        req.Msg.DisplayName,
@@ -1481,6 +1484,7 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 			IsExternalGuest:    req.Msg.IsExternalGuest,
 		}
 		s.State.subjects[tenantID][pid] = &subjectVaultEntry{
+			keyHistory: seatHistory{{at: time.Now().UTC(), active: true}},
 			Resolved:   resolved,
 			EmailHMAC:  emailHMAC,
 			DEK:        []byte(dekHex),
@@ -1649,6 +1653,7 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				delete(s.State.attachmentKeys, attID)
 			}
 		}
+		entry.keyHistory.record(time.Now().UTC(), false)
 		entry.DEK = nil
 		entry.EmailHMAC = ""
 		entry.Resolved.DisplayName = "[GDPR-SHREDDED]"
@@ -3199,7 +3204,7 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		CreatedAt:              now,
 		UpdatedAt:              now,
 	}
-	s.State.workItems[wi.Id] = wi
+	s.State.addWorkItemLocked(wi)
 	if len(rules.pins) > 0 {
 		s.State.workItemPins[wi.Id] = rules.pins
 	}

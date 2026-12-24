@@ -1,7 +1,4 @@
-import {
-  type GetMerkleProofResponse,
-  type TenantUsageStatement,
-} from "@openmsp/rpc-contracts"
+import { type GetMerkleProofResponse } from "@openmsp/rpc-contracts"
 import {
   Button,
   InlineAlert,
@@ -16,11 +13,7 @@ import {
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import {
-  useInfiniteQuery,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
@@ -31,6 +24,7 @@ import {
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
+import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
@@ -39,20 +33,6 @@ import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 export type GovernanceTab = "audit" | "metering" | "scim" | "jit" | "gdpr"
 
 const AUDIT_PAGE_WINDOW = 100n
-const USAGE_PAGE_SIZE = 50
-
-const currentUtcBillingPeriod = (): string =>
-  new Date().toISOString().slice(0, 7)
-
-const statementRevisionOf = (s: TenantUsageStatement): bigint =>
-  s.statementRevision && s.statementRevision > 0n ? s.statementRevision : 1n
-
-const statementVerificationKey = (
-  tenantId: string,
-  s: TenantUsageStatement,
-): string =>
-  `${tenantId}|${s.id}|${String(statementRevisionOf(s))}|${s.jcsStatementSha256}`
-
 const styles = stylex.create({
   buttonRow: {
     display: "inline-flex",
@@ -74,97 +54,7 @@ const styles = stylex.create({
     borderColor: tokens.borderDefault,
     backgroundColor: tokens.bgCanvas,
   },
-  metricCell: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.125rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    fontVariantNumeric: "tabular-nums",
-  },
-  metricLabel: {
-    fontSize: "0.6875rem",
-    color: tokens.textSecondary,
-  },
-  metricValue: {
-    fontSize: "0.9375rem",
-    fontWeight: 650,
-    color: tokens.textPrimary,
-  },
 })
-
-const formatBasisPointsPercent = (bps: number): string =>
-  `${(bps / 100).toFixed(2)}%`
-
-const escapeSafeCsvCell = (raw: string): string => {
-  const trimmedLeading = raw.replace(/^[ ]+/, "")
-  const needsFormulaGuard = /^[=+\-@\t\r]/.test(trimmedLeading)
-  const neutralized = needsFormulaGuard ? `'${raw}` : raw
-  if (
-    needsFormulaGuard ||
-    neutralized.includes(",") ||
-    neutralized.includes('"') ||
-    neutralized.includes("\n") ||
-    neutralized.includes("\r")
-  ) {
-    return `"${neutralized.replace(/"/g, '""')}"`
-  }
-  return neutralized
-}
-
-const formatSignedStatementCsv = (s: TenantUsageStatement): string => {
-  const header = [
-    "statement_id",
-    "statement_revision",
-    "provider_id",
-    "tenant_id",
-    "billing_period",
-    "active_subject_seats",
-    "work_items_total",
-    "trouble_tickets_count",
-    "service_orders_count",
-    "changes_count",
-    "problems_count",
-    "p1_p2_incidents_count",
-    "sla_compliance_percent",
-    "sla_breached_minutes_total",
-    "agent_executions_total",
-    "agent_tier2_tier3_autonomous_count",
-    "llm_prompt_tokens_total",
-    "llm_completion_tokens_total",
-    "discovered_sid_resources_count",
-    "jcs_statement_sha256",
-    "openbao_transit_hmac",
-  ].join(",")
-  const row = [
-    escapeSafeCsvCell(s.id),
-    String(statementRevisionOf(s)),
-    escapeSafeCsvCell(s.providerId),
-    escapeSafeCsvCell(s.tenantId),
-    escapeSafeCsvCell(s.billingPeriod),
-    String(s.activeSubjectSeats),
-    String(s.workItemsTotal),
-    String(s.troubleTicketsCount),
-    String(s.serviceOrdersCount),
-    String(s.changesCount),
-    String(s.problemsCount),
-    String(s.p1P2IncidentsCount),
-    (s.slaComplianceBasisPoints / 100).toFixed(2),
-    String(s.slaBreachedMinutesTotal),
-    String(s.agentExecutionsTotal),
-    String(s.agentTier2Tier3AutonomousCount),
-    String(s.llmPromptTokensTotal),
-    String(s.llmCompletionTokensTotal),
-    String(s.discoveredSidResourcesCount),
-    escapeSafeCsvCell(s.jcsStatementSha256),
-    escapeSafeCsvCell(s.openbaoTransitHmac),
-  ].join(",")
-  return `${header}\n${row}\n`
-}
 
 export function GovernanceAuditWorkspace(props: {
   readonly initialTab?: GovernanceTab
@@ -189,8 +79,6 @@ function GovernanceAuditEditor(
   const ledgerCaptionId = useId()
   const auditFromSeqId = useId()
   const auditToSeqId = useId()
-  const meteringCaptionId = useId()
-  const billingPeriodInputId = useId()
   const scimDescInputId = useId()
   const scimGroupKeyInputId = useId()
   const scimRelationSelectId = useId()
@@ -215,25 +103,6 @@ function GovernanceAuditEditor(
     readonly rangeKey: string
     readonly seq: bigint
     readonly proof: GetMerkleProofResponse
-  } | null>(null)
-
-  // W28 & W31: Dynamic current UTC month + revision-keyed verification + tenant-scoped CSV preview
-  const [billingPeriodInput, setBillingPeriodInput] = useState<string>(() =>
-    currentUtcBillingPeriod(),
-  )
-  const [pendingNewRevisionPeriod, setPendingNewRevisionPeriod] = useState<{
-    readonly billingPeriod: string
-    readonly existingRevision: bigint
-  } | null>(null)
-  const [generatingStatement, setGeneratingStatement] = useState(false)
-  const [selectedStatementKey, setSelectedStatementKey] = useState<string>("")
-  const [verifiedStatementKeys, setVerifiedStatementKeys] = useState<
-    ReadonlySet<string>
-  >(new Set())
-  const [exportedCsvState, setExportedCsvState] = useState<{
-    readonly tenantId: string
-    readonly statementKey: string
-    readonly csvText: string
   } | null>(null)
 
   const [scimTokenDesc, setScimTokenDesc] = useState(
@@ -281,14 +150,10 @@ function GovernanceAuditEditor(
   const auditRangeKeyRef = useRef(auditRangeKey)
   auditRangeKeyRef.current = auditRangeKey
   const proofReqSeqRef = useRef(0)
-  const tenantGenRef = useRef(0)
-  const verifyReqTokenRef = useRef<Map<string, number>>(new Map())
-
   useEffect(() => {
     activeTenantRef.current = activeTenantId
     return () => {
       activeTenantRef.current = ""
-      tenantGenRef.current += 1
     }
   }, [activeTenantId])
 
@@ -356,35 +221,7 @@ function GovernanceAuditEditor(
       ),
   })
 
-  // W31: Infinite cursor-based pagination via nextPageToken so >50 billing periods remain accessible.
-  const usageStatementsQuery = useInfiniteQuery({
-    queryKey: [
-      "gov-usage-statements",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: Boolean(activeTenantId),
-    initialPageParam: "",
-    queryFn: ({ pageParam, signal: querySignal }) =>
-      runWithResilientRpc(
-        "CatalogService.ListTenantUsageStatements",
-        (c, rpcSignal) =>
-          c.catalog.listTenantUsageStatements(
-            {
-              tenantId: activeTenantId,
-              page: {
-                pageSize: USAGE_PAGE_SIZE,
-                pageToken: pageParam,
-              },
-            },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-    getNextPageParam: (lastPage) =>
-      lastPage.page?.nextPageToken ? lastPage.page.nextPageToken : undefined,
-  })
+  const usage = useUsageHistory(activeTenantId)
 
   const scimTokensQuery = useQuery({
     queryKey: [
@@ -453,33 +290,6 @@ function GovernanceAuditEditor(
   const lastVisible = entries.at(-1)?.seal?.tenantSeq ?? 0n
 
   const anchors = activeTenantId ? (anchorsQuery.data?.anchors ?? []) : []
-  const statements = useMemo(() => {
-    if (!activeTenantId) return []
-    return (
-      usageStatementsQuery.data?.pages.flatMap((page) => page.statements) ?? []
-    )
-  }, [activeTenantId, usageStatementsQuery.data?.pages])
-
-  const totalStatementsCount = useMemo(() => {
-    const pages = usageStatementsQuery.data?.pages ?? []
-    const lastTotal = pages[pages.length - 1]?.page?.totalCount
-    return lastTotal && lastTotal > BigInt(statements.length)
-      ? Number(lastTotal)
-      : statements.length
-  }, [usageStatementsQuery.data?.pages, statements.length])
-
-  const inspectedStatement = useMemo(() => {
-    if (statements.length === 0) return undefined
-    if (selectedStatementKey) {
-      const found = statements.find(
-        (s) =>
-          statementVerificationKey(activeTenantId, s) === selectedStatementKey,
-      )
-      if (found) return found
-    }
-    return statements[0]
-  }, [statements, selectedStatementKey, activeTenantId])
-
   const scimTokens = activeTenantId ? (scimTokensQuery.data?.tokens ?? []) : []
   const scimMappings = activeTenantId
     ? (scimMappingsQuery.data?.mappings ?? [])
@@ -499,7 +309,7 @@ function GovernanceAuditEditor(
     {
       id: "metering",
       label: "Usage & SLA Metering (TMF635)",
-      count: totalStatementsCount,
+      count: usage.total,
     },
     ...(canManageScim
       ? [
@@ -696,211 +506,6 @@ function GovernanceAuditEditor(
     }
   }
 
-  const executeGenerateStatement = async (
-    period: string,
-    allowNewRevision: boolean,
-  ) => {
-    if (!activeTenantId || generatingStatement) return
-    const reqTenant = activeTenantId
-    setGeneratingStatement(true)
-    try {
-      const res = await runWithResilientRpc(
-        "CatalogService.GenerateTenantUsageStatement",
-        (c, signal) =>
-          c.catalog.generateTenantUsageStatement(
-            {
-              tenantId: reqTenant,
-              billingPeriod: period,
-              allowNewRevision,
-            },
-            { signal },
-          ),
-      )
-      if (activeTenantRef.current !== reqTenant) return
-      setPendingNewRevisionPeriod(null)
-      statementDraft.saved()
-      // W28: Immediately invalidate prior HMAC verification badges for this tenant/statement on regeneration.
-      const created = res.statement
-      if (created) {
-        setVerifiedStatementKeys((prev) => {
-          const next = new Set<string>()
-          for (const k of prev) {
-            if (!k.startsWith(`${reqTenant}|${created.id}|`)) {
-              next.add(k)
-            }
-          }
-          return next
-        })
-        setSelectedStatementKey(statementVerificationKey(reqTenant, created))
-      }
-      const revNum = created ? String(statementRevisionOf(created)) : "1"
-      const msg = `Generated OpenBao-HMAC-signed TMF635 statement for ${created?.billingPeriod ?? period} (rev ${revNum}, JCS SHA-256 ${created?.jcsStatementSha256.slice(0, 16) ?? ""}).`
-      setStatusMsg(msg)
-      setBanner({ tone: "healthy", message: msg })
-      await queryClient.invalidateQueries({
-        queryKey: ["gov-usage-statements"],
-      })
-    } catch (err) {
-      if (activeTenantRef.current !== reqTenant) return
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Failed to generate usage statement"
-      if (
-        !allowNewRevision &&
-        /already exists|revision|allow_new_revision/i.test(message)
-      ) {
-        setPendingNewRevisionPeriod({
-          billingPeriod: period,
-          existingRevision: 1n,
-        })
-      } else {
-        setBanner({ tone: "error", message })
-      }
-    } finally {
-      setGeneratingStatement(false)
-    }
-  }
-
-  // W31: Confirm before creating a new revision for an already-generated month.
-  const handleGenerateStatementSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeTenantId || generatingStatement) return
-    const period = billingPeriodInput.trim()
-    if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(period)) {
-      setBanner({
-        tone: "error",
-        message: "Billing period must follow canonical YYYY-MM UTC format.",
-      })
-      return
-    }
-    const existingForPeriod = statements.filter(
-      (s) => s.tenantId === activeTenantId && s.billingPeriod === period,
-    )
-    if (existingForPeriod.length > 0) {
-      let maxRev = 1n
-      for (const s of existingForPeriod) {
-        const rev = statementRevisionOf(s)
-        if (rev > maxRev) maxRev = rev
-      }
-      setPendingNewRevisionPeriod({
-        billingPeriod: period,
-        existingRevision: maxRev,
-      })
-      return
-    }
-    await executeGenerateStatement(period, false)
-  }
-
-  // W28: Key verification strictly by (tenantId, statementId, statementRevision, jcsStatementSha256),
-  // clear on failure, and discard stale out-of-order responses.
-  const handleVerifyStatement = async (stmt: TenantUsageStatement) => {
-    if (!activeTenantId) return
-    const reqTenant = activeTenantId
-    const reqGen = tenantGenRef.current
-    const targetKey = statementVerificationKey(reqTenant, stmt)
-    const nextToken = (verifyReqTokenRef.current.get(stmt.id) ?? 0) + 1
-    verifyReqTokenRef.current.set(stmt.id, nextToken)
-
-    try {
-      const res = await runWithResilientRpc(
-        "CatalogService.VerifyUsageStatementSignature",
-        (c, signal) =>
-          c.catalog.verifyUsageStatementSignature(
-            {
-              tenantId: reqTenant,
-              statementId: stmt.id,
-            },
-            { signal },
-          ),
-      )
-      if (
-        reqGen !== tenantGenRef.current ||
-        activeTenantRef.current !== reqTenant ||
-        verifyReqTokenRef.current.get(stmt.id) !== nextToken
-      ) {
-        return
-      }
-      const returnedMatchesRow =
-        !res.statement ||
-        (res.statement.jcsStatementSha256 === stmt.jcsStatementSha256 &&
-          statementRevisionOf(res.statement) === statementRevisionOf(stmt))
-      const ok = res.signatureValid && res.jcsDigestValid && returnedMatchesRow
-      setVerifiedStatementKeys((prev) => {
-        const next = new Set(prev)
-        for (const existing of prev) {
-          if (existing.startsWith(`${reqTenant}|${stmt.id}|`)) {
-            next.delete(existing)
-          }
-        }
-        if (ok) {
-          next.add(targetKey)
-        }
-        return next
-      })
-      const msg = ok
-        ? `TMF635 Statement Verification (${stmt.billingPeriod} rev ${String(statementRevisionOf(stmt))}): signature_valid=true, jcs_digest_valid=true (${res.computedJcsSha256.slice(0, 18)}).`
-        : !returnedMatchesRow
-          ? `Statement ${stmt.billingPeriod} changed on the server while verifying; refresh statements and re-verify the latest revision.`
-          : `TMF635 Statement Verification FAILED (${stmt.billingPeriod} rev ${String(statementRevisionOf(stmt))}): signature_valid=${String(res.signatureValid)}, jcs_digest_valid=${String(res.jcsDigestValid)}.`
-      setStatusMsg(msg)
-      setBanner({ tone: ok ? "healthy" : "error", message: msg })
-    } catch (err) {
-      if (
-        reqGen !== tenantGenRef.current ||
-        activeTenantRef.current !== reqTenant ||
-        verifyReqTokenRef.current.get(stmt.id) !== nextToken
-      ) {
-        return
-      }
-      setVerifiedStatementKeys((prev) => {
-        const next = new Set(prev)
-        for (const existing of prev) {
-          if (existing.startsWith(`${reqTenant}|${stmt.id}|`)) {
-            next.delete(existing)
-          }
-        }
-        return next
-      })
-      const msg =
-        err instanceof Error ? err.message : "Statement verification failed"
-      setStatusMsg(msg)
-      setBanner({ tone: "error", message: msg })
-    }
-  }
-
-  // W17: Key CSV preview strictly by (tenantId, statementKey).
-  const handleExportStatementCsv = (stmt: TenantUsageStatement) => {
-    if (!activeTenantId) return
-    const csvText = formatSignedStatementCsv(stmt)
-    const stmtKey = statementVerificationKey(activeTenantId, stmt)
-    setExportedCsvState({
-      tenantId: activeTenantId,
-      statementKey: stmtKey,
-      csvText,
-    })
-    if (
-      typeof URL !== "undefined" &&
-      typeof URL.createObjectURL === "function" &&
-      typeof document !== "undefined"
-    ) {
-      try {
-        const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = `openmsp-tmf635-${stmt.tenantId}-${stmt.billingPeriod}-rev${String(statementRevisionOf(stmt))}.csv`
-        a.click()
-        URL.revokeObjectURL(url)
-      } catch {
-        // Headless test environment without Blob download navigation
-      }
-    }
-    setStatusMsg(
-      `Exported signed TMF635 CSV for ${stmt.billingPeriod} rev ${String(statementRevisionOf(stmt))}`,
-    )
-  }
-
   const handleCreateScimToken = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!activeTenantId) return
@@ -1069,11 +674,6 @@ function GovernanceAuditEditor(
     activeProofState.tenantId === activeTenantId &&
     activeProofState.rangeKey === auditRangeKey
       ? activeProofState.proof
-      : null
-
-  const visibleCsvPreview =
-    exportedCsvState && exportedCsvState.tenantId === activeTenantId
-      ? exportedCsvState.csvText
       : null
 
   const tenantNameById = (id: string) =>
@@ -1363,258 +963,12 @@ function GovernanceAuditEditor(
           tabId="metering"
           activeTab={safeActiveTab}
         >
-          <div {...stylex.props(ui.columns)}>
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Signed TMF635 Usage &amp; SLA Statements ({statements.length}
-                  {totalStatementsCount > statements.length
-                    ? ` of ${totalStatementsCount}`
-                    : ""}
-                  )
-                </h2>
-                <StatusBadge tone="healthy">OpenBao Transit HMAC</StatusBadge>
-              </div>
-
-              {usageStatementsQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    usageStatementsQuery.error instanceof Error
-                      ? usageStatementsQuery.error.message
-                      : "Failed to load usage statements."
-                  }
-                />
-              ) : null}
-
-              <ResponsiveTableRegion
-                ariaLabelledBy={meteringCaptionId}
-                maxHeight="15rem"
-              >
-                <table {...stylex.props(ui.table)}>
-                  <VisuallyHidden as="caption" id={meteringCaptionId}>
-                    Per-period OpenBao-HMAC-signed TMF635 tenant usage and SLA
-                    statements
-                  </VisuallyHidden>
-                  <thead>
-                    <tr>
-                      <SortableTh label="Period" sortDirection="none" />
-                      <SortableTh label="Seats / Items" sortDirection="none" />
-                      <SortableTh label="SLA Compliance" sortDirection="none" />
-                      <SortableTh label="Actions" sortDirection="none" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {statements.map((stmt) => {
-                      const stmtKey = statementVerificationKey(
-                        activeTenantId,
-                        stmt,
-                      )
-                      const isVerified = verifiedStatementKeys.has(stmtKey)
-                      const isSelected =
-                        inspectedStatement &&
-                        statementVerificationKey(
-                          activeTenantId,
-                          inspectedStatement,
-                        ) === stmtKey
-                      const verifyText = isVerified
-                        ? "HMAC Verified"
-                        : "Verify HMAC"
-                      return (
-                        <tr
-                          key={stmtKey}
-                          onClick={() => setSelectedStatementKey(stmtKey)}
-                          {...stylex.props(
-                            ui.tableRow,
-                            isSelected && ui.selectedRow,
-                          )}
-                        >
-                          <td {...stylex.props(ui.cell)}>
-                            <strong>{stmt.billingPeriod}</strong>
-                            <div {...stylex.props(ui.mono)}>
-                              rev {String(statementRevisionOf(stmt))}
-                            </div>
-                          </td>
-                          <td {...stylex.props(ui.cell)}>
-                            {String(stmt.activeSubjectSeats)} seats /{" "}
-                            {String(stmt.workItemsTotal)} items
-                          </td>
-                          <td {...stylex.props(ui.cell)}>
-                            <StatusBadge
-                              tone={
-                                stmt.slaBreachedCount > 0n
-                                  ? "warning"
-                                  : "healthy"
-                              }
-                            >
-                              {formatBasisPointsPercent(
-                                stmt.slaComplianceBasisPoints,
-                              )}
-                            </StatusBadge>
-                          </td>
-                          <td {...stylex.props(ui.cell)}>
-                            <div {...stylex.props(styles.buttonRow)}>
-                              <Button
-                                compact
-                                variant={isVerified ? "secondary" : "primary"}
-                                disabled={!activeTenantId}
-                                aria-label={`${verifyText} for ${stmt.billingPeriod} rev ${String(statementRevisionOf(stmt))}`}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  void handleVerifyStatement(stmt)
-                                }}
-                              >
-                                {verifyText}
-                              </Button>
-                              <Button
-                                compact
-                                disabled={!activeTenantId}
-                                aria-label={`Export CSV for ${stmt.billingPeriod} rev ${String(statementRevisionOf(stmt))}`}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleExportStatementCsv(stmt)
-                                }}
-                              >
-                                Export CSV
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </ResponsiveTableRegion>
-
-              {usageStatementsQuery.hasNextPage ? (
-                <div>
-                  <Button
-                    compact
-                    disabled={usageStatementsQuery.isFetchingNextPage}
-                    onClick={() => void usageStatementsQuery.fetchNextPage()}
-                  >
-                    {usageStatementsQuery.isFetchingNextPage
-                      ? "Loading Older Statements..."
-                      : "Load Older Statements"}
-                  </Button>
-                </div>
-              ) : null}
-
-              {inspectedStatement ? (
-                <>
-                  <div {...stylex.props(ui.metrics)}>
-                    <div {...stylex.props(styles.metricCell)}>
-                      <span {...stylex.props(styles.metricLabel)}>
-                        Active Subject Seats
-                      </span>
-                      <span {...stylex.props(styles.metricValue)}>
-                        {String(inspectedStatement.activeSubjectSeats)}
-                      </span>
-                    </div>
-                    <div {...stylex.props(styles.metricCell)}>
-                      <span {...stylex.props(styles.metricLabel)}>
-                        SLA Breached Minutes
-                      </span>
-                      <span {...stylex.props(styles.metricValue)}>
-                        {String(inspectedStatement.slaBreachedMinutesTotal)}m
-                      </span>
-                    </div>
-                    <div {...stylex.props(styles.metricCell)}>
-                      <span {...stylex.props(styles.metricLabel)}>
-                        Autonomous Agent Runs
-                      </span>
-                      <span {...stylex.props(styles.metricValue)}>
-                        {String(
-                          inspectedStatement.agentTier2Tier3AutonomousCount,
-                        )}
-                      </span>
-                    </div>
-                    <div {...stylex.props(styles.metricCell)}>
-                      <span {...stylex.props(styles.metricLabel)}>
-                        Total Agent Runs
-                      </span>
-                      <span {...stylex.props(styles.metricValue)}>
-                        {String(inspectedStatement.agentExecutionsTotal)}
-                      </span>
-                    </div>
-                    <div {...stylex.props(styles.metricCell)}>
-                      <span {...stylex.props(styles.metricLabel)}>
-                        Discovered SID Nodes
-                      </span>
-                      <span {...stylex.props(styles.metricValue)}>
-                        {String(inspectedStatement.discoveredSidResourcesCount)}
-                      </span>
-                    </div>
-                  </div>
-                  <div {...stylex.props(styles.proofBox)}>
-                    <div {...stylex.props(ui.mono)}>
-                      Period: {inspectedStatement.billingPeriod} | Revision:{" "}
-                      {String(statementRevisionOf(inspectedStatement))}
-                    </div>
-                    <div {...stylex.props(ui.mono)}>
-                      JCS SHA-256: {inspectedStatement.jcsStatementSha256}
-                    </div>
-                    <div {...stylex.props(ui.mono)}>
-                      OpenBao HMAC: {inspectedStatement.openbaoTransitHmac}
-                    </div>
-                  </div>
-                </>
-              ) : null}
-
-              {visibleCsvPreview ? (
-                <div {...stylex.props(styles.proofBox)}>
-                  <strong>Signed RFC-4180 CSV Export</strong>
-                  <div {...stylex.props(ui.mono)}>{visibleCsvPreview}</div>
-                </div>
-              ) : null}
-            </section>
-
-            {isMsp ? (
-              <section {...stylex.props(ui.panel)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Generate Billing Period Statement
-                </h2>
-                <form
-                  onChange={statementDraft.edit}
-                  onSubmit={handleGenerateStatementSubmit}
-                  {...stylex.props(ui.formStack)}
-                >
-                  <label
-                    htmlFor={billingPeriodInputId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>Billing Period (YYYY-MM UTC)</span>
-                    <input
-                      id={billingPeriodInputId}
-                      type="text"
-                      required
-                      pattern="^[0-9]{4}-(0[1-9]|1[0-2])$"
-                      placeholder={currentUtcBillingPeriod()}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={billingPeriodInput}
-                      onChange={(e) => {
-                        setBillingPeriodInput(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <div>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={!activeTenantId || generatingStatement}
-                    >
-                      {generatingStatement
-                        ? "Generating..."
-                        : "Generate Signed Statement"}
-                    </Button>
-                  </div>
-                </form>
-              </section>
-            ) : null}
-          </div>
+          <UsageStatements
+            history={usage}
+            tenantId={activeTenantId}
+            tenantName={tenantNameById(activeTenantId)}
+            draft={statementDraft}
+          />
         </TabPanel>
 
         {canManageScim ? (
@@ -1994,51 +1348,6 @@ function GovernanceAuditEditor(
                 {erasurePendingSubjectId !== null
                   ? "Submitting Erasure..."
                   : "Confirm Irreversible Erasure"}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
-
-      <ModalDialog
-        open={pendingNewRevisionPeriod !== null}
-        onClose={() => {
-          if (!generatingStatement) setPendingNewRevisionPeriod(null)
-        }}
-        title="Create New Usage Statement Revision?"
-        allowBackdropDismiss={false}
-      >
-        {pendingNewRevisionPeriod ? (
-          <div {...stylex.props(ui.formStack)}>
-            <p {...stylex.props(ui.meta)}>
-              A signed TMF635 statement already exists for{" "}
-              <strong>{pendingNewRevisionPeriod.billingPeriod}</strong> (latest
-              revision rev {String(pendingNewRevisionPeriod.existingRevision)}).
-              Proceeding will append a new immutable revision (
-              <code>allow_new_revision=true</code>) and clear prior HMAC
-              verification indicators for this period until re-verified.
-            </p>
-            <div {...stylex.props(styles.buttonRow)}>
-              <Button
-                data-autofocus="true"
-                disabled={generatingStatement}
-                onClick={() => setPendingNewRevisionPeriod(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                disabled={generatingStatement}
-                onClick={() =>
-                  void executeGenerateStatement(
-                    pendingNewRevisionPeriod.billingPeriod,
-                    true,
-                  )
-                }
-              >
-                {generatingStatement
-                  ? "Creating Revision..."
-                  : "Create New Revision"}
               </Button>
             </div>
           </div>
