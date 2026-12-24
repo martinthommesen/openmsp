@@ -17,7 +17,7 @@ import type { DemoCommand } from "./demo_commands"
 import { demoPage } from "./demo_pages"
 import type { WorkItemRow } from "./openmsp_data"
 import { isWorkspaceEligibleRole, type OidcPersonaRole } from "./persona"
-import { targetUri } from "./topology"
+import { isTargetUri } from "./topology"
 
 const bank = DEMO_IDS.tenantFjordBank
 const serviceNames: Record<string, string> = {
@@ -293,8 +293,8 @@ export function demoTopology(
           const key = a.aliasUri.trim(),
             sid = a.canonicalSidUri.trim()
           if (
-            !targetUri(key) ||
-            !targetUri(sid) ||
+            !isTargetUri(key) ||
+            !isTargetUri(sid) ||
             !sid.startsWith("sid:") ||
             seen.has(key)
           )
@@ -331,7 +331,7 @@ export function demoTopology(
             a.assertionKind !== AssertionKind.NODE_UPSERT ||
             a.subjectLayer !== Layer.RESOURCE ||
             !sidUri.startsWith("sid:resource:") ||
-            !targetUri(sidUri)
+            !isTargetUri(sidUri)
           )
             invalid("The demo supports resource attestations only")
           let displayName: string

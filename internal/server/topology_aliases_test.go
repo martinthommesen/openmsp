@@ -85,7 +85,7 @@ func checkTopologyAliases(t *testing.T, srv *httptest.Server, opt connect.Client
 			SubjectUri: uri, SubjectLayer: v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 			AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
 			FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-			SubjectSubtype:  "Server", AttributesJson: `{"display_name":"Payments"}`, Confidence: 1,
+			SubjectSubtype:  "Server", AttributesJson: `{"display_name":"Payments"}`, Confidence: proto.Float64(1),
 		}},
 	}))
 	if err != nil {

@@ -72,6 +72,15 @@ func createOrder(t *testing.T, cp *ControlPlaneServer, ctx context.Context, tena
 	return order
 }
 
+func checkServiceAnchor(t *testing.T, st *State, tenant, uri string, want bool) {
+	t.Helper()
+	rel := cfsAnchor(tenant, uri)
+	members, err := st.Authz.LookupRelationSubjects(t.Context(), rel.ResourceType, rel.ResourceID, rel.Relation, rel.SubjectType)
+	if err != nil || want && (len(members) != 1 || members[0] != tenant) || !want && len(members) != 0 {
+		t.Fatalf("service %s tenant relationship = %v, want active=%v: %v", uri, members, want, err)
+	}
+}
+
 func exerciseOrder(t *testing.T, cp *ControlPlaneServer, sess postgres.SessionContext) {
 	tenant := sess.WriteTenantID
 	ctx := postgresWorkerContext(t, sess)
@@ -227,6 +236,7 @@ func exerciseOrder(t *testing.T, cp *ControlPlaneServer, sess postgres.SessionCo
 		t.Fatal(err)
 	}
 	target := item.TargetCfsUri
+	checkServiceAnchor(t, cp.State, tenant, target, true)
 	order = createOrder(t, cp, ctx, tenant, bp.Id, target, `{}`, v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE)
 	item = order.OrderItems[0]
 	noop := step(claim(false), serviceorder.Reserve, serviceorder.Fulfilled)
@@ -245,10 +255,12 @@ func exerciseOrder(t *testing.T, cp *ControlPlaneServer, sess postgres.SessionCo
 	if result, err := cp.GetNode(ctx, connect.NewRequest(&v1.GetNodeRequest{TenantId: tenant, SidUri: target})); err == nil && result.Msg.Node.GetDisplayName() == "Initial" {
 		t.Fatal("delete did not retire the order contribution")
 	}
+	checkServiceAnchor(t, cp.State, tenant, target, false)
 	reverse = claim(true)
 	step(reverse, serviceorder.Reserve, serviceorder.Reversing)
 	receipt(reverse)
 	step(reverse, serviceorder.Publish, serviceorder.Compensated)
+	checkServiceAnchor(t, cp.State, tenant, target, true)
 	checkName("Initial")
 	order = createOrder(t, cp, ctx, tenant, bp.Id, "", `{}`, v1.OrderItemAction_ORDER_ITEM_ACTION_ADD)
 	item = order.OrderItems[0]

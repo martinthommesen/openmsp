@@ -23,7 +23,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
-	"google.golang.org/protobuf/proto"
 )
 
 const approvalCapabilityAADPrefix = "approval:cap:v1|"
@@ -166,29 +165,6 @@ func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, te
 	return nil
 }
 
-func (s *ControlPlaneServer) lookupInternalConnectorBinding(ctx context.Context, tenantID, connectorID string) (*v1.ConnectorBinding, error) {
-	cid := strings.TrimSpace(connectorID)
-	if cid == "" || !id.IsUUID(cid) {
-		return nil, errors.New("canonical connector_binding_id UUID is required")
-	}
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		return s.State.PGStore.GetConnectorBinding(ctx, postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}, tenantID, cid)
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	cb := s.State.connectors[cid]
-	if cb == nil || cb.TenantId != tenantID {
-		return nil, errors.New("connector binding not found")
-	}
-	return proto.Clone(cb).(*v1.ConnectorBinding), nil
-}
-
 func (s *ControlPlaneServer) mountTemporalAndCodecEndpoints(mux *http.ServeMux) {
 	// Outside explicit `k3d-dev`, `/internal/v1/*` is served EXCLUSIVELY on `:8443` (`InternalWorkerServer`).
 	if s.State.Config.Profile == "k3d-dev" {
@@ -305,6 +281,7 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			AgentExecutionID              string `json:"agent_execution_id"`
 			IdempotencyKey                string `json:"idempotency_key"`
 			ConnectorBindingID            string `json:"connector_binding_id"`
+			ConnectorBindingVersion       int64  `json:"connector_binding_version,string"`
 			MCPToolName                   string `json:"mcp_tool_name"`
 			SecretRefURI                  string `json:"secret_ref_uri"`
 			ToolInputJSON                 string `json:"tool_input_json"`
@@ -333,10 +310,11 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusBadRequest, "400", "idempotency_key is required")
 			return
 		}
-		effectiveTaskID, eErr := s.edgeDispatcher().EnqueueEdgeTask(r.Context(), tenantID, edgeZone, strings.TrimSpace(req.AgentExecutionID), &v1.EdgeTaskEnvelope{
+		effectiveTaskID, eErr := NewEdgeGatewayServer(s.State).EnqueueEdgeTask(r.Context(), tenantID, edgeZone, strings.TrimSpace(req.AgentExecutionID), &v1.EdgeTaskEnvelope{
 			IdempotencyKey:                     req.IdempotencyKey,
 			ActionCapabilityToken:              strings.TrimSpace(req.ActionCapabilityToken),
 			ConnectorBindingId:                 strings.TrimSpace(req.ConnectorBindingID),
+			ConnectorBindingVersion:            req.ConnectorBindingVersion,
 			McpToolName:                        strings.TrimSpace(req.MCPToolName),
 			ToolInputJson:                      req.ToolInputJSON,
 			ExpectedTargetPreconditionRevision: strings.TrimSpace(req.ExpectedTargetPreconditionRev),
@@ -389,7 +367,7 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusForbidden, "403", err.Error())
 			return
 		}
-		cb, cbErr := s.lookupInternalConnectorBinding(r.Context(), tenantID, req.ConnectorBindingID)
+		cb, cbErr := s.State.operationalBinding(r.Context(), tenantID, req.ConnectorBindingID)
 		if cbErr != nil || cb == nil {
 			writeTMFError(w, http.StatusNotFound, "404", "connector binding not found for tenant")
 			return

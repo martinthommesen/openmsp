@@ -103,26 +103,11 @@ func int64OrDefault(v any, fallback int64) int64 {
 // BuildCompleteNodePropertyMap builds a Bolt-safe `$complete_node_map` for `TEMPLATE A1`
 // after stripping all reserved system keys from untrusted connector attributes.
 func BuildCompleteNodePropertyMap(jetstreamSeq uint64, a Assertion) (map[string]any, int64) {
+	a.setDefaults()
 	now := a.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	freshness := strings.TrimSpace(a.FreshnessPolicy)
-	if freshness == "" {
-		freshness = "connector_heartbeat_ttl"
-	}
-	ttl := a.TTLSeconds
-	if ttl <= 0 {
-		ttl = 3600
-	}
-	if freshness == "human_attested" && ttl < 86400*30 {
-		ttl = 86400 * 90
-	}
-	staleAfterMS := now.Add(time.Duration(ttl) * time.Second).UnixMilli()
-	subtype := strings.TrimSpace(a.SubjectSubtype)
-	if subtype == "" {
-		subtype = "GenericEntity"
-	}
+	freshness := a.FreshnessPolicy
+	subtype := a.SubjectSubtype
+	staleAfterMS := a.StaleAfterEpochMS
 
 	sanitized := SanitizeAttributes(a.Attributes)
 	props := make(map[string]any, len(sanitized)+14)

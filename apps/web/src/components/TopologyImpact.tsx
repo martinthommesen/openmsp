@@ -4,16 +4,10 @@ import { useQuery } from "@tanstack/react-query"
 import React from "react"
 
 import { useShellContext } from "../router"
-import {
-  type ActivePersona,
-  runWithResilientRpc,
-} from "../runtime/openmsp_data"
+import { runWithResilientRpc } from "../runtime/openmsp_data"
+import { topologyScope } from "../runtime/topology"
 import { BlastRadiusGraph, CorrelatedChanges } from "./BlastRadiusGraph"
 import { ui } from "./workspace.styles"
-
-export function topologyScope(persona: ActivePersona, tenantId: string) {
-  return ["topology", persona.actorId, persona.role, tenantId] as const
-}
 
 export function TopologyImpact({
   tenantId,

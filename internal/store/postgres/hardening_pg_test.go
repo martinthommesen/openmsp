@@ -324,12 +324,11 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	}
 	done := make(chan error, 1)
 	if err := st.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if err := UpsertGraphAssertionTx(ctx, tx, a1); err != nil {
+		if _, err := applyGraphAssertionsTx(ctx, tx, sess, []graph.Assertion{a1}); err != nil {
 			return err
 		}
 		go func() { done <- st.UpsertGraphAssertion(ctx, sess, a2) }()
-		time.Sleep(150 * time.Millisecond)
-		return nil
+		return waitForBlockedCommand(ctx, tx, done)
 	}); err != nil {
 		t.Fatalf("tx1 failed: %v", err)
 	}

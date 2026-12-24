@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,6 +20,19 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 )
+
+func limitCommandPool(t *testing.T, limit int) {
+	t.Helper()
+	if raw := os.Getenv("OPENMSP_TEST_PG_APP_DSN"); raw != "" {
+		u, err := url.Parse(raw)
+		if err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+			q := u.Query()
+			q.Set("pool_max_conns", strconv.Itoa(limit))
+			u.RawQuery = q.Encode()
+			t.Setenv("OPENMSP_TEST_PG_APP_DSN", u.String())
+		}
+	}
+}
 
 func postgresCommandState(t *testing.T) (*State, postgres.SessionContext, CallerPrincipal) {
 	t.Helper()

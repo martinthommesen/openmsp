@@ -845,7 +845,8 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 	b24TID := b24TenantRes.Msg.Tenant.Id
 	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		TenantId: b24TID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       b24TID,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -883,7 +884,8 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 	// Post-period rename in current month (retire old URI + upsert renamed URI)
 	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		TenantId: b24TID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       b24TID,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE,

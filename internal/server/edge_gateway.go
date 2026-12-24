@@ -41,13 +41,11 @@ type spiffePeerIdentity struct {
 // `X-OpenMSP-Spiffe-*` HTTP headers are completely ignored.
 type EdgeGatewayServer struct {
 	State *State
-	cp    *ControlPlaneServer
 }
 
 func NewEdgeGatewayServer(state *State) *EdgeGatewayServer {
 	return &EdgeGatewayServer{
 		State: state,
-		cp:    NewControlPlaneServer(state),
 	}
 }
 
@@ -302,17 +300,14 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 		if totalAccepted+len(chunk.Assertions) > MaxEdgeAssertionsPerStream {
 			return nil, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("StreamEdgeAssertions exceeded maximum assertion count (%d)", MaxEdgeAssertionsPerStream))
 		}
-		cb, cbErr := g.State.operationalBinding(ctx, tenantID, chunk.ConnectorBindingId)
-		if cbErr != nil || cb == nil || !cb.Enabled || cb.TenantId != tenantID || cb.ExecutionPlane != "EDGE_MTLS" || (cb.EdgeZone != "" && cb.EdgeZone != spiffeZone) {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("connector_binding_id does not belong to caller SPIFFE (tenant_id, edge_zone)"))
+		if strings.TrimSpace(chunk.IdempotencyKey) == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("each discovery chunk needs an idempotency key"))
 		}
-		if strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes" && !g.State.Drivers.K8sConnectorEnabled {
-			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
-		}
+		src := assertionSource{tenant: tenantID, zone: spiffeZone, binding: chunk.ConnectorBindingId, version: chunk.ConnectorBindingVersion}
 		resp, idErr := runIdempotent(ctx, g.State, edgeCaller, tenantID, "/openmsp.v1.EdgeGatewayService/StreamEdgeAssertions", chunk.IdempotencyKey, chunk, func(ctx context.Context) (*v1.StreamEdgeAssertionsResponse, error) {
-			accepted, applyErr := g.cp.applyProtoAssertionsContext(ctx, tenantID, cb.ConnectorType, int(cb.MaxSourcePrio), false, chunk.Assertions)
+			accepted, applyErr := g.State.applyAssertions(ctx, src, chunk.Assertions)
 			if applyErr != nil {
-				return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)
+				return nil, applyErr
 			}
 			return &v1.StreamEdgeAssertionsResponse{
 				TotalAccepted:       int32(accepted),

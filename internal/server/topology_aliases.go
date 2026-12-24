@@ -15,19 +15,19 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type aliasScope struct {
+type topologyScope struct {
 	tenant  string
 	caller  CallerPrincipal
 	session postgres.SessionContext
 }
 
-func (s *State) aliasScope(ctx context.Context, h http.Header, tenant string, write bool) (aliasScope, error) {
+func (s *State) topologyScope(ctx context.Context, h http.Header, tenant string, write bool) (topologyScope, error) {
 	caller, err := s.AuthenticateRequest(ctx, h)
 	if err != nil {
-		return aliasScope{}, err
+		return topologyScope{}, err
 	}
 	tenant = s.ResolveTenantIDContext(ctx, tenant)
-	scope := aliasScope{tenant: tenant, caller: caller}
+	scope := topologyScope{tenant: tenant, caller: caller}
 	permission := PermReadOperational
 	target := ""
 	if write {
@@ -36,7 +36,7 @@ func (s *State) aliasScope(ctx context.Context, h http.Header, tenant string, wr
 	}
 	token := ExtractMinZedToken(h)
 	if err := s.CheckPermissionContext(ctx, caller, tenant, permission, write, token); err != nil {
-		return aliasScope{}, err
+		return topologyScope{}, err
 	}
 	if s.PGStore != nil {
 		scope.session, err = s.SessionForCallerContext(ctx, caller, permission, target, write, token)
@@ -45,7 +45,7 @@ func (s *State) aliasScope(ctx context.Context, h http.Header, tenant string, wr
 }
 
 func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *connect.Request[v1.UpsertEntityAliasesRequest]) (*connect.Response[v1.UpsertEntityAliasesResponse], error) {
-	scope, err := s.State.aliasScope(ctx, req.Header(), req.Msg.TenantId, true)
+	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, true)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +61,9 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 		if s.State.PGStore != nil {
 			err = s.State.PGStore.SaveAliases(ctx, scope.session, scope.tenant, edits)
 		} else {
+			s.State.mu.Lock()
 			err = s.State.Graph.SaveAliases(scope.tenant, edits)
+			s.State.mu.Unlock()
 		}
 		if err != nil {
 			return nil, err
@@ -74,7 +76,7 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
-	scope, err := s.State.aliasScope(ctx, req.Header(), req.Msg.TenantId, false)
+	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, false)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +102,7 @@ func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {
-	scope, err := s.State.aliasScope(ctx, req.Header(), req.Msg.TenantId, true)
+	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, true)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +116,9 @@ func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect
 		if s.State.PGStore != nil {
 			err = s.State.PGStore.DeleteAlias(ctx, scope.session, scope.tenant, uri, revision)
 		} else {
+			s.State.mu.Lock()
 			err = s.State.Graph.DeleteAlias(scope.tenant, uri, revision)
+			s.State.mu.Unlock()
 		}
 		if err != nil {
 			return nil, err

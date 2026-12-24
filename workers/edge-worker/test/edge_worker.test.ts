@@ -328,6 +328,12 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           streamEdgeAssertions: async (reqs) => {
             let lastChunk = -1
             for await (const frame of reqs) {
+              if (frame.idempotencyKey.includes("test-run")) {
+                expect(frame.connectorBindingVersion).toBe(4n)
+                expect(frame.idempotencyKey).toMatch(new RegExp(`test-run-${frame.chunkIndex}$`))
+              } else {
+                expect(frame.connectorBindingVersion).toBe(1n)
+              }
               streamedChunksCount += 1
               streamedAssertionsCount += frame.assertions.length
               lastChunk = frame.chunkIndex
@@ -532,6 +538,8 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       const streamRes = await Effect.runPromise(
         streamEdgeAssertionsToGateway({
           connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+          connectorBindingVersion: 4n,
+          discoveryKey: "test-run",
           assertions: sampleAssertions,
           maxChunkSize: 250,
         }).pipe(Effect.provide(loaded1.rpcLayer)),

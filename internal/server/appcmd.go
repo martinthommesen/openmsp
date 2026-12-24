@@ -81,7 +81,7 @@ func mapStoreErrorToConnect(err error) error {
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, postgres.ErrIdempotencyInFlight):
 		return connect.NewError(connect.CodeAborted, err)
-	case errors.Is(err, postgres.ErrInvalidLifecycleState), errors.Is(err, graph.ErrInvalidAlias):
+	case errors.Is(err, postgres.ErrInvalidLifecycleState), errors.Is(err, graph.ErrInvalidAlias), errors.Is(err, graph.ErrInvalidAssertion):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, serviceorder.ErrReconcile), errors.Is(err, execution.ErrStaleOperation), errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

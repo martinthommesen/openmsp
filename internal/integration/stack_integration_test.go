@@ -1441,8 +1441,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	// High-priority ArgoCD (`95`) asserts Oslo Staging CFS + Namespace on Pod A
 	if _, err := erikTopoA.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		TenantId:           id.DemoTenantOsloLogisticsID,
-		ConnectorBindingId: argoBind.Msg.Binding.Id,
+		IdempotencyKey:          id.NewV7(),
+		TenantId:                id.DemoTenantOsloLogisticsID,
+		ConnectorBindingId:      argoBind.Msg.Binding.Id,
+		ConnectorBindingVersion: argoBind.Msg.Binding.Version,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -1476,8 +1478,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	// Lower-priority OTel (`40`) on Pod B tries to clobber `display_name` & `environment` AND then issues `NODE_RETIRE`!
 	if _, err := erikTopoB.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		TenantId:           id.DemoTenantOsloLogisticsID,
-		ConnectorBindingId: otelBind.Msg.Binding.Id,
+		IdempotencyKey:          id.NewV7(),
+		TenantId:                id.DemoTenantOsloLogisticsID,
+		ConnectorBindingId:      otelBind.Msg.Binding.Id,
+		ConnectorBindingVersion: otelBind.Msg.Binding.Version,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,

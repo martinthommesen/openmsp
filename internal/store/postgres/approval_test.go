@@ -211,23 +211,7 @@ func TestWorkerDecisionWaitsForUncommittedVote(t *testing.T) {
 			}
 			outcome <- err
 		}()
-		// Release the transaction only once the reader has reached our row.
-		for {
-			var waiting bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))").Scan(&waiting); err != nil {
-				return err
-			}
-			if waiting {
-				return nil
-			}
-			select {
-			case err := <-outcome:
-				return fmt.Errorf("reader bypassed uncommitted vote: %v", err)
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(5 * time.Millisecond):
-			}
-		}
+		return waitForBlockedCommand(ctx, tx, outcome)
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -591,7 +591,8 @@ func TestServerHardening_SyncBootstrapCursorAndBulkTopologyAtomicity(t *testing.
 
 	// B16: IngestAssertions with 1 valid + 1 invalid assertion MUST reject entire batch with ZERO partial writes!
 	_, bulkErr := topoClient.IngestAssertions(ctx, authReq(&v1.IngestAssertionsRequest{
-		TenantId: id.DemoTenantOsloLogisticsID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,

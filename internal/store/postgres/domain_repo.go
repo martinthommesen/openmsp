@@ -1809,17 +1809,6 @@ func (s *Store) ListConnectorBindings(ctx context.Context, sess SessionContext, 
 	return out, err
 }
 
-func (s *Store) DeleteConnectorBinding(ctx context.Context, sess SessionContext, tenantID, bindingID string, expected int64) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		result, err := tx.Exec(ctx, `DELETE FROM public.connector_bindings
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND version = $3`, tenantID, bindingID, expected)
-		if err == nil && result.RowsAffected() != 1 {
-			return ErrVersionConflict
-		}
-		return err
-	})
-}
-
 // UpsertHubSubscription records the last sequence already published at
 // registration. Updating a callback leaves its original cutoff intact.
 func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string, createdSeq uint64) (*v1.HubSubscription, error) {

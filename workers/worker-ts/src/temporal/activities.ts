@@ -1383,9 +1383,13 @@ export const createOpenMspTemporalActivities = (
             )
           }
           if (!binding.enabled) return null
+          if (binding.version <= 0n) {
+            return yield* Effect.fail(new Error("Discovery requires a versioned connector binding"))
+          }
           return {
             tenantId,
             connectorBindingId,
+            connectorBindingVersion: binding.version.toString(),
             connectorType: binding.connectorType,
             executionPlane: binding.executionPlane,
             edgeZone: binding.edgeZone,
@@ -1565,6 +1569,7 @@ export const createOpenMspTemporalActivities = (
                       idempotencyKey: `disc-${input.tenantId}-${input.connectorBindingId}-${effectiveRunId}-chunk-${idx}`,
                       tenantId: input.tenantId,
                       connectorBindingId: input.connectorBindingId,
+                      connectorBindingVersion: BigInt(input.connectorBindingVersion),
                       assertions: [...chunk],
                     },
                     { signal },
@@ -1630,7 +1635,6 @@ export const createOpenMspTemporalActivities = (
           const effectiveEdgeZone = input.edgeZone?.trim()
           const effectiveConnectorType = input.connectorType.trim()
           const effectiveSecretRef = input.secretRefUri?.trim()
-          const effectiveConfigJson = input.configPayloadJson
           if (
             !effectiveEdgeZone ||
             !effectiveSecretRef ||
@@ -1701,12 +1705,8 @@ export const createOpenMspTemporalActivities = (
                   agent_execution_id: agentExecutionId,
                   idempotency_key: `edge-disc-${input.workflowId}-${input.runId}`,
                   connector_binding_id: input.connectorBindingId,
+                  connector_binding_version: input.connectorBindingVersion,
                   mcp_tool_name: "openmsp.discoverTopology",
-                  secret_ref_uri: effectiveSecretRef,
-                  tool_input_json: JSON.stringify({
-                    connector_type: effectiveConnectorType,
-                    config_payload_json: effectiveConfigJson,
-                  }),
                   action_capability_token: "",
                   expected_target_precondition_revision: "",
                 }),

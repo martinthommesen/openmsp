@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
@@ -127,8 +128,12 @@ func TestPostgresIngestAlarmCommitsLinkedEventOnce(t *testing.T) {
 }
 
 func TestPostgresConcurrentFingerprintsShareOneTicket(t *testing.T) {
+	// Some writers wait on incident and fingerprint locks. The lock holder
+	// must finish the impact read on the connection it already owns.
+	limitCommandPool(t, 2)
 	state, sess, _ := postgresCommandState(t)
-	ctx := postgresWorkerContext(t, sess)
+	ctx, cancel := context.WithTimeout(postgresWorkerContext(t, sess), 20*time.Second)
+	defer cancel()
 	state.Graph = graph.NewEngine(sess.AuthorizedTenantIDs[1])
 	cp := NewControlPlaneServer(state)
 	var wg sync.WaitGroup

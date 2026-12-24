@@ -1325,7 +1325,8 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         },
       })
       service(TopologyService, {
-        ingestAssertions: () => {
+        ingestAssertions: (req) => {
+          expect(req.connectorBindingVersion).toBe(4n)
           ingestCalls += 1
           // Partial acceptance: Go accepted 2 of 3 submitted assertions (`K06`)!
           return { acceptedCount: 2 }
@@ -1350,6 +1351,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     try {
       // 1. K20 + K06: Populated ArgoCD discovery passes tracked agent_execution_id to OpenBao AND returns exact acceptedCount (2, not 3)!
       const popOut = await acts.runConnectorTopologyDiscoveryActivity({
+          connectorBindingVersion: "4",
         tenantId: DEMO_IDS.tenantFjordBank,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
         connectorType: "gitops.argocd",
@@ -1372,6 +1374,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       argoMode = "empty"
       ingestCalls = 0
       const emptyOut = await acts.runConnectorTopologyDiscoveryActivity({
+          connectorBindingVersion: "4",
         tenantId: DEMO_IDS.tenantFjordBank,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
         connectorType: "gitops.argocd",
@@ -1389,6 +1392,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       let err401: unknown
       try {
         await acts.runConnectorTopologyDiscoveryActivity({
+          connectorBindingVersion: "4",
           tenantId: DEMO_IDS.tenantFjordBank,
           connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
           connectorType: "gitops.argocd",
@@ -1411,6 +1415,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       let err503: unknown
       try {
         await acts.runConnectorTopologyDiscoveryActivity({
+          connectorBindingVersion: "4",
           tenantId: DEMO_IDS.tenantFjordBank,
           connectorBindingId: "0193ea40-0000-7000-8000-000000009876",
           connectorType: "cloud.kubernetes",
@@ -1590,6 +1595,7 @@ it("reads active discovery settings and distinguishes removal from a failed read
           binding: {
             id: connectorBindingId,
             tenantId,
+            version: 4n,
             enabled,
             connectorType: "gitops.argocd",
             executionPlane: "CONTROL_PLANE",
@@ -1613,6 +1619,7 @@ it("reads active discovery settings and distinguishes removal from a failed read
   await expect(load()).resolves.toMatchObject({
     tenantId,
     connectorBindingId,
+    connectorBindingVersion: "4",
     configPayloadJson: '{"generation":2}',
   })
   enabled = false

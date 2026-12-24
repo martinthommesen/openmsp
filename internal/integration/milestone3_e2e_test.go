@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/protobuf/proto"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -914,9 +915,8 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Assert staging topology + recent ChangeEvent for Bergen grid-controller
 	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		IdempotencyKey:     "m3-bergen-staging-topo",
-		TenantId:           id.DemoTenantBergenEnergyID,
-		ConnectorBindingId: bergenArgoID,
+		IdempotencyKey: "m3-bergen-staging-topo",
+		TenantId:       id.DemoTenantBergenEnergyID,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -925,7 +925,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "StagingGridTelemetry",
 				AttributesJson:  `{"display_name":"Bergen Staging Grid","environment":"staging","sla_tier":"silver"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -934,7 +934,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "KubernetesDeployment",
 				AttributesJson:  `{"display_name":"deploy/grid-controller","environment":"staging"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT,
@@ -945,7 +945,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 				ObjectUri:       "sid:resource:k8s:bergen:deploy/grid-controller",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -954,7 +954,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "ArgoCdSync",
 				AttributesJson:  `{"commit_or_run_id":"a81f2c9","rollback_target":"7f3d901"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT,
@@ -965,7 +965,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 				ObjectUri:       "sid:resource:k8s:bergen:deploy/grid-controller",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 		},
 	})); err != nil {
@@ -1095,9 +1095,8 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	fjordEdgeArgoID := fjordConnRes.Msg.Binding.Id
 
 	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
-		IdempotencyKey:     "m3-fjord-prod-topo",
-		TenantId:           id.DemoTenantFjordBankID,
-		ConnectorBindingId: fjordEdgeArgoID,
+		IdempotencyKey: "m3-fjord-prod-topo",
+		TenantId:       id.DemoTenantFjordBankID,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -1106,7 +1105,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "CoreBankingPayments",
 				AttributesJson:  `{"display_name":"FjordBank Instant Payments","environment":"production","sla_tier":"platinum"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -1115,7 +1114,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "KubernetesDeployment",
 				AttributesJson:  `{"display_name":"deploy/payments-api","environment":"production"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT,
@@ -1126,7 +1125,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 				ObjectUri:       "sid:resource:k8s:fjord:deploy/payments-api",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -1135,7 +1134,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				SubjectSubtype:  "ArgoCdSync",
 				AttributesJson:  `{"commit_or_run_id":"a81f2c9","rollback_target":"7f3d901"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT,
@@ -1146,7 +1145,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
 				ObjectUri:       "sid:resource:k8s:fjord:deploy/payments-api",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
-				Confidence:      1.0,
+				Confidence:      proto.Float64(1),
 			},
 		},
 	})); err != nil {

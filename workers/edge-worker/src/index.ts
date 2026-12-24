@@ -37,7 +37,6 @@ import {
   EdgeTaskResultStatus,
   type GraphAssertionInputSchema,
   newDefaultEdgeWorkerId,
-  newUuidV7,
   OpenMspRpc,
   RpcCallError,
   type StreamEdgeAssertionsResponse,
@@ -1078,6 +1077,8 @@ const executeEdgeTopologyDiscoveryTask = (params: {
 
       const streamRes = yield* streamEdgeAssertionsToGateway({
         connectorBindingId: params.task.connectorBindingId,
+        connectorBindingVersion: params.task.connectorBindingVersion,
+        discoveryKey: params.task.idempotencyKey,
         assertions,
       })
 
@@ -1502,6 +1503,8 @@ export const pollAndExecuteSingleEdgeTask = (params: {
  */
 export const streamEdgeAssertionsToGateway = (params: {
   readonly connectorBindingId: string
+  readonly connectorBindingVersion: bigint
+  readonly discoveryKey: string
   readonly assertions: ReadonlyArray<MessageInitShape<typeof GraphAssertionInputSchema>>
   readonly maxChunkSize?: number
   readonly timeoutMs?: number
@@ -1509,7 +1512,10 @@ export const streamEdgeAssertionsToGateway = (params: {
   Effect.gen(function* () {
     const rpc = yield* OpenMspRpc
     const chunks = chunkGraphAssertions(params.assertions, params.maxChunkSize ?? 250)
-    const idempotencyPrefix = `edge-stream-${params.connectorBindingId}-${newUuidV7()}`
+    if (!params.discoveryKey.trim() || params.connectorBindingVersion <= 0n) {
+      return yield* Effect.fail(new Error("Discovery requires a task key and a versioned binding"))
+    }
+    const idempotencyPrefix = `edge-stream-${params.connectorBindingId}-${params.discoveryKey}`
     const timeoutMs = Math.max(1_000, params.timeoutMs ?? DEFAULT_EDGE_STREAM_TIMEOUT_MS)
 
     async function* generateFrames() {
@@ -1517,6 +1523,7 @@ export const streamEdgeAssertionsToGateway = (params: {
         yield {
           idempotencyKey: `${idempotencyPrefix}-${idx}`,
           connectorBindingId: params.connectorBindingId,
+          connectorBindingVersion: params.connectorBindingVersion,
           chunkIndex: idx,
           assertions: [...chunk],
         }

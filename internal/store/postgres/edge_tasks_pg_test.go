@@ -158,7 +158,7 @@ func TestPostgresEdgeLease(t *testing.T) {
 		enqueue(t, task)
 		poll(t, task, 1)
 		beat(t, task, 1, true)
-		if err := st.DeleteConnectorBinding(ctx, admin, tenant, task.Envelope.ConnectorBindingId, 1); err != nil {
+		if _, err := st.DeleteConnectorBinding(ctx, admin, tenant, task.Envelope.ConnectorBindingId, 1); err != nil {
 			t.Fatal(err)
 		}
 		beat(t, task, 1, false)
@@ -173,23 +173,11 @@ func TestPostgresEdgeLease(t *testing.T) {
 				return err
 			}
 			go func() { done <- report(task, task.EdgeZone, 1) }()
-			for {
-				var waiting bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))").Scan(&waiting); err != nil {
-					return err
-				}
-				if waiting {
-					_, err := tx.Exec(ctx, "UPDATE public.edge_tasks SET leased_until=clock_timestamp() WHERE tenant_id=$1 AND raw_token_id=$2", tenant, task.RawTokenID)
-					return err
-				}
-				select {
-				case err := <-done:
-					return fmt.Errorf("completion bypassed execution lock: %v", err)
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(5 * time.Millisecond):
-				}
+			if err := waitForBlockedCommand(ctx, tx, done); err != nil {
+				return err
 			}
+			_, err := tx.Exec(ctx, "UPDATE public.edge_tasks SET leased_until=clock_timestamp() WHERE tenant_id=$1 AND raw_token_id=$2", tenant, task.RawTokenID)
+			return err
 		})
 		if err != nil {
 			t.Fatal(err)

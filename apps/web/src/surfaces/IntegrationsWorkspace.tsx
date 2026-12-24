@@ -1,4 +1,3 @@
-import { isMspRole } from "../runtime/persona"
 import { Code } from "@connectrpc/connect"
 import { RpcCallError, type ConnectorBinding } from "@openmsp/rpc-contracts"
 import { ConnectorForm, SubscriptionForm } from "../components/IntegrationForms"
@@ -30,6 +29,8 @@ import {
 } from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
+import { isMspRole } from "../runtime/persona"
+import { topologyScope } from "../runtime/topology"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 type IntegrationsTab = "connectors" | "webhooks"
@@ -195,7 +196,13 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         "."
       setStatusMsg(message)
       setBanner({ tone: "healthy", message })
-      await refreshBindings()
+      await Promise.all([
+        refreshBindings(),
+        action === "delete" &&
+          queryClient.invalidateQueries({
+            queryKey: topologyScope(persona, activeTenantId),
+          }),
+      ])
     } catch (err) {
       if (
         err instanceof RpcCallError &&
@@ -468,9 +475,12 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
           <div {...stylex.props(ui.formStack)}>
             <p>
               Delete <strong>{deleting.name}</strong> from{" "}
-              <strong>{tenantName}</strong>? New tasks will lose this binding.
-              Work already running may finish. This leaves the underlying secret
-              in its store.
+              <strong>{tenantName}</strong>? New tasks will stop. Work already
+              submitted may finish. The stored secret stays in place.
+            </p>
+            <p>
+              OpenMSP will remove the nodes and links reported only by this
+              binding. Shared items keep the data from their other sources.
             </p>
             <div {...stylex.props(ui.mono)}>
               {deleting.connectorType} · v{String(deleting.version)} ·{" "}
@@ -479,6 +489,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
             {deleteError && <InlineAlert tone="error" message={deleteError} />}
             <div {...stylex.props(ui.buttonRow)}>
               <Button
+                data-autofocus
                 disabled={deletingNow}
                 onClick={() => reviewDeletion(null)}
               >

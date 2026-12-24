@@ -96,7 +96,7 @@ func TestPostgresBindingCannotBeResurrectedByConcurrentUpdate(t *testing.T) {
 	if err := db.CreateConnectorBinding(ctx, sess, cb); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DeleteConnectorBinding(ctx, sess, cb.TenantId, cb.Id, cb.Version); err != nil {
+	if _, err := db.DeleteConnectorBinding(ctx, sess, cb.TenantId, cb.Id, cb.Version); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.UpdateConnectorBinding(ctx, sess, cb, cb.Version); !errors.Is(err, postgres.ErrVersionConflict) {

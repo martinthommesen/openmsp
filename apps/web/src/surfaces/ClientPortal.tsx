@@ -1,3 +1,4 @@
+import { topologyScope } from "../runtime/topology"
 import { isMspRole } from "../runtime/persona"
 import { formatCompliance } from "../runtime/usage_statement"
 import {
@@ -344,7 +345,7 @@ export function ClientPortal() {
   }, [draftScopeKey])
 
   const cfsQuery = useQuery({
-    queryKey: ["portal-cfs", persona.actorId, persona.role, effectiveTenantId],
+    queryKey: [...topologyScope(persona, effectiveTenantId), "portal-services"],
     enabled: Boolean(effectiveTenantId),
     queryFn: ({ signal }) =>
       runWithResilientRpc(

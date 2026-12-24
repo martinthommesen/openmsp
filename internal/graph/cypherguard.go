@@ -2,7 +2,6 @@ package graph
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -46,15 +45,6 @@ var reservedSystemKeys = map[string]bool{
 	"require_client_prod_cosign": true,
 }
 
-type SourceContribution struct {
-	AssertionID       int64
-	SourceConnector   string
-	SourcePriority    int
-	FreshnessPolicy   string // "connector_heartbeat_ttl" | "human_attested"
-	StaleAfterEpochMS int64
-	Attributes        map[string]any
-}
-
 type NodeSnapshot struct {
 	TenantID                string
 	SidURI                  string
@@ -73,6 +63,8 @@ type NodeSnapshot struct {
 }
 
 type EdgeSnapshot struct {
+	SubjectLayer      string
+	ObjectLayer       string
 	SubjectTenantID   string
 	SubjectURI        string
 	Predicate         string
@@ -192,6 +184,7 @@ type Engine struct {
 	nextAssertionID   int64
 	aliases           map[string]map[string]Alias
 	nodes             map[string]*NodeSnapshot // "tenantID|sidURI" -> snapshot
+	edgeSources       map[string]map[string]SourceContribution
 	edges             map[string]*EdgeSnapshot // "srcTenant|srcURI|pred|dstTenant|dstURI" -> edge
 }
 
@@ -200,130 +193,13 @@ func NewEngine(providerRootInfraTenantID string) *Engine {
 		rootInfraTenantID: providerRootInfraTenantID,
 		aliases:           make(map[string]map[string]Alias),
 		nodes:             make(map[string]*NodeSnapshot),
+		edgeSources:       make(map[string]map[string]SourceContribution),
 		edges:             make(map[string]*EdgeSnapshot),
 	}
 }
 
 func nodeKey(tenantID, uri string) string {
 	return tenantID + "|" + uri
-}
-
-type Assertion struct {
-	TenantID        string
-	Kind            string // "node_upsert" | "node_retire" | "edge_upsert" | "edge_retire"
-	SubjectLayer    string
-	SubjectURI      string
-	SubjectSubtype  string
-	Predicate       string
-	ObjectTenantID  string
-	ObjectLayer     string
-	ObjectURI       string
-	Attributes      map[string]any
-	SourceConnector string
-	SourcePriority  int
-	FreshnessPolicy string
-	TTLSeconds      int
-	CallerIsMSP     bool
-	Now             time.Time
-}
-
-func (e *Engine) ApplyAssertion(a Assertion) error {
-	if a.Now.IsZero() {
-		a.Now = time.Now().UTC()
-	}
-	if a.TTLSeconds <= 0 {
-		a.TTLSeconds = 3600
-	}
-	if a.FreshnessPolicy == "" {
-		a.FreshnessPolicy = "connector_heartbeat_ttl"
-	}
-	if a.FreshnessPolicy == "human_attested" && a.TTLSeconds < 86400*30 {
-		// Human-attested business/non-IaC nodes default to a 90-day attestation window
-		a.TTLSeconds = 86400 * 90
-	}
-	if a.SourcePriority <= 0 {
-		a.SourcePriority = 70
-	}
-
-	objTenant := a.ObjectTenantID
-	if objTenant == "" {
-		objTenant = a.TenantID
-	}
-
-	// Enforce Red-Team Fix A3.14: forbid sibling-client-to-sibling-client graph poisoning!
-	if objTenant != a.TenantID {
-		if !a.CallerIsMSP {
-			return errors.New("only MSP operators may assert cross-tenant shared-infrastructure edges")
-		}
-		if a.TenantID != e.rootInfraTenantID && objTenant != e.rootInfraTenantID {
-			return errors.New("cross-tenant graph edges are restricted strictly to provider root_infra_tenant_id")
-		}
-	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	e.nextAssertionID++
-	subjURI := e.resolveURI(a.TenantID, a.SubjectURI)
-	staleAfter := a.Now.Add(time.Duration(a.TTLSeconds) * time.Second).UnixMilli()
-
-	switch a.Kind {
-	case "node_upsert", "node_retire":
-		if _, ok := allowedSidLabels[a.SubjectLayer]; !ok {
-			return fmt.Errorf("invalid subject_layer %q", a.SubjectLayer)
-		}
-		nk := nodeKey(a.TenantID, subjURI)
-		snap, exists := e.nodes[nk]
-		if !exists {
-			snap = &NodeSnapshot{
-				TenantID:         a.TenantID,
-				SidURI:           subjURI,
-				SidLayer:         a.SubjectLayer,
-				Subtype:          a.SubjectSubtype,
-				MergedProperties: make(map[string]any),
-				ActiveSources:    make(map[string]SourceContribution),
-			}
-			e.nodes[nk] = snap
-		}
-		if a.Kind == "node_retire" {
-			delete(snap.ActiveSources, a.SourceConnector)
-		} else {
-			snap.ActiveSources[a.SourceConnector] = SourceContribution{
-				AssertionID:       e.nextAssertionID,
-				SourceConnector:   a.SourceConnector,
-				SourcePriority:    a.SourcePriority,
-				FreshnessPolicy:   a.FreshnessPolicy,
-				StaleAfterEpochMS: staleAfter,
-				Attributes:        SanitizeAttributes(a.Attributes),
-			}
-		}
-		recomputeNodeSnapshot(snap, a.SubjectLayer, a.SubjectSubtype, a.Now)
-
-	case "edge_upsert", "edge_retire":
-		if !allowedPredicates[a.Predicate] {
-			return fmt.Errorf("invalid predicate %q", a.Predicate)
-		}
-		objURI := e.resolveURI(objTenant, a.ObjectURI)
-		// Stub-create endpoints if out-of-order so edges are never dropped!
-		e.ensureStubNodeLocked(a.TenantID, subjURI, a.SubjectLayer, a.SubjectSubtype, staleAfter, a.Now)
-		e.ensureStubNodeLocked(objTenant, objURI, a.ObjectLayer, "StubEntity", staleAfter, a.Now)
-
-		ek := strings.Join([]string{a.TenantID, subjURI, a.Predicate, objTenant, objURI}, "|")
-		e.edges[ek] = &EdgeSnapshot{
-			SubjectTenantID:   a.TenantID,
-			SubjectURI:        subjURI,
-			Predicate:         a.Predicate,
-			ObjectTenantID:    objTenant,
-			ObjectURI:         objURI,
-			HighestSource:     a.SourceConnector,
-			FreshnessPolicy:   a.FreshnessPolicy,
-			StaleAfterEpochMS: staleAfter,
-			Active:            a.Kind == "edge_upsert",
-		}
-	default:
-		return fmt.Errorf("unknown assertion_kind %q", a.Kind)
-	}
-	return nil
 }
 
 func (e *Engine) ensureStubNodeLocked(tenantID, uri, layer, subtype string, staleAfter int64, now time.Time) {
@@ -348,54 +224,6 @@ func (e *Engine) ensureStubNodeLocked(tenantID, uri, layer, subtype string, stal
 		ActiveSources:     make(map[string]SourceContribution),
 		UpdatedAt:         now,
 	}
-}
-
-func recomputeNodeSnapshot(snap *NodeSnapshot, fallbackLayer, fallbackSubtype string, now time.Time) {
-	if len(snap.ActiveSources) == 0 {
-		snap.Active = false
-		snap.UpdatedAt = now
-		return
-	}
-	snap.Active = true
-	sources := make([]SourceContribution, 0, len(snap.ActiveSources))
-	for _, s := range snap.ActiveSources {
-		sources = append(sources, s)
-	}
-	// Sort ascending by priority so higher-priority connectors overwrite lower-priority fields!
-	sort.Slice(sources, func(i, j int) bool {
-		if sources[i].SourcePriority != sources[j].SourcePriority {
-			return sources[i].SourcePriority < sources[j].SourcePriority
-		}
-		return sources[i].AssertionID < sources[j].AssertionID
-	})
-
-	merged := make(map[string]any)
-	var maxStale int64
-	freshPolicy := "connector_heartbeat_ttl"
-	for _, src := range sources {
-		for k, v := range src.Attributes {
-			merged[k] = v
-		}
-		if src.StaleAfterEpochMS > maxStale {
-			maxStale = src.StaleAfterEpochMS
-		}
-		if src.FreshnessPolicy == "human_attested" {
-			freshPolicy = "human_attested"
-		}
-	}
-
-	snap.SidLayer = fallbackLayer
-	snap.Subtype = fallbackSubtype
-	snap.MergedProperties = merged
-	snap.StaleAfterEpochMS = maxStale
-	snap.FreshnessPolicy = freshPolicy
-	snap.DisplayName = strOrDefault(merged["display_name"], snap.SidURI)
-	snap.Environment = strings.ToLower(strOrDefault(merged["environment"], "production"))
-	snap.BusinessCriticality = strings.ToLower(strOrDefault(merged["business_criticality"], "high"))
-	if b, ok := merged["require_client_prod_cosign"].(bool); ok {
-		snap.RequireClientProdCosign = b
-	}
-	snap.UpdatedAt = now
 }
 
 func strOrDefault(v any, def string) string {

@@ -7,14 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/graph"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 type storedGraphMergedState struct {
@@ -30,17 +31,6 @@ type storedGraphMergedState struct {
 	LastObservedUnix int64          `json:"last_observed_unix"`
 }
 
-type storedSourceEntry struct {
-	AssertionID       int64          `json:"assertion_id"`
-	SourceConnector   string         `json:"source_connector"`
-	SourcePriority    int            `json:"source_priority"`
-	Subtype           string         `json:"subtype"`
-	FreshnessPolicy   string         `json:"freshness_policy"`
-	TTLSeconds        int            `json:"ttl_seconds"`
-	StaleAfterEpochMS int64          `json:"stale_after_epoch_ms"`
-	Attributes        map[string]any `json:"attributes"`
-}
-
 func snapshotKeySHA256(isEdge bool, subjectURI, predicate, objectTenantID, objectURI string) string {
 	var raw string
 	if isEdge {
@@ -52,130 +42,23 @@ func snapshotKeySHA256(isEdge bool, subjectURI, predicate, objectTenantID, objec
 	return hex.EncodeToString(sum[:])
 }
 
-func decodeStoredActiveSources(raw []byte) map[string]storedSourceEntry {
-	out := make(map[string]storedSourceEntry)
+func decodeStoredActiveSources(raw []byte) (map[string]graph.SourceContribution, error) {
+	sources := make(map[string]graph.SourceContribution)
 	if len(raw) == 0 {
-		return out
+		return sources, nil
 	}
-	if err := json.Unmarshal(raw, &out); err == nil && len(out) > 0 {
-		hasStruct := false
-		for _, v := range out {
-			if v.SourcePriority > 0 || len(v.Attributes) > 0 {
-				hasStruct = true
-				break
-			}
-		}
-		if hasStruct {
-			return out
-		}
+	if err := json.Unmarshal(raw, &sources); err != nil {
+		return nil, fmt.Errorf("invalid graph snapshot contributions: %w", err)
 	}
-	// Legacy `{ "connector": 90 }` compatibility fallback
-	var legacy map[string]int
-	if json.Unmarshal(raw, &legacy) == nil {
-		for k, prio := range legacy {
-			out[k] = storedSourceEntry{
-				SourceConnector: k,
-				SourcePriority:  prio,
-			}
+	if len(sources) == 0 {
+		return nil, errors.New("active graph snapshot has no sources")
+	}
+	for _, src := range sources {
+		if src.SourceConnector == "" || src.AssertionID <= 0 || src.SourcePriority <= 0 || src.StaleAfterEpochMS == 0 {
+			return nil, errors.New("incomplete graph snapshot contribution")
 		}
 	}
-	return out
-}
-
-func (s *Store) ListNodeAssertions(ctx context.Context, sess SessionContext, tenantID, subjectURI string) ([]*v1.AssertionProvenanceRecord, error) {
-	var out []*v1.AssertionProvenanceRecord
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		resolved, err := resolveAliasURITx(ctx, tx, tenantID, subjectURI)
-		if err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `
-			SELECT assertion_id, assertion_kind, source_connector, source_priority,
-			       freshness_policy, ttl_seconds, attributes::TEXT, valid_from, valid_to, recorded_at
-			  FROM public.graph_assertions
-			 WHERE tenant_id = $1::UUID AND subject_uri = $2
-			 ORDER BY assertion_id DESC
-			 LIMIT 100
-		`, tenantID, resolved)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var rec v1.AssertionProvenanceRecord
-			var kindStr, freshStr string
-			var validFrom, recordedAt time.Time
-			var validTo *time.Time
-			if err := rows.Scan(
-				&rec.AssertionId, &kindStr, &rec.SourceConnector, &rec.SourcePriority,
-				&freshStr, &rec.TtlSeconds, &rec.AttributesJson, &validFrom, &validTo, &recordedAt,
-			); err != nil {
-				return err
-			}
-			switch kindStr {
-			case "node_retire":
-				rec.AssertionKind = v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE
-			case "edge_upsert":
-				rec.AssertionKind = v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT
-			case "edge_retire":
-				rec.AssertionKind = v1.AssertionKind_ASSERTION_KIND_EDGE_RETIRE
-			default:
-				rec.AssertionKind = v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT
-			}
-			if freshStr == "human_attested" {
-				rec.FreshnessPolicy = v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED
-			} else {
-				rec.FreshnessPolicy = v1.FreshnessPolicy_FRESHNESS_POLICY_CONNECTOR_HEARTBEAT_TTL
-			}
-			rec.ValidFrom = timestamppb.New(validFrom)
-			if validTo != nil {
-				rec.ValidTo = timestamppb.New(*validTo)
-			}
-			rec.RecordedAt = timestamppb.New(recordedAt)
-			out = append(out, &rec)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func validateGraphAssertion(a graph.Assertion) error {
-	if !isValidUUIDStr(a.TenantID) {
-		return fmt.Errorf("invalid tenant_id %q", a.TenantID)
-	}
-	switch a.Kind {
-	case "node_upsert", "node_retire":
-		if strings.TrimSpace(a.SubjectLayer) == "" || strings.TrimSpace(a.SubjectURI) == "" {
-			return fmt.Errorf("%s requires non-empty subject_layer and subject_uri", a.Kind)
-		}
-	case "edge_upsert", "edge_retire":
-		if strings.TrimSpace(a.SubjectLayer) == "" || strings.TrimSpace(a.SubjectURI) == "" ||
-			strings.TrimSpace(a.Predicate) == "" || strings.TrimSpace(a.ObjectLayer) == "" || strings.TrimSpace(a.ObjectURI) == "" {
-			return fmt.Errorf("%s requires non-empty subject_layer, subject_uri, predicate, object_layer, and object_uri", a.Kind)
-		}
-	default:
-		return fmt.Errorf("unsupported assertion kind %q", a.Kind)
-	}
-	return nil
-}
-
-func isValidUUIDStr(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) != 36 {
-		return false
-	}
-	for i, c := range trimmed {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-			continue
-		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
+	return sources, nil
 }
 
 func lockGraphSnapshotKeyTx(ctx context.Context, tx pgx.Tx, tenantID, keySHA string) error {
@@ -186,233 +69,150 @@ func lockGraphSnapshotKeyTx(ctx context.Context, tx pgx.Tx, tenantID, keySHA str
 	return nil
 }
 
-// UpsertGraphAssertion persists a SID topology assertion into `graph_assertions`
-// (triggering `trg_enforce_cross_tenant_graph_edge` in PostgreSQL!), acquires a per-entity
-// transaction-scoped advisory lock (`B10`) before `SELECT ... FOR UPDATE` multi-connector
-// `SourcePriority` compaction into `graph_snapshots`, maintains temporal `resource_presence_intervals`
-// (`B24`), and emits the **compacted merged assertion** to `wal_relay_events`
-// (`openmsp.<tenant_id>.graph_assertions`) so Neo4j `TEMPLATE A1/A2` never clobbers higher-priority
-// attributes (**Hardening-Q4**)!
 func (s *Store) UpsertGraphAssertion(ctx context.Context, sess SessionContext, a graph.Assertion) error {
-	if sess.ScopeMode == "platform_admin" || sess.ScopeMode == "system_projector" {
-		a.CallerIsMSP = true
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return UpsertGraphAssertionTx(ctx, tx, a)
-	})
+	_, err := s.AssertTopologyBatch(ctx, sess, []graph.Assertion{a})
+	return err
 }
 
-// AssertTopologyBatch validates EVERY assertion up front and commits the entire batch inside
-// ONE atomic PostgreSQL transaction (`B16`). If any entry fails validation or SQL constraints,
-// zero rows or WAL events are committed. Advisory locks are pre-acquired in deterministic key
-// order to eliminate cross-batch deadlocks (`B10`).
-func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, assertions []graph.Assertion) (int, error) {
-	if len(assertions) == 0 {
-		return 0, nil
+func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, assertions []graph.Assertion) ([]graph.AppliedAssertion, error) {
+	var records []graph.AppliedAssertion
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		records, err = applyGraphAssertionsTx(ctx, tx, sess, assertions)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	prepared := make([]graph.Assertion, len(assertions))
+	return records, nil
+}
+
+// Hold the alias sets until commit, then lock canonical snapshot keys in
+// stable order. A single writer and a batch must acquire the same locks.
+func applyGraphAssertionsTx(ctx context.Context, tx pgx.Tx, sess SessionContext, assertions []graph.Assertion) ([]graph.AppliedAssertion, error) {
+	records := make([]graph.AppliedAssertion, len(assertions))
 	for i, a := range assertions {
 		if sess.ScopeMode == "platform_admin" || sess.ScopeMode == "system_projector" {
 			a.CallerIsMSP = true
 		}
-		if err := validateGraphAssertion(a); err != nil {
-			return 0, fmt.Errorf("topology batch assertion[%d]: %w", i, err)
+		if err := a.Prepare(); err != nil {
+			return nil, fmt.Errorf("topology batch assertion[%d]: %w", i, err)
 		}
-		prepared[i] = a
+		records[i].Assertion = a
 	}
-
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		type lockTarget struct {
-			tenantID string
-			keySHA   string
-		}
-		seen := make(map[string]lockTarget, len(prepared))
-		for i := range prepared {
-			a := &prepared[i]
-			keySHA, err := resolveGraphAssertion(ctx, tx, a)
-			if err != nil {
-				return err
-			}
-			dedupKey := a.TenantID + "|" + keySHA
-			seen[dedupKey] = lockTarget{tenantID: a.TenantID, keySHA: keySHA}
-		}
-		order := make([]string, 0, len(seen))
-		for k := range seen {
-			order = append(order, k)
-		}
-		sort.Strings(order)
-		for _, k := range order {
-			lt := seen[k]
-			if err := lockGraphSnapshotKeyTx(ctx, tx, lt.tenantID, lt.keySHA); err != nil {
-				return err
-			}
-		}
-		for i, a := range prepared {
-			if err := applyLockedGraphAssertionTx(ctx, tx, a); err != nil {
-				return fmt.Errorf("topology batch assertion[%d]: %w", i, err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+	if err := holdAliasSets(ctx, tx, records); err != nil {
+		return nil, err
 	}
-	return len(prepared), nil
-}
-
-func resolveGraphAssertion(ctx context.Context, tx pgx.Tx, a *graph.Assertion) (string, error) {
-	var err error
-	a.SubjectURI, err = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
-	if err != nil {
-		return "", err
-	}
-	isEdge := strings.HasPrefix(a.Kind, "edge_")
-	if isEdge {
-		a.ObjectTenantID = firstNonEmptyStr(strings.TrimSpace(a.ObjectTenantID), a.TenantID)
-		if a.ObjectTenantID == a.TenantID {
+	for i := range records {
+		a := &records[i].Assertion
+		var err error
+		a.SubjectURI, err = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
+		if err != nil {
+			return nil, err
+		}
+		if a.IsEdge() {
 			a.ObjectURI, err = resolveAliasURITx(ctx, tx, a.ObjectTenantID, a.ObjectURI)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 		}
 	}
-	return snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, a.ObjectTenantID, a.ObjectURI), nil
+	return applyCanonicalBatchTx(ctx, tx, records)
 }
 
-func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) error {
-	key, err := resolveGraphAssertion(ctx, tx, &a)
-	if err != nil {
-		return err
+func applyCanonicalBatchTx(ctx context.Context, tx pgx.Tx, records []graph.AppliedAssertion) ([]graph.AppliedAssertion, error) {
+	type lockTarget struct{ tenant, key string }
+	targets := make(map[string]lockTarget, len(records))
+	for i := range records {
+		a := &records[i].Assertion
+		key := snapshotKeySHA256(a.IsEdge(), a.SubjectURI, a.Predicate, a.ObjectTenantID, a.ObjectURI)
+		targets[a.TenantID+"|"+key] = lockTarget{a.TenantID, key}
 	}
-	if err := lockGraphSnapshotKeyTx(ctx, tx, a.TenantID, key); err != nil {
-		return err
+	for _, k := range slices.Sorted(maps.Keys(targets)) {
+		lt := targets[k]
+		if err := lockGraphSnapshotKeyTx(ctx, tx, lt.tenant, lt.key); err != nil {
+			return nil, err
+		}
 	}
-	return applyLockedGraphAssertionTx(ctx, tx, a)
+	for i := range records {
+		if err := applyLockedGraphAssertionTx(ctx, tx, &records[i]); err != nil {
+			return nil, fmt.Errorf("topology batch assertion[%d]: %w", i, err)
+		}
+	}
+	return records, nil
+}
+
+func holdAliasSets(ctx context.Context, tx pgx.Tx, items []graph.AppliedAssertion) error {
+	tenants := map[string]bool{}
+	for _, item := range items {
+		tenants[item.TenantID] = true
+		if item.IsEdge() {
+			tenants[item.ObjectTenantID] = true
+		}
+	}
+	for _, tid := range slices.Sorted(maps.Keys(tenants)) {
+		if !id.IsUUID(tid) {
+			return fmt.Errorf("%w: invalid tenant ID", graph.ErrInvalidAssertion)
+		}
+		if err := holdAliasesTx(ctx, tx, tid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // The lock was acquired on resolved URIs. Re-reading a mapping here could
 // write to a different snapshot than the one protected by the lock.
-func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) error {
-	if a.Now.IsZero() {
-		a.Now = time.Now().UTC()
+func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, record *graph.AppliedAssertion) error {
+	a := record.Assertion
+	isEdge := a.IsEdge()
+	keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, a.ObjectTenantID, a.ObjectURI)
+	attrBytes, err := json.Marshal(graph.SanitizeAttributes(a.Attributes))
+	if err != nil {
+		return fmt.Errorf("%w: invalid attributes: %v", graph.ErrInvalidAssertion, err)
 	}
-	prio := a.SourcePriority
-	if prio <= 0 {
-		prio = 70
-	}
-	if prio > 110 {
-		prio = 110
-	}
-	freshness := strings.TrimSpace(a.FreshnessPolicy)
-	if freshness == "" {
-		freshness = "connector_heartbeat_ttl"
-	}
-	ttl := a.TTLSeconds
-	if ttl <= 0 {
-		if freshness == "human_attested" {
-			ttl = 86400 * 90
-		} else {
-			ttl = 3600
-		}
-	}
-	if freshness == "human_attested" && ttl < 86400*30 {
-		ttl = 86400 * 90
-	}
-	subtype := strings.TrimSpace(a.SubjectSubtype)
-	if subtype == "" {
-		subtype = "GenericEntity"
-	}
-	sourceConn := firstNonEmptyStr(a.SourceConnector, "manual")
-
-	objTenant := a.ObjectTenantID
-	isEdge := strings.HasPrefix(a.Kind, "edge_")
-	keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
-	staleAfterMS := a.Now.Add(time.Duration(ttl) * time.Second).UnixMilli()
-
-	var objLayer any
-	if strings.TrimSpace(a.ObjectLayer) != "" {
-		objLayer = a.ObjectLayer
-	}
-	sanitizedAttrs := graph.SanitizeAttributes(a.Attributes)
-	attrBytes := marshalJSONOrEmpty(sanitizedAttrs)
-
 	var assertionID int64
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO public.graph_assertions (
 			tenant_id, assertion_kind, subject_layer, subject_uri, subject_subtype,
 			predicate, object_tenant_id, object_layer, object_uri, attributes,
-			source_connector, source_priority, freshness_policy, ttl_seconds, valid_from
+			source_connector, source_priority, freshness_policy, ttl_seconds, valid_from,valid_to,source_binding_id,confidence
 		) VALUES (
 			$1::UUID, $2, $3::sid_entity_layer, $4, $5,
 			$6, $7, $8::sid_entity_layer, $9, $10::JSONB,
-			$11, $12, $13, $14, $15
+			$11, $12, $13, $14, $15, $16, $17, $18
 		)
 		RETURNING assertion_id
 	`,
-		a.TenantID, a.Kind, a.SubjectLayer, a.SubjectURI, subtype,
-		nullableString(a.Predicate), nullableUUID(objTenant), objLayer, nullableString(a.ObjectURI), attrBytes,
-		sourceConn, prio, freshness, ttl, a.Now,
+		a.TenantID, a.Kind, a.SubjectLayer, a.SubjectURI, a.SubjectSubtype,
+		nullableString(a.Predicate), nullableUUID(a.ObjectTenantID), nullableString(a.ObjectLayer), nullableString(a.ObjectURI), attrBytes,
+		a.SourceConnector, a.SourcePriority, a.FreshnessPolicy, a.TTLSeconds, a.ValidFrom, a.ValidTo, nullableUUID(a.SourceBindingID), a.Confidence,
 	).Scan(&assertionID)
 	if err != nil {
 		return fmt.Errorf("insert graph_assertion: %w", err)
 	}
 
-	// Lock any existing `graph_snapshots` row for `(tenant_id, entity_key_sha256)` (`FOR UPDATE`)
-	var (
-		existingMergedRaw  []byte
-		existingSourcesRaw []byte
-		existingSubtype    string
-		existingCosign     bool
-		hasExisting        bool
-	)
-	if qErr := tx.QueryRow(ctx, `
-		SELECT subtype, require_client_prod_cosign, merged_state, active_sources
-		  FROM public.graph_snapshots
-		 WHERE tenant_id = $1::UUID AND entity_key_sha256 = $2
-		   FOR UPDATE
-	`, a.TenantID, keySHA).Scan(&existingSubtype, &existingCosign, &existingMergedRaw, &existingSourcesRaw); qErr == nil {
-		hasExisting = true
-	} else if !errors.Is(qErr, pgx.ErrNoRows) {
-		return fmt.Errorf("lock graph_snapshot: %w", qErr)
+	var raw []byte
+	var existingLayer string
+	var cosign bool
+	err = tx.QueryRow(ctx, `
+     SELECT sid_layer::TEXT,require_client_prod_cosign,active_sources
+     FROM public.graph_snapshots WHERE tenant_id=$1::UUID AND entity_key_sha256=$2 FOR UPDATE
+  `, a.TenantID, keySHA).Scan(&existingLayer, &cosign, &raw)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("lock graph_snapshot: %w", err)
 	}
-
-	activeSources := decodeStoredActiveSources(existingSourcesRaw)
-	if hasExisting && len(activeSources) > 0 {
-		// Backfill legacy single-source attributes if needed
-		var prevMerged storedGraphMergedState
-		if json.Unmarshal(existingMergedRaw, &prevMerged) == nil {
-			for k, entry := range activeSources {
-				if len(entry.Attributes) == 0 && len(prevMerged.Attributes) > 0 {
-					entry.Attributes = prevMerged.Attributes
-					entry.Subtype = firstNonEmptyStr(entry.Subtype, existingSubtype)
-					entry.FreshnessPolicy = firstNonEmptyStr(entry.FreshnessPolicy, prevMerged.FreshnessPolicy)
-					entry.TTLSeconds = max(3600, prevMerged.TTLSeconds)
-					if entry.StaleAfterEpochMS == 0 {
-						entry.StaleAfterEpochMS = staleAfterMS
-					}
-					activeSources[k] = entry
-				}
-			}
-		}
+	if existingLayer != "" && existingLayer != a.SubjectLayer {
+		return fmt.Errorf("%w: cannot change the layer of an active SID", graph.ErrInvalidAssertion)
 	}
-
-	if strings.HasSuffix(a.Kind, "_retire") {
-		delete(activeSources, sourceConn)
-	} else {
-		activeSources[sourceConn] = storedSourceEntry{
-			AssertionID:       assertionID,
-			SourceConnector:   sourceConn,
-			SourcePriority:    prio,
-			Subtype:           subtype,
-			FreshnessPolicy:   freshness,
-			TTLSeconds:        ttl,
-			StaleAfterEpochMS: staleAfterMS,
-			Attributes:        sanitizedAttrs,
-		}
+	activeSources, err := decodeStoredActiveSources(raw)
+	if err != nil {
+		return err
 	}
-
-	compactedAssertion := a
-	compactedAssertion.ObjectTenantID = objTenant
+	compactedAssertion := a.Merge(activeSources, assertionID, cosign)
+	record.ID = assertionID
+	record.Active = !compactedAssertion.Retires()
+	record.Subtype = compactedAssertion.SubjectSubtype
 	obsUTC := a.Now.UTC()
 
 	if len(activeSources) == 0 {
@@ -420,7 +220,6 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Asserti
 			return err
 		}
 		if !isEdge {
-			// Close the open temporal presence interval (`B24`) while preserving historical months intact!
 			if _, pErr := tx.Exec(ctx, `
 				UPDATE public.resource_presence_intervals
 				   SET retired_at = GREATEST(first_observed_at, $3),
@@ -432,78 +231,23 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Asserti
 				return fmt.Errorf("retire resource_presence_interval: %w", pErr)
 			}
 		}
-		if isEdge {
-			compactedAssertion.Kind = "edge_retire"
-		} else {
-			compactedAssertion.Kind = "node_retire"
-		}
 	} else {
-		ordered := make([]storedSourceEntry, 0, len(activeSources))
-		for _, entry := range activeSources {
-			ordered = append(ordered, entry)
-		}
-		// Ascending sort by `(SourcePriority, AssertionID)` so higher-priority sources win!
-		sort.Slice(ordered, func(i, j int) bool {
-			if ordered[i].SourcePriority != ordered[j].SourcePriority {
-				return ordered[i].SourcePriority < ordered[j].SourcePriority
-			}
-			return ordered[i].AssertionID < ordered[j].AssertionID
+		merged := compactedAssertion
+		reqCosign, _ := merged.Attributes["require_client_prod_cosign"].(bool)
+		winningSubtype := merged.SubjectSubtype
+		mergedBytes, err := json.Marshal(storedGraphMergedState{
+			Attributes: merged.Attributes, Predicate: merged.Predicate, ObjectTenantID: merged.ObjectTenantID,
+			ObjectLayer: merged.ObjectLayer, ObjectURI: merged.ObjectURI, HighestSource: merged.SourceConnector,
+			FreshnessPolicy: merged.FreshnessPolicy, TTLSeconds: merged.TTLSeconds,
+			StaleAfterMS: merged.StaleAfterEpochMS, LastObservedUnix: merged.Now.Unix(),
 		})
-
-		mergedAttrs := make(map[string]any)
-		mergedFresh := "connector_heartbeat_ttl"
-		var maxStaleMS int64
-		winningSubtype := subtype
-		winningSource := sourceConn
-		winningPrio := prio
-		for _, src := range ordered {
-			for k, v := range src.Attributes {
-				mergedAttrs[k] = v
-			}
-			if src.FreshnessPolicy == "human_attested" {
-				mergedFresh = "human_attested"
-			}
-			if src.StaleAfterEpochMS > maxStaleMS {
-				maxStaleMS = src.StaleAfterEpochMS
-			}
-			if src.Subtype != "" && src.Subtype != "GenericEntity" {
-				winningSubtype = src.Subtype
-			}
-			winningSource = src.SourceConnector
-			winningPrio = src.SourcePriority
+		if err != nil {
+			return err
 		}
-
-		effectiveTTL := int((maxStaleMS - a.Now.UnixMilli()) / 1000)
-		if effectiveTTL <= 0 {
-			effectiveTTL = ttl
+		sourcesBytes, err := json.Marshal(activeSources)
+		if err != nil {
+			return err
 		}
-		reqCosign := existingCosign
-		if rawCosign, hasCosign := a.Attributes["require_client_prod_cosign"].(bool); hasCosign {
-			if rawCosign {
-				reqCosign = true
-			} else if a.CallerIsMSP {
-				reqCosign = false
-			}
-		}
-		if reqCosign {
-			mergedAttrs["require_client_prod_cosign"] = true
-		}
-
-		mergedState := storedGraphMergedState{
-			Attributes:       mergedAttrs,
-			Predicate:        a.Predicate,
-			ObjectTenantID:   objTenant,
-			ObjectLayer:      a.ObjectLayer,
-			ObjectURI:        a.ObjectURI,
-			HighestSource:    winningSource,
-			FreshnessPolicy:  mergedFresh,
-			TTLSeconds:       effectiveTTL,
-			StaleAfterMS:     maxStaleMS,
-			LastObservedUnix: a.Now.Unix(),
-		}
-		mergedBytes, _ := json.Marshal(mergedState)
-		sourcesBytes, _ := json.Marshal(activeSources)
-
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.graph_snapshots (
 				tenant_id, entity_key_sha256, sid_uri, is_edge, sid_layer, subtype,
@@ -527,8 +271,7 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Asserti
 		}
 
 		if !isEdge {
-			// Maintain temporal `resource_presence_intervals` so post-period renames/updates
-			// preserve `first_observed_at` and never alter historical billing months (`B24`)!
+			// A subtype change must preserve the start of the billing interval.
 			resKind := firstNonEmptyStr(winningSubtype, a.SubjectLayer)
 			tag, pErr := tx.Exec(ctx, `
 				UPDATE public.resource_presence_intervals
@@ -556,22 +299,12 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Asserti
 			}
 		}
 
-		// Even if a lower-priority source issued `node_retire`, other active sources remain,
-		// so emit the compacted `node_upsert`/`edge_upsert` to keep Neo4j 100% consistent!
-		if isEdge {
-			compactedAssertion.Kind = "edge_upsert"
-		} else {
-			compactedAssertion.Kind = "node_upsert"
-		}
-		compactedAssertion.SubjectSubtype = winningSubtype
-		compactedAssertion.Attributes = mergedAttrs
-		compactedAssertion.SourceConnector = winningSource
-		compactedAssertion.SourcePriority = winningPrio
-		compactedAssertion.FreshnessPolicy = mergedFresh
-		compactedAssertion.TTLSeconds = effectiveTTL
 	}
 
-	walPayload, _ := json.Marshal(compactedAssertion)
+	walPayload, err := json.Marshal(compactedAssertion)
+	if err != nil {
+		return err
+	}
 	_, err = EmitWALRelayEventTx(ctx, tx, WALEventInput{
 		TenantID:      a.TenantID,
 		NATSSubject:   fmt.Sprintf("openmsp.%s.graph_assertions", a.TenantID),
@@ -586,64 +319,31 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Asserti
 	return err
 }
 
-func rowToNodeSnapshot(tenantID, sidURI, layerStr, subtype string, reqCosign bool, mergedRaw, sourcesRaw []byte, updatedAt time.Time) graph.NodeSnapshot {
+func snapshotAssertion(tenant, uri, layer, subtype string, edge, cosign bool, raw []byte) (graph.Assertion, error) {
 	var merged storedGraphMergedState
-	_ = json.Unmarshal(mergedRaw, &merged)
+	if err := json.Unmarshal(raw, &merged); err != nil {
+		return graph.Assertion{}, fmt.Errorf("decode graph snapshot: %w", err)
+	}
+	if merged.StaleAfterMS == 0 || merged.LastObservedUnix == 0 || merged.HighestSource == "" {
+		return graph.Assertion{}, errors.New("incomplete graph snapshot")
+	}
 	if merged.Attributes == nil {
 		merged.Attributes = make(map[string]any)
 	}
-	staleMS := merged.StaleAfterMS
-	if staleMS == 0 {
-		obs := updatedAt
-		if merged.LastObservedUnix > 0 {
-			obs = time.Unix(merged.LastObservedUnix, 0).UTC()
-		}
-		ttl := merged.TTLSeconds
-		if ttl <= 0 {
-			ttl = 3600
-		}
-		staleMS = obs.Add(time.Duration(ttl) * time.Second).UnixMilli()
+	if cosign {
+		merged.Attributes["require_client_prod_cosign"] = true
 	}
-	storedSources := decodeStoredActiveSources(sourcesRaw)
-	contrib := make(map[string]graph.SourceContribution, len(storedSources))
-	for k, v := range storedSources {
-		contrib[k] = graph.SourceContribution{
-			AssertionID:       v.AssertionID,
-			SourceConnector:   firstNonEmptyStr(v.SourceConnector, k),
-			SourcePriority:    v.SourcePriority,
-			FreshnessPolicy:   v.FreshnessPolicy,
-			StaleAfterEpochMS: v.StaleAfterEpochMS,
-			Attributes:        v.Attributes,
-		}
+	kind := "node_upsert"
+	if edge {
+		kind = "edge_upsert"
 	}
-	disp := sidURI
-	if d, ok := merged.Attributes["display_name"].(string); ok && d != "" {
-		disp = d
-	}
-	env := "production"
-	if e, ok := merged.Attributes["environment"].(string); ok && e != "" {
-		env = strings.ToLower(e)
-	}
-	crit := "high"
-	if c, ok := merged.Attributes["business_criticality"].(string); ok && c != "" {
-		crit = strings.ToLower(c)
-	}
-	return graph.NodeSnapshot{
-		TenantID:                tenantID,
-		SidURI:                  sidURI,
-		SidLayer:                layerStr,
-		Subtype:                 subtype,
-		DisplayName:             disp,
-		Environment:             env,
-		BusinessCriticality:     crit,
-		RequireClientProdCosign: reqCosign,
-		FreshnessPolicy:         firstNonEmptyStr(merged.FreshnessPolicy, "connector_heartbeat_ttl"),
-		StaleAfterEpochMS:       staleMS,
-		Active:                  true,
-		MergedProperties:        merged.Attributes,
-		ActiveSources:           contrib,
-		UpdatedAt:               updatedAt,
-	}
+	return graph.Assertion{
+		TenantID: tenant, SubjectURI: uri, SubjectLayer: layer, SubjectSubtype: subtype, Kind: kind,
+		Predicate: merged.Predicate, ObjectTenantID: merged.ObjectTenantID, ObjectLayer: merged.ObjectLayer,
+		ObjectURI: merged.ObjectURI, Attributes: merged.Attributes, SourceConnector: merged.HighestSource,
+		FreshnessPolicy: merged.FreshnessPolicy, TTLSeconds: merged.TTLSeconds, StaleAfterEpochMS: merged.StaleAfterMS,
+		CallerIsMSP: true, Now: time.Unix(merged.LastObservedUnix, 0).UTC(),
+	}, nil
 }
 
 func (s *Store) GetGraphNode(ctx context.Context, sess SessionContext, tenantID, sidURI string) (graph.NodeSnapshot, bool, error) {
@@ -704,78 +404,71 @@ func inventoryTx(ctx context.Context, tx pgx.Tx, tenantIDs []string, filter grap
 		if err := row.Scan(&tenant, &uri, &layer, &subtype, &cosign, &merged, &sources, &updated); err != nil {
 			return graph.NodeSnapshot{}, err
 		}
-		return rowToNodeSnapshot(tenant, uri, layer, subtype, cosign, merged, sources, updated), nil
+		a, err := snapshotAssertion(tenant, uri, layer, subtype, false, cosign, merged)
+		if err != nil {
+			return graph.NodeSnapshot{}, err
+		}
+		active, err := decodeStoredActiveSources(sources)
+		if err != nil {
+			return graph.NodeSnapshot{}, err
+		}
+		a.Now = updated
+		return a.Node(active), nil
 	})
 }
 
-// LoadAllCompactedGraphAssertions loads every compacted node and edge from `public.graph_snapshots`
-// (nodes first, edges second) under `system_projector` scope so `Neo4jProjector` can cold-seed
-// or DR-recover any Neo4j pod without waiting on historic JetStream retention (**Hardening-Q4**).
-func (s *Store) LoadAllCompactedGraphAssertions(ctx context.Context) ([]graph.Assertion, error) {
-	var out []graph.Assertion
-	now := time.Now().UTC()
-	err := s.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT tenant_id::TEXT, sid_uri, is_edge, sid_layer::TEXT, subtype, require_client_prod_cosign, merged_state
-			  FROM public.graph_snapshots
-			 ORDER BY is_edge ASC, updated_at ASC
-		`)
+// Load aliases and snapshots in one statement so they share an MVCC snapshot.
+// Incident creation can call this while holding its own graph and alarm locks.
+// Opening a second transaction here can exhaust the connection pool.
+func visitSnapshots(ctx context.Context, tx pgx.Tx, alias func(string, graph.Alias), visit func(graph.Assertion, map[string]graph.SourceContribution) error) error {
+	rows, err := tx.Query(ctx, `
+		SELECT tenant_id::text, sid_uri, is_edge, sid_layer::text, subtype,
+		       require_client_prod_cosign, merged_state, active_sources,
+		       NULL::text AS alias_target, updated_at, entity_key_sha256
+		FROM public.graph_snapshots
+		UNION ALL
+		SELECT tenant_id::text, alias_uri, false, '', '', false, NULL, NULL,
+		       canonical_sid_uri, updated_at, ''
+		FROM public.graph_entity_aliases
+		WHERE $1
+		ORDER BY is_edge, updated_at, tenant_id, entity_key_sha256
+	`, alias != nil)
+	if err != nil {
+		return err
+	}
+	var tenant, uri, layer, subtype string
+	var target *string
+	var edge, cosign bool
+	var merged, sources []byte
+	_, err = pgx.ForEachRow(rows, []any{&tenant, &uri, &edge, &layer, &subtype, &cosign, &merged, &sources, &target, nil, nil}, func() error {
+		if target != nil {
+			alias(tenant, graph.Alias{URI: uri, CanonicalURI: *target})
+			return nil
+		}
+		a, err := snapshotAssertion(tenant, uri, layer, subtype, edge, cosign, merged)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var (
-				tenantID, sidURI, layerStr, subtype string
-				isEdge, reqCosign                   bool
-				mergedRaw                           []byte
-			)
-			if err := rows.Scan(&tenantID, &sidURI, &isEdge, &layerStr, &subtype, &reqCosign, &mergedRaw); err != nil {
-				return err
-			}
-			var merged storedGraphMergedState
-			_ = json.Unmarshal(mergedRaw, &merged)
-			if reqCosign {
-				if merged.Attributes == nil {
-					merged.Attributes = make(map[string]any)
-				}
-				merged.Attributes["require_client_prod_cosign"] = true
-			}
-			obsAt := now
-			if merged.LastObservedUnix > 0 {
-				obsAt = time.Unix(merged.LastObservedUnix, 0).UTC()
-			}
-			kind := "node_upsert"
-			if isEdge {
-				kind = "edge_upsert"
-			}
-			out = append(out, graph.Assertion{
-				TenantID:        tenantID,
-				Kind:            kind,
-				SubjectLayer:    layerStr,
-				SubjectURI:      sidURI,
-				SubjectSubtype:  subtype,
-				Predicate:       merged.Predicate,
-				ObjectTenantID:  firstNonEmptyStr(merged.ObjectTenantID, tenantID),
-				ObjectLayer:     merged.ObjectLayer,
-				ObjectURI:       merged.ObjectURI,
-				Attributes:      merged.Attributes,
-				SourceConnector: firstNonEmptyStr(merged.HighestSource, "postgres-snapshot"),
-				SourcePriority:  100,
-				FreshnessPolicy: firstNonEmptyStr(merged.FreshnessPolicy, "connector_heartbeat_ttl"),
-				TTLSeconds:      max(60, merged.TTLSeconds),
-				CallerIsMSP:     true,
-				Now:             obsAt,
-			})
+		active, err := decodeStoredActiveSources(sources)
+		if err != nil {
+			return err
 		}
-		return rows.Err()
+		return visit(a, active)
+	})
+	return err
+}
+
+func (s *Store) LoadAllCompactedGraphAssertions(ctx context.Context) ([]graph.Assertion, error) {
+	var out []graph.Assertion
+	err := s.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
+		return visitSnapshots(ctx, tx, nil, func(a graph.Assertion, _ map[string]graph.SourceContribution) error {
+			out = append(out, a)
+			return nil
+		})
 	})
 	return out, err
 }
 
-// ComputeFallbackBlastRadius computes blast radius from PostgreSQL `graph_snapshots` when all
-// Neo4j pods are unreachable/lagging, preserving anonymized cross-tenant shared-infra counts
-// while NEVER leaking unauthorized `SidURI`s and forcing `HasStaleTopologyHop = true` (**M2-Q5**).
 func (s *Store) ComputeFallbackBlastRadius(ctx context.Context, sess SessionContext, rootInfraTenantID, originTenantID string, originURIs []string, now time.Time) (graph.BlastRadiusReport, error) {
 	authMap := make(map[string]bool, len(sess.AuthorizedTenantIDs))
 	for _, tid := range sess.AuthorizedTenantIDs {
@@ -792,7 +485,7 @@ func (s *Store) ComputeFallbackBlastRadius(ctx context.Context, sess SessionCont
 	if rootInfraTenantID != "" && originTenantID == rootInfraTenantID {
 		hydrateSess = SessionContext{ScopeMode: "system_projector", AuthorizedTenantIDs: sess.AuthorizedTenantIDs}
 	}
-	eng, _, err := s.hydrateAuthorizedSnapshotEngine(ctx, hydrateSess, rootInfraTenantID, now)
+	eng, _, err := s.hydrateAuthorizedSnapshotEngine(ctx, hydrateSess, rootInfraTenantID)
 	if err != nil {
 		return graph.BlastRadiusReport{TargetIsStale: true}, err
 	}
@@ -801,7 +494,7 @@ func (s *Store) ComputeFallbackBlastRadius(ctx context.Context, sess SessionCont
 }
 
 func (s *Store) CorrelateFallbackRecentChanges(ctx context.Context, sess SessionContext, rootInfraTenantID, tenantID, originURI string, lookback time.Duration, maxHops int, now time.Time) ([]graph.CorrelatedChange, error) {
-	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID, now)
+	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -809,7 +502,7 @@ func (s *Store) CorrelateFallbackRecentChanges(ctx context.Context, sess Session
 }
 
 func (s *Store) BlastSubgraphFallback(ctx context.Context, sess SessionContext, rootInfraTenantID string, refs []graph.NodeRef, now time.Time) ([]graph.NodeSnapshot, []graph.EdgeSnapshot, error) {
-	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID, now)
+	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -818,7 +511,7 @@ func (s *Store) BlastSubgraphFallback(ctx context.Context, sess SessionContext, 
 }
 
 func (s *Store) SubgraphFromRootFallback(ctx context.Context, sess SessionContext, rootInfraTenantID, tenantID, rootURI string, maxDepth int, now time.Time) ([]graph.NodeSnapshot, []graph.EdgeSnapshot, error) {
-	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID, now)
+	eng, authMap, err := s.hydrateAuthorizedSnapshotEngine(ctx, sess, rootInfraTenantID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -826,7 +519,7 @@ func (s *Store) SubgraphFromRootFallback(ctx context.Context, sess SessionContex
 	return nodes, edges, nil
 }
 
-func (s *Store) hydrateAuthorizedSnapshotEngine(ctx context.Context, sess SessionContext, rootInfraTenantID string, now time.Time) (*graph.Engine, map[string]bool, error) {
+func (s *Store) hydrateAuthorizedSnapshotEngine(ctx context.Context, sess SessionContext, rootInfraTenantID string) (*graph.Engine, map[string]bool, error) {
 	eng := graph.NewEngine(rootInfraTenantID)
 	authMap := make(map[string]bool, len(sess.AuthorizedTenantIDs))
 	for _, tid := range sess.AuthorizedTenantIDs {
@@ -834,73 +527,7 @@ func (s *Store) hydrateAuthorizedSnapshotEngine(ctx context.Context, sess Sessio
 	}
 
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		aRows, err := tx.Query(ctx, "SELECT tenant_id::text, "+aliasColumns+" FROM public.graph_entity_aliases")
-		if err != nil {
-			return err
-		}
-		var tenant string
-		var a graph.Alias
-		if _, err := pgx.ForEachRow(aRows, []any{&tenant, &a.URI, &a.CanonicalURI, &a.Source, &a.Revision, &a.UpdatedAt}, func() error {
-			eng.RestoreAlias(tenant, a)
-			return nil
-		}); err != nil {
-			return err
-		}
-
-		rows, err := tx.Query(ctx, `
-			SELECT tenant_id::TEXT, sid_uri, is_edge, sid_layer::TEXT, subtype, require_client_prod_cosign, merged_state
-			  FROM public.graph_snapshots
-			 ORDER BY is_edge ASC
-		`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var (
-				tenantID, sidURI, layerStr, subtype string
-				isEdge, reqCosign                   bool
-				mergedRaw                           []byte
-			)
-			if err := rows.Scan(&tenantID, &sidURI, &isEdge, &layerStr, &subtype, &reqCosign, &mergedRaw); err != nil {
-				return err
-			}
-			var merged storedGraphMergedState
-			_ = json.Unmarshal(mergedRaw, &merged)
-			if reqCosign {
-				if merged.Attributes == nil {
-					merged.Attributes = make(map[string]any)
-				}
-				merged.Attributes["require_client_prod_cosign"] = true
-			}
-			obsAt := now
-			if merged.LastObservedUnix > 0 {
-				obsAt = time.Unix(merged.LastObservedUnix, 0).UTC()
-			}
-			kind := "node_upsert"
-			if isEdge {
-				kind = "edge_upsert"
-			}
-			_ = eng.ApplyAssertion(graph.Assertion{
-				TenantID:        tenantID,
-				Kind:            kind,
-				SubjectLayer:    layerStr,
-				SubjectURI:      sidURI,
-				SubjectSubtype:  subtype,
-				Predicate:       merged.Predicate,
-				ObjectTenantID:  merged.ObjectTenantID,
-				ObjectLayer:     merged.ObjectLayer,
-				ObjectURI:       merged.ObjectURI,
-				Attributes:      merged.Attributes,
-				SourceConnector: firstNonEmptyStr(merged.HighestSource, "postgres-snapshot"),
-				SourcePriority:  100,
-				FreshnessPolicy: merged.FreshnessPolicy,
-				TTLSeconds:      merged.TTLSeconds,
-				CallerIsMSP:     true,
-				Now:             obsAt,
-			})
-		}
-		return rows.Err()
+		return visitSnapshots(ctx, tx, eng.RestoreAlias, eng.RestoreSnapshot)
 	})
 	return eng, authMap, err
 }

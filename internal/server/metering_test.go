@@ -3,8 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -21,15 +19,7 @@ import (
 func TestPostgresConcurrentUsageStatements(t *testing.T) {
 	// Issue more statements than there are connections. Each writer must use
 	// one connection for the entire command, including its metrics snapshot.
-	if raw := os.Getenv("OPENMSP_TEST_PG_APP_DSN"); raw != "" {
-		u, err := url.Parse(raw)
-		if err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
-			q := u.Query()
-			q.Set("pool_max_conns", "2")
-			u.RawQuery = q.Encode()
-			t.Setenv("OPENMSP_TEST_PG_APP_DSN", u.String())
-		}
-	}
+	limitCommandPool(t, 2)
 	s, sess, actor := postgresCommandState(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

@@ -140,6 +140,7 @@ export interface ServiceOrderWorkflowOutput {
 }
 
 export interface ConnectorDiscoverySyncInput {
+  readonly connectorBindingVersion: string
   readonly tenantId: string
   readonly connectorBindingId: string
   readonly connectorType: string

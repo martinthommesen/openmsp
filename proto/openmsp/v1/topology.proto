@@ -91,7 +91,7 @@ message GraphAssertionInput {
   string attributes_json = 9;
   FreshnessPolicy freshness_policy = 10;
   int32 ttl_seconds = 11;
-  double confidence = 12;
+  optional double confidence = 12;
   google.protobuf.Timestamp valid_from = 13;
   google.protobuf.Timestamp valid_to = 14;
 }
@@ -101,6 +101,8 @@ message IngestAssertionsRequest {
   string tenant_id = 2;
   string connector_binding_id = 3;
   repeated GraphAssertionInput assertions = 4;
+  // Required with connector_binding_id. Omit both for direct input.
+  int64 connector_binding_version = 5;
 }
 
 message IngestAssertionsResponse {
@@ -119,6 +121,8 @@ message AssertionProvenanceRecord {
   google.protobuf.Timestamp valid_from = 8;
   google.protobuf.Timestamp valid_to = 9;
   google.protobuf.Timestamp recorded_at = 10;
+  string source_binding_id = 11;
+  double confidence = 12;
 }
 
 message ListNodeAssertionsRequest {

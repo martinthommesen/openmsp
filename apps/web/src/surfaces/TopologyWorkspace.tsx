@@ -22,16 +22,12 @@ import {
   TopologyCommand,
   type TopologyEdit,
 } from "../components/TopologyCommand"
-import {
-  TopologyImpact,
-  topologyScope,
-  QueryFailure,
-} from "../components/TopologyImpact"
+import { TopologyImpact, QueryFailure } from "../components/TopologyImpact"
 import { ui } from "../components/workspace.styles"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { isWorkspaceEligibleRole } from "../runtime/persona"
-import { targetUri } from "../runtime/topology"
+import { isTargetUri, topologyScope } from "../runtime/topology"
 
 const styles = stylex.create({
   entries: {
@@ -182,7 +178,7 @@ function TopologyEditor({
   const errorId = useId()
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(scope, !!edit, "Topology")
-  const invalid = submitted !== "" && !targetUri(submitted)
+  const invalid = submitted !== "" && !isTargetUri(submitted)
   const showError = invalid && draft.trim() === submitted
   const uri = invalid ? "" : submitted
 

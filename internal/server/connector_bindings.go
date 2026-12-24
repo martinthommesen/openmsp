@@ -485,8 +485,12 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 			if sErr != nil {
 				return nil, sErr
 			}
-			if dErr := s.State.PGStore.DeleteConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion); dErr != nil {
+			records, dErr := s.State.PGStore.DeleteConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion)
+			if dErr != nil {
 				return nil, dErr
+			}
+			if err := s.State.syncServiceAnchors(ctx, tenantID, records); err != nil {
+				return nil, err
 			}
 			if s.State.Authz != nil {
 				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
@@ -496,7 +500,7 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 					return nil, err
 				}
 			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion})
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
 			if aErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
@@ -508,8 +512,13 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 		if !ok || cb.TenantId != tenantID || cb.Version != req.Msg.ExpectedVersion {
 			return nil, postgres.ErrVersionConflict
 		}
+		records := s.State.Graph.WithdrawBinding(tenantID, cb.Id)
+		s.State.recordMemoryAssertionsLocked(records)
+		if err := s.State.syncServiceAnchors(ctx, tenantID, records); err != nil {
+			return nil, err
+		}
 		delete(s.State.connectors, req.Msg.ConnectorBindingId)
-		seal := s.State.appendAuditLocked(tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion})
+		seal := s.State.appendAuditLocked(tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
 		return &v1.DeleteConnectorBindingResponse{AuditSeal: seal}, nil
 	})
 }

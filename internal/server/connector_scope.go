@@ -12,6 +12,8 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/execution"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 )
@@ -117,10 +119,17 @@ func (s *ControlPlaneServer) findConnectorForToolPostgres(ctx context.Context, s
 
 // The task only carries routing fields from the persisted binding.
 func bindEdgeTask(env *v1.EdgeTaskEnvelope, cb *v1.ConnectorBinding) error {
-	if env.McpToolName != "openmsp.discoverTopology" {
-		if err := validateToolBinding(cb, env.McpToolName, env.ToolInputJson); err != nil {
+	if env.McpToolName == "openmsp.discoverTopology" {
+		if cb.Version < 1 || env.ConnectorBindingVersion != cb.Version {
+			return execution.ErrStaleOperation
+		}
+		raw, err := json.Marshal(map[string]string{"connector_type": cb.ConnectorType, "config_payload_json": cb.ConfigPayloadJson})
+		if err != nil {
 			return err
 		}
+		env.ToolInputJson = string(raw)
+	} else if err := validateToolBinding(cb, env.McpToolName, env.ToolInputJson); err != nil {
+		return err
 	}
 	scope, err := kubernetesScope(cb)
 	if err != nil {
@@ -154,8 +163,8 @@ func toolMatchesConnectorType(connectorType, toolName string) bool {
 // public connector RPC uses the caller's own row-level permissions.
 func (s *State) operationalBinding(ctx context.Context, tenantID, connectorID string) (*v1.ConnectorBinding, error) {
 	cid := strings.TrimSpace(connectorID)
-	if cid == "" {
-		return nil, errors.New("connector_binding_id is required")
+	if !id.IsUUID(cid) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a connector binding UUID is required"))
 	}
 	if s.PGStore != nil {
 		prov, _ := s.ProviderIDs()

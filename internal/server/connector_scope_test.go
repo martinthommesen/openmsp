@@ -46,3 +46,15 @@ func TestLongClusterSID(t *testing.T) {
 		t.Fatalf("unexpected cluster segment %s", got)
 	}
 }
+
+func TestDiscoveryRequiresCurrentBinding(t *testing.T) {
+	binding := &v1.ConnectorBinding{Id: "current", Version: 4, ConnectorType: "gitops.argocd", ConfigPayloadJson: `{"server":"https://correct.invalid"}`}
+	env := &v1.EdgeTaskEnvelope{McpToolName: "openmsp.discoverTopology", ConnectorBindingVersion: 3, ToolInputJson: `{"server":"https://old.invalid"}`}
+	if err := bindEdgeTask(env, binding); err == nil {
+		t.Fatal("stale discovery configuration accepted")
+	}
+	env.ConnectorBindingVersion = 4
+	if err := bindEdgeTask(env, binding); err != nil || !strings.Contains(env.ToolInputJson, "correct.invalid") || strings.Contains(env.ToolInputJson, "old.invalid") {
+		t.Fatalf("unexpected bound discovery request: %v, %v", env, err)
+	}
+}

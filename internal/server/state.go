@@ -422,7 +422,7 @@ type State struct {
 	memWebhookQueue         []*memQueuedWebhook
 	merkleAnchors           map[string][]*v1.MerkleAnchorView
 	blastCharges            map[string][]blastChargeRecord // tenantID -> 1h sliding charges
-	provenanceLog           map[string][]*v1.AssertionProvenanceRecord
+	provenanceLog           map[string][]graph.AppliedAssertion
 	slaScanCursors          map[string]postgres.SLAScanCursor // tenantID -> active SLA scan cursor (B18)
 
 	// v1.0.0 GA / v1.0.1 Hardening: SCIM 2.0, On-Call Rotations/Escalations & TMF635 Signed Usage Metering
@@ -929,7 +929,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		webhookDeliveries:       make(map[string][]*v1.WebhookDeliveryRecord),
 		merkleAnchors:           make(map[string][]*v1.MerkleAnchorView),
 		blastCharges:            make(map[string][]blastChargeRecord),
-		provenanceLog:           make(map[string][]*v1.AssertionProvenanceRecord),
+		provenanceLog:           make(map[string][]graph.AppliedAssertion),
 		slaScanCursors:          make(map[string]postgres.SLAScanCursor),
 		scimTokens:              make(map[string][]*memScimTokenRecord),
 		scimExternalIds:         make(map[string][]postgres.ScimExternalIdentityRecord),
@@ -959,7 +959,10 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 			return nil, fmt.Errorf("hydrate control-plane bootstrap metadata from PostgreSQL: %w", err)
 		}
 	} else {
-		s.seedReferenceEnvironment()
+		if err := s.seedReferenceEnvironment(); err != nil {
+			s.Close(ctx)
+			return nil, fmt.Errorf("seed reference environment: %w", err)
+		}
 	}
 
 	if neo4jRouter != nil && streamBus != nil {
@@ -2115,7 +2118,7 @@ func (s *State) recordBlastChargeLocked(tenantID string, units int, now time.Tim
 	})
 }
 
-func (s *State) seedReferenceEnvironment() {
+func (s *State) seedReferenceEnvironment() error {
 	now := time.Now().UTC()
 	tsNow := timestamppb.New(now)
 
@@ -2462,13 +2465,8 @@ func (s *State) seedReferenceEnvironment() {
 		},
 		{TenantID: tDefense, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:nordicdefense:airgap-command", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:nordicdefense:wireguard-gw-01", SourceConnector: "opentofu", CallerIsMSP: true, Now: now},
 	}
-	for _, a := range seedAssertions {
-		_ = s.Graph.ApplyAssertion(a)
-		if a.Kind == "node_upsert" {
-			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, false)
-		} else if a.Kind == "node_retire" {
-			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, true)
-		}
+	if _, err := s.applyMemoryAssertionsLocked(seedAssertions); err != nil {
+		return err
 	}
 	s.Graph.RestoreAlias(tFjord, graph.Alias{URI: "prom://prod-payments/deployment/checkout-api", CanonicalURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", Source: "prometheus", Revision: id.NewV7(), UpdatedAt: time.Now().UTC()})
 
@@ -2800,4 +2798,5 @@ func (s *State) seedReferenceEnvironment() {
 	s.emitApprovalLocked(apr1)
 
 	_, _, _ = s.SealTenantMerkleAnchorContext(context.Background(), tFjord, DefaultMerkleBatchSize)
+	return nil
 }

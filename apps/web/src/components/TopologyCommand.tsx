@@ -11,7 +11,7 @@ import * as stylex from "@stylexjs/stylex"
 import React, { useState } from "react"
 
 import { runWithResilientRpc } from "../runtime/openmsp_data"
-import { targetUri } from "../runtime/topology"
+import { isTargetUri } from "../runtime/topology"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { ui } from "./workspace.styles"
 
@@ -64,10 +64,10 @@ export function TopologyCommand({
     if (pending || stale) return
     setError("")
     if (!isDelete) {
-      if (!isAttest && !targetUri(aliasUri))
+      if (!isAttest && !isTargetUri(aliasUri))
         return setError("Enter the full external URI, including its scheme.")
       if (
-        !targetUri(sid) ||
+        !isTargetUri(sid) ||
         !sid.startsWith(isAttest ? "sid:resource:" : "sid:")
       )
         return setError(

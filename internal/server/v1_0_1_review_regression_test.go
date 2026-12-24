@@ -1061,7 +1061,8 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	tid := tRes.Msg.Tenant.Id
 	curMonth := time.Now().UTC().Format("2006-01")
 	if _, err := topo.IngestAssertions(ctx, v101AuthReq(&v1.IngestAssertionsRequest{
-		TenantId: tid,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       tid,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
@@ -1090,7 +1091,8 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	}
 	// Rename/retire the resource in the current month (after 2026-01 ended).
 	if _, err := topo.IngestAssertions(ctx, v101AuthReq(&v1.IngestAssertionsRequest{
-		TenantId: tid,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       tid,
 		Assertions: []*v1.GraphAssertionInput{
 			{
 				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE,

@@ -163,7 +163,7 @@ Before shipping a workflow change, build the worker and run `node workers/worker
 
 Deploy the client and control plane together. Register each binding under a unique name for its tenant and connector type. Control-plane credentials and inbound webhook keys must reference a secret at `openbao://tenants/<tenant-id>/<key>`. Use an edge credential on an edge binding, or select `in_cluster_service_account` for local Kubernetes and leave the credential and API URL empty.
 
-To update or delete a binding, send the `expected_version` shown by the last read and a fresh `idempotency_key`. Retry a lost response with the same request and key. If the server returns `ABORTED`, refresh the binding and review the new version before deciding whether to act. Pausing stops new work. Drain outstanding tasks and retire any obsolete topology sources before deletion. Deletion removes the binding and its authorization relationships. Secrets must be retired separately in their credential store.
+To update or delete a binding, send the `expected_version` shown by the last read and a fresh `idempotency_key`. Retry a lost response with the same request and key. If the server returns `ABORTED`, refresh the binding and review the new version before deciding whether to act. Pausing stops new work and retains inventory. Drain submitted tasks before deletion. Deletion withdraws this binding’s nodes and links, including those of a paused binding. Shared items keep contributions from other sources. The command reports the withdrawal count in its audit entry and removes the binding’s authorization relationships. Before deletion, export any history that must retain the binding UUID. The assertion log keeps the connector type and clears the deleted binding reference. Retire its secret separately in the credential store.
 
 ## Edge worker cutover and recovery
 
@@ -194,6 +194,28 @@ To change a mapping, list the aliases and supply the observed `revision` with th
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.
+
+### Discovery source cutover
+
+Do this once before switching from connector type to binding ID as the discovery source. Plan for a gap in discovery, temporarily stale impact checks and changes to resource presence while sources are replaced.
+
+1. Pause new discovery runs, drain `wf-disc-*` passes and queued edge work and stop inventory writers. Back up the graph tables and bindings. With read access to every tenant, export the following list. A key matching a connector type may represent several bindings. Another key might belong to a binding that was already removed.
+
+   ```sql
+   SELECT g.tenant_id, g.sid_uri, g.is_edge, g.merged_state, src.key, src.value,
+          ARRAY(SELECT b.id FROM public.connector_bindings b
+                WHERE b.tenant_id = g.tenant_id AND b.connector_type = src.key) AS candidates
+   FROM public.graph_snapshots g
+   CROSS JOIN LATERAL jsonb_each(g.active_sources) src
+   ORDER BY g.tenant_id, g.sid_uri, g.is_edge, src.key;
+   ```
+
+2. Have the inventory owner identify the discovered sources. Keep direct, service-order and human contributions separate. Use the previous release to retire the old connector-type contributions with their original binding, edges first, then nodes. Preserve the assertion history. Resolve missing bindings and ambiguous names with the owner before cutover. A numeric priority alone in `active_sources` lacks a source record and a deadline. Reconstruct those entries from the original inventory before upgrading. The new reader rejects incomplete records.
+3. Deploy the API, workers and edge gateways together. Start fresh passes with the current binding versions. Check the recovered nodes and links against the export, verify `ListNodeAssertions` and confirm the projectors have caught up. Resume remediation after checking impact and stale paths. Historical assertions without a recorded binding cannot identify its UUID.
+
+Each direct `TopologyService.IngestAssertions` command requires an `idempotency_key` and an explicit kind on every assertion. Supply `connector_binding_id` and `connector_binding_version` together for discovery. An edge worker sends these fields and an idempotency key per chunk. Retry an unchanged write under its original key. After a binding change, reload the settings and perform a new discovery. The submitted validity window must cover the time of ingestion. Omitted confidence defaults to 1 and explicit zero is preserved.
+
+`ListNodeAssertions` accepts a canonical SID or a current alias. It returns the newest IDs first, including edge assertions made by that subject. The default page has 100 records and the maximum is 500. Continue with `next_page_token` and omit `offset`. If an alias is remapped to another subject, restart from the first page. Set `include_total_count` for a fresh total. New records can change the total as you page.
 
 ### Kubernetes workload identities
 

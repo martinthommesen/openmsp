@@ -12,9 +12,9 @@ import (
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 )
 
-func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionContext, r *v1.AdvanceServiceOrderOperationRequest) (*v1.AdvanceServiceOrderOperationResponse, *graph.Assertion, error) {
+func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionContext, r *v1.AdvanceServiceOrderOperationRequest) (*v1.AdvanceServiceOrderOperationResponse, []graph.AppliedAssertion, error) {
 	var out *v1.AdvanceServiceOrderOperationResponse
-	var change *graph.Assertion
+	var records []graph.AppliedAssertion
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var orderState, requester string
 		if err := tx.QueryRow(ctx, "SELECT lifecycle_state,requester_pseudonym_id::text FROM public.work_items WHERE tenant_id=$1 AND id=$2 AND kind='service_order' FOR UPDATE", r.TenantId, r.OrderWorkItemId).Scan(&orderState, &requester); err != nil {
@@ -46,6 +46,9 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 		}
 		now := time.Now().UTC()
 		load := func() (graph.NodeSnapshot, bool, error) {
+			if err := holdAliasesTx(ctx, tx, r.TenantId); err != nil {
+				return graph.NodeSnapshot{}, false, err
+			}
 			target := item.TargetCfsUri
 			resolved, err := resolveAliasURITx(ctx, tx, r.TenantId, target)
 			if err != nil {
@@ -66,6 +69,7 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 			}
 			return getGraphNodeTx(ctx, tx, r.TenantId, target)
 		}
+		var change *graph.Assertion
 		out, change, err = op.Advance(r, load, previous, now)
 		if err != nil {
 			return err
@@ -79,10 +83,8 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 			}
 		}
 		if change != nil {
-			if err := validateGraphAssertion(*change); err != nil {
-				return err
-			}
-			if err := UpsertGraphAssertionTx(ctx, tx, *change); err != nil {
+			records, err = applyGraphAssertionsTx(ctx, tx, sess, []graph.Assertion{*change})
+			if err != nil {
 				return err
 			}
 		}
@@ -99,7 +101,7 @@ func (s *Store) AdvanceServiceOrderOperation(ctx context.Context, sess SessionCo
 		}
 		return nil
 	})
-	return out, change, err
+	return out, records, err
 }
 
 func checkOrderTarget(ctx context.Context, tx pgx.Tx, r *v1.AdvanceServiceOrderOperationRequest, target string) error {

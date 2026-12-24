@@ -30,6 +30,12 @@ func (s *Store) ResolveAliases(ctx context.Context, sess SessionContext, tenant 
 	return resolved, err
 }
 
+// Keep the mapping stable until every related snapshot has been updated.
+func holdAliasesTx(ctx context.Context, tx pgx.Tx, tenant string) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtextextended('aliases:'||$1,0))", tenant)
+	return err
+}
+
 func lockAliasesTx(ctx context.Context, tx pgx.Tx, tenant string) error {
 	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('aliases:'||$1,0))", tenant)
 	return err
