@@ -24,13 +24,17 @@ import {
   defineMcpTool,
   type McpToolDefinition,
   resolvePinnedConnectorEndpointUrl,
-  sanitizeCollisionSafeSidSegment,
   SecretResolutionError,
   SecretVault,
   SsrfBlockedUrlError,
   type ToolExecutionContext,
   validateOutboundEndpointUrl,
 } from "./index.js"
+
+import {
+  kubernetesResourceSid,
+  sanitizeCollisionSafeSidSegment,
+} from "./sid.js"
 
 const GIT_SHA_PATTERN = /^[a-f0-9]{7,40}$/
 const GIT_REF_OR_SHA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
@@ -948,12 +952,14 @@ export const argoCdConnector = defineConnector<{
           if (!rawName) {
             continue
           }
-          const rawResNamespace = (r.namespace ?? appNamespace).trim() || "default"
-          const resNamespaceSlug = sanitizeCollisionSafeSidSegment(rawResNamespace, 64)
-          const kindSlug = sanitizeCollisionSafeSidSegment(rawKind.toLowerCase(), 32)
-          const resNameSlug = sanitizeCollisionSafeSidSegment(rawName, 64)
-          // Include cluster AND namespace in every discovered resource SID URI (`K13`)!
-          const workloadUri = `sid:resource:k8s:${clusterSlug}:${resNamespaceSlug}/${kindSlug}/${resNameSlug}`
+          const rawResNamespace =
+            (r.namespace ?? appNamespace).trim() || "default"
+          const { uri: workloadUri, segment: kindSlug } = kubernetesResourceSid(
+            clusterSlug,
+            rawResNamespace,
+            rawKind,
+            rawName,
+          )
 
           assertions.push({
             assertionKind: AssertionKind.NODE_UPSERT,

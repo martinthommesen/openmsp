@@ -190,7 +190,8 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
               labels: {
                 alertname: "HighErrorRate5xx",
                 severity: "critical",
-                sid_uri: "sid:resource:k8s:deploy/checkout-api",
+                sid_uri:
+                  "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
               },
               annotations: { summary: "Checkout 5xx > 38%" },
             },
@@ -212,7 +213,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
     expect(promBatch[0]?.perceivedSeverity).toBe(SeverityLevel.CRITICAL)
     expect(promBatch[0]?.alarmState).toBe(AlarmLifecycleState.RAISED)
     expect(promBatch[0]?.affectedResourceUri).toBe(
-      "sid:resource:k8s:deploy/checkout-api",
+      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
     )
     expect(promBatch[0]?.sourceConnectorBindingId).toBe(
       DEMO_IDS.connectorFjordBankProm,
@@ -300,13 +301,14 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           data: {
             severity: "minor",
             summary: "Buffer lag 16s",
-            sidUri: "sid:resource:k8s:deploy/telemetry-buffer",
+            sidUri:
+              "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer",
           },
         },
       ),
     )
     expect(ceAlarm.affectedResourceUri).toBe(
-      "sid:resource:k8s:deploy/telemetry-buffer",
+      "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer",
     )
 
     // Controlled local loopback ArgoCD fixture (eliminates 5s non-local DNS timeout flake!)
@@ -376,7 +378,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
         "sid:rfs:argocd:fjord-prod:payments/payments-checkout",
       )
       expect(topo[1]?.subjectUri).toBe(
-        "sid:resource:k8s:fjord-prod:payments/deployment/checkout-api",
+        "sid:resource:k8s:fjord-prod:payments/deploy/checkout-api",
       )
       expect(topo[2]?.objectTenantId).toBe(DEMO_IDS.tenantFjordBank)
     } finally {
@@ -597,7 +599,8 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
                 labels: {
                   alertname: "HighErrorRate5xx",
                   severity: "critical",
-                  sid_uri: "sid:resource:k8s:deploy/checkout-api",
+                  sid_uri:
+                    "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
                 },
               },
             ],

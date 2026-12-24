@@ -1483,7 +1483,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             }),
             create(SidGraphNodeSchema, {
               tenantId: DEMO_IDS.tenantFjordBank,
-              sidUri: "sid:resource:k8s:deploy/checkout-api",
+              sidUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
               sidLayer: SidEntityLayer.RESOURCE,
               subtype: "Deployment",
               displayName: "deploy/checkout-api",
@@ -1495,12 +1495,12 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               sourceUri: "sid:cfs:fjordbank:payments",
               predicate: "DEPENDS_ON",
               objectTenantId: DEMO_IDS.tenantFjordBank,
-              targetUri: "sid:resource:k8s:deploy/checkout-api",
+              targetUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             }),
           ]}
           impactedServices={[]}
           correlatedChanges={[]}
-          primaryResourceUri="sid:resource:k8s:deploy/checkout-api"
+          primaryResourceUri="sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"
         />,
       )
     })

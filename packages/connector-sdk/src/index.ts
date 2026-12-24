@@ -26,29 +26,7 @@ export const SID_URI_PATTERN =
 export const isValidSidUri = (uri: string): boolean =>
   uri.length <= 512 && SID_URI_PATTERN.test(uri)
 
-/**
- * Produces a collision-resistant SID URI path segment (`K24`):
- *   - Preserves short valid names verbatim (`<= maxLength` chars and already SID-safe)
- *   - Appends a deterministic `-<10-char-sha256>` suffix whenever truncation or character
- *     normalization occurs so two >64-char names differing only at char 65 never collide.
- */
-export const sanitizeCollisionSafeSidSegment = (
-  raw: string,
-  maxLength = 64,
-): string => {
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return "default"
-  }
-  const clean = trimmed.replace(/[^a-zA-Z0-9._-]/g, "-")
-  if (clean.length <= maxLength && clean === trimmed) {
-    return clean
-  }
-  const digest = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 10)
-  const prefixBudget = Math.max(1, maxLength - 11)
-  const prefix = clean.slice(0, prefixBudget).replace(/-+$/, "") || "res"
-  return `${prefix}-${digest}`
-}
+export * from "./sid.js"
 
 /**
  * Canonical MCP tool risk & read-only classification manifest (`K19`).

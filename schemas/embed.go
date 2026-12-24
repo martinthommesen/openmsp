@@ -68,6 +68,9 @@ var PostgresUsageDocuments string
 //go:embed postgres/022_usage_facts.sql
 var PostgresUsageFacts string
 
+//go:embed postgres/023_workload_aliases.sql
+var PostgresWorkloadAliases string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -110,5 +113,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "020_webhook_claims.sql", SQL: PostgresWebhookClaims},
 		{Version: "021_usage_documents.sql", SQL: PostgresUsageDocuments},
 		{Version: "022_usage_facts.sql", SQL: PostgresUsageFacts},
+		{Version: "023_workload_aliases.sql", SQL: PostgresWorkloadAliases},
 	}
 }

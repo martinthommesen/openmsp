@@ -157,7 +157,12 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         urlPath === "/apis/apps/v1/namespaces/payments/daemonsets"
       ) {
         res.writeHead(200)
-        res.end(JSON.stringify({ items: [] }))
+        const name = urlPath.endsWith("/statefulsets") ? "ledger" : "logs"
+        res.end(
+          JSON.stringify({
+            items: [{ metadata: { name, namespace: "payments" } }],
+          }),
+        )
         return
       }
       if (urlPath === "/api/v1/namespaces/payments/services") {
@@ -272,9 +277,21 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         .filter((a) => a.assertionKind === AssertionKind.NODE_UPSERT)
         .map((a) => a.subjectUri)
       expect(nodeUris).toContain("sid:rfs:k8s:fjord-prod-osl1:ns/payments")
-      expect(nodeUris).toContain("sid:resource:k8s:fjord-prod-osl1:payments/deploy/checkout-api")
-      expect(nodeUris).toContain("sid:rfs:k8s:fjord-prod-osl1:payments/svc/checkout-svc")
-      expect(nodeUris).toContain("sid:rfs:k8s:fjord-prod-osl1:payments/ing/checkout-ing")
+      expect(nodeUris).toContain(
+        "sid:resource:k8s:fjord-prod-osl1:payments/deploy/checkout-api",
+      )
+      expect(nodeUris).toContain(
+        "sid:resource:k8s:fjord-prod-osl1:payments/sts/ledger",
+      )
+      expect(nodeUris).toContain(
+        "sid:resource:k8s:fjord-prod-osl1:payments/ds/logs",
+      )
+      expect(nodeUris).toContain(
+        "sid:rfs:k8s:fjord-prod-osl1:payments/svc/checkout-svc",
+      )
+      expect(nodeUris).toContain(
+        "sid:rfs:k8s:fjord-prod-osl1:payments/ing/checkout-ing",
+      )
 
       const realizedByEdge = assertions.find(
         (a) =>

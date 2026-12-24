@@ -989,14 +989,14 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "agreement", SubjectURI: "sid:agreement:sla-platinum-24x7", SubjectSubtype: "SlaAgreement", SourceConnector: "human-attestation", SourcePriority: 100, FreshnessPolicy: "human_attested", Now: now, Attributes: map[string]any{"display_name": "Platinum 24x7 Banking SLA", "tier_code": "platinum"}},
 		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", SubjectSubtype: "PaymentProcessingCFS", SourceConnector: "human-attestation", SourcePriority: 100, FreshnessPolicy: "human_attested", Now: now, Attributes: map[string]any{"display_name": "Vipps & SEPA Instant Checkout", "environment": "production", "business_criticality": "mission_critical", "require_client_prod_cosign": true}},
 		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", SubjectSubtype: "MicroserviceMeshRFS", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "Payment Gateway RFS", "environment": "production"}},
-		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:k8s:deploy/checkout-api", SubjectSubtype: "KubernetesDeployment", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "deploy/checkout-api", "environment": "production"}},
+		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SubjectSubtype: "KubernetesDeployment", SourceConnector: "argocd", SourcePriority: 90, Now: now, Attributes: map[string]any{"display_name": "deploy/checkout-api", "environment": "production"}},
 		{TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", SubjectSubtype: "ArgoCdSync", SourceConnector: "argocd", SourcePriority: 95, Now: now.Add(-7 * time.Minute), Attributes: map[string]any{"display_name": "ArgoCD Sync #a81f2c9", "external_ref": "a81f2c9", "repo_url": "https://github.com/fjordbank/payments-gitops", "rollback_ref": "7f3d901"}},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "party", SubjectURI: "sid:party:fjordbank-retail", Predicate: "SUBSCRIBES_TO", ObjectLayer: "customer_facing_service", ObjectURI: "sid:cfs:fjordbank:instant-payments", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "GOVERNED_BY", ObjectLayer: "agreement", ObjectURI: "sid:agreement:sla-platinum-24x7", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "REALIZED_BY", ObjectLayer: "resource_facing_service", ObjectURI: "sid:rfs:fjordbank:payment-gateway", SourceConnector: "argocd", Now: now},
-		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SourceConnector: "argocd", Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectTenantID: rootTenantID, ObjectLayer: "resource", ObjectURI: "sid:resource:shared:eu-north-envoy-mesh", SourceConnector: "argocd", Now: now},
-		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", Now: now.Add(-7 * time.Minute)},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SourceConnector: "argocd", Now: now.Add(-7 * time.Minute)},
 	}
 	for _, a := range seedAssertions {
 		sess := adminSess
@@ -1015,7 +1015,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			LifecycleState:         "IN_PROGRESS", Severity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, Priority: 1,
 			Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, RequesterPseudonymId: id.DemoActorHenrikID,
 			AssignedTeamId: id.DemoTeamSrePaymentsID, AssigneePseudonymId: id.DemoActorAstridID,
-			PrimaryResourceUri: "sid:resource:k8s:deploy/checkout-api", ImpactedCfsUris: []string{"sid:cfs:fjordbank:instant-payments"},
+			PrimaryResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", ImpactedCfsUris: []string{"sid:cfs:fjordbank:instant-payments"},
 			BlueprintId: id.DemoBlueprintArgoCdRollbackID, SlaPolicyId: id.DemoSlaPolicyPlatinumID, Version: 2,
 		},
 		{
@@ -1067,7 +1067,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		TenantId:                 tFjord,
 		SourceConnectorBindingId: id.DemoConnectorFjordBankPromID,
 		ExternalAlarmId:          "prom-alert-9001",
-		DedupFingerprint:         "HighErrorRate5xx|sid:resource:k8s:deploy/checkout-api",
+		DedupFingerprint:         "HighErrorRate5xx|sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		AlarmType:                "qualityOfServiceAlarm",
 		PerceivedSeverity:        v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
 		AlarmState:               v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
@@ -1075,7 +1075,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		ProbableCause:            "connectionPoolExhausted",
 		SpecificProblem:          "HTTP 5xx error rate 38.4% (>2.0% SLO) on checkout-api following ArgoCD sync a81f2c9",
 		IsRootCause:              true,
-		AffectedResourceUri:      "sid:resource:k8s:deploy/checkout-api",
+		AffectedResourceUri:      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		WorkItemId:               id.DemoWorkItemFjordBank1042ID,
 	}, []byte(`{"alertname":"HighErrorRate5xx"}`), nil); err != nil {
 		return Result{}, err

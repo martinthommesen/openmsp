@@ -1,7 +1,5 @@
-import {
-  AlarmLifecycleState,
-  SeverityLevel,
-} from "@openmsp/rpc-contracts"
+import { sanitizeCollisionSafeSidSegment } from "./sid.js"
+import { AlarmLifecycleState, SeverityLevel } from "@openmsp/rpc-contracts"
 import { Effect, Redacted, Schema } from "effect"
 
 import { safeConnectorFetch } from "./http_pinned.js"
@@ -13,7 +11,6 @@ import {
   isValidSidUri,
   type NormalizedInboundAlarm,
   resolvePinnedConnectorEndpointUrl,
-  sanitizeCollisionSafeSidSegment,
   SecretVault,
   type ToolExecutionContext,
   validateOutboundEndpointUrl,

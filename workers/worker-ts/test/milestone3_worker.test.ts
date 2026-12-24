@@ -239,7 +239,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
 
     const rollbackInput = {
       application: "payments-checkout",
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       target_revision: "7f3d901",
       expected_current_revision: "a81f2c9",
       endpoint_url: baseUrl,
@@ -281,7 +281,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
             secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/obs`,
           },
           {
-            target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+            target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             promql: "rate(http_requests_5xx_total[5m])",
             step_seconds: 60,
             endpoint_url: baseUrl,
@@ -356,7 +356,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
 
       // GitHub & GitLab live PR/MR creation
       const ghInput = {
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         repo: "fjordbank/gitops",
         revert_commit_sha: "a81f2c9",
         endpoint_url: baseUrl,
@@ -382,7 +382,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
       expect(ghOut.pullRequestNumber).toBe(904)
 
       const glInput = {
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         project_path: "fjordbank/gitops",
         revert_commit_sha: "a81f2c9",
         endpoint_url: baseUrl,
@@ -429,7 +429,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
           proposedMcpTool: argoCdRollbackTool.name,
           proposedToolInputJson: JSON.stringify({
             application: "payments-checkout",
-            target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+            target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             target_revision: "7f3d901",
             expected_current_revision: "a81f2c9",
           }),
@@ -547,7 +547,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
             tenantId: DEMO_IDS.tenantFjordBank,
             alarmProblem:
               "Checkout 5xx error for alice.hansen@fjordbank.no from 84.210.12.9",
-            affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+            affectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             impactedServices: [],
             recentChanges: [],
           })
@@ -994,14 +994,14 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
     } = {
       proposedMcpTool: prometheusQueryRangeTool.name,
       proposedToolInput: {
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         promql: "up",
       },
     }
 
     const expectedPinnedInput = {
       application: "payments-checkout",
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       target_revision: "7f3d901",
       expected_current_revision: "a81f2c9",
       endpoint_url: pinnedOrigin,
@@ -1112,7 +1112,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         workItemId: DEMO_IDS.workItemFjordBank1042,
         alarmId: DEMO_IDS.alarm9001,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-        affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+        affectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         probableCause: "5xx",
         specificProblem: "5xx",
         severity: "CRITICAL",
@@ -1141,7 +1141,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         workItemId: DEMO_IDS.workItemFjordBank1042,
         alarmId: DEMO_IDS.alarm9001,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-        affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+        affectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         probableCause: "5xx",
         specificProblem: "5xx",
         severity: "CRITICAL",
@@ -1160,7 +1160,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         proposedMcpTool: argoCdRollbackTool.name,
         proposedToolInput: {
           application: "payments-checkout",
-          target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+          target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
           target_revision: "7f3d901",
           expected_current_revision: "a81f2c9",
           endpoint_url: "https://attacker.evil.example:9443",
@@ -1171,7 +1171,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         workItemId: DEMO_IDS.workItemFjordBank1042,
         alarmId: DEMO_IDS.alarm9001,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-        affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+        affectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         probableCause: "5xx",
         specificProblem: "5xx",
         severity: "CRITICAL",

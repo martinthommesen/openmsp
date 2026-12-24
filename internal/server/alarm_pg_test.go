@@ -54,7 +54,7 @@ func TestPostgresIngestAlarmCommitsLinkedEventOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	req := &v1.IngestAlarmRequest{TenantId: tenant, IdempotencyKey: "first", AlarmType: "availability", ExternalAlarmId: "first", DedupFingerprint: "availability", SourceConnectorBindingId: source, ConnectorBindingId: target, SpecificProblem: "Service unavailable", ProbableCause: "Unavailable", PerceivedSeverity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, AffectedResourceUri: "sid:resource:k8s:deploy/checkout-api"}
+	req := &v1.IngestAlarmRequest{TenantId: tenant, IdempotencyKey: "first", AlarmType: "availability", ExternalAlarmId: "first", DedupFingerprint: "availability", SourceConnectorBindingId: source, ConnectorBindingId: target, SpecificProblem: "Service unavailable", ProbableCause: "Unavailable", PerceivedSeverity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, AffectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"}
 	for _, afterTicket := range []bool{false, true} {
 		fault := errors.New("interrupted correlation")
 		_, err := runIdempotent(ctx, state, caller, tenant, openmspv1connect.OperationsServiceIngestAlarmProcedure, req.IdempotencyKey, req, func(ctx context.Context) (*v1.Alarm, error) {

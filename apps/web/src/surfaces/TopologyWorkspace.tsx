@@ -29,7 +29,7 @@ import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 
-const DEFAULT_ORIGIN_URI = "sid:resource:k8s:deploy/checkout-api"
+const DEFAULT_ORIGIN_URI = "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"
 
 const isCompleteTargetUri = (raw: string): boolean => {
   const trimmed = raw.trim()
@@ -233,7 +233,7 @@ function TopologyEditor(
     const trimmed = targetUriInput.trim()
     if (!isCompleteTargetUri(trimmed)) {
       setUriInputError(
-        "Enter a complete SID URI (for example sid:resource:k8s:deploy/checkout-api) before running blast-radius analysis.",
+        `Enter a complete SID URI (for example ${DEFAULT_ORIGIN_URI}) before running blast-radius analysis.`,
       )
       return
     }
@@ -577,7 +577,7 @@ function TopologyEditor(
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  placeholder="sid:resource:k8s:deploy/ledger-worker"
+                  placeholder="sid:resource:k8s:fjord-prod:payments/deploy/ledger-worker"
                   value={assertUri}
                   onChange={(e) => setAssertUri(e.target.value)}
                   {...stylex.props(ui.field, ui.full)}

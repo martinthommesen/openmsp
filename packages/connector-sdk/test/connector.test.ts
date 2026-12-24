@@ -168,7 +168,7 @@ describe("@openmsp/connector-sdk", () => {
     )
 
     const validInput = {
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       revision: "7f3d901",
     }
 
@@ -213,7 +213,7 @@ describe("@openmsp/connector-sdk", () => {
       mcpToolName: "argocd.rollbackToRevision",
       canonicalInputJson: canonicalizeJcs({
         revision: "7f3d901",
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       }),
     })
 
@@ -1161,7 +1161,7 @@ describe("@openmsp/connector-sdk", () => {
     // K02: Every unconfigured tool MUST fail closed with ConnectorUnconfiguredError!
     const argoUnconfInput = {
       application: "payments-checkout",
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       target_revision: "7f3d901",
       expected_current_revision: "a81f2c9",
     }
@@ -1187,7 +1187,7 @@ describe("@openmsp/connector-sdk", () => {
     }
 
     const ghUnconfInput = {
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       repo: "fjordbank/gitops",
       revert_commit_sha: "a81f2c9",
     }
@@ -1213,7 +1213,7 @@ describe("@openmsp/connector-sdk", () => {
     }
 
     const glUnconfInput = {
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       project_path: "fjordbank/gitops",
       revert_commit_sha: "a81f2c9",
     }
@@ -1311,7 +1311,21 @@ describe("@openmsp/connector-sdk", () => {
                   sync: { status: "Synced", revision: "a81f2c9" },
                   health: { status: "Healthy" },
                   resources: [
-                    { kind: "Deployment", namespace: "payments-eu", name: "checkout-api" },
+                    {
+                      kind: "Deployment",
+                      namespace: "payments-eu",
+                      name: "checkout-api",
+                    },
+                    {
+                      kind: "StatefulSet",
+                      namespace: "payments-eu",
+                      name: "ledger",
+                    },
+                    {
+                      kind: "DaemonSet",
+                      namespace: "payments-eu",
+                      name: "logs",
+                    },
                   ],
                 },
               },
@@ -1548,15 +1562,20 @@ describe("@openmsp/connector-sdk", () => {
         ).pipe(Effect.provide(baseLayer)),
       )
       const resourceUris = argoMultiNs
-        .filter((a) => a.assertionKind === 1 && a.subjectUri?.startsWith("sid:resource:k8s:"))
+        .filter(
+          (a) =>
+            a.assertionKind === 1 &&
+            a.subjectUri?.startsWith("sid:resource:k8s:"),
+        )
         .map((a) => a.subjectUri)
-      expect(resourceUris).toContain(
-        "sid:resource:k8s:eu-north-prod:payments-eu/deployment/checkout-api",
+      expect(new Set(resourceUris)).toEqual(
+        new Set([
+          "sid:resource:k8s:eu-north-prod:payments-eu/deploy/checkout-api",
+          "sid:resource:k8s:eu-north-prod:payments-us/deploy/checkout-api",
+          "sid:resource:k8s:eu-north-prod:payments-eu/sts/ledger",
+          "sid:resource:k8s:eu-north-prod:payments-eu/ds/logs",
+        ]),
       )
-      expect(resourceUris).toContain(
-        "sid:resource:k8s:eu-north-prod:payments-us/deployment/checkout-api",
-      )
-      expect(new Set(resourceUris).size).toBe(2)
 
       // K01: ArgoCD Degraded sync response -> outcome DEGRADED, converged false, NEVER Healthy!
       argoMode = "degraded"
@@ -1934,7 +1953,7 @@ describe("@openmsp/connector-sdk", () => {
           alerts: [
             {
               fingerprint: "fp-k05",
-              labels: { alertname: "High5xx", sid_uri: "sid:resource:k8s:deploy/checkout-api" },
+              labels: { alertname: "High5xx", sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api" },
             },
           ],
         },

@@ -151,7 +151,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		AgentExecutionId:        id.DemoAgentExec701ID,
 		WorkItemId:              id.DemoWorkItemFjordBank1042ID,
 		McpToolName:             "argocd.rollbackToRevision",
-		ProposedToolInputJson:   `{"target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901"}`,
+		ProposedToolInputJson:   `{"target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901"}`,
 		ModelReportedConfidence: 0.97,
 	}))
 	if err != nil {
@@ -189,7 +189,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// Valid modification by Astrid updates JCS hash, resets votes, and prevents Astrid from self-voting on her own edit!
-	validMod := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901"}`
+	validMod := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901"}`
 	modRes, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,

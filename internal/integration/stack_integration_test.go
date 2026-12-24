@@ -557,7 +557,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		WorkItemId:              id.DemoWorkItemFjordBank1042ID,
 		RequesterPseudonymId:    id.DemoActorAgentID,
 		McpToolName:             "argocd.rollbackToRevision",
-		TargetResourceUris:      []string{"sid:resource:k8s:deploy/checkout-api"},
+		TargetResourceUris:      []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
 		CurrentPayloadJson:      `{"revision":"v1"}`,
 		CurrentPayloadJcsSha256: initialSHA,
 		Quorum: &v1.RequiredApprovalQuorum{
@@ -1289,7 +1289,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// -------------------------------------------------------------------------
 	brFjord, err := erikTopoB.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{
 		TargetTenantId: id.DemoTenantFjordBankID,
-		TargetSidUris:  []string{"sid:resource:k8s:deploy/checkout-api"},
+		TargetSidUris:  []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
 	}))
 	if err != nil || len(brFjord.Msg.AuthorizedImpactedServices) != 1 {
 		t.Fatalf("Neo4j GetBlastRadius(FjordBank) on Pod B failed: err=%v res=%+v", err, brFjord)
@@ -1315,7 +1315,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	corrRes, err := erikTopoB.CorrelateRecentChanges(ctx, connect.NewRequest(&v1.CorrelateRecentChangesRequest{
 		TenantId:        id.DemoTenantFjordBankID,
-		OriginSidUri:    "sid:resource:k8s:deploy/checkout-api",
+		OriginSidUri:    "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		LookbackSeconds: 3600,
 		MaxHops:         4,
 	}))

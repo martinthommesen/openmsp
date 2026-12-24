@@ -274,7 +274,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
     const cpMasterSecret = "control-plane-capability-master-secret-32b"
     const argoInput = {
       application: "payments-checkout",
-      target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       target_revision: "7f3d901",
       expected_current_revision: "a81f2c9",
       endpoint_url: `http://127.0.0.1:${argoPort}`,
@@ -1173,7 +1173,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       // 1. K01 + K04: ArgoCD stays Progressing -> RETRYABLE_ERROR; retry with same idempotencyKey reuses submission receipt (ZERO duplicate POST /sync!) and converges!
       const argoInput = {
         application: "edge-app",
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         target_revision: "7f3d901",
         expected_current_revision: "a81f2c9",
       }
@@ -1223,7 +1223,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
 
       // 2. K15: GitHub PR propagates CHANGE_SUBMITTED + awaitingExternalMerge: true
       const ghInput = {
-        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
         repo: "fjordbank/gitops",
         revert_commit_sha: "a81f2c9",
       }

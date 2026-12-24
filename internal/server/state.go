@@ -2956,7 +2956,7 @@ func (s *State) seedReferenceEnvironment() {
 		},
 		{
 			TenantID: tFjord, Kind: "node_upsert", SubjectLayer: "resource",
-			SubjectURI: "sid:resource:k8s:deploy/checkout-api", SubjectSubtype: "KubernetesDeployment",
+			SubjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SubjectSubtype: "KubernetesDeployment",
 			SourceConnector: "argocd", SourcePriority: 90, CallerIsMSP: true, Now: now,
 			Attributes: map[string]any{
 				"display_name": "deploy/checkout-api (prod-payments)",
@@ -2986,10 +2986,10 @@ func (s *State) seedReferenceEnvironment() {
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "party", SubjectURI: "sid:party:fjordbank-retail", Predicate: "SUBSCRIBES_TO", ObjectLayer: "customer_facing_service", ObjectURI: "sid:cfs:fjordbank:instant-payments", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", CallerIsMSP: true, Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "GOVERNED_BY", ObjectLayer: "agreement", ObjectURI: "sid:agreement:sla-platinum-24x7", SourceConnector: "human-attestation", FreshnessPolicy: "human_attested", CallerIsMSP: true, Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:fjordbank:instant-payments", Predicate: "REALIZED_BY", ObjectLayer: "resource_facing_service", ObjectURI: "sid:rfs:fjordbank:payment-gateway", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
-		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
-		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:k8s:deploy/checkout-api", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:rds:payments-pg-primary", SourceConnector: "opentofu", CallerIsMSP: true, Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource", SubjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:rds:payments-pg-primary", SourceConnector: "opentofu", CallerIsMSP: true, Now: now},
 		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "resource_facing_service", SubjectURI: "sid:rfs:fjordbank:payment-gateway", Predicate: "DEPENDS_ON", ObjectTenantID: tShared, ObjectLayer: "resource", ObjectURI: "sid:resource:shared:eu-north-envoy-mesh", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
-		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/checkout-api", SourceConnector: "argocd", CallerIsMSP: true, Now: now.Add(-7 * time.Minute)},
+		{TenantID: tFjord, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: "sid:change:argocd:sync-a81f2c9", Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", SourceConnector: "argocd", CallerIsMSP: true, Now: now.Add(-7 * time.Minute)},
 		{
 			TenantID: tOslo, Kind: "node_upsert", SubjectLayer: "customer_facing_service",
 			SubjectURI: "sid:cfs:oslologistics:fleet-routing", SubjectSubtype: "LogisticsTelemetryCFS",
@@ -3011,11 +3011,11 @@ func (s *State) seedReferenceEnvironment() {
 		},
 		{
 			TenantID: tBergen, Kind: "node_upsert", SubjectLayer: "resource",
-			SubjectURI: "sid:resource:k8s:deploy/telemetry-buffer", SubjectSubtype: "KubernetesDeployment",
+			SubjectURI: "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer", SubjectSubtype: "KubernetesDeployment",
 			SourceConnector: "argocd", SourcePriority: 90, CallerIsMSP: true, Now: now,
 			Attributes: map[string]any{"display_name": "deploy/telemetry-buffer", "environment": "staging"},
 		},
-		{TenantID: tBergen, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:bergenenergy:scada-telemetry", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:deploy/telemetry-buffer", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
+		{TenantID: tBergen, Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "sid:cfs:bergenenergy:scada-telemetry", Predicate: "DEPENDS_ON", ObjectLayer: "resource", ObjectURI: "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer", SourceConnector: "argocd", CallerIsMSP: true, Now: now},
 		{
 			TenantID: tDefense, Kind: "node_upsert", SubjectLayer: "customer_facing_service",
 			SubjectURI: "sid:cfs:nordicdefense:airgap-command", SubjectSubtype: "SovereignRelayCFS",
@@ -3038,7 +3038,7 @@ func (s *State) seedReferenceEnvironment() {
 			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, true)
 		}
 	}
-	s.Graph.UpsertAlias(tFjord, "prom://prod-payments/deployment/checkout-api", "sid:resource:k8s:deploy/checkout-api")
+	s.Graph.UpsertAlias(tFjord, "prom://prod-payments/deployment/checkout-api", "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api")
 
 	bpK8sID := id.DemoBlueprintK8sNamespaceID
 	bpArgoID := id.DemoBlueprintArgoCdRollbackID
@@ -3143,7 +3143,7 @@ func (s *State) seedReferenceEnvironment() {
 		RequesterPseudonymId:   id.DemoActorHenrikID,
 		AssignedTeamId:         id.DemoTeamSrePaymentsID,
 		AssigneePseudonymId:    id.DemoActorAstridID,
-		PrimaryResourceUri:     "sid:resource:k8s:deploy/checkout-api",
+		PrimaryResourceUri:     "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		ImpactedCfsUris:        []string{"sid:cfs:fjordbank:instant-payments"},
 		BlueprintId:            bpArgoID,
 		SlaPolicyId:            slaPlatinumID,
@@ -3242,7 +3242,7 @@ func (s *State) seedReferenceEnvironment() {
 		Priority:               3,
 		Visibility:             v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 		RequesterPseudonymId:   id.DemoActorSystemID,
-		PrimaryResourceUri:     "sid:resource:k8s:deploy/telemetry-buffer",
+		PrimaryResourceUri:     "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer",
 		ImpactedCfsUris:        []string{"sid:cfs:bergenenergy:scada-telemetry"},
 		SlaTimers: []*v1.SlaTimerSnapshot{
 			{MetricKind: "RESOLUTION", TargetDurationSecs: 3600, AccumulatedActiveSecs: 94, ClockRunning: false, CompletedAt: timestamppb.New(now.Add(-22 * time.Minute))},
@@ -3304,7 +3304,7 @@ func (s *State) seedReferenceEnvironment() {
 		SpecificProblem:          "HTTP 5xx error ratio 38.4% on deploy/checkout-api (threshold 2.0%)",
 		IsRootCause:              true,
 		CorrelatedAlarmIds:       []string{id.DemoAlarm9002ID},
-		AffectedResourceUri:      "sid:resource:k8s:deploy/checkout-api",
+		AffectedResourceUri:      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		ProposedRepair:           "Revert ArgoCD Application payments-checkout from a81f2c9 to 7f3d901",
 		WorkItemId:               wi1.Id,
 		RaisedAt:                 timestamppb.New(now.Add(-6 * time.Minute)),
@@ -3390,7 +3390,7 @@ func (s *State) seedReferenceEnvironment() {
 		},
 	}
 
-	rollbackPayload := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}`
+	rollbackPayload := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}`
 	_, rollbackJCSHash, _ := audit.CanonicalizeJCS(json.RawMessage(rollbackPayload))
 
 	exec1 := &v1.AgentExecution{
@@ -3426,7 +3426,7 @@ func (s *State) seedReferenceEnvironment() {
 		McpToolName:             "argocd.rollbackToRevision",
 		CurrentPayloadJson:      rollbackPayload,
 		CurrentPayloadJcsSha256: rollbackJCSHash,
-		TargetResourceUris:      []string{"sid:resource:k8s:deploy/checkout-api"},
+		TargetResourceUris:      []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
 		BlastRadiusReportJson:   `{"authorized_impacted_services":[{"cfs_uri":"sid:cfs:fjordbank:instant-payments","cfs_name":"Vipps & SEPA Instant Checkout","environment":"production","sla_tier":"platinum","vip_subscriber":true}]}`,
 		OpaDecisionTraceJson:    `{"outcome":"REQUIRE_HUMAN_APPROVAL","effective_tier":"tier_1_supervised","reason":"Tier 1 Supervised + VIP Platinum Production CFS requires MSP & Client Co-Sign"}`,
 		Quorum: &v1.RequiredApprovalQuorum{

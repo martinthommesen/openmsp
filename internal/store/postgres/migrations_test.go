@@ -56,3 +56,41 @@ func TestMigrationLedgerFailureRollsBackDDL(t *testing.T) {
 		t.Fatalf("DDL survived a failed ledger insert: exists=%v err=%v", exists, err)
 	}
 }
+
+func TestWorkloadAliasMigrationLeavesExternalNamesAndUnscopedTargetsIntact(t *testing.T) {
+	st, _, tenant, _, sess := openHardeningTestStore(t)
+	ctx := t.Context()
+	sql, err := migrationBody(schemas.SQLMigration{SQL: schemas.PostgresWorkloadAliases})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		type row struct{ alias, old, want string }
+		rows := []row{
+			{"prom://alert/pay", "sid:resource:k8s:prod:payments/deployment/pay", "sid:resource:k8s:prod:payments/deploy/pay"},
+			{"argocd://state", "sid:resource:k8s:prod:payments/statefulset/db", "sid:resource:k8s:prod:payments/sts/db"},
+			{"argocd://agent", "sid:resource:k8s:stage:edge/daemonset/log", "sid:resource:k8s:stage:edge/ds/log"},
+			{"unscoped", "sid:resource:k8s:deployment/pay", "sid:resource:k8s:deployment/pay"},
+			{"other", "sid:resource:example:prod:payments/deployment/pay", "sid:resource:example:prod:payments/deployment/pay"},
+		}
+		for _, r := range rows {
+			if _, err := tx.Exec(ctx, "INSERT INTO public.graph_entity_aliases(tenant_id,alias_uri,canonical_sid_uri,source_connector) VALUES($1,$2,$3,'test')", tenant, r.alias, r.old); err != nil {
+				return err
+			}
+		}
+		for range 2 {
+			if _, err := tx.Exec(ctx, sql); err != nil {
+				return err
+			}
+		}
+		for _, r := range rows {
+			if got := resolveAliasURITx(ctx, tx, tenant, r.alias); got != r.want {
+				t.Errorf("%q resolves to %q, want %q", r.alias, got, r.want)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

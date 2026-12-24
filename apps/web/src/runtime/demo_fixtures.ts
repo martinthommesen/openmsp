@@ -75,7 +75,7 @@ import type {
 export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
 
 export const DEMO_INITIAL_APPROVAL_PAYLOAD =
-  '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
+  '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
 
 function resolutionTimer(
   targetSeconds: number,
@@ -106,7 +106,8 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     priority: 1,
     visibility: VisibilityTier.PUBLIC_REQUESTER,
     assignedTeamId: DEMO_IDS.teamSrePayments,
-    primaryResourceUri: "sid:resource:k8s:deploy/checkout-api",
+    primaryResourceUri:
+      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
     impactedCfsUris: ["sid:cfs:fjordbank:instant-payments"],
     slaTimers: [resolutionTimer(1800, 1410, true)],
     orderItemCount: 0,
@@ -144,7 +145,8 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     priority: 3,
     visibility: VisibilityTier.TENANT_INTERNAL,
     assignedTeamId: "",
-    primaryResourceUri: "sid:resource:k8s:deploy/telemetry-buffer",
+    primaryResourceUri:
+      "sid:resource:k8s:bergen-stage:telemetry/deploy/telemetry-buffer",
     impactedCfsUris: ["sid:cfs:bergenenergy:scada-telemetry"],
     slaTimers: [resolutionTimer(3600, 3506, false)],
     orderItemCount: 0,
@@ -184,7 +186,8 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
     probableCause: "ConnectionPoolExhausted",
     specificProblem:
       "HTTP 5xx error ratio 38.4% on deploy/checkout-api (threshold 2.0%)",
-    affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+    affectedResourceUri:
+      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
     workItemId: DEMO_IDS.workItemFjordBank1042,
   },
   {
@@ -531,13 +534,15 @@ export const createDemoFallbackClients = (
     {
       $typeName: "openmsp.v1.EntityAlias",
       aliasUri: "prom://eu-north-1/prod-payments/deploy/checkout-api",
-      canonicalSidUri: "sid:resource:k8s:deploy/checkout-api",
+      canonicalSidUri:
+        "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       sourceConnector: "prometheus-alertmanager",
     },
     {
       $typeName: "openmsp.v1.EntityAlias",
       aliasUri: "argocd://fjordbank/payments-checkout",
-      canonicalSidUri: "sid:resource:k8s:deploy/checkout-api",
+      canonicalSidUri:
+        "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
       sourceConnector: "argocd-gitops",
     },
   ]
@@ -1246,7 +1251,8 @@ export const createDemoFallbackClients = (
           },
           {
             tenantId: DEMO_IDS.tenantFjordBank,
-            sidUri: "sid:resource:k8s:deploy/checkout-api",
+            sidUri:
+              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             sidLayer: SidEntityLayer.RESOURCE,
             subtype: "KubernetesDeployment",
             displayName: "deploy/checkout-api",
@@ -1286,11 +1292,13 @@ export const createDemoFallbackClients = (
             sourceUri: "sid:rfs:fjordbank:payment-gateway",
             predicate: "DEPENDS_ON",
             objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri: "sid:resource:k8s:deploy/checkout-api",
+            targetUri:
+              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
           },
           {
             subjectTenantId: DEMO_IDS.tenantFjordBank,
-            sourceUri: "sid:resource:k8s:deploy/checkout-api",
+            sourceUri:
+              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
             predicate: "DEPENDS_ON",
             objectTenantId: DEMO_IDS.tenantFjordBank,
             targetUri: "sid:resource:rds:payments-pg-primary",
@@ -1300,7 +1308,8 @@ export const createDemoFallbackClients = (
             sourceUri: "sid:change:argocd:sync-a81f2c9",
             predicate: "MODIFIED",
             objectTenantId: DEMO_IDS.tenantFjordBank,
-            targetUri: "sid:resource:k8s:deploy/checkout-api",
+            targetUri:
+              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
           },
         ],
       }),
@@ -1313,7 +1322,9 @@ export const createDemoFallbackClients = (
             commitOrRunId: "a81f2c9",
             repoUrl: "https://github.com/fjordbank/payments-gitops",
             rollbackTarget: "7f3d901",
-            modifiedNodeUris: ["sid:resource:k8s:deploy/checkout-api"],
+            modifiedNodeUris: [
+              "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
+            ],
             dependencyHopsFromOrigin: 0,
             authorIdentityUri: "sid:identity:github:dev-release-bot",
           },
@@ -1358,7 +1369,8 @@ export const createDemoFallbackClients = (
                     ? [
                         {
                           tenantId: DEMO_IDS.tenantFjordBank,
-                          sidUri: "sid:resource:k8s:deploy/checkout-api",
+                          sidUri:
+                            "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
                           sidLayer: SidEntityLayer.RESOURCE,
                           subtype: "KubernetesDeployment",
                           displayName: "deploy/checkout-api",

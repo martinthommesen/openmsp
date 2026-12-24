@@ -118,6 +118,18 @@ Before shipping a workflow change, build the worker and run `node workers/worker
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.
 
+### Kubernetes workload identities
+
+Argo CD and Kubernetes must identify the same destination cluster and namespace. Use the Argo CD destination name as the Kubernetes binding’s `cluster_name`. When only a destination URL is available the Argo CD connector uses the host, or `in-cluster` for the local API. Check both discovery results before enabling remediation. For example, a Deployment, StatefulSet and DaemonSet can have these identities.
+
+- `sid:resource:k8s:prod:payments/deploy/checkout`
+- `sid:resource:k8s:prod:payments/sts/ledger`
+- `sid:resource:k8s:prod:payments/ds/logs`
+
+Before the cutover, drain remediation and pause discovery. Export aliases and inventory active sources on nodes and edges whose paths still use `deployment`, `statefulset` or `daemonset`. Migration 023 rewrites only fully qualified canonical alias targets. It preserves external names, historical assertions and signed inputs. For an unscoped alias, confirm the destination with its owner and update it with `TopologyService.UpsertEntityAliases`. Do not infer a cluster from a workload name.
+
+Run discovery on both bindings and verify the shared node with `ListNodeAssertions`. Reassert any manually maintained edges under the current names. Use `TopologyService.IngestAssertions` with the original binding and `EDGE_RETIRE` then `NODE_RETIRE` to withdraw the old sources. This closes their metered presence intervals and updates the graph projection. Check affected tickets and recreate pending proposals against the verified identities before resuming automation.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

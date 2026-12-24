@@ -156,7 +156,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         workItemId: DEMO_IDS.workItemFjordBank1042,
         alarmId: DEMO_IDS.alarm9001,
         connectorBindingId: "",
-        affectedResourceUri: "sid:resource:k8s:prod:payments/deployment/checkout",
+        affectedResourceUri: "sid:resource:k8s:prod:payments/deploy/checkout",
         probableCause: "5xx",
         specificProblem: "5xx spike",
         severity: "CRITICAL",
@@ -262,7 +262,8 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           proposedMcpTool: argoCdRollbackTool.name,
           proposedToolInput: {
             application: "payments-checkout",
-            target_sid_uri: "sid:resource:k8s:prod-cluster:payments/deployment/checkout",
+            target_sid_uri:
+              "sid:resource:k8s:prod-cluster:payments/deploy/checkout",
             target_revision: "7f3d901",
             expected_current_revision: "a81f2c9",
           },
@@ -282,7 +283,8 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
               labels: {
                 alertname: "Checkout5xx",
                 severity: "critical",
-                sid_uri: "sid:resource:k8s:prod-cluster:payments/deployment/checkout",
+                sid_uri:
+                  "sid:resource:k8s:prod-cluster:payments/deploy/checkout",
               },
             },
           ],
@@ -474,7 +476,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     try {
       const argoInputJson = JSON.stringify({
         application: "checkout",
-        target_sid_uri: "sid:resource:k8s:prod:payments/deployment/checkout",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout",
         target_revision: "7f3d901",
         expected_current_revision: "a81f2c9",
       })
@@ -621,7 +623,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
         mcpToolName: githubCreateRollbackPrTool.name,
         toolInputJson: JSON.stringify({
-          target_sid_uri: "sid:resource:k8s:prod:payments/deployment/checkout",
+          target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout",
           repo: "fjordbank/gitops",
           revert_commit_sha: "a81f2c9",
         }),

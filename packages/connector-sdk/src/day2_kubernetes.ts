@@ -18,12 +18,19 @@ import {
   KubernetesDiscoveryError,
   type KubernetesNamespaceDiscoveryReadSummary,
   resolvePinnedConnectorEndpointUrl,
-  sanitizeCollisionSafeSidSegment,
   SecretResolutionError,
   SecretVault,
   type ToolExecutionContext,
   validateOutboundEndpointUrl,
 } from "./index.js"
+
+import {
+  kubernetesResourceSid,
+  parseKubernetesTarget,
+  sanitizeCollisionSafeSidSegment as sanitizeSidSegment,
+  workloadKinds,
+  type WorkloadKind,
+} from "./sid.js"
 
 const K8S_NAME_PATTERN = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/
 const K8S_NAMESPACE_PATTERN = /^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/
@@ -709,7 +716,7 @@ const k8sRequestJson = <T>(params: {
   })
 
 const workloadPlural = (
-  kind: "Deployment" | "StatefulSet" | "DaemonSet",
+  kind: WorkloadKind,
 ): "deployments" | "statefulsets" | "daemonsets" => {
   switch (kind) {
     case "Deployment":
@@ -721,45 +728,28 @@ const workloadPlural = (
   }
 }
 
-const workloadSidPrefix = (
-  kind: "Deployment" | "StatefulSet" | "DaemonSet",
-): "deploy" | "sts" | "ds" => {
-  switch (kind) {
-    case "Deployment":
-      return "deploy"
-    case "StatefulSet":
-      return "sts"
-    case "DaemonSet":
-      return "ds"
-  }
-}
-
-export const sanitizeKubernetesSidSegment = (s: string): string =>
-  sanitizeCollisionSafeSidSegment(s, 64)
-
-const sanitizeSidSegment = sanitizeKubernetesSidSegment
-
 const verifyWorkloadSidBinding = (params: {
   readonly connectorId: string
   readonly toolName: string
   readonly targetSidUri: string
   readonly namespace: string
-  readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+  readonly kind: WorkloadKind
   readonly name: string
 }): Effect.Effect<void, ConnectorToolError> =>
   Effect.suspend(() => {
-    const m = /^sid:resource:k8s:([a-zA-Z0-9._-]+):([a-z0-9-]+)\/(deploy|sts|ds)\/([a-zA-Z0-9._-]+)$/.exec(
-      params.targetSidUri.trim(),
+    const target = parseKubernetesTarget(params.targetSidUri)
+    const expected = kubernetesResourceSid(
+      target?.cluster ?? "",
+      params.namespace,
+      params.kind,
+      params.name,
     )
-    const expectedPrefix = workloadSidPrefix(params.kind)
-    const expectedName = sanitizeSidSegment(params.name)
-    const matchesName = m?.[4] === expectedName || m?.[4] === params.name
-    if (!m || m[2] !== params.namespace || m[3] !== expectedPrefix || !matchesName) {
+    if (!target || params.targetSidUri !== expected.uri) {
       return Effect.fail(
         new ConnectorToolError({
           connectorId: params.connectorId,
           toolName: params.toolName,
-          message: `target_sid_uri "${params.targetSidUri}" does not match Kubernetes workload "${params.namespace}/${expectedPrefix}/${expectedName}"`,
+          message: `target_sid_uri "${params.targetSidUri}" does not match Kubernetes workload "${params.namespace}/${expected.segment}/${params.name}"`,
           retryable: false,
         }),
       )
@@ -778,25 +768,16 @@ const verifyPodSidBinding = (params: {
   ConnectorToolError
 > =>
   Effect.suspend(() => {
-    const trimmed = params.targetSidUri.trim()
-    const wlMatch = /^sid:resource:k8s:([a-zA-Z0-9._-]+):([a-z0-9-]+)\/(deploy|sts|ds)\/([a-zA-Z0-9._-]+)$/.exec(
-      trimmed,
-    )
-    if (wlMatch && wlMatch[2] === params.namespace && wlMatch[3] && wlMatch[4]) {
-      return Effect.succeed({
-        workloadPrefix: wlMatch[3] as "deploy" | "sts" | "ds",
-        workloadName: wlMatch[4],
-      })
-    }
-    const podMatch = /^sid:resource:k8s:([a-zA-Z0-9._-]+):([a-z0-9-]+)\/pod\/([a-zA-Z0-9._-]+)$/.exec(
-      trimmed,
-    )
-    if (
-      podMatch &&
-      podMatch[2] === params.namespace &&
-      (podMatch[3] === sanitizeSidSegment(params.podName) || podMatch[3] === params.podName)
-    ) {
-      return Effect.succeed({})
+    const target = parseKubernetesTarget(params.targetSidUri)
+    if (target && target.namespace === params.namespace) {
+      if (target.prefix !== "pod") {
+        return Effect.succeed({
+          workloadPrefix: target.prefix,
+          workloadName: target.name,
+        })
+      }
+      if (target.name === sanitizeSidSegment(params.podName))
+        return Effect.succeed({})
     }
     return Effect.fail(
       new ConnectorToolError({
@@ -1238,7 +1219,7 @@ const verifyWorkloadResourceVersionPrecondition = (params: {
   readonly access: ResolvedKubernetesAccess
   readonly toolName: string
   readonly namespace: string
-  readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+  readonly kind: WorkloadKind
   readonly name: string
   readonly expectedResourceVersion: string
 }): Effect.Effect<K8sWorkloadObject, ConnectorToolError> =>
@@ -1288,7 +1269,7 @@ export type KubernetesRolloutConvergenceOutcome =
 
 export interface KubernetesWorkloadReadinessResult {
   readonly namespace: string
-  readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+  readonly kind: WorkloadKind
   readonly name: string
   readonly targetGeneration: number
   readonly observedGeneration: number
@@ -1364,7 +1345,7 @@ export const verifyKubernetesWorkloadReady = (
   ctx: ToolExecutionContext,
   input: {
     readonly namespace: string
-    readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+    readonly kind: WorkloadKind
     readonly name: string
     readonly targetGeneration: number
     readonly targetSidUri?: string
@@ -2397,18 +2378,8 @@ export const kubernetesConnector = defineConnector<KubernetesConnectorConfig>({
             readonly podLabels: Readonly<Record<string, string>> | undefined
           }> = []
 
-          const workloadSpecs: ReadonlyArray<{
-            readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
-            readonly subtype: string
-            readonly prefix: string
-          }> = [
-            { kind: "Deployment", subtype: "KubernetesDeployment", prefix: "deploy" },
-            { kind: "StatefulSet", subtype: "KubernetesStatefulSet", prefix: "sts" },
-            { kind: "DaemonSet", subtype: "KubernetesDaemonSet", prefix: "ds" },
-          ]
-
-          for (const spec of workloadSpecs) {
-            const plural = workloadPlural(spec.kind)
+          for (const kind of workloadKinds) {
+            const plural = workloadPlural(kind)
             const listEither = yield* Effect.either(
               k8sRequestJson<{ readonly items?: ReadonlyArray<K8sWorkloadObject> }>({
                 access,
@@ -2434,16 +2405,22 @@ export const kubernetesConnector = defineConnector<KubernetesConnectorConfig>({
               if (!wName) {
                 continue
               }
-              const wlUri = `sid:resource:k8s:${clusterSlug}:${ns}/${spec.prefix}/${sanitizeSidSegment(wName)}`
+              const { uri: wlUri, segment } = kubernetesResourceSid(
+                clusterSlug,
+                ns,
+                kind,
+                wName,
+              )
               const desired =
-                spec.kind === "DaemonSet"
+                kind === "DaemonSet"
                   ? (item.status?.desiredNumberScheduled ?? 0)
                   : (item.spec?.replicas ?? item.status?.replicas ?? 0)
               const ready =
-                spec.kind === "DaemonSet"
+                kind === "DaemonSet"
                   ? (item.status?.numberReady ?? 0)
                   : (item.status?.readyReplicas ?? 0)
-              const warnings = warningReasonsByObject.get(`${spec.kind}/${wName}`) ?? []
+              const warnings =
+                warningReasonsByObject.get(`${kind}/${wName}`) ?? []
               const podLabels =
                 item.spec?.template?.metadata?.labels ?? item.spec?.selector?.matchLabels
               const images = (item.spec?.template?.spec?.containers ?? [])
@@ -2456,12 +2433,12 @@ export const kubernetesConnector = defineConnector<KubernetesConnectorConfig>({
                 assertionKind: AssertionKind.NODE_UPSERT,
                 subjectLayer: SidEntityLayer.RESOURCE,
                 subjectUri: wlUri,
-                subjectSubtype: spec.subtype,
+                subjectSubtype: `Kubernetes${kind}`,
                 attributesJson: JSON.stringify({
-                  display_name: `${ns}/${spec.prefix}/${wName}`,
+                  display_name: `${ns}/${segment}/${wName}`,
                   cluster: config.cluster_name,
                   namespace: ns,
-                  kind: spec.kind,
+                  kind,
                   name: wName,
                   resource_version: item.metadata?.resourceVersion ?? "",
                   desired_replicas: desired,
