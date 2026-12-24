@@ -1906,31 +1906,6 @@ func (s *Store) ListAgentTraceFrames(ctx context.Context, sess SessionContext, t
 	return out, err
 }
 
-func (s *Store) GetSlidingHourBlastUnitsUsed(ctx context.Context, sess SessionContext, tenantID string, since time.Time) (int32, error) {
-	var total int64
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT COALESCE(SUM(blast_units_charged), 0)
-			  FROM public.tier3_blast_budget_ledger
-			 WHERE tenant_id = $1::UUID AND executed_at >= $2
-		`, tenantID, since).Scan(&total)
-	})
-	return int32(total), err
-}
-
-func (s *Store) ChargeBlastBudgetUnits(ctx context.Context, sess SessionContext, tenantID, agentExecID, targetURI string, units int32) error {
-	if units < 1 {
-		units = 1
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO public.tier3_blast_budget_ledger (tenant_id, agent_execution_id, target_or_cfs_uri, blast_units_charged)
-			VALUES ($1::UUID, $2::UUID, $3, $4)
-		`, tenantID, agentExecID, targetURI, units)
-		return err
-	})
-}
-
 func StoreApprovalSealedCapabilityTx(ctx context.Context, tx pgx.Tx, tenantID, approvalID, sealedToken, dispatchedEdgeTaskID string) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE public.approval_requests

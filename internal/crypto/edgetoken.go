@@ -131,15 +131,16 @@ func (s *EdgeTokenSealer) OpenAt(expectedTenantID, expectedEdgeZone string, seal
 
 // CapabilityClaims backs execution-bound single-use JTI Action Capability Tokens (`consumed_capability_tokens`).
 type CapabilityClaims struct {
-	KID                 string `json:"kid,omitempty"`
-	JTI                 string `json:"jti"`
-	TenantID            string `json:"tenant_id"`
-	ConnectorBindingID  string `json:"connector_binding_id,omitempty"`
-	AgentExecutionID    string `json:"agent_execution_id"`
-	MCPToolName         string `json:"mcp_tool_name"`
-	ApprovedInputSHA256 string `json:"approved_input_sha256"`
-	IssuedAtUnix        int64  `json:"issued_at_unix,omitempty"`
-	ExpiresAtUnix       int64  `json:"expires_at_unix"`
+	KID                     string `json:"kid,omitempty"`
+	JTI                     string `json:"jti"`
+	TenantID                string `json:"tenant_id"`
+	ConnectorBindingID      string `json:"connector_binding_id,omitempty"`
+	ConnectorBindingVersion int64  `json:"connector_binding_version,omitempty"`
+	AgentExecutionID        string `json:"agent_execution_id"`
+	MCPToolName             string `json:"mcp_tool_name"`
+	ApprovedInputSHA256     string `json:"approved_input_sha256"`
+	IssuedAtUnix            int64  `json:"issued_at_unix,omitempty"`
+	ExpiresAtUnix           int64  `json:"expires_at_unix"`
 }
 
 const ed25519CapabilityDomainPrefix = "openmsp.cap.ed25519.v1."

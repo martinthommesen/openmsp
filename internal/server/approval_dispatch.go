@@ -1,0 +1,221 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/temporal"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// The final vote, capability and worker notification describe one action.
+// Build that action once and commit it with the approval in the selected store.
+type approvalDispatch struct {
+	jti              string
+	expires          time.Time
+	sealedCapability string
+	edgeID           string
+	zone             string
+	task             *v1.EdgeTaskEnvelope
+	status           string
+	frame            *v1.AgentTraceFrame
+	entry            *v1.TimelineEntry
+	signal           temporal.WALDispatchEnvelope
+}
+
+func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, apr *v1.ApprovalRequestSummary, now time.Time) (*approvalDispatch, error) {
+	ex := c.execution
+	if ex == nil || ex.TemporalWorkflowId == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the execution has no workflow to notify"))
+	}
+	d := &approvalDispatch{status: "APPROVAL_REJECTED"}
+	if apr.Status == "APPROVED" {
+		if err := d.grant(ctx, s, c, apr, now); err != nil {
+			return nil, err
+		}
+	}
+	d.signal = temporal.WALDispatchEnvelope{
+		DispatchKind: "signal_approval",
+		TenantID:     apr.TenantId,
+		WorkflowID:   ex.TemporalWorkflowId,
+		RunID:        ex.TemporalRunId,
+		SignalName:   temporal.SignalApprovalDecided,
+		ApprovalSignal: &temporal.ApprovalDecisionSignalPayload{
+			TenantID:              apr.TenantId,
+			ApprovalRequestID:     apr.Id,
+			AgentExecutionID:      ex.Id,
+			WorkItemID:            apr.WorkItemId,
+			Approved:              apr.Status == "APPROVED",
+			ApprovedPayloadJSON:   apr.CurrentPayloadJson,
+			ApprovedPayloadSHA256: apr.CurrentPayloadJcsSha256,
+			CapabilityTokenJTI:    d.jti,
+			DispatchedEdgeTaskID:  d.edgeID,
+			DecisionReason:        c.request.DecisionReason,
+		},
+	}
+	return d, nil
+}
+
+func (d *approvalDispatch) grant(ctx context.Context, s *State, c *approvalChoice, apr *v1.ApprovalRequestSummary, now time.Time) error {
+	d.jti = id.NewV7()
+	d.expires = now.Add(10 * time.Minute)
+	token, err := s.Capabilities.MintAt(crypto.CapabilityClaims{
+		JTI:                     d.jti,
+		TenantID:                apr.TenantId,
+		AgentExecutionID:        apr.AgentExecutionId,
+		ConnectorBindingID:      apr.ConnectorBindingId,
+		ConnectorBindingVersion: apr.ConnectorBindingVersion,
+		MCPToolName:             apr.McpToolName,
+		ApprovedInputSHA256:     apr.CurrentPayloadJcsSha256,
+		ExpiresAtUnix:           d.expires.Unix(),
+	}, now)
+	if err != nil {
+		return err
+	}
+	d.frame = &v1.AgentTraceFrame{
+		Timestamp:           timestamppb.New(now),
+		TokenizedDetailJson: apr.CurrentPayloadJson,
+	}
+	if cb := c.binding; cb != nil && cb.ExecutionPlane == "EDGE_MTLS" {
+		if cb.EdgeZone == "" {
+			return errors.New("the approved connector requires an edge zone")
+		}
+		d.edgeID = id.NewV7()
+		d.zone = cb.EdgeZone
+		sealed, err := s.EdgeSealer.SealWithEpochAt(apr.TenantId, d.zone, []byte(d.edgeID), 0, now)
+		if err != nil {
+			return err
+		}
+		d.task = &v1.EdgeTaskEnvelope{
+			IdempotencyKey:                     "quorum-" + apr.Id,
+			AeadSealedTaskToken:                sealed,
+			McpToolName:                        apr.McpToolName,
+			ToolInputJson:                      apr.CurrentPayloadJson,
+			ActionCapabilityToken:              token,
+			ExpectedTargetPreconditionRevision: apr.ExpectedTargetPreconditionRevision,
+			ExpireExecutionAt:                  timestamppb.New(now.Add(DefaultEdgeTaskMaxTTL)),
+		}
+		if err := bindEdgeTask(d.task, cb); err != nil {
+			return err
+		}
+		d.status = "DISPATCHED_TO_EDGE"
+		d.frame.Phase = v1.TracePhase_TRACE_PHASE_ACT_MCP
+		d.frame.Summary = fmt.Sprintf("Approval %s queued task %s for edge zone %s.", apr.Id, d.edgeID, d.zone)
+	} else {
+		d.sealedCapability, err = s.KMS.SealTenantEnvelope(ctx, apr.TenantId, []byte(token), approvalCapabilityAAD(apr.TenantId, apr.Id))
+		if err != nil {
+			return err
+		}
+		d.status = "APPROVED_READY_FOR_WORKER"
+		d.frame.Phase = v1.TracePhase_TRACE_PHASE_OPA_GATE
+		d.frame.Summary = fmt.Sprintf("Approval %s is ready for the worker to redeem.", apr.Id)
+	}
+	if apr.WorkItemId != "" {
+		d.entry = &v1.TimelineEntry{
+			Id:                id.NewV7(),
+			TenantId:          apr.TenantId,
+			WorkItemId:        apr.WorkItemId,
+			EntryType:         "APPROVAL_EVENT",
+			Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+			AuthorPseudonymId: c.caller.SubjectID,
+			AuthorKind:        c.caller.Role,
+			BodyTokenizedMd:   fmt.Sprintf("Reviewers approved %s. Remediation is queued.", apr.McpToolName),
+			CreatedAt:         timestamppb.New(now),
+		}
+	}
+	return nil
+}
+
+func (d *approvalDispatch) persist(ctx context.Context, tx pgx.Tx, apr *v1.ApprovalRequestSummary) error {
+	tenant, execID := apr.TenantId, apr.AgentExecutionId
+	if d.task != nil {
+		consumed, err := postgres.ConsumeCapabilityJTIIdempotentTx(ctx, tx, tenant, d.jti, execID, d.expires, false)
+		if err != nil {
+			return err
+		}
+		if !consumed {
+			return errors.New("capability already consumed during approval")
+		}
+		edgeID, err := postgres.EnqueueEdgeTaskTx(ctx, tx, tenant, d.zone, execID, d.edgeID, ClassifyRegisteredMCPTool(apr.McpToolName), d.task.IdempotencyKey, d.task)
+		if err != nil {
+			return err
+		}
+		if edgeID != d.edgeID {
+			return errors.New("an edge task already exists for this approval")
+		}
+	}
+	var frames []*v1.AgentTraceFrame
+	if d.frame != nil {
+		if err := postgres.StoreApprovalSealedCapabilityTx(ctx, tx, tenant, apr.Id, d.sealedCapability, d.edgeID); err != nil {
+			return err
+		}
+		frames = append(frames, d.frame)
+	}
+	if err := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenant, execID, d.status, frames); err != nil {
+		return err
+	}
+	if d.entry != nil {
+		if err := postgres.AppendTimelineEntryTx(ctx, tx, d.entry); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(d.signal)
+	if err != nil {
+		return err
+	}
+	_, err = postgres.EmitWALRelayEventTx(ctx, tx, postgres.WALEventInput{
+		TenantID:      tenant,
+		NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", tenant),
+		Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+		EntityType:    "temporal_dispatch",
+		EntityID:      d.signal.WorkflowID,
+		EntityVersion: apr.Version,
+		Operation:     "signal_workflow",
+		PayloadJSON:   raw,
+		CEType:        "io.openmsp.v1.temporal.signal_workflow",
+	})
+	return err
+}
+
+// The caller holds the state lock. Finish all fallible work before publishing
+// the vote, trace or edge task so a failed dispatch leaves a retryable proposal.
+func (d *approvalDispatch) commitLocked(ctx context.Context, s *State, apr *v1.ApprovalRequestSummary, now time.Time) error {
+	ex := s.agentExecs[apr.AgentExecutionId]
+	if d.task != nil {
+		if s.edgeTaskByIdem[apr.TenantId+"|"+d.task.IdempotencyKey] != "" {
+			return errors.New("an edge task already exists for this approval")
+		}
+		if _, err := s.Capabilities.VerifyAndConsumeSingleUse(d.task.ActionCapabilityToken, apr.TenantId, apr.McpToolName, apr.CurrentPayloadJcsSha256, now); err != nil {
+			return err
+		}
+	}
+	if err := s.Temporal.DispatchNow(ctx, d.signal); err != nil {
+		return err
+	}
+	if d.task != nil {
+		s.enqueueEdgeTaskLocked(apr.TenantId, d.zone, ex.Id, d.edgeID, ClassifyRegisteredMCPTool(apr.McpToolName), d.task, now)
+	} else if d.sealedCapability != "" {
+		s.sealedApprovalCaps[apr.TenantId+"|"+apr.Id] = d.sealedCapability
+	}
+	ex.Status = d.status
+	if d.frame != nil {
+		d.frame.StepIndex = int64(len(s.agentTraces[ex.Id]) + 1)
+		s.agentTraces[ex.Id] = append(s.agentTraces[ex.Id], d.frame)
+	} else {
+		ex.CompletedAt = apr.ResolvedAt
+	}
+	s.notifyTraceUpdatedLocked()
+	if d.entry != nil {
+		s.timelines[apr.WorkItemId] = append(s.timelines[apr.WorkItemId], d.entry)
+	}
+	return nil
+}

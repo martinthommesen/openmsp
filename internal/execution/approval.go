@@ -1,54 +1,62 @@
 package execution
 
 import (
-	"slices"
-
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 )
 
-// RecordDecision keeps the partial service coverage shown to reviewers in
-// sync with the votes that can count toward this specific revision.
-func RecordDecision(apr *v1.ApprovalRequestSummary, d *v1.ApprovalDecisionRecord) {
-	apr.Decisions = append(apr.Decisions, d)
-	if !d.Approved || apr.Quorum == nil || d.ApprovedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
-		return
+// UpdateQuorum derives the displayed service coverage and the decision
+// from the same votes. When a co-sign is required, an MSP vote for service A
+// and a client vote for service B do not authorize a change to either service.
+func UpdateQuorum(apr *v1.ApprovalRequestSummary) bool {
+	q := apr.GetQuorum()
+	if q == nil {
+		return false
 	}
-	for _, service := range d.SatisfiedCfsUris {
-		if !slices.Contains(apr.Quorum.SatisfiedCfsUris, service) {
-			apr.Quorum.SatisfiedCfsUris = append(apr.Quorum.SatisfiedCfsUris, service)
+	q.SatisfiedCfsUris = nil
+	const (
+		msp = 1 << iota
+		client
+	)
+	roles := 0
+	coverage := make(map[string]int)
+	for _, vote := range apr.Decisions {
+		if !vote.Approved || vote.ApprovedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
+			continue
 		}
-	}
-}
-
-func QuorumSatisfied(apr *v1.ApprovalRequestSummary) bool {
-	mspApproveCount := 0
-	clientApproveCount := 0
-	satisfiedSet := make(map[string]bool)
-	for _, d := range apr.Decisions {
-		if d.Approved && d.ApprovedPayloadJcsSha256 == apr.CurrentPayloadJcsSha256 {
-			if d.ApproverIsClientRole {
-				clientApproveCount++
-			} else {
-				mspApproveCount++
-			}
-			for _, u := range d.SatisfiedCfsUris {
-				satisfiedSet[u] = true
-			}
+		role := msp
+		if vote.ApproverIsClientRole {
+			role = client
+		}
+		roles |= role
+		for _, uri := range vote.SatisfiedCfsUris {
+			coverage[uri] |= role
 		}
 	}
 	if apr.SubjectKind == "JIT_BREAK_GLASS" {
-		if apr.GetQuorum().GetRequireClientProdCosign() {
-			return clientApproveCount >= 1
+		if q.RequireClientProdCosign {
+			return roles&client != 0
 		}
-		return mspApproveCount >= 1
+		return roles&msp != 0
 	}
-	for _, reqCFS := range apr.GetQuorum().GetAllProductionCfsUris() {
-		if !satisfiedSet[reqCFS] {
-			return false
+	enough := func(mask int) bool {
+		if q.RequireClientProdCosign {
+			return mask == msp|client
+		}
+		return mask != 0
+	}
+	for _, uri := range q.AllProductionCfsUris {
+		if enough(coverage[uri]) {
+			q.SatisfiedCfsUris = append(q.SatisfiedCfsUris, uri)
 		}
 	}
-	if apr.GetQuorum().GetRequireClientProdCosign() {
-		return mspApproveCount >= 1 && clientApproveCount >= 1
-	}
-	return (mspApproveCount + clientApproveCount) >= 1
+	return enough(roles) && len(q.SatisfiedCfsUris) == len(q.AllProductionCfsUris)
+}
+
+// Amendment captures the complete mutable part of an evaluated proposal.
+// The target precondition, binding and quorum stay pinned for its lifetime.
+type Amendment struct {
+	Payload     string
+	Digest      string
+	BlastRadius string
+	Decision    string
 }

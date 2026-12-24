@@ -122,23 +122,6 @@ func (g *EdgeGatewayServer) edgeSystemSession(tenantID string) postgres.SessionC
 	}
 }
 
-func (g *EdgeGatewayServer) lookupEdgeConnectorBinding(ctx context.Context, tenantID, connectorID string) (*v1.ConnectorBinding, error) {
-	cid := strings.TrimSpace(connectorID)
-	if cid == "" {
-		return nil, errors.New("connector_binding_id is required for edge tasks")
-	}
-	if g.State.PGStore != nil {
-		return g.State.PGStore.GetConnectorBinding(ctx, g.edgeSystemSession(tenantID), tenantID, cid)
-	}
-	g.State.mu.RLock()
-	defer g.State.mu.RUnlock()
-	cb := g.State.connectors[cid]
-	if cb == nil || cb.TenantId != tenantID {
-		return nil, errors.New("connector binding not found")
-	}
-	return proto.Clone(cb).(*v1.ConnectorBinding), nil
-}
-
 func ExtractConnectorBindingEndpointAndAuthMode(configJSON string) (endpointURL string, authMode string) {
 	raw := strings.TrimSpace(configJSON)
 	if raw == "" {
@@ -188,7 +171,7 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 		return "", errors.New("cannot enqueue edge task for inactive, suspended, or shredded tenant")
 	}
 
-	cb, cbErr := g.lookupEdgeConnectorBinding(ctx, tenantID, env.ConnectorBindingId)
+	cb, cbErr := g.State.operationalBinding(ctx, tenantID, env.ConnectorBindingId)
 	if cbErr != nil || cb == nil {
 		return "", errors.New("connector_binding_id does not exist for tenant")
 	}
@@ -240,23 +223,28 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 
 	g.State.mu.Lock()
 	defer g.State.mu.Unlock()
+	return g.State.enqueueEdgeTaskLocked(tenantID, edgeZone, agentExecID, rawTokenID, mutClass, cloned, now), nil
+}
+
+func (s *State) enqueueEdgeTaskLocked(tenantID, edgeZone, agentExecID, rawTokenID, mutClass string, env *v1.EdgeTaskEnvelope, now time.Time) string {
+	idemKey := strings.TrimSpace(env.IdempotencyKey)
 	cutoff := now.Add(-30 * time.Minute)
-	for k, existing := range g.State.edgeTasks {
+	for k, existing := range s.edgeTasks {
 		if (existing.Completed || existing.Cancelled || existing.Failed) && existing.LastBeat.Before(cutoff) {
 			if existing.IdempotencyKey != "" {
-				delete(g.State.edgeTaskByIdem, existing.TenantID+"|"+existing.IdempotencyKey)
+				delete(s.edgeTaskByIdem, existing.TenantID+"|"+existing.IdempotencyKey)
 			}
-			delete(g.State.edgeTasks, k)
+			delete(s.edgeTasks, k)
 		}
 	}
 	if idemKey != "" {
-		if existingID, ok := g.State.edgeTaskByIdem[tenantID+"|"+idemKey]; ok {
-			if _, stillExists := g.State.edgeTasks[existingID]; stillExists {
-				return existingID, nil
+		if existingID, ok := s.edgeTaskByIdem[tenantID+"|"+idemKey]; ok {
+			if _, stillExists := s.edgeTasks[existingID]; stillExists {
+				return existingID
 			}
 		}
 	}
-	g.State.edgeTasks[rawTokenID] = &queuedEdgeTask{
+	s.edgeTasks[rawTokenID] = &queuedEdgeTask{
 		TenantID:         tenantID,
 		EdgeZone:         edgeZone,
 		AgentExecutionID: agentExecID,
@@ -264,13 +252,13 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 		MutationClass:    mutClass,
 		IdempotencyKey:   idemKey,
 		LeaseEpoch:       0,
-		Envelope:         cloned,
+		Envelope:         env,
 		LastBeat:         now,
 	}
 	if idemKey != "" {
-		g.State.edgeTaskByIdem[tenantID+"|"+idemKey] = rawTokenID
+		s.edgeTaskByIdem[tenantID+"|"+idemKey] = rawTokenID
 	}
-	return rawTokenID, nil
+	return rawTokenID
 }
 
 func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request[v1.PollEdgeTaskRequest]) (*connect.Response[v1.PollEdgeTaskResponse], error) {
@@ -576,7 +564,7 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 		if totalAccepted+len(chunk.Assertions) > MaxEdgeAssertionsPerStream {
 			return nil, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("StreamEdgeAssertions exceeded maximum assertion count (%d)", MaxEdgeAssertionsPerStream))
 		}
-		cb, cbErr := g.lookupEdgeConnectorBinding(ctx, tenantID, chunk.ConnectorBindingId)
+		cb, cbErr := g.State.operationalBinding(ctx, tenantID, chunk.ConnectorBindingId)
 		if cbErr != nil || cb == nil || !cb.Enabled || cb.TenantId != tenantID || cb.ExecutionPlane != "EDGE_MTLS" || (cb.EdgeZone != "" && cb.EdgeZone != spiffeZone) {
 			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("connector_binding_id does not belong to caller SPIFFE (tenant_id, edge_zone)"))
 		}

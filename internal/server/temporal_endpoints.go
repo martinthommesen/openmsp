@@ -740,33 +740,3 @@ func (s *ControlPlaneServer) recordCodecDecodeAudit(ctx context.Context, caller 
 		}
 	}
 }
-
-func (s *ControlPlaneServer) resolveExecutionWorkflowID(ctx context.Context, tenantID, agentExecID, fallbackWorkItemID string) (string, string) {
-	if agentExecID != "" {
-		if s.State.PGStore != nil {
-			provID, _ := s.State.ProviderIDs()
-			sysSess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				AuthorizedTenantIDs: []string{tenantID},
-				WriteTenantID:       tenantID,
-			}
-			if ex, err := s.State.PGStore.GetAgentExecution(ctx, sysSess, tenantID, agentExecID); err == nil && ex != nil && strings.TrimSpace(ex.TemporalWorkflowId) != "" {
-				return strings.TrimSpace(ex.TemporalWorkflowId), strings.TrimSpace(ex.TemporalRunId)
-			}
-		} else {
-			s.State.mu.RLock()
-			if ex, ok := s.State.agentExecs[agentExecID]; ok && ex.TenantId == tenantID && strings.TrimSpace(ex.TemporalWorkflowId) != "" {
-				wfID := strings.TrimSpace(ex.TemporalWorkflowId)
-				runID := strings.TrimSpace(ex.TemporalRunId)
-				s.State.mu.RUnlock()
-				return wfID, runID
-			}
-			s.State.mu.RUnlock()
-		}
-	}
-	if strings.TrimSpace(fallbackWorkItemID) != "" {
-		return temporal.IncidentWorkflowID(tenantID, fallbackWorkItemID), ""
-	}
-	return "", ""
-}

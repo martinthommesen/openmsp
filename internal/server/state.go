@@ -2148,9 +2148,9 @@ func (s *State) CanCallerViewWorkItem(ctx context.Context, caller CallerPrincipa
 	return false
 }
 
-// ComputeBlastRadiusContext routes `TEMPLATE B` to a caught-up Active-Standby Neo4j 5.26 pod
-// when `Graph == GraphNeo4j`, failing closed (`TargetIsStale = true`, `HasStaleTopologyHop = true`)
-// onto PostgreSQL `graph_snapshots` if all Neo4j pods are down or lagging (**M2-Q5** / **Hardening-Q4**).
+// ComputeBlastRadiusContext falls back to the stale PostgreSQL snapshot
+// when Neo4j lags. An unavailable persistent snapshot is an error. An empty
+// in-process graph cannot tell us which production approvals are required.
 func (s *State) ComputeBlastRadiusContext(
 	ctx context.Context,
 	caller CallerPrincipal,
@@ -2159,32 +2159,29 @@ func (s *State) ComputeBlastRadiusContext(
 	targetURIs []string,
 	authTenants map[string]bool,
 	now time.Time,
-) graph.BlastRadiusReport {
+) (graph.BlastRadiusReport, error) {
 	if rootInfraID == "" {
 		_, rootInfraID = s.ProviderIDs()
 	}
 	if s.Neo4j != nil {
-		rep, err := s.Neo4j.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authTenants, now)
-		if err == nil {
-			return rep
+		if report, err := s.Neo4j.ComputeBlastRadius(ctx, targetTenantID, targetURIs, authTenants, now); err == nil {
+			return report, nil
 		}
-		if s.PGStore != nil {
-			provID, _ := s.ProviderIDs()
-			sess := sessionFromAuthMap(caller, authTenants, provID, "")
-			if fbRep, fbErr := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now); fbErr == nil {
-				return fbRep
-			}
-		}
-		return graph.ForceStaleBlastRadiusReport(s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now))
 	}
 	if s.PGStore != nil {
 		provID, _ := s.ProviderIDs()
 		sess := sessionFromAuthMap(caller, authTenants, provID, "")
-		if fbRep, fbErr := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now); fbErr == nil {
-			return fbRep
+		report, err := s.PGStore.ComputeFallbackBlastRadius(ctx, sess, rootInfraID, targetTenantID, targetURIs, now)
+		if err != nil {
+			return graph.BlastRadiusReport{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("could not load the impact of this action: %w", err))
 		}
+		return report, nil
 	}
-	return s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now)
+	report := s.Graph.ComputeBlastRadius(targetTenantID, targetURIs, authTenants, now)
+	if s.Neo4j != nil {
+		report = graph.ForceStaleBlastRadiusReport(report)
+	}
+	return report, nil
 }
 
 // CorrelateRecentChangesContext routes `TEMPLATE C` to Neo4j 5.26 when enabled, with
@@ -2640,10 +2637,19 @@ func (s *State) consumeCapabilityContextInternal(
 		return crypto.CapabilityClaims{}, errors.New("capability token agent_execution_id mismatch")
 	}
 	expectedConn := strings.TrimSpace(expectedConnectorID)
-	if expectedConn != "" && claims.ConnectorBindingID != "" && claims.ConnectorBindingID != expectedConn {
+	if claims.ConnectorBindingID != expectedConn {
 		return crypto.CapabilityClaims{}, errors.New("capability token connector_binding_id mismatch")
 	}
 
+	if expectedConn != "" {
+		binding, err := s.operationalBinding(ctx, tenantID, expectedConn)
+		if err != nil {
+			return crypto.CapabilityClaims{}, err
+		}
+		if !binding.Enabled || claims.ConnectorBindingVersion <= 0 || binding.Version != claims.ConnectorBindingVersion {
+			return crypto.CapabilityClaims{}, errors.New("the connector changed after evaluation")
+		}
+	}
 	effectiveExec := firstNonEmptyString(expectedExec, claims.AgentExecutionID)
 	if s.PGStore != nil {
 		provID, _ := s.ProviderIDs()
@@ -3333,18 +3339,21 @@ func (s *State) seedReferenceEnvironment() {
 	}
 
 	apr1 := &v1.ApprovalRequestSummary{
-		Id:                      id.DemoApprovalApr501ID,
-		TenantId:                tFjord,
-		SubjectKind:             "AGENT_MCP_ACTION",
-		WorkItemId:              wi1.Id,
-		AgentExecutionId:        exec1.Id,
-		RequesterPseudonymId:    id.DemoActorAgentID,
-		McpToolName:             "argocd.rollbackToRevision",
-		CurrentPayloadJson:      rollbackPayload,
-		CurrentPayloadJcsSha256: rollbackJCSHash,
-		TargetResourceUris:      []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
-		BlastRadiusReportJson:   `{"authorized_impacted_services":[{"cfs_uri":"sid:cfs:fjordbank:instant-payments","cfs_name":"Vipps & SEPA Instant Checkout","environment":"production","sla_tier":"platinum","vip_subscriber":true}]}`,
-		OpaDecisionTraceJson:    `{"outcome":"REQUIRE_HUMAN_APPROVAL","effective_tier":"tier_1_supervised","reason":"Tier 1 Supervised + VIP Platinum Production CFS requires MSP & Client Co-Sign"}`,
+		Id:                                 id.DemoApprovalApr501ID,
+		TenantId:                           tFjord,
+		SubjectKind:                        "AGENT_MCP_ACTION",
+		WorkItemId:                         wi1.Id,
+		AgentExecutionId:                   exec1.Id,
+		RequesterPseudonymId:               id.DemoActorAgentID,
+		McpToolName:                        "argocd.rollbackToRevision",
+		CurrentPayloadJson:                 rollbackPayload,
+		ExpectedTargetPreconditionRevision: "a81f2c9",
+		ConnectorBindingId:                 connFbArgoID,
+		ConnectorBindingVersion:            1,
+		CurrentPayloadJcsSha256:            rollbackJCSHash,
+		TargetResourceUris:                 []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
+		BlastRadiusReportJson:              `{"authorized_impacted_services":[{"cfs_uri":"sid:cfs:fjordbank:instant-payments","cfs_name":"Vipps & SEPA Instant Checkout","environment":"production","sla_tier":"platinum","vip_subscriber":true}]}`,
+		OpaDecisionTraceJson:               `{"outcome":"REQUIRE_HUMAN_APPROVAL","effective_tier":"tier_1_supervised","reason":"Tier 1 Supervised + VIP Platinum Production CFS requires MSP & Client Co-Sign"}`,
 		Quorum: &v1.RequiredApprovalQuorum{
 			AllProductionCfsUris:    []string{"sid:cfs:fjordbank:instant-payments"},
 			SatisfiedCfsUris:        []string{},

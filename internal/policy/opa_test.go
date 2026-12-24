@@ -54,7 +54,7 @@ func TestEmbeddedOPAAgentAutonomyPolicy(t *testing.T) {
 	}
 
 	// 3. Clean Tier 3 within sliding budget auto-executes and charges >= 1 blast unit
-	d3, err := eng.Evaluate(ctx, EvaluationInput{
+	clean := EvaluationInput{
 		Tenant:  baseTenant("tier_3_autonomous"),
 		Agent:   AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.96, TaintedUntrustedInput: false},
 		Tool:    ToolInput{Name: "argocd.rollbackToRevision", MutationClass: "state_mutation"},
@@ -66,9 +66,16 @@ func TestEmbeddedOPAAgentAutonomyPolicy(t *testing.T) {
 				SLATier:     "silver",
 			}},
 		},
-	})
+	}
+	d3, err := eng.Evaluate(ctx, clean)
 	if err != nil || d3.Outcome != "ALLOW_AUTO" || d3.BlastUnitsToCharge != 1 {
 		t.Fatalf("expected ALLOW_AUTO charging 1 unit, got err=%v dec=%+v", err, d3)
+	}
+
+	clean.RequireHumanReview = true
+	supervised, err := eng.Evaluate(ctx, clean)
+	if err != nil || supervised.Outcome != "REQUIRE_HUMAN_APPROVAL" || len(supervised.RequiredQuorum.AllProductionCFSURIs) != 1 || supervised.RequiredQuorum.AllProductionCFSURIs[0] != "sid:cfs:acme:internal-api" || supervised.BlastUnitsToCharge != 0 {
+		t.Fatalf("forced review lost its production service quorum: %+v, %v", supervised, err)
 	}
 
 	// 4. Exhausted 0-CFS sliding budget pauses!

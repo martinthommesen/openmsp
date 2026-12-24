@@ -409,11 +409,13 @@ func TestEdgeGatewayRealTLS13SpiffeMTLSAndVisibilityLeases(t *testing.T) {
 	// Mint a real single-use JTI capability token bound to JCS SHA-256 of toolInput
 	_, jcsSHA, _ := audit.CanonicalizeJCS(json.RawMessage(toolInput))
 	capTok, err := state.Capabilities.Mint(crypto.CapabilityClaims{
-		TenantID:            id.DemoTenantFjordBankID,
-		AgentExecutionID:    id.DemoAgentExec701ID,
-		MCPToolName:         "argocd.rollbackToRevision",
-		ApprovedInputSHA256: jcsSHA,
-		ExpiresAtUnix:       time.Now().UTC().Add(5 * time.Minute).Unix(),
+		TenantID:                id.DemoTenantFjordBankID,
+		ConnectorBindingID:      id.DemoConnectorFjordBankArgoID,
+		ConnectorBindingVersion: 1,
+		AgentExecutionID:        id.DemoAgentExec701ID,
+		MCPToolName:             "argocd.rollbackToRevision",
+		ApprovedInputSHA256:     jcsSHA,
+		ExpiresAtUnix:           time.Now().UTC().Add(5 * time.Minute).Unix(),
 	})
 	if err != nil {
 		t.Fatal(err)

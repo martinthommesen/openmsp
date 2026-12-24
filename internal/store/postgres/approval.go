@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -93,14 +92,14 @@ func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, 
 				current_payload, current_payload_jcs_sha256,
 				target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign,
 				fallback_spicedb_object, blast_radius_report, opa_decision_trace,
-				status, idempotency_key, expires_at
+				status, idempotency_key, expires_at, connector_binding_version
 			) VALUES (
 				$1::UUID, $2::UUID, $3, $4, $5,
 				$6::UUID, $7, $8, $9,
 				$10::JSONB, $11,
 				$12, $13, $14,
 				$15, $16::JSONB, $17::JSONB,
-				'pending', $18, $19
+				'pending', $18, $19, $20
 			)
 			RETURNING id::TEXT, created_at, version
 		`,
@@ -110,7 +109,7 @@ func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, 
 			jsonOrEmptyObject(apr.CurrentPayloadJson), apr.CurrentPayloadJcsSha256,
 			targetURIs, reqCFS, requireClient,
 			fallbackRel, jsonOrEmptyObject(apr.BlastRadiusReportJson), jsonOrEmptyObject(apr.OpaDecisionTraceJson),
-			idempotencyKey, expiresAt,
+			idempotencyKey, expiresAt, apr.ConnectorBindingVersion,
 		).Scan(&apr.Id, &createdAt, &apr.Version)
 		if err != nil {
 			return err
@@ -175,24 +174,16 @@ func hydrateApprovalDecisionsTx(ctx context.Context, tx pgx.Tx, items []*v1.Appr
 		}
 		d.DecidedAt = timestamppb.New(decidedAt)
 		if parent, ok := byID[parentID]; ok {
-			execution.RecordDecision(parent, &d)
+			parent.Decisions = append(parent.Decisions, &d)
 		}
 	}
-	return rows.Err()
-}
-
-func extractPreconditionFromPayloadJSON(rawJSON string) string {
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		return ""
+	if err := rows.Err(); err != nil {
+		return err
 	}
-	if rv, ok := parsed["expected_resource_version"].(string); ok && strings.TrimSpace(rv) != "" {
-		return strings.TrimSpace(rv)
+	for _, apr := range items {
+		execution.UpdateQuorum(apr)
 	}
-	if rev, ok := parsed["expected_current_revision"].(string); ok && strings.TrimSpace(rev) != "" {
-		return strings.TrimSpace(rev)
-	}
-	return ""
+	return nil
 }
 
 func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSummary, error) {
@@ -206,7 +197,7 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 	)
 	if err := scan(
 		&apr.Id, &apr.TenantId, &sqlKind, &apr.WorkItemId, &apr.AgentExecutionId,
-		&apr.RequesterPseudonymId, &apr.McpToolName, &apr.ConnectorBindingId, &apr.ExpectedTargetPreconditionRevision,
+		&apr.RequesterPseudonymId, &apr.McpToolName, &apr.ConnectorBindingId, &apr.ConnectorBindingVersion, &apr.ExpectedTargetPreconditionRevision,
 		&apr.CurrentPayloadJson, &apr.CurrentPayloadJcsSha256,
 		&apr.TargetResourceUris, &reqCFS, &requireClient, &fallbackRel,
 		&apr.BlastRadiusReportJson, &apr.OpaDecisionTraceJson, &statusStr,
@@ -232,7 +223,7 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 
 const approvalSelectCols = `
 	id::TEXT, tenant_id::TEXT, subject_kind, COALESCE(work_item_id::TEXT, ''), COALESCE(agent_execution_id::TEXT, ''),
-	requester_pseudonym_id::TEXT, COALESCE(mcp_tool_name, ''), COALESCE(connector_binding_id::TEXT, ''), COALESCE(expected_target_precondition_revision, ''),
+	requester_pseudonym_id::TEXT, COALESCE(mcp_tool_name, ''), COALESCE(connector_binding_id::TEXT, ''), connector_binding_version, COALESCE(expected_target_precondition_revision, ''),
 	current_payload::TEXT, current_payload_jcs_sha256,
 	target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign, fallback_spicedb_object,
 	blast_radius_report::TEXT, opa_decision_trace::TEXT, status,
@@ -334,7 +325,7 @@ func expireExecutionApprovalsTx(ctx context.Context, tx pgx.Tx, tenant, executio
 	return nil
 }
 
-func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, tenantID, approvalID, modifierPseudonymID, reviewedSHA, newPayloadJSON, newJCSSHA256 string, auditIn *AuditAppendInput) (*v1.ApprovalRequestSummary, *audit.Entry, error) {
+func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, tenantID, approvalID, modifierPseudonymID, reviewedSHA string, edit execution.Amendment, auditIn *AuditAppendInput) (*v1.ApprovalRequestSummary, *audit.Entry, error) {
 	if !id.IsUUID(modifierPseudonymID) {
 		modifierPseudonymID = id.CanonicalOrV5("actor", modifierPseudonymID)
 	}
@@ -342,7 +333,6 @@ func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, 
 	if err != nil {
 		return nil, nil, err
 	}
-	newPrecond := extractPreconditionFromPayloadJSON(newPayloadJSON)
 	var updated *v1.ApprovalRequestSummary
 	var sealed *audit.Entry
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -351,11 +341,11 @@ func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, 
 			   SET version=version+1, current_payload = $3::JSONB,
 			       current_payload_jcs_sha256 = $4,
 			       last_modifier_pseudonym_id = $5::UUID,
-			       expected_target_precondition_revision = $6
+			       blast_radius_report = $6::JSONB, opa_decision_trace = $7::JSONB
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND status = 'pending'
-			   AND current_payload_jcs_sha256 = $7 AND expires_at > clock_timestamp()
-			   AND subject_kind NOT IN ('jit_msp_peer', 'jit_customer_lockbox')
-		`, tenantID, approvalID, []byte(newPayloadJSON), newJCSSHA256, modifierPseudonymID, nullableString(newPrecond), reviewedSHA)
+			   AND current_payload_jcs_sha256 = $8 AND current_payload_jcs_sha256<>$4 AND expires_at > clock_timestamp()
+			   AND subject_kind = 'agent_mcp_action'
+		`, tenantID, approvalID, []byte(edit.Payload), edit.Digest, modifierPseudonymID, jsonOrEmptyObject(edit.BlastRadius), jsonOrEmptyObject(edit.Decision), reviewedSHA)
 		if err != nil {
 			return err
 		}
@@ -435,7 +425,7 @@ func (s *Store) CastApprovalDecisionAtomic(
 		newStatus := "pending"
 		if !approved {
 			newStatus = "rejected"
-		} else if execution.QuorumSatisfied(apr) {
+		} else if execution.UpdateQuorum(apr) {
 			newStatus = "approved"
 		}
 

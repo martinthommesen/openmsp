@@ -96,7 +96,7 @@ func TestPostgresWorkerLostAfterSync(t *testing.T) {
 	}
 	jti := id.NewV7()
 	tool := "argocd.rollbackToRevision"
-	token, err := st.Capabilities.Mint(crypto.CapabilityClaims{JTI: jti, TenantID: tenant, ConnectorBindingID: cb.Id, AgentExecutionID: ex.Id, MCPToolName: tool, ApprovedInputSHA256: digest, ExpiresAtUnix: time.Now().Add(time.Minute).Unix()})
+	token, err := st.Capabilities.Mint(crypto.CapabilityClaims{JTI: jti, TenantID: tenant, ConnectorBindingID: cb.Id, ConnectorBindingVersion: cb.Version, AgentExecutionID: ex.Id, MCPToolName: tool, ApprovedInputSHA256: digest, ExpiresAtUnix: time.Now().Add(time.Minute).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}

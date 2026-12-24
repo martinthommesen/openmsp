@@ -2180,6 +2180,36 @@ func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request
 	}), nil
 }
 
+func impactedServicesToProto(services []graph.ImpactedService) []*v1.ImpactedCustomerService {
+	var protoImpacted []*v1.ImpactedCustomerService
+	for _, svc := range services {
+		protoImpacted = append(protoImpacted, &v1.ImpactedCustomerService{
+			TenantId:                svc.TenantID,
+			CfsUri:                  svc.CFSURI,
+			CfsName:                 svc.CFSName,
+			Environment:             svc.Environment,
+			BusinessCriticality:     svc.BusinessCriticality,
+			SlaTier:                 svc.SLATier,
+			VipSubscriber:           svc.VIPSubscriber,
+			RequireClientProdCosign: svc.RequireClientProdCosign,
+			MinHopDistance:          int32(svc.MinHopDistance),
+			HasStaleTopologyHop:     svc.HasStaleTopologyHop,
+		})
+	}
+	return protoImpacted
+}
+
+func blastSummaryToProto(r graph.RedactedBlastSummary) *v1.AnonymizedBlastRadiusSummary {
+	return &v1.AnonymizedBlastRadiusSummary{
+		RedactedTenantCount:          int32(r.RedactedTenantCount),
+		RedactedTotalCfsCount:        int32(r.RedactedTotalCFSCount),
+		RedactedProductionCfsCount:   int32(r.RedactedProductionCFSCount),
+		RedactedPlatinumGoldCfsCount: int32(r.RedactedPlatinumGoldCount),
+		RedactedVipCfsCount:          int32(r.RedactedVIPCFSCount),
+		UnresolvedTargetCount:        int32(r.UnresolvedTargetCount),
+	}
+}
+
 func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -2200,24 +2230,12 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	_, rootInfraID := s.State.ProviderIDs()
 
 	now := time.Now().UTC()
-	report := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, targetTenantID, req.Msg.TargetSidUris, authTenants, now)
+	report, err := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, targetTenantID, req.Msg.TargetSidUris, authTenants, now)
+	if err != nil {
+		return nil, err
+	}
 	subNodes, subEdges := s.State.SubgraphForURIsContext(ctx, caller, rootInfraID, authTenants, report.VisitedSubgraphURIs, now)
 
-	var protoImpacted []*v1.ImpactedCustomerService
-	for _, svc := range report.AuthorizedImpacted {
-		protoImpacted = append(protoImpacted, &v1.ImpactedCustomerService{
-			TenantId:                svc.TenantID,
-			CfsUri:                  svc.CFSURI,
-			CfsName:                 svc.CFSName,
-			Environment:             svc.Environment,
-			BusinessCriticality:     svc.BusinessCriticality,
-			SlaTier:                 svc.SLATier,
-			VipSubscriber:           svc.VIPSubscriber,
-			RequireClientProdCosign: svc.RequireClientProdCosign,
-			MinHopDistance:          int32(svc.MinHopDistance),
-			HasStaleTopologyHop:     svc.HasStaleTopologyHop,
-		})
-	}
 	var pNodes []*v1.SidGraphNode
 	for _, n := range subNodes {
 		pNodes = append(pNodes, nodeSnapToProto(n, now))
@@ -2228,18 +2246,11 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	}
 
 	return connect.NewResponse(&v1.GetBlastRadiusResponse{
-		AuthorizedImpactedServices: protoImpacted,
-		RedactedSummary: &v1.AnonymizedBlastRadiusSummary{
-			RedactedTenantCount:          int32(report.RedactedSummary.RedactedTenantCount),
-			RedactedTotalCfsCount:        int32(report.RedactedSummary.RedactedTotalCFSCount),
-			RedactedProductionCfsCount:   int32(report.RedactedSummary.RedactedProductionCFSCount),
-			RedactedPlatinumGoldCfsCount: int32(report.RedactedSummary.RedactedPlatinumGoldCount),
-			RedactedVipCfsCount:          int32(report.RedactedSummary.RedactedVIPCFSCount),
-			UnresolvedTargetCount:        int32(report.RedactedSummary.UnresolvedTargetCount),
-		},
-		SubgraphNodes: pNodes,
-		SubgraphEdges: pEdges,
-		Consistency:   s.State.currentConsistency(),
+		AuthorizedImpactedServices: impactedServicesToProto(report.AuthorizedImpacted),
+		RedactedSummary:            blastSummaryToProto(report.RedactedSummary),
+		SubgraphNodes:              pNodes,
+		SubgraphEdges:              pEdges,
+		Consistency:                s.State.currentConsistency(),
 	}), nil
 }
 
@@ -2523,7 +2534,10 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 	impacted := msg.ImpactedCfsUris
 	if len(impacted) == 0 && msg.PrimaryResourceUri != "" && caller.Role != "client_requester" {
 		_, rootInfraID := s.State.ProviderIDs()
-		br := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, msg.TenantId, []string{msg.PrimaryResourceUri}, map[string]bool{msg.TenantId: true}, time.Now().UTC())
+		br, err := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, msg.TenantId, []string{msg.PrimaryResourceUri}, map[string]bool{msg.TenantId: true}, time.Now().UTC())
+		if err != nil {
+			return nil, nil, err
+		}
 		for _, svc := range br.AuthorizedImpacted {
 			impacted = append(impacted, svc.CFSURI)
 		}
@@ -2649,7 +2663,10 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 	if len(impacted) == 0 && msg.PrimaryResourceUri != "" {
 		authMap := map[string]bool{msg.TenantId: true}
 		_, rootInfraID := s.State.ProviderIDs()
-		br := s.State.ComputeBlastRadiusContext(context.Background(), caller, rootInfraID, msg.TenantId, []string{msg.PrimaryResourceUri}, authMap, time.Now().UTC())
+		br, err := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, msg.TenantId, []string{msg.PrimaryResourceUri}, authMap, time.Now().UTC())
+		if err != nil {
+			return nil, err
+		}
 		for _, svc := range br.AuthorizedImpacted {
 			impacted = append(impacted, svc.CFSURI)
 		}

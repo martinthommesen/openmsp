@@ -236,6 +236,12 @@ call_blast_units := max([1, total_impacted_cfs_count]) if {
 # Mandatory Pause Conditions (Force `REQUIRE_HUMAN_APPROVAL` Across All Tiers!)
 # -----------------------------------------------------------------------------
 
+# A changed proposal stays supervised. A concurrent hourly reservation
+# can also force a new evaluation with the full service quorum.
+must_pause_for_human_approval if {
+    input.require_human_review == true
+}
+
 must_pause_for_human_approval if {
     unresolved_or_unprojected_targets
 }

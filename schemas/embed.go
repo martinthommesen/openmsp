@@ -92,6 +92,9 @@ var PostgresJITEvidence string
 //go:embed postgres/030_approval_versions.sql
 var PostgresApprovalVersions string
 
+//go:embed postgres/031_approval_binding_revision.sql
+var PostgresApprovalBindingRevision string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -142,5 +145,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "028_service_order_operations.sql", SQL: PostgresServiceOrderOperations},
 		{Version: "029_jit_evidence.sql", SQL: PostgresJITEvidence},
 		{Version: "030_approval_versions.sql", SQL: PostgresApprovalVersions},
+		{Version: "031_approval_binding_revision.sql", SQL: PostgresApprovalBindingRevision},
 	}
 }

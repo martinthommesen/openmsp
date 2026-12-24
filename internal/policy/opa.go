@@ -82,13 +82,14 @@ type BlastRadiusInput struct {
 }
 
 type EvaluationInput struct {
-	Tenant         TenantInput      `json:"tenant"`
-	Agent          AgentInput       `json:"agent"`
-	Blueprint      *BlueprintInput  `json:"blueprint"`
-	TenantOverride *OverrideInput   `json:"tenant_override"`
-	Tool           ToolInput        `json:"tool"`
-	Targets        []TargetInput    `json:"targets"`
-	BlastRadius    BlastRadiusInput `json:"blast_radius"`
+	RequireHumanReview bool             `json:"require_human_review"`
+	Tenant             TenantInput      `json:"tenant"`
+	Agent              AgentInput       `json:"agent"`
+	Blueprint          *BlueprintInput  `json:"blueprint"`
+	TenantOverride     *OverrideInput   `json:"tenant_override"`
+	Tool               ToolInput        `json:"tool"`
+	Targets            []TargetInput    `json:"targets"`
+	BlastRadius        BlastRadiusInput `json:"blast_radius"`
 }
 
 type RequiredQuorum struct {

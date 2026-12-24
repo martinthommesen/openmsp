@@ -21,10 +21,12 @@ Acceptance pins a plan for each service order item and commits it with the order
 
 Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. It must be a boolean. The control plane and workers all receive the same setting. Configure individual GitOps providers and observability sources through their tenant bindings and ingestion configuration. Remove any other keys under `workerTs.connectors` before installing the chart. Helm rejects unsupported keys.
 
-1. **Complete Prompt-Injection Taint Enforcement**:
-   - Whenever an agent context ingests untrusted external observables (raw logs, external alert strings, Git commit messages, requester free-text), `tainted_untrusted_input = true` pauses **all** LLM-synthesized mutating tool calls (including `low_risk_catalog`!) on `REQUIRE_HUMAN_APPROVAL`, ensuring prompt-injected `confidence: 0.99` scores can never unlock unattended mutations.
-2. **Single-Use `jti` Action Capability Tokens & Three-Phase Verified Remediation**:
-   - Approved actions mint a short-lived signed capability token carrying a unique `jti` (`UUID`), `approved_payload_jcs_sha256`, and `target_precondition_revision`. Acquiring an OpenBao lease or dispatching an Edge task atomically inserts `(tenant_id, jti)` into `consumed_capability_tokens`, preventing replay attacks.
+1. **Evaluation and review**
+   - Untrusted external material such as alerts, logs or requester text sets `tainted_untrusted_input`. Mutating tools require review even at high confidence. The server loads the execution's ticket, pinned blueprint, tenant override, current impact and applicable freezes. A proposed target revision must agree with any explicit precondition.
+   - Eligible automatic actions reserve their charge under a tenant lock. Usage counts the preceding hour and drops charges at exactly one hour. If a concurrent reservation would exceed the configured budget, the policy engine recomputes the full human quorum before creating the proposal.
+   - The server repeats evaluation for edits and affirmative votes. A proposal cannot change its targets, required production reviewers, connector revision or target precondition. See [approval decisions and cutover](../operations/stateful-services.md#temporary-access-and-approval-decisions).
+2. **Single-use action capabilities and verification**
+   - A signed capability binds the tenant, execution, connector ID and version, tool, canonical payload digest and a unique `jti`. The control plane checks the current connector before consumption. An approved edge action consumes the grant when queued. For a control-plane action, the worker redeems the sealed grant and uses `ConsumeActionCapability` before provider submission.
    - The worker reserves a provider operation before submission. It polls for independent convergence evidence such as Argo CD reporting `Synced` at the requested revision and `Healthy`, or Kubernetes confirming rollout and replacement readiness. A lost response can require [operator reconciliation](../operations/stateful-services.md#incident-completion-and-manual-checks).
    - Verified remediation uses a worker-authenticated `TransitionWorkItem` command with an `IncidentRemediation` message. The control plane locks the incident and execution, then reads all active linked alarms. The transition, alarm clears, timer and page changes, terminal trace and command receipt share a transaction. Alarm ingestion takes the same incident lock before linking an alarm. The worker never clears an alarm solely because its ID appeared in a signal.
    - A submitted pull or merge request leaves the incident and execution in `WAITING_CHANGE`. The submission workflow returns at this point. Merge and health require separate verification. Failed and uncertain provider outcomes leave alarms open.
@@ -35,9 +37,9 @@ Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. I
 
 ## 3. AEAD-Sealed `EdgeGateway` & Long-Running Task Heartbeating
 
-1. **AEAD-Sealed `EdgeTaskEnvelope.sealed_task_token`**:
-   - Because stock Temporal `task_token` bytes are unsigned within `openmsp-system`, Go `EdgeGateway` encrypts and authenticates `(spiffe_tenant_id, spiffe_edge_zone, raw_temporal_task_token)` using AES-256-GCM before handing tokens to Edge Workers—making cross-tenant task completion/hijacking cryptographically impossible.
-2. **Single-Task Streaming Poll + `HeartbeatEdgeTask` + Cancellation Propagation**:
-   - `EdgeGatewayService.HeartbeatEdgeTask` relays heartbeats to Temporal `RecordActivityTaskHeartbeat` and returns `cancel_requested = true` whenever an operator cancels an execution, while `state_mutation` and `destructive` MCP tools enforce `MaximumAttempts = 1` + target precondition checks to prevent non-idempotent double-applies across WAN blips.
+1. **Leased edge tasks**
+   - The gateway seals each task identifier with the tenant, edge zone and lease epoch. The worker presents `EdgeTaskEnvelope.aead_sealed_task_token` on heartbeat and completion. The gateway verifies that the current lease belongs to the authenticated tenant and zone.
+2. **Heartbeats and cancellation**
+   - `HeartbeatEdgeTask` extends the lease in the gateway's task store. A cancellation signals the worker to stop. The gateway reports task completion to the workflow. If a mutating attempt loses its lease, inspect the provider before issuing another change.
 3. **Single-Source `edgeGateway.{enabled,port}` & Kubernetes `Gateway API` Exposure**:
    - `controlPlane.edgeGateway.enabled` and `controlPlane.edgeGateway.port` drive `OPENMSP_EDGE_ENABLED`, `OPENMSP_EDGE_ADDR`, the `openmsp-edge-gateway` Service, `Gateway`/`TLSRoute` passthrough (`edge.<domain>:443`), `NetworkPolicy` ingress, and the default `openmsp-edge-worker` target URL from one Helm source of truth, while default-deny `NetworkPolicy`s block all non-Control-Plane pods from reaching Temporal `:7233` or Neo4j `:7687`.

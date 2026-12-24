@@ -142,6 +142,10 @@ message EvaluateAgentActionResponse {
   AnonymizedBlastRadiusSummary redacted_blast_summary = 9;
   repeated string deny_reasons = 10;
   AuditSeal audit_seal = 11;
+  // The worker must execute against the same binding and precondition.
+  string connector_binding_id = 12;
+  int64 connector_binding_version = 13;
+  string expected_target_precondition_revision = 14;
 }
 
 message ConsumeActionCapabilityRequest {
@@ -229,6 +233,8 @@ message ApprovalRequestSummary {
   int64 version = 22;
   // All editors are excluded from the independent decision.
   repeated string modifier_pseudonym_ids = 23;
+  // Exact routing configuration reviewed. Unbound actions and JIT use zero.
+  int64 connector_binding_version = 24;
 }
 
 message ListApprovalRequestsRequest {

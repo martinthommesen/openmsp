@@ -1,10 +1,13 @@
 package server
 
 import (
+	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestTerminalFrameExpiresPendingApprovals(t *testing.T) {
@@ -17,5 +20,204 @@ func TestTerminalFrameExpiresPendingApprovals(t *testing.T) {
 	got := st.approvals[id.DemoApprovalApr501ID]
 	if ex.Status != "APPROVAL_EXPIRED" || got.Status != "EXPIRED" || got.ResolvedAt == nil || got.Version != 2 {
 		t.Fatalf("expired approval: %v, %v", ex, got)
+	}
+}
+
+func TestAgentActionReview(t *testing.T) {
+	st, cp, _, lead, _ := v101StartMemServer(t)
+	checkActionReview(t, cp, st.agentExecs[id.DemoAgentExec701ID], lead)
+}
+
+func TestPostgresAgentActionReview(t *testing.T) {
+	mem, _, _, lead, _ := v101StartMemServer(t)
+	st, sess, _ := postgresCommandState(t)
+	st.Config, st.TokenAuth, st.OPA, st.Graph = mem.Config, mem.TokenAuth, mem.OPA, mem.Graph
+	st.Capabilities = mem.Capabilities
+	ctx := t.Context()
+	tenant, err := st.PGStore.GetTenant(ctx, sess, sess.WriteTenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant.DefaultAutonomyTier = v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED
+	if err := st.PGStore.UpsertTenant(ctx, sess, tenant); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := st.PGStore.CreateOrGetAgentExecution(ctx, sess, &v1.AgentExecution{
+		TenantId: tenant.Id, Status: "RUNNING", EffectiveTier: tenant.DefaultAutonomyTier,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := &v1.ConnectorBinding{
+		TenantId: tenant.Id, ConnectorType: "gitops.argocd", Name: "review",
+		ExecutionPlane: "CONTROL_PLANE", Enabled: true,
+		SecretRefUri:      "openbao://tenants/" + tenant.Id + "/reviews",
+		ConfigPayloadJson: `{"server":"https://gitops.example.org"}`,
+	}
+	if err := st.PGStore.CreateConnectorBinding(ctx, sess, cb); err != nil {
+		t.Fatal(err)
+	}
+	cp := NewControlPlaneServer(st)
+	reviewed := checkActionReview(t, cp, ex, lead)
+	_, peer := bearerOption(t, st, id.NewV7(), "msp_lead", "")
+	msg := &v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
+		TenantId:                 tenant.Id,
+		ApprovalRequestId:        reviewed.Id,
+		Approved:                 true,
+		ExpectedPayloadJcsSha256: reviewed.CurrentPayloadJcsSha256,
+		DecisionReason:           "verified updated resource",
+	}
+	var jti string
+	for range 2 {
+		res, err := cp.DecideApprovalRequest(ctx, v101AuthReq(msg, peer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Msg.QuorumFullySatisfied || len(res.Msg.Approval.Decisions) != 1 || res.Msg.Approval.Status != "APPROVED" || res.Msg.CapabilityTokenJti == "" || jti != "" && res.Msg.CapabilityTokenJti != jti {
+			t.Fatalf("unexpected approval response: %v", res.Msg)
+		}
+		jti = res.Msg.CapabilityTokenJti
+	}
+	execID, sealed, status, err := st.PGStore.GetSealedApprovalCapability(ctx, sess, tenant.Id, reviewed.Id)
+	if err != nil || execID != ex.Id || status != "approved" || sealed == "" {
+		t.Fatalf("stored grant: execution=%q status=%q err=%v", execID, status, err)
+	}
+	token, err := st.KMS.OpenTenantEnvelope(ctx, tenant.Id, sealed, approvalCapabilityAAD(tenant.Id, reviewed.Id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PGStore.UpdateConnectorBinding(ctx, sess, cb, cb.Version); err != nil {
+		t.Fatal(err)
+	}
+	_, worker := bearerOption(t, st, id.NewV7(), "agent_worker", tenant.Id)
+	_, err = cp.ConsumeActionCapability(ctx, v101AuthReq(&v1.ConsumeActionCapabilityRequest{
+		TenantId:              tenant.Id,
+		AgentExecutionId:      ex.Id,
+		ConnectorBindingId:    cb.Id,
+		ActionCapabilityToken: string(token),
+		McpToolName:           reviewed.McpToolName,
+		ToolInputJson:         reviewed.CurrentPayloadJson,
+	}, worker))
+	if connect.CodeOf(err) != connect.CodePermissionDenied || !strings.Contains(err.Error(), "connector changed") {
+		t.Fatalf("expected rejection after rotation, got %v", err)
+	}
+}
+
+func checkActionReview(t *testing.T, cp *ControlPlaneServer, ex *v1.AgentExecution, lead string) *v1.ApprovalRequestSummary {
+	t.Helper()
+	ctx := t.Context()
+	_, worker := bearerOption(t, cp.State, id.NewV7(), "agent_worker", ex.TenantId)
+	const body = `{"target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","expected_current_revision":"before","target_revision":"7f3d901","application":"payments-checkout"}`
+	msg := &v1.EvaluateAgentActionRequest{
+		TenantId: ex.TenantId, AgentExecutionId: ex.Id, WorkItemId: ex.WorkItemId,
+		McpToolName: "argocd.rollbackToRevision", ProposedToolInputJson: body,
+		ModelReportedConfidence: 0.98, IdempotencyKey: id.NewV7(),
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*v1.EvaluateAgentActionRequest)
+		want   connect.Code
+	}{
+		{"ticket", func(req *v1.EvaluateAgentActionRequest) { req.WorkItemId = id.NewV7() }, connect.CodeFailedPrecondition},
+		{"revision", func(req *v1.EvaluateAgentActionRequest) { req.ExpectedTargetPreconditionRevision = "other" }, connect.CodeInvalidArgument},
+		{"non-object", func(req *v1.EvaluateAgentActionRequest) { req.ProposedToolInputJson = "[]" }, connect.CodeInvalidArgument},
+	} {
+		input := proto.Clone(msg).(*v1.EvaluateAgentActionRequest)
+		input.IdempotencyKey = id.NewV7()
+		tc.mutate(input)
+		if _, err := cp.EvaluateAgentAction(ctx, v101AuthReq(input, worker)); connect.CodeOf(err) != tc.want {
+			t.Fatalf("wrong %s: expected %v, got %v", tc.name, tc.want, err)
+		}
+	}
+	eval, err := cp.EvaluateAgentAction(ctx, v101AuthReq(msg, worker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eval.Msg.Outcome != v1.PolicyOutcome_POLICY_OUTCOME_REQUIRE_HUMAN_APPROVAL {
+		t.Fatalf("expected supervised action, got %v", eval.Msg)
+	}
+	res, err := cp.GetApprovalRequest(ctx, v101AuthReq(&v1.GetApprovalRequestRequest{
+		TenantId: ex.TenantId, ApprovalRequestId: eval.Msg.ApprovalRequestId,
+	}, lead))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewed := res.Msg.Approval
+	if reviewed.ConnectorBindingId == "" || reviewed.ConnectorBindingId != eval.Msg.ConnectorBindingId || reviewed.ConnectorBindingVersion != 1 || eval.Msg.ConnectorBindingVersion != 1 || eval.Msg.ExpectedTargetPreconditionRevision != "before" {
+		t.Fatalf("proposal lost evaluated revisions: %v", reviewed)
+	}
+	edit := func(body string) (*connect.Response[v1.DecideApprovalRequestResponse], error) {
+		return cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
+			IdempotencyKey: id.NewV7(), TenantId: ex.TenantId, ApprovalRequestId: reviewed.Id,
+			ExpectedPayloadJcsSha256: reviewed.CurrentPayloadJcsSha256,
+			AmendOnly:                true, ModifiedPayloadJson: &body, DecisionReason: "adjust revision",
+		}, lead))
+	}
+	for _, invalid := range []string{
+		strings.Replace(body, "checkout-api", "other-api", 1),
+		strings.Replace(body, `"expected_current_revision":"before",`, "", 1),
+		strings.Replace(body, "before", "after", 1),
+	} {
+		if _, err := edit(invalid); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("edited scope %s: %v", invalid, err)
+		}
+	}
+	next := strings.Replace(body, "7f3d901", "abc1234", 1)
+	amended, err := edit(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := amended.Msg.Approval
+	if got.CurrentPayloadJcsSha256 == reviewed.CurrentPayloadJcsSha256 || !strings.Contains(got.CurrentPayloadJson, "abc1234") ||
+		got.ExpectedTargetPreconditionRevision != "before" || got.Status != "PENDING" || len(got.Decisions) != 0 ||
+		got.Version != reviewed.Version+1 || !strings.Contains(got.OpaDecisionTraceJson, "REQUIRE_HUMAN_APPROVAL") ||
+		got.LastModifierPseudonymId == "" || !proto.Equal(got.Quorum, reviewed.Quorum) {
+		t.Fatalf("edited proposal: %v", got)
+	}
+	return got
+}
+
+func TestApprovalChecksLivePolicyAndBindingBeforeVoting(t *testing.T) {
+	for _, change := range []struct {
+		name  string
+		apply func(*State, *v1.ApprovalRequestSummary)
+		want  connect.Code
+	}{
+		{"policy denies action", func(st *State, a *v1.ApprovalRequestSummary) {
+			st.tenants[a.TenantId].AutonomyGovernance.DeniedMcpTools = []string{a.McpToolName}
+		}, connect.CodePermissionDenied},
+		{"connector rotated", func(st *State, a *v1.ApprovalRequestSummary) {
+			st.connectors[a.ConnectorBindingId].Version++
+		}, connect.CodeFailedPrecondition},
+		{"reviewer scope changed", func(_ *State, a *v1.ApprovalRequestSummary) {
+			a.Quorum.AllProductionCfsUris = nil
+		}, connect.CodeFailedPrecondition},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			st, cp, _, lead, _ := v101StartMemServer(t)
+			st.mu.Lock()
+			apr := st.approvals[id.DemoApprovalApr501ID]
+			change.apply(st, apr)
+			st.mu.Unlock()
+			vote := func(yes bool) (*connect.Response[v1.DecideApprovalRequestResponse], error) {
+				return cp.DecideApprovalRequest(t.Context(), v101AuthReq(&v1.DecideApprovalRequestRequest{
+					IdempotencyKey: id.NewV7(), TenantId: apr.TenantId, ApprovalRequestId: apr.Id,
+					ExpectedPayloadJcsSha256: apr.CurrentPayloadJcsSha256,
+					Approved:                 yes, DecisionReason: "review latest scope",
+				}, lead))
+			}
+			if _, err := vote(true); connect.CodeOf(err) != change.want {
+				t.Fatalf("accepted stale proposal, expected %v, got %v", change.want, err)
+			}
+			rejected, err := vote(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := rejected.Msg.Approval
+			if got.Status != "REJECTED" || len(got.Decisions) != 1 || got.Decisions[0].Approved || rejected.Msg.QueuedEdgeTaskId != "" || rejected.Msg.CapabilityTokenJti != "" {
+				t.Fatalf("failed vote changed request: %v", got)
+			}
+		})
 	}
 }

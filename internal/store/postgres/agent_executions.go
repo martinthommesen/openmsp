@@ -126,3 +126,50 @@ func (s *Store) LockRunningExecution(ctx context.Context, sess SessionContext, t
 	})
 	return out, err
 }
+
+func slidingHourUnits(ctx context.Context, tx pgx.Tx, tenant string, now time.Time) (int, error) {
+	var total int
+	err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(blast_units_charged), 0)
+        FROM public.tier3_blast_budget_ledger
+        WHERE tenant_id=$1 AND executed_at > $2`, tenant, now.Add(-time.Hour)).Scan(&total)
+	return total, err
+}
+
+func (s *Store) SlidingHourUnits(ctx context.Context, sess SessionContext, tenant string, now time.Time) (int, error) {
+	var used int
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		used, err = slidingHourUnits(ctx, tx, tenant, now)
+		return err
+	})
+	return used, err
+}
+
+// ReserveBlastUnits rechecks the rolling budget under the tenant lock.
+// The charge and command receipt must commit together.
+func (s *Store) ReserveBlastUnits(ctx context.Context, sess SessionContext, tenant, run, target string, units, limit int, now time.Time) (bool, error) {
+	if units <= 0 {
+		return false, errors.New("a reservation requires positive blast units")
+	}
+	var accepted bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "tier3_blast:"+tenant); err != nil {
+			return err
+		}
+		if limit > 0 {
+			used, err := slidingHourUnits(ctx, tx, tenant, now)
+			if err != nil {
+				return err
+			}
+			if units > limit-used {
+				return nil
+			}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO public.tier3_blast_budget_ledger
+            (tenant_id,agent_execution_id,target_or_cfs_uri,blast_units_charged,executed_at)
+            VALUES ($1,$2,$3,$4,$5)`, tenant, run, target, units, now)
+		accepted = err == nil
+		return err
+	})
+	return accepted, err
+}

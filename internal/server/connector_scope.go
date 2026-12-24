@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -146,4 +147,25 @@ func toolMatchesConnectorType(connectorType, toolName string) bool {
 	default:
 		return strings.Contains(ct, prefix)
 	}
+}
+
+// operationalBinding is an internal read after tenant authorization. The
+// public connector RPC uses the caller's own row-level permissions.
+func (s *State) operationalBinding(ctx context.Context, tenantID, connectorID string) (*v1.ConnectorBinding, error) {
+	cid := strings.TrimSpace(connectorID)
+	if cid == "" {
+		return nil, errors.New("connector_binding_id is required")
+	}
+	if s.PGStore != nil {
+		prov, _ := s.ProviderIDs()
+		sess := postgres.SessionContext{ProviderID: prov, ScopeMode: "system_projector", AuthorizedTenantIDs: []string{tenantID}}
+		return s.PGStore.GetConnectorBinding(ctx, sess, tenantID, cid)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cb := s.connectors[cid]
+	if cb == nil || cb.TenantId != tenantID {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
+	}
+	return proto.Clone(cb).(*v1.ConnectorBinding), nil
 }

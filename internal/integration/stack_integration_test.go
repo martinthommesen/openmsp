@@ -23,6 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
@@ -575,14 +576,14 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	// Anti-spoofing guard (`003_milestone2_hardening.sql`): Astrid's session CANNOT spoof Erik as `last_modifier_pseudonym_id`!
 	_, modSHA, _ := audit.CanonicalizeJCS(map[string]any{"revision": "v2-safe"})
-	if _, _, err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, `{"revision":"v2-safe"}`, modSHA, nil); err == nil || !strings.Contains(err.Error(), "must match authenticated session actor") {
+	if _, _, err := pgStore.ModifyApprovalPayload(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, execution.Amendment{Payload: `{"revision":"v2-safe"}`, Digest: modSHA}, nil); err == nil || !strings.Contains(err.Error(), "must match authenticated session actor") {
 		t.Fatalf("expected anti-spoofing trigger to reject mismatched last_modifier_pseudonym_id, got err=%v", err)
 	}
 	// Erik modifies the payload under his own authenticated session -> trigger `trg_reset_decisions_on_payload_mod`
 	// wipes Astrid's v1 vote, AND `trg_enforce_four_eyes_modifier` blocks Erik from approving his own modification!
 	erikFjordSess := adminFjordSess
 	erikFjordSess.ActorPseudonymID = id.DemoActorErikID
-	if _, _, err := pgStore.ModifyApprovalPayload(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, `{"revision":"v2-safe"}`, modSHA, nil); err != nil {
+	if _, _, err := pgStore.ModifyApprovalPayload(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, initialSHA, execution.Amendment{Payload: `{"revision":"v2-safe"}`, Digest: modSHA}, nil); err != nil {
 		t.Fatalf("ModifyApprovalPayload: %v", err)
 	}
 	var remainingVotes int
@@ -1133,12 +1134,14 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	edgeToolInput := `{"target_revision":"7f3d901"}`
 	_, edgeJCS, _ := audit.CanonicalizeJCS(json.RawMessage(edgeToolInput))
 	edgeCapTok, err := cpStateA.Capabilities.Mint(crypto.CapabilityClaims{
-		JTI:                 id.NewV7(),
-		TenantID:            id.DemoTenantFjordBankID,
-		AgentExecutionID:    fbExec.Msg.Execution.Id,
-		MCPToolName:         "argocd.rollbackToRevision",
-		ApprovedInputSHA256: edgeJCS,
-		ExpiresAtUnix:       time.Now().UTC().Add(5 * time.Minute).Unix(),
+		ConnectorBindingID:      id.DemoConnectorFjordBankArgoID,
+		ConnectorBindingVersion: 1,
+		JTI:                     id.NewV7(),
+		TenantID:                id.DemoTenantFjordBankID,
+		AgentExecutionID:        fbExec.Msg.Execution.Id,
+		MCPToolName:             "argocd.rollbackToRevision",
+		ApprovedInputSHA256:     edgeJCS,
+		ExpiresAtUnix:           time.Now().UTC().Add(5 * time.Minute).Unix(),
 	})
 	if err != nil {
 		t.Fatalf("Mint EdgeTask capability token: %v", err)
