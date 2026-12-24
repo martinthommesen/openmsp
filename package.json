@@ -8,9 +8,11 @@
     "proto:gen": "buf generate",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "test:models": "tear test apps/web/test/projection.tear.ts --runs 200"
   },
   "devDependencies": {
+    "@anomaly/tear": "0.4.0",
     "@bufbuild/buf": "^1.76.0",
     "@types/node": "^22.13.0",
     "typescript": "^5.8.2",

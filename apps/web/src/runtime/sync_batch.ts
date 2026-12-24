@@ -35,7 +35,9 @@ export interface Change {
   readonly tenantId: string
   readonly id: string
   readonly version: bigint
+  // Highest stream position observed, even when the latest input was a local RPC.
   readonly seq: bigint
+  readonly unsequenced?: boolean
   readonly row?: SyncRow
 }
 
@@ -134,16 +136,18 @@ export class ProjectionBatch {
     }
     const existing = this.current(collection, tenantId, id)
     if (existing && !supersedes(existing, change)) return false
-    if (change.row && existing?.row && (!change.seq || !change.version)) {
-      // RPC responses lack stream coordinates. Retain the last observed bounds.
-      const row = {
-        ...change.row,
-        version: change.version || existing.version,
-        lastSeq: change.seq || existing.row.lastSeq,
+    if (existing && (!change.seq || !change.version)) {
+      const seq = change.seq || existing.seq
+      const version = change.version || existing.version
+      // Keep the bound for stale updates and tombstones. Followers must still
+      // receive local changes even if they've passed this stream position.
+      change = {
+        ...change,
+        unsequenced: !change.seq,
+        version,
+        seq,
+        row: change.row && { ...change.row, version, lastSeq: seq },
       }
-      // Keep an unsequenced change unsequenced on the wire. A follower
-      // can already have processed the row's previous stream position.
-      change = { ...change, row, version: row.version }
     }
     this.changes.set(entityKey(collection, tenantId, id), change)
     return true

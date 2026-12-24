@@ -1,3 +1,4 @@
+import { ProjectionBatch, upsert } from "../src/runtime/sync_batch"
 import { create } from "@bufbuild/protobuf"
 import { Code, ConnectError } from "@connectrpc/connect"
 import {
@@ -32,6 +33,9 @@ import {
   handleSyncResetAndRebootstrap,
   inspectEncryptedEnvelopeMirror,
   PERSONA_PRESETS,
+  projectWorkItemFromProto,
+  projectWorkItemMutationResponse,
+  reconcileRequesterWorkItems,
   purgeAllSessionStateOnUnauthorizedOrLogout,
   serializeRowWithBigInt,
   setActiveRpcPersona,
@@ -79,6 +83,7 @@ const boot = () => bootstrapSyncEngine({ force: true })
 function fixture() {
   const tenantScopes = [{ tenantId, ephemeralRamOnly: false }]
   const getWorkItem = vi.fn<() => Promise<{ workItem: WorkItem }>>()
+  const listWorkItems = vi.fn<() => Promise<{ items: WorkItem[] }>>()
   const snapshot = vi.fn(async () =>
     create(BootstrapSyncSnapshotResponseSchema, {
       storeEpochId: "test",
@@ -99,7 +104,7 @@ function fixture() {
   )
   const open = vi.fn()
   setCustomRpcClientsForTests({
-    operations: { getWorkItem },
+    operations: { getWorkItem, listWorkItems },
     sync: {
       issueBrowserCacheSessionKey: async () => ({
         aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
@@ -119,7 +124,7 @@ function fixture() {
       },
     },
   } as never)
-  return { tenantScopes, snapshot, getWorkItem, open }
+  return { tenantScopes, snapshot, getWorkItem, listWorkItems, open }
 }
 
 beforeEach(async () => {
@@ -132,6 +137,57 @@ afterEach(async () => {
 })
 
 describe("authoritative sync checkpoints", () => {
+  it("retains the last stream position across local mutations and deletions", () => {
+    const batch = new ProjectionBatch(() => undefined, new Map())
+    const add = (seq: bigint) =>
+      batch.stage(
+        upsert(
+          "work-items",
+          projectWorkItemFromProto(work(3n, "open"), { jetstreamSeq: seq }),
+        ),
+      )
+    const remove = (seq: bigint) =>
+      batch.stage({
+        collection: "work-items",
+        tenantId,
+        id: "item",
+        version: 3n,
+        seq,
+      })
+    expect(add(22n)).toBe(true)
+    expect(add(0n)).toBe(true)
+    expect(remove(21n)).toBe(false)
+    expect(remove(0n)).toBe(true)
+    expect(add(22n)).toBe(false)
+    expect(add(23n)).toBe(true)
+  })
+
+  it("keeps a ticket created while an older requester list is in flight", async () => {
+    const { listWorkItems } = fixture()
+    await boot()
+    let release!: (value: { items: WorkItem[] }) => void
+    listWorkItems.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
+    )
+    const reading = reconcileRequesterWorkItems(tenantId)
+    await vi.waitFor(() => expect(listWorkItems).toHaveBeenCalledTimes(1))
+    const creating = projectWorkItemMutationResponse(
+      create(WorkItemSchema, {
+        tenantId,
+        id: "new",
+        version: 1n,
+        title: "created",
+      }),
+    )
+    release({ items: [] })
+    await Promise.all([reading, creating])
+    expect(workItemsCollection.get("new")?.title).toBe("created")
+    expect(workItemsCollection.has("item")).toBe(false)
+  })
+
   it("uses a separate checkpoint for every grant and excludes RAM-only scopes before the first seal and on reset", async () => {
     const { tenantScopes, snapshot, open } = fixture()
     await boot()

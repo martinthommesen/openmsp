@@ -2113,7 +2113,7 @@ function portableChange(change: Change): PortableRowSnapshot {
     ),
     serializedRowJson: row ? serializeRowWithBigInt(row) : undefined,
     entityVersion: version.toString(),
-    jetstreamSeq: seq.toString(),
+    jetstreamSeq: change.unsequenced ? "0" : seq.toString(),
   }
 }
 
@@ -2788,29 +2788,26 @@ export const reconcileRequesterWorkItems = async (
   tenantId?: string,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<WorkItemRow>> => {
-  const generation = syncSession.signal
   const targetTenants = tenantId
     ? [tenantId]
     : currentPersona.boundTenantId
       ? [currentPersona.boundTenantId]
       : []
 
-  const listed = await runWithResilientRpc(
-    "OperationsService.ListWorkItems",
-    (c, rpcSignal) =>
-      c.operations.listWorkItems(
-        {
-          tenantIds: targetTenants,
-        },
-        { signal: rpcSignal },
-      ),
-    signal ? { signal } : undefined,
-  )
-
-  generation.throwIfAborted()
-  signal?.throwIfAborted()
+  // Missing IDs mean deletion. Serialize the read with mutation responses
+  // so a slow list cannot remove a ticket created while it was in flight.
   const projected = await enqueueSync(async (session) => {
-    signal?.throwIfAborted()
+    const request = signal ? AbortSignal.any([session, signal]) : session
+    const listed = await runWithResilientRpc(
+      "OperationsService.ListWorkItems",
+      (c, rpcSignal) =>
+        c.operations.listWorkItems(
+          { tenantIds: targetTenants },
+          { signal: rpcSignal },
+        ),
+      request,
+    )
+    request.throwIfAborted()
     const batch = newBatch()
     const returnedIds = new Set(listed.items.map((wi) => wi.id))
     const nowMs = Date.now()

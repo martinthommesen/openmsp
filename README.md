@@ -66,6 +66,12 @@ For a production installation or upgrade, follow the [stateful service runbook](
 
 ---
 
+## Running checks
+
+Use the Node.js and Go versions in the [CI workflow](.github/workflows/ci.yml) and the pnpm version in `package.json`. Run `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck` and `pnpm test` from the repository root. Run `go test -short -race ./...` for the short Go suite and `scripts/test-postgres.sh` with Docker for PostgreSQL coverage.
+
+For additional sync coverage, install Bun on your PATH and run `pnpm test:models` after building the packages. Tear generates sequences of stream updates, RPC responses and delayed deletions against the browser's projection code. Reproduce a failure by running the printed `tear test` command with `pnpm exec` in front of it and the same replay token.
+
 ## License
 
 MIT © Martin Lammetun Thommesen — see [LICENSE](LICENSE).
