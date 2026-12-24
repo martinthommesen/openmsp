@@ -3252,9 +3252,7 @@ export const createOpenMspTemporalActivities = (
                   cycle_index: input.cycleIndex,
                   operation_id: operationId,
                   exhausted: input.exhausted,
-                  ...(input.pinnedPolicyVersion !== undefined
-                    ? { pinned_policy_version: input.pinnedPolicyVersion }
-                    : {}),
+                  pinned_policy_version: input.pinnedPolicyVersion,
                   ...(input.pinnedTarget
                     ? {
                         pinned_target: {

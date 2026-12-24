@@ -1348,12 +1348,16 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 		if pErr := tx.QueryRow(ctx, `
 			SELECT version, steps_json, archived_at
 			  FROM public.escalation_policies
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID FOR SHARE
 		`, pg.TenantId, pg.EscalationPolicyId).Scan(&pinnedVer, &pinnedSteps, &archivedAt); pErr != nil {
 			return pErr
 		}
 		if archivedAt != nil {
 			return ErrPolicyArchived
+		}
+		// The WAL input and the stored snapshot must describe the same revision.
+		if pg.PinnedPolicyVersion > 0 && pg.PinnedPolicyVersion != pinnedVer {
+			return ErrVersionConflict
 		}
 		if len(pinnedSteps) == 0 {
 			pinnedSteps = []byte("[]")

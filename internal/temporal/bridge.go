@@ -72,15 +72,18 @@ type OnCallStepSpec struct {
 }
 
 type OnCallEscalationWorkflowInput struct {
-	TenantID           string           `json:"tenantId"`
-	PageID             string           `json:"pageId"`
-	EscalationPolicyID string           `json:"escalationPolicyId"`
-	TeamID             string           `json:"teamId"`
-	WorkItemID         string           `json:"workItemId,omitempty"`
-	AlarmID            string           `json:"alarmId,omitempty"`
-	Summary            string           `json:"summary"`
-	RepeatCycles       int32            `json:"repeatCycles"`
-	Steps              []OnCallStepSpec `json:"steps"`
+	PinnedPolicyVersion     int64            `json:"pinnedPolicyVersion"`
+	FinalStepTimeoutSeconds int32            `json:"finalStepTimeoutSeconds"`
+	AwaitInitialDelivery    bool             `json:"awaitInitialDelivery"`
+	TenantID                string           `json:"tenantId"`
+	PageID                  string           `json:"pageId"`
+	EscalationPolicyID      string           `json:"escalationPolicyId"`
+	TeamID                  string           `json:"teamId"`
+	WorkItemID              string           `json:"workItemId,omitempty"`
+	AlarmID                 string           `json:"alarmId,omitempty"`
+	Summary                 string           `json:"summary"`
+	RepeatCycles            int32            `json:"repeatCycles"`
+	Steps                   []OnCallStepSpec `json:"steps"`
 }
 
 type OnCallAckSignalPayload struct {

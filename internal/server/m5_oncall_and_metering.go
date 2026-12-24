@@ -1749,38 +1749,11 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		page.DeliveryStatus = "SKIPPED"
 	}
 
-	wfSteps := make([]temporal.OnCallStepSpec, 0, len(pol.Steps))
-	for idx, st := range pol.Steps {
-		sn := st.StepNumber
-		if sn <= 0 {
-			sn = int32(idx + 1)
-		}
-		wfSteps = append(wfSteps, temporal.OnCallStepSpec{
-			StepNumber:   sn,
-			DelaySeconds: max(int32(0), st.DelaySeconds),
-			TargetKind:   st.TargetKind,
-			TargetID:     st.TargetId,
-		})
+	wfEnv := onCallDispatch(page, pol)
+	walBytes, err := json.Marshal(wfEnv)
+	if err != nil {
+		return nil, nil, err
 	}
-	wfEnv := temporal.WALDispatchEnvelope{
-		DispatchKind: "oncall_escalation",
-		TenantID:     tenantID,
-		WorkflowID:   wfID,
-		TaskQueue:    temporal.TaskQueueTriage,
-		WorkflowName: temporal.WorkflowOnCallEscalation,
-		OnCallInput: &temporal.OnCallEscalationWorkflowInput{
-			TenantID:           tenantID,
-			PageID:             page.Id,
-			EscalationPolicyID: pol.Id,
-			TeamID:             pol.TeamId,
-			WorkItemID:         page.WorkItemId,
-			AlarmID:            page.AlarmId,
-			Summary:            page.Summary,
-			RepeatCycles:       pol.RepeatCycles,
-			Steps:              wfSteps,
-		},
-	}
-	walBytes, _ := json.Marshal(wfEnv)
 
 	auditPayload := map[string]any{
 		"policy_id":             pol.Id,

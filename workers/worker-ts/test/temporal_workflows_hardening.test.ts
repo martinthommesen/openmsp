@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { DEMO_IDS } from "@openmsp/rpc-contracts"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -768,8 +769,9 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     }
   })
 
-  it("enforces exact K28 escalation timing [60, 660, 960] for 0/60/600 delays + 300s finalStepTimeoutSeconds with deterministic operationId and pinnedTarget (K25-K28)", async () => {
-    const { onCallEscalationWorkflow } = await import("../src/temporal/workflows.js")
+  it("honors the final timeout and policy revision serialized by the Go dispatcher", async () => {
+    const { onCallEscalationWorkflow } =
+      await import("../src/temporal/workflows.js")
     const { SIGNAL_ONCALL_ACK } = await import("../src/temporal/contracts.js")
 
     nextConditionResult = false
@@ -800,7 +802,7 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         })
         return {
           tenantId: DEMO_IDS.tenantFjordBank,
-          pageId: "page-k28",
+          pageId: "page-checkout",
           operationId: input.operationId,
           status: input.exhausted ? "EXHAUSTED" : "TRIGGERED",
           currentStep: input.stepNumber,
@@ -809,32 +811,30 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       },
     )
 
-    const exhaustedOut = await onCallEscalationWorkflow({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      pageId: "page-k28",
-      escalationPolicyId: "pol-k28",
-      pinnedPolicyVersion: 3,
-      teamId: DEMO_IDS.teamSrePayments,
-      summary: "P1 Checkout outage",
-      repeatCycles: 0,
-      finalStepTimeoutSeconds: 300,
-      steps: [
-        { stepNumber: 1, delaySeconds: 0, targetKind: "schedule", targetId: "sched-l1" },
-        { stepNumber: 2, delaySeconds: 60, targetKind: "schedule", targetId: "sched-l2" },
-        { stepNumber: 3, delaySeconds: 600, targetKind: "team_lead", targetId: DEMO_IDS.teamSrePayments },
-      ],
-    })
-
+    const input = JSON.parse(
+      readFileSync(
+        new URL(
+          "../../../internal/server/testdata/oncall-dispatch.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    )
+    const exhaustedOut = await onCallEscalationWorkflow(input)
+    for (const [call] of mockActivities["advanceOnCallEscalationStepActivity"]!
+      .mock.calls) {
+      expect(call.pinnedPolicyVersion).toBe(3)
+    }
     expect(exhaustedOut.finalStatus).toBe("EXHAUSTED")
     expect(exhaustedOut.finalStep).toBe(3)
-    expect(observedCalls.map((c) => c.elapsedSeconds)).toEqual([60, 660, 960])
+    expect(observedCalls.map((c) => c.elapsedSeconds)).toEqual([60, 660, 840])
     expect(observedCalls).toEqual([
       {
         stepNumber: 2,
         cycleIndex: 0,
         exhausted: false,
         elapsedSeconds: 60,
-        operationId: "page-k28:c0:s2",
+        operationId: "page-checkout:c0:s2",
         pinnedTarget: { targetKind: "schedule", targetId: "sched-l2" },
       },
       {
@@ -842,7 +842,7 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         cycleIndex: 0,
         exhausted: false,
         elapsedSeconds: 660,
-        operationId: "page-k28:c0:s3",
+        operationId: "page-checkout:c0:s3",
         pinnedTarget: {
           targetKind: "team_lead",
           targetId: DEMO_IDS.teamSrePayments,
@@ -852,8 +852,8 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         stepNumber: 3,
         cycleIndex: 0,
         exhausted: true,
-        elapsedSeconds: 960,
-        operationId: "page-k28:c0:s3:exhausted",
+        elapsedSeconds: 840,
+        operationId: "page-checkout:c0:s3:exhausted",
         pinnedTarget: {
           targetKind: "team_lead",
           targetId: DEMO_IDS.teamSrePayments,
@@ -892,6 +892,9 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       tenantId: DEMO_IDS.tenantFjordBank,
       pageId: "page-ack-1",
       escalationPolicyId: "pol-001",
+      pinnedPolicyVersion: 2,
+      finalStepTimeoutSeconds: 180,
+      awaitInitialDelivery: false,
       teamId: DEMO_IDS.teamSrePayments,
       summary: "P1 Checkout outage",
       repeatCycles: 1,

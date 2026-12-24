@@ -1,0 +1,16 @@
+{
+  "pinnedPolicyVersion": 3,
+  "finalStepTimeoutSeconds": 180,
+  "awaitInitialDelivery": false,
+  "tenantId": "624f6d2b-912d-5e5b-ac07-d6be9e182433",
+  "pageId": "page-checkout",
+  "escalationPolicyId": "policy-checkout",
+  "teamId": "008b8442-313f-585a-a903-fd1b78a55ce0",
+  "summary": "P1 Checkout outage",
+  "repeatCycles": 0,
+  "steps": [
+    { "stepNumber": 1, "delaySeconds": 0, "targetKind": "schedule", "targetId": "sched-l1" },
+    { "stepNumber": 2, "delaySeconds": 60, "targetKind": "schedule", "targetId": "sched-l2" },
+    { "stepNumber": 3, "delaySeconds": 600, "targetKind": "team_lead", "targetId": "008b8442-313f-585a-a903-fd1b78a55ce0" }
+  ]
+}

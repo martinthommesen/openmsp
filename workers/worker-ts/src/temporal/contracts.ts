@@ -13,7 +13,6 @@ export const SIGNAL_ONCALL_ACK = "openmsp.oncall.ack"
 export const DEFAULT_TOPOLOGY_REFRESH_INTERVAL_SECONDS = 600
 export const MAX_TOPOLOGY_REFRESH_INTERVAL_SECONDS = 840
 export const MIN_TOPOLOGY_REFRESH_INTERVAL_SECONDS = 30
-export const DEFAULT_ONCALL_FINAL_STEP_TIMEOUT_SECONDS = 300
 
 export interface IncidentTriageWorkflowInput {
   readonly tenantId: string
@@ -310,7 +309,7 @@ export interface AdvanceOnCallEscalationStepInput {
   readonly cycleIndex: number
   readonly operationId: string
   readonly exhausted: boolean
-  readonly pinnedPolicyVersion?: number
+  readonly pinnedPolicyVersion: number
   readonly pinnedTarget?: PinnedOnCallTarget
 }
 
@@ -477,18 +476,14 @@ export interface OnCallEscalationWorkflowInput {
   readonly tenantId: string
   readonly pageId: string
   readonly escalationPolicyId: string
-  readonly pinnedPolicyVersion?: number
+  readonly pinnedPolicyVersion: number
   readonly teamId: string
   readonly workItemId?: string
   readonly alarmId?: string
   readonly summary: string
   readonly repeatCycles: number
-  /**
-   * Wait window (in seconds) after the final step of a cycle before starting the next cycle
-   * or marking the page `EXHAUSTED` (`K28`, matches `EscalationPolicy.final_step_timeout_seconds`).
-   * Defaults to `300` seconds.
-   */
-  readonly finalStepTimeoutSeconds?: number
+  readonly finalStepTimeoutSeconds: number
+  readonly awaitInitialDelivery: boolean
   readonly steps: ReadonlyArray<OnCallStepSpec>
 }
 

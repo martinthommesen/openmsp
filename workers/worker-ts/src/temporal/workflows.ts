@@ -16,7 +16,6 @@ import {
   type ApprovalDecisionSignalPayload,
   type ConnectorDiscoverySyncInput,
   type ConnectorDiscoverySyncOutput,
-  DEFAULT_ONCALL_FINAL_STEP_TIMEOUT_SECONDS,
   DEFAULT_TOPOLOGY_REFRESH_INTERVAL_SECONDS,
   type EdgeCompletionSignalPayload,
   type IncidentTriageWorkflowInput,
@@ -1169,17 +1168,11 @@ export async function topologyDiscoveryRefreshWorkflow(
   })
 }
 
-export const onCallAckSignal = defineSignal<[OnCallAckSignalPayload]>(SIGNAL_ONCALL_ACK)
+export const onCallAckSignal =
+  defineSignal<[OnCallAckSignalPayload]>(SIGNAL_ONCALL_ACK)
 
-/**
- * Durable Multi-Step On-Call Escalation Workflow (`v1.0.1` GA Hardened — `K25–K28`):
- *   - `step[i].delaySeconds` strictly means the wait BEFORE dispatching `step[i]`
- *     (step 1 of cycle 0 is already paged synchronously by `TriggerIncidentPage` at `t = 0s`).
- *   - `finalStepTimeoutSeconds` (default `300s`) governs the wait after the final step of each
- *     cycle before repeating the next cycle or marking `EXHAUSTED`.
- *   - Sends deterministic `operationId` (`${pageId}:c${cycleIndex}:s${stepNumber}` / `:exhausted`)
- *     and `pinnedTarget` + `pinnedPolicyVersion` on every step callback.
- */
+// A step's delay precedes its dispatch. The final timeout follows the last
+// delivery of each cycle, including the cycle that ends in exhaustion.
 export async function onCallEscalationWorkflow(
   input: OnCallEscalationWorkflowInput,
 ): Promise<OnCallEscalationWorkflowOutput> {
@@ -1203,12 +1196,18 @@ export async function onCallEscalationWorkflow(
           },
         ]
   const totalCycles = Math.max(0, Math.min(5, input.repeatCycles)) + 1
-  const finalStepTimeoutSeconds =
-    input.finalStepTimeoutSeconds !== undefined &&
-    Number.isFinite(input.finalStepTimeoutSeconds) &&
-    input.finalStepTimeoutSeconds > 0
-      ? Math.trunc(input.finalStepTimeoutSeconds)
-      : DEFAULT_ONCALL_FINAL_STEP_TIMEOUT_SECONDS
+  const { finalStepTimeoutSeconds, pinnedPolicyVersion } = input
+  if (
+    !Number.isSafeInteger(finalStepTimeoutSeconds) ||
+    finalStepTimeoutSeconds <= 0 ||
+    !Number.isSafeInteger(pinnedPolicyVersion) ||
+    pinnedPolicyVersion <= 0
+  ) {
+    throw ApplicationFailure.nonRetryable(
+      "Missing on-call policy revision or timeout",
+      "InvalidOnCallPolicy",
+    )
+  }
 
   let lastStep = effectiveSteps[0]!
   let lastStepNumber = lastStep.stepNumber > 0 ? lastStep.stepNumber : 1
@@ -1272,9 +1271,7 @@ export async function onCallEscalationWorkflow(
         cycleIndex: cycle,
         operationId,
         exhausted: false,
-        ...(input.pinnedPolicyVersion !== undefined
-          ? { pinnedPolicyVersion: input.pinnedPolicyVersion }
-          : {}),
+        pinnedPolicyVersion,
         pinnedTarget: {
           targetKind: step.targetKind,
           targetId: step.targetId,
@@ -1317,9 +1314,7 @@ export async function onCallEscalationWorkflow(
     cycleIndex: finalCycle,
     operationId: `${input.pageId}:c${finalCycle}:s${lastStepNumber}:exhausted`,
     exhausted: true,
-    ...(input.pinnedPolicyVersion !== undefined
-      ? { pinnedPolicyVersion: input.pinnedPolicyVersion }
-      : {}),
+    pinnedPolicyVersion,
     pinnedTarget: {
       targetKind: lastStep.targetKind,
       targetId: lastStep.targetId,
