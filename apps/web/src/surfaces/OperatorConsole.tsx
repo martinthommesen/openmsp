@@ -20,11 +20,8 @@ import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
-import {
-  TriageQueue,
-  formatDuration,
-  severityTone,
-} from "../components/TriageQueue"
+import { TriageQueue, severityTone } from "../components/TriageQueue"
+import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
@@ -35,7 +32,6 @@ import { useShellContext } from "../router"
 import {
   alarmsCollection,
   approvalsCollection,
-  computeLiveSlaRemainingSecs,
   getClients,
   isTerminalWorkItemState,
   projectWorkItemMutationResponse,
@@ -377,22 +373,32 @@ export function OperatorConsole(props?: {
     )
   }, [scopeAuthorizedItems, searchFilter])
 
-  // W05: Live ticking 1-second SLA countdown when any visible item has a running SLA clock
   const hasRunningSla = useMemo(
     () =>
-      filteredItems.some(
-        (item) => item.slaClockRunning && item.slaHasTimer !== false,
+      filteredItems.some((item) =>
+        item.slaTimers.some(
+          (timer) => timer.deadlineMs !== null && !timer.breached,
+        ),
       ),
     [filteredItems],
   )
 
   useEffect(() => {
     if (!hasRunningSla) return
-    setSlaNowMs(Date.now())
-    const timer = setInterval(() => {
-      setSlaNowMs(Date.now())
-    }, 1000)
-    return () => clearInterval(timer)
+    const tick = () => setSlaNowMs(Date.now())
+    let timer: number | undefined
+    const syncVisibility = () => {
+      window.clearInterval(timer)
+      if (document.hidden) return
+      tick()
+      timer = window.setInterval(tick, 1000)
+    }
+    syncVisibility()
+    document.addEventListener("visibilitychange", syncVisibility)
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility)
+      window.clearInterval(timer)
+    }
   }, [hasRunningSla])
 
   const explicitTargetMissing =
@@ -933,9 +939,6 @@ export function OperatorConsole(props?: {
     activeWorkItem?.kind === WorkItemKind.CHANGE
       ? "WAITING_CUSTOMER"
       : "AWAITING_CLIENT_SIGN_OFF"
-  const activeWorkItemLiveSlaSecs = activeWorkItem
-    ? computeLiveSlaRemainingSecs(activeWorkItem, slaNowMs)
-    : null
 
   return (
     <div {...stylex.props(ui.page)}>
@@ -1060,21 +1063,17 @@ export function OperatorConsole(props?: {
                 <h2 {...stylex.props(ui.heading)}>
                   {activeWorkItem.displayKey} Timeline
                 </h2>
-                <StatusBadge
-                  tone={activeWorkItem.slaBreached ? "critical" : "neutral"}
-                >
-                  {activeWorkItemLiveSlaSecs === null
-                    ? "No SLA timer"
-                    : activeWorkItem.slaBreached
-                      ? "SLA breached"
-                      : "SLA " +
-                        formatDuration(activeWorkItemLiveSlaSecs) +
-                        (terminal
-                          ? " left"
-                          : activeWorkItem.slaClockRunning
-                            ? " running"
-                            : " paused")}
-                </StatusBadge>
+                <div {...stylex.props(ui.actions)}>
+                  {activeWorkItem.slaTimers.length === 0
+                    ? "No SLA"
+                    : activeWorkItem.slaTimers.map((timer) => (
+                        <SlaStatus
+                          key={timer.metric}
+                          timer={timer}
+                          nowMs={slaNowMs}
+                        />
+                      ))}
+                </div>
               </div>
               {activeWorkItem.descriptionMd.trim() && (
                 <p {...stylex.props(ui.description)}>

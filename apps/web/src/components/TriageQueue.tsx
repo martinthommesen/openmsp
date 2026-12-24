@@ -27,12 +27,12 @@ import React, {
 } from "react"
 
 import {
-  computeLiveSlaRemainingSecs,
-  isTerminalWorkItemState,
   workItemTone,
   workItemKindName,
   type WorkItemRow,
 } from "../runtime/openmsp_data"
+import { nextDeadlineSeconds } from "../runtime/sla"
+import { SlaStatus } from "./SlaStatus"
 import { ui } from "./workspace.styles"
 
 const NARROW = "@container (inline-size < 54rem)"
@@ -118,25 +118,7 @@ const columnHelper = createColumnHelper<
 const Clock = React.createContext(0)
 
 function SlaCell({ item }: { readonly item: WorkItemRow }) {
-  const remaining = computeLiveSlaRemainingSecs(item, React.useContext(Clock))
-  if (remaining === null) return "No SLA"
-  if (item.slaBreached)
-    return <StatusBadge tone="critical">Breached</StatusBadge>
-  return (
-    formatDuration(remaining) +
-    (isTerminalWorkItemState(item.lifecycleState)
-      ? " left"
-      : item.slaClockRunning
-        ? " active"
-        : " paused")
-  )
-}
-
-export const formatDuration = (secs: number) => {
-  const clamped = Math.max(0, Math.floor(secs))
-  const m = Math.floor(clamped / 60)
-  const s = clamped % 60
-  return `${m}m ${String(s).padStart(2, "0")}s`
+  return <SlaStatus timer={item.slaTimers[0]} nowMs={React.useContext(Clock)} />
 }
 
 export const severityTone = (sev: SeverityLevel) => {
@@ -245,7 +227,7 @@ export function TriageQueue({
         ),
       }),
       columnHelper.accessor("sortSeconds", {
-        id: "slaRemainingSecs",
+        id: "sla",
         header: "SLA Clock",
         sortUndefined: "last",
         sortingFn: "basic",
@@ -255,15 +237,14 @@ export function TriageQueue({
     [tenantNameById],
   )
   // A running timer can pass a paused one between server snapshots.
-  const sortNow = sorting[0]?.id === "slaRemainingSecs" ? slaNowMs : undefined
+  const sortNow = sorting[0]?.id === "sla" ? slaNowMs : undefined
   const data = useMemo(
     () =>
       sortNow === undefined
         ? filteredItems
         : filteredItems.map((item) => ({
             ...item,
-            sortSeconds:
-              computeLiveSlaRemainingSecs(item, sortNow) ?? undefined,
+            sortSeconds: nextDeadlineSeconds(item.slaTimers, sortNow),
           })),
     [filteredItems, sortNow],
   )
@@ -539,7 +520,7 @@ export function TriageQueue({
                                   styles.detail,
                                 (id === "kind" ||
                                   id === "priority" ||
-                                  id === "slaRemainingSecs") &&
+                                  id === "sla") &&
                                   styles.alignEnd,
                               )}
                             >

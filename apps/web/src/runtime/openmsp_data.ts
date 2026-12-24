@@ -1,3 +1,5 @@
+import { projectSlaTimers, type SlaTimer } from "./sla"
+import { protoTimestampToMs } from "./time"
 import { requireSignedStatement } from "./usage_statement"
 import { create } from "@bufbuild/protobuf"
 import { Code, ConnectError } from "@connectrpc/connect"
@@ -22,7 +24,6 @@ import {
   type ScopeCollectionCursor,
   ScopeCollectionCursorSchema,
   SeverityLevel,
-  type SlaTimerSnapshot,
   SyncCollection,
   VisibilityTier,
   type WorkItem,
@@ -165,16 +166,7 @@ export interface WorkItemRow {
   readonly assignedTeamId: string
   readonly primaryResourceUri: string
   readonly impactedCfsUris: ReadonlyArray<string>
-  readonly slaRemainingSecs: number
-  readonly slaClockRunning: boolean
-  readonly slaHasTimer?: boolean
-  readonly slaMetricKind?: string
-  readonly slaTargetDurationSecs?: number
-  readonly slaAccumulatedActiveSecs?: number
-  readonly slaLastResumedAtMs?: number | null
-  readonly slaProjectedBreachAtMs?: number | null
-  readonly slaBreached?: boolean
-  readonly slaSnapshotAtMs?: number
+  readonly slaTimers: readonly SlaTimer[]
   readonly orderItemCount: number
   readonly version: bigint
   readonly lastSeq?: bigint
@@ -828,7 +820,6 @@ const ensureDemoClientsLoaded = async (): Promise<OpenMspClients> => {
   const mod = await ensureDemoModuleLoaded()
   loadedDemoClients = mod.createDemoFallbackClients({
     getCurrentPersona: () => currentPersona,
-    getWorkItemRow: (id) => workItemsCollection.get(id),
     schemas: {
       k8sNamespaceJsonSchema: K8S_NAMESPACE_JSON_SCHEMA,
       k8sNamespaceFormLayout: K8S_NAMESPACE_FORM_LAYOUT,
@@ -1442,123 +1433,8 @@ export const listAuditLedger = async (
 }
 
 // =============================================================================
-// SLA Timer Normalization & Monotonic Version-Aware Projector
+// Version-aware projections
 // =============================================================================
-
-const protoTimestampToMs = (ts?: {
-  readonly seconds: bigint
-  readonly nanos: number
-}): number | null => {
-  if (!ts) return null
-  const ms = Number(ts.seconds) * 1000 + Math.floor(ts.nanos / 1_000_000)
-  return Number.isFinite(ms) && ms > 0 ? ms : null
-}
-
-export interface NormalizedSlaProjection {
-  readonly slaRemainingSecs: number
-  readonly slaClockRunning: boolean
-  readonly slaHasTimer: boolean
-  readonly slaMetricKind?: string
-  readonly slaTargetDurationSecs?: number
-  readonly slaAccumulatedActiveSecs?: number
-  readonly slaLastResumedAtMs: number | null
-  readonly slaProjectedBreachAtMs: number | null
-  readonly slaBreached: boolean
-  readonly slaSnapshotAtMs: number
-}
-
-/**
- * Normalizes SLA timer `metricKind` case-insensitively (`"resolution"`, `"RESOLUTION"`,
- * `"first_response"`) and accurately computes remaining seconds without fabricating
- * a fake 30-minute timer when none is attached.
- */
-export const extractSlaStateFromTimers = (
-  timers: ReadonlyArray<SlaTimerSnapshot>,
-  nowMs = Date.now(),
-): NormalizedSlaProjection => {
-  if (!timers || timers.length === 0) {
-    return {
-      slaRemainingSecs: 0,
-      slaClockRunning: false,
-      slaHasTimer: false,
-      slaLastResumedAtMs: null,
-      slaProjectedBreachAtMs: null,
-      slaBreached: false,
-      slaSnapshotAtMs: nowMs,
-    }
-  }
-  const normalizedKind = (t: SlaTimerSnapshot) =>
-    t.metricKind.trim().toLowerCase()
-  const chosen =
-    timers.find((t) => normalizedKind(t) === "resolution") ??
-    timers.find((t) => {
-      const k = normalizedKind(t)
-      return k === "first_response" || k === "response"
-    }) ??
-    timers[0]!
-
-  const lastResumedAtMs = protoTimestampToMs(chosen.lastResumedAt)
-  const projectedBreachAtMs = protoTimestampToMs(chosen.projectedBreachAt)
-  let remainingSecs: number
-  if (chosen.clockRunning && projectedBreachAtMs !== null) {
-    remainingSecs = Math.max(0, Math.ceil((projectedBreachAtMs - nowMs) / 1000))
-  } else if (chosen.clockRunning && lastResumedAtMs !== null) {
-    const activeSinceResume = Math.max(
-      0,
-      Math.floor((nowMs - lastResumedAtMs) / 1000),
-    )
-    remainingSecs = Math.max(
-      0,
-      chosen.targetDurationSecs -
-        chosen.accumulatedActiveSecs -
-        activeSinceResume,
-    )
-  } else {
-    remainingSecs = Math.max(
-      0,
-      chosen.targetDurationSecs - chosen.accumulatedActiveSecs,
-    )
-  }
-
-  return {
-    slaRemainingSecs: remainingSecs,
-    slaClockRunning: chosen.clockRunning,
-    slaHasTimer: true,
-    slaMetricKind: normalizedKind(chosen),
-    slaTargetDurationSecs: chosen.targetDurationSecs,
-    slaAccumulatedActiveSecs: chosen.accumulatedActiveSecs,
-    slaLastResumedAtMs: lastResumedAtMs,
-    slaProjectedBreachAtMs: projectedBreachAtMs,
-    slaBreached: chosen.breached || remainingSecs === 0,
-    slaSnapshotAtMs: nowMs,
-  }
-}
-
-export const computeLiveSlaRemainingSecs = (
-  row: WorkItemRow,
-  nowMs = Date.now(),
-): number | null => {
-  if (row.slaHasTimer === false) {
-    return null
-  }
-  if (!row.slaClockRunning) {
-    return Math.max(0, row.slaRemainingSecs)
-  }
-  if (
-    row.slaProjectedBreachAtMs !== undefined &&
-    row.slaProjectedBreachAtMs !== null
-  ) {
-    return Math.max(0, Math.ceil((row.slaProjectedBreachAtMs - nowMs) / 1000))
-  }
-  if (row.slaSnapshotAtMs !== undefined) {
-    const elapsed = Math.max(
-      0,
-      Math.floor((nowMs - row.slaSnapshotAtMs) / 1000),
-    )
-    return Math.max(0, row.slaRemainingSecs - elapsed)
-  }
-  return Math.max(0, row.slaRemainingSecs)
-}
 
 export const projectWorkItemFromProto = (
   wi: WorkItem,
@@ -1568,7 +1444,6 @@ export const projectWorkItemFromProto = (
     readonly nowMs?: number
   },
 ): WorkItemRow => {
-  const sla = extractSlaStateFromTimers(wi.slaTimers ?? [], opts?.nowMs)
   return {
     id: wi.id,
     displayKey: wi.displayKey,
@@ -1583,16 +1458,7 @@ export const projectWorkItemFromProto = (
     assignedTeamId: wi.assignedTeamId,
     primaryResourceUri: wi.primaryResourceUri,
     impactedCfsUris: [...wi.impactedCfsUris],
-    slaRemainingSecs: sla.slaRemainingSecs,
-    slaClockRunning: sla.slaClockRunning,
-    slaHasTimer: sla.slaHasTimer,
-    slaMetricKind: sla.slaMetricKind,
-    slaTargetDurationSecs: sla.slaTargetDurationSecs,
-    slaAccumulatedActiveSecs: sla.slaAccumulatedActiveSecs,
-    slaLastResumedAtMs: sla.slaLastResumedAtMs,
-    slaProjectedBreachAtMs: sla.slaProjectedBreachAtMs,
-    slaBreached: sla.slaBreached,
-    slaSnapshotAtMs: sla.slaSnapshotAtMs,
+    slaTimers: projectSlaTimers(wi.slaTimers, opts?.nowMs),
     orderItemCount: wi.orderItems?.length ?? 0,
     version: wi.version,
     lastSeq: opts?.jetstreamSeq,
@@ -1988,6 +1854,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
         row.ephemeralRamOnly ||
         row.tenantId !== env.tenantId ||
         row.id !== env.entityId ||
+        !hasProjectionFields(env.collection, row) ||
         !Object.hasOwn(collections, env.collection)
       ) {
         valid = false
@@ -2131,6 +1998,13 @@ function portableChange(change: Change): PortableRowSnapshot {
   }
 }
 
+function hasProjectionFields(collection: string, row: SyncRow) {
+  return (
+    collection !== "work-items" ||
+    ("slaTimers" in row && Array.isArray(row.slaTimers))
+  )
+}
+
 async function stageDelta(
   batch: ProjectionBatch,
   d: EntityDelta,
@@ -2164,12 +2038,12 @@ async function stageDelta(
     )
       return
     const timer = d.envelopeKind === DeltaEnvelopeKind.SLA_TIMER_UPDATE
-    if (timer && previous?.row) {
+    // A partial update cannot supply missing ticket fields from a newer version.
+    if (timer && previous?.row && previous.version === version) {
       const existing = previous.row as WorkItemRow
       row = {
         ...existing,
-        ...extractSlaStateFromTimers(d.slaTimers),
-        version: version || existing.version,
+        slaTimers: projectSlaTimers(d.slaTimers),
         lastSeq: seq,
         ephemeralRamOnly: opts.ephemeralRamOnly,
       }
@@ -2510,8 +2384,12 @@ function applyFollowerBatch(
         batch.stage({ collection, tenantId, id, seq, version })
       if (snap.kind === "upsert" && snap.serializedRowJson) {
         const row = deserializeRowWithBigInt<SyncRow>(snap.serializedRowJson)
-        if (row.tenantId !== tenantId || row.id !== id)
-          throw new Error("Invalid broadcast row identity")
+        if (
+          row.tenantId !== tenantId ||
+          row.id !== id ||
+          !hasProjectionFields(collection, row)
+        )
+          throw new Error("Invalid broadcast row")
         batch.stage({
           collection,
           tenantId,

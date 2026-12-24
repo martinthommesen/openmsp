@@ -1,7 +1,7 @@
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { canonicalizeJsonForCompare } from "./json_compare"
 import { create } from "@bufbuild/protobuf"
-import { timestampFromDate } from "@bufbuild/protobuf/wkt"
+import { timestampFromDate, timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AlarmAckState,
@@ -63,6 +63,8 @@ import {
   WorkItemSchema,
 } from "@openmsp/rpc-contracts"
 
+import { remainingSeconds, type SlaTimer } from "./sla"
+import { isTerminalWorkItemState } from "./openmsp_data"
 import type {
   ActivePersona,
   AlarmRow,
@@ -74,6 +76,21 @@ export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
 
 export const DEMO_INITIAL_APPROVAL_PAYLOAD =
   '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
+
+function resolutionTimer(
+  targetSeconds: number,
+  remaining: number,
+  running: boolean,
+): SlaTimer {
+  return {
+    metric: "resolution",
+    targetSeconds,
+    remainingSeconds: remaining,
+    deadlineMs: running ? Date.now() + remaining * 1000 : null,
+    completedMs: null,
+    breached: false,
+  }
+}
 
 export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
   {
@@ -91,12 +108,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     assignedTeamId: DEMO_IDS.teamSrePayments,
     primaryResourceUri: "sid:resource:k8s:deploy/checkout-api",
     impactedCfsUris: ["sid:cfs:fjordbank:instant-payments"],
-    slaRemainingSecs: 1410,
-    slaClockRunning: true,
-    slaHasTimer: true,
-    slaMetricKind: "resolution",
-    slaTargetDurationSecs: 1800,
-    slaAccumulatedActiveSecs: 390,
+    slaTimers: [resolutionTimer(1800, 1410, true)],
     orderItemCount: 0,
     version: 2n,
   },
@@ -115,12 +127,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     assignedTeamId: DEMO_IDS.teamPlatformK8s,
     primaryResourceUri: "sid:resource:k8s:ns/staging-dispatch",
     impactedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
-    slaRemainingSecs: 6120,
-    slaClockRunning: true,
-    slaHasTimer: true,
-    slaMetricKind: "resolution",
-    slaTargetDurationSecs: 7200,
-    slaAccumulatedActiveSecs: 1080,
+    slaTimers: [resolutionTimer(7200, 6120, true)],
     orderItemCount: 2,
     version: 1n,
   },
@@ -139,12 +146,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
     assignedTeamId: "",
     primaryResourceUri: "sid:resource:k8s:deploy/telemetry-buffer",
     impactedCfsUris: ["sid:cfs:bergenenergy:scada-telemetry"],
-    slaRemainingSecs: 3506,
-    slaClockRunning: false,
-    slaHasTimer: true,
-    slaMetricKind: "resolution",
-    slaTargetDurationSecs: 3600,
-    slaAccumulatedActiveSecs: 94,
+    slaTimers: [resolutionTimer(3600, 3506, false)],
     orderItemCount: 0,
     version: 2n,
   },
@@ -165,12 +167,7 @@ export const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
   assignedTeamId: DEMO_IDS.teamSreSovereign,
   primaryResourceUri: "sid:resource:hsm:nd-airgap-diode-1",
   impactedCfsUris: ["sid:cfs:nordicdefense:secure-comms"],
-  slaRemainingSecs: 900,
-  slaClockRunning: true,
-  slaHasTimer: true,
-  slaMetricKind: "resolution",
-  slaTargetDurationSecs: 1800,
-  slaAccumulatedActiveSecs: 900,
+  slaTimers: [resolutionTimer(1800, 900, true)],
   orderItemCount: 0,
   version: 1n,
   ephemeralRamOnly: true,
@@ -233,31 +230,28 @@ const demoCollectionsForPersona = (
   if (persona.role === "compliance_auditor") {
     return { workItems: [], alarms: [], approvals: [] }
   }
-  const nowMs = Date.now()
-  const workItems = items
-    .filter((wi) => {
-      if (
-        persona.role !== "msp_operator" &&
-        persona.boundTenantId &&
-        wi.tenantId !== persona.boundTenantId
-      ) {
-        return false
-      }
-      if (
-        persona.role === "client_requester" &&
-        wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
-      ) {
-        return false
-      }
-      if (
-        persona.role !== "msp_operator" &&
-        wi.visibility === VisibilityTier.MSP_INTERNAL
-      ) {
-        return false
-      }
-      return true
-    })
-    .map((wi) => ({ ...wi, slaSnapshotAtMs: nowMs }))
+  const workItems = items.filter((wi) => {
+    if (
+      persona.role !== "msp_operator" &&
+      persona.boundTenantId &&
+      wi.tenantId !== persona.boundTenantId
+    ) {
+      return false
+    }
+    if (
+      persona.role === "client_requester" &&
+      wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
+    ) {
+      return false
+    }
+    if (
+      persona.role !== "msp_operator" &&
+      wi.visibility === VisibilityTier.MSP_INTERNAL
+    ) {
+      return false
+    }
+    return true
+  })
 
   if (persona.role === "client_requester") {
     return { workItems, alarms: [], approvals: [] }
@@ -296,7 +290,6 @@ function blueprintContent(bp: Blueprint) {
 
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
-  readonly getWorkItemRow: (id: string) => WorkItemRow | undefined
   readonly schemas: {
     readonly k8sNamespaceJsonSchema: string
     readonly k8sNamespaceFormLayout: string
@@ -903,18 +896,20 @@ export const createDemoFallbackClients = (
       primaryResourceUri: row.primaryResourceUri,
       impactedCfsUris: [...row.impactedCfsUris],
       version: row.version,
-      slaTimers:
-        row.slaHasTimer === false
-          ? []
-          : [
-              create(SlaTimerSnapshotSchema, {
-                metricKind: row.slaMetricKind ?? "resolution",
-                targetDurationSecs:
-                  row.slaTargetDurationSecs ?? row.slaRemainingSecs + 300,
-                accumulatedActiveSecs: row.slaAccumulatedActiveSecs ?? 300,
-                clockRunning: row.slaClockRunning,
-              }),
-            ],
+      slaTimers: row.slaTimers.map((t) =>
+        create(SlaTimerSnapshotSchema, {
+          metricKind: t.metric,
+          targetDurationSecs: t.targetSeconds,
+          accumulatedActiveSecs:
+            t.targetSeconds - remainingSeconds(t, Date.now()),
+          clockRunning: t.deadlineMs !== null,
+          projectedBreachAt:
+            t.deadlineMs === null ? undefined : timestampFromMs(t.deadlineMs),
+          completedAt:
+            t.completedMs === null ? undefined : timestampFromMs(t.completedMs),
+          breached: t.breached,
+        }),
+      ),
     })
 
   const transport = createRouterTransport(({ service }) => {
@@ -1495,11 +1490,12 @@ export const createDemoFallbackClients = (
         }
       },
       transitionWorkItem: (req) => {
-        const existing =
-          localWorkItems.get(req.workItemId) ??
-          hooks.getWorkItemRow(req.workItemId)
+        const existing = visibleCollections().workItems.find(
+          (item) =>
+            item.id === req.workItemId && item.tenantId === req.tenantId,
+        )
+        if (!existing) throw new ConnectError("Ticket not found", Code.NotFound)
         if (
-          existing &&
           req.expectedVersion > 0n &&
           existing.version !== req.expectedVersion
         ) {
@@ -1508,52 +1504,43 @@ export const createDemoFallbackClients = (
             Code.Aborted,
           )
         }
-        const nextVersion = (existing?.version ?? 1n) + 1n
-        const canonicalState =
-          existing?.kind === WorkItemKind.SERVICE_ORDER &&
+        const lifecycleState =
+          existing.kind === WorkItemKind.SERVICE_ORDER &&
           req.targetLifecycleState === "RESOLVED"
             ? "COMPLETED"
             : req.targetLifecycleState
-        const clockRunning =
-          !canonicalState.startsWith("AWAITING_") &&
-          !canonicalState.startsWith("WAITING_") &&
-          canonicalState !== "RESOLVED" &&
-          canonicalState !== "CLOSED" &&
-          canonicalState !== "COMPLETED" &&
-          canonicalState !== "CANCELLED"
-        const updated: WorkItemRow = existing
-          ? {
-              ...existing,
-              lifecycleState: canonicalState,
-              slaClockRunning: clockRunning,
-              version: nextVersion,
+        const terminal = isTerminalWorkItemState(lifecycleState)
+        const paused =
+          lifecycleState.startsWith("AWAITING_") ||
+          lifecycleState.startsWith("WAITING_")
+        const now = Date.now()
+        const updated: WorkItemRow = {
+          ...existing,
+          lifecycleState,
+          slaTimers: existing.slaTimers.map((t) => {
+            if (t.completedMs !== null) return t
+            const remaining = remainingSeconds(t, now)
+            return {
+              ...t,
+              remainingSeconds: remaining,
+              completedMs: terminal ? now : null,
+              breached: t.breached || remaining === 0,
+              deadlineMs:
+                terminal || paused
+                  ? null
+                  : (t.deadlineMs ?? now + remaining * 1000),
             }
-          : {
-              id: req.workItemId,
-              displayKey: "FB-INC-1042",
-              tenantId: req.tenantId,
-              kind: WorkItemKind.TROUBLE_TICKET,
-              title: "Checkout API HTTP 5xx Surge (38.4%)",
-              descriptionMd: "",
-              lifecycleState: canonicalState,
-              severity: SeverityLevel.CRITICAL,
-              priority: 1,
-              visibility: VisibilityTier.PUBLIC_REQUESTER,
-              assignedTeamId: "",
-              primaryResourceUri: "",
-              impactedCfsUris: [],
-              slaRemainingSecs: 1410,
-              slaClockRunning: clockRunning,
-              slaHasTimer: true,
-              orderItemCount: 0,
-              version: nextVersion,
-            }
+          }),
+          version: existing.version + 1n,
+        }
         localWorkItems.set(updated.id, updated)
         return { workItem: toWorkItemProto(updated) }
       },
       createWorkItem: (req) => {
         const id = newUuidV7()
         const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${Math.floor(3000 + Math.random() * 900)}`
+        const targetSeconds =
+          req.kind === WorkItemKind.SERVICE_ORDER ? 7200 : 3600
         const created: WorkItemRow = {
           id,
           displayKey,
@@ -1568,10 +1555,7 @@ export const createDemoFallbackClients = (
           assignedTeamId: "",
           primaryResourceUri: req.impactedCfsUris[0] ?? "",
           impactedCfsUris: [...req.impactedCfsUris],
-          slaRemainingSecs:
-            req.kind === WorkItemKind.SERVICE_ORDER ? 7200 : 3600,
-          slaClockRunning: true,
-          slaHasTimer: true,
+          slaTimers: [resolutionTimer(targetSeconds, targetSeconds, true)],
           orderItemCount: req.orderItems.length,
           version: 1n,
         }

@@ -23,8 +23,7 @@ const ticket: WorkItemRow = {
   assignedTeamId: "",
   primaryResourceUri: "",
   impactedCfsUris: [],
-  slaClockRunning: false,
-  slaRemainingSecs: 0,
+  slaTimers: [],
   orderItemCount: 0,
 }
 

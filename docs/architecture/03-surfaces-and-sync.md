@@ -26,7 +26,7 @@
 
 - Cold starts, newly subscribed collections (`last_jetstream_seq = 0`), and `RESET_REQUIRED` epoch transitions bootstrap from `SyncService.BootstrapSyncSnapshot` returning an authoritative SQL working-set snapshot paired with exact per-`(tenant_id, collection)` watermark cursors and `store_epoch_id`.
 - Clients pass `repeated ScopeCollectionCursor cursors` (`{ tenant_id, collection, last_jetstream_seq }`) plus `expected_store_epoch_id` to `SyncService.StreamDeltas`, ensuring each `(tenant_id, collection)` replays from its own exact boundary without skipping older collections.
-- Stream deltas carry explicit typed envelopes (`RECORD_FULL`, `RECORD_POINTER` hydrated prior to delivery or via point `GetWorkItem`, and `SLA_TIMER_UPDATE` with normalized timer kinds) routed through one shared monotonic version-aware browser projector.
+- Stream deltas carry explicit typed envelopes (`RECORD_FULL`, `RECORD_POINTER` hydrated prior to delivery or via point `GetWorkItem`, and `SLA_TIMER_UPDATE` with the ticket’s complete set of timer snapshots) routed through one shared monotonic version-aware browser projector. Timer patches apply only at the same ticket version. A missing or older cached ticket requires a fresh read. Each timer carries its own warning, breach and completion state.
 
 ---
 
@@ -39,7 +39,7 @@
 
 The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
 
-The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. Sorting by SLA uses the displayed countdown, including pauses.
+The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
 
 ### Temporary access
 

@@ -1,3 +1,4 @@
+import { nextDeadlineSeconds } from "../src/runtime/sla"
 import { create } from "@bufbuild/protobuf"
 import {
   DeltaEnvelopeKind,
@@ -26,7 +27,6 @@ import {
   bootstrapSyncEngine,
   buildIdbCacheKey,
   commitStreamBatchAtomically,
-  computeLiveSlaRemainingSecs,
   enableTestDemoMode,
   getSessionState,
   getSyncRuntimeStatus,
@@ -264,9 +264,8 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
     expect(vault.storeEpochId).toBe("epoch-snap-v1")
     const loaded = workItemsCollection.get(snapItemId)
     expect(loaded?.displayKey).toBe("SNAP-100")
-    expect(loaded?.slaHasTimer).toBe(true)
-    expect(loaded?.slaClockRunning).toBe(true)
-    expect(loaded?.slaRemainingSecs).toBe(3000)
+    expect(loaded?.slaTimers[0]?.deadlineMs).toEqual(expect.any(Number))
+    expect(loaded?.slaTimers[0]?.remainingSeconds).toBe(3000)
     expect(capturedStreamCursors).toContain(55n)
 
     await purgeAllSessionStateOnUnauthorizedOrLogout({ broadcast: false })
@@ -317,13 +316,13 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
     )
 
     const projected = workItemsCollection.get(itemId)!
-    expect(projected.slaHasTimer).toBe(true)
-    expect(projected.slaClockRunning).toBe(true)
-    expect(projected.slaRemainingSecs).toBe(3000)
+    const currentTimer = projected.slaTimers[0]!
+    expect(currentTimer.deadlineMs).toEqual(expect.any(Number))
+    expect(currentTimer.remainingSeconds).toBe(3000)
     expect(
-      computeLiveSlaRemainingSecs(
-        projected,
-        (projected.slaSnapshotAtMs ?? Date.now()) + 10_000,
+      nextDeadlineSeconds(
+        projected.slaTimers,
+        currentTimer.deadlineMs! - 2_990_000,
       ),
     ).toBe(2990)
 
@@ -354,8 +353,13 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
         },
       }),
     )
-    expect(workItemsCollection.get(noSlaId)?.slaHasTimer).toBe(false)
-    expect(computeLiveSlaRemainingSecs(workItemsCollection.get(noSlaId)!)).toBeNull()
+    expect(workItemsCollection.get(noSlaId)?.slaTimers).toEqual([])
+    expect(
+      nextDeadlineSeconds(
+        workItemsCollection.get(noSlaId)!.slaTimers,
+        Date.now(),
+      ),
+    ).toBeUndefined()
 
     // 3. SLA_TIMER_UPDATE updates timer without wiping title or regressing version
     await applyEntityDelta(
@@ -380,8 +384,8 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
     const afterTimerUpdate = workItemsCollection.get(itemId)!
     expect(afterTimerUpdate.title).toBe("Live SLA Item")
     expect(afterTimerUpdate.version).toBe(3n)
-    expect(afterTimerUpdate.slaClockRunning).toBe(false)
-    expect(afterTimerUpdate.slaRemainingSecs).toBe(2400)
+    expect(afterTimerUpdate.slaTimers[0]?.deadlineMs).toBeNull()
+    expect(afterTimerUpdate.slaTimers[0]?.remainingSeconds).toBe(2400)
 
     // 4. Stale older v2 upsert MUST NOT overwrite v3
     await applyEntityDelta(

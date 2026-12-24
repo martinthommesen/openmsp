@@ -259,6 +259,33 @@ describe("authoritative sync checkpoints", () => {
     },
   )
 
+  it("fetches the missing ticket revision before accepting newer timer data", async () => {
+    const { getWorkItem } = fixture()
+    await boot()
+    getWorkItem.mockResolvedValueOnce({ workItem: work(5n, "newer ticket") })
+    await commit(
+      [
+        create(EntityDeltaSchema, {
+          tenantId,
+          entityId: "item",
+          collection: coll,
+          kind: DeltaKind.UPSERT,
+          jetstreamSeq: 11n,
+          entityVersion: 4n,
+          envelopeKind: DeltaEnvelopeKind.SLA_TIMER_UPDATE,
+          slaTimers: [{ metricKind: "resolution", breached: true }],
+        }),
+      ],
+      11n,
+    )
+    expect(getWorkItem).toHaveBeenCalledTimes(1)
+    expect(workItemsCollection.get("item")).toMatchObject({
+      title: "newer ticket",
+      version: 5n,
+      slaTimers: [],
+    })
+  })
+
   it("folds same-batch patches, deletion and reinsertion into the final durable row", async () => {
     const { snapshot } = fixture()
     await boot()
@@ -284,7 +311,7 @@ describe("authoritative sync checkpoints", () => {
     expect(workItemsCollection.get("item")).toMatchObject({
       version: 4n,
       title: "changed",
-      slaTargetDurationSecs: 7200,
+      slaTimers: [{ targetSeconds: 7200 }],
     })
     await commit([delta(13n, 5n, "departing"), delta(14n, 5n)], 14n)
     expect(stored()).toHaveLength(0)

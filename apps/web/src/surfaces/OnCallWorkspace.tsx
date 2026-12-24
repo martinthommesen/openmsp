@@ -1,3 +1,4 @@
+import { protoTimestampToMs } from "../runtime/time"
 import { timestampFromDate } from "@bufbuild/protobuf/wkt"
 import { type IncidentPage, newUuidV7 } from "@openmsp/rpc-contracts"
 import {
@@ -55,14 +56,6 @@ const EXPLICIT_RESPONDER_RELATIONS = new Set([
   "team_member",
   "team_lead",
 ])
-
-const protoTimestampToMs = (
-  ts?: { readonly seconds: bigint; readonly nanos: number } | null,
-): number | null => {
-  if (!ts) return null
-  const ms = Number(ts.seconds) * 1000 + Math.floor(ts.nanos / 1_000_000)
-  return Number.isFinite(ms) && ms > 0 ? ms : null
-}
 
 const formatTimestampInZone = (ms: number, ianaTz: string): string => {
   const date = new Date(ms)
