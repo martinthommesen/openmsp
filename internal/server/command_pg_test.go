@@ -115,14 +115,14 @@ func TestPostgresDeliveryCompletesTenantOffboarding(t *testing.T) {
 	if err := state.ObjectStore.PutObject(ctx, bucket, key, []byte("example"), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.PGStore.BeginTenantShred(ctx, sess, sess.AuthorizedTenantIDs[1]); err == nil {
+	if err := state.PGStore.BeginTenantOffboarding(ctx, sess, sess.AuthorizedTenantIDs[1]); err == nil {
 		t.Fatal("offboarded provider root")
 	}
 	if err := state.KMS.EnsureTenantKEK(ctx, tenant); err != nil {
 		t.Fatal(err)
 	}
 	_, err := runIdempotent(ctx, state, caller, tenant, "offboard", "key", &v1.Tenant{Id: tenant}, func(ctx context.Context) (*v1.Tenant, error) {
-		if err := state.PGStore.BeginTenantShred(ctx, sess, tenant); err != nil {
+		if err := state.PGStore.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
 			return nil, err
 		}
 		if err := state.submitDelivery(ctx, tenant, commandDelivery{Action: "delete_attachment", ObjectKey: key}); err != nil {
@@ -228,5 +228,51 @@ func TestPostgresCreateWorkItemReplaysAfterAuthorizationOutage(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("got %d tickets", count)
+	}
+}
+
+type unavailableTenantShred struct{ kms.Provider }
+
+func (unavailableTenantShred) ShredTenantKEK(context.Context, string) error {
+	return errors.New("failed to retire the external tenant key")
+}
+
+func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
+	state, sess, actor := postgresCommandState(t)
+	ctx := postgresWorkerContext(t, sess)
+	tenant := sess.WriteTenantID
+	db := state.PGStore
+	item, err := NewControlPlaneServer(state).CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{IdempotencyKey: "item", TenantId: tenant, Title: "Equipment", Priority: 1, Severity: v1.SeverityLevel_SEVERITY_LEVEL_MAJOR}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "tenants/" + tenant + "/attachments/report.txt"
+	att, _, err := db.UpsertAttachment(ctx, sess, &v1.Attachment{TenantId: tenant, WorkItemId: item.Msg.WorkItem.Id, UploadedByPseudonymId: actor.SubjectID, UploadStatus: "VERIFIED", Filename: "report.txt", ContentType: "text/plain", ByteSize: 1, Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER}, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := state.ObjectStore.AttachmentsBucket()
+	if err := state.ObjectStore.PutObject(ctx, bucket, key, []byte("a"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
+		t.Fatal(err)
+	}
+	db.KMS = unavailableTenantShred{state.KMS}
+	if err := db.CompleteTenantShred(ctx, sess, tenant, state.purgeTenantAttachments); err == nil {
+		t.Fatal("offboarding completed during KMS outage")
+	}
+	if _, err := state.ObjectStore.HeadObject(ctx, bucket, key); !errors.Is(err, storage.ErrObjectNotFound) {
+		t.Fatalf("attachment remained available: %v", err)
+	}
+	if _, stored, err := db.GetAttachmentWithObjectKey(ctx, sess, tenant, att.Id); err != nil || stored != key {
+		t.Fatalf("lost reference before commit: %q %v", stored, err)
+	}
+	db.KMS = state.KMS
+	if err := db.CompleteTenantShred(ctx, sess, tenant, state.purgeTenantAttachments); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetAttachment(ctx, sess, tenant, att.Id); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("attachment not retired: %v", err)
 	}
 }

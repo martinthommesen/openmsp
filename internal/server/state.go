@@ -1585,50 +1585,6 @@ func (s *State) DeriveBrowserCacheKey(ctx context.Context, subjectID string) ([]
 	return expandMAC.Sum(nil), nil
 }
 
-// PurgeTenantS3Attachments deletes every S3 attachment object under `tenants/<tenantID>/attachments/`
-// (plus any DB-tracked keys) fail-closed before marking a tenant `shredded` (`M4-P0-02`).
-func (s *State) PurgeTenantS3Attachments(ctx context.Context, sess postgres.SessionContext, tenantID string) error {
-	if s == nil || s.ObjectStore == nil {
-		return errors.New("attachment storage unavailable")
-	}
-	keySet := make(map[string]bool)
-	prefix := fmt.Sprintf("tenants/%s/attachments/", tenantID)
-	listed, err := s.ObjectStore.ListObjects(ctx, s.ObjectStore.AttachmentsBucket(), prefix)
-	if err != nil {
-		return fmt.Errorf("list S3 attachments for tenant %s: %w", tenantID, err)
-	}
-	for _, item := range listed {
-		if strings.TrimSpace(item.Key) != "" {
-			keySet[item.Key] = true
-		}
-	}
-	if s.PGStore != nil {
-		dbKeys, kErr := s.PGStore.ListTenantAttachmentObjectKeys(ctx, sess, tenantID)
-		if kErr != nil {
-			return fmt.Errorf("query PostgreSQL attachment keys for tenant %s: %w", tenantID, kErr)
-		}
-		for _, k := range dbKeys {
-			if strings.TrimSpace(k) != "" {
-				keySet[k] = true
-			}
-		}
-	}
-	for k := range keySet {
-		if !strings.HasPrefix(k, prefix) {
-			return errors.New("attachment outside tenant prefix")
-		}
-		if dErr := s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), k); dErr != nil {
-			return fmt.Errorf("delete S3 attachment %s during tenant shred: %w", k, dErr)
-		}
-	}
-	if s.PGStore != nil {
-		if rErr := s.PGStore.DeleteTenantAttachmentRows(ctx, sess, tenantID); rErr != nil {
-			return fmt.Errorf("delete PostgreSQL attachment rows for tenant %s: %w", tenantID, rErr)
-		}
-	}
-	return nil
-}
-
 func (s *State) nextID(_ string) string {
 	s.idCounter.Add(1)
 	return id.NewV7()
@@ -1695,7 +1651,7 @@ func (s *State) LookupTenantInternal(ctx context.Context, idOrSlug string) (*v1.
 	}
 	if s.PGStore != nil {
 		provID, _ := s.ProviderIDs()
-		t, err := s.PGStore.GetTenantByIDOrSlug(ctx, postgres.SessionContext{
+		t, err := s.PGStore.GetTenant(ctx, postgres.SessionContext{
 			ScopeMode:  "system_projector",
 			ProviderID: provID,
 		}, trimmed)

@@ -115,8 +115,8 @@ func (s *ControlPlaneServer) authenticateInternalWorker(r *http.Request, targetT
 	if tenant.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
 		return CallerPrincipal{}, "", http.StatusGone, kms.ErrKeyShredded
 	}
-	if tenant.Status == v1.TenantStatus_TENANT_STATUS_SUSPENDED {
-		return CallerPrincipal{}, "", http.StatusForbidden, errors.New("tenant is suspended")
+	if tenant.Status != v1.TenantStatus_TENANT_STATUS_ACTIVE {
+		return CallerPrincipal{}, "", http.StatusForbidden, errors.New("tenant is not active")
 	}
 	if authzErr := s.State.CheckPermissionContext(r.Context(), caller, tenant.Id, PermAgentExecution, false); authzErr != nil {
 		if connect.CodeOf(authzErr) == connect.CodeUnavailable {
@@ -636,8 +636,8 @@ func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r 
 			writeTMFError(w, http.StatusGone, "410", kms.ErrKeyShredded.Error())
 			return
 		}
-		if tenant.Status == v1.TenantStatus_TENANT_STATUS_SUSPENDED {
-			writeTMFError(w, http.StatusForbidden, "403", "tenant is suspended")
+		if tenant.Status != v1.TenantStatus_TENANT_STATUS_ACTIVE {
+			writeTMFError(w, http.StatusForbidden, "403", "tenant is not active")
 			return
 		}
 		if !canFull {

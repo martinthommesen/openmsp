@@ -28,13 +28,13 @@ func TestPostgresRetainedAuditAfterTenantPurge(t *testing.T) {
 	if _, err := st.AppendAuditContext(ctx, sess, tenant, actor, "tenant.offboarding_initiated", "openmsp://tenant/"+tenant, map[string]any{"case": "test"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PGStore.BeginTenantShred(ctx, sess, tenant); err != nil {
+	if err := st.PGStore.BeginTenantOffboarding(ctx, sess, tenant); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Authz.PurgeTenantRelationships(ctx, tenant); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PGStore.CompleteTenantShred(ctx, sess, tenant, st.PurgeTenantS3Attachments); err != nil {
+	if err := st.PGStore.CompleteTenantShred(ctx, sess, tenant, st.purgeTenantAttachments); err != nil {
 		t.Fatal(err)
 	}
 	verify := func() error {

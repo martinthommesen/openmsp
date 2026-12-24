@@ -1484,39 +1484,6 @@ func (s *Store) ListExpiredPendingAttachments(ctx context.Context, sess SessionC
 	return s.ClaimExpiredPendingAttachments(ctx, sess, olderThan, limit)
 }
 
-func (s *Store) ListTenantAttachmentObjectKeys(ctx context.Context, sess SessionContext, tenantID string) ([]string, error) {
-	var keys []string
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT object_store_key
-			  FROM public.work_item_attachments
-			 WHERE tenant_id = $1::UUID
-		`, tenantID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var k string
-			if sErr := rows.Scan(&k); sErr != nil {
-				return sErr
-			}
-			if strings.TrimSpace(k) != "" {
-				keys = append(keys, k)
-			}
-		}
-		return rows.Err()
-	})
-	return keys, err
-}
-
-func (s *Store) DeleteTenantAttachmentRows(ctx context.Context, sess SessionContext, tenantID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.work_item_attachments WHERE tenant_id = $1::UUID`, tenantID)
-		return err
-	})
-}
-
 func (s *Store) ListSubjectAttachmentObjectKeys(ctx context.Context, sess SessionContext, tenantID, subjectPseudonymID string) ([]ExpiredPendingAttachment, error) {
 	var out []ExpiredPendingAttachment
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {

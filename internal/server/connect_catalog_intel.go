@@ -1591,7 +1591,7 @@ func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *conn
 			if err != nil {
 				return nil, err
 			}
-			tenant, err := s.State.PGStore.GetTenantByIDOrSlug(ctx, sess, tenantID)
+			tenant, err := s.State.PGStore.GetTenant(ctx, sess, tenantID)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 			}

@@ -107,6 +107,14 @@ GROUP BY tenant_id ORDER BY oldest DESC;
 
 Check the first failed request for each affected tenant. Related authorization requests for that tenant wait for it to protect grant and revoke ordering. Page evaluations use independent ordering keys so a stalled provider operation cannot suppress a page. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
 
+### Tenant settings and retirement
+
+`UpdateTenant` requires the current `expected_version` from `GetTenant`. A conflicting edit returns `ABORTED`. Reload and reconcile the changes before sending a fresh command. Only MSP operators can bind a Zitadel organization or change status between active and suspended. Supplying an empty `zitadel_org_id` clears the binding. Omission preserves it. Slugs are unique within each provider regardless of case. A Zitadel organization can belong to only one tenant.
+
+`CreateTenant` defaults to supervised execution. Omitting `autonomy_governance` on creation sets the Tier 2 service limit to 1, Tier 3 per-call limit to 3, shared hourly budget to 5 and minimum confidence thresholds to 0.85 and 0.92. A supplied governance object replaces the entire policy. Supply all intended limits, protected resources, denied tools and JIT controls. Zero budget or zero minimum confidence pauses unattended changes. See [agent policy](../architecture/02-extensibility-and-connectors.md).
+
+An MSP lead starts retirement with `InitiateTenantOffboarding`. Offboarding locks settings and prevents worker and codec access. The tenant cannot return to active service. Setting `shred_openbao_transit_kek` requests irreversible key destruction and attachment deletion. Leave it unset to remain in offboarding until a separate command requests destruction. If key retirement fails after files have been deleted, the database retains the object references for retry. Retrying cannot restore deleted objects.
+
 ### Audit verification after offboarding
 
 Record the tenant UUID before offboarding. After shredding, a compliance auditor can still verify the chain, check Merkle proofs and read audit metadata for that UUID. The check uses the owning provider’s current `audit_hash_chain_metadata` permission. Keep the provider’s audit keys and anchor objects available. Tenant memberships and forensic payloads are unavailable. Do not restore deleted relationships to run verification.
@@ -239,6 +247,23 @@ The migration stops if this query finds any rows. Export them before editing. St
 Deploy the API, workers and web client together. `window_kind` is now a `MaintenanceWindowKind` enum. Use `UpsertMaintenanceWindow` with an idempotency key, title, effect, explicit timestamps and SID targets. For a tenant-wide freeze set `tenant_wide` and omit the targets. To edit a future window pass its ID and `expected_version`. Use `CancelMaintenanceWindow` with a fresh key, ID and expected version to end an active or upcoming window. Cancellation preserves earlier alarm references. Refresh the schedule on a version conflict. Replay a lost response with the original key and unchanged request.
 
 Migration 033 starts each existing alarm at version 1. Earlier relay versions cannot reconstruct prior updates. Close old tabs and start a fresh sync session after cutover. Compare the current alarm state and active pages with the monitoring source. A suppressed alarm needs another alert from the source to open an incident when the window ends.
+
+## Tenant settings cutover
+
+Before migration 034, stop tenant edits and back up the database. Check for slugs that differ only in case. Resolve each collision with the owning provider before bootstrap. Review nonnumeric `jit_approval_mode` values in non-shredded tenants. The migration converts the previous SQL default `self_service_ticket_verified` to numeric mode 1 and advances those tenant versions. Confirm the intended review mode on any restricted tenant with that value before upgrading. Modes 2 and 3 require peer and customer review respectively. The migration leaves shredded rows untouched.
+
+```sql
+SELECT provider_id, lower(slug), count(*) FROM public.tenants
+GROUP BY provider_id, lower(slug) HAVING count(*) > 1;
+
+SELECT id, autonomy_governance->>'jit_approval_mode' AS mode,
+       autonomy_governance->>'require_jit_for_msp' AS restricted
+FROM public.tenants
+WHERE status <> 'shredded' AND autonomy_governance ? 'jit_approval_mode'
+  AND jsonb_typeof(autonomy_governance->'jit_approval_mode') <> 'number';
+```
+
+Bootstrap enforces case-insensitive slug uniqueness and numeric review modes. Correct incompatible records before retrying. New direct SQL inserts with no governance object require supervision. Use `CreateTenant` for application defaults, identity setup and audit records. Refresh tenant versions before resuming writes.
 
 ## Paging delivery and recovery
 

@@ -101,6 +101,9 @@ var PostgresMaintenanceWindows string
 //go:embed postgres/033_alarm_versions.sql
 var PostgresAlarmVersions string
 
+//go:embed postgres/034_tenant_settings.sql
+var PostgresTenantSettings string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -154,5 +157,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "031_approval_binding_revision.sql", SQL: PostgresApprovalBindingRevision},
 		{Version: "032_maintenance_windows.sql", SQL: PostgresMaintenanceWindows},
 		{Version: "033_alarm_versions.sql", SQL: PostgresAlarmVersions},
+		{Version: "034_tenant_settings.sql", SQL: PostgresTenantSettings},
 	}
 }

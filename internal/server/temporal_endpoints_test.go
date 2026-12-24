@@ -532,9 +532,14 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 
 	// 5. Crypto-shredding Oslo Logistics immediately causes /codec/decode and /internal/v1/kms/temporal-dek/unwrap to fail 410 Gone!
 	partyClient := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, connLeadOpt)
+	org, err := partyClient.GetTenant(ctx, connect.NewRequest(&v1.GetTenantRequest{TenantId: id.DemoTenantOsloLogisticsID}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = partyClient.UpdateTenant(ctx, connect.NewRequest(&v1.UpdateTenantRequest{
-		TenantId: id.DemoTenantOsloLogisticsID,
-		Status:   v1.TenantStatus_TENANT_STATUS_SUSPENDED.Enum(),
+		ExpectedVersion: org.Msg.Tenant.Version,
+		TenantId:        id.DemoTenantOsloLogisticsID,
+		Status:          v1.TenantStatus_TENANT_STATUS_SUSPENDED.Enum(),
 	}))
 	if err != nil {
 		t.Fatalf("UpdateTenant(SUSPENDED): %v", err)

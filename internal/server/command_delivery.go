@@ -95,7 +95,7 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 	case "shred_tenant":
 		prov, _ := s.ProviderIDs()
 		sess := postgres.SessionContext{ScopeMode: "platform_admin", ActorRole: "msp_lead", ProviderID: prov, AuthorizedTenantIDs: []string{tenant}, WriteTenantID: tenant}
-		if err := s.PGStore.CompleteTenantShred(ctx, sess, tenant, s.PurgeTenantS3Attachments); err != nil {
+		if err := s.PGStore.CompleteTenantShred(ctx, sess, tenant, s.purgeTenantAttachments); err != nil {
 			return err
 		}
 		if s.StreamBus != nil {
