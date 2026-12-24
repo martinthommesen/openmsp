@@ -24,6 +24,7 @@ func TestJITGrantBoundToApprovedRequest(t *testing.T) {
 }
 
 func TestPostgresJITGrantBoundToApprovedRequest(t *testing.T) {
+	limitCommandPool(t, 1)
 	st, sess, actor := postgresCommandState(t)
 	mem, _, _, _, _ := v101StartMemServer(t)
 	st.Config, st.TokenAuth = mem.Config, mem.TokenAuth

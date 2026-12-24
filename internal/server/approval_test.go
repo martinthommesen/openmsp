@@ -29,6 +29,7 @@ func TestAgentActionReview(t *testing.T) {
 }
 
 func TestPostgresAgentActionReview(t *testing.T) {
+	limitCommandPool(t, 1)
 	mem, _, _, lead, _ := v101StartMemServer(t)
 	st, sess, _ := postgresCommandState(t)
 	st.Config, st.TokenAuth, st.OPA, st.Graph = mem.Config, mem.TokenAuth, mem.OPA, mem.Graph

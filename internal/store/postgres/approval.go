@@ -140,55 +140,23 @@ func (s *Store) CreateApprovalRequest(ctx context.Context, sess SessionContext, 
 	return sealed, err
 }
 
-func hydrateApprovalDecisionsTx(ctx context.Context, tx pgx.Tx, items []*v1.ApprovalRequestSummary) error {
-	if len(items) == 0 {
-		return nil
-	}
-	byID := make(map[string]*v1.ApprovalRequestSummary, len(items))
-	ids := make([]string, 0, len(items))
-	for _, apr := range items {
-		byID[apr.Id] = apr
-		ids = append(ids, apr.Id)
-	}
-	rows, err := tx.Query(ctx, `
-		SELECT id::TEXT, approval_request_id::TEXT, approver_pseudonym_id::TEXT,
-		       approved_payload_jcs_sha256, approver_is_client_role, satisfied_cfs_uris,
-		       approved, decision_reason, decided_at
-		  FROM public.approval_decisions
-		 WHERE approval_request_id = ANY($1::UUID[])
-		 ORDER BY decided_at ASC
-	`, ids)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var parentID string
-		var d v1.ApprovalDecisionRecord
-		var decidedAt time.Time
-		if err := rows.Scan(
-			&d.Id, &parentID, &d.ApproverPseudonymId, &d.ApprovedPayloadJcsSha256,
-			&d.ApproverIsClientRole, &d.SatisfiedCfsUris, &d.Approved, &d.DecisionReason, &decidedAt,
-		); err != nil {
-			return err
-		}
-		d.DecidedAt = timestamppb.New(decidedAt)
-		if parent, ok := byID[parentID]; ok {
-			parent.Decisions = append(parent.Decisions, &d)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, apr := range items {
-		execution.UpdateQuorum(apr)
-	}
-	return nil
+// Read the proposal and the votes for that revision at a single statement
+// snapshot, including when called inside a decision's command transaction.
+type approvalVoteRow struct {
+	ID       string    `json:"id"`
+	Actor    string    `json:"approver_pseudonym_id"`
+	Digest   string    `json:"approved_payload_jcs_sha256"`
+	Client   bool      `json:"approver_is_client_role"`
+	Services []string  `json:"satisfied_cfs_uris"`
+	Approved bool      `json:"approved"`
+	Reason   string    `json:"decision_reason"`
+	At       time.Time `json:"decided_at"`
 }
 
-func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSummary, error) {
+func scanApprovalRow(scan func(dest ...any) error) (*v1.ApprovalRequestSummary, error) {
 	var (
 		apr                             v1.ApprovalRequestSummary
+		votes                           []approvalVoteRow
 		sqlKind, fallbackRel, statusStr string
 		reqCFS                          []string
 		requireClient                   bool
@@ -201,7 +169,7 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 		&apr.CurrentPayloadJson, &apr.CurrentPayloadJcsSha256,
 		&apr.TargetResourceUris, &reqCFS, &requireClient, &fallbackRel,
 		&apr.BlastRadiusReportJson, &apr.OpaDecisionTraceJson, &statusStr,
-		&expiresAt, &createdAt, &resolvedAt, &apr.LastModifierPseudonymId, &apr.ModifierPseudonymIds, &apr.Version,
+		&expiresAt, &createdAt, &resolvedAt, &apr.LastModifierPseudonymId, &apr.ModifierPseudonymIds, &apr.Version, &votes,
 	); err != nil {
 		return nil, err
 	}
@@ -218,6 +186,14 @@ func scanApprovalBaseRow(scan func(dest ...any) error) (*v1.ApprovalRequestSumma
 	if resolvedAt != nil {
 		apr.ResolvedAt = timestamppb.New(*resolvedAt)
 	}
+	for _, vote := range votes {
+		apr.Decisions = append(apr.Decisions, &v1.ApprovalDecisionRecord{
+			Id: vote.ID, ApproverPseudonymId: vote.Actor, ApprovedPayloadJcsSha256: vote.Digest,
+			ApproverIsClientRole: vote.Client, SatisfiedCfsUris: vote.Services,
+			Approved: vote.Approved, DecisionReason: vote.Reason, DecidedAt: timestamppb.New(vote.At),
+		})
+	}
+	execution.UpdateQuorum(&apr)
 	return &apr, nil
 }
 
@@ -228,19 +204,24 @@ const approvalSelectCols = `
 	target_resource_uris, required_cfs_quorum_uris, require_client_prod_cosign, fallback_spicedb_object,
 	blast_radius_report::TEXT, opa_decision_trace::TEXT, status,
 	expires_at, created_at, resolved_at, COALESCE(last_modifier_pseudonym_id::TEXT, ''),
-	ARRAY(SELECT u::TEXT FROM unnest(modifier_pseudonym_ids) AS u), version
+	ARRAY(SELECT u::TEXT FROM unnest(modifier_pseudonym_ids) AS u), version,
+	(SELECT jsonb_agg(votes ORDER BY votes.decided_at,votes.id)
+	   FROM (
+			SELECT d.id,d.approver_pseudonym_id,d.approved_payload_jcs_sha256,d.approver_is_client_role,
+			       d.satisfied_cfs_uris,d.approved,d.decision_reason,d.decided_at
+			  FROM public.approval_decisions d
+			 WHERE d.tenant_id=approval_requests.tenant_id AND d.approval_request_id=approval_requests.id
+			   AND d.approved_payload_jcs_sha256=approval_requests.current_payload_jcs_sha256
+	   ) votes)
 `
 
 func (s *Store) GetApprovalRequest(ctx context.Context, sess SessionContext, tenantID, approvalID string) (*v1.ApprovalRequestSummary, error) {
 	var out *v1.ApprovalRequestSummary
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id=$1 AND id=$2`, tenantID, approvalID)
-		apr, err := scanApprovalBaseRow(row.Scan)
-		if err != nil {
-			return err
-		}
-		out = apr
-		return hydrateApprovalDecisionsTx(ctx, tx, []*v1.ApprovalRequestSummary{apr})
+		var err error
+		out, err = scanApprovalRow(row.Scan)
+		return err
 	})
 	return out, err
 }
@@ -277,7 +258,7 @@ func (s *Store) ListApprovalRequests(ctx context.Context, sess SessionContext, q
 		if err != nil {
 			return err
 		}
-		items, err = readApprovalsTx(ctx, tx, rows)
+		items, err = readApprovals(rows)
 		if q.Limit == 0 {
 			total = int64(len(items))
 		}
@@ -286,14 +267,10 @@ func (s *Store) ListApprovalRequests(ctx context.Context, sess SessionContext, q
 	return items, total, err
 }
 
-func readApprovalsTx(ctx context.Context, tx pgx.Tx, rows pgx.Rows) ([]*v1.ApprovalRequestSummary, error) {
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*v1.ApprovalRequestSummary, error) {
-		return scanApprovalBaseRow(row.Scan)
+func readApprovals(rows pgx.Rows) ([]*v1.ApprovalRequestSummary, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*v1.ApprovalRequestSummary, error) {
+		return scanApprovalRow(row.Scan)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return items, hydrateApprovalDecisionsTx(ctx, tx, items)
 }
 
 func emitApprovalTx(ctx context.Context, tx pgx.Tx, apr *v1.ApprovalRequestSummary, event, operation string) error {
@@ -313,7 +290,7 @@ func expireExecutionApprovalsTx(ctx context.Context, tx pgx.Tx, tenant, executio
 	if err != nil {
 		return err
 	}
-	items, err := readApprovalsTx(ctx, tx, rows)
+	items, err := readApprovals(rows)
 	if err != nil {
 		return err
 	}
@@ -353,7 +330,7 @@ func (s *Store) ModifyApprovalPayload(ctx context.Context, sess SessionContext, 
 			return errors.New("approval changed, expired or cannot be edited, review the latest request")
 		}
 		row := tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, approvalID)
-		apr, sErr := scanApprovalBaseRow(row.Scan)
+		apr, sErr := scanApprovalRow(row.Scan)
 		if sErr != nil {
 			return sErr
 		}
@@ -414,14 +391,10 @@ func (s *Store) CastApprovalDecisionAtomic(
 		}
 
 		row := tx.QueryRow(ctx, `SELECT `+approvalSelectCols+` FROM public.approval_requests WHERE tenant_id = $1::UUID AND id = $2::UUID FOR UPDATE`, tenantID, approvalID)
-		apr, sErr := scanApprovalBaseRow(row.Scan)
+		apr, sErr := scanApprovalRow(row.Scan)
 		if sErr != nil {
 			return sErr
 		}
-		if err := hydrateApprovalDecisionsTx(ctx, tx, []*v1.ApprovalRequestSummary{apr}); err != nil {
-			return err
-		}
-
 		newStatus := "pending"
 		if !approved {
 			newStatus = "rejected"

@@ -155,14 +155,12 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 		if cmd.store != s {
 			return errors.New("database operation uses a different store from its command")
 		}
-		if opts.IsoLevel == "" || opts.IsoLevel == pgx.ReadCommitted {
-			return cmd.scoped(ctx, sess, fn)
-		}
-		// An independent repeatable-read snapshot is read-only. It cannot
-		// observe uncommitted writes belonging to this command.
-		if opts.AccessMode != pgx.ReadOnly {
+		// Never borrow a second connection while holding command locks. The
+		// next command may already hold that connection and need those locks.
+		if opts.IsoLevel != "" && opts.IsoLevel != pgx.ReadCommitted {
 			return errors.New("nested command cannot change transaction isolation")
 		}
+		return cmd.scoped(ctx, sess, fn)
 	}
 	tx, err := s.Pool.BeginTx(ctx, opts)
 	if err != nil {
