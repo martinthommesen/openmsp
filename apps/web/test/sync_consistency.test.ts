@@ -89,7 +89,13 @@ const boot = () => bootstrapSyncEngine({ force: true })
 function fixture() {
   const tenantScopes = [{ tenantId, ephemeralRamOnly: false }]
   const getWorkItem = vi.fn<() => Promise<{ workItem: WorkItem }>>()
-  const listWorkItems = vi.fn<() => Promise<{ items: WorkItem[] }>>()
+  const listWorkItems =
+    vi.fn<
+      () => Promise<{
+        items: WorkItem[]
+        page: { totalCount: bigint; nextPageToken?: string }
+      }>
+    >()
   const snapshot = vi.fn(async () =>
     create(BootstrapSyncSnapshotResponseSchema, {
       storeEpochId: "test",
@@ -174,10 +180,13 @@ describe("authoritative sync checkpoints", () => {
   it("restores a requester ticket when visibility returns at the same revision", async () => {
     const { listWorkItems } = fixture()
     await boot()
-    listWorkItems.mockResolvedValueOnce({ items: [] })
+    listWorkItems.mockResolvedValueOnce({ items: [], page: { totalCount: 0n } })
     await reconcileRequesterWorkItems(tenantId)
     expect(workItemsCollection.has("item")).toBe(false)
-    listWorkItems.mockResolvedValueOnce({ items: [work(3n, "visible again")] })
+    listWorkItems.mockResolvedValueOnce({
+      items: [work(3n, "visible again")],
+      page: { totalCount: 1n },
+    })
     await reconcileRequesterWorkItems(tenantId)
     expect(workItemsCollection.get("item")?.title).toBe("visible again")
   })
@@ -186,6 +195,7 @@ describe("authoritative sync checkpoints", () => {
     const { listWorkItems } = fixture()
     await boot()
     listWorkItems.mockResolvedValueOnce({
+      page: { totalCount: 1n },
       items: [
         create(WorkItemSchema, {
           tenantId: "other",
@@ -199,7 +209,7 @@ describe("authoritative sync checkpoints", () => {
     expect(workItemsCollection.get("item")?.title).toBe("original")
     const partial = {
       items: [work(5n, "partial")],
-      page: { nextPageToken: "next" },
+      page: { nextPageToken: "next", totalCount: 2n },
     }
     listWorkItems
       .mockResolvedValueOnce(partial)
@@ -209,6 +219,7 @@ describe("authoritative sync checkpoints", () => {
     )
     expect(workItemsCollection.get("item")?.title).toBe("original")
     listWorkItems.mockResolvedValueOnce(partial).mockResolvedValueOnce({
+      page: { totalCount: 2n },
       items: [create(WorkItemSchema, { tenantId, id: "second", version: 3n })],
     })
     await reconcileRequesterWorkItems(tenantId)
@@ -216,10 +227,35 @@ describe("authoritative sync checkpoints", () => {
     expect(workItemsCollection.has("second")).toBe(true)
   })
 
+  it("retains the last complete requester list when pages shrink, repeat, or stop early", async () => {
+    const { listWorkItems } = fixture()
+    await boot()
+    for (const last of [
+      { totalCount: 2n },
+      { totalCount: 1n },
+      { totalCount: 2n, nextPageToken: "next" },
+    ]) {
+      listWorkItems
+        .mockResolvedValueOnce({
+          items: [work(9n, "incomplete")],
+          page: { totalCount: 2n, nextPageToken: "next" },
+        })
+        .mockResolvedValueOnce({ items: [], page: last })
+      await expect(reconcileRequesterWorkItems(tenantId)).rejects.toThrow(
+        /ticket list/i,
+      )
+      expect(workItemsCollection.get("item")?.title).toBe("original")
+    }
+    expect(listWorkItems).toHaveBeenCalledTimes(6)
+  })
+
   it("keeps a ticket created while an older requester list is in flight", async () => {
     const { listWorkItems } = fixture()
     await boot()
-    let release!: (value: { items: WorkItem[] }) => void
+    let release!: (value: {
+      items: WorkItem[]
+      page: { totalCount: bigint }
+    }) => void
     listWorkItems.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -236,7 +272,7 @@ describe("authoritative sync checkpoints", () => {
         title: "created",
       }),
     )
-    release({ items: [] })
+    release({ items: [], page: { totalCount: 0n } })
     await Promise.all([reading, creating])
     expect(workItemsCollection.get("new")?.title).toBe("created")
     expect(workItemsCollection.has("item")).toBe(false)

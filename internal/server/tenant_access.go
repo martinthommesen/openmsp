@@ -347,3 +347,56 @@ func (s *State) authorizedTenantMapLocked(caller CallerPrincipal) map[string]boo
 	}
 	return m
 }
+
+// Cache policy and authorization must refer to the same tenant settings.
+// Never assume a missing storage policy permits writing to disk.
+func (s *State) workItemAccess(ctx context.Context, caller CallerPrincipal, tenantIDs []string, consistent bool, minZed string) (allowed, ephemeral map[string]bool, err error) {
+	perm := PermReadOperational
+	if caller.Role == "client_requester" {
+		perm = PermReadPortal
+	}
+	name, err := caller.permissionName(perm)
+	if err != nil {
+		return nil, nil, err
+	}
+	requested := make(map[string]bool, len(tenantIDs))
+	for _, value := range tenantIDs {
+		if name := strings.ToLower(strings.TrimSpace(value)); name != "" {
+			requested[name] = true
+		}
+	}
+	allowed = make(map[string]bool)
+	ephemeral = make(map[string]bool)
+	include := func(t *v1.Tenant) {
+		slug := strings.ToLower(t.Slug)
+		if len(tenantIDs) > 0 && !requested[t.Id] && (id.IsUUID(slug) || !requested[slug]) {
+			return
+		}
+		allowed[t.Id] = true
+		ephemeral[t.Id] = t.GetAutonomyGovernance().GetRequireJitForMsp()
+	}
+	if s.PGStore == nil && s.Drivers.Authz != drivers.AuthzSpiceDB {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		for tid, t := range s.tenants {
+			if s.CanAccessTenantLocked(caller, tid) {
+				include(t)
+			}
+		}
+		return allowed, ephemeral, nil
+	}
+	tenants, err := s.tenantDirectory(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	granted, err := s.authorizedTenantSet(ctx, caller, name, consistent, minZed, tenants)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, t := range tenants {
+		if granted[t.Id] {
+			include(t)
+		}
+	}
+	return allowed, ephemeral, nil
+}

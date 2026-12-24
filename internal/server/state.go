@@ -1687,6 +1687,10 @@ func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrinci
 	if err != nil {
 		return postgres.SessionContext{}, err
 	}
+	return s.sessionFromTenants(ctx, caller, authMap, writeTenantID, fullyConsistent, minZed)
+}
+
+func (s *State) sessionFromTenants(ctx context.Context, caller CallerPrincipal, authMap map[string]bool, writeTenantID string, fullyConsistent bool, minZed string) (postgres.SessionContext, error) {
 	provID, _ := s.ProviderIDs()
 	sess := sessionFromAuthMap(caller, authMap, provID, writeTenantID)
 
@@ -2939,75 +2943,4 @@ func (s *State) seedReferenceEnvironment() {
 	s.emitApprovalLocked(apr1)
 
 	_, _, _ = s.SealTenantMerkleAnchorContext(context.Background(), tFjord, DefaultMerkleBatchSize)
-}
-
-// SortedWorkItemsLocked returns authorized work items ordered by Priority ASC, DisplayKey ASC in memory mode.
-func (s *State) SortedWorkItemsLocked(caller CallerPrincipal, filterTenants []string) []*v1.WorkItem {
-	allowedFilter := make(map[string]bool, len(filterTenants))
-	for _, tid := range filterTenants {
-		if tid != "" {
-			allowedFilter[tid] = true
-		}
-	}
-	var out []*v1.WorkItem
-	for _, wi := range s.workItems {
-		if len(allowedFilter) > 0 && !allowedFilter[wi.TenantId] {
-			continue
-		}
-		if !s.CanAccessTenantLocked(caller, wi.TenantId) {
-			continue
-		}
-		if !s.CanCallerViewWorkItem(context.Background(), caller, wi) {
-			continue
-		}
-		out = append(out, proto.Clone(wi).(*v1.WorkItem))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority < out[j].Priority
-		}
-		return out[i].DisplayKey < out[j].DisplayKey
-	})
-	return out
-}
-
-// SortedWorkItemsContext queries PostgreSQL 17 under FORCE RLS + horizontal requester isolation
-// when `PGStore != nil` (failing closed on DB/SpiceDB errors), or falls back to `SortedWorkItemsLocked` in memory mode.
-func (s *State) SortedWorkItemsContext(ctx context.Context, caller CallerPrincipal, filterTenants []string, minZedTokens ...string) ([]*v1.WorkItem, error) {
-	if caller.Role == "compliance_auditor" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor cannot access operational WorkItems"))
-	}
-	if s.PGStore != nil {
-		sess, err := s.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZedTokens...)
-		if err != nil {
-			return nil, err
-		}
-		if len(sess.AuthorizedTenantIDs) == 0 {
-			return nil, nil
-		}
-		items, err := s.PGStore.ListWorkItems(ctx, sess)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		allowedFilter := make(map[string]bool, len(filterTenants))
-		for _, tid := range filterTenants {
-			if resolved := s.ResolveTenantIDContext(ctx, tid); resolved != "" {
-				allowedFilter[resolved] = true
-			}
-		}
-		out := make([]*v1.WorkItem, 0, len(items))
-		for _, wi := range items {
-			if len(allowedFilter) > 0 && !allowedFilter[wi.TenantId] {
-				continue
-			}
-			if !s.CanCallerViewWorkItem(ctx, caller, wi) {
-				continue
-			}
-			out = append(out, wi)
-		}
-		return out, nil
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.SortedWorkItemsLocked(caller, filterTenants), nil
 }

@@ -290,13 +290,15 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	}
 
 	// 5. B15: SQL-pushed-down filtered & paginated ListWorkItemsFiltered.
-	filtered, total, hasMore, err := st.ListWorkItemsFiltered(ctx, sess, WorkItemListFilter{
-		TenantID:        tid,
-		Kind:            v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+	filter, err := NewWorkItemListFilter(&v1.ListWorkItemsRequest{
+		Kinds:           []v1.WorkItemKind{v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET},
 		LifecycleStates: []string{"WAITING_CUSTOMER"},
 		SearchQuery:     "Updated",
-		PageSize:        10,
-	})
+	}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filtered, total, hasMore, err := st.ListWorkItemsFiltered(ctx, sess, filter)
 	if err != nil || total != 1 || hasMore || len(filtered) != 1 || filtered[0].Id != created.Id {
 		t.Fatalf("ListWorkItemsFiltered mismatch: len=%d total=%d hasMore=%v err=%v", len(filtered), total, hasMore, err)
 	}

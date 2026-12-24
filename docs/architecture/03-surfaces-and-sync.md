@@ -43,6 +43,14 @@ The header selects the global tenant. A workspace in aggregate view offers a sep
 
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
 
+### Ticket visibility and refresh
+
+A requester sees public tickets they own or can view through a work item grant in their organization. A grant cannot make an internal ticket public. The ticket list, individual lookup and initial sync snapshot enforce the same visibility rules. The portal keeps its last complete list if a refresh stops early, repeats an item or changes the total between pages. Select **Refresh** to try again.
+
+`OperationsService.ListWorkItems` accepts tenant IDs or slugs. An omitted tenant filter includes every authorized tenant. A filter with no matching authorized tenant returns an empty page. Search matches literal text in the display key, title, description or primary resource URI. Use the lifecycle states displayed by the API, such as `RESOLVED` for a resolved ticket or `COMPLETED` for a completed order.
+
+Visibility and filters apply before pagination. Results sort by priority, tenant ID, display key and item ID. Use the returned page token with the same filters. Each page includes the full matching count, even when the offset is beyond the last item. PostgreSQL reads the page, total and child rows in one transaction. Separate page requests can observe intervening changes.
+
 ### Sign-in and sign-out
 
 Sign in with your organization's account. OpenMSP uses OIDC authorization code flow with PKCE. It preserves the local return path and search filters through the redirect. Only the short-lived handshake goes into session storage. Access and refresh tokens stay in memory.

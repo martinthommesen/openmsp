@@ -10,7 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
-	"github.com/martinthommesen/openmsp/internal/drivers"
+
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -37,44 +37,6 @@ func syncCollections(requested []v1.SyncCollection) ([]v1.SyncCollection, map[v1
 		}
 	}
 	return list, selected
-}
-
-// Cache policy and authorization must refer to the same tenant settings.
-// Never assume a missing storage policy permits writing to disk.
-func (s *State) syncAccess(ctx context.Context, caller CallerPrincipal, consistent bool, minZed string) (allowed, ephemeral map[string]bool, err error) {
-	perm := PermReadOperational
-	if caller.Role == "client_requester" {
-		perm = PermReadPortal
-	}
-	name, err := caller.permissionName(perm)
-	if err != nil {
-		return nil, nil, err
-	}
-	if s.PGStore == nil && s.Drivers.Authz != drivers.AuthzSpiceDB {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		allowed = s.authorizedTenantMapLocked(caller)
-		ephemeral = make(map[string]bool, len(allowed))
-		for tid := range allowed {
-			ephemeral[tid] = s.tenants[tid].GetAutonomyGovernance().GetRequireJitForMsp()
-		}
-		return allowed, ephemeral, nil
-	}
-	tenants, err := s.tenantDirectory(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	allowed, err = s.authorizedTenantSet(ctx, caller, name, consistent, minZed, tenants)
-	if err != nil {
-		return nil, nil, err
-	}
-	ephemeral = make(map[string]bool, len(allowed))
-	for _, t := range tenants {
-		if allowed[t.Id] {
-			ephemeral[t.Id] = t.GetAutonomyGovernance().GetRequireJitForMsp()
-		}
-	}
-	return allowed, ephemeral, nil
 }
 
 func isScopeControl(d *v1.EntityDelta) bool {
@@ -241,7 +203,7 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 	first := true
 	heartbeat := false
 	for {
-		auth, ephemeral, err := s.State.syncAccess(ctx, caller, false, "")
+		auth, ephemeral, err := s.State.workItemAccess(ctx, caller, nil, false, "")
 		if err != nil {
 			return err
 		}
@@ -278,7 +240,7 @@ func (s *ControlPlaneServer) StreamDeltas(ctx context.Context, req *connect.Requ
 		// prompt a fresh check, never an unconditional client eviction.
 		// An event may have landed between the first check and the page read.
 		if slices.ContainsFunc(page.Deltas, isScopeControl) {
-			refreshed, storage, err := s.State.syncAccess(ctx, caller, true, "")
+			refreshed, storage, err := s.State.workItemAccess(ctx, caller, nil, true, "")
 			if err != nil {
 				return err
 			}

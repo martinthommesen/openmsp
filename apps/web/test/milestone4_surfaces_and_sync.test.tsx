@@ -1733,6 +1733,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       },
       operations: {
         listWorkItems: async () => ({
+          page: { totalCount: 1n },
           items: [
             create(WorkItemSchema, {
               id: "closed-ticket-1",

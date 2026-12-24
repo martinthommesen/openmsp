@@ -2760,6 +2760,7 @@ export const reconcileRequesterWorkItems = async (
     if (!tenant || !grantedTenants.has(tenant))
       throw new Error("Missing ticket scope for this organization.")
     const items = new Map<string, WorkItem>()
+    let expectedCount: bigint | undefined
     const seen = new Set<string>()
     let pageToken = ""
     do {
@@ -2772,7 +2773,7 @@ export const reconcileRequesterWorkItems = async (
           c.operations.listWorkItems(
             {
               tenantIds: [tenant],
-              ...(pageToken ? { page: { pageToken } } : {}),
+              page: { pageToken, pageSize: 250, includeTotalCount: true },
             },
             { signal: rpcSignal },
           ),
@@ -2788,7 +2789,17 @@ export const reconcileRequesterWorkItems = async (
           throw new Error("Ticket list changed during refresh. Try again.")
         items.set(item.id, item)
       }
-      pageToken = listed.page?.nextPageToken ?? ""
+      const page = listed.page
+      expectedCount ??= page?.totalCount
+      pageToken = page?.nextPageToken ?? ""
+      if (
+        !page ||
+        page.totalCount !== expectedCount ||
+        (pageToken
+          ? !listed.items.length || BigInt(items.size) >= page.totalCount
+          : BigInt(items.size) !== page.totalCount)
+      )
+        throw new Error("Ticket list changed during refresh. Try again.")
     } while (pageToken)
     // Losing visibility is different from deleting the underlying ticket.
     // A fresh authorized list can restore the same version after a grant change.

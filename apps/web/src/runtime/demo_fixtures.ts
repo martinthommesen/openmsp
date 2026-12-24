@@ -1,3 +1,4 @@
+import { demoPage, demoWorkItemPage } from "./demo_pages"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
@@ -98,9 +99,15 @@ function resolutionTimer(
   }
 }
 
-export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
+type DemoWorkItem = WorkItemRow & {
+  readonly requesterPseudonymId: string
+  readonly assigneePseudonymId?: string
+}
+
+export const SEEDED_WORK_ITEMS: ReadonlyArray<DemoWorkItem> = [
   {
     id: DEMO_IDS.workItemFjordBank1042,
+    requesterPseudonymId: DEMO_IDS.actorSystem,
     displayKey: "FB-INC-1042",
     tenantId: DEMO_IDS.tenantFjordBank,
     kind: WorkItemKind.TROUBLE_TICKET,
@@ -121,6 +128,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
   },
   {
     id: DEMO_IDS.workItemOsloOrder2018,
+    requesterPseudonymId: DEMO_IDS.actorMaja,
     displayKey: "OL-ORD-2018",
     tenantId: DEMO_IDS.tenantOsloLogistics,
     kind: WorkItemKind.SERVICE_ORDER,
@@ -145,6 +153,7 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
   },
   {
     id: DEMO_IDS.workItemBergen3009,
+    requesterPseudonymId: DEMO_IDS.actorSystem,
     displayKey: "BE-INC-3009",
     tenantId: DEMO_IDS.tenantBergenEnergy,
     kind: WorkItemKind.TROUBLE_TICKET,
@@ -165,8 +174,9 @@ export const SEEDED_WORK_ITEMS: ReadonlyArray<WorkItemRow> = [
   },
 ]
 
-export const SEEDED_ND_SOVEREIGN_WORK_ITEM: WorkItemRow = {
+export const SEEDED_ND_SOVEREIGN_WORK_ITEM: DemoWorkItem = {
   id: DEMO_IDS.workItemNordicSec881,
+  requesterPseudonymId: DEMO_IDS.actorSystem,
   displayKey: "ND-SEC-881",
   tenantId: DEMO_IDS.tenantNordicDefense,
   kind: WorkItemKind.TROUBLE_TICKET,
@@ -250,58 +260,78 @@ export const SEEDED_APPROVALS: ReadonlyArray<ApprovalRow> = [
   },
 ]
 
-const demoCollectionsForPersona = (
-  persona: ActivePersona,
-  items: ReadonlyArray<WorkItemRow>,
-): {
-  readonly workItems: ReadonlyArray<WorkItemRow>
-  readonly alarms: ReadonlyArray<AlarmRow>
-  readonly approvals: ReadonlyArray<ApprovalRow>
-} => {
-  if (persona.role === "compliance_auditor") {
-    return { workItems: [], alarms: [], approvals: [] }
-  }
-  const workItems = items.filter((wi) => {
-    if (
-      !isMspRole(persona.role) &&
-      persona.boundTenantId &&
-      wi.tenantId !== persona.boundTenantId
-    ) {
-      return false
-    }
-    if (
-      persona.role === "client_requester" &&
-      wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
-    ) {
-      return false
-    }
-    if (
-      !isMspRole(persona.role) &&
-      wi.visibility === VisibilityTier.MSP_INTERNAL
-    ) {
-      return false
-    }
-    return true
-  })
-
-  if (persona.role === "client_requester") {
-    return { workItems, alarms: [], approvals: [] }
-  }
-
-  const alarms = SEEDED_ALARMS.filter(
-    (al) =>
-      isMspRole(persona.role) ||
-      !persona.boundTenantId ||
-      al.tenantId === persona.boundTenantId,
-  )
-  const approvals = SEEDED_APPROVALS.filter(
-    (apr) =>
-      isMspRole(persona.role) ||
-      !persona.boundTenantId ||
-      apr.tenantId === persona.boundTenantId,
-  )
-  return { workItems, alarms, approvals }
-}
+const organizations = [
+  {
+    id: DEMO_IDS.tenantFjordBank,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "fjordbank-asa",
+    displayName: "FjordBank ASA",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+    autonomyGovernance: {
+      requireClientProductionSignoff: true,
+      requireJitForMsp: false,
+    },
+    whiteLabelConfig: {
+      brandName: "FjordBank Service Hub",
+      customDomain: "service.fjordbank.no",
+      primaryColorHex: "#1D4ED8",
+    },
+  },
+  {
+    id: DEMO_IDS.tenantOsloLogistics,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "oslo-logistics",
+    displayName: "Oslo Logistics AS",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+    autonomyGovernance: {
+      requireClientProductionSignoff: false,
+      requireJitForMsp: false,
+    },
+    whiteLabelConfig: {
+      brandName: "Oslo Logistics IT Portal",
+      customDomain: "it.oslologistics.no",
+      primaryColorHex: "#0369A1",
+    },
+  },
+  {
+    id: DEMO_IDS.tenantBergenEnergy,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "bergen-energy",
+    displayName: "Bergen Energy Grid",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
+    autonomyGovernance: {
+      requireClientProductionSignoff: false,
+      requireJitForMsp: false,
+    },
+    whiteLabelConfig: {
+      brandName: "Bergen Grid Operations",
+      customDomain: "support.bergengrid.no",
+      primaryColorHex: "#15803D",
+    },
+  },
+  {
+    id: DEMO_IDS.tenantNordicDefense,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "nordic-defense",
+    displayName: "Nordic Defense Systems",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
+    autonomyGovernance: {
+      requireClientProductionSignoff: true,
+      requireJitForMsp: true,
+      jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
+      maxJitDurationSecs: 3600,
+    },
+    whiteLabelConfig: {
+      brandName: "Nordic Defense Support",
+      customDomain: "portal.nordicdefense.no",
+      primaryColorHex: "#334155",
+    },
+  },
+]
 
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
@@ -318,16 +348,57 @@ export const createDemoFallbackClients = (
       (jitExpires.get(persona.actorId) ?? 0) > Date.now()
     )
   }
-  const localWorkItems = new Map<string, WorkItemRow>(
+  const localWorkItems = new Map<string, DemoWorkItem>(
     SEEDED_WORK_ITEMS.map((wi) => [wi.id, { ...wi }]),
   )
-  const visibleCollections = () =>
-    demoCollectionsForPersona(
-      hooks.getCurrentPersona(),
-      Array.from(localWorkItems.values()).filter(
-        (item) => item.tenantId !== DEMO_IDS.tenantNordicDefense || hasGrant(),
-      ),
+  function activeOrganizations(requested: readonly string[] = []) {
+    const persona = hooks.getCurrentPersona()
+    const filter = new Set(requested.map((t) => t.trim().toLowerCase()))
+    const elevated = hasGrant()
+    return organizations.filter((t) => {
+      if (filter.size && !filter.has(t.id) && !filter.has(t.slug)) return false
+      if (isMspRole(persona.role))
+        return !t.autonomyGovernance.requireJitForMsp || elevated
+      return (
+        persona.role !== "compliance_auditor" && persona.boundTenantId === t.id
+      )
+    })
+  }
+  function visibleCollections(requested?: readonly string[]) {
+    const persona = hooks.getCurrentPersona()
+    const tenants = new Set<string>(
+      activeOrganizations(requested).map((org) => org.id),
     )
+    const permitted = (item: { tenantId: string }) => tenants.has(item.tenantId)
+    const requester = persona.role === "client_requester"
+    const workItems = Array.from(localWorkItems.values()).filter((wi) => {
+      if (!permitted(wi)) return false
+      if (requester)
+        return (
+          wi.visibility === VisibilityTier.PUBLIC_REQUESTER &&
+          wi.requesterPseudonymId === persona.actorId
+        )
+      return (
+        isMspRole(persona.role) || wi.visibility !== VisibilityTier.MSP_INTERNAL
+      )
+    })
+    return {
+      tenants,
+      workItems,
+      alarms: requester ? [] : SEEDED_ALARMS.filter(permitted),
+      approvals: requester ? [] : SEEDED_APPROVALS.filter(permitted),
+    }
+  }
+  function findVisibleTicket(tenantId: string, id: string) {
+    const found = visibleCollections().workItems.find(
+      (wi) =>
+        (!tenantId || wi.tenantId === tenantId) &&
+        (wi.id === id || wi.displayKey === id),
+    )
+    if (!found) throw new ConnectError("Ticket not found", Code.NotFound)
+    return found
+  }
+  let nextTicket = 3000
   const localApprovals = new Map(
     SEEDED_APPROVALS.map((apr) => [
       apr.id,
@@ -341,7 +412,8 @@ export const createDemoFallbackClients = (
         mcpToolName: apr.mcpToolName,
         connectorBindingId: apr.connectorBindingId,
         connectorBindingVersion: apr.connectorBindingVersion,
-        expectedTargetPreconditionRevision: apr.expectedTargetPreconditionRevision,
+        expectedTargetPreconditionRevision:
+          apr.expectedTargetPreconditionRevision,
         targetResourceUris: [...apr.targetResourceUris],
         currentPayloadJson: apr.currentPayloadJson,
         currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
@@ -890,7 +962,7 @@ export const createDemoFallbackClients = (
   let agentExecStatus = "AWAITING_HUMAN_APPROVAL"
   const shreddedSubjects = new Set<string>()
 
-  const toWorkItemProto = (row: WorkItemRow) =>
+  const toWorkItemProto = (row: DemoWorkItem) =>
     create(WorkItemSchema, {
       id: row.id,
       tenantId: row.tenantId,
@@ -903,6 +975,8 @@ export const createDemoFallbackClients = (
       priority: row.priority,
       visibility: row.visibility,
       assignedTeamId: row.assignedTeamId,
+      requesterPseudonymId: row.requesterPseudonymId,
+      assigneePseudonymId: row.assigneePseudonymId ?? "",
       primaryResourceUri: row.primaryResourceUri,
       impactedCfsUris: [...row.impactedCfsUris],
       orderItems: [...row.orderItems],
@@ -939,78 +1013,6 @@ export const createDemoFallbackClients = (
         const persona = hooks.getCurrentPersona()
         const operator = isMspRole(persona.role)
         const active = hasGrant()
-        const organizations = [
-          {
-            id: DEMO_IDS.tenantFjordBank,
-            providerId: DEMO_IDS.providerNordicCloud,
-            slug: "fjordbank-asa",
-            displayName: "FjordBank ASA",
-            status: TenantStatus.ACTIVE,
-            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-            autonomyGovernance: {
-              requireClientProductionSignoff: true,
-              requireJitForMsp: false,
-            },
-            whiteLabelConfig: {
-              brandName: "FjordBank Service Hub",
-              customDomain: "service.fjordbank.no",
-              primaryColorHex: "#1D4ED8",
-            },
-          },
-          {
-            id: DEMO_IDS.tenantOsloLogistics,
-            providerId: DEMO_IDS.providerNordicCloud,
-            slug: "oslo-logistics",
-            displayName: "Oslo Logistics AS",
-            status: TenantStatus.ACTIVE,
-            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-            autonomyGovernance: {
-              requireClientProductionSignoff: false,
-              requireJitForMsp: false,
-            },
-            whiteLabelConfig: {
-              brandName: "Oslo Logistics IT Portal",
-              customDomain: "it.oslologistics.no",
-              primaryColorHex: "#0369A1",
-            },
-          },
-          {
-            id: DEMO_IDS.tenantBergenEnergy,
-            providerId: DEMO_IDS.providerNordicCloud,
-            slug: "bergen-energy",
-            displayName: "Bergen Energy Grid",
-            status: TenantStatus.ACTIVE,
-            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
-            autonomyGovernance: {
-              requireClientProductionSignoff: false,
-              requireJitForMsp: false,
-            },
-            whiteLabelConfig: {
-              brandName: "Bergen Grid Operations",
-              customDomain: "support.bergengrid.no",
-              primaryColorHex: "#15803D",
-            },
-          },
-          {
-            id: DEMO_IDS.tenantNordicDefense,
-            providerId: DEMO_IDS.providerNordicCloud,
-            slug: "nordic-defense",
-            displayName: "Nordic Defense Systems",
-            status: TenantStatus.ACTIVE,
-            defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
-            autonomyGovernance: {
-              requireClientProductionSignoff: true,
-              requireJitForMsp: true,
-              jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
-              maxJitDurationSecs: 3600,
-            },
-            whiteLabelConfig: {
-              brandName: "Nordic Defense Support",
-              customDomain: "portal.nordicdefense.no",
-              primaryColorHex: "#334155",
-            },
-          },
-        ]
         const restricted = organizations.find(
           (t) => t.id === DEMO_IDS.tenantNordicDefense,
         )!
@@ -1021,11 +1023,7 @@ export const createDemoFallbackClients = (
                   id,
                   displayName,
                 }))
-              : organizations.filter((t) =>
-                  operator
-                    ? t.id !== restricted.id || active
-                    : t.id === persona.boundTenantId,
-                ),
+              : activeOrganizations(),
           jitTargets: operator
             ? [
                 {
@@ -1449,25 +1447,16 @@ export const createDemoFallbackClients = (
     })
 
     service(OperationsService, {
-      getWorkItem: (req) => {
-        const key = req.idOrDisplayKey
-        const found = visibleCollections().workItems.find(
-          (wi) => wi.id === key || wi.displayKey === key,
-        )
-        if (!found || (req.tenantId && found.tenantId !== req.tenantId)) {
-          throw new ConnectError("Work item not found", Code.NotFound)
-        }
-        return { workItem: toWorkItemProto(found) }
-      },
-      listWorkItems: (req) => {
-        const items = visibleCollections()
-          .workItems.filter(
-            (wi) =>
-              !req.tenantIds.length || req.tenantIds.includes(wi.tenantId),
-          )
-          .map(toWorkItemProto)
-        return { items }
-      },
+      getWorkItem: (req) => ({
+        workItem: toWorkItemProto(
+          findVisibleTicket(req.tenantId, req.idOrDisplayKey),
+        ),
+      }),
+      listWorkItems: (req) =>
+        demoWorkItemPage(
+          visibleCollections(req.tenantIds).workItems.map(toWorkItemProto),
+          req,
+        ),
       listTimelineEntries: (req) => {
         const persona = hooks.getCurrentPersona()
         return {
@@ -1535,11 +1524,7 @@ export const createDemoFallbackClients = (
         }
       },
       transitionWorkItem: (req) => {
-        const existing = visibleCollections().workItems.find(
-          (item) =>
-            item.id === req.workItemId && item.tenantId === req.tenantId,
-        )
-        if (!existing) throw new ConnectError("Ticket not found", Code.NotFound)
+        const existing = findVisibleTicket(req.tenantId, req.workItemId)
         if (
           req.expectedVersion > 0n &&
           existing.version !== req.expectedVersion
@@ -1560,7 +1545,7 @@ export const createDemoFallbackClients = (
           lifecycleState.startsWith("AWAITING_") ||
           lifecycleState.startsWith("WAITING_")
         const now = Date.now()
-        const updated: WorkItemRow = {
+        const updated: DemoWorkItem = {
           ...existing,
           lifecycleState,
           slaTimers: existing.slaTimers.map((t) => {
@@ -1583,11 +1568,27 @@ export const createDemoFallbackClients = (
         return { workItem: toWorkItemProto(updated) }
       },
       createWorkItem: (req) => {
+        const actor = hooks.getCurrentPersona()
+        if (!activeOrganizations().some((t) => t.id === req.tenantId))
+          throw new ConnectError(
+            "Choose an accessible organization.",
+            Code.PermissionDenied,
+          )
+        const operator = isMspRole(actor.role)
+        if (
+          actor.role === "client_requester" &&
+          req.visibility &&
+          req.visibility !== VisibilityTier.PUBLIC_REQUESTER
+        )
+          throw new ConnectError(
+            "Requesters can open public tickets only.",
+            Code.PermissionDenied,
+          )
         const id = newUuidV7()
-        const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${Math.floor(3000 + Math.random() * 900)}`
+        const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${nextTicket++}`
         const targetSeconds =
           req.kind === WorkItemKind.SERVICE_ORDER ? 7200 : 3600
-        const created: WorkItemRow = {
+        const created: DemoWorkItem = {
           id,
           displayKey,
           tenantId: req.tenantId,
@@ -1598,8 +1599,14 @@ export const createDemoFallbackClients = (
           severity: req.severity || SeverityLevel.MINOR,
           priority: req.priority || 3,
           visibility: req.visibility || VisibilityTier.PUBLIC_REQUESTER,
-          assignedTeamId: "",
-          primaryResourceUri: req.impactedCfsUris[0] ?? "",
+          requesterPseudonymId:
+            operator && req.requesterPseudonymId
+              ? req.requesterPseudonymId
+              : actor.actorId,
+          assignedTeamId: operator ? req.assignedTeamId : "",
+          assigneePseudonymId: operator ? req.assigneePseudonymId : "",
+          primaryResourceUri:
+            req.primaryResourceUri || req.impactedCfsUris[0] || "",
           impactedCfsUris: [...req.impactedCfsUris],
           slaTimers: [resolutionTimer(targetSeconds, targetSeconds, true)],
           orderItems: req.orderItems.map(({ itemCode, orderAction }) => ({
@@ -2302,20 +2309,8 @@ export const createDemoFallbackClients = (
         const filtered = localUsageStatements.filter(
           (s) => !req.tenantId || s.tenantId === req.tenantId,
         )
-        const pageSize = Math.max(1, Math.min(100, req.page?.pageSize || 50))
-        const offset = req.page?.pageToken
-          ? Math.max(0, Number.parseInt(req.page.pageToken, 10) || 0)
-          : 0
-        const slice = filtered.slice(offset, offset + pageSize)
-        const nextOffset = offset + slice.length
-        return {
-          statements: slice,
-          page: {
-            nextPageToken:
-              nextOffset < filtered.length ? String(nextOffset) : "",
-            totalCount: BigInt(filtered.length),
-          },
-        }
+        const { rows, page } = demoPage(filtered, req.page)
+        return { statements: rows, page }
       },
       verifyUsageStatementSignature: (req) => {
         const stmt = localUsageStatements.find(
@@ -2722,45 +2717,35 @@ export const createDemoFallbackClients = (
 
     service(SyncService, {
       issueBrowserCacheSessionKey: () => ({
-        tenantScopes: Array.from(
-          new Set(visibleCollections().workItems.map((item) => item.tenantId)),
-          (tenantId) => ({
-            tenantId,
-            ephemeralRamOnly: tenantId === DEMO_IDS.tenantNordicDefense,
-          }),
-        ),
+        tenantScopes: activeOrganizations().map((t) => ({
+          tenantId: t.id,
+          ephemeralRamOnly: t.autonomyGovernance.requireJitForMsp,
+        })),
         leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
         aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
         storeEpochId: DEMO_STORE_EPOCH_ID,
       }),
       bootstrapSyncSnapshot: (req) => {
         const persona = hooks.getCurrentPersona()
-        const seeded = visibleCollections()
-        const tenantFilter = new Set(req.tenantIds)
-        const matchTenant = (tid: string) =>
-          tenantFilter.size === 0 || tenantFilter.has(tid)
-        const workItems = seeded.workItems
-          .filter((wi) => matchTenant(wi.tenantId))
-          .map(toWorkItemProto)
-        const alarms = seeded.alarms
-          .filter((al) => matchTenant(al.tenantId))
-          .map((al) =>
-            create(AlarmSchema, {
-              id: al.id,
-              tenantId: al.tenantId,
-              version: al.version,
-              alarmType: al.alarmType,
-              perceivedSeverity: al.severity,
-              alarmState: al.state,
-              ackState: al.ackState,
-              probableCause: al.probableCause,
-              specificProblem: al.specificProblem,
-              affectedResourceUri: al.affectedResourceUri,
-              workItemId: al.workItemId,
-            }),
-          )
-        const approvals = visibleApprovals().filter((apr) =>
-          matchTenant(apr.tenantId),
+        const seeded = visibleCollections(req.tenantIds)
+        const workItems = seeded.workItems.map(toWorkItemProto)
+        const alarms = seeded.alarms.map((al) =>
+          create(AlarmSchema, {
+            id: al.id,
+            tenantId: al.tenantId,
+            version: al.version,
+            alarmType: al.alarmType,
+            perceivedSeverity: al.severity,
+            alarmState: al.state,
+            ackState: al.ackState,
+            probableCause: al.probableCause,
+            specificProblem: al.specificProblem,
+            affectedResourceUri: al.affectedResourceUri,
+            workItemId: al.workItemId,
+          }),
+        )
+        const approvals = seeded.approvals.map((apr) =>
+          localApprovals.get(apr.id)!,
         )
         const cfsHealth = [
           create(CfsHealthSummarySchema, {
@@ -2772,14 +2757,9 @@ export const createDemoFallbackClients = (
             slaAtRisk: true,
           }),
         ].filter(
-          (c) => isMspRole(persona.role) && matchTenant(c.tenantId),
+          (c) => isMspRole(persona.role) && seeded.tenants.has(c.tenantId),
         )
-        const tenants = new Set(
-          [...workItems, ...alarms, ...approvals, ...cfsHealth].map(
-            (row) => row.tenantId,
-          ),
-        )
-        const cursors = Array.from(tenants).flatMap((tenantId) =>
+        const cursors = Array.from(seeded.tenants).flatMap((tenantId) =>
           req.subscribedCollections.map((collection) =>
             create(ScopeCollectionCursorSchema, {
               tenantId,
@@ -2847,21 +2827,9 @@ export const createDemoFallbackClients = (
         const ranged = allEntries.filter(
           (e) => e.seal.tenantSeq >= fromSeq && e.seal.tenantSeq <= toSeq,
         )
-        const pageSize = Math.max(1, Math.min(500, req.page?.pageSize || 100))
-        const offset = req.page?.pageToken
-          ? Math.max(0, Number.parseInt(req.page.pageToken, 10) || 0)
-          : 0
         if (req.descending) ranged.reverse()
-        const slice = ranged.slice(offset, offset + pageSize)
-        const nextOffset = offset + slice.length
-        return {
-          entries: slice,
-          headSeq: BigInt(localAuditHashes.length),
-          page: {
-            nextPageToken: nextOffset < ranged.length ? String(nextOffset) : "",
-            totalCount: BigInt(ranged.length),
-          },
-        }
+        const { rows, page } = demoPage(ranged, req.page, 100)
+        return { entries: rows, headSeq: BigInt(localAuditHashes.length), page }
       },
       listMerkleAnchors: (req) => ({
         anchors: localMerkleAnchors.filter(

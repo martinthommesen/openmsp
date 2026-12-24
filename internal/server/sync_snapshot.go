@@ -25,7 +25,7 @@ func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, re
 	if caller.Role == "compliance_auditor" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor does not subscribe to operational sync caches"))
 	}
-	_, ephemeral, err := s.State.syncAccess(ctx, caller, true, ExtractMinZedToken(req.Header()))
+	_, ephemeral, err := s.State.workItemAccess(ctx, caller, nil, true, ExtractMinZedToken(req.Header()))
 	if err != nil {
 		return nil, err
 	}
@@ -66,25 +66,15 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 		)
 	}
 
-	currentAuth, ephemeral, authErr := s.State.syncAccess(ctx, caller, true, minZed)
+	requestedTenants, ephemeral, authErr := s.State.workItemAccess(ctx, caller, req.Msg.TenantIds, true, minZed)
 	if authErr != nil {
 		return nil, authErr
 	}
 
-	requestedTenants := currentAuth
-	if len(req.Msg.TenantIds) > 0 {
-		requestedTenants = make(map[string]bool, len(req.Msg.TenantIds))
-		for _, tid := range req.Msg.TenantIds {
-			if !currentAuth[tid] {
-				tid = s.State.ResolveTenantIDContext(ctx, tid)
-			}
-			if currentAuth[tid] {
-				requestedTenants[tid] = true
-			}
-		}
+	sess, err := s.State.sessionFromTenants(ctx, caller, requestedTenants, "", true, minZed)
+	if err != nil {
+		return nil, err
 	}
-	provider, _ := s.State.ProviderIDs()
-	sess := sessionFromAuthMap(caller, requestedTenants, provider, "")
 	tenantList := sess.AuthorizedTenantIDs
 
 	colList, wantCol := syncCollections(req.Msg.SubscribedCollections)
@@ -109,7 +99,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 	wantAlarms := wantCol[v1.SyncCollection_SYNC_COLLECTION_ALARMS]
 	if len(tenantList) > 0 {
 		if wantWork || wantHealth {
-			items, wErr := s.State.SortedWorkItemsContext(ctx, caller, tenantList, minZed)
+			items, _, wErr := s.State.workItemPage(ctx, caller, sess, postgres.WorkItemListFilter{})
 			if wErr != nil {
 				return nil, wErr
 			}

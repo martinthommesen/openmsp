@@ -430,24 +430,25 @@ func parsePageRequest(page *v1.PageRequest) (offset int, pageSize int, hasLimit 
 }
 
 func paginateSlice[T any](items []T, page *v1.PageRequest) ([]T, *v1.PageResponse, error) {
-	total := int64(len(items))
-	offset, pageSize, hasLimit, err := parsePageRequest(page)
+	offset, pageSize, _, err := parsePageRequest(page)
 	if err != nil {
 		return nil, nil, err
 	}
+	rows, info := pageWindow(items, offset, pageSize)
+	return rows, info, nil
+}
+
+func pageWindow[T any](items []T, offset, size int) ([]T, *v1.PageResponse) {
+	page := &v1.PageResponse{TotalCount: int64(len(items))}
 	if offset >= len(items) {
-		return nil, &v1.PageResponse{TotalCount: total}, nil
+		return nil, page
 	}
-	sliced := items[offset:]
-	var nextToken string
-	if hasLimit && len(sliced) > pageSize {
-		sliced = sliced[:pageSize]
-		nextToken = encodePageToken(offset + pageSize)
+	rows := items[offset:]
+	if size > 0 && len(rows) > size {
+		rows = rows[:size]
+		page.NextPageToken = encodePageToken(offset + size)
 	}
-	return sliced, &v1.PageResponse{
-		NextPageToken: nextToken,
-		TotalCount:    total,
-	}, nil
+	return rows, page
 }
 
 // recordMemoryResourcePresenceLocked mirrors PostgreSQL `public.resource_presence_intervals`
