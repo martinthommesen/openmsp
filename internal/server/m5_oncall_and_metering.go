@@ -1,19 +1,15 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1215,406 +1211,6 @@ func (s *ControlPlaneServer) resolveStepResponderInternal(
 	return ""
 }
 
-func (s *ControlPlaneServer) lookupTeamPagingConfig(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (webhookURL, secretRefURI string) {
-	if teamID == "" {
-		return "", ""
-	}
-	if s.State.PGStore != nil {
-		teams, err := s.State.PGStore.ListTeams(ctx, sess)
-		if err == nil {
-			for _, tm := range teams {
-				if tm.TenantId == tenantID && tm.Id == teamID {
-					return strings.TrimSpace(tm.PagingWebhook), strings.TrimSpace(tm.PagingWebhookSecretRefUri)
-				}
-			}
-		}
-		return "", ""
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for _, tm := range s.State.teams[tenantID] {
-		if tm.Id == teamID {
-			return strings.TrimSpace(tm.PagingWebhook), strings.TrimSpace(tm.PagingWebhookSecretRefUri)
-		}
-	}
-	return "", ""
-}
-
-// deriveTeamPagingWebhookSecret resolves either the team's explicit OpenBao KV v2
-// `paging_webhook_secret_ref_uri` or derives a per-tenant, per-team RFC 5869 HKDF-SHA256
-// signing secret from the KMS/OpenBao Transit root HMAC key (zero static secrets, `M5-P0-08`).
-func (s *ControlPlaneServer) deriveTeamPagingWebhookSecret(ctx context.Context, tenantID, teamID, secretRefURI string) (string, error) {
-	if strings.TrimSpace(secretRefURI) != "" {
-		secret, err := s.State.resolveWebhookHMACSecret(ctx, tenantID, secretRefURI)
-		if err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(secret) == "" {
-			return "", errors.New("empty paging webhook secret from KV ref")
-		}
-		return secret, nil
-	}
-	if s.State.KMS == nil {
-		return "", errors.New("KMS provider unavailable for paging webhook key derivation")
-	}
-	signCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	frame := []byte(fmt.Sprintf("openmsp.oncall.webhook_key.v1|%d:%s|%d:%s", len(tenantID), tenantID, len(teamID), teamID))
-	ikm, err := s.State.KMS.SignAuditFrame(signCtx, frame)
-	if err != nil || strings.TrimSpace(ikm) == "" {
-		return "", fmt.Errorf("derive paging webhook IKM via KMS: %w", err)
-	}
-	// RFC 5869 HKDF-Extract + HKDF-Expand (SHA-256)
-	extract := hmac.New(sha256.New, []byte("openmsp-oncall-paging-hkdf-salt-v1"))
-	_, _ = extract.Write([]byte(ikm))
-	prk := extract.Sum(nil)
-
-	expand := hmac.New(sha256.New, prk)
-	_, _ = expand.Write([]byte(fmt.Sprintf("openmsp-oncall-paging-expand-v1|%s|%s", tenantID, teamID)))
-	_, _ = expand.Write([]byte{0x01})
-	okm := expand.Sum(nil)
-	return hex.EncodeToString(okm), nil
-}
-
-const MaxOnCallNotificationAttempts = int32(5)
-
-func onCallNotificationBackoff(attempt int32) time.Duration {
-	switch {
-	case attempt <= 1:
-		return 2 * time.Second
-	case attempt == 2:
-		return 8 * time.Second
-	case attempt == 3:
-		return 20 * time.Second
-	default:
-		return 60 * time.Second
-	}
-}
-
-func buildOnCallOperationID(pageID string, cycleIndex, stepNumber int32, exhausted bool) string {
-	if exhausted {
-		return fmt.Sprintf("%s:c%d:s%d:exhausted", pageID, cycleIndex, stepNumber)
-	}
-	return fmt.Sprintf("%s:c%d:s%d", pageID, cycleIndex, stepNumber)
-}
-
-func buildPagingCloudEventEnvelope(ceType, operationID string, page *v1.IncidentPage, now time.Time) ([]byte, error) {
-	ceID := "ce-oncall-" + operationID
-	if strings.TrimSpace(operationID) == "" {
-		ceID = fmt.Sprintf("ce-oncall-%s-c%d-s%d", page.Id, page.CurrentCycle, page.CurrentStep)
-	}
-	envelope := map[string]any{
-		"specversion":     "1.0",
-		"id":              ceID,
-		"source":          "openmsp://tenant/" + page.TenantId + "/oncall",
-		"type":            ceType,
-		"datacontenttype": "application/json",
-		"time":            now.UTC().Format(time.RFC3339),
-		"data": map[string]any{
-			"page_id":                        page.Id,
-			"tenant_id":                      page.TenantId,
-			"team_id":                        page.TeamId,
-			"escalation_policy_id":           page.EscalationPolicyId,
-			"work_item_id":                   page.WorkItemId,
-			"alarm_id":                       page.AlarmId,
-			"status":                         page.Status,
-			"current_step":                   page.CurrentStep,
-			"current_cycle":                  page.CurrentCycle,
-			"pinned_policy_version":          page.PinnedPolicyVersion,
-			"operation_id":                   operationID,
-			"current_responder_pseudonym_id": page.CurrentResponderPseudonymId,
-			"summary":                        page.Summary,
-			"trigger_reason":                 page.TriggerReason,
-		},
-	}
-	return json.Marshal(envelope)
-}
-
-func (s *ControlPlaneServer) resolvePagingWebhookTarget(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage) (webhookURL, secretRefURI string, eligible bool) {
-	if page == nil {
-		return "", "", false
-	}
-	// M5-P1-09: Never emit customer-tenant paging webhooks for `MSP_INTERNAL` work items / pages!
-	if page.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
-		_, rootInfraID := s.State.ProviderIDs()
-		if page.TenantId != rootInfraID {
-			return "", "", false
-		}
-	}
-	webhookURL, secretRefURI = s.lookupTeamPagingConfig(ctx, sess, page.TenantId, page.TeamId)
-	if webhookURL == "" {
-		return "", "", false
-	}
-	return webhookURL, secretRefURI, true
-}
-
-// sendPagingWebhookSync executes a synchronous, DNS-pinned, HMAC-signed CloudEvents HTTP POST
-// requiring an explicit HTTP `2xx` status code to report delivery success (`K25`).
-func (s *ControlPlaneServer) sendPagingWebhookSync(
-	ctx context.Context,
-	tenantID, teamID, webhookURL, secretRefURI, operationID string,
-	bodyBytes []byte,
-	now time.Time,
-) (delivered bool, httpStatus int32, errMsg string) {
-	signingSecret, sErr := s.deriveTeamPagingWebhookSecret(ctx, tenantID, teamID, secretRefURI)
-	if sErr != nil || signingSecret == "" {
-		if sErr != nil {
-			return false, 0, sErr.Error()
-		}
-		return false, 0, "empty paging webhook signing secret"
-	}
-	requireHTTPS := s.State.Config.Profile == "production-ha" && !s.State.AllowLoopbackWebhooksForTest
-	blockPrivate := !s.State.AllowLoopbackWebhooksForTest
-	nowUnix := now.UTC().Unix()
-	sig := ComputeWebhookHMACSignature256(signingSecret, nowUnix, bodyBytes)
-
-	dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	targetURL, client, pErr := resolveAndPinWebhookTransport(dCtx, webhookURL, requireHTTPS, blockPrivate)
-	if pErr != nil || client == nil || targetURL == nil {
-		if pErr != nil {
-			return false, 0, pErr.Error()
-		}
-		return false, 0, "failed to pin paging webhook transport"
-	}
-	httpReq, rErr := http.NewRequestWithContext(dCtx, http.MethodPost, targetURL.String(), bytes.NewReader(bodyBytes))
-	if rErr != nil {
-		return false, 0, rErr.Error()
-	}
-	httpReq.Header.Set("Content-Type", "application/cloudevents+json")
-	httpReq.Header.Set("X-OpenMSP-Timestamp", strconv.FormatInt(nowUnix, 10))
-	httpReq.Header.Set("X-OpenMSP-Signature-256", sig)
-	if strings.TrimSpace(operationID) != "" {
-		httpReq.Header.Set("X-OpenMSP-Operation-Id", strings.TrimSpace(operationID))
-	}
-	resp, doErr := client.Do(httpReq)
-	if doErr != nil {
-		return false, 0, doErr.Error()
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return true, int32(resp.StatusCode), ""
-	}
-	return false, int32(resp.StatusCode), fmt.Sprintf("paging webhook returned HTTP %d", resp.StatusCode)
-}
-
-func mapOutboxStatusToPageDeliveryStatus(outboxStatus string) string {
-	switch strings.ToUpper(strings.TrimSpace(outboxStatus)) {
-	case "DELIVERED":
-		return "DELIVERED"
-	case "DEAD_LETTER", "FAILED":
-		return "DELIVERY_FAILED"
-	default:
-		return "DELIVERY_PENDING"
-	}
-}
-
-func (s *ControlPlaneServer) recordOnCallOutboxAttempt(
-	ctx context.Context,
-	sess postgres.SessionContext,
-	tenantID, pageID, notifID string,
-	delivered bool,
-	httpStatus int32,
-	errMsg string,
-	attemptHint int32,
-	now time.Time,
-) (pageDeliveryStatus string, outboxStatus string, err error) {
-	nextAt := now.UTC().Add(onCallNotificationBackoff(max(int32(1), attemptHint)))
-	if s.State.PGStore != nil {
-		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		rec, mErr := s.State.PGStore.MarkOnCallNotificationResult(
-			recCtx, sess, tenantID, notifID, delivered, httpStatus, errMsg, MaxOnCallNotificationAttempts, nextAt,
-		)
-		if mErr != nil {
-			if delivered {
-				return "DELIVERED", "DELIVERED", mErr
-			}
-			return "DELIVERY_PENDING", "PENDING", mErr
-		}
-		return mapOutboxStatusToPageDeliveryStatus(rec.Status), rec.Status, nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	outboxStatus = "PENDING"
-	pageDeliveryStatus = "DELIVERY_PENDING"
-	for _, rec := range s.State.oncallOutbox[pageID] {
-		if rec == nil || rec.ID != notifID {
-			continue
-		}
-		rec.Attempts++
-		rec.LastHTTPStatus = httpStatus
-		rec.LastError = strings.TrimSpace(errMsg)
-		rec.UpdatedAt = now.UTC()
-		if delivered {
-			rec.Status = "DELIVERED"
-			t := now.UTC()
-			rec.DeliveredAt = &t
-			outboxStatus = "DELIVERED"
-			pageDeliveryStatus = "DELIVERED"
-		} else if rec.Attempts >= MaxOnCallNotificationAttempts {
-			rec.Status = "DEAD_LETTER"
-			outboxStatus = "DEAD_LETTER"
-			pageDeliveryStatus = "DELIVERY_FAILED"
-		} else {
-			rec.Status = "PENDING"
-			rec.NextAttemptAt = now.UTC().Add(onCallNotificationBackoff(rec.Attempts))
-			outboxStatus = "PENDING"
-			pageDeliveryStatus = "DELIVERY_PENDING"
-		}
-		break
-	}
-	for _, pg := range s.State.incidentPages[tenantID] {
-		if pg != nil && pg.Id == pageID {
-			pg.DeliveryStatus = pageDeliveryStatus
-			pg.UpdatedAt = timestamppb.New(now.UTC())
-			break
-		}
-	}
-	return pageDeliveryStatus, outboxStatus, nil
-}
-
-func (s *ControlPlaneServer) deliverPagingCloudEvent(ctx context.Context, sess postgres.SessionContext, ceType string, page *v1.IncidentPage) {
-	webhookURL, secretRefURI, ok := s.resolvePagingWebhookTarget(ctx, sess, page)
-	if !ok {
-		return
-	}
-	now := time.Now().UTC()
-	opID := fmt.Sprintf("%s:%s:%d", page.Id, ceType, now.UnixNano())
-	bodyBytes, err := buildPagingCloudEventEnvelope(ceType, opID, page, now)
-	if err != nil {
-		return
-	}
-	deliverFn := func() {
-		dCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		_, _, _ = s.sendPagingWebhookSync(dCtx, page.TenantId, page.TeamId, webhookURL, secretRefURI, opID, bodyBytes, now)
-	}
-	if s.State.AllowLoopbackWebhooksForTest {
-		deliverFn()
-		return
-	}
-	if s.State.pagingWebhookSem != nil {
-		select {
-		case s.State.pagingWebhookSem <- struct{}{}:
-			s.State.pagingWebhookWg.Add(1)
-			go func() {
-				defer s.State.pagingWebhookWg.Done()
-				defer func() { <-s.State.pagingWebhookSem }()
-				deliverFn()
-			}()
-		default:
-		}
-	}
-}
-
-func extractTeamIDFromOnCallPayload(payload []byte) string {
-	if len(payload) == 0 {
-		return ""
-	}
-	var env struct {
-		Data struct {
-			TeamID string `json:"team_id"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(payload, &env) == nil {
-		return strings.TrimSpace(env.Data.TeamID)
-	}
-	return ""
-}
-
-// ProcessPendingOnCallNotificationsAt claims and retries due `PENDING` records in
-// `oncall_notification_outbox` (Postgres or memory), requiring HTTP `2xx` before marking
-// `DELIVERED` and synchronizing `incident_pages.delivery_status` (`K25`).
-func (s *State) ProcessPendingOnCallNotificationsAt(ctx context.Context, now time.Time) (attempted int, deliveredCount int, err error) {
-	if s == nil {
-		return 0, 0, nil
-	}
-	now = now.UTC()
-	cp := &ControlPlaneServer{State: s}
-
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		tenants, lErr := s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
-		if lErr != nil {
-			return 0, 0, lErr
-		}
-		for _, tid := range tenants {
-			sess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				AuthorizedTenantIDs: []string{tid},
-				WriteTenantID:       tid,
-			}
-			claimed, cErr := s.PGStore.ClaimPendingOnCallNotifications(ctx, sess, tid, now, 16)
-			if cErr != nil {
-				return attempted, deliveredCount, cErr
-			}
-			for _, item := range claimed {
-				attempted++
-				teamID := extractTeamIDFromOnCallPayload(item.PayloadJSON)
-				if teamID == "" {
-					if pg, gErr := s.PGStore.GetIncidentPage(ctx, sess, tid, item.PageID); gErr == nil && pg != nil {
-						teamID = pg.TeamId
-					}
-				}
-				_, secretRefURI := cp.lookupTeamPagingConfig(ctx, sess, tid, teamID)
-				ok, status, errStr := cp.sendPagingWebhookSync(ctx, tid, teamID, item.WebhookURL, secretRefURI, item.OperationID, item.PayloadJSON, now)
-				if ok {
-					deliveredCount++
-				}
-				_, _, _ = cp.recordOnCallOutboxAttempt(ctx, sess, tid, item.PageID, item.ID, ok, status, errStr, item.Attempts+1, now)
-			}
-		}
-		return attempted, deliveredCount, nil
-	}
-
-	type memDueNotif struct {
-		rec    postgres.OnCallNotificationRecord
-		teamID string
-	}
-	var due []memDueNotif
-	s.mu.Lock()
-	for pageID, list := range s.oncallOutbox {
-		for _, rec := range list {
-			if rec == nil || !strings.EqualFold(rec.Status, "PENDING") {
-				continue
-			}
-			if rec.NextAttemptAt.After(now) {
-				continue
-			}
-			// Lease for 30s to prevent concurrent double-delivery.
-			rec.NextAttemptAt = now.Add(30 * time.Second)
-			teamID := extractTeamIDFromOnCallPayload(rec.PayloadJSON)
-			if teamID == "" {
-				for _, pg := range s.incidentPages[rec.TenantID] {
-					if pg != nil && pg.Id == pageID {
-						teamID = pg.TeamId
-						break
-					}
-				}
-			}
-			cpRec := *rec
-			cpRec.PayloadJSON = append([]byte(nil), rec.PayloadJSON...)
-			due = append(due, memDueNotif{rec: cpRec, teamID: teamID})
-		}
-	}
-	s.mu.Unlock()
-
-	for _, item := range due {
-		attempted++
-		_, secretRefURI := cp.lookupTeamPagingConfig(ctx, postgres.SessionContext{}, item.rec.TenantID, item.teamID)
-		ok, status, errStr := cp.sendPagingWebhookSync(ctx, item.rec.TenantID, item.teamID, item.rec.WebhookURL, secretRefURI, item.rec.OperationID, item.rec.PayloadJSON, now)
-		if ok {
-			deliveredCount++
-		}
-		_, _, _ = cp.recordOnCallOutboxAttempt(ctx, postgres.SessionContext{}, item.rec.TenantID, item.rec.PageID, item.rec.ID, ok, status, errStr, item.rec.Attempts+1, now)
-	}
-	return attempted, deliveredCount, nil
-}
-
 func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedTeamID string) []*v1.EscalationPolicy {
 	if strings.TrimSpace(assignedTeamID) == "" {
 		return policies
@@ -1724,31 +1320,15 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		UpdatedAt:                   timestamppb.New(now),
 	}
 
-	webhookURL, secretRefURI, hasWebhook := s.resolvePagingWebhookTarget(ctx, sess, page)
 	initialOpID := buildOnCallOperationID(page.Id, 0, firstStepNum, false)
-	var initialNotif *postgres.OnCallNotificationRecord
-	if hasWebhook {
-		page.DeliveryStatus = "SAVED_QUEUED"
-		if payloadBytes, mErr := buildPagingCloudEventEnvelope("io.openmsp.oncall.page.triggered.v1", initialOpID, page, now); mErr == nil {
-			initialNotif = &postgres.OnCallNotificationRecord{
-				ID:            id.NewV7(),
-				TenantID:      tenantID,
-				PageID:        page.Id,
-				CycleIndex:    0,
-				StepNumber:    firstStepNum,
-				OperationID:   initialOpID,
-				WebhookURL:    webhookURL,
-				PayloadJSON:   payloadBytes,
-				Status:        "PENDING",
-				NextAttemptAt: now,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-		}
-	} else {
-		page.DeliveryStatus = "SKIPPED"
+	initialNotif, err := s.notificationForPage(ctx, sess, page, "triggered", initialOpID, now)
+	if err != nil {
+		return nil, nil, err
 	}
-
+	page.DeliveryStatus = "SKIPPED"
+	if initialNotif != nil {
+		page.DeliveryStatus = "SAVED_QUEUED"
+	}
 	wfEnv := onCallDispatch(page, pol)
 	walBytes, err := json.Marshal(wfEnv)
 	if err != nil {
@@ -1797,18 +1377,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 			s.State.incidentPagePinnedSteps = make(map[string][]*v1.EscalationStep)
 		}
 		s.State.incidentPagePinnedSteps[page.Id] = cloneEscalationSteps(pol.Steps)
-		if s.State.incidentPageLastOpID == nil {
-			s.State.incidentPageLastOpID = make(map[string]string)
-		}
-		s.State.incidentPageLastOpID[page.Id] = initialOpID
-		if initialNotif != nil {
-			if s.State.oncallOutbox == nil {
-				s.State.oncallOutbox = make(map[string][]*postgres.OnCallNotificationRecord)
-			}
-			nCopy := *initialNotif
-			nCopy.PayloadJSON = append([]byte(nil), initialNotif.PayloadJSON...)
-			s.State.oncallOutbox[page.Id] = append(s.State.oncallOutbox[page.Id], &nCopy)
-		}
+		s.State.setPageNotificationLocked(s.State.pageLocked(tenantID, page.Id), initialOpID, initialNotif)
 		seal = s.State.appendAuditLocked(tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
 		s.State.mu.Unlock()
 	}
@@ -1817,12 +1386,11 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		_ = s.State.Temporal.DispatchNow(ctx, wfEnv)
 	}
 
-	// K25 + W32: Attempt synchronous 2xx delivery of the durably queued notification and reflect
-	// exact delivery state (`DELIVERED` | `DELIVERY_PENDING` | `DELIVERY_FAILED`) on the returned page!
-	if initialNotif != nil {
-		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, initialNotif.WebhookURL, secretRefURI, initialNotif.OperationID, initialNotif.PayloadJSON, now)
-		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, initialNotif.ID, ok, status, errStr, 1, now)
-		page.DeliveryStatus = delivStatus
+	if initialNotif != nil && s.State.PGStore == nil {
+		page, err = s.deliverPageOperation(ctx, page, initialOpID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return page, seal, nil
 }
@@ -1911,7 +1479,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 	}
 
 	// B01 + W27: Enforce durable command idempotency even when `work_item_id == ""` (manual page double-click!).
-	return runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TriggerIncidentPageResponse, error) {
+	resp, err := runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TriggerIncidentPageResponse, error) {
 		page, seal, tErr := s.triggerIncidentPageInternal(
 			ctx,
 			caller,
@@ -1928,6 +1496,27 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 		}
 		return &v1.TriggerIncidentPageResponse{Page: page, AuditSeal: seal}, nil
 	})
+	if err != nil || s.State.PGStore == nil {
+		return resp, err
+	}
+	page := resp.Msg.Page
+	if page.DeliveryStatus == "SAVED_QUEUED" {
+		// The command and outbox are committed before contacting the receiver.
+		op := buildOnCallOperationID(page.Id, page.CurrentCycle, page.CurrentStep, false)
+		snapshot, err := s.State.PGStore.GetIncidentPageWithSnapshot(ctx, s.State.pagingSession(page.TenantId), page.TenantId, page.Id)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, err)
+		}
+		page = snapshot.Page
+		if snapshot.LastOperationID == op && page.DeliveryStatus == "SAVED_QUEUED" {
+			page, err = s.deliverPageOperation(ctx, page, op)
+		}
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, err)
+		}
+		resp.Msg.Page = page
+	}
+	return resp, nil
 }
 
 func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
@@ -1992,7 +1581,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			if !CanViewVisibility(caller, cur.Visibility) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
 			}
-			if cur.Status == "RESOLVED" {
+			if cur.Status == "RESOLVED" || (!req.Msg.Resolve && cur.Status == "ACKNOWLEDGED") {
 				return &v1.AcknowledgeIncidentPageResponse{Page: cur}, nil
 			}
 
@@ -2034,7 +1623,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 						break
 					}
 					// W32: Already RESOLVED -> return unchanged without emitting active-ack signal!
-					if pg.Status == "RESOLVED" {
+					if pg.Status == "RESOLVED" || (!req.Msg.Resolve && pg.Status == "ACKNOWLEDGED") {
 						alreadyResolved = proto.Clone(pg).(*v1.IncidentPage)
 						break
 					}
@@ -2048,6 +1637,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 					} else {
 						pg.Status = "ACKNOWLEDGED"
 					}
+					s.State.setPageNotificationLocked(pg, "", nil)
 					pg.UpdatedAt = now
 					updated = proto.Clone(pg).(*v1.IncidentPage)
 					break
@@ -2072,11 +1662,11 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			_ = s.State.Temporal.DispatchNow(ctx, buildAckEnvelope(updated.TemporalWorkflowId))
 		}
 
-		ceType := "io.openmsp.oncall.page.acknowledged.v1"
-		if req.Msg.Resolve {
-			ceType = "io.openmsp.oncall.page.resolved.v1"
+		if updated.Status == targetStatus {
+			if err := s.queuePageStatus(ctx, sess, updated); err != nil {
+				return nil, err
+			}
 		}
-		s.deliverPagingCloudEvent(ctx, sess, ceType, updated)
 		return &v1.AcknowledgeIncidentPageResponse{Page: updated, AuditSeal: seal}, nil
 	})
 }
@@ -2133,45 +1723,63 @@ func selectPinnedStep(steps []*v1.EscalationStep, stepNum int32) *v1.EscalationS
 			return st
 		}
 	}
-	if stepNum >= 1 && int(stepNum-1) < len(steps) && steps[stepNum-1] != nil {
-		return steps[stepNum-1]
-	}
 	return nil
 }
 
-func (s *ControlPlaneServer) findExistingStepOutbox(ctx context.Context, sess postgres.SessionContext, tenantID, pageID string, cycleIndex, stepNum int32) *postgres.OnCallNotificationRecord {
-	if s.State.PGStore != nil {
-		list, err := s.State.PGStore.ListOnCallNotificationsForPage(ctx, sess, tenantID, pageID)
-		if err == nil {
-			for i := range list {
-				if list[i].CycleIndex == cycleIndex && list[i].StepNumber == stepNum {
-					cp := list[i]
-					return &cp
-				}
-			}
-		}
-		return nil
+func (s *State) pageSnapshot(ctx context.Context, sess postgres.SessionContext, tenant, pageID string) (*postgres.IncidentPageWithSnapshot, error) {
+	if s.PGStore != nil {
+		return s.PGStore.GetIncidentPageWithSnapshot(ctx, sess, tenant, pageID)
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for _, rec := range s.State.oncallOutbox[pageID] {
-		if rec != nil && rec.CycleIndex == cycleIndex && rec.StepNumber == stepNum {
-			cp := *rec
-			cp.PayloadJSON = append([]byte(nil), rec.PayloadJSON...)
-			return &cp
-		}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	page := s.pageLocked(tenant, pageID)
+	if page == nil {
+		return nil, pgx.ErrNoRows
 	}
-	return nil
+	return &postgres.IncidentPageWithSnapshot{
+		Page:            proto.Clone(page).(*v1.IncidentPage),
+		PinnedSteps:     cloneEscalationSteps(s.incidentPagePinnedSteps[pageID]),
+		LastOperationID: s.incidentPageLastOpID[pageID],
+	}, nil
 }
 
-// handleInternalAdvanceOnCallStep handles authenticated Temporal worker callbacks on
-// `POST /internal/v1/oncall/advance-step` as durable escalation timers fire (`K25`, `K26`, `K27`).
+func (s *State) advancePage(ctx context.Context, sess postgres.SessionContext, in postgres.AdvanceIncidentPageStepInput, caller CallerPrincipal, action string, payload map[string]any) (postgres.AdvanceIncidentPageStepResult, error) {
+	target := "openmsp://incident_page/" + in.PageID
+	if s.PGStore != nil {
+		audit := s.BuildAuditInput(in.TenantID, caller, action, target, payload)
+		in.AuditIn = &audit
+		result, err := s.PGStore.AdvanceIncidentPageStepCAS(ctx, sess, in)
+		if err != nil {
+			return postgres.AdvanceIncidentPageStepResult{}, err
+		}
+		return *result, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	page := s.pageLocked(in.TenantID, in.PageID)
+	if page == nil {
+		return postgres.AdvanceIncidentPageStepResult{}, pgx.ErrNoRows
+	}
+	res, err := in.Classify(page, s.incidentPageLastOpID[in.PageID])
+	if err == nil && !res.AlreadyTerminal && !res.Duplicate {
+		if in.Exhausted {
+			page.Status = "EXHAUSTED"
+		}
+		page.CurrentCycle, page.CurrentStep = in.CycleIndex, in.NextStep
+		page.CurrentResponderPseudonymId = in.NextResponderID
+		page.UpdatedAt = timestamppb.Now()
+		s.setPageNotificationLocked(page, in.OperationID, in.Notification)
+		s.appendAuditLocked(in.TenantID, caller, action, target, payload)
+	}
+	res.Page = proto.Clone(page).(*v1.IncidentPage)
+	return res, err
+}
+
 func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<18)
 	var req struct {
 		TenantID            string `json:"tenant_id"`
 		PageID              string `json:"page_id"`
@@ -2180,428 +1788,96 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		OperationID         string `json:"operation_id"`
 		Exhausted           bool   `json:"exhausted"`
 		PinnedPolicyVersion int64  `json:"pinned_policy_version"`
-		PinnedTarget        *struct {
-			TargetKind string `json:"target_kind"`
-			TargetID   string `json:"target_id"`
-		} `json:"pinned_target"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<18)).Decode(&req); err != nil {
 		writeTMFError(w, http.StatusBadRequest, "400", "invalid JSON request")
 		return
 	}
-	workerCaller, tenantID, code, authErr := s.authenticateInternalWorker(r, req.TenantID)
+	caller, tenant, code, authErr := s.authenticateInternalWorker(r, req.TenantID)
 	if authErr != nil {
-		writeTMFError(w, code, fmt.Sprintf("%d", code), authErr.Error())
+		writeTMFError(w, code, fmt.Sprint(code), authErr.Error())
 		return
 	}
-	pageID := strings.TrimSpace(req.PageID)
-	if !id.IsUUID(pageID) {
-		writeTMFError(w, http.StatusBadRequest, "400", "canonical page_id UUID is required")
+	if !id.IsUUID(req.PageID) || req.CycleIndex < 0 || req.StepNumber <= 0 {
+		writeTMFError(w, http.StatusBadRequest, "400", "invalid page, cycle or step")
 		return
 	}
-	if req.CycleIndex < 0 {
-		writeTMFError(w, http.StatusBadRequest, "400", "cycle_index must be >= 0")
-		return
-	}
-
 	ctx := r.Context()
-	now := time.Now().UTC()
-	var (
-		sess        postgres.SessionContext
-		page        *v1.IncidentPage
-		pinnedSteps []*v1.EscalationStep
-		legacyPol   *v1.EscalationPolicy
-	)
-
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		sess = postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ActorRole:           workerCaller.Role,
-			ProviderID:          provID,
-			ActorPseudonymID:    workerCaller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}
-		snap, gErr := s.State.PGStore.GetIncidentPageWithSnapshot(ctx, sess, tenantID, pageID)
-		if gErr != nil || snap == nil || snap.Page == nil {
-			writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
-			return
-		}
-		page = snap.Page
-		pinnedSteps = snap.PinnedSteps
-		if page.Status != "TRIGGERED" {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  page.DeliveryStatus,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": true,
-			})
-			return
-		}
-		if len(pinnedSteps) == 0 {
-			legacyPol, _ = s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, page.EscalationPolicyId)
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Id == pageID {
-				page = proto.Clone(pg).(*v1.IncidentPage)
-				break
-			}
-		}
-		if page != nil {
-			pinnedSteps = cloneEscalationSteps(s.State.incidentPagePinnedSteps[pageID])
-			if len(pinnedSteps) == 0 {
-				for _, p := range s.State.escalationPolicies[tenantID] {
-					if p != nil && p.Id == page.EscalationPolicyId {
-						legacyPol = proto.Clone(p).(*v1.EscalationPolicy)
-						break
-					}
-				}
-			}
-		}
-		s.State.mu.RUnlock()
-		if page == nil {
-			writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
-			return
-		}
-		if page.Status != "TRIGGERED" {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  page.DeliveryStatus,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": true,
-			})
-			return
-		}
-	}
-
-	stepNum := max(int32(1), req.StepNumber)
-	if req.Exhausted {
-		stepNum = page.CurrentStep
-	}
-	opID := firstNonEmptyString(req.OperationID, r.Header.Get("X-OpenMSP-Operation-Id"))
-	if opID == "" {
-		opID = buildOnCallOperationID(pageID, req.CycleIndex, stepNum, req.Exhausted)
-	}
-
-	// K27: Resolve responder strictly from the page's PINNED step snapshot (falling back to
-	// request `pinned_target`, then archived/legacy policy only if no pinned steps exist), while
-	// evaluating `"schedule"` targets dynamically against current time `now`!
-	nextResponder := ""
-	auditAction := "oncall.page_escalated"
-	targetStatus := "TRIGGERED"
-	if req.Exhausted {
-		auditAction = "oncall.page_exhausted"
-		targetStatus = "EXHAUSTED"
-		nextResponder = page.CurrentResponderPseudonymId
-	} else {
-		var targetStep *v1.EscalationStep
-		if len(pinnedSteps) > 0 {
-			targetStep = selectPinnedStep(pinnedSteps, stepNum)
-		}
-		if targetStep == nil && req.PinnedTarget != nil && strings.TrimSpace(req.PinnedTarget.TargetKind) != "" {
-			targetStep = &v1.EscalationStep{
-				StepNumber: stepNum,
-				TargetKind: strings.ToLower(strings.TrimSpace(req.PinnedTarget.TargetKind)),
-				TargetId:   strings.TrimSpace(req.PinnedTarget.TargetID),
-			}
-		}
-		if targetStep == nil && legacyPol != nil {
-			targetStep = selectPinnedStep(legacyPol.Steps, stepNum)
-		}
-		if targetStep != nil {
-			nextResponder = s.resolveStepResponderInternal(ctx, sess, tenantID, page.TeamId, targetStep, now)
-		}
-	}
-
-	auditPayload := map[string]any{
-		"status":       targetStatus,
-		"step":         stepNum,
-		"responder":    nextResponder,
-		"cycle":        req.CycleIndex,
-		"operation_id": opID,
-	}
-
-	previewPage := proto.Clone(page).(*v1.IncidentPage)
-	previewPage.Status = targetStatus
-	previewPage.CurrentStep = stepNum
-	previewPage.CurrentCycle = req.CycleIndex
-	previewPage.CurrentResponderPseudonymId = nextResponder
-
-	webhookURL, secretRefURI, hasWebhook := s.resolvePagingWebhookTarget(ctx, sess, previewPage)
-	ceType := "io.openmsp.oncall.page.escalated.v1"
-	if req.Exhausted {
-		ceType = "io.openmsp.oncall.page.exhausted.v1"
-	}
-	var stepNotif *postgres.OnCallNotificationRecord
-	if hasWebhook && !req.Exhausted {
-		if payloadBytes, mErr := buildPagingCloudEventEnvelope(ceType, opID, previewPage, now); mErr == nil {
-			stepNotif = &postgres.OnCallNotificationRecord{
-				ID:            id.NewV7(),
-				TenantID:      tenantID,
-				PageID:        page.Id,
-				CycleIndex:    req.CycleIndex,
-				StepNumber:    stepNum,
-				OperationID:   opID,
-				WebhookURL:    webhookURL,
-				PayloadJSON:   payloadBytes,
-				Status:        "PENDING",
-				NextAttemptAt: now,
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-		}
-	}
-
-	var (
-		alreadyTerm bool
-		isDuplicate bool
-		savedNotif  *postgres.OnCallNotificationRecord
-	)
-
-	if s.State.PGStore != nil {
-		auditIn := s.State.BuildAuditInput(tenantID, workerCaller, auditAction, "openmsp://incident_page/"+page.Id, auditPayload)
-		casRes, uErr := s.State.PGStore.AdvanceIncidentPageStepCAS(ctx, sess, postgres.AdvanceIncidentPageStepInput{
-			TenantID:        tenantID,
-			PageID:          page.Id,
-			CycleIndex:      req.CycleIndex,
-			NextStep:        stepNum,
-			Exhausted:       req.Exhausted,
-			NextResponderID: nextResponder,
-			OperationID:     opID,
-			Notification:    stepNotif,
-			AuditIn:         &auditIn,
-		})
-		if uErr != nil {
-			if errors.Is(uErr, postgres.ErrStaleEscalationStep) || errors.Is(uErr, postgres.ErrVersionConflict) {
-				writeTMFJSON(w, http.StatusConflict, map[string]any{
-					"error":            uErr.Error(),
-					"status":           page.Status,
-					"current_step":     page.CurrentStep,
-					"current_cycle":    page.CurrentCycle,
-					"already_terminal": false,
-				})
-				return
-			}
-			writeTMFError(w, http.StatusInternalServerError, "500", uErr.Error())
-			return
-		}
-		page = casRes.Page
-		alreadyTerm = casRes.AlreadyTerminal
-		isDuplicate = casRes.Duplicate
-		savedNotif = casRes.Notification
-	} else {
-		s.State.mu.Lock()
-		var staleErr error
-		found := false
-		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Id != page.Id {
-				continue
-			}
-			found = true
-			if pg.Status != "TRIGGERED" {
-				page = proto.Clone(pg).(*v1.IncidentPage)
-				alreadyTerm = true
-				break
-			}
-			if opID != "" && s.State.incidentPageLastOpID[pageID] == opID {
-				page = proto.Clone(pg).(*v1.IncidentPage)
-				isDuplicate = true
-				break
-			}
-			if !req.Exhausted {
-				if req.CycleIndex == pg.CurrentCycle && stepNum == pg.CurrentStep {
-					page = proto.Clone(pg).(*v1.IncidentPage)
-					isDuplicate = true
-					break
-				}
-				if req.CycleIndex < pg.CurrentCycle || (req.CycleIndex == pg.CurrentCycle && stepNum < pg.CurrentStep) {
-					staleErr = fmt.Errorf("%w: page at (cycle=%d, step=%d) rejected (cycle=%d, step=%d)",
-						postgres.ErrStaleEscalationStep, pg.CurrentCycle, pg.CurrentStep, req.CycleIndex, stepNum)
-					page = proto.Clone(pg).(*v1.IncidentPage)
-					break
-				}
-			} else if req.CycleIndex < pg.CurrentCycle {
-				staleErr = fmt.Errorf("%w: page at cycle=%d rejected exhaustion for cycle=%d",
-					postgres.ErrStaleEscalationStep, pg.CurrentCycle, req.CycleIndex)
-				page = proto.Clone(pg).(*v1.IncidentPage)
-				break
-			}
-
-			pg.Status = targetStatus
-			pg.CurrentCycle = max(pg.CurrentCycle, req.CycleIndex)
-			pg.CurrentStep = stepNum
-			pg.CurrentResponderPseudonymId = nextResponder
-			if stepNotif != nil {
-				pg.DeliveryStatus = "SAVED_QUEUED"
-			}
-			pg.UpdatedAt = timestamppb.New(now)
-			if s.State.incidentPageLastOpID == nil {
-				s.State.incidentPageLastOpID = make(map[string]string)
-			}
-			s.State.incidentPageLastOpID[pageID] = opID
-			if stepNotif != nil {
-				if s.State.oncallOutbox == nil {
-					s.State.oncallOutbox = make(map[string][]*postgres.OnCallNotificationRecord)
-				}
-				var existingNotif *postgres.OnCallNotificationRecord
-				for _, rec := range s.State.oncallOutbox[pageID] {
-					if rec != nil && rec.CycleIndex == req.CycleIndex && rec.StepNumber == stepNum {
-						existingNotif = rec
-						break
-					}
-				}
-				if existingNotif == nil {
-					nCopy := *stepNotif
-					nCopy.PayloadJSON = append([]byte(nil), stepNotif.PayloadJSON...)
-					s.State.oncallOutbox[pageID] = append(s.State.oncallOutbox[pageID], &nCopy)
-					savedNotif = &nCopy
-				} else {
-					cp := *existingNotif
-					savedNotif = &cp
-				}
-			}
-			s.State.appendAuditLocked(tenantID, workerCaller, auditAction, "openmsp://incident_page/"+page.Id, auditPayload)
-			page = proto.Clone(pg).(*v1.IncidentPage)
-			break
-		}
-		s.State.mu.Unlock()
-		if !found {
-			writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
-			return
-		}
-		if staleErr != nil {
-			writeTMFJSON(w, http.StatusConflict, map[string]any{
-				"error":            staleErr.Error(),
-				"status":           page.Status,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": false,
-			})
-			return
-		}
-	}
-
-	if alreadyTerm {
-		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"status":           page.Status,
-			"delivery_status":  page.DeliveryStatus,
-			"current_step":     page.CurrentStep,
-			"current_cycle":    page.CurrentCycle,
-			"already_terminal": true,
-		})
+	sess := s.State.pagingSession(tenant)
+	sess.ActorRole, sess.ActorPseudonymID = caller.Role, caller.SubjectID
+	snap, err := s.State.pageSnapshot(ctx, sess, tenant, req.PageID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
 		return
 	}
-
-	if isDuplicate {
-		// K26 + K25: If prior delivery for this exact `(cycle, step)` is already DELIVERED (or
-		// no webhook is configured), return cached receipt with ZERO duplicate webhook! If prior
-		// delivery failed (outbox still PENDING/FAILED/DEAD_LETTER), retry delivery now!
-		if !hasWebhook || req.Exhausted {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  page.DeliveryStatus,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": false,
-				"duplicate":        true,
-				"deduplicated":     true,
-			})
-			return
-		}
-		existingOutbox := s.findExistingStepOutbox(ctx, sess, tenantID, page.Id, req.CycleIndex, stepNum)
-		if existingOutbox == nil || strings.EqualFold(existingOutbox.Status, "DELIVERED") {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  page.DeliveryStatus,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": false,
-				"duplicate":        true,
-				"deduplicated":     true,
-			})
-			return
-		}
-		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, existingOutbox.WebhookURL, secretRefURI, existingOutbox.OperationID, existingOutbox.PayloadJSON, now)
-		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, existingOutbox.ID, ok, status, errStr, existingOutbox.Attempts+1, now)
-		page.DeliveryStatus = delivStatus
-		if !ok {
-			writeTMFJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  delivStatus,
-				"delivery_failed":  true,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": false,
-				"duplicate":        true,
-				"deduplicated":     true,
-				"error":            errStr,
-			})
-			return
-		}
-		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"status":           page.Status,
-			"delivery_status":  delivStatus,
-			"current_step":     page.CurrentStep,
-			"current_cycle":    page.CurrentCycle,
-			"already_terminal": false,
-			"duplicate":        true,
-			"deduplicated":     true,
-		})
+	if err != nil {
+		writeTMFError(w, http.StatusServiceUnavailable, "503", "cannot load page")
 		return
 	}
-
-	if req.Exhausted {
-		if hasWebhook {
-			if bodyBytes, mErr := buildPagingCloudEventEnvelope(ceType, opID, page, now); mErr == nil {
-				ok, _, _ := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, webhookURL, secretRefURI, opID, bodyBytes, now)
-				if ok {
-					page.DeliveryStatus = "DELIVERED"
-				} else {
-					page.DeliveryStatus = "DELIVERY_FAILED"
-				}
-			}
-		}
-		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"status":           page.Status,
-			"delivery_status":  page.DeliveryStatus,
-			"current_step":     page.CurrentStep,
-			"current_cycle":    page.CurrentCycle,
-			"already_terminal": false,
-		})
+	page := snap.Page
+	op := buildOnCallOperationID(page.Id, req.CycleIndex, req.StepNumber, req.Exhausted)
+	step := selectPinnedStep(snap.PinnedSteps, req.StepNumber)
+	if req.OperationID != op || req.PinnedPolicyVersion != page.PinnedPolicyVersion || step == nil {
+		writeTMFError(w, http.StatusConflict, "409", "operation does not match the pinned escalation policy")
 		return
 	}
-
-	// K25: Synchronously attempt 2xx delivery of the persisted step notification; return HTTP 503
-	// with `delivery_failed: true` if the pager webhook did not accept it so Temporal retries!
-	if savedNotif != nil {
-		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, savedNotif.WebhookURL, secretRefURI, savedNotif.OperationID, savedNotif.PayloadJSON, now)
-		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, savedNotif.ID, ok, status, errStr, savedNotif.Attempts+1, now)
-		page.DeliveryStatus = delivStatus
-		if !ok {
-			writeTMFJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"status":           page.Status,
-				"delivery_status":  delivStatus,
-				"delivery_failed":  true,
-				"current_step":     page.CurrentStep,
-				"current_cycle":    page.CurrentCycle,
-				"already_terminal": false,
-				"error":            errStr,
+	in := postgres.AdvanceIncidentPageStepInput{
+		TenantID: tenant, PageID: page.Id, CycleIndex: req.CycleIndex,
+		NextStep: req.StepNumber, OperationID: op, Exhausted: req.Exhausted,
+	}
+	// Replays use the persisted receiver, responder and event. A roster or
+	// policy edit cannot retarget an already queued operation.
+	result, err := in.Classify(page, snap.LastOperationID)
+	if err == nil && !result.Duplicate && !result.AlreadyTerminal {
+		at := time.Now().UTC()
+		preview := proto.Clone(page).(*v1.IncidentPage)
+		preview.CurrentCycle, preview.CurrentStep = req.CycleIndex, req.StepNumber
+		event := "escalated"
+		if req.Exhausted {
+			event, preview.Status = "exhausted", "EXHAUSTED"
+		} else {
+			preview.CurrentResponderPseudonymId = s.resolveStepResponderInternal(ctx, sess, tenant, page.TeamId, step, at)
+		}
+		in.NextResponderID = preview.CurrentResponderPseudonymId
+		in.Notification, err = s.notificationForPage(ctx, sess, preview, event, op, at)
+		if err == nil {
+			result, err = s.State.advancePage(ctx, sess, in, caller, "oncall.page_"+event, map[string]any{
+				"status": preview.Status, "step": req.StepNumber, "responder": in.NextResponderID,
+				"cycle": req.CycleIndex, "operation_id": op,
 			})
+		}
+	}
+	if errors.Is(err, postgres.ErrStaleEscalationStep) || errors.Is(err, postgres.ErrVersionConflict) {
+		writeTMFError(w, http.StatusConflict, "409", "stale page transition")
+		return
+	}
+	if err != nil {
+		writeTMFError(w, http.StatusServiceUnavailable, "503", "unable to persist escalation")
+		return
+	}
+	page = result.Page
+	if page.Status != "ACKNOWLEDGED" && page.Status != "RESOLVED" && page.DeliveryStatus != "SKIPPED" {
+		page, err = s.deliverPageOperation(ctx, page, op)
+		if err != nil {
+			writeTMFError(w, http.StatusServiceUnavailable, "503", "unable to confirm delivery")
 			return
 		}
 	}
-
-	writeTMFJSON(w, http.StatusOK, map[string]any{
-		"status":           page.Status,
-		"delivery_status":  page.DeliveryStatus,
-		"current_step":     page.CurrentStep,
-		"current_cycle":    page.CurrentCycle,
-		"already_terminal": false,
+	stopped := page.Status == "ACKNOWLEDGED" || page.Status == "RESOLVED"
+	if !stopped && (page.CurrentCycle != req.CycleIndex || page.CurrentStep != req.StepNumber || (page.Status == "EXHAUSTED") != req.Exhausted) {
+		writeTMFError(w, http.StatusConflict, "409", "page advanced during dispatch")
+		return
+	}
+	pending := !stopped && page.DeliveryStatus != "DELIVERED" && page.DeliveryStatus != "SKIPPED"
+	httpStatus := http.StatusOK
+	if pending {
+		httpStatus = http.StatusServiceUnavailable
+	}
+	writeTMFJSON(w, httpStatus, map[string]any{
+		"operation_id": op, "status": page.Status, "delivery_status": page.DeliveryStatus,
+		"delivery_failed": pending, "current_step": page.CurrentStep, "current_cycle": page.CurrentCycle,
+		"already_terminal": stopped || (result.AlreadyTerminal && !pending),
+		"duplicate":        result.Duplicate, "deduplicated": result.Duplicate,
 	})
 }
 
@@ -2612,9 +1888,9 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 	workItemID string,
 	alarmID string,
 	reason string,
-) {
+) error {
 	if s == nil || s.State == nil || tenantID == "" || (strings.TrimSpace(workItemID) == "" && strings.TrimSpace(alarmID) == "") {
-		return
+		return nil
 	}
 	buildSigEnv := func(pageID, wfID string) temporal.WALDispatchEnvelope {
 		return temporal.WALDispatchEnvelope{
@@ -2644,7 +1920,8 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 			AuthorizedTenantIDs: []string{tenantID},
 			WriteTenantID:       tenantID,
 		}
-		resolvedPages, _ = s.State.PGStore.AutoResolveIncidentPagesForTarget(
+		var err error
+		resolvedPages, err = s.State.PGStore.AutoResolveIncidentPagesForTarget(
 			ctx,
 			sess,
 			tenantID,
@@ -2656,11 +1933,14 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 				return b
 			},
 		)
+		if err != nil {
+			return err
+		}
 	} else {
 		now := timestamppb.Now()
 		s.State.mu.Lock()
 		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED" {
+			if pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED" && pg.Status != "EXHAUSTED" {
 				continue
 			}
 			matched := (workItemID != "" && pg.WorkItemId == workItemID) || (alarmID != "" && pg.AlarmId == alarmID)
@@ -2672,6 +1952,7 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 				pg.AcknowledgedByPseudonymId = caller.SubjectID
 			}
 			pg.Status = "RESOLVED"
+			s.State.setPageNotificationLocked(pg, "", nil)
 			pg.ResolvedAt = now
 			pg.UpdatedAt = now
 			resolvedPages = append(resolvedPages, proto.Clone(pg).(*v1.IncidentPage))
@@ -2683,8 +1964,11 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 		if s.State.PGStore == nil && s.State.Temporal != nil && pg.TemporalWorkflowId != "" {
 			_ = s.State.Temporal.DispatchNow(ctx, buildSigEnv(pg.Id, pg.TemporalWorkflowId))
 		}
-		s.deliverPagingCloudEvent(ctx, sess, "io.openmsp.oncall.page.resolved.v1", pg)
+		if err := s.queuePageStatus(ctx, sess, pg); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // Auto-trigger hooks for P1/P2 Trouble Tickets (create, priority promotion, team reassignment `B25`),

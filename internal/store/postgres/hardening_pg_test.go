@@ -554,17 +554,64 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		t.Fatalf("K26 violated: expected ErrStaleEscalationStep, got %v", err)
 	}
 
-	// Outbox claim + delivery confirmation updates incident_pages.delivery_status (`K25`)!
-	notifs, err := st.ClaimPendingOnCallNotifications(ctx, sess, tid, time.Now().UTC().Add(time.Minute), 10)
-	if err != nil || len(notifs) != 2 {
-		t.Fatalf("expected 2 outbox notifications (step 1 & step 2), got %d err=%v", len(notifs), err)
+	now := time.Now().UTC().Add(time.Minute)
+	claim, err := st.ClaimOnCallNotification(ctx, sess, tid, "", now)
+	if err != nil || claim == nil || claim.OperationID != "op-c0-s2" {
+		t.Fatalf("claim should omit step 1: %+v %v", claim, err)
 	}
-	if _, err := st.MarkOnCallNotificationResult(ctx, sess, tid, notifs[1].ID, true, 200, "", 5, time.Now().UTC()); err != nil {
-		t.Fatalf("MarkOnCallNotificationResult: %v", err)
+	if second, err := st.ClaimOnCallNotification(ctx, sess, tid, claim.OperationID, now); err != nil || second != nil {
+		t.Fatalf("concurrent claim: %+v %v", second, err)
 	}
-	refreshedPage, _ := st.GetIncidentPage(ctx, sess, tid, page.Id)
-	if refreshedPage.DeliveryStatus != "DELIVERED" {
-		t.Fatalf("expected page DeliveryStatus=DELIVERED after 200 confirmation, got %q", refreshedPage.DeliveryStatus)
+	if err := st.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE public.oncall_notification_outbox SET claimed_until=now()-interval '1 second' WHERE id=$1", claim.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := st.ClaimOnCallNotification(ctx, sess, tid, "", now)
+	if err != nil || retry == nil || retry.ClaimID == claim.ClaimID {
+		t.Fatalf("lease did not expire: %+v %v", retry, err)
+	}
+	if saved, err := st.FinishOnCallNotification(ctx, sess, *retry, 200, "", now); err != nil || !saved {
+		t.Fatalf("finish: %t, %v", saved, err)
+	}
+	if saved, err := st.FinishOnCallNotification(ctx, sess, *claim, 503, "late failure", now); err != nil || saved {
+		t.Fatalf("late claim was saved: %t, %v", saved, err)
+	}
+	refreshedPage, err := st.GetIncidentPage(ctx, sess, tid, page.Id)
+	if err != nil || refreshedPage.DeliveryStatus != "DELIVERED" {
+		t.Fatalf("delivery regressed: %+v %v", refreshedPage, err)
+	}
+	if after, err := st.ClaimOnCallNotification(ctx, sess, tid, "", now.Add(time.Hour)); err != nil || after != nil {
+		t.Fatalf("redelivered: %+v %v", after, err)
+	}
+
+	exhaust := AdvanceIncidentPageStepInput{
+		TenantID: tid, PageID: page.Id, NextStep: 2, OperationID: "exhausted", Exhausted: true,
+		Notification: &OnCallNotificationRecord{WebhookURL: "https://pager.invalid/hook"},
+	}
+	exhausted, err := st.AdvanceIncidentPageStepCAS(ctx, sess, exhaust)
+	if err != nil || exhausted.Page.DeliveryStatus != "SAVED_QUEUED" {
+		t.Fatalf("exhaustion lost: %+v %v", exhausted, err)
+	}
+	terminal, err := st.ClaimOnCallNotification(ctx, sess, tid, "", now)
+	if err != nil || terminal == nil || terminal.OperationID != "exhausted" {
+		t.Fatalf("missing independent exhaustion receipt: %+v %v", terminal, err)
+	}
+	if saved, err := st.FinishOnCallNotification(ctx, sess, *terminal, 503, "busy", now); err != nil || !saved {
+		t.Fatalf("failed attempt: %t %v", saved, err)
+	}
+	if _, _, err := st.AcknowledgeIncidentPageAtomic(ctx, sess, tid, page.Id, actorID, true, true, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := st.ClaimOnCallNotification(ctx, sess, tid, "", now.Add(time.Hour)); err != nil || after != nil {
+		t.Fatalf("claimed after resolution: %+v %v", after, err)
+	}
+	var cancelled int
+	if err := st.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT count(*) FROM public.oncall_notification_outbox WHERE page_id=$1 AND status='CANCELLED'", page.Id).Scan(&cancelled)
+	}); err != nil || cancelled != 2 {
+		t.Fatalf("expected both stale steps to be cancelled: %d %v", cancelled, err)
 	}
 }
 

@@ -529,8 +529,9 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 	}
 	mtlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: workerTLS, ForceAttemptHTTP2: true}}
 	advBody, _ := json.Marshal(map[string]any{
-		"tenant_id":   id.DemoTenantFjordBankID,
-		"page_id":     triggeredPage.Id,
+		"tenant_id":             id.DemoTenantFjordBankID,
+		"page_id":               triggeredPage.Id,
+		"pinned_policy_version": triggeredPage.PinnedPolicyVersion, "operation_id": triggeredPage.Id + ":c0:s2",
 		"step_number": 2,
 		"cycle_index": 0,
 		"exhausted":   false,
@@ -1047,11 +1048,26 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	defer state.Close(ctx)
 	state.AllowLoopbackWebhooksForTest = true
 
-	var pagerReturn503 atomic.Bool
+	var pagerReturn503, blockOne atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
 	var pagerAttempts atomic.Int32
 	var pagerAccepted atomic.Int32
 	pagerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pagerAttempts.Add(1)
+		op := r.Header.Get("X-OpenMSP-Operation-Id")
+		if op == "" || r.Header.Get("Idempotency-Key") != op {
+			t.Errorf("missing receiver operation key %q", op)
+		}
+		if blockOne.Swap(false) {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
+		}
 		if pagerReturn503.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -1300,6 +1316,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	mtlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: workerTLS, ForceAttemptHTTP2: true}}
 	postAdvance := func(payload map[string]any) (int, map[string]any) {
 		t.Helper()
+		payload["pinned_policy_version"] = trig1.Msg.Page.PinnedPolicyVersion
 		b, _ := json.Marshal(payload)
 		resp, dErr := mtlsClient.Post(internalSrv.URL+"/internal/v1/oncall/advance-step", "application/json", bytes.NewReader(b))
 		if dErr != nil {
@@ -1382,11 +1399,65 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 		t.Fatalf("K26: expected repeat cycle (c1, s1) to succeed 200, got code=%d body=%+v", codeCycle1, bodyCycle1)
 	}
 
-	// K25: Background outbox processor retries the initially failed trigger notification once due -> DELIVERED!
-	attemptedOutbox, deliveredOutbox, oErr := state.ProcessPendingOnCallNotificationsAt(ctx, time.Now().UTC().Add(5*time.Second))
-	if oErr != nil || attemptedOutbox < 1 || deliveredOutbox < 1 {
-		t.Fatalf("K25: expected ProcessPendingOnCallNotificationsAt to deliver queued initial trigger, got attempted=%d delivered=%d err=%v",
-			attemptedOutbox, deliveredOutbox, oErr)
+	// A newer step supersedes the pending initial page.
+	attempted, delivered, err := state.ProcessPendingOnCallNotificationsAt(ctx, time.Now().Add(time.Minute))
+	if err != nil || attempted != 0 || delivered != 0 {
+		t.Fatalf("superseded trigger sent: %d %d %v", attempted, delivered, err)
+	}
+
+	// Hold a receiver open while a duplicate callback and background scanner
+	// compete. Neither can confirm the receipt or issue a second POST.
+	blockOne.Store(true)
+	before := pagerAttempts.Load()
+	fresh := func() map[string]any {
+		return map[string]any{
+			"tenant_id": id.DemoTenantFjordBankID, "page_id": pageID, "step_number": 2, "cycle_index": 1, "operation_id": pageID + ":c1:s2",
+		}
+	}
+	first := make(chan int, 1)
+	go func() {
+		raw := fresh()
+		raw["pinned_policy_version"] = trig1.Msg.Page.PinnedPolicyVersion
+		b, _ := json.Marshal(raw)
+		res, err := mtlsClient.Post(internalSrv.URL+"/internal/v1/oncall/advance-step", "application/json", bytes.NewReader(b))
+		if err != nil {
+			first <- 0
+			return
+		}
+		res.Body.Close()
+		first <- res.StatusCode
+	}()
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("receiver never saw the first request")
+	}
+	duplicateCode, body := postAdvance(fresh())
+	attempted, _, err = state.ProcessPendingOnCallNotificationsAt(ctx, time.Now().Add(time.Minute))
+	close(release)
+	if status := <-first; status != 200 || duplicateCode != 503 || body["delivery_failed"] != true || attempted != 0 || err != nil || pagerAttempts.Load() != before+1 {
+		t.Fatalf("concurrent dispatch status=%d duplicate=%d body=%v background=%d err=%v requests=%d", status, duplicateCode, body, attempted, err, pagerAttempts.Load()-before)
+	}
+
+	// The final event has its own receipt even though its cycle and step
+	// are identical to the last successfully delivered responder.
+	exhaust := fresh()
+	exhaust["operation_id"] = pageID + ":c1:s2:exhausted"
+	exhaust["exhausted"] = true
+	pagerReturn503.Store(true)
+	for range 5 {
+		code, body := postAdvance(exhaust)
+		if code != 503 || body["delivery_failed"] != true || body["already_terminal"] == true {
+			t.Fatalf("exhaustion acknowledged while receiver offline: %d %v", code, body)
+		}
+	}
+	pagerReturn503.Store(false)
+	before = pagerAttempts.Load()
+	for range 2 {
+		code, body := postAdvance(exhaust)
+		if code != 200 || body["delivery_status"] != "DELIVERED" || body["status"] != "EXHAUSTED" || pagerAttempts.Load() != before+1 {
+			t.Fatalf("exhaustion receipt: %d %v attempts %d", code, body, pagerAttempts.Load()-before)
+		}
 	}
 
 	// Resolve page, then verify W32 (acknowledging an already-RESOLVED page does NOT fire a misleading ack webhook!)

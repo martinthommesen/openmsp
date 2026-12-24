@@ -474,9 +474,6 @@ type State struct {
 	oidcClientCachedID string
 	oidcClientCachedAt time.Time
 	oidcClientInFlight chan struct{}
-
-	pagingWebhookSem chan struct{}
-	pagingWebhookWg  sync.WaitGroup
 }
 
 type relayedRingItem struct {
@@ -884,7 +881,6 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		storeEpochID:            id.DeterministicV5("epoch:openmsp-v03-primary"),
 		browserCacheNonces:      make(map[string]browserCacheNonceEntry),
 		idempotencyLedger:       make(map[idempotencyKeyComposite]*memIdempotencyEntry),
-		pagingWebhookSem:        make(chan struct{}, 32),
 		emailPepper:             pepper,
 		KMS:                     kmsProvider,
 		Authz:                   authzEngine,
@@ -1226,7 +1222,6 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 	return func() {
 		cancel()
 		wg.Wait()
-		s.pagingWebhookWg.Wait()
 	}
 }
 
@@ -1234,7 +1229,6 @@ func (s *State) Close(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	s.pagingWebhookWg.Wait()
 	if s.Temporal != nil {
 		s.Temporal.Close()
 	}

@@ -1457,6 +1457,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.end(
           JSON.stringify({
             status: "TRIGGERED",
+            operation_id: receivedBodies.at(-1)?.operation_id,
             delivery_status: "DELIVERED",
             current_step: 2,
             current_cycle: 0,

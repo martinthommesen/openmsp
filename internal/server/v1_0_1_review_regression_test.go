@@ -1256,6 +1256,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	}
 	mtlsClient := &http.Client{Transport: &http.Transport{TLSClientConfig: workerTLS, ForceAttemptHTTP2: true}}
 	postAdvance := func(body map[string]any) (int, map[string]any) {
+		body["pinned_policy_version"] = pages[0].PinnedPolicyVersion
 		raw, _ := json.Marshal(body)
 		resp, dErr := mtlsClient.Post(internalSrv.URL+"/internal/v1/oncall/advance-step", "application/json", bytes.NewReader(raw))
 		if dErr != nil {

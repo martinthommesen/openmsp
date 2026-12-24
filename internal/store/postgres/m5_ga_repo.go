@@ -863,7 +863,9 @@ func scanIncidentPageSnapshotFromScanner(sc rowScanner) (*IncidentPageWithSnapsh
 	pg.UpdatedAt = timestamppb.New(updAt)
 	var steps []*v1.EscalationStep
 	if len(pinnedStepsRaw) > 0 {
-		_ = json.Unmarshal(pinnedStepsRaw, &steps)
+		if err := json.Unmarshal(pinnedStepsRaw, &steps); err != nil {
+			return nil, err
+		}
 	}
 	return &IncidentPageWithSnapshot{
 		Page:            &pg,
@@ -897,400 +899,8 @@ func normalizeDeliveryStatus(raw string) string {
 	}
 }
 
-// OnCallNotificationRecord represents a durable row in `public.oncall_notification_outbox` (`K25`).
-type OnCallNotificationRecord struct {
-	ID             string
-	TenantID       string
-	PageID         string
-	CycleIndex     int32
-	StepNumber     int32
-	OperationID    string
-	WebhookURL     string
-	PayloadJSON    []byte
-	Status         string // PENDING | DELIVERED | FAILED | DEAD_LETTER | CANCELLED
-	Attempts       int32
-	LastHTTPStatus int32
-	LastError      string
-	NextAttemptAt  time.Time
-	DeliveredAt    *time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-}
-
-func insertOnCallNotificationTx(ctx context.Context, tx pgx.Tx, rec OnCallNotificationRecord) (*OnCallNotificationRecord, bool, error) {
-	if rec.ID == "" || !id.IsUUID(rec.ID) {
-		rec.ID = id.NewV7()
-	}
-	if rec.StepNumber < 1 {
-		rec.StepNumber = 1
-	}
-	if rec.CycleIndex < 0 {
-		rec.CycleIndex = 0
-	}
-	payload := rec.PayloadJSON
-	if len(payload) == 0 {
-		payload = []byte("{}")
-	}
-	nextAt := rec.NextAttemptAt
-	if nextAt.IsZero() {
-		nextAt = time.Now().UTC()
-	}
-	var out OnCallNotificationRecord
-	var lastHTTP *int32
-	var lastErr *string
-	qErr := tx.QueryRow(ctx, `
-		INSERT INTO public.oncall_notification_outbox (
-			id, tenant_id, page_id, cycle_index, step_number, operation_id,
-			webhook_url, payload_json, status, next_attempt_at
-		) VALUES (
-			$1::UUID, $2::UUID, $3::UUID, $4, $5, $6,
-			$7, $8::JSONB, 'PENDING', $9
-		)
-		ON CONFLICT (tenant_id, page_id, cycle_index, step_number) DO NOTHING
-		RETURNING id::TEXT, tenant_id::TEXT, page_id::TEXT, cycle_index, step_number, operation_id,
-		          webhook_url, payload_json, status, attempts, last_http_status, last_error,
-		          next_attempt_at, delivered_at, created_at, updated_at
-	`,
-		rec.ID, rec.TenantID, rec.PageID, rec.CycleIndex, rec.StepNumber, strings.TrimSpace(rec.OperationID),
-		strings.TrimSpace(rec.WebhookURL), payload, nextAt.UTC(),
-	).Scan(
-		&out.ID, &out.TenantID, &out.PageID, &out.CycleIndex, &out.StepNumber, &out.OperationID,
-		&out.WebhookURL, &out.PayloadJSON, &out.Status, &out.Attempts, &lastHTTP, &lastErr,
-		&out.NextAttemptAt, &out.DeliveredAt, &out.CreatedAt, &out.UpdatedAt,
-	)
-	if errors.Is(qErr, pgx.ErrNoRows) {
-		// Already queued for `(tenant_id, page_id, cycle_index, step_number)` — return existing receipt!
-		if fErr := tx.QueryRow(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, page_id::TEXT, cycle_index, step_number, operation_id,
-			       webhook_url, payload_json, status, attempts, last_http_status, last_error,
-			       next_attempt_at, delivered_at, created_at, updated_at
-			  FROM public.oncall_notification_outbox
-			 WHERE tenant_id = $1::UUID AND page_id = $2::UUID AND cycle_index = $3 AND step_number = $4
-		`, rec.TenantID, rec.PageID, rec.CycleIndex, rec.StepNumber).Scan(
-			&out.ID, &out.TenantID, &out.PageID, &out.CycleIndex, &out.StepNumber, &out.OperationID,
-			&out.WebhookURL, &out.PayloadJSON, &out.Status, &out.Attempts, &lastHTTP, &lastErr,
-			&out.NextAttemptAt, &out.DeliveredAt, &out.CreatedAt, &out.UpdatedAt,
-		); fErr != nil {
-			return nil, false, fErr
-		}
-		if lastHTTP != nil {
-			out.LastHTTPStatus = *lastHTTP
-		}
-		if lastErr != nil {
-			out.LastError = *lastErr
-		}
-		return &out, false, nil
-	}
-	if qErr != nil {
-		return nil, false, qErr
-	}
-	if lastHTTP != nil {
-		out.LastHTTPStatus = *lastHTTP
-	}
-	if lastErr != nil {
-		out.LastError = *lastErr
-	}
-	return &out, true, nil
-}
-
-// EnqueueOnCallNotification idempotently persists an outbound on-call paging notification in
-// `public.oncall_notification_outbox` keyed by `(tenant_id, page_id, cycle_index, step_number)` (`K25`).
-func (s *Store) EnqueueOnCallNotification(ctx context.Context, sess SessionContext, rec OnCallNotificationRecord) (*OnCallNotificationRecord, bool, error) {
-	var out *OnCallNotificationRecord
-	var inserted bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var iErr error
-		out, inserted, iErr = insertOnCallNotificationTx(ctx, tx, rec)
-		return iErr
-	})
-	return out, inserted, err
-}
-
-// ClaimPendingOnCallNotifications claims due `PENDING` paging notifications using
-// `FOR UPDATE SKIP LOCKED` and leases them for 30s (`K25`).
-func (s *Store) ClaimPendingOnCallNotifications(ctx context.Context, sess SessionContext, tenantID string, now time.Time, batchSize int) ([]OnCallNotificationRecord, error) {
-	if batchSize <= 0 || batchSize > 64 {
-		batchSize = 16
-	}
-	nowUTC := now.UTC()
-	var out []OnCallNotificationRecord
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			WITH due AS (
-				SELECT id
-				  FROM public.oncall_notification_outbox
-				 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-				   AND upper(status) = 'PENDING'
-				   AND next_attempt_at <= $2
-				 ORDER BY next_attempt_at ASC, created_at ASC
-				 LIMIT $3
-				   FOR UPDATE SKIP LOCKED
-			)
-			UPDATE public.oncall_notification_outbox o
-			   SET next_attempt_at = $2 + interval '30 seconds',
-			       updated_at = now()
-			  FROM due
-			 WHERE o.id = due.id
-			 RETURNING o.id::TEXT, o.tenant_id::TEXT, o.page_id::TEXT, o.cycle_index, o.step_number,
-			           o.operation_id, o.webhook_url, o.payload_json, o.status, o.attempts,
-			           o.last_http_status, o.last_error, o.next_attempt_at, o.delivered_at,
-			           o.created_at, o.updated_at
-		`, strings.TrimSpace(tenantID), nowUTC, batchSize)
-		if qErr != nil {
-			return qErr
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var r OnCallNotificationRecord
-			var lastHTTP *int32
-			var lastErr *string
-			if sErr := rows.Scan(
-				&r.ID, &r.TenantID, &r.PageID, &r.CycleIndex, &r.StepNumber,
-				&r.OperationID, &r.WebhookURL, &r.PayloadJSON, &r.Status, &r.Attempts,
-				&lastHTTP, &lastErr, &r.NextAttemptAt, &r.DeliveredAt,
-				&r.CreatedAt, &r.UpdatedAt,
-			); sErr != nil {
-				return sErr
-			}
-			if lastHTTP != nil {
-				r.LastHTTPStatus = *lastHTTP
-			}
-			if lastErr != nil {
-				r.LastError = *lastErr
-			}
-			out = append(out, r)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-// MarkOnCallNotificationResult records the outcome of a webhook delivery attempt (requiring
-// HTTP `2xx` for `DELIVERED`), schedules exponential retry or `DEAD_LETTER` exhaustion, and
-// synchronizes `incident_pages.delivery_status` (`DELIVERED` | `DELIVERY_PENDING` | `DELIVERY_FAILED`) (`K25`, `W32`).
-func (s *Store) MarkOnCallNotificationResult(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, notificationID string,
-	delivered bool,
-	httpStatus int32,
-	errMsg string,
-	maxAttempts int32,
-	nextAttemptAt time.Time,
-) (*OnCallNotificationRecord, error) {
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	if nextAttemptAt.IsZero() {
-		nextAttemptAt = time.Now().UTC().Add(5 * time.Second)
-	}
-	var out OnCallNotificationRecord
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var curAttempts int32
-		var pageID string
-		if qErr := tx.QueryRow(ctx, `
-			SELECT attempts, page_id::TEXT
-			  FROM public.oncall_notification_outbox
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			 FOR UPDATE
-		`, tenantID, notificationID).Scan(&curAttempts, &pageID); qErr != nil {
-			return qErr
-		}
-		newAttempts := curAttempts + 1
-		newStatus := "PENDING"
-		pageDeliveryStatus := "DELIVERY_PENDING"
-		var deliveredAt *time.Time
-		if delivered {
-			newStatus = "DELIVERED"
-			pageDeliveryStatus = "DELIVERED"
-			now := time.Now().UTC()
-			deliveredAt = &now
-		} else if newAttempts >= maxAttempts {
-			newStatus = "DEAD_LETTER"
-			pageDeliveryStatus = "DELIVERY_FAILED"
-		}
-
-		var lastHTTP *int32
-		var lastErr *string
-		if uErr := tx.QueryRow(ctx, `
-			UPDATE public.oncall_notification_outbox
-			   SET status = $3,
-			       attempts = $4,
-			       last_http_status = $5,
-			       last_error = NULLIF($6, ''),
-			       next_attempt_at = $7,
-			       delivered_at = COALESCE($8, delivered_at),
-			       updated_at = now()
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			 RETURNING id::TEXT, tenant_id::TEXT, page_id::TEXT, cycle_index, step_number,
-			           operation_id, webhook_url, payload_json, status, attempts,
-			           last_http_status, last_error, next_attempt_at, delivered_at,
-			           created_at, updated_at
-		`, tenantID, notificationID, newStatus, newAttempts, httpStatus, strings.TrimSpace(errMsg), nextAttemptAt.UTC(), deliveredAt).Scan(
-			&out.ID, &out.TenantID, &out.PageID, &out.CycleIndex, &out.StepNumber,
-			&out.OperationID, &out.WebhookURL, &out.PayloadJSON, &out.Status, &out.Attempts,
-			&lastHTTP, &lastErr, &out.NextAttemptAt, &out.DeliveredAt,
-			&out.CreatedAt, &out.UpdatedAt,
-		); uErr != nil {
-			return uErr
-		}
-		if lastHTTP != nil {
-			out.LastHTTPStatus = *lastHTTP
-		}
-		if lastErr != nil {
-			out.LastError = *lastErr
-		}
-		_, pErr := tx.Exec(ctx, `
-			UPDATE public.incident_pages
-			   SET delivery_status = $3,
-			       updated_at = now()
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, pageID, pageDeliveryStatus)
-		return pErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// ListOnCallNotificationsForPage lists durable notification outbox records for a page (`K25`).
-func (s *Store) ListOnCallNotificationsForPage(ctx context.Context, sess SessionContext, tenantID, pageID string) ([]OnCallNotificationRecord, error) {
-	var out []OnCallNotificationRecord
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, page_id::TEXT, cycle_index, step_number,
-			       operation_id, webhook_url, payload_json, status, attempts,
-			       last_http_status, last_error, next_attempt_at, delivered_at,
-			       created_at, updated_at
-			  FROM public.oncall_notification_outbox
-			 WHERE tenant_id = $1::UUID AND page_id = $2::UUID
-			 ORDER BY cycle_index ASC, step_number ASC, created_at ASC
-		`, tenantID, pageID)
-		if qErr != nil {
-			return qErr
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var r OnCallNotificationRecord
-			var lastHTTP *int32
-			var lastErr *string
-			if sErr := rows.Scan(
-				&r.ID, &r.TenantID, &r.PageID, &r.CycleIndex, &r.StepNumber,
-				&r.OperationID, &r.WebhookURL, &r.PayloadJSON, &r.Status, &r.Attempts,
-				&lastHTTP, &lastErr, &r.NextAttemptAt, &r.DeliveredAt,
-				&r.CreatedAt, &r.UpdatedAt,
-			); sErr != nil {
-				return sErr
-			}
-			if lastHTTP != nil {
-				r.LastHTTPStatus = *lastHTTP
-			}
-			if lastErr != nil {
-				r.LastError = *lastErr
-			}
-			out = append(out, r)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) UpsertIncidentPage(ctx context.Context, sess SessionContext, pg *v1.IncidentPage) (*v1.IncidentPage, error) {
-	if pg.Id == "" || !id.IsUUID(pg.Id) {
-		pg.Id = id.NewV7()
-	}
-	if pg.Visibility == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED {
-		pg.Visibility = v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
-	}
-	delivStatus := normalizeDeliveryStatus(pg.DeliveryStatus)
-	var ackAt, resAt *time.Time
-	if pg.AcknowledgedAt != nil && pg.AcknowledgedAt.IsValid() {
-		t := pg.AcknowledgedAt.AsTime().UTC()
-		ackAt = &t
-	}
-	if pg.ResolvedAt != nil && pg.ResolvedAt.IsValid() {
-		t := pg.ResolvedAt.AsTime().UTC()
-		resAt = &t
-	}
-	var trigAt, updAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var pinnedVer int64
-		var pinnedSteps []byte
-		if qErr := tx.QueryRow(ctx, `
-			SELECT version, steps_json
-			  FROM public.escalation_policies
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, pg.TenantId, pg.EscalationPolicyId).Scan(&pinnedVer, &pinnedSteps); qErr != nil {
-			return qErr
-		}
-		if len(pinnedSteps) == 0 {
-			pinnedSteps = []byte("[]")
-		}
-		if pg.PinnedPolicyVersion <= 0 {
-			pg.PinnedPolicyVersion = pinnedVer
-		}
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.incident_pages (
-				id, tenant_id, work_item_id, alarm_id, escalation_policy_id, team_id,
-				status, current_step, current_cycle, delivery_status,
-				pinned_policy_version, pinned_steps_json,
-				current_responder_pseudonym_id, temporal_workflow_id,
-				summary, trigger_reason, acknowledged_by_pseudonym_id, visibility, acknowledged_at, resolved_at
-			) VALUES (
-				$1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID, $6::UUID,
-				$7, $8, $9, $10,
-				$11, $12::JSONB,
-				$13::UUID, $14,
-				$15, $16, $17::UUID, $18::visibility_tier, $19, $20
-			)
-			ON CONFLICT (tenant_id, id) DO UPDATE
-			   SET status = EXCLUDED.status,
-			       current_step = EXCLUDED.current_step,
-			       current_cycle = EXCLUDED.current_cycle,
-			       delivery_status = EXCLUDED.delivery_status,
-			       current_responder_pseudonym_id = EXCLUDED.current_responder_pseudonym_id,
-			       acknowledged_by_pseudonym_id = COALESCE(EXCLUDED.acknowledged_by_pseudonym_id, public.incident_pages.acknowledged_by_pseudonym_id),
-			       visibility = EXCLUDED.visibility,
-			       acknowledged_at = COALESCE(EXCLUDED.acknowledged_at, public.incident_pages.acknowledged_at),
-			       resolved_at = COALESCE(EXCLUDED.resolved_at, public.incident_pages.resolved_at),
-			       updated_at = now()
-			RETURNING triggered_at, updated_at
-		`,
-			pg.Id, pg.TenantId, nullableUUID(pg.WorkItemId), nullableUUID(pg.AlarmId),
-			pg.EscalationPolicyId, pg.TeamId, pg.Status, max(int32(1), pg.CurrentStep), max(int32(0), pg.CurrentCycle),
-			delivStatus, pg.PinnedPolicyVersion, pinnedSteps,
-			nullableUUID(pg.CurrentResponderPseudonymId), pg.TemporalWorkflowId,
-			pg.Summary, pg.TriggerReason, nullableUUID(pg.AcknowledgedByPseudonymId),
-			normalizeIncidentPageSQLVisibility(pg.Visibility), ackAt, resAt,
-		).Scan(&trigAt, &updAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	pg.DeliveryStatus = delivStatus
-	pg.TriggeredAt = timestamppb.New(trigAt)
-	pg.UpdatedAt = timestamppb.New(updAt)
-	return pg, nil
-}
-
-// TriggerIncidentPageAtomic deduplicates active (`TRIGGERED`/`ACKNOWLEDGED`) work-item pages,
-// pins `pinned_policy_version` and `pinned_steps_json` from the active policy (`K27`), inserts
-// `public.incident_pages`, appends a transactional `wal_relay_events` row on
-// `openmsp.<tenant_id>.temporal` (`start_workflow`), and seals the chain-bound `audit_ledger`
-// entry inside a single PostgreSQL transaction (`M5-P0-07`).
-func (s *Store) TriggerIncidentPageAtomic(
-	ctx context.Context,
-	sess SessionContext,
-	pg *v1.IncidentPage,
-	walDispatchJSON []byte,
-	auditIn *AuditAppendInput,
-) (*v1.IncidentPage, bool, *audit.Entry, error) {
-	return s.TriggerIncidentPageAtomicWithNotification(ctx, sess, pg, walDispatchJSON, nil, auditIn)
-}
-
-// TriggerIncidentPageAtomicWithNotification executes `TriggerIncidentPageAtomic` and also
-// persists an initial `oncall_notification_outbox` record inside the SAME transaction (`K25`, `K27`).
+// TriggerIncidentPageAtomicWithNotification pins the policy snapshot, starts
+// the workflow through the WAL relay and queues the initial notification.
 func (s *Store) TriggerIncidentPageAtomicWithNotification(
 	ctx context.Context,
 	sess SessionContext,
@@ -1306,7 +916,9 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 		pg.Visibility = v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
 	}
 	delivStatus := normalizeDeliveryStatus(pg.DeliveryStatus)
-	if initialNotif != nil && delivStatus == "PENDING" {
+	initialOp := ""
+	if initialNotif != nil {
+		initialOp = initialNotif.OperationID
 		delivStatus = "SAVED_QUEUED"
 	}
 	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
@@ -1370,13 +982,13 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 				status, current_step, current_cycle, delivery_status,
 				pinned_policy_version, pinned_steps_json,
 				current_responder_pseudonym_id, temporal_workflow_id,
-				summary, trigger_reason, acknowledged_by_pseudonym_id, visibility
+				summary, trigger_reason, acknowledged_by_pseudonym_id, visibility, last_operation_id
 			) VALUES (
 				$1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID, $6::UUID,
 				'TRIGGERED', $7, $8, $9,
 				$10, $11::JSONB,
 				$12::UUID, $13,
-				$14, $15, NULL, $16::visibility_tier
+				$14, $15, NULL, $16::visibility_tier, $17
 			)
 		`
 		if id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
@@ -1393,7 +1005,7 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 			pg.EscalationPolicyId, pg.TeamId, max(int32(1), pg.CurrentStep), max(int32(0), pg.CurrentCycle), delivStatus,
 			pinnedVer, pinnedSteps,
 			nullableUUID(pg.CurrentResponderPseudonymId), pg.TemporalWorkflowId,
-			pg.Summary, pg.TriggerReason, normalizeIncidentPageSQLVisibility(pg.Visibility),
+			pg.Summary, pg.TriggerReason, normalizeIncidentPageSQLVisibility(pg.Visibility), initialOp,
 		).Scan(&trigAt, &updAt)
 		if errors.Is(insErr, pgx.ErrNoRows) && id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
 			existing, qErr := scanIncidentPageFromScanner(tx.QueryRow(ctx, `
@@ -1430,10 +1042,9 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 			nCopy := *initialNotif
 			nCopy.TenantID = pg.TenantId
 			nCopy.PageID = pg.Id
-			if nCopy.StepNumber < 1 {
-				nCopy.StepNumber = pg.CurrentStep
-			}
-			if _, _, nErr := insertOnCallNotificationTx(ctx, tx, nCopy); nErr != nil {
+			nCopy.PageStatus = pg.Status
+			nCopy.CycleIndex, nCopy.StepNumber = pg.CurrentCycle, pg.CurrentStep
+			if nErr := insertOnCallNotificationTx(ctx, tx, nCopy); nErr != nil {
 				return nErr
 			}
 		}
@@ -1504,6 +1115,10 @@ func (s *Store) AcknowledgeIncidentPageAtomic(
 			return pgx.ErrNoRows
 		}
 
+		if cur.Status == "RESOLVED" || (!resolve && cur.Status == "ACKNOWLEDGED") {
+			updated = cur
+			return nil
+		}
 		now := time.Now().UTC()
 		var ackAt, resAt *time.Time
 		if cur.AcknowledgedAt != nil && cur.AcknowledgedAt.IsValid() {
@@ -1531,7 +1146,7 @@ func (s *Store) AcknowledgeIncidentPageAtomic(
 		var updAt time.Time
 		if err := tx.QueryRow(ctx, `
 			UPDATE public.incident_pages
-			   SET status = $3,
+			   SET status = $3, delivery_status='SKIPPED',last_operation_id=NULL,
 			       acknowledged_by_pseudonym_id = $4::UUID,
 			       acknowledged_at = $5,
 			       resolved_at = $6,
@@ -1542,6 +1157,7 @@ func (s *Store) AcknowledgeIncidentPageAtomic(
 			return err
 		}
 		cur.UpdatedAt = timestamppb.New(updAt)
+		cur.DeliveryStatus = "SKIPPED"
 		updated = cur
 
 		if buildSignalJSON != nil && strings.TrimSpace(cur.TemporalWorkflowId) != "" {
@@ -1593,20 +1209,31 @@ type AdvanceIncidentPageStepInput struct {
 
 type AdvanceIncidentPageStepResult struct {
 	Page            *v1.IncidentPage
-	PinnedSteps     []*v1.EscalationStep
 	AlreadyTerminal bool
 	Duplicate       bool
-	Notification    *OnCallNotificationRecord
 }
 
-// AdvanceIncidentPageStepCAS atomically advances a `TRIGGERED` page using `(current_cycle, current_step)`
-// CAS progression:
-//   - Terminal pages return `AlreadyTerminal: true` without mutating or notifying.
-//   - Duplicate `(cycle_index, step_number)` or duplicate `operation_id` returns `Duplicate: true`
-//     with the cached page receipt and sends ZERO duplicate notifications (`K26`).
-//   - Out-of-order/stale `(cycle_index, step_number)` returns `ErrStaleEscalationStep` (`K26`).
-//   - Valid forward transitions commit the page update, optional `oncall_notification_outbox` row,
-//     and chain-bound audit entry inside one ACID transaction (`K25`).
+// Classify compares an operation with the locked page. Exhaustion is a
+// separate operation at the final step, so its retry can still need delivery.
+func (in AdvanceIncidentPageStepInput) Classify(cur *v1.IncidentPage, lastOperationID string) (AdvanceIncidentPageStepResult, error) {
+	res := AdvanceIncidentPageStepResult{Page: cur}
+	if cur.Status == "ACKNOWLEDGED" || cur.Status == "RESOLVED" {
+		res.AlreadyTerminal = true
+		return res, nil
+	}
+	if in.OperationID != "" && in.OperationID == lastOperationID {
+		res.Duplicate = true
+		res.AlreadyTerminal = cur.Status == "EXHAUSTED"
+		return res, nil
+	}
+	same := in.CycleIndex == cur.CurrentCycle && in.NextStep == cur.CurrentStep
+	if cur.Status != "TRIGGERED" || in.OperationID == "" || (in.Exhausted && !same) ||
+		(!in.Exhausted && (in.CycleIndex < cur.CurrentCycle || (in.CycleIndex == cur.CurrentCycle && in.NextStep <= cur.CurrentStep))) {
+		return res, ErrStaleEscalationStep
+	}
+	return res, nil
+}
+
 func (s *Store) AdvanceIncidentPageStepCAS(ctx context.Context, sess SessionContext, in AdvanceIncidentPageStepInput) (*AdvanceIncidentPageStepResult, error) {
 	preAudit, err := s.preparePreSealedAudit(ctx, in.AuditIn)
 	if err != nil {
@@ -1629,53 +1256,18 @@ func (s *Store) AdvanceIncidentPageStepCAS(ctx context.Context, sess SessionCont
 			return qErr
 		}
 		cur := snap.Page
-		res.PinnedSteps = snap.PinnedSteps
-
-		if cur.Status != "TRIGGERED" {
-			res.Page = cur
-			res.AlreadyTerminal = true
-			return nil
+		res, qErr = in.Classify(cur, snap.LastOperationID)
+		if qErr != nil || res.Duplicate || res.AlreadyTerminal {
+			return qErr
 		}
-
-		// Duplicate operation_id or exact same `(current_cycle, current_step)` callback -> cached receipt (`K26`).
-		if opID != "" && snap.LastOperationID == opID {
-			res.Page = cur
-			res.Duplicate = true
-			return nil
-		}
-		if !in.Exhausted {
-			targetStep := max(int32(1), in.NextStep)
-			if in.CycleIndex == cur.CurrentCycle && targetStep == cur.CurrentStep {
-				res.Page = cur
-				res.Duplicate = true
-				return nil
-			}
-			if in.CycleIndex < cur.CurrentCycle || (in.CycleIndex == cur.CurrentCycle && targetStep < cur.CurrentStep) {
-				return fmt.Errorf("%w: page at (cycle=%d, step=%d) rejected (cycle=%d, step=%d)",
-					ErrStaleEscalationStep, cur.CurrentCycle, cur.CurrentStep, in.CycleIndex, targetStep)
-			}
-		} else {
-			if in.CycleIndex < cur.CurrentCycle {
-				return fmt.Errorf("%w: page at cycle=%d rejected exhaustion for cycle=%d",
-					ErrStaleEscalationStep, cur.CurrentCycle, in.CycleIndex)
-			}
-		}
-
 		targetStatus := "TRIGGERED"
-		targetCycle := cur.CurrentCycle
-		targetStep := cur.CurrentStep
-		targetResp := cur.CurrentResponderPseudonymId
-		targetDeliv := cur.DeliveryStatus
 		if in.Exhausted {
 			targetStatus = "EXHAUSTED"
-			targetCycle = max(cur.CurrentCycle, in.CycleIndex)
-		} else {
-			targetCycle = in.CycleIndex
-			targetStep = max(int32(1), in.NextStep)
-			targetResp = in.NextResponderID
-			if in.Notification != nil {
-				targetDeliv = "SAVED_QUEUED"
-			}
+		}
+		targetCycle, targetStep, targetResp := in.CycleIndex, in.NextStep, in.NextResponderID
+		targetDeliv := "SKIPPED"
+		if in.Notification != nil {
+			targetDeliv = "SAVED_QUEUED"
 		}
 
 		var updAt time.Time
@@ -1686,7 +1278,7 @@ func (s *Store) AdvanceIncidentPageStepCAS(ctx context.Context, sess SessionCont
 			       current_step = $5,
 			       current_responder_pseudonym_id = $6::UUID,
 			       delivery_status = $7,
-			       last_operation_id = COALESCE(NULLIF($8, ''), last_operation_id),
+			       last_operation_id = $8,
 			       updated_at = now()
 			 WHERE tenant_id = $1::UUID
 			   AND id = $2::UUID
@@ -1710,22 +1302,14 @@ func (s *Store) AdvanceIncidentPageStepCAS(ctx context.Context, sess SessionCont
 		cur.UpdatedAt = timestamppb.New(updAt)
 		res.Page = cur
 
-		if !in.Exhausted && in.Notification != nil {
+		if in.Notification != nil {
 			nCopy := *in.Notification
-			nCopy.TenantID = in.TenantID
-			nCopy.PageID = in.PageID
-			nCopy.CycleIndex = targetCycle
-			nCopy.StepNumber = targetStep
-			if nCopy.OperationID == "" {
-				nCopy.OperationID = opID
+			nCopy.TenantID, nCopy.PageID, nCopy.PageStatus = in.TenantID, in.PageID, targetStatus
+			nCopy.CycleIndex, nCopy.StepNumber, nCopy.OperationID = targetCycle, targetStep, opID
+			if err := insertOnCallNotificationTx(ctx, tx, nCopy); err != nil {
+				return err
 			}
-			savedNotif, _, nErr := insertOnCallNotificationTx(ctx, tx, nCopy)
-			if nErr != nil {
-				return nErr
-			}
-			res.Notification = savedNotif
 		}
-
 		if preAudit != nil {
 			if _, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit); aErr != nil {
 				return aErr
@@ -1737,32 +1321,6 @@ func (s *Store) AdvanceIncidentPageStepCAS(ctx context.Context, sess SessionCont
 		return nil, err
 	}
 	return &res, nil
-}
-
-// AdvanceIncidentPageStepConditional preserves backward compatibility while enforcing
-// atomic `(current_cycle, current_step)` CAS semantics (`K26`).
-func (s *Store) AdvanceIncidentPageStepConditional(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, pageID string,
-	exhausted bool,
-	nextStep int32,
-	nextResponderID string,
-	auditIn *AuditAppendInput,
-) (*v1.IncidentPage, bool, error) {
-	res, err := s.AdvanceIncidentPageStepCAS(ctx, sess, AdvanceIncidentPageStepInput{
-		TenantID:        tenantID,
-		PageID:          pageID,
-		CycleIndex:      0,
-		NextStep:        nextStep,
-		Exhausted:       exhausted,
-		NextResponderID: nextResponderID,
-		AuditIn:         auditIn,
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	return res.Page, res.AlreadyTerminal || res.Duplicate, nil
 }
 
 // AutoResolveIncidentPagesForTargetTx resolves active (`TRIGGERED`/`ACKNOWLEDGED`) pages inside
@@ -1789,7 +1347,7 @@ func AutoResolveIncidentPagesForTargetTx(
 		SELECT `+incidentPageSelectCols+`
 		  FROM public.incident_pages
 		 WHERE tenant_id = $1::UUID
-		   AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
+		   AND status IN ('TRIGGERED', 'ACKNOWLEDGED', 'EXHAUSTED')
 		   AND (
 		       ($2::TEXT <> '' AND work_item_id = NULLIF($2::TEXT, '')::UUID)
 		       OR ($3::TEXT <> '' AND alarm_id = NULLIF($3::TEXT, '')::UUID)
@@ -1820,7 +1378,7 @@ func AutoResolveIncidentPagesForTargetTx(
 		var ackAt, resAt, updAt time.Time
 		if err := tx.QueryRow(ctx, `
 			UPDATE public.incident_pages
-			   SET status = 'RESOLVED',
+			   SET status = 'RESOLVED', delivery_status='SKIPPED', last_operation_id=NULL,
 			       acknowledged_by_pseudonym_id = COALESCE(acknowledged_by_pseudonym_id, $3::UUID),
 			       acknowledged_at = COALESCE(acknowledged_at, $4),
 			       resolved_at = COALESCE(resolved_at, $4),
@@ -1831,6 +1389,7 @@ func AutoResolveIncidentPagesForTargetTx(
 			return nil, err
 		}
 		cur.Status = "RESOLVED"
+		cur.DeliveryStatus = "SKIPPED"
 		if cur.AcknowledgedByPseudonymId == "" {
 			cur.AcknowledgedByPseudonymId = actorPseudonymID
 		}

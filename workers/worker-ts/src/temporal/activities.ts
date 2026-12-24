@@ -3320,6 +3320,7 @@ export const createOpenMspTemporalActivities = (
             try: () =>
               res.json() as Promise<{
                 status?: string
+                operation_id?: string
                 delivery_status?: string
                 delivery_failed?: boolean
                 current_step?: number
@@ -3342,6 +3343,7 @@ export const createOpenMspTemporalActivities = (
             !stopped &&
             ((upperDelivery !== "DELIVERED" && upperDelivery !== "SKIPPED") ||
               json.delivery_failed === true ||
+              json.operation_id !== operationId ||
               status !== (input.exhausted ? "EXHAUSTED" : "TRIGGERED") ||
               json.current_step !== input.stepNumber ||
               json.current_cycle !== input.cycleIndex)

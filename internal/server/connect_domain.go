@@ -2882,7 +2882,9 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 			if sealed != nil {
 				seal = auditEntryToProto(*sealed)
 			}
-			s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared")
+			if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared"); err != nil {
+				return nil, err
+			}
 			return &v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}, nil
 		}
 		s.State.mu.Lock()
@@ -2900,7 +2902,9 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 		seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": req.Msg.ClearReason})
 		clonedAlarm := proto.Clone(al).(*v1.Alarm)
 		s.State.mu.Unlock()
-		s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared")
+		if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared"); err != nil {
+			return nil, err
+		}
 		return &v1.ClearAlarmResponse{Alarm: clonedAlarm, AuditSeal: seal}, nil
 	})
 }
@@ -3765,7 +3769,9 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		cons := s.State.nextConsistency()
 		s.State.mu.Unlock()
 		if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
-			s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState))
+			if err := s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState)); err != nil {
+				return nil, err
+			}
 		} else if wasTerminal && !isTerminalWorkItemState(clonedWI.LifecycleState) {
 			s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI)
 		}
@@ -5239,7 +5245,9 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 		}
 		s.State.mu.Unlock()
 		for _, rc := range resolvedChildren {
-			s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved")
+			if err := s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved"); err != nil {
+				return nil, err
+			}
 		}
 		if len(childErrs) > 0 {
 			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("swarm broadcast failed on %d child ticket(s) (updated %d): %s", len(childErrs), count, strings.Join(childErrs, "; ")))

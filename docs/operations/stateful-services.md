@@ -97,3 +97,13 @@ Before shipping a workflow change, build the worker and run `node workers/worker
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.
+
+## Paging delivery and recovery
+
+The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.
+
+The API and background processor share a 30-second claim. Acknowledgement, resolution and moving to another step cancel superseded attempts. A request already on the wire can still reach the receiver. Receivers must deduplicate by the stable `Idempotency-Key` (also sent as `X-OpenMSP-Operation-Id`) and return a 2xx response for a previously accepted operation. This covers response loss and process failure after a send.
+
+After five failed deliveries the page shows `DELIVERY_FAILED`. Retries continue with a backoff capped at one minute, and a workflow callback can request an earlier attempt. Check receiver availability, signing credentials and the configured team URL. Queued messages stay bound to their original destination. If it has changed permanently, contact the responder independently, resolve the stale page and create a new page for the current destination.
+
+Before migration 017, drain running escalations as described in the worker cutover. Check any exhausted pages with unconfirmed delivery directly with the responder. The migration retains existing receipts and marks superseded pending operations cancelled. It cannot establish whether an unrecorded final notification was accepted.
