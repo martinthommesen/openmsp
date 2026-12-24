@@ -1,6 +1,4 @@
-import { Code } from "@connectrpc/connect"
 import {
-  RpcCallError,
   VisibilityTier,
   type KnowledgeEntry,
   type ProviderRunbookDraft,
@@ -12,7 +10,7 @@ import { useId, useState } from "react"
 import { ui } from "../components/workspace.styles"
 import { useShellContext } from "../router"
 import { articleKinds, audiences, canReadArticle } from "../runtime/knowledge"
-import { runWithResilientRpc } from "../runtime/openmsp_data"
+import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 
 export type ArticleAction =
@@ -168,10 +166,7 @@ export function ArticleCommand({
     try {
       if (await send()) complete(messages[mode])
     } catch (err) {
-      if (
-        err instanceof RpcCallError &&
-        (err.code === Code.Aborted || err.code === Code.NotFound)
-      ) {
+      if (isStaleReview(err)) {
         setStale(true)
         setError(
           "The article changed or is no longer available. Close this window and reopen the latest version before trying again.",

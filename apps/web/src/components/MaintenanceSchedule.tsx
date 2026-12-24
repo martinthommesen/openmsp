@@ -1,6 +1,7 @@
 import { timestampMs } from "@bufbuild/protobuf/wkt"
-import { Code, ConnectError } from "@connectrpc/connect"
+import { Code } from "@connectrpc/connect"
 import {
+  RpcCallError,
   type MaintenanceWindow,
   MaintenanceWindowKind as Kind,
 } from "@openmsp/rpc-contracts"
@@ -20,7 +21,7 @@ import {
   zones,
   type ZonedClock,
 } from "../runtime/maintenance"
-import { runWithResilientRpc } from "../runtime/openmsp_data"
+import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useDeadlineClock } from "../runtime/useDeadlineClock"
 import { CommandForm } from "./CommandForm"
@@ -83,15 +84,6 @@ function targets(w: MaintenanceWindow) {
     : "All resources in this tenant"
 }
 
-function isConflict(error: unknown) {
-  return (
-    error instanceof ConnectError &&
-    (error.code === Code.Aborted ||
-      error.code === Code.FailedPrecondition ||
-      error.code === Code.NotFound)
-  )
-}
-
 function ScheduleList({
   windows,
   loading,
@@ -105,6 +97,7 @@ function ScheduleList({
   const [limit, setLimit] = useState(6)
   const [selected, setSelected] = useState<MaintenanceWindow | null>(null)
   const [failure, setFailure] = useState("")
+  const [stale, setStale] = useState(false)
   const [notice, setNotice] = useState("")
   const commands = useCommandAttempts(tenantId)
   const pending = commands.pending("cancel")
@@ -129,7 +122,8 @@ function ScheduleList({
   const current = selected && windows.find((w) => w.id === selected.id)
   const changed =
     selected &&
-    (selected.version !== current?.version ||
+    (stale ||
+      selected.version !== current?.version ||
       windowStatus(selected, now) === "Ended")
   async function cancel() {
     if (!selected || pending || changed) return
@@ -155,14 +149,17 @@ function ScheduleList({
       setSelected(null)
       await refresh()
     } catch (err) {
-      setFailure(
-        isConflict(err)
-          ? "This window changed. Close this dialog and review the current schedule."
-          : err instanceof Error
-            ? err.message
-            : "Could not cancel this window.",
-      )
-      if (isConflict(err)) await refresh()
+      if (
+        isStaleReview(err) ||
+        (err instanceof RpcCallError && err.code === Code.FailedPrecondition)
+      ) {
+        setStale(true)
+        await refresh()
+      } else {
+        setFailure(
+          err instanceof Error ? err.message : "Could not cancel this window.",
+        )
+      }
     }
   }
   return (
@@ -237,6 +234,7 @@ function ScheduleList({
                       onClick={() => {
                         setFailure("")
                         setNotice("")
+                        setStale(false)
                         setSelected(w)
                       }}
                     >

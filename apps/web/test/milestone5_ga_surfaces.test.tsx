@@ -1981,6 +1981,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
   it("W11, W17, W28, W29 & W31: GDPR confirm + truthful DEFERRED/EXECUTED announcements, audit seq >100 + stale proof/CSV discard, revision-keyed HMAC invalidation, autonomous vs total runs, UTC default & >50 statement pagination", {timeout: 20_000}, async () => {
     const erasureKeys: string[] = []
+    const privacyLookups: string[] = []
+    const reviewedVersions: bigint[] = []
+    const subjectId = "c7604602-3540-4585-8351-20c171a6f194"
+    let staleProfile = true
     let deferNextErasure = true
     let resolveDelayedProofA: ((value: unknown) => void) | null = null
     let failNextStatementVerify = false
@@ -2048,17 +2052,23 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
         listScimTokens: () => ({ tokens: [] }),
         listScimGroupRoleMappings: () => ({ mappings: [] }),
-        batchResolveSubjects: () => ({
-          subjects: [
-            {
-              subjectPseudonymId: "sub-pseudo-42",
-              displayName: "Henrik Solberg",
-              email: "henrik@alpha.example",
-              isShredded: false,
-            },
-          ],
-        }),
+        batchResolveSubjects: (req) => {
+          privacyLookups.push(req.lookupByEmail)
+          return {
+            subjects: [
+              {
+                subjectPseudonymId: subjectId,
+                displayName: "Henrik Solberg",
+                email: "henrik@alpha.example",
+                isShredded: false,
+                profileVersion: 2n,
+              },
+            ],
+          }
+        },
         eraseSubjectPii: (req) => {
+          if (staleProfile) throw new ConnectError("Changed profile", Code.Aborted)
+          reviewedVersions.push(req.expectedProfileVersion)
           erasureKeys.push(req.idempotencyKey)
           return {
             dekShredded: !deferNextErasure,
@@ -2321,68 +2331,60 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       gdprTab.click()
     })
-    await waitFor(() => {
-      expect(host.textContent).toContain("sub-pseudo-42")
-    })
-    const gdprRefInput = findLabeledControl<HTMLInputElement>(
+    const search = findLabeledControl<HTMLInputElement>(
       host,
-      "GDPR Art. 17 Request Reference",
+      "Exact email or subject ID",
       "input",
     )
-    expect(gdprRefInput.value).toBe("")
-    const shredBtn = host.querySelector(
-      'button[aria-label="Shred Subject DEK for Henrik Solberg"]',
-    ) as HTMLButtonElement
-    expect(shredBtn.disabled).toBe(true)
-
-    await act(async () => {
-      setControlValue(gdprRefInput, "GDPR-TICKET-2026-777")
-    })
-    expect(shredBtn.disabled).toBe(false)
-    await act(async () => {
-      shredBtn.click()
-    })
-    await waitFor(() => {
-      expect(host.textContent).toContain(
-        "Confirm Irreversible GDPR Art. 17 Erasure",
+    const button = (label: string) =>
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === label,
+      )!
+    async function confirmErasure() {
+      const before = privacyLookups.length
+      await act(async () => setControlValue(search, "henrik@alpha.example"))
+      expect(privacyLookups).toHaveLength(before)
+      await act(async () => button("Find person").click())
+      await waitFor(() => expect(host.textContent).toContain(subjectId))
+      const caseNumber = findLabeledControl<HTMLInputElement>(
+        host,
+        "GDPR Art. 17 request reference",
+        "input",
       )
-      expect(host.textContent).toContain("Target Pseudonym: sub-pseudo-42")
-    })
+      expect(caseNumber.value).toBe("")
+      expect(button("Review erasure").disabled).toBe(true)
+      await act(async () => setControlValue(caseNumber, "GDPR-TICKET-2026-777"))
+      await act(async () => button("Review erasure").click())
+      const modal = host.querySelector("dialog[open]")
+      expect(modal?.textContent).toContain("Erase personal data?")
+      expect(modal?.textContent).toContain(subjectId)
+      expect(modal?.textContent).toContain("GDPR-TICKET-2026-777")
+      expect(modal?.textContent).toContain("Henrik Solberg")
+      expect(document.activeElement?.textContent).toBe("Cancel")
+      const confirm = button("Erase personal data")
+      await act(async () => {
+        confirm.click()
+        confirm.click()
+      })
+      await waitFor(() => expect(host.querySelector("dialog[open]")).toBeNull())
+      expect(search.value).toBe("")
+      expect(host.textContent).not.toContain("henrik@alpha.example")
+      expect(host.textContent).not.toContain("GDPR-TICKET-2026-777")
+    }
 
-    const confirmEraseBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Confirm Irreversible Erasure"),
-    )
-    await act(async () => {
-      confirmEraseBtn?.click()
-    })
-    await waitFor(() => {
-      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
-      expect(liveRegion?.textContent).toContain("DEFERRED")
-      expect(liveRegion?.textContent).not.toContain("EXECUTED")
-      expect(host.textContent).toContain("DEFERRED under active NIS2 forensic hold")
-    })
-
-    // Now test EXECUTED response
+    expect(privacyLookups).toEqual([])
+    await confirmErasure()
+    expect(host.textContent).toContain("review the latest details")
+    expect(host.textContent).not.toContain("Personal data erased in")
+    staleProfile = false
+    await confirmErasure()
+    expect(host.textContent).toContain("No data was erased. An NIS2 forensic hold")
+    expect(host.textContent).not.toContain("Personal data erased in")
     deferNextErasure = false
-    await act(async () => {
-      shredBtn.click()
-    })
-    await waitFor(() => {
-      expect(host.textContent).toContain(
-        "Confirm Irreversible GDPR Art. 17 Erasure",
-      )
-    })
-    const confirmEraseBtn2 = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Confirm Irreversible Erasure"),
-    )
-    await act(async () => {
-      confirmEraseBtn2?.click()
-    })
-    await waitFor(() => {
-      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
-      expect(liveRegion?.textContent).toContain("EXECUTED")
-    })
-
+    await confirmErasure()
+    expect(host.textContent).toContain("Personal data erased in")
+    expect(privacyLookups).toEqual(Array(3).fill("henrik@alpha.example"))
+    expect(reviewedVersions).toEqual([2n, 2n])
     expect(erasureKeys).toHaveLength(2)
     expect(erasureKeys.every(Boolean)).toBe(true)
     expect(erasureKeys[1]).not.toBe(erasureKeys[0])

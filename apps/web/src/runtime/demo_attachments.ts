@@ -17,6 +17,7 @@ export function demoAttachments(
   persona: () => ActivePersona,
   ticket: (tenantId: string, id: string) => { id: string; tenantId: string },
   command: DemoCommand,
+  erased: (tenantId: string, subjectId: string) => boolean,
 ) {
   const localAttachments = new Map<string, Attachment>([
     [
@@ -56,6 +57,7 @@ export function demoAttachments(
     if (
       !file ||
       file.tenantId !== tenantId ||
+      erased(tenantId, file.uploadedByPseudonymId) ||
       !audiences().includes(file.visibility)
     )
       throw new ConnectError("File not found", Code.NotFound)
@@ -69,6 +71,7 @@ export function demoAttachments(
       const uploadVisibilities = audiences()
       const attachments = Array.from(localAttachments.values()).filter(
         (file) =>
+          !erased(item.tenantId, file.uploadedByPseudonymId) &&
           verifiedTicketFile(file, {
             tenantId: item.tenantId,
             workItemId: item.id,
@@ -85,6 +88,8 @@ export function demoAttachments(
     },
     createAttachmentUploadUrl: (req) => {
       const item = ticket(req.tenantId, req.workItemId)
+      if (erased(item.tenantId, persona().actorId))
+        throw new ConnectError("Profile erased", Code.FailedPrecondition)
       if (!audiences().includes(req.visibility))
         throw new ConnectError("Invalid file audience", Code.PermissionDenied)
       if (

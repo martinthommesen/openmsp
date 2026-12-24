@@ -17,6 +17,7 @@ import {
   type BootstrapSyncSnapshotResponse,
   callRpc,
   type CallRpcOptions,
+  RpcCallError,
   type CfsHealthSummary,
   DeltaEnvelopeKind,
   DeltaKind,
@@ -1127,10 +1128,16 @@ export const getClients = (): OpenMspClients => {
   return liveWebClients
 }
 
-/**
- * Executes a ConnectRPC call with optional `AbortSignal` / `timeoutMs`,
- * strictly fail-closed in production (NEVER auto-enabling demo mode on HTTP 503!).
- */
+// A new review is required when the selected record changed or disappeared.
+// Transient failures retain the current intent and idempotency key.
+export function isStaleReview(error: unknown): boolean {
+  return (
+    error instanceof RpcCallError &&
+    (error.code === Code.Aborted || error.code === Code.NotFound)
+  )
+}
+
+// Transport failures never select the demo client.
 export const runWithResilientRpc = async <A>(
   procedure: string,
   fn: (clients: OpenMspClients, signal: AbortSignal) => Promise<A>,

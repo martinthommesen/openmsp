@@ -1,5 +1,4 @@
-import { Code } from "@connectrpc/connect"
-import { RpcCallError, type ConnectorBinding } from "@openmsp/rpc-contracts"
+import type { ConnectorBinding } from "@openmsp/rpc-contracts"
 import { ConnectorForm, SubscriptionForm } from "../components/IntegrationForms"
 import { WebhookDeliveries } from "../components/WebhookDeliveries"
 import { readScope } from "../runtime/integration_config"
@@ -31,7 +30,7 @@ import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { isMspRole } from "../runtime/persona"
 import { topologyScope } from "../runtime/topology"
-import { runWithResilientRpc } from "../runtime/openmsp_data"
+import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 
 type IntegrationsTab = "connectors" | "webhooks"
 const styles = stylex.create({
@@ -204,10 +203,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
           }),
       ])
     } catch (err) {
-      if (
-        err instanceof RpcCallError &&
-        (err.code === Code.Aborted || err.code === Code.NotFound)
-      ) {
+      if (isStaleReview(err)) {
         reviewDeletion(null)
         setBanner({
           tone: "warning",

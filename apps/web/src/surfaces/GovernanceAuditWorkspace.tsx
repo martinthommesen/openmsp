@@ -4,7 +4,6 @@ import {
   Button,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   ResponsiveTableRegion,
   SortableTh,
   StatusBadge,
@@ -29,7 +28,7 @@ import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
-import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import { SubjectPrivacy } from "../components/SubjectPrivacy"
 import { useShellContext } from "../router"
 import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 
@@ -85,10 +84,6 @@ function GovernanceAuditEditor(
   const scimDescInputId = useId()
   const scimGroupKeyInputId = useId()
   const scimRelationSelectId = useId()
-  const emailLookupId = useId()
-  const gdprRefId = useId()
-  const gdprRefHintId = useId()
-
   const [activeTab, setActiveTab] = useState<GovernanceTab>(
     props.initialTab ?? "audit",
   )
@@ -117,25 +112,11 @@ function GovernanceAuditEditor(
   const [scimGroupKey, setScimGroupKey] = useState("SecOps-Tenant-Admins")
   const [scimRelation, setScimRelation] = useState("client_admin")
 
-  // W11: Blank GDPR request reference by default + confirmation dialog + pending lock
-  const [lookupEmail, setLookupEmail] = useState("")
-  const [gdprRef, setGdprRef] = useState("")
-  const [pendingErasureSubject, setPendingErasureSubject] = useState<{
-    readonly tenantId: string
-    readonly subjectPseudonymId: string
-    readonly displayName: string
-    readonly email: string
-  } | null>(null)
-  const [erasurePendingSubjectId, setErasurePendingSubjectId] = useState<
-    string | null
-  >(null)
-
   const statementDraft = useDraft()
   const tokenDraft = useDraft()
   const mappingDraft = useDraft()
   const [jitDirty, setJitDirty] = useState(false)
-  const erasureDraft = useDraft()
-  const erasures = useCommandAttempts(activeTenantId)
+  const [privacyDirty, setPrivacyDirty] = useState(false)
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
@@ -177,7 +158,7 @@ function GovernanceAuditEditor(
         tokenDraft.dirty ||
         mappingDraft.dirty ||
         jitDirty ||
-        erasureDraft.dirty,
+        privacyDirty,
       "Governance",
     )
 
@@ -267,24 +248,6 @@ function GovernanceAuditEditor(
       ),
   })
 
-  const subjectsQuery = useQuery({
-    queryKey: ["gov-subjects", persona.actorId, activeTenantId, lookupEmail],
-    enabled: isMsp && Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "PartyService.BatchResolveSubjects",
-        (c, rpcSignal) =>
-          c.party.batchResolveSubjects(
-            {
-              tenantId: activeTenantId,
-              lookupByEmail: lookupEmail.trim(),
-            },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
   const entries = useMemo(() => {
     const page = auditEntriesQuery.data?.entries ?? []
     return latest ? page.toReversed() : page
@@ -298,7 +261,6 @@ function GovernanceAuditEditor(
   const scimMappings = activeTenantId
     ? (scimMappingsQuery.data?.mappings ?? [])
     : []
-  const subjects = activeTenantId ? (subjectsQuery.data?.subjects ?? []) : []
 
   const availableTabs: ReadonlyArray<{
     readonly id: GovernanceTab
@@ -333,7 +295,6 @@ function GovernanceAuditEditor(
           {
             id: "gdpr" as const,
             label: "GDPR Subject Privacy",
-            count: subjects.length,
           },
         ]
       : []),
@@ -618,61 +579,6 @@ function GovernanceAuditEditor(
         message:
           err instanceof Error ? err.message : "Failed to delete SCIM mapping",
       })
-    }
-  }
-
-  // W11: Require non-empty GDPR reference, confirmation modal, pending lock, and truthful DEFERRED vs EXECUTED announcement.
-  const handleConfirmErasePii = async () => {
-    if (!pendingErasureSubject || erasurePendingSubjectId !== null) return
-    const trimmedRef = gdprRef.trim()
-    if (!trimmedRef) {
-      setBanner({
-        tone: "error",
-        message:
-          "Enter a non-empty GDPR Art. 17 request reference before executing subject erasure.",
-      })
-      setPendingErasureSubject(null)
-      return
-    }
-    const target = pendingErasureSubject
-    setErasurePendingSubjectId(target.subjectPseudonymId)
-    try {
-      const res = await erasures.run(
-        target.subjectPseudonymId,
-        {
-          tenantId: target.tenantId,
-          subjectPseudonymId: target.subjectPseudonymId,
-          gdprRequestReference: trimmedRef,
-        },
-        (body, signal) =>
-          runWithResilientRpc(
-            "PartyService.EraseSubjectPii",
-            (c, rpcSignal) => c.party.eraseSubjectPii(body, { signal: rpcSignal }),
-            { signal },
-          ),
-      )
-      if (!res) return
-      erasureDraft.saved()
-      setPendingErasureSubject(null)
-      const isDeferred =
-        Boolean(res.deferredByNis2ForensicHold) || !res.dekShredded
-      if (isDeferred) {
-        const msg = `GDPR Art. 17 erasure DEFERRED under active NIS2 forensic hold for subject ${target.subjectPseudonymId} (ref ${trimmedRef}).`
-        setStatusMsg(msg)
-        setBanner({ tone: "warning", message: msg })
-      } else {
-        const msg = `GDPR Art. 17 erasure EXECUTED: shredded per-subject DEK for subject ${target.subjectPseudonymId} (ref ${trimmedRef}); audit hash chain remains intact.`
-        setStatusMsg(msg)
-        setBanner({ tone: "healthy", message: msg })
-      }
-      await queryClient.invalidateQueries({ queryKey: ["gov-subjects"] })
-    } catch (err) {
-      setPendingErasureSubject(null)
-      const msg = err instanceof Error ? err.message : "GDPR erasure rejected"
-      setStatusMsg(msg)
-      setBanner({ tone: "error", message: msg })
-    } finally {
-      setErasurePendingSubjectId(null)
     }
   }
 
@@ -1209,170 +1115,17 @@ function GovernanceAuditEditor(
 
         {isMsp ? (
           <TabPanel idPrefix={tabPrefix} tabId="gdpr" activeTab={safeActiveTab}>
-            <div {...stylex.props(ui.columns)}>
-              <section {...stylex.props(ui.panel)}>
-                <div {...stylex.props(ui.panelHeader)}>
-                  <h2 {...stylex.props(ui.heading)}>
-                    Subject Vault &amp; Crypto-Shredding ({subjects.length})
-                  </h2>
-                </div>
-
-                {subjectsQuery.isError ? (
-                  <InlineAlert
-                    tone="error"
-                    message={
-                      subjectsQuery.error instanceof Error
-                        ? subjectsQuery.error.message
-                        : "Failed to resolve tenant subjects."
-                    }
-                  />
-                ) : null}
-
-                <search>
-                  <label htmlFor={emailLookupId} {...stylex.props(ui.label)}>
-                    <span>Blind-Index Exact Email Lookup</span>
-                    <input
-                      id={emailLookupId}
-                      type="search"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={lookupEmail}
-                      onChange={(e) => setLookupEmail(e.target.value)}
-                      placeholder="henrik.solberg@fjordbank.no"
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                </search>
-
-                <label htmlFor={gdprRefId} {...stylex.props(ui.label)}>
-                  <span>GDPR Art. 17 Request Reference (Required)</span>
-                  <span id={gdprRefHintId} {...stylex.props(ui.meta)}>
-                    Enter an authorized privacy ticket or legal request
-                    reference before initiating irreversible subject erasure.
-                  </span>
-                  <input
-                    id={gdprRefId}
-                    type="text"
-                    required
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    aria-describedby={gdprRefHintId}
-                    placeholder="e.g. GDPR-ART17-2026-041"
-                    value={gdprRef}
-                    onChange={(e) => {
-                      setGdprRef(e.target.value)
-                      erasureDraft.edit()
-                    }}
-                    {...stylex.props(ui.field, ui.full)}
-                  />
-                </label>
-
-                {subjects.map((sub) => (
-                  <div
-                    key={sub.subjectPseudonymId}
-                    {...stylex.props(ui.listItem)}
-                  >
-                    <div {...stylex.props(ui.rowBetween)}>
-                      <strong>{sub.displayName}</strong>
-                      <StatusBadge
-                        tone={sub.isShredded ? "critical" : "healthy"}
-                      >
-                        {sub.isShredded ? "DEK Shredded" : "Encrypted Vault"}
-                      </StatusBadge>
-                    </div>
-                    <div {...stylex.props(ui.mono)}>
-                      Pseudonym: {sub.subjectPseudonymId}
-                      {sub.email ? ` | ${sub.email}` : ""}
-                    </div>
-                    {!sub.isShredded ? (
-                      <div>
-                        <Button
-                          compact
-                          variant="danger"
-                          disabled={
-                            !activeTenantId ||
-                            !gdprRef.trim() ||
-                            erasurePendingSubjectId !== null
-                          }
-                          aria-label={`Shred Subject DEK for ${sub.displayName}`}
-                          onClick={() =>
-                            setPendingErasureSubject({
-                              tenantId: activeTenantId,
-                              subjectPseudonymId: sub.subjectPseudonymId,
-                              displayName: sub.displayName,
-                              email: sub.email,
-                            })
-                          }
-                        >
-                          {erasurePendingSubjectId === sub.subjectPseudonymId
-                            ? "Processing Erasure..."
-                            : "Shred Subject DEK"}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                ))}
-              </section>
-            </div>
+            {safeActiveTab === "gdpr" && activeTenantId && (
+              <SubjectPrivacy
+                key={`${persona.actorId}:${persona.role}:${activeTenantId}`}
+                tenantId={activeTenantId}
+                tenantName={tenantNameById(activeTenantId)}
+                onDirty={setPrivacyDirty}
+              />
+            )}
           </TabPanel>
         ) : null}
       </main>
-
-      <ModalDialog
-        open={pendingErasureSubject !== null}
-        onClose={() => {
-          if (erasurePendingSubjectId === null) {
-            setPendingErasureSubject(null)
-          }
-        }}
-        title="Confirm Irreversible GDPR Art. 17 Erasure"
-        allowBackdropDismiss={false}
-      >
-        {pendingErasureSubject ? (
-          <div {...stylex.props(ui.formStack)}>
-            <p {...stylex.props(ui.meta)}>
-              Crypto-shredding permanently destroys the per-subject DEK unless a
-              NIS2 forensic hold defers execution. Verify the target pseudonym
-              and request reference carefully.
-            </p>
-            <div {...stylex.props(styles.proofBox)}>
-              <div {...stylex.props(ui.mono)}>
-                Tenant: {tenantNameById(pendingErasureSubject.tenantId)} (
-                {pendingErasureSubject.tenantId})
-              </div>
-              <div {...stylex.props(ui.mono)}>
-                Subject: {pendingErasureSubject.displayName}
-              </div>
-              <div {...stylex.props(ui.mono)}>
-                Target Pseudonym: {pendingErasureSubject.subjectPseudonymId}
-              </div>
-              <div {...stylex.props(ui.mono)}>
-                GDPR Reference: {gdprRef.trim()}
-              </div>
-            </div>
-            <div {...stylex.props(styles.buttonRow)}>
-              <Button
-                data-autofocus="true"
-                disabled={erasurePendingSubjectId !== null}
-                onClick={() => setPendingErasureSubject(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="danger"
-                disabled={erasurePendingSubjectId !== null || !gdprRef.trim()}
-                onClick={() => void handleConfirmErasePii()}
-              >
-                {erasurePendingSubjectId !== null
-                  ? "Submitting Erasure..."
-                  : "Confirm Irreversible Erasure"}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
 
       {switchDialog}
     </div>

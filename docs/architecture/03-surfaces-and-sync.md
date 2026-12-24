@@ -85,6 +85,14 @@ Use **Edit proposal** to change the desired result. Keep the listed target resou
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 
+### Personal data and erasure
+
+In **Governance & Audit**, MSP operators can choose a tenant and open **GDPR Subject Privacy**. Enter an exact email address or subject UUID and choose **Find person**. Nothing is searched while typing. A lookup stays local to the tab. Changing the search, tenant or persona or leaving the tab clears the profile and case reference. Enter a non-personal case number, choose **Review erasure** and check the tenant, subject ID and reference before confirming. Cancel is focused first.
+
+The server checks the reviewed profile version under lock. A changed profile requires another lookup. If the reply is lost, **Retry same request** reuses the key and payload. If you leave the tab, check audit history and resolve the subject by UUID before submitting again. A forensic hold leaves the data in place. Review the case after expiry. No automatic erasure is scheduled.
+
+Erasure destroys the profile key, retires the person's tenant uploads and redacts references in tenant knowledge articles. For a linked directory user it also removes the SCIM link and group memberships, revokes tenant user grants and temporary access, and rotates the browser cache nonce. The pseudonym, historical seat counts and sealed audit records remain. [Operations](../operations/stateful-services.md#subject-profiles-and-scim) covers migration, older records and repair.
+
 ### Knowledge articles
 
 Choose a tenant in **Knowledge**. An empty search lists up to 50 recent articles. Enter a topic or error to search titles and text, or open `/knowledge?q=…` with a search term. Opening a result or a portal citation fetches the current full text. The 600-character excerpt can omit verification and recovery steps. Use the full article before acting. The browser keeps searches, article text and drafts in memory. Avoid names and secrets in search links because URLs can appear in history and logs.

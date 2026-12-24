@@ -1,3 +1,4 @@
+import { demoDirectory } from "./demo_directory"
 import { demoKnowledge } from "./demo_knowledge"
 import { demoTopology } from "./demo_topology"
 import { createDemoCommand } from "./demo_commands"
@@ -853,7 +854,11 @@ export const createDemoFallbackClients = (
     },
   ]
   let agentExecStatus = "AWAITING_HUMAN_APPROVAL"
-  const shreddedSubjects = new Set<string>()
+  const directory = demoDirectory(
+    hooks.getCurrentPersona,
+    (tenant) => activeOrganizations([tenant]).some((org) => org.id === tenant),
+    demoCommand,
+  )
 
   const toWorkItemProto = (row: DemoWorkItem) =>
     create(WorkItemSchema, {
@@ -963,46 +968,7 @@ export const createDemoFallbackClients = (
           auditSeal: { entryHash: "c41d90a8b7e6f51234098765fedcba11" },
         }
       },
-      batchResolveSubjects: (req) => ({
-        subjects: [
-          {
-            subjectPseudonymId: DEMO_IDS.actorHenrik,
-            displayName: shreddedSubjects.has(DEMO_IDS.actorHenrik)
-              ? "[REDACTED GDPR ART.17]"
-              : "Henrik Solberg",
-            email: shreddedSubjects.has(DEMO_IDS.actorHenrik)
-              ? ""
-              : "henrik.solberg@fjordbank.no",
-            isShredded: shreddedSubjects.has(DEMO_IDS.actorHenrik),
-            isExternalGuest: false,
-          },
-          {
-            subjectPseudonymId: DEMO_IDS.actorMaja,
-            displayName: shreddedSubjects.has(DEMO_IDS.actorMaja)
-              ? "[REDACTED GDPR ART.17]"
-              : "Maja Berg",
-            email: shreddedSubjects.has(DEMO_IDS.actorMaja)
-              ? ""
-              : "maja.berg@oslologistics.no",
-            isShredded: shreddedSubjects.has(DEMO_IDS.actorMaja),
-            isExternalGuest: false,
-          },
-        ].filter(
-          (s) =>
-            (!req.lookupByEmail ||
-              s.email.toLowerCase() === req.lookupByEmail.toLowerCase()) &&
-            (req.subjectPseudonymIds.length === 0 ||
-              req.subjectPseudonymIds.includes(s.subjectPseudonymId)),
-        ),
-      }),
-      eraseSubjectPii: (req) => {
-        shreddedSubjects.add(req.subjectPseudonymId)
-        return {
-          dekShredded: true,
-          deferredByNis2ForensicHold: false,
-          auditSeal: { entryHash: "e177a901b2c3d4e5f60718293a4b5c6d" },
-        }
-      },
+      ...directory.party,
       listTeams: (req) => ({
         teams: localTeams.filter(
           (t) => !req.tenantId || t.tenantId === req.tenantId,
@@ -1300,7 +1266,12 @@ export const createDemoFallbackClients = (
         localWorkItems.set(id, created)
         return { workItem: toWorkItemProto(created) }
       },
-      ...demoAttachments(hooks.getCurrentPersona, findVisibleTicket, demoCommand),
+      ...demoAttachments(
+        hooks.getCurrentPersona,
+        findVisibleTicket,
+        demoCommand,
+        directory.erased,
+      ),
       listOnCallSchedules: (req) => ({
         schedules: localOnCallSchedules.filter(
           (s) =>
