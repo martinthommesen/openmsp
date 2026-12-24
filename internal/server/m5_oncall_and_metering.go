@@ -1109,106 +1109,75 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 	return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
 }
 
-func (s *ControlPlaneServer) teamBelongsToTenant(ctx context.Context, sess postgres.SessionContext, tenantID, targetTeamID string) bool {
-	if tenantID == "" || targetTeamID == "" {
-		return false
-	}
-	if s.State.PGStore != nil {
-		resolved := s.State.ResolveTeamIDContext(ctx, sess, tenantID, targetTeamID)
-		return resolved != "" && resolved == targetTeamID
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for _, tm := range s.State.teams[tenantID] {
-		if tm.Id == targetTeamID {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *ControlPlaneServer) resolveStepResponderInternal(
-	ctx context.Context,
-	sess postgres.SessionContext,
-	tenantID string,
-	teamID string,
-	step *v1.EscalationStep,
-	at time.Time,
-) string {
+func (s *ControlPlaneServer) resolveStepResponderInternal(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string, step *v1.EscalationStep, at time.Time) (string, error) {
 	if step == nil {
-		return ""
+		return "", errors.New("missing pinned escalation step")
 	}
+	teamLead := false
+	scheduleID := ""
 	switch strings.ToLower(strings.TrimSpace(step.TargetKind)) {
 	case "subject":
-		if strings.TrimSpace(step.TargetId) != "" {
-			return id.CanonicalOrV5("actor", strings.TrimSpace(step.TargetId))
+		if strings.TrimSpace(step.TargetId) == "" {
+			return "", errors.New("missing escalation subject")
 		}
-	case "schedule":
-		var schedules []*v1.OnCallSchedule
-		var overrides []*v1.OnCallOverride
-		if s.State.PGStore != nil {
-			schedules, _ = s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, "")
-			overrides, _ = s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, step.TargetId)
-		} else {
-			s.State.mu.RLock()
-			for _, sc := range s.State.oncallSchedules[tenantID] {
-				schedules = append(schedules, proto.Clone(sc).(*v1.OnCallSchedule))
-			}
-			for _, ov := range s.State.oncallOverrides[tenantID] {
-				overrides = append(overrides, proto.Clone(ov).(*v1.OnCallOverride))
-			}
-			s.State.mu.RUnlock()
-		}
-		for _, sc := range schedules {
-			if (step.TargetId != "" && sc.Id == step.TargetId) || (step.TargetId == "" && sc.TeamId == teamID) {
-				resolved := computeResolvedOnCall(sc, overrides, at)
-				if resolved.PrimaryResponderPseudonymId != "" {
-					return resolved.PrimaryResponderPseudonymId
-				}
-			}
-		}
+		return id.CanonicalOrV5("actor", strings.TrimSpace(step.TargetId)), nil
 	case "team_lead":
-		targetTeamID := strings.TrimSpace(step.TargetId)
-		if targetTeamID == "" {
-			targetTeamID = teamID
+		teamLead = true
+		teamID = firstNonEmptyString(strings.TrimSpace(step.TargetId), teamID)
+		// Do not consult a global relation until tenant membership is proven.
+		team, err := s.pagingTeam(ctx, sess, tenantID, teamID)
+		if err != nil {
+			return "", err
 		}
-		// M5-P1-08: Strictly verify `targetTeamID` belongs to `tenantID` before querying SpiceDB `team#lead`!
-		if targetTeamID == "" || !s.teamBelongsToTenant(ctx, sess, tenantID, targetTeamID) {
-			return ""
+		if team == nil {
+			return "", errors.New("escalation team not found in tenant")
 		}
 		if s.State.Authz != nil {
-			if leads, lErr := s.State.Authz.LookupRelationSubjects(ctx, authz.TypeTeam, targetTeamID, "lead", authz.TypeUser); lErr == nil && len(leads) > 0 {
-				return leads[0]
+			leads, err := s.State.Authz.LookupRelationSubjects(ctx, authz.TypeTeam, teamID, "lead", authz.TypeUser)
+			if err != nil {
+				return "", err
+			}
+			if len(leads) > 0 {
+				return leads[0], nil
 			}
 		}
-		var schedules []*v1.OnCallSchedule
-		var overrides []*v1.OnCallOverride
-		if s.State.PGStore != nil {
-			schedules, _ = s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, targetTeamID)
-			overrides, _ = s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, "")
-		} else {
-			s.State.mu.RLock()
-			for _, sc := range s.State.oncallSchedules[tenantID] {
-				if sc.TeamId == targetTeamID {
-					schedules = append(schedules, proto.Clone(sc).(*v1.OnCallSchedule))
-				}
-			}
-			for _, ov := range s.State.oncallOverrides[tenantID] {
-				overrides = append(overrides, proto.Clone(ov).(*v1.OnCallOverride))
-			}
-			s.State.mu.RUnlock()
+	case "schedule":
+		scheduleID = step.TargetId
+	default:
+		return "", errors.New("unknown escalation target")
+	}
+
+	var schedules []*v1.OnCallSchedule
+	var overrides []*v1.OnCallOverride
+	if s.State.PGStore != nil {
+		var err error
+		schedules, err = s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, teamID)
+		if err != nil {
+			return "", err
 		}
-		for _, sc := range schedules {
-			resolved := computeResolvedOnCall(sc, overrides, at)
-			if resolved.SecondaryResponderPseudonymId != "" {
-				return resolved.SecondaryResponderPseudonymId
-			}
-			if resolved.PrimaryResponderPseudonymId != "" {
-				return resolved.PrimaryResponderPseudonymId
-			}
+		overrides, err = s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, scheduleID)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		s.State.mu.RLock()
+		defer s.State.mu.RUnlock()
+		schedules = s.State.oncallSchedules[tenantID]
+		overrides = s.State.oncallOverrides[tenantID]
+	}
+	for _, sc := range schedules {
+		if sc.TeamId != teamID || scheduleID != "" && sc.Id != scheduleID {
+			continue
+		}
+		resolved := computeResolvedOnCall(sc, overrides, at)
+		if teamLead && resolved.SecondaryResponderPseudonymId != "" {
+			return resolved.SecondaryResponderPseudonymId, nil
+		}
+		if resolved.PrimaryResponderPseudonymId != "" {
+			return resolved.PrimaryResponderPseudonymId, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedTeamID string) []*v1.EscalationPolicy {
@@ -1282,7 +1251,10 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 			firstStepNum = firstStep.StepNumber
 		}
 	}
-	responderID := s.resolveStepResponderInternal(ctx, sess, tenantID, pol.TeamId, firstStep, now)
+	responderID, err := s.resolveStepResponderInternal(ctx, sess, tenantID, pol.TeamId, firstStep, now)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	pageID := id.NewV7()
 	wfID := temporal.OnCallEscalationWorkflowID(tenantID, pageID)
@@ -1836,7 +1808,11 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		if req.Exhausted {
 			event, preview.Status = "exhausted", "EXHAUSTED"
 		} else {
-			preview.CurrentResponderPseudonymId = s.resolveStepResponderInternal(ctx, sess, tenant, page.TeamId, step, at)
+			preview.CurrentResponderPseudonymId, err = s.resolveStepResponderInternal(ctx, sess, tenant, page.TeamId, step, at)
+			if err != nil {
+				writeTMFError(w, http.StatusServiceUnavailable, "503", "unable to resolve the scheduled responder")
+				return
+			}
 		}
 		in.NextResponderID = preview.CurrentResponderPseudonymId
 		in.Notification, err = s.notificationForPage(ctx, sess, preview, event, op, at)
@@ -1969,185 +1945,6 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 		}
 	}
 	return nil
-}
-
-// Auto-trigger hooks for P1/P2 Trouble Tickets (create, priority promotion, team reassignment `B25`),
-// critical Alarms, and SLA Warnings.
-func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) {
-	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 || isTerminalWorkItemState(wi.LifecycleState) {
-		return
-	}
-	if strings.TrimSpace(caller.SubjectID) == "" {
-		caller = CallerPrincipal{SubjectID: id.DemoActorAgentID, Role: "msp_operator"}
-	}
-	var policies []*v1.EscalationPolicy
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		sess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{wi.TenantId},
-		}
-		policies, _ = s.State.PGStore.ListEscalationPolicies(ctx, sess, wi.TenantId, "")
-	} else {
-		s.State.mu.RLock()
-		for _, p := range s.State.escalationPolicies[wi.TenantId] {
-			if p != nil && p.ArchivedAt == nil {
-				policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
-			}
-		}
-		s.State.mu.RUnlock()
-	}
-	candidates := selectMatchingEscalationPolicies(policies, wi.AssignedTeamId)
-	for _, pol := range candidates {
-		if pol == nil || pol.ArchivedAt != nil || pol.AutoTriggerMaxPriority <= 0 || wi.Priority > pol.AutoTriggerMaxPriority {
-			continue
-		}
-		_, _, _ = s.triggerIncidentPageInternal(
-			ctx,
-			caller,
-			wi.TenantId,
-			pol,
-			wi.Id,
-			"",
-			wi.Visibility,
-			fmt.Sprintf("[P%d %s] %s", wi.Priority, wi.DisplayKey, wi.Title),
-			fmt.Sprintf("auto_priority_p%d", wi.Priority),
-		)
-		break
-	}
-}
-
-func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, caller CallerPrincipal, al *v1.Alarm) {
-	if al == nil || al.SuppressedByMaintId != "" || al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-		return
-	}
-	if al.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL && al.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_MAJOR {
-		return
-	}
-	effPrio := int32(1)
-	if al.PerceivedSeverity == v1.SeverityLevel_SEVERITY_LEVEL_MAJOR {
-		effPrio = 2
-	}
-	assignedTeamID := ""
-	vis := v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
-	var policies []*v1.EscalationPolicy
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		sess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{al.TenantId},
-		}
-		if al.WorkItemId != "" {
-			if wi, wErr := s.State.PGStore.GetWorkItem(ctx, sess, al.TenantId, al.WorkItemId); wErr == nil && wi != nil {
-				assignedTeamID = wi.AssignedTeamId
-				vis = wi.Visibility
-			}
-		}
-		policies, _ = s.State.PGStore.ListEscalationPolicies(ctx, sess, al.TenantId, "")
-	} else {
-		s.State.mu.RLock()
-		if al.WorkItemId != "" {
-			if wi := s.findWorkItemLocked(al.TenantId, al.WorkItemId); wi != nil {
-				assignedTeamID = wi.AssignedTeamId
-				vis = wi.Visibility
-			}
-		}
-		for _, p := range s.State.escalationPolicies[al.TenantId] {
-			if p != nil && p.ArchivedAt == nil {
-				policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
-			}
-		}
-		s.State.mu.RUnlock()
-	}
-	candidates := selectMatchingEscalationPolicies(policies, assignedTeamID)
-	if len(candidates) == 0 && assignedTeamID != "" {
-		candidates = policies
-	}
-	for _, pol := range candidates {
-		if pol == nil || pol.ArchivedAt != nil || pol.AutoTriggerMaxPriority <= 0 || effPrio > pol.AutoTriggerMaxPriority {
-			continue
-		}
-		_, _, _ = s.triggerIncidentPageInternal(
-			ctx,
-			caller,
-			al.TenantId,
-			pol,
-			al.WorkItemId,
-			al.Id,
-			vis,
-			fmt.Sprintf("[Alarm %s] %s (%s)", al.PerceivedSeverity.String(), al.SpecificProblem, al.AffectedResourceUri),
-			"auto_critical_alarm",
-		)
-		break
-	}
-}
-
-func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []postgres.SLATimerEscalationEvent) {
-	if s == nil || len(events) == 0 {
-		return
-	}
-	cp := &ControlPlaneServer{State: s}
-	sysCaller := CallerPrincipal{SubjectID: id.DemoActorAgentID, Role: "msp_operator"}
-	for _, ev := range events {
-		if ev.ThresholdKind != "warned_90" && ev.ThresholdKind != "breached" {
-			continue
-		}
-		assignedTeamID := ""
-		vis := v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
-		var policies []*v1.EscalationPolicy
-		if s.PGStore != nil {
-			provID, _ := s.ProviderIDs()
-			sess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				AuthorizedTenantIDs: []string{ev.TenantID},
-			}
-			if ev.WorkItemID != "" {
-				if wi, wErr := s.PGStore.GetWorkItem(ctx, sess, ev.TenantID, ev.WorkItemID); wErr == nil && wi != nil {
-					assignedTeamID = wi.AssignedTeamId
-					vis = wi.Visibility
-				}
-			}
-			policies, _ = s.PGStore.ListEscalationPolicies(ctx, sess, ev.TenantID, "")
-		} else {
-			s.mu.RLock()
-			if ev.WorkItemID != "" {
-				if wi, ok := s.workItems[ev.WorkItemID]; ok && wi != nil && wi.TenantId == ev.TenantID {
-					assignedTeamID = wi.AssignedTeamId
-					vis = wi.Visibility
-				}
-			}
-			for _, p := range s.escalationPolicies[ev.TenantID] {
-				if p != nil && p.ArchivedAt == nil {
-					policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
-				}
-			}
-			s.mu.RUnlock()
-		}
-		candidates := selectMatchingEscalationPolicies(policies, assignedTeamID)
-		if len(candidates) == 0 && assignedTeamID != "" {
-			candidates = policies
-		}
-		for _, pol := range candidates {
-			if pol == nil || pol.ArchivedAt != nil || !pol.TriggerOnSlaWarning {
-				continue
-			}
-			_, _, _ = cp.triggerIncidentPageInternal(
-				ctx,
-				sysCaller,
-				ev.TenantID,
-				pol,
-				ev.WorkItemID,
-				"",
-				vis,
-				fmt.Sprintf("[SLA %s] %s (%s %ds/%ds)", strings.ToUpper(ev.ThresholdKind), ev.DisplayKey, ev.MetricKind, ev.ActiveSecs, ev.TargetSecs),
-				"sla_"+ev.ThresholdKind,
-			)
-			break
-		}
-	}
 }
 
 // ActiveOpenIncidentPagesCount returns the count of non-resolved (`TRIGGERED` or `ACKNOWLEDGED`)

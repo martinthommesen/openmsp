@@ -1,0 +1,142 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"google.golang.org/protobuf/proto"
+)
+
+func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) error {
+	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 || isTerminalWorkItemState(wi.LifecycleState) {
+		return nil
+	}
+	return s.State.submitDelivery(ctx, wi.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Ticket: wi.Id})
+}
+
+func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, caller CallerPrincipal, alarm *v1.Alarm) error {
+	if alarm == nil || (alarm.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL && alarm.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_MAJOR) {
+		return nil
+	}
+	return s.State.submitDelivery(ctx, alarm.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Alarm: alarm.Id, Ticket: alarm.WorkItemId})
+}
+
+func slaPageRequest(event postgres.SLATimerEscalationEvent) commandDelivery {
+	return commandDelivery{Action: "evaluate_page", Actor: id.CanonicalOrV5("actor", "system-sla-monitor"), Role: "msp_operator", Ticket: event.WorkItemID, SLA: &event}
+}
+
+func pagesOnSLA(event postgres.SLATimerEscalationEvent) bool {
+	return event.ThresholdKind == "warned_90" || event.ThresholdKind == "breached"
+}
+
+func encodeSLAPage(event postgres.SLATimerEscalationEvent) ([]byte, error) {
+	if !pagesOnSLA(event) {
+		return nil, nil
+	}
+	return json.Marshal(slaPageRequest(event))
+}
+
+func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []postgres.SLATimerEscalationEvent) error {
+	var result error
+	for _, event := range events {
+		if pagesOnSLA(event) {
+			result = errors.Join(result, s.submitDelivery(ctx, event.TenantID, slaPageRequest(event)))
+		}
+	}
+	return result
+}
+
+// A page decision is acknowledged in the same transaction as the page,
+// audit entry, workflow start and notification. Reload the source under
+// a lock so a delayed retry cannot page a ticket that was already closed.
+func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelivery) error {
+	var wi *v1.WorkItem
+	var alarm *v1.Alarm
+	var policies []*v1.EscalationPolicy
+	if s.PGStore != nil {
+		sess := s.pagingSession(tenant)
+		var err error
+		wi, alarm, err = s.PGStore.LockPagingTargets(ctx, sess, tenant, d.Ticket, d.Alarm)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		s.mu.RLock()
+		if item := s.workItems[d.Ticket]; item != nil && item.TenantId == tenant {
+			wi = proto.Clone(item).(*v1.WorkItem)
+		}
+		if a := s.alarms[d.Alarm]; a != nil && a.TenantId == tenant {
+			alarm = proto.Clone(a).(*v1.Alarm)
+		}
+		s.mu.RUnlock()
+	}
+	if d.Ticket != "" && wi == nil || wi != nil && isTerminalWorkItemState(wi.LifecycleState) {
+		return nil
+	}
+	priority := wi.GetPriority()
+	summary, reason := "", ""
+	switch {
+	case d.Alarm != "":
+		if alarm == nil || alarm.SuppressedByMaintId != "" || alarm.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+			return nil
+		}
+		switch alarm.PerceivedSeverity {
+		case v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL:
+			priority = 1
+		case v1.SeverityLevel_SEVERITY_LEVEL_MAJOR:
+			priority = 2
+		default:
+			return nil
+		}
+		summary = fmt.Sprintf("[Alarm %s] %s (%s)", alarm.PerceivedSeverity.String(), alarm.SpecificProblem, alarm.AffectedResourceUri)
+		reason = "auto_critical_alarm"
+	case d.SLA != nil:
+		ev := d.SLA
+		summary = fmt.Sprintf("[SLA %s] %s (%s %ds/%ds)", strings.ToUpper(ev.ThresholdKind), ev.DisplayKey, ev.MetricKind, ev.ActiveSecs, ev.TargetSecs)
+		reason = "sla_" + ev.ThresholdKind
+	default:
+		if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || priority <= 0 {
+			return nil
+		}
+		summary = fmt.Sprintf("[P%d %s] %s", priority, wi.DisplayKey, wi.Title)
+		reason = fmt.Sprintf("auto_priority_p%d", priority)
+	}
+	if s.PGStore != nil {
+		var err error
+		policies, err = s.PGStore.ListEscalationPolicies(ctx, s.pagingSession(tenant), tenant, "")
+		if err != nil {
+			return err
+		}
+	} else {
+		s.mu.RLock()
+		for _, pol := range s.escalationPolicies[tenant] {
+			if pol != nil && pol.ArchivedAt == nil {
+				policies = append(policies, proto.Clone(pol).(*v1.EscalationPolicy))
+			}
+		}
+		s.mu.RUnlock()
+	}
+	candidates := selectMatchingEscalationPolicies(policies, wi.GetAssignedTeamId())
+	if len(candidates) == 0 && (d.Alarm != "" || d.SLA != nil) {
+		candidates = policies
+	}
+	cp := &ControlPlaneServer{State: s}
+	for _, pol := range candidates {
+		if d.SLA != nil && !pol.TriggerOnSlaWarning || d.SLA == nil && priority > pol.AutoTriggerMaxPriority {
+			continue
+		}
+		_, _, err := cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, pol, d.Ticket, d.Alarm, wi.GetVisibility(), summary, reason)
+		return err
+	}
+	return nil
+}

@@ -19,7 +19,7 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 	execute := func(end error) (CommandResult, error) {
 		return db.ExecuteCommand(ctx, sess, cmd, func(ctx context.Context) (proto.Message, error) {
 			for _, action := range []string{"first", "second"} {
-				ready, err := db.QueueDelivery(ctx, tenant, []byte(`{"action":"`+action+`"}`))
+				ready, err := db.QueueDelivery(ctx, tenant, TenantOrder, []byte(`{"action":"`+action+`"}`))
 				if err != nil {
 					return nil, err
 				}
@@ -66,11 +66,29 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 	if err := db.DeliverCommand(ctx, first.DeliveryID, handler); !errors.Is(err, failure) {
 		t.Fatalf("expected provider interruption: %v", err)
 	}
+	page, err := db.QueueDelivery(ctx, tenant, Independent, []byte(`{"action":"page"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := 0
+	if err := db.DeliverCommand(ctx, page, func(_ context.Context, tid string, raw []byte) error {
+		pages++
+		var queued struct{ Action string }
+		if err := json.Unmarshal(raw, &queued); err != nil {
+			return err
+		}
+		if queued.Action != "page" || tid != tenant {
+			return errors.New("independent page included a stalled provider operation")
+		}
+		return nil
+	}); err != nil || pages != 1 {
+		t.Fatalf("unrelated outage blocked paging: %d %v", pages, err)
+	}
 	replay, err := execute(failure)
 	if err != nil || !replay.Replayed || replay.DeliveryID != first.DeliveryID {
 		t.Fatalf("replay: %+v %v", replay, err)
 	}
-	later, err := db.QueueDelivery(ctx, tenant, []byte(`{"action":"third"}`))
+	later, err := db.QueueDelivery(ctx, tenant, TenantOrder, []byte(`{"action":"third"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

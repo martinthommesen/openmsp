@@ -18,14 +18,17 @@ import (
 // These requests describe repeatable changes. Never persist credentials,
 // bearer tokens, or relative grant durations in a delivery.
 type commandDelivery struct {
-	Action        string               `json:"action"`
-	Relationships []authz.Relationship `json:"relationships,omitempty"`
-	Actor         string               `json:"actor,omitempty"`
-	Ticket        string               `json:"ticket,omitempty"`
-	ExpiresAt     *time.Time           `json:"expires_at,omitempty"`
-	MaxAllowedAt  *time.Time           `json:"max_allowed_at,omitempty"`
-	Team          string               `json:"team,omitempty"`
-	ObjectKey     string               `json:"object_key,omitempty"`
+	Role          string                            `json:"role,omitempty"`
+	Alarm         string                            `json:"alarm,omitempty"`
+	SLA           *postgres.SLATimerEscalationEvent `json:"sla,omitempty"`
+	Action        string                            `json:"action"`
+	Relationships []authz.Relationship              `json:"relationships,omitempty"`
+	Actor         string                            `json:"actor,omitempty"`
+	Ticket        string                            `json:"ticket,omitempty"`
+	ExpiresAt     *time.Time                        `json:"expires_at,omitempty"`
+	MaxAllowedAt  *time.Time                        `json:"max_allowed_at,omitempty"`
+	Team          string                            `json:"team,omitempty"`
+	ObjectKey     string                            `json:"object_key,omitempty"`
 }
 
 func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDelivery) error {
@@ -36,7 +39,11 @@ func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDeli
 	if err != nil {
 		return err
 	}
-	ready, err := s.PGStore.QueueDelivery(ctx, tenant, raw)
+	order := postgres.TenantOrder
+	if d.Action == "evaluate_page" {
+		order = postgres.Independent
+	}
+	ready, err := s.PGStore.QueueDelivery(ctx, tenant, order, raw)
 	if err != nil {
 		return err
 	}
@@ -67,6 +74,8 @@ func (s *State) deliverCommand(ctx context.Context, tenant string, raw []byte) e
 
 func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDelivery) error {
 	switch d.Action {
+	case "evaluate_page":
+		return s.evaluatePage(ctx, tenant, d)
 	case "delete_attachment":
 		if s.ObjectStore == nil {
 			return errors.New("attachment storage unavailable")

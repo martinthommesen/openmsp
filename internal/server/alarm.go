@@ -44,7 +44,9 @@ func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller Call
 			return nil, err
 		}
 		if !resp.Deduplicated && !resp.SuppressedByMaintenance && resp.Alarm.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-			s.autoTriggerOnCallForAlarm(ctx, caller, resp.Alarm)
+			if err := s.autoTriggerOnCallForAlarm(ctx, caller, resp.Alarm); err != nil {
+				return nil, err
+			}
 		}
 		return resp, nil
 	})

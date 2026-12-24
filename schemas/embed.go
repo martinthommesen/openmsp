@@ -53,6 +53,9 @@ var PostgresDiscoveryRefresh string
 //go:embed postgres/017_paging_claims.sql
 var PostgresPagingClaims string
 
+//go:embed postgres/018_delivery_ordering.sql
+var PostgresDeliveryOrdering string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -90,5 +93,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "015_alarm_origin.sql", SQL: PostgresAlarmOrigin},
 		{Version: "016_discovery_refresh.sql", SQL: PostgresDiscoveryRefresh},
 		{Version: "017_paging_claims.sql", SQL: PostgresPagingClaims},
+		{Version: "018_delivery_ordering.sql", SQL: PostgresDeliveryOrdering},
 	}
 }

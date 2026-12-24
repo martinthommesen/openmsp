@@ -81,7 +81,7 @@ FROM public.command_deliveries
 GROUP BY tenant_id ORDER BY oldest DESC;
 ```
 
-Check the first failed request for each affected tenant. Later requests for that tenant wait for it to protect grant and revoke ordering. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
+Check the first failed request for each affected tenant. Related authorization requests for that tenant wait for it to protect grant and revoke ordering. Page evaluations use independent ordering keys so a stalled provider operation cannot suppress a page. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
 
 ## Temporal worker cutover
 

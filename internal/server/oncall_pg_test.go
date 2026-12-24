@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
@@ -84,5 +85,63 @@ func TestPostgresPagingClaimCancelledBeforeSend(t *testing.T) {
 		if err != nil || res.Msg.Page.DeliveryStatus != "DELIVERED" || hits.Load() != 1 {
 			t.Fatalf("committed page: %v %v, sends=%d", res, err, hits.Load())
 		}
+	}
+}
+
+func TestPostgresPromotionSurvivesPolicyLookupFailure(t *testing.T) {
+	s, sess, _ := postgresCommandState(t)
+	cp := NewControlPlaneServer(s)
+	tenant := sess.WriteTenantID
+	ctx := postgresWorkerContext(t, sess)
+	var sent atomic.Int32
+	pol := postgresPager(t, s, sess, func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	item, err := cp.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId: tenant, IdempotencyKey: "p3", Priority: 3, Title: "Slow checkout", AssignedTeamId: pol.TeamId,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := item.Msg.WorkItem
+	// Make policy decoding fail only at the evaluation boundary. Repairing
+	// it must recover the committed promotion without repeating the CAS.
+	if err := s.PGStore.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE public.escalation_policies SET steps_json='{}' WHERE tenant_id=$1 AND id=$2", tenant, pol.Id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1 := int32(1)
+	req := connect.NewRequest(&v1.UpdateWorkItemRequest{
+		TenantId: tenant, IdempotencyKey: "p1", Priority: &p1, WorkItemId: ticket.Id, ExpectedVersion: ticket.Version,
+	})
+	if _, err := cp.UpdateWorkItem(ctx, req); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("expected interrupted policy lookup: %v", err)
+	}
+	committed, err := s.PGStore.GetWorkItem(ctx, sess, tenant, ticket.Id)
+	if err != nil || committed.Priority != 1 || committed.Version != ticket.Version+1 {
+		t.Fatalf("promotion was not committed: %v %v", committed, err)
+	}
+	pages, err := s.PGStore.ListIncidentPages(ctx, sess, tenant, "")
+	if err != nil || len(pages) != 0 || sent.Load() != 0 {
+		t.Fatalf("incomplete page: %v %v sends=%d", pages, err, sent.Load())
+	}
+	if _, err := s.PGStore.UpsertEscalationPolicy(ctx, sess, pol); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		res, err := cp.UpdateWorkItem(ctx, req)
+		if err != nil || res.Msg.WorkItem.Version != committed.Version {
+			t.Fatalf("promotion retry: %v %v", res, err)
+		}
+	}
+	pages, err = s.PGStore.ListIncidentPages(ctx, sess, tenant, "")
+	if err != nil || len(pages) != 1 || pages[0].WorkItemId != ticket.Id || pages[0].Status != "TRIGGERED" {
+		t.Fatalf("wrong pages: %v %v", pages, err)
+	}
+	if n, delivered, err := s.ProcessPendingOnCallNotificationsAt(ctx, time.Now().UTC()); err != nil || n != 1 || delivered != 1 || sent.Load() != 1 {
+		t.Fatalf("expected one notification: tried=%d delivered=%d sends=%d error=%v", n, delivered, sent.Load(), err)
 	}
 }

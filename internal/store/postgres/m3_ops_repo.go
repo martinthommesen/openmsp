@@ -693,17 +693,6 @@ func (s *Store) ListActiveTenantIDsForBackgroundOps(ctx context.Context, provide
 	return ids, err
 }
 
-func (s *Store) AdvanceTenantSLATimers(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, systemActorID string,
-	now time.Time,
-	calcBusinessSeconds func(ianaTZ, weeklyWindowsJSON string, holidays []string, from, to time.Time) int32,
-) ([]SLATimerEscalationEvent, error) {
-	events, _, err := s.AdvanceTenantSLATimersFromCursor(ctx, sess, tenantID, systemActorID, now, SLAScanCursor{}, 0, calcBusinessSeconds)
-	return events, err
-}
-
 // AdvanceTenantSLATimersFromCursor scans active/running timers using a durable
 // `(projected_breach_at, id)` keyset cursor (`Pass A`), followed by a targeted resume/complete
 // pass (`Pass B`) that skips still-paused timers in SQL so a prefix of 1,024+ paused timers
@@ -716,6 +705,7 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 	startCursor SLAScanCursor,
 	maxBatches int,
 	calcBusinessSeconds func(ianaTZ, weeklyWindowsJSON string, holidays []string, from, to time.Time) int32,
+	thresholdDelivery func(SLATimerEscalationEvent) ([]byte, error),
 ) ([]SLATimerEscalationEvent, SLAScanCursor, error) {
 	if calcBusinessSeconds == nil {
 		calcBusinessSeconds = CalculateActiveBusinessSecondsPG
@@ -895,7 +885,7 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 					return walErr
 				}
 
-				escalations = append(escalations, SLATimerEscalationEvent{
+				event := SLATimerEscalationEvent{
 					TenantID:          tenantID,
 					WorkItemID:        ct.WorkItemID,
 					DisplayKey:        ct.DisplayKey,
@@ -904,7 +894,17 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 					ActiveSecs:        totalActive,
 					TargetSecs:        ct.TargetSecs,
 					ProjectedBreachAt: projBreach,
-				})
+				}
+				payload, err := thresholdDelivery(event)
+				if err != nil {
+					return err
+				}
+				if len(payload) > 0 {
+					if err := queueDeliveryTx(ctx, tx, id.NewV7(), tenantID, Independent, payload); err != nil {
+						return err
+					}
+				}
+				escalations = append(escalations, event)
 			}
 		}
 		return nil

@@ -16,11 +16,18 @@ type CommandResult struct {
 
 type DeliveryHandler func(ctx context.Context, tenantID string, payload []byte) error
 
+type DeliveryOrder int
+
+const (
+	TenantOrder DeliveryOrder = iota
+	Independent
+)
+
 // QueueDelivery returns a ready operation ID only for standalone writes.
 // Within a command the ID is released at commit. The transaction
 // lock orders enqueue commits per tenant, including competing grant/revoke
 // operations that would otherwise acquire sequence numbers in reverse order.
-func (s *Store) QueueDelivery(ctx context.Context, tenantID string, payload []byte) (string, error) {
+func (s *Store) QueueDelivery(ctx context.Context, tenantID string, order DeliveryOrder, payload []byte) (string, error) {
 	c, ok := ctx.Value(commandKey{}).(*commandTx)
 	var opID string
 	if ok {
@@ -35,11 +42,7 @@ func (s *Store) QueueDelivery(ctx context.Context, tenantID string, payload []by
 		return "", errors.New("invalid delivery tenant")
 	}
 	err := s.WithTx(ctx, SessionContext{ScopeMode: "system_projector", WriteTenantID: tenantID}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('delivery:'||$1::text,0))`, tenantID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `INSERT INTO public.command_deliveries(operation_id,tenant_id,payload) VALUES($1::uuid,$2::uuid,$3::jsonb)`, opID, tenantID, payload)
-		return err
+		return queueDeliveryTx(ctx, tx, opID, tenantID, order, payload)
 	})
 	if err != nil {
 		return "", err
@@ -51,7 +54,18 @@ func (s *Store) QueueDelivery(ctx context.Context, tenantID string, payload []by
 	return opID, nil
 }
 
-// DeliverCommand completes the requested operation in tenant order. A caller
+func queueDeliveryTx(ctx context.Context, tx pgx.Tx, opID, tenantID string, order DeliveryOrder, payload []byte) error {
+	key := tenantID
+	if order == Independent {
+		key = opID
+	} else if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('delivery:'||$1::text,0))`, tenantID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO public.command_deliveries(operation_id,tenant_id,ordering_key,payload) VALUES($1,$2,$3,$4)`, opID, tenantID, key, payload)
+	return err
+}
+
+// DeliverCommand completes the requested operation in each required order. A caller
 // that loses its response can retry without reissuing the database mutation.
 func (s *Store) DeliverCommand(ctx context.Context, operationID string, deliver DeliveryHandler) error {
 	if operationID == "" {
@@ -70,26 +84,26 @@ func (s *Store) RecoverDeliveries(ctx context.Context, deliver DeliveryHandler) 
 
 func (s *Store) deliverPending(ctx context.Context, operationID string, deliver DeliveryHandler) error {
 	type boundary struct {
-		tenantID string
-		last     int64
+		tenantID, key string
+		last          int64
 	}
-	var tenants []boundary
+	var groups []boundary
 	sess := SessionContext{ScopeMode: "system_projector"}
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-    SELECT tenant_id::text,max(id) FROM public.command_deliveries
+    SELECT tenant_id::text,ordering_key::text,max(id) FROM public.command_deliveries
      WHERE ($1::uuid IS NULL OR operation_id=$1)
-     GROUP BY tenant_id ORDER BY min(id)`, nullableUUID(operationID))
+     GROUP BY tenant_id,ordering_key ORDER BY min(id)`, nullableUUID(operationID))
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var b boundary
-			if err := rows.Scan(&b.tenantID, &b.last); err != nil {
+			if err := rows.Scan(&b.tenantID, &b.key, &b.last); err != nil {
 				return err
 			}
-			tenants = append(tenants, b)
+			groups = append(groups, b)
 		}
 		return rows.Err()
 	})
@@ -97,7 +111,7 @@ func (s *Store) deliverPending(ctx context.Context, operationID string, deliver 
 		return err
 	}
 	var failures []error
-	for _, b := range tenants {
+	for _, b := range groups {
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -111,7 +125,7 @@ func (s *Store) deliverPending(ctx context.Context, operationID string, deliver 
 				var payload []byte
 				err := tx.QueryRow(ctx, `
       SELECT id,operation_id::text,payload FROM public.command_deliveries
-       WHERE tenant_id=$1 AND id<=$2 ORDER BY id LIMIT 1 FOR UPDATE`, b.tenantID, b.last).Scan(&seq, &opID, &payload)
+       WHERE tenant_id=$1 AND id<=$2 AND ordering_key=$3 ORDER BY id LIMIT 1 FOR UPDATE`, b.tenantID, b.last, b.key).Scan(&seq, &opID, &payload)
 				if errors.Is(err, pgx.ErrNoRows) {
 					done = true
 					return nil

@@ -3234,7 +3234,9 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 		if cErr != nil {
 			return nil, cErr
 		}
-		s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
+		if err := s.autoTriggerOnCallForWorkItem(ctx, caller, wi); err != nil {
+			return nil, err
+		}
 		return &v1.CreateWorkItemResponse{
 			WorkItem:    wi,
 			Consistency: s.State.nextConsistency(),
@@ -3420,7 +3422,9 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 				return nil, err
 			}
 			if shouldCheckAutoPage && !isTerminalWorkItemState(updatedWI.LifecycleState) {
-				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
+				if err := s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI); err != nil {
+					return nil, err
+				}
 			}
 			var seal *v1.AuditSeal
 			if sealed != nil {
@@ -3523,7 +3527,9 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 
 		// B25: Trigger on-call escalation when priority promotion or team reassignment qualifies!
 		if shouldCheckAutoPage && !isTerminalWorkItemState(clonedWI.LifecycleState) {
-			s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI)
+			if err := s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI); err != nil {
+				return nil, err
+			}
 		}
 		return &v1.UpdateWorkItemResponse{
 			WorkItem:    clonedWI,
@@ -3695,7 +3701,9 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, err
 			}
 			if wasTerminal && !isTerminalWorkItemState(updatedWI.LifecycleState) {
-				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
+				if err := s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI); err != nil {
+					return nil, err
+				}
 			}
 
 			var seal *v1.AuditSeal
@@ -3773,7 +3781,9 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, err
 			}
 		} else if wasTerminal && !isTerminalWorkItemState(clonedWI.LifecycleState) {
-			s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI)
+			if err := s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI); err != nil {
+				return nil, err
+			}
 		}
 		return &v1.TransitionWorkItemResponse{
 			WorkItem:    clonedWI,

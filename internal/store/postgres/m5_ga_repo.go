@@ -656,7 +656,12 @@ func scanEscalationPolicy(sc rowScanner) (*v1.EscalationPolicy, error) {
 	); err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal(rawSteps, &pol.Steps)
+	if err := json.Unmarshal(rawSteps, &pol.Steps); err != nil {
+		return nil, fmt.Errorf("decode escalation policy steps: %w", err)
+	}
+	if len(pol.Steps) == 0 {
+		return nil, errors.New("escalation policy has no steps")
+	}
 	if archivedAt != nil {
 		pol.ArchivedAt = timestamppb.New(*archivedAt)
 	}

@@ -166,7 +166,7 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 			startCursor := s.slaScanCursors[tid]
 			s.mu.RUnlock()
 
-			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, CalculateActiveBusinessSeconds)
+			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, CalculateActiveBusinessSeconds, encodeSLAPage)
 			if tErr != nil {
 				return all, tErr
 			}
@@ -192,7 +192,6 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				all = append(all, ev)
 			}
 		}
-		s.autoTriggerOnCallForSLAEvents(ctx, all)
 		return all, nil
 	}
 
@@ -207,8 +206,7 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 		schedule, err := s.workItemSLA(ctx, postgres.SessionContext{}, wi)
 		if err != nil {
 			s.mu.Unlock()
-			s.autoTriggerOnCallForSLAEvents(ctx, all)
-			return all, err
+			return all, errors.Join(err, s.autoTriggerOnCallForSLAEvents(ctx, all))
 		}
 		calTZ, calWin, calHolidays, pauseStates := schedule.clockRules()
 
@@ -327,8 +325,7 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 		}
 	}
 	s.mu.Unlock()
-	s.autoTriggerOnCallForSLAEvents(ctx, all)
-	return all, nil
+	return all, s.autoTriggerOnCallForSLAEvents(ctx, all)
 }
 
 // =============================================================================

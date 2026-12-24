@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 )
 
@@ -176,4 +177,36 @@ func (s *Store) FinishOnCallNotification(ctx context.Context, sess SessionContex
 		return err
 	})
 	return recorded && err == nil, err
+}
+
+// LockPagingTargets serializes a delayed page evaluation with alarm clearance
+// and ticket resolution. The enclosing delivery owns both locks through commit.
+func (s *Store) LockPagingTargets(ctx context.Context, sess SessionContext, tenant, ticketID, alarmID string) (*v1.WorkItem, *v1.Alarm, error) {
+	var ticket *v1.WorkItem
+	var alarm *v1.Alarm
+	c, ok := ctx.Value(commandKey{}).(*commandTx)
+	if !ok || c.store != s || !c.delivering {
+		return nil, nil, errors.New("paging target lock requires a delivery transaction")
+	}
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if alarmID != "" {
+			row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, alarmID)
+			var err error
+			alarm, err = scanAlarmRow(row.Scan)
+			if err != nil {
+				return err
+			}
+			if alarm.WorkItemId != ticketID {
+				return pgx.ErrNoRows
+			}
+		}
+		if ticketID != "" {
+			row := tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, ticketID)
+			var err error
+			ticket, err = scanWorkItemBaseRow(row.Scan)
+			return err
+		}
+		return nil
+	})
+	return ticket, alarm, err
 }

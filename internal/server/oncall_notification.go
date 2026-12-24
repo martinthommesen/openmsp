@@ -22,30 +22,36 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func (s *ControlPlaneServer) lookupTeamPagingConfig(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (webhookURL, secretRefURI string, err error) {
-	if teamID == "" {
-		return "", "", nil
-	}
+func (s *ControlPlaneServer) pagingTeam(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (*v1.Team, error) {
+	var teams []*v1.Team
 	if s.State.PGStore != nil {
-		teams, err := s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
+		var err error
+		teams, err = s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
 		if err != nil {
-			return "", "", err
+			return nil, err
 		}
-		for _, tm := range teams {
-			if tm.TenantId == tenantID && tm.Id == teamID {
-				return strings.TrimSpace(tm.PagingWebhook), strings.TrimSpace(tm.PagingWebhookSecretRefUri), nil
-			}
-		}
-		return "", "", nil
+	} else {
+		s.State.mu.RLock()
+		defer s.State.mu.RUnlock()
+		teams = s.State.teams[tenantID]
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for _, tm := range s.State.teams[tenantID] {
-		if tm.Id == teamID {
-			return strings.TrimSpace(tm.PagingWebhook), strings.TrimSpace(tm.PagingWebhookSecretRefUri), nil
+	for _, team := range teams {
+		if team.TenantId == tenantID && team.Id == teamID {
+			return proto.Clone(team).(*v1.Team), nil
 		}
 	}
-	return "", "", nil
+	return nil, nil
+}
+
+func (s *ControlPlaneServer) lookupTeamPagingConfig(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (string, string, error) {
+	team, err := s.pagingTeam(ctx, sess, tenantID, teamID)
+	if err != nil {
+		return "", "", err
+	}
+	if team == nil {
+		return "", "", errors.New("paging team not found in tenant")
+	}
+	return strings.TrimSpace(team.PagingWebhook), strings.TrimSpace(team.PagingWebhookSecretRefUri), nil
 }
 
 // deriveTeamPagingWebhookSecret resolves either the team's explicit OpenBao KV v2

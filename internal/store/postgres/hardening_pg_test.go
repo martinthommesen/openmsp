@@ -673,9 +673,9 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	sysSess := sess
 	sysSess.ScopeMode = "system_projector"
 	monFri := `[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]`
-	if _, err := st.AdvanceTenantSLATimers(ctx, sysSess, tid, actorID, fri.Add(time.Minute), func(_, _ string, _ []string, from, to time.Time) int32 {
+	if _, _, err := st.AdvanceTenantSLATimersFromCursor(ctx, sysSess, tid, actorID, fri.Add(time.Minute), SLAScanCursor{}, 0, func(_, _ string, _ []string, from, to time.Time) int32 {
 		return CalculateActiveBusinessSecondsPG("UTC", monFri, nil, from, to)
-	}); err != nil {
+	}, func(SLATimerEscalationEvent) ([]byte, error) { return nil, errors.New("unexpected threshold") }); err != nil {
 		t.Fatalf("AdvanceTenantSLATimers: %v", err)
 	}
 	gotActive, err := st.GetWorkItem(ctx, sess, tid, activeWI.Id)
