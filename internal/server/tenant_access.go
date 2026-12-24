@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -399,4 +400,31 @@ func (s *State) workItemAccess(ctx context.Context, caller CallerPrincipal, tena
 		}
 	}
 	return allowed, ephemeral, nil
+}
+
+type tenantScope struct {
+	tenant  string
+	caller  CallerPrincipal
+	session postgres.SessionContext
+}
+
+func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, permission Permission, write bool) (tenantScope, error) {
+	caller, err := s.AuthenticateRequest(ctx, h)
+	if err != nil {
+		return tenantScope{}, err
+	}
+	tenant = s.ResolveTenantIDContext(ctx, tenant)
+	scope := tenantScope{tenant: tenant, caller: caller}
+	target := ""
+	if write {
+		target = tenant
+	}
+	token := ExtractMinZedToken(h)
+	if err := s.CheckPermissionContext(ctx, caller, tenant, permission, write, token); err != nil {
+		return tenantScope{}, err
+	}
+	if s.PGStore != nil {
+		scope.session, err = s.SessionForCallerContext(ctx, caller, permission, target, write, token)
+	}
+	return scope, err
 }

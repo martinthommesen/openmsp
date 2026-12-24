@@ -7,6 +7,7 @@ interface Request {
   readonly idempotencyKey: string
   readonly tenantId?: string
   readonly ownerTenantId?: string
+  readonly sourceTenantId?: string
 }
 
 // Call only after checking the current persona and tenant, including replays.
@@ -20,7 +21,7 @@ export function createDemoCommand(persona: () => ActivePersona) {
       )
     const key = JSON.stringify([
       req.$typeName,
-      req.tenantId ?? req.ownerTenantId,
+      req.tenantId ?? req.ownerTenantId ?? req.sourceTenantId,
       persona().actorId,
       req.idempotencyKey.trim(),
     ])

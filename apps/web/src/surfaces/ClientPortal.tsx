@@ -1,3 +1,5 @@
+import { ArticleReader, ArticleResult } from "../components/KnowledgeArticle"
+import { isVisibleArticle } from "../runtime/knowledge"
 import { topologyScope } from "../runtime/topology"
 import { isMspRole } from "../runtime/persona"
 import { formatCompliance } from "../runtime/usage_statement"
@@ -135,20 +137,16 @@ const styles = stylex.create({
     borderColor: tokens.accent,
   },
   citationCard: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
+    overflow: "hidden",
+    borderRadius: tokens.radiusMd,
     borderWidth: "1px",
     borderStyle: "solid",
-    borderColor: tokens.accent,
-    backgroundColor: tokens.accentSubtle,
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgSurface,
   },
-  citationSnippet: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textPrimary,
+  citationActions: {
+    paddingInline: "0.75rem",
+    paddingBottom: "0.75rem",
   },
   intentStack: {
     display: "flex",
@@ -255,6 +253,7 @@ export function ClientPortal() {
   }>()
   const pendingIntent = useRef<AbortController | null>(null)
   const activeScope = useRef("")
+  const [reading, setReading] = useState<string>()
   const [citedKnowledge, setCitedKnowledge] = useState<
     ReadonlyArray<KnowledgeEntrySummary>
   >([])
@@ -337,6 +336,7 @@ export function ClientPortal() {
     setSearching(false)
     setStatusMsg("")
     setCitedKnowledge([])
+    setReading(undefined)
     setIntentFeedback(null)
     setFormError(null)
     return () => {
@@ -490,7 +490,11 @@ export function ClientPortal() {
       )
       if (intent.signal.aborted) return
       setIntentFeedback(routed.assistantReplyMd)
-      setCitedKnowledge(routed.citedKnowledge ?? [])
+      setCitedKnowledge(
+        routed.citedKnowledge.filter((article) =>
+          isVisibleArticle(article, persona.role, effectiveTenantId),
+        ),
+      )
       if (routed.recommendedWorkItemKind === WorkItemKind.TROUBLE_TICKET) {
         setShowSupportTicketComposer(true)
         patchCurrentDraft(
@@ -1025,9 +1029,11 @@ export function ClientPortal() {
                           type="search"
                           value={currentDraft.intentInput}
                           placeholder="Request a staging namespace"
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            setCitedKnowledge([])
+                            setIntentFeedback(null)
                             patchCurrentDraft({ intentInput: e.target.value })
-                          }
+                          }}
                           {...stylex.props(ui.field, ui.full)}
                         />
                       </div>
@@ -1054,16 +1060,11 @@ export function ClientPortal() {
                         key={cite.id}
                         {...stylex.props(styles.citationCard)}
                       >
-                        <div {...stylex.props(ui.actions)}>
-                          <strong>{cite.title}</strong>
-                          <StatusBadge tone="accent">
-                            Match {Math.round(cite.similarityScore * 100)}%
-                          </StatusBadge>
-                        </div>
-                        <p {...stylex.props(styles.citationSnippet)}>
-                          {cite.snippetMd}
-                        </p>
-                        <div {...stylex.props(ui.actions)}>
+                        <ArticleResult
+                          article={cite}
+                          onRead={() => setReading(cite.id)}
+                        />
+                        <div {...stylex.props(ui.actions, styles.citationActions)}>
                           <Button
                             compact
                             variant="primary"
@@ -1076,7 +1077,7 @@ export function ClientPortal() {
                               setStatusMsg("Resolved via knowledge article")
                             }}
                           >
-                            Resolved by Article
+                            This solved my issue
                           </Button>
                           <Button
                             compact
@@ -1091,7 +1092,7 @@ export function ClientPortal() {
                               })
                             }}
                           >
-                            Still Need Support Ticket
+                            I still need help
                           </Button>
                         </div>
                       </article>
@@ -1318,6 +1319,13 @@ export function ClientPortal() {
                 )}
               </section>
             </div>
+          )}
+          {reading && effectiveTenantId && (
+            <ArticleReader
+              tenantId={effectiveTenantId}
+              id={reading}
+              onClose={() => setReading(undefined)}
+            />
           )}
         </main>
       </div>

@@ -2066,7 +2066,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         expectedText: "Incident Pages & Durable Escalations",
       },
       { path: "/topology", expectedText: "Blast Radius & Changes" },
-      { path: "/knowledge", expectedText: "Hybrid RRF Knowledge Search" },
+      { path: "/knowledge", expectedText: "Choose a tenant to browse" },
       {
         path: "/blueprints-sla",
         expectedText: "Published blueprint",

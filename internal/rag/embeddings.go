@@ -22,49 +22,33 @@ import (
 const EmbeddingDimensions = 1024
 
 var (
-	piiTokenPattern     = regexp.MustCompile(`\{\{pii:([0-9a-fA-F-]{36}):[^}]+\}\}`)
-	subjectTokenPattern = regexp.MustCompile(`\{\{subject:([0-9a-fA-F-]{36})\}\}`)
+	referencePattern    = regexp.MustCompile(`(?i)\{\{(?:pii:([0-9a-f-]{36}):[^}]+|subject:([0-9a-f-]{36}))\}\}`)
+	privateMarker       = regexp.MustCompile(`(?i)\{\{(?:pii|subject):[^}]+\}\}`)
 	rawEmailPattern     = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	bearerSecretPattern = regexp.MustCompile(`(?i)\b(bearer\s+[a-zA-Z0-9._~+/=-]{12,}|eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})`)
 	wordSplitPattern    = regexp.MustCompile(`[^\p{L}\p{N}_/-]+`)
 )
 
-// ExtractReferencedSubjects returns deduplicated canonical UUIDs referenced inside
-// `{{pii:<uuid>:...}}` or `{{subject:<uuid>}}` placeholders so `knowledge_entries.referenced_subjects`
-// can trigger automatic re-embedding on GDPR Art. 17 `ErasePersonalData`.
-func ExtractReferencedSubjects(tokenizedMarkdown string) []string {
+// ExtractReferencedSubjects indexes both the title and body for erasure.
+func ExtractReferencedSubjects(text string) []string {
+	refs := []string{}
 	seen := make(map[string]bool)
-	var out []string
-	add := func(candidate string) {
-		c := strings.ToLower(strings.TrimSpace(candidate))
-		if id.IsUUID(c) && !seen[c] {
-			seen[c] = true
-			out = append(out, c)
+	for _, match := range referencePattern.FindAllStringSubmatch(text, -1) {
+		subject := strings.ToLower(match[1] + match[2])
+		if id.IsUUID(subject) && !seen[subject] {
+			seen[subject] = true
+			refs = append(refs, subject)
 		}
 	}
-	for _, m := range piiTokenPattern.FindAllStringSubmatch(tokenizedMarkdown, -1) {
-		if len(m) > 1 {
-			add(m[1])
-		}
-	}
-	for _, m := range subjectTokenPattern.FindAllStringSubmatch(tokenizedMarkdown, -1) {
-		if len(m) > 1 {
-			add(m[1])
-		}
-	}
-	return out
+	return refs
 }
 
-// SanitizeForEmbedding strips `{{pii:<uuid>:<jwe>}}` ciphertexts, `{{subject:<uuid>}}` IDs,
-// raw emails, and bearer/JWT tokens so zero personal data or secret material ever enters
-// the 1024-dimensional `BAAI/bge-m3` embedding vector space.
-func SanitizeForEmbedding(title, tokenizedMarkdown string) string {
-	combined := strings.TrimSpace(title) + "\n\n" + strings.TrimSpace(tokenizedMarkdown)
-	s := piiTokenPattern.ReplaceAllString(combined, "[REDACTED_SUBJECT]")
-	s = subjectTokenPattern.ReplaceAllString(s, "[REDACTED_SUBJECT]")
-	s = rawEmailPattern.ReplaceAllString(s, "[REDACTED_EMAIL]")
-	s = bearerSecretPattern.ReplaceAllString(s, "[REDACTED_CREDENTIAL]")
-	return strings.TrimSpace(s)
+// RedactForSharing also removes placeholders with non-UUID identifiers.
+// Preserve Markdown indentation. Operators must still review free text.
+func RedactForSharing(text string) string {
+	text = privateMarker.ReplaceAllString(text, "[REDACTED_SUBJECT]")
+	text = rawEmailPattern.ReplaceAllString(text, "[REDACTED_EMAIL]")
+	return bearerSecretPattern.ReplaceAllString(text, "[REDACTED_CREDENTIAL]")
 }
 
 // FormatPgVectorLiteral serializes a 1024d vector into pgvector's canonical text/wire format `[v0,v1,...]`.
@@ -82,7 +66,7 @@ func FormatPgVectorLiteral(vec []float32) (string, error) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(strconv.FormatFloat(float64(v), 'f', 6, 32))
+		b.WriteString(strconv.FormatFloat(float64(v), 'g', -1, 32))
 	}
 	b.WriteByte(']')
 	return b.String(), nil
@@ -115,9 +99,9 @@ func normalizeL2(vec []float32) []float32 {
 	if sum <= 0 {
 		return vec
 	}
-	inv := float32(1.0 / math.Sqrt(sum))
+	inv := 1.0 / math.Sqrt(sum)
 	for i := range vec {
-		vec[i] *= inv
+		vec[i] = float32(float64(vec[i]) * inv)
 	}
 	return vec
 }
@@ -203,21 +187,13 @@ func NewEmbedder(cfg EmbedderConfig) *Embedder {
 	}
 }
 
-func (e *Embedder) HasLiveEndpoint() bool {
-	return e != nil && e.endpoint != ""
-}
-
-func (e *Embedder) EmbedSanitized(ctx context.Context, title, tokenizedMarkdown string) ([]float32, []string, error) {
-	refs := ExtractReferencedSubjects(tokenizedMarkdown)
-	clean := SanitizeForEmbedding(title, tokenizedMarkdown)
-	vec, err := e.EmbedQuery(ctx, clean)
-	return vec, refs, err
-}
-
-func (e *Embedder) EmbedQuery(ctx context.Context, queryText string) ([]float32, error) {
-	clean := SanitizeForEmbedding("", queryText)
+func (e *Embedder) Embed(ctx context.Context, title, body string) ([]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	clean := RedactForSharing(strings.TrimSpace(strings.TrimSpace(title) + "\n\n" + strings.TrimSpace(body)))
 	if e == nil || e.endpoint == "" {
-		if e != nil && !e.allowDeterministicInDev {
+		if e == nil || !e.allowDeterministicInDev {
 			return nil, errors.New("rag: OPENMSP_EMBEDDING_ENDPOINT is required in production-ha")
 		}
 		return DeterministicSemanticEmbed1024(clean), nil
@@ -225,7 +201,9 @@ func (e *Embedder) EmbedQuery(ctx context.Context, queryText string) ([]float32,
 
 	targetURL := e.endpoint
 	isTEINative := strings.HasSuffix(targetURL, "/embed")
-	if !isTEINative && !strings.HasSuffix(targetURL, "/embeddings") {
+	if strings.HasSuffix(targetURL, "/v1") {
+		targetURL += "/embeddings"
+	} else if !isTEINative && !strings.HasSuffix(targetURL, "/embeddings") {
 		targetURL += "/v1/embeddings"
 	}
 
@@ -257,23 +235,32 @@ func (e *Embedder) EmbedQuery(ctx context.Context, queryText string) ([]float32,
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("rag: call embedding endpoint %s: %w", targetURL, err)
+		return nil, fmt.Errorf("rag: call embedding endpoint: %w", err)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("rag: embedding endpoint HTTP %d", resp.StatusCode)
+	}
+	const limit = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("rag: embedding endpoint HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	if len(raw) > limit {
+		return nil, errors.New("rag: embedding response too large")
 	}
 
 	vec, parseErr := parseEmbeddingResponse(raw)
 	if parseErr != nil {
 		return nil, parseErr
 	}
-	return normalizeL2(vec), nil
+	for _, f := range vec {
+		if f != 0 {
+			return normalizeL2(vec), nil
+		}
+	}
+	return nil, errors.New("rag: embedding has no direction")
 }
 
 func parseEmbeddingResponse(raw []byte) ([]float32, error) {
@@ -284,7 +271,10 @@ func parseEmbeddingResponse(raw []byte) ([]float32, error) {
 	if trimmed[0] == '[' {
 		// HuggingFace TEI `/embed` returns `[[f0, f1, ...]]` or `[f0, f1, ...]`
 		var nested [][]float32
-		if err := json.Unmarshal(trimmed, &nested); err == nil && len(nested) > 0 {
+		if err := json.Unmarshal(trimmed, &nested); err == nil {
+			if len(nested) != 1 {
+				return nil, errors.New("rag: expected one embedding")
+			}
 			if len(nested[0]) != EmbeddingDimensions {
 				return nil, fmt.Errorf("rag: expected %d dimensions from TEI, got %d", EmbeddingDimensions, len(nested[0]))
 			}
@@ -308,6 +298,9 @@ func parseEmbeddingResponse(raw []byte) ([]float32, error) {
 		return nil, fmt.Errorf("rag: decode embedding JSON: %w", err)
 	}
 	var candidate []float32
+	if len(openAIResp.Data) > 1 || (len(openAIResp.Data) == 1 && openAIResp.Embedding != nil) {
+		return nil, errors.New("rag: expected one embedding")
+	}
 	if len(openAIResp.Data) > 0 {
 		candidate = openAIResp.Data[0].Embedding
 	} else {

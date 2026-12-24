@@ -2496,7 +2496,7 @@ func (s *State) seedReferenceEnvironment() error {
 		Id:                    kbPoolID,
 		ProviderId:            s.provider.Id,
 		TenantId:              tFjord,
-		EntryKind:             "VERIFIED_RUNBOOK",
+		EntryKind:             "runbook",
 		Visibility:            v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 		Title:                 "CloudNativePG Connection Saturation After Replica Pool Increase",
 		BodyTokenizedMarkdown: "When `max_pool_size * pod_replicas` exceeds `cnpg.max_connections` (200), `checkout-api` returns HTTP 502 with `FATAL: sorry, too many clients already`. Revert the ArgoCD sync revision immediately before scaling PgBouncer.",

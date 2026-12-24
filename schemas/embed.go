@@ -113,6 +113,9 @@ var PostgresAttachmentLifecycle string
 //go:embed postgres/037_alias_revisions.sql
 var PostgresAliasRevisions string
 
+//go:embed postgres/038_knowledge_erasure.sql
+var PostgresKnowledgeErasure string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -170,5 +173,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "035_override_history.sql", SQL: PostgresOverrideHistory},
 		{Version: "036_attachment_lifecycle.sql", SQL: PostgresAttachmentLifecycle},
 		{Version: "037_alias_revisions.sql", SQL: PostgresAliasRevisions},
+		{Version: "038_knowledge_erasure.sql", SQL: PostgresKnowledgeErasure},
 	}
 }

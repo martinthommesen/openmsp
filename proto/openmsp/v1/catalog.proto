@@ -172,6 +172,10 @@ message KnowledgeEntrySummary {
   string title = 4;
   string snippet_md = 5;
   double similarity_score = 6;
+  // Provider runbooks have no owning tenant.
+  string tenant_id = 7;
+  int64 version = 8;
+  google.protobuf.Timestamp updated_at = 9;
 }
 
 message ApplyBlueprintRequest {
@@ -415,6 +419,7 @@ message CancelMaintenanceWindowResponse {
 message UpsertKnowledgeEntryRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
+  // Omit both fields on create. An edit requires the ID and version from the same read.
   optional string knowledge_entry_id = 3;
   optional int64 expected_version = 4;
   string entry_kind = 5;
@@ -435,8 +440,16 @@ message GetKnowledgeEntryRequest {
   string knowledge_entry_id = 2;
 }
 
+message ProviderRunbookDraft {
+  string title = 1;
+  string body_markdown = 2;
+}
+
 message GetKnowledgeEntryResponse {
   KnowledgeEntry entry = 1;
+  // Present for MSP operators reviewing a shareable tenant article.
+  // Automated redactions are a starting point for manual review.
+  ProviderRunbookDraft provider_draft = 2;
 }
 
 // Sanitizes PII and promotes a tenant postmortem/runbook into a provider-shared runbook.
@@ -445,7 +458,8 @@ message PromoteKnowledgeEntryRequest {
   string source_tenant_id = 2;
   string knowledge_entry_id = 3;
   string sanitized_body_markdown = 4;
-  optional int64 expected_source_version = 5;
+  int64 expected_source_version = 5;
+  string sanitized_title = 6;
 }
 
 message PromoteKnowledgeEntryResponse {
@@ -456,6 +470,8 @@ message PromoteKnowledgeEntryResponse {
 message DeleteKnowledgeEntryRequest {
   string tenant_id = 1;
   string knowledge_entry_id = 2;
+  int64 expected_version = 3;
+  string idempotency_key = 4;
 }
 
 message DeleteKnowledgeEntryResponse {

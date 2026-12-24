@@ -85,6 +85,16 @@ Use **Edit proposal** to change the desired result. Keep the listed target resou
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 
+### Knowledge articles
+
+Choose a tenant in **Knowledge**. An empty search lists up to 50 recent articles. Enter a topic or error to search titles and text, or open `/knowledge?q=…` with a search term. Opening a result or a portal citation fetches the current full text. The 600-character excerpt can omit verification and recovery steps. Use the full article before acting. The browser keeps searches, article text and drafts in memory. Avoid names and secrets in search links because URLs can appear in history and logs.
+
+MSP operators and tenant IT staff can publish and edit tenant articles. Choose the audience explicitly. **Tenant staff and approvers** includes MSP operators and tenant administrators. **Everyone in this tenant** also includes requesters. Only MSP operators can read and write **MSP only** articles. Tenant administrators and MSP operators can delete a tenant article after reviewing it.
+
+Use **Review provider copy** on a tenant runbook or postmortem to share a separate MSP runbook across tenants. Review both the proposed title and body. Remove customer identifiers, internal links, hostnames and operational secrets that automatic redaction missed. The copy excludes ticket and service links. It stays read-only in tenant workspaces and survives later edits or deletion of the original.
+
+Editing, deleting and sharing require the version opened in the reader. On conflict, preserve any needed text locally in accordance with your data policy, reopen the source and review the changes before resubmitting. Retrying an unchanged command in the same editor reuses the request key. See [knowledge upgrades and erasure](../operations/stateful-services.md#knowledge-upgrades-and-erasure) for the wire contract and recovery checks.
+
 ### Service catalog and order progress
 
 Use **Open a ticket** to report a problem with an existing service. **Place order** requests a new service. A related service links the request to an existing service without changing it. The catalog and studio preview use the same schema and field validation. If the selected revision changes while editing, review the new revision before submitting.

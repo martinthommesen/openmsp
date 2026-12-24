@@ -12,13 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +23,6 @@ import (
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
@@ -37,7 +33,6 @@ import (
 
 const (
 	MaxWebhookDeliveryAttempts = 3
-	maxKnowledgeSnippetRunes   = 600
 )
 
 type webhookTriggerEvent struct {
@@ -793,237 +788,6 @@ func (s *State) drainPendingWebhookTriggersToMemoryLocked(now time.Time) {
 	for _, trig := range batch {
 		s.enqueueMemoryWebhookTriggerAtLocked(trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON, now)
 	}
-}
-
-// 4. GDPR Art. 17 Knowledge Re-Embedding (`NULL` Vector Fallback) & Hybrid RRF
-// =============================================================================
-
-var (
-	anyPIITokenPattern     = regexp.MustCompile(`(?i)\{\{pii:[^}]+\}\}`)
-	anySubjectTokenPattern = regexp.MustCompile(`(?i)\{\{subject:[^}]+\}\}`)
-)
-
-func ScrubAllPIITokensForSharedPromotion(md string) string {
-	out := anyPIITokenPattern.ReplaceAllString(md, "[REDACTED_SHARED_RUNBOOK]")
-	return anySubjectTokenPattern.ReplaceAllString(out, "[REDACTED_SHARED_RUNBOOK]")
-}
-
-func AllowedSQLVisibilities(caller CallerPrincipal) []string {
-	out := []string{"public_requester"}
-	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL) {
-		out = append(out, "tenant_internal")
-	}
-	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL) {
-		out = append(out, "msp_internal")
-	}
-	return out
-}
-
-func truncateKnowledgeSnippet(md string) string {
-	runes := []rune(md)
-	if len(runes) <= maxKnowledgeSnippetRunes {
-		return md
-	}
-	return string(runes[:maxKnowledgeSnippetRunes])
-}
-
-func scrubSubjectTokensFromMarkdown(md, erasedSubjectID string) string {
-	escaped := regexp.QuoteMeta(strings.ToLower(strings.TrimSpace(erasedSubjectID)))
-	rePII := regexp.MustCompile(`(?i)\{\{pii:` + escaped + `:[^}]+\}\}`)
-	reSub := regexp.MustCompile(`(?i)\{\{subject:` + escaped + `\}\}`)
-	out := rePII.ReplaceAllString(md, "[ERASED_GDPR_ART17]")
-	return reSub.ReplaceAllString(out, "[ERASED_GDPR_ART17]")
-}
-
-// ReembedKnowledgeForErasedSubjectContext scrubs erased subject tokens across ALL visibility
-// tiers (`system_projector` scope, including `msp_internal` and shared runbooks) and immediately
-// clears `embedding = NULL` if `BAAI/bge-m3` is unreachable/slow so unredacted vector representations
-// NEVER survive GDPR Art. 17 erasure (`M3H-Q5` / `H-12`).
-func (s *State) ReembedKnowledgeForErasedSubjectContext(ctx context.Context, _ postgres.SessionContext, tenantID, subjectID string) error {
-	canonSubID := id.CanonicalOrV5("actor", subjectID)
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sysSess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}
-		dbListCtx, cancelList := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		rows, err := s.PGStore.ListKnowledgeEntriesReferencingSubject(dbListCtx, sysSess, tenantID, canonSubID)
-		cancelList()
-		if err != nil {
-			return err
-		}
-		for _, row := range rows {
-			scrubbedTitle := scrubSubjectTokensFromMarkdown(row.Title, canonSubID)
-			scrubbedBody := scrubSubjectTokensFromMarkdown(row.BodyTokenizedMarkdown, canonSubID)
-			var lit string
-			remainingRefs := rag.ExtractReferencedSubjects(scrubbedTitle + "\n" + scrubbedBody)
-			if s.Embedder != nil {
-				embCtx, cancelEmb := context.WithTimeout(ctx, 2*time.Second)
-				vec, refs, embErr := s.Embedder.EmbedSanitized(embCtx, scrubbedTitle, scrubbedBody)
-				cancelEmb()
-				if embErr == nil && len(vec) == rag.EmbeddingDimensions {
-					remainingRefs = refs
-					lit, _ = rag.FormatPgVectorLiteral(vec)
-				}
-			}
-			// Always persist scrubbed text and either the fresh vector OR `NULL` (`lit == ""`) via uncanceled DB context!
-			rowWriteTenant := row.TenantID
-			writeSess := sysSess
-			if rowWriteTenant != "" {
-				writeSess.AuthorizedTenantIDs = []string{rowWriteTenant}
-				writeSess.WriteTenantID = rowWriteTenant
-			}
-			dbUpdCtx, cancelUpd := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			uErr := s.PGStore.UpdateKnowledgeEntryAfterSubjectErasure(dbUpdCtx, writeSess, rowWriteTenant, row.ID, scrubbedTitle, scrubbedBody, remainingRefs, lit)
-			cancelUpd()
-			if uErr != nil {
-				return uErr
-			}
-		}
-		return nil
-	}
-
-	// Memory mode caller already holds `s.mu.Lock()`
-	lowerRaw := strings.ToLower(strings.TrimSpace(subjectID))
-	lowerCanon := strings.ToLower(canonSubID)
-	for _, ke := range s.knowledge {
-		if ke == nil || (ke.TenantId != "" && ke.TenantId != tenantID) {
-			continue
-		}
-		combinedLower := strings.ToLower(ke.Title + "\n" + ke.BodyTokenizedMarkdown)
-		if strings.Contains(combinedLower, lowerCanon) || (lowerRaw != "" && strings.Contains(combinedLower, lowerRaw)) {
-			ke.Title = scrubSubjectTokensFromMarkdown(ke.Title, canonSubID)
-			ke.BodyTokenizedMarkdown = scrubSubjectTokensFromMarkdown(ke.BodyTokenizedMarkdown, canonSubID)
-			if lowerRaw != "" && lowerRaw != lowerCanon {
-				ke.Title = scrubSubjectTokensFromMarkdown(ke.Title, lowerRaw)
-				ke.BodyTokenizedMarkdown = scrubSubjectTokensFromMarkdown(ke.BodyTokenizedMarkdown, lowerRaw)
-			}
-			// Delete stale vector BEFORE attempting re-embed so embedder failure never retains unredacted embeddings!
-			delete(s.knowledgeEmbeddings, ke.Id)
-			if s.Embedder != nil {
-				embCtx, cancelEmb := context.WithTimeout(ctx, 2*time.Second)
-				if vec, _, err := s.Embedder.EmbedSanitized(embCtx, ke.Title, ke.BodyTokenizedMarkdown); err == nil && len(vec) == rag.EmbeddingDimensions {
-					s.knowledgeEmbeddings[ke.Id] = vec
-				}
-				cancelEmb()
-			}
-			ke.Version++
-			ke.UpdatedAt = timestamppb.Now()
-		}
-	}
-	return nil
-}
-
-func rankMemoryKnowledgeEntriesHybridRRF(
-	entries []*v1.KnowledgeEntry,
-	embeddings map[string][]float32,
-	caller CallerPrincipal,
-	tenantID, queryText string,
-	queryVec []float32,
-) []*v1.KnowledgeEntrySummary {
-	type candidate struct {
-		entry    *v1.KnowledgeEntry
-		vecSim   float64
-		ftsScore float64
-		vecRank  int
-		ftsRank  int
-		rrf      float64
-	}
-	qLower := strings.ToLower(strings.TrimSpace(queryText))
-	qTerms := strings.Fields(qLower)
-
-	var cands []*candidate
-	for _, ke := range entries {
-		if ke.TenantId != "" && ke.TenantId != tenantID {
-			continue
-		}
-		if !CanViewVisibility(caller, ke.Visibility) {
-			continue
-		}
-		var vecSim float64
-		if len(queryVec) == rag.EmbeddingDimensions {
-			ev, ok := embeddings[ke.Id]
-			if !ok && !strings.Contains(ke.BodyTokenizedMarkdown, "[ERASED_GDPR_ART17]") && !strings.Contains(ke.Title, "[ERASED_GDPR_ART17]") {
-				ev = rag.DeterministicSemanticEmbed1024(rag.SanitizeForEmbedding(ke.Title, ke.BodyTokenizedMarkdown))
-				ok = true
-			}
-			if ok && len(ev) == rag.EmbeddingDimensions {
-				vecSim = math.Max(0, rag.CosineSimilarity(queryVec, ev))
-			}
-		}
-		var fts float64
-		if qLower != "" {
-			hay := strings.ToLower(ke.Title + " " + ke.BodyTokenizedMarkdown)
-			if strings.Contains(hay, qLower) {
-				fts += 0.5
-			}
-			for _, term := range qTerms {
-				if len(term) >= 2 && strings.Contains(hay, term) {
-					fts += 0.2
-				}
-			}
-		}
-		if qLower != "" && vecSim <= 0.01 && fts <= 0 {
-			continue
-		}
-		cands = append(cands, &candidate{entry: ke, vecSim: vecSim, ftsScore: fts})
-	}
-	if len(cands) == 0 {
-		return nil
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].vecSim != cands[j].vecSim {
-			return cands[i].vecSim > cands[j].vecSim
-		}
-		return cands[i].entry.Id < cands[j].entry.Id
-	})
-	for idx, c := range cands {
-		c.vecRank = idx + 1
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].ftsScore != cands[j].ftsScore {
-			return cands[i].ftsScore > cands[j].ftsScore
-		}
-		return cands[i].entry.Id < cands[j].entry.Id
-	})
-	for idx, c := range cands {
-		c.ftsRank = idx + 1
-		if c.vecSim > 0.01 || qLower == "" {
-			c.rrf += 1.0 / (60.0 + float64(c.vecRank))
-		}
-		if c.ftsScore > 0 {
-			c.rrf += 1.0 / (60.0 + float64(c.ftsRank))
-		}
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if math.Abs(cands[i].rrf-cands[j].rrf) > 1e-9 {
-			return cands[i].rrf > cands[j].rrf
-		}
-		if math.Abs(cands[i].vecSim-cands[j].vecSim) > 1e-9 {
-			return cands[i].vecSim > cands[j].vecSim
-		}
-		return cands[i].entry.Id < cands[j].entry.Id
-	})
-
-	out := make([]*v1.KnowledgeEntrySummary, 0, len(cands))
-	for _, c := range cands {
-		score := 0.65*c.vecSim + 0.35*math.Min(1.0, c.rrf*30.5+math.Min(0.5, c.ftsScore))
-		if qLower == "" && c.vecSim == 0 {
-			score = 0.82
-		}
-		out = append(out, &v1.KnowledgeEntrySummary{
-			Id:              c.entry.Id,
-			EntryKind:       c.entry.EntryKind,
-			Visibility:      c.entry.Visibility,
-			Title:           c.entry.Title,
-			SnippetMd:       truncateKnowledgeSnippet(c.entry.BodyTokenizedMarkdown),
-			SimilarityScore: math.Min(0.999, math.Max(0.01, score)),
-		})
-	}
-	return out
 }
 
 // =============================================================================

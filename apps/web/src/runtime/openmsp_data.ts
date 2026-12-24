@@ -1195,34 +1195,6 @@ export const searchKnowledgeEntries = (
     signal ? { signal } : undefined,
   )
 
-export const promoteKnowledgeEntry = (
-  params: {
-    readonly idempotencyKey?: string
-    readonly sourceTenantId: string
-    readonly knowledgeEntryId: string
-    readonly sanitizedBodyMarkdown: string
-    readonly expectedSourceVersion?: bigint
-  },
-  signal?: AbortSignal,
-) =>
-  runWithResilientRpc(
-    "CatalogService.PromoteKnowledgeEntry",
-    (c, rpcSignal) =>
-      c.catalog.promoteKnowledgeEntry(
-        {
-          idempotencyKey: params.idempotencyKey ?? newUuidV7(),
-          sourceTenantId: params.sourceTenantId,
-          knowledgeEntryId: params.knowledgeEntryId,
-          sanitizedBodyMarkdown: params.sanitizedBodyMarkdown,
-          ...(params.expectedSourceVersion !== undefined
-            ? { expectedSourceVersion: params.expectedSourceVersion }
-            : {}),
-        },
-        { signal: rpcSignal },
-      ),
-    signal ? { signal } : undefined,
-  )
-
 export const listTenantUsageStatements = (
   params: {
     readonly tenantId: string

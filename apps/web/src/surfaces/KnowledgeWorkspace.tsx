@@ -1,17 +1,17 @@
-import { isMspRole } from "../runtime/persona"
-import { type KnowledgeEntry, VisibilityTier } from "@openmsp/rpc-contracts"
-import {
-  Button,
-  InlineAlert,
-  LiveStatusRegion,
-  ModalDialog,
-  StatusBadge,
-} from "@openmsp/ui"
+import { Button, InlineAlert, LiveStatusRegion } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useRef, useState } from "react"
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react"
 
+import { ArticleReader, ArticleResult } from "../components/KnowledgeArticle"
 import { ui } from "../components/workspace.styles"
 import {
   TenantWorkspace,
@@ -21,621 +21,323 @@ import {
 } from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
-import { runWithResilientRpc } from "../runtime/openmsp_data"
+import {
+  articleKinds,
+  articleScope,
+  isVisibleArticle,
+} from "../runtime/knowledge"
+import { searchKnowledgeEntries } from "../runtime/openmsp_data"
+import { isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
+import { ArticleCommand, type ArticleAction } from "./ArticleCommand"
 
-const SEARCH_DEBOUNCE_MS = 300
-
+const SEARCH_LIMIT = 50
 const styles = stylex.create({
-  promoTextarea: {
-    minHeight: "12rem",
+  main: { maxInlineSize: "71rem" },
+  toolbar: {
+    display: "flex",
+    gap: "1rem",
+    flexWrap: "wrap",
+    alignItems: "end",
+    justifyContent: "space-between",
   },
+  search: {
+    display: "flex",
+    gap: "0.5rem",
+    alignItems: "end",
+    flex: "1 1 22rem",
+    maxInlineSize: "41rem",
+    minInlineSize: 0,
+  },
+  list: {
+    listStyle: "none",
+    padding: 0,
+    margin: 0,
+    overflow: "hidden",
+    borderColor: tokens.borderDefault,
+    borderRadius: tokens.radiusLg,
+    borderWidth: "1px",
+    borderStyle: "solid",
+  },
+  item: {
+    ":not(:first-child)": {
+      borderTopColor: tokens.borderDefault,
+      borderTopWidth: "1px",
+      borderTopStyle: "solid",
+    },
+  },
+  heading: { marginTop: "0.625rem" },
 })
 
-const visibilityText = (v: VisibilityTier) => {
-  if (v === VisibilityTier.MSP_INTERNAL) return "MSP Internal"
-  if (v === VisibilityTier.TENANT_INTERNAL) return "Tenant IT"
-  return "Public Requester"
-}
-
-export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
+export function KnowledgeWorkspace({
+  initialQuery = "",
+}: {
+  initialQuery?: string
+}) {
   return (
     <TenantWorkspace>
-      {(scope) => <KnowledgeEditor {...props} scope={scope} />}
+      {(scope) => <Library scope={scope} initialQuery={initialQuery} />}
     </TenantWorkspace>
   )
 }
 
-function KnowledgeEditor(
-  props: { readonly scope: TenantScope } & { readonly initialQuery?: string },
-) {
-  const { activeTenantId } = props.scope
-  const queryClient = useQueryClient()
-  const { persona, authorizedTenants } = useShellContext()
-
-  const searchInputId = useId()
-  const titleInputId = useId()
-  const kindSelectId = useId()
-  const visSelectId = useId()
-  const bodyTextareaId = useId()
-  const promoBodyId = useId()
-
-  const initialQueryValue =
-    props.initialQuery ?? "CloudNativePG connection saturation"
-  const [queryText, setQueryText] = useState(initialQueryValue)
-  const [debouncedQueryText, setDebouncedQueryText] =
-    useState(initialQueryValue)
-
-  const [entryTitle, setEntryTitle] = useState("")
-  const [entryKind, setEntryKind] = useState("RUNBOOK")
-  const [entryVisibility, setEntryVisibility] = useState<VisibilityTier>(
-    VisibilityTier.TENANT_INTERNAL,
-  )
-  const [entryBody, setEntryBody] = useState("")
-  const [savingEntry, setSavingEntry] = useState(false)
-
-  const [loadingPromotionId, setLoadingPromotionId] = useState<string | null>(
-    null,
-  )
-  const [promotionCandidate, setPromotionCandidate] = useState<{
-    readonly sourceTenantId: string
-    readonly entry: KnowledgeEntry
-    readonly candidateMarkdown: string
-  } | null>(null)
-  const [confirmingPromotion, setConfirmingPromotion] = useState(false)
-
-  const [statusMsg, setStatusMsg] = useState("")
-  const [banner, setBanner] = useState<{
-    readonly tone: "info" | "warning" | "error" | "healthy"
-    readonly message: string
-  } | null>(null)
-
-  const activeTenantRef = useRef(activeTenantId)
-  activeTenantRef.current = activeTenantId
-  const promoLoadSeqRef = useRef(0)
-
-  const isFormDirty =
-    entryTitle.trim() !== "" ||
-    entryBody.trim() !== "" ||
-    entryKind !== "RUNBOOK" ||
-    entryVisibility !== VisibilityTier.TENANT_INTERNAL ||
-    promotionCandidate !== null
-
-  // W19: Sync search input & executed query whenever route query parameters change.
-  useEffect(() => {
-    if (props.initialQuery !== undefined) {
-      setQueryText(props.initialQuery)
-      setDebouncedQueryText(props.initialQuery)
-    }
-  }, [props.initialQuery])
-
-  // W23: Debounce knowledge search typing so intermediate keystrokes do not fire embedding RPCs.
-  useEffect(() => {
-    if (queryText === debouncedQueryText) return
-    const timer = window.setTimeout(() => {
-      setDebouncedQueryText(queryText)
-    }, SEARCH_DEBOUNCE_MS)
-    return () => {
-      window.clearTimeout(timer)
-    }
-  }, [queryText, debouncedQueryText])
-
+function Library({
+  scope,
+  initialQuery,
+}: {
+  scope: TenantScope
+  initialQuery: string
+}) {
+  const tenantId = scope.activeTenantId
+  const { persona } = useShellContext()
+  const canWrite = isWorkspaceEligibleRole(persona.role)
+  const msp = isMspRole(persona.role)
+  const client = useQueryClient()
+  const searchId = useId()
+  const searchInput = useRef<HTMLInputElement>(null)
+  const [text, setText] = useState(initialQuery)
+  const [term, setTerm] = useState(initialQuery.trim())
+  const [dialog, setDialog] = useState<
+    ArticleAction | { mode: "read"; id: string }
+  >()
+  const [notice, setNotice] =
+    useState<Pick<ComponentProps<typeof InlineAlert>, "tone" | "message">>()
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
-    useTenantSwitch(props.scope, isFormDirty, "Knowledge")
+    useTenantSwitch(scope, !!dialog && dialog.mode !== "read", "Knowledge")
 
-  const searchQuery = useQuery({
-    queryKey: [
-      "knowledge-search",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-      debouncedQueryText,
-    ],
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "CatalogService.SearchKnowledgeEntries",
-        (c, rpcSignal) =>
-          c.catalog.searchKnowledgeEntries(
-            {
-              tenantId: activeTenantId,
-              queryText: debouncedQueryText,
-              topK: 12,
-            },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
+  useEffect(() => {
+    setText(initialQuery)
+    setTerm(initialQuery.trim())
+  }, [initialQuery])
+  useEffect(() => {
+    if (text.trim() === term) return
+    const timer = window.setTimeout(() => setTerm(text.trim()), 300)
+    return () => window.clearTimeout(timer)
+  }, [text, term])
+
+  const key = articleScope(persona, tenantId)
+  const query = useQuery({
+    queryKey: [...key, "search", term],
+    enabled: !!tenantId,
+    queryFn: async ({ signal }) => {
+      const result = await searchKnowledgeEntries(
+        { tenantId, queryText: term, topK: SEARCH_LIMIT },
+        signal,
+      )
+      return result.results.filter((entry) =>
+        isVisibleArticle(entry, persona.role, tenantId),
+      )
+    },
+    gcTime: 0,
+    retry: false,
   })
-
-  const results = activeTenantId ? (searchQuery.data?.results ?? []) : []
-
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
-    setDebouncedQueryText(queryText)
+  const articles = query.data ?? []
+  const searching = term !== text.trim() || query.isPending
+  const count =
+    articles.length === SEARCH_LIMIT
+      ? `Showing the first ${SEARCH_LIMIT} articles`
+      : `${articles.length} ${articles.length === 1 ? "article" : "articles"}`
+  // The reader, editor and discard prompt can all unmount together. Restore
+  // focus to the original result once every dialog has closed.
+  const returnTo = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (dialog || !returnTo.current) return
+    const target = returnTo.current
+    returnTo.current = null
+    if (target.isConnected) target.focus()
+    else searchInput.current?.focus()
+  }, [dialog])
+  function open(next: NonNullable<typeof dialog>) {
+    if (!dialog)
+      returnTo.current =
+        document.activeElement instanceof HTMLButtonElement
+          ? document.activeElement
+          : searchInput.current
+    setNotice(undefined)
+    setDialog(next)
   }
-
-  const handleSaveRunbook = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (
-      !activeTenantId ||
-      !entryTitle.trim() ||
-      !entryBody.trim() ||
-      savingEntry
-    ) {
-      return
-    }
-    setSavingEntry(true)
-    try {
-      const res = await runWithResilientRpc(
-        "CatalogService.UpsertKnowledgeEntry",
-        (c, signal) =>
-          c.catalog.upsertKnowledgeEntry(
-            {
-              tenantId: activeTenantId,
-              entryKind,
-              visibility: entryVisibility,
-              title: entryTitle.trim(),
-              bodyMarkdown: entryBody.trim(),
-            },
-            { signal },
-          ),
-      )
-      setEntryTitle("")
-      setEntryBody("")
-      setStatusMsg(`Indexed knowledge entry ${res.entry?.title ?? ""}`)
-      setBanner({
-        tone: "healthy",
-        message: `Indexed "${res.entry?.title ?? "Runbook"}" into hybrid pgvector + FTS search.`,
-      })
-      await queryClient.invalidateQueries({ queryKey: ["knowledge-search"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to save knowledge entry",
-      })
-    } finally {
-      setSavingEntry(false)
-    }
+  function complete(message: string) {
+    if (dialog?.mode === "delete" || dialog?.mode === "edit")
+      returnTo.current = searchInput.current
+    setNotice({ tone: "healthy", message })
+    setDialog(undefined)
+    void client.invalidateQueries({
+      queryKey: dialog?.mode === "share" ? ["knowledge"] : key,
+    })
   }
-
-  // W10: Fetch the FULL knowledge entry via GetKnowledgeEntry before opening promotion review.
-  const handleStartPromotionReview = async (entryId: string) => {
-    if (!activeTenantId || loadingPromotionId !== null) return
-    const reqTenant = activeTenantId
-    const seq = ++promoLoadSeqRef.current
-    setLoadingPromotionId(entryId)
-    try {
-      const res = await runWithResilientRpc(
-        "CatalogService.GetKnowledgeEntry",
-        (c, signal) =>
-          c.catalog.getKnowledgeEntry(
-            {
-              tenantId: reqTenant,
-              knowledgeEntryId: entryId,
-            },
-            { signal },
-          ),
-      )
-      if (
-        seq !== promoLoadSeqRef.current ||
-        activeTenantRef.current !== reqTenant
-      ) {
-        return
-      }
-      const fullEntry = res.entry
-      if (!fullEntry) {
-        setBanner({
-          tone: "error",
-          message:
-            "Unable to load full knowledge article body for promotion review.",
-        })
-        return
-      }
-      setPromotionCandidate({
-        sourceTenantId: reqTenant,
-        entry: fullEntry,
-        candidateMarkdown: fullEntry.bodyTokenizedMarkdown,
-      })
-      setStatusMsg(
-        `Loaded full article "${fullEntry.title}" (version ${String(fullEntry.version)}) for promotion review`,
-      )
-    } catch (err) {
-      if (seq !== promoLoadSeqRef.current) return
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error
-            ? err.message
-            : "Failed to fetch full knowledge entry for promotion",
-      })
-    } finally {
-      if (seq === promoLoadSeqRef.current) {
-        setLoadingPromotionId(null)
-      }
-    }
-  }
-
-  const handleConfirmPromote = async () => {
-    if (!promotionCandidate || confirmingPromotion) return
-    const { sourceTenantId, entry, candidateMarkdown } = promotionCandidate
-    if (!candidateMarkdown.trim()) return
-    setConfirmingPromotion(true)
-    try {
-      const res = await runWithResilientRpc(
-        "CatalogService.PromoteKnowledgeEntry",
-        (c, signal) =>
-          c.catalog.promoteKnowledgeEntry(
-            {
-              sourceTenantId,
-              knowledgeEntryId: entry.id,
-              sanitizedBodyMarkdown: candidateMarkdown,
-              expectedSourceVersion: entry.version,
-            },
-            { signal },
-          ),
-      )
-      setPromotionCandidate(null)
-      const msg = `Promoted full sanitized runbook "${res.providerEntry?.title ?? entry.title}" (from v${String(entry.version)}) to MSP provider library.`
-      setStatusMsg(msg)
-      setBanner({ tone: "healthy", message: msg })
-      await queryClient.invalidateQueries({ queryKey: ["knowledge-search"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Runbook promotion failed",
-      })
-    } finally {
-      setConfirmingPromotion(false)
-    }
-  }
-
-  const handleDelete = async (entryId: string) => {
-    if (!activeTenantId) return
-    try {
-      await runWithResilientRpc(
-        "CatalogService.DeleteKnowledgeEntry",
-        (c, signal) =>
-          c.catalog.deleteKnowledgeEntry(
-            {
-              tenantId: activeTenantId,
-              knowledgeEntryId: entryId,
-            },
-            { signal },
-          ),
-      )
-      setStatusMsg("Deleted knowledge entry")
-      await queryClient.invalidateQueries({ queryKey: ["knowledge-search"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error
-            ? err.message
-            : "Failed to delete knowledge entry",
-      })
-    }
-  }
-
-  const tenantNameById = (id: string) =>
-    authorizedTenants.find((t) => t.id === id)?.displayName ??
-    (id || "Aggregate Read-Only")
 
   return (
     <div {...stylex.props(ui.page)}>
-      <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
-        onBannerMessage={(msg) => setBanner(msg)}
+        onBannerMessage={setNotice}
       />
-
-      <main {...stylex.props(ui.main)}>
-        {banner ? (
-          <InlineAlert
-            tone={banner.tone}
-            message={banner.message}
-            onDismiss={() => setBanner(null)}
-          />
-        ) : null}
-
+      <main {...stylex.props(ui.main, styles.main)}>
+        {notice && (
+          <InlineAlert {...notice} onDismiss={() => setNotice(undefined)} />
+        )}
         <WorkspaceHeading
           title="Knowledge"
-          scope={props.scope}
+          scope={scope}
           onTargetChange={requestTargetTenantChange}
         />
-
-        {!activeTenantId ? (
-          <InlineAlert
-            tone="info"
-            message="Header scope is All Authorized Tenants. Choose an explicit Target Tenant above to search tenant knowledge and enable publishing or promotion."
-          />
-        ) : null}
-
-        <div {...stylex.props(ui.columns)}>
-          <section {...stylex.props(ui.panel)}>
-            <div {...stylex.props(ui.panelHeader)}>
-              <h2 {...stylex.props(ui.heading)}>
-                Hybrid RRF Knowledge Search ({results.length})
-              </h2>
-              <StatusBadge tone="accent">bge-m3 1024d + FTS</StatusBadge>
-            </div>
-
-            <search>
+        {!tenantId ? (
+          <p {...stylex.props(ui.meta)}>
+            Choose a tenant to browse its knowledge library.
+          </p>
+        ) : (
+          <>
+            <div {...stylex.props(styles.toolbar)}>
               <form
-                onSubmit={handleSearchSubmit}
-                {...stylex.props(ui.fieldRow)}
+                role="search"
+                {...stylex.props(styles.search)}
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (text.trim() === term) void query.refetch()
+                  else setTerm(text.trim())
+                }}
               >
-                <label
-                  htmlFor={searchInputId}
-                  {...stylex.props(ui.label, ui.grow)}
-                >
-                  <span>Semantic &amp; Lexical Query</span>
+                <div {...stylex.props(ui.label, ui.grow)}>
+                  <label htmlFor={searchId}>Search articles</label>
                   <input
-                    id={searchInputId}
+                    ref={searchInput}
+                    id={searchId}
                     type="search"
-                    value={queryText}
-                    onChange={(e) => setQueryText(e.target.value)}
-                    placeholder="Search runbooks, postmortems, or error signatures"
+                    autoComplete="off"
+                    placeholder="Search by topic or error message"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
                     {...stylex.props(ui.field, ui.full)}
                   />
-                </label>
-                <Button type="submit" disabled={!activeTenantId}>
+                </div>
+                <Button
+                  type="submit"
+                  disabled={query.isFetching && text.trim() === term}
+                >
                   Search
                 </Button>
               </form>
-            </search>
+              {canWrite && (
+                <Button
+                  variant="primary"
+                  aria-haspopup="dialog"
+                  onClick={() => open({ mode: "create" })}
+                >
+                  New article
+                </Button>
+              )}
+            </div>
 
-            {searchQuery.isError ? (
+            <div {...stylex.props(ui.rowBetween, styles.heading)}>
+              <h2 {...stylex.props(ui.heading)}>
+                {text.trim() ? "Search results" : "Recent articles"}
+              </h2>
+              {text.trim() && (
+                <Button
+                  compact
+                  onClick={() => {
+                    setTerm("")
+                    setText("")
+                    searchInput.current?.focus()
+                  }}
+                >
+                  Clear search
+                </Button>
+              )}
+            </div>
+            <LiveStatusRegion
+              message={searching || query.isError ? "" : count}
+            />
+            {searching ? (
+              <p role="status" {...stylex.props(ui.meta)}>
+                {text.trim() ? "Searching…" : "Loading articles…"}
+              </p>
+            ) : query.isError ? (
               <div {...stylex.props(ui.formStack)}>
                 <InlineAlert
                   tone="error"
-                  message={
-                    searchQuery.error instanceof Error
-                      ? searchQuery.error.message
-                      : "Knowledge search failed."
-                  }
+                  message="Could not load articles. Check your connection and try again."
                 />
                 <div>
-                  <Button compact onClick={() => void searchQuery.refetch()}>
-                    Retry Search
+                  <Button
+                    disabled={query.isFetching}
+                    onClick={() => void query.refetch()}
+                  >
+                    Try again
                   </Button>
                 </div>
               </div>
-            ) : null}
-
-            {!activeTenantId ? (
+            ) : !articles.length ? (
               <p {...stylex.props(ui.meta)}>
-                Select a Target Tenant to search knowledge entries.
+                {term
+                  ? "No articles found. Try fewer words or clear the search."
+                  : "No articles are available for this tenant yet."}
               </p>
-            ) : searchQuery.isLoading ? (
-              <p {...stylex.props(ui.meta)}>Searching knowledge base...</p>
-            ) : results.length === 0 && !searchQuery.isError ? (
-              <p {...stylex.props(ui.meta)}>
-                No matching knowledge entries found.
-              </p>
-            ) : null}
-
-            {results.map((item) => (
-              <article key={item.id} {...stylex.props(ui.listItem)}>
-                <div {...stylex.props(ui.rowBetween)}>
-                  <strong>{item.title}</strong>
-                  <div {...stylex.props(ui.actions)}>
-                    {item.entryKind ? (
-                      <StatusBadge tone="neutral">{item.entryKind}</StatusBadge>
-                    ) : null}
-                    <StatusBadge tone="accent">
-                      RRF {item.similarityScore.toFixed(2)}
-                    </StatusBadge>
-                    <StatusBadge
-                      tone={
-                        item.visibility === VisibilityTier.MSP_INTERNAL
-                          ? "warning"
-                          : "neutral"
-                      }
-                    >
-                      {visibilityText(item.visibility)}
-                    </StatusBadge>
-                  </div>
-                </div>
-                <p {...stylex.props(ui.description)}>{item.snippetMd}</p>
-                {isMspRole(persona.role) ? (
-                  <div {...stylex.props(ui.actions)}>
-                    <Button
-                      compact
-                      disabled={!activeTenantId || loadingPromotionId !== null}
-                      onClick={() => void handleStartPromotionReview(item.id)}
-                    >
-                      {loadingPromotionId === item.id
-                        ? "Loading Full Article..."
-                        : "Promote to Provider Runbook"}
-                    </Button>
-                    <Button
-                      compact
-                      variant="danger"
-                      disabled={!activeTenantId}
-                      onClick={() => void handleDelete(item.id)}
-                    >
-                      Delete Entry
-                    </Button>
-                  </div>
-                ) : null}
-              </article>
-            ))}
-          </section>
-
-          <section {...stylex.props(ui.panel)}>
-            <div {...stylex.props(ui.panelHeader)}>
-              <h2 {...stylex.props(ui.heading)}>Author Runbook or FAQ</h2>
-            </div>
-
-            <form onSubmit={handleSaveRunbook} {...stylex.props(ui.formStack)}>
-              <label
-                htmlFor={titleInputId}
-                {...stylex.props(ui.label, ui.grow)}
-              >
-                <span>Title</span>
-                <input
-                  id={titleInputId}
-                  type="text"
-                  required
-                  value={entryTitle}
-                  onChange={(e) => setEntryTitle(e.target.value)}
-                  placeholder="ArgoCD Sync Quota Exhaustion Recovery"
-                  {...stylex.props(ui.field, ui.full)}
-                />
-              </label>
-
-              <div {...stylex.props(ui.fieldRow)}>
-                <label
-                  htmlFor={kindSelectId}
-                  {...stylex.props(ui.label, ui.grow)}
-                >
-                  <span>Entry Kind</span>
-                  <select
-                    id={kindSelectId}
-                    value={entryKind}
-                    onChange={(e) => setEntryKind(e.target.value)}
-                    {...stylex.props(ui.field, ui.full)}
-                  >
-                    <option value="RUNBOOK">RUNBOOK</option>
-                    <option value="POSTMORTEM">POSTMORTEM</option>
-                    <option value="FAQ">FAQ</option>
-                  </select>
-                </label>
-
-                <label
-                  htmlFor={visSelectId}
-                  {...stylex.props(ui.label, ui.grow)}
-                >
-                  <span>Visibility Tier</span>
-                  <select
-                    id={visSelectId}
-                    value={entryVisibility}
-                    onChange={(e) =>
-                      setEntryVisibility(
-                        Number(e.target.value) as VisibilityTier,
-                      )
-                    }
-                    {...stylex.props(ui.field, ui.full)}
-                  >
-                    {isMspRole(persona.role) ? (
-                      <option value={VisibilityTier.MSP_INTERNAL}>
-                        MSP Internal Only
-                      </option>
-                    ) : null}
-                    <option value={VisibilityTier.TENANT_INTERNAL}>
-                      Tenant IT Staff
-                    </option>
-                    <option value={VisibilityTier.PUBLIC_REQUESTER}>
-                      Public Requester (Deflection Eligible)
-                    </option>
-                  </select>
-                </label>
-              </div>
-
-              <label
-                htmlFor={bodyTextareaId}
-                {...stylex.props(ui.label, ui.grow)}
-              >
-                <span>Tokenized Markdown Body</span>
-                <textarea
-                  id={bodyTextareaId}
-                  rows={6}
-                  required
-                  value={entryBody}
-                  onChange={(e) => setEntryBody(e.target.value)}
-                  placeholder="Step-by-step verification and rollback commands"
-                  {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
-                />
-              </label>
-
-              <div>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  disabled={
-                    !activeTenantId ||
-                    savingEntry ||
-                    !entryTitle.trim() ||
-                    !entryBody.trim()
-                  }
-                >
-                  {savingEntry ? "Publishing..." : "Publish Knowledge Entry"}
-                </Button>
-              </div>
-            </form>
-          </section>
-        </div>
-      </main>
-
-      <ModalDialog
-        open={promotionCandidate !== null}
-        onClose={() => {
-          if (!confirmingPromotion) setPromotionCandidate(null)
-        }}
-        title="Review Full Runbook Before Provider Promotion"
-        allowBackdropDismiss={false}
-      >
-        {promotionCandidate ? (
-          <div {...stylex.props(ui.formStack)}>
-            <p {...stylex.props(ui.meta)}>
-              Promoting <strong>{promotionCandidate.entry.title}</strong> from{" "}
-              {tenantNameById(promotionCandidate.sourceTenantId)} (pinned source
-              version v{String(promotionCandidate.entry.version)},{" "}
-              {promotionCandidate.candidateMarkdown.length} characters). Verify
-              no tenant-confidential details remain before publishing to the
-              MSP-wide library.
-            </p>
-            <div {...stylex.props(ui.mono)}>
-              Entry ID: {promotionCandidate.entry.id} | Pinned Source Version: v
-              {String(promotionCandidate.entry.version)}
-            </div>
-            <label htmlFor={promoBodyId} {...stylex.props(ui.label, ui.grow)}>
-              <span>Full Sanitized Candidate Markdown</span>
-              <textarea
-                id={promoBodyId}
-                value={promotionCandidate.candidateMarkdown}
-                onChange={(e) =>
-                  setPromotionCandidate((prev) =>
-                    prev
-                      ? { ...prev, candidateMarkdown: e.target.value }
-                      : prev,
-                  )
-                }
-                {...stylex.props(
-                  ui.field,
-                  ui.textarea,
-                  ui.codeInput,
-                  styles.promoTextarea,
+            ) : (
+              <>
+                <ul {...stylex.props(styles.list)}>
+                  {articles.map((article) => (
+                    <li key={article.id} {...stylex.props(styles.item)}>
+                      <ArticleResult
+                        article={article}
+                        onRead={() => open({ mode: "read", id: article.id })}
+                      />
+                    </li>
+                  ))}
+                </ul>
+                {articles.length === SEARCH_LIMIT && (
+                  <p {...stylex.props(ui.meta)}>
+                    {count}. Narrow your search to find more.
+                  </p>
                 )}
-              />
-            </label>
-            <div {...stylex.props(ui.actions)}>
-              <Button
-                data-autofocus="true"
-                disabled={confirmingPromotion}
-                onClick={() => setPromotionCandidate(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                disabled={
-                  confirmingPromotion ||
-                  !promotionCandidate.candidateMarkdown.trim()
-                }
-                onClick={() => void handleConfirmPromote()}
-              >
-                {confirmingPromotion
-                  ? "Promoting..."
-                  : "Confirm Promotion to Provider Library"}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
-
+              </>
+            )}
+          </>
+        )}
+      </main>
+      {dialog?.mode === "read" ? (
+        <ArticleReader
+          tenantId={tenantId}
+          id={dialog.id}
+          onClose={() => setDialog(undefined)}
+          actions={(entry, draft) =>
+            canWrite &&
+            entry.tenantId === tenantId &&
+            articleKinds.has(entry.entryKind) && (
+              <div {...stylex.props(ui.rowBetween)}>
+                <div {...stylex.props(ui.actions)}>
+                  <Button onClick={() => open({ mode: "edit", entry })}>
+                    Edit article
+                  </Button>
+                  {msp && draft && (
+                    <Button
+                      onClick={() => open({ mode: "share", entry, draft })}
+                    >
+                      Review provider copy
+                    </Button>
+                  )}
+                </div>
+                {(msp || persona.role === "client_admin") && (
+                  <Button
+                    variant="danger"
+                    onClick={() => open({ mode: "delete", entry })}
+                  >
+                    Delete
+                  </Button>
+                )}
+              </div>
+            )
+          }
+        />
+      ) : (
+        dialog && (
+          <ArticleCommand
+            action={dialog}
+            tenantId={tenantId}
+            close={() => setDialog(undefined)}
+            complete={complete}
+          />
+        )
+      )}
       {switchDialog}
     </div>
   )

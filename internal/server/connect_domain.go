@@ -956,15 +956,15 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				}
 				return nil, connect.NewError(connect.CodeNotFound, eErr)
 			}
-			if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, sess, tenantID, subID); rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
-			}
 			provID, _ := s.State.ProviderIDs()
 			purgeSess := postgres.SessionContext{
 				ScopeMode:           "system_projector",
 				ProviderID:          provID,
 				AuthorizedTenantIDs: []string{tenantID},
 				WriteTenantID:       tenantID,
+			}
+			if rErr := s.State.eraseKnowledgeReferences(ctx, purgeSess, tenantID, subID); rErr != nil {
+				return nil, fmt.Errorf("erase knowledge references: %w", rErr)
 			}
 			keys, err := s.State.PGStore.DeleteSubjectAttachments(ctx, purgeSess, tenantID, subID)
 			if err != nil {
@@ -985,8 +985,14 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 			}, nil
 		}
 
+		var changed []articleRevision
 		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
+		defer func() {
+			s.State.mu.Unlock()
+			if len(changed) > 0 {
+				s.State.reindexMemoryArticles(ctx, changed)
+			}
+		}()
 		canonSubID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
 		entry, ok := s.State.subjects[tenantID][req.Msg.SubjectPseudonymId]
 		lookupKey := req.Msg.SubjectPseudonymId
@@ -1022,9 +1028,7 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 		entry.Resolved.DisplayName = "[GDPR-SHREDDED]"
 		entry.Resolved.Email = ""
 		entry.Resolved.IsShredded = true
-		if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, postgres.SessionContext{}, tenantID, lookupKey); rErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
-		}
+		changed = s.State.eraseMemoryReferencesLocked(tenantID, lookupKey)
 		seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
 		return &v1.EraseSubjectPiiResponse{
 			DekShredded: true,

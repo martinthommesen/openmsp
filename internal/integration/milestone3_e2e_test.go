@@ -811,14 +811,15 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		"When `DB_POOL_MAX` regression occurs after ArgoCD sync `a81f2c9`, roll back to `7f3d901`. Escalation owner: {{pii:%s:email}} or backup.oncall@bergengrid.no.",
 		aliceSubjID,
 	)
-	if _, err := catClient.UpsertKnowledgeEntry(ctx, connect.NewRequest(&v1.UpsertKnowledgeEntryRequest{
+	savedKB, err := catClient.UpsertKnowledgeEntry(ctx, connect.NewRequest(&v1.UpsertKnowledgeEntryRequest{
 		IdempotencyKey: "m3-e2e-kb-bergen",
 		TenantId:       id.DemoTenantBergenEnergyID,
 		EntryKind:      "runbook",
 		Visibility:     v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 		Title:          "Grid Controller DB Pool Rollback Runbook",
 		BodyMarkdown:   kbBody,
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("UpsertKnowledgeEntry(Bergen): %v", err)
 	}
 	if _, err := catClient.UpsertKnowledgeEntry(ctx, connect.NewRequest(&v1.UpsertKnowledgeEntryRequest{
@@ -865,6 +866,18 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatal("expected GDPR Art. 17 EraseSubjectPii re-embedding to invoke embedding endpoint")
 	}
 	upstreamMu.Unlock()
+	afterErase, err := catClient.GetKnowledgeEntry(ctx, connect.NewRequest(&v1.GetKnowledgeEntryRequest{
+		TenantId: id.DemoTenantBergenEnergyID, KnowledgeEntryId: savedKB.Msg.Entry.Id,
+	}))
+	if err != nil {
+		t.Fatalf("Retrieve erased runbook: %v", err)
+	}
+	scrubbed := afterErase.Msg.Entry
+	if scrubbed.Version != savedKB.Msg.Entry.Version+1 ||
+		strings.Contains(scrubbed.BodyTokenizedMarkdown, aliceSubjID) ||
+		!strings.Contains(scrubbed.BodyTokenizedMarkdown, "[ERASED_GDPR_ART17]") {
+		t.Fatal("Erasure did not persist a scrubbed version of the original runbook")
+	}
 
 	// =========================================================================
 	// PROOF B: Tier-3 Autonomous `CONTROL_PLANE` Triage via Real Temporal +

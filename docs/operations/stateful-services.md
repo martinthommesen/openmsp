@@ -174,6 +174,39 @@ Stop new edge dispatches, drain queued and leased tasks and check outstanding pr
 - A disconnected zone needs no manual queue reset. The gateway checks for expired tasks on poll and the control plane sweeps every 15 seconds. Read-only attempts can be leased again before the absolute deadline. Unclaimed tasks and overdue reads report `EXPIRED`. An unconfirmed mutation reports `LEASE_EXPIRED_UNKNOWN_OUTCOME` and requires reconciliation, including when both deadlines have passed. Inspect the provider and execution trace before issuing another change. Stopping the worker cannot undo a request already sent.
 - Check `/readyz` for unacknowledged results. Workers retry transient completion failures and pause polling at the configured backlog limit. After 15 minutes the worker retires an unacknowledged receipt and logs a warning. Inspect the execution trace if this happens. A stale lease is final for that attempt and does not count as success. Preserve the workflow fields in a JSON object within 16,384 UTF-8 bytes and limit error text to 2,048 bytes. Oversized results carry `truncated: true`. The queue retains terminal tasks for 30 minutes. Use the execution trace and audit ledger for longer-lived evidence.
 
+## Knowledge upgrades and erasure
+
+Before [migration 038](../../schemas/postgres/038_knowledge_erasure.sql), pause article writes and erasure requests. Back up the database using the applicable retention and erasure rules. Allow time for the ownership check and index build. Use a database role that can inspect every relevant tenant. This preflight should return no rows.
+
+```sql
+SELECT id, tenant_id, entry_kind
+FROM public.knowledge_entries
+WHERE (tenant_id IS NULL) <> (entry_kind = 'provider_shared_runbook')
+   OR (tenant_id IS NULL AND (visibility <> 'msp_internal'
+       OR source_work_item IS NOT NULL OR cardinality(related_cfs_uris) > 0));
+```
+
+Review each exception with its owner before migrating. Restore the correct tenant and article kind for private material. Only approved MSP runbooks can have a null tenant and their ticket and service links must be empty. Migration 038 stops on a mismatch. It does not publish or delete articles.
+
+Deploy the control plane, web bundle and regenerated catalog clients together. Refresh open tabs. Send an `idempotency_key` for each write and reuse it only for an identical retry. `UpsertKnowledgeEntry` creates when both `knowledge_entry_id` and `expected_version` are absent. An edit supplies both. `DeleteKnowledgeEntry` requires `expected_version`. For `PromoteKnowledgeEntry`, obtain the MSP draft from `GetKnowledgeEntry` and submit the reviewed `sanitized_title` and `sanitized_body_markdown` with `expected_source_version`. A stale version aborts the operation.
+
+An earlier erasure could shred a key while leaving references in an article. After upgrading, run this check before resuming writes. The query returns identifiers without the text of a potentially sensitive article.
+
+```sql
+SELECT s.tenant_id, s.subject_pseudonym_id, k.id AS article_id, k.version
+FROM public.subject_encryption_keys s
+JOIN public.tenants t ON t.id = s.tenant_id
+JOIN public.knowledge_entries k ON k.provider_id = t.provider_id
+ AND (k.tenant_id = s.tenant_id OR k.tenant_id IS NULL)
+WHERE s.key_state = 'shredded'
+  AND app.knowledge_references_subject(
+      k.title, k.body_tokenized_markdown, k.referenced_subjects, s.subject_pseudonym_id);
+```
+
+For each affected subject in an active tenant, have an authorized administrator call `EraseSubjectPii` with the original case reference and a **fresh request key**. Reusing the old key returns the previous receipt. Honor any forensic hold and escalate retired tenants to the data owner. Rerun the check until no eligible rows remain. A repair preserves the original shredding timestamp. A concurrent article change can abort the operation. Review the current version and retry the erasure.
+
+Each affected article gets a new version. The transaction replaces the old vector or clears it if the embedding service fails or the two-second indexing budget expires. Full-text search continues to work. After restoring the service, an authorized editor can resubmit the reviewed tenant article with its current version to rebuild a missing vector.
+
 ## Topology mappings and impact checks
 
 Migration 037 gives each alias a revision and adds an index on its destination. Pause alias writers, back up `graph_entity_aliases` and reserve time for the table rewrite and index creation. Before upgrading, run this query with read access to every tenant to find chains and cycles.

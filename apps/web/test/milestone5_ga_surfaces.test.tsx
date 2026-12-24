@@ -1771,6 +1771,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     const searchCalls: Array<string> = []
     let getEntryCalls = 0
     const promotedPayloads: Array<{
+      sanitizedTitle: string
       sanitizedBodyMarkdown: string
       expectedSourceVersion?: bigint
     }> = []
@@ -1787,7 +1788,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             results: [
               {
                 id: "kb-long-1",
-                entryKind: "RUNBOOK",
+                tenantId: req.tenantId,
+                version: 7n,
+                entryKind: "runbook",
                 visibility: VisibilityTier.TENANT_INTERNAL,
                 title: "Long Failover Runbook",
                 snippetMd: shortSnippet,
@@ -1803,16 +1806,21 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
               id: req.knowledgeEntryId,
               providerId: DEMO_IDS.providerNordicCloud,
               tenantId: req.tenantId,
-              entryKind: "RUNBOOK",
+              entryKind: "runbook",
               visibility: VisibilityTier.TENANT_INTERNAL,
               title: "Long Failover Runbook",
               bodyTokenizedMarkdown: longFullBody,
               version: 7n,
             },
+            providerDraft: {
+              title: "Failover [REDACTED_EMAIL]",
+              bodyMarkdown: longFullBody,
+            },
           }
         },
         promoteKnowledgeEntry: (req) => {
           promotedPayloads.push({
+            sanitizedTitle: req.sanitizedTitle,
             sanitizedBodyMarkdown: req.sanitizedBodyMarkdown,
             expectedSourceVersion: req.expectedSourceVersion,
           })
@@ -1854,7 +1862,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     // W23: Typing rapid characters must NOT immediately fire per-keystroke searches
     const searchInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Semantic & Lexical Query",
+      "Search articles",
       "input",
     )
     await act(async () => {
@@ -1878,47 +1886,39 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(searchCalls).toContain("route-synced-term")
     })
 
-    // W10: Clicking Promote fetches full article via GetKnowledgeEntry, previews >600-char body, and pins expectedSourceVersion=7n
-    const promoBtn = await waitFor(() => {
-      const btn = Array.from(host.querySelectorAll("button")).find((b) =>
-        b.textContent?.includes("Promote to Provider Runbook"),
-      ) as HTMLButtonElement | undefined
-      expect(btn).toBeDefined()
-      expect(btn?.disabled).toBe(false)
-      return btn!
-    })
-    await act(async () => {
-      promoBtn.click()
-    })
+    const click = async (text: string) => {
+      const button = await waitFor(() => {
+        const match = Array.from(host.querySelectorAll("button")).find((b) =>
+          b.textContent?.includes(text),
+        )
+        expect(match?.disabled).toBe(false)
+        return match!
+      })
+      await act(async () => button.click())
+    }
+    await click("Long Failover Runbook")
     await waitFor(() => {
       expect(getEntryCalls).toBe(1)
-      expect(host.textContent).toContain(
-        "Review Full Runbook Before Provider Promotion",
+      expect(host.querySelector("dialog[open]")?.textContent).toContain(
+        "FINAL-STEP-99-VERIFY-PRIMARY-FAILOVER",
       )
-      expect(host.textContent).toContain("Pinned Source Version: v7")
     })
+    await click("Review provider copy")
+    expect(host.textContent).toContain("Version 7")
+    const promoTitle = findLabeledControl<HTMLInputElement>(host, "Title", "input")
+    expect(promoTitle.value).toBe("Failover [REDACTED_EMAIL]")
+    await act(async () => setControlValue(promoTitle, "Reviewed failover procedure"))
     const promoTextarea = findLabeledControl<HTMLTextAreaElement>(
-      host,
-      "Full Sanitized Candidate Markdown",
-      "textarea",
+      host, "Article text (Markdown)", "textarea",
     )
-    expect(promoTextarea.value).toContain(
-      "FINAL-STEP-99-VERIFY-PRIMARY-FAILOVER",
-    )
-    expect(promoTextarea.value.length).toBe(longFullBody.length)
-
-    const confirmPromoBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Confirm Promotion to Provider Library"),
-    )
-    await act(async () => {
-      confirmPromoBtn?.click()
-    })
+    expect(promoTextarea.value).toBe(longFullBody)
+    await click("Share with MSP")
     await waitFor(() => {
-      expect(promotedPayloads.length).toBe(1)
-    })
-    expect(promotedPayloads[0]).toEqual({
-      sanitizedBodyMarkdown: longFullBody,
-      expectedSourceVersion: 7n,
+      expect(promotedPayloads).toEqual([{
+        sanitizedBodyMarkdown: longFullBody,
+        sanitizedTitle: "Reviewed failover procedure",
+        expectedSourceVersion: 7n,
+      }])
     })
 
     // W19 & W23 on /topology: typing partial URI prefixes triggers ZERO blast-radius RPCs until explicit submit

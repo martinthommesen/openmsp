@@ -1,3 +1,4 @@
+import { demoKnowledge } from "./demo_knowledge"
 import { demoTopology } from "./demo_topology"
 import { createDemoCommand } from "./demo_commands"
 import { demoAttachments } from "./demo_attachments"
@@ -35,7 +36,6 @@ import {
   IntelligenceService,
   JitApprovalMode,
   JitGrantState,
-  type KnowledgeEntry,
   type MaintenanceWindow,
   MaintenanceWindowKind,
   makeClientsFromTransport,
@@ -487,36 +487,6 @@ export const createDemoFallbackClients = (
       startsAt: timestampFromMs(Date.now() + 3600000),
       endsAt: timestampFromMs(Date.now() + 7200000),
       createdByPseudonymId: DEMO_IDS.actorAstrid,
-    },
-  ]
-  const localKnowledge: Array<KnowledgeEntry> = [
-    {
-      $typeName: "openmsp.v1.KnowledgeEntry",
-      id: "23a9df4b-1b4c-5f0d-8e1a-400000000101",
-      providerId: DEMO_IDS.providerNordicCloud,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      entryKind: "RUNBOOK",
-      visibility: VisibilityTier.TENANT_INTERNAL,
-      title: "CloudNativePG Connection Pool Saturation Rollback Runbook",
-      bodyTokenizedMarkdown:
-        "Verify `pg_stat_activity` backend count against `max_connections`. When saturation correlates with an ArgoCD `DB_POOL_MAX` bump, execute `argocd.rollbackToRevision` with MSP SRE + Client Prod Owner co-sign.",
-      sourceWorkItemId: DEMO_IDS.workItemFjordBank1042,
-      relatedCfsUris: ["sid:cfs:fjordbank:instant-payments"],
-      version: 2n,
-    },
-    {
-      $typeName: "openmsp.v1.KnowledgeEntry",
-      id: "23a9df4b-1b4c-5f0d-8e1a-400000000102",
-      providerId: DEMO_IDS.providerNordicCloud,
-      tenantId: DEMO_IDS.tenantOsloLogistics,
-      entryKind: "FAQ",
-      visibility: VisibilityTier.PUBLIC_REQUESTER,
-      title: "Requesting Isolated Staging Kubernetes Namespaces & Quotas",
-      bodyTokenizedMarkdown:
-        "Use the `k8s.namespace.provision` catalog item to provision a NetworkPolicy-isolated namespace with default 12 CPU cores and automatic ArgoCD ApplicationSet registration.",
-      sourceWorkItemId: DEMO_IDS.workItemOsloOrder2018,
-      relatedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
-      version: 1n,
     },
   ]
   const demoCommand = createDemoCommand(hooks.getCurrentPersona)
@@ -1715,150 +1685,12 @@ export const createDemoFallbackClients = (
         localMaintWindows[localMaintWindows.indexOf(win)] = cancelled
         return { maintenanceWindow: cancelled }
       },
-      getKnowledgeEntry: (req) => {
-        const found = localKnowledge.find(
-          (k) =>
-            k.id === req.knowledgeEntryId &&
-            (!req.tenantId || k.tenantId === req.tenantId || !k.tenantId),
-        )
-        if (!found) {
-          throw new ConnectError("Knowledge entry not found", Code.NotFound)
-        }
-        return { entry: found }
-      },
-      searchKnowledgeEntries: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const q = req.queryText.trim().toLowerCase()
-        const visible = localKnowledge.filter(
-          (k) =>
-            (!req.tenantId || k.tenantId === req.tenantId || !k.tenantId) &&
-            (isMspRole(persona.role) ||
-              k.visibility !== VisibilityTier.MSP_INTERNAL) &&
-            (persona.role !== "client_requester" ||
-              k.visibility === VisibilityTier.PUBLIC_REQUESTER),
-        )
-        const scored = visible
-          .map((k, idx) => {
-            const hay =
-              `${k.title} ${k.bodyTokenizedMarkdown} ${k.entryKind}`.toLowerCase()
-            const hit =
-              q === "" ||
-              q.split(/\s+/).some((tok) => tok.length >= 2 && hay.includes(tok))
-            return {
-              id: k.id,
-              entryKind: k.entryKind,
-              visibility: k.visibility,
-              title: k.title,
-              snippetMd: k.bodyTokenizedMarkdown.slice(0, 600),
-              similarityScore: hit ? Math.max(0.72, 0.94 - idx * 0.08) : 0.41,
-            }
-          })
-          .sort((a, b) => b.similarityScore - a.similarityScore)
-        return { results: scored.slice(0, req.topK || 10) }
-      },
-      upsertKnowledgeEntry: (req) => {
-        const entry: KnowledgeEntry = {
-          $typeName: "openmsp.v1.KnowledgeEntry",
-          id: req.knowledgeEntryId ?? newUuidV7(),
-          providerId: DEMO_IDS.providerNordicCloud,
-          tenantId: req.tenantId,
-          entryKind: req.entryKind || "RUNBOOK",
-          visibility: req.visibility || VisibilityTier.TENANT_INTERNAL,
-          title: req.title,
-          bodyTokenizedMarkdown: req.bodyMarkdown,
-          sourceWorkItemId: req.sourceWorkItemId,
-          relatedCfsUris: [...req.relatedCfsUris],
-          version: (req.expectedVersion ?? 0n) + 1n,
-        }
-        const idx = localKnowledge.findIndex((k) => k.id === entry.id)
-        if (idx >= 0) localKnowledge[idx] = entry
-        else localKnowledge.push(entry)
-        return { entry }
-      },
-      promoteKnowledgeEntry: (req) => {
-        const src = localKnowledge.find((k) => k.id === req.knowledgeEntryId)
-        if (
-          req.expectedSourceVersion !== undefined &&
-          src &&
-          src.version !== req.expectedSourceVersion
-        ) {
-          throw new ConnectError(
-            `Knowledge source version conflict: expected ${req.expectedSourceVersion}, current ${src.version}`,
-            Code.Aborted,
-          )
-        }
-        const promoted: KnowledgeEntry = {
-          $typeName: "openmsp.v1.KnowledgeEntry",
-          id: newUuidV7(),
-          providerId: DEMO_IDS.providerNordicCloud,
-          tenantId: "",
-          entryKind: "PROVIDER_RUNBOOK",
-          visibility: VisibilityTier.MSP_INTERNAL,
-          title: src
-            ? `[Provider Shared] ${src.title}`
-            : "[Provider Shared] Sanitized Runbook",
-          bodyTokenizedMarkdown:
-            req.sanitizedBodyMarkdown ||
-            src?.bodyTokenizedMarkdown ||
-            "Sanitized provider runbook",
-          sourceWorkItemId: src?.sourceWorkItemId ?? "",
-          relatedCfsUris: [],
-          version: 1n,
-        }
-        localKnowledge.push(promoted)
-        return { providerEntry: promoted }
-      },
-      deleteKnowledgeEntry: (req) => {
-        const idx = localKnowledge.findIndex(
-          (k) => k.id === req.knowledgeEntryId,
-        )
-        if (idx >= 0) localKnowledge.splice(idx, 1)
-        return {}
-      },
-      routeConversationalIntent: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const lower = req.userUtterance.toLowerCase()
-        const isRole =
-          lower.includes("role") ||
-          lower.includes("access") ||
-          lower.includes("zitadel")
-        const isIncident =
-          lower.includes("5xx") ||
-          lower.includes("error") ||
-          lower.includes("outage") ||
-          lower.includes("saturation") ||
-          lower.includes("slow")
-        const cited = localKnowledge
-          .filter(
-            (k) =>
-              persona.role !== "client_requester" ||
-              k.visibility === VisibilityTier.PUBLIC_REQUESTER,
-          )
-          .slice(0, 2)
-          .map((k, idx) => ({
-            id: k.id,
-            entryKind: k.entryKind,
-            visibility: k.visibility,
-            title: k.title,
-            snippetMd: k.bodyTokenizedMarkdown.slice(0, 600),
-            similarityScore: 0.91 - idx * 0.07,
-          }))
-        return {
-          recommendedBlueprintId: isRole
-            ? DEMO_IDS.blueprintJitRoleAccess
-            : DEMO_IDS.blueprintK8sNamespace,
-          recommendedWorkItemKind: isIncident
-            ? WorkItemKind.TROUBLE_TICKET
-            : WorkItemKind.SERVICE_ORDER,
-          prefilledFieldsJson: isRole
-            ? '{"role_slug":"logs-investigator","duration_hours":4,"business_reason":"Investigate production checkout latency"}'
-            : '{"namespace_slug":"payments-sandbox","environment":"staging","cpu_quota_cores":12,"cost_center":"CC-4410"}',
-          citedKnowledge: cited,
-          assistantReplyMd: isRole
-            ? "Matched Time-Boxed Zitadel OIDC Role Grant (iam.zitadel.jit-group@v1.1) and pre-filled 4h logs-investigator access."
-            : "Matched Provision Isolated Kubernetes Namespace (k8s.namespace.provision@v1.2) and pre-filled resource quotas.",
-        }
-      },
+      ...demoKnowledge(
+        hooks.getCurrentPersona,
+        (tenantId) => activeOrganizations().some((tenant) => tenant.id === tenantId),
+        findVisibleTicket,
+        demoCommand,
+      ),
       generateTenantUsageStatement: (req) => {
         const persona = hooks.getCurrentPersona()
         if (!isMspRole(persona.role)) {

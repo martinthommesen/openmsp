@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -11,41 +10,11 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type topologyScope struct {
-	tenant  string
-	caller  CallerPrincipal
-	session postgres.SessionContext
-}
-
-func (s *State) topologyScope(ctx context.Context, h http.Header, tenant string, write bool) (topologyScope, error) {
-	caller, err := s.AuthenticateRequest(ctx, h)
-	if err != nil {
-		return topologyScope{}, err
-	}
-	tenant = s.ResolveTenantIDContext(ctx, tenant)
-	scope := topologyScope{tenant: tenant, caller: caller}
-	permission := PermReadOperational
-	target := ""
-	if write {
-		permission = PermManageWorkItemOps
-		target = tenant
-	}
-	token := ExtractMinZedToken(h)
-	if err := s.CheckPermissionContext(ctx, caller, tenant, permission, write, token); err != nil {
-		return topologyScope{}, err
-	}
-	if s.PGStore != nil {
-		scope.session, err = s.SessionForCallerContext(ctx, caller, permission, target, write, token)
-	}
-	return scope, err
-}
-
 func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *connect.Request[v1.UpsertEntityAliasesRequest]) (*connect.Response[v1.UpsertEntityAliasesResponse], error) {
-	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, true)
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermManageWorkItemOps, true)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +45,7 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
-	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, false)
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +71,7 @@ func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect
 }
 
 func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {
-	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, true)
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermManageWorkItemOps, true)
 	if err != nil {
 		return nil, err
 	}

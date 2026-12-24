@@ -68,7 +68,7 @@ func (s *State) memoryHistory(tenant, uri string, w graph.HistoryWindow) ([]grap
 }
 
 func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error) {
-	scope, err := s.State.topologyScope(ctx, req.Header(), req.Msg.TenantId, false)
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}

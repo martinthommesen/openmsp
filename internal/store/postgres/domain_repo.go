@@ -994,7 +994,7 @@ func (s *Store) EraseSubjectPersonalData(ctx context.Context, sess SessionContex
 			       wrapped_dek_ciphertext = NULL,
 			       encrypted_profile_jwe = NULL,
 			       key_state = 'shredded',
-			       shredded_at = now()
+			       shredded_at = COALESCE(shredded_at, now())
 			 WHERE tenant_id = $1::UUID AND subject_pseudonym_id = $2::UUID
 		`, tenantID, subjectID)
 		return err
@@ -1005,7 +1005,7 @@ func (s *Store) EraseSubjectPersonalData(ctx context.Context, sess SessionContex
 }
 
 // =============================================================================
-// Blueprints, Layer-2 Overrides, Calendars, SLAs, Maintenance Windows & Knowledge
+// Blueprints, Layer-2 Overrides, Calendars, SLAs, Maintenance Windows
 // =============================================================================
 
 const selectBlueprint = `SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
@@ -1564,118 +1564,6 @@ func (s *Store) ListSlaPolicies(ctx context.Context, sess SessionContext, tenant
 func (s *Store) DeleteSlaPolicy(ctx context.Context, sess SessionContext, tenantID, policyID string) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `DELETE FROM public.sla_policies WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, policyID)
-		return err
-	})
-}
-
-func (s *Store) UpsertKnowledgeEntry(ctx context.Context, sess SessionContext, ke *v1.KnowledgeEntry) (*v1.KnowledgeEntry, error) {
-	if ke.Id == "" || !id.IsUUID(ke.Id) {
-		ke.Id = id.NewV7()
-	}
-	related := ke.RelatedCfsUris
-	if related == nil {
-		related = []string{}
-	}
-	kind := strings.TrimSpace(ke.EntryKind)
-	if kind == "" {
-		kind = "runbook"
-	}
-	var updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.knowledge_entries (
-				id, provider_id, tenant_id, entry_kind, visibility, title,
-				body_tokenized_markdown, source_work_item, related_cfs_uris, version
-			) VALUES (
-				$1::UUID, $2::UUID, $3, $4, $5::visibility_tier, $6,
-				$7, $8, $9, $10
-			)
-			ON CONFLICT (id) DO UPDATE
-			   SET entry_kind = EXCLUDED.entry_kind,
-			       visibility = EXCLUDED.visibility,
-			       title = EXCLUDED.title,
-			       body_tokenized_markdown = EXCLUDED.body_tokenized_markdown,
-			       related_cfs_uris = EXCLUDED.related_cfs_uris,
-			       version = public.knowledge_entries.version + 1,
-			       updated_at = now()
-			 WHERE public.knowledge_entries.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
-			RETURNING id::TEXT, version, updated_at
-		`,
-			ke.Id, ke.ProviderId, nullableUUID(ke.TenantId), kind, ToSQLVisibility(ke.Visibility),
-			ke.Title, ke.BodyTokenizedMarkdown, nullableUUID(ke.SourceWorkItemId), related, max(int64(1), ke.Version),
-		).Scan(&ke.Id, &ke.Version, &updatedAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	ke.EntryKind = kind
-	ke.UpdatedAt = timestamppb.New(updatedAt)
-	return ke, nil
-}
-
-func (s *Store) GetKnowledgeEntry(ctx context.Context, sess SessionContext, entryID string) (*v1.KnowledgeEntry, error) {
-	var ke v1.KnowledgeEntry
-	var visStr string
-	var updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(tenant_id::TEXT, ''), entry_kind, visibility::TEXT,
-			       title, body_tokenized_markdown, COALESCE(source_work_item::TEXT, ''), related_cfs_uris, version, updated_at
-			  FROM public.knowledge_entries
-			 WHERE id = $1::UUID
-		`, entryID).Scan(
-			&ke.Id, &ke.ProviderId, &ke.TenantId, &ke.EntryKind, &visStr,
-			&ke.Title, &ke.BodyTokenizedMarkdown, &ke.SourceWorkItemId, &ke.RelatedCfsUris, &ke.Version, &updatedAt,
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	ke.Visibility = FromSQLVisibility(visStr)
-	ke.UpdatedAt = timestamppb.New(updatedAt)
-	return &ke, nil
-}
-
-func (s *Store) ListKnowledgeEntries(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.KnowledgeEntry, error) {
-	var out []*v1.KnowledgeEntry
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(tenant_id::TEXT, ''), entry_kind, visibility::TEXT,
-			       title, body_tokenized_markdown, COALESCE(source_work_item::TEXT, ''), related_cfs_uris, version, updated_at
-			  FROM public.knowledge_entries
-			 WHERE ($1::TEXT = '' OR tenant_id IS NULL OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY updated_at DESC
-		`, strings.TrimSpace(tenantID))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var ke v1.KnowledgeEntry
-			var visStr string
-			var updatedAt time.Time
-			if err := rows.Scan(
-				&ke.Id, &ke.ProviderId, &ke.TenantId, &ke.EntryKind, &visStr,
-				&ke.Title, &ke.BodyTokenizedMarkdown, &ke.SourceWorkItemId, &ke.RelatedCfsUris, &ke.Version, &updatedAt,
-			); err != nil {
-				return err
-			}
-			ke.Visibility = FromSQLVisibility(visStr)
-			ke.UpdatedAt = timestamppb.New(updatedAt)
-			out = append(out, &ke)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) DeleteKnowledgeEntry(ctx context.Context, sess SessionContext, tenantID, entryID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			DELETE FROM public.knowledge_entries
-			 WHERE id = $1::UUID
-			   AND (($2::TEXT = '' AND tenant_id IS NULL) OR tenant_id = NULLIF($2::TEXT, '')::UUID)
-		`, entryID, strings.TrimSpace(tenantID))
 		return err
 	})
 }
