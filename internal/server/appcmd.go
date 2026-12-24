@@ -23,6 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -495,12 +496,12 @@ func (s *State) recordMemoryResourcePresenceLocked(tenantID, canonicalURI, resou
 
 func buildOnCallResolveSignalJSON(tenantID, actorSubID, reason string) func(pageID, wfID string) []byte {
 	return func(pageID, wfID string) []byte {
-		b, _ := json.Marshal(temporal.WALDispatchEnvelope{
+		b, _ := json.Marshal(dispatch.Envelope{
 			DispatchKind: "signal_oncall_ack",
 			TenantID:     tenantID,
 			WorkflowID:   wfID,
 			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
 				TenantID:            tenantID,
 				PageID:              pageID,
 				AcknowledgedBySubID: actorSubID,

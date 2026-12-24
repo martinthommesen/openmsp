@@ -7,6 +7,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 )
 
 // A signal wakes the existing refresh or starts it. Reading the current binding
@@ -15,11 +16,11 @@ func (s *ControlPlaneServer) scheduleDiscovery(ctx context.Context, sess postgre
 	if cb.ConnectorType != "cloud.kubernetes" && cb.ConnectorType != "gitops.argocd" {
 		return nil
 	}
-	env := temporal.WALDispatchEnvelope{
+	env := dispatch.Envelope{
 		DispatchKind: "connector_discovery", TenantID: cb.TenantId,
 		WorkflowID: temporal.ConnectorDiscoveryWorkflowID(cb.TenantId, cb.Id),
 		TaskQueue:  temporal.TaskQueueDiscovery, WorkflowName: temporal.WorkflowTopologyRefresh,
-		DiscoveryInput: &temporal.TopologyRefreshInput{TenantID: cb.TenantId, ConnectorBindingID: cb.Id},
+		DiscoveryInput: &dispatch.TopologyRefreshInput{TenantID: cb.TenantId, ConnectorBindingID: cb.Id},
 	}
 	if s.State.PGStore == nil {
 		return s.State.Temporal.DispatchNow(ctx, env)

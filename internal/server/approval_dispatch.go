@@ -14,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -34,7 +35,7 @@ type approvalDispatch struct {
 	status           string
 	frame            *v1.AgentTraceFrame
 	entry            *v1.TimelineEntry
-	signal           temporal.WALDispatchEnvelope
+	signal           dispatch.Envelope
 }
 
 func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, apr *v1.ApprovalRequestSummary, now time.Time) (*approvalDispatch, error) {
@@ -66,13 +67,13 @@ func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, 
 		d.frame.Summary = fmt.Sprintf("Reviewers rejected %s. %s", apr.McpToolName, c.request.DecisionReason)
 		d.frame.TokenizedDetailJson = string(detail)
 	}
-	d.signal = temporal.WALDispatchEnvelope{
+	d.signal = dispatch.Envelope{
 		DispatchKind: "signal_approval",
 		TenantID:     apr.TenantId,
 		WorkflowID:   ex.TemporalWorkflowId,
 		RunID:        ex.TemporalRunId,
 		SignalName:   temporal.SignalApprovalDecided,
-		ApprovalSignal: &temporal.ApprovalDecisionSignalPayload{
+		ApprovalSignal: &dispatch.ApprovalDecisionSignalPayload{
 			TenantID:          apr.TenantId,
 			ApprovalRequestID: apr.Id,
 			AgentExecutionID:  ex.Id,

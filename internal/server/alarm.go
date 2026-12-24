@@ -17,6 +17,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -156,8 +157,8 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 		}
 		al = prior
 	}
-	dispatch := al.SuppressedByMaintId == "" && al.WorkItemId == "" && al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-	if dispatch {
+	shouldStartTriage := al.SuppressedByMaintId == "" && al.WorkItemId == "" && al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+	if shouldStartTriage {
 		var candidates []*v1.WorkItem
 		for _, wi := range s.State.workItems {
 			if wi == nil {
@@ -196,14 +197,14 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 	s.State.alarms[al.Id] = al
 	s.State.alarmDedup[key] = al.Id
 	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
-	if dispatch && s.State.Temporal != nil {
-		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+	if shouldStartTriage && s.State.Temporal != nil {
+		_ = s.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
 			DispatchKind: "incident_triage",
 			TenantID:     al.TenantId,
 			WorkflowID:   temporal.IncidentWorkflowID(al.TenantId, al.WorkItemId),
 			TaskQueue:    temporal.TaskQueueTriage,
 			WorkflowName: temporal.WorkflowIncidentTriage,
-			IncidentInput: &temporal.IncidentTriageWorkflowInput{
+			IncidentInput: &dispatch.IncidentTriageWorkflowInput{
 				TenantID:                 al.TenantId,
 				WorkItemID:               al.WorkItemId,
 				AlarmID:                  al.Id,

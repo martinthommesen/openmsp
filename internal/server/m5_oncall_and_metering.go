@@ -18,6 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1509,13 +1510,13 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			targetStatus = "RESOLVED"
 		}
 
-		buildAckEnvelope := func(wfID string) temporal.WALDispatchEnvelope {
-			return temporal.WALDispatchEnvelope{
+		buildAckEnvelope := func(wfID string) dispatch.Envelope {
+			return dispatch.Envelope{
 				DispatchKind: "signal_oncall_ack",
 				TenantID:     tenantID,
 				WorkflowID:   wfID,
 				SignalName:   temporal.SignalOnCallAck,
-				OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+				OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
 					TenantID:            tenantID,
 					PageID:              pageID,
 					AcknowledgedBySubID: caller.SubjectID,
@@ -1863,13 +1864,13 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 	if s == nil || s.State == nil || tenantID == "" || (strings.TrimSpace(workItemID) == "" && strings.TrimSpace(alarmID) == "") {
 		return nil
 	}
-	buildSigEnv := func(pageID, wfID string) temporal.WALDispatchEnvelope {
-		return temporal.WALDispatchEnvelope{
+	buildSigEnv := func(pageID, wfID string) dispatch.Envelope {
+		return dispatch.Envelope{
 			DispatchKind: "signal_oncall_ack",
 			TenantID:     tenantID,
 			WorkflowID:   wfID,
 			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
 				TenantID:            tenantID,
 				PageID:              pageID,
 				AcknowledgedBySubID: caller.SubjectID,

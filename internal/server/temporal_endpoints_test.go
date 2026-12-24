@@ -18,6 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"github.com/martinthommesen/openmsp/internal/testutil"
 )
 
@@ -375,7 +376,7 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 
 	// 3. Remote Codec Server (/codec/encode & /codec/decode) SpiceDB, Enumeration Prevention & Audit Seals (`M3H-Q2`)
 	dcOslo := temporal.NewTenantDataConverter(state.KMS, id.DemoTenantOsloLogisticsID)
-	osloPayloads, err := dcOslo.ToPayloads(temporal.IncidentTriageWorkflowInput{
+	osloPayloads, err := dcOslo.ToPayloads(dispatch.IncidentTriageWorkflowInput{
 		TenantID:        id.DemoTenantOsloLogisticsID,
 		WorkItemID:      "wi-oslo-1",
 		SpecificProblem: "Oslo warehouse barcode scanner 503",
@@ -459,7 +460,7 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 
 	// JIT-restricted tenant (`nordic-defense`, RequireJitForMsp = true): human MSP operator without active JIT elevation MUST be denied 403!
 	dcDefense := temporal.NewTenantDataConverter(state.KMS, id.DemoTenantNordicDefenseID)
-	defensePayloads, err := dcDefense.ToPayloads(temporal.IncidentTriageWorkflowInput{
+	defensePayloads, err := dcDefense.ToPayloads(dispatch.IncidentTriageWorkflowInput{
 		TenantID:        id.DemoTenantNordicDefenseID,
 		WorkItemID:      "wi-defense-secret",
 		SpecificProblem: "Nordic Defense sovereign radar link latency",

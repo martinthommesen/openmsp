@@ -24,7 +24,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
-	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1971,7 +1971,7 @@ func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Contex
 	if input == nil || s.State.Temporal == nil {
 		return
 	}
-	_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+	_ = s.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
 		DispatchKind: "service_order", TenantID: wi.TenantId, WorkflowID: wi.TemporalWorkflowId,
 		TaskQueue: serviceorder.Queue, WorkflowName: serviceorder.Workflow, ServiceOrderInput: input,
 	})

@@ -19,6 +19,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -438,13 +439,13 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	}
 
 	const patchTransitionReason = "TMF Open API v5 PATCH state transition"
-	buildPageAckEnv := func(tenantID, pageID, wfID, reason string) temporal.WALDispatchEnvelope {
-		return temporal.WALDispatchEnvelope{
+	buildPageAckEnv := func(tenantID, pageID, wfID, reason string) dispatch.Envelope {
+		return dispatch.Envelope{
 			DispatchKind: "signal_oncall_ack",
 			TenantID:     tenantID,
 			WorkflowID:   wfID,
 			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
 				TenantID:            tenantID,
 				PageID:              pageID,
 				AcknowledgedBySubID: caller.SubjectID,

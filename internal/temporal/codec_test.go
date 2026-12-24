@@ -8,6 +8,7 @@ import (
 
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"go.temporal.io/sdk/converter"
 )
 
@@ -37,7 +38,7 @@ func TestTenantPayloadCodecEnvelopeIsolationFailureEncryptionAndShredding(t *tes
 	}
 
 	dcA := NewTenantDataConverter(localKMS, tenantA)
-	input := IncidentTriageWorkflowInput{
+	input := dispatch.IncidentTriageWorkflowInput{
 		TenantID:            tenantA,
 		WorkItemID:          "wi-123",
 		AlarmID:             "alm-456",
@@ -78,7 +79,7 @@ func TestTenantPayloadCodecEnvelopeIsolationFailureEncryptionAndShredding(t *tes
 	}
 
 	// Round-trip decode succeeds for tenantA
-	var roundTrip IncidentTriageWorkflowInput
+	var roundTrip dispatch.IncidentTriageWorkflowInput
 	if err := dcA.FromPayloads(payloads, &roundTrip); err != nil {
 		t.Fatalf("FromPayloads failed: %v", err)
 	}
@@ -128,11 +129,11 @@ func TestTenantPayloadCodecEnvelopeIsolationFailureEncryptionAndShredding(t *tes
 	}
 
 	dcB := NewTenantDataConverter(localKMS, tenantB)
-	bPayloads, err := dcB.ToPayloads(IncidentTriageWorkflowInput{TenantID: tenantB, WorkItemID: "wi-b"})
+	bPayloads, err := dcB.ToPayloads(dispatch.IncidentTriageWorkflowInput{TenantID: tenantB, WorkItemID: "wi-b"})
 	if err != nil {
 		t.Fatalf("Tenant B encode after Tenant A shred failed: %v", err)
 	}
-	var outB IncidentTriageWorkflowInput
+	var outB dispatch.IncidentTriageWorkflowInput
 	if err := dcB.FromPayloads(bPayloads, &outB); err != nil || outB.WorkItemID != "wi-b" {
 		t.Fatalf("Tenant B decode failed: err=%v out=%+v", err, outB)
 	}

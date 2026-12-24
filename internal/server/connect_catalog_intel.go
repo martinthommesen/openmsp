@@ -23,7 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1533,7 +1533,7 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 		s.State.notifyTraceUpdatedLocked()
 		s.State.mu.Unlock()
 		if strings.TrimSpace(clonedEx.TemporalWorkflowId) != "" && s.State.Temporal != nil {
-			_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+			_ = s.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
 				DispatchKind: "cancel_workflow",
 				TenantID:     tenantID,
 				WorkflowID:   clonedEx.TemporalWorkflowId,

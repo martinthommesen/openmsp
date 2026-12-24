@@ -16,6 +16,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -108,7 +109,7 @@ func TestPostgresIngestAlarmCommitsLinkedEventOnce(t *testing.T) {
 	if err != nil || linked != wi {
 		t.Fatalf("event link %q %v", linked, err)
 	}
-	var env temporal.WALDispatchEnvelope
+	var env dispatch.Envelope
 	if err := json.Unmarshal(payload, &env); err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
@@ -271,12 +272,12 @@ func TestBridgeDurableEventDeduplicationAcrossReplicasAndLateRedelivery(t *testi
 	wfID := IncidentWorkflowID(tenantID, workItemID)
 	eventID := id.NewV7()
 
-	env := WALDispatchEnvelope{
+	env := dispatch.Envelope{
 		EventID:      eventID,
 		DispatchKind: "incident_triage",
 		TenantID:     tenantID,
 		WorkflowID:   wfID,
-		IncidentInput: &IncidentTriageWorkflowInput{
+		IncidentInput: &dispatch.IncidentTriageWorkflowInput{
 			TenantID:   tenantID,
 			WorkItemID: workItemID,
 			AlarmID:    id.NewV7(),
@@ -384,14 +385,14 @@ func TestBridgeCancelWorkflowScopedToExplicitRunID(t *testing.T) {
 	tenantID := id.DemoTenantFjordBankID
 	wfID := IncidentWorkflowID(tenantID, id.NewV7())
 
-	cancelRun1 := WALDispatchEnvelope{
+	cancelRun1 := dispatch.Envelope{
 		EventID:      id.NewV7(),
 		DispatchKind: "cancel_workflow",
 		TenantID:     tenantID,
 		WorkflowID:   wfID,
 		RunID:        "run-1-old",
 	}
-	cancelRun2 := WALDispatchEnvelope{
+	cancelRun2 := dispatch.Envelope{
 		EventID:      id.NewV7(),
 		DispatchKind: "cancel_workflow",
 		TenantID:     tenantID,
@@ -448,7 +449,7 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 	wfID := serviceorder.WorkflowID(tenantID, id.NewV7())
 
 	// Dispatch 1: succeeds
-	if err := b.DispatchNow(ctx, WALDispatchEnvelope{
+	if err := b.DispatchNow(ctx, dispatch.Envelope{
 		EventID:      id.NewV7(),
 		DispatchKind: "service_order",
 		TenantID:     tenantID,
@@ -463,7 +464,7 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 	}
 
 	// Dispatch 2: fails validation inside executeEnvelope (missing input)
-	if err := b.DispatchNow(ctx, WALDispatchEnvelope{
+	if err := b.DispatchNow(ctx, dispatch.Envelope{
 		EventID:      id.NewV7(),
 		DispatchKind: "service_order",
 		TenantID:     tenantID,
@@ -476,12 +477,12 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 	temporalState.mu.Lock()
 	temporalState.startErr = errors.New("rpc deadline exceeded")
 	temporalState.mu.Unlock()
-	if err := b.DispatchNow(ctx, WALDispatchEnvelope{
+	if err := b.DispatchNow(ctx, dispatch.Envelope{
 		EventID:      id.NewV7(),
 		DispatchKind: "connector_discovery",
 		TenantID:     tenantID,
 		WorkflowID:   ConnectorDiscoveryWorkflowID(tenantID, id.NewV7()),
-		DiscoveryInput: &TopologyRefreshInput{
+		DiscoveryInput: &dispatch.TopologyRefreshInput{
 			TenantID:           tenantID,
 			ConnectorBindingID: id.NewV7(),
 		},
@@ -518,12 +519,12 @@ func TestBridgeJetStreamDispatcherBoundsBatchAndExtendsAckHeartbeat(t *testing.T
 
 	tenantID := id.DemoTenantFjordBankID
 	makeMsg := func(evID string) *mockJSMsg {
-		env := WALDispatchEnvelope{
+		env := dispatch.Envelope{
 			EventID:      evID,
 			DispatchKind: "incident_triage",
 			TenantID:     tenantID,
 			WorkflowID:   IncidentWorkflowID(tenantID, id.NewV7()),
-			IncidentInput: &IncidentTriageWorkflowInput{
+			IncidentInput: &dispatch.IncidentTriageWorkflowInput{
 				TenantID:   tenantID,
 				WorkItemID: id.NewV7(),
 				AlarmID:    id.NewV7(),
@@ -595,7 +596,7 @@ func TestIncompatibleTaskQueueNeverStartsWorkflow(t *testing.T) {
 	state := &mockTemporalState{}
 	b := newMockBridge(state, nil)
 	tid := id.NewV7()
-	env := WALDispatchEnvelope{DispatchKind: "incident_triage", TenantID: tid, TaskQueue: "openmsp.core.triage", WorkflowName: WorkflowIncidentTriage, IncidentInput: &IncidentTriageWorkflowInput{TenantID: tid, WorkItemID: id.NewV7()}}
+	env := dispatch.Envelope{DispatchKind: "incident_triage", TenantID: tid, TaskQueue: "openmsp.core.triage", WorkflowName: WorkflowIncidentTriage, IncidentInput: &dispatch.IncidentTriageWorkflowInput{TenantID: tid, WorkItemID: id.NewV7()}}
 	if err := b.DispatchNow(t.Context(), env); err == nil {
 		t.Fatal("started a workflow on an incompatible task queue")
 	}

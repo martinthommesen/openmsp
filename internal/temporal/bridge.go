@@ -15,6 +15,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"github.com/nats-io/nats.go/jetstream"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -34,10 +35,10 @@ const (
 	WorkflowTopologyRefresh  = "topologyDiscoveryRefreshWorkflow"
 	WorkflowOnCallEscalation = "onCallEscalationWorkflow"
 
-	SignalApprovalDecided   = "openmsp.approval.decided"
-	SignalEdgeTaskCompleted = "openmsp.edge.completed"
-	SignalAlarmCorrelated   = "openmsp.alarm.correlated"
-	SignalOnCallAck         = "openmsp.oncall.ack"
+	SignalApprovalDecided = "openmsp.approval.decided"
+
+	SignalAlarmCorrelated = "openmsp.alarm.correlated"
+	SignalOnCallAck       = "openmsp.oncall.ack"
 
 	JetStreamTemporalConsumerName = "openmsp-temporal-dispatcher"
 	JetStreamTemporalDedupBucket  = "openmsp_temporal_dedup"
@@ -53,99 +54,6 @@ const (
 // ErrEventDispatchInProgress indicates another replica currently holds an active
 // reservation for the same WAL event and JetStream should retry shortly (`K07`).
 var ErrEventDispatchInProgress = errors.New("temporal bridge: event dispatch already in progress on another replica")
-
-type OnCallStepSpec struct {
-	StepNumber   int32  `json:"stepNumber"`
-	DelaySeconds int32  `json:"delaySeconds"`
-	TargetKind   string `json:"targetKind"`
-	TargetID     string `json:"targetId"`
-}
-
-type OnCallEscalationWorkflowInput struct {
-	PinnedPolicyVersion     int64            `json:"pinnedPolicyVersion"`
-	FinalStepTimeoutSeconds int32            `json:"finalStepTimeoutSeconds"`
-	AwaitInitialDelivery    bool             `json:"awaitInitialDelivery"`
-	TenantID                string           `json:"tenantId"`
-	PageID                  string           `json:"pageId"`
-	EscalationPolicyID      string           `json:"escalationPolicyId"`
-	TeamID                  string           `json:"teamId"`
-	WorkItemID              string           `json:"workItemId,omitempty"`
-	AlarmID                 string           `json:"alarmId,omitempty"`
-	Summary                 string           `json:"summary"`
-	RepeatCycles            int32            `json:"repeatCycles"`
-	Steps                   []OnCallStepSpec `json:"steps"`
-}
-
-type OnCallAckSignalPayload struct {
-	TenantID            string `json:"tenantId"`
-	PageID              string `json:"pageId"`
-	AcknowledgedBySubID string `json:"acknowledgedByPseudonymId"`
-	Resolved            bool   `json:"resolved"`
-	Note                string `json:"note,omitempty"`
-}
-
-// WALDispatchEnvelope is persisted inside `wal_relay_events.tokenized_payload` on
-// subject `openmsp.<tenant_id>.temporal` for `'start_workflow'` and `'signal_workflow'`.
-// Live bearer `ActionCapabilityToken`s are NEVER placed in this envelope (`M3H-Q3`).
-type WALDispatchEnvelope struct {
-	EventID      string `json:"eventId,omitempty"`
-	DispatchKind string `json:"dispatchKind"` // "incident_triage", "service_order", "connector_discovery", "oncall_escalation", "signal_approval", "signal_edge", "signal_oncall_ack", "cancel_workflow"
-	TenantID     string `json:"tenantId"`
-	WorkflowID   string `json:"workflowId"`
-	RunID        string `json:"runId,omitempty"`
-	TaskQueue    string `json:"taskQueue,omitempty"`
-	WorkflowName string `json:"workflowName,omitempty"`
-	SignalName   string `json:"signalName,omitempty"`
-
-	// Start payloads
-	IncidentInput     *IncidentTriageWorkflowInput   `json:"incidentInput,omitempty"`
-	ServiceOrderInput *serviceorder.Input            `json:"serviceOrderInput,omitempty"`
-	DiscoveryInput    *TopologyRefreshInput          `json:"discoveryInput,omitempty"`
-	OnCallInput       *OnCallEscalationWorkflowInput `json:"onCallInput,omitempty"`
-
-	// Signal payloads
-	ApprovalSignal  *ApprovalDecisionSignalPayload `json:"approvalSignal,omitempty"`
-	EdgeSignal      *EdgeCompletionSignalPayload   `json:"edgeSignal,omitempty"`
-	OnCallAckSignal *OnCallAckSignalPayload        `json:"onCallAckSignal,omitempty"`
-}
-
-type IncidentTriageWorkflowInput struct {
-	SourceConnectorBindingID string `json:"sourceConnectorBindingId"`
-	TenantID                 string `json:"tenantId"`
-	WorkItemID               string `json:"workItemId"`
-	AlarmID                  string `json:"alarmId"`
-	ConnectorBindingID       string `json:"connectorBindingId"`
-	AffectedResourceURI      string `json:"affectedResourceUri"`
-	ProbableCause            string `json:"probableCause"`
-	SpecificProblem          string `json:"specificProblem"`
-	Severity                 string `json:"severity"`
-	TaintedUntrusted         bool   `json:"taintedUntrustedInput"`
-}
-
-type TopologyRefreshInput struct {
-	TenantID           string `json:"tenantId"`
-	ConnectorBindingID string `json:"connectorBindingId"`
-}
-
-// Approval notifications only wake the workflow. The worker reads the committed decision.
-type ApprovalDecisionSignalPayload struct {
-	TenantID          string `json:"tenantId"`
-	ApprovalRequestID string `json:"approvalRequestId"`
-	AgentExecutionID  string `json:"agentExecutionId"`
-	WorkItemID        string `json:"workItemId"`
-}
-
-type EdgeCompletionSignalPayload struct {
-	TenantID         string `json:"tenantId"`
-	AgentExecutionID string `json:"agentExecutionId"`
-	EdgeZone         string `json:"edgeZone"`
-	RawTaskTokenID   string `json:"rawTaskTokenId"`
-	MCPToolName      string `json:"mcpToolName"`
-	Succeeded        bool   `json:"succeeded"`
-	Status           string `json:"status"`
-	OutputSummary    string `json:"outputSummary,omitempty"`
-	ErrorMessage     string `json:"errorMessage,omitempty"`
-}
 
 // IncidentWorkflowID embeds canonical `<tenant_uuid>` (`wf-triage-<tenant_uuid>-<work_item_id>`)
 // so Temporal `SerializationContext` deterministically binds all workflow & failure payloads (`M3H-Q2`).
@@ -349,7 +257,7 @@ type Bridge struct {
 	callTimeout   time.Duration
 
 	mu         sync.Mutex
-	dispatched []WALDispatchEnvelope // Bounded inspection ring for unit tests / diagnostics
+	dispatched []dispatch.Envelope // Bounded inspection ring for unit tests / diagnostics
 }
 
 func NewBridge(cfg BridgeConfig) (*Bridge, error) {
@@ -467,18 +375,18 @@ func (b *Bridge) IsLive() bool {
 	return b != nil && (b.baseClient != nil || b.clientFactory != nil)
 }
 
-func (b *Bridge) RecordedDispatches() []WALDispatchEnvelope {
+func (b *Bridge) RecordedDispatches() []dispatch.Envelope {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]WALDispatchEnvelope, len(b.dispatched))
+	out := make([]dispatch.Envelope, len(b.dispatched))
 	copy(out, b.dispatched)
 	return out
 }
 
-func (b *Bridge) recordDispatch(env WALDispatchEnvelope) {
+func (b *Bridge) recordDispatch(env dispatch.Envelope) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.dispatched) >= 512 {
@@ -487,7 +395,7 @@ func (b *Bridge) recordDispatch(env WALDispatchEnvelope) {
 	b.dispatched = append(b.dispatched, env)
 }
 
-func resolveEnvelopeWorkflowID(env WALDispatchEnvelope) string {
+func resolveEnvelopeWorkflowID(env dispatch.Envelope) string {
 	if wfID := strings.TrimSpace(env.WorkflowID); wfID != "" {
 		return wfID
 	}
@@ -525,7 +433,7 @@ func (b *Bridge) tenantClient(ctx context.Context, tenantID string) (client.Clie
 	})
 }
 
-func (b *Bridge) dispatchWithDeduplication(ctx context.Context, env WALDispatchEnvelope, created time.Time) (string, error) {
+func (b *Bridge) dispatchWithDeduplication(ctx context.Context, env dispatch.Envelope, created time.Time) (string, error) {
 	if env.EventID == "" {
 		return b.executeEnvelope(ctx, env, created)
 	}
@@ -539,12 +447,12 @@ func (b *Bridge) dispatchWithDeduplication(ctx context.Context, env WALDispatchE
 }
 
 // DispatchNow serves the in-memory runtime. PostgreSQL uses committed WAL events.
-func (b *Bridge) DispatchNow(parentCtx context.Context, env WALDispatchEnvelope) error {
+func (b *Bridge) DispatchNow(parentCtx context.Context, env dispatch.Envelope) error {
 	_, err := b.DispatchNowWithRunID(parentCtx, env)
 	return err
 }
 
-func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatchEnvelope) (string, error) {
+func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env dispatch.Envelope) (string, error) {
 	if b == nil {
 		return "", nil
 	}
@@ -559,7 +467,7 @@ func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatch
 
 // This is the worker generation boundary. A delayed start for another
 // generation must stay pending until an operator drains its matching deployment.
-func workflowRoute(env WALDispatchEnvelope) (queue, workflow string, err error) {
+func workflowRoute(env dispatch.Envelope) (queue, workflow string, err error) {
 	switch env.DispatchKind {
 	case "incident_triage":
 		queue, workflow = TaskQueueTriage, WorkflowIncidentTriage
@@ -578,7 +486,7 @@ func workflowRoute(env WALDispatchEnvelope) (queue, workflow string, err error) 
 	return queue, workflow, nil
 }
 
-func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, eventCreatedAt time.Time) (string, error) {
+func (b *Bridge) executeEnvelope(ctx context.Context, env dispatch.Envelope, eventCreatedAt time.Time) (string, error) {
 	tid := strings.TrimSpace(env.TenantID)
 	if tid == "" {
 		return "", ErrMissingPayloadTenantID
@@ -697,7 +605,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if env.EdgeSignal == nil || strings.TrimSpace(env.WorkflowID) == "" {
 			return "", nil
 		}
-		sigName := firstNonEmpty(env.SignalName, SignalEdgeTaskCompleted)
+		sigName := firstNonEmpty(env.SignalName, dispatch.SignalEdgeTaskCompleted)
 		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), strings.TrimSpace(env.RunID), sigName, *env.EdgeSignal)
 		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
@@ -845,7 +753,7 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 		rawPayload = hydrated
 	}
 
-	var env WALDispatchEnvelope
+	var env dispatch.Envelope
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
 		return fmt.Errorf("temporal bridge: decode WAL dispatch envelope: %w", err)
 	}

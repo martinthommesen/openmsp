@@ -28,6 +28,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"github.com/nats-io/nats.go"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	commonpb "go.temporal.io/api/common/v1"
@@ -995,13 +996,13 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	bergenWfID := fmt.Sprintf("wf-triage-%s-%s", id.DemoTenantBergenEnergyID, bergenWIID)
 
 	// Dispatch trusted internal SLO triage workflow (`TaintedUntrusted: false` -> eligible for Tier-3 ALLOW_AUTO!)
-	if err := cpState.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+	if err := cpState.Temporal.DispatchNow(ctx, dispatch.Envelope{
 		DispatchKind: "incident_triage",
 		TenantID:     id.DemoTenantBergenEnergyID,
 		WorkflowID:   bergenWfID,
 		TaskQueue:    temporal.TaskQueueTriage,
 		WorkflowName: temporal.WorkflowIncidentTriage,
-		IncidentInput: &temporal.IncidentTriageWorkflowInput{
+		IncidentInput: &dispatch.IncidentTriageWorkflowInput{
 			TenantID:            id.DemoTenantBergenEnergyID,
 			WorkItemID:          bergenWIID,
 			AlarmID:             "",

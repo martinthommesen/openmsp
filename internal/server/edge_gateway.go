@@ -18,7 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
-	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -293,7 +293,7 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 	}
 
 	g.State.mu.Lock()
-	var lapsedDispatches []temporal.WALDispatchEnvelope
+	var lapsedDispatches []dispatch.Envelope
 	var leasedCopy *v1.EdgeTaskEnvelope
 
 	for _, task := range g.State.edgeTasks {
@@ -318,13 +318,13 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 				if ex, ok := g.State.agentExecs[task.AgentExecutionID]; ok && ex.TenantId == tenantID {
 					g.State.appendAgentFramesLocked(ex, execution.EdgeReport(spiffeZone, task.Envelope.McpToolName, "LEASE_EXPIRED_UNKNOWN_OUTCOME", false, ex.WorkItemId != ""))
 					if wfID := strings.TrimSpace(ex.TemporalWorkflowId); wfID != "" {
-						lapsedDispatches = append(lapsedDispatches, temporal.WALDispatchEnvelope{
+						lapsedDispatches = append(lapsedDispatches, dispatch.Envelope{
 							DispatchKind: "signal_edge",
 							TenantID:     tenantID,
 							WorkflowID:   wfID,
 							RunID:        ex.TemporalRunId,
-							SignalName:   temporal.SignalEdgeTaskCompleted,
-							EdgeSignal: &temporal.EdgeCompletionSignalPayload{
+							SignalName:   dispatch.SignalEdgeTaskCompleted,
+							EdgeSignal: &dispatch.EdgeCompletionSignalPayload{
 								TenantID:         tenantID,
 								AgentExecutionID: task.AgentExecutionID,
 								EdgeZone:         spiffeZone,
@@ -519,13 +519,13 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 	g.State.mu.Unlock()
 
 	if memWfID != "" && g.State.Temporal != nil {
-		_ = g.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
+		_ = g.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
 			DispatchKind: "signal_edge",
 			TenantID:     tenantID,
 			WorkflowID:   memWfID,
 			RunID:        memRunID,
-			SignalName:   temporal.SignalEdgeTaskCompleted,
-			EdgeSignal: &temporal.EdgeCompletionSignalPayload{
+			SignalName:   dispatch.SignalEdgeTaskCompleted,
+			EdgeSignal: &dispatch.EdgeCompletionSignalPayload{
 				TenantID:         tenantID,
 				AgentExecutionID: execIDCopy,
 				EdgeZone:         spiffeZone,
