@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { type GetMerkleProofResponse } from "@openmsp/rpc-contracts"
 import {
   Button,
@@ -139,7 +140,7 @@ function GovernanceAuditEditor(
     readonly message: string
   } | null>(null)
 
-  const isMsp = persona.role === "msp_operator"
+  const isMsp = isMspRole(persona.role)
   const canManageScim = isMsp || persona.role === "client_admin"
 
   const auditRangeKey =

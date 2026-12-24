@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { toJsonString } from "@bufbuild/protobuf"
 import { timestampDate } from "@bufbuild/protobuf/wkt"
 import { Code } from "@connectrpc/connect"
@@ -212,7 +213,7 @@ export function UsageStatements({
               : "Load Older Statements"}
           </Button>
         ) : null}
-        {persona.role === "msp_operator" ? (
+        {isMspRole(persona.role) ? (
           <GenerateStatement
             tenantId={tenantId}
             tenantName={tenantName}

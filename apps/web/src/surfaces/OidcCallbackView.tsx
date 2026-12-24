@@ -1,67 +1,28 @@
-import { Button, InlineAlert, ProgressBar, StatusBadge } from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
-import * as stylex from "@stylexjs/stylex"
-import { Link, useNavigate } from "@tanstack/react-router"
+import { Button, InlineAlert, ProgressBar } from "@openmsp/ui"
+import { useNavigate } from "@tanstack/react-router"
 import React, { useEffect, useRef, useState } from "react"
 
-import { ui } from "../components/workspace.styles"
-import { defaultHomeRouteForRole, useShellContext } from "../router"
+import { SessionPage } from "../components/SessionPage"
+import { defaultHomeRouteForRole } from "../router"
 import {
   applyOidcCallbackSession,
   completeOidcPkceCallback,
+  getSessionState,
   isComplianceAuditorRole,
   isPortalOnlyRole,
   sanitizeInternalReturnPath,
 } from "../runtime/openmsp_data"
 
-const styles = stylex.create({
-  page: {
-    minHeight: "100dvh",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "1.5rem",
-    backgroundColor: tokens.bgCanvas,
-  },
-  header: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-  },
-  title: {
-    margin: 0,
-    fontSize: "1rem",
-    fontWeight: 700,
-  },
-  navLink: {
-    display: "inline-flex",
-    alignItems: "center",
-    minHeight: "2rem",
-    paddingInline: "0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    color: tokens.textPrimary,
-    textDecoration: "none",
-    fontSize: "0.78125rem",
-    fontWeight: 550,
-  },
-})
-
 export function OidcCallbackView(props: {
   readonly code?: string
   readonly state?: string
   readonly error?: string
-  readonly errorDescription?: string
 }) {
   const navigate = useNavigate()
-  const { notifyOidcSessionReady } = useShellContext()
   const startedRef = useRef(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(
     props.error
-      ? `${props.error}${props.errorDescription ? `: ${props.errorDescription}` : ""}`
+      ? "Your organization did not approve this sign-in. Try again or contact your administrator."
       : null,
   )
 
@@ -71,7 +32,7 @@ export function OidcCallbackView(props: {
     }
     if (!props.code || !props.state) {
       setErrorMessage(
-        "Missing authorization code or PKCE state parameter in OIDC callback URL.",
+        "This sign-in link is incomplete. Start again from OpenMSP.",
       )
       return
     }
@@ -83,63 +44,56 @@ export function OidcCallbackView(props: {
           state: props.state!,
         })
         const persona = await applyOidcCallbackSession(session)
-        notifyOidcSessionReady(persona)
         const fallbackRoute = defaultHomeRouteForRole(persona.role)
         let targetHref = sanitizeInternalReturnPath(returnToPath, fallbackRoute)
-        if (
-          isPortalOnlyRole(persona.role) &&
-          !targetHref.startsWith("/portal")
-        ) {
+        const pathname = new URL(targetHref, window.location.origin).pathname
+        if (isPortalOnlyRole(persona.role) && pathname !== "/portal") {
           targetHref = "/portal"
         } else if (
           isComplianceAuditorRole(persona.role) &&
-          !targetHref.startsWith("/governance-audit")
+          pathname !== "/governance-audit"
         ) {
           targetHref = "/governance-audit"
         }
-        await navigate({ to: targetHref, replace: true })
+        await navigate({ href: targetHref, replace: true })
       } catch (err) {
+        const { status } = getSessionState()
+        if (
+          status === "ERROR" ||
+          status === "SIGNED_OUT" ||
+          status === "EXPIRED"
+        ) {
+          await navigate({ to: "/triage", replace: true })
+          return
+        }
         setErrorMessage(
           err instanceof Error
             ? err.message
-            : "OIDC PKCE code exchange failed.",
+            : "Could not verify your account. Try signing in again.",
         )
       }
     })()
-  }, [props.code, props.state, props.error, navigate, notifyOidcSessionReady])
+  }, [props.code, props.state, props.error, navigate])
 
+  if (errorMessage) {
+    return (
+      <SessionPage title="Sign-in failed">
+        <InlineAlert tone="error" message={errorMessage} />
+        <Button
+          variant="primary"
+          onClick={() => void navigate({ to: "/triage", replace: true })}
+        >
+          Return to OpenMSP
+        </Button>
+      </SessionPage>
+    )
+  }
   return (
-    <main {...stylex.props(styles.page)}>
-      <section {...stylex.props(ui.panel)}>
-        <div {...stylex.props(styles.header)}>
-          <h1 {...stylex.props(styles.title)}>OIDC Session Handshake</h1>
-          <StatusBadge tone={errorMessage ? "critical" : "accent"}>
-            {errorMessage ? "Handshake Failed" : "PKCE S256 RAM Vault"}
-          </StatusBadge>
-        </div>
-
-        {errorMessage ? (
-          <>
-            <InlineAlert tone="error" message={errorMessage} />
-            <div {...stylex.props(ui.actions)}>
-              <Link to="/triage" {...stylex.props(styles.navLink)}>
-                Return to Sign In
-              </Link>
-              <Button
-                variant="primary"
-                onClick={() => window.location.assign("/triage")}
-              >
-                Reload Session
-              </Button>
-            </div>
-          </>
-        ) : (
-          <ProgressBar
-            label="Exchanging single-use PKCE code into volatile JS RAM"
-            indeterminate
-          />
-        )}
-      </section>
-    </main>
+    <SessionPage title="Signing in to OpenMSP">
+      <ProgressBar
+        label="Verifying your account and opening your workspace"
+        indeterminate
+      />
+    </SessionPage>
   )
 }

@@ -10,7 +10,7 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { type ComponentProps, useEffect, useState } from "react"
 
-import { getClients, runWithResilientRpc } from "../runtime/openmsp_data"
+import { type ActivePersona, getClients, runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { ui } from "./workspace.styles"
 
@@ -104,7 +104,7 @@ const styles = stylex.create({
 })
 
 interface Props {
-  actorId: string
+  persona: Pick<ActivePersona, "actorId" | "role">
   tenantId: string
   workItemId: string
   displayKey: string
@@ -127,7 +127,7 @@ function ExecutionStatus({ status }: { status: Status }) {
 }
 
 export function AgentActivity({
-  actorId,
+  persona,
   tenantId,
   workItemId,
   displayKey,
@@ -138,8 +138,8 @@ export function AgentActivity({
   const cache = useQueryClient()
   const key = [
     "agent-executions",
-    actorId,
-    "msp_operator",
+    persona.actorId,
+    persona.role,
     tenantId,
     workItemId,
   ] as const

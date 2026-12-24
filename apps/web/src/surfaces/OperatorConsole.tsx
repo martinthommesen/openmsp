@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { validateAmendmentDraft } from "../runtime/approval_payload"
 import {
   WorkItemKind,
@@ -232,7 +233,7 @@ export function OperatorConsole(props?: {
         return false
       }
       if (
-        persona.role !== "msp_operator" &&
+        !isMspRole(persona.role) &&
         persona.boundTenantId &&
         item.tenantId !== persona.boundTenantId
       ) {
@@ -245,7 +246,7 @@ export function OperatorConsole(props?: {
         return false
       }
       if (
-        persona.role !== "msp_operator" &&
+        !isMspRole(persona.role) &&
         item.visibility === VisibilityTier.MSP_INTERNAL
       ) {
         return false
@@ -361,7 +362,7 @@ export function OperatorConsole(props?: {
       return VisibilityTier.PUBLIC_REQUESTER
     }
     if (
-      persona.role !== "msp_operator" &&
+      !isMspRole(persona.role) &&
       candidate === VisibilityTier.MSP_INTERNAL
     ) {
       return VisibilityTier.TENANT_INTERNAL
@@ -470,7 +471,7 @@ export function OperatorConsole(props?: {
   )
   const approvalNow = useApprovalClock(proposals)
   const canEdit =
-    persona.role === "msp_operator" || persona.role === "client_admin"
+    isMspRole(persona.role) || persona.role === "client_admin"
   const editable =
     pinnedModifyApproval &&
     canEdit &&
@@ -959,7 +960,7 @@ export function OperatorConsole(props?: {
                       }}
                       {...stylex.props(ui.field)}
                     >
-                      {persona.role === "msp_operator" ? (
+                      {isMspRole(persona.role) ? (
                         <option value={VisibilityTier.MSP_INTERNAL}>
                           MSP Internal Only
                         </option>
@@ -1089,12 +1090,12 @@ export function OperatorConsole(props?: {
             >
               <div {...stylex.props(ui.panelHeader)}>
                 <h2 {...stylex.props(ui.heading)}>
-                  {persona.role === "msp_operator"
+                  {isMspRole(persona.role)
                     ? "Agent activity & approvals"
                     : "Approvals"}
                 </h2>
               </div>
-              {persona.role === "msp_operator" && (
+              {isMspRole(persona.role) && (
                 <AgentActivity
                   key={
                     persona.actorId +
@@ -1103,7 +1104,7 @@ export function OperatorConsole(props?: {
                     ":" +
                     activeWorkItem.id
                   }
-                  actorId={persona.actorId}
+                  persona={persona}
                   tenantId={activeWorkItem.tenantId}
                   workItemId={activeWorkItem.id}
                   displayKey={activeWorkItem.displayKey}

@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { type KnowledgeEntry, VisibilityTier } from "@openmsp/rpc-contracts"
 import {
   Button,
@@ -438,7 +439,7 @@ function KnowledgeEditor(
                   </div>
                 </div>
                 <p {...stylex.props(ui.description)}>{item.snippetMd}</p>
-                {persona.role === "msp_operator" ? (
+                {isMspRole(persona.role) ? (
                   <div {...stylex.props(ui.actions)}>
                     <Button
                       compact
@@ -518,7 +519,7 @@ function KnowledgeEditor(
                     }
                     {...stylex.props(ui.field, ui.full)}
                   >
-                    {persona.role === "msp_operator" ? (
+                    {isMspRole(persona.role) ? (
                       <option value={VisibilityTier.MSP_INTERNAL}>
                         MSP Internal Only
                       </option>

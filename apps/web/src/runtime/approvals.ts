@@ -1,3 +1,4 @@
+import { isMspRole } from "./persona"
 import { useDeadlineClock } from "./useDeadlineClock"
 
 import type { ActivePersona, ApprovalRow } from "./openmsp_data"
@@ -112,7 +113,7 @@ export function approvalBlock(
   const client =
     persona.boundTenantId === apr.tenantId &&
     (persona.role === "client_admin" || persona.role === "client_approver")
-  const msp = persona.role === "msp_operator"
+  const msp = isMspRole(persona.role)
   if (isAccessRequest(apr)) {
     if (apr.requireClientProdCosign && !client)
       return "Waiting for a client approver."

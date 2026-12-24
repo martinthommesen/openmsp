@@ -163,7 +163,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       return (
         <AgentActivity
           key={id}
-          actorId="operator"
+          persona={{ actorId: "operator", role: "msp_operator" }}
           tenantId="tenant"
           workItemId={id}
           displayKey={id}
@@ -352,7 +352,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       fetchImpl: mockFetch,
     })
     expect(completed.returnToPath).toBe("/governance-audit")
-    expect(completed.session.role).toBe("msp_operator")
+    expect(completed.session.role).toBe("msp_lead")
     expect(await computePkceS256Challenge(capturedVerifier)).toBe(
       authFlow.codeChallenge,
     )
@@ -366,7 +366,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         state: authFlow.state,
         fetchImpl: mockFetch,
       }),
-    ).rejects.toThrow(/Unknown or already-consumed/)
+    ).rejects.toThrow(/already been used/)
 
     // Single-flight refresh stampede protection: 5 concurrent calls issue only 1 POST!
     const stampedeResults = await Promise.all([
@@ -1957,10 +1957,10 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       )
       await new Promise((r) => setTimeout(r, 40))
     })
-    await waitForText(host, "OpenMSP Session Expired")
+    await waitForText(host, "Your OpenMSP session expired")
     expect(getSessionState().status).toBe("EXPIRED")
 
-    // W16: Bootstrap 503 exception renders explicit Control Plane Unavailable retry screen!
+    // W16: Bootstrap 503 exception renders explicit Could not connect to OpenMSP retry screen!
     await enableTestDemoMode(false)
     const origFetch = globalThis.fetch
     globalThis.fetch = (async () =>
@@ -1969,8 +1969,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       await act(async () => {
         await bootstrapSyncEngine({ force: true }).catch(() => {})
       })
-      await waitForText(host, "Control Plane Unavailable")
-      expect(host.textContent).toContain("Retry Connection")
+      await waitForText(host, "Could not connect to OpenMSP")
+      expect(host.textContent).toContain("Retry connection")
     } finally {
       globalThis.fetch = origFetch
     }
@@ -2036,7 +2036,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         expectedText: "S3 Object Lock WORM Merkle Anchors",
       },
       { path: "/portal", expectedText: "Service catalog" },
-      { path: "/auth/callback", expectedText: "OIDC Session Handshake" },
+      { path: "/auth/callback", expectedText: "Sign-in failed" },
     ]
 
     for (const check of routeChecks) {

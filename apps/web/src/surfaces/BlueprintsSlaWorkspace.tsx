@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import {
   AutonomyTier,
   type Blueprint,
@@ -130,7 +131,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, authorizedTenants } = useShellContext()
-  const isMsp = persona.role === "msp_operator"
+  const isMsp = isMspRole(persona.role)
   const canManageTenantCatalog = isMsp || persona.role === "client_admin"
 
   const tabPrefix = useId()

@@ -720,7 +720,9 @@ func (s *ControlPlaneServer) deprovisionSCIMSubject(ctx context.Context, tenantI
 		}
 	}
 
-	s.State.RotateBrowserCacheNonce(ctx, subjectID)
+	if err := s.State.RotateBrowserCacheNonce(ctx, subjectID); err != nil {
+		return fmt.Errorf("rotate browser cache on SCIM deprovision: %w", err)
+	}
 
 	if s.State.PGStore != nil {
 		if _, err := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.user_deprovisioned", "openmsp://subject/"+subjectID, map[string]any{

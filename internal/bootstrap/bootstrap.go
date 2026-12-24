@@ -40,6 +40,18 @@ const (
 	defaultOpenBaoReadyPollInterval = 1 * time.Second
 )
 
+const BrowserCacheNonceTTL = 12 * time.Hour
+
+func BrowserCacheBucket(replicas int) jetstream.KeyValueConfig {
+	return jetstream.KeyValueConfig{
+		Bucket:      "openmsp_browser_cache_nonces",
+		Description: "OpenMSP volatile per-subject browser AES-256-GCM cache key nonces (12h TTL)",
+		TTL:         BrowserCacheNonceTTL,
+		Storage:     jetstream.MemoryStorage,
+		Replicas:    replicas,
+	}
+}
+
 type Options struct {
 	Profile string // "k3d-dev" | "production-ha"
 	IAMMode string // "bundled-zitadel" | "external-oda-canvas"
@@ -534,13 +546,7 @@ func ensureNATSJetStreamTopology(ctx context.Context, natsURL, natsToken, natsCr
 		return fmt.Errorf("CreateOrUpdateKeyValue %s: %w", JetStreamLeaderBucket, err)
 	}
 
-	_, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:      "openmsp_browser_cache_nonces",
-		Description: "OpenMSP volatile per-subject browser AES-256-GCM cache key nonces (12h TTL)",
-		TTL:         12 * time.Hour,
-		Storage:     jetstream.MemoryStorage,
-		Replicas:    replicas,
-	})
+	_, err = js.CreateOrUpdateKeyValue(ctx, BrowserCacheBucket(replicas))
 	if err != nil {
 		return fmt.Errorf("CreateOrUpdateKeyValue openmsp_browser_cache_nonces: %w", err)
 	}

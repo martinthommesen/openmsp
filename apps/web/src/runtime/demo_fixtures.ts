@@ -1,3 +1,4 @@
+import { isMspRole } from "./persona"
 import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { validateAmendmentDraft } from "./approval_payload"
@@ -268,7 +269,7 @@ const demoCollectionsForPersona = (
   }
   const workItems = items.filter((wi) => {
     if (
-      persona.role !== "msp_operator" &&
+      !isMspRole(persona.role) &&
       persona.boundTenantId &&
       wi.tenantId !== persona.boundTenantId
     ) {
@@ -281,7 +282,7 @@ const demoCollectionsForPersona = (
       return false
     }
     if (
-      persona.role !== "msp_operator" &&
+      !isMspRole(persona.role) &&
       wi.visibility === VisibilityTier.MSP_INTERNAL
     ) {
       return false
@@ -295,13 +296,13 @@ const demoCollectionsForPersona = (
 
   const alarms = SEEDED_ALARMS.filter(
     (al) =>
-      persona.role === "msp_operator" ||
+      isMspRole(persona.role) ||
       !persona.boundTenantId ||
       al.tenantId === persona.boundTenantId,
   )
   const approvals = SEEDED_APPROVALS.filter(
     (apr) =>
-      persona.role === "msp_operator" ||
+      isMspRole(persona.role) ||
       !persona.boundTenantId ||
       apr.tenantId === persona.boundTenantId,
   )
@@ -335,7 +336,7 @@ export const createDemoFallbackClients = (
   const hasGrant = () => {
     const persona = hooks.getCurrentPersona()
     return (
-      persona.role === "msp_operator" &&
+      isMspRole(persona.role) &&
       (jitExpires.get(persona.actorId) ?? 0) > Date.now()
     )
   }
@@ -988,7 +989,7 @@ export const createDemoFallbackClients = (
       }),
       listAuthorizedTenants: () => {
         const persona = hooks.getCurrentPersona()
-        const operator = persona.role === "msp_operator"
+        const operator = isMspRole(persona.role)
         const active = hasGrant()
         const organizations = [
           {
@@ -1536,7 +1537,7 @@ export const createDemoFallbackClients = (
                     bodyTokenizedMd:
                       "Correlated 2 alarms (`HighErrorRate5xx`, `VippsFastBurnSLO`) impacting **Vipps & SEPA Instant Checkout** (Platinum 24x7).",
                   },
-                  ...(persona.role === "msp_operator"
+                  ...(isMspRole(persona.role)
                     ? [
                         {
                           id: "23a9df4b-1b4c-5f0d-8e1a-100000000102",
@@ -1671,7 +1672,7 @@ export const createDemoFallbackClients = (
               a.tenantId === req.tenantId &&
               a.workItemId === req.workItemId &&
               a.uploadStatus === "verified" &&
-              (persona.role === "msp_operator" ||
+              (isMspRole(persona.role) ||
                 a.visibility !== VisibilityTier.MSP_INTERNAL) &&
               (persona.role !== "client_requester" ||
                 a.visibility === VisibilityTier.PUBLIC_REQUESTER),
@@ -2302,7 +2303,7 @@ export const createDemoFallbackClients = (
         const visible = localKnowledge.filter(
           (k) =>
             (!req.tenantId || k.tenantId === req.tenantId || !k.tenantId) &&
-            (persona.role === "msp_operator" ||
+            (isMspRole(persona.role) ||
               k.visibility !== VisibilityTier.MSP_INTERNAL) &&
             (persona.role !== "client_requester" ||
               k.visibility === VisibilityTier.PUBLIC_REQUESTER),
@@ -2431,7 +2432,7 @@ export const createDemoFallbackClients = (
       },
       generateTenantUsageStatement: (req) => {
         const persona = hooks.getCurrentPersona()
-        if (persona.role !== "msp_operator") {
+        if (!isMspRole(persona.role)) {
           throw new ConnectError(
             "TMF635 usage statement generation is restricted to MSP operators",
             Code.PermissionDenied,
@@ -2715,7 +2716,7 @@ export const createDemoFallbackClients = (
           const client =
             persona.role === "client_approver" ||
             persona.role === "client_admin"
-          if (!apr || (!client && persona.role !== "msp_operator"))
+          if (!apr || (!client && !isMspRole(persona.role)))
             throw new ConnectError(
               "You cannot review this proposal.",
               Code.PermissionDenied,
@@ -2993,7 +2994,7 @@ export const createDemoFallbackClients = (
             slaAtRisk: true,
           }),
         ].filter(
-          (c) => persona.role === "msp_operator" && matchTenant(c.tenantId),
+          (c) => isMspRole(persona.role) && matchTenant(c.tenantId),
         )
         const tenants = new Set(
           [...workItems, ...alarms, ...approvals, ...cfsHealth].map(

@@ -853,7 +853,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	//     `StreamDeltas` Fan-Out Tombstone Revocation (`Hardening-Q1` + `Q2`)
 	// -------------------------------------------------------------------------
 	erikOpt, erikTok := bearerOptWithToken(t, cpStateA, id.DemoActorErikID, "msp_operator", "")
-	astridLeadOpt := bearerOpt(t, cpStateA, id.DemoActorAstridID, "msp_lead", "")
+	astridLeadOpt, astridToken := bearerOptWithToken(t, cpStateA, id.DemoActorAstridID, "msp_lead", "")
+	t.Run("shared_browser_cache", func(t *testing.T) {
+		checkSharedBrowserCache(t, ctx, cpSrvA, cpSrvB, astridLeadOpt, astridLeadOpt, astridToken)
+	})
 	auditorOpt := bearerOpt(t, cpStateA, id.DemoActorAuditorID, "compliance_auditor", "")
 	defenseCisoID := id.DeterministicV5("actor:defense-ciso")
 	defenseCisoOpt, defenseCisoToken := bearerOptWithToken(t, cpStateA, defenseCisoID, "client_admin", id.DemoTenantNordicDefenseID)

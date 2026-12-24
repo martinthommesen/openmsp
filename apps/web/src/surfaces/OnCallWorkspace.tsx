@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { protoTimestampToMs } from "../runtime/time"
 import { timestampFromDate } from "@bufbuild/protobuf/wkt"
@@ -220,7 +221,7 @@ function OnCallEditor(
   const queryClient = useQueryClient()
   const { persona } = useShellContext()
   const canManageOnCall =
-    persona.role === "msp_operator" ||
+    isMspRole(persona.role) ||
     persona.role === "client_admin" ||
     persona.role === "client_it_staff"
 

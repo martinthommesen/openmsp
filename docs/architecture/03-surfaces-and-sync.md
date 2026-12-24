@@ -4,11 +4,11 @@
 
 ## 1. Role-Split Surfaces & Visibility-Scoped Local-First Sync
 
-1. **Operator Command Console (`msp_operator` & `client_it_staff` -> `TanStack DB` via Authoritative Snapshot + NATS JetStream)**:
+1. **Operator Command Console (`msp_lead`, `msp_operator`, `client_admin` and `client_it_staff` -> `TanStack DB` via Authoritative Snapshot + NATS JetStream)**:
    - Serves both cross-tenant MSP technicians and single-tenant Enterprise / Client IT engineers (`client_it_staff`) with `<16ms` local-first triage over an authoritative SQL working-set snapshot (`SyncService.BootstrapSyncSnapshot`) followed seamlessly by live JetStream deltas.
    - **Fail-Closed Production Runtime**: Production web images build with `VITE_OPENMSP_DEMO_MODE=false` (`deploy/docker/Dockerfile.web`). Embedded demo fixtures are loaded only when explicitly opted in via `VITE_OPENMSP_DEMO_MODE=true`; HTTP `503` or offline outages surface explicit retryable error states while preserving unsent drafts without minting synthetic ticket IDs.
    - **3-Tier Visibility Enforcement & Synthetic Downscope Tombstones**: For `client_it_staff`, `SyncService.StreamDeltas` strips all `VISIBILITY_TIER_MSP_INTERNAL` entities and emits an immediate synthetic `DELTA_KIND_DELETE` tombstone whenever an item's visibility transitions from `tenant_internal`/`public_requester` to `msp_internal`.
-   - **Offline-Inert Encrypted `IndexedDB` Cache**: `IndexedDB` working-set slices and cursors are committed atomically per `(actor_id, epoch, tenant_id)` batch and encrypted using a session key **fetched from the Go Control Plane over authenticated TLS and held strictly in JS heap RAM** (never persisted as a WebCrypto `CryptoKey` in `IndexedDB`!), plus Web Locks leader-tab coordination (with polling fallback when Web Locks are unavailable) and monotonic entity `version` checks. An offline stolen laptop has zero decryption key material on disk, and JIT break-glass tenant slices (`ephemeral_ram_only = true`) never touch `IndexedDB` at all.
+   - **Encrypted browser cache.** The browser commits working rows and cursors to IndexedDB atomically. The control plane issues the key over authenticated TLS. The browser keeps the key in memory. Web Locks elect a leader tab when available. Tabs without the required coordination APIs use polling. Temporary access data stays in memory.
 2. **White-Label Client Portal (`client_requester` & `client_approver` -> `TanStack Query` RPCs)**:
    - Uses standard ConnectRPC methods backed by dedicated `'client_requester'` and `'client_approver'` PostgreSQL RLS scope modes, 2-phase verified S3 attachments (`CreateAttachmentUploadUrl` -> `ConfirmAttachmentUpload` -> `CreateAttachmentDownloadUrl`), and `PartyService.BatchResolveSubjects` for PII hydration.
 3. **Go `openmsp` CLI & Canonical Persistent `k3d` + `Tiltfile` Dev Workflow (vs. Disposable Smoke)**:
@@ -42,6 +42,14 @@
 The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
 
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
+
+### Sign-in and sign-out
+
+Sign in with your organization's account. OpenMSP uses OIDC authorization code flow with PKCE. It preserves the local return path and search filters through the redirect. Only the short-lived handshake goes into session storage. Access and refresh tokens stay in memory.
+
+The browser reads the name from the identity token when available. The control plane authenticates the access token and resolves the subject, role and tenant through `/auth/config`. A renewal keeps that resolved actor. A changed subject, role or tenant ends the session. The lead and operator roles have separate permissions, query caches and sync channels. Development persona changes cancel in-flight requests before loading the next workspace.
+
+The control plane uses a shared JetStream KV nonce per subject with a 12-hour TTL. Each store epoch, actor, role and tenant binding has a distinct key. Pods confirm the shared nonce before issuing a key. **Sign out** removes the nonce for every role of that subject and asks other tabs on the same origin to clear their session. The browser drops the RAM key, clears in-memory projections and requests deletion of IndexedDB records even if the server is unreachable. If OpenMSP cannot confirm shared invalidation, close your other OpenMSP tabs. Sign-out does not end your organization's identity-provider session or revoke issued access tokens.
 
 ### Temporary access
 

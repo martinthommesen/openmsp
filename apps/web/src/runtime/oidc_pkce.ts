@@ -1,12 +1,6 @@
 import { Data, Effect } from "effect"
 
-export type OidcPersonaRole =
-  | "msp_operator"
-  | "compliance_auditor"
-  | "client_admin"
-  | "client_it_staff"
-  | "client_approver"
-  | "client_requester"
+import { type OidcPersonaRole, roleFromClaims } from "./persona"
 
 export interface ControlPlaneAuthConfig {
   readonly profile: string
@@ -36,14 +30,6 @@ export const decodeControlPlaneAuthConfig = (
     }
     return val
   }
-  const strWithDefault = (key: string, fallback: string): string => {
-    const val = obj[key]
-    if (val === undefined) return fallback
-    if (typeof val !== "string") {
-      throw new Error(`Invalid /auth/config field "${key}": expected string`)
-    }
-    return val
-  }
   const boolWithDefault = (key: string, fallback: boolean): boolean => {
     const val = obj[key]
     if (val === undefined) return fallback
@@ -53,25 +39,19 @@ export const decodeControlPlaneAuthConfig = (
     return val
   }
   return {
-    profile: strWithDefault("profile", "k3d-dev"),
-    oidc_issuer: strWithDefault("oidc_issuer", ""),
-    oidc_audience: strWithDefault("oidc_audience", ""),
-    oidc_client_id: strWithDefault("oidc_client_id", ""),
+    profile: optStr("profile") ?? "k3d-dev",
+    oidc_issuer: optStr("oidc_issuer") ?? "",
+    oidc_audience: optStr("oidc_audience") ?? "",
+    oidc_client_id: optStr("oidc_client_id") ?? "",
     dev_token_endpoint_enabled: boolWithDefault(
       "dev_token_endpoint_enabled",
       false,
     ),
     operator_console_enabled: boolWithDefault("operator_console_enabled", true),
     client_portal_enabled: boolWithDefault("client_portal_enabled", true),
-    ...(optStr("authenticated_subject_id") !== undefined
-      ? { authenticated_subject_id: optStr("authenticated_subject_id") }
-      : {}),
-    ...(optStr("authenticated_role") !== undefined
-      ? { authenticated_role: optStr("authenticated_role") }
-      : {}),
-    ...(optStr("authenticated_tenant_id") !== undefined
-      ? { authenticated_tenant_id: optStr("authenticated_tenant_id") }
-      : {}),
+    authenticated_subject_id: optStr("authenticated_subject_id"),
+    authenticated_role: optStr("authenticated_role"),
+    authenticated_tenant_id: optStr("authenticated_tenant_id"),
   }
 }
 
@@ -169,9 +149,7 @@ export type OidcSessionPurgeReason = "expired" | "signed_out" | "unauthorized"
 
 let silentRenewalTimer: ReturnType<typeof setTimeout> | null = null
 let onSessionPurgeHook:
-  | ((reason?: OidcSessionPurgeReason) => Promise<void> | void)
-  | null = null
-let onSessionUpdatedHook: ((session: OidcRamTokenSet) => void) | null = null
+  ((reason?: OidcSessionPurgeReason) => Promise<void> | void) | null = null
 
 // Single-flight refresh & callback concurrency fences
 let sessionGeneration = 0
@@ -192,12 +170,6 @@ export const registerOidcSessionPurgeHook = (
   hook: ((reason?: OidcSessionPurgeReason) => Promise<void> | void) | null,
 ) => {
   onSessionPurgeHook = hook
-}
-
-export const registerOidcSessionUpdatedHook = (
-  hook: ((session: OidcRamTokenSet) => void) | null,
-) => {
-  onSessionUpdatedHook = hook
 }
 
 export const getControlPlaneAuthConfig = (): ControlPlaneAuthConfig =>
@@ -283,9 +255,7 @@ export const validateOidcEndpointUrl = (
   if (parsed.protocol === "http:" && isLocalDevHostname(parsed.hostname)) {
     return trimmed
   }
-  throw new Error(
-    `OIDC ${label} URL must use https: (got ${parsed.protocol})`,
-  )
+  throw new Error(`OIDC ${label} URL must use https: (got ${parsed.protocol})`)
 }
 
 const toBase64Url = (bytes: Uint8Array): string => {
@@ -329,66 +299,6 @@ export const computePkceS256Challenge = async (
   return toBase64Url(new Uint8Array(digest))
 }
 
-export const normalizePersonaRoleString = (raw: string): OidcPersonaRole => {
-  const r = raw.trim().toLowerCase()
-  if (
-    r === "msp_lead" ||
-    r === "msp_operator" ||
-    r === "msp_sre" ||
-    r === "provider_admin"
-  ) {
-    return "msp_operator"
-  }
-  if (r === "compliance_auditor") {
-    return "compliance_auditor"
-  }
-  if (r === "client_admin") {
-    return "client_admin"
-  }
-  if (r === "client_it_staff" || r === "client_operator") {
-    return "client_it_staff"
-  }
-  if (r === "client_approver" || r === "client_lockbox_approver") {
-    return "client_approver"
-  }
-  return "client_requester"
-}
-
-const normalizeRoleFromClaims = (
-  claims: Record<string, unknown>,
-): OidcPersonaRole => {
-  const directRole =
-    typeof claims["role"] === "string" ? claims["role"].toLowerCase() : ""
-  const rolesArr = Array.isArray(claims["roles"])
-    ? claims["roles"].map(String)
-    : []
-  const zitadelRolesObj =
-    typeof claims["urn:zitadel:iam:org:project:roles"] === "object" &&
-    claims["urn:zitadel:iam:org:project:roles"] !== null
-      ? Object.keys(
-          claims["urn:zitadel:iam:org:project:roles"] as Record<string, unknown>,
-        )
-      : []
-  const candidates = [
-    directRole,
-    ...rolesArr.map((r) => r.toLowerCase()),
-    ...zitadelRolesObj.map((r) => r.toLowerCase()),
-  ].filter(Boolean)
-
-  for (const priority of [
-    "msp_operator",
-    "compliance_auditor",
-    "client_admin",
-    "client_it_staff",
-    "client_approver",
-  ] as const) {
-    if (candidates.some((c) => normalizePersonaRoleString(c) === priority)) {
-      return priority
-    }
-  }
-  return "client_requester"
-}
-
 export const extractPersonaClaimsFromJwt = (
   jwt: string,
 ): {
@@ -414,10 +324,9 @@ export const extractPersonaClaimsFromJwt = (
       string,
       unknown
     >
-    const subjectId =
-      typeof claims["sub"] === "string" && claims["sub"].trim() !== ""
-        ? claims["sub"].trim()
-        : "oidc-subject"
+    if (typeof claims["sub"] !== "string" || !claims["sub"].trim())
+      throw new Error("Missing subject")
+    const subjectId = claims["sub"].trim()
     const displayName =
       (typeof claims["name"] === "string" && claims["name"].trim()) ||
       (typeof claims["preferred_username"] === "string" &&
@@ -434,7 +343,7 @@ export const extractPersonaClaimsFromJwt = (
     return {
       subjectId,
       displayName,
-      role: normalizeRoleFromClaims(claims),
+      role: roleFromClaims(claims),
       boundTenantId,
       expSeconds,
       parsedOk: true,
@@ -492,15 +401,22 @@ export const discoverOidcProviderEffect = (
       }),
   })
 
+function storageError() {
+  return new OidcPkceError({
+    reason: "INVALID_STATE",
+    message:
+      "OpenMSP needs temporary storage to sign in. Allow site data for this page and try again.",
+  })
+}
+
 const writeEphemeralPkceHandshake = (record: PkceHandshakeRecord) => {
-  if (typeof globalThis.sessionStorage === "undefined") return
   try {
     globalThis.sessionStorage.setItem(
       `${PKCE_SESSION_PREFIX}${record.state}`,
       JSON.stringify(record),
     )
   } catch {
-    // Storage restricted
+    throw storageError()
   }
 }
 
@@ -514,20 +430,19 @@ const consumeSingleUsePkceHandshake = (
         message: "Missing OIDC state parameter in callback",
       })
     }
-    if (typeof globalThis.sessionStorage === "undefined") {
-      throw new OidcPkceError({
-        reason: "INVALID_STATE",
-        message: "Session storage unavailable for PKCE state verification",
-      })
-    }
     const key = `${PKCE_SESSION_PREFIX}${state}`
-    const raw = globalThis.sessionStorage.getItem(key)
-    // Strictly single-use: delete immediately before inspecting or exchanging!
-    globalThis.sessionStorage.removeItem(key)
+    let raw: string | null
+    try {
+      raw = globalThis.sessionStorage.getItem(key)
+      globalThis.sessionStorage.removeItem(key)
+    } catch {
+      throw storageError()
+    }
     if (!raw) {
       throw new OidcPkceError({
         reason: "INVALID_STATE",
-        message: "Unknown or already-consumed OIDC PKCE state parameter",
+        message:
+          "This sign-in link has already been used or has expired. Start again.",
       })
     }
     const parsed = JSON.parse(raw) as PkceHandshakeRecord
@@ -535,7 +450,9 @@ const consumeSingleUsePkceHandshake = (
       !parsed ||
       parsed.state !== state ||
       !parsed.codeVerifier ||
-      !parsed.tokenEndpoint
+      !parsed.tokenEndpoint ||
+      !parsed.clientId ||
+      !Number.isSafeInteger(parsed.createdAtMs)
     ) {
       throw new OidcPkceError({
         reason: "INVALID_STATE",
@@ -546,7 +463,7 @@ const consumeSingleUsePkceHandshake = (
     if (Date.now() - parsed.createdAtMs > PKCE_MAX_AGE_MS) {
       throw new OidcPkceError({
         reason: "EXPIRED_STATE",
-        message: "OIDC PKCE login handshake expired after 5 minutes",
+        message: "This sign-in took longer than five minutes. Start again.",
       })
     }
     return parsed
@@ -580,13 +497,25 @@ const scheduleSilentRenewal = (
   overrideDelayMs?: number,
 ) => {
   clearSilentRenewalTimer()
-  if (!activeRamOidcSession?.refreshToken) {
-    return
-  }
-  const delayMs =
-    overrideDelayMs ??
-    Math.max(5_000, activeRamOidcSession.expiresAtMs - Date.now() - 45_000)
+  const session = activeRamOidcSession
+  if (!session) return
+  const remaining = session.expiresAtMs - Date.now()
+  const delay = session.refreshToken
+    ? (overrideDelayMs ?? Math.max(5_000, remaining - 45_000))
+    : remaining
+  // Never let an idle workspace stay visible indefinitely on a token without
+  // renewal, or let a long-lived token overflow the browser's signed timer.
+  const delayMs = Math.max(0, Math.min(remaining, delay, 2_147_483_647))
   silentRenewalTimer = setTimeout(() => {
+    if (activeRamOidcSession !== session) return
+    if (session.expiresAtMs <= Date.now()) {
+      void clearOidcRamSessionAndNotifyPurge("expired")
+      return
+    }
+    if (!session.refreshToken || delay > 2_147_483_647) {
+      scheduleSilentRenewal(tokenEndpoint, clientId, fetchImpl)
+      return
+    }
     void refreshOidcRamSessionSilently({
       tokenEndpoint,
       clientId,
@@ -614,10 +543,17 @@ export const beginOidcPkceAuthorizeFlow = async (params: {
   readonly codeChallenge: string
 }> => {
   const fetchImpl = params.fetchImpl ?? globalThis.fetch
+  const generation = sessionGeneration
   const issuer = (params.issuerUrl ?? activeAuthConfig.oidc_issuer).trim()
   const clientId = (params.clientId ?? activeAuthConfig.oidc_client_id).trim()
   const audience = (params.audience ?? activeAuthConfig.oidc_audience).trim()
 
+  if (!issuer || !clientId)
+    throw new OidcPkceError({
+      reason: "DISCOVERY_FAILED",
+      message:
+        "Sign-in is not configured on this site. Contact your OpenMSP administrator.",
+    })
   const discovery = await Effect.runPromise(
     discoverOidcProviderEffect(issuer, fetchImpl),
   )
@@ -630,6 +566,11 @@ export const beginOidcPkceAuthorizeFlow = async (params: {
     "/triage",
   )
 
+  if (generation !== sessionGeneration)
+    throw new OidcPkceError({
+      reason: "EXPIRED_STATE",
+      message: "This sign-in is no longer active. Start again.",
+    })
   writeEphemeralPkceHandshake({
     state,
     codeVerifier,
@@ -663,6 +604,87 @@ export const beginOidcPkceAuthorizeFlow = async (params: {
   }
 }
 
+interface TokenResponse {
+  access_token?: string
+  refresh_token?: string
+  id_token?: string
+  expires_in?: number
+}
+
+// Display names can come from the ID token. Use the role and tenant together
+// from the token sent to the API. The control plane verifies the actual grant.
+function sessionFromResponse(
+  body: TokenResponse,
+  current?: OidcRamTokenSet,
+): OidcRamTokenSet {
+  const fail = (message: string): never => {
+    throw new OidcPkceError({
+      reason: current ? "REFRESH_FAILED" : "TOKEN_EXCHANGE_FAILED",
+      message,
+    })
+  }
+  if (
+    !body ||
+    (body.id_token !== undefined && typeof body.id_token !== "string") ||
+    (body.refresh_token !== undefined &&
+      typeof body.refresh_token !== "string") ||
+    (body.expires_in !== undefined && typeof body.expires_in !== "number")
+  )
+    return fail("The identity provider returned an invalid session.")
+  const token = body.access_token
+  if (typeof token !== "string" || !token.trim())
+    return fail("The identity provider did not return an access token.")
+  const access = extractPersonaClaimsFromJwt(token)
+  const identity = body.id_token
+    ? extractPersonaClaimsFromJwt(body.id_token)
+    : undefined
+  if (
+    access.parsedOk &&
+    identity?.parsedOk &&
+    identity.subjectId !== access.subjectId
+  )
+    return fail("The identity and access tokens refer to different accounts.")
+  const grant = access.parsedOk
+    ? access
+    : identity?.parsedOk
+      ? identity
+      : (current ?? access)
+  if (
+    current &&
+    (grant.subjectId !== current.subjectId ||
+      grant.role !== current.role ||
+      grant.boundTenantId !== current.boundTenantId)
+  ) {
+    return fail("Your account or tenant access changed. Sign in again.")
+  }
+  const now = Date.now()
+  let expiresAtMs =
+    access.expSeconds !== undefined
+      ? access.expSeconds * 1000
+      : Number.POSITIVE_INFINITY
+  if (typeof body.expires_in === "number")
+    expiresAtMs = Math.min(expiresAtMs, now + body.expires_in * 1000)
+  if (expiresAtMs === Number.POSITIVE_INFINITY) expiresAtMs = now + 900_000
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now)
+    return fail("The identity provider returned an expired session.")
+  const name = identity?.parsedOk
+    ? identity.displayName
+    : access.parsedOk
+      ? access.displayName
+      : grant.displayName
+  return {
+    accessToken: token,
+    refreshToken: body.refresh_token ?? current?.refreshToken,
+    idToken: body.id_token ?? current?.idToken,
+    expiresAtMs,
+    subjectId: grant.subjectId,
+    displayName:
+      name === grant.subjectId ? (current?.displayName ?? name) : name,
+    role: grant.role,
+    boundTenantId: grant.boundTenantId,
+  }
+}
+
 /**
  * Completes `/auth/callback`, consuming and deleting `openmsp:pkce:<state>` immediately,
  * exchanging `code` + `code_verifier` at the OIDC `token_endpoint`, and storing the resulting
@@ -679,10 +701,17 @@ export const completeOidcPkceCallback = async (params: {
   readonly returnToPath: string
 }> => {
   const existingInFlight = inFlightCallbacksByState.get(params.state)
-  if (existingInFlight && existingInFlight.code === params.code) {
+  if (existingInFlight && existingInFlight.code !== params.code) {
+    throw new OidcPkceError({
+      reason: "INVALID_STATE",
+      message: "Another sign-in is already using this request.",
+    })
+  }
+  if (existingInFlight) {
     return existingInFlight.promise
   }
 
+  const generation = sessionGeneration
   const runExchange = async (): Promise<{
     readonly session: OidcRamTokenSet
     readonly returnToPath: string
@@ -714,53 +743,19 @@ export const completeOidcPkceCallback = async (params: {
       })
     }
 
-    const body = (await res.json()) as {
-      access_token?: string
-      refresh_token?: string
-      id_token?: string
-      expires_in?: number
-    }
-    if (!body.access_token || body.access_token.trim() === "") {
+    const body = (await res.json()) as TokenResponse
+    if (generation !== sessionGeneration)
       throw new OidcPkceError({
-        reason: "TOKEN_EXCHANGE_FAILED",
-        message: "OIDC token response did not include an access_token",
+        reason: "EXPIRED_STATE",
+        message: "This sign-in is no longer active. Start again.",
       })
-    }
-
-    const parsedClaims = extractPersonaClaimsFromJwt(
-      body.id_token ?? body.access_token,
-    )
-    const accessClaims = extractPersonaClaimsFromJwt(body.access_token)
-    const effectiveClaims = parsedClaims.parsedOk ? parsedClaims : accessClaims
-    const mergedRole =
-      effectiveClaims.role !== "client_requester" || !accessClaims.parsedOk
-        ? effectiveClaims.role
-        : accessClaims.role
-    const mergedTenantId =
-      effectiveClaims.boundTenantId ??
-      (accessClaims.parsedOk ? accessClaims.boundTenantId : undefined)
-    const expiresAtMs =
-      accessClaims.expSeconds !== undefined
-        ? accessClaims.expSeconds * 1000
-        : Date.now() + Math.max(60, body.expires_in ?? 900) * 1000
-
+    const session = sessionFromResponse(body)
     sessionGeneration++
     inFlightRefreshAbort?.abort()
     inFlightRefreshAbort = null
     inFlightRefreshPromise = null
 
-    const session: OidcRamTokenSet = {
-      accessToken: body.access_token,
-      refreshToken: body.refresh_token,
-      idToken: body.id_token,
-      expiresAtMs,
-      subjectId: effectiveClaims.subjectId,
-      displayName: effectiveClaims.displayName,
-      role: mergedRole,
-      boundTenantId: mergedTenantId,
-    }
     activeRamOidcSession = session
-    onSessionUpdatedHook?.(session)
     scheduleSilentRenewal(
       handshake.tokenEndpoint,
       handshake.clientId,
@@ -786,7 +781,7 @@ export const completeOidcPkceCallback = async (params: {
   try {
     return await promise
   } finally {
-    if (params.state) {
+    if (inFlightCallbacksByState.get(params.state)?.promise === promise) {
       inFlightCallbacksByState.delete(params.state)
     }
   }
@@ -796,7 +791,7 @@ export const completeOidcPkceCallback = async (params: {
  * Rotates the in-RAM OIDC session via a single-flight `grant_type=refresh_token` request
  * without writing any token material to Web Storage.
  * - Concurrent callers share one in-flight refresh promise to prevent Zitadel refresh-token reuse revocation.
- * - Terminal OAuth rejections (`400`, `401`, `403`) or subject mismatches cryptographically purge the session.
+ * - Terminal OAuth rejections (`400`, `401`, `403`) or a change in subject, role or tenant purge the session.
  * - Transient `5xx`/`429`/network blips preserve the refresh token in RAM and schedule a short retry.
  */
 export const refreshOidcRamSessionSilently = async (params?: {
@@ -872,59 +867,10 @@ export const refreshOidcRamSessionSilently = async (params?: {
         return current.expiresAtMs > Date.now() ? current : null
       }
 
-      const body = (await res.json()) as {
-        access_token?: string
-        refresh_token?: string
-        id_token?: string
-        expires_in?: number
-      }
-      if (genAtStart !== sessionGeneration || ctrl.signal.aborted) {
-        return null
-      }
-      if (!body.access_token || body.access_token.trim() === "") {
-        await clearOidcRamSessionAndNotifyPurge("expired")
-        return null
-      }
-
-      const parsedClaims = extractPersonaClaimsFromJwt(
-        body.id_token ?? body.access_token,
-      )
-      const accessClaims = extractPersonaClaimsFromJwt(body.access_token)
-      const effectiveClaims = parsedClaims.parsedOk
-        ? parsedClaims
-        : accessClaims
-
-      if (
-        effectiveClaims.parsedOk &&
-        effectiveClaims.subjectId !== current.subjectId
-      ) {
-        await clearOidcRamSessionAndNotifyPurge("expired")
-        return null
-      }
-
-      const expiresAtMs =
-        accessClaims.expSeconds !== undefined
-          ? accessClaims.expSeconds * 1000
-          : Date.now() + Math.max(60, body.expires_in ?? 900) * 1000
-
-      const nextSession: OidcRamTokenSet = {
-        accessToken: body.access_token,
-        refreshToken: body.refresh_token ?? current.refreshToken,
-        idToken: body.id_token ?? current.idToken,
-        expiresAtMs,
-        subjectId: effectiveClaims.parsedOk
-          ? effectiveClaims.subjectId
-          : current.subjectId,
-        displayName: effectiveClaims.parsedOk
-          ? effectiveClaims.displayName
-          : current.displayName,
-        role: effectiveClaims.parsedOk ? effectiveClaims.role : current.role,
-        boundTenantId: effectiveClaims.parsedOk
-          ? effectiveClaims.boundTenantId
-          : current.boundTenantId,
-      }
+      const body = (await res.json()) as TokenResponse
+      if (genAtStart !== sessionGeneration || ctrl.signal.aborted) return null
+      const nextSession = sessionFromResponse(body, current)
       activeRamOidcSession = nextSession
-      onSessionUpdatedHook?.(nextSession)
       scheduleSilentRenewal(resolvedEndpoint, clientId, fetchImpl)
       return nextSession
     } catch (err) {
@@ -984,33 +930,36 @@ export const clearOidcRamSession = () => {
   inFlightRefreshAbort?.abort()
   inFlightRefreshAbort = null
   inFlightRefreshPromise = null
+  inFlightCallbacksByState.clear()
   clearSilentRenewalTimer()
   activeRamOidcSession = null
-  if (typeof globalThis.sessionStorage !== "undefined") {
-    try {
-      const keysToDelete: Array<string> = []
-      for (let i = 0; i < globalThis.sessionStorage.length; i++) {
-        const key = globalThis.sessionStorage.key(i)
-        if (key && key.startsWith(PKCE_SESSION_PREFIX)) {
-          keysToDelete.push(key)
-        }
+  activeAuthConfig = {
+    ...activeAuthConfig,
+    authenticated_subject_id: undefined,
+    authenticated_tenant_id: undefined,
+    authenticated_role: undefined,
+  }
+  try {
+    const keysToDelete: Array<string> = []
+    for (let i = 0; i < globalThis.sessionStorage.length; i++) {
+      const key = globalThis.sessionStorage.key(i)
+      if (key && key.startsWith(PKCE_SESSION_PREFIX)) {
+        keysToDelete.push(key)
       }
-      for (const k of keysToDelete) {
-        globalThis.sessionStorage.removeItem(k)
-      }
-    } catch {
-      // Storage restricted
     }
+    for (const k of keysToDelete) {
+      globalThis.sessionStorage.removeItem(k)
+    }
+  } catch {
+    // Blocking site data must never prevent in-memory sign-out.
   }
 }
 
 export const clearOidcRamSessionAndNotifyPurge = async (
   reason: OidcSessionPurgeReason = "expired",
 ) => {
-  clearOidcRamSession()
-  if (onSessionPurgeHook) {
-    await onSessionPurgeHook(reason)
-  }
+  if (onSessionPurgeHook) await onSessionPurgeHook(reason)
+  else clearOidcRamSession()
 }
 
 /**

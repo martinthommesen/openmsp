@@ -285,3 +285,9 @@ Migrations 021 and 022 change the signed statement format and the underlying cou
 4. Restart the upgraded writers. Issue any needed statements using fresh command keys. The new revision sequence starts at 1 per tenant and period. Verify the exact returned document and keep the link between the original evidence and the replacement in the billing system. See the [metric definitions and verification procedure](../architecture/01-tmf-oda-mapping.md#monthly-usage-statements).
 
 A rollback requires the pre-migration backup and corresponding binaries. Preserve any new documents and reconcile activity since the backup first.
+
+## Browser cache deployment
+
+Roll out the control plane and web client together. Close existing tabs before switching versions and sign in again afterward. The browser key is scoped to the role and tenant binding. Checkpoints encrypted with the previous key are unusable and rebuild from the authoritative snapshot. This affects only browser caches. Save or submit drafts before closing the page.
+
+If browser session startup fails across pods, check JetStream KV access to `openmsp_browser_cache_nonces` and OpenBao Transit availability. A failed key rotation returns HTTP 503 on `POST /auth/logout`. Restore access to the shared bucket and sign out again to confirm invalidation. Clearing only a pod's local state cannot confirm a shared sign-out.

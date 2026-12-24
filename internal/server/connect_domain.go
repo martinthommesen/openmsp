@@ -92,6 +92,7 @@ func (s *ControlPlaneServer) Handler() http.Handler {
 
 func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 	mux.HandleFunc("/auth/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodGet {
 			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 			return
@@ -122,16 +123,23 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
 			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 			return
 		}
-		caller, err := s.State.AuthenticateHeader(r.Header)
+		caller, err := s.State.authenticateHeaderContext(r.Context(), r.Header)
 		if err != nil {
 			writeTMFError(w, http.StatusUnauthorized, "401", "unauthenticated")
 			return
 		}
-		s.State.RotateBrowserCacheNonce(r.Context(), caller.SubjectID)
+		// OpenMSP stores no session cookies. Clearing cookies here would
+		// also sign out unrelated apps on the same registrable domain.
+		w.Header().Set("Clear-Site-Data", `"storage", "cache"`)
+		if err := s.State.RotateBrowserCacheNonce(r.Context(), caller.SubjectID); err != nil {
+			writeTMFError(w, http.StatusServiceUnavailable, "503", "could not confirm browser cache invalidation")
+			return
+		}
 		writeTMFJSON(w, http.StatusOK, map[string]any{
 			"revoked": true,
 		})
@@ -139,6 +147,7 @@ func (s *ControlPlaneServer) mountAuthEndpoints(mux *http.ServeMux) {
 
 	if s.State.TokenAuth.CanMintDevTokens() {
 		mux.HandleFunc("/auth/dev/token", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
 			if r.Method != http.MethodPost {
 				writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
 				return

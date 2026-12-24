@@ -760,40 +760,9 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	// 6. Server-Side Blueprint JSON-Schema + Layer-2 Narrowing + Multi-Pod Live
 	//    WAL-to-JetStream `StreamAgentTrace` + Cross-Pod Cache Key & Logout!
 	// =========================================================================
-	syncPod1 := openmspv1connect.NewSyncServiceClient(pod1Srv.Client(), pod1Srv.URL, authOpt)
-	syncPod2 := openmspv1connect.NewSyncServiceClient(pod2Srv.Client(), pod2Srv.URL, authOptPod2)
-	keyPod1, err := syncPod1.IssueBrowserCacheSessionKey(ctx, connect.NewRequest(&v1.IssueBrowserCacheSessionKeyRequest{
-		BrowserDeviceFingerprint: "e2e-tab-pod1",
-	}))
-	if err != nil {
-		t.Fatalf("IssueBrowserCacheSessionKey pod1: %v", err)
-	}
-	keyPod2, err := syncPod2.IssueBrowserCacheSessionKey(ctx, connect.NewRequest(&v1.IssueBrowserCacheSessionKeyRequest{
-		BrowserDeviceFingerprint: "e2e-tab-pod2",
-	}))
-	if err != nil {
-		t.Fatalf("IssueBrowserCacheSessionKey pod2: %v", err)
-	}
-	if !bytes.Equal(keyPod1.Msg.Aes256GcmKeyMaterial, keyPod2.Msg.Aes256GcmKeyMaterial) {
-		t.Fatal("expected Pod 1 and Pod 2 to derive identical AES-256-GCM browser cache key via OpenBao Transit HMAC + NATS KV nonce")
-	}
-	logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, pod1Srv.URL+"/auth/logout", nil)
-	logoutReq.Header.Set("Authorization", "Bearer "+astridToken)
-	logoutResp, err := pod1Srv.Client().Do(logoutReq)
-	if err != nil || logoutResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /auth/logout on Pod 1 failed: err=%v resp=%v", err, logoutResp)
-	}
-	_ = logoutResp.Body.Close()
-
-	keyPod2AfterLogout, err := syncPod2.IssueBrowserCacheSessionKey(ctx, connect.NewRequest(&v1.IssueBrowserCacheSessionKeyRequest{
-		BrowserDeviceFingerprint: "e2e-tab-pod2-after-logout",
-	}))
-	if err != nil {
-		t.Fatalf("IssueBrowserCacheSessionKey pod2 after logout: %v", err)
-	}
-	if bytes.Equal(keyPod1.Msg.Aes256GcmKeyMaterial, keyPod2AfterLogout.Msg.Aes256GcmKeyMaterial) {
-		t.Fatal("expected POST /auth/logout on Pod 1 to rotate NATS KV nonce and change derived AES-256-GCM key on Pod 2")
-	}
+	t.Run("shared_browser_cache", func(t *testing.T) {
+		checkSharedBrowserCache(t, ctx, pod1Srv, pod2Srv, authOpt, authOptPod2, astridToken)
+	})
 
 	_, err = catalogPod1.ApplyTenantBlueprintOverride(ctx, connect.NewRequest(&v1.ApplyTenantBlueprintOverrideRequest{
 		TenantId:               id.DemoTenantFjordBankID,

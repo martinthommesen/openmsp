@@ -66,15 +66,15 @@ import {
   getControlPlaneAuthConfig,
   getOidcRamSession,
   getValidOidcRamAccessToken,
-  normalizePersonaRoleString,
-  type OidcPersonaRole,
   type OidcRamTokenSet,
   type OidcSessionPurgeReason,
   registerOidcSessionPurgeHook,
-  registerOidcSessionUpdatedHook,
   setControlPlaneAuthConfig,
 } from "./oidc_pkce"
 
+import { type OidcPersonaRole, normalizePersonaRoleString } from "./persona"
+
+export * from "./persona"
 export * from "./attachments"
 export * from "./leader_sync"
 export * from "./oidc_pkce"
@@ -85,17 +85,6 @@ export type ActivePersona = {
   readonly role: OidcPersonaRole
   readonly boundTenantId?: string
 }
-
-export const isWorkspaceEligibleRole = (role: OidcPersonaRole): boolean =>
-  role === "msp_operator" ||
-  role === "client_admin" ||
-  role === "client_it_staff"
-
-export const isPortalOnlyRole = (role: OidcPersonaRole): boolean =>
-  role === "client_requester" || role === "client_approver"
-
-export const isComplianceAuditorRole = (role: OidcPersonaRole): boolean =>
-  role === "compliance_auditor"
 
 const terminalStates = new Map<string, "healthy" | "critical" | "neutral">([
   ["RESOLVED", "healthy"],
@@ -141,7 +130,7 @@ export const PERSONA_PRESETS: ReadonlyArray<ActivePersona> = [
   {
     actorId: DEMO_IDS.actorAstrid,
     displayName: "Astrid Lindqvist (MSP Lead SRE)",
-    role: "msp_operator",
+    role: "msp_lead",
   },
   {
     actorId: DEMO_IDS.actorErik,
@@ -501,7 +490,7 @@ const openEncryptedIdb = (): Promise<IDBDatabase | null> => {
   return sharedIdbPromise
 }
 
-export const readAllIdbEnvelopes = async (): Promise<
+const readAllIdbEnvelopes = async (signal: AbortSignal): Promise<
   ReadonlyArray<EncryptedEnvelopeRecord>
 > => {
   const db = await openEncryptedIdb()
@@ -529,6 +518,7 @@ export const readAllIdbEnvelopes = async (): Promise<
         }
       },
     )
+    signal.throwIfAborted()
     inMemoryEncryptedEnvelopeMirror.clear()
     for (const rec of records) {
       if (rec && typeof rec.cacheKey === "string") {
@@ -622,9 +612,6 @@ export const commitEncryptedBatchAtomically = async (ops: {
     inMemoryEncryptedEnvelopeMirror.set(env.cacheKey, env)
   }
 }
-
-const clearAllIdbEnvelopes = async (): Promise<void> =>
-  commitEncryptedBatchAtomically({ clearAll: true })
 
 const buildEnvelopeAad = (
   epochId: string,
@@ -724,7 +711,6 @@ export const unsealEncryptedEnvelope = async <T>(
 
 let currentPersona: ActivePersona = PERSONA_PRESETS[0]!
 let devAuthEnabled = false
-let activeBearerJwt: string | null = null
 let testDemoModeOptIn = false
 let customTestClients: OpenMspClients | null = null
 
@@ -869,10 +855,6 @@ const devTokenCache = new Map<
 export const getActivePersona = (): ActivePersona => currentPersona
 export const isDevAuthEnabled = (): boolean => devAuthEnabled
 
-export const setActiveOidcBearerToken = (jwt: string | null) => {
-  activeBearerJwt = jwt
-}
-
 // Cross-tab auth signal (BroadcastChannel + zero-footprint storage event pulse)
 const AUTH_CHANNEL_NAME = "openmsp-auth-v1"
 const SESSION_STORAGE_EVENT_KEY = "openmsp:session-event"
@@ -980,69 +962,70 @@ export const API_BASE_URL = resolveApiBaseUrl()
 const personaCacheKey = (p: ActivePersona): string =>
   `${p.actorId}|${p.role}|${p.boundTenantId ?? ""}`
 
-const ensureSignedBearerJwtForPersona = async (
+async function sessionBearer(
   persona: ActivePersona,
-): Promise<string | null> => {
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted()
   if (!devAuthEnabled) {
-    const oidcToken = await getValidOidcRamAccessToken()
-    return oidcToken ?? activeBearerJwt
+    const token = await getValidOidcRamAccessToken()
+    signal.throwIfAborted()
+    if (!token)
+      throw new Error(
+        "Could not refresh your session. Check your connection and try again.",
+      )
+    return token
   }
   const key = personaCacheKey(persona)
   const cached = devTokenCache.get(key)
-  if (cached && cached.expiresAtMs - Date.now() > 60_000) {
-    activeBearerJwt = cached.token
-    return cached.token
+  if (cached && cached.expiresAtMs - Date.now() > 60_000) return cached.token
+  devTokenCache.delete(key)
+  const res = await fetch(`${API_BASE_URL}/auth/dev/token`, {
+    signal,
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      actor_id: persona.actorId,
+      role: persona.role,
+      tenant_id: persona.boundTenantId ?? "",
+    }),
+  })
+  if (!res.ok)
+    throw new Error(
+      `Could not start a session for ${persona.displayName} (HTTP ${res.status}).`,
+    )
+  const body = (await res.json()) as {
+    access_token?: string
+    expires_in?: number
   }
-  if (cached) {
-    devTokenCache.delete(key)
-  }
-  try {
-    const res = await fetch(`${API_BASE_URL}/auth/dev/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        actor_id: persona.actorId,
-        role: persona.role,
-        tenant_id: persona.boundTenantId ?? "",
-      }),
-    })
-    if (!res.ok) {
-      return activeBearerJwt
-    }
-    const body = (await res.json()) as {
-      access_token?: string
-      expires_in?: number
-    }
-    if (body.access_token) {
-      const claims = extractPersonaClaimsFromJwt(body.access_token)
-      const expiresAtMs =
-        claims.expSeconds !== undefined
-          ? claims.expSeconds * 1000
-          : Date.now() + Math.max(120, body.expires_in ?? 900) * 1000
-      devTokenCache.set(key, {
-        token: body.access_token,
-        expiresAtMs,
-      })
-      activeBearerJwt = body.access_token
-      return body.access_token
-    }
-  } catch {
-    // Do not silently switch to demo mode; live RPC calls will report errors honestly.
-  }
-  return activeBearerJwt
+  signal.throwIfAborted()
+  if (!body.access_token)
+    throw new Error("The development server did not return a session token.")
+  const claims = extractPersonaClaimsFromJwt(body.access_token)
+  const expiresAtMs =
+    claims.expSeconds !== undefined
+      ? claims.expSeconds * 1000
+      : Date.now() + (body.expires_in ?? 900) * 1000
+  devTokenCache.set(key, { token: body.access_token, expiresAtMs })
+  return body.access_token
 }
 
-const probeControlPlaneAuthConfig = async (): Promise<{
+const probeControlPlaneAuthConfig = async (
+  signal: AbortSignal,
+): Promise<{
   readonly ok: boolean
   readonly errorMessage?: string
 }> => {
   try {
     const headers: Record<string, string> = {}
-    if (!devAuthEnabled && activeBearerJwt) {
-      headers["Authorization"] = `Bearer ${activeBearerJwt}`
-    }
+    const session = getOidcRamSession()
+    if (session)
+      headers["Authorization"] =
+        `Bearer ${await sessionBearer(currentPersona, signal)}`
+    signal.throwIfAborted()
     const res = await fetch(`${API_BASE_URL}/auth/config`, {
       method: "GET",
+      signal,
       headers,
     })
     if (!res.ok) {
@@ -1053,22 +1036,27 @@ const probeControlPlaneAuthConfig = async (): Promise<{
     }
     const rawJson: unknown = await res.json()
     const cfg: ControlPlaneAuthConfig = decodeControlPlaneAuthConfig(rawJson)
+    signal.throwIfAborted()
     setControlPlaneAuthConfig(cfg)
-    devAuthEnabled = cfg.dev_token_endpoint_enabled === true
-    if (!devAuthEnabled && cfg.authenticated_role) {
-      const resolvedRole = normalizePersonaRoleString(cfg.authenticated_role)
+    devAuthEnabled = !session && cfg.dev_token_endpoint_enabled === true
+    if (session) {
+      if (!cfg.authenticated_subject_id || !cfg.authenticated_role) {
+        await purgeAllSessionStateOnUnauthorizedOrLogout({
+          broadcast: true,
+          reason: "unauthorized",
+        })
+        return { ok: false }
+      }
+      // OIDC subjects may map to a different internal actor or tenant via SCIM.
+      // Keep this identity until the next bootstrap, including across token renewals.
       currentPersona = {
-        actorId: cfg.authenticated_subject_id || currentPersona.actorId,
-        displayName: currentPersona.displayName,
-        role: resolvedRole,
-        boundTenantId:
-          cfg.authenticated_tenant_id || currentPersona.boundTenantId,
+        actorId: cfg.authenticated_subject_id,
+        displayName: session.displayName,
+        role: normalizePersonaRoleString(cfg.authenticated_role),
+        boundTenantId: cfg.authenticated_tenant_id,
       }
     }
-    notifyAuthStateListeners()
-    if (devAuthEnabled) {
-      await ensureSignedBearerJwtForPersona(currentPersona)
-    }
+    if (devAuthEnabled) await sessionBearer(currentPersona, signal)
     return { ok: true }
   } catch (err) {
     return {
@@ -1086,14 +1074,20 @@ const liveWebClients = makeClientsFromTransport(
     baseUrl: API_BASE_URL,
     interceptors: [
       (next) => async (req) => {
-        const jwt = await ensureSignedBearerJwtForPersona(currentPersona)
-        if (jwt) {
-          req.header.set("Authorization", `Bearer ${jwt}`)
-        }
+        const { signal } = syncSession
+        const jwt = await sessionBearer(currentPersona, signal)
+        signal.throwIfAborted()
+        req.header.set("Authorization", `Bearer ${jwt}`)
         try {
-          return await next(req)
+          const response = await next({
+            ...req,
+            signal: AbortSignal.any([req.signal, signal]),
+          })
+          signal.throwIfAborted()
+          return response
         } catch (err) {
           if (
+            !signal.aborted &&
             err instanceof ConnectError &&
             err.code === Code.Unauthenticated
           ) {
@@ -1492,8 +1486,17 @@ function endSyncSession() {
   syncSession.abort()
   syncSession = new AbortController()
   syncTail = Promise.resolve()
+  activeStreamAbort?.abort()
+  activeStreamAbort = null
+  activeTabSyncCoordinator?.stop()
+  activeTabSyncCoordinator = null
+  activeRamCryptoKey = null
+  activeStoreEpochId = ""
+  ephemeralTenantIds.clear()
+  grantedTenants.clear()
+  syncCursors.clear()
+  wipeAllLocalCollections()
   revokedTenants.clear()
-  rowCounts.clear()
   inFlightEpochRecoveryPromise = null
   inFlightBootstrapPromise = null
 }
@@ -1584,38 +1587,34 @@ const wipeAllLocalCollections = () => {
   rowCounts.clear()
 }
 
-/**
- * Cryptographically purges the active browser RAM AES-256-GCM key, OIDC RAM tokens,
- * TanStack DB collections, IndexedDB ciphertext envelopes, React Query caches, and
- * BroadcastChannel/storage follower tabs on HTTP `401` / `Code.Unauthenticated` or logout.
- */
+function retireBrowserSession() {
+  endSyncSession()
+  clearOidcRamSession()
+  devTokenCache.clear()
+  notifyUiQueryCachePurge({ type: "all", cause: "session" })
+  inMemoryEncryptedEnvelopeMirror.clear()
+  const { signal } = syncSession
+  return {
+    signal,
+    cleared: commitEncryptedBatchAtomically({ clearAll: true, signal }).catch(
+      () => {
+        // The RAM key and projection are already gone. IndexedDB may be unavailable.
+      },
+    ),
+  }
+}
+
 export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
   readonly broadcast?: boolean
   readonly reason?: OidcSessionPurgeReason
+  readonly notice?: string
 }): Promise<void> => {
-  endSyncSession()
-  const reason: OidcSessionPurgeReason = opts?.reason ?? "signed_out"
-  activeStreamAbort?.abort()
-  activeStreamAbort = null
+  const reason = opts?.reason ?? "signed_out"
   if (opts?.broadcast) {
     activeTabSyncCoordinator?.broadcastSessionPurged(reason)
     emitCrossTabSessionPurgeSignal(reason)
   }
-  activeTabSyncCoordinator?.stop()
-  activeTabSyncCoordinator = null
-
-  clearOidcRamSession()
-  activeBearerJwt = null
-  devTokenCache.clear()
-  activeRamCryptoKey = null
-  activeStoreEpochId = ""
-  ephemeralTenantIds.clear()
-  grantedTenants.clear()
-  syncCursors.clear()
-  wipeAllLocalCollections()
-  notifyUiQueryCachePurge({ type: "all", cause: "session" })
-  await clearAllIdbEnvelopes().catch(() => {})
-
+  const { cleared } = retireBrowserSession()
   const nextStatus: BrowserSessionLifecycle =
     reason === "expired" || reason === "unauthorized" ? "EXPIRED" : "SIGNED_OUT"
   updateSessionState({
@@ -1623,8 +1622,8 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
     oidcAuthenticated: false,
     errorMessage:
       nextStatus === "EXPIRED"
-        ? "Your session expired or was revoked. Sign in again to continue."
-        : null,
+        ? "Sign in again to continue where you left off."
+        : (opts?.notice ?? null),
     vault: null,
   })
   updateSyncStatus({
@@ -1633,6 +1632,7 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
     lastSyncedAtMs: null,
     errorMessage: null,
   })
+  await cleared
 }
 
 /**
@@ -1643,30 +1643,31 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
 export const logoutAndShredBrowserSession = async (
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<void> => {
-  const bearer = activeBearerJwt ?? getOidcRamSession()?.accessToken ?? null
-  if (bearer && !isDemoModeEnabled()) {
+  const bearer =
+    getOidcRamSession()?.accessToken ??
+    devTokenCache.get(personaCacheKey(currentPersona))?.token
+  let confirmed = !bearer || isDemoModeEnabled()
+  const { signal } = syncSession
+  if (!confirmed) {
     try {
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), 3_000)
-      try {
-        await fetchImpl(`${API_BASE_URL}/auth/logout`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${bearer}`,
-          },
-          signal: ctrl.signal,
-        })
-      } finally {
-        clearTimeout(timer)
-      }
+      const response = await fetchImpl(`${API_BASE_URL}/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}` },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+      })
+      confirmed = response.ok && (await response.json())?.revoked === true
     } catch {
-      // Proceed to local cryptographic shred even if network is unreachable
+      // Local sign-out still works offline.
     }
   }
-  await purgeAllSessionStateOnUnauthorizedOrLogout({
-    broadcast: true,
-    reason: "signed_out",
-  })
+  if (!signal.aborted)
+    await purgeAllSessionStateOnUnauthorizedOrLogout({
+      broadcast: true,
+      reason: "signed_out",
+      notice: confirmed
+        ? undefined
+        : "Signed out on this device. The server could not confirm clearing the shared cache. Close any other OpenMSP tabs.",
+    })
 }
 
 registerOidcSessionPurgeHook((reason) =>
@@ -1676,23 +1677,13 @@ registerOidcSessionPurgeHook((reason) =>
   }),
 )
 
-registerOidcSessionUpdatedHook((session) => {
-  activeBearerJwt = session.accessToken
-  currentPersona = {
-    actorId: session.subjectId,
-    displayName: session.displayName,
-    role: session.role,
-    boundTenantId: session.boundTenantId,
-  }
-  updateSessionState({
-    oidcAuthenticated: true,
-  })
-})
-
 export const applyOidcCallbackSession = async (
   session: OidcRamTokenSet,
 ): Promise<ActivePersona> => {
-  activeBearerJwt = session.accessToken
+  if (getOidcRamSession() !== session)
+    throw new Error("This sign-in has expired. Start again.")
+  devTokenCache.clear()
+  notifyUiQueryCachePurge({ type: "all", cause: "session" })
   const nextPersona: ActivePersona = {
     actorId: session.subjectId,
     displayName: session.displayName,
@@ -1736,7 +1727,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
   if (!activeRamCryptoKey) return null
   let envelopes: ReadonlyArray<EncryptedEnvelopeRecord>
   try {
-    envelopes = await readAllIdbEnvelopes()
+    envelopes = await readAllIdbEnvelopes(signal)
   } catch {
     // No cached progress can be trusted if the transaction failed.
     signal.throwIfAborted()
@@ -1831,7 +1822,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
 
 async function deleteTenantEnvelopes(tenantId: string, signal: AbortSignal) {
   const actorId = currentPersona.actorId
-  const records = await readAllIdbEnvelopes()
+  const records = await readAllIdbEnvelopes(signal)
   signal.throwIfAborted()
   const deletes = records
     .filter((e) => e.actorId === actorId && e.tenantId === tenantId)
@@ -2741,32 +2732,16 @@ export const reconcileRequesterWorkItems = async (
 export const switchActivePersonaAndPurgeCaches = async (
   next: ActivePersona,
 ): Promise<void> => {
-  activeStreamAbort?.abort()
-  activeStreamAbort = null
-  activeTabSyncCoordinator?.stop()
-  activeTabSyncCoordinator = null
-
-  endSyncSession()
+  const { signal, cleared } = retireBrowserSession()
   currentPersona = next
-  activeBearerJwt = null
-  activeStoreEpochId = ""
-  activeRamCryptoKey = null
-  ephemeralTenantIds.clear()
-  grantedTenants.clear()
-  syncCursors.clear()
-  wipeAllLocalCollections()
-  notifyUiQueryCachePurge({ type: "all", cause: "session" })
-  await clearAllIdbEnvelopes().catch(() => {})
-
   updateSessionState({
-    persona: next,
+    status: "PENDING",
+    vault: null,
+    errorMessage: null,
+    oidcAuthenticated: false,
   })
-
-  if (isDemoModeEnabled()) {
-    await ensureDemoClientsLoaded()
-  } else {
-    await ensureSignedBearerJwtForPersona(next)
-  }
+  await cleared
+  if (signal.aborted) return
   await bootstrapSyncEngine({ force: true })
 }
 
@@ -2777,16 +2752,6 @@ export const setActiveRpcPersona = (persona: ActivePersona) => {
 
 const runBootstrapSyncEngineOnce =
   async (): Promise<BrowserRamSessionVault> => {
-    activeTabSyncCoordinator?.stop()
-    activeTabSyncCoordinator = null
-    activeStreamAbort?.abort()
-    activeStreamAbort = null
-    activeStoreEpochId = ""
-    activeRamCryptoKey = null
-    grantedTenants.clear()
-    ephemeralTenantIds.clear()
-    wipeAllLocalCollections()
-    syncCursors.clear()
     const { signal } = syncSession
     updateSyncStatus({
       status: "LOADING",
@@ -2800,8 +2765,11 @@ const runBootstrapSyncEngineOnce =
     if (isDemoModeEnabled() && !customTestClients) {
       devAuthEnabled = true
       await ensureDemoClientsLoaded()
+      signal.throwIfAborted()
       await fetchAndImportBrowserSessionKey(signal)
+      signal.throwIfAborted()
       await enqueueSync(fetchAuthoritativeBootstrapSnapshot)
+      signal.throwIfAborted()
       const vault: BrowserRamSessionVault = {
         storeEpochId: activeStoreEpochId,
         cryptoKeyPresent: activeRamCryptoKey !== null,
@@ -2827,7 +2795,7 @@ const runBootstrapSyncEngineOnce =
 
     // Live mode (fail-closed: NEVER auto-enables embedded demo mode on 503!)
     if (!customTestClients) {
-      const probe = await probeControlPlaneAuthConfig()
+      const probe = await probeControlPlaneAuthConfig(signal)
       signal.throwIfAborted()
       if (!probe.ok) {
         wipeAllLocalCollections()
@@ -2852,7 +2820,7 @@ const runBootstrapSyncEngineOnce =
     }
 
     const oidcSession = getOidcRamSession()
-    if (!devAuthEnabled && !oidcSession && !activeBearerJwt) {
+    if (!devAuthEnabled && !oidcSession) {
       wipeAllLocalCollections()
       const unauthVault: BrowserRamSessionVault = {
         storeEpochId: "",
@@ -2884,7 +2852,7 @@ const runBootstrapSyncEngineOnce =
         connectionMode: "live-connectrpc",
         devAuthEnabled,
         encryptedSnapshotsCount: 0,
-        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        oidcAuthenticated: Boolean(oidcSession),
       }
       updateSyncStatus({
         status: "VERIFIED_EMPTY",
@@ -2894,7 +2862,7 @@ const runBootstrapSyncEngineOnce =
       })
       updateSessionState({
         status: "AUTHENTICATED",
-        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        oidcAuthenticated: Boolean(oidcSession),
         errorMessage: null,
         vault: auditorVault,
       })
@@ -2908,11 +2876,13 @@ const runBootstrapSyncEngineOnce =
         // operational checkpoints from another role or a prior grant.
         await commitEncryptedBatchAtomically({ clearAll: true, signal })
         await reconcileRequesterWorkItems(undefined, signal)
+        signal.throwIfAborted()
       } else {
         const coordinator = createSingletonTabSyncCoordinator()
         activeTabSyncCoordinator = coordinator
         await coordinator.start(async () => {
           await fetchAndImportBrowserSessionKey(signal)
+          signal.throwIfAborted()
           await enqueueSync(async (current) => {
             if (!(await restoreCheckpoint(current)))
               await fetchAuthoritativeBootstrapSnapshot(current)
@@ -2938,11 +2908,11 @@ const runBootstrapSyncEngineOnce =
         connectionMode: "live-connectrpc",
         devAuthEnabled,
         encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
-        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        oidcAuthenticated: Boolean(oidcSession),
       }
       updateSessionState({
         status: "AUTHENTICATED",
-        oidcAuthenticated: Boolean(oidcSession || activeBearerJwt),
+        oidcAuthenticated: Boolean(oidcSession),
         errorMessage: null,
         vault,
       })

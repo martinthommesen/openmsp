@@ -164,12 +164,7 @@ func ConnectNATSStreamBusWithOptions(ctx context.Context, cfg NATSBusConfig) (*N
 		nc.Close()
 		return nil, fmt.Errorf("streaming: ensure KV %s: %w", bootstrap.JetStreamLeaderBucket, err)
 	}
-	browserKV, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:   "openmsp_browser_cache_nonces",
-		TTL:      12 * time.Hour,
-		Storage:  jetstream.MemoryStorage,
-		Replicas: replicas,
-	})
+	browserKV, err := js.CreateOrUpdateKeyValue(ctx, bootstrap.BrowserCacheBucket(replicas))
 	if err != nil {
 		nc.Close()
 		return nil, fmt.Errorf("streaming: ensure KV openmsp_browser_cache_nonces: %w", err)

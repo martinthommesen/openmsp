@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { Code } from "@connectrpc/connect"
 import { RpcCallError, type ConnectorBinding } from "@openmsp/rpc-contracts"
 import { ConnectorForm, SubscriptionForm } from "../components/IntegrationForms"
@@ -56,7 +57,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
     authorizedTenants.find((t) => t.id === activeTenantId)?.displayName ||
     activeTenantId
   const canManageIntegrations =
-    persona.role === "msp_operator" || persona.role === "client_admin"
+    isMspRole(persona.role) || persona.role === "client_admin"
 
   const tabPrefix = useId()
   const [activeTab, setActiveTab] = useState<IntegrationsTab>("connectors")

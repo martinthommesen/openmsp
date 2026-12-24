@@ -1,15 +1,16 @@
-import { type TenantDirectory, useTenantDirectory } from "./runtime/useTenantDirectory"
+import { isMspRole } from "./runtime/persona"
+import {
+  type TenantDirectory,
+  useTenantDirectory,
+} from "./runtime/useTenantDirectory"
 import {
   AppThemeRoot,
   Button,
   type ColorSchemePreference,
   InlineAlert,
   ProgressBar,
-  StatusBadge,
 } from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
-import * as stylex from "@stylexjs/stylex"
-import { useQueryClient } from "@tanstack/react-query"
+import { SessionPage } from "./components/SessionPage"
 import {
   createRootRoute,
   createRoute,
@@ -121,52 +122,6 @@ export const defaultHomeRouteForRole = (role: OidcPersonaRole): string => {
   return "/triage"
 }
 
-const gateStyles = stylex.create({
-  page: {
-    minHeight: "100dvh",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "1.5rem",
-    backgroundColor: tokens.bgCanvas,
-  },
-  card: {
-    width: "100%",
-    maxWidth: "28rem",
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "1.25rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  header: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-  },
-  title: {
-    margin: 0,
-    fontSize: "1rem",
-    fontWeight: 700,
-  },
-  body: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    color: tokens.textSecondary,
-  },
-  actions: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-})
-
 export interface ShellContextValue extends TenantDirectory {
   readonly scheme: ColorSchemePreference
   readonly setScheme: (next: ColorSchemePreference) => void
@@ -184,7 +139,6 @@ export interface ShellContextValue extends TenantDirectory {
   readonly switchPersona: (next: ActivePersona) => Promise<void>
   readonly signOut: () => Promise<void>
   readonly retryBootstrap: () => Promise<void>
-  readonly notifyOidcSessionReady: (persona: ActivePersona) => void
 }
 
 const DEFAULT_SESSION_STATE: BrowserSessionState = {
@@ -228,25 +182,18 @@ const ShellContext = createContext<ShellContextValue>({
   switchPersona: async () => {},
   signOut: async () => {},
   retryBootstrap: async () => {},
-  notifyOidcSessionReady: () => {},
 })
 
 export const useShellContext = () => useContext(ShellContext)
 
 function WorkspaceLoadingCard(props: { readonly label?: string }) {
   return (
-    <main {...stylex.props(gateStyles.page)}>
-      <section {...stylex.props(gateStyles.card)}>
-        <div {...stylex.props(gateStyles.header)}>
-          <h1 {...stylex.props(gateStyles.title)}>OpenMSP</h1>
-          <StatusBadge tone="neutral">Loading</StatusBadge>
-        </div>
-        <ProgressBar
-          label={props.label ?? "Loading workspace module"}
-          indeterminate
-        />
-      </section>
-    </main>
+    <SessionPage title="OpenMSP">
+      <ProgressBar
+        label={props.label ?? "Loading your workspace"}
+        indeterminate
+      />
+    </SessionPage>
   )
 }
 
@@ -265,33 +212,19 @@ function SessionBootstrapErrorCard(props: {
   }
 
   return (
-    <main {...stylex.props(gateStyles.page)}>
-      <section {...stylex.props(gateStyles.card)}>
-        <div {...stylex.props(gateStyles.header)}>
-          <h1 {...stylex.props(gateStyles.title)}>
-            Control Plane Unavailable
-          </h1>
-          <StatusBadge tone="critical">Sync Offline</StatusBadge>
-        </div>
-        <InlineAlert
-          tone="error"
-          message={props.errorMessage}
-        />
-        <p {...stylex.props(gateStyles.body)}>
-          OpenMSP does not fall back to synthetic demo records during outages.
-          Retry once the control plane endpoint is reachable.
-        </p>
-        <div {...stylex.props(gateStyles.actions)}>
-          <Button
-            variant="primary"
-            disabled={retrying}
-            onClick={() => void handleRetry()}
-          >
-            {retrying ? "Retrying Connection..." : "Retry Connection"}
-          </Button>
-        </div>
-      </section>
-    </main>
+    <SessionPage
+      title="Could not connect to OpenMSP"
+      description="Check your connection and try again. If the problem continues, share the error below with your administrator."
+    >
+      <InlineAlert tone="error" message={props.errorMessage} />
+      <Button
+        variant="primary"
+        disabled={retrying}
+        onClick={() => void handleRetry()}
+      >
+        {retrying ? "Reconnecting…" : "Retry connection"}
+      </Button>
+    </SessionPage>
   )
 }
 
@@ -299,6 +232,7 @@ function OidcSignInGateCard(props: {
   readonly returnToPath: string
   readonly expired?: boolean
   readonly notice?: string | null
+  readonly resumeDevelopmentSession?: () => Promise<void>
 }) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
@@ -307,6 +241,8 @@ function OidcSignInGateCard(props: {
     setErrorMsg(null)
     setStarting(true)
     try {
+      if (props.resumeDevelopmentSession)
+        return await props.resumeDevelopmentSession()
       const redirectUri = `${window.location.origin}/auth/callback`
       const flow = await beginOidcPkceAuthorizeFlow({
         redirectUri,
@@ -317,70 +253,56 @@ function OidcSignInGateCard(props: {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : "Failed to initiate OIDC PKCE sign-in.",
+          : "Could not start sign-in. Try again.",
       )
       setStarting(false)
     }
   }
 
   return (
-    <main {...stylex.props(gateStyles.page)}>
-      <section {...stylex.props(gateStyles.card)}>
-        <div {...stylex.props(gateStyles.header)}>
-          <h1 {...stylex.props(gateStyles.title)}>
-            {props.expired
-              ? "OpenMSP Session Expired"
-              : "OpenMSP Sign In Required"}
-          </h1>
-          <StatusBadge tone={props.expired ? "warning" : "accent"}>
-            {props.expired ? "Re-Authentication Needed" : "OIDC PKCE S256"}
-          </StatusBadge>
-        </div>
-        {props.notice ? (
-          <InlineAlert
-            tone={props.expired ? "warning" : "info"}
-            message={props.notice}
-          />
-        ) : null}
-        <p {...stylex.props(gateStyles.body)}>
-          Authenticate with your organization identity provider. Access and
-          refresh tokens stay exclusively in volatile browser RAM.
-        </p>
-        {errorMsg ? (
-          <InlineAlert
-            tone="error"
-            message={errorMsg}
-            onDismiss={() => setErrorMsg(null)}
-          />
-        ) : null}
-        <div {...stylex.props(gateStyles.actions)}>
-          <Button
-            variant="primary"
-            disabled={starting}
-            onClick={() => void handleStartOidc()}
-          >
-            {starting ? "Redirecting to Identity Provider..." : "Sign in with OIDC"}
-          </Button>
-        </div>
-      </section>
-    </main>
+    <SessionPage
+      title={
+        props.expired ? "Your OpenMSP session expired" : "Sign in to OpenMSP"
+      }
+      description={
+        props.resumeDevelopmentSession
+          ? "Reconnect to the development workspace with the selected persona."
+          : props.expired
+            ? "Sign in again with your organization’s account to continue."
+            : "Use your organization’s account. You’ll return to this page after signing in."
+      }
+    >
+      {props.notice && !props.expired ? (
+        <InlineAlert tone="warning" message={props.notice} />
+      ) : null}
+      {errorMsg ? (
+        <InlineAlert
+          tone="error"
+          message={errorMsg}
+          onDismiss={() => setErrorMsg(null)}
+        />
+      ) : null}
+      <Button
+        variant="primary"
+        disabled={starting}
+        onClick={() => void handleStartOidc()}
+      >
+        {props.resumeDevelopmentSession
+          ? "Reconnect"
+          : starting
+            ? "Redirecting…"
+            : "Continue to sign in"}
+      </Button>
+    </SessionPage>
   )
 }
 
 function SurfaceDisabledGateCard(props: { readonly surfaceLabel: string }) {
   return (
-    <main {...stylex.props(gateStyles.page)}>
-      <section {...stylex.props(gateStyles.card)}>
-        <div {...stylex.props(gateStyles.header)}>
-          <h1 {...stylex.props(gateStyles.title)}>Surface Disabled</h1>
-          <StatusBadge tone="neutral">Endpoint Policy</StatusBadge>
-        </div>
-        <p {...stylex.props(gateStyles.body)}>
-          {props.surfaceLabel} is disabled by administrator configuration on
-          this endpoint.
-        </p>
-      </section>
-    </main>
+    <SessionPage
+      title={`${props.surfaceLabel} is unavailable`}
+      description="Your administrator has disabled this workspace on this site. Contact them for access."
+    />
   )
 }
 
@@ -443,7 +365,7 @@ function GuardedWorkspaceOutlet(props: {
 
   if (isCallbackRoute) {
     return (
-      <Suspense fallback={<WorkspaceLoadingCard label="Completing OIDC handshake" />}>
+      <Suspense fallback={<WorkspaceLoadingCard label="Finishing sign-in" />}>
         <Outlet />
       </Suspense>
     )
@@ -474,6 +396,9 @@ function GuardedWorkspaceOutlet(props: {
         returnToPath={`${pathname}${searchSuffix}`}
         expired={props.sessionState.status === "EXPIRED"}
         notice={props.sessionState.errorMessage}
+        resumeDevelopmentSession={
+          props.sessionState.devAuthEnabled ? props.retryBootstrap : undefined
+        }
       />
     )
   }
@@ -511,7 +436,9 @@ function GuardedWorkspaceOutlet(props: {
     !isGovernanceRoute
   ) {
     return (
-      <Suspense fallback={<WorkspaceLoadingCard label="Loading Governance Workspace" />}>
+      <Suspense
+        fallback={<WorkspaceLoadingCard label="Loading Governance Workspace" />}
+      >
         <GovernanceAuditWorkspace initialTab="audit" />
       </Suspense>
     )
@@ -525,7 +452,6 @@ function GuardedWorkspaceOutlet(props: {
 }
 
 function RootShell() {
-  const queryClient = useQueryClient()
   const location = useLocation()
   const [scheme, setSchemeState] =
     useState<ColorSchemePreference>(readStoredScheme)
@@ -557,7 +483,7 @@ function RootShell() {
 
   const directory = useTenantDirectory(persona, canQueryTenants)
   const { authorizedTenants, directoryStatus } = directory
-  const operator = persona.role === "msp_operator" && !persona.boundTenantId
+  const operator = isMspRole(persona.role) && !persona.boundTenantId
   const requested = persona.boundTenantId ?? selectedTenantId
   const selected = authorizedTenants.find((tenant) => tenant.id === requested)
   const activeTenantId =
@@ -641,25 +567,16 @@ function RootShell() {
     })
   }, [])
 
-  const switchPersona = useCallback(
-    async (next: ActivePersona) => {
-      setSelectedTenantId(next.boundTenantId ?? "ALL")
-      await switchActivePersonaAndPurgeCaches(next)
-    },
-    [],
-  )
+  const switchPersona = useCallback(async (next: ActivePersona) => {
+    setSelectedTenantId(next.boundTenantId ?? "ALL")
+    await switchActivePersonaAndPurgeCaches(next).catch(() => {
+      // The bootstrap error page lets the selected persona retry.
+    })
+  }, [])
 
   const signOut = useCallback(async () => {
     await logoutAndShredBrowserSession()
   }, [])
-
-  const notifyOidcSessionReady = useCallback(
-    (nextPersona: ActivePersona) => {
-      setSelectedTenantId(nextPersona.boundTenantId ?? "ALL")
-      queryClient.clear()
-    },
-    [queryClient],
-  )
 
   return (
     <ShellContext.Provider
@@ -681,12 +598,19 @@ function RootShell() {
         switchPersona,
         signOut,
         retryBootstrap,
-        notifyOidcSessionReady,
       }}
     >
       <AppThemeRoot scheme={scheme}>
         <GuardedWorkspaceOutlet
-          key={JSON.stringify([persona.actorId,persona.role,persona.boundTenantId])}
+          key={
+            location.pathname === "/auth/callback"
+              ? "callback"
+              : JSON.stringify([
+                  persona.actorId,
+                  persona.role,
+                  persona.boundTenantId,
+                ])
+          }
           sessionState={sessionState}
           retryBootstrap={retryBootstrap}
         />
@@ -758,7 +682,6 @@ function AuthCallbackRouteView() {
       code={search.code}
       state={search.state}
       error={search.error}
-      errorDescription={search.error_description}
     />
   )
 }
@@ -838,14 +761,10 @@ export const authCallbackRoute = createRoute({
     code?: string
     state?: string
     error?: string
-    error_description?: string
   } => ({
     ...(typeof raw["code"] === "string" ? { code: raw["code"] } : {}),
     ...(typeof raw["state"] === "string" ? { state: raw["state"] } : {}),
     ...(typeof raw["error"] === "string" ? { error: raw["error"] } : {}),
-    ...(typeof raw["error_description"] === "string"
-      ? { error_description: raw["error_description"] }
-      : {}),
   }),
   component: AuthCallbackRouteView,
 })

@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { formatCompliance } from "../runtime/usage_statement"
 import {
   BlueprintKind,
@@ -276,7 +277,7 @@ export function ClientPortal() {
   const portalTenants = authorizedTenants.filter(
     (t) =>
       !t.isProviderRootInfra &&
-      (persona.role === "msp_operator" || t.id === persona.boundTenantId),
+      (isMspRole(persona.role) || t.id === persona.boundTenantId),
   )
   // Pin the initial choice. A refresh or a revocation must not move a
   // draft into the next available organization.
@@ -741,7 +742,7 @@ export function ClientPortal() {
               </div>
             ) : null}
 
-            <AccountControls onError={setFormError} />
+            <AccountControls />
             {isWorkspaceEligibleRole(persona.role) &&
             authCfg.operator_console_enabled !== false ? (
               <Link to="/triage" {...stylex.props(styles.navLink)}>

@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { AutonomyTier, type JitAccessTarget } from "@openmsp/rpc-contracts"
 import { Button, KbdShortcut, ModalDialog, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -232,7 +233,7 @@ export function OperatorShellHeader(props: {
     actor: string
     target: JitAccessTarget
   } | null>(null)
-  const operator = persona.role === "msp_operator"
+  const operator = isMspRole(persona.role)
   const jitTenant =
     operator && request?.actor === persona.actorId ? request.target : undefined
   const locked = operator ? jitTargets.filter((t) => !t.active) : []
@@ -444,11 +445,7 @@ export function OperatorShellHeader(props: {
               >
                 Commands <KbdShortcut keys="Ctrl / ⌘ K" />
               </Button>
-              <AccountControls
-                onError={(message) =>
-                  props.onBannerMessage?.({ tone: "error", message })
-                }
-              />
+              <AccountControls />
             </div>
 
             <nav
@@ -547,7 +544,7 @@ export function OperatorShellHeader(props: {
                   })
                 }
                 if (
-                  persona.role === "msp_operator" &&
+                  isMspRole(persona.role) &&
                   selectedTenantId !== "ALL" &&
                   selectedTenantId !== wi.tenantId
                 ) {

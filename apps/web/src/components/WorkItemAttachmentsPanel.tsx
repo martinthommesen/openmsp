@@ -1,3 +1,4 @@
+import { isMspRole } from "../runtime/persona"
 import { type Attachment, VisibilityTier } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, ProgressBar, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -100,7 +101,7 @@ const canPersonaDeleteAttachment = (
   persona: ActivePersona,
   att: Attachment,
 ): boolean => {
-  if (persona.role === "msp_operator") {
+  if (isMspRole(persona.role)) {
     return true
   }
   if (att.visibility === VisibilityTier.MSP_INTERNAL) {
@@ -156,7 +157,7 @@ export function WorkItemAttachmentsPanel(props: {
     if (props.persona.role === "client_requester") {
       setVisibility(VisibilityTier.PUBLIC_REQUESTER)
     } else if (
-      props.persona.role !== "msp_operator" &&
+      !isMspRole(props.persona.role) &&
       visibility === VisibilityTier.MSP_INTERNAL
     ) {
       setVisibility(VisibilityTier.TENANT_INTERNAL)
@@ -443,7 +444,7 @@ export function WorkItemAttachmentsPanel(props: {
               }
               {...stylex.props(ui.field)}
             >
-              {props.persona.role === "msp_operator" ? (
+              {isMspRole(props.persona.role) ? (
                 <option value={VisibilityTier.MSP_INTERNAL}>
                   MSP Internal Only
                 </option>

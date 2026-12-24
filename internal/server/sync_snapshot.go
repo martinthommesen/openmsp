@@ -34,7 +34,7 @@ func (s *ControlPlaneServer) IssueBrowserCacheSessionKey(ctx context.Context, re
 		scopes = append(scopes, &v1.SyncTenantScope{TenantId: tid, EphemeralRamOnly: ramOnly})
 	}
 	sort.Slice(scopes, func(i, j int) bool { return scopes[i].TenantId < scopes[j].TenantId })
-	key, err := s.State.DeriveBrowserCacheKey(ctx, caller.SubjectID)
+	key, err := s.State.DeriveBrowserCacheKey(ctx, caller)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

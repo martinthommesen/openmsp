@@ -3,44 +3,22 @@ import * as stylex from "@stylexjs/stylex"
 import React, { useId, useState } from "react"
 
 import { useShellContext } from "../router"
-import {
-  beginOidcPkceAuthorizeFlow,
-  PERSONA_PRESETS,
-} from "../runtime/openmsp_data"
+import { PERSONA_PRESETS } from "../runtime/openmsp_data"
 import { ui } from "./workspace.styles"
 
-export function AccountControls(props: {
-  readonly onError: (message: string) => void
-}) {
-  const {
-    persona,
-    devAuthEnabled,
-    sessionVault,
-    switchPersona,
-    signOut,
-    scheme,
-    setScheme,
-  } = useShellContext()
+export function AccountControls() {
+  const { persona, devAuthEnabled, switchPersona, signOut, scheme, setScheme } =
+    useShellContext()
   const personaId = useId()
   const themeId = useId()
-  const [signingIn, setSigningIn] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
 
-  async function signIn() {
-    setSigningIn(true)
+  async function handleSignOut() {
+    setSigningOut(true)
     try {
-      const { origin, pathname, search } = window.location
-      const flow = await beginOidcPkceAuthorizeFlow({
-        redirectUri: origin + "/auth/callback",
-        returnToPath: pathname + search,
-      })
-      window.location.assign(flow.authorizationUrl)
-    } catch (err) {
-      setSigningIn(false)
-      props.onError(
-        err instanceof Error
-          ? err.message
-          : "Could not start sign-in. Try again.",
-      )
+      await signOut()
+    } finally {
+      setSigningOut(false)
     }
   }
 
@@ -69,22 +47,17 @@ export function AccountControls(props: {
             ))}
           </select>
         </div>
-      ) : sessionVault?.oidcAuthenticated ? (
+      ) : (
         <div {...stylex.props(ui.actions)}>
           <StatusBadge tone="neutral">{persona.displayName}</StatusBadge>
-          <Button compact onClick={() => void signOut()}>
-            Sign Out
+          <Button
+            compact
+            disabled={signingOut}
+            onClick={() => void handleSignOut()}
+          >
+            {signingOut ? "Signing out…" : "Sign out"}
           </Button>
         </div>
-      ) : (
-        <Button
-          compact
-          variant="primary"
-          onClick={() => void signIn()}
-          disabled={signingIn}
-        >
-          {signingIn ? "Signing in…" : "Sign in with OIDC"}
-        </Button>
       )}
       <div {...stylex.props(ui.control)}>
         <label htmlFor={themeId} {...stylex.props(ui.controlLabel)}>

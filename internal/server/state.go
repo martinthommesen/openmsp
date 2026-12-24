@@ -2,12 +2,9 @@ package server
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1485,104 +1482,6 @@ func (s *State) AcquireShortLeaderLease(ctx context.Context, leaseKey string) bo
 		return false
 	}
 	return true
-}
-
-const browserCacheNonceTTL = 12 * time.Hour
-
-func browserCacheKVKey(subjectID string) string {
-	clean := strings.TrimSpace(subjectID)
-	var sb strings.Builder
-	sb.WriteString("nonce.")
-	for i := 0; i < len(clean); i++ {
-		b := clean[i]
-		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
-			sb.WriteByte(b)
-		} else {
-			sb.WriteByte('_')
-		}
-	}
-	return sb.String()
-}
-
-func (s *State) GetOrCreateBrowserCacheNonce(ctx context.Context, subjectID string) (string, error) {
-	canonSub := id.CanonicalOrV5("actor", subjectID)
-	kvKey := browserCacheKVKey(canonSub)
-	if s.StreamBus != nil && s.StreamBus.BrowserCacheKV != nil {
-		if entry, gErr := s.StreamBus.BrowserCacheKV.Get(ctx, kvKey); gErr == nil && len(entry.Value()) > 0 {
-			return string(entry.Value()), nil
-		}
-		raw := make([]byte, 16)
-		if _, rErr := io.ReadFull(rand.Reader, raw); rErr != nil {
-			return "", rErr
-		}
-		cand := hex.EncodeToString(raw)
-		if _, cErr := s.StreamBus.BrowserCacheKV.Create(ctx, kvKey, []byte(cand)); cErr == nil {
-			return cand, nil
-		}
-		if entry, gErr := s.StreamBus.BrowserCacheKV.Get(ctx, kvKey); gErr == nil && len(entry.Value()) > 0 {
-			return string(entry.Value()), nil
-		}
-		return cand, nil
-	}
-
-	now := time.Now().UTC()
-	s.browserCacheMu.Lock()
-	defer s.browserCacheMu.Unlock()
-	if cur, ok := s.browserCacheNonces[canonSub]; ok && now.Before(cur.expiresAt) && cur.nonce != "" {
-		return cur.nonce, nil
-	}
-	raw := make([]byte, 16)
-	if _, rErr := io.ReadFull(rand.Reader, raw); rErr != nil {
-		return "", rErr
-	}
-	cand := hex.EncodeToString(raw)
-	s.browserCacheNonces[canonSub] = browserCacheNonceEntry{
-		nonce:     cand,
-		expiresAt: now.Add(browserCacheNonceTTL),
-	}
-	return cand, nil
-}
-
-func (s *State) RotateBrowserCacheNonce(ctx context.Context, subjectID string) {
-	canonSub := id.CanonicalOrV5("actor", subjectID)
-	if s.StreamBus != nil && s.StreamBus.BrowserCacheKV != nil {
-		_ = s.StreamBus.BrowserCacheKV.Delete(ctx, browserCacheKVKey(canonSub))
-	}
-	s.browserCacheMu.Lock()
-	delete(s.browserCacheNonces, canonSub)
-	s.browserCacheMu.Unlock()
-}
-
-// DeriveBrowserCacheKey derives a deterministic 32-byte `AES-256-GCM` browser cache key per
-// `(storeEpochID, subjectID, volatile 12h NATS KV nonce)` via OpenBao Transit HMAC + HKDF-SHA256
-// (`M4-P0-09`), so sibling tabs and page reloads across any Control Plane pod share the exact
-// same RAM-only key while `POST /auth/logout` or 12h expiry cryptographically shreds disk ciphertexts.
-func (s *State) DeriveBrowserCacheKey(ctx context.Context, subjectID string) ([]byte, error) {
-	canonSub := id.CanonicalOrV5("actor", subjectID)
-	nonce, err := s.GetOrCreateBrowserCacheNonce(ctx, canonSub)
-	if err != nil {
-		return nil, err
-	}
-	ikmFrame := fmt.Sprintf("openmsp.browser-cache-ikm.v1|%s|%s|%s", s.storeEpochID, canonSub, nonce)
-	var ikm []byte
-	if s.KMS != nil {
-		sig, kErr := s.KMS.SignAuditFrame(ctx, []byte(ikmFrame))
-		if kErr != nil {
-			return nil, kErr
-		}
-		ikm = []byte(sig)
-	} else {
-		ikm = []byte(ikmFrame)
-	}
-	// HKDF-SHA256 (RFC 5869) Extract + Expand (L = 32 bytes)
-	extractMAC := hmac.New(sha256.New, []byte("openmsp.browser-cache-salt.v1|"+s.storeEpochID))
-	_, _ = extractMAC.Write(ikm)
-	prk := extractMAC.Sum(nil)
-
-	expandMAC := hmac.New(sha256.New, prk)
-	_, _ = expandMAC.Write([]byte("openmsp.browser-cache-aes256gcm.v1|" + canonSub))
-	_, _ = expandMAC.Write([]byte{0x01})
-	return expandMAC.Sum(nil), nil
 }
 
 func (s *State) nextID(_ string) string {
