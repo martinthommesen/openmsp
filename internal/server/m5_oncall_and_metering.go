@@ -83,9 +83,9 @@ func validateOnCallLayers(layers []*v1.OnCallRotationLayer, loc *time.Location) 
 	return out, nil
 }
 
-func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, at time.Time) (primary string, next string, shiftEnd time.Time) {
+func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, at time.Time) (primary string, next string, boundary time.Time, active bool) {
 	if layer == nil || len(layer.ParticipantPseudonymIds) == 0 {
-		return "", "", at.Add(24 * time.Hour)
+		return "", "", at.Add(24 * time.Hour), false
 	}
 	if loc == nil {
 		loc = time.UTC
@@ -95,8 +95,10 @@ func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, 
 	handoffHour := int(max(int32(0), min(int32(23), layer.HandoffHourLocal)))
 
 	alignedAnchor := time.Date(2026, 1, 5, handoffHour, 0, 0, 0, loc)
+	effectiveAt := alignedAnchor
 	if layer.EffectiveFrom != nil && layer.EffectiveFrom.IsValid() {
 		anchorLocal := layer.EffectiveFrom.AsTime().In(loc)
+		effectiveAt = anchorLocal
 		alignedAnchor = time.Date(
 			anchorLocal.Year(),
 			anchorLocal.Month(),
@@ -109,16 +111,23 @@ func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, 
 		)
 	}
 	atLocal := at.In(loc)
+	// B26: `effective_from` is a strict activation time — skip future layers rather than returning a responder early!
+	if atLocal.Before(effectiveAt) {
+		return "", "", effectiveAt.UTC(), false
+	}
+
 	n := len(layer.ParticipantPseudonymIds)
 	if atLocal.Before(alignedAnchor) {
+		// Active after `effective_from` but before the first day's local handoff hour.
 		primary = layer.ParticipantPseudonymIds[0]
 		if n > 1 {
 			next = layer.ParticipantPseudonymIds[1]
 		}
-		return primary, next, alignedAnchor.UTC()
+		return primary, next, alignedAnchor.UTC(), true
 	}
 
 	var slot int64
+	var shiftEnd time.Time
 	if clampedHours%24 == 0 {
 		// Step day-multiple rotations via local calendar dates (`AddDate`) so DST 23h/25h transitions
 		// never shift `HandoffHourLocal` by +/-1h (`M5-P1-10`).
@@ -144,7 +153,7 @@ func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, 
 	if n > 1 {
 		next = layer.ParticipantPseudonymIds[(idx+1)%n]
 	}
-	return primary, next, shiftEnd
+	return primary, next, shiftEnd, true
 }
 
 func computeResolvedOnCall(sched *v1.OnCallSchedule, overrides []*v1.OnCallOverride, at time.Time) *v1.ResolvedOnCallResponder {
@@ -154,19 +163,45 @@ func computeResolvedOnCall(sched *v1.OnCallSchedule, overrides []*v1.OnCallOverr
 			loc = parsed
 		}
 	}
-	var primary, secondary string
-	shiftEnd := at.Add(24 * time.Hour)
-	if len(sched.GetLayers()) > 0 {
-		p0, next0, end0 := resolveLayerResponderAt(sched.Layers[0], loc, at)
-		primary = p0
-		secondary = next0
-		shiftEnd = end0
-		if len(sched.Layers) > 1 {
-			p1, _, _ := resolveLayerResponderAt(sched.Layers[1], loc, at)
-			if p1 != "" && p1 != primary {
-				secondary = p1
+
+	var (
+		primary          string
+		primaryNext      string
+		secondary        string
+		shiftEnd         time.Time
+		earliestUpcoming time.Time
+	)
+
+	// B26: Evaluate ALL layers in order, skipping layers whose `effective_from` is still in the future.
+	for _, layer := range sched.GetLayers() {
+		p, nextP, boundary, active := resolveLayerResponderAt(layer, loc, at)
+		if !active {
+			if !boundary.IsZero() && boundary.After(at) && (earliestUpcoming.IsZero() || boundary.Before(earliestUpcoming)) {
+				earliestUpcoming = boundary
 			}
+			continue
 		}
+		if primary == "" && p != "" {
+			primary = p
+			primaryNext = nextP
+			shiftEnd = boundary
+		} else if secondary == "" && p != "" && p != primary {
+			secondary = p
+			if shiftEnd.IsZero() || (!boundary.IsZero() && boundary.Before(shiftEnd)) {
+				shiftEnd = boundary
+			}
+		} else if !boundary.IsZero() && (shiftEnd.IsZero() || boundary.Before(shiftEnd)) {
+			shiftEnd = boundary
+		}
+	}
+	if secondary == "" && primaryNext != "" && primaryNext != primary {
+		secondary = primaryNext
+	}
+	if !earliestUpcoming.IsZero() && (shiftEnd.IsZero() || earliestUpcoming.Before(shiftEnd)) {
+		shiftEnd = earliestUpcoming
+	}
+	if shiftEnd.IsZero() {
+		shiftEnd = at.Add(24 * time.Hour)
 	}
 
 	var winningOverride *v1.OnCallOverride
@@ -240,75 +275,76 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 		schedID = id.DeterministicV5("oncall-schedule:" + tenantID + ":" + strings.ToLower(name))
 	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertOnCallSchedule", req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertOnCallScheduleResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
+			if teamID == "" || !id.IsUUID(teamID) {
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
+			}
+			sched, uErr := s.State.PGStore.UpsertOnCallSchedule(ctx, sess, &v1.OnCallSchedule{
+				Id:           schedID,
+				TenantId:     tenantID,
+				TeamId:       teamID,
+				Name:         name,
+				IanaTimezone: tz,
+				Layers:       layers,
+			})
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
+				"name":     sched.Name,
+				"team_id":  sched.TeamId,
+				"timezone": sched.IanaTimezone,
+			})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}, nil
 		}
-		teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		if teamID == "" || !id.IsUUID(teamID) {
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
+		if teamID == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
 		}
-		sched, uErr := s.State.PGStore.UpsertOnCallSchedule(ctx, sess, &v1.OnCallSchedule{
+		existingIdx := -1
+		var ver int64 = 1
+		for idx, sc := range s.State.oncallSchedules[tenantID] {
+			if sc.Id == schedID {
+				existingIdx = idx
+				ver = sc.Version + 1
+				break
+			}
+		}
+		sched := &v1.OnCallSchedule{
 			Id:           schedID,
 			TenantId:     tenantID,
 			TeamId:       teamID,
 			Name:         name,
 			IanaTimezone: tz,
 			Layers:       layers,
-		})
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+			Version:      ver,
+			UpdatedAt:    timestamppb.Now(),
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
+		// B32: Replace slice pointer under mutex rather than copying protobuf struct by value.
+		if existingIdx >= 0 {
+			s.State.oncallSchedules[tenantID][existingIdx] = proto.Clone(sched).(*v1.OnCallSchedule)
+		} else {
+			s.State.oncallSchedules[tenantID] = append(s.State.oncallSchedules[tenantID], proto.Clone(sched).(*v1.OnCallSchedule))
+		}
+		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
 			"name":     sched.Name,
 			"team_id":  sched.TeamId,
 			"timezone": sched.IanaTimezone,
 		})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-	if teamID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-	}
-	var existing *v1.OnCallSchedule
-	for _, sc := range s.State.oncallSchedules[tenantID] {
-		if sc.Id == schedID {
-			existing = sc
-			break
-		}
-	}
-	ver := int64(1)
-	if existing != nil {
-		ver = existing.Version + 1
-	}
-	sched := &v1.OnCallSchedule{
-		Id:           schedID,
-		TenantId:     tenantID,
-		TeamId:       teamID,
-		Name:         name,
-		IanaTimezone: tz,
-		Layers:       layers,
-		Version:      ver,
-		UpdatedAt:    timestamppb.Now(),
-	}
-	if existing != nil {
-		*existing = *proto.Clone(sched).(*v1.OnCallSchedule)
-	} else {
-		s.State.oncallSchedules[tenantID] = append(s.State.oncallSchedules[tenantID], proto.Clone(sched).(*v1.OnCallSchedule))
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
-		"name":     sched.Name,
-		"team_id":  sched.TeamId,
-		"timezone": sched.IanaTimezone,
+		return &v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}, nil
 	})
-	return connect.NewResponse(&v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) ListOnCallSchedules(ctx context.Context, req *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error) {
@@ -433,71 +469,73 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	}
 	responderID := id.CanonicalOrV5("actor", strings.TrimSpace(req.Msg.ResponderPseudonymId))
 
-	ov := &v1.OnCallOverride{
-		Id:                   id.NewV7(),
-		TenantId:             tenantID,
-		ScheduleId:           schedID,
-		ResponderPseudonymId: responderID,
-		Reason:               strings.TrimSpace(req.Msg.Reason),
-		StartsAt:             req.Msg.StartsAt,
-		EndsAt:               req.Msg.EndsAt,
-		CreatedByPseudonymId: caller.SubjectID,
-		CreatedAt:            timestamppb.Now(),
-	}
+	return runIdempotent(ctx, s.State, caller, tenantID, "CreateOnCallOverride", req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateOnCallOverrideResponse, error) {
+		ov := &v1.OnCallOverride{
+			Id:                   id.NewV7(),
+			TenantId:             tenantID,
+			ScheduleId:           schedID,
+			ResponderPseudonymId: responderID,
+			Reason:               strings.TrimSpace(req.Msg.Reason),
+			StartsAt:             req.Msg.StartsAt,
+			EndsAt:               req.Msg.EndsAt,
+			CreatedByPseudonymId: caller.SubjectID,
+			CreatedAt:            timestamppb.Now(),
+		}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			schedules, lErr := s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, "")
+			if lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, lErr)
+			}
+			schedFound := false
+			for _, sc := range schedules {
+				if sc.Id == schedID {
+					schedFound = true
+					break
+				}
+			}
+			if !schedFound {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
+			}
+			stored, iErr := s.State.PGStore.InsertOnCallOverride(ctx, sess, ov)
+			if iErr != nil {
+				return nil, mapStoreErrorToConnect(iErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+stored.Id, map[string]any{
+				"schedule_id": stored.ScheduleId,
+				"responder":   stored.ResponderPseudonymId,
+				"starts_at":   stored.StartsAt.AsTime().UTC().Format(time.RFC3339),
+				"ends_at":     stored.EndsAt.AsTime().UTC().Format(time.RFC3339),
+			})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.CreateOnCallOverrideResponse{Override: stored, AuditSeal: seal}, nil
 		}
-		schedules, lErr := s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, "")
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		schedFound := false
-		for _, sc := range schedules {
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		schedExists := false
+		for _, sc := range s.State.oncallSchedules[tenantID] {
 			if sc.Id == schedID {
-				schedFound = true
+				schedExists = true
 				break
 			}
 		}
-		if !schedFound {
+		if !schedExists {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
 		}
-		stored, iErr := s.State.PGStore.InsertOnCallOverride(ctx, sess, ov)
-		if iErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, iErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+stored.Id, map[string]any{
-			"schedule_id": stored.ScheduleId,
-			"responder":   stored.ResponderPseudonymId,
-			"starts_at":   stored.StartsAt.AsTime().UTC().Format(time.RFC3339),
-			"ends_at":     stored.EndsAt.AsTime().UTC().Format(time.RFC3339),
+		s.State.oncallOverrides[tenantID] = append(s.State.oncallOverrides[tenantID], proto.Clone(ov).(*v1.OnCallOverride))
+		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+ov.Id, map[string]any{
+			"schedule_id": ov.ScheduleId,
+			"responder":   ov.ResponderPseudonymId,
 		})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.CreateOnCallOverrideResponse{Override: stored, AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	schedExists := false
-	for _, sc := range s.State.oncallSchedules[tenantID] {
-		if sc.Id == schedID {
-			schedExists = true
-			break
-		}
-	}
-	if !schedExists {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
-	}
-	s.State.oncallOverrides[tenantID] = append(s.State.oncallOverrides[tenantID], proto.Clone(ov).(*v1.OnCallOverride))
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+ov.Id, map[string]any{
-		"schedule_id": ov.ScheduleId,
-		"responder":   ov.ResponderPseudonymId,
+		return &v1.CreateOnCallOverrideResponse{Override: ov, AuditSeal: seal}, nil
 	})
-	return connect.NewResponse(&v1.CreateOnCallOverrideResponse{Override: ov, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) ListOnCallOverrides(ctx context.Context, req *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error) {
@@ -658,11 +696,14 @@ func (s *ControlPlaneServer) ResolveCurrentOnCall(ctx context.Context, req *conn
 // 2. Multi-Step Escalation Policies, Durable Temporal Paging & CloudEvents
 // =============================================================================
 
+const DefaultFinalStepTimeoutSeconds = int32(300)
+
 func validateEscalationSteps(steps []*v1.EscalationStep) ([]*v1.EscalationStep, error) {
 	if len(steps) == 0 {
 		return nil, errors.New("at least one EscalationStep is required")
 	}
 	out := make([]*v1.EscalationStep, 0, len(steps))
+	seenSteps := make(map[int32]bool, len(steps))
 	for idx, st := range steps {
 		if st == nil {
 			continue
@@ -671,6 +712,12 @@ func validateEscalationSteps(steps []*v1.EscalationStep) ([]*v1.EscalationStep, 
 		if cloned.StepNumber <= 0 {
 			cloned.StepNumber = int32(idx + 1)
 		}
+		// K27: Reject duplicate step_number values so two intended recipients can never collide.
+		if seenSteps[cloned.StepNumber] {
+			return nil, fmt.Errorf("duplicate escalation step_number %d", cloned.StepNumber)
+		}
+		seenSteps[cloned.StepNumber] = true
+
 		kind := strings.ToLower(strings.TrimSpace(cloned.TargetKind))
 		switch kind {
 		case "schedule", "team_lead", "subject":
@@ -710,15 +757,24 @@ func (s *ControlPlaneServer) verifyEscalationStepTargetsPostgres(ctx context.Con
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, err)
 	}
-	schedMap := make(map[string]bool, len(schedules))
+	schedMap := make(map[string]*v1.OnCallSchedule, len(schedules))
 	for _, sc := range schedules {
-		schedMap[sc.Id] = true
+		if sc != nil {
+			schedMap[sc.Id] = sc
+		}
 	}
 	for _, st := range steps {
 		switch st.TargetKind {
 		case "schedule":
-			if st.TargetId != "" && !schedMap[st.TargetId] {
-				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
+			if st.TargetId != "" {
+				sc, ok := schedMap[st.TargetId]
+				if !ok {
+					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
+				}
+				// W25: Enforce that a policy step's schedule belongs to the policy's owning team.
+				if defaultTeamID != "" && sc.TeamId != "" && sc.TeamId != defaultTeamID {
+					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q belongs to team %q, not policy team %q", st.StepNumber, st.TargetId, sc.TeamId, defaultTeamID))
+				}
 			}
 		case "team_lead":
 			if st.TargetId == "" {
@@ -736,15 +792,24 @@ func (s *ControlPlaneServer) verifyEscalationStepTargetsPostgres(ctx context.Con
 }
 
 func (s *ControlPlaneServer) verifyEscalationStepTargetsLocked(tenantID, defaultTeamID string, steps []*v1.EscalationStep) error {
-	schedMap := make(map[string]bool, len(s.State.oncallSchedules[tenantID]))
+	schedMap := make(map[string]*v1.OnCallSchedule, len(s.State.oncallSchedules[tenantID]))
 	for _, sc := range s.State.oncallSchedules[tenantID] {
-		schedMap[sc.Id] = true
+		if sc != nil {
+			schedMap[sc.Id] = sc
+		}
 	}
 	for _, st := range steps {
 		switch st.TargetKind {
 		case "schedule":
-			if st.TargetId != "" && !schedMap[st.TargetId] {
-				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
+			if st.TargetId != "" {
+				sc, ok := schedMap[st.TargetId]
+				if !ok {
+					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
+				}
+				// W25: Enforce that a policy step's schedule belongs to the policy's owning team.
+				if defaultTeamID != "" && sc.TeamId != "" && sc.TeamId != defaultTeamID {
+					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q belongs to team %q, not policy team %q", st.StepNumber, st.TargetId, sc.TeamId, defaultTeamID))
+				}
 			}
 		case "team_lead":
 			if st.TargetId == "" {
@@ -787,94 +852,124 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 	if req.Msg.AutoTriggerMaxPriority < 0 || req.Msg.AutoTriggerMaxPriority > 5 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("auto_trigger_max_priority must be between 0 and 5"))
 	}
+	if req.Msg.FinalStepTimeoutSeconds < 0 || req.Msg.FinalStepTimeoutSeconds > 86400 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("final_step_timeout_seconds must be between 0 and 86400"))
+	}
+	finalStepTimeout := req.Msg.FinalStepTimeoutSeconds
+	if finalStepTimeout == 0 {
+		finalStepTimeout = DefaultFinalStepTimeoutSeconds
+	}
 
+	explicitPolicyID := false
 	polID := ""
 	if req.Msg.PolicyId != nil && strings.TrimSpace(*req.Msg.PolicyId) != "" {
 		polID = strings.TrimSpace(*req.Msg.PolicyId)
+		explicitPolicyID = true
 	}
 	if polID == "" || !id.IsUUID(polID) {
 		polID = id.DeterministicV5("escalation-policy:" + tenantID + ":" + strings.ToLower(name))
+		explicitPolicyID = false
 	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertEscalationPolicy", req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertEscalationPolicyResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
+			if teamID == "" || !id.IsUUID(teamID) {
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
+			}
+			if vErr := s.verifyEscalationStepTargetsPostgres(ctx, sess, tenantID, teamID, steps); vErr != nil {
+				return nil, vErr
+			}
+			effectivePolID := polID
+			if !explicitPolicyID {
+				// If a prior policy with this deterministic ID was soft-archived, allocate a fresh UUID so the active name can be recreated cleanly (`B27`).
+				if existing, gErr := s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, effectivePolID); gErr == nil && existing != nil && existing.ArchivedAt != nil {
+					effectivePolID = id.NewV7()
+				}
+			}
+			pol, uErr := s.State.PGStore.UpsertEscalationPolicy(ctx, sess, &v1.EscalationPolicy{
+				Id:                      effectivePolID,
+				TenantId:                tenantID,
+				TeamId:                  teamID,
+				Name:                    name,
+				Steps:                   steps,
+				RepeatCycles:            req.Msg.RepeatCycles,
+				AutoTriggerMaxPriority:  req.Msg.AutoTriggerMaxPriority,
+				TriggerOnSlaWarning:     req.Msg.TriggerOnSlaWarning,
+				FinalStepTimeoutSeconds: finalStepTimeout,
+			})
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
+				"name":                       pol.Name,
+				"team_id":                    pol.TeamId,
+				"steps":                      len(pol.Steps),
+				"final_step_timeout_seconds": pol.FinalStepTimeoutSeconds,
+			})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}, nil
 		}
-		teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		if teamID == "" || !id.IsUUID(teamID) {
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
+		if teamID == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
 		}
-		if vErr := s.verifyEscalationStepTargetsPostgres(ctx, sess, tenantID, teamID, steps); vErr != nil {
+		if vErr := s.verifyEscalationStepTargetsLocked(tenantID, teamID, steps); vErr != nil {
 			return nil, vErr
 		}
-		pol, uErr := s.State.PGStore.UpsertEscalationPolicy(ctx, sess, &v1.EscalationPolicy{
-			Id:                     polID,
-			TenantId:               tenantID,
-			TeamId:                 teamID,
-			Name:                   name,
-			Steps:                  steps,
-			RepeatCycles:           req.Msg.RepeatCycles,
-			AutoTriggerMaxPriority: req.Msg.AutoTriggerMaxPriority,
-			TriggerOnSlaWarning:    req.Msg.TriggerOnSlaWarning,
+		effectivePolID := polID
+		existingIdx := -1
+		var ver int64 = 1
+		for idx, p := range s.State.escalationPolicies[tenantID] {
+			if p.Id == effectivePolID {
+				if p.ArchivedAt != nil {
+					if explicitPolicyID {
+						return nil, connect.NewError(connect.CodeFailedPrecondition, postgres.ErrPolicyArchived)
+					}
+					effectivePolID = id.NewV7()
+					break
+				}
+				existingIdx = idx
+				ver = p.Version + 1
+				break
+			}
+		}
+		pol := &v1.EscalationPolicy{
+			Id:                      effectivePolID,
+			TenantId:                tenantID,
+			TeamId:                  teamID,
+			Name:                    name,
+			Steps:                   steps,
+			RepeatCycles:            req.Msg.RepeatCycles,
+			AutoTriggerMaxPriority:  req.Msg.AutoTriggerMaxPriority,
+			TriggerOnSlaWarning:     req.Msg.TriggerOnSlaWarning,
+			FinalStepTimeoutSeconds: finalStepTimeout,
+			Version:                 ver,
+			UpdatedAt:               timestamppb.Now(),
+		}
+		// B32: Replace slice pointer under mutex rather than copying protobuf struct by value.
+		if existingIdx >= 0 {
+			s.State.escalationPolicies[tenantID][existingIdx] = proto.Clone(pol).(*v1.EscalationPolicy)
+		} else {
+			s.State.escalationPolicies[tenantID] = append(s.State.escalationPolicies[tenantID], proto.Clone(pol).(*v1.EscalationPolicy))
+		}
+		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
+			"name":                       pol.Name,
+			"team_id":                    pol.TeamId,
+			"steps":                      len(pol.Steps),
+			"final_step_timeout_seconds": pol.FinalStepTimeoutSeconds,
 		})
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
-			"name":    pol.Name,
-			"team_id": pol.TeamId,
-			"steps":   len(pol.Steps),
-		})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-	if teamID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-	}
-	if vErr := s.verifyEscalationStepTargetsLocked(tenantID, teamID, steps); vErr != nil {
-		return nil, vErr
-	}
-	var existing *v1.EscalationPolicy
-	for _, p := range s.State.escalationPolicies[tenantID] {
-		if p.Id == polID {
-			existing = p
-			break
-		}
-	}
-	ver := int64(1)
-	if existing != nil {
-		ver = existing.Version + 1
-	}
-	pol := &v1.EscalationPolicy{
-		Id:                     polID,
-		TenantId:               tenantID,
-		TeamId:                 teamID,
-		Name:                   name,
-		Steps:                  steps,
-		RepeatCycles:           req.Msg.RepeatCycles,
-		AutoTriggerMaxPriority: req.Msg.AutoTriggerMaxPriority,
-		TriggerOnSlaWarning:    req.Msg.TriggerOnSlaWarning,
-		Version:                ver,
-		UpdatedAt:              timestamppb.Now(),
-	}
-	if existing != nil {
-		*existing = *proto.Clone(pol).(*v1.EscalationPolicy)
-	} else {
-		s.State.escalationPolicies[tenantID] = append(s.State.escalationPolicies[tenantID], proto.Clone(pol).(*v1.EscalationPolicy))
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
-		"name":    pol.Name,
-		"team_id": pol.TeamId,
-		"steps":   len(pol.Steps),
+		return &v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}, nil
 	})
-	return connect.NewResponse(&v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) ListEscalationPolicies(ctx context.Context, req *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error) {
@@ -913,6 +1008,10 @@ func (s *ControlPlaneServer) ListEscalationPolicies(ctx context.Context, req *co
 	}
 	var out []*v1.EscalationPolicy
 	for _, p := range s.State.escalationPolicies[tenantID] {
+		// B27: Exclude soft-archived policies from active listing while keeping them available for historical pages.
+		if p == nil || p.ArchivedAt != nil {
+			continue
+		}
 		if teamFilter != "" && p.TeamId != teamFilter {
 			continue
 		}
@@ -939,13 +1038,26 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 		if sErr != nil {
 			return nil, sErr
 		}
+		// B27: Never cascade-delete incident_pages! Hard-delete only when zero pages reference
+		// the policy; reject active pages with FailedPrecondition; soft-archive when only historical pages exist.
+		auditAction := "oncall.escalation_policy_deleted"
 		if dErr := s.State.PGStore.DeleteEscalationPolicy(ctx, sess, tenantID, polID); dErr != nil {
 			if errors.Is(dErr, pgx.ErrNoRows) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
 			}
-			return nil, connect.NewError(connect.CodeInternal, dErr)
+			if errors.Is(dErr, postgres.ErrPolicyReferencedByPages) {
+				if _, archErr := s.State.PGStore.ArchiveEscalationPolicy(ctx, sess, tenantID, polID, true); archErr != nil {
+					if errors.Is(archErr, postgres.ErrPolicyReferencedByPages) {
+						return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot delete or archive escalation policy while active incident pages reference it"))
+					}
+					return nil, mapStoreErrorToConnect(archErr)
+				}
+				auditAction = "oncall.escalation_policy_archived"
+			} else {
+				return nil, mapStoreErrorToConnect(dErr)
+			}
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.escalation_policy_deleted", "openmsp://escalation_policy/"+polID, nil)
+		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, auditAction, "openmsp://escalation_policy/"+polID, nil)
 		if aErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, aErr)
 		}
@@ -955,18 +1067,47 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
 	cur := s.State.escalationPolicies[tenantID]
-	filtered := make([]*v1.EscalationPolicy, 0, len(cur))
-	found := false
-	for _, p := range cur {
-		if p.Id == polID {
-			found = true
-			continue
+	targetIdx := -1
+	for idx, p := range cur {
+		if p != nil && p.Id == polID {
+			targetIdx = idx
+			break
 		}
-		filtered = append(filtered, p)
 	}
-	if !found {
+	if targetIdx < 0 {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
 	}
+
+	var hasActivePages, hasHistoricalPages bool
+	for _, pg := range s.State.incidentPages[tenantID] {
+		if pg == nil || pg.EscalationPolicyId != polID {
+			continue
+		}
+		if pg.Status == "TRIGGERED" || pg.Status == "ACKNOWLEDGED" {
+			hasActivePages = true
+		} else {
+			hasHistoricalPages = true
+		}
+	}
+	if hasActivePages {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot delete or archive escalation policy while active incident pages reference it"))
+	}
+	if hasHistoricalPages {
+		archived := proto.Clone(cur[targetIdx]).(*v1.EscalationPolicy)
+		nowPB := timestamppb.Now()
+		if archived.ArchivedAt == nil {
+			archived.ArchivedAt = nowPB
+		}
+		archived.Version++
+		archived.UpdatedAt = nowPB
+		s.State.escalationPolicies[tenantID][targetIdx] = archived
+		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_archived", "openmsp://escalation_policy/"+polID, nil)
+		return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
+	}
+
+	filtered := make([]*v1.EscalationPolicy, 0, len(cur)-1)
+	filtered = append(filtered, cur[:targetIdx]...)
+	filtered = append(filtered, cur[targetIdx+1:]...)
 	s.State.escalationPolicies[tenantID] = filtered
 	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_deleted", "openmsp://escalation_policy/"+polID, nil)
 	return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
@@ -1135,35 +1276,40 @@ func (s *ControlPlaneServer) deriveTeamPagingWebhookSecret(ctx context.Context, 
 	return hex.EncodeToString(okm), nil
 }
 
-func (s *ControlPlaneServer) deliverPagingCloudEvent(ctx context.Context, sess postgres.SessionContext, ceType string, page *v1.IncidentPage) {
-	if page == nil {
-		return
-	}
-	// M5-P1-09: Never emit customer-tenant paging webhooks for `MSP_INTERNAL` work items / pages!
-	if page.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
-		_, rootInfraID := s.State.ProviderIDs()
-		if page.TenantId != rootInfraID {
-			return
-		}
-	}
-	webhookURL, secretRefURI := s.lookupTeamPagingConfig(ctx, sess, page.TenantId, page.TeamId)
-	if webhookURL == "" {
-		return
-	}
-	signingSecret, sErr := s.deriveTeamPagingWebhookSecret(ctx, page.TenantId, page.TeamId, secretRefURI)
-	if sErr != nil || signingSecret == "" {
-		return
-	}
-	requireHTTPS := s.State.Config.Profile == "production-ha" && !s.State.AllowLoopbackWebhooksForTest
-	blockPrivate := !s.State.AllowLoopbackWebhooksForTest
+const MaxOnCallNotificationAttempts = int32(5)
 
+func onCallNotificationBackoff(attempt int32) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 2 * time.Second
+	case attempt == 2:
+		return 8 * time.Second
+	case attempt == 3:
+		return 20 * time.Second
+	default:
+		return 60 * time.Second
+	}
+}
+
+func buildOnCallOperationID(pageID string, cycleIndex, stepNumber int32, exhausted bool) string {
+	if exhausted {
+		return fmt.Sprintf("%s:c%d:s%d:exhausted", pageID, cycleIndex, stepNumber)
+	}
+	return fmt.Sprintf("%s:c%d:s%d", pageID, cycleIndex, stepNumber)
+}
+
+func buildPagingCloudEventEnvelope(ceType, operationID string, page *v1.IncidentPage, now time.Time) ([]byte, error) {
+	ceID := "ce-oncall-" + operationID
+	if strings.TrimSpace(operationID) == "" {
+		ceID = fmt.Sprintf("ce-oncall-%s-c%d-s%d", page.Id, page.CurrentCycle, page.CurrentStep)
+	}
 	envelope := map[string]any{
 		"specversion":     "1.0",
-		"id":              id.NewV7(),
+		"id":              ceID,
 		"source":          "openmsp://tenant/" + page.TenantId + "/oncall",
 		"type":            ceType,
 		"datacontenttype": "application/json",
-		"time":            time.Now().UTC().Format(time.RFC3339),
+		"time":            now.UTC().Format(time.RFC3339),
 		"data": map[string]any{
 			"page_id":                        page.Id,
 			"tenant_id":                      page.TenantId,
@@ -1173,39 +1319,179 @@ func (s *ControlPlaneServer) deliverPagingCloudEvent(ctx context.Context, sess p
 			"alarm_id":                       page.AlarmId,
 			"status":                         page.Status,
 			"current_step":                   page.CurrentStep,
+			"current_cycle":                  page.CurrentCycle,
+			"pinned_policy_version":          page.PinnedPolicyVersion,
+			"operation_id":                   operationID,
 			"current_responder_pseudonym_id": page.CurrentResponderPseudonymId,
 			"summary":                        page.Summary,
 			"trigger_reason":                 page.TriggerReason,
 		},
 	}
-	bodyBytes, err := json.Marshal(envelope)
+	return json.Marshal(envelope)
+}
+
+func (s *ControlPlaneServer) resolvePagingWebhookTarget(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage) (webhookURL, secretRefURI string, eligible bool) {
+	if page == nil {
+		return "", "", false
+	}
+	// M5-P1-09: Never emit customer-tenant paging webhooks for `MSP_INTERNAL` work items / pages!
+	if page.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
+		_, rootInfraID := s.State.ProviderIDs()
+		if page.TenantId != rootInfraID {
+			return "", "", false
+		}
+	}
+	webhookURL, secretRefURI = s.lookupTeamPagingConfig(ctx, sess, page.TenantId, page.TeamId)
+	if webhookURL == "" {
+		return "", "", false
+	}
+	return webhookURL, secretRefURI, true
+}
+
+// sendPagingWebhookSync executes a synchronous, DNS-pinned, HMAC-signed CloudEvents HTTP POST
+// requiring an explicit HTTP `2xx` status code to report delivery success (`K25`).
+func (s *ControlPlaneServer) sendPagingWebhookSync(
+	ctx context.Context,
+	tenantID, teamID, webhookURL, secretRefURI, operationID string,
+	bodyBytes []byte,
+	now time.Time,
+) (delivered bool, httpStatus int32, errMsg string) {
+	signingSecret, sErr := s.deriveTeamPagingWebhookSecret(ctx, tenantID, teamID, secretRefURI)
+	if sErr != nil || signingSecret == "" {
+		if sErr != nil {
+			return false, 0, sErr.Error()
+		}
+		return false, 0, "empty paging webhook signing secret"
+	}
+	requireHTTPS := s.State.Config.Profile == "production-ha" && !s.State.AllowLoopbackWebhooksForTest
+	blockPrivate := !s.State.AllowLoopbackWebhooksForTest
+	nowUnix := now.UTC().Unix()
+	sig := ComputeWebhookHMACSignature256(signingSecret, nowUnix, bodyBytes)
+
+	dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	targetURL, client, pErr := resolveAndPinWebhookTransport(dCtx, webhookURL, requireHTTPS, blockPrivate)
+	if pErr != nil || client == nil || targetURL == nil {
+		if pErr != nil {
+			return false, 0, pErr.Error()
+		}
+		return false, 0, "failed to pin paging webhook transport"
+	}
+	httpReq, rErr := http.NewRequestWithContext(dCtx, http.MethodPost, targetURL.String(), bytes.NewReader(bodyBytes))
+	if rErr != nil {
+		return false, 0, rErr.Error()
+	}
+	httpReq.Header.Set("Content-Type", "application/cloudevents+json")
+	httpReq.Header.Set("X-OpenMSP-Timestamp", strconv.FormatInt(nowUnix, 10))
+	httpReq.Header.Set("X-OpenMSP-Signature-256", sig)
+	if strings.TrimSpace(operationID) != "" {
+		httpReq.Header.Set("X-OpenMSP-Operation-Id", strings.TrimSpace(operationID))
+	}
+	resp, doErr := client.Do(httpReq)
+	if doErr != nil {
+		return false, 0, doErr.Error()
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, int32(resp.StatusCode), ""
+	}
+	return false, int32(resp.StatusCode), fmt.Sprintf("paging webhook returned HTTP %d", resp.StatusCode)
+}
+
+func mapOutboxStatusToPageDeliveryStatus(outboxStatus string) string {
+	switch strings.ToUpper(strings.TrimSpace(outboxStatus)) {
+	case "DELIVERED":
+		return "DELIVERED"
+	case "DEAD_LETTER", "FAILED":
+		return "DELIVERY_FAILED"
+	default:
+		return "DELIVERY_PENDING"
+	}
+}
+
+func (s *ControlPlaneServer) recordOnCallOutboxAttempt(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	tenantID, pageID, notifID string,
+	delivered bool,
+	httpStatus int32,
+	errMsg string,
+	attemptHint int32,
+	now time.Time,
+) (pageDeliveryStatus string, outboxStatus string, err error) {
+	nextAt := now.UTC().Add(onCallNotificationBackoff(max(int32(1), attemptHint)))
+	if s.State.PGStore != nil {
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		rec, mErr := s.State.PGStore.MarkOnCallNotificationResult(
+			recCtx, sess, tenantID, notifID, delivered, httpStatus, errMsg, MaxOnCallNotificationAttempts, nextAt,
+		)
+		if mErr != nil {
+			if delivered {
+				return "DELIVERED", "DELIVERED", mErr
+			}
+			return "DELIVERY_PENDING", "PENDING", mErr
+		}
+		return mapOutboxStatusToPageDeliveryStatus(rec.Status), rec.Status, nil
+	}
+
+	s.State.mu.Lock()
+	defer s.State.mu.Unlock()
+	outboxStatus = "PENDING"
+	pageDeliveryStatus = "DELIVERY_PENDING"
+	for _, rec := range s.State.oncallOutbox[pageID] {
+		if rec == nil || rec.ID != notifID {
+			continue
+		}
+		rec.Attempts++
+		rec.LastHTTPStatus = httpStatus
+		rec.LastError = strings.TrimSpace(errMsg)
+		rec.UpdatedAt = now.UTC()
+		if delivered {
+			rec.Status = "DELIVERED"
+			t := now.UTC()
+			rec.DeliveredAt = &t
+			outboxStatus = "DELIVERED"
+			pageDeliveryStatus = "DELIVERED"
+		} else if rec.Attempts >= MaxOnCallNotificationAttempts {
+			rec.Status = "DEAD_LETTER"
+			outboxStatus = "DEAD_LETTER"
+			pageDeliveryStatus = "DELIVERY_FAILED"
+		} else {
+			rec.Status = "PENDING"
+			rec.NextAttemptAt = now.UTC().Add(onCallNotificationBackoff(rec.Attempts))
+			outboxStatus = "PENDING"
+			pageDeliveryStatus = "DELIVERY_PENDING"
+		}
+		break
+	}
+	for _, pg := range s.State.incidentPages[tenantID] {
+		if pg != nil && pg.Id == pageID {
+			pg.DeliveryStatus = pageDeliveryStatus
+			pg.UpdatedAt = timestamppb.New(now.UTC())
+			break
+		}
+	}
+	return pageDeliveryStatus, outboxStatus, nil
+}
+
+func (s *ControlPlaneServer) deliverPagingCloudEvent(ctx context.Context, sess postgres.SessionContext, ceType string, page *v1.IncidentPage) {
+	webhookURL, secretRefURI, ok := s.resolvePagingWebhookTarget(ctx, sess, page)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+	opID := fmt.Sprintf("%s:%s:%d", page.Id, ceType, now.UnixNano())
+	bodyBytes, err := buildPagingCloudEventEnvelope(ceType, opID, page, now)
 	if err != nil {
 		return
 	}
-	nowUnix := time.Now().UTC().Unix()
-	sig := ComputeWebhookHMACSignature256(signingSecret, nowUnix, bodyBytes)
-
 	deliverFn := func() {
 		dCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		targetURL, client, pErr := resolveAndPinWebhookTransport(dCtx, webhookURL, requireHTTPS, blockPrivate)
-		if pErr != nil || client == nil || targetURL == nil {
-			return
-		}
-		httpReq, rErr := http.NewRequestWithContext(dCtx, http.MethodPost, targetURL.String(), bytes.NewReader(bodyBytes))
-		if rErr != nil {
-			return
-		}
-		httpReq.Header.Set("Content-Type", "application/cloudevents+json")
-		httpReq.Header.Set("X-OpenMSP-Timestamp", strconv.FormatInt(nowUnix, 10))
-		httpReq.Header.Set("X-OpenMSP-Signature-256", sig)
-		resp, doErr := client.Do(httpReq)
-		if doErr == nil && resp != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-		}
+		_, _, _ = s.sendPagingWebhookSync(dCtx, page.TenantId, page.TeamId, webhookURL, secretRefURI, opID, bodyBytes, now)
 	}
-
 	if s.State.AllowLoopbackWebhooksForTest {
 		deliverFn()
 		return
@@ -1224,13 +1510,118 @@ func (s *ControlPlaneServer) deliverPagingCloudEvent(ctx context.Context, sess p
 	}
 }
 
+func extractTeamIDFromOnCallPayload(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var env struct {
+		Data struct {
+			TeamID string `json:"team_id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(payload, &env) == nil {
+		return strings.TrimSpace(env.Data.TeamID)
+	}
+	return ""
+}
+
+// ProcessPendingOnCallNotificationsAt claims and retries due `PENDING` records in
+// `oncall_notification_outbox` (Postgres or memory), requiring HTTP `2xx` before marking
+// `DELIVERED` and synchronizing `incident_pages.delivery_status` (`K25`).
+func (s *State) ProcessPendingOnCallNotificationsAt(ctx context.Context, now time.Time) (attempted int, deliveredCount int, err error) {
+	if s == nil {
+		return 0, 0, nil
+	}
+	now = now.UTC()
+	cp := &ControlPlaneServer{State: s}
+
+	if s.PGStore != nil {
+		provID, _ := s.ProviderIDs()
+		tenants, lErr := s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
+		if lErr != nil {
+			return 0, 0, lErr
+		}
+		for _, tid := range tenants {
+			sess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				AuthorizedTenantIDs: []string{tid},
+				WriteTenantID:       tid,
+			}
+			claimed, cErr := s.PGStore.ClaimPendingOnCallNotifications(ctx, sess, tid, now, 16)
+			if cErr != nil {
+				return attempted, deliveredCount, cErr
+			}
+			for _, item := range claimed {
+				attempted++
+				teamID := extractTeamIDFromOnCallPayload(item.PayloadJSON)
+				if teamID == "" {
+					if pg, gErr := s.PGStore.GetIncidentPage(ctx, sess, tid, item.PageID); gErr == nil && pg != nil {
+						teamID = pg.TeamId
+					}
+				}
+				_, secretRefURI := cp.lookupTeamPagingConfig(ctx, sess, tid, teamID)
+				ok, status, errStr := cp.sendPagingWebhookSync(ctx, tid, teamID, item.WebhookURL, secretRefURI, item.OperationID, item.PayloadJSON, now)
+				if ok {
+					deliveredCount++
+				}
+				_, _, _ = cp.recordOnCallOutboxAttempt(ctx, sess, tid, item.PageID, item.ID, ok, status, errStr, item.Attempts+1, now)
+			}
+		}
+		return attempted, deliveredCount, nil
+	}
+
+	type memDueNotif struct {
+		rec    postgres.OnCallNotificationRecord
+		teamID string
+	}
+	var due []memDueNotif
+	s.mu.Lock()
+	for pageID, list := range s.oncallOutbox {
+		for _, rec := range list {
+			if rec == nil || !strings.EqualFold(rec.Status, "PENDING") {
+				continue
+			}
+			if rec.NextAttemptAt.After(now) {
+				continue
+			}
+			// Lease for 30s to prevent concurrent double-delivery.
+			rec.NextAttemptAt = now.Add(30 * time.Second)
+			teamID := extractTeamIDFromOnCallPayload(rec.PayloadJSON)
+			if teamID == "" {
+				for _, pg := range s.incidentPages[rec.TenantID] {
+					if pg != nil && pg.Id == pageID {
+						teamID = pg.TeamId
+						break
+					}
+				}
+			}
+			cpRec := *rec
+			cpRec.PayloadJSON = append([]byte(nil), rec.PayloadJSON...)
+			due = append(due, memDueNotif{rec: cpRec, teamID: teamID})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, item := range due {
+		attempted++
+		_, secretRefURI := cp.lookupTeamPagingConfig(ctx, postgres.SessionContext{}, item.rec.TenantID, item.teamID)
+		ok, status, errStr := cp.sendPagingWebhookSync(ctx, item.rec.TenantID, item.teamID, item.rec.WebhookURL, secretRefURI, item.rec.OperationID, item.rec.PayloadJSON, now)
+		if ok {
+			deliveredCount++
+		}
+		_, _, _ = cp.recordOnCallOutboxAttempt(ctx, postgres.SessionContext{}, item.rec.TenantID, item.rec.PageID, item.rec.ID, ok, status, errStr, item.rec.Attempts+1, now)
+	}
+	return attempted, deliveredCount, nil
+}
+
 func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedTeamID string) []*v1.EscalationPolicy {
 	if strings.TrimSpace(assignedTeamID) == "" {
 		return policies
 	}
 	var teamMatched []*v1.EscalationPolicy
 	for _, p := range policies {
-		if p != nil && p.TeamId == assignedTeamID {
+		if p != nil && p.ArchivedAt == nil && p.TeamId == assignedTeamID {
 			teamMatched = append(teamMatched, p)
 		}
 	}
@@ -1238,6 +1629,19 @@ func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedT
 		return teamMatched
 	}
 	return nil
+}
+
+func cloneEscalationSteps(steps []*v1.EscalationStep) []*v1.EscalationStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]*v1.EscalationStep, 0, len(steps))
+	for _, st := range steps {
+		if st != nil {
+			out = append(out, proto.Clone(st).(*v1.EscalationStep))
+		}
+	}
+	return out
 }
 
 func (s *ControlPlaneServer) triggerIncidentPageInternal(
@@ -1251,6 +1655,12 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	summary string,
 	triggerReason string,
 ) (*v1.IncidentPage, *v1.AuditSeal, error) {
+	if pol == nil {
+		return nil, nil, errors.New("escalation policy is required")
+	}
+	if pol.ArchivedAt != nil {
+		return nil, nil, postgres.ErrPolicyArchived
+	}
 	now := time.Now().UTC()
 	if visibility == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED {
 		visibility = v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
@@ -1289,6 +1699,11 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		cleanReason = "manual_trigger"
 	}
 
+	pinnedPolicyVer := pol.Version
+	if pinnedPolicyVer <= 0 {
+		pinnedPolicyVer = 1
+	}
+
 	page := &v1.IncidentPage{
 		Id:                          pageID,
 		TenantId:                    tenantID,
@@ -1298,6 +1713,8 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		TeamId:                      pol.TeamId,
 		Status:                      "TRIGGERED",
 		CurrentStep:                 firstStepNum,
+		CurrentCycle:                0,
+		PinnedPolicyVersion:         pinnedPolicyVer,
 		CurrentResponderPseudonymId: responderID,
 		TemporalWorkflowId:          wfID,
 		Summary:                     cleanSummary,
@@ -1305,6 +1722,31 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		Visibility:                  visibility,
 		TriggeredAt:                 timestamppb.New(now),
 		UpdatedAt:                   timestamppb.New(now),
+	}
+
+	webhookURL, secretRefURI, hasWebhook := s.resolvePagingWebhookTarget(ctx, sess, page)
+	initialOpID := buildOnCallOperationID(page.Id, 0, firstStepNum, false)
+	var initialNotif *postgres.OnCallNotificationRecord
+	if hasWebhook {
+		page.DeliveryStatus = "SAVED_QUEUED"
+		if payloadBytes, mErr := buildPagingCloudEventEnvelope("io.openmsp.oncall.page.triggered.v1", initialOpID, page, now); mErr == nil {
+			initialNotif = &postgres.OnCallNotificationRecord{
+				ID:            id.NewV7(),
+				TenantID:      tenantID,
+				PageID:        page.Id,
+				CycleIndex:    0,
+				StepNumber:    firstStepNum,
+				OperationID:   initialOpID,
+				WebhookURL:    webhookURL,
+				PayloadJSON:   payloadBytes,
+				Status:        "PENDING",
+				NextAttemptAt: now,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}
+		}
+	} else {
+		page.DeliveryStatus = "SKIPPED"
 	}
 
 	wfSteps := make([]temporal.OnCallStepSpec, 0, len(pol.Steps))
@@ -1341,19 +1783,21 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	walBytes, _ := json.Marshal(wfEnv)
 
 	auditPayload := map[string]any{
-		"policy_id":    pol.Id,
-		"team_id":      pol.TeamId,
-		"work_item_id": page.WorkItemId,
-		"responder":    page.CurrentResponderPseudonymId,
-		"step":         page.CurrentStep,
-		"reason":       page.TriggerReason,
-		"visibility":   page.Visibility.String(),
+		"policy_id":             pol.Id,
+		"pinned_policy_version": pinnedPolicyVer,
+		"team_id":               pol.TeamId,
+		"work_item_id":          page.WorkItemId,
+		"responder":             page.CurrentResponderPseudonymId,
+		"step":                  page.CurrentStep,
+		"cycle":                 page.CurrentCycle,
+		"reason":                page.TriggerReason,
+		"visibility":            page.Visibility.String(),
 	}
 
 	var seal *v1.AuditSeal
 	if s.State.PGStore != nil {
 		auditIn := s.State.BuildAuditInput(tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
-		stored, deduped, sealedEntry, uErr := s.State.PGStore.TriggerIncidentPageAtomic(ctx, sess, page, walBytes, &auditIn)
+		stored, deduped, sealedEntry, uErr := s.State.PGStore.TriggerIncidentPageAtomicWithNotification(ctx, sess, page, walBytes, initialNotif, &auditIn)
 		if uErr != nil {
 			return nil, nil, uErr
 		}
@@ -1376,6 +1820,22 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 			}
 		}
 		s.State.incidentPages[tenantID] = append([]*v1.IncidentPage{proto.Clone(page).(*v1.IncidentPage)}, s.State.incidentPages[tenantID]...)
+		if s.State.incidentPagePinnedSteps == nil {
+			s.State.incidentPagePinnedSteps = make(map[string][]*v1.EscalationStep)
+		}
+		s.State.incidentPagePinnedSteps[page.Id] = cloneEscalationSteps(pol.Steps)
+		if s.State.incidentPageLastOpID == nil {
+			s.State.incidentPageLastOpID = make(map[string]string)
+		}
+		s.State.incidentPageLastOpID[page.Id] = initialOpID
+		if initialNotif != nil {
+			if s.State.oncallOutbox == nil {
+				s.State.oncallOutbox = make(map[string][]*postgres.OnCallNotificationRecord)
+			}
+			nCopy := *initialNotif
+			nCopy.PayloadJSON = append([]byte(nil), initialNotif.PayloadJSON...)
+			s.State.oncallOutbox[page.Id] = append(s.State.oncallOutbox[page.Id], &nCopy)
+		}
 		seal = s.State.appendAuditLocked(tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
 		s.State.mu.Unlock()
 	}
@@ -1384,7 +1844,13 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		_ = s.State.Temporal.DispatchNow(ctx, wfEnv)
 	}
 
-	s.deliverPagingCloudEvent(ctx, sess, "io.openmsp.oncall.page.triggered.v1", page)
+	// K25 + W32: Attempt synchronous 2xx delivery of the durably queued notification and reflect
+	// exact delivery state (`DELIVERED` | `DELIVERY_PENDING` | `DELIVERY_FAILED`) on the returned page!
+	if initialNotif != nil {
+		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, initialNotif.WebhookURL, secretRefURI, initialNotif.OperationID, initialNotif.PayloadJSON, now)
+		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, initialNotif.ID, ok, status, errStr, 1, now)
+		page.DeliveryStatus = delivStatus
+	}
 	return page, seal, nil
 }
 
@@ -1430,16 +1896,14 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found in tenant"))
 			}
 		}
-		policies, lErr := s.State.PGStore.ListEscalationPolicies(ctx, sess, tenantID, "")
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		for _, p := range policies {
-			if p.Id == polID {
-				pol = p
-				break
+		fetched, pErr := s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, polID)
+		if pErr != nil {
+			if errors.Is(pErr, pgx.ErrNoRows) {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
 			}
+			return nil, mapStoreErrorToConnect(pErr)
 		}
+		pol = fetched
 	} else {
 		s.State.mu.RLock()
 		if workItemID != "" {
@@ -1459,7 +1923,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 			}
 		}
 		for _, p := range s.State.escalationPolicies[tenantID] {
-			if p.Id == polID {
+			if p != nil && p.Id == polID {
 				pol = proto.Clone(p).(*v1.EscalationPolicy)
 				break
 			}
@@ -1469,22 +1933,28 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 	if pol == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
 	}
-
-	page, seal, tErr := s.triggerIncidentPageInternal(
-		ctx,
-		caller,
-		tenantID,
-		pol,
-		workItemID,
-		alarmID,
-		pageVisibility,
-		req.Msg.Summary,
-		firstNonEmptyString(req.Msg.TriggerReason, "manual_trigger"),
-	)
-	if tErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, tErr)
+	if pol.ArchivedAt != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, postgres.ErrPolicyArchived)
 	}
-	return connect.NewResponse(&v1.TriggerIncidentPageResponse{Page: page, AuditSeal: seal}), nil
+
+	// B01 + W27: Enforce durable command idempotency even when `work_item_id == ""` (manual page double-click!).
+	return runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func() (*v1.TriggerIncidentPageResponse, error) {
+		page, seal, tErr := s.triggerIncidentPageInternal(
+			ctx,
+			caller,
+			tenantID,
+			pol,
+			workItemID,
+			alarmID,
+			pageVisibility,
+			req.Msg.Summary,
+			firstNonEmptyString(req.Msg.TriggerReason, "manual_trigger"),
+		)
+		if tErr != nil {
+			return nil, mapStoreErrorToConnect(tErr)
+		}
+		return &v1.TriggerIncidentPageResponse{Page: page, AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
@@ -1501,113 +1971,141 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 		return nil, err
 	}
 
-	note := strings.TrimSpace(req.Msg.Note)
-	action := "oncall.page_acknowledged"
-	targetStatus := "ACKNOWLEDGED"
-	if req.Msg.Resolve {
-		action = "oncall.page_resolved"
-		targetStatus = "RESOLVED"
-	}
-
-	buildAckEnvelope := func(wfID string) temporal.WALDispatchEnvelope {
-		return temporal.WALDispatchEnvelope{
-			DispatchKind: "signal_oncall_ack",
-			TenantID:     tenantID,
-			WorkflowID:   wfID,
-			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &temporal.OnCallAckSignalPayload{
-				TenantID:            tenantID,
-				PageID:              pageID,
-				AcknowledgedBySubID: caller.SubjectID,
-				Resolved:            req.Msg.Resolve,
-				Note:                note,
-			},
+	return runIdempotent(ctx, s.State, caller, tenantID, "AcknowledgeIncidentPage", req.Msg.IdempotencyKey, req.Msg, func() (*v1.AcknowledgeIncidentPageResponse, error) {
+		note := strings.TrimSpace(req.Msg.Note)
+		action := "oncall.page_acknowledged"
+		targetStatus := "ACKNOWLEDGED"
+		if req.Msg.Resolve {
+			action = "oncall.page_resolved"
+			targetStatus = "RESOLVED"
 		}
-	}
 
-	now := timestamppb.Now()
-	var updated *v1.IncidentPage
-	var seal *v1.AuditSeal
-	var sess postgres.SessionContext
-
-	if s.State.PGStore != nil {
-		var sErr error
-		sess, sErr = s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+		buildAckEnvelope := func(wfID string) temporal.WALDispatchEnvelope {
+			return temporal.WALDispatchEnvelope{
+				DispatchKind: "signal_oncall_ack",
+				TenantID:     tenantID,
+				WorkflowID:   wfID,
+				SignalName:   temporal.SignalOnCallAck,
+				OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+					TenantID:            tenantID,
+					PageID:              pageID,
+					AcknowledgedBySubID: caller.SubjectID,
+					Resolved:            req.Msg.Resolve,
+					Note:                note,
+				},
+			}
 		}
-		auditIn := s.State.BuildAuditInput(tenantID, caller, action, "openmsp://incident_page/"+pageID, map[string]any{
-			"status": targetStatus,
-			"note":   note,
-		})
-		var sealedEntry *audit.Entry
-		var uErr error
-		updated, sealedEntry, uErr = s.State.PGStore.AcknowledgeIncidentPageAtomic(
-			ctx,
-			sess,
-			tenantID,
-			pageID,
-			caller.SubjectID,
-			req.Msg.Resolve,
-			caller.IsMSP(),
-			func(wfID string) []byte {
-				b, _ := json.Marshal(buildAckEnvelope(wfID))
-				return b
-			},
-			&auditIn,
-		)
-		if uErr != nil {
-			if errors.Is(uErr, pgx.ErrNoRows) {
+
+		now := timestamppb.Now()
+		var updated *v1.IncidentPage
+		var seal *v1.AuditSeal
+		var sess postgres.SessionContext
+
+		if s.State.PGStore != nil {
+			var sErr error
+			sess, sErr = s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			// W32: If the page is ALREADY RESOLVED, return it cleanly WITHOUT emitting a misleading
+			// active-ack Temporal signal or paging webhook!
+			cur, gErr := s.State.PGStore.GetIncidentPage(ctx, sess, tenantID, pageID)
+			if gErr != nil {
+				if errors.Is(gErr, pgx.ErrNoRows) {
+					return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
+				}
+				return nil, mapStoreErrorToConnect(gErr)
+			}
+			if !CanViewVisibility(caller, cur.Visibility) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
 			}
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		if sealedEntry != nil {
-			seal = auditEntryToProto(*sealedEntry)
-		}
-	} else {
-		s.State.mu.Lock()
-		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Id == pageID {
-				if !CanViewVisibility(caller, pg.Visibility) {
+			if cur.Status == "RESOLVED" {
+				return &v1.AcknowledgeIncidentPageResponse{Page: cur}, nil
+			}
+
+			auditIn := s.State.BuildAuditInput(tenantID, caller, action, "openmsp://incident_page/"+pageID, map[string]any{
+				"status": targetStatus,
+				"note":   note,
+			})
+			var sealedEntry *audit.Entry
+			var uErr error
+			updated, sealedEntry, uErr = s.State.PGStore.AcknowledgeIncidentPageAtomic(
+				ctx,
+				sess,
+				tenantID,
+				pageID,
+				caller.SubjectID,
+				req.Msg.Resolve,
+				caller.IsMSP(),
+				func(wfID string) []byte {
+					b, _ := json.Marshal(buildAckEnvelope(wfID))
+					return b
+				},
+				&auditIn,
+			)
+			if uErr != nil {
+				if errors.Is(uErr, pgx.ErrNoRows) {
+					return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
+				}
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			if sealedEntry != nil {
+				seal = auditEntryToProto(*sealedEntry)
+			}
+		} else {
+			s.State.mu.Lock()
+			var alreadyResolved *v1.IncidentPage
+			for _, pg := range s.State.incidentPages[tenantID] {
+				if pg.Id == pageID {
+					if !CanViewVisibility(caller, pg.Visibility) {
+						break
+					}
+					// W32: Already RESOLVED -> return unchanged without emitting active-ack signal!
+					if pg.Status == "RESOLVED" {
+						alreadyResolved = proto.Clone(pg).(*v1.IncidentPage)
+						break
+					}
+					if pg.AcknowledgedAt == nil {
+						pg.AcknowledgedAt = now
+						pg.AcknowledgedByPseudonymId = caller.SubjectID
+					}
+					if req.Msg.Resolve {
+						pg.Status = "RESOLVED"
+						pg.ResolvedAt = now
+					} else {
+						pg.Status = "ACKNOWLEDGED"
+					}
+					pg.UpdatedAt = now
+					updated = proto.Clone(pg).(*v1.IncidentPage)
 					break
 				}
-				if pg.AcknowledgedAt == nil {
-					pg.AcknowledgedAt = now
-					pg.AcknowledgedByPseudonymId = caller.SubjectID
-				}
-				if req.Msg.Resolve {
-					pg.Status = "RESOLVED"
-					pg.ResolvedAt = now
-				} else if pg.Status != "RESOLVED" {
-					pg.Status = "ACKNOWLEDGED"
-				}
-				pg.UpdatedAt = now
-				updated = proto.Clone(pg).(*v1.IncidentPage)
-				break
 			}
-		}
-		if updated == nil {
+			if alreadyResolved != nil {
+				s.State.mu.Unlock()
+				return &v1.AcknowledgeIncidentPageResponse{Page: alreadyResolved}, nil
+			}
+			if updated == nil {
+				s.State.mu.Unlock()
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
+			}
+			seal = s.State.appendAuditLocked(tenantID, caller, action, "openmsp://incident_page/"+updated.Id, map[string]any{
+				"status": updated.Status,
+				"note":   note,
+			})
 			s.State.mu.Unlock()
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
 		}
-		seal = s.State.appendAuditLocked(tenantID, caller, action, "openmsp://incident_page/"+updated.Id, map[string]any{
-			"status": updated.Status,
-			"note":   note,
-		})
-		s.State.mu.Unlock()
-	}
 
-	if s.State.Temporal != nil && updated.TemporalWorkflowId != "" {
-		_ = s.State.Temporal.DispatchNow(ctx, buildAckEnvelope(updated.TemporalWorkflowId))
-	}
+		if s.State.Temporal != nil && updated.TemporalWorkflowId != "" {
+			_ = s.State.Temporal.DispatchNow(ctx, buildAckEnvelope(updated.TemporalWorkflowId))
+		}
 
-	ceType := "io.openmsp.oncall.page.acknowledged.v1"
-	if req.Msg.Resolve {
-		ceType = "io.openmsp.oncall.page.resolved.v1"
-	}
-	s.deliverPagingCloudEvent(ctx, sess, ceType, updated)
-	return connect.NewResponse(&v1.AcknowledgeIncidentPageResponse{Page: updated, AuditSeal: seal}), nil
+		ceType := "io.openmsp.oncall.page.acknowledged.v1"
+		if req.Msg.Resolve {
+			ceType = "io.openmsp.oncall.page.resolved.v1"
+		}
+		s.deliverPagingCloudEvent(ctx, sess, ceType, updated)
+		return &v1.AcknowledgeIncidentPageResponse{Page: updated, AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListIncidentPages(ctx context.Context, req *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error) {
@@ -1656,8 +2154,45 @@ func (s *ControlPlaneServer) ListIncidentPages(ctx context.Context, req *connect
 	return connect.NewResponse(&v1.ListIncidentPagesResponse{Pages: out}), nil
 }
 
+func selectPinnedStep(steps []*v1.EscalationStep, stepNum int32) *v1.EscalationStep {
+	for _, st := range steps {
+		if st != nil && st.StepNumber == stepNum {
+			return st
+		}
+	}
+	if stepNum >= 1 && int(stepNum-1) < len(steps) && steps[stepNum-1] != nil {
+		return steps[stepNum-1]
+	}
+	return nil
+}
+
+func (s *ControlPlaneServer) findExistingStepOutbox(ctx context.Context, sess postgres.SessionContext, tenantID, pageID string, cycleIndex, stepNum int32) *postgres.OnCallNotificationRecord {
+	if s.State.PGStore != nil {
+		list, err := s.State.PGStore.ListOnCallNotificationsForPage(ctx, sess, tenantID, pageID)
+		if err == nil {
+			for i := range list {
+				if list[i].CycleIndex == cycleIndex && list[i].StepNumber == stepNum {
+					cp := list[i]
+					return &cp
+				}
+			}
+		}
+		return nil
+	}
+	s.State.mu.RLock()
+	defer s.State.mu.RUnlock()
+	for _, rec := range s.State.oncallOutbox[pageID] {
+		if rec != nil && rec.CycleIndex == cycleIndex && rec.StepNumber == stepNum {
+			cp := *rec
+			cp.PayloadJSON = append([]byte(nil), rec.PayloadJSON...)
+			return &cp
+		}
+	}
+	return nil
+}
+
 // handleInternalAdvanceOnCallStep handles authenticated Temporal worker callbacks on
-// `POST /internal/v1/oncall/advance-step` as durable escalation timers fire.
+// `POST /internal/v1/oncall/advance-step` as durable escalation timers fire (`K25`, `K26`, `K27`).
 func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
@@ -1665,11 +2200,17 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<18)
 	var req struct {
-		TenantID   string `json:"tenant_id"`
-		PageID     string `json:"page_id"`
-		StepNumber int32  `json:"step_number"`
-		CycleIndex int32  `json:"cycle_index"`
-		Exhausted  bool   `json:"exhausted"`
+		TenantID            string `json:"tenant_id"`
+		PageID              string `json:"page_id"`
+		StepNumber          int32  `json:"step_number"`
+		CycleIndex          int32  `json:"cycle_index"`
+		OperationID         string `json:"operation_id"`
+		Exhausted           bool   `json:"exhausted"`
+		PinnedPolicyVersion int64  `json:"pinned_policy_version"`
+		PinnedTarget        *struct {
+			TargetKind string `json:"target_kind"`
+			TargetID   string `json:"target_id"`
+		} `json:"pinned_target"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeTMFError(w, http.StatusBadRequest, "400", "invalid JSON request")
@@ -1685,12 +2226,19 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		writeTMFError(w, http.StatusBadRequest, "400", "canonical page_id UUID is required")
 		return
 	}
+	if req.CycleIndex < 0 {
+		writeTMFError(w, http.StatusBadRequest, "400", "cycle_index must be >= 0")
+		return
+	}
 
 	ctx := r.Context()
 	now := time.Now().UTC()
-	var sess postgres.SessionContext
-	var page *v1.IncidentPage
-	var pol *v1.EscalationPolicy
+	var (
+		sess        postgres.SessionContext
+		page        *v1.IncidentPage
+		pinnedSteps []*v1.EscalationStep
+		legacyPol   *v1.EscalationPolicy
+	)
 
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
@@ -1702,26 +2250,25 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 			AuthorizedTenantIDs: []string{tenantID},
 			WriteTenantID:       tenantID,
 		}
-		var gErr error
-		page, gErr = s.State.PGStore.GetIncidentPage(ctx, sess, tenantID, pageID)
-		if gErr != nil || page == nil {
+		snap, gErr := s.State.PGStore.GetIncidentPageWithSnapshot(ctx, sess, tenantID, pageID)
+		if gErr != nil || snap == nil || snap.Page == nil {
 			writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
 			return
 		}
+		page = snap.Page
+		pinnedSteps = snap.PinnedSteps
 		if page.Status != "TRIGGERED" {
 			writeTMFJSON(w, http.StatusOK, map[string]any{
 				"status":           page.Status,
+				"delivery_status":  page.DeliveryStatus,
 				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
 				"already_terminal": true,
 			})
 			return
 		}
-		policies, _ := s.State.PGStore.ListEscalationPolicies(ctx, sess, tenantID, "")
-		for _, p := range policies {
-			if p.Id == page.EscalationPolicyId {
-				pol = p
-				break
-			}
+		if len(pinnedSteps) == 0 {
+			legacyPol, _ = s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, page.EscalationPolicyId)
 		}
 	} else {
 		s.State.mu.RLock()
@@ -1732,10 +2279,13 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 			}
 		}
 		if page != nil {
-			for _, p := range s.State.escalationPolicies[tenantID] {
-				if p.Id == page.EscalationPolicyId {
-					pol = proto.Clone(p).(*v1.EscalationPolicy)
-					break
+			pinnedSteps = cloneEscalationSteps(s.State.incidentPagePinnedSteps[pageID])
+			if len(pinnedSteps) == 0 {
+				for _, p := range s.State.escalationPolicies[tenantID] {
+					if p != nil && p.Id == page.EscalationPolicyId {
+						legacyPol = proto.Clone(p).(*v1.EscalationPolicy)
+						break
+					}
 				}
 			}
 		}
@@ -1747,7 +2297,9 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		if page.Status != "TRIGGERED" {
 			writeTMFJSON(w, http.StatusOK, map[string]any{
 				"status":           page.Status,
+				"delivery_status":  page.DeliveryStatus,
 				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
 				"already_terminal": true,
 			})
 			return
@@ -1755,25 +2307,38 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 	}
 
 	stepNum := max(int32(1), req.StepNumber)
-	nextResponder := page.CurrentResponderPseudonymId
+	if req.Exhausted {
+		stepNum = page.CurrentStep
+	}
+	opID := firstNonEmptyString(req.OperationID, r.Header.Get("X-OpenMSP-Operation-Id"))
+	if opID == "" {
+		opID = buildOnCallOperationID(pageID, req.CycleIndex, stepNum, req.Exhausted)
+	}
+
+	// K27: Resolve responder strictly from the page's PINNED step snapshot (falling back to
+	// request `pinned_target`, then archived/legacy policy only if no pinned steps exist), while
+	// evaluating `"schedule"` targets dynamically against current time `now`!
+	nextResponder := ""
 	auditAction := "oncall.page_escalated"
 	targetStatus := "TRIGGERED"
 	if req.Exhausted {
 		auditAction = "oncall.page_exhausted"
 		targetStatus = "EXHAUSTED"
-		stepNum = page.CurrentStep
+		nextResponder = page.CurrentResponderPseudonymId
 	} else {
 		var targetStep *v1.EscalationStep
-		if pol != nil {
-			for _, st := range pol.Steps {
-				if st.StepNumber == stepNum {
-					targetStep = st
-					break
-				}
+		if len(pinnedSteps) > 0 {
+			targetStep = selectPinnedStep(pinnedSteps, stepNum)
+		}
+		if targetStep == nil && req.PinnedTarget != nil && strings.TrimSpace(req.PinnedTarget.TargetKind) != "" {
+			targetStep = &v1.EscalationStep{
+				StepNumber: stepNum,
+				TargetKind: strings.ToLower(strings.TrimSpace(req.PinnedTarget.TargetKind)),
+				TargetId:   strings.TrimSpace(req.PinnedTarget.TargetID),
 			}
-			if targetStep == nil && int(stepNum-1) < len(pol.Steps) && stepNum >= 1 {
-				targetStep = pol.Steps[stepNum-1]
-			}
+		}
+		if targetStep == nil && legacyPol != nil {
+			targetStep = selectPinnedStep(legacyPol.Steps, stepNum)
 		}
 		if targetStep != nil {
 			nextResponder = s.resolveStepResponderInternal(ctx, sess, tenantID, page.TeamId, targetStep, now)
@@ -1781,77 +2346,288 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 	}
 
 	auditPayload := map[string]any{
-		"status":    targetStatus,
-		"step":      stepNum,
-		"responder": nextResponder,
-		"cycle":     req.CycleIndex,
+		"status":       targetStatus,
+		"step":         stepNum,
+		"responder":    nextResponder,
+		"cycle":        req.CycleIndex,
+		"operation_id": opID,
 	}
+
+	previewPage := proto.Clone(page).(*v1.IncidentPage)
+	previewPage.Status = targetStatus
+	previewPage.CurrentStep = stepNum
+	previewPage.CurrentCycle = req.CycleIndex
+	previewPage.CurrentResponderPseudonymId = nextResponder
+
+	webhookURL, secretRefURI, hasWebhook := s.resolvePagingWebhookTarget(ctx, sess, previewPage)
+	ceType := "io.openmsp.oncall.page.escalated.v1"
+	if req.Exhausted {
+		ceType = "io.openmsp.oncall.page.exhausted.v1"
+	}
+	var stepNotif *postgres.OnCallNotificationRecord
+	if hasWebhook && !req.Exhausted {
+		if payloadBytes, mErr := buildPagingCloudEventEnvelope(ceType, opID, previewPage, now); mErr == nil {
+			stepNotif = &postgres.OnCallNotificationRecord{
+				ID:            id.NewV7(),
+				TenantID:      tenantID,
+				PageID:        page.Id,
+				CycleIndex:    req.CycleIndex,
+				StepNumber:    stepNum,
+				OperationID:   opID,
+				WebhookURL:    webhookURL,
+				PayloadJSON:   payloadBytes,
+				Status:        "PENDING",
+				NextAttemptAt: now,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}
+		}
+	}
+
+	var (
+		alreadyTerm bool
+		isDuplicate bool
+		savedNotif  *postgres.OnCallNotificationRecord
+	)
 
 	if s.State.PGStore != nil {
 		auditIn := s.State.BuildAuditInput(tenantID, workerCaller, auditAction, "openmsp://incident_page/"+page.Id, auditPayload)
-		updated, alreadyTerm, uErr := s.State.PGStore.AdvanceIncidentPageStepConditional(
-			ctx,
-			sess,
-			tenantID,
-			page.Id,
-			req.Exhausted,
-			stepNum,
-			nextResponder,
-			&auditIn,
-		)
+		casRes, uErr := s.State.PGStore.AdvanceIncidentPageStepCAS(ctx, sess, postgres.AdvanceIncidentPageStepInput{
+			TenantID:        tenantID,
+			PageID:          page.Id,
+			CycleIndex:      req.CycleIndex,
+			NextStep:        stepNum,
+			Exhausted:       req.Exhausted,
+			NextResponderID: nextResponder,
+			OperationID:     opID,
+			Notification:    stepNotif,
+			AuditIn:         &auditIn,
+		})
 		if uErr != nil {
+			if errors.Is(uErr, postgres.ErrStaleEscalationStep) || errors.Is(uErr, postgres.ErrVersionConflict) {
+				writeTMFJSON(w, http.StatusConflict, map[string]any{
+					"error":            uErr.Error(),
+					"status":           page.Status,
+					"current_step":     page.CurrentStep,
+					"current_cycle":    page.CurrentCycle,
+					"already_terminal": false,
+				})
+				return
+			}
 			writeTMFError(w, http.StatusInternalServerError, "500", uErr.Error())
 			return
 		}
-		if alreadyTerm {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
-				"status":           updated.Status,
-				"current_step":     updated.CurrentStep,
-				"already_terminal": true,
-			})
-			return
-		}
-		page = updated
+		page = casRes.Page
+		alreadyTerm = casRes.AlreadyTerminal
+		isDuplicate = casRes.Duplicate
+		savedNotif = casRes.Notification
 	} else {
 		s.State.mu.Lock()
-		alreadyTerm := false
+		var staleErr error
+		found := false
 		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Id == page.Id {
-				if pg.Status != "TRIGGERED" {
+			if pg.Id != page.Id {
+				continue
+			}
+			found = true
+			if pg.Status != "TRIGGERED" {
+				page = proto.Clone(pg).(*v1.IncidentPage)
+				alreadyTerm = true
+				break
+			}
+			if opID != "" && s.State.incidentPageLastOpID[pageID] == opID {
+				page = proto.Clone(pg).(*v1.IncidentPage)
+				isDuplicate = true
+				break
+			}
+			if !req.Exhausted {
+				if req.CycleIndex == pg.CurrentCycle && stepNum == pg.CurrentStep {
 					page = proto.Clone(pg).(*v1.IncidentPage)
-					alreadyTerm = true
+					isDuplicate = true
 					break
 				}
-				pg.Status = targetStatus
-				pg.CurrentStep = stepNum
-				pg.CurrentResponderPseudonymId = nextResponder
-				pg.UpdatedAt = timestamppb.New(now)
+				if req.CycleIndex < pg.CurrentCycle || (req.CycleIndex == pg.CurrentCycle && stepNum < pg.CurrentStep) {
+					staleErr = fmt.Errorf("%w: page at (cycle=%d, step=%d) rejected (cycle=%d, step=%d)",
+						postgres.ErrStaleEscalationStep, pg.CurrentCycle, pg.CurrentStep, req.CycleIndex, stepNum)
+					page = proto.Clone(pg).(*v1.IncidentPage)
+					break
+				}
+			} else if req.CycleIndex < pg.CurrentCycle {
+				staleErr = fmt.Errorf("%w: page at cycle=%d rejected exhaustion for cycle=%d",
+					postgres.ErrStaleEscalationStep, pg.CurrentCycle, req.CycleIndex)
 				page = proto.Clone(pg).(*v1.IncidentPage)
 				break
 			}
-		}
-		if !alreadyTerm {
+
+			pg.Status = targetStatus
+			pg.CurrentCycle = max(pg.CurrentCycle, req.CycleIndex)
+			pg.CurrentStep = stepNum
+			pg.CurrentResponderPseudonymId = nextResponder
+			if stepNotif != nil {
+				pg.DeliveryStatus = "SAVED_QUEUED"
+			}
+			pg.UpdatedAt = timestamppb.New(now)
+			if s.State.incidentPageLastOpID == nil {
+				s.State.incidentPageLastOpID = make(map[string]string)
+			}
+			s.State.incidentPageLastOpID[pageID] = opID
+			if stepNotif != nil {
+				if s.State.oncallOutbox == nil {
+					s.State.oncallOutbox = make(map[string][]*postgres.OnCallNotificationRecord)
+				}
+				var existingNotif *postgres.OnCallNotificationRecord
+				for _, rec := range s.State.oncallOutbox[pageID] {
+					if rec != nil && rec.CycleIndex == req.CycleIndex && rec.StepNumber == stepNum {
+						existingNotif = rec
+						break
+					}
+				}
+				if existingNotif == nil {
+					nCopy := *stepNotif
+					nCopy.PayloadJSON = append([]byte(nil), stepNotif.PayloadJSON...)
+					s.State.oncallOutbox[pageID] = append(s.State.oncallOutbox[pageID], &nCopy)
+					savedNotif = &nCopy
+				} else {
+					cp := *existingNotif
+					savedNotif = &cp
+				}
+			}
 			s.State.appendAuditLocked(tenantID, workerCaller, auditAction, "openmsp://incident_page/"+page.Id, auditPayload)
+			page = proto.Clone(pg).(*v1.IncidentPage)
+			break
 		}
 		s.State.mu.Unlock()
-		if alreadyTerm {
-			writeTMFJSON(w, http.StatusOK, map[string]any{
+		if !found {
+			writeTMFError(w, http.StatusNotFound, "404", "incident page not found")
+			return
+		}
+		if staleErr != nil {
+			writeTMFJSON(w, http.StatusConflict, map[string]any{
+				"error":            staleErr.Error(),
 				"status":           page.Status,
 				"current_step":     page.CurrentStep,
-				"already_terminal": true,
+				"current_cycle":    page.CurrentCycle,
+				"already_terminal": false,
 			})
 			return
 		}
 	}
 
-	if req.Exhausted {
-		s.deliverPagingCloudEvent(ctx, sess, "io.openmsp.oncall.page.exhausted.v1", page)
-	} else {
-		s.deliverPagingCloudEvent(ctx, sess, "io.openmsp.oncall.page.escalated.v1", page)
+	if alreadyTerm {
+		writeTMFJSON(w, http.StatusOK, map[string]any{
+			"status":           page.Status,
+			"delivery_status":  page.DeliveryStatus,
+			"current_step":     page.CurrentStep,
+			"current_cycle":    page.CurrentCycle,
+			"already_terminal": true,
+		})
+		return
 	}
+
+	if isDuplicate {
+		// K26 + K25: If prior delivery for this exact `(cycle, step)` is already DELIVERED (or
+		// no webhook is configured), return cached receipt with ZERO duplicate webhook! If prior
+		// delivery failed (outbox still PENDING/FAILED/DEAD_LETTER), retry delivery now!
+		if !hasWebhook || req.Exhausted {
+			writeTMFJSON(w, http.StatusOK, map[string]any{
+				"status":           page.Status,
+				"delivery_status":  page.DeliveryStatus,
+				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
+				"already_terminal": false,
+				"duplicate":        true,
+				"deduplicated":     true,
+			})
+			return
+		}
+		existingOutbox := s.findExistingStepOutbox(ctx, sess, tenantID, page.Id, req.CycleIndex, stepNum)
+		if existingOutbox == nil || strings.EqualFold(existingOutbox.Status, "DELIVERED") {
+			writeTMFJSON(w, http.StatusOK, map[string]any{
+				"status":           page.Status,
+				"delivery_status":  page.DeliveryStatus,
+				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
+				"already_terminal": false,
+				"duplicate":        true,
+				"deduplicated":     true,
+			})
+			return
+		}
+		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, existingOutbox.WebhookURL, secretRefURI, existingOutbox.OperationID, existingOutbox.PayloadJSON, now)
+		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, existingOutbox.ID, ok, status, errStr, existingOutbox.Attempts+1, now)
+		page.DeliveryStatus = delivStatus
+		if !ok {
+			writeTMFJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":           page.Status,
+				"delivery_status":  delivStatus,
+				"delivery_failed":  true,
+				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
+				"already_terminal": false,
+				"duplicate":        true,
+				"deduplicated":     true,
+				"error":            errStr,
+			})
+			return
+		}
+		writeTMFJSON(w, http.StatusOK, map[string]any{
+			"status":           page.Status,
+			"delivery_status":  delivStatus,
+			"current_step":     page.CurrentStep,
+			"current_cycle":    page.CurrentCycle,
+			"already_terminal": false,
+			"duplicate":        true,
+			"deduplicated":     true,
+		})
+		return
+	}
+
+	if req.Exhausted {
+		if hasWebhook {
+			if bodyBytes, mErr := buildPagingCloudEventEnvelope(ceType, opID, page, now); mErr == nil {
+				ok, _, _ := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, webhookURL, secretRefURI, opID, bodyBytes, now)
+				if ok {
+					page.DeliveryStatus = "DELIVERED"
+				} else {
+					page.DeliveryStatus = "DELIVERY_FAILED"
+				}
+			}
+		}
+		writeTMFJSON(w, http.StatusOK, map[string]any{
+			"status":           page.Status,
+			"delivery_status":  page.DeliveryStatus,
+			"current_step":     page.CurrentStep,
+			"current_cycle":    page.CurrentCycle,
+			"already_terminal": false,
+		})
+		return
+	}
+
+	// K25: Synchronously attempt 2xx delivery of the persisted step notification; return HTTP 503
+	// with `delivery_failed: true` if the pager webhook did not accept it so Temporal retries!
+	if savedNotif != nil {
+		ok, status, errStr := s.sendPagingWebhookSync(ctx, tenantID, page.TeamId, savedNotif.WebhookURL, secretRefURI, savedNotif.OperationID, savedNotif.PayloadJSON, now)
+		delivStatus, _, _ := s.recordOnCallOutboxAttempt(ctx, sess, tenantID, page.Id, savedNotif.ID, ok, status, errStr, savedNotif.Attempts+1, now)
+		page.DeliveryStatus = delivStatus
+		if !ok {
+			writeTMFJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":           page.Status,
+				"delivery_status":  delivStatus,
+				"delivery_failed":  true,
+				"current_step":     page.CurrentStep,
+				"current_cycle":    page.CurrentCycle,
+				"already_terminal": false,
+				"error":            errStr,
+			})
+			return
+		}
+	}
+
 	writeTMFJSON(w, http.StatusOK, map[string]any{
 		"status":           page.Status,
+		"delivery_status":  page.DeliveryStatus,
 		"current_step":     page.CurrentStep,
+		"current_cycle":    page.CurrentCycle,
 		"already_terminal": false,
 	})
 }
@@ -1938,10 +2714,14 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 	}
 }
 
-// Auto-trigger hooks for P1/P2 Trouble Tickets, critical Alarms, and SLA Warnings.
+// Auto-trigger hooks for P1/P2 Trouble Tickets (create, priority promotion, team reassignment `B25`),
+// critical Alarms, and SLA Warnings.
 func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) {
-	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 {
+	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET || wi.Priority <= 0 || isTerminalWorkItemState(wi.LifecycleState) {
 		return
+	}
+	if strings.TrimSpace(caller.SubjectID) == "" {
+		caller = CallerPrincipal{SubjectID: id.DemoActorAgentID, Role: "msp_operator"}
 	}
 	var policies []*v1.EscalationPolicy
 	if s.State.PGStore != nil {
@@ -1955,13 +2735,15 @@ func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, c
 	} else {
 		s.State.mu.RLock()
 		for _, p := range s.State.escalationPolicies[wi.TenantId] {
-			policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+			if p != nil && p.ArchivedAt == nil {
+				policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+			}
 		}
 		s.State.mu.RUnlock()
 	}
 	candidates := selectMatchingEscalationPolicies(policies, wi.AssignedTeamId)
 	for _, pol := range candidates {
-		if pol.AutoTriggerMaxPriority <= 0 || wi.Priority > pol.AutoTriggerMaxPriority {
+		if pol == nil || pol.ArchivedAt != nil || pol.AutoTriggerMaxPriority <= 0 || wi.Priority > pol.AutoTriggerMaxPriority {
 			continue
 		}
 		_, _, _ = s.triggerIncidentPageInternal(
@@ -2016,7 +2798,9 @@ func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, call
 			}
 		}
 		for _, p := range s.State.escalationPolicies[al.TenantId] {
-			policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+			if p != nil && p.ArchivedAt == nil {
+				policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+			}
 		}
 		s.State.mu.RUnlock()
 	}
@@ -2025,7 +2809,7 @@ func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, call
 		candidates = policies
 	}
 	for _, pol := range candidates {
-		if pol.AutoTriggerMaxPriority <= 0 || effPrio > pol.AutoTriggerMaxPriority {
+		if pol == nil || pol.ArchivedAt != nil || pol.AutoTriggerMaxPriority <= 0 || effPrio > pol.AutoTriggerMaxPriority {
 			continue
 		}
 		_, _, _ = s.triggerIncidentPageInternal(
@@ -2079,7 +2863,9 @@ func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []post
 				}
 			}
 			for _, p := range s.escalationPolicies[ev.TenantID] {
-				policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+				if p != nil && p.ArchivedAt == nil {
+					policies = append(policies, proto.Clone(p).(*v1.EscalationPolicy))
+				}
 			}
 			s.mu.RUnlock()
 		}
@@ -2088,7 +2874,7 @@ func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []post
 			candidates = policies
 		}
 		for _, pol := range candidates {
-			if !pol.TriggerOnSlaWarning {
+			if pol == nil || pol.ArchivedAt != nil || !pol.TriggerOnSlaWarning {
 				continue
 			}
 			_, _, _ = cp.triggerIncidentPageInternal(
@@ -2167,33 +2953,38 @@ func computeUsageStatementJCSDigest(stmt *v1.TenantUsageStatement) (string, erro
 	if stmt.GeneratedAt != nil && stmt.GeneratedAt.IsValid() {
 		genAt = stmt.GeneratedAt.AsTime().UTC().Truncate(time.Second).Format(time.RFC3339)
 	}
+	rev := stmt.StatementRevision
+	if rev <= 0 {
+		rev = 1
+	}
 	canonicalPayload := map[string]any{
-		"schema":                            "openmsp.tmf635.usage_statement.v1",
-		"id":                                stmt.Id,
-		"tenant_id":                         stmt.TenantId,
-		"provider_id":                       stmt.ProviderId,
-		"billing_period":                    stmt.BillingPeriod,
-		"period_start":                      pStart,
-		"period_end":                        pEnd,
-		"generated_at":                      genAt,
-		"active_subject_seats":              stmt.ActiveSubjectSeats,
-		"work_items_total":                  stmt.WorkItemsTotal,
-		"trouble_tickets_count":             stmt.TroubleTicketsCount,
-		"service_orders_count":              stmt.ServiceOrdersCount,
-		"changes_count":                     stmt.ChangesCount,
-		"problems_count":                    stmt.ProblemsCount,
-		"p1_p2_incidents_count":             stmt.P1P2IncidentsCount,
-		"sla_evaluated_count":               stmt.SlaEvaluatedCount,
-		"sla_met_count":                     stmt.SlaMetCount,
-		"sla_breached_count":                stmt.SlaBreachedCount,
-		"sla_compliance_basis_points":       stmt.SlaComplianceBasisPoints,
-		"sla_breached_minutes_total":        stmt.SlaBreachedMinutesTotal,
-		"agent_executions_total":            stmt.AgentExecutionsTotal,
-		"agent_tier0_tier1_count":           stmt.AgentTier0Tier1Count,
+		"schema":                             "openmsp.tmf635.usage_statement.v1",
+		"id":                                 stmt.Id,
+		"statement_revision":                 rev,
+		"tenant_id":                          stmt.TenantId,
+		"provider_id":                        stmt.ProviderId,
+		"billing_period":                     stmt.BillingPeriod,
+		"period_start":                       pStart,
+		"period_end":                         pEnd,
+		"generated_at":                       genAt,
+		"active_subject_seats":               stmt.ActiveSubjectSeats,
+		"work_items_total":                   stmt.WorkItemsTotal,
+		"trouble_tickets_count":              stmt.TroubleTicketsCount,
+		"service_orders_count":               stmt.ServiceOrdersCount,
+		"changes_count":                      stmt.ChangesCount,
+		"problems_count":                     stmt.ProblemsCount,
+		"p1_p2_incidents_count":              stmt.P1P2IncidentsCount,
+		"sla_evaluated_count":                stmt.SlaEvaluatedCount,
+		"sla_met_count":                      stmt.SlaMetCount,
+		"sla_breached_count":                 stmt.SlaBreachedCount,
+		"sla_compliance_basis_points":        stmt.SlaComplianceBasisPoints,
+		"sla_breached_minutes_total":         stmt.SlaBreachedMinutesTotal,
+		"agent_executions_total":             stmt.AgentExecutionsTotal,
+		"agent_tier0_tier1_count":            stmt.AgentTier0Tier1Count,
 		"agent_tier2_tier3_autonomous_count": stmt.AgentTier2Tier3AutonomousCount,
-		"llm_prompt_tokens_total":           stmt.LlmPromptTokensTotal,
-		"llm_completion_tokens_total":       stmt.LlmCompletionTokensTotal,
-		"discovered_sid_resources_count":    stmt.DiscoveredSidResourcesCount,
+		"llm_prompt_tokens_total":            stmt.LlmPromptTokensTotal,
+		"llm_completion_tokens_total":        stmt.LlmCompletionTokensTotal,
+		"discovered_sid_resources_count":     stmt.DiscoveredSidResourcesCount,
 	}
 	jcsBytes, _, err := audit.CanonicalizeJCS(canonicalPayload)
 	if err != nil {
@@ -2331,9 +3122,18 @@ func (s *State) aggregateMemoryUsageMetricsLocked(tenantID, providerID, billingP
 		}
 	}
 
-	if s.Graph != nil {
-		stmt.DiscoveredSidResourcesCount = int64(len(s.Graph.ListNodes(tenantID, "", "")))
+	// B24: Count distinct canonical URIs whose temporal presence interval overlaps `[periodStart, periodEnd)`
+	// so post-period renames, retirements, or reactivations NEVER mutate historical billing periods!
+	seenURIs := make(map[string]bool)
+	for _, iv := range s.resourcePresence[tenantID] {
+		if iv == nil || strings.TrimSpace(iv.CanonicalURI) == "" {
+			continue
+		}
+		if iv.FirstObservedAt.UTC().Before(periodEnd) && (iv.RetiredAt == nil || !iv.RetiredAt.UTC().Before(periodStart)) {
+			seenURIs[iv.CanonicalURI] = true
+		}
 	}
+	stmt.DiscoveredSidResourcesCount = int64(len(seenURIs))
 
 	if stmt.SlaEvaluatedCount > 0 {
 		stmt.SlaComplianceBasisPoints = int32((stmt.SlaMetCount * 10000) / stmt.SlaEvaluatedCount)
@@ -2369,22 +3169,95 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 	if wErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, wErr)
 	}
-	stmtID := id.DeterministicV5(fmt.Sprintf("tmf635-statement:%s:%s", tenantID, billingPeriod))
-	genAt := timestamppb.New(time.Now().UTC().Truncate(time.Second))
 
-	if s.State.PGStore != nil {
-		readSess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ActorRole:           caller.Role,
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
+	return runIdempotent(ctx, s.State, caller, tenantID, "GenerateTenantUsageStatement", req.Msg.IdempotencyKey, req.Msg, func() (*v1.GenerateTenantUsageStatementResponse, error) {
+		genAt := timestamppb.New(time.Now().UTC().Truncate(time.Second))
+
+		if s.State.PGStore != nil {
+			readSess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ActorRole:           caller.Role,
+				ProviderID:          provID,
+				ActorPseudonymID:    caller.SubjectID,
+				AuthorizedTenantIDs: []string{tenantID},
+			}
+			existingList, lErr := s.State.PGStore.ListTenantUsageStatements(ctx, readSess, tenantID)
+			if lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, lErr)
+			}
+			var latestRev int64
+			for _, ex := range existingList {
+				if ex != nil && ex.BillingPeriod == billingPeriod && ex.StatementRevision > latestRev {
+					latestRev = ex.StatementRevision
+				}
+			}
+			// B24 + W28: Require explicit `allow_new_revision=true` before appending a new revision for an existing billing period.
+			if latestRev > 0 && !req.Msg.AllowNewRevision {
+				return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("usage statement for %s already exists at revision %d (set allow_new_revision=true to append a new immutable revision)", billingPeriod, latestRev))
+			}
+
+			stmt, aErr := s.State.PGStore.AggregateTenantUsageMetrics(ctx, readSess, tenantID, provID, billingPeriod, pStart, pEnd)
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			stmt.Id = id.NewV7()
+			stmt.StatementRevision = latestRev + 1
+			stmt.GeneratedAt = genAt
+			jcsHex, dErr := computeUsageStatementJCSDigest(stmt)
+			if dErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, dErr)
+			}
+			sig, sigErr := s.State.KMS.SignAuditFrame(ctx, formatUsageStatementSignFrame(tenantID, billingPeriod, jcsHex))
+			if sigErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, sigErr)
+			}
+			stmt.JcsStatementSha256 = jcsHex
+			stmt.OpenbaoTransitHmac = sig
+
+			writeSess := postgres.SessionContext{
+				ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
+				ActorRole:           caller.Role,
+				ProviderID:          provID,
+				ActorPseudonymID:    caller.SubjectID,
+				AuthorizedTenantIDs: []string{tenantID},
+				WriteTenantID:       tenantID,
+			}
+			stored, reusedExisting, uErr := s.State.PGStore.InsertTenantUsageStatementRevision(ctx, writeSess, stmt, req.Msg.AllowNewRevision)
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			if reusedExisting {
+				return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("usage statement for %s already exists at revision %d (set allow_new_revision=true to append a new immutable revision)", billingPeriod, stored.StatementRevision))
+			}
+			seal, audErr := s.State.AppendAuditContext(ctx, writeSess, tenantID, caller, "metering.usage_statement_generated", "openmsp://usage_statement/"+stored.Id, map[string]any{
+				"billing_period":       stored.BillingPeriod,
+				"statement_revision":   stored.StatementRevision,
+				"jcs_statement_sha256": stored.JcsStatementSha256,
+				"active_seats":         stored.ActiveSubjectSeats,
+				"work_items_total":     stored.WorkItemsTotal,
+			})
+			if audErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, audErr)
+			}
+			return &v1.GenerateTenantUsageStatementResponse{Statement: stored, AuditSeal: seal}, nil
 		}
-		stmt, aErr := s.State.PGStore.AggregateTenantUsageMetrics(ctx, readSess, tenantID, provID, billingPeriod, pStart, pEnd)
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
+
+		s.State.mu.Lock()
+		var latestRev int64
+		for _, cur := range s.State.usageStatements[tenantID] {
+			if cur != nil && cur.BillingPeriod == billingPeriod && cur.StatementRevision > latestRev {
+				latestRev = cur.StatementRevision
+			}
 		}
-		stmt.Id = stmtID
+		if latestRev > 0 && !req.Msg.AllowNewRevision {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("usage statement for %s already exists at revision %d (set allow_new_revision=true to append a new immutable revision)", billingPeriod, latestRev))
+		}
+		stmt := s.State.aggregateMemoryUsageMetricsLocked(tenantID, provID, billingPeriod, pStart, pEnd)
+		s.State.mu.Unlock()
+
+		stmt.Id = id.NewV7()
+		stmt.StatementRevision = latestRev + 1
 		stmt.GeneratedAt = genAt
 		jcsHex, dErr := computeUsageStatementJCSDigest(stmt)
 		if dErr != nil {
@@ -2397,67 +3270,32 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 		stmt.JcsStatementSha256 = jcsHex
 		stmt.OpenbaoTransitHmac = sig
 
-		writeSess := postgres.SessionContext{
-			ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
-			ActorRole:           caller.Role,
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		var curLatest int64
+		for _, cur := range s.State.usageStatements[tenantID] {
+			if cur != nil && cur.BillingPeriod == billingPeriod && cur.StatementRevision > curLatest {
+				curLatest = cur.StatementRevision
+			}
 		}
-		stored, uErr := s.State.PGStore.UpsertTenantUsageStatement(ctx, writeSess, stmt)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+		if curLatest > 0 && !req.Msg.AllowNewRevision {
+			return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("usage statement for %s already exists at revision %d (set allow_new_revision=true to append a new immutable revision)", billingPeriod, curLatest))
 		}
-		seal, audErr := s.State.AppendAuditContext(ctx, writeSess, tenantID, caller, "metering.usage_statement_generated", "openmsp://usage_statement/"+stored.Id, map[string]any{
-			"billing_period":       stored.BillingPeriod,
-			"jcs_statement_sha256": stored.JcsStatementSha256,
-			"active_seats":         stored.ActiveSubjectSeats,
-			"work_items_total":     stored.WorkItemsTotal,
-		})
-		if audErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, audErr)
+		if curLatest != latestRev {
+			return nil, connect.NewError(connect.CodeAborted, errors.New("concurrent usage statement revision conflict; retry"))
 		}
-		return connect.NewResponse(&v1.GenerateTenantUsageStatementResponse{Statement: stored, AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	stmt := s.State.aggregateMemoryUsageMetricsLocked(tenantID, provID, billingPeriod, pStart, pEnd)
-	s.State.mu.Unlock()
-
-	stmt.Id = stmtID
-	stmt.GeneratedAt = genAt
-	jcsHex, dErr := computeUsageStatementJCSDigest(stmt)
-	if dErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, dErr)
-	}
-	sig, sigErr := s.State.KMS.SignAuditFrame(ctx, formatUsageStatementSignFrame(tenantID, billingPeriod, jcsHex))
-	if sigErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, sigErr)
-	}
-	stmt.JcsStatementSha256 = jcsHex
-	stmt.OpenbaoTransitHmac = sig
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	replaced := false
-	for idx, cur := range s.State.usageStatements[tenantID] {
-		if cur.BillingPeriod == billingPeriod {
-			s.State.usageStatements[tenantID][idx] = proto.Clone(stmt).(*v1.TenantUsageStatement)
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
+		// B24 + W28: Append-only immutable revision — NEVER overwrite prior revisions!
 		s.State.usageStatements[tenantID] = append([]*v1.TenantUsageStatement{proto.Clone(stmt).(*v1.TenantUsageStatement)}, s.State.usageStatements[tenantID]...)
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "metering.usage_statement_generated", "openmsp://usage_statement/"+stmt.Id, map[string]any{
-		"billing_period":       stmt.BillingPeriod,
-		"jcs_statement_sha256": stmt.JcsStatementSha256,
-		"active_seats":         stmt.ActiveSubjectSeats,
-		"work_items_total":     stmt.WorkItemsTotal,
+		s.State.TriggerWebhookForMemoryDeltaLocked(tenantID, v1.SyncCollection_SYNC_COLLECTION_UNSPECIFIED, 0, stmt)
+		seal := s.State.appendAuditLocked(tenantID, caller, "metering.usage_statement_generated", "openmsp://usage_statement/"+stmt.Id, map[string]any{
+			"billing_period":       stmt.BillingPeriod,
+			"statement_revision":   stmt.StatementRevision,
+			"jcs_statement_sha256": stmt.JcsStatementSha256,
+			"active_seats":         stmt.ActiveSubjectSeats,
+			"work_items_total":     stmt.WorkItemsTotal,
+		})
+		return &v1.GenerateTenantUsageStatementResponse{Statement: stmt, AuditSeal: seal}, nil
 	})
-	return connect.NewResponse(&v1.GenerateTenantUsageStatementResponse{Statement: stmt, AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) authorizeUsageStatementReadSession(ctx context.Context, caller CallerPrincipal, tenantID string) (postgres.SessionContext, error) {
@@ -2487,33 +3325,23 @@ func (s *ControlPlaneServer) authorizeUsageStatementReadSession(ctx context.Cont
 	return postgres.SessionContext{}, nil
 }
 
-func paginateUsageStatements(list []*v1.TenantUsageStatement, page *v1.PageRequest) ([]*v1.TenantUsageStatement, string) {
-	if len(list) == 0 {
-		return nil, ""
-	}
-	limit := 50
-	offset := 0
-	if page != nil {
-		if page.PageSize > 0 && page.PageSize <= 250 {
-			limit = int(page.PageSize)
+func sortUsageStatementsNewestFirst(list []*v1.TenantUsageStatement) {
+	sort.Slice(list, func(i, j int) bool {
+		pi := list[i].GetPeriodStart().AsTime()
+		pj := list[j].GetPeriodStart().AsTime()
+		if !pi.Equal(pj) {
+			return pi.After(pj)
 		}
-		if tok := strings.TrimSpace(page.PageToken); tok != "" {
-			if parsed, err := strconv.Atoi(tok); err == nil && parsed >= 0 {
-				offset = parsed
-			}
+		if list[i].StatementRevision != list[j].StatementRevision {
+			return list[i].StatementRevision > list[j].StatementRevision
 		}
-	}
-	if offset >= len(list) {
-		return nil, ""
-	}
-	end := offset + limit
-	next := ""
-	if end < len(list) {
-		next = strconv.Itoa(end)
-	} else {
-		end = len(list)
-	}
-	return list[offset:end], next
+		gi := list[i].GetGeneratedAt().AsTime()
+		gj := list[j].GetGeneratedAt().AsTime()
+		if !gi.Equal(gj) {
+			return gi.After(gj)
+		}
+		return list[i].Id > list[j].Id
+	})
 }
 
 func (s *ControlPlaneServer) ListTenantUsageStatements(ctx context.Context, req *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error) {
@@ -2529,28 +3357,30 @@ func (s *ControlPlaneServer) ListTenantUsageStatements(ctx context.Context, req 
 	if pErr != nil {
 		return nil, pErr
 	}
+	var list []*v1.TenantUsageStatement
 	if s.State.PGStore != nil {
-		list, lErr := s.State.PGStore.ListTenantUsageStatements(ctx, sess, tenantID)
+		var lErr error
+		list, lErr = s.State.PGStore.ListTenantUsageStatements(ctx, sess, tenantID)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		paged, next := paginateUsageStatements(list, req.Msg.Page)
-		return connect.NewResponse(&v1.ListTenantUsageStatementsResponse{
-			Statements: paged,
-			Page:       &v1.PageResponse{NextPageToken: next, TotalCount: int64(len(list))},
-		}), nil
+	} else {
+		s.State.mu.RLock()
+		for _, st := range s.State.usageStatements[tenantID] {
+			if st != nil {
+				list = append(list, proto.Clone(st).(*v1.TenantUsageStatement))
+			}
+		}
+		s.State.mu.RUnlock()
+		sortUsageStatementsNewestFirst(list)
 	}
-
-	s.State.mu.RLock()
-	var list []*v1.TenantUsageStatement
-	for _, st := range s.State.usageStatements[tenantID] {
-		list = append(list, proto.Clone(st).(*v1.TenantUsageStatement))
+	paged, pageResp, pageErr := paginateSlice(list, req.Msg.Page)
+	if pageErr != nil {
+		return nil, pageErr
 	}
-	s.State.mu.RUnlock()
-	paged, next := paginateUsageStatements(list, req.Msg.Page)
 	return connect.NewResponse(&v1.ListTenantUsageStatementsResponse{
 		Statements: paged,
-		Page:       &v1.PageResponse{NextPageToken: next, TotalCount: int64(len(list))},
+		Page:       pageResp,
 	}), nil
 }
 
@@ -2588,20 +3418,18 @@ func (s *ControlPlaneServer) VerifyUsageStatementSignature(ctx context.Context, 
 
 	var target *v1.TenantUsageStatement
 	if s.State.PGStore != nil {
-		list, lErr := s.State.PGStore.ListTenantUsageStatements(ctx, sess, tenantID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		for _, st := range list {
-			if st.Id == stmtID {
-				target = st
-				break
+		fetched, gErr := s.State.PGStore.GetTenantUsageStatementByID(ctx, sess, tenantID, stmtID)
+		if gErr != nil {
+			if errors.Is(gErr, pgx.ErrNoRows) {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("usage statement not found"))
 			}
+			return nil, mapStoreErrorToConnect(gErr)
 		}
+		target = fetched
 	} else {
 		s.State.mu.RLock()
 		for _, st := range s.State.usageStatements[tenantID] {
-			if st.Id == stmtID {
+			if st != nil && st.Id == stmtID {
 				target = proto.Clone(st).(*v1.TenantUsageStatement)
 				break
 			}

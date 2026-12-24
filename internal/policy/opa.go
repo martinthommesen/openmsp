@@ -11,14 +11,14 @@ import (
 )
 
 type GovernanceConfig struct {
-	DeniedMCPTools                   []string `json:"denied_mcp_tools"`
-	ProtectedResourceURIs            []string `json:"protected_resource_uris"`
-	Tier2MaxImpactedCFS              int      `json:"tier2_max_impacted_cfs"`
-	Tier3MaxImpactedCFSPerCall       int      `json:"tier3_max_impacted_cfs_per_call"`
-	Tier3HourlyCFSBlastBudget        int      `json:"tier3_hourly_cfs_blast_budget"`
-	MinAutoConfidence                float64  `json:"min_auto_confidence"`
-	MinTier3Confidence               float64  `json:"min_tier3_confidence"`
-	RequireClientProductionSignoff   bool     `json:"require_client_production_signoff"`
+	DeniedMCPTools                 []string `json:"denied_mcp_tools"`
+	ProtectedResourceURIs          []string `json:"protected_resource_uris"`
+	Tier2MaxImpactedCFS            int      `json:"tier2_max_impacted_cfs"`
+	Tier3MaxImpactedCFSPerCall     int      `json:"tier3_max_impacted_cfs_per_call"`
+	Tier3HourlyCFSBlastBudget      int      `json:"tier3_hourly_cfs_blast_budget"`
+	MinAutoConfidence              float64  `json:"min_auto_confidence"`
+	MinTier3Confidence             float64  `json:"min_tier3_confidence"`
+	RequireClientProductionSignoff bool     `json:"require_client_production_signoff"`
 }
 
 type TenantInput struct {
@@ -82,12 +82,12 @@ type BlastRadiusInput struct {
 }
 
 type EvaluationInput struct {
-	Tenant         TenantInput     `json:"tenant"`
-	Agent          AgentInput      `json:"agent"`
-	Blueprint      *BlueprintInput `json:"blueprint"`
-	TenantOverride *OverrideInput  `json:"tenant_override"`
-	Tool           ToolInput       `json:"tool"`
-	Targets        []TargetInput   `json:"targets"`
+	Tenant         TenantInput      `json:"tenant"`
+	Agent          AgentInput       `json:"agent"`
+	Blueprint      *BlueprintInput  `json:"blueprint"`
+	TenantOverride *OverrideInput   `json:"tenant_override"`
+	Tool           ToolInput        `json:"tool"`
+	Targets        []TargetInput    `json:"targets"`
 	BlastRadius    BlastRadiusInput `json:"blast_radius"`
 }
 

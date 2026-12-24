@@ -24,7 +24,84 @@ export const SID_URI_PATTERN =
   /^sid:(party|agreement|cfs|rfs|resource|identity|change|alarm):[a-zA-Z0-9._:/-]+$/
 
 export const isValidSidUri = (uri: string): boolean =>
-  uri.length <= 256 && SID_URI_PATTERN.test(uri)
+  uri.length <= 512 && SID_URI_PATTERN.test(uri)
+
+/**
+ * Produces a collision-resistant SID URI path segment (`K24`):
+ *   - Preserves short valid names verbatim (`<= maxLength` chars and already SID-safe)
+ *   - Appends a deterministic `-<10-char-sha256>` suffix whenever truncation or character
+ *     normalization occurs so two >64-char names differing only at char 65 never collide.
+ */
+export const sanitizeCollisionSafeSidSegment = (
+  raw: string,
+  maxLength = 64,
+): string => {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return "default"
+  }
+  const clean = trimmed.replace(/[^a-zA-Z0-9._-]/g, "-")
+  if (clean.length <= maxLength && clean === trimmed) {
+    return clean
+  }
+  const digest = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 10)
+  const prefixBudget = Math.max(1, maxLength - 11)
+  const prefix = clean.slice(0, prefixBudget).replace(/-+$/, "") || "res"
+  return `${prefix}-${digest}`
+}
+
+/**
+ * Canonical MCP tool risk & read-only classification manifest (`K19`).
+ * Must stay 1:1 synchronized with Go `registeredMCPToolClasses` in `internal/server/state.go`.
+ * Unknown or unregistered tools fail closed to `"destructive"`.
+ */
+export const CONNECTOR_TOOL_CLASSIFICATIONS: Readonly<
+  Record<string, ToolMutationClass>
+> = Object.freeze({
+  "openmsp.discoverTopology": "read_only",
+  "prometheus.queryRange": "read_only",
+  "grafana.inspectSloBurn": "read_only",
+  "datadog.queryMetrics": "read_only",
+  "cloudevents.verifyEndpoint": "read_only",
+  "argocd.inspectAppDiff": "read_only",
+  "opentofu.inspectDrift": "read_only",
+  "k8s.discoverTopology": "read_only",
+  "k8s.describeWorkload": "read_only",
+  "k8s.getPodLogs": "read_only",
+  "catalog.createRollbackPullRequest": "low_risk_catalog",
+  "catalog.createRevertMergeRequest": "low_risk_catalog",
+  "catalog.provisionNamespace": "low_risk_catalog",
+  "catalog.grantTimeBoxedRole": "low_risk_catalog",
+  "k8s.deletePod": "low_risk_catalog",
+  "argocd.rollbackToRevision": "state_mutation",
+  "k8s.scaleDeployment": "state_mutation",
+  "k8s.scaleWorkload": "state_mutation",
+  "k8s.rolloutRestart": "state_mutation",
+  "k8s.rolloutUndo": "state_mutation",
+  "k8s.deleteNamespace": "destructive",
+  "opentofu.destroyWorkspace": "destructive",
+})
+
+export const classifyConnectorTool = (toolName: string): ToolMutationClass =>
+  CONNECTOR_TOOL_CLASSIFICATIONS[toolName.trim()] ?? "destructive"
+
+export type NormalizedInboundAlarm = MessageInitShape<typeof IngestAlarmRequestSchema> & {
+  /**
+   * Provenance ID of the observability connector binding that ingested this alert (`K05`).
+   * Kept separate from `connectorBindingId` so downstream remediation routing never binds
+   * an ArgoCD/Kubernetes remediation tool to the alert source's observability binding.
+   */
+  readonly sourceConnectorBindingId: string
+  readonly sourceConnectorType: string
+}
+
+export interface KubernetesNamespaceDiscoveryReadSummary {
+  readonly namespace: string
+  readonly succeededCoreReads: number
+  readonly failedCoreReads: ReadonlyArray<string>
+  readonly eventsSucceeded: boolean
+  readonly eventsError?: string
+}
 
 export class SsrfBlockedUrlError extends Data.TaggedError("SsrfBlockedUrlError")<{
   readonly url: string
@@ -44,6 +121,38 @@ export class ConnectorToolError extends Data.TaggedError("ConnectorToolError")<{
   readonly toolName: string
   readonly message: string
   readonly retryable: boolean
+}> {}
+
+export class ConnectorUnconfiguredError extends Data.TaggedError(
+  "ConnectorUnconfiguredError",
+)<{
+  readonly connectorId: string
+  readonly toolName: string
+  readonly message: string
+  readonly retryable?: boolean
+}> {}
+
+export class ConnectorDiscoveryError extends Data.TaggedError(
+  "ConnectorDiscoveryError",
+)<{
+  readonly connectorId: string
+  readonly connectorType: string
+  readonly message: string
+  readonly retryable: boolean
+  readonly statusCode?: number
+  readonly assertionsReturned: number
+}> {}
+
+export class KubernetesDiscoveryError extends Data.TaggedError(
+  "KubernetesDiscoveryError",
+)<{
+  readonly connectorId: string
+  readonly clusterName: string
+  readonly message: string
+  readonly retryable: boolean
+  readonly assertionsReturned: number
+  readonly failedReads: ReadonlyArray<string>
+  readonly namespaceSummaries?: ReadonlyArray<KubernetesNamespaceDiscoveryReadSummary>
 }> {}
 
 export class SecretResolutionError extends Data.TaggedError("SecretResolutionError")<{
@@ -1236,7 +1345,10 @@ export interface McpToolDefinition<In, Out, InEncoded = In, OutEncoded = Out> {
     input: In,
   ) => Effect.Effect<
     Out,
-    ConnectorToolError | SecretResolutionError | SsrfBlockedUrlError,
+    | ConnectorToolError
+    | ConnectorUnconfiguredError
+    | SecretResolutionError
+    | SsrfBlockedUrlError,
     SecretVault | Scope.Scope
   >
 }
@@ -1252,21 +1364,23 @@ export interface ConnectorDefinition<Cfg, RawPayload = unknown> {
     tenantId: string,
     connectorBindingId: string,
     payload: RawPayload,
-  ) => Effect.Effect<MessageInitShape<typeof IngestAlarmRequestSchema>, ConnectorToolError>
+  ) => Effect.Effect<NormalizedInboundAlarm, ConnectorToolError>
   readonly normalizeInboundAlerts?: (
     tenantId: string,
     connectorBindingId: string,
     payload: RawPayload,
-  ) => Effect.Effect<
-    ReadonlyArray<MessageInitShape<typeof IngestAlarmRequestSchema>>,
-    ConnectorToolError
-  >
+  ) => Effect.Effect<ReadonlyArray<NormalizedInboundAlarm>, ConnectorToolError>
   readonly discoverTopology?: (
     ctx: ToolExecutionContext,
     config: Cfg,
   ) => Effect.Effect<
     ReadonlyArray<MessageInitShape<typeof GraphAssertionInputSchema>>,
-    ConnectorToolError | SecretResolutionError | SsrfBlockedUrlError,
+    | ConnectorToolError
+    | ConnectorUnconfiguredError
+    | ConnectorDiscoveryError
+    | KubernetesDiscoveryError
+    | SecretResolutionError
+    | SsrfBlockedUrlError,
     SecretVault | Scope.Scope
   >
   readonly mcpTools: ReadonlyArray<McpToolDefinition<any, any, any, any>>
@@ -1300,6 +1414,7 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
 ): Effect.Effect<
   Out,
   | ConnectorToolError
+  | ConnectorUnconfiguredError
   | MissingCapabilityTokenError
   | SecretResolutionError
   | SsrfBlockedUrlError,
@@ -1404,7 +1519,9 @@ export const executeGatedMcpTool = <In, Out, InE, OutE>(
       })(tool.execute(ctx, decoded)),
     ).pipe(
       Effect.tapError((err) =>
-        (err instanceof SsrfBlockedUrlError || err instanceof SecretResolutionError) &&
+        (err instanceof SsrfBlockedUrlError ||
+          err instanceof SecretResolutionError ||
+          err instanceof ConnectorUnconfiguredError) &&
         verifierService?.releaseConsumedJti &&
         consumedJti &&
         !ctx.idempotencyKey

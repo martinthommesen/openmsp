@@ -31,79 +31,121 @@ func (s *Store) VerifyOpenWorkItemForJIT(ctx context.Context, sess SessionContex
 	return ok, err
 }
 
+// WorkItemPinnedSchema holds the immutable blueprint & override version metadata captured
+// when a work item or order item is created so subsequent minor releases or override edits
+// never retroactively alter existing tickets (`B07`).
+type WorkItemPinnedSchema struct {
+	BlueprintMajorVersion     int32
+	BlueprintMinorVersion     int32
+	TenantOverrideVersion     int64
+	PinnedEffectiveSchemaJSON []byte
+}
+
 func (s *Store) CreateOrUpsertWorkItem(ctx context.Context, sess SessionContext, wi *v1.WorkItem, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
 	return s.CreateOrUpsertWorkItemWithPrevVis(ctx, sess, wi, nil, emitWAL, auditIn)
 }
 
-func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess SessionContext, wi *v1.WorkItem, prevVis *v1.VisibilityTier, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
-	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
-	if err != nil {
-		return nil, err
+func upsertWorkItemCoreTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	wi *v1.WorkItem,
+	pinned *WorkItemPinnedSchema,
+	enforceVersionCAS bool,
+	expectedPrevVersion int64,
+) error {
+	wiID := strings.TrimSpace(wi.Id)
+	if wiID == "" || !id.IsUUID(wiID) {
+		wiID = id.NewV7()
+		wi.Id = wiID
+	}
+	if !id.IsUUID(wi.RequesterPseudonymId) {
+		wi.RequesterPseudonymId = id.CanonicalOrV5("actor", wi.RequesterPseudonymId)
+	}
+	if wi.AssigneePseudonymId != "" && !id.IsUUID(wi.AssigneePseudonymId) {
+		wi.AssigneePseudonymId = id.CanonicalOrV5("actor", wi.AssigneePseudonymId)
+	}
+	displayKey := strings.TrimSpace(wi.DisplayKey)
+	if displayKey == "" {
+		if err := tx.QueryRow(ctx, `SELECT app.allocate_display_key($1::UUID, $2::work_item_kind)`, wi.TenantId, ToSQLWorkItemKind(wi.Kind)).Scan(&displayKey); err != nil {
+			return fmt.Errorf("allocate display_key: %w", err)
+		}
+		wi.DisplayKey = displayKey
+	}
+	impacted := wi.ImpactedCfsUris
+	if impacted == nil {
+		impacted = []string{}
+	}
+	prio := wi.Priority
+	if prio < 1 || prio > 5 {
+		prio = 3
+		wi.Priority = 3
+	}
+	sqlState, stErr := ValidateSQLLifecycleState(wi.Kind, wi.LifecycleState)
+	if stErr != nil {
+		return stErr
+	}
+	wi.LifecycleState = FromSQLLifecycleState(sqlState)
+	wi.Version = max(int64(1), wi.Version)
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && strings.TrimSpace(wi.TemporalWorkflowId) == "" {
+		wi.TemporalWorkflowId = "wf-order-" + strings.TrimSpace(wi.TenantId) + "-" + wiID
 	}
 
-	var sealedEntry *audit.Entry
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		wiID := strings.TrimSpace(wi.Id)
-		if wiID == "" || !id.IsUUID(wiID) {
-			wiID = id.NewV7()
-			wi.Id = wiID
-		}
-		if !id.IsUUID(wi.RequesterPseudonymId) {
-			wi.RequesterPseudonymId = id.CanonicalOrV5("actor", wi.RequesterPseudonymId)
-		}
-		if wi.AssigneePseudonymId != "" && !id.IsUUID(wi.AssigneePseudonymId) {
-			wi.AssigneePseudonymId = id.CanonicalOrV5("actor", wi.AssigneePseudonymId)
-		}
-		displayKey := strings.TrimSpace(wi.DisplayKey)
-		if displayKey == "" {
-			if err := tx.QueryRow(ctx, `SELECT app.allocate_display_key($1::UUID, $2::work_item_kind)`, wi.TenantId, ToSQLWorkItemKind(wi.Kind)).Scan(&displayKey); err != nil {
-				return fmt.Errorf("allocate display_key: %w", err)
-			}
-			wi.DisplayKey = displayKey
-		}
-		impacted := wi.ImpactedCfsUris
-		if impacted == nil {
-			impacted = []string{}
-		}
-		prio := wi.Priority
-		if prio < 1 || prio > 5 {
-			prio = 3
-			wi.Priority = 3
-		}
-		sqlState := ToSQLLifecycleState(wi.Kind, wi.LifecycleState)
-		wi.LifecycleState = FromSQLLifecycleState(sqlState)
-		wi.Version = max(int64(1), wi.Version)
-		if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && strings.TrimSpace(wi.TemporalWorkflowId) == "" {
-			wi.TemporalWorkflowId = "wf-order-" + strings.TrimSpace(wi.TenantId) + "-" + wiID
-		}
+	var plannedStart, plannedEnd, actualStart, actualEnd, resolvedAt, closedAt any
+	if wi.PlannedStartAt != nil {
+		plannedStart = wi.PlannedStartAt.AsTime()
+	}
+	if wi.PlannedEndAt != nil {
+		plannedEnd = wi.PlannedEndAt.AsTime()
+	}
+	if wi.ActualStartAt != nil {
+		actualStart = wi.ActualStartAt.AsTime()
+	}
+	if wi.ActualEndAt != nil {
+		actualEnd = wi.ActualEndAt.AsTime()
+	}
+	if wi.ResolvedAt != nil {
+		resolvedAt = wi.ResolvedAt.AsTime()
+	}
+	if wi.ClosedAt != nil {
+		closedAt = wi.ClosedAt.AsTime()
+	}
 
-		var plannedStart, plannedEnd, actualStart, actualEnd, resolvedAt, closedAt any
-		if wi.PlannedStartAt != nil {
-			plannedStart = wi.PlannedStartAt.AsTime()
+	var bpMajor, bpMinor any
+	var ovVer any
+	var pinnedSchema any
+	if pinned != nil {
+		if pinned.BlueprintMajorVersion > 0 {
+			bpMajor = pinned.BlueprintMajorVersion
 		}
-		if wi.PlannedEndAt != nil {
-			plannedEnd = wi.PlannedEndAt.AsTime()
+		if pinned.BlueprintMajorVersion > 0 || pinned.BlueprintMinorVersion > 0 {
+			bpMinor = pinned.BlueprintMinorVersion
 		}
-		if wi.ActualStartAt != nil {
-			actualStart = wi.ActualStartAt.AsTime()
+		if pinned.TenantOverrideVersion > 0 {
+			ovVer = pinned.TenantOverrideVersion
 		}
-		if wi.ActualEndAt != nil {
-			actualEnd = wi.ActualEndAt.AsTime()
+		if len(pinned.PinnedEffectiveSchemaJSON) > 0 {
+			pinnedSchema = pinned.PinnedEffectiveSchemaJSON
 		}
-		if wi.ResolvedAt != nil {
-			resolvedAt = wi.ResolvedAt.AsTime()
-		}
-		if wi.ClosedAt != nil {
-			closedAt = wi.ClosedAt.AsTime()
-		}
+	}
+	if ovVer == nil && wi.PinnedOverrideVersion > 0 {
+		ovVer = int64(wi.PinnedOverrideVersion)
+	}
 
-		var createdAt, updatedAt time.Time
+	var createdAt, updatedAt time.Time
+	var persistedVersion int64
+	if enforceVersionCAS {
+		// Optimistic concurrency CAS (`B02`):
+		//  - New rows insert cleanly with `version = max(1, wi.Version)`.
+		//  - Existing rows update ONLY WHEN `public.work_items.version = $expectedPrev`
+		//    and atomically increment `version = public.work_items.version + 1` in SQL!
+		//  - Zero matched rows on conflict returns `ErrVersionConflict`.
 		err := tx.QueryRow(ctx, `
 			INSERT INTO public.work_items (
 				id, tenant_id, sub_unit_id, kind, display_key, title, description_tokenized_md,
 				lifecycle_state, status_change_reason, severity, priority, visibility,
 				requester_pseudonym_id, assigned_team_id, assignee_pseudonym_id,
 				primary_resource_uri, impacted_cfs_uris, blueprint_id, pinned_override_id, pinned_override_version,
+				blueprint_major_version, blueprint_minor_version, tenant_override_version, pinned_effective_schema,
 				custom_fields, planned_start_at, planned_end_at, actual_start_at, actual_end_at,
 				change_type, risk_level, sla_policy_id, temporal_workflow_id, version, resolved_at, closed_at
 			) VALUES (
@@ -111,8 +153,9 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 				$8, $9, $10::severity_level, $11, $12::visibility_tier,
 				$13::UUID, $14, $15,
 				$16, $17, $18, $19, NULLIF($20, 0),
-				$21::JSONB, $22, $23, $24, $25,
-				$26, $27, $28, $29, $30, $31, $32
+				$21, $22, $23, $24::JSONB,
+				$25::JSONB, $26, $27, $28, $29,
+				$30, $31, $32, $33, $34, $35, $36
 			)
 			ON CONFLICT (id) DO UPDATE
 			   SET sub_unit_id = EXCLUDED.sub_unit_id,
@@ -136,11 +179,12 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 			       risk_level = EXCLUDED.risk_level,
 			       sla_policy_id = EXCLUDED.sla_policy_id,
 			       temporal_workflow_id = COALESCE(EXCLUDED.temporal_workflow_id, public.work_items.temporal_workflow_id),
-			       version = EXCLUDED.version,
+			       version = public.work_items.version + 1,
 			       resolved_at = COALESCE(EXCLUDED.resolved_at, public.work_items.resolved_at),
 			       closed_at = COALESCE(EXCLUDED.closed_at, public.work_items.closed_at),
 			       updated_at = now()
-			RETURNING created_at, updated_at
+			 WHERE public.work_items.version = $37
+			RETURNING version, created_at, updated_at
 		`,
 			wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
 			displayKey, wi.Title, wi.DescriptionTokenizedMd,
@@ -148,182 +192,284 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 			wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
 			nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
 			nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
+			bpMajor, bpMinor, ovVer, pinnedSchema,
 			jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
 			nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
 			nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
-		).Scan(&createdAt, &updatedAt)
+			expectedPrevVersion,
+		).Scan(&persistedVersion, &createdAt, &updatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: work_item %s expected version %d", ErrVersionConflict, wiID, expectedPrevVersion)
+		}
 		if err != nil {
 			return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
 		}
-		wi.CreatedAt = timestamppb.New(createdAt)
-		wi.UpdatedAt = timestamppb.New(updatedAt)
+	} else {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO public.work_items (
+				id, tenant_id, sub_unit_id, kind, display_key, title, description_tokenized_md,
+				lifecycle_state, status_change_reason, severity, priority, visibility,
+				requester_pseudonym_id, assigned_team_id, assignee_pseudonym_id,
+				primary_resource_uri, impacted_cfs_uris, blueprint_id, pinned_override_id, pinned_override_version,
+				blueprint_major_version, blueprint_minor_version, tenant_override_version, pinned_effective_schema,
+				custom_fields, planned_start_at, planned_end_at, actual_start_at, actual_end_at,
+				change_type, risk_level, sla_policy_id, temporal_workflow_id, version, resolved_at, closed_at
+			) VALUES (
+				$1::UUID, $2::UUID, $3, $4::work_item_kind, $5, $6, $7,
+				$8, $9, $10::severity_level, $11, $12::visibility_tier,
+				$13::UUID, $14, $15,
+				$16, $17, $18, $19, NULLIF($20, 0),
+				$21, $22, $23, $24::JSONB,
+				$25::JSONB, $26, $27, $28, $29,
+				$30, $31, $32, $33, $34, $35, $36
+			)
+			ON CONFLICT (id) DO UPDATE
+			   SET sub_unit_id = EXCLUDED.sub_unit_id,
+			       title = EXCLUDED.title,
+			       description_tokenized_md = EXCLUDED.description_tokenized_md,
+			       lifecycle_state = EXCLUDED.lifecycle_state,
+			       status_change_reason = EXCLUDED.status_change_reason,
+			       severity = EXCLUDED.severity,
+			       priority = EXCLUDED.priority,
+			       visibility = EXCLUDED.visibility,
+			       assigned_team_id = EXCLUDED.assigned_team_id,
+			       assignee_pseudonym_id = EXCLUDED.assignee_pseudonym_id,
+			       primary_resource_uri = EXCLUDED.primary_resource_uri,
+			       impacted_cfs_uris = EXCLUDED.impacted_cfs_uris,
+			       custom_fields = EXCLUDED.custom_fields,
+			       planned_start_at = EXCLUDED.planned_start_at,
+			       planned_end_at = EXCLUDED.planned_end_at,
+			       actual_start_at = EXCLUDED.actual_start_at,
+			       actual_end_at = EXCLUDED.actual_end_at,
+			       change_type = EXCLUDED.change_type,
+			       risk_level = EXCLUDED.risk_level,
+			       sla_policy_id = EXCLUDED.sla_policy_id,
+			       temporal_workflow_id = COALESCE(EXCLUDED.temporal_workflow_id, public.work_items.temporal_workflow_id),
+			       version = public.work_items.version + 1,
+			       resolved_at = COALESCE(EXCLUDED.resolved_at, public.work_items.resolved_at),
+			       closed_at = COALESCE(EXCLUDED.closed_at, public.work_items.closed_at),
+			       updated_at = now()
+			RETURNING version, created_at, updated_at
+		`,
+			wiID, wi.TenantId, nullableUUID(wi.SubUnitId), ToSQLWorkItemKind(wi.Kind),
+			displayKey, wi.Title, wi.DescriptionTokenizedMd,
+			sqlState, wi.StatusChangeReason, ToSQLSeverity(wi.Severity), prio, ToSQLVisibility(wi.Visibility),
+			wi.RequesterPseudonymId, nullableUUID(wi.AssignedTeamId), nullableUUID(wi.AssigneePseudonymId),
+			nullableString(wi.PrimaryResourceUri), impacted, nullableUUID(wi.BlueprintId),
+			nullableUUID(wi.PinnedOverrideId), wi.PinnedOverrideVersion,
+			bpMajor, bpMinor, ovVer, pinnedSchema,
+			jsonOrEmptyObject(wi.CustomFieldsJson), plannedStart, plannedEnd, actualStart, actualEnd,
+			nullableString(wi.ChangeType), nullableString(wi.RiskLevel), nullableUUID(wi.SlaPolicyId),
+			nullableString(wi.TemporalWorkflowId), wi.Version, resolvedAt, closedAt,
+		).Scan(&persistedVersion, &createdAt, &updatedAt)
+		if err != nil {
+			return fmt.Errorf("upsert work_item %s: %w", displayKey, err)
+		}
+	}
 
-		for idx, item := range wi.OrderItems {
-			itemID := item.Id
-			if itemID == "" || !id.IsUUID(itemID) {
-				itemID = id.NewV7()
-				item.Id = itemID
-			}
-			code := strings.TrimSpace(item.ItemCode)
-			if code == "" {
-				code = fmt.Sprintf("item-%d", idx+1)
-				item.ItemCode = code
-			}
-			actionStr := "add"
+	wi.Version = persistedVersion
+	wi.CreatedAt = timestamppb.New(createdAt)
+	wi.UpdatedAt = timestamppb.New(updatedAt)
+
+	for idx, item := range wi.OrderItems {
+		itemID := item.Id
+		if itemID == "" || !id.IsUUID(itemID) {
+			itemID = id.NewV7()
+			item.Id = itemID
+		}
+		code := strings.TrimSpace(item.ItemCode)
+		if code == "" {
+			code = fmt.Sprintf("item-%d", idx+1)
+			item.ItemCode = code
+		}
+		actionStr := "add"
+		switch item.OrderAction {
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
+			actionStr = "modify"
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
+			actionStr = "delete"
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
+			actionStr = "noChange"
+		}
+		itemState, iStErr := ValidateSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, item.ItemState)
+		if iStErr != nil {
+			return fmt.Errorf("service_order_item %s: %w", code, iStErr)
+		}
+		item.ItemState = FromSQLLifecycleState(itemState)
+		relies := item.ReliesOnItemCodes
+		if relies == nil {
+			relies = []string{}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.service_order_items (
+				id, tenant_id, order_work_item_id, item_code, order_action, item_state,
+				blueprint_id, blueprint_major_version, blueprint_minor_version, tenant_override_version, pinned_effective_schema,
+				target_cfs_uri, service_characteristics, relies_on_item_codes, temporal_child_wf_id
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4, $5, $6,
+				$7, $8, $9, $10, $11::JSONB,
+				$12, $13::JSONB, $14, $15
+			)
+			ON CONFLICT (tenant_id, order_work_item_id, item_code) DO UPDATE
+			   SET item_state = EXCLUDED.item_state,
+			       target_cfs_uri = COALESCE(EXCLUDED.target_cfs_uri, public.service_order_items.target_cfs_uri),
+			       temporal_child_wf_id = COALESCE(EXCLUDED.temporal_child_wf_id, public.service_order_items.temporal_child_wf_id),
+			       updated_at = now()
+		`,
+			itemID, wi.TenantId, wiID, code, actionStr, itemState,
+			nullableUUID(item.BlueprintId), bpMajor, bpMinor, ovVer, pinnedSchema,
+			nullableString(item.TargetCfsUri),
+			jsonOrEmptyObject(item.ServiceCharacteristicsJson), relies, nullableString(item.TemporalChildWfId),
+		); err != nil {
+			return fmt.Errorf("upsert service_order_item %s: %w", code, err)
+		}
+	}
+
+	for _, timer := range wi.SlaTimers {
+		if timer == nil || timer.TargetDurationSecs <= 0 {
+			continue
+		}
+		metric := strings.TrimSpace(timer.MetricKind)
+		if metric != "first_response" && metric != "resolution" {
+			metric = "resolution"
+		}
+		lastResumed := time.Now().UTC()
+		if timer.LastResumedAt != nil {
+			lastResumed = timer.LastResumedAt.AsTime()
+		}
+		var pausedAt, breachAt, completedAt any
+		if timer.PausedAt != nil {
+			pausedAt = timer.PausedAt.AsTime()
+		}
+		if timer.ProjectedBreachAt != nil {
+			breachAt = timer.ProjectedBreachAt.AsTime()
+		}
+		if timer.CompletedAt != nil {
+			completedAt = timer.CompletedAt.AsTime()
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.work_item_sla_timers (
+				id, tenant_id, work_item_id, metric_kind, target_duration_secs,
+				accumulated_active_secs, clock_running, last_resumed_at, paused_at,
+				projected_breach_at, warned_75_pct, warned_90_pct, breached, completed_at
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4, $5,
+				$6, $7, $8, $9,
+				$10, $11, $12, $13, $14
+			)
+			ON CONFLICT (tenant_id, work_item_id, metric_kind) DO UPDATE
+			   SET accumulated_active_secs = EXCLUDED.accumulated_active_secs,
+			       clock_running = EXCLUDED.clock_running,
+			       last_resumed_at = EXCLUDED.last_resumed_at,
+			       paused_at = EXCLUDED.paused_at,
+			       projected_breach_at = EXCLUDED.projected_breach_at,
+			       warned_75_pct = EXCLUDED.warned_75_pct,
+			       warned_90_pct = EXCLUDED.warned_90_pct,
+			       breached = EXCLUDED.breached,
+			       completed_at = EXCLUDED.completed_at
+		`,
+			id.NewV7(), wi.TenantId, wiID, metric, timer.TargetDurationSecs,
+			timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, pausedAt,
+			breachAt, timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, completedAt,
+		); err != nil {
+			return fmt.Errorf("upsert work_item_sla_timer %s: %w", metric, err)
+		}
+	}
+	return nil
+}
+
+func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis *v1.VisibilityTier, isInitialCreate bool) error {
+	if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+		TenantID:           wi.TenantId,
+		NATSSubject:        fmt.Sprintf("openmsp.%s.work_items", wi.TenantId),
+		Visibility:         wi.Visibility,
+		PreviousVisibility: prevVis,
+		EntityType:         "work_item",
+		EntityID:           wi.Id,
+		EntityVersion:      wi.Version,
+		Operation:          "upsert",
+		PayloadJSON:        MarshalProtoWALPayload(wi),
+		CEType:             "io.openmsp.v1.work_item.upserted",
+	}); err != nil {
+		return fmt.Errorf("emit wal_relay_event: %w", err)
+	}
+
+	if isInitialCreate && prevVis == nil && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && wi.Version == 1 {
+		itemsPayload := make([]map[string]any, 0, len(wi.OrderItems))
+		for _, item := range wi.OrderItems {
+			act := "add"
 			switch item.OrderAction {
 			case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-				actionStr = "modify"
+				act = "modify"
 			case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-				actionStr = "delete"
+				act = "delete"
 			case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-				actionStr = "noChange"
+				act = "noChange"
 			}
-			itemState := ToSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, item.ItemState)
-			item.ItemState = FromSQLLifecycleState(itemState)
-			relies := item.ReliesOnItemCodes
-			if relies == nil {
-				relies = []string{}
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO public.service_order_items (
-					id, tenant_id, order_work_item_id, item_code, order_action, item_state,
-					blueprint_id, target_cfs_uri, service_characteristics, relies_on_item_codes, temporal_child_wf_id
-				) VALUES (
-					$1::UUID, $2::UUID, $3::UUID, $4, $5, $6,
-					$7, $8, $9::JSONB, $10, $11
-				)
-				ON CONFLICT (tenant_id, order_work_item_id, item_code) DO UPDATE
-				   SET item_state = EXCLUDED.item_state,
-				       target_cfs_uri = COALESCE(EXCLUDED.target_cfs_uri, public.service_order_items.target_cfs_uri),
-				       updated_at = now()
-			`,
-				itemID, wi.TenantId, wiID, code, actionStr, itemState,
-				nullableUUID(item.BlueprintId), nullableString(item.TargetCfsUri),
-				jsonOrEmptyObject(item.ServiceCharacteristicsJson), relies, nullableString(item.TemporalChildWfId),
-			); err != nil {
-				return fmt.Errorf("upsert service_order_item %s: %w", code, err)
-			}
+			itemsPayload = append(itemsPayload, map[string]any{
+				"itemCode":                   item.ItemCode,
+				"orderAction":                act,
+				"blueprintId":                item.BlueprintId,
+				"targetCfsUri":               item.TargetCfsUri,
+				"serviceCharacteristicsJson": item.ServiceCharacteristicsJson,
+				"reliesOnItemCodes":          item.ReliesOnItemCodes,
+			})
 		}
-
-		for _, timer := range wi.SlaTimers {
-			if timer == nil || timer.TargetDurationSecs <= 0 {
-				continue
-			}
-			metric := strings.TrimSpace(timer.MetricKind)
-			if metric != "first_response" && metric != "resolution" {
-				metric = "resolution"
-			}
-			lastResumed := time.Now().UTC()
-			if timer.LastResumedAt != nil {
-				lastResumed = timer.LastResumedAt.AsTime()
-			}
-			var pausedAt, breachAt, completedAt any
-			if timer.PausedAt != nil {
-				pausedAt = timer.PausedAt.AsTime()
-			}
-			if timer.ProjectedBreachAt != nil {
-				breachAt = timer.ProjectedBreachAt.AsTime()
-			}
-			if timer.CompletedAt != nil {
-				completedAt = timer.CompletedAt.AsTime()
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO public.work_item_sla_timers (
-					id, tenant_id, work_item_id, metric_kind, target_duration_secs,
-					accumulated_active_secs, clock_running, last_resumed_at, paused_at,
-					projected_breach_at, warned_75_pct, warned_90_pct, breached, completed_at
-				) VALUES (
-					$1::UUID, $2::UUID, $3::UUID, $4, $5,
-					$6, $7, $8, $9,
-					$10, $11, $12, $13, $14
-				)
-				ON CONFLICT (tenant_id, work_item_id, metric_kind) DO UPDATE
-				   SET accumulated_active_secs = EXCLUDED.accumulated_active_secs,
-				       clock_running = EXCLUDED.clock_running,
-				       last_resumed_at = EXCLUDED.last_resumed_at,
-				       paused_at = EXCLUDED.paused_at,
-				       projected_breach_at = EXCLUDED.projected_breach_at,
-				       warned_75_pct = EXCLUDED.warned_75_pct,
-				       warned_90_pct = EXCLUDED.warned_90_pct,
-				       breached = EXCLUDED.breached,
-				       completed_at = EXCLUDED.completed_at
-			`,
-				id.NewV7(), wi.TenantId, wiID, metric, timer.TargetDurationSecs,
-				timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, pausedAt,
-				breachAt, timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, completedAt,
-			); err != nil {
-				return fmt.Errorf("upsert work_item_sla_timer %s: %w", metric, err)
-			}
+		wfPayload, _ := json.Marshal(map[string]any{
+			"dispatchKind": "service_order",
+			"tenantId":     wi.TenantId,
+			"workflowId":   wi.TemporalWorkflowId,
+			"taskQueue":    "openmsp.core.catalog",
+			"workflowName": "serviceOrderFulfillmentWorkflow",
+			"serviceOrderInput": map[string]any{
+				"tenantId":          wi.TenantId,
+				"workItemId":        wi.Id,
+				"title":             wi.Title,
+				"blueprintId":       wi.BlueprintId,
+				"targetResourceUri": wi.PrimaryResourceUri,
+				"items":             itemsPayload,
+			},
+		})
+		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+			TenantID:      wi.TenantId,
+			NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", wi.TenantId),
+			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+			EntityType:    "temporal_dispatch",
+			EntityID:      wi.TemporalWorkflowId,
+			EntityVersion: 1,
+			Operation:     "start_workflow",
+			PayloadJSON:   wfPayload,
+			CEType:        "io.openmsp.v1.temporal.start_workflow",
+		}); err != nil {
+			return fmt.Errorf("emit temporal service_order start_workflow: %w", err)
 		}
+	}
+	return nil
+}
 
+// CreateOrUpsertWorkItemWithPrevVis inserts a new work item OR updates an existing work item
+// with SQL optimistic concurrency CAS (`WHERE public.work_items.version = wi.Version - 1` and
+// `SET version = version + 1`), rejecting stale concurrent edits with `ErrVersionConflict` (`B02`).
+func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess SessionContext, wi *v1.WorkItem, prevVis *v1.VisibilityTier, emitWAL bool, auditIn *AuditAppendInput) (*audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, err
+	}
+
+	var sealedEntry *audit.Entry
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		expectedPrev := wi.Version - 1
+		if expectedPrev < 0 {
+			expectedPrev = 0
+		}
+		if err := upsertWorkItemCoreTx(ctx, tx, wi, nil, true, expectedPrev); err != nil {
+			return err
+		}
 		if emitWAL {
-			if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-				TenantID:           wi.TenantId,
-				NATSSubject:        fmt.Sprintf("openmsp.%s.work_items", wi.TenantId),
-				Visibility:         wi.Visibility,
-				PreviousVisibility: prevVis,
-				EntityType:         "work_item",
-				EntityID:           wi.Id,
-				EntityVersion:      wi.Version,
-				Operation:          "upsert",
-				PayloadJSON:        MarshalProtoWALPayload(wi),
-				CEType:             "io.openmsp.v1.work_item.upserted",
-			}); err != nil {
-				return fmt.Errorf("emit wal_relay_event: %w", err)
-			}
-
-			if prevVis == nil && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && wi.Version == 1 {
-				itemsPayload := make([]map[string]any, 0, len(wi.OrderItems))
-				for _, item := range wi.OrderItems {
-					act := "add"
-					switch item.OrderAction {
-					case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-						act = "modify"
-					case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-						act = "delete"
-					case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-						act = "noChange"
-					}
-					itemsPayload = append(itemsPayload, map[string]any{
-						"itemCode":                   item.ItemCode,
-						"orderAction":                act,
-						"blueprintId":                item.BlueprintId,
-						"targetCfsUri":               item.TargetCfsUri,
-						"serviceCharacteristicsJson": item.ServiceCharacteristicsJson,
-						"reliesOnItemCodes":          item.ReliesOnItemCodes,
-					})
-				}
-				wfPayload, _ := json.Marshal(map[string]any{
-					"dispatchKind": "service_order",
-					"tenantId":     wi.TenantId,
-					"workflowId":   wi.TemporalWorkflowId,
-					"taskQueue":    "openmsp.core.catalog",
-					"workflowName": "serviceOrderFulfillmentWorkflow",
-					"serviceOrderInput": map[string]any{
-						"tenantId":          wi.TenantId,
-						"workItemId":        wi.Id,
-						"title":             wi.Title,
-						"blueprintId":       wi.BlueprintId,
-						"targetResourceUri": wi.PrimaryResourceUri,
-						"items":             itemsPayload,
-					},
-				})
-				if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-					TenantID:      wi.TenantId,
-					NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", wi.TenantId),
-					Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
-					EntityType:    "temporal_dispatch",
-					EntityID:      wi.TemporalWorkflowId,
-					EntityVersion: 1,
-					Operation:     "start_workflow",
-					PayloadJSON:   wfPayload,
-					CEType:        "io.openmsp.v1.temporal.start_workflow",
-				}); err != nil {
-					return fmt.Errorf("emit temporal service_order start_workflow: %w", err)
-				}
+			if err := emitWorkItemWALTx(ctx, tx, wi, prevVis, wi.Version == 1); err != nil {
+				return err
 			}
 		}
-
 		if preAudit != nil {
 			e, err := s.commitChainBoundAuditTx(ctx, tx, preAudit)
 			if err != nil {
@@ -336,13 +482,314 @@ func (s *Store) CreateOrUpsertWorkItemWithPrevVis(ctx context.Context, sess Sess
 	return sealedEntry, err
 }
 
+// CreateWorkItemAtomicInput drives idempotent, pinned-schema, audit-sealed work item creation (`B01`, `B04`, `B07`).
+type CreateWorkItemAtomicInput struct {
+	WorkItem       *v1.WorkItem
+	PinnedSchema   *WorkItemPinnedSchema
+	IdempotencyKey string
+	ActorID        string
+	RPCMethod      string
+	RequestSHA256  string
+	EmitWAL        bool
+	AuditIn        *AuditAppendInput
+}
+
+// CreateWorkItemAtomic executes `command_idempotency_ledger` reservation/replay, work item +
+// order items + SLA timers insertion with pinned blueprint/override schema, WAL emission, and
+// audit sealing in ONE ACID PostgreSQL transaction (`B01`, `B04`, `B07`).
+func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, in CreateWorkItemAtomicInput) (*v1.WorkItem, *audit.Entry, bool, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, in.AuditIn)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var (
+		out      *v1.WorkItem
+		sealed   *audit.Entry
+		replayed bool
+	)
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		idemKey := strings.TrimSpace(in.IdempotencyKey)
+		rpcMethod := strings.TrimSpace(in.RPCMethod)
+		if rpcMethod == "" {
+			rpcMethod = "/openmsp.v1.OperationsService/CreateWorkItem"
+		}
+		if idemKey != "" {
+			cached, hit, rErr := ReserveOrReplayIdempotentCommandTx(ctx, tx, in.WorkItem.TenantId, in.ActorID, rpcMethod, idemKey, in.RequestSHA256)
+			if rErr != nil {
+				return rErr
+			}
+			if hit {
+				var replayWI v1.WorkItem
+				if uErr := proto.Unmarshal(cached, &replayWI); uErr != nil {
+					return fmt.Errorf("unmarshal cached idempotent work_item: %w", uErr)
+				}
+				out = &replayWI
+				replayed = true
+				return nil
+			}
+		}
+
+		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, in.PinnedSchema, true, 0); err != nil {
+			return err
+		}
+		if in.EmitWAL {
+			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, nil, true); err != nil {
+				return err
+			}
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		if idemKey != "" {
+			respBytes, mErr := proto.Marshal(in.WorkItem)
+			if mErr != nil {
+				return mErr
+			}
+			if cErr := CompleteIdempotentCommandTx(ctx, tx, in.WorkItem.TenantId, in.ActorID, rpcMethod, idemKey, "COMPLETED", respBytes); cErr != nil {
+				return cErr
+			}
+		}
+		out = in.WorkItem
+		return nil
+	})
+	return out, sealed, replayed, err
+}
+
+// UpdateWorkItemCASInput drives atomic, SQL-CAS-guarded work item updates/transitions paired with
+// optional timeline comments, incident page auto-resolution, WAL emission, and audit sealing (`B02`, `B04`, `B33`).
+type UpdateWorkItemCASInput struct {
+	WorkItem                *v1.WorkItem
+	ExpectedVersion         int64
+	PrevVisibility          *v1.VisibilityTier
+	TimelineEntry           *v1.TimelineEntry
+	AutoResolvePagesActorID string
+	BuildPageSignalJSON     func(pageID, wfID string) []byte
+	EmitWAL                 bool
+	AuditIn                 *AuditAppendInput
+}
+
+// UpdateWorkItemCAS executes a parent-locked (`FOR UPDATE`), SQL-version-guarded (`WHERE version = $expected`)
+// update to `work_items`, reconciles children, optionally appends a required transition comment (`B04`),
+// optionally auto-resolves active incident pages inside the SAME transaction (`B33`), emits WAL,
+// and commits the chain-bound audit seal atomically (`B02`, `B04`, `B33`).
+func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in UpdateWorkItemCASInput) (*v1.WorkItem, []*v1.IncidentPage, *audit.Entry, error) {
+	if in.ExpectedVersion <= 0 {
+		return nil, nil, nil, fmt.Errorf("%w: expected_version must be >= 1", ErrVersionConflict)
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, in.AuditIn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var (
+		resolvedPages []*v1.IncidentPage
+		sealed        *audit.Entry
+	)
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var curVersion int64
+		if qErr := tx.QueryRow(ctx, `
+			SELECT version
+			  FROM public.work_items
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			 FOR UPDATE
+		`, in.WorkItem.TenantId, in.WorkItem.Id).Scan(&curVersion); qErr != nil {
+			return qErr
+		}
+		if curVersion != in.ExpectedVersion {
+			return fmt.Errorf("%w: work_item %s has version %d, expected %d", ErrVersionConflict, in.WorkItem.Id, curVersion, in.ExpectedVersion)
+		}
+
+		in.WorkItem.Version = in.ExpectedVersion + 1
+		if err := upsertWorkItemCoreTx(ctx, tx, in.WorkItem, nil, true, in.ExpectedVersion); err != nil {
+			return err
+		}
+		if in.TimelineEntry != nil {
+			if tErr := AppendTimelineEntryTx(ctx, tx, in.TimelineEntry); tErr != nil {
+				return fmt.Errorf("append transition timeline entry: %w", tErr)
+			}
+		}
+		if strings.TrimSpace(in.AutoResolvePagesActorID) != "" {
+			var pErr error
+			resolvedPages, pErr = AutoResolveIncidentPagesForTargetTx(
+				ctx, tx, in.WorkItem.TenantId, in.WorkItem.Id, "", in.AutoResolvePagesActorID, in.BuildPageSignalJSON,
+			)
+			if pErr != nil {
+				return fmt.Errorf("auto-resolve incident pages: %w", pErr)
+			}
+		}
+		if in.EmitWAL {
+			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, in.PrevVisibility, false); err != nil {
+				return err
+			}
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return in.WorkItem, resolvedPages, sealed, nil
+}
+
+// TransitionServiceOrderItemCAS locks the parent `work_items` row `FOR UPDATE`, transitions one
+// `service_order_items` row, reconciles all sibling order items under the parent lock, updates the
+// parent state + `version = version + 1`, and seals WAL + audit inside ONE ACID transaction (`B02`).
+func (s *Store) TransitionServiceOrderItemCAS(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, orderWorkItemID, itemCode, newItemState, targetCFSURI, childWorkflowID string,
+	expectedParentVersion int64,
+	reconcileParent func(parent *v1.WorkItem) (newParentState string, reason string),
+	auditIn *AuditAppendInput,
+) (*v1.WorkItem, *audit.Entry, error) {
+	sqlItemState, stErr := ValidateSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, newItemState)
+	if stErr != nil {
+		return nil, nil, stErr
+	}
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		out    *v1.WorkItem
+		sealed *audit.Entry
+	)
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		wi, qErr := scanWorkItemBaseRow(tx.QueryRow(ctx, `
+			SELECT `+workItemSelectCols+`
+			  FROM public.work_items
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+			 FOR UPDATE
+		`, tenantID, orderWorkItemID).Scan)
+		if qErr != nil {
+			return qErr
+		}
+		if expectedParentVersion > 0 && wi.Version != expectedParentVersion {
+			return fmt.Errorf("%w: service_order %s has version %d, expected %d", ErrVersionConflict, orderWorkItemID, wi.Version, expectedParentVersion)
+		}
+
+		tag, uErr := tx.Exec(ctx, `
+			UPDATE public.service_order_items
+			   SET item_state = $4,
+			       target_cfs_uri = COALESCE(NULLIF($5, ''), target_cfs_uri),
+			       temporal_child_wf_id = COALESCE(NULLIF($6, ''), temporal_child_wf_id),
+			       updated_at = now()
+			 WHERE tenant_id = $1::UUID
+			   AND order_work_item_id = $2::UUID
+			   AND item_code = $3
+		`, tenantID, orderWorkItemID, strings.TrimSpace(itemCode), sqlItemState, strings.TrimSpace(targetCFSURI), strings.TrimSpace(childWorkflowID))
+		if uErr != nil {
+			return uErr
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+
+		if hErr := hydrateWorkItemChildrenTx(ctx, tx, []*v1.WorkItem{wi}); hErr != nil {
+			return hErr
+		}
+
+		newParentState := wi.LifecycleState
+		newReason := wi.StatusChangeReason
+		if reconcileParent != nil {
+			st, rsn := reconcileParent(wi)
+			if strings.TrimSpace(st) != "" {
+				newParentState = st
+			}
+			if strings.TrimSpace(rsn) != "" {
+				newReason = rsn
+			}
+		}
+		sqlParentState, pStErr := ValidateSQLLifecycleState(wi.Kind, newParentState)
+		if pStErr != nil {
+			return pStErr
+		}
+
+		var updAt time.Time
+		if pErr := tx.QueryRow(ctx, `
+			UPDATE public.work_items
+			   SET lifecycle_state = $3,
+			       status_change_reason = $4,
+			       version = version + 1,
+			       resolved_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled', 'compensation_failed') THEN COALESCE(resolved_at, now()) ELSE resolved_at END,
+			       updated_at = now()
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND version = $5
+			 RETURNING version, updated_at
+		`, tenantID, orderWorkItemID, sqlParentState, newReason, wi.Version).Scan(&wi.Version, &updAt); pErr != nil {
+			if errors.Is(pErr, pgx.ErrNoRows) {
+				return ErrVersionConflict
+			}
+			return pErr
+		}
+		wi.LifecycleState = FromSQLLifecycleState(sqlParentState)
+		wi.StatusChangeReason = newReason
+		wi.UpdatedAt = timestamppb.New(updAt)
+
+		if err := emitWorkItemWALTx(ctx, tx, wi, nil, false); err != nil {
+			return err
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		out = wi
+		return nil
+	})
+	return out, sealed, err
+}
+
+// GetWorkItemPinnedSchema retrieves the immutable blueprint version, override version, and
+// resolved JSON schema snapshot pinned onto a work item at creation (`B07`).
+func (s *Store) GetWorkItemPinnedSchema(ctx context.Context, sess SessionContext, tenantID, workItemID string) (WorkItemPinnedSchema, error) {
+	var out WorkItemPinnedSchema
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var major, minor *int32
+		var ovVer *int64
+		var schemaBytes []byte
+		if qErr := tx.QueryRow(ctx, `
+			SELECT blueprint_major_version, blueprint_minor_version,
+			       COALESCE(tenant_override_version, pinned_override_version::BIGINT),
+			       pinned_effective_schema
+			  FROM public.work_items
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, workItemID).Scan(&major, &minor, &ovVer, &schemaBytes); qErr != nil {
+			return qErr
+		}
+		if major != nil {
+			out.BlueprintMajorVersion = *major
+		}
+		if minor != nil {
+			out.BlueprintMinorVersion = *minor
+		}
+		if ovVer != nil {
+			out.TenantOverrideVersion = *ovVer
+		}
+		out.PinnedEffectiveSchemaJSON = schemaBytes
+		return nil
+	})
+	return out, err
+}
+
 func scanWorkItemBaseRow(scan func(dest ...any) error) (*v1.WorkItem, error) {
 	var (
-		wi                                           v1.WorkItem
-		kindStr, sqlState, sevStr, visStr            string
-		createdAt, updatedAt                         time.Time
-		plannedStart, plannedEnd, actualStart        *time.Time
-		actualEnd, resolvedAt, closedAt              *time.Time
+		wi                                    v1.WorkItem
+		kindStr, sqlState, sevStr, visStr     string
+		createdAt, updatedAt                  time.Time
+		plannedStart, plannedEnd, actualStart *time.Time
+		actualEnd, resolvedAt, closedAt       *time.Time
 	)
 	if err := scan(
 		&wi.Id, &wi.TenantId, &wi.SubUnitId, &kindStr, &wi.DisplayKey, &wi.Title, &wi.DescriptionTokenizedMd,
@@ -523,33 +970,195 @@ func (s *Store) GetWorkItem(ctx context.Context, sess SessionContext, tenantID, 
 	return out, err
 }
 
+// WorkItemListFilter pushes ALL `ListWorkItems` predicates and pagination directly into SQL
+// before hydrating `service_order_items` and `work_item_sla_timers` (`B15`).
+type WorkItemListFilter struct {
+	TenantID             string
+	Kind                 v1.WorkItemKind
+	LifecycleStates      []string
+	OnlySLABreached      bool
+	AssigneePseudonymID  string
+	RequesterPseudonymID string
+	AssignedTeamID       string
+	SearchQuery          string
+	PageSize             int
+	Offset               int
+}
+
 func (s *Store) ListWorkItems(ctx context.Context, sess SessionContext) ([]*v1.WorkItem, error) {
+	items, _, _, err := s.ListWorkItemsFiltered(ctx, sess, WorkItemListFilter{})
+	return items, err
+}
+
+// ListWorkItemsFiltered executes SQL-pushed-down filtering, stable tenant-aware ordering
+// (`priority ASC, tenant_id ASC, display_key ASC, id ASC`), and pagination BEFORE hydrating children (`B15`).
+func (s *Store) ListWorkItemsFiltered(ctx context.Context, sess SessionContext, f WorkItemListFilter) ([]*v1.WorkItem, int64, bool, error) {
+	var (
+		clauses []string
+		args    []any
+	)
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	if tid := strings.TrimSpace(f.TenantID); tid != "" {
+		if !id.IsUUID(tid) {
+			return nil, 0, false, nil
+		}
+		clauses = append(clauses, "w.tenant_id = "+addArg(tid)+"::UUID")
+	}
+	if f.Kind != v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
+		clauses = append(clauses, "w.kind = "+addArg(ToSQLWorkItemKind(f.Kind))+"::work_item_kind")
+	}
+	if len(f.LifecycleStates) > 0 {
+		var sqlStates []string
+		for _, raw := range f.LifecycleStates {
+			if t := strings.TrimSpace(raw); t != "" {
+				sqlStates = append(sqlStates, t)
+				sqlStates = append(sqlStates, ToSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, t))
+				sqlStates = append(sqlStates, ToSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, t))
+				sqlStates = append(sqlStates, ToSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_CHANGE, t))
+			}
+		}
+		if len(sqlStates) > 0 {
+			clauses = append(clauses, "w.lifecycle_state = ANY("+addArg(sqlStates)+"::TEXT[])")
+		}
+	}
+	if f.OnlySLABreached {
+		clauses = append(clauses, `EXISTS (
+			SELECT 1
+			  FROM public.work_item_sla_timers tm
+			 WHERE tm.tenant_id = w.tenant_id
+			   AND tm.work_item_id = w.id
+			   AND tm.breached = true
+		)`)
+	}
+	if assignee := strings.TrimSpace(f.AssigneePseudonymID); assignee != "" {
+		if !id.IsUUID(assignee) {
+			assignee = id.CanonicalOrV5("actor", assignee)
+		}
+		clauses = append(clauses, "w.assignee_pseudonym_id = "+addArg(assignee)+"::UUID")
+	}
+	if requester := strings.TrimSpace(f.RequesterPseudonymID); requester != "" {
+		if !id.IsUUID(requester) {
+			requester = id.CanonicalOrV5("actor", requester)
+		}
+		clauses = append(clauses, "w.requester_pseudonym_id = "+addArg(requester)+"::UUID")
+	}
+	if teamID := strings.TrimSpace(f.AssignedTeamID); teamID != "" {
+		if !id.IsUUID(teamID) {
+			return nil, 0, false, nil
+		}
+		clauses = append(clauses, "w.assigned_team_id = "+addArg(teamID)+"::UUID")
+	}
+	if sq := strings.TrimSpace(f.SearchQuery); sq != "" {
+		p := addArg("%" + sq + "%")
+		clauses = append(clauses, fmt.Sprintf("(w.display_key ILIKE %s OR w.title ILIKE %s OR w.description_tokenized_md ILIKE %s OR COALESCE(w.primary_resource_uri, '') ILIKE %s)", p, p, p, p))
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+	pageSQL := ""
+	limit := f.PageSize
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if limit > 0 {
+		if limit > 500 {
+			limit = 500
+		}
+		pageSQL = fmt.Sprintf(" LIMIT %s OFFSET %s", addArg(limit+1), addArg(offset))
+	} else if offset > 0 {
+		pageSQL = fmt.Sprintf(" OFFSET %s", addArg(offset))
+	}
+
 	var out []*v1.WorkItem
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	var totalCount int64
+	var hasMore bool
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT `+workItemSelectCols+`
-			  FROM public.work_items
-			 ORDER BY priority ASC, display_key ASC
-		`)
+			SELECT w.id::TEXT, w.tenant_id::TEXT, COALESCE(w.sub_unit_id::TEXT, ''), w.kind::TEXT, w.display_key, w.title, w.description_tokenized_md,
+			       w.lifecycle_state, w.status_change_reason, w.severity::TEXT, w.priority, w.visibility::TEXT,
+			       w.requester_pseudonym_id::TEXT, COALESCE(w.assigned_team_id::TEXT, ''), COALESCE(w.assignee_pseudonym_id::TEXT, ''),
+			       COALESCE(w.primary_resource_uri, ''), w.impacted_cfs_uris, COALESCE(w.blueprint_id::TEXT, ''),
+			       COALESCE(w.pinned_override_id::TEXT, ''), COALESCE(w.pinned_override_version, 0), w.custom_fields::TEXT,
+			       COALESCE(w.sla_policy_id::TEXT, ''), COALESCE(w.temporal_workflow_id, ''),
+			       w.planned_start_at, w.planned_end_at, w.actual_start_at, w.actual_end_at,
+			       COALESCE(w.change_type, ''), COALESCE(w.risk_level, ''), w.version,
+			       w.created_at, w.updated_at, w.resolved_at, w.closed_at,
+			       COUNT(*) OVER()::BIGINT
+			  FROM public.work_items w`+whereSQL+`
+			 ORDER BY w.priority ASC, w.tenant_id ASC, w.display_key ASC, w.id ASC`+pageSQL, args...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			wi, sErr := scanWorkItemBaseRow(rows.Scan)
-			if sErr != nil {
+			var (
+				wi                                    v1.WorkItem
+				kindStr, sqlState, sevStr, visStr     string
+				createdAt, updatedAt                  time.Time
+				plannedStart, plannedEnd, actualStart *time.Time
+				actualEnd, resolvedAt, closedAt       *time.Time
+				rowTotal                              int64
+			)
+			if sErr := rows.Scan(
+				&wi.Id, &wi.TenantId, &wi.SubUnitId, &kindStr, &wi.DisplayKey, &wi.Title, &wi.DescriptionTokenizedMd,
+				&sqlState, &wi.StatusChangeReason, &sevStr, &wi.Priority, &visStr,
+				&wi.RequesterPseudonymId, &wi.AssignedTeamId, &wi.AssigneePseudonymId,
+				&wi.PrimaryResourceUri, &wi.ImpactedCfsUris, &wi.BlueprintId,
+				&wi.PinnedOverrideId, &wi.PinnedOverrideVersion, &wi.CustomFieldsJson,
+				&wi.SlaPolicyId, &wi.TemporalWorkflowId,
+				&plannedStart, &plannedEnd, &actualStart, &actualEnd,
+				&wi.ChangeType, &wi.RiskLevel, &wi.Version,
+				&createdAt, &updatedAt, &resolvedAt, &closedAt,
+				&rowTotal,
+			); sErr != nil {
 				rows.Close()
 				return sErr
 			}
-			out = append(out, wi)
+			totalCount = rowTotal
+			wi.Kind = FromSQLWorkItemKind(kindStr)
+			wi.LifecycleState = FromSQLLifecycleState(sqlState)
+			wi.Severity = FromSQLSeverity(sevStr)
+			wi.Visibility = FromSQLVisibility(visStr)
+			wi.CreatedAt = timestamppb.New(createdAt)
+			wi.UpdatedAt = timestamppb.New(updatedAt)
+			if plannedStart != nil {
+				wi.PlannedStartAt = timestamppb.New(*plannedStart)
+			}
+			if plannedEnd != nil {
+				wi.PlannedEndAt = timestamppb.New(*plannedEnd)
+			}
+			if actualStart != nil {
+				wi.ActualStartAt = timestamppb.New(*actualStart)
+			}
+			if actualEnd != nil {
+				wi.ActualEndAt = timestamppb.New(*actualEnd)
+			}
+			if resolvedAt != nil {
+				wi.ResolvedAt = timestamppb.New(*resolvedAt)
+			}
+			if closedAt != nil {
+				wi.ClosedAt = timestamppb.New(*closedAt)
+			}
+			out = append(out, &wi)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
 			return err
 		}
 		rows.Close()
+		if limit > 0 && len(out) > limit {
+			hasMore = true
+			out = out[:limit]
+		}
 		return hydrateWorkItemChildrenTx(ctx, tx, out)
 	})
-	return out, err
+	return out, totalCount, hasMore, err
 }
 
 func (s *Store) AppendTimelineEntry(ctx context.Context, sess SessionContext, entry *v1.TimelineEntry, auditIn *AuditAppendInput) (*v1.TimelineEntry, *audit.Entry, error) {
@@ -879,33 +1488,63 @@ func (s *Store) DeleteAttachment(ctx context.Context, sess SessionContext, tenan
 	return s.DeleteAttachmentWithHook(ctx, sess, tenantID, attachmentID, nil)
 }
 
-// DeleteAttachmentWithHook verifies RLS DELETE authorization (`RowsAffected() > 0`) BEFORE invoking
-// `beforeCommit` (S3 `DeleteObject`), rolling back the PostgreSQL DELETE if S3 deletion fails so
-// neither orphaned S3 blobs nor zombie DB rows can ever occur (`M4-P0-03`, `M4-P2-01`).
+// MarkAttachmentPendingDelete executes Phase 1 of two-phase attachment deletion (`B19`):
+// transitions the attachment row to `'pending_delete'` (hiding it immediately from `ListAttachments`)
+// and commits BEFORE external S3 object deletion executes.
+func (s *Store) MarkAttachmentPendingDelete(ctx context.Context, sess SessionContext, tenantID, attachmentID string) (string, error) {
+	var objectKey string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			UPDATE public.work_item_attachments
+			   SET upload_status     = 'pending_delete',
+			       quarantine_reason = COALESCE(quarantine_reason, 'pending_delete')
+			 WHERE tenant_id = $1::UUID
+			   AND id = $2::UUID
+			 RETURNING object_store_key
+		`, tenantID, attachmentID).Scan(&objectKey)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return pgx.ErrNoRows
+		}
+		return qErr
+	})
+	return objectKey, err
+}
+
+// FinalizePendingDeleteAttachment executes Phase 3 of two-phase attachment deletion (`B19`):
+// removes the DB row once external S3 deletion has succeeded.
+func (s *Store) FinalizePendingDeleteAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.work_item_attachments
+			 WHERE tenant_id = $1::UUID
+			   AND id = $2::UUID
+			   AND upload_status IN ('pending_delete', 'PENDING_DELETE', 'quarantined')
+		`, tenantID, attachmentID)
+		return err
+	})
+}
+
+// DeleteAttachmentWithHook executes two-phase `pending_delete` deletion (`B19`):
+//  1. Marks the row `'pending_delete'` and commits tx 1 BEFORE invoking `beforeCommit` (S3 `DeleteObject`),
+//     so a verified attachment can NEVER remain visible pointing to a deleted S3 blob if SQL commit fails.
+//  2. Runs `beforeCommit` outside the DB transaction. If it fails transiently, the row stays
+//     `'pending_delete'` for the background reaper to finish deleting the S3 blob and DB row.
+//  3. Removes the `'pending_delete'` row in tx 2.
 func (s *Store) DeleteAttachmentWithHook(
 	ctx context.Context,
 	sess SessionContext,
 	tenantID, attachmentID string,
 	beforeCommit func() error,
 ) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
-			DELETE FROM public.work_item_attachments
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, attachmentID)
-		if err != nil {
-			return err
+	if _, err := s.MarkAttachmentPendingDelete(ctx, sess, tenantID, attachmentID); err != nil {
+		return err
+	}
+	if beforeCommit != nil {
+		if hErr := beforeCommit(); hErr != nil {
+			return hErr
 		}
-		if tag.RowsAffected() == 0 {
-			return pgx.ErrNoRows
-		}
-		if beforeCommit != nil {
-			if hErr := beforeCommit(); hErr != nil {
-				return hErr
-			}
-		}
-		return nil
-	})
+	}
+	return s.FinalizePendingDeleteAttachment(ctx, sess, tenantID, attachmentID)
 }
 
 func (s *Store) DeleteQuarantinedAttachment(ctx context.Context, sess SessionContext, tenantID, attachmentID string) error {
@@ -914,16 +1553,15 @@ func (s *Store) DeleteQuarantinedAttachment(ctx context.Context, sess SessionCon
 			DELETE FROM public.work_item_attachments
 			 WHERE tenant_id = $1::UUID
 			   AND id = $2::UUID
-			   AND upload_status = 'quarantined'
+			   AND upload_status IN ('quarantined', 'pending_delete', 'PENDING_DELETE')
 		`, tenantID, attachmentID)
 		return err
 	})
 }
 
-// ClaimExpiredPendingAttachments atomically transitions expired `pending_upload` rows to `'quarantined'`
-// using `FOR UPDATE SKIP LOCKED` (`M4-P1-02`) so concurrent `ConfirmAttachmentUpload` calls cannot
-// mark them `'verified'` while the reaper deletes their S3 blobs, and includes previously quarantined
-// rows whose earlier S3 delete experienced a transient error (`M4-P2-01`).
+// ClaimExpiredPendingAttachments atomically claims expired `pending_upload` rows (transitioning
+// them to `'quarantined'` via `FOR UPDATE SKIP LOCKED`), previously `'quarantined'` rows, AND
+// interrupted two-phase `'pending_delete'` rows (`B19`) so the reaper cleans up all orphaned S3 blobs.
 func (s *Store) ClaimExpiredPendingAttachments(ctx context.Context, sess SessionContext, olderThan time.Time, limit int) ([]ExpiredPendingAttachment, error) {
 	if limit <= 0 {
 		limit = 100
@@ -936,14 +1574,17 @@ func (s *Store) ClaimExpiredPendingAttachments(ctx context.Context, sess Session
 				  FROM public.work_item_attachments
 				 WHERE (
 				       (upload_status = 'pending_upload' AND created_at <= $1)
-				       OR upload_status = 'quarantined'
+				       OR upload_status IN ('quarantined', 'pending_delete', 'PENDING_DELETE')
 				 )
 				 ORDER BY created_at ASC, id ASC
 				 LIMIT $2
 				   FOR UPDATE SKIP LOCKED
 			)
 			UPDATE public.work_item_attachments a
-			   SET upload_status     = 'quarantined',
+			   SET upload_status     = CASE
+			                               WHEN a.upload_status IN ('pending_delete', 'PENDING_DELETE') THEN 'pending_delete'
+			                               ELSE 'quarantined'
+			                           END,
 			       quarantine_reason = COALESCE(a.quarantine_reason, 'expired_pending_upload')
 			  FROM claimed
 			 WHERE a.id = claimed.id
@@ -1146,6 +1787,38 @@ func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionConte
 // TMF642 Alarms (`signals_alarms`)
 // =============================================================================
 
+// FindEligibleActiveIncidentForAlarm deterministically selects the highest-priority, oldest
+// open `trouble_ticket` bound to `affectedResourceURI` (strictly excluding `service_order`
+// and `change` items, as well as any terminal tickets) (`B03`).
+func (s *Store) FindEligibleActiveIncidentForAlarm(ctx context.Context, sess SessionContext, tenantID, affectedResourceURI string) (*v1.WorkItem, error) {
+	uri := strings.TrimSpace(affectedResourceURI)
+	if !id.IsUUID(strings.TrimSpace(tenantID)) || uri == "" {
+		return nil, pgx.ErrNoRows
+	}
+	var out *v1.WorkItem
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		wi, sErr := scanWorkItemBaseRow(tx.QueryRow(ctx, `
+			SELECT `+workItemSelectCols+`
+			  FROM public.work_items
+			 WHERE tenant_id = $1::UUID
+			   AND kind = 'trouble_ticket'
+			   AND primary_resource_uri = $2
+			   AND lifecycle_state NOT IN ('resolved', 'closed', 'cancelled', 'completed', 'rejected', 'aborted', 'compensation_failed')
+			 ORDER BY priority ASC, created_at ASC, id ASC
+			 LIMIT 1
+		`, tenantID, uri).Scan)
+		if sErr != nil {
+			return sErr
+		}
+		if err := hydrateWorkItemChildrenTx(ctx, tx, []*v1.WorkItem{wi}); err != nil {
+			return err
+		}
+		out = wi
+		return nil
+	})
+	return out, err
+}
+
 func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, emitWAL bool) (*v1.Alarm, bool, error) {
 	if al.Id == "" || !id.IsUUID(al.Id) {
 		al.Id = id.NewV7()
@@ -1173,19 +1846,31 @@ func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, a
 
 	var deduplicated bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// Serialize simultaneous first-arrival notifications with identical `(tenant_id, dedup_fingerprint)`
+		// so concurrent alarm ingestion NEVER creates duplicate active alarm rows (`B03`).
+		if _, lErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('alarm_dedup:' || $1::TEXT || ':' || $2, 0))`, al.TenantId, dedup); lErr != nil {
+			return fmt.Errorf("lock alarm dedup key: %w", lErr)
+		}
+
 		var existingID string
+		var existingWorkItemID string
 		var raisedAt time.Time
 		err := tx.QueryRow(ctx, `
-			SELECT id::TEXT, raised_at
+			SELECT id::TEXT, COALESCE(work_item_id::TEXT, ''), raised_at
 			  FROM public.signals_alarms
 			 WHERE tenant_id = $1::UUID
 			   AND dedup_fingerprint = $2
 			   AND alarm_state IN ('raised', 'updated')
+			 ORDER BY raised_at ASC, id ASC
+			 LIMIT 1
 			   FOR UPDATE
-		`, al.TenantId, dedup).Scan(&existingID, &raisedAt)
+		`, al.TenantId, dedup).Scan(&existingID, &existingWorkItemID, &raisedAt)
 		if err == nil && existingID != "" {
 			deduplicated = true
 			al.Id = existingID
+			if strings.TrimSpace(al.WorkItemId) == "" && existingWorkItemID != "" {
+				al.WorkItemId = existingWorkItemID
+			}
 			if al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
 				al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
 			}
@@ -1196,23 +1881,25 @@ func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, a
 				al.ClearedAt = timestamppb.New(now)
 			}
 			var updatedAt time.Time
+			var persistedWorkItemID string
 			if uErr := tx.QueryRow(ctx, `
 				UPDATE public.signals_alarms
 				   SET perceived_severity = $3::severity_level,
 				       alarm_state = $4,
 				       specific_problem = $5,
-				       work_item_id = COALESCE($6::UUID, work_item_id),
+				       work_item_id = COALESCE(work_item_id, $6::UUID),
 				       suppressed_by_maint = COALESCE($7::UUID, suppressed_by_maint),
 				       cleared_at = COALESCE($8, cleared_at),
 				       updated_at = now()
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-				 RETURNING updated_at
+				 RETURNING COALESCE(work_item_id::TEXT, ''), updated_at
 			`,
 				al.TenantId, al.Id, ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState),
 				al.SpecificProblem, nullableUUID(al.WorkItemId), nullableUUID(al.SuppressedByMaintId), clearedAt,
-			).Scan(&updatedAt); uErr != nil {
+			).Scan(&persistedWorkItemID, &updatedAt); uErr != nil {
 				return uErr
 			}
+			al.WorkItemId = persistedWorkItemID
 			al.RaisedAt = timestamppb.New(raisedAt)
 			al.UpdatedAt = timestamppb.New(updatedAt)
 		} else {
@@ -1302,10 +1989,10 @@ func (s *Store) UpsertAlarmWithDedup(ctx context.Context, sess SessionContext, a
 
 func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
 	var (
-		al                          v1.Alarm
-		sevStr, stateStr, ackStr    string
-		ackAt, clearedAt            *time.Time
-		raisedAt, updatedAt         time.Time
+		al                       v1.Alarm
+		sevStr, stateStr, ackStr string
+		ackAt, clearedAt         *time.Time
+		raisedAt, updatedAt      time.Time
 	)
 	if err := scan(
 		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
@@ -1606,14 +2293,108 @@ func (s *Store) ListAgentExecutions(ctx context.Context, sess SessionContext, te
 	return out, err
 }
 
-func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionContext, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame, auditIn *AuditAppendInput) (*v1.AgentExecution, *audit.Entry, error) {
+// appendAgentTraceFramesTx locks the parent `agent_executions` row (`FOR UPDATE`),
+// atomically reserves monotonic `step_index` values from `agent_executions.last_trace_step_index`,
+// deduplicates retries via `frame_id` (`uidx_agent_trace_frames_frame_id`), and NEVER overwrites
+// an existing frame written by a concurrent writer (`B17`).
+func appendAgentTraceFramesTx(ctx context.Context, tx pgx.Tx, tenantID, execID string, frames []*v1.AgentTraceFrame) (int64, error) {
+	if len(frames) == 0 {
+		var curIdx int64
+		_ = tx.QueryRow(ctx, `
+			SELECT last_trace_step_index
+			  FROM public.agent_executions
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, execID).Scan(&curIdx)
+		return curIdx, nil
+	}
+
+	// Lock parent execution row to serialize concurrent frame appends across workers & pods (`B17`).
+	var lastIdx int64
+	if err := tx.QueryRow(ctx, `
+		SELECT GREATEST(
+			ae.last_trace_step_index,
+			COALESCE((SELECT MAX(tf.step_index) FROM public.agent_trace_frames tf WHERE tf.tenant_id = ae.tenant_id AND tf.agent_execution_id = ae.id), 0)
+		)
+		  FROM public.agent_executions ae
+		 WHERE ae.tenant_id = $1::UUID AND ae.id = $2::UUID
+		 FOR UPDATE
+	`, tenantID, execID).Scan(&lastIdx); err != nil {
+		return 0, fmt.Errorf("lock agent_execution for trace append: %w", err)
+	}
+
+	for _, f := range frames {
+		if f == nil {
+			continue
+		}
+		frameID := strings.TrimSpace(f.FrameId)
+		if frameID != "" {
+			var existingStep int64
+			qErr := tx.QueryRow(ctx, `
+				SELECT step_index
+				  FROM public.agent_trace_frames
+				 WHERE tenant_id = $1::UUID
+				   AND agent_execution_id = $2::UUID
+				   AND frame_id = $3
+			`, tenantID, execID, frameID).Scan(&existingStep)
+			if qErr == nil {
+				f.StepIndex = existingStep
+				if existingStep > lastIdx {
+					lastIdx = existingStep
+				}
+				continue
+			}
+			if !errors.Is(qErr, pgx.ErrNoRows) {
+				return 0, qErr
+			}
+		}
+
+		nextStep := lastIdx + 1
+		if f.StepIndex > nextStep {
+			nextStep = f.StepIndex
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.agent_trace_frames (
+				tenant_id, agent_execution_id, step_index, frame_id, phase, summary, tokenized_detail_json
+			) VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6, $7::JSONB)
+			ON CONFLICT DO NOTHING
+		`, tenantID, execID, nextStep, nullableString(frameID), ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
+			return 0, err
+		}
+		f.StepIndex = nextStep
+		lastIdx = nextStep
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE public.agent_executions
+		   SET last_trace_step_index = GREATEST(last_trace_step_index, $3)
+		 WHERE tenant_id = $1::UUID AND id = $2::UUID
+	`, tenantID, execID, lastIdx); err != nil {
+		return 0, err
+	}
+	return lastIdx, nil
+}
+
+// AppendAgentTraceFramesAtomic appends trace frames with atomic range reservation & `frame_id`
+// deduplication and returns the committed `last_trace_step_index` directly (avoiding a full
+// trace re-read on every append `B17`).
+func (s *Store) AppendAgentTraceFramesAtomic(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, execID, status string,
+	markCompleted bool,
+	frames []*v1.AgentTraceFrame,
+	auditIn *AuditAppendInput,
+) (int64, *audit.Entry, error) {
 	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, err
 	}
-	var sealed *audit.Entry
+	var (
+		committedStep int64
+		sealed        *audit.Entry
+	)
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if status != "" {
+		if strings.TrimSpace(status) != "" {
 			if markCompleted {
 				if _, err := tx.Exec(ctx, `
 					UPDATE public.agent_executions
@@ -1632,30 +2413,10 @@ func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionCont
 				}
 			}
 		}
-		if len(frames) > 0 {
-			var maxIdx int64
-			_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, execID).Scan(&maxIdx)
-			for _, f := range frames {
-				if f == nil {
-					continue
-				}
-				stepIdx := f.StepIndex
-				if stepIdx <= maxIdx {
-					maxIdx++
-					stepIdx = maxIdx
-				} else {
-					maxIdx = stepIdx
-				}
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
-					VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
-					ON CONFLICT (tenant_id, agent_execution_id, step_index) DO UPDATE
-					   SET summary = EXCLUDED.summary,
-					       tokenized_detail_json = EXCLUDED.tokenized_detail_json
-				`, tenantID, execID, stepIdx, ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
-					return err
-				}
-			}
+		var fErr error
+		committedStep, fErr = appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames)
+		if fErr != nil {
+			return fErr
 		}
 		if preAudit != nil {
 			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
@@ -1666,6 +2427,11 @@ func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionCont
 		}
 		return nil
 	})
+	return committedStep, sealed, err
+}
+
+func (s *Store) UpdateAgentExecutionStatus(ctx context.Context, sess SessionContext, tenantID, execID, status string, markCompleted bool, frames []*v1.AgentTraceFrame, auditIn *AuditAppendInput) (*v1.AgentExecution, *audit.Entry, error) {
+	_, sealed, err := s.AppendAgentTraceFramesAtomic(ctx, sess, tenantID, execID, status, markCompleted, frames, auditIn)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1677,7 +2443,7 @@ func (s *Store) ListAgentTraceFrames(ctx context.Context, sess SessionContext, t
 	var out []*v1.AgentTraceFrame
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT step_index, phase, summary, tokenized_detail_json::TEXT, created_at
+			SELECT step_index, COALESCE(frame_id, ''), phase, summary, tokenized_detail_json::TEXT, created_at
 			  FROM public.agent_trace_frames
 			 WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID AND step_index > $3
 			 ORDER BY step_index ASC
@@ -1690,7 +2456,7 @@ func (s *Store) ListAgentTraceFrames(ctx context.Context, sess SessionContext, t
 			var f v1.AgentTraceFrame
 			var phaseStr string
 			var createdAt time.Time
-			if err := rows.Scan(&f.StepIndex, &phaseStr, &f.Summary, &f.TokenizedDetailJson, &createdAt); err != nil {
+			if err := rows.Scan(&f.StepIndex, &f.FrameId, &phaseStr, &f.Summary, &f.TokenizedDetailJson, &createdAt); err != nil {
 				return err
 			}
 			f.Phase = FromSQLTracePhase(phaseStr)
@@ -1727,6 +2493,240 @@ func (s *Store) ChargeBlastBudgetUnits(ctx context.Context, sess SessionContext,
 	})
 }
 
+// =============================================================================
+// Durable Command Idempotency Ledger (`public.command_idempotency_ledger`, `B01`)
+// =============================================================================
+
+func normalizeIdempotencyActor(actorID string) string {
+	trimmed := strings.TrimSpace(actorID)
+	if trimmed == "" {
+		return "anonymous"
+	}
+	return trimmed
+}
+
+// ReserveOrReplayIdempotentCommandTx atomically claims `(tenant_id, actor_id, rpc_method, idempotency_key)`
+// inside the caller's ACID transaction (`B01`).
+//   - Returns `(nil, false, nil)` when freshly reserved (caller should execute the mutation and call
+//     `CompleteIdempotentCommandTx` before committing).
+//   - Returns `(cachedBytes, true, nil)` when a prior identical request already committed.
+//   - Returns `ErrIdempotencyConflict` when the same key is reused with a different `requestSHA256`.
+//   - Returns `ErrIdempotencyInFlight` when an identical key is currently `PENDING`.
+func ReserveOrReplayIdempotentCommandTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, actorID, rpcMethod, idempotencyKey, requestSHA256 string,
+) (cachedResponse []byte, replayed bool, err error) {
+	key := strings.TrimSpace(idempotencyKey)
+	if key == "" {
+		return nil, false, nil
+	}
+	normActor := normalizeIdempotencyActor(actorID)
+	normMethod := strings.TrimSpace(rpcMethod)
+	normSHA := strings.TrimSpace(requestSHA256)
+
+	// Evict any expired row for this exact key first.
+	if _, dErr := tx.Exec(ctx, `
+		DELETE FROM public.command_idempotency_ledger
+		 WHERE tenant_id = $1::UUID
+		   AND actor_id = $2
+		   AND rpc_method = $3
+		   AND idempotency_key = $4
+		   AND expires_at <= now()
+	`, tenantID, normActor, normMethod, key); dErr != nil {
+		return nil, false, dErr
+	}
+
+	var insertedStatus string
+	insErr := tx.QueryRow(ctx, `
+		INSERT INTO public.command_idempotency_ledger (
+			tenant_id, actor_id, rpc_method, idempotency_key, request_sha256, status_code
+		) VALUES ($1::UUID, $2, $3, $4, $5, 'PENDING')
+		ON CONFLICT (tenant_id, actor_id, rpc_method, idempotency_key) DO NOTHING
+		RETURNING status_code
+	`, tenantID, normActor, normMethod, key, normSHA).Scan(&insertedStatus)
+	if insErr == nil {
+		return nil, false, nil
+	}
+	if !errors.Is(insErr, pgx.ErrNoRows) {
+		return nil, false, insErr
+	}
+
+	var storedSHA, storedStatus string
+	var storedResp []byte
+	if qErr := tx.QueryRow(ctx, `
+		SELECT request_sha256, status_code, response_bytes
+		  FROM public.command_idempotency_ledger
+		 WHERE tenant_id = $1::UUID
+		   AND actor_id = $2
+		   AND rpc_method = $3
+		   AND idempotency_key = $4
+		 FOR UPDATE
+	`, tenantID, normActor, normMethod, key).Scan(&storedSHA, &storedStatus, &storedResp); qErr != nil {
+		return nil, false, qErr
+	}
+	if normSHA != "" && storedSHA != "" && storedSHA != normSHA {
+		return nil, false, fmt.Errorf("%w: key %q for %s", ErrIdempotencyConflict, key, normMethod)
+	}
+	if strings.EqualFold(storedStatus, "COMPLETED") {
+		return storedResp, true, nil
+	}
+	return nil, false, fmt.Errorf("%w: key %q for %s", ErrIdempotencyInFlight, key, normMethod)
+}
+
+// CompleteIdempotentCommandTx finalizes a reserved `command_idempotency_ledger` row with the
+// exact serialized response inside the same ACID transaction as the mutation (`B01`).
+func CompleteIdempotentCommandTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, actorID, rpcMethod, idempotencyKey, statusCode string,
+	responseBytes []byte,
+) error {
+	key := strings.TrimSpace(idempotencyKey)
+	if key == "" {
+		return nil
+	}
+	if strings.TrimSpace(statusCode) == "" {
+		statusCode = "COMPLETED"
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE public.command_idempotency_ledger
+		   SET status_code = $5,
+		       response_bytes = $6,
+		       updated_at = now()
+		 WHERE tenant_id = $1::UUID
+		   AND actor_id = $2
+		   AND rpc_method = $3
+		   AND idempotency_key = $4
+	`, tenantID, normalizeIdempotencyActor(actorID), strings.TrimSpace(rpcMethod), key, statusCode, responseBytes)
+	return err
+}
+
+// ExecuteIdempotentTx runs `mutateFn` atomically guarded by `command_idempotency_ledger` (`B01`),
+// returning `replayed == true` with the cached protobuf response on retries and `ErrIdempotencyConflict`
+// when an idempotency key is reused with a different request hash.
+func (s *Store) ExecuteIdempotentTx(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID, actorID, rpcMethod, idempotencyKey, requestSHA256 string,
+	mutateFn func(tx pgx.Tx) (proto.Message, error),
+	out proto.Message,
+) (bool, error) {
+	var replayed bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		key := strings.TrimSpace(idempotencyKey)
+		if key != "" {
+			cached, hit, rErr := ReserveOrReplayIdempotentCommandTx(ctx, tx, tenantID, actorID, rpcMethod, key, requestSHA256)
+			if rErr != nil {
+				return rErr
+			}
+			if hit {
+				if out != nil && len(cached) > 0 {
+					if uErr := proto.Unmarshal(cached, out); uErr != nil {
+						return fmt.Errorf("unmarshal cached idempotent response: %w", uErr)
+					}
+				}
+				replayed = true
+				return nil
+			}
+		}
+
+		msg, mErr := mutateFn(tx)
+		if mErr != nil {
+			return mErr
+		}
+		var raw []byte
+		if msg != nil {
+			var pErr error
+			raw, pErr = proto.Marshal(msg)
+			if pErr != nil {
+				return pErr
+			}
+			if out != nil && out != msg {
+				if uErr := proto.Unmarshal(raw, out); uErr != nil {
+					return uErr
+				}
+			}
+		}
+		if key != "" {
+			if cErr := CompleteIdempotentCommandTx(ctx, tx, tenantID, actorID, rpcMethod, key, "COMPLETED", raw); cErr != nil {
+				return cErr
+			}
+		}
+		return nil
+	})
+	return replayed, err
+}
+
+// ReserveEventDispatch implements `temporal.EventDeduplicator` backed durably by
+// `public.command_idempotency_ledger` across all control-plane replicas (`K07`).
+func (s *Store) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (bool, error) {
+	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
+		return false, nil
+	}
+	sess := SessionContext{
+		ScopeMode:           "system_projector",
+		AuthorizedTenantIDs: []string{tenantID},
+		WriteTenantID:       tenantID,
+	}
+	var alreadyDispatched bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, hit, rErr := ReserveOrReplayIdempotentCommandTx(
+			ctx, tx, tenantID, "system:temporal-bridge", "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID), strings.TrimSpace(workflowID),
+		)
+		if errors.Is(rErr, ErrIdempotencyInFlight) {
+			alreadyDispatched = true
+			return nil
+		}
+		if rErr != nil {
+			return rErr
+		}
+		alreadyDispatched = hit
+		return nil
+	})
+	return alreadyDispatched, err
+}
+
+// CompleteEventDispatch marks a durable Temporal dispatch event as `COMPLETED` (`K07`).
+func (s *Store) CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error {
+	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
+		return nil
+	}
+	sess := SessionContext{
+		ScopeMode:           "system_projector",
+		AuthorizedTenantIDs: []string{tenantID},
+		WriteTenantID:       tenantID,
+	}
+	meta, _ := json.Marshal(map[string]string{"workflow_id": workflowID, "run_id": runID})
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return CompleteIdempotentCommandTx(ctx, tx, tenantID, "system:temporal-bridge", "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID), "COMPLETED", meta)
+	})
+}
+
+// ReleaseEventDispatch deletes a `PENDING` reservation when a transient Temporal dispatch fails so
+// JetStream redelivery can cleanly retry (`K07`).
+func (s *Store) ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, _ string) error {
+	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
+		return nil
+	}
+	sess := SessionContext{
+		ScopeMode:           "system_projector",
+		AuthorizedTenantIDs: []string{tenantID},
+		WriteTenantID:       tenantID,
+	}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM public.command_idempotency_ledger
+			 WHERE tenant_id = $1::UUID
+			   AND actor_id = 'system:temporal-bridge'
+			   AND rpc_method = $2
+			   AND idempotency_key = $3
+			   AND status_code = 'PENDING'
+		`, tenantID, "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID))
+		return err
+	})
+}
+
 func (s *Store) LookupIdempotencyResponse(ctx context.Context, sess SessionContext, tenantID, actorID, procedure, idemKey string, out proto.Message) (bool, error) {
 	if strings.TrimSpace(idemKey) == "" {
 		return false, nil
@@ -1736,6 +2736,19 @@ func (s *Store) LookupIdempotencyResponse(ctx context.Context, sess SessionConte
 	}
 	var raw []byte
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			SELECT response_bytes
+			  FROM public.command_idempotency_ledger
+			 WHERE tenant_id = $1::UUID
+			   AND actor_id = $2
+			   AND rpc_method = $3
+			   AND idempotency_key = $4
+			   AND status_code = 'COMPLETED'
+			   AND expires_at > now()
+		`, tenantID, actorID, procedure, idemKey).Scan(&raw)
+		if qErr == nil && len(raw) > 0 {
+			return nil
+		}
 		return tx.QueryRow(ctx, `
 			SELECT response_protobuf
 			  FROM public.idempotency_records
@@ -1770,6 +2783,14 @@ func (s *Store) SaveIdempotencyResponse(ctx context.Context, sess SessionContext
 		return err
 	}
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.command_idempotency_ledger (
+				tenant_id, actor_id, rpc_method, idempotency_key, request_sha256, response_bytes, status_code
+			) VALUES ($1::UUID, $2, $3, $4, $5, $6, 'COMPLETED')
+			ON CONFLICT (tenant_id, actor_id, rpc_method, idempotency_key) DO NOTHING
+		`, tenantID, actorID, procedure, idemKey, reqSHA, raw); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO public.idempotency_records (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key, request_sha256, response_protobuf)
 			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6)
@@ -2366,24 +3387,8 @@ func UpdateAgentExecutionStatusTx(ctx context.Context, tx pgx.Tx, tenantID, exec
 		}
 	}
 	if len(frames) > 0 {
-		var maxStep int64
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(step_index), 0) FROM public.agent_trace_frames WHERE tenant_id = $1::UUID AND agent_execution_id = $2::UUID`, tenantID, execID).Scan(&maxStep)
-		for _, f := range frames {
-			stepIdx := f.StepIndex
-			if stepIdx <= 0 {
-				maxStep++
-				stepIdx = maxStep
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO public.agent_trace_frames (tenant_id, agent_execution_id, step_index, phase, summary, tokenized_detail_json)
-				VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6::JSONB)
-				ON CONFLICT (tenant_id, agent_execution_id, step_index) DO UPDATE
-				   SET phase = EXCLUDED.phase,
-				       summary = EXCLUDED.summary,
-				       tokenized_detail_json = EXCLUDED.tokenized_detail_json
-			`, tenantID, execID, stepIdx, ToSQLTracePhase(f.Phase), f.Summary, jsonOrEmptyObject(f.TokenizedDetailJson)); err != nil {
-				return err
-			}
+		if _, err := appendAgentTraceFramesTx(ctx, tx, tenantID, execID, frames); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2403,9 +3408,22 @@ func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEnt
 	}
 	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
 	switch entryType {
-	case "comment", "state_change", "agent_action", "approval_event", "alarm_event", "sla_event":
+	case "comment", "state_transition", "agent_diagnostic", "swarm_broadcast", "approval_event":
+	case "state_change", "sla_event", "alarm_event":
+		entryType = "state_transition"
+	case "agent_action":
+		entryType = "agent_diagnostic"
 	default:
-		entryType = "approval_event"
+		entryType = "comment"
+	}
+	authorKind := strings.ToLower(strings.TrimSpace(entry.AuthorKind))
+	switch authorKind {
+	case "ai_agent", "agent", "agent_worker", "system_temporal_worker":
+		authorKind = "ai_agent"
+	case "system", "system_projector", "connector":
+		authorKind = "system"
+	default:
+		authorKind = "human"
 	}
 	_, err := tx.Exec(ctx, `
 		INSERT INTO public.work_item_timeline_entries (
@@ -2415,7 +3433,7 @@ func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEnt
 			$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier,
 			$6::UUID, $7, $8
 		)
-	`, entryID, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility), authorID, ToSQLAuditActorKind(entry.AuthorKind), entry.BodyTokenizedMd)
+	`, entryID, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility), authorID, authorKind, entry.BodyTokenizedMd)
 	return err
 }
 
@@ -2452,7 +3470,7 @@ func ConsumeCapabilityJTIIdempotentTx(ctx context.Context, tx pgx.Tx, tenantID, 
 
 // CancelAgentExecutionAtomic cancels the `agent_executions` row, cancels any queued/leased
 // `edge_tasks`, expires pending `approval_requests`, seals the audit entry, and writes the
-// `cancel_workflow` WAL event inside a single ACID transaction (`M3H-Q9`).
+// run-scoped `cancel_workflow` WAL event (carrying explicit `runId`, `K07`) inside a single ACID transaction (`M3H-Q9`).
 func (s *Store) CancelAgentExecutionAtomic(
 	ctx context.Context,
 	sess SessionContext,
@@ -2500,7 +3518,7 @@ func (s *Store) CancelAgentExecutionAtomic(
 				"dispatchKind": "cancel_workflow",
 				"tenantId":     tenantID,
 				"workflowId":   strings.TrimSpace(wfID),
-				"runId":        "",
+				"runId":        strings.TrimSpace(runID),
 			})
 			if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
 				TenantID:      tenantID,

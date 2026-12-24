@@ -16,14 +16,20 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
-	DefaultReplicationSlot      = "openmsp_jetstream_slot"
-	DefaultPublicationName      = "openmsp_wal_pub"
-	WALRelayLeaderKey           = "wal_relay"
-	MaxJetStreamWALPayloadBytes = 768 * 1024 // Guard below NATS 1 MiB ErrMaxPayload ceiling
+	DefaultReplicationSlot          = "openmsp_jetstream_slot"
+	DefaultPublicationName          = "openmsp_wal_pub"
+	WALRelayLeaderKey               = "wal_relay"
+	MaxJetStreamWALPayloadBytes     = 768 * 1024         // Guard below NATS 1 MiB ErrMaxPayload ceiling
+	DefaultWALPartitionRetainWindow = 8 * 24 * time.Hour // Strictly >= JetStream 7-day MaxAge (`B12`)
+	DefaultOutboxCatchUpOverlap     = 5 * time.Minute    // Safety overlap for leader handoff reconciliation (`D09`)
+	DefaultSlotRecreatedOverlap     = 15 * time.Minute   // Extended overlap (< 1h JetStream dedup window) when slot recreated
+	DefaultOutboxCatchUpBatchSize   = 500
 )
 
 type WALRelayConfig struct {
@@ -32,7 +38,7 @@ type WALRelayConfig struct {
 	SlotName               string
 	PublicationName        string
 	Bus                    *NATSStreamBus
-	AppStore               *postgres.Store // Used for TOAST payload hydration & rolling monthly partition creation/pruning
+	AppStore               *postgres.Store // Used for TOAST payload hydration, outbox catch-up & rolling monthly partition maintenance
 	PartitionRetainWindow  time.Duration
 	PartitionCheckInterval time.Duration
 	Logger                 *slog.Logger
@@ -42,9 +48,11 @@ type WALRelayConfig struct {
 // commit-LSN order via `pgoutput` logical replication directly into NATS JetStream,
 // coordinated by a single-active NATS KV leader lease (`openmsp_leaders/wal_relay`).
 type WALRelay struct {
-	cfg           WALRelayConfig
-	relayedEvents atomic.Uint64
-	ackedLSN      atomic.Uint64
+	cfg            WALRelayConfig
+	relayedEvents  atomic.Uint64
+	ackedLSN       atomic.Uint64
+	listOutboxFn   func(ctx context.Context, since time.Time, limit int) ([]postgres.WALRelayOutboxRow, error)
+	publishEventFn func(ctx context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error)
 }
 
 func NewWALRelay(cfg WALRelayConfig) (*WALRelay, error) {
@@ -55,7 +63,7 @@ func NewWALRelay(cfg WALRelayConfig) (*WALRelay, error) {
 		return nil, errors.New("wal_relay: NATSStreamBus is required")
 	}
 	if strings.TrimSpace(cfg.InstanceID) == "" {
-		cfg.InstanceID = "wal-relay-0"
+		cfg.InstanceID = "wal-relay-" + id.NewV7()
 	}
 	if strings.TrimSpace(cfg.SlotName) == "" {
 		cfg.SlotName = DefaultReplicationSlot
@@ -64,7 +72,7 @@ func NewWALRelay(cfg WALRelayConfig) (*WALRelay, error) {
 		cfg.PublicationName = DefaultPublicationName
 	}
 	if cfg.PartitionRetainWindow <= 0 {
-		cfg.PartitionRetainWindow = 24 * time.Hour
+		cfg.PartitionRetainWindow = DefaultWALPartitionRetainWindow
 	}
 	if cfg.PartitionCheckInterval <= 0 {
 		cfg.PartitionCheckInterval = 10 * time.Minute
@@ -116,6 +124,181 @@ func (r *WALRelay) Run(ctx context.Context) error {
 	)
 }
 
+func parsePGServerVersionNum(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return n
+	}
+	// Parse human-readable ParameterStatus("server_version") like "17.4 (Debian 17.4-1)".
+	firstToken := strings.Fields(s)[0]
+	parts := strings.Split(firstToken, ".")
+	major, err := strconv.Atoi(parts[0])
+	if err != nil || major <= 0 {
+		return 0
+	}
+	minor := 0
+	if len(parts) > 1 {
+		if m, mErr := strconv.Atoi(parts[1]); mErr == nil && m >= 0 {
+			minor = m
+		}
+	}
+	return major*10000 + minor
+}
+
+func detectPGServerVersionNum(ctx context.Context, conn *pgconn.PgConn) int {
+	if conn == nil {
+		return 0
+	}
+	if results, err := conn.Exec(ctx, "SHOW server_version_num").ReadAll(); err == nil &&
+		len(results) > 0 && len(results[0].Rows) > 0 && len(results[0].Rows[0]) > 0 {
+		if v := parsePGServerVersionNum(string(results[0].Rows[0][0])); v > 0 {
+			return v
+		}
+	}
+	return parsePGServerVersionNum(conn.ParameterStatus("server_version"))
+}
+
+func isSlotAlreadyExistsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42710" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "42710") || strings.Contains(msg, "already exists")
+}
+
+func isUnsupportedFailoverOptionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && (pgErr.Code == "42601" || pgErr.Code == "0A000") {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "syntax error") ||
+		strings.Contains(msg, "unrecognized") ||
+		(strings.Contains(msg, "failover") && strings.Contains(msg, "not supported"))
+}
+
+func isValidPGSlotIdentifier(name string) bool {
+	if name == "" || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// ReconcileOutboxCatchUp idempotently scans committed `public.wal_relay_events` rows at
+// or after `since` and publishes them to NATS JetStream using `Nats-Msg-Id: event_id`
+// deduplication so standby promotion or slot recreation never strands committed events (`D09`).
+func (r *WALRelay) ReconcileOutboxCatchUp(ctx context.Context, since time.Time) (int, error) {
+	listFn := r.listOutboxFn
+	if listFn == nil && r.cfg.AppStore != nil {
+		listFn = r.cfg.AppStore.ListWALRelayEventsSince
+	}
+	pubFn := r.publishEventFn
+	if pubFn == nil && r.cfg.Bus != nil {
+		pubFn = r.cfg.Bus.PublishWALEvent
+	}
+	if listFn == nil || pubFn == nil {
+		return 0, nil
+	}
+
+	const batchLimit = DefaultOutboxCatchUpBatchSize
+	cursorSince := since
+	seenAtCursor := make(map[string]struct{})
+	published := 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return published, err
+		}
+		rows, err := listFn(ctx, cursorSince, batchLimit)
+		if err != nil {
+			return published, fmt.Errorf("wal_relay outbox catch-up list since %s: %w", cursorSince.UTC().Format(time.RFC3339Nano), err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		pageNewRows := 0
+		for _, row := range rows {
+			if row.EventID == "" || row.NATSSubject == "" {
+				continue
+			}
+			rowTS := row.CreatedAt.UTC()
+			if !cursorSince.IsZero() && rowTS.Equal(cursorSince.UTC()) {
+				if _, dup := seenAtCursor[row.EventID]; dup {
+					continue
+				}
+			}
+			pageNewRows++
+
+			ev := RelayedWALEvent{
+				EventID:            row.EventID,
+				TenantID:           row.TenantID,
+				NATSSubject:        row.NATSSubject,
+				Visibility:         row.Visibility,
+				PreviousVisibility: row.PreviousVisibility,
+				EntityType:         row.EntityType,
+				EntityID:           row.EntityID,
+				EntityVersion:      row.EntityVersion,
+				Operation:          row.Operation,
+				TokenizedPayload:   json.RawMessage(row.TokenizedPayload),
+				CEType:             row.CEType,
+				TraceID:            row.TraceID,
+				CreatedAt:          rowTS.Format(time.RFC3339Nano),
+			}
+			if len(ev.TokenizedPayload) == 0 {
+				ev.TokenizedPayload = json.RawMessage("{}")
+			}
+			ev = boundWALPayloadSize(ev)
+
+			ack, pubErr := pubFn(ctx, ev)
+			if pubErr != nil {
+				return published, fmt.Errorf("wal_relay outbox catch-up publish %s: %w", ev.EventID, pubErr)
+			}
+			if ack == nil || !ack.Duplicate {
+				published++
+				r.relayedEvents.Add(1)
+			}
+
+			if cursorSince.IsZero() || rowTS.After(cursorSince.UTC()) {
+				cursorSince = rowTS
+				clear(seenAtCursor)
+			}
+			seenAtCursor[row.EventID] = struct{}{}
+		}
+
+		if len(rows) < batchLimit {
+			break
+		}
+		if pageNewRows == 0 {
+			// Guard against pathological batches where >batchLimit rows share an identical timestamp.
+			cursorSince = cursorSince.Add(time.Microsecond)
+			clear(seenAtCursor)
+		}
+	}
+	return published, nil
+}
+
 func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 	// 1. Ensure current & future monthly partitions exist WITHOUT pruning un-drained backlog (`M-01`)
 	r.runPartitionMaintenance(ctx, false)
@@ -139,12 +322,71 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 		return fmt.Errorf("wal_relay IdentifySystem: %w", err)
 	}
 
-	// Ensure durable logical replication slot exists (idempotent if already created by openmsp-bootstrap).
+	// Detect PG17+ so durable logical replication slots are created with `FAILOVER true` (`D09`).
+	pgVersionNum := detectPGServerVersionNum(ctx, conn)
+	wantFailover := pgVersionNum >= 170000
+
 	_, slotErr := pglogrepl.CreateReplicationSlot(ctx, conn, r.cfg.SlotName, "pgoutput", pglogrepl.CreateReplicationSlotOptions{
 		Temporary: false,
+		Mode:      pglogrepl.LogicalReplication,
+		Failover:  wantFailover,
 	})
-	if slotErr != nil && !strings.Contains(slotErr.Error(), "42710") && !strings.Contains(strings.ToLower(slotErr.Error()), "already exists") {
+	if slotErr != nil && wantFailover && !isSlotAlreadyExistsErr(slotErr) && isUnsupportedFailoverOptionErr(slotErr) {
+		r.cfg.Logger.Warn("wal_relay_failover_slot_option_unsupported_fallback",
+			"slot", r.cfg.SlotName,
+			"server_version_num", pgVersionNum,
+			"error", slotErr,
+		)
+		wantFailover = false
+		_, slotErr = pglogrepl.CreateReplicationSlot(ctx, conn, r.cfg.SlotName, "pgoutput", pglogrepl.CreateReplicationSlotOptions{
+			Temporary: false,
+			Mode:      pglogrepl.LogicalReplication,
+		})
+	}
+	slotRecreated := slotErr == nil
+	if slotErr != nil && !isSlotAlreadyExistsErr(slotErr) {
 		return fmt.Errorf("wal_relay CreateReplicationSlot(%s): %w", r.cfg.SlotName, slotErr)
+	}
+	if !slotRecreated && wantFailover && isValidPGSlotIdentifier(r.cfg.SlotName) {
+		if _, alterErr := conn.Exec(ctx, fmt.Sprintf("ALTER_REPLICATION_SLOT %s (FAILOVER true)", r.cfg.SlotName)).ReadAll(); alterErr != nil {
+			r.cfg.Logger.Warn("wal_relay_alter_slot_failover_skipped",
+				"slot", r.cfg.SlotName,
+				"error", alterErr,
+			)
+		}
+	}
+
+	// Reconcile any committed `wal_relay_events` outbox rows missed across standby promotion or
+	// slot recreation BEFORE streaming from the slot's consistent point (`D09`).
+	if r.cfg.AppStore != nil || r.listOutboxFn != nil {
+		lookbackSince := time.Now().UTC().Add(-r.cfg.PartitionRetainWindow)
+		if lastTime, hasLast := r.cfg.Bus.LastWALMessageTime(ctx); hasLast && !lastTime.IsZero() {
+			overlap := DefaultOutboxCatchUpOverlap
+			if slotRecreated {
+				overlap = DefaultSlotRecreatedOverlap
+			}
+			lookbackSince = lastTime.Add(-overlap)
+		}
+		reconciled, recErr := r.ReconcileOutboxCatchUp(ctx, lookbackSince)
+		if recErr != nil {
+			if slotRecreated || ctx.Err() != nil {
+				return fmt.Errorf("wal_relay outbox catch-up after slot creation failed: %w", recErr)
+			}
+			r.cfg.Logger.Warn("wal_relay_outbox_catchup_warning",
+				"instance_id", r.cfg.InstanceID,
+				"slot", r.cfg.SlotName,
+				"lookback_since", lookbackSince.Format(time.RFC3339Nano),
+				"error", recErr,
+			)
+		} else if reconciled > 0 || slotRecreated {
+			r.cfg.Logger.Info("wal_relay_outbox_catchup_complete",
+				"instance_id", r.cfg.InstanceID,
+				"slot", r.cfg.SlotName,
+				"slot_recreated", slotRecreated,
+				"lookback_since", lookbackSince.Format(time.RFC3339Nano),
+				"reconciled_events", reconciled,
+			)
+		}
 	}
 
 	// Passing `startLSN = 0` (`0/0`) instructs PostgreSQL to resume strictly from the slot's
@@ -162,6 +404,8 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 	r.cfg.Logger.Info("wal_relay_leader_active",
 		"instance_id", r.cfg.InstanceID,
 		"slot", r.cfg.SlotName,
+		"failover_enabled", wantFailover,
+		"slot_recreated", slotRecreated,
 		"system_id", sysIdent.SystemID,
 		"xlog_pos", sysIdent.XLogPos.String(),
 	)
@@ -269,7 +513,7 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 					}
 					var createdAt time.Time
 					if ev.CreatedAt != "" {
-						createdAt, _ = time.Parse(time.RFC3339Nano, ev.CreatedAt)
+						createdAt, _ = parseWALTimestamp(ev.CreatedAt)
 					}
 					raw, fErr := r.cfg.AppStore.FetchWALRelayEventPayload(ctx, ev.EventID, createdAt)
 					if fErr != nil {
@@ -317,19 +561,32 @@ func (r *WALRelay) runLeaderSession(ctx context.Context) error {
 }
 
 func boundWALPayloadSize(ev RelayedWALEvent) RelayedWALEvent {
-	if len(ev.TokenizedPayload) <= MaxJetStreamWALPayloadBytes {
+	if len(ev.TokenizedPayload) > MaxJetStreamWALPayloadBytes {
+		ev.EnvelopeKind = WALEnvelopeKindRecordPointer
+		claimCheck, _ := json.Marshal(map[string]any{
+			"claim_check":    true,
+			"event_id":       ev.EventID,
+			"id":             ev.EntityID,
+			"tenant_id":      ev.TenantID,
+			"entity_type":    ev.EntityType,
+			"entity_version": ev.EntityVersion,
+			"created_at":     ev.CreatedAt,
+			"omitted_bytes":  len(ev.TokenizedPayload),
+		})
+		ev.TokenizedPayload = claimCheck
 		return ev
 	}
-	claimCheck, _ := json.Marshal(map[string]any{
-		"claim_check":     true,
-		"event_id":        ev.EventID,
-		"id":              ev.EntityID,
-		"tenant_id":       ev.TenantID,
-		"entity_type":     ev.EntityType,
-		"entity_version":  ev.EntityVersion,
-		"omitted_bytes":   len(ev.TokenizedPayload),
-	})
-	ev.TokenizedPayload = claimCheck
+	if _, _, isPtr := parseRecordPointerPayload(ev.TokenizedPayload); isPtr {
+		ev.EnvelopeKind = WALEnvelopeKindRecordPointer
+		return ev
+	}
+	if isSLATimerUpdatePayload(ev, ev.TokenizedPayload) {
+		ev.EnvelopeKind = WALEnvelopeKindSLATimerUpdate
+		return ev
+	}
+	if strings.TrimSpace(ev.EnvelopeKind) == "" {
+		ev.EnvelopeKind = WALEnvelopeKindRecordFull
+	}
 	return ev
 }
 
@@ -387,10 +644,14 @@ func decodeWALRelayInsertWithToast(rel *pglogrepl.RelationMessage, tuple *pglogr
 	if ev.EventID == "" || ev.NATSSubject == "" {
 		return RelayedWALEvent{}, false, errors.New("missing event_id or nats_subject in wal_relay_events tuple")
 	}
-	if len(ev.TokenizedPayload) == 0 && !toastPayload {
+	if toastPayload {
+		// Defer `boundWALPayloadSize` until `runLeaderSession` hydrates the TOASTed JSONB payload.
+		return ev, true, nil
+	}
+	if len(ev.TokenizedPayload) == 0 {
 		ev.TokenizedPayload = json.RawMessage("{}")
 	}
-	return boundWALPayloadSize(ev), toastPayload, nil
+	return boundWALPayloadSize(ev), false, nil
 }
 
 func (r *WALRelay) runPartitionMaintenance(ctx context.Context, allowPrune bool) {

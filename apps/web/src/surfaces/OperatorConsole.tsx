@@ -1,6 +1,6 @@
 import {
   type AgentTraceFrame,
-  DEMO_IDS,
+  newUuidV7,
   SeverityLevel,
   TracePhase,
   VisibilityTier,
@@ -40,10 +40,13 @@ import { useShellContext } from "../router"
 import {
   alarmsCollection,
   approvalsCollection,
+  computeLiveSlaRemainingSecs,
   getClients,
+  isTerminalWorkItemState,
+  projectApprovalMutationResponse,
+  projectWorkItemMutationResponse,
   refreshCollectionsFromStream,
   runWithResilientRpc,
-  upsertCollectionRow,
   type WorkItemRow,
   workItemsCollection,
 } from "../runtime/openmsp_data"
@@ -73,6 +76,83 @@ function renderInlineMarkdown(text: string): React.ReactNode {
     }
     return <React.Fragment key={idx}>{segment}</React.Fragment>
   })
+}
+
+const canonicalizeJsonForCompare = (value: unknown): string => {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalizeJsonForCompare).join(",")}]`
+  }
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value as Record<string, unknown>).sort(
+      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+    )
+    return `{${entries
+      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeJsonForCompare(v)}`)
+      .join(",")}}`
+  }
+  return JSON.stringify(value)
+}
+
+interface PinnedModifyApproval {
+  readonly approvalRequestId: string
+  readonly tenantId: string
+  readonly expectedPayloadJcsSha256: string
+  readonly originalPayloadJson: string
+  readonly mcpToolName: string
+}
+
+const validateAmendmentDraft = (
+  draft: string,
+  originalJson: string,
+): { readonly valid: boolean; readonly errorMessage: string | null } => {
+  const trimmed = draft.trim()
+  if (trimmed === "") {
+    return {
+      valid: false,
+      errorMessage: "Amended payload JSON cannot be empty.",
+    }
+  }
+  let parsedDraft: unknown
+  try {
+    parsedDraft = JSON.parse(trimmed)
+  } catch {
+    return {
+      valid: false,
+      errorMessage: "Amended payload must be valid JSON.",
+    }
+  }
+  if (
+    typeof parsedDraft !== "object" ||
+    parsedDraft === null ||
+    Array.isArray(parsedDraft)
+  ) {
+    return {
+      valid: false,
+      errorMessage: "Amended payload must be a JSON object.",
+    }
+  }
+  try {
+    const parsedOriginal = JSON.parse(originalJson) as unknown
+    if (
+      canonicalizeJsonForCompare(parsedDraft) ===
+      canonicalizeJsonForCompare(parsedOriginal)
+    ) {
+      return {
+        valid: false,
+        errorMessage:
+          "Modify at least one payload field before amending and resetting quorum.",
+      }
+    }
+  } catch {
+    if (trimmed === originalJson.trim()) {
+      return {
+        valid: false,
+        errorMessage:
+          "Modify at least one payload field before amending and resetting quorum.",
+      }
+    }
+  }
+  return { valid: true, errorMessage: null }
 }
 
 const styles = stylex.create({
@@ -219,6 +299,12 @@ const styles = stylex.create({
     whiteSpace: "nowrap",
     fontVariantNumeric: "tabular-nums",
   },
+  emptyStateCell: {
+    padding: "1rem",
+    textAlign: "center",
+    fontSize: "0.8125rem",
+    color: tokens.textSecondary,
+  },
   monoKey: {
     fontFamily: tokens.fontMono,
     fontSize: "0.75rem",
@@ -273,6 +359,17 @@ const styles = stylex.create({
     margin: 0,
     fontSize: "0.8125rem",
     color: tokens.textPrimary,
+  },
+  mutedText: {
+    margin: 0,
+    fontSize: "0.75rem",
+    color: tokens.textSecondary,
+  },
+  validationError: {
+    margin: 0,
+    fontSize: "0.75rem",
+    fontWeight: 550,
+    color: tokens.criticalText,
   },
   timelineList: {
     display: "flex",
@@ -359,8 +456,9 @@ const styles = stylex.create({
 })
 
 const formatDuration = (secs: number) => {
-  const m = Math.floor(secs / 60)
-  const s = secs % 60
+  const clamped = Math.max(0, Math.floor(secs))
+  const m = Math.floor(clamped / 60)
+  const s = clamped % 60
   return `${m}m ${String(s).padStart(2, "0")}s`
 }
 
@@ -389,7 +487,8 @@ export function OperatorConsole(props?: {
   }) => void
 }) {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId } = useShellContext()
+  const { persona, selectedTenantId, syncStatus, retryBootstrap } =
+    useShellContext()
 
   const headingId = useId()
   const tableCaptionId = useId()
@@ -397,53 +496,51 @@ export function OperatorConsole(props?: {
   const noteVisSelectId = useId()
   const noteTextareaId = useId()
   const modifyPayloadId = useId()
+  const modifyPayloadErrId = useId()
 
   const tableContainerRef = useRef<HTMLDivElement | null>(null)
-  const quorumSectionRef = useRef<HTMLDivElement | null>(null)
+  const quorumSectionRef = useRef<HTMLElement | null>(null)
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map())
+  const pendingFocusRowIdRef = useRef<string | null>(null)
 
   const [searchFilter, setSearchFilter] = useState<string>(
     props?.initialSearchQuery ?? "",
   )
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>(
-    props?.initialSelectedItemId || DEMO_IDS.workItemFjordBank1042,
+    props?.initialSelectedItemId ?? "",
+  )
+  const [explicitRouteItemId, setExplicitRouteItemId] = useState<string | null>(
+    props?.initialSelectedItemId ?? null,
   )
   const [sorting, setSorting] = useState<SortingState>([
     { id: "priority", desc: false },
   ])
   const [liveStatus, setLiveStatus] = useState<string>("")
+  const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now())
 
-  const [modifyModalAprId, setModifyModalAprId] = useState<string | null>(null)
+  // W01: Pin exact approval snapshot (ID + JCS SHA-256 + original JSON) when opening Modify Payload modal
+  const [pinnedModifyApproval, setPinnedModifyApproval] =
+    useState<PinnedModifyApproval | null>(null)
   const [modifiedPayloadDraft, setModifiedPayloadDraft] = useState("")
+  const [amendSubmitting, setAmendSubmitting] = useState(false)
+
   const [traceDrawerOpen, setTraceDrawerOpen] = useState(false)
   const [liveDrawerFrames, setLiveDrawerFrames] = useState<
     ReadonlyArray<AgentTraceFrame>
   >([])
 
-  const [noteBody, setNoteBody] = useState("")
-  const [noteVisibility, setNoteVisibility] = useState<VisibilityTier>(
-    VisibilityTier.TENANT_INTERNAL,
-  )
+  // W07: Key note drafts & note visibility strictly by (actorId, tenantId, itemId)
+  const [noteDraftsByKey, setNoteDraftsByKey] = useState<
+    Record<string, string>
+  >({})
+  const [noteVisByKey, setNoteVisByKey] = useState<
+    Record<string, VisibilityTier>
+  >({})
+
   const [bannerState, setBannerState] = useState<{
     readonly tone: "info" | "error"
     readonly message: string
   } | null>(null)
-
-  useEffect(() => {
-    if (props?.initialSelectedItemId) {
-      setSelectedWorkItemId(props.initialSelectedItemId)
-    }
-  }, [props?.initialSelectedItemId])
-
-  useEffect(() => {
-    if (persona.role === "client_requester") {
-      setNoteVisibility(VisibilityTier.PUBLIC_REQUESTER)
-    } else if (
-      persona.role !== "msp_operator" &&
-      noteVisibility === VisibilityTier.MSP_INTERNAL
-    ) {
-      setNoteVisibility(VisibilityTier.TENANT_INTERNAL)
-    }
-  }, [persona])
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
   const { data: liveAlarms } = useLiveQuery(alarmsCollection)
@@ -451,9 +548,12 @@ export function OperatorConsole(props?: {
 
   const tenantsQuery = useQuery({
     queryKey: ["tenants", persona.actorId, persona.role],
-    queryFn: () =>
-      runWithResilientRpc("PartyService.ListAuthorizedTenants", (c, signal) =>
-        c.party.listAuthorizedTenants({}, { signal }),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "PartyService.ListAuthorizedTenants",
+        (c, rpcSignal) =>
+          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
+        { signal },
       ),
   })
 
@@ -464,8 +564,7 @@ export function OperatorConsole(props?: {
     return m
   }, [tenants])
 
-  const filteredItems = useMemo(() => {
-    const needle = searchFilter.trim().toLowerCase()
+  const scopeAuthorizedItems = useMemo(() => {
     return (liveWorkItems ?? []).filter((item) => {
       if (selectedTenantId !== "ALL" && item.tenantId !== selectedTenantId) {
         return false
@@ -489,25 +588,114 @@ export function OperatorConsole(props?: {
       ) {
         return false
       }
-      if (
-        needle !== "" &&
-        !`${item.displayKey} ${item.title} ${item.primaryResourceUri}`
-          .toLowerCase()
-          .includes(needle)
-      ) {
-        return false
-      }
       return true
     })
-  }, [liveWorkItems, selectedTenantId, persona, searchFilter])
+  }, [liveWorkItems, selectedTenantId, persona])
 
-  const activeWorkItem =
-    filteredItems.find((w) => w.id === selectedWorkItemId) ?? filteredItems[0]
+  // W19: Synchronize route query & Command Palette selection cleanly, clearing incompatible filters!
+  useEffect(() => {
+    if (props?.initialSearchQuery !== undefined) {
+      setSearchFilter(props.initialSearchQuery)
+    }
+  }, [props?.initialSearchQuery])
+
+  useEffect(() => {
+    if (!props?.initialSelectedItemId) {
+      setExplicitRouteItemId(null)
+      return
+    }
+    const targetId = props.initialSelectedItemId
+    setSelectedWorkItemId(targetId)
+    setExplicitRouteItemId(targetId)
+
+    // If the target item exists in authorized scope but is hidden by current local searchFilter, clear it!
+    const inScope = scopeAuthorizedItems.find((w) => w.id === targetId)
+    if (inScope && searchFilter.trim() !== "") {
+      const needle = searchFilter.trim().toLowerCase()
+      const matchesCurrentFilter =
+        `${inScope.displayKey} ${inScope.title} ${inScope.primaryResourceUri}`
+          .toLowerCase()
+          .includes(needle)
+      if (!matchesCurrentFilter) {
+        setSearchFilter("")
+      }
+    }
+  }, [props?.initialSelectedItemId, scopeAuthorizedItems])
+
+  const filteredItems = useMemo(() => {
+    const needle = searchFilter.trim().toLowerCase()
+    if (needle === "") {
+      return scopeAuthorizedItems
+    }
+    return scopeAuthorizedItems.filter((item) =>
+      `${item.displayKey} ${item.title} ${item.primaryResourceUri}`
+        .toLowerCase()
+        .includes(needle),
+    )
+  }, [scopeAuthorizedItems, searchFilter])
+
+  // W05: Live ticking 1-second SLA countdown when any visible item has a running SLA clock
+  const hasRunningSla = useMemo(
+    () =>
+      filteredItems.some(
+        (item) => item.slaClockRunning && item.slaHasTimer !== false,
+      ),
+    [filteredItems],
+  )
+
+  useEffect(() => {
+    if (!hasRunningSla) return
+    setSlaNowMs(Date.now())
+    const timer = setInterval(() => {
+      setSlaNowMs(Date.now())
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [hasRunningSla])
+
+  const explicitTargetMissing =
+    explicitRouteItemId !== null &&
+    explicitRouteItemId !== "" &&
+    syncStatus.status !== "LOADING" &&
+    !filteredItems.some((w) => w.id === explicitRouteItemId)
+
+  const activeWorkItem = explicitTargetMissing
+    ? undefined
+    : (filteredItems.find((w) => w.id === selectedWorkItemId) ??
+      filteredItems[0])
 
   const selectWorkItem = (itemId: string) => {
     setSelectedWorkItemId(itemId)
+    setExplicitRouteItemId(null)
     props?.onSearchSync?.({ q: searchFilter, item: itemId })
   }
+
+  const defaultNoteVisibility =
+    persona.role === "client_requester"
+      ? VisibilityTier.PUBLIC_REQUESTER
+      : VisibilityTier.TENANT_INTERNAL
+
+  const activeNoteDraftKey = activeWorkItem
+    ? `${persona.actorId}|${activeWorkItem.tenantId}|${activeWorkItem.id}`
+    : ""
+  const activeNoteBody = activeNoteDraftKey
+    ? (noteDraftsByKey[activeNoteDraftKey] ?? "")
+    : ""
+  const activeNoteVisibility = (() => {
+    const stored = activeNoteDraftKey
+      ? noteVisByKey[activeNoteDraftKey]
+      : undefined
+    const candidate = stored ?? defaultNoteVisibility
+    if (persona.role === "client_requester") {
+      return VisibilityTier.PUBLIC_REQUESTER
+    }
+    if (
+      persona.role !== "msp_operator" &&
+      candidate === VisibilityTier.MSP_INTERNAL
+    ) {
+      return VisibilityTier.TENANT_INTERNAL
+    }
+    return candidate
+  })()
 
   const columns = useMemo(
     () => [
@@ -558,7 +746,7 @@ export function OperatorConsole(props?: {
           ),
         cell: (info) => (
           <StatusBadge
-            tone={info.getValue() === "RESOLVED" ? "healthy" : "neutral"}
+            tone={isTerminalWorkItemState(info.getValue()) ? "healthy" : "neutral"}
           >
             {info.getValue()}
           </StatusBadge>
@@ -566,11 +754,19 @@ export function OperatorConsole(props?: {
       }),
       columnHelper.accessor("slaRemainingSecs", {
         header: "SLA Clock",
-        cell: (info) =>
-          `${formatDuration(info.getValue())} ${info.row.original.slaClockRunning ? "active" : "paused"}`,
+        cell: (info) => {
+          const liveSecs = computeLiveSlaRemainingSecs(
+            info.row.original,
+            slaNowMs,
+          )
+          if (liveSecs === null) {
+            return "No SLA"
+          }
+          return `${formatDuration(liveSecs)} ${info.row.original.slaClockRunning ? "active" : "paused"}`
+        },
       }),
     ],
-    [tenantNameById],
+    [tenantNameById, slaNowMs],
   )
 
   const table = useReactTable({
@@ -605,7 +801,18 @@ export function OperatorConsole(props?: {
       ? totalSize - (virtualRows[virtualRows.length - 1]?.end ?? 0)
       : 0
 
-  const anyModalOpen = modifyModalAprId !== null || traceDrawerOpen
+  // W20: Move real DOM focus once virtualized row mounts after J/K traversal
+  useEffect(() => {
+    const targetId = pendingFocusRowIdRef.current
+    if (!targetId) return
+    const el = rowRefs.current.get(targetId)
+    if (el) {
+      el.focus()
+      pendingFocusRowIdRef.current = null
+    }
+  }, [virtualRows, activeWorkItem?.id])
+
+  const anyModalOpen = pinnedModifyApproval !== null || traceDrawerOpen
 
   const timelineQuery = useQuery({
     queryKey: [
@@ -616,17 +823,18 @@ export function OperatorConsole(props?: {
       activeWorkItem?.id,
     ],
     enabled: Boolean(activeWorkItem),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       runWithResilientRpc(
         "OperationsService.ListTimelineEntries",
-        (c, signal) =>
+        (c, rpcSignal) =>
           c.operations.listTimelineEntries(
             {
               tenantId: activeWorkItem!.tenantId,
               workItemId: activeWorkItem!.id,
             },
-            { signal },
+            { signal: rpcSignal },
           ),
+        { signal },
       ),
   })
 
@@ -641,15 +849,18 @@ export function OperatorConsole(props?: {
     enabled:
       Boolean(activeWorkItem?.primaryResourceUri) &&
       persona.role !== "client_requester",
-    queryFn: () =>
-      runWithResilientRpc("TopologyService.GetBlastRadius", (c, signal) =>
-        c.topology.getBlastRadius(
-          {
-            targetTenantId: activeWorkItem!.tenantId,
-            targetSidUris: [activeWorkItem!.primaryResourceUri],
-          },
-          { signal },
-        ),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "TopologyService.GetBlastRadius",
+        (c, rpcSignal) =>
+          c.topology.getBlastRadius(
+            {
+              targetTenantId: activeWorkItem!.tenantId,
+              targetSidUris: [activeWorkItem!.primaryResourceUri],
+            },
+            { signal: rpcSignal },
+          ),
+        { signal },
       ),
   })
 
@@ -664,10 +875,10 @@ export function OperatorConsole(props?: {
     enabled:
       Boolean(activeWorkItem?.primaryResourceUri) &&
       persona.role !== "client_requester",
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       runWithResilientRpc(
         "TopologyService.CorrelateRecentChanges",
-        (c, signal) =>
+        (c, rpcSignal) =>
           c.topology.correlateRecentChanges(
             {
               tenantId: activeWorkItem!.tenantId,
@@ -675,8 +886,9 @@ export function OperatorConsole(props?: {
               lookbackSeconds: 7200,
               maxHops: 4,
             },
-            { signal },
+            { signal: rpcSignal },
           ),
+        { signal },
       ),
   })
 
@@ -700,9 +912,12 @@ export function OperatorConsole(props?: {
             },
             { signal: innerSignal },
           ),
+        { signal },
       )
       const first = list.executions[0]
-      if (!first) return { execution: null, frames: [] as Array<AgentTraceFrame> }
+      if (!first) {
+        return { execution: null, frames: [] as Array<AgentTraceFrame> }
+      }
       const frames: Array<AgentTraceFrame> = []
       try {
         for await (const msg of getClients().intelligence.streamAgentTrace(
@@ -736,7 +951,7 @@ export function OperatorConsole(props?: {
       try {
         const collected = new Map<string, AgentTraceFrame>()
         for (const f of agentExecQuery.data?.frames ?? []) {
-          collected.set(String(f.stepIndex), f)
+          collected.set(f.frameId || String(f.stepIndex), f)
         }
         for await (const msg of getClients().intelligence.streamAgentTrace(
           {
@@ -747,7 +962,10 @@ export function OperatorConsole(props?: {
         )) {
           if (ctrl.signal.aborted) return
           if (msg.frame) {
-            collected.set(String(msg.frame.stepIndex), msg.frame)
+            collected.set(
+              msg.frame.frameId || String(msg.frame.stepIndex),
+              msg.frame,
+            )
             setLiveDrawerFrames(
               Array.from(collected.values()).sort(
                 (a, b) => Number(a.stepIndex) - Number(b.stepIndex),
@@ -762,23 +980,42 @@ export function OperatorConsole(props?: {
     return () => ctrl.abort()
   }, [traceDrawerOpen, agentExecQuery.data?.execution?.id])
 
-  const activeApproval = (liveApprovals ?? []).find(
-    (a) => a.workItemId === activeWorkItem?.id,
-  )
+  // W01: Prefer active PENDING approval for the work item (never letting an older closed approval shadow a newer pending one)
+  const activeApproval = useMemo(() => {
+    if (!activeWorkItem) return undefined
+    const matching = (liveApprovals ?? []).filter(
+      (a) => a.workItemId === activeWorkItem.id,
+    )
+    if (matching.length === 0) return undefined
+    const pending = matching.filter((a) => a.status === "PENDING")
+    if (pending.length > 0) {
+      return pending[pending.length - 1]
+    }
+    return matching[matching.length - 1]
+  }, [liveApprovals, activeWorkItem])
+
   const activeAlarms = (liveAlarms ?? []).filter(
     (a) => a.workItemId === activeWorkItem?.id,
   )
 
-  const handleTransitionState = async (targetState: string, reason: string) => {
-    if (!activeWorkItem) return
+  // W05 & W12: Send expectedVersion and project the canonical server-returned WorkItem state!
+  const handleTransitionState = async (
+    targetState: string,
+    reason: string,
+    itemOverride?: WorkItemRow,
+  ) => {
+    const targetItem = itemOverride ?? activeWorkItem
+    if (!targetItem) return
     try {
-      await runWithResilientRpc(
+      const res = await runWithResilientRpc(
         "OperationsService.TransitionWorkItem",
         (c, signal) =>
           c.operations.transitionWorkItem(
             {
-              tenantId: activeWorkItem.tenantId,
-              workItemId: activeWorkItem.id,
+              idempotencyKey: newUuidV7(),
+              tenantId: targetItem.tenantId,
+              workItemId: targetItem.id,
+              expectedVersion: targetItem.version,
               targetLifecycleState: targetState,
               statusChangeReason: reason,
               commentMd: `Transitioned to ${targetState}: ${reason}`,
@@ -790,17 +1027,13 @@ export function OperatorConsole(props?: {
             { signal },
           ),
       )
-      upsertCollectionRow(workItemsCollection, {
-        ...activeWorkItem,
-        lifecycleState: targetState,
-        slaClockRunning:
-          !targetState.startsWith("AWAITING_") &&
-          targetState !== "RESOLVED" &&
-          targetState !== "CLOSED",
-      })
-      setLiveStatus(
-        `${activeWorkItem.displayKey} transitioned to ${targetState}`,
-      )
+      if (res.workItem) {
+        await projectWorkItemMutationResponse(res.workItem, {
+          ephemeralRamOnly: targetItem.ephemeralRamOnly,
+        })
+      }
+      const canonicalState = res.workItem?.lifecycleState || targetState
+      setLiveStatus(`${targetItem.displayKey} transitioned to ${canonicalState}`)
       await queryClient.invalidateQueries({ queryKey: ["timeline"] })
     } catch (err) {
       setBannerState({
@@ -842,71 +1075,104 @@ export function OperatorConsole(props?: {
     }
   }
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (anyModalOpen || e.metaKey || e.ctrlKey || e.altKey) {
-        return
-      }
-      const targetEl = e.target as HTMLElement | null
-      const tag = targetEl?.tagName
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        tag === "BUTTON" ||
-        targetEl?.isContentEditable
-      ) {
-        return
-      }
-      if (e.key === "j" || e.key === "k") {
-        if (rows.length === 0) return
-        e.preventDefault()
-        const idx = rows.findIndex((r) => r.original.id === activeWorkItem?.id)
-        const baseIdx = idx === -1 ? 0 : idx
-        const nextIdx =
-          e.key === "j"
-            ? Math.min(rows.length - 1, baseIdx + 1)
-            : Math.max(0, baseIdx - 1)
-        const target = rows[nextIdx]?.original
-        if (target) {
-          selectWorkItem(target.id)
-          rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" })
-          setLiveStatus(`Selected ${target.displayKey}`)
-        }
-      } else if (e.key === "s") {
-        quorumSectionRef.current?.scrollIntoView({ behavior: "smooth" })
-      } else if (e.key === "a" && activeWorkItem) {
-        void handleTransitionState(
-          "IN_PROGRESS",
-          "Acknowledged via keyboard shortcut",
-        )
-      }
+  // W20: Scope J/K/A/S shortcuts strictly to the focused triage queue region (NEVER global window!)
+  const handleQueueKeyDown = (e: React.KeyboardEvent<HTMLTableElement>) => {
+    if (anyModalOpen || e.metaKey || e.ctrlKey || e.altKey) {
+      return
     }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [rows, activeWorkItem, anyModalOpen, rowVirtualizer])
+    const targetEl = e.target as HTMLElement | null
+    const tag = targetEl?.tagName
+    if (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      tag === "BUTTON" ||
+      targetEl?.isContentEditable
+    ) {
+      return
+    }
+    const keyLower = e.key.toLowerCase()
+    if (
+      keyLower === "j" ||
+      keyLower === "k" ||
+      e.key === "ArrowDown" ||
+      e.key === "ArrowUp"
+    ) {
+      if (rows.length === 0) return
+      e.preventDefault()
+      const idx = rows.findIndex((r) => r.original.id === activeWorkItem?.id)
+      const baseIdx = idx === -1 ? 0 : idx
+      const moveDown = keyLower === "j" || e.key === "ArrowDown"
+      const nextIdx = moveDown
+        ? Math.min(rows.length - 1, baseIdx + 1)
+        : Math.max(0, baseIdx - 1)
+      const target = rows[nextIdx]?.original
+      if (target) {
+        selectWorkItem(target.id)
+        pendingFocusRowIdRef.current = target.id
+        rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" })
+        const existingEl = rowRefs.current.get(target.id)
+        if (existingEl) {
+          existingEl.focus()
+          pendingFocusRowIdRef.current = null
+        }
+        setLiveStatus(`Selected ${target.displayKey}`)
+      }
+    } else if (keyLower === "s") {
+      e.preventDefault()
+      quorumSectionRef.current?.scrollIntoView({ behavior: "smooth" })
+      quorumSectionRef.current?.focus()
+    } else if (keyLower === "a" && activeWorkItem) {
+      e.preventDefault()
+      void handleTransitionState(
+        "IN_PROGRESS",
+        "Acknowledged via queue keyboard shortcut",
+        activeWorkItem,
+      )
+    }
+  }
 
+  // W07: Pin work item & draft key before async submit so switching rows never cross-posts or clears the wrong draft
   const handleAppendNote = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!activeWorkItem || !noteBody.trim()) return
+    if (!activeWorkItem || !activeNoteDraftKey) return
+    const trimmedBody = activeNoteBody.trim()
+    if (!trimmedBody) return
+
+    const capturedItem = activeWorkItem
+    const capturedDraftKey = activeNoteDraftKey
+    const capturedVisibility = activeNoteVisibility
+
     try {
       await runWithResilientRpc(
         "OperationsService.AppendTimelineEntry",
         (c, signal) =>
           c.operations.appendTimelineEntry(
             {
-              tenantId: activeWorkItem.tenantId,
-              workItemId: activeWorkItem.id,
+              tenantId: capturedItem.tenantId,
+              workItemId: capturedItem.id,
               entryType: "OPERATOR_NOTE",
-              visibility: noteVisibility,
-              bodyMd: noteBody.trim(),
+              visibility: capturedVisibility,
+              bodyMd: trimmedBody,
             },
             { signal },
           ),
       )
-      setNoteBody("")
-      setLiveStatus("Posted timeline note")
-      await queryClient.invalidateQueries({ queryKey: ["timeline"] })
+      setNoteDraftsByKey((prev) => {
+        const next = { ...prev }
+        delete next[capturedDraftKey]
+        return next
+      })
+      setLiveStatus(`Posted timeline note to ${capturedItem.displayKey}`)
+      await queryClient.invalidateQueries({
+        queryKey: [
+          "timeline",
+          persona.actorId,
+          persona.role,
+          capturedItem.tenantId,
+          capturedItem.id,
+        ],
+      })
     } catch (err) {
       setBannerState({
         tone: "error",
@@ -916,64 +1182,42 @@ export function OperatorConsole(props?: {
     }
   }
 
-  const handleDecideApproval = async (
-    approved: boolean,
-    modifiedPayload?: string,
-  ) => {
+  // W01: Explicit vote-only handler (never accepts a modified payload)
+  const handleVoteApproval = async (approved: boolean) => {
     if (!activeApproval) return
+    const targetApproval = activeApproval
     try {
       const res = await runWithResilientRpc(
         "IntelligenceService.DecideApprovalRequest",
         (c, signal) =>
           c.intelligence.decideApprovalRequest(
             {
-              tenantId: activeApproval.tenantId,
-              approvalRequestId: activeApproval.id,
-              expectedPayloadJcsSha256: activeApproval.currentPayloadJcsSha256,
+              idempotencyKey: newUuidV7(),
+              tenantId: targetApproval.tenantId,
+              approvalRequestId: targetApproval.id,
+              expectedPayloadJcsSha256: targetApproval.currentPayloadJcsSha256,
               approved,
-              modifiedPayloadJson: modifiedPayload,
-              decisionReason:
-                modifiedPayload && modifiedPayload.trim() !== ""
-                  ? `Modified payload by ${persona.displayName}`
-                  : approved
-                    ? `Signed by ${persona.displayName}`
-                    : `Rejected by ${persona.displayName}`,
+              amendOnly: false,
+              decisionReason: approved
+                ? `Signed by ${persona.displayName}`
+                : `Rejected by ${persona.displayName}`,
             },
             { signal },
           ),
       )
       if (res.approval) {
-        upsertCollectionRow(approvalsCollection, {
-          id: res.approval.id,
-          tenantId: res.approval.tenantId,
-          workItemId: res.approval.workItemId,
-          agentExecutionId: res.approval.agentExecutionId,
-          mcpToolName: res.approval.mcpToolName,
-          currentPayloadJson: res.approval.currentPayloadJson,
-          currentPayloadJcsSha256: res.approval.currentPayloadJcsSha256,
-          requireClientProdCosign:
-            res.approval.quorum?.requireClientProdCosign ?? true,
-          decisionCount: res.approval.decisions.length,
-          status: res.approval.status,
-          lastModifierPseudonymId: res.approval.lastModifierPseudonymId ?? "",
+        await projectApprovalMutationResponse(res.approval, {
+          ephemeralRamOnly: targetApproval.ephemeralRamOnly,
         })
       }
-      if (modifiedPayload && modifiedPayload.trim() !== "") {
-        setBannerState({
-          tone: "info",
-          message: `Payload updated and re-validated via OPA + CypherGuard. Prior votes cleared; two independent approvers other than ${persona.displayName} must now sign.`,
-        })
-      } else {
-        setBannerState({
-          tone: "info",
-          message: res.quorumFullySatisfied
-            ? `Four-eyes quorum satisfied (${activeApproval.id}). Minted single-use JTI ${res.capabilityTokenJti || "token"} and released execution.`
-            : !approved
-              ? `Rejected approval request ${activeApproval.id}.`
-              : `Recorded vote from ${persona.displayName}. Awaiting second co-signer to complete quorum.`,
-        })
-      }
-      setModifyModalAprId(null)
+      setBannerState({
+        tone: "info",
+        message: res.quorumFullySatisfied
+          ? `Four-eyes quorum satisfied (${targetApproval.id}). Minted single-use JTI ${res.capabilityTokenJti || "token"} and released execution.`
+          : !approved
+            ? `Rejected approval request ${targetApproval.id}.`
+            : `Recorded vote from ${persona.displayName}. Awaiting second co-signer to complete quorum.`,
+      })
       await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
       await queryClient.invalidateQueries({ queryKey: ["timeline"] })
       await refreshCollectionsFromStream()
@@ -983,6 +1227,76 @@ export function OperatorConsole(props?: {
         message:
           err instanceof Error ? err.message : "Approval decision rejected",
       })
+    }
+  }
+
+  // W01: Dedicated amend-only mutation pinning approvalRequestId & expectedPayloadJcsSha256
+  const amendValidation = useMemo(
+    () =>
+      pinnedModifyApproval
+        ? validateAmendmentDraft(
+            modifiedPayloadDraft,
+            pinnedModifyApproval.originalPayloadJson,
+          )
+        : { valid: false, errorMessage: null },
+    [pinnedModifyApproval, modifiedPayloadDraft],
+  )
+
+  const handleAmendApprovalPayload = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!pinnedModifyApproval || amendSubmitting) return
+    const check = validateAmendmentDraft(
+      modifiedPayloadDraft,
+      pinnedModifyApproval.originalPayloadJson,
+    )
+    if (!check.valid) {
+      setBannerState({
+        tone: "error",
+        message: check.errorMessage ?? "Invalid payload amendment.",
+      })
+      return
+    }
+    const pinned = pinnedModifyApproval
+    const trimmedPayload = modifiedPayloadDraft.trim()
+    setAmendSubmitting(true)
+    try {
+      const res = await runWithResilientRpc(
+        "IntelligenceService.DecideApprovalRequest",
+        (c, signal) =>
+          c.intelligence.decideApprovalRequest(
+            {
+              idempotencyKey: newUuidV7(),
+              tenantId: pinned.tenantId,
+              approvalRequestId: pinned.approvalRequestId,
+              expectedPayloadJcsSha256: pinned.expectedPayloadJcsSha256,
+              approved: false,
+              amendOnly: true,
+              modifiedPayloadJson: trimmedPayload,
+              decisionReason: `Amended payload by ${persona.displayName}`,
+            },
+            { signal },
+          ),
+      )
+      if (res.approval) {
+        await projectApprovalMutationResponse(res.approval)
+      }
+      setBannerState({
+        tone: "info",
+        message: `Payload amended and re-validated via OPA + CypherGuard (${pinned.approvalRequestId}). Prior votes cleared; two independent approvers other than ${persona.displayName} must now sign.`,
+      })
+      setPinnedModifyApproval(null)
+      setModifiedPayloadDraft("")
+      await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
+      await queryClient.invalidateQueries({ queryKey: ["timeline"] })
+      await refreshCollectionsFromStream()
+    } catch (err) {
+      setBannerState({
+        tone: "error",
+        message:
+          err instanceof Error ? err.message : "Payload amendment rejected",
+      })
+    } finally {
+      setAmendSubmitting(false)
     }
   }
 
@@ -996,6 +1310,10 @@ export function OperatorConsole(props?: {
     Boolean(currentExecution) &&
     currentExecution?.status !== "COMPLETED" &&
     currentExecution?.status !== "CANCELLED"
+
+  const activeWorkItemLiveSlaSecs = activeWorkItem
+    ? computeLiveSlaRemainingSecs(activeWorkItem, slaNowMs)
+    : null
 
   return (
     <div {...stylex.props(styles.page)}>
@@ -1011,6 +1329,31 @@ export function OperatorConsole(props?: {
           />
         ) : null}
 
+        {syncStatus.status === "SYNC_ERROR" ? (
+          <InlineAlert
+            tone="error"
+            message={`Queue synchronization failed: ${syncStatus.errorMessage ?? "Control plane sync stream is unreachable."}`}
+          />
+        ) : syncStatus.status === "STALE" ? (
+          <InlineAlert
+            tone="warning"
+            message={`Queue synchronization is stale${syncStatus.lastSyncedAtMs ? ` (last synced ${new Date(syncStatus.lastSyncedAtMs).toISOString()})` : ""}. ${syncStatus.errorMessage ?? "Reconnecting..."}`}
+          />
+        ) : null}
+
+        {explicitTargetMissing ? (
+          <InlineAlert
+            tone="warning"
+            message={`Requested work item ${explicitRouteItemId} is unavailable in the current tenant or filter scope.`}
+            onDismiss={() => {
+              setExplicitRouteItemId(null)
+              if (filteredItems[0]) {
+                selectWorkItem(filteredItems[0].id)
+              }
+            }}
+          />
+        ) : null}
+
         <section
           aria-labelledby={headingId}
           {...stylex.props(styles.queueSection)}
@@ -1020,6 +1363,7 @@ export function OperatorConsole(props?: {
               Triage Queue ({rows.length})
             </h2>
             <div {...stylex.props(styles.shortcutBar)}>
+              <span>Queue focused:</span>
               <span>
                 <KbdShortcut keys="J" /> / <KbdShortcut keys="K" /> Select
               </span>
@@ -1029,6 +1373,12 @@ export function OperatorConsole(props?: {
               <span>
                 <KbdShortcut keys="S" /> Quorum
               </span>
+              {syncStatus.status === "SYNC_ERROR" ||
+              syncStatus.status === "STALE" ? (
+                <Button compact onClick={() => void retryBootstrap()}>
+                  Retry Sync
+                </Button>
+              ) : null}
             </div>
           </div>
 
@@ -1063,7 +1413,10 @@ export function OperatorConsole(props?: {
             maxHeight="14rem"
             containerRef={tableContainerRef}
           >
-            <table {...stylex.props(styles.table)}>
+            <table
+              onKeyDown={handleQueueKeyDown}
+              {...stylex.props(styles.table)}
+            >
               <VisuallyHidden as="caption" id={tableCaptionId}>
                 Cross-tenant incident and service order triage queue
               </VisuallyHidden>
@@ -1095,55 +1448,85 @@ export function OperatorConsole(props?: {
                 ))}
               </thead>
               <tbody>
-                {paddingTop > 0 ? (
-                  <tr aria-hidden="true">
+                {rows.length === 0 ? (
+                  <tr>
                     <td
                       colSpan={columns.length}
-                      {...stylex.props(styles.spacerTd(paddingTop))}
-                    />
-                  </tr>
-                ) : null}
-                {(virtualRows.length > 0
-                  ? virtualRows.map((vr) => rows[vr.index]!)
-                  : rows
-                ).map((row) => {
-                  const isSelected = row.original.id === activeWorkItem?.id
-                  return (
-                    <tr
-                      key={row.id}
-                      tabIndex={0}
-                      data-selected={isSelected ? "true" : undefined}
-                      onClick={() => selectWorkItem(row.original.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault()
-                          selectWorkItem(row.original.id)
-                        }
-                      }}
-                      {...stylex.props(
-                        styles.tr,
-                        isSelected && styles.trSelected,
-                      )}
+                      {...stylex.props(styles.emptyStateCell)}
                     >
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id} {...stylex.props(styles.td)}>
-                          {flexRender(
-                            cell.column.columnDef.cell,
-                            cell.getContext(),
-                          )}
-                        </td>
-                      ))}
-                    </tr>
-                  )
-                })}
-                {paddingBottom > 0 ? (
-                  <tr aria-hidden="true">
-                    <td
-                      colSpan={columns.length}
-                      {...stylex.props(styles.spacerTd(paddingBottom))}
-                    />
+                      {syncStatus.status === "LOADING"
+                        ? "Loading triage queue from control plane..."
+                        : syncStatus.status === "SYNC_ERROR"
+                          ? "Unable to load work items while sync is offline."
+                          : "No matching work items in this scope."}
+                    </td>
                   </tr>
-                ) : null}
+                ) : (
+                  <>
+                    {paddingTop > 0 ? (
+                      <tr aria-hidden="true">
+                        <td
+                          colSpan={columns.length}
+                          {...stylex.props(styles.spacerTd(paddingTop))}
+                        />
+                      </tr>
+                    ) : null}
+                    {(virtualRows.length > 0
+                      ? virtualRows.map((vr) => ({
+                          row: rows[vr.index]!,
+                          rowIndex: vr.index,
+                        }))
+                      : rows.map((row, rowIndex) => ({ row, rowIndex }))
+                    ).map(({ row, rowIndex }) => {
+                      const isSelected = row.original.id === activeWorkItem?.id
+                      const isFocusable =
+                        isSelected || (!activeWorkItem && rowIndex === 0)
+                      return (
+                        <tr
+                          key={row.id}
+                          ref={(el) => {
+                            if (el) {
+                              rowRefs.current.set(row.original.id, el)
+                            } else {
+                              rowRefs.current.delete(row.original.id)
+                            }
+                          }}
+                          tabIndex={isFocusable ? 0 : -1}
+                          aria-selected={isSelected ? "true" : "false"}
+                          data-selected={isSelected ? "true" : undefined}
+                          onClick={() => selectWorkItem(row.original.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault()
+                              selectWorkItem(row.original.id)
+                            }
+                          }}
+                          {...stylex.props(
+                            styles.tr,
+                            isSelected && styles.trSelected,
+                          )}
+                        >
+                          {row.getVisibleCells().map((cell) => (
+                            <td key={cell.id} {...stylex.props(styles.td)}>
+                              {flexRender(
+                                cell.column.columnDef.cell,
+                                cell.getContext(),
+                              )}
+                            </td>
+                          ))}
+                        </tr>
+                      )
+                    })}
+                    {paddingBottom > 0 ? (
+                      <tr aria-hidden="true">
+                        <td
+                          colSpan={columns.length}
+                          {...stylex.props(styles.spacerTd(paddingBottom))}
+                        />
+                      </tr>
+                    ) : null}
+                  </>
+                )}
               </tbody>
             </table>
           </ResponsiveTableRegion>
@@ -1158,10 +1541,17 @@ export function OperatorConsole(props?: {
                   {activeWorkItem.displayKey} Timeline
                 </h3>
                 <StatusBadge
-                  tone={activeWorkItem.slaClockRunning ? "warning" : "neutral"}
+                  tone={
+                    activeWorkItemLiveSlaSecs === null
+                      ? "neutral"
+                      : activeWorkItem.slaClockRunning
+                        ? "warning"
+                        : "neutral"
+                  }
                 >
-                  SLA {formatDuration(activeWorkItem.slaRemainingSecs)}{" "}
-                  {activeWorkItem.slaClockRunning ? "Running" : "Paused"}
+                  {activeWorkItemLiveSlaSecs === null
+                    ? "No SLA Timer"
+                    : `SLA ${formatDuration(activeWorkItemLiveSlaSecs)} ${activeWorkItem.slaClockRunning ? "Running" : "Paused"}`}
                 </StatusBadge>
               </div>
 
@@ -1174,7 +1564,7 @@ export function OperatorConsole(props?: {
                   <Button
                     compact
                     onClick={() =>
-                      handleTransitionState(
+                      void handleTransitionState(
                         "AWAITING_CLIENT_SIGN_OFF",
                         "Paused SLA awaiting client window confirmation",
                       )
@@ -1185,7 +1575,7 @@ export function OperatorConsole(props?: {
                   <Button
                     compact
                     onClick={() =>
-                      handleTransitionState(
+                      void handleTransitionState(
                         "IN_PROGRESS",
                         "Resumed active investigation",
                       )
@@ -1197,7 +1587,7 @@ export function OperatorConsole(props?: {
                     compact
                     variant="primary"
                     onClick={() =>
-                      handleTransitionState(
+                      void handleTransitionState(
                         "RESOLVED",
                         "Service SLO restored and verified",
                       )
@@ -1227,6 +1617,17 @@ export function OperatorConsole(props?: {
                 </div>
               ) : null}
 
+              {timelineQuery.isError ? (
+                <InlineAlert
+                  tone="error"
+                  message={
+                    timelineQuery.error instanceof Error
+                      ? timelineQuery.error.message
+                      : "Failed to load timeline entries."
+                  }
+                />
+              ) : null}
+
               <div {...stylex.props(styles.timelineList)}>
                 {(timelineQuery.data?.entries ?? []).map((entry) => (
                   <div key={entry.id} {...stylex.props(styles.timelineCard)}>
@@ -1248,7 +1649,7 @@ export function OperatorConsole(props?: {
               </div>
 
               <form
-                onSubmit={handleAppendNote}
+                onSubmit={(e) => void handleAppendNote(e)}
                 {...stylex.props(styles.formStack)}
               >
                 <div {...stylex.props(styles.sectionBar)}>
@@ -1261,12 +1662,18 @@ export function OperatorConsole(props?: {
                     </label>
                     <select
                       id={noteVisSelectId}
-                      value={noteVisibility}
-                      onChange={(e) =>
-                        setNoteVisibility(
-                          Number(e.target.value) as VisibilityTier,
-                        )
-                      }
+                      value={activeNoteVisibility}
+                      onChange={(e) => {
+                        const nextVis = Number(
+                          e.target.value,
+                        ) as VisibilityTier
+                        if (activeNoteDraftKey) {
+                          setNoteVisByKey((prev) => ({
+                            ...prev,
+                            [activeNoteDraftKey]: nextVis,
+                          }))
+                        }
+                      }}
                       {...stylex.props(styles.select)}
                     >
                       {persona.role === "msp_operator" ? (
@@ -1296,14 +1703,23 @@ export function OperatorConsole(props?: {
                   <textarea
                     id={noteTextareaId}
                     placeholder="Diagnostic finding or client update"
-                    value={noteBody}
-                    onChange={(e) => setNoteBody(e.target.value)}
+                    value={activeNoteBody}
+                    onChange={(e) => {
+                      const nextText = e.target.value
+                      if (activeNoteDraftKey) {
+                        setNoteDraftsByKey((prev) => ({
+                          ...prev,
+                          [activeNoteDraftKey]: nextText,
+                        }))
+                      }
+                    }}
                     {...stylex.props(styles.textarea)}
                   />
                 </label>
               </form>
 
               <WorkItemAttachmentsPanel
+                key={`${persona.actorId}|${activeWorkItem.tenantId}|${activeWorkItem.id}`}
                 tenantId={activeWorkItem.tenantId}
                 workItemId={activeWorkItem.id}
                 persona={persona}
@@ -1317,33 +1733,85 @@ export function OperatorConsole(props?: {
                 <h3 {...stylex.props(styles.paneTitle)}>
                   Topology Blast Radius
                 </h3>
-                <StatusBadge tone={impactedCount > 0 ? "critical" : "neutral"}>
-                  {impactedCount} Services Impacted
-                </StatusBadge>
+                {!activeWorkItem.primaryResourceUri ? (
+                  <StatusBadge tone="neutral">No Linked Resource</StatusBadge>
+                ) : blastQuery.isPending ? (
+                  <StatusBadge tone="neutral">Loading Impact</StatusBadge>
+                ) : blastQuery.isError ? (
+                  <StatusBadge tone="critical">Impact Query Failed</StatusBadge>
+                ) : (
+                  <StatusBadge
+                    tone={impactedCount > 0 ? "critical" : "neutral"}
+                  >
+                    {impactedCount} Services Impacted
+                  </StatusBadge>
+                )}
               </div>
 
-              <BlastRadiusGraph
-                nodes={blastQuery.data?.subgraphNodes ?? []}
-                edges={blastQuery.data?.subgraphEdges ?? []}
-                impactedServices={
-                  blastQuery.data?.authorizedImpactedServices ?? []
-                }
-                redactedSummary={blastQuery.data?.redactedSummary}
-                correlatedChanges={changesQuery.data?.changes ?? []}
-                primaryResourceUri={activeWorkItem.primaryResourceUri}
-              />
+              {blastQuery.isError ? (
+                <InlineAlert
+                  tone="error"
+                  message={
+                    blastQuery.error instanceof Error
+                      ? blastQuery.error.message
+                      : "Blast radius query failed."
+                  }
+                />
+              ) : null}
+
+              {changesQuery.isError ? (
+                <InlineAlert
+                  tone="error"
+                  message={
+                    changesQuery.error instanceof Error
+                      ? changesQuery.error.message
+                      : "Change correlation query failed."
+                  }
+                />
+              ) : null}
+
+              {!blastQuery.isError ? (
+                <BlastRadiusGraph
+                  nodes={blastQuery.data?.subgraphNodes ?? []}
+                  edges={blastQuery.data?.subgraphEdges ?? []}
+                  impactedServices={
+                    blastQuery.data?.authorizedImpactedServices ?? []
+                  }
+                  redactedSummary={blastQuery.data?.redactedSummary}
+                  correlatedChanges={changesQuery.data?.changes ?? []}
+                  primaryResourceUri={activeWorkItem.primaryResourceUri}
+                />
+              ) : (
+                <div {...stylex.props(styles.buttonRow)}>
+                  <Button compact onClick={() => void blastQuery.refetch()}>
+                    Retry Impact Query
+                  </Button>
+                </div>
+              )}
             </section>
 
             {/* Pane 3: AI Flight Recorder & Four-Eyes Approval Quorum */}
-            <section ref={quorumSectionRef} {...stylex.props(styles.pane)}>
+            <section
+              ref={quorumSectionRef}
+              tabIndex={-1}
+              {...stylex.props(styles.pane)}
+            >
               <div {...stylex.props(styles.paneHeader)}>
                 <h3 {...stylex.props(styles.paneTitle)}>
                   Flight Recorder &amp; Quorum
                 </h3>
                 <div {...stylex.props(styles.buttonRow)}>
-                  <StatusBadge tone="accent">
-                    {currentExecution?.status ?? "IDLE"}
-                  </StatusBadge>
+                  {agentExecQuery.isPending ? (
+                    <StatusBadge tone="neutral">Loading</StatusBadge>
+                  ) : agentExecQuery.isError ? (
+                    <StatusBadge tone="critical">
+                      Execution Query Failed
+                    </StatusBadge>
+                  ) : (
+                    <StatusBadge tone="accent">
+                      {currentExecution?.status ?? "NO_EXECUTIONS"}
+                    </StatusBadge>
+                  )}
                   {currentExecution ? (
                     <Button compact onClick={() => setTraceDrawerOpen(true)}>
                       Live Trace
@@ -1351,6 +1819,17 @@ export function OperatorConsole(props?: {
                   ) : null}
                 </div>
               </div>
+
+              {agentExecQuery.isError ? (
+                <InlineAlert
+                  tone="error"
+                  message={
+                    agentExecQuery.error instanceof Error
+                      ? agentExecQuery.error.message
+                      : "Failed to load agent execution history."
+                  }
+                />
+              ) : null}
 
               {activeApproval ? (
                 <div {...stylex.props(styles.quorumBox)}>
@@ -1372,7 +1851,7 @@ export function OperatorConsole(props?: {
                   <div>
                     JCS SHA-256:{" "}
                     <code {...stylex.props(styles.inlineCode)}>
-                      {activeApproval.currentPayloadJcsSha256.slice(0, 20)}…
+                      {activeApproval.currentPayloadJcsSha256.slice(0, 20)}...
                     </code>
                   </div>
                   <div>
@@ -1401,7 +1880,7 @@ export function OperatorConsole(props?: {
                         compact
                         variant="primary"
                         disabled={isCurrentPersonaModifier}
-                        onClick={() => handleDecideApproval(true)}
+                        onClick={() => void handleVoteApproval(true)}
                       >
                         {isCurrentPersonaModifier
                           ? "Edited by You (Co-Signer Needed)"
@@ -1410,10 +1889,18 @@ export function OperatorConsole(props?: {
                       <Button
                         compact
                         onClick={() => {
+                          setPinnedModifyApproval({
+                            approvalRequestId: activeApproval.id,
+                            tenantId: activeApproval.tenantId,
+                            expectedPayloadJcsSha256:
+                              activeApproval.currentPayloadJcsSha256,
+                            originalPayloadJson:
+                              activeApproval.currentPayloadJson,
+                            mcpToolName: activeApproval.mcpToolName,
+                          })
                           setModifiedPayloadDraft(
                             activeApproval.currentPayloadJson,
                           )
-                          setModifyModalAprId(activeApproval.id)
                         }}
                       >
                         Modify Payload
@@ -1421,7 +1908,7 @@ export function OperatorConsole(props?: {
                       <Button
                         compact
                         variant="danger"
-                        onClick={() => handleDecideApproval(false)}
+                        onClick={() => void handleVoteApproval(false)}
                       >
                         Reject
                       </Button>
@@ -1433,7 +1920,7 @@ export function OperatorConsole(props?: {
               <div {...stylex.props(styles.timelineList)}>
                 {(agentExecQuery.data?.frames ?? []).map((frame) => (
                   <div
-                    key={String(frame.stepIndex)}
+                    key={frame.frameId || String(frame.stepIndex)}
                     {...stylex.props(styles.timelineCard)}
                   >
                     <div {...stylex.props(styles.timelineMeta)}>
@@ -1461,20 +1948,34 @@ export function OperatorConsole(props?: {
         ) : null}
       </main>
 
-      {/* Modify Payload & Re-Validate Modal */}
+      {/* W01: Dedicated Amend-Only Modal pinning exact approval ID + JCS SHA-256 */}
       <ModalDialog
-        open={modifyModalAprId !== null}
-        onClose={() => setModifyModalAprId(null)}
+        open={pinnedModifyApproval !== null}
+        onClose={() => {
+          setPinnedModifyApproval(null)
+          setModifiedPayloadDraft("")
+        }}
         allowBackdropDismiss={false}
         title="Modify Proposed Tool Payload"
       >
         <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            void handleDecideApproval(true, modifiedPayloadDraft)
-          }}
+          onSubmit={(e) => void handleAmendApprovalPayload(e)}
           {...stylex.props(styles.formStack)}
         >
+          {pinnedModifyApproval ? (
+            <p {...stylex.props(styles.mutedText)}>
+              Pinned approval{" "}
+              <code {...stylex.props(styles.inlineCode)}>
+                {pinnedModifyApproval.approvalRequestId}
+              </code>{" "}
+              (revision{" "}
+              <code {...stylex.props(styles.inlineCode)}>
+                {pinnedModifyApproval.expectedPayloadJcsSha256.slice(0, 16)}...
+              </code>
+              ). Submitting an amendment resets votes and never casts an
+              approval vote.
+            </p>
+          ) : null}
           <label htmlFor={modifyPayloadId} {...stylex.props(styles.fieldLabel)}>
             <span>JSON Tool Input (re-hashed as RFC 8785 JCS)</span>
             <textarea
@@ -1484,15 +1985,40 @@ export function OperatorConsole(props?: {
               autoCapitalize="none"
               spellCheck={false}
               value={modifiedPayloadDraft}
+              aria-invalid={!amendValidation.valid ? "true" : "false"}
+              aria-describedby={
+                amendValidation.errorMessage ? modifyPayloadErrId : undefined
+              }
               onChange={(e) => setModifiedPayloadDraft(e.target.value)}
               {...stylex.props(styles.textarea)}
             />
           </label>
+          {amendValidation.errorMessage ? (
+            <p
+              id={modifyPayloadErrId}
+              {...stylex.props(styles.validationError)}
+            >
+              {amendValidation.errorMessage}
+            </p>
+          ) : null}
           <div {...stylex.props(styles.buttonRow)}>
-            <Button type="submit" variant="primary">
-              Re-Validate &amp; Reset Quorum
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!amendValidation.valid || amendSubmitting}
+            >
+              {amendSubmitting
+                ? "Amending Payload..."
+                : "Amend Payload & Reset Quorum"}
             </Button>
-            <Button onClick={() => setModifyModalAprId(null)}>Cancel</Button>
+            <Button
+              onClick={() => {
+                setPinnedModifyApproval(null)
+                setModifiedPayloadDraft("")
+              }}
+            >
+              Cancel
+            </Button>
           </div>
         </form>
       </ModalDialog>
@@ -1501,7 +2027,7 @@ export function OperatorConsole(props?: {
       <SlideOverDrawer
         open={traceDrawerOpen}
         onClose={() => setTraceDrawerOpen(false)}
-        title={`Agent Flight Recorder (${currentExecution?.temporalWorkflowId ?? "idle"})`}
+        title={`Agent Flight Recorder (${currentExecution?.temporalWorkflowId ?? "none"})`}
         headerActions={
           canCancelExecution && persona.role === "msp_operator" ? (
             <Button
@@ -1529,7 +2055,7 @@ export function OperatorConsole(props?: {
             ) : null}
             {liveDrawerFrames.map((frame) => (
               <div
-                key={String(frame.stepIndex)}
+                key={frame.frameId || String(frame.stepIndex)}
                 {...stylex.props(styles.timelineCard)}
               >
                 <div {...stylex.props(styles.timelineMeta)}>

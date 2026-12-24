@@ -268,6 +268,89 @@ func (s *Store) FetchWALRelayEventPayload(ctx context.Context, eventID string, c
 	return raw, err
 }
 
+// WALRelayOutboxRow represents a committed row from `public.wal_relay_events` used during
+// failover / missing-slot outbox catch-up reconciliation (`D09`).
+type WALRelayOutboxRow struct {
+	EventID            string
+	TenantID           string
+	NATSSubject        string
+	Visibility         string
+	PreviousVisibility string
+	EntityType         string
+	EntityID           string
+	EntityVersion      int64
+	Operation          string
+	TokenizedPayload   []byte
+	CEType             string
+	TraceID            string
+	CreatedAt          time.Time
+}
+
+// ListWALRelayEventsSince reads committed `wal_relay_events` rows at or after `since` in
+// deterministic `(created_at ASC, event_id ASC)` order under `system_projector` scope so
+// WALRelay failover/slot-recreation never strands committed outbox events (`D09`).
+func (s *Store) ListWALRelayEventsSince(ctx context.Context, since time.Time, limit int) ([]WALRelayOutboxRow, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 1000
+	}
+	var out []WALRelayOutboxRow
+	err := s.WithTxOptions(ctx, SessionContext{ScopeMode: "system_projector"}, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, `
+			SELECT event_id::TEXT,
+			       tenant_id::TEXT,
+			       nats_subject,
+			       visibility::TEXT,
+			       COALESCE(previous_visibility::TEXT, ''),
+			       entity_type,
+			       entity_id,
+			       entity_version,
+			       operation,
+			       tokenized_payload,
+			       ce_type,
+			       COALESCE(trace_id, ''),
+			       created_at
+			  FROM public.wal_relay_events
+			 WHERE ($1::TIMESTAMPTZ IS NULL OR created_at >= $1::TIMESTAMPTZ)
+			 ORDER BY created_at ASC, event_id ASC
+			 LIMIT $2
+		`, nullableTime(since), limit)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r WALRelayOutboxRow
+			if sErr := rows.Scan(
+				&r.EventID,
+				&r.TenantID,
+				&r.NATSSubject,
+				&r.Visibility,
+				&r.PreviousVisibility,
+				&r.EntityType,
+				&r.EntityID,
+				&r.EntityVersion,
+				&r.Operation,
+				&r.TokenizedPayload,
+				&r.CEType,
+				&r.TraceID,
+				&r.CreatedAt,
+			); sErr != nil {
+				return sErr
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func nullableTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UTC()
+}
+
 // =============================================================================
 // Providers, Tenants, SubUnits, Teams, PartyRoles & Subject Vault
 // =============================================================================
@@ -354,6 +437,111 @@ func (s *Store) UpsertProviderAndRootTenant(ctx context.Context, sess SessionCon
 		}
 		return nil
 	})
+}
+
+// EnsureProviderAndRootTenantIfMissing performs a strictly non-destructive first-install insert
+// for the provider and root infra tenant (`D05`). Existing operator-edited provider display names,
+// tenant governance policies, status, white-label settings, and versions are NEVER overwritten;
+// only blank Zitadel/OIDC client IDs on an existing provider row are backfilled when provided.
+func (s *Store) EnsureProviderAndRootTenantIfMissing(ctx context.Context, sess SessionContext, prov *v1.Provider, rootTenant *v1.Tenant) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.providers (
+				id, slug, display_name, zitadel_instance_id, root_infra_tenant_id,
+				oidc_web_client_id, zitadel_project_id
+			)
+			VALUES ($1::UUID, $2, $3, $4, $5::UUID, $6, $7)
+			ON CONFLICT DO NOTHING
+		`,
+			prov.Id, prov.Slug, prov.DisplayName, nullableString(prov.ZitadelInstanceId), nullableUUID(prov.RootInfraTenantId),
+			nullableString(prov.OidcWebClientId), nullableString(prov.ZitadelProjectId),
+		); err != nil {
+			return fmt.Errorf("ensure provider: %w", err)
+		}
+		if strings.TrimSpace(prov.OidcWebClientId) != "" || strings.TrimSpace(prov.ZitadelProjectId) != "" {
+			if _, err := tx.Exec(ctx, `
+				UPDATE public.providers
+				   SET zitadel_instance_id = CASE WHEN COALESCE(zitadel_instance_id, '') = '' AND $2::TEXT IS NOT NULL THEN $2::TEXT ELSE zitadel_instance_id END,
+				       oidc_web_client_id  = CASE WHEN COALESCE(oidc_web_client_id, '') = ''  AND $3::TEXT IS NOT NULL THEN $3::TEXT ELSE oidc_web_client_id END,
+				       zitadel_project_id  = CASE WHEN COALESCE(zitadel_project_id, '') = ''  AND $4::TEXT IS NOT NULL THEN $4::TEXT ELSE zitadel_project_id END
+				 WHERE id = $1::UUID
+				   AND (
+				       (COALESCE(oidc_web_client_id, '') = '' AND $3::TEXT IS NOT NULL)
+				       OR (COALESCE(zitadel_project_id, '') = '' AND $4::TEXT IS NOT NULL)
+				   )
+			`, prov.Id, nullableString(prov.ZitadelInstanceId), nullableString(prov.OidcWebClientId), nullableString(prov.ZitadelProjectId)); err != nil {
+				return fmt.Errorf("backfill provider oidc ids: %w", err)
+			}
+		}
+		if rootTenant != nil {
+			if err := insertTenantIfMissingTx(ctx, tx, rootTenant); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func insertTenantIfMissingTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant) error {
+	kekName := "tenant-kek-" + t.Id
+	statusSQL := ToSQLTenantStatus(t.Status)
+	if statusSQL == "shredded" {
+		statusSQL = "active"
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO public.tenants (
+			id, provider_id, slug, display_name, is_provider_root_infra, status,
+			zitadel_org_id, openbao_transit_kek_name, default_autonomy_tier,
+			llm_routing_policy, autonomy_governance, white_label_config, version
+		) VALUES (
+			$1::UUID, $2::UUID, $3, $4, $5, $6,
+			$7, $8, $9::autonomy_tier,
+			$10::JSONB, $11::JSONB, $12::JSONB, $13
+		)
+		ON CONFLICT DO NOTHING
+	`,
+		t.Id,
+		t.ProviderId,
+		t.Slug,
+		t.DisplayName,
+		t.IsProviderRootInfra,
+		statusSQL,
+		nullableString(t.ZitadelOrgId),
+		kekName,
+		ToSQLAutonomyTier(t.DefaultAutonomyTier),
+		marshalJSONOrEmpty(t.LlmRoutingPolicy),
+		marshalJSONOrEmpty(t.AutonomyGovernance),
+		marshalJSONOrEmpty(t.WhiteLabelConfig),
+		max(int64(1), t.Version),
+	)
+	if err != nil {
+		return fmt.Errorf("ensure tenant %s: %w", t.Slug, err)
+	}
+	return nil
+}
+
+// EnsureTenantIfMissing ensures the tenant KEK exists and inserts the tenant row using
+// `ON CONFLICT DO NOTHING` so repeated bootstrap/demo runs never clobber operator edits (`D05`).
+func (s *Store) EnsureTenantIfMissing(ctx context.Context, sess SessionContext, t *v1.Tenant) error {
+	if err := s.KMS.EnsureTenantKEK(ctx, t.Id); err != nil {
+		return fmt.Errorf("ensure tenant KEK: %w", err)
+	}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return insertTenantIfMissingTx(ctx, tx, t)
+	})
+}
+
+// HasExistingWorkItems returns true if `public.work_items` already contains any rows,
+// allowing bootstrap to guard against seeding demo tickets onto a populated database (`D05`).
+func (s *Store) HasExistingWorkItems(ctx context.Context, sess SessionContext) (bool, error) {
+	if strings.TrimSpace(sess.ScopeMode) == "" {
+		sess.ScopeMode = "system_projector"
+	}
+	var exists bool
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.work_items LIMIT 1)`).Scan(&exists)
+	})
+	return exists, err
 }
 
 func upsertTenantTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant) error {
@@ -1150,37 +1338,141 @@ func (s *Store) EraseSubjectPersonalData(ctx context.Context, sess SessionContex
 // Blueprints, Layer-2 Overrides, Calendars, SLAs, Maintenance Windows & Knowledge
 // =============================================================================
 
+func lockBlueprintKeyTx(ctx context.Context, tx pgx.Tx, providerID, ownerTenantID, key string) error {
+	ownerScope := strings.TrimSpace(ownerTenantID)
+	if ownerScope == "" {
+		ownerScope = "provider"
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('blueprint:' || $1::TEXT || ':' || $2 || ':' || $3, 0))`,
+		strings.TrimSpace(providerID), ownerScope, strings.TrimSpace(key))
+	if err != nil {
+		return fmt.Errorf("lock blueprint key %s: %w", key, err)
+	}
+	return nil
+}
+
+func blueprintSQLStatus(st v1.BlueprintStatus) string {
+	switch st {
+	case v1.BlueprintStatus_BLUEPRINT_STATUS_DRAFT:
+		return "draft"
+	case v1.BlueprintStatus_BLUEPRINT_STATUS_DEPRECATED:
+		return "deprecated"
+	default:
+		return "published"
+	}
+}
+
 func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint) error {
 	major := max(int32(1), bp.MajorVersion)
-	if bp.Id == "" || !id.IsUUID(bp.Id) {
-		seedKey := fmt.Sprintf("blueprint:%s@v%d", bp.Key, major)
-		if strings.TrimSpace(bp.OwnerTenantId) != "" {
-			seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", strings.TrimSpace(bp.OwnerTenantId), bp.Key, major)
+	minor := max(int32(0), bp.MinorVersion)
+	if err := lockBlueprintKeyTx(ctx, tx, bp.ProviderId, bp.OwnerTenantId, bp.Key); err != nil {
+		return err
+	}
+
+	ownerUUID := nullableUUID(bp.OwnerTenantId)
+
+	// Check whether this exact immutable `(provider_id, owner_tenant_id, key, major_version, minor_version)`
+	// revision already exists. If so, keep its existing UUID; otherwise ensure the new minor revision
+	// receives a distinct UUID so prior minor rows remain immutable (`B07`, `B23`).
+	var existingSameMinorID string
+	sameMinorErr := tx.QueryRow(ctx, `
+		SELECT id::TEXT
+		  FROM public.blueprints
+		 WHERE provider_id = $1::UUID
+		   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
+		   AND key = $3
+		   AND major_version = $4
+		   AND minor_version = $5
+	`, bp.ProviderId, ownerUUID, bp.Key, major, minor).Scan(&existingSameMinorID)
+	if sameMinorErr != nil && !errors.Is(sameMinorErr, pgx.ErrNoRows) {
+		return sameMinorErr
+	}
+
+	if existingSameMinorID != "" {
+		bp.Id = existingSameMinorID
+	} else {
+		needFreshID := bp.Id == "" || !id.IsUUID(bp.Id)
+		if !needFreshID {
+			var idInUse bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.blueprints WHERE id = $1::UUID)`, bp.Id).Scan(&idInUse); err != nil {
+				return err
+			}
+			if idInUse {
+				needFreshID = true
+			}
 		}
-		bp.Id = id.DeterministicV5(seedKey)
+		if needFreshID {
+			ownerTag := strings.TrimSpace(bp.OwnerTenantId)
+			var seedKey string
+			if minor == 0 {
+				if ownerTag != "" {
+					seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", ownerTag, bp.Key, major)
+				} else {
+					seedKey = fmt.Sprintf("blueprint:%s@v%d", bp.Key, major)
+				}
+			} else {
+				if ownerTag != "" {
+					seedKey = fmt.Sprintf("blueprint:%s:%s@v%d.%d", ownerTag, bp.Key, major, minor)
+				} else {
+					seedKey = fmt.Sprintf("blueprint:%s@v%d.%d", bp.Key, major, minor)
+				}
+			}
+			cand := id.DeterministicV5(seedKey)
+			var candInUse bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.blueprints WHERE id = $1::UUID)`, cand).Scan(&candInUse); err != nil {
+				return err
+			}
+			if candInUse {
+				cand = id.NewV7()
+			}
+			bp.Id = cand
+		}
 	}
-	status := "published"
-	if bp.Status == v1.BlueprintStatus_BLUEPRINT_STATUS_DRAFT {
-		status = "draft"
-	} else if bp.Status == v1.BlueprintStatus_BLUEPRINT_STATUS_DEPRECATED {
-		status = "deprecated"
+
+	// Determine whether this revision is the highest minor in `(provider_id, owner_tenant_id, key, major_version)`.
+	var maxExistingMinor int32 = -1
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(minor_version), -1)
+		  FROM public.blueprints
+		 WHERE provider_id = $1::UUID
+		   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
+		   AND key = $3
+		   AND major_version = $4
+	`, bp.ProviderId, ownerUUID, bp.Key, major).Scan(&maxExistingMinor); err != nil {
+		return err
 	}
+	isLatest := minor >= maxExistingMinor
+	if isLatest {
+		if _, err := tx.Exec(ctx, `
+			UPDATE public.blueprints
+			   SET is_latest_in_major = false
+			 WHERE provider_id = $1::UUID
+			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
+			   AND key = $3
+			   AND major_version = $4
+			   AND minor_version <> $5
+			   AND is_latest_in_major = true
+		`, bp.ProviderId, ownerUUID, bp.Key, major, minor); err != nil {
+			return err
+		}
+	}
+
+	status := blueprintSQLStatus(bp.Status)
 	var createdAt time.Time
 	err := tx.QueryRow(ctx, `
 		INSERT INTO public.blueprints (
 			id, provider_id, owner_tenant_id, key, major_version, minor_version,
 			kind, title, description, json_schema, ui_form_layout, cel_expressions,
 			fulfillment_workflow_name, max_autonomy_tier, gitops_source_ref, status,
-			gitops_managed, gitops_manifest_sha256
+			gitops_managed, gitops_manifest_sha256, is_latest_in_major
 		) VALUES (
 			$1::UUID, $2::UUID, $3, $4, $5, $6,
 			$7::blueprint_kind, $8, $9, $10::JSONB, $11::JSONB, $12::JSONB,
 			$13, $14::autonomy_tier, $15, $16,
-			$17, $18
+			$17, $18, $19
 		)
-		ON CONFLICT ON CONSTRAINT blueprints_provider_tenant_key_major_uniq DO UPDATE
-		   SET minor_version = EXCLUDED.minor_version,
-		       kind = EXCLUDED.kind,
+		ON CONFLICT ON CONSTRAINT blueprints_provider_tenant_key_major_minor_uniq DO UPDATE
+		   SET kind = EXCLUDED.kind,
 		       title = EXCLUDED.title,
 		       description = EXCLUDED.description,
 		       json_schema = EXCLUDED.json_schema,
@@ -1191,21 +1483,86 @@ func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint) error {
 		       gitops_source_ref = EXCLUDED.gitops_source_ref,
 		       status = EXCLUDED.status,
 		       gitops_managed = EXCLUDED.gitops_managed,
-		       gitops_manifest_sha256 = EXCLUDED.gitops_manifest_sha256
+		       gitops_manifest_sha256 = EXCLUDED.gitops_manifest_sha256,
+		       is_latest_in_major = EXCLUDED.is_latest_in_major
 		RETURNING id::TEXT, created_at
 	`,
-		bp.Id, bp.ProviderId, nullableUUID(bp.OwnerTenantId), bp.Key, major, max(int32(0), bp.MinorVersion),
+		bp.Id, bp.ProviderId, ownerUUID, bp.Key, major, minor,
 		ToSQLBlueprintKind(bp.Kind), bp.Title, bp.Description,
 		jsonOrEmptyObject(bp.JsonSchema), jsonOrEmptyObject(bp.UiFormLayoutJson), marshalJSONOrEmpty(bp.CelRules),
 		nullableString(bp.FulfillmentWorkflowName), ToSQLAutonomyTier(bp.MaxAutonomyTier),
 		nullableString(bp.GitopsSourceRef), status,
-		bp.GitopsManaged, nullableString(bp.GitopsManifestSha256),
+		bp.GitopsManaged, nullableString(bp.GitopsManifestSha256), isLatest,
 	).Scan(&bp.Id, &createdAt)
 	if err == nil {
 		bp.MajorVersion = major
+		bp.MinorVersion = minor
 		bp.CreatedAt = timestamppb.New(createdAt)
 	}
 	return err
+}
+
+// EnsureStarterBlueprintIfMissing inserts a Day-1 starter blueprint ONLY if neither `bp.Id`
+// nor any revision of `(provider_id, owner_tenant_id, key, major_version)` already exists (`D05`).
+// Operator or GitOps-managed blueprints (`gitops_managed`, `gitops_manifest_sha256`, minor revisions,
+// schema content, status) are strictly untouched across upgrade / re-run bootstrap cycles.
+func (s *Store) EnsureStarterBlueprintIfMissing(ctx context.Context, sess SessionContext, bp *v1.Blueprint) error {
+	major := max(int32(1), bp.MajorVersion)
+	minor := max(int32(0), bp.MinorVersion)
+	if bp.Id == "" || !id.IsUUID(bp.Id) {
+		seedKey := fmt.Sprintf("blueprint:%s@v%d", bp.Key, major)
+		if strings.TrimSpace(bp.OwnerTenantId) != "" {
+			seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", strings.TrimSpace(bp.OwnerTenantId), bp.Key, major)
+		}
+		bp.Id = id.DeterministicV5(seedKey)
+	}
+	ownerUUID := nullableUUID(bp.OwnerTenantId)
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockBlueprintKeyTx(ctx, tx, bp.ProviderId, bp.OwnerTenantId, bp.Key); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				  FROM public.blueprints
+				 WHERE id = $1::UUID
+				    OR (
+				        provider_id = $2::UUID
+				        AND owner_tenant_id IS NOT DISTINCT FROM $3::UUID
+				        AND key = $4
+				        AND major_version = $5
+				    )
+			)
+		`, bp.Id, bp.ProviderId, ownerUUID, bp.Key, major).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.blueprints (
+				id, provider_id, owner_tenant_id, key, major_version, minor_version,
+				kind, title, description, json_schema, ui_form_layout, cel_expressions,
+				fulfillment_workflow_name, max_autonomy_tier, gitops_source_ref, status,
+				gitops_managed, gitops_manifest_sha256, is_latest_in_major
+			) VALUES (
+				$1::UUID, $2::UUID, $3, $4, $5, $6,
+				$7::blueprint_kind, $8, $9, $10::JSONB, $11::JSONB, $12::JSONB,
+				$13, $14::autonomy_tier, $15, $16,
+				$17, $18, true
+			)
+			ON CONFLICT DO NOTHING
+		`,
+			bp.Id, bp.ProviderId, ownerUUID, bp.Key, major, minor,
+			ToSQLBlueprintKind(bp.Kind), bp.Title, bp.Description,
+			jsonOrEmptyObject(bp.JsonSchema), jsonOrEmptyObject(bp.UiFormLayoutJson), marshalJSONOrEmpty(bp.CelRules),
+			nullableString(bp.FulfillmentWorkflowName), ToSQLAutonomyTier(bp.MaxAutonomyTier),
+			nullableString(bp.GitopsSourceRef), blueprintSQLStatus(bp.Status),
+			bp.GitopsManaged, nullableString(bp.GitopsManifestSha256),
+		)
+		return err
+	})
 }
 
 func (s *Store) UpsertBlueprint(ctx context.Context, sess SessionContext, bp *v1.Blueprint) error {
@@ -1214,17 +1571,44 @@ func (s *Store) UpsertBlueprint(ctx context.Context, sess SessionContext, bp *v1
 	})
 }
 
-// ApplyBlueprintAtomic locks all existing versions of `(provider_id, owner_tenant_id, key)`
-// with `FOR UPDATE`, runs `checkLock` atomically to enforce GitOps drift locks across major/minor
-// versions, and upserts the Blueprint in the same transaction.
+// ApplyBlueprintAtomic acquires `pg_advisory_xact_lock` on `(provider_id, owner_tenant_id, key)`
+// BEFORE reading existing rows so concurrent first-time GitOps publishes serialize cleanly (`B28`),
+// runs `checkLock` atomically to enforce GitOps drift locks, scopes `break_gitops_lock` strictly
+// to `(provider_id, owner_tenant_id, key, major_version)` (`W30`), and inserts/updates the immutable
+// minor revision in the same transaction.
 func (s *Store) ApplyBlueprintAtomic(
 	ctx context.Context,
 	sess SessionContext,
 	bp *v1.Blueprint,
 	checkLock func(existingVersions []*v1.Blueprint) (bool, error),
 ) (bool, error) {
-	var brokeLock bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	brokeLock, _, err := s.ApplyBlueprintAtomicWithAudit(ctx, sess, bp, checkLock, nil)
+	return brokeLock, err
+}
+
+// ApplyBlueprintAtomicWithAudit executes `ApplyBlueprintAtomic` and seals `auditIn` inside
+// the SAME ACID PostgreSQL transaction so publication and audit logging never diverge (`B04`, `B28`, `W30`).
+func (s *Store) ApplyBlueprintAtomicWithAudit(
+	ctx context.Context,
+	sess SessionContext,
+	bp *v1.Blueprint,
+	checkLock func(existingVersions []*v1.Blueprint) (bool, error),
+	auditIn *AuditAppendInput,
+) (bool, *audit.Entry, error) {
+	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
+	if err != nil {
+		return false, nil, err
+	}
+	var (
+		brokeLock bool
+		sealed    *audit.Entry
+	)
+	major := max(int32(1), bp.MajorVersion)
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// Serialize even when 0 rows exist for `(provider_id, owner_tenant_id, key)` (`B28`).
+		if lErr := lockBlueprintKeyTx(ctx, tx, bp.ProviderId, bp.OwnerTenantId, bp.Key); lErr != nil {
+			return lErr
+		}
 		rows, qErr := tx.Query(ctx, `
 			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
 			       major_version, minor_version, kind::TEXT, title, description,
@@ -1234,9 +1618,9 @@ func (s *Store) ApplyBlueprintAtomic(
 			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
 			  FROM public.blueprints
 			 WHERE provider_id = $1::UUID
-			   AND (($2::UUID IS NULL AND owner_tenant_id IS NULL) OR owner_tenant_id = $2::UUID)
+			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
 			   AND key = $3
-			 ORDER BY major_version DESC
+			 ORDER BY major_version DESC, minor_version DESC
 			   FOR UPDATE
 		`, bp.ProviderId, nullableUUID(bp.OwnerTenantId), bp.Key)
 		if qErr != nil {
@@ -1263,21 +1647,33 @@ func (s *Store) ApplyBlueprintAtomic(
 			}
 		}
 		if brokeLock {
+			// Strictly scope `break_gitops_lock` to `(provider_id, owner_tenant_id, key, major_version)` (`W30`)!
 			if _, cErr := tx.Exec(ctx, `
 				UPDATE public.blueprints
 				   SET gitops_managed = false,
 				       gitops_manifest_sha256 = NULL
 				 WHERE provider_id = $1::UUID
-				   AND (($2::UUID IS NULL AND owner_tenant_id IS NULL) OR owner_tenant_id = $2::UUID)
+				   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
 				   AND key = $3
+				   AND major_version = $4
 				   AND gitops_managed = true
-			`, bp.ProviderId, nullableUUID(bp.OwnerTenantId), bp.Key); cErr != nil {
+			`, bp.ProviderId, nullableUUID(bp.OwnerTenantId), bp.Key, major); cErr != nil {
 				return cErr
 			}
 		}
-		return upsertBlueprintTx(ctx, tx, bp)
+		if uErr := upsertBlueprintTx(ctx, tx, bp); uErr != nil {
+			return uErr
+		}
+		if preAudit != nil {
+			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
+			if aErr != nil {
+				return aErr
+			}
+			sealed = &e
+		}
+		return nil
 	})
-	return brokeLock, err
+	return brokeLock, sealed, err
 }
 
 func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
@@ -1332,6 +1728,56 @@ func (s *Store) GetBlueprint(ctx context.Context, sess SessionContext, blueprint
 	return out, err
 }
 
+// GetBlueprintByVersion loads an exact immutable `(provider_id, owner_tenant_id, key, major, minor)` revision (`B07`).
+func (s *Store) GetBlueprintByVersion(ctx context.Context, sess SessionContext, providerID, ownerTenantID, key string, major, minor int32) (*v1.Blueprint, error) {
+	var out *v1.Blueprint
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
+			       major_version, minor_version, kind::TEXT, title, description,
+			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
+			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
+			       COALESCE(gitops_source_ref, ''), status,
+			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
+			  FROM public.blueprints
+			 WHERE provider_id = $1::UUID
+			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
+			   AND key = $3
+			   AND major_version = $4
+			   AND minor_version = $5
+		`, providerID, nullableUUID(ownerTenantID), key, major, minor)
+		var sErr error
+		out, sErr = scanBlueprintRow(row.Scan)
+		return sErr
+	})
+	return out, err
+}
+
+// GetLatestBlueprintByKeyMajor loads the active head (`is_latest_in_major = true`) for a major version.
+func (s *Store) GetLatestBlueprintByKeyMajor(ctx context.Context, sess SessionContext, providerID, ownerTenantID, key string, major int32) (*v1.Blueprint, error) {
+	var out *v1.Blueprint
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
+			       major_version, minor_version, kind::TEXT, title, description,
+			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
+			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
+			       COALESCE(gitops_source_ref, ''), status,
+			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
+			  FROM public.blueprints
+			 WHERE provider_id = $1::UUID
+			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
+			   AND key = $3
+			   AND major_version = $4
+			   AND is_latest_in_major = true
+		`, providerID, nullableUUID(ownerTenantID), key, major)
+		var sErr error
+		out, sErr = scanBlueprintRow(row.Scan)
+		return sErr
+	})
+	return out, err
+}
+
 func (s *Store) ListBlueprints(ctx context.Context, sess SessionContext) ([]*v1.Blueprint, error) {
 	var out []*v1.Blueprint
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -1343,6 +1789,37 @@ func (s *Store) ListBlueprints(ctx context.Context, sess SessionContext) ([]*v1.
 			       COALESCE(gitops_source_ref, ''), status,
 			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
 			  FROM public.blueprints
+			 ORDER BY key ASC, major_version DESC, minor_version DESC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			bp, sErr := scanBlueprintRow(rows.Scan)
+			if sErr != nil {
+				return sErr
+			}
+			out = append(out, bp)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// ListLatestBlueprints returns only the `is_latest_in_major = true` head revision per `(provider, owner, key, major)`.
+func (s *Store) ListLatestBlueprints(ctx context.Context, sess SessionContext) ([]*v1.Blueprint, error) {
+	var out []*v1.Blueprint
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
+			       major_version, minor_version, kind::TEXT, title, description,
+			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
+			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
+			       COALESCE(gitops_source_ref, ''), status,
+			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
+			  FROM public.blueprints
+			 WHERE is_latest_in_major = true
 			 ORDER BY key ASC, major_version DESC, minor_version DESC
 		`)
 		if err != nil {
@@ -1906,27 +2383,99 @@ func (s *Store) DeleteConnectorBinding(ctx context.Context, sess SessionContext,
 	})
 }
 
+// HubSubscriptionCursor carries a subscription's durable start (`CreatedSeq`) and last
+// dispatched JetStream sequence (`LastDispatchedSeq`) so webhook replay never drops events
+// or retroactively delivers pre-subscription history (`B13`).
+type HubSubscriptionCursor struct {
+	Subscription      *v1.HubSubscription
+	HMACSecretRefURI  string
+	CreatedSeq        uint64
+	LastDispatchedSeq uint64
+}
+
 func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string) (*v1.HubSubscription, error) {
+	return s.UpsertHubSubscriptionWithSeq(ctx, sess, sub, hmacSecretRef, 0)
+}
+
+// UpsertHubSubscriptionWithSeq persists a TMF `/hub` subscription anchored to `createdSeq`
+// (and initializes `last_dispatched_seq = createdSeq` on insert without regressing existing cursors) (`B13`).
+func (s *Store) UpsertHubSubscriptionWithSeq(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string, createdSeq uint64) (*v1.HubSubscription, error) {
 	if sub.Id == "" || !id.IsUUID(sub.Id) {
 		sub.Id = id.NewV7()
 	}
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			INSERT INTO public.tmf_hub_subscriptions (id, tenant_id, tmf_api_code, callback_url, query_filter, hmac_secret_ref_uri, active)
-			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6, $7)
+			INSERT INTO public.tmf_hub_subscriptions (
+				id, tenant_id, tmf_api_code, callback_url, query_filter, hmac_secret_ref_uri, active,
+				created_seq, last_dispatched_seq
+			)
+			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6, $7, $8, $8)
 			ON CONFLICT (id) DO UPDATE
 			   SET callback_url = EXCLUDED.callback_url,
 			       query_filter = EXCLUDED.query_filter,
 			       active = EXCLUDED.active
 			RETURNING id::TEXT, created_at
-		`, sub.Id, sub.TenantId, sub.TmfApiCode, sub.CallbackUrl, sub.QueryFilter, nullableString(hmacSecretRef), sub.Active).Scan(&sub.Id, &createdAt)
+		`, sub.Id, sub.TenantId, sub.TmfApiCode, sub.CallbackUrl, sub.QueryFilter, nullableString(hmacSecretRef), sub.Active, int64(createdSeq)).Scan(&sub.Id, &createdAt)
 	})
 	if err != nil {
 		return nil, err
 	}
 	sub.CreatedAt = timestamppb.New(createdAt)
 	return sub, nil
+}
+
+// ListActiveHubSubscriptionsWithCursors reads active webhook subscriptions together with their
+// durable `created_seq` and `last_dispatched_seq` sequence watermarks (`B13`).
+func (s *Store) ListActiveHubSubscriptionsWithCursors(ctx context.Context, sess SessionContext, tenantID string) ([]HubSubscriptionCursor, error) {
+	var out []HubSubscriptionCursor
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, tmf_api_code, callback_url, query_filter,
+			       COALESCE(hmac_secret_ref_uri, ''), active, created_seq, last_dispatched_seq, created_at
+			  FROM public.tmf_hub_subscriptions
+			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
+			   AND active = true
+			 ORDER BY last_dispatched_seq ASC, created_at ASC
+		`, strings.TrimSpace(tenantID))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sub v1.HubSubscription
+			var hmacRef string
+			var createdSeq, lastDispSeq int64
+			var createdAt time.Time
+			if sErr := rows.Scan(
+				&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter,
+				&hmacRef, &sub.Active, &createdSeq, &lastDispSeq, &createdAt,
+			); sErr != nil {
+				return sErr
+			}
+			sub.CreatedAt = timestamppb.New(createdAt)
+			out = append(out, HubSubscriptionCursor{
+				Subscription:      &sub,
+				HMACSecretRefURI:  hmacRef,
+				CreatedSeq:        uint64(max(int64(0), createdSeq)),
+				LastDispatchedSeq: uint64(max(int64(0), lastDispSeq)),
+			})
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// AdvanceHubSubscriptionCursor monotonically advances a subscription's `last_dispatched_seq` (`B13`).
+func (s *Store) AdvanceHubSubscriptionCursor(ctx context.Context, sess SessionContext, tenantID, subID string, dispatchedSeq uint64) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE public.tmf_hub_subscriptions
+			   SET last_dispatched_seq = GREATEST(last_dispatched_seq, $3)
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, subID, int64(dispatchedSeq))
+		return err
+	})
 }
 
 func (s *Store) GetHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) (*v1.HubSubscription, error) {
@@ -2082,9 +2631,56 @@ func (s *Store) AppendAuditEntry(ctx context.Context, sess SessionContext, in Au
 	return entry, err
 }
 
+// AuditLedgerQueryOptions controls sequence-range and reverse/latest pagination over `audit_ledger` (`W17`).
+type AuditLedgerQueryOptions struct {
+	FromSeq    int64
+	ToSeq      int64
+	Limit      int
+	Descending bool
+}
+
 func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenantID string, fromSeq, toSeq int64, includeDecryptedForensics bool) ([]*v1.AuditEntryView, error) {
+	items, _, err := s.ListAuditEntriesPaged(ctx, sess, tenantID, AuditLedgerQueryOptions{
+		FromSeq: fromSeq,
+		ToSeq:   toSeq,
+	}, includeDecryptedForensics)
+	return items, err
+}
+
+// ListAuditEntriesPaged queries `public.audit_ledger` supporting arbitrary `[FromSeq, ToSeq]`
+// ranges, reverse/latest inspection (`Descending: true`), and explicit `Limit`, returning both
+// the requested slice and the tenant's current `headSeq` from `app.get_audit_head_seq` (`W17`).
+func (s *Store) ListAuditEntriesPaged(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID string,
+	opts AuditLedgerQueryOptions,
+	includeDecryptedForensics bool,
+) ([]*v1.AuditEntryView, int64, error) {
 	var entries []audit.Entry
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	var headSeq int64
+	limit := opts.Limit
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	orderSQL := "ORDER BY tenant_seq ASC"
+	if opts.Descending {
+		orderSQL = "ORDER BY tenant_seq DESC"
+	}
+	limitSQL := ""
+	args := []any{tenantID, opts.FromSeq, opts.ToSeq}
+	if limit > 0 {
+		limitSQL = " LIMIT $4"
+		args = append(args, limit)
+	}
+
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if hErr := tx.QueryRow(ctx, `SELECT app.get_audit_head_seq($1::UUID)`, tenantID).Scan(&headSeq); hErr != nil {
+			return hErr
+		}
 		rows, qErr := tx.Query(ctx, `
 			SELECT tenant_id::TEXT, tenant_seq, actor_pseudonym_id::TEXT, actor_kind,
 			       action, target_uri, spicedb_zed_token, opa_decision_id, trace_id,
@@ -2094,8 +2690,7 @@ func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenan
 			 WHERE tenant_id = $1::UUID
 			   AND ($2 <= 0 OR tenant_seq >= $2)
 			   AND ($3 <= 0 OR tenant_seq <= $3)
-			 ORDER BY tenant_seq ASC
-		`, tenantID, fromSeq, toSeq)
+			 `+orderSQL+limitSQL, args...)
 		if qErr != nil {
 			return qErr
 		}
@@ -2115,7 +2710,7 @@ func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenan
 		return rows.Err()
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	out := make([]*v1.AuditEntryView, 0, len(entries))
@@ -2155,7 +2750,20 @@ func (s *Store) ListAuditEntries(ctx context.Context, sess SessionContext, tenan
 		}
 		out = append(out, view)
 	}
-	return out, nil
+	return out, headSeq, nil
+}
+
+// AuditVerificationSnapshot holds a single `REPEATABLE READ` point-in-time snapshot of
+// `audit_ledger_heads`, `audit_ledger` entry hashes, and finalized (`SEALED`) `audit_merkle_anchors`
+// so concurrent Merkle seals can never cause false-positive corruption reports (`B20`).
+type AuditVerificationSnapshot struct {
+	ChainIntact       bool
+	HMACsVerified     bool
+	Count             int64
+	HeadSeq           int64
+	FirstCorruptedSeq int64
+	EntryHashes       []string
+	SealedAnchors     []*v1.MerkleAnchorView
 }
 
 // VerifyAuditChain verifies:
@@ -2172,9 +2780,24 @@ func (s *Store) VerifyAuditChain(ctx context.Context, sess SessionContext, tenan
 // and returns the verified `entryHashes` slice (`1`-indexed at `seq-1`) so `VerifyTenantWORMAnchorsWithSnapshotContext`
 // verifies WORM anchors against the exact consistent point-in-time `audit_ledger` snapshot (`M4-P1-05`).
 func (s *Store) VerifyAuditChainWithSnapshot(ctx context.Context, sess SessionContext, tenantID string) (chainIntact bool, hmacsVerified bool, count int64, firstCorruptedSeq int64, entryHashes []string, err error) {
+	snap, err := s.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID)
+	if err != nil {
+		if snap != nil {
+			return snap.ChainIntact, snap.HMACsVerified, snap.Count, snap.FirstCorruptedSeq, snap.EntryHashes, err
+		}
+		return false, false, 0, 0, nil, err
+	}
+	return snap.ChainIntact, snap.HMACsVerified, snap.Count, snap.FirstCorruptedSeq, snap.EntryHashes, nil
+}
+
+// VerifyAuditChainAndAnchorsSnapshot reads `app.get_audit_head_seq`, `audit_ledger`, and
+// finalized `SEALED` `audit_merkle_anchors` inside ONE single `REPEATABLE READ` `ReadOnly`
+// transaction so concurrent writes or seals never observe an inconsistent boundary (`B20`).
+func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess SessionContext, tenantID string) (*AuditVerificationSnapshot, error) {
 	var headSeq int64
 	var entries []audit.Entry
-	err = s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+	var anchors []*v1.MerkleAnchorView
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if hErr := tx.QueryRow(ctx, `SELECT app.get_audit_head_seq($1::UUID)`, tenantID).Scan(&headSeq); hErr != nil {
 			return hErr
 		}
@@ -2190,7 +2813,6 @@ func (s *Store) VerifyAuditChainWithSnapshot(ctx context.Context, sess SessionCo
 		if qErr != nil {
 			return qErr
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var e audit.Entry
 			if sErr := rows.Scan(
@@ -2199,39 +2821,88 @@ func (s *Store) VerifyAuditChainWithSnapshot(ctx context.Context, sess SessionCo
 				&e.JCSPayloadSHA256, &e.StoredPayloadSHA256, &e.TenantKEKForensicEnvelope,
 				&e.OpenBaoTransitHMAC, &e.OccurredEpochUS, &e.PrevHash, &e.EntryHash,
 			); sErr != nil {
+				rows.Close()
 				return sErr
 			}
 			entries = append(entries, e)
 		}
-		return rows.Err()
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return rErr
+		}
+		rows.Close()
+
+		aRows, aErr := tx.Query(ctx, `
+			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig,
+			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+			  FROM public.audit_merkle_anchors
+			 WHERE tenant_id = $1::UUID
+			   AND upper(seal_status) = 'SEALED'
+			 ORDER BY from_seq ASC, id ASC
+		`, tenantID)
+		if aErr != nil {
+			return aErr
+		}
+		defer aRows.Close()
+		for aRows.Next() {
+			var m v1.MerkleAnchorView
+			var anchoredAt time.Time
+			if sErr := aRows.Scan(
+				&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256,
+				&m.OpenbaoTransitSig, &m.WormObjectUri, &m.WormBundleSha256, &anchoredAt,
+			); sErr != nil {
+				return sErr
+			}
+			m.AnchoredAt = timestamppb.New(anchoredAt)
+			anchors = append(anchors, &m)
+		}
+		return aRows.Err()
 	})
 	if err != nil {
-		return false, false, 0, 0, nil, err
+		return nil, err
 	}
 
+	snap := &AuditVerificationSnapshot{
+		HeadSeq:       headSeq,
+		SealedAnchors: anchors,
+	}
 	expectedPrev := audit.GenesisPrevHash
-	entryHashes = make([]string, 0, len(entries))
+	entryHashes := make([]string, 0, len(entries))
 	for idx, e := range entries {
 		expectedSeq := int64(idx + 1)
 		storedSum := sha256.Sum256([]byte(e.TenantKEKForensicEnvelope))
 		expectedStoredSHA := hex.EncodeToString(storedSum[:])
 		if e.TenantSeq != expectedSeq || e.PrevHash != expectedPrev || e.StoredPayloadSHA256 != expectedStoredSHA {
-			return false, false, int64(idx), expectedSeq, nil, nil
+			snap.Count = int64(idx)
+			snap.FirstCorruptedSeq = expectedSeq
+			return snap, nil
 		}
 		if audit.ComputeEntryHash(e) != e.EntryHash {
-			return false, false, int64(idx), e.TenantSeq, nil, nil
+			snap.Count = int64(idx)
+			snap.FirstCorruptedSeq = e.TenantSeq
+			return snap, nil
 		}
 		validHMAC, vErr := s.KMS.VerifyAuditFrame(ctx, audit.FormatChainHMACFrame(e.EntryHash), e.OpenBaoTransitHMAC)
 		if vErr != nil || !validHMAC {
-			return true, false, int64(idx), e.TenantSeq, nil, vErr
+			snap.ChainIntact = true
+			snap.HMACsVerified = false
+			snap.Count = int64(idx)
+			snap.FirstCorruptedSeq = e.TenantSeq
+			return snap, vErr
 		}
 		expectedPrev = e.EntryHash
 		entryHashes = append(entryHashes, e.EntryHash)
 	}
 	if int64(len(entries)) != headSeq {
-		return false, false, int64(len(entries)), int64(len(entries)) + 1, nil, nil
+		snap.Count = int64(len(entries))
+		snap.FirstCorruptedSeq = int64(len(entries)) + 1
+		return snap, nil
 	}
-	return true, true, int64(len(entries)), 0, entryHashes, nil
+	snap.ChainIntact = true
+	snap.HMACsVerified = true
+	snap.Count = int64(len(entries))
+	snap.EntryHashes = entryHashes
+	return snap, nil
 }
 
 func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.MerkleAnchorView, error) {
@@ -2242,6 +2913,7 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
 			  FROM public.audit_merkle_anchors
 			 WHERE tenant_id = $1::UUID
+			   AND upper(seal_status) = 'SEALED'
 			 ORDER BY id DESC
 		`, tenantID)
 		if err != nil {
@@ -2265,32 +2937,106 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 	return out, err
 }
 
-// SealMerkleAnchorWithUpload serializes per-tenant Merkle sealing across all Control Plane pods
-// using `pg_advisory_xact_lock`, reads contiguous unanchored `audit_ledger` hashes plus the terminal
-// entry's deterministic `occurred_epoch_us`, invokes `uploadFn(fromSeq, toSeq, hashes, terminalEpochUS)`
-// to sign & upload the WORM bundle, and inserts the contiguous `audit_merkle_anchors` row (`M4-P0-05`).
-func (s *Store) SealMerkleAnchorWithUpload(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID string,
-	maxEntries int,
-	uploadFn func(fromSeq, toSeq int64, hashes []string, terminalEpochUS int64) (*v1.MerkleAnchorView, error),
-) (*v1.MerkleAnchorView, bool, error) {
+// PendingMerkleSealIntent represents a durable two-phase `PENDING_SEAL` anchor range persisted
+// BEFORE external WORM S3 upload so retries always reconcile the exact same `[FromSeq, ToSeq]` (`B19`).
+type PendingMerkleSealIntent struct {
+	ID              int64
+	TenantID        string
+	FromSeq         int64
+	ToSeq           int64
+	MerkleRootSHA   string
+	EntryHashes     []string
+	TerminalEpochUS int64
+}
+
+// ReservePendingMerkleSeal executes Phase 1 of two-phase WORM Merkle anchoring (`B19`).
+// If a `PENDING_SEAL` anchor already exists for `tenantID`, it deterministically resumes THAT
+// exact `[from_seq, to_seq]` range; otherwise it persists a new `PENDING_SEAL` intent row for
+// the next contiguous unanchored range and commits BEFORE any S3/KMS I/O runs.
+func (s *Store) ReservePendingMerkleSeal(ctx context.Context, sess SessionContext, tenantID string, maxEntries int) (*PendingMerkleSealIntent, bool, error) {
 	if maxEntries <= 0 {
 		maxEntries = 256
 	}
-	var saved v1.MerkleAnchorView
-	var anchoredAt time.Time
+	var intent *PendingMerkleSealIntent
 	var nonePending bool
+
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		if _, lErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('merkle_anchor:' || $1::TEXT))`, tenantID); lErr != nil {
 			return lErr
 		}
+
+		// 1. Resume any previously reserved `PENDING_SEAL` intent first (`B19`).
+		var (
+			pendingID      int64
+			pendingFrom    int64
+			pendingTo      int64
+			pendingRootSHA string
+		)
+		pErr := tx.QueryRow(ctx, `
+			SELECT id, from_seq, to_seq, merkle_root_sha256
+			  FROM public.audit_merkle_anchors
+			 WHERE tenant_id = $1::UUID
+			   AND upper(seal_status) = 'PENDING_SEAL'
+			 ORDER BY from_seq ASC
+			 LIMIT 1
+		`, tenantID).Scan(&pendingID, &pendingFrom, &pendingTo, &pendingRootSHA)
+		if pErr != nil && !errors.Is(pErr, pgx.ErrNoRows) {
+			return pErr
+		}
+		if pErr == nil {
+			rows, qErr := tx.Query(ctx, `
+				SELECT tenant_seq, entry_hash, occurred_epoch_us
+				  FROM public.audit_ledger
+				 WHERE tenant_id = $1::UUID
+				   AND tenant_seq >= $2
+				   AND tenant_seq <= $3
+				 ORDER BY tenant_seq ASC
+			`, tenantID, pendingFrom, pendingTo)
+			if qErr != nil {
+				return qErr
+			}
+			var hashes []string
+			var termUS int64
+			expected := pendingFrom
+			for rows.Next() {
+				var seq, occUS int64
+				var eh string
+				if sErr := rows.Scan(&seq, &eh, &occUS); sErr != nil {
+					rows.Close()
+					return sErr
+				}
+				if seq != expected {
+					rows.Close()
+					return fmt.Errorf("audit_ledger sequence gap in pending seal [%d..%d] at %d", pendingFrom, pendingTo, expected)
+				}
+				hashes = append(hashes, eh)
+				termUS = occUS
+				expected++
+			}
+			if rErr := rows.Err(); rErr != nil {
+				rows.Close()
+				return rErr
+			}
+			rows.Close()
+			intent = &PendingMerkleSealIntent{
+				ID:              pendingID,
+				TenantID:        tenantID,
+				FromSeq:         pendingFrom,
+				ToSeq:           pendingTo,
+				MerkleRootSHA:   pendingRootSHA,
+				EntryHashes:     hashes,
+				TerminalEpochUS: termUS,
+			}
+			return nil
+		}
+
+		// 2. No pending seal exists; compute next contiguous unanchored range after latest SEALED row.
 		var lastAnchored int64
 		if qErr := tx.QueryRow(ctx, `
 			SELECT COALESCE(MAX(to_seq), 0)
 			  FROM public.audit_merkle_anchors
 			 WHERE tenant_id = $1::UUID
+			   AND upper(seal_status) = 'SEALED'
 		`, tenantID).Scan(&lastAnchored); qErr != nil {
 			return qErr
 		}
@@ -2340,36 +3086,156 @@ func (s *Store) SealMerkleAnchorWithUpload(
 			return nil
 		}
 		toSeq := fromSeq + int64(len(hashes)) - 1
-		prepared, uErr := uploadFn(fromSeq, toSeq, hashes, terminalEpochUS)
-		if uErr != nil {
-			return uErr
+		merkleRoot, mErr := audit.ComputeMerkleRoot(hashes)
+		if mErr != nil {
+			return fmt.Errorf("compute merkle root for pending seal: %w", mErr)
 		}
-		return tx.QueryRow(ctx, `
+
+		var reservedID int64
+		if iErr := tx.QueryRow(ctx, `
 			INSERT INTO public.audit_merkle_anchors (
 				tenant_id, from_seq, to_seq, merkle_root_sha256,
-				openbao_transit_sig, worm_object_uri, worm_bundle_sha256
+				openbao_transit_sig, worm_object_uri, worm_bundle_sha256,
+				seal_status, pending_seal_from_seq, pending_seal_to_seq
 			) VALUES (
 				$1::UUID, $2, $3, $4,
-				$5, $6, $7
+				'', '', repeat('0', 64),
+				'PENDING_SEAL', $2, $3
 			)
-			RETURNING id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
-			          openbao_transit_sig, worm_object_uri, worm_bundle_sha256, anchored_at
-		`,
-			tenantID, fromSeq, toSeq, prepared.MerkleRootSha256,
-			prepared.OpenbaoTransitSig, prepared.WormObjectUri, prepared.WormBundleSha256,
-		).Scan(
+			RETURNING id
+		`, tenantID, fromSeq, toSeq, merkleRoot).Scan(&reservedID); iErr != nil {
+			return iErr
+		}
+
+		intent = &PendingMerkleSealIntent{
+			ID:              reservedID,
+			TenantID:        tenantID,
+			FromSeq:         fromSeq,
+			ToSeq:           toSeq,
+			MerkleRootSHA:   merkleRoot,
+			EntryHashes:     hashes,
+			TerminalEpochUS: terminalEpochUS,
+		}
+		return nil
+	})
+	return intent, nonePending, err
+}
+
+// FinalizePendingMerkleSeal atomically transitions a `PENDING_SEAL` anchor row to `SEALED`
+// once the immutable WORM object upload and OpenBao Transit signature succeed (`B19`).
+func (s *Store) FinalizePendingMerkleSeal(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID string,
+	fromSeq, toSeq int64,
+	transitSig, wormObjectURI, wormBundleSHA256 string,
+) (*v1.MerkleAnchorView, error) {
+	var saved v1.MerkleAnchorView
+	var anchoredAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			UPDATE public.audit_merkle_anchors
+			   SET openbao_transit_sig = $4,
+			       worm_object_uri     = $5,
+			       worm_bundle_sha256  = $6,
+			       seal_status         = 'SEALED',
+			       sealed_at           = now()
+			 WHERE tenant_id = $1::UUID
+			   AND from_seq = $2
+			   AND to_seq = $3
+			   AND upper(seal_status) = 'PENDING_SEAL'
+			 RETURNING id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+			           openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+		`, tenantID, fromSeq, toSeq, transitSig, wormObjectURI, wormBundleSHA256).Scan(
 			&saved.Id, &saved.TenantId, &saved.FromSeq, &saved.ToSeq, &saved.MerkleRootSha256,
 			&saved.OpenbaoTransitSig, &saved.WormObjectUri, &saved.WormBundleSha256, &anchoredAt,
 		)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			// Idempotent replay if a concurrent worker already transitioned this exact range to SEALED.
+			return tx.QueryRow(ctx, `
+				SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
+				       openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
+				  FROM public.audit_merkle_anchors
+				 WHERE tenant_id = $1::UUID
+				   AND from_seq = $2
+				   AND to_seq = $3
+				   AND upper(seal_status) = 'SEALED'
+			`, tenantID, fromSeq, toSeq).Scan(
+				&saved.Id, &saved.TenantId, &saved.FromSeq, &saved.ToSeq, &saved.MerkleRootSha256,
+				&saved.OpenbaoTransitSig, &saved.WormObjectUri, &saved.WormBundleSha256, &anchoredAt,
+			)
+		}
+		return qErr
 	})
+	if err != nil {
+		return nil, err
+	}
+	saved.AnchoredAt = timestamppb.New(anchoredAt)
+	return &saved, nil
+}
+
+// ListPendingMerkleSeals returns unfinished `PENDING_SEAL` anchors needing reconciliation (`B19`).
+func (s *Store) ListPendingMerkleSeals(ctx context.Context, sess SessionContext, tenantID string) ([]PendingMerkleSealIntent, error) {
+	var out []PendingMerkleSealIntent
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, `
+			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256
+			  FROM public.audit_merkle_anchors
+			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
+			   AND upper(seal_status) = 'PENDING_SEAL'
+			 ORDER BY from_seq ASC
+		`, strings.TrimSpace(tenantID))
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p PendingMerkleSealIntent
+			if sErr := rows.Scan(&p.ID, &p.TenantID, &p.FromSeq, &p.ToSeq, &p.MerkleRootSHA); sErr != nil {
+				return sErr
+			}
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// SealMerkleAnchorWithUpload executes two-phase WORM Merkle anchoring (`B19`):
+//  1. Reserves (or resumes) a durable `PENDING_SEAL` intent row for `[from_seq, to_seq]` in tx 1.
+//  2. Runs `uploadFn` OUTSIDE the DB transaction to sign & upload the immutable WORM bundle.
+//  3. Finalizes `PENDING_SEAL` -> `SEALED` in tx 2.
+func (s *Store) SealMerkleAnchorWithUpload(
+	ctx context.Context,
+	sess SessionContext,
+	tenantID string,
+	maxEntries int,
+	uploadFn func(fromSeq, toSeq int64, hashes []string, terminalEpochUS int64) (*v1.MerkleAnchorView, error),
+) (*v1.MerkleAnchorView, bool, error) {
+	intent, nonePending, err := s.ReservePendingMerkleSeal(ctx, sess, tenantID, maxEntries)
 	if err != nil {
 		return nil, false, err
 	}
-	if nonePending {
+	if nonePending || intent == nil {
 		return nil, true, nil
 	}
-	saved.AnchoredAt = timestamppb.New(anchoredAt)
-	return &saved, false, nil
+	prepared, uErr := uploadFn(intent.FromSeq, intent.ToSeq, intent.EntryHashes, intent.TerminalEpochUS)
+	if uErr != nil {
+		return nil, false, uErr
+	}
+	if prepared.MerkleRootSha256 != "" && prepared.MerkleRootSha256 != intent.MerkleRootSHA {
+		return nil, false, fmt.Errorf("merkle root mismatch for pending seal [%d..%d]: expected=%s got=%s",
+			intent.FromSeq, intent.ToSeq, intent.MerkleRootSHA, prepared.MerkleRootSha256)
+	}
+	saved, fErr := s.FinalizePendingMerkleSeal(
+		ctx, sess, tenantID,
+		intent.FromSeq, intent.ToSeq,
+		prepared.OpenbaoTransitSig, prepared.WormObjectUri, prepared.WormBundleSha256,
+	)
+	if fErr != nil {
+		return nil, false, fErr
+	}
+	return saved, false, nil
 }
 
 func (s *Store) ListUnanchoredAuditEntryHashes(ctx context.Context, sess SessionContext, tenantID string, maxEntries int) (fromSeq int64, hashes []string, err error) {
@@ -2382,6 +3248,7 @@ func (s *Store) ListUnanchoredAuditEntryHashes(ctx context.Context, sess Session
 			SELECT COALESCE(MAX(to_seq), 0)
 			  FROM public.audit_merkle_anchors
 			 WHERE tenant_id = $1::UUID
+			   AND upper(seal_status) = 'SEALED'
 		`, tenantID).Scan(&lastAnchored); qErr != nil {
 			return qErr
 		}
@@ -2420,10 +3287,7 @@ func (s *Store) ListUnanchoredAuditEntryHashes(ctx context.Context, sess Session
 
 func (s *Store) ListAuditEntryHashesInRange(ctx context.Context, sess SessionContext, tenantID string, fromSeq, toSeq int64) ([]string, error) {
 	var out []string
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if _, isoErr := tx.Exec(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`); isoErr != nil {
-			return isoErr
-		}
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT tenant_seq, entry_hash
 			  FROM public.audit_ledger
@@ -2461,10 +3325,12 @@ func (s *Store) InsertMerkleAnchor(ctx context.Context, sess SessionContext, anc
 		qErr := tx.QueryRow(ctx, `
 			INSERT INTO public.audit_merkle_anchors (
 				tenant_id, from_seq, to_seq, merkle_root_sha256,
-				openbao_transit_sig, worm_object_uri, worm_bundle_sha256
+				openbao_transit_sig, worm_object_uri, worm_bundle_sha256,
+				seal_status, sealed_at
 			) VALUES (
 				$1::UUID, $2, $3, $4,
-				$5, $6, $7
+				$5, $6, $7,
+				'SEALED', now()
 			)
 			ON CONFLICT (tenant_id, from_seq) DO NOTHING
 			RETURNING id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
@@ -2500,7 +3366,7 @@ func (s *Store) GetMerkleAnchorAndEntryForSeq(ctx context.Context, sess SessionC
 	var m v1.MerkleAnchorView
 	var anchoredAt time.Time
 	var e audit.Entry
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		if aErr := tx.QueryRow(ctx, `
 			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256,
 			       openbao_transit_sig, worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
@@ -2508,6 +3374,7 @@ func (s *Store) GetMerkleAnchorAndEntryForSeq(ctx context.Context, sess SessionC
 			 WHERE tenant_id = $1::UUID
 			   AND from_seq <= $2
 			   AND to_seq >= $2
+			   AND upper(seal_status) = 'SEALED'
 			 ORDER BY id ASC
 			 LIMIT 1
 		`, tenantID, seq).Scan(

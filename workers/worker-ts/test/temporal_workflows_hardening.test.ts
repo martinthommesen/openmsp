@@ -8,12 +8,15 @@ import type {
 
 const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   prepareAndEvaluateTriageActivity: vi.fn(),
-  executeControlPlaneRemediationActivity: vi.fn(),
+  submitProviderRemediationActivity: vi.fn(),
+  verifyRemediationConvergenceActivity: vi.fn(),
+  finalizeRemediationOutcomeActivity: vi.fn(),
   enqueueAutoEdgeRemediationActivity: vi.fn(),
   finalizeEdgeRemediationActivity: vi.fn(),
   recordApprovalRejectionActivity: vi.fn(),
   cleanupCancelledExecutionActivity: vi.fn(),
   transitionServiceOrderStateActivity: vi.fn(),
+  transitionServiceOrderItemStateActivity: vi.fn(),
   fulfillServiceOrderItemActivity: vi.fn(),
   compensateServiceOrderItemActivity: vi.fn(),
   runConnectorTopologyDiscoveryActivity: vi.fn(),
@@ -24,6 +27,17 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
 let signalHandlers = new Map<string, (payload: unknown) => void>()
 let nextConditionResult = true
 let currentWorkflowId = `wf-order-${DEMO_IDS.tenantFjordBank}-wi-1`
+let simulatedElapsedMs = 0
+let sleepCallsMs: Array<number> = []
+let continueAsNewCalls: Array<unknown> = []
+
+class MockCancellationError extends Error {
+  readonly isMockCancellation = true
+  constructor(message = "Cancelled") {
+    super(message)
+    this.name = "CancelledFailure"
+  }
+}
 
 vi.mock("@temporalio/workflow", () => {
   class MockApplicationFailure extends Error {
@@ -60,13 +74,32 @@ vi.mock("@temporalio/workflow", () => {
     setHandler: (sigName: string, handler: (payload: unknown) => void) => {
       signalHandlers.set(sigName, handler)
     },
-    condition: async (pred: () => boolean) => {
+    condition: async (pred: () => boolean, timeout?: number | string) => {
       if (pred()) {
         return true
       }
-      return nextConditionResult && pred()
+      if (!nextConditionResult) {
+        if (typeof timeout === "number" && Number.isFinite(timeout)) {
+          simulatedElapsedMs += timeout
+        }
+        return false
+      }
+      return pred()
     },
-    isCancellation: () => false,
+    sleep: async (ms: number | string) => {
+      const numericMs = typeof ms === "number" ? ms : 0
+      sleepCallsMs.push(numericMs)
+      simulatedElapsedMs += numericMs
+    },
+    continueAsNew: async (...args: Array<unknown>) => {
+      continueAsNewCalls.push(args[0])
+    },
+    isCancellation: (err: unknown) =>
+      err instanceof MockCancellationError ||
+      (typeof err === "object" &&
+        err !== null &&
+        "isMockCancellation" in err &&
+        (err as { isMockCancellation?: unknown }).isMockCancellation === true),
     workflowInfo: () => ({
       workflowId: currentWorkflowId,
       runId: "run-unit-1",
@@ -86,17 +119,20 @@ vi.mock("@temporalio/workflow", () => {
   }
 })
 
-describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, Signal Validation & EDGE_MTLS Discovery", () => {
+describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11, K09 Statuses, K13 Refresh & K25-K28 Escalation", () => {
   beforeEach(() => {
     signalHandlers = new Map()
     nextConditionResult = true
     currentWorkflowId = `wf-order-${DEMO_IDS.tenantFjordBank}-wi-1`
+    simulatedElapsedMs = 0
+    sleepCallsMs = []
+    continueAsNewCalls = []
     for (const fn of Object.values(mockActivities)) {
       fn.mockReset()
     }
   })
 
-  it("rolls back completed same-wave sibling items and continues Saga rollback even if one compensation fails (C-06)", async () => {
+  it("rolls back completed same-wave siblings in reverse order and skips noChange items (C-06, K03)", async () => {
     const { serviceOrderFulfillmentWorkflow } = await import(
       "../src/temporal/workflows.js"
     )
@@ -105,18 +141,30 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
       tenantId: DEMO_IDS.tenantFjordBank,
       state: "OK",
     })
-    // Wave 1: vpc-net succeeds
-    // Wave 2: pg-primary succeeds, while sibling redis-cache fails in the SAME parallel wave!
+    // Wave 1: vpc-net (add) & audit-check (noChange) succeed
+    // Wave 2: pg-primary (modify) succeeds, while sibling redis-cache fails in the SAME parallel wave!
     mockActivities["fulfillServiceOrderItemActivity"]!.mockImplementation(
       async (input: ServiceOrderItemChildInput & { childWorkflowId: string }) => {
         if (input.item.itemCode === "redis-cache") {
           throw new Error("Redis cluster quota exceeded in wave 2")
         }
+        const isNoChange = input.item.orderAction === "noChange"
         return {
           tenantId: input.tenantId,
           itemCode: input.item.itemCode,
           childWorkflowId: input.childWorkflowId,
           provisionedResourceUri: input.item.targetCfsUri,
+          normalizedAction: isNoChange ? "noChange" : input.item.orderAction.toLowerCase(),
+          provisionerKind: "inventory_ledger",
+          mutated: !isNoChange,
+          priorSnapshot: {
+            existed: input.item.orderAction !== "ADD",
+            sidUri: input.item.targetCfsUri,
+            sidLayer: 1,
+            subtype: "ProvisionedServiceOrderItem",
+            displayName: input.item.itemCode,
+            propertiesJson: JSON.stringify({ tier: "gold" }),
+          },
         }
       },
     )
@@ -146,8 +194,16 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
           reliesOnItemCodes: [],
         },
         {
+          itemCode: "audit-check",
+          orderAction: "noChange",
+          blueprintId: "bp-audit",
+          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:audit`,
+          serviceCharacteristicsJson: "{}",
+          reliesOnItemCodes: [],
+        },
+        {
           itemCode: "pg-primary",
-          orderAction: "ADD",
+          orderAction: "modify",
           blueprintId: "bp-pg",
           targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:pg`,
           serviceCharacteristicsJson: "{}",
@@ -165,26 +221,188 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
     })
 
     expect(out.status).toBe("ROLLED_BACK")
-    // Both wave-1 `vpc-net` AND wave-2 sibling `pg-primary` MUST be recorded & rolled back in reverse order!
-    expect(out.completedItemCodes).toEqual(["vpc-net", "pg-primary"])
+    expect(out.completedItemCodes).toEqual(["audit-check", "vpc-net", "pg-primary"])
+    // `noChange` item `audit-check` MUST NOT be compensated; mutated items roll back in reverse order!
     expect(compensatedOrder).toEqual(["pg-primary", "vpc-net"])
     expect(out.compensatedItemCodes).toEqual(["pg-primary", "vpc-net"])
   })
 
-  it("rejects spoofed cross-tenant / wrong-execution approval signals, cleans up orphans on timeout, and routes EDGE_MTLS discovery via openmsp.discoverTopology (H-09, C-03)", async () => {
-    const {
-      connectorDiscoverySyncWorkflow,
-      incidentTriageWorkflow,
-    } = await import("../src/temporal/workflows.js")
-    const {
-      SIGNAL_APPROVAL_DECIDED,
-      SIGNAL_EDGE_COMPLETED,
-    } = await import("../src/temporal/contracts.js")
+  it("transitions item & parent order to COMPENSATION_FAILED (never CANCELLED / ROLLED_BACK) on compensation error and reconciles cancelled in-flight siblings (K11)", async () => {
+    const { serviceOrderFulfillmentWorkflow } = await import(
+      "../src/temporal/workflows.js"
+    )
+
+    const stateTransitions: Array<string> = []
+    mockActivities["transitionServiceOrderStateActivity"]!.mockImplementation(
+      async (input: { targetState: string }) => {
+        stateTransitions.push(input.targetState)
+        return { tenantId: DEMO_IDS.tenantFjordBank, state: input.targetState }
+      },
+    )
+    const itemStateTransitions: Array<{ itemCode: string; state: string }> = []
+    mockActivities["transitionServiceOrderItemStateActivity"]!.mockImplementation(
+      async (input: { itemCode: string; targetItemState: string }) => {
+        itemStateTransitions.push({
+          itemCode: input.itemCode,
+          state: input.targetItemState,
+        })
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          itemCode: input.itemCode,
+          state: input.targetItemState,
+        }
+      },
+    )
+
+    // Wave 1: `first` succeeds
+    // Wave 2: `in-flight-sibling` is cancelled mid-flight while `second-fails` fails!
+    mockActivities["fulfillServiceOrderItemActivity"]!.mockImplementation(
+      async (input: ServiceOrderItemChildInput & { childWorkflowId: string }) => {
+        if (input.item.itemCode === "in-flight-sibling") {
+          throw new MockCancellationError("Cancelled mid-flight after provider commit")
+        }
+        if (input.item.itemCode === "second-fails") {
+          throw new Error("fixture child failure")
+        }
+        return {
+          tenantId: input.tenantId,
+          itemCode: input.item.itemCode,
+          childWorkflowId: input.childWorkflowId,
+          provisionedResourceUri: input.item.targetCfsUri,
+          normalizedAction: "add",
+          provisionerKind: "inventory_ledger",
+          mutated: true,
+        }
+      },
+    )
+
+    const compCalls: Array<{ itemCode: string; reconcileInFlight?: boolean }> = []
+    mockActivities["compensateServiceOrderItemActivity"]!.mockImplementation(
+      async (input: { item: { itemCode: string }; reconcileInFlight?: boolean }) => {
+        compCalls.push({
+          itemCode: input.item.itemCode,
+          reconcileInFlight: input.reconcileInFlight,
+        })
+        if (input.item.itemCode === "first") {
+          throw new Error("fixture failed compensation")
+        }
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          compensatedItemCode: input.item.itemCode,
+        }
+      },
+    )
+
+    const out = await serviceOrderFulfillmentWorkflow({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      workItemId: DEMO_IDS.workItemFjordBank1042,
+      title: "K11 Incomplete Compensation & Cancellation Race",
+      items: [
+        {
+          itemCode: "first",
+          orderAction: "add",
+          blueprintId: "bp-1",
+          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:first`,
+          serviceCharacteristicsJson: "{}",
+          reliesOnItemCodes: [],
+        },
+        {
+          itemCode: "in-flight-sibling",
+          orderAction: "add",
+          blueprintId: "bp-2",
+          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:inflight`,
+          serviceCharacteristicsJson: "{}",
+          reliesOnItemCodes: ["first"],
+        },
+        {
+          itemCode: "second-fails",
+          orderAction: "add",
+          blueprintId: "bp-3",
+          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:second`,
+          serviceCharacteristicsJson: "{}",
+          reliesOnItemCodes: ["first"],
+        },
+      ],
+    })
+
+    // Cancelled mid-flight sibling MUST be reconciled with `reconcileInFlight: true`!
+    expect(compCalls).toEqual([
+      { itemCode: "in-flight-sibling", reconcileInFlight: true },
+      { itemCode: "first", reconcileInFlight: false },
+    ])
+    // Failed compensation MUST set item state AND parent order state to COMPENSATION_FAILED (NOT CANCELLED / ROLLED_BACK)!
+    expect(itemStateTransitions).toEqual([
+      { itemCode: "first", state: "COMPENSATION_FAILED" },
+    ])
+    expect(stateTransitions).toEqual(["IN_PROGRESS", "COMPENSATION_FAILED"])
+    expect(out.status).toBe("COMPENSATION_FAILED")
+    expect(out.failedCompensationItemCodes).toEqual(["first"])
+    expect(out.compensatedItemCodes).toEqual(["in-flight-sibling"])
+  })
+
+  it("enforces distinct APPROVAL_EXPIRED, APPROVAL_REJECTED, OBSERVED_NO_ACTION, OBSERVE_ONLY_UNCONFIGURED, and CANCELLED states without self-cancelling on rejection (K09, H-09)", async () => {
+    const { incidentTriageWorkflow } = await import("../src/temporal/workflows.js")
+    const { SIGNAL_APPROVAL_DECIDED } = await import("../src/temporal/contracts.js")
 
     currentWorkflowId = `wf-triage-${DEMO_IDS.tenantFjordBank}-${DEMO_IDS.workItemFjordBank1042}`
-    mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementation(
+
+    const baseInput = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      workItemId: DEMO_IDS.workItemFjordBank1042,
+      alarmId: DEMO_IDS.alarm9001,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+      probableCause: "5xx",
+      specificProblem: "5xx",
+      severity: "CRITICAL",
+      taintedUntrustedInput: true,
+    }
+
+    // 1. OBSERVE_ONLY_UNCONFIGURED
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-unconf-1",
+      connectorBindingId: "",
+      executionPlane: "CONTROL_PLANE",
+      edgeZone: "",
+      secretRefUri: "",
+      rootCauseMarkdown: "Unconfigured LLM",
+      proposedMcpTool: "",
+      proposedToolInputJson: "{}",
+      expectedPreconditionRevision: "",
+      gateOutcome: "OBSERVE_ONLY_UNCONFIGURED",
+      actionCapabilityToken: "",
+      capabilityTokenJti: "",
+      approvalRequestId: "",
+      denyReasons: ["OBSERVE_ONLY_UNCONFIGURED"],
+    })
+    const unconfOut = await incidentTriageWorkflow(baseInput)
+    expect(unconfOut.status).toBe("OBSERVE_ONLY_UNCONFIGURED")
+
+    // 2. OBSERVED_NO_ACTION
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-obs-1",
+      connectorBindingId: "",
+      executionPlane: "CONTROL_PLANE",
+      edgeZone: "",
+      secretRefUri: "",
+      rootCauseMarkdown: "Observed only",
+      proposedMcpTool: "",
+      proposedToolInputJson: "{}",
+      expectedPreconditionRevision: "",
+      gateOutcome: "OBSERVED_NO_ACTION",
+      actionCapabilityToken: "",
+      capabilityTokenJti: "",
+      approvalRequestId: "",
+      denyReasons: ["observe_only_no_mutation_proposed"],
+    })
+    const obsOut = await incidentTriageWorkflow(baseInput)
+    expect(obsOut.status).toBe("OBSERVED_NO_ACTION")
+
+    // 3. Spoofed signals ignored -> 45m expiry yields APPROVAL_EXPIRED and NEVER calls cleanupCancelledExecutionActivity!
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementationOnce(
       async () => {
-        // Send a spoofed cross-tenant approval signal AND a wrong-approvalRequestId signal BEFORE returning
         signalHandlers.get(SIGNAL_APPROVAL_DECIDED)?.({
           tenantId: DEMO_IDS.tenantOsloLogistics,
           approvalRequestId: "apr-legit-1",
@@ -211,7 +429,7 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
           edgeZone: "",
           secretRefUri: "",
           rootCauseMarkdown: "Hypothesis",
-          proposedMcpTool: "argocd.rollbackApplication",
+          proposedMcpTool: "argocd.rollbackToRevision",
           proposedToolInputJson: "{}",
           expectedPreconditionRevision: "a81f2c9",
           gateOutcome: "REQUIRE_HUMAN_APPROVAL",
@@ -225,31 +443,231 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
     mockActivities["recordApprovalRejectionActivity"]!.mockResolvedValue({
       tenantId: DEMO_IDS.tenantFjordBank,
       recorded: true,
+      outcome: "APPROVAL_EXPIRED",
     })
-    mockActivities["cleanupCancelledExecutionActivity"]!.mockResolvedValue({
+    nextConditionResult = false
+    const expiredOut = await incidentTriageWorkflow(baseInput)
+    expect(expiredOut.status).toBe("APPROVAL_EXPIRED")
+    expect(mockActivities["recordApprovalRejectionActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "APPROVAL_EXPIRED" }),
+    )
+    expect(mockActivities["cleanupCancelledExecutionActivity"]).not.toHaveBeenCalled()
+
+    // 4. Explicit human rejection yields APPROVAL_REJECTED and NEVER calls cleanupCancelledExecutionActivity!
+    mockActivities["recordApprovalRejectionActivity"]!.mockClear()
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementationOnce(
+      async () => {
+        signalHandlers.get(SIGNAL_APPROVAL_DECIDED)?.({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          approvalRequestId: "apr-rej-2",
+          agentExecutionId: "exec-rej-2",
+          workItemId: DEMO_IDS.workItemFjordBank1042,
+          approved: false,
+          approvedPayloadJson: "{}",
+          approvedPayloadJcsSha256: "abc",
+          decisionReason: "Maintenance window active",
+        })
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          agentExecutionId: "exec-rej-2",
+          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+          executionPlane: "CONTROL_PLANE",
+          edgeZone: "",
+          secretRefUri: "",
+          rootCauseMarkdown: "Hypothesis",
+          proposedMcpTool: "argocd.rollbackToRevision",
+          proposedToolInputJson: "{}",
+          expectedPreconditionRevision: "a81f2c9",
+          gateOutcome: "REQUIRE_HUMAN_APPROVAL",
+          actionCapabilityToken: "",
+          capabilityTokenJti: "",
+          approvalRequestId: "apr-rej-2",
+          denyReasons: [],
+        }
+      },
+    )
+    nextConditionResult = true
+    const rejOut = await incidentTriageWorkflow(baseInput)
+    expect(rejOut.status).toBe("APPROVAL_REJECTED")
+    expect(mockActivities["recordApprovalRejectionActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "APPROVAL_REJECTED",
+        reason: "Maintenance window active",
+      }),
+    )
+    expect(mockActivities["cleanupCancelledExecutionActivity"]).not.toHaveBeenCalled()
+
+    // 5. Genuine cancellation invokes cleanupCancelledExecutionActivity and returns CANCELLED
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-cancel-3",
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      executionPlane: "CONTROL_PLANE",
+      edgeZone: "",
+      secretRefUri: "",
+      rootCauseMarkdown: "Hypothesis",
+      proposedMcpTool: "argocd.rollbackToRevision",
+      proposedToolInputJson: "{}",
+      expectedPreconditionRevision: "a81f2c9",
+      gateOutcome: "ALLOW_AUTO",
+      actionCapabilityToken: "tok",
+      capabilityTokenJti: "jti",
+      approvalRequestId: "",
+      denyReasons: [],
+    })
+    mockActivities["submitProviderRemediationActivity"]!.mockRejectedValueOnce(
+      new MockCancellationError("Operator cancelled workflow"),
+    )
+    mockActivities["cleanupCancelledExecutionActivity"]!.mockResolvedValueOnce({
       tenantId: DEMO_IDS.tenantFjordBank,
       cancelled: true,
     })
+    const cancelOut = await incidentTriageWorkflow(baseInput)
+    expect(cancelOut.status).toBe("CANCELLED")
+    expect(mockActivities["cleanupCancelledExecutionActivity"]).toHaveBeenCalledTimes(1)
+  })
 
-    // Simulate 45m quorum timeout because neither spoofed signal matched `(tenantId, agentExecutionId, approvalRequestId)`!
-    nextConditionResult = false
-    const triageOut = await incidentTriageWorkflow({
+  it("executes 3-phase control-plane remediation forwarding ALL correlated alarms (K10) and transitions PR rollbacks to WAITING_CHANGE (K15)", async () => {
+    const { incidentTriageWorkflow } = await import("../src/temporal/workflows.js")
+    const { SIGNAL_ALARM_CORRELATED } = await import("../src/temporal/contracts.js")
+
+    currentWorkflowId = `wf-triage-${DEMO_IDS.tenantFjordBank}-${DEMO_IDS.workItemFjordBank1042}`
+    const baseInput = {
       tenantId: DEMO_IDS.tenantFjordBank,
       workItemId: DEMO_IDS.workItemFjordBank1042,
-      alarmId: DEMO_IDS.alarm9001,
+      alarmId: "alarm-primary-1",
       connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-      affectedResourceUri: "sid:resource:k8s:deploy/checkout-api",
+      affectedResourceUri: "sid:resource:k8s:prod:payments/deployment/checkout",
       probableCause: "5xx",
       specificProblem: "5xx",
       severity: "CRITICAL",
-      taintedUntrustedInput: true,
-    })
-    expect(triageOut.status).toBe("APPROVAL_REJECTED_OR_EXPIRED")
-    // Both recordApprovalRejectionActivity AND cleanupCancelledExecutionActivity MUST be called!
-    expect(mockActivities["recordApprovalRejectionActivity"]).toHaveBeenCalledTimes(1)
-    expect(mockActivities["cleanupCancelledExecutionActivity"]).toHaveBeenCalledTimes(1)
+      taintedUntrustedInput: false,
+    }
 
-    // EDGE_MTLS connectorDiscoverySyncWorkflow routes via enqueueEdgeTopologyDiscoveryActivity (`C-03`)
+    // 1. Correlated alarm arrives during evaluation -> BOTH alarms forwarded to verify & finalize!
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementationOnce(
+      async () => {
+        signalHandlers.get(SIGNAL_ALARM_CORRELATED)?.({
+          ...baseInput,
+          alarmId: "alarm-correlated-2",
+        })
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          agentExecutionId: "exec-3phase-1",
+          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+          executionPlane: "CONTROL_PLANE",
+          edgeZone: "",
+          secretRefUri: "",
+          rootCauseMarkdown: "Root cause",
+          proposedMcpTool: "argocd.rollbackToRevision",
+          proposedToolInputJson: "{}",
+          expectedPreconditionRevision: "a81f2c9",
+          gateOutcome: "ALLOW_AUTO",
+          actionCapabilityToken: "cap-tok",
+          capabilityTokenJti: "jti-1",
+          approvalRequestId: "",
+          denyReasons: [],
+        }
+      },
+    )
+    mockActivities["submitProviderRemediationActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-3phase-1",
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      mcpToolName: "argocd.rollbackToRevision",
+      outcome: "SUBMITTED",
+      providerReceipt: "argocd:checkout:7f3d901",
+      providerOutputJson: "{}",
+      targetRevision: "7f3d901",
+    })
+    mockActivities["verifyRemediationConvergenceActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-3phase-1",
+      converged: true,
+      outcome: "CONVERGED",
+      verifiedRevision: "7f3d901",
+      summary: "Synced@7f3d901 Healthy",
+      detailJson: "{}",
+      recoverableAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
+    })
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      outcome: "RESOLVED",
+      resolved: true,
+      clearedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
+    })
+
+    const okOut = await incidentTriageWorkflow(baseInput)
+    expect(okOut.status).toBe("AUTO_REMEDIATED")
+    expect(mockActivities["verifyRemediationConvergenceActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({
+        correlatedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
+      }),
+    )
+    expect(mockActivities["finalizeRemediationOutcomeActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "CONVERGED",
+        correlatedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
+      }),
+    )
+
+    // 2. GitHub PR rollback -> CHANGE_SUBMITTED -> skips convergence poll and transitions to WAITING_CHANGE!
+    mockActivities["verifyRemediationConvergenceActivity"]!.mockClear()
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockClear()
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-pr-2",
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      executionPlane: "CONTROL_PLANE",
+      edgeZone: "",
+      secretRefUri: "",
+      rootCauseMarkdown: "Opening rollback PR",
+      proposedMcpTool: "catalog.createRollbackPullRequest",
+      proposedToolInputJson: "{}",
+      expectedPreconditionRevision: "",
+      gateOutcome: "ALLOW_AUTO",
+      actionCapabilityToken: "cap-tok",
+      capabilityTokenJti: "jti-2",
+      approvalRequestId: "",
+      denyReasons: [],
+    })
+    mockActivities["submitProviderRemediationActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: "exec-pr-2",
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      mcpToolName: "catalog.createRollbackPullRequest",
+      outcome: "CHANGE_SUBMITTED",
+      providerReceipt: "catalog.createRollbackPullRequest:904",
+      providerOutputJson: "{}",
+      pullRequestUrl: "https://github.com/fjordbank/gitops/pull/904",
+      pullRequestNumber: 904,
+      awaitingExternalMerge: true,
+    })
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      outcome: "WAITING_CHANGE",
+      resolved: false,
+      clearedAlarmIds: [],
+    })
+
+    const prOut = await incidentTriageWorkflow(baseInput)
+    expect(prOut.status).toBe("WAITING_CHANGE")
+    expect(mockActivities["verifyRemediationConvergenceActivity"]).not.toHaveBeenCalled()
+    expect(mockActivities["finalizeRemediationOutcomeActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "WAITING_CHANGE",
+        pullRequestUrl: "https://github.com/fjordbank/gitops/pull/904",
+      }),
+    )
+  })
+
+  it("routes EDGE_MTLS discovery via openmsp.discoverTopology and runs recurring topologyDiscoveryRefreshWorkflow < 900s via sleep + continueAsNew (C-03, K13)", async () => {
+    const {
+      connectorDiscoverySyncWorkflow,
+      topologyDiscoveryRefreshWorkflow,
+    } = await import("../src/temporal/workflows.js")
+    const { SIGNAL_EDGE_COMPLETED } = await import("../src/temporal/contracts.js")
+
     currentWorkflowId = `wf-disc-${DEMO_IDS.tenantBergenEnergy}-${DEMO_IDS.connectorBergenEdgeArgo}`
     nextConditionResult = true
     mockActivities["enqueueEdgeTopologyDiscoveryActivity"]!.mockImplementation(
@@ -286,19 +704,138 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
     expect(mockActivities["runConnectorTopologyDiscoveryActivity"]).not.toHaveBeenCalled()
     expect(mockActivities["enqueueEdgeTopologyDiscoveryActivity"]).toHaveBeenCalledTimes(1)
     expect(discOut.assertionsIngested).toBe(7)
+
+    // K13: Recurring refresh clamps >900s interval down to 840s (<900s TTL), sleeps, and calls continueAsNew!
+    mockActivities["runConnectorTopologyDiscoveryActivity"]!.mockResolvedValueOnce({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      assertionsIngested: 5,
+    })
+    await topologyDiscoveryRefreshWorkflow({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      connectorType: "gitops.argocd",
+      executionPlane: "CONTROL_PLANE",
+      refreshIntervalSeconds: 1200, // exceeds 900s TTL -> must clamp to 840s!
+    })
+    expect(mockActivities["runConnectorTopologyDiscoveryActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workflowId: currentWorkflowId,
+        runId: "run-unit-1-iter-0",
+      }),
+    )
+    expect(sleepCallsMs).toEqual([840_000])
+    expect(continueAsNewCalls).toEqual([
+      expect.objectContaining({
+        refreshIntervalSeconds: 840,
+        iteration: 1,
+      }),
+    ])
   })
 
-  it("advances multi-step On-Call escalation timers and stops immediately upon openmsp.oncall.ack signal", async () => {
+  it("enforces exact K28 escalation timing [60, 660, 960] for 0/60/600 delays + 300s finalStepTimeoutSeconds with deterministic operationId and pinnedTarget (K25-K28)", async () => {
     const { onCallEscalationWorkflow } = await import("../src/temporal/workflows.js")
     const { SIGNAL_ONCALL_ACK } = await import("../src/temporal/contracts.js")
 
     nextConditionResult = false
+    const observedCalls: Array<{
+      stepNumber: number
+      cycleIndex: number
+      exhausted: boolean
+      elapsedSeconds: number
+      operationId: string
+      pinnedTarget?: { targetKind: string; targetId: string }
+    }> = []
+
     mockActivities["advanceOnCallEscalationStepActivity"]!.mockImplementation(
-      async (input: { stepNumber: number; exhausted: boolean }) => {
+      async (input: {
+        stepNumber: number
+        cycleIndex: number
+        exhausted: boolean
+        operationId: string
+        pinnedTarget?: { targetKind: string; targetId: string }
+      }) => {
+        observedCalls.push({
+          stepNumber: input.stepNumber,
+          cycleIndex: input.cycleIndex,
+          exhausted: input.exhausted,
+          elapsedSeconds: simulatedElapsedMs / 1000,
+          operationId: input.operationId,
+          ...(input.pinnedTarget ? { pinnedTarget: input.pinnedTarget } : {}),
+        })
+        return {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          pageId: "page-k28",
+          operationId: input.operationId,
+          status: input.exhausted ? "EXHAUSTED" : "TRIGGERED",
+          currentStep: input.stepNumber,
+          alreadyTerminal: false,
+        }
+      },
+    )
+
+    const exhaustedOut = await onCallEscalationWorkflow({
+      tenantId: DEMO_IDS.tenantFjordBank,
+      pageId: "page-k28",
+      escalationPolicyId: "pol-k28",
+      pinnedPolicyVersion: 3,
+      teamId: DEMO_IDS.teamSrePayments,
+      summary: "P1 Checkout outage",
+      repeatCycles: 0,
+      finalStepTimeoutSeconds: 300,
+      steps: [
+        { stepNumber: 1, delaySeconds: 0, targetKind: "schedule", targetId: "sched-l1" },
+        { stepNumber: 2, delaySeconds: 60, targetKind: "schedule", targetId: "sched-l2" },
+        { stepNumber: 3, delaySeconds: 600, targetKind: "team_lead", targetId: DEMO_IDS.teamSrePayments },
+      ],
+    })
+
+    expect(exhaustedOut.finalStatus).toBe("EXHAUSTED")
+    expect(exhaustedOut.finalStep).toBe(3)
+    expect(observedCalls.map((c) => c.elapsedSeconds)).toEqual([60, 660, 960])
+    expect(observedCalls).toEqual([
+      {
+        stepNumber: 2,
+        cycleIndex: 0,
+        exhausted: false,
+        elapsedSeconds: 60,
+        operationId: "page-k28:c0:s2",
+        pinnedTarget: { targetKind: "schedule", targetId: "sched-l2" },
+      },
+      {
+        stepNumber: 3,
+        cycleIndex: 0,
+        exhausted: false,
+        elapsedSeconds: 660,
+        operationId: "page-k28:c0:s3",
+        pinnedTarget: {
+          targetKind: "team_lead",
+          targetId: DEMO_IDS.teamSrePayments,
+        },
+      },
+      {
+        stepNumber: 3,
+        cycleIndex: 0,
+        exhausted: true,
+        elapsedSeconds: 960,
+        operationId: "page-k28:c0:s3:exhausted",
+        pinnedTarget: {
+          targetKind: "team_lead",
+          targetId: DEMO_IDS.teamSrePayments,
+        },
+      },
+    ])
+
+    // Ack during Step 2 stops immediately without dispatching Step 3 or EXHAUSTED!
+    simulatedElapsedMs = 0
+    nextConditionResult = false
+    mockActivities["advanceOnCallEscalationStepActivity"]!.mockReset()
+    mockActivities["advanceOnCallEscalationStepActivity"]!.mockImplementation(
+      async (input: { stepNumber: number; exhausted: boolean; operationId: string }) => {
         if (input.stepNumber === 2 && !input.exhausted) {
           signalHandlers.get(SIGNAL_ONCALL_ACK)?.({
             tenantId: DEMO_IDS.tenantFjordBank,
-            pageId: "page-001",
+            pageId: "page-ack-1",
             acknowledgedByPseudonymId: DEMO_IDS.actorAstrid,
             resolved: false,
             note: "Investigating checkout latency",
@@ -307,7 +844,8 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
         }
         return {
           tenantId: DEMO_IDS.tenantFjordBank,
-          pageId: "page-001",
+          pageId: "page-ack-1",
+          operationId: input.operationId,
           status: "TRIGGERED",
           currentStep: input.stepNumber,
           alreadyTerminal: false,
@@ -315,21 +853,21 @@ describe("Milestone 3 Hardened Temporal Workflows: Partial-Wave Saga Rollback, S
       },
     )
 
-    const out = await onCallEscalationWorkflow({
+    const ackOut = await onCallEscalationWorkflow({
       tenantId: DEMO_IDS.tenantFjordBank,
-      pageId: "page-001",
+      pageId: "page-ack-1",
       escalationPolicyId: "pol-001",
       teamId: DEMO_IDS.teamSrePayments,
       summary: "P1 Checkout outage",
       repeatCycles: 1,
       steps: [
-        { stepNumber: 1, delaySeconds: 60, targetKind: "schedule", targetId: "sched-1" },
+        { stepNumber: 1, delaySeconds: 0, targetKind: "schedule", targetId: "sched-1" },
         { stepNumber: 2, delaySeconds: 120, targetKind: "team_lead", targetId: DEMO_IDS.teamSrePayments },
       ],
     })
-    expect(out.finalStatus).toBe("ACKNOWLEDGED")
-    expect(out.finalStep).toBe(2)
+    expect(ackOut.finalStatus).toBe("ACKNOWLEDGED")
+    expect(ackOut.finalStep).toBe(2)
+    expect(simulatedElapsedMs).toBe(120_000)
     expect(mockActivities["advanceOnCallEscalationStepActivity"]).toHaveBeenCalledTimes(1)
   })
 })
-

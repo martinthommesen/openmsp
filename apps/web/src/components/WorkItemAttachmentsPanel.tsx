@@ -3,7 +3,7 @@ import { Button, InlineAlert, ProgressBar, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useId, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 
 import {
   type ActivePersona,
@@ -154,6 +154,13 @@ const canPersonaDeleteAttachment = (
   )
 }
 
+interface ScopedDownloadLink {
+  readonly scopeKey: string
+  readonly attachmentId: string
+  readonly filename: string
+  readonly url: string
+}
+
 export function WorkItemAttachmentsPanel(props: {
   readonly tenantId: string
   readonly workItemId: string
@@ -164,17 +171,44 @@ export function WorkItemAttachmentsPanel(props: {
   const fileInputId = useId()
   const visSelectId = useId()
 
+  // W07: Scope download links, errors, and upload state strictly by (actorId, tenantId, workItemId)
+  const scopeKey = `${props.persona.actorId}|${props.tenantId}|${props.workItemId}`
+  const scopeKeyRef = useRef(scopeKey)
+  scopeKeyRef.current = scopeKey
+
   const [visibility, setVisibility] = useState<VisibilityTier>(
     props.persona.role === "client_requester"
       ? VisibilityTier.PUBLIC_REQUESTER
       : VisibilityTier.TENANT_INTERNAL,
   )
-  const [uploadPct, setUploadPct] = useState<number | null>(null)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [downloadHref, setDownloadHref] = useState<{
-    readonly filename: string
-    readonly url: string
-  } | null>(null)
+  const [uploadPctByScope, setUploadPctByScope] = useState<
+    Record<string, number | null>
+  >({})
+  const [errorByScope, setErrorByScope] = useState<
+    Record<string, string | null>
+  >({})
+  const [downloadByScope, setDownloadByScope] = useState<
+    Record<string, ScopedDownloadLink | null>
+  >({})
+
+  useEffect(() => {
+    if (props.persona.role === "client_requester") {
+      setVisibility(VisibilityTier.PUBLIC_REQUESTER)
+    } else if (
+      props.persona.role !== "msp_operator" &&
+      visibility === VisibilityTier.MSP_INTERNAL
+    ) {
+      setVisibility(VisibilityTier.TENANT_INTERNAL)
+    }
+  }, [props.persona.role, visibility])
+
+  const uploadPct = uploadPctByScope[scopeKey] ?? null
+  const errorMsg = errorByScope[scopeKey] ?? null
+  const scopedDownload = downloadByScope[scopeKey] ?? null
+  const downloadHref =
+    scopedDownload && scopedDownload.scopeKey === scopeKey
+      ? scopedDownload
+      : null
 
   const attachmentsQuery = useQuery({
     queryKey: [
@@ -184,19 +218,27 @@ export function WorkItemAttachmentsPanel(props: {
       props.tenantId,
       props.workItemId,
     ],
-    queryFn: () =>
-      runWithResilientRpc("OperationsService.ListAttachments", (c, signal) =>
-        c.operations.listAttachments(
-          {
-            tenantId: props.tenantId,
-            workItemId: props.workItemId,
-          },
-          { signal },
-        ),
+    enabled: Boolean(props.tenantId) && Boolean(props.workItemId),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "OperationsService.ListAttachments",
+        (c, rpcSignal) =>
+          c.operations.listAttachments(
+            {
+              tenantId: props.tenantId,
+              workItemId: props.workItemId,
+            },
+            { signal: rpcSignal },
+          ),
+        { signal },
       ),
   })
 
   const attachments = attachmentsQuery.data?.attachments ?? []
+
+  const setScopeError = (targetScope: string, msg: string | null) => {
+    setErrorByScope((prev) => ({ ...prev, [targetScope]: msg }))
+  }
 
   const handleFileSelected = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -204,51 +246,71 @@ export function WorkItemAttachmentsPanel(props: {
     const file = e.target.files?.[0]
     e.target.value = ""
     if (!file) return
-    setErrorMsg(null)
-    setDownloadHref(null)
+
+    const capturedScope = scopeKey
+    const capturedTenantId = props.tenantId
+    const capturedWorkItemId = props.workItemId
+    const capturedVisibility =
+      props.persona.role === "client_requester"
+        ? VisibilityTier.PUBLIC_REQUESTER
+        : visibility
+
+    setScopeError(capturedScope, null)
+    setDownloadByScope((prev) => ({ ...prev, [capturedScope]: null }))
 
     try {
       // Validate file size (<= 25 MiB), extension allowlist, and MIME BEFORE reading bytes into heap
       const { normalizedContentType } = validateAttachmentFileBeforeRead(file)
-      setUploadPct(5)
+      setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: 5 }))
       const buf = await file.arrayBuffer()
       const verified = await uploadVerifiedWorkItemAttachment({
-        tenantId: props.tenantId,
-        workItemId: props.workItemId,
+        tenantId: capturedTenantId,
+        workItemId: capturedWorkItemId,
         filename: file.name,
         contentType: normalizedContentType,
         bytes: new Uint8Array(buf),
-        visibility:
-          props.persona.role === "client_requester"
-            ? VisibilityTier.PUBLIC_REQUESTER
-            : visibility,
+        visibility: capturedVisibility,
         runRpc: runWithResilientRpc,
-        onProgressPercent: (pct) => setUploadPct(pct),
+        onProgressPercent: (pct) =>
+          setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: pct })),
       })
-      props.onStatusMessage?.(
-        `Verified S3 attachment ${verified.filename} (SHA-256 ${verified.sha256Digest.slice(0, 12)})`,
-      )
-      await queryClient.invalidateQueries({ queryKey: ["attachments"] })
+      if (scopeKeyRef.current === capturedScope) {
+        props.onStatusMessage?.(
+          `Verified S3 attachment ${verified.filename} (SHA-256 ${verified.sha256Digest.slice(0, 12)})`,
+        )
+      }
+      await queryClient.invalidateQueries({
+        queryKey: [
+          "attachments",
+          props.persona.actorId,
+          props.persona.role,
+          capturedTenantId,
+          capturedWorkItemId,
+        ],
+      })
     } catch (err) {
-      setErrorMsg(
+      setScopeError(
+        capturedScope,
         err instanceof Error
           ? err.message
           : "Verified attachment upload failed.",
       )
     } finally {
-      setUploadPct(null)
+      setUploadPctByScope((prev) => ({ ...prev, [capturedScope]: null }))
     }
   }
 
   const handleDownload = async (attachmentId: string, filename: string) => {
-    setErrorMsg(null)
+    const capturedScope = scopeKey
+    const capturedTenantId = props.tenantId
+    setScopeError(capturedScope, null)
     try {
       const res = await runWithResilientRpc(
         "OperationsService.CreateAttachmentDownloadUrl",
         (c, signal) =>
           c.operations.createAttachmentDownloadUrl(
             {
-              tenantId: props.tenantId,
+              tenantId: capturedTenantId,
               attachmentId,
             },
             { signal },
@@ -257,36 +319,71 @@ export function WorkItemAttachmentsPanel(props: {
       if (!isSafeAttachmentDownloadUrl(res.presignedGetUrl)) {
         throw new Error("Received unsafe attachment download URL scheme.")
       }
-      setDownloadHref({ filename, url: res.presignedGetUrl })
+      // W07: Discard late response if user switched items, tenants, or personas while in flight
+      if (scopeKeyRef.current !== capturedScope) {
+        return
+      }
+      setDownloadByScope((prev) => ({
+        ...prev,
+        [capturedScope]: {
+          scopeKey: capturedScope,
+          attachmentId,
+          filename,
+          url: res.presignedGetUrl,
+        },
+      }))
       props.onStatusMessage?.(`Generated download link for ${filename}`)
     } catch (err) {
-      setErrorMsg(
+      if (scopeKeyRef.current !== capturedScope) {
+        return
+      }
+      setScopeError(
+        capturedScope,
         err instanceof Error ? err.message : "Download link request failed.",
       )
     }
   }
 
   const handleDelete = async (attachmentId: string, filename: string) => {
-    setErrorMsg(null)
+    const capturedScope = scopeKey
+    const capturedTenantId = props.tenantId
+    const capturedWorkItemId = props.workItemId
+    setScopeError(capturedScope, null)
     try {
       await runWithResilientRpc(
         "OperationsService.DeleteAttachment",
         (c, signal) =>
           c.operations.deleteAttachment(
             {
-              tenantId: props.tenantId,
+              tenantId: capturedTenantId,
               attachmentId,
             },
             { signal },
           ),
       )
-      if (downloadHref?.filename === filename) {
-        setDownloadHref(null)
+      setDownloadByScope((prev) =>
+        prev[capturedScope]?.attachmentId === attachmentId
+          ? { ...prev, [capturedScope]: null }
+          : prev,
+      )
+      if (scopeKeyRef.current === capturedScope) {
+        props.onStatusMessage?.(`Deleted attachment ${filename}`)
       }
-      props.onStatusMessage?.(`Deleted attachment ${filename}`)
-      await queryClient.invalidateQueries({ queryKey: ["attachments"] })
+      await queryClient.invalidateQueries({
+        queryKey: [
+          "attachments",
+          props.persona.actorId,
+          props.persona.role,
+          capturedTenantId,
+          capturedWorkItemId,
+        ],
+      })
     } catch (err) {
-      setErrorMsg(
+      if (scopeKeyRef.current !== capturedScope) {
+        return
+      }
+      setScopeError(
+        capturedScope,
         err instanceof Error ? err.message : "Delete attachment failed.",
       )
     }
@@ -303,16 +400,28 @@ export function WorkItemAttachmentsPanel(props: {
     <div {...stylex.props(styles.box)}>
       <div {...stylex.props(styles.headerRow)}>
         <h4 {...stylex.props(styles.title)}>
-          Verified Attachments ({attachments.length})
+          Verified Attachments (
+          {attachmentsQuery.isPending ? "..." : attachments.length})
         </h4>
         <StatusBadge tone="neutral">SHA-256 + MIME Verified</StatusBadge>
       </div>
+
+      {attachmentsQuery.isError ? (
+        <InlineAlert
+          tone="error"
+          message={
+            attachmentsQuery.error instanceof Error
+              ? attachmentsQuery.error.message
+              : "Failed to load work item attachments."
+          }
+        />
+      ) : null}
 
       {errorMsg ? (
         <InlineAlert
           tone="error"
           message={errorMsg}
-          onDismiss={() => setErrorMsg(null)}
+          onDismiss={() => setScopeError(scopeKey, null)}
         />
       ) : null}
 
@@ -342,7 +451,9 @@ export function WorkItemAttachmentsPanel(props: {
             <Button
               compact
               variant="secondary"
-              onClick={() => setDownloadHref(null)}
+              onClick={() =>
+                setDownloadByScope((prev) => ({ ...prev, [scopeKey]: null }))
+              }
             >
               Dismiss
             </Button>
@@ -397,7 +508,7 @@ export function WorkItemAttachmentsPanel(props: {
                 <strong>{att.filename}</strong>
                 <div {...stylex.props(styles.meta)}>
                   {formatAttachmentByteSize(att.byteSize)} | SHA-256{" "}
-                  {att.sha256Digest.slice(0, 14)}…
+                  {att.sha256Digest.slice(0, 14)}...
                 </div>
               </div>
               <div {...stylex.props(styles.actions)}>

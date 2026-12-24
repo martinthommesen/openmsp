@@ -221,6 +221,7 @@ message DecideApprovalRequestRequest {
   bool approved = 5;
   optional string modified_payload_json = 6;
   string decision_reason = 7;
+  bool amend_only = 8;
 }
 
 message DecideApprovalRequestResponse {
@@ -239,6 +240,7 @@ message AgentTraceFrame {
   string summary = 3;
   string tokenized_detail_json = 4;
   google.protobuf.Timestamp timestamp = 5;
+  string frame_id = 6;
 }
 
 message AppendAgentTraceFramesRequest {

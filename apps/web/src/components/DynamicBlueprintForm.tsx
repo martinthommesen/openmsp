@@ -1,124 +1,64 @@
+import {
+  BlueprintSchemaUnsupportedError,
+  coerceBlueprintFieldValue,
+  countUnicodeCodePoints,
+  type NormalizedBlueprintPropertySpec,
+  type NormalizedBlueprintSchema,
+  parseAndNormalizeBlueprintSchema,
+  validateBlueprintPayload,
+  validateBlueprintPropertyValue,
+} from "@openmsp/blueprint-sdk"
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useForm } from "@tanstack/react-form"
-import { Either, Schema } from "effect"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
-export interface BlueprintPropertySpec {
-  readonly type: "string" | "integer" | "number" | "boolean" | "array"
-  readonly title?: string
-  readonly description?: string
-  readonly enum?: ReadonlyArray<string>
-  readonly minLength?: number
-  readonly maxLength?: number
-  readonly pattern?: string
-  readonly format?: string
-  readonly minimum?: number
-  readonly maximum?: number
-  readonly default?: unknown
-  readonly items?: {
-    readonly type?: string
-    readonly enum?: ReadonlyArray<string>
-  }
-}
-
-export interface ParsedBlueprintJsonSchema {
-  readonly required: ReadonlySet<string>
-  readonly additionalProperties: boolean
-  readonly properties: ReadonlyMap<string, BlueprintPropertySpec>
-}
+export type BlueprintPropertySpec = NormalizedBlueprintPropertySpec
+export type ParsedBlueprintJsonSchema = NormalizedBlueprintSchema
 
 export interface ParsedBlueprintFormSection {
   readonly title: string
   readonly fields: ReadonlyArray<string>
 }
 
-const RawLayoutSectionSchema = Schema.Struct({
-  title: Schema.String,
-  fields: Schema.Array(Schema.String),
-})
-
-const RawLayoutSchema = Schema.Struct({
-  sections: Schema.Array(RawLayoutSectionSchema),
-})
-
-export const parseBlueprintJsonSchema = (
-  rawJson: string,
-): ParsedBlueprintJsonSchema => {
-  if (!rawJson || rawJson.trim() === "") {
-    return {
-      required: new Set(),
-      additionalProperties: true,
-      properties: new Map(),
+const decodeRawLayoutSections = (
+  raw: unknown,
+): ReadonlyArray<ParsedBlueprintFormSection> | null => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null
+  }
+  const sectionsRaw = (raw as Record<string, unknown>)["sections"]
+  if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
+    return null
+  }
+  const out: Array<ParsedBlueprintFormSection> = []
+  for (const item of sectionsRaw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return null
     }
-  }
-  const parsed = JSON.parse(rawJson) as {
-    required?: unknown
-    additionalProperties?: unknown
-    properties?: Record<string, Record<string, unknown>>
-  }
-  const reqSet = new Set<string>(
-    Array.isArray(parsed.required) ? parsed.required.map(String) : [],
-  )
-  const propsMap = new Map<string, BlueprintPropertySpec>()
-  for (const [key, spec] of Object.entries(parsed.properties ?? {})) {
-    if (!spec || typeof spec !== "object") continue
-    const rawType = typeof spec["type"] === "string" ? spec["type"] : "string"
-    const normalizedType: BlueprintPropertySpec["type"] =
-      rawType === "integer" ||
-      rawType === "number" ||
-      rawType === "boolean" ||
-      rawType === "array"
-        ? rawType
-        : "string"
-    propsMap.set(key, {
-      type: normalizedType,
-      title: typeof spec["title"] === "string" ? spec["title"] : undefined,
-      description:
-        typeof spec["description"] === "string"
-          ? spec["description"]
-          : undefined,
-      enum: Array.isArray(spec["enum"]) ? spec["enum"].map(String) : undefined,
-      minLength:
-        typeof spec["minLength"] === "number" ? spec["minLength"] : undefined,
-      maxLength:
-        typeof spec["maxLength"] === "number" ? spec["maxLength"] : undefined,
-      pattern:
-        typeof spec["pattern"] === "string" ? spec["pattern"] : undefined,
-      format: typeof spec["format"] === "string" ? spec["format"] : undefined,
-      minimum:
-        typeof spec["minimum"] === "number" ? spec["minimum"] : undefined,
-      maximum:
-        typeof spec["maximum"] === "number" ? spec["maximum"] : undefined,
-      default: spec["default"],
-      items:
-        typeof spec["items"] === "object" && spec["items"] !== null
-          ? {
-              type:
-                typeof (spec["items"] as Record<string, unknown>)["type"] ===
-                "string"
-                  ? String((spec["items"] as Record<string, unknown>)["type"])
-                  : undefined,
-              enum: Array.isArray(
-                (spec["items"] as Record<string, unknown>)["enum"],
-              )
-                ? (
-                    (spec["items"] as Record<string, unknown>)[
-                      "enum"
-                    ] as Array<unknown>
-                  ).map(String)
-                : undefined,
-            }
-          : undefined,
+    const sec = item as Record<string, unknown>
+    if (typeof sec["title"] !== "string" || !Array.isArray(sec["fields"])) {
+      return null
+    }
+    if (!sec["fields"].every((f) => typeof f === "string")) {
+      return null
+    }
+    out.push({
+      title: sec["title"],
+      fields: sec["fields"] as Array<string>,
     })
   }
-  return {
-    required: reqSet,
-    additionalProperties: parsed.additionalProperties !== false,
-    properties: propsMap,
-  }
+  return out
 }
+
+/**
+ * Parses and normalizes Blueprint JSON Schema using `@openmsp/blueprint-sdk`
+ * (fail-closed on unsupported keywords, logical-AND `$ref` + siblings, W18 parity).
+ */
+export const parseBlueprintJsonSchema = (
+  rawJson: string,
+): ParsedBlueprintJsonSchema => parseAndNormalizeBlueprintSchema(rawJson)
 
 export const parseBlueprintLayoutSections = (
   rawLayoutJson: string,
@@ -128,11 +68,11 @@ export const parseBlueprintLayoutSections = (
   if (rawLayoutJson && rawLayoutJson.trim() !== "") {
     try {
       const parsed: unknown = JSON.parse(rawLayoutJson)
-      const decoded = Schema.decodeUnknownEither(RawLayoutSchema)(parsed)
-      if (Either.isRight(decoded) && decoded.right.sections.length > 0) {
+      const decodedSections = decodeRawLayoutSections(parsed)
+      if (decodedSections && decodedSections.length > 0) {
         const covered = new Set<string>()
         const sections: Array<ParsedBlueprintFormSection> = []
-        for (const sec of decoded.right.sections) {
+        for (const sec of decodedSections) {
           const validFields = sec.fields.filter((f) => schema.properties.has(f))
           for (const vf of validFields) covered.add(vf)
           if (validFields.length > 0) {
@@ -159,168 +99,210 @@ const humanizeFieldKey = (key: string): string =>
     .replace(/_/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase())
 
-const parseFreeformArrayTokens = (rawValue: unknown): Array<string> => {
-  if (Array.isArray(rawValue)) {
-    return rawValue
-      .map((item) => String(item).trim())
-      .filter((item) => item !== "")
+const getUnionBranches = (
+  spec: NormalizedBlueprintPropertySpec,
+): ReadonlyArray<NormalizedBlueprintPropertySpec> =>
+  spec.oneOf && spec.oneOf.length > 0
+    ? spec.oneOf
+    : spec.anyOf && spec.anyOf.length > 0
+      ? spec.anyOf
+      : []
+
+const resolveBranchScalarType = (
+  br: NormalizedBlueprintPropertySpec,
+): "string" | "integer" | "number" | "boolean" | "array" => {
+  if (br.type) return br.type
+  if (typeof br.const === "boolean") return "boolean"
+  if (typeof br.const === "number") {
+    return Number.isInteger(br.const) ? "integer" : "number"
   }
-  if (typeof rawValue === "string") {
-    return rawValue
-      .split(/[,\n]/)
-      .map((item) => item.trim())
-      .filter((item) => item !== "")
+  if (
+    br.minimum !== undefined ||
+    br.maximum !== undefined ||
+    br.exclusiveMinimum !== undefined ||
+    br.exclusiveMaximum !== undefined
+  ) {
+    return "number"
   }
-  return []
+  if (br.items || br.minItems !== undefined || br.maxItems !== undefined) {
+    return "array"
+  }
+  return "string"
 }
 
+const hasMixedUnionBranchTypes = (
+  spec: NormalizedBlueprintPropertySpec,
+): boolean => {
+  const branches = getUnionBranches(spec)
+  if (branches.length < 2) return false
+  const types = new Set(branches.map(resolveBranchScalarType))
+  return types.size > 1
+}
+
+const inferEffectiveControlSpec = (
+  spec: NormalizedBlueprintPropertySpec,
+  selectedBranchIdx?: number,
+): NormalizedBlueprintPropertySpec => {
+  const branches = getUnionBranches(spec)
+  if (branches.length > 0 && hasMixedUnionBranchTypes(spec)) {
+    const idx = Math.max(
+      0,
+      Math.min(branches.length - 1, selectedBranchIdx ?? 0),
+    )
+    return branches[idx]!
+  }
+  if (!spec.type && branches.length > 0) {
+    return {
+      ...spec,
+      type: resolveBranchScalarType(branches[0]!),
+    }
+  }
+  return spec
+}
+
+const isOptionalEmptyRawValue = (
+  spec: NormalizedBlueprintPropertySpec,
+  rawValue: unknown,
+): boolean => {
+  if (rawValue === undefined || rawValue === null) return true
+  if (spec.type === "boolean") return false
+  if (spec.type === "array") {
+    if (Array.isArray(rawValue)) return rawValue.length === 0
+    if (typeof rawValue === "string") return rawValue.trim() === ""
+    return false
+  }
+  if (typeof rawValue === "string") return rawValue.trim() === ""
+  return false
+}
+
+const coerceValueForSpec = (
+  spec: NormalizedBlueprintPropertySpec,
+  rawValue: unknown,
+  branchIdx?: number,
+):
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: string } => {
+  const controlSpec = inferEffectiveControlSpec(spec, branchIdx)
+  return coerceBlueprintFieldValue(controlSpec, rawValue)
+}
+
+/**
+ * Validates a single blueprint form field against its normalized spec with 1:1
+ * Go/SDK parity (boolean arrays, Unicode code-point lengths, `minItems`/`maxItems`/`uniqueItems`,
+ * opaque `sid:` RFC 3986 URIs, `oneOf`/`anyOf`, and conjoined `$ref` constraints; `W18`).
+ */
 export const validateBlueprintFieldValue = (
   fieldKey: string,
   spec: BlueprintPropertySpec,
   isRequired: boolean,
   rawValue: unknown,
+  selectedBranchIdx?: number,
 ): string | null => {
-  const label = spec.title ?? humanizeFieldKey(fieldKey)
-
-  if (spec.type === "boolean") {
-    if (isRequired && typeof rawValue !== "boolean") {
-      return `${label} is required.`
-    }
+  if (!isRequired && isOptionalEmptyRawValue(spec, rawValue)) {
     return null
   }
 
-  if (spec.type === "array") {
-    const arr = parseFreeformArrayTokens(rawValue)
-    if (isRequired && arr.length === 0) {
-      return `Provide at least one ${label.toLowerCase()} value.`
-    }
-    if (spec.items?.type === "integer" || spec.items?.type === "number") {
-      for (const item of arr) {
-        const n = Number(item)
-        if (!Number.isFinite(n)) {
-          return `${label} items must be valid numbers (${item}).`
-        }
-        if (spec.items.type === "integer" && !Number.isInteger(n)) {
-          return `${label} items must be whole integers (${item}).`
-        }
-      }
-    }
-    if (spec.items?.enum) {
-      for (const item of arr) {
-        if (!spec.items.enum.includes(item)) {
-          return `${label} contains an unsupported option (${item}).`
-        }
-      }
-    }
+  const coerced = coerceValueForSpec(spec, rawValue, selectedBranchIdx)
+  if (!coerced.ok) {
+    return `Field "${fieldKey}": ${coerced.error}`
+  }
+
+  if (!isRequired && coerced.value === undefined) {
     return null
   }
 
-  if (spec.type === "integer" || spec.type === "number") {
-    const trimmed =
-      typeof rawValue === "string" ? rawValue.trim() : rawValue
-    if (trimmed === "" || trimmed === undefined || trimmed === null) {
-      return isRequired ? `Enter ${label.toLowerCase()}.` : null
-    }
-    const num = typeof trimmed === "number" ? trimmed : Number(trimmed)
-    if (!Number.isFinite(num)) {
-      return `${label} must be a valid number.`
-    }
-    if (spec.type === "integer" && !Number.isInteger(num)) {
-      return `${label} must be a whole integer.`
-    }
-    if (spec.minimum !== undefined && num < spec.minimum) {
-      return `${label} must be at least ${spec.minimum}.`
-    }
-    if (spec.maximum !== undefined && num > spec.maximum) {
-      return `${label} must be at most ${spec.maximum}.`
-    }
-    return null
-  }
+  return validateBlueprintPropertyValue(fieldKey, spec, isRequired, coerced.value)
+}
 
-  // String validation
-  const str = typeof rawValue === "string" ? rawValue : String(rawValue ?? "")
-  if (str.trim() === "") {
-    return isRequired ? `Enter ${label.toLowerCase()}.` : null
-  }
-  if (spec.enum && !spec.enum.includes(str)) {
-    return `Choose one of: ${spec.enum.join(", ")}.`
-  }
-  if (spec.minLength !== undefined && str.length < spec.minLength) {
-    return `${label} must be at least ${spec.minLength} characters.`
-  }
-  if (spec.maxLength !== undefined && str.length > spec.maxLength) {
-    return `${label} must be at most ${spec.maxLength} characters.`
-  }
-  if (spec.pattern) {
-    try {
-      const re = new RegExp(spec.pattern)
-      if (!re.test(str)) {
-        return `${label} must match pattern ${spec.pattern}.`
-      }
-    } catch {
-      // Invalid regex ignored on client; enforced server-side via RE2
-    }
-  }
-  if (spec.format === "uri") {
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:.+/.test(str)) {
-      return `${label} must be a valid URI (for example sid:cfs:tenant:service).`
-    }
-  } else if (spec.format === "uuid") {
-    if (
-      !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
-        str,
-      )
-    ) {
-      return `${label} must be a valid UUID.`
-    }
-  }
-  return null
+const formatInitialBranchIndex = (
+  spec: NormalizedBlueprintPropertySpec,
+  val: unknown,
+): number => {
+  const branches = getUnionBranches(spec)
+  if (branches.length < 2 || val === undefined) return 0
+  const idx = branches.findIndex(
+    (br) => validateBlueprintPropertyValue("", br, false, val) === null,
+  )
+  return idx >= 0 ? idx : 0
 }
 
 const buildInitialValues = (
   schema: ParsedBlueprintJsonSchema,
   prefilled?: Record<string, unknown>,
-): Record<string, unknown> => {
-  const out: Record<string, unknown> = {}
+): {
+  readonly values: Record<string, unknown>
+  readonly branchIndices: Record<string, number>
+} => {
+  const values: Record<string, unknown> = {}
+  const branchIndices: Record<string, number> = {}
   for (const [key, spec] of schema.properties.entries()) {
     const isReq = schema.required.has(key)
     if (prefilled && key in prefilled && prefilled[key] !== undefined) {
+      const preVal = prefilled[key]
+      if (hasMixedUnionBranchTypes(spec)) {
+        branchIndices[key] = formatInitialBranchIndex(spec, preVal)
+      }
       if (
         spec.type === "array" &&
         !spec.items?.enum &&
-        Array.isArray(prefilled[key])
+        Array.isArray(preVal)
       ) {
-        out[key] = (prefilled[key] as Array<unknown>).map(String).join(", ")
+        values[key] = (preVal as Array<unknown>).map(String).join(", ")
       } else {
-        out[key] = prefilled[key]
+        values[key] = preVal
       }
       continue
     }
     if (spec.default !== undefined) {
+      if (hasMixedUnionBranchTypes(spec)) {
+        branchIndices[key] = formatInitialBranchIndex(spec, spec.default)
+      }
       if (
         spec.type === "array" &&
         !spec.items?.enum &&
         Array.isArray(spec.default)
       ) {
-        out[key] = (spec.default as Array<unknown>).map(String).join(", ")
+        values[key] = (spec.default as Array<unknown>).map(String).join(", ")
       } else {
-        out[key] = spec.default
+        values[key] = spec.default
       }
       continue
     }
-    if (spec.type === "boolean") {
-      out[key] = false
-    } else if (spec.type === "array") {
-      out[key] = spec.items?.enum ? [] : ""
-    } else if (spec.type === "integer" || spec.type === "number") {
-      out[key] = isReq ? String(spec.minimum ?? 1) : ""
+    if (spec.const !== undefined) {
+      values[key] = spec.const
+      continue
+    }
+    const controlSpec = inferEffectiveControlSpec(spec, 0)
+    if (controlSpec.type === "boolean") {
+      values[key] = false
+    } else if (controlSpec.type === "array") {
+      values[key] = controlSpec.items?.enum ? [] : ""
+    } else if (
+      controlSpec.type === "integer" ||
+      controlSpec.type === "number"
+    ) {
+      values[key] = isReq ? String(controlSpec.minimum ?? 1) : ""
     } else if (spec.enum && spec.enum.length > 0) {
-      out[key] = isReq ? spec.enum[0]! : ""
+      values[key] = isReq ? String(spec.enum[0]!) : ""
     } else {
-      out[key] = ""
+      values[key] = ""
     }
   }
-  return out
+  return { values, branchIndices }
+}
+
+const describeBranchOption = (
+  br: NormalizedBlueprintPropertySpec,
+  idx: number,
+): string => {
+  if (br.title) return br.title
+  const t = resolveBranchScalarType(br)
+  if (br.format) return `${t} (${br.format})`
+  if (br.pattern) return `${t} (${br.pattern})`
+  if (br.minimum !== undefined || br.maximum !== undefined) {
+    return `${t} (${br.minimum ?? ""}..${br.maximum ?? ""})`
+  }
+  return `Option ${idx + 1} (${t})`
 }
 
 const styles = stylex.create({
@@ -374,6 +356,21 @@ const styles = stylex.create({
     margin: 0,
     fontSize: "0.725rem",
     color: tokens.textSecondary,
+  },
+  branchSelect: {
+    boxSizing: "border-box",
+    width: "100%",
+    minHeight: "1.875rem",
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgSubtle,
+    color: tokens.textPrimary,
+    fontFamily: tokens.fontSans,
+    fontSize: "0.75rem",
   },
   input: {
     boxSizing: "border-box",
@@ -456,9 +453,14 @@ const styles = stylex.create({
   },
 })
 
-const isIdentifierField = (key: string, spec: BlueprintPropertySpec): boolean =>
-  Boolean(spec.pattern) ||
+const isIdentifierField = (
+  key: string,
+  spec: BlueprintPropertySpec,
+): boolean =>
+  Boolean(spec.pattern || spec.patterns.length > 0) ||
   spec.format === "uri" ||
+  spec.format === "url" ||
+  spec.format === "https-url" ||
   spec.format === "uuid" ||
   key.includes("slug") ||
   key.includes("uri") ||
@@ -480,6 +482,9 @@ export function DynamicBlueprintForm(props: {
   const controlRefs = useRef<Map<string, HTMLElement>>(new Map())
   const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>({})
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [branchSelectionByField, setBranchSelectionByField] = useState<
+    Record<string, number>
+  >({})
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
@@ -492,8 +497,13 @@ export function DynamicBlueprintForm(props: {
       )
       return { ok: true as const, schema, sections }
     } catch (err) {
+      const unsupportedKeywords =
+        err instanceof BlueprintSchemaUnsupportedError
+          ? err.unsupportedKeywords
+          : []
       return {
         ok: false as const,
+        unsupportedKeywords,
         errorMessage:
           err instanceof Error
             ? err.message
@@ -502,54 +512,66 @@ export function DynamicBlueprintForm(props: {
     }
   }, [props.jsonSchema, props.uiFormLayoutJson])
 
-  const initialValues = useMemo(
+  const initialBundle = useMemo(
     () =>
       parsedSchemaResult.ok
         ? buildInitialValues(parsedSchemaResult.schema, props.prefilledValues)
-        : {},
+        : { values: {}, branchIndices: {} },
     [parsedSchemaResult, props.prefilledValues],
   )
 
   const form = useForm({
-    defaultValues: initialValues,
+    defaultValues: initialBundle.values,
     onSubmit: async ({ value }) => {
       if (!parsedSchemaResult.ok) return
       setSubmitError(null)
 
       const nextErrors: Record<string, string> = {}
       const nextTouched: Record<string, boolean> = {}
-      const normalized: Record<string, unknown> = {}
+      const coercedPayload: Record<string, unknown> = {}
       let firstInvalidKey: string | null = null
 
       for (const [key, spec] of parsedSchemaResult.schema.properties.entries()) {
         const isReq = parsedSchemaResult.schema.required.has(key)
         nextTouched[key] = true
         const rawVal = value[key]
-        const err = validateBlueprintFieldValue(key, spec, isReq, rawVal)
+
+        if (!isReq && isOptionalEmptyRawValue(spec, rawVal)) {
+          continue
+        }
+
+        const branchIdx = branchSelectionByField[key] ?? 0
+        const coerced = coerceValueForSpec(spec, rawVal, branchIdx)
+        if (!coerced.ok) {
+          nextErrors[key] = `Field "${key}": ${coerced.error}`
+          if (!firstInvalidKey) firstInvalidKey = key
+          continue
+        }
+
+        const err = validateBlueprintPropertyValue(
+          key,
+          spec,
+          isReq,
+          coerced.value,
+        )
         if (err) {
           nextErrors[key] = err
           if (!firstInvalidKey) firstInvalidKey = key
-        } else if (spec.type === "integer" || spec.type === "number") {
-          const trimmed =
-            typeof rawVal === "string" ? rawVal.trim() : rawVal
-          if (trimmed !== "" && trimmed !== undefined && trimmed !== null) {
-            normalized[key] = Number(trimmed)
+        } else if (coerced.value !== undefined) {
+          coercedPayload[key] = coerced.value
+        }
+      }
+
+      if (!firstInvalidKey) {
+        const fullCheck = validateBlueprintPayload(
+          parsedSchemaResult.schema,
+          coercedPayload,
+        )
+        if (!fullCheck.ok) {
+          for (const [k, msg] of Object.entries(fullCheck.errors)) {
+            nextErrors[k] = msg
+            if (!firstInvalidKey) firstInvalidKey = k
           }
-        } else if (spec.type === "array") {
-          const tokens = parseFreeformArrayTokens(rawVal)
-          if (isReq || tokens.length > 0) {
-            normalized[key] =
-              spec.items?.type === "integer" || spec.items?.type === "number"
-                ? tokens.map(Number)
-                : tokens
-          }
-        } else if (spec.type === "string") {
-          const s = typeof rawVal === "string" ? rawVal : String(rawVal ?? "")
-          if (isReq || s !== "") {
-            normalized[key] = s
-          }
-        } else {
-          normalized[key] = rawVal
         }
       }
 
@@ -563,7 +585,7 @@ export function DynamicBlueprintForm(props: {
 
       setSubmitting(true)
       try {
-        await props.onSubmitValidated(normalized)
+        await props.onSubmitValidated(coercedPayload)
       } catch (err) {
         setSubmitError(
           err instanceof Error ? err.message : "Form submission failed.",
@@ -576,36 +598,46 @@ export function DynamicBlueprintForm(props: {
 
   useEffect(() => {
     if (!parsedSchemaResult.ok) return
-    const nextInit = buildInitialValues(
+    const nextBundle = buildInitialValues(
       parsedSchemaResult.schema,
       props.prefilledValues,
     )
-    for (const [k, v] of Object.entries(nextInit)) {
+    for (const [k, v] of Object.entries(nextBundle.values)) {
       form.setFieldValue(k, v)
     }
+    setBranchSelectionByField(nextBundle.branchIndices)
     setTouchedFields({})
     setFieldErrors({})
     setSubmitError(null)
   }, [props.blueprintKey, props.jsonSchema, props.prefilledValues])
 
   if (!parsedSchemaResult.ok) {
+    const keywordSuffix =
+      parsedSchemaResult.unsupportedKeywords.length > 0
+        ? ` (unsupported keywords: ${parsedSchemaResult.unsupportedKeywords.join(", ")})`
+        : ""
     return (
       <InlineAlert
         tone="error"
-        message={`Invalid Blueprint JSON Schema: ${parsedSchemaResult.errorMessage}`}
+        message={`Unsupported or Invalid Blueprint JSON Schema: ${parsedSchemaResult.errorMessage}${keywordSuffix}`}
       />
     )
   }
 
   const { schema, sections } = parsedSchemaResult
 
-  const handleFieldBlur = (key: string, spec: BlueprintPropertySpec, val: unknown) => {
+  const handleFieldBlur = (
+    key: string,
+    spec: BlueprintPropertySpec,
+    val: unknown,
+  ) => {
     setTouchedFields((prev) => ({ ...prev, [key]: true }))
     const err = validateBlueprintFieldValue(
       key,
       spec,
       schema.required.has(key),
       val,
+      branchSelectionByField[key],
     )
     setFieldErrors((prev) => {
       const copy = { ...prev }
@@ -619,6 +651,7 @@ export function DynamicBlueprintForm(props: {
     key: string,
     spec: BlueprintPropertySpec,
     val: unknown,
+    overrideBranchIdx?: number,
   ) => {
     if (!fieldErrors[key]) return
     const err = validateBlueprintFieldValue(
@@ -626,6 +659,7 @@ export function DynamicBlueprintForm(props: {
       spec,
       schema.required.has(key),
       val,
+      overrideBranchIdx ?? branchSelectionByField[key],
     )
     if (!err) {
       setFieldErrors((prev) => {
@@ -663,22 +697,40 @@ export function DynamicBlueprintForm(props: {
               if (!spec) return null
               const isReq = schema.required.has(fieldKey)
               const controlId = `${baseId}-${fieldKey}`
+              const branchSelectId = `${controlId}-branch`
               const descId = `${controlId}-hint`
               const errorId = `${controlId}-error`
               const labelText = spec.title ?? humanizeFieldKey(fieldKey)
               const activeError = touchedFields[fieldKey]
                 ? fieldErrors[fieldKey]
                 : undefined
-              const hasDesc = Boolean(spec.description && spec.description.trim() !== "")
+              const unionBranches = getUnionBranches(spec)
+              const mixedUnion = hasMixedUnionBranchTypes(spec)
+              const activeBranchIdx = branchSelectionByField[fieldKey] ?? 0
+              const controlSpec = inferEffectiveControlSpec(
+                spec,
+                activeBranchIdx,
+              )
+
+              const hasDesc = Boolean(
+                spec.description && spec.description.trim() !== "",
+              )
               const describedByIds =
                 [hasDesc ? descId : null, activeError ? errorId : null]
                   .filter(Boolean)
                   .join(" ") || undefined
               const isWide =
-                spec.type === "string" &&
-                (spec.maxLength ?? 0) >= 120 &&
+                controlSpec.type === "string" &&
+                (controlSpec.maxLength ?? spec.maxLength ?? 0) >= 120 &&
                 !spec.enum
-              const technicalField = isIdentifierField(fieldKey, spec)
+              const technicalField = isIdentifierField(fieldKey, controlSpec)
+              const stringEnumOptions = (spec.enum ?? controlSpec.enum)?.map(
+                String,
+              )
+              const arrayItemEnumOptions = controlSpec.items?.enum?.map(String)
+              const isBooleanArray =
+                controlSpec.type === "array" &&
+                controlSpec.items?.type === "boolean"
 
               return (
                 <form.Field key={fieldKey} name={fieldKey}>
@@ -689,7 +741,47 @@ export function DynamicBlueprintForm(props: {
                         isWide && styles.fieldStackWide,
                       )}
                     >
-                      {spec.type === "boolean" ? (
+                      {mixedUnion ? (
+                        <label
+                          htmlFor={branchSelectId}
+                          {...stylex.props(styles.label)}
+                        >
+                          <span>{labelText} Variant</span>
+                          <select
+                            id={branchSelectId}
+                            value={String(activeBranchIdx)}
+                            onChange={(e) => {
+                              const nextIdx = Number(e.target.value)
+                              setBranchSelectionByField((prev) => ({
+                                ...prev,
+                                [fieldKey]: nextIdx,
+                              }))
+                              const nextBranch = unionBranches[nextIdx]
+                              const nextType = nextBranch
+                                ? resolveBranchScalarType(nextBranch)
+                                : "string"
+                              const nextVal =
+                                nextType === "boolean" ? false : ""
+                              field.handleChange(nextVal)
+                              clearErrorIfValidOnInput(
+                                fieldKey,
+                                spec,
+                                nextVal,
+                                nextIdx,
+                              )
+                            }}
+                            {...stylex.props(styles.branchSelect)}
+                          >
+                            {unionBranches.map((br, idx) => (
+                              <option key={idx} value={String(idx)}>
+                                {describeBranchOption(br, idx)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+
+                      {controlSpec.type === "boolean" ? (
                         <>
                           <label
                             htmlFor={controlId}
@@ -728,7 +820,8 @@ export function DynamicBlueprintForm(props: {
                             </p>
                           ) : null}
                         </>
-                      ) : spec.type === "array" && spec.items?.enum ? (
+                      ) : controlSpec.type === "array" &&
+                        arrayItemEnumOptions ? (
                         <fieldset
                           {...stylex.props(styles.innerGroupFieldset)}
                           aria-describedby={describedByIds}
@@ -743,9 +836,13 @@ export function DynamicBlueprintForm(props: {
                             </p>
                           ) : null}
                           <div {...stylex.props(styles.checkboxGroup)}>
-                            {spec.items.enum.map((opt, optIdx) => {
-                              const currentArr = Array.isArray(field.state.value)
-                                ? (field.state.value as Array<string>)
+                            {arrayItemEnumOptions.map((opt, optIdx) => {
+                              const currentArr = Array.isArray(
+                                field.state.value,
+                              )
+                                ? (field.state.value as Array<string>).map(
+                                    String,
+                                  )
                                 : []
                               const checked = currentArr.includes(opt)
                               return (
@@ -795,6 +892,13 @@ export function DynamicBlueprintForm(props: {
                             <span>{labelText}</span>
                             {!isReq ? (
                               <StatusBadge tone="neutral">Optional</StatusBadge>
+                            ) : controlSpec.maxLength !== undefined &&
+                              typeof field.state.value === "string" &&
+                              field.state.value.length > 0 ? (
+                              <span>
+                                {countUnicodeCodePoints(field.state.value)}/
+                                {controlSpec.maxLength}
+                              </span>
                             ) : null}
                           </label>
 
@@ -804,14 +908,18 @@ export function DynamicBlueprintForm(props: {
                             </p>
                           ) : null}
 
-                          {spec.type === "array" ? (
+                          {controlSpec.type === "array" ? (
                             <input
                               ref={(el) => {
                                 if (el) controlRefs.current.set(fieldKey, el)
                               }}
                               id={controlId}
                               type="text"
-                              placeholder="Comma-separated values"
+                              placeholder={
+                                isBooleanArray
+                                  ? "Comma-separated true/false values (for example true, false)"
+                                  : "Comma-separated values"
+                              }
                               value={
                                 Array.isArray(field.state.value)
                                   ? field.state.value.map(String).join(", ")
@@ -839,7 +947,8 @@ export function DynamicBlueprintForm(props: {
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             />
-                          ) : spec.enum && spec.enum.length > 0 ? (
+                          ) : stringEnumOptions &&
+                            stringEnumOptions.length > 0 ? (
                             <select
                               ref={(el) => {
                                 if (el) controlRefs.current.set(fieldKey, el)
@@ -871,14 +980,14 @@ export function DynamicBlueprintForm(props: {
                               {!isReq ? (
                                 <option value="">Not specified</option>
                               ) : null}
-                              {spec.enum.map((opt) => (
+                              {stringEnumOptions.map((opt) => (
                                 <option key={opt} value={opt}>
                                   {opt}
                                 </option>
                               ))}
                             </select>
-                          ) : spec.type === "integer" ||
-                            spec.type === "number" ? (
+                          ) : controlSpec.type === "integer" ||
+                            controlSpec.type === "number" ? (
                             <input
                               ref={(el) => {
                                 if (el) controlRefs.current.set(fieldKey, el)
@@ -886,11 +995,15 @@ export function DynamicBlueprintForm(props: {
                               id={controlId}
                               type="number"
                               inputMode={
-                                spec.type === "integer" ? "numeric" : "decimal"
+                                controlSpec.type === "integer"
+                                  ? "numeric"
+                                  : "decimal"
                               }
-                              min={spec.minimum}
-                              max={spec.maximum}
-                              step={spec.type === "integer" ? 1 : "any"}
+                              min={controlSpec.minimum}
+                              max={controlSpec.maximum}
+                              step={
+                                controlSpec.type === "integer" ? 1 : "any"
+                              }
                               value={String(field.state.value ?? "")}
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
@@ -918,7 +1031,6 @@ export function DynamicBlueprintForm(props: {
                               }}
                               id={controlId}
                               value={String(field.state.value ?? "")}
-                              maxLength={spec.maxLength}
                               aria-invalid={activeError ? "true" : "false"}
                               aria-describedby={describedByIds}
                               onChange={(e) => {
@@ -949,7 +1061,6 @@ export function DynamicBlueprintForm(props: {
                               id={controlId}
                               type="text"
                               value={String(field.state.value ?? "")}
-                              maxLength={spec.maxLength}
                               autoCorrect={technicalField ? "off" : undefined}
                               autoCapitalize={
                                 technicalField ? "none" : undefined
@@ -998,7 +1109,7 @@ export function DynamicBlueprintForm(props: {
       <div {...stylex.props(styles.footerRow)}>
         <StatusBadge tone="neutral">{props.blueprintKey}</StatusBadge>
         <Button type="submit" variant="primary" disabled={submitting}>
-          {submitting ? "Submitting…" : props.submitLabel}
+          {submitting ? "Submitting..." : props.submitLabel}
         </Button>
       </div>
     </form>

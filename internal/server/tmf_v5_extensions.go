@@ -15,7 +15,10 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/temporal"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 var allowedMutableTMFWorkItemFields = map[string]bool{
@@ -27,6 +30,38 @@ var allowedMutableTMFWorkItemFields = map[string]bool{
 	"state":       true,
 	"changeType":  true,
 	"riskLevel":   true,
+}
+
+func decodeRFC6901TopLevelField(ptr string) (string, error) {
+	if !strings.HasPrefix(ptr, "/") || len(ptr) < 2 || strings.Count(ptr, "/") != 1 {
+		return "", fmt.Errorf("RFC 6901 pointer %q is invalid or unsupported", ptr)
+	}
+	raw := ptr[1:]
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '~' {
+			if i+1 >= len(raw) {
+				return "", fmt.Errorf("RFC 6901 pointer %q has truncated escape sequence", ptr)
+			}
+			switch raw[i+1] {
+			case '0':
+				b.WriteByte('~')
+			case '1':
+				b.WriteByte('/')
+			default:
+				return "", fmt.Errorf("RFC 6901 pointer %q has invalid escape ~%c", ptr, raw[i+1])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	field := b.String()
+	if field == "" {
+		return "", fmt.Errorf("RFC 6901 pointer %q resolves to empty field name", ptr)
+	}
+	return field, nil
 }
 
 func mapTMFStatusToLifecycleState(kind v1.WorkItemKind, raw string) (string, error) {
@@ -113,7 +148,7 @@ func cloneHeaderOntoConnect[T any](msg *T, h http.Header) *connect.Request[T] {
 
 // handleTMFWorkItemPatch implements CTK-compliant RFC 7396 (`application/merge-patch+json`)
 // and RFC 6902 (`application/json-patch+json`: `test`, `replace`, `add`, `remove`)
-// partial updates over `TMF621`, `TMF655`, and `TMF656` work items.
+// partial updates over `TMF621`, `TMF655`, and `TMF656` work items (`B31`, `B02`, `B06`).
 func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -123,7 +158,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	toTMF func(string, *v1.WorkItem) map[string]any,
 ) {
 	ctx := r.Context()
-	// M5-P1-13: Check operator mutation authority upfront before decoding or evaluating patch preconditions.
+	// Check operator mutation authority upfront before decoding or evaluating patch preconditions.
 	if err := s.State.CheckPermissionContext(ctx, caller, wi.TenantId, PermManageWorkItemOps, true); err != nil {
 		writeTMFConnectError(w, err)
 		return
@@ -132,6 +167,12 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
 	currentDoc := ensureTMFPolymorphicMetadata(toTMF(basePath, wi), basePath)
+	// Ensure empty optional fields are absent from the working document for strict RFC 6902 existence checks (`B31`).
+	for _, optField := range []string{"description", "riskLevel"} {
+		if sv, ok := currentDoc[optField].(string); ok && sv == "" {
+			delete(currentDoc, optField)
+		}
+	}
 
 	mutated := make(map[string]any)
 
@@ -149,15 +190,19 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			workingDoc[k] = v
 		}
 		for idx, rawOp := range rawOps {
-			opStr, _ := rawOp["op"].(string)
-			ptrStr, _ := rawOp["path"].(string)
-			opLower := strings.ToLower(strings.TrimSpace(opStr))
-			ptr := strings.TrimSpace(ptrStr)
-			if !strings.HasPrefix(ptr, "/") || strings.Count(ptr, "/") != 1 {
-				writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 operation[%d] path %q is unsupported", idx, ptr))
+			opStr, okOp := rawOp["op"].(string)
+			ptrStr, okPath := rawOp["path"].(string)
+			if !okOp || strings.TrimSpace(opStr) == "" || !okPath {
+				writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 operation[%d] requires string op and path", idx))
 				return
 			}
-			field := strings.ReplaceAll(strings.ReplaceAll(strings.TrimPrefix(ptr, "/"), "~1", "/"), "~0", "~")
+			opLower := strings.ToLower(strings.TrimSpace(opStr))
+			ptr := strings.TrimSpace(ptrStr)
+			field, ptrErr := decodeRFC6901TopLevelField(ptr)
+			if ptrErr != nil {
+				writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 operation[%d]: %s", idx, ptrErr.Error()))
+				return
+			}
 			opVal, hasVal := rawOp["value"]
 			switch opLower {
 			case "test":
@@ -166,13 +211,21 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 					return
 				}
 				curVal, exists := workingDoc[field]
-				if !exists || !jsonEqualNormalized(curVal, opVal) {
+				if !exists {
+					writeTMFError(w, http.StatusUnprocessableEntity, "422", fmt.Sprintf("RFC 6902 test target path %q does not exist", ptr))
+					return
+				}
+				if !jsonEqualNormalized(curVal, opVal) {
 					writeTMFError(w, http.StatusConflict, "409", fmt.Sprintf("RFC 6902 test precondition failed on path %q", ptr))
 					return
 				}
-			case "replace", "add":
+			case "replace":
 				if !hasVal {
-					writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 %s operation[%d] requires a value", opLower, idx))
+					writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 replace operation[%d] requires a value", idx))
+					return
+				}
+				if _, exists := workingDoc[field]; !exists {
+					writeTMFError(w, http.StatusUnprocessableEntity, "422", fmt.Sprintf("RFC 6902 replace target path %q does not exist", ptr))
 					return
 				}
 				if !allowedMutableTMFWorkItemFields[field] {
@@ -184,26 +237,62 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 						writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("required TMF attribute %q cannot be set to null", field))
 						return
 					}
-					workingDoc[field] = ""
-					mutated[field] = ""
+					delete(workingDoc, field)
 					continue
 				}
-				if _, sErr := extractStrictPatchString(field, opVal); sErr != nil {
+				sVal, sErr := extractStrictPatchString(field, opVal)
+				if sErr != nil {
 					writeTMFError(w, http.StatusBadRequest, "400", sErr.Error())
 					return
 				}
-				workingDoc[field] = opVal
-				mutated[field] = opVal
+				workingDoc[field] = sVal
+			case "add":
+				if !hasVal {
+					writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("RFC 6902 add operation[%d] requires a value", idx))
+					return
+				}
+				if !allowedMutableTMFWorkItemFields[field] {
+					writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("TMF attribute %q is immutable or disallowed in JSON-Patch", field))
+					return
+				}
+				if opVal == nil {
+					if field != "description" && field != "riskLevel" {
+						writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("required TMF attribute %q cannot be set to null", field))
+						return
+					}
+					delete(workingDoc, field)
+					continue
+				}
+				sVal, sErr := extractStrictPatchString(field, opVal)
+				if sErr != nil {
+					writeTMFError(w, http.StatusBadRequest, "400", sErr.Error())
+					return
+				}
+				workingDoc[field] = sVal
 			case "remove":
+				if _, exists := workingDoc[field]; !exists {
+					writeTMFError(w, http.StatusUnprocessableEntity, "422", fmt.Sprintf("RFC 6902 remove target path %q does not exist", ptr))
+					return
+				}
 				if field != "description" && field != "riskLevel" {
 					writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("TMF attribute %q cannot be removed", field))
 					return
 				}
-				workingDoc[field] = ""
-				mutated[field] = ""
+				delete(workingDoc, field)
 			default:
 				writeTMFError(w, http.StatusBadRequest, "400", fmt.Sprintf("unsupported RFC 6902 op %q", opStr))
 				return
+			}
+		}
+
+		// Diff final workingDoc against currentDoc across all mutable fields.
+		for field := range allowedMutableTMFWorkItemFields {
+			afterVal, afterExists := workingDoc[field]
+			beforeVal, beforeExists := currentDoc[field]
+			if !afterExists && beforeExists {
+				mutated[field] = ""
+			} else if afterExists && (!beforeExists || !jsonEqualNormalized(beforeVal, afterVal)) {
+				mutated[field] = afterVal
 			}
 		}
 
@@ -224,11 +313,12 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 					}
 					mutated[k] = ""
 				} else {
-					if _, sErr := extractStrictPatchString(k, v); sErr != nil {
+					sVal, sErr := extractStrictPatchString(k, v)
+					if sErr != nil {
 						writeTMFError(w, http.StatusBadRequest, "400", sErr.Error())
 						return
 					}
-					mutated[k] = v
+					mutated[k] = sVal
 				}
 				continue
 			}
@@ -244,14 +334,16 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 		return
 	}
 
-	// Validate all field mutations & target lifecycle transition BEFORE committing any partial write (`M5-P1-13`).
-	updReq := &v1.UpdateWorkItemRequest{
-		TenantId:        wi.TenantId,
-		WorkItemId:      wi.Id,
-		ExpectedVersion: wi.Version,
-	}
-	previewWI := proto.Clone(wi).(*v1.WorkItem)
-	hasFieldUpdate := false
+	// Validate ALL field mutations and target lifecycle transition BEFORE taking write locks or opening a DB tx.
+	var (
+		newTitle      *string
+		newDesc       *string
+		newSeverity   *v1.SeverityLevel
+		newPriority   *int32
+		newChangeType *string
+		newRiskLevel  *string
+		hasFieldMut   bool
+	)
 
 	if v, ok := mutated["name"]; ok {
 		sVal, _ := extractStrictPatchString("name", v)
@@ -260,22 +352,19 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFError(w, http.StatusBadRequest, "400", "name cannot be empty")
 			return
 		}
-		updReq.Title = &title
-		previewWI.Title = title
-		hasFieldUpdate = true
+		newTitle = &title
+		hasFieldMut = true
 	}
 	if v, ok := mutated["description"]; ok {
 		desc, _ := extractStrictPatchString("description", v)
-		updReq.DescriptionMd = &desc
-		previewWI.DescriptionTokenizedMd = desc
-		hasFieldUpdate = true
+		newDesc = &desc
+		hasFieldMut = true
 	}
 	if v, ok := mutated["severity"]; ok {
 		sVal, _ := extractStrictPatchString("severity", v)
 		sev := parseTMFSeverity(sVal)
-		updReq.Severity = &sev
-		previewWI.Severity = sev
-		hasFieldUpdate = true
+		newSeverity = &sev
+		hasFieldMut = true
 	}
 	if v, ok := mutated["priority"]; ok {
 		sVal, _ := extractStrictPatchString("priority", v)
@@ -285,9 +374,8 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			return
 		}
 		p32 := int32(pInt)
-		updReq.Priority = &p32
-		previewWI.Priority = p32
-		hasFieldUpdate = true
+		newPriority = &p32
+		hasFieldMut = true
 	}
 	if v, ok := mutated["changeType"]; ok {
 		sVal, _ := extractStrictPatchString("changeType", v)
@@ -298,9 +386,8 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFError(w, http.StatusBadRequest, "400", "changeType must be standard, normal, or emergency")
 			return
 		}
-		updReq.ChangeType = &ctVal
-		previewWI.ChangeType = ctVal
-		hasFieldUpdate = true
+		newChangeType = &ctVal
+		hasFieldMut = true
 	}
 	if v, ok := mutated["riskLevel"]; ok {
 		sVal, _ := extractStrictPatchString("riskLevel", v)
@@ -313,9 +400,8 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				return
 			}
 		}
-		updReq.RiskLevel = &rlVal
-		previewWI.RiskLevel = rlVal
-		hasFieldUpdate = true
+		newRiskLevel = &rlVal
+		hasFieldMut = true
 	}
 
 	var targetLifecycle string
@@ -332,55 +418,252 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFError(w, http.StatusBadRequest, "400", mErr.Error())
 			return
 		}
-		canonTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, mapped)
-		if cErr != nil {
-			writeTMFConnectError(w, cErr)
+		canonTarget, _, vErr := validateWorkItemLifecycleState(wi.Kind, mapped)
+		if vErr != nil {
+			writeTMFConnectError(w, vErr)
 			return
 		}
 		if !strings.EqualFold(canonTarget, wi.LifecycleState) {
-			// Pre-evaluate blueprint Layer-1 + Layer-2 CEL transition guards BEFORE committing field updates!
-			if s.State.PGStore != nil {
-				sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, wi.TenantId, true)
-				if sErr != nil {
-					writeTMFConnectError(w, sErr)
-					return
-				}
-				if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, previewWI, canonTarget); gErr != nil {
-					writeTMFConnectError(w, gErr)
-					return
-				}
-			}
 			targetLifecycle = canonTarget
 			hasTransition = true
 		}
 	}
 
-	updatedWI := wi
-	if hasFieldUpdate {
-		updRes, uErr := s.UpdateWorkItem(ctx, cloneHeaderOntoConnect(updReq, r.Header))
-		if uErr != nil {
-			writeTMFConnectError(w, uErr)
+	if !hasFieldMut && !hasTransition {
+		writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, wi))
+		return
+	}
+
+	const patchTransitionReason = "TMF Open API v5 PATCH state transition"
+	buildPageAckEnv := func(tenantID, pageID, wfID, reason string) temporal.WALDispatchEnvelope {
+		return temporal.WALDispatchEnvelope{
+			DispatchKind: "signal_oncall_ack",
+			TenantID:     tenantID,
+			WorkflowID:   wfID,
+			SignalName:   temporal.SignalOnCallAck,
+			OnCallAckSignal: &temporal.OnCallAckSignalPayload{
+				TenantID:            tenantID,
+				PageID:              pageID,
+				AcknowledgedBySubID: caller.SubjectID,
+				Resolved:            true,
+				Note:                reason,
+			},
+		}
+	}
+
+	// Persist combined field updates + optional state transition in ONE atomic version-guarded transaction (`B31`, `B02`).
+	if s.State.PGStore != nil {
+		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, wi.TenantId, true)
+		if sErr != nil {
+			writeTMFConnectError(w, sErr)
 			return
 		}
-		updatedWI = updRes.Msg.WorkItem
+		candidate := proto.Clone(wi).(*v1.WorkItem)
+		if newTitle != nil {
+			candidate.Title = *newTitle
+		}
+		if newDesc != nil {
+			candidate.DescriptionTokenizedMd = s.State.TokenizeTextContext(ctx, sess, candidate.TenantId, *newDesc)
+		}
+		if newSeverity != nil {
+			candidate.Severity = *newSeverity
+		}
+		if newPriority != nil {
+			candidate.Priority = *newPriority
+		}
+		if newChangeType != nil {
+			candidate.ChangeType = *newChangeType
+		}
+		if newRiskLevel != nil {
+			candidate.RiskLevel = *newRiskLevel
+		}
+
+		now := timestamppb.Now()
+		var (
+			tlEntry          *v1.TimelineEntry
+			autoResolveActor string
+			buildPageSig     func(pageID, wfID string) []byte
+			auditAction      = "work_item.updated"
+			auditDetail      = map[string]any{"version": wi.Version + 1, "source": "tmf_patch"}
+			autoResolveNote  string
+		)
+		if hasTransition {
+			if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, candidate, targetLifecycle); gErr != nil {
+				writeTMFConnectError(w, gErr)
+				return
+			}
+			calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, candidate)
+			fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, calTZ, calWin, calHolidays, pauseStates)
+			tlEntry = &v1.TimelineEntry{
+				TenantId:           candidate.TenantId,
+				WorkItemId:         candidate.Id,
+				EntryType:          "state_transition",
+				Visibility:         v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+				AuthorPseudonymId:  caller.SubjectID,
+				AuthorKind:         caller.Role,
+				FromLifecycleState: fromState,
+				ToLifecycleState:   candidate.LifecycleState,
+				StatusChangeReason: patchTransitionReason,
+			}
+			auditAction = "work_item.transitioned"
+			auditDetail = map[string]any{
+				"from":           fromState,
+				"to":             candidate.LifecycleState,
+				"reason":         patchTransitionReason,
+				"version":        wi.Version + 1,
+				"fields_updated": hasFieldMut,
+				"source":         "tmf_patch",
+			}
+			if isTerminalWorkItemState(candidate.LifecycleState) {
+				autoResolveActor = caller.SubjectID
+				autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
+				buildPageSig = func(pageID, wfID string) []byte {
+					b, _ := json.Marshal(buildPageAckEnv(candidate.TenantId, pageID, wfID, autoResolveNote))
+					return b
+				}
+			}
+		} else {
+			candidate.UpdatedAt = now
+		}
+
+		auditIn := s.State.BuildAuditInput(candidate.TenantId, caller, auditAction, "openmsp://work_item/"+candidate.DisplayKey, auditDetail)
+		savedWI, resolvedPages, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
+			WorkItem:                candidate,
+			ExpectedVersion:         wi.Version,
+			TimelineEntry:           tlEntry,
+			AutoResolvePagesActorID: autoResolveActor,
+			BuildPageSignalJSON:     buildPageSig,
+			EmitWAL:                 true,
+			AuditIn:                 &auditIn,
+		})
+		if uErr != nil {
+			writeTMFConnectError(w, mapStoreErrorToConnect(uErr))
+			return
+		}
+		s.State.SyncWorkItemAuthzTuples(ctx, savedWI)
+		if len(resolvedPages) > 0 && s.State.Temporal != nil {
+			for _, pg := range resolvedPages {
+				if pg != nil && strings.TrimSpace(pg.TemporalWorkflowId) != "" {
+					_ = s.State.Temporal.DispatchNow(ctx, buildPageAckEnv(savedWI.TenantId, pg.Id, pg.TemporalWorkflowId, autoResolveNote))
+				}
+			}
+		}
+		writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, savedWI))
+		return
 	}
+
+	// In-memory path: ONE locked CAS check + field update + optional transition + timeline + audit + delta (`B31`, `B02`).
+	s.State.mu.Lock()
+	if err := s.State.CheckPermissionLocked(caller, wi.TenantId, PermManageWorkItemOps); err != nil {
+		s.State.mu.Unlock()
+		writeTMFConnectError(w, err)
+		return
+	}
+	liveWI := s.findWorkItemLocked(wi.TenantId, wi.Id)
+	if liveWI == nil || liveWI.Kind != wi.Kind || !CanViewVisibility(caller, liveWI.Visibility) {
+		s.State.mu.Unlock()
+		writeTMFError(w, http.StatusNotFound, "404", "work item not found")
+		return
+	}
+	if liveWI.Version != wi.Version {
+		s.State.mu.Unlock()
+		writeTMFError(w, http.StatusConflict, "409", postgres.ErrVersionConflict.Error())
+		return
+	}
+
+	candidate := proto.Clone(liveWI).(*v1.WorkItem)
+	if newTitle != nil {
+		candidate.Title = *newTitle
+	}
+	if newDesc != nil {
+		candidate.DescriptionTokenizedMd = s.State.tokenizeTextLocked(candidate.TenantId, *newDesc)
+	}
+	if newSeverity != nil {
+		candidate.Severity = *newSeverity
+	}
+	if newPriority != nil {
+		candidate.Priority = *newPriority
+	}
+	if newChangeType != nil {
+		candidate.ChangeType = *newChangeType
+	}
+	if newRiskLevel != nil {
+		candidate.RiskLevel = *newRiskLevel
+	}
+
+	now := timestamppb.Now()
+	auditAction := "work_item.updated"
+	auditDetail := map[string]any{"version": liveWI.Version + 1, "source": "tmf_patch"}
+	var resolvedPages []*v1.IncidentPage
+	var autoResolveNote string
 
 	if hasTransition {
-		trRes, tErr := s.TransitionWorkItem(ctx, cloneHeaderOntoConnect(&v1.TransitionWorkItemRequest{
-			TenantId:             updatedWI.TenantId,
-			WorkItemId:           updatedWI.Id,
-			ExpectedVersion:      updatedWI.Version,
-			TargetLifecycleState: targetLifecycle,
-			StatusChangeReason:   "TMF Open API v5 PATCH state transition",
-		}, r.Header))
-		if tErr != nil {
-			writeTMFConnectError(w, tErr)
+		if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, candidate, targetLifecycle); gErr != nil {
+			s.State.mu.Unlock()
+			writeTMFConnectError(w, gErr)
 			return
 		}
-		updatedWI = trRes.Msg.WorkItem
+		calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(candidate)
+		fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, calTZ, calWin, calHolidays, pauseStates)
+		s.State.timelines[candidate.Id] = append(s.State.timelines[candidate.Id], &v1.TimelineEntry{
+			Id:                 s.State.nextID("tle"),
+			TenantId:           candidate.TenantId,
+			WorkItemId:         candidate.Id,
+			EntryType:          "STATE_TRANSITION",
+			Visibility:         v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+			AuthorPseudonymId:  caller.SubjectID,
+			AuthorKind:         caller.Role,
+			FromLifecycleState: fromState,
+			ToLifecycleState:   candidate.LifecycleState,
+			StatusChangeReason: patchTransitionReason,
+			CreatedAt:          now,
+		})
+		auditAction = "work_item.transitioned"
+		auditDetail = map[string]any{
+			"from":           fromState,
+			"to":             candidate.LifecycleState,
+			"reason":         patchTransitionReason,
+			"version":        candidate.Version,
+			"fields_updated": hasFieldMut,
+			"source":         "tmf_patch",
+		}
+		if isTerminalWorkItemState(candidate.LifecycleState) {
+			autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
+			for _, pg := range s.State.incidentPages[candidate.TenantId] {
+				if pg == nil || (pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED") || pg.WorkItemId != candidate.Id {
+					continue
+				}
+				if pg.AcknowledgedAt == nil {
+					pg.AcknowledgedAt = now
+					pg.AcknowledgedByPseudonymId = caller.SubjectID
+				}
+				pg.Status = "RESOLVED"
+				pg.ResolvedAt = now
+				pg.UpdatedAt = now
+				resolvedPages = append(resolvedPages, proto.Clone(pg).(*v1.IncidentPage))
+			}
+		}
+	} else {
+		candidate.Version++
+		candidate.UpdatedAt = now
 	}
 
-	writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, updatedWI))
+	s.State.workItems[candidate.Id] = candidate
+	s.State.emitDeltaLocked(candidate.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, candidate.Id, candidate.Version, v1.DeltaKind_DELTA_KIND_UPSERT, candidate)
+	s.State.SyncWorkItemAuthzTuples(ctx, candidate)
+	s.State.appendAuditLocked(candidate.TenantId, caller, auditAction, "openmsp://work_item/"+candidate.DisplayKey, auditDetail)
+	savedWI := proto.Clone(candidate).(*v1.WorkItem)
+	s.State.mu.Unlock()
+
+	if len(resolvedPages) > 0 && s.State.Temporal != nil {
+		for _, pg := range resolvedPages {
+			if pg != nil && strings.TrimSpace(pg.TemporalWorkflowId) != "" {
+				_ = s.State.Temporal.DispatchNow(ctx, buildPageAckEnv(savedWI.TenantId, pg.Id, pg.TemporalWorkflowId, autoResolveNote))
+			}
+		}
+	}
+
+	writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, savedWI))
 }
 
 func workItemToTMF655Change(basePath string, wi *v1.WorkItem) map[string]any {
@@ -389,17 +672,21 @@ func workItemToTMF655Change(basePath string, wi *v1.WorkItem) map[string]any {
 		"href":             basePath + "/changeManagement/v5/changeRequest/" + url.PathEscape(wi.Id),
 		"externalId":       wi.DisplayKey,
 		"name":             wi.Title,
-		"description":      scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd),
 		"status":           tmfTicketStatus(wi.LifecycleState),
 		"priority":         strconv.Itoa(int(wi.Priority)),
 		"changeType":       firstNonEmptyString(wi.ChangeType, "standard"),
-		"riskLevel":        firstNonEmptyString(wi.RiskLevel, "low"),
 		"requestDate":      wi.CreatedAt.AsTime().Format(time.RFC3339),
 		"statusChangeDate": wi.UpdatedAt.AsTime().Format(time.RFC3339),
 		"relatedParty":     relatedTenantParty(wi.TenantId),
 		"@type":            "ChangeRequest",
 		"@baseType":        "Entity",
 		"@schemaLocation":  basePath + "/schema/v5/ChangeRequest.schema.json",
+	}
+	if desc := scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd); desc != "" {
+		out["description"] = desc
+	}
+	if rl := strings.TrimSpace(wi.RiskLevel); rl != "" {
+		out["riskLevel"] = rl
 	}
 	if wi.PlannedStartAt != nil && wi.PlannedStartAt.IsValid() {
 		out["scheduledDate"] = wi.PlannedStartAt.AsTime().Format(time.RFC3339)
@@ -411,12 +698,11 @@ func workItemToTMF655Change(basePath string, wi *v1.WorkItem) map[string]any {
 }
 
 func workItemToTMF656Problem(basePath string, wi *v1.WorkItem) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id":               wi.Id,
 		"href":             basePath + "/serviceProblemManagement/v5/serviceProblem/" + url.PathEscape(wi.Id),
 		"externalId":       wi.DisplayKey,
 		"name":             wi.Title,
-		"description":      scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd),
 		"status":           tmfTicketStatus(wi.LifecycleState),
 		"priority":         strconv.Itoa(int(wi.Priority)),
 		"severity":         tmfSeverity(wi.Severity),
@@ -427,9 +713,16 @@ func workItemToTMF656Problem(basePath string, wi *v1.WorkItem) map[string]any {
 		"@baseType":        "Entity",
 		"@schemaLocation":  basePath + "/schema/v5/ServiceProblem.schema.json",
 	}
+	if desc := scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd); desc != "" {
+		out["description"] = desc
+	}
+	return out
 }
 
-func formatStatementRFC3339(ts interface{ IsValid() bool; AsTime() time.Time }) string {
+func formatStatementRFC3339(ts interface {
+	IsValid() bool
+	AsTime() time.Time
+}) string {
 	if ts == nil || !ts.IsValid() {
 		return ""
 	}
@@ -614,9 +907,8 @@ func (s *ControlPlaneServer) resolveAuthorizedUsageTenantIDs(ctx context.Context
 }
 
 func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base string) {
-	s.mountHubEndpoints(mux, base, "changeManagement/v5", "TMF655")
-	s.mountHubEndpoints(mux, base, "serviceProblemManagement/v5", "TMF656")
-	s.mountHubEndpoints(mux, base, "usageManagement/v5", "TMF635")
+	// Note: All 11 TMF v5 `/hub` endpoints (including TMF655, TMF656, TMF635) are registered
+	// from `canonicalTMFv5Specs` in `mountTMFFacadeAndProbes` (`D08`, `B21`).
 
 	// JSON Schema metadata endpoint referenced by `@schemaLocation` in CTK validators
 	mux.HandleFunc(base+"/schema/v5/", func(w http.ResponseWriter, r *http.Request) {
@@ -674,13 +966,14 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
 			var body struct {
-				TenantID     string `json:"tenantId"`
-				Name         string `json:"name"`
-				Description  string `json:"description"`
-				Priority     string `json:"priority"`
-				ChangeType   string `json:"changeType"`
-				RiskLevel    string `json:"riskLevel"`
-				RelatedParty []struct {
+				IdempotencyKey string `json:"idempotencyKey"`
+				TenantID       string `json:"tenantId"`
+				Name           string `json:"name"`
+				Description    string `json:"description"`
+				Priority       string `json:"priority"`
+				ChangeType     string `json:"changeType"`
+				RiskLevel      string `json:"riskLevel"`
+				RelatedParty   []struct {
 					ID string `json:"id"`
 				} `json:"relatedParty"`
 			}
@@ -705,13 +998,14 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 				prio = parsedPrio
 			}
 			created, cErr := s.CreateWorkItem(ctx, cloneHeaderOntoConnect(&v1.CreateWorkItemRequest{
-				TenantId:      tid,
-				Kind:          v1.WorkItemKind_WORK_ITEM_KIND_CHANGE,
-				Title:         body.Name,
-				DescriptionMd: body.Description,
-				Priority:      int32(prio),
-				ChangeType:    firstNonEmptyString(body.ChangeType, "standard"),
-				RiskLevel:     firstNonEmptyString(body.RiskLevel, "low"),
+				IdempotencyKey: extractTMFIdempotencyKey(r, body.IdempotencyKey),
+				TenantId:       tid,
+				Kind:           v1.WorkItemKind_WORK_ITEM_KIND_CHANGE,
+				Title:          body.Name,
+				DescriptionMd:  body.Description,
+				Priority:       int32(prio),
+				ChangeType:     firstNonEmptyString(body.ChangeType, "standard"),
+				RiskLevel:      firstNonEmptyString(body.RiskLevel, "low"),
 			}, r.Header))
 			if cErr != nil {
 				writeTMFConnectError(w, cErr)
@@ -781,12 +1075,13 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 		case http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
 			var body struct {
-				TenantID     string `json:"tenantId"`
-				Name         string `json:"name"`
-				Description  string `json:"description"`
-				Severity     string `json:"severity"`
-				Priority     string `json:"priority"`
-				RelatedParty []struct {
+				IdempotencyKey string `json:"idempotencyKey"`
+				TenantID       string `json:"tenantId"`
+				Name           string `json:"name"`
+				Description    string `json:"description"`
+				Severity       string `json:"severity"`
+				Priority       string `json:"priority"`
+				RelatedParty   []struct {
 					ID string `json:"id"`
 				} `json:"relatedParty"`
 			}
@@ -811,12 +1106,13 @@ func (s *ControlPlaneServer) mountTMFv5ExtendedAPIs(mux *http.ServeMux, base str
 				prio = parsedPrio
 			}
 			created, cErr := s.CreateWorkItem(ctx, cloneHeaderOntoConnect(&v1.CreateWorkItemRequest{
-				TenantId:      tid,
-				Kind:          v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM,
-				Title:         body.Name,
-				DescriptionMd: body.Description,
-				Severity:      parseTMFSeverity(body.Severity),
-				Priority:      int32(prio),
+				IdempotencyKey: extractTMFIdempotencyKey(r, body.IdempotencyKey),
+				TenantId:       tid,
+				Kind:           v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM,
+				Title:          body.Name,
+				DescriptionMd:  body.Description,
+				Severity:       parseTMFSeverity(body.Severity),
+				Priority:       int32(prio),
 			}, r.Header))
 			if cErr != nil {
 				writeTMFConnectError(w, cErr)

@@ -1,6 +1,40 @@
 import { AutonomyTier, BlueprintKind, BlueprintStatus } from "@openmsp/rpc-contracts"
 import { Data, Effect, JSONSchema, Schema } from "effect"
 
+import {
+  type JsonSchemaPropertySpec,
+  type NormalizedBlueprintPropertySpec,
+  parseAndNormalizeBlueprintSchema,
+} from "./validation.js"
+
+export {
+  BLUEPRINT_SCHEMA_PARITY_FIXTURES,
+  type BlueprintScalarType,
+  type BlueprintSchemaParityFixture,
+  BlueprintSchemaUnsupportedError,
+  type BlueprintSchemaValidationFailure,
+  type BlueprintSchemaValidationResult,
+  type BlueprintSchemaValidationSuccess,
+  coerceBlueprintFieldValue,
+  conjoinNormalizedProperties,
+  countUnicodeCodePoints,
+  isValidEmailAddress,
+  isValidHostUrl,
+  isValidHttpsUrl,
+  isValidIsoDate,
+  isValidRfc3986Uri,
+  isValidUuid,
+  type JsonSchemaPropertySpec,
+  type NormalizedBlueprintPropertySpec,
+  type NormalizedBlueprintSchema,
+  parseAndNormalizeBlueprintSchema,
+  SUPPORTED_PROPERTY_SCHEMA_KEYWORDS,
+  SUPPORTED_ROOT_SCHEMA_KEYWORDS,
+  typedUniqueItemKey,
+  validateBlueprintPayload,
+  validateBlueprintPropertyValue,
+} from "./validation.js"
+
 export class BlueprintCompileError extends Data.TaggedError("BlueprintCompileError")<{
   readonly blueprintKey: string
   readonly reason: string
@@ -56,21 +90,62 @@ export interface CompiledBlueprintManifest {
   readonly gitopsSourceRef: string
 }
 
+export interface TenantPropertyConstraint {
+  readonly enum?: ReadonlyArray<string>
+  readonly const?: string | number | boolean
+  readonly minimum?: number
+  readonly maximum?: number
+  readonly exclusiveMinimum?: number
+  readonly exclusiveMaximum?: number
+  readonly minLength?: number
+  readonly maxLength?: number
+  readonly pattern?: string
+  readonly format?: string
+  readonly minItems?: number
+  readonly maxItems?: number
+  readonly uniqueItems?: boolean
+  readonly items?: JsonSchemaPropertySpec
+  readonly title?: string
+  readonly description?: string
+}
+
 export interface TenantSubtypePatch {
   readonly tenantId: string
   readonly blueprintKey: string
   readonly compatibleMajorVersion: number
   readonly autonomyCap?: AutonomyTier
-  readonly propertyConstraints?: Record<
-    string,
-    {
-      readonly enum?: ReadonlyArray<string>
-      readonly minimum?: number
-      readonly maximum?: number
-    }
-  >
+  readonly propertyConstraints?: Record<string, TenantPropertyConstraint>
   readonly dropRequiredFields?: ReadonlyArray<string>
   readonly extraTransitionGuardExpr?: string
+}
+
+export interface TenantBlueprintOverrideManifest extends TenantSubtypePatch {
+  readonly idempotencyKey?: string
+  readonly expectedOverrideVersion?: number
+  readonly enabled?: boolean
+  readonly additionalRequiredFields?: ReadonlyArray<string>
+  readonly additionalProperties?: false
+  readonly extraProperties?: Readonly<Record<string, JsonSchemaPropertySpec>>
+  readonly extraUiVisibilityExpr?: string
+  readonly extraTeamRoutingExpr?: string
+  readonly extraPriorityCalcExpr?: string
+}
+
+export interface UpsertTenantBlueprintOverrideInput {
+  readonly idempotencyKey: string
+  readonly tenantId: string
+  readonly blueprintKey: string
+  readonly compatibleMajorVersion: number
+  readonly expectedOverrideVersion?: number
+  readonly schemaSubtypePatchJson: string
+  readonly celGuardExtensions?: {
+    readonly uiVisibilityExpr: string
+    readonly transitionGuardExpr: string
+    readonly teamRoutingExpr: string
+    readonly priorityCalcExpr: string
+  }
+  readonly autonomyCap?: AutonomyTier
+  readonly enabled: boolean
 }
 
 const KEY_PATTERN = /^[a-z][a-z0-9_.-]{2,63}$/
@@ -138,83 +213,202 @@ const normalizeDraft202012Node = (node: unknown): unknown => {
   return out
 }
 
-/**
- * Resolves local `#/$defs/...` (or `#/definitions/...`) JSON Pointers (RFC-6901)
- * cycle-safely while preserving sibling Draft 2020-12 keywords.
- */
-const resolveLocalJsonSchemaRef = (
-  rootSchema: Record<string, unknown>,
-  node: Record<string, unknown>,
-  visited: ReadonlySet<string> = new Set(),
-): Record<string, unknown> | null => {
-  const ref = node["$ref"]
-  if (typeof ref !== "string") {
-    return node
-  }
-  if (!ref.startsWith("#/")) {
-    return null
-  }
-  if (visited.has(ref)) {
-    return null
-  }
-  const pointerSegments = ref
-    .slice(2)
-    .split("/")
-    .map((seg) => seg.replace(/~1/g, "/").replace(/~0/g, "~"))
+const unescapeJsonPointerSegment = (seg: string): string =>
+  seg.replace(/~1/g, "/").replace(/~0/g, "~")
 
-  let cursor: unknown = rootSchema
-  for (const seg of pointerSegments) {
-    if (!isRecord(cursor) || !Object.hasOwn(cursor, seg)) {
-      return null
+const extractLocalDefKey = (ref: string): string | null => {
+  const trimmed = ref.trim()
+  let raw = ""
+  if (trimmed.startsWith("#/$defs/")) {
+    raw = trimmed.slice("#/$defs/".length)
+  } else if (trimmed.startsWith("#/definitions/")) {
+    raw = trimmed.slice("#/definitions/".length)
+  } else {
+    return null
+  }
+  if (!raw || raw.includes("/")) {
+    return null
+  }
+  return unescapeJsonPointerSegment(raw)
+}
+
+const collectReferencedDefKeys = (node: unknown, out: Set<string>): void => {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectReferencedDefKeys(item, out)
     }
-    cursor = cursor[seg]
+    return
   }
-  if (!isRecord(cursor)) {
-    return null
+  if (!isRecord(node)) {
+    return
   }
-  const nextVisited = new Set(visited)
-  nextVisited.add(ref)
-  const resolvedTarget = resolveLocalJsonSchemaRef(rootSchema, cursor, nextVisited)
-  if (!resolvedTarget) {
-    return null
+  const ref = node["$ref"]
+  if (typeof ref === "string") {
+    const defKey = extractLocalDefKey(ref)
+    if (defKey) {
+      out.add(defKey)
+    }
   }
-  const { $ref: _ignored, ...siblingKeywords } = node
-  return {
-    ...resolvedTarget,
-    ...siblingKeywords,
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "$defs" || k === "definitions") continue
+    collectReferencedDefKeys(v, out)
   }
 }
 
-const extractBaseAllowedStringLiterals = (
+/**
+ * Flattens root-level `$ref` definitions (emitted by Effect Schema whenever
+ * `.annotations({ identifier: "..." })` is attached to a root `Schema.Struct`)
+ * into a self-contained root `"type": "object"` Draft 2020-12 schema while
+ * preserving `$defs` strictly for remaining nested property `$ref`s (`K12`).
+ */
+const flattenRootJsonSchemaRef = (
   rootSchema: Record<string, unknown>,
-  prop: Record<string, unknown>,
+): { readonly ok: true; readonly schema: Record<string, unknown> } | { readonly ok: false; readonly reason: string } => {
+  const allDefs: Record<string, unknown> = isRecord(rootSchema["$defs"])
+    ? { ...(rootSchema["$defs"] as Record<string, unknown>) }
+    : {}
+
+  const resolveRootNode = (
+    node: Record<string, unknown>,
+    visited: ReadonlySet<string>,
+  ): { readonly ok: true; readonly node: Record<string, unknown> } | { readonly ok: false; readonly reason: string } => {
+    const rawRef = node["$ref"]
+    if (typeof rawRef !== "string") {
+      return { ok: true, node }
+    }
+    const ref = rawRef.trim()
+    if (visited.has(ref)) {
+      return { ok: false, reason: `Root JSON Schema contains cyclic $ref "${ref}"` }
+    }
+    const defKey = extractLocalDefKey(ref)
+    if (!defKey || !Object.hasOwn(allDefs, defKey)) {
+      return { ok: false, reason: `Root JSON Schema contains unresolvable $ref "${ref}"` }
+    }
+    const targetRaw = allDefs[defKey]
+    if (!isRecord(targetRaw)) {
+      return { ok: false, reason: `Root $ref target "${ref}" is not a JSON Schema object` }
+    }
+    const nextVisited = new Set(visited)
+    nextVisited.add(ref)
+    const resolvedTarget = resolveRootNode(targetRaw, nextVisited)
+    if (!resolvedTarget.ok) {
+      return resolvedTarget
+    }
+
+    const { $ref: _ignoredRef, $defs: _ignoredDefs, definitions: _ignoredLegacyDefs, ...siblings } = node
+    const target = resolvedTarget.node
+    const merged: Record<string, unknown> = { ...target }
+
+    for (const [k, v] of Object.entries(siblings)) {
+      if (k === "required" && Array.isArray(v)) {
+        const prevReq = Array.isArray(merged["required"]) ? (merged["required"] as Array<unknown>) : []
+        const seen = new Set(prevReq.map(String))
+        const nextReq = [...prevReq]
+        for (const r of v) {
+          const rs = String(r)
+          if (!seen.has(rs)) {
+            seen.add(rs)
+            nextReq.push(rs)
+          }
+        }
+        merged["required"] = nextReq
+        continue
+      }
+      if (k === "properties" && isRecord(v)) {
+        const prevProps = isRecord(merged["properties"])
+          ? (merged["properties"] as Record<string, unknown>)
+          : {}
+        merged["properties"] = { ...prevProps, ...v }
+        continue
+      }
+      if (k === "additionalProperties" && typeof v === "boolean") {
+        // Logical AND: never relax false to true
+        if (merged["additionalProperties"] === false || v === false) {
+          merged["additionalProperties"] = false
+        } else {
+          merged["additionalProperties"] = true
+        }
+        continue
+      }
+      merged[k] = v
+    }
+
+    return { ok: true, node: merged }
+  }
+
+  const resolved = resolveRootNode(rootSchema, new Set())
+  if (!resolved.ok) {
+    return resolved
+  }
+
+  const flattened: Record<string, unknown> = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    ...resolved.node,
+  }
+  delete flattened["$ref"]
+  delete flattened["$defs"]
+  delete flattened["definitions"]
+
+  if (flattened["type"] === undefined) {
+    flattened["type"] = "object"
+  }
+  if (flattened["type"] !== "object") {
+    return {
+      ok: false,
+      reason: `Blueprint root schema must resolve to type "object" (got ${String(flattened["type"])})`,
+    }
+  }
+
+  // Retain `$defs` strictly for remaining transitively referenced nested `$ref`s.
+  const reachable = new Set<string>()
+  collectReferencedDefKeys(flattened, reachable)
+  const queue = Array.from(reachable)
+  while (queue.length > 0) {
+    const defKey = queue.pop()!
+    const defNode = allDefs[defKey]
+    if (!defNode) continue
+    const nested = new Set<string>()
+    collectReferencedDefKeys(defNode, nested)
+    for (const nk of nested) {
+      if (!reachable.has(nk)) {
+        reachable.add(nk)
+        queue.push(nk)
+      }
+    }
+  }
+
+  if (reachable.size > 0) {
+    const retainedDefs: Record<string, unknown> = {}
+    for (const defKey of reachable) {
+      if (Object.hasOwn(allDefs, defKey)) {
+        retainedDefs[defKey] = allDefs[defKey]
+      }
+    }
+    if (Object.keys(retainedDefs).length > 0) {
+      flattened["$defs"] = retainedDefs
+    }
+  }
+
+  return { ok: true, schema: flattened }
+}
+
+const extractBaseAllowedStringLiterals = (
+  prop: NormalizedBlueprintPropertySpec,
 ): ReadonlySet<string> | null => {
-  if (Array.isArray(prop["enum"])) {
-    const vals = prop["enum"]
-    if (vals.every((v) => typeof v === "string")) {
-      return new Set(vals as ReadonlyArray<string>)
+  if (prop.enum && prop.enum.length > 0) {
+    if (prop.enum.every((v) => typeof v === "string")) {
+      return new Set(prop.enum as ReadonlyArray<string>)
     }
     return null
   }
-  if (typeof prop["const"] === "string") {
-    return new Set([prop["const"]])
+  if (typeof prop.const === "string") {
+    return new Set([prop.const])
   }
-  const unionBranches = Array.isArray(prop["anyOf"])
-    ? prop["anyOf"]
-    : Array.isArray(prop["oneOf"])
-      ? prop["oneOf"]
-      : null
-  if (unionBranches && unionBranches.length > 0) {
+  const branches = prop.anyOf ?? prop.oneOf
+  if (branches && branches.length > 0) {
     const collected = new Set<string>()
-    for (const rawBranch of unionBranches) {
-      if (!isRecord(rawBranch)) {
-        return null
-      }
-      const branch = resolveLocalJsonSchemaRef(rootSchema, rawBranch)
-      if (!branch) {
-        return null
-      }
-      const branchLiterals = extractBaseAllowedStringLiterals(rootSchema, branch)
+    for (const branch of branches) {
+      const branchLiterals = extractBaseAllowedStringLiterals(branch)
       if (!branchLiterals) {
         return null
       }
@@ -230,6 +424,55 @@ const extractBaseAllowedStringLiterals = (
 export const defineBlueprint = <A, I>(
   def: BlueprintDefinition<A, I>,
 ): BlueprintDefinition<A, I> => def
+
+/**
+ * Compiles an Effect Schema (`Schema.Struct(...)`, with or without a root
+ * `.annotations({ identifier: "..." })`) into a self-contained root
+ * `"type": "object"` Draft 2020-12 JSON Schema accepted by both Go's
+ * `ParseAndValidateSchemaSpec` and browser `DynamicBlueprintForm` (`K12`).
+ */
+export const compileBlueprintSchema = <A, I>(
+  characteristicsSchema: Schema.Schema<A, I>,
+  blueprintKey = "blueprint",
+): Effect.Effect<Record<string, unknown>, BlueprintCompileError> =>
+  Effect.gen(function* () {
+    const generatedRaw = JSONSchema.make(characteristicsSchema) as unknown
+    const normalized = normalizeDraft202012Node(generatedRaw)
+    if (!isRecord(normalized)) {
+      return yield* Effect.fail(
+        new BlueprintCompileError({
+          blueprintKey,
+          reason: "Compiled characteristicsSchema did not produce a JSON Schema object",
+        }),
+      )
+    }
+
+    const flattenedResult = flattenRootJsonSchemaRef({
+      ...normalized,
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+    })
+    if (!flattenedResult.ok) {
+      return yield* Effect.fail(
+        new BlueprintCompileError({
+          blueprintKey,
+          reason: flattenedResult.reason,
+        }),
+      )
+    }
+
+    try {
+      parseAndNormalizeBlueprintSchema(flattenedResult.schema)
+    } catch (err) {
+      return yield* Effect.fail(
+        new BlueprintCompileError({
+          blueprintKey,
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      )
+    }
+
+    return flattenedResult.schema
+  })
 
 /**
  * Compiles an Effect Schema-backed Blueprint definition into a deterministic
@@ -280,33 +523,10 @@ export const compileBlueprintManifest = <A, I>(
       )
     }
 
-    const generatedRaw = JSONSchema.make(def.characteristicsSchema) as unknown
-    const normalized = normalizeDraft202012Node(generatedRaw)
-    if (!isRecord(normalized)) {
-      return yield* Effect.fail(
-        new BlueprintCompileError({
-          blueprintKey: def.key,
-          reason: "Compiled characteristicsSchema did not produce a JSON Schema object",
-        }),
-      )
-    }
+    const jsonSchemaObj = yield* compileBlueprintSchema(def.characteristicsSchema, def.key)
 
-    const jsonSchemaObj: Record<string, unknown> = {
-      ...normalized,
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-    }
-
-    const resolvedRoot = resolveLocalJsonSchemaRef(jsonSchemaObj, jsonSchemaObj)
-    if (!resolvedRoot) {
-      return yield* Effect.fail(
-        new BlueprintCompileError({
-          blueprintKey: def.key,
-          reason: "Root JSON Schema contains an unresolvable or cyclic $ref",
-        }),
-      )
-    }
-    const rootProps = isRecord(resolvedRoot["properties"])
-      ? (resolvedRoot["properties"] as Record<string, unknown>)
+    const rootProps = isRecord(jsonSchemaObj["properties"])
+      ? (jsonSchemaObj["properties"] as Record<string, unknown>)
       : {}
 
     for (const section of def.uiSections) {
@@ -359,84 +579,90 @@ export const compileBlueprintManifest = <A, I>(
   })
 
 /**
- * Validates Layer-2 Tenant Override Subtype Discipline (ADR 0004 & ADR 0008):
- *   - Tenant overrides MAY narrow allowed enums, tighten min/max bounds, add an
- *     extra transition CEL guard, and cap autonomy strictly at or below the
- *     Layer-1 provider Blueprint.
- *   - Tenant overrides MUST NEVER drop base required fields, reference unknown
- *     fields, widen enums/bounds, introduce inverted/impossible bounds, or
- *     escalate autonomy above Layer-1 `maxAutonomyTier`.
+ * Validates Layer-2 Tenant Override Subtype Discipline (ADR 0004 & ADR 0008) and
+ * compiles the override into the exact Draft 2020-12 `schemaSubtypePatchJson`
+ * format accepted by Go's `MergeLayer2Schema` / `ApplyTenantBlueprintOverride` (`K12`).
  */
-export const validateLayer2SubtypeOverride = (
+export const compileTenantOverridePatchJson = (
   base: CompiledBlueprintManifest,
-  patch: TenantSubtypePatch,
+  patch: TenantSubtypePatch | TenantBlueprintOverrideManifest,
 ): Effect.Effect<string, BlueprintSubtypeViolationError> =>
   Effect.gen(function* () {
-    if (patch.blueprintKey !== base.key || patch.compatibleMajorVersion !== base.majorVersion) {
+    const manifest: TenantBlueprintOverrideManifest = patch
+    if (manifest.blueprintKey !== base.key || manifest.compatibleMajorVersion !== base.majorVersion) {
       return yield* Effect.fail(
         new BlueprintSubtypeViolationError({
-          blueprintKey: patch.blueprintKey,
-          reason: `Override major version (${patch.compatibleMajorVersion}) must match base (${base.key}@v${base.majorVersion})`,
+          blueprintKey: manifest.blueprintKey,
+          reason: `Override major version (${manifest.compatibleMajorVersion}) must match base (${base.key}@v${base.majorVersion})`,
         }),
       )
     }
 
-    if (patch.dropRequiredFields && patch.dropRequiredFields.length > 0) {
+    if (manifest.dropRequiredFields && manifest.dropRequiredFields.length > 0) {
       return yield* Effect.fail(
         new BlueprintSubtypeViolationError({
           blueprintKey: base.key,
-          field: patch.dropRequiredFields[0],
+          field: manifest.dropRequiredFields[0],
           reason: "Layer-2 tenant overrides cannot remove Layer-1 required fields",
         }),
       )
     }
 
-    if (patch.autonomyCap !== undefined) {
-      if (!VALID_AUTONOMY_TIERS.has(patch.autonomyCap)) {
+    if (manifest.autonomyCap !== undefined) {
+      if (!VALID_AUTONOMY_TIERS.has(manifest.autonomyCap)) {
         return yield* Effect.fail(
           new BlueprintSubtypeViolationError({
             blueprintKey: base.key,
-            reason: `Layer-2 autonomyCap (${String(patch.autonomyCap)}) must be a valid explicit AutonomyTier`,
+            reason: `Layer-2 autonomyCap (${String(manifest.autonomyCap)}) must be a valid explicit AutonomyTier`,
           }),
         )
       }
-      if (patch.autonomyCap > base.maxAutonomyTier) {
+      if (manifest.autonomyCap > base.maxAutonomyTier) {
         return yield* Effect.fail(
           new BlueprintSubtypeViolationError({
             blueprintKey: base.key,
-            reason: `Layer-2 autonomyCap (${patch.autonomyCap}) cannot exceed Layer-1 maxAutonomyTier (${base.maxAutonomyTier})`,
-          }),
-        )
-      }
-    }
-
-    if (patch.extraTransitionGuardExpr !== undefined) {
-      if (utf8Encoder.encode(patch.extraTransitionGuardExpr).byteLength > MAX_CEL_UTF8_BYTES) {
-        return yield* Effect.fail(
-          new BlueprintSubtypeViolationError({
-            blueprintKey: base.key,
-            reason: `extraTransitionGuardExpr exceeds ${MAX_CEL_UTF8_BYTES}-byte UTF-8 cost guard`,
+            reason: `Layer-2 autonomyCap (${manifest.autonomyCap}) cannot exceed Layer-1 maxAutonomyTier (${base.maxAutonomyTier})`,
           }),
         )
       }
     }
 
-    const resolvedRoot = resolveLocalJsonSchemaRef(base.jsonSchemaObj, base.jsonSchemaObj)
-    if (!resolvedRoot) {
+    for (const [celName, celExpr] of [
+      ["extraTransitionGuardExpr", manifest.extraTransitionGuardExpr],
+      ["extraUiVisibilityExpr", manifest.extraUiVisibilityExpr],
+      ["extraTeamRoutingExpr", manifest.extraTeamRoutingExpr],
+      ["extraPriorityCalcExpr", manifest.extraPriorityCalcExpr],
+    ] as const) {
+      if (celExpr !== undefined && utf8Encoder.encode(celExpr).byteLength > MAX_CEL_UTF8_BYTES) {
+        return yield* Effect.fail(
+          new BlueprintSubtypeViolationError({
+            blueprintKey: base.key,
+            reason: `${celName} exceeds ${MAX_CEL_UTF8_BYTES}-byte UTF-8 cost guard`,
+          }),
+        )
+      }
+    }
+
+    let normalizedBase: ReturnType<typeof parseAndNormalizeBlueprintSchema>
+    try {
+      normalizedBase = parseAndNormalizeBlueprintSchema(base.jsonSchemaObj)
+    } catch (err) {
       return yield* Effect.fail(
         new BlueprintSubtypeViolationError({
           blueprintKey: base.key,
-          reason: "Base Blueprint JSON Schema contains an unresolvable or cyclic root $ref",
+          reason:
+            err instanceof Error
+              ? `Base Blueprint JSON Schema is invalid: ${err.message}`
+              : "Base Blueprint JSON Schema is invalid",
         }),
       )
     }
 
-    const baseProps = isRecord(resolvedRoot["properties"])
-      ? (resolvedRoot["properties"] as Record<string, unknown>)
-      : {}
+    const patchProperties: Record<string, Record<string, unknown>> = {}
 
-    for (const [field, constraint] of Object.entries(patch.propertyConstraints ?? {})) {
-      if (!Object.hasOwn(baseProps, field)) {
+    for (const [field, constraint] of Object.entries(manifest.propertyConstraints ?? {})) {
+      const baseProp = normalizedBase.properties.get(field)
+      if (!baseProp) {
         return yield* Effect.fail(
           new BlueprintSubtypeViolationError({
             blueprintKey: base.key,
@@ -445,25 +671,16 @@ export const validateLayer2SubtypeOverride = (
           }),
         )
       }
-      const rawBaseProp = baseProps[field]
-      if (!isRecord(rawBaseProp)) {
-        return yield* Effect.fail(
-          new BlueprintSubtypeViolationError({
-            blueprintKey: base.key,
-            field,
-            reason: `Base property "${field}" is not a JSON Schema object`,
-          }),
-        )
+
+      const propPatch: Record<string, unknown> = {}
+      if (baseProp.type) {
+        propPatch["type"] = baseProp.type
       }
-      const baseProp = resolveLocalJsonSchemaRef(base.jsonSchemaObj, rawBaseProp)
-      if (!baseProp) {
-        return yield* Effect.fail(
-          new BlueprintSubtypeViolationError({
-            blueprintKey: base.key,
-            field,
-            reason: `Base property "${field}" contains an unresolvable or cyclic $ref`,
-          }),
-        )
+      if (constraint.title !== undefined) {
+        propPatch["title"] = constraint.title
+      }
+      if (constraint.description !== undefined) {
+        propPatch["description"] = constraint.description
       }
 
       if (constraint.enum !== undefined) {
@@ -476,7 +693,7 @@ export const validateLayer2SubtypeOverride = (
             }),
           )
         }
-        const allowedSet = extractBaseAllowedStringLiterals(base.jsonSchemaObj, baseProp)
+        const allowedSet = extractBaseAllowedStringLiterals(baseProp)
         if (!allowedSet) {
           return yield* Effect.fail(
             new BlueprintSubtypeViolationError({
@@ -497,12 +714,20 @@ export const validateLayer2SubtypeOverride = (
             )
           }
         }
+        propPatch["type"] = baseProp.type ?? "string"
+        propPatch["enum"] = [...constraint.enum]
+      }
+
+      if (constraint.const !== undefined) {
+        propPatch["const"] = constraint.const
       }
 
       const hasMin = constraint.minimum !== undefined
       const hasMax = constraint.maximum !== undefined
-      if (hasMin || hasMax) {
-        const baseType = baseProp["type"]
+      const hasExMin = constraint.exclusiveMinimum !== undefined
+      const hasExMax = constraint.exclusiveMaximum !== undefined
+      if (hasMin || hasMax || hasExMin || hasExMax) {
+        const baseType = baseProp.type
         if (baseType !== "number" && baseType !== "integer") {
           return yield* Effect.fail(
             new BlueprintSubtypeViolationError({
@@ -513,29 +738,22 @@ export const validateLayer2SubtypeOverride = (
           )
         }
         const isInt = baseType === "integer"
-
-        if (hasMin) {
-          const minVal = constraint.minimum!
-          if (!Number.isFinite(minVal) || (isInt && !Number.isInteger(minVal))) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override minimum (${String(minVal)}) must be a finite ${isInt ? "integer" : "number"}`,
-              }),
-            )
-          }
-        }
-        if (hasMax) {
-          const maxVal = constraint.maximum!
-          if (!Number.isFinite(maxVal) || (isInt && !Number.isInteger(maxVal))) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override maximum (${String(maxVal)}) must be a finite ${isInt ? "integer" : "number"}`,
-              }),
-            )
+        for (const [boundName, boundVal] of [
+          ["minimum", constraint.minimum],
+          ["maximum", constraint.maximum],
+          ["exclusiveMinimum", constraint.exclusiveMinimum],
+          ["exclusiveMaximum", constraint.exclusiveMaximum],
+        ] as const) {
+          if (boundVal !== undefined) {
+            if (!Number.isFinite(boundVal) || (isInt && !Number.isInteger(boundVal))) {
+              return yield* Effect.fail(
+                new BlueprintSubtypeViolationError({
+                  blueprintKey: base.key,
+                  field,
+                  reason: `Override ${boundName} (${String(boundVal)}) must be a finite ${isInt ? "integer" : "number"}`,
+                }),
+              )
+            }
           }
         }
 
@@ -548,17 +766,20 @@ export const validateLayer2SubtypeOverride = (
             }),
           )
         }
+        if (hasExMin && hasExMax && constraint.exclusiveMinimum! >= constraint.exclusiveMaximum!) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override exclusiveMinimum (${constraint.exclusiveMinimum}) must be less than exclusiveMaximum (${constraint.exclusiveMaximum})`,
+            }),
+          )
+        }
 
-        const baseMin = typeof baseProp["minimum"] === "number" ? baseProp["minimum"] : undefined
-        const baseExMin =
-          typeof baseProp["exclusiveMinimum"] === "number"
-            ? baseProp["exclusiveMinimum"]
-            : undefined
-        const baseMax = typeof baseProp["maximum"] === "number" ? baseProp["maximum"] : undefined
-        const baseExMax =
-          typeof baseProp["exclusiveMaximum"] === "number"
-            ? baseProp["exclusiveMaximum"]
-            : undefined
+        const baseMin = baseProp.minimum
+        const baseExMin = baseProp.exclusiveMinimum
+        const baseMax = baseProp.maximum
+        const baseExMax = baseProp.exclusiveMaximum
 
         if (hasMin) {
           const minVal = constraint.minimum!
@@ -598,6 +819,7 @@ export const validateLayer2SubtypeOverride = (
               }),
             )
           }
+          propPatch["minimum"] = minVal
         }
 
         if (hasMax) {
@@ -638,23 +860,281 @@ export const validateLayer2SubtypeOverride = (
               }),
             )
           }
+          propPatch["maximum"] = maxVal
         }
+
+        if (hasExMin) {
+          const exMinVal = constraint.exclusiveMinimum!
+          if (baseExMin !== undefined && exMinVal < baseExMin) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMinimum (${exMinVal}) cannot be lower than base exclusiveMinimum (${baseExMin})`,
+              }),
+            )
+          }
+          if (baseMin !== undefined && exMinVal < baseMin) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMinimum (${exMinVal}) cannot be lower than base minimum (${baseMin})`,
+              }),
+            )
+          }
+          if (baseMax !== undefined && exMinVal >= baseMax) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMinimum (${exMinVal}) must be less than base maximum (${baseMax})`,
+              }),
+            )
+          }
+          propPatch["exclusiveMinimum"] = exMinVal
+        }
+
+        if (hasExMax) {
+          const exMaxVal = constraint.exclusiveMaximum!
+          if (baseExMax !== undefined && exMaxVal > baseExMax) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMaximum (${exMaxVal}) cannot exceed base exclusiveMaximum (${baseExMax})`,
+              }),
+            )
+          }
+          if (baseMax !== undefined && exMaxVal > baseMax) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMaximum (${exMaxVal}) cannot exceed base maximum (${baseMax})`,
+              }),
+            )
+          }
+          if (baseMin !== undefined && exMaxVal <= baseMin) {
+            return yield* Effect.fail(
+              new BlueprintSubtypeViolationError({
+                blueprintKey: base.key,
+                field,
+                reason: `Override exclusiveMaximum (${exMaxVal}) must be greater than base minimum (${baseMin})`,
+              }),
+            )
+          }
+          propPatch["exclusiveMaximum"] = exMaxVal
+        }
+      }
+
+      if (constraint.minLength !== undefined) {
+        if (!Number.isInteger(constraint.minLength) || constraint.minLength < 0) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override minLength must be a non-negative integer`,
+            }),
+          )
+        }
+        if (baseProp.minLength !== undefined && constraint.minLength < baseProp.minLength) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override minLength (${constraint.minLength}) cannot be lower than base minLength (${baseProp.minLength})`,
+            }),
+          )
+        }
+        propPatch["minLength"] = constraint.minLength
+      }
+      if (constraint.maxLength !== undefined) {
+        if (!Number.isInteger(constraint.maxLength) || constraint.maxLength < 0) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override maxLength must be a non-negative integer`,
+            }),
+          )
+        }
+        if (baseProp.maxLength !== undefined && constraint.maxLength > baseProp.maxLength) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override maxLength (${constraint.maxLength}) cannot exceed base maxLength (${baseProp.maxLength})`,
+            }),
+          )
+        }
+        propPatch["maxLength"] = constraint.maxLength
+      }
+      if (constraint.pattern !== undefined) {
+        propPatch["pattern"] = constraint.pattern
+      }
+      if (constraint.format !== undefined) {
+        if (
+          baseProp.format &&
+          baseProp.format !== constraint.format &&
+          !(baseProp.format === "uri" && (constraint.format === "url" || constraint.format === "https-url")) &&
+          !(baseProp.format === "url" && constraint.format === "https-url")
+        ) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override cannot change base format "${baseProp.format}" to "${constraint.format}"`,
+            }),
+          )
+        }
+        propPatch["format"] = constraint.format
+      }
+      if (constraint.minItems !== undefined) {
+        if (baseProp.minItems !== undefined && constraint.minItems < baseProp.minItems) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override minItems (${constraint.minItems}) cannot be lower than base minItems (${baseProp.minItems})`,
+            }),
+          )
+        }
+        propPatch["minItems"] = constraint.minItems
+      }
+      if (constraint.maxItems !== undefined) {
+        if (baseProp.maxItems !== undefined && constraint.maxItems > baseProp.maxItems) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field,
+              reason: `Override maxItems (${constraint.maxItems}) cannot exceed base maxItems (${baseProp.maxItems})`,
+            }),
+          )
+        }
+        propPatch["maxItems"] = constraint.maxItems
+      }
+      if (constraint.uniqueItems) {
+        propPatch["uniqueItems"] = true
+      }
+      if (constraint.items !== undefined) {
+        propPatch["items"] = constraint.items
+      }
+
+      patchProperties[field] = propPatch
+    }
+
+    for (const [extraKey, extraSpec] of Object.entries(manifest.extraProperties ?? {})) {
+      if (normalizedBase.properties.has(extraKey)) {
+        return yield* Effect.fail(
+          new BlueprintSubtypeViolationError({
+            blueprintKey: base.key,
+            field: extraKey,
+            reason: `extraProperties "${extraKey}" already exists on base Blueprint; use propertyConstraints to narrow it`,
+          }),
+        )
+      }
+      patchProperties[extraKey] = { ...extraSpec }
+    }
+
+    const patchSchema: Record<string, unknown> = {
+      type: "object",
+      properties: patchProperties,
+    }
+
+    if (manifest.additionalRequiredFields && manifest.additionalRequiredFields.length > 0) {
+      const uniqueReq: Array<string> = []
+      const seenReq = new Set<string>()
+      for (const reqKey of manifest.additionalRequiredFields) {
+        const trimmed = reqKey.trim()
+        if (!trimmed) continue
+        if (!normalizedBase.properties.has(trimmed) && !Object.hasOwn(patchProperties, trimmed)) {
+          return yield* Effect.fail(
+            new BlueprintSubtypeViolationError({
+              blueprintKey: base.key,
+              field: trimmed,
+              reason: `additionalRequiredFields references unknown property "${trimmed}"`,
+            }),
+          )
+        }
+        if (!seenReq.has(trimmed)) {
+          seenReq.add(trimmed)
+          uniqueReq.push(trimmed)
+        }
+      }
+      if (uniqueReq.length > 0) {
+        patchSchema["required"] = uniqueReq
       }
     }
 
-    const serializedOverride: Record<string, unknown> = {
-      compatibleMajorVersion: patch.compatibleMajorVersion,
-      propertyConstraints: patch.propertyConstraints ?? {},
-    }
-    if (patch.autonomyCap !== undefined) {
-      serializedOverride["autonomyCap"] = patch.autonomyCap
-    }
-    if (patch.extraTransitionGuardExpr !== undefined) {
-      serializedOverride["extraTransitionGuardExpr"] = patch.extraTransitionGuardExpr
+    if (manifest.additionalProperties === false) {
+      patchSchema["additionalProperties"] = false
     }
 
-    return JSON.stringify(serializedOverride)
+    try {
+      parseAndNormalizeBlueprintSchema(patchSchema)
+    } catch (err) {
+      return yield* Effect.fail(
+        new BlueprintSubtypeViolationError({
+          blueprintKey: base.key,
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      )
+    }
+
+    return JSON.stringify(patchSchema)
   })
+
+/**
+ * Converts a `TenantBlueprintOverrideManifest` into the exact ConnectRPC
+ * `ApplyTenantBlueprintOverrideRequest` input payload (with Go-compatible
+ * `schemaSubtypePatchJson`, `celGuardExtensions`, and `autonomyCap`) (`K12`).
+ */
+export const toUpsertTenantBlueprintOverrideInput = (
+  base: CompiledBlueprintManifest,
+  override: TenantSubtypePatch | TenantBlueprintOverrideManifest,
+): Effect.Effect<UpsertTenantBlueprintOverrideInput, BlueprintSubtypeViolationError> =>
+  Effect.gen(function* () {
+    const manifest: TenantBlueprintOverrideManifest = override
+    const schemaSubtypePatchJson = yield* compileTenantOverridePatchJson(base, manifest)
+
+    const hasCel =
+      manifest.extraUiVisibilityExpr !== undefined ||
+      manifest.extraTransitionGuardExpr !== undefined ||
+      manifest.extraTeamRoutingExpr !== undefined ||
+      manifest.extraPriorityCalcExpr !== undefined
+
+    return {
+      idempotencyKey:
+        manifest.idempotencyKey ??
+        `override:${manifest.tenantId}:${manifest.blueprintKey}:v${manifest.compatibleMajorVersion}`,
+      tenantId: manifest.tenantId,
+      blueprintKey: manifest.blueprintKey,
+      compatibleMajorVersion: manifest.compatibleMajorVersion,
+      expectedOverrideVersion: manifest.expectedOverrideVersion,
+      schemaSubtypePatchJson,
+      celGuardExtensions: hasCel
+        ? {
+            uiVisibilityExpr: manifest.extraUiVisibilityExpr ?? "",
+            transitionGuardExpr: manifest.extraTransitionGuardExpr ?? "",
+            teamRoutingExpr: manifest.extraTeamRoutingExpr ?? "",
+            priorityCalcExpr: manifest.extraPriorityCalcExpr ?? "",
+          }
+        : undefined,
+      autonomyCap: manifest.autonomyCap,
+      enabled: manifest.enabled ?? true,
+    }
+  })
+
+/**
+ * Validates Layer-2 Tenant Override Subtype Discipline (ADR 0004 & ADR 0008)
+ * and returns the Go-compatible Layer-2 `schemaSubtypePatchJson` string.
+ */
+export const validateLayer2SubtypeOverride = (
+  base: CompiledBlueprintManifest,
+  patch: TenantSubtypePatch | TenantBlueprintOverrideManifest,
+): Effect.Effect<string, BlueprintSubtypeViolationError> =>
+  compileTenantOverridePatchJson(base, patch)
 
 // =============================================================================
 // Canonical Day-1 Reference Blueprints (Effect Schema Powered)

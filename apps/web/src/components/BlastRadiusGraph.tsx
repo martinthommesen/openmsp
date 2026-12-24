@@ -1,5 +1,3 @@
-import { StatusBadge } from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
 import {
   type AnonymizedBlastRadiusSummary,
   type CorrelatedChangeEvent,
@@ -8,8 +6,10 @@ import {
   type SidGraphEdge,
   type SidGraphNode,
 } from "@openmsp/rpc-contracts"
+import { StatusBadge } from "@openmsp/ui"
+import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import React, { useEffect, useMemo, useState } from "react"
+import React, { useEffect, useId, useMemo, useState } from "react"
 
 const styles = stylex.create({
   wrapper: {
@@ -125,6 +125,39 @@ const styles = stylex.create({
     color: tokens.criticalText,
     fontSize: "0.75rem",
   },
+  relationshipSection: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.375rem",
+    padding: "0.625rem 0.75rem",
+    borderRadius: tokens.radiusMd,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgCanvas,
+  },
+  relationshipHeading: {
+    margin: 0,
+    fontSize: "0.75rem",
+    fontWeight: 650,
+    color: tokens.textSecondary,
+  },
+  relationshipList: {
+    margin: 0,
+    paddingLeft: "1.125rem",
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    fontSize: "0.75rem",
+    color: tokens.textPrimary,
+  },
+  predicateTag: {
+    fontFamily: tokens.fontMono,
+    fontSize: "0.6875rem",
+    fontWeight: 650,
+    color: tokens.textSecondary,
+    paddingInline: "0.25rem",
+  },
 })
 
 interface PositionedNode {
@@ -153,7 +186,7 @@ const layerColumn = (layer: SidEntityLayer): { col: number; tag: string } => {
 }
 
 const truncateLabel = (text: string, max = 23) =>
-  text.length > max ? `${text.slice(0, max - 1)}…` : text
+  text.length > max ? `${text.slice(0, max - 1)}...` : text
 
 export function BlastRadiusGraph(props: {
   readonly nodes: ReadonlyArray<SidGraphNode>
@@ -163,7 +196,10 @@ export function BlastRadiusGraph(props: {
   readonly correlatedChanges: ReadonlyArray<CorrelatedChangeEvent>
   readonly primaryResourceUri: string
 }) {
-  const [selectedUri, setSelectedUri] = useState<string>(props.primaryResourceUri)
+  const relationshipHeadingId = useId()
+  const [selectedUri, setSelectedUri] = useState<string>(
+    props.primaryResourceUri,
+  )
 
   useEffect(() => {
     setSelectedUri(props.primaryResourceUri)
@@ -210,7 +246,8 @@ export function BlastRadiusGraph(props: {
       {props.correlatedChanges.map((chg) => (
         <div key={chg.changeUri} {...stylex.props(styles.changeRow)}>
           <span>
-            Correlated {chg.changeKind} <strong>#{chg.commitOrRunId}</strong> ({chg.dependencyHopsFromOrigin} hops from fault)
+            Correlated {chg.changeKind} <strong>#{chg.commitOrRunId}</strong> (
+            {chg.dependencyHopsFromOrigin} hops from fault)
           </span>
           <span>Rollback target: {chg.rollbackTarget || "n/a"}</span>
         </div>
@@ -249,13 +286,19 @@ export function BlastRadiusGraph(props: {
             }
 
             return (
-              <g key={`${edge.sourceUri}-${edge.predicate}-${edge.targetUri}`}>
+              <g
+                key={`${edge.sourceUri}-${edge.predicate}-${edge.targetUri}`}
+                aria-hidden="true"
+              >
                 <line
                   x1={x1}
                   y1={y1}
                   x2={x2}
                   y2={y2}
-                  {...stylex.props(styles.edgeLine, isChange && styles.edgeSuspect)}
+                  {...stylex.props(
+                    styles.edgeLine,
+                    isChange && styles.edgeSuspect,
+                  )}
                 />
                 <text
                   x={sameColumn ? x1 + 6 : (x1 + x2) / 2}
@@ -321,7 +364,9 @@ export function BlastRadiusGraph(props: {
         <div {...stylex.props(styles.detailCard)}>
           <div {...stylex.props(styles.detailHeader)}>
             <strong>{activeNode.displayName}</strong>
-            <StatusBadge tone={activeNode.requireClientProdCosign ? "warning" : "neutral"}>
+            <StatusBadge
+              tone={activeNode.requireClientProdCosign ? "warning" : "neutral"}
+            >
               {activeNode.requireClientProdCosign
                 ? "Client Prod Co-Sign Required"
                 : activeNode.subtype || "SID Entity"}
@@ -330,10 +375,49 @@ export function BlastRadiusGraph(props: {
           <div {...stylex.props(styles.monoUri)}>{activeNode.sidUri}</div>
           {redactedCount > 0 ? (
             <StatusBadge tone="warning">
-              Shared infrastructure impacts {redactedCount} redacted sibling-tenant services
+              Shared infrastructure impacts {redactedCount} redacted
+              sibling-tenant services
             </StatusBadge>
           ) : null}
         </div>
+      ) : null}
+
+      {/* W20: Accessible textual relationship list with complete source, predicate, and target endpoints */}
+      {props.edges.length > 0 ? (
+        <section
+          aria-labelledby={relationshipHeadingId}
+          {...stylex.props(styles.relationshipSection)}
+        >
+          <h4
+            id={relationshipHeadingId}
+            {...stylex.props(styles.relationshipHeading)}
+          >
+            Dependency Relationships ({props.edges.length})
+          </h4>
+          <ul {...stylex.props(styles.relationshipList)}>
+            {props.edges.map((edge) => {
+              const srcNode = posByUri.get(edge.sourceUri)?.node
+              const dstNode = posByUri.get(edge.targetUri)?.node
+              const srcLabel = srcNode
+                ? `${srcNode.displayName} (${edge.sourceUri})`
+                : edge.sourceUri
+              const dstLabel = dstNode
+                ? `${dstNode.displayName} (${edge.targetUri})`
+                : edge.targetUri
+              return (
+                <li
+                  key={`rel-${edge.sourceUri}-${edge.predicate}-${edge.targetUri}`}
+                >
+                  <strong>{srcLabel}</strong>
+                  <span {...stylex.props(styles.predicateTag)}>
+                    {edge.predicate}
+                  </span>
+                  <strong>{dstLabel}</strong>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
       ) : null}
     </div>
   )

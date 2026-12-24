@@ -626,6 +626,7 @@ message OnCallOverride {
 
 message EscalationStep {
   int32 step_number = 1;
+  // Delay in seconds waited before dispatching this step.
   int32 delay_seconds = 2;
   string target_kind = 3; // "schedule" | "team_lead" | "subject"
   string target_id = 4;
@@ -642,6 +643,9 @@ message EscalationPolicy {
   bool trigger_on_sla_warning = 8;
   int64 version = 9;
   google.protobuf.Timestamp updated_at = 10;
+  // Acknowledgement wait window after the final step before cycle repeat or exhaustion.
+  int32 final_step_timeout_seconds = 11;
+  google.protobuf.Timestamp archived_at = 12;
 }
 
 message IncidentPage {
@@ -663,6 +667,9 @@ message IncidentPage {
   google.protobuf.Timestamp triggered_at = 16;
   google.protobuf.Timestamp updated_at = 17;
   VisibilityTier visibility = 18;
+  int32 current_cycle = 19;
+  string delivery_status = 20;
+  int64 pinned_policy_version = 21;
 }
 
 message UpsertOnCallScheduleRequest {
@@ -763,6 +770,7 @@ message UpsertEscalationPolicyRequest {
   int32 repeat_cycles = 7;
   int32 auto_trigger_max_priority = 8;
   bool trigger_on_sla_warning = 9;
+  int32 final_step_timeout_seconds = 10;
 }
 
 message UpsertEscalationPolicyResponse {

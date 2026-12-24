@@ -1,8 +1,8 @@
 # =============================================================================
 # Standalone Reference TMF ODA Canvas Component Manifest (`v1beta4`)
 # Note: Also dynamically templated by Helm in `deploy/helm/openmsp/templates/oda-component.yaml`
-# when `global.odaCanvas.emitComponentCRD: true` (supporting custom release namespaces
-# and Canvas gateway path prefixes).
+# when `global.odaCanvas.emitComponentCRD: true` and `controlPlane.tmfFacade.enabled: true`
+# (supporting custom release namespaces and Canvas gateway path prefixes).
 # =============================================================================
 apiVersion: oda.tmforum.org/v1beta4
 kind: Component
@@ -16,7 +16,7 @@ metadata:
 spec:
   id: TMFC-OPENMSP-001
   name: OpenMSPAutonomousServiceOperations
-  version: 1.0.0
+  version: 1.0.1
   description: >-
     Open-source multi-tenant Service Management, SID Service/Resource Topology
     Inventory, Assurance, Durable On-Call Escalations, Multi-Item Catalog
@@ -46,14 +46,6 @@ spec:
         implementation: openmsp-control-plane
         apiType: openapi
         path: /openmsp-core-operations/tmf-api/serviceCatalogManagement/v5
-        port: 8080
-      - name: resource-catalog-management
-        specification:
-          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF634-v5.0.0.oas.yaml
-            version: v5.0.0
-        implementation: openmsp-control-plane
-        apiType: openapi
-        path: /openmsp-core-operations/tmf-api/resourceCatalogManagement/v5
         port: 8080
       - name: usage-management
         specification:
@@ -102,14 +94,6 @@ spec:
         implementation: openmsp-control-plane
         apiType: openapi
         path: /openmsp-core-operations/tmf-api/troubleTicket/v5
-        port: 8080
-      - name: agreement-management
-        specification:
-          - url: http://openmsp-control-plane.openmsp.svc.cluster.local:8080/openapi/tmf/TMF651-v5.0.0.oas.yaml
-            version: v5.0.0
-        implementation: openmsp-control-plane
-        apiType: openapi
-        path: /openmsp-core-operations/tmf-api/agreementManagement/v5
         port: 8080
       - name: change-management
         specification:
@@ -188,6 +172,14 @@ spec:
         resources:
           - ServiceCreateEvent
           - ServiceAttributeValueChangeEvent
+      - name: resource-inventory-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: /openmsp-core-operations/tmf-api/resourceInventory/v5/hub
+        resources:
+          - ResourceCreateEvent
+          - ResourceAttributeValueChangeEvent
     subscribedEvents:
       - name: observability-and-gitops-events
         implementation: openmsp-signal-ingestor

@@ -74,6 +74,18 @@ export const makeControlPlaneSecretVaultLayer = (options: {
             return yield* Effect.fail(policyErr)
           }
 
+          const connectorBindingId = leaseOpts?.connectorBindingId?.trim() ?? ""
+          const agentExecutionId = leaseOpts?.agentExecutionId?.trim() ?? ""
+          if (!connectorBindingId || !agentExecutionId) {
+            return yield* Effect.fail(
+              new SecretResolutionError({
+                secretRefUri,
+                reason:
+                  "Control-Plane OpenBao secret lease requires non-empty connector_binding_id and agent_execution_id",
+              }),
+            )
+          }
+
           const jwt = options.getBearerToken
             ? yield* Effect.tryPromise({
                 try: async () => (await options.getBearerToken!()).trim(),
@@ -101,12 +113,8 @@ export const makeControlPlaneSecretVaultLayer = (options: {
                 body: JSON.stringify({
                   tenant_id: tenantId,
                   secret_ref_uri: secretRefUri,
-                  ...(leaseOpts?.connectorBindingId
-                    ? { connector_binding_id: leaseOpts.connectorBindingId }
-                    : {}),
-                  ...(leaseOpts?.agentExecutionId
-                    ? { agent_execution_id: leaseOpts.agentExecutionId }
-                    : {}),
+                  connector_binding_id: connectorBindingId,
+                  agent_execution_id: agentExecutionId,
                 }),
               }),
             catch: (err) =>

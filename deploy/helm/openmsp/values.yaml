@@ -1,5 +1,5 @@
 # =============================================================================
-# OpenMSP Hardened Master Helm Values (v1.0.0 Production GA)
+# OpenMSP Hardened Master Helm Values (v1.0.1 Production GA)
 # Deploys a 100% self-contained in-cluster stack in `k3d-dev` and supports
 # external/operator HA endpoints + CloudNativePG split clusters in `production-ha`.
 # =============================================================================
@@ -28,7 +28,7 @@ global:
   telemetry:
     enabled: false
     otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4318"
-    samplingRatio: 0.25
+    samplingRatio: 0.25 # Parent-based trace sampling ratio [0.0..1.0], wired to OPENMSP_OTEL_SAMPLING_RATIO
 
 secrets:
   # MANDATORY in `production-ha`: pre-existing Kubernetes Secret containing platform credentials & KMS keys:
@@ -53,17 +53,30 @@ internalTls:
     enabled: true
     duration: "2160h" # 90d
     renewBefore: "360h" # 15d
+  # Interval in ms for worker-ts in-process mTLS certificate reload checks (Secret is mounted without subPath)
+  workerReloadIntervalMs: 300000
 
 bootstrapJob:
   enabled: true
+  # Opt-in demo dataset seeding (`--seed-demo` / `OPENMSP_BOOTSTRAP_SEED_DEMO`).
+  # `null` resolves to `true` in `k3d-dev` and `false` in `production-ha`.
+  # Setting `seedDemo: true` in `production-ha` fails Helm render closed.
+  seedDemo: null
+  # Explicit Job retention after completion. `null` (default) omits `ttlSecondsAfterFinished` so
+  # GitOps reconcilers (ArgoCD/Flux) never recreate and re-run completed bootstrap Jobs.
+  # Set an integer >= 0 (e.g. 600) only if ephemeral Job garbage collection is explicitly desired.
+  ttlSecondsAfterFinished: null
   image:
     name: openmsp-bootstrap
-    tag: "1.0.0"
-  # Optional Stage 2b Zitadel Management API v1 auto-bootstrap (provisions OpenMSP Project, 7 roles & PKCE S256 web app)
+    tag: "1.0.1"
+  # Optional Stage 2b Zitadel Management API v1 auto-bootstrap (provisions OpenMSP Project, 7 roles & PKCE S256 web app).
+  # In `production-ha`, setting `adminPatSecretKey` requires BOTH `redirectUris` and `postLogoutUris`
+  # (or an `https://` `publicOrigin` from which `<publicOrigin>/auth/callback` and `<publicOrigin>/` are derived).
   zitadelBootstrap:
     adminUrl: ""
     adminPatSecretKey: ""
     hostHeader: ""
+    publicOrigin: ""
     redirectUris: ""
     postLogoutUris: ""
   # MANDATORY in `production-ha` when `bootstrapJob.enabled=true`
@@ -77,12 +90,12 @@ bootstrapJob:
 controlPlane:
   image:
     name: openmsp-control-plane
-    tag: "1.0.0"
+    tag: "1.0.1"
   replicas:
     k3dDev: 1
     productionHa: 3
   opa:
-    mode: embedded
+    mode: embedded # Validated strictly: "embedded"
   tmfFacade:
     enabled: true
     basePath: /tmf-api
@@ -104,7 +117,7 @@ controlPlane:
 workerTs:
   image:
     name: openmsp-worker-ts
-    tag: "1.0.0"
+    tag: "1.0.1"
   replicas:
     k3dDev: 1
     productionHa: 3
@@ -126,7 +139,7 @@ workerTs:
       kubernetes: true
   llm:
     k3dDevProvider: ollama-eu-north
-    k3dDevEndpoint: "" # Empty uses policy-enforcing local dev reasoning adapter without broken host.k3d.internal dependency
+    k3dDevEndpoint: "" # Empty leaves LLM unconfigured (fail-closed; no synthetic demo responses unless explicitly configured)
     productionProvider: local_vllm
     productionEndpoint: "http://vllm.ai.svc.cluster.local:8000/v1"
     apiKeySecretKey: ""
@@ -145,9 +158,11 @@ edgeWorker:
   enabled: false
   image:
     name: openmsp-edge-worker
-    tag: "1.0.0"
+    tag: "1.0.1"
   replicas: 1
-  edgeGatewayUrl: "https://openmsp-edge-gateway:8444"
+  # Empty derives `https://openmsp-edge-gateway:<controlPlane.edgeGateway.port>` from the single source of truth;
+  # set explicitly for external Gateway API `edge.<domain>:443` or LoadBalancer endpoints.
+  edgeGatewayUrl: ""
   tlsServerName: ""
   # MANDATORY when `edgeWorker.enabled=true` (MUST be distinct from `secrets.edgeMtlsSecretName`!)
   spiffeSecretName: ""
@@ -187,7 +202,7 @@ embeddings:
 web:
   image:
     name: openmsp-web
-    tag: "1.0.0"
+    tag: "1.0.1"
   replicas:
     k3dDev: 1
     productionHa: 2
@@ -218,6 +233,11 @@ postgresql:
     platformAppSecretName: "openmsp-pg-platform-app"
     pgBouncerEnabled: true
     maxPreparedStatements: "200"
+    # PostgreSQL 17 HA logical replication failover slot synchronization on `openmsp-pg-core`
+    failoverSlotSyncEnabled: true
+    # Optional CloudNativePG >= 1.25 declarative `Database` CRDs for `temporal` and `temporal_visibility`
+    # on `openmsp-pg-platform` (recommended when enabling bundled Temporal on an already-initialized cluster)
+    declarativeDatabases: false
     backupBucketUri: "" # e.g. "s3://openmsp-cnpg-pitr/" in production-ha
 
 nats:
@@ -266,12 +286,50 @@ openbao:
   image: "quay.io/openbao/openbao:2.1.0"
   storageSize: 10Gi
   externalAddress: ""
+  # In `production-ha`, wait for bundled OpenBao to report initialized + unsealed before running
+  # Stage 2 KMS key provisioning in `openmsp-bootstrap` (prevents opaque deadline failures on fresh Raft volumes).
+  waitForReadyBeforeBootstrap: true
+  # Production-HA auto-unseal configuration (`transit`, `awskms`, `gcpckms`, `azurekeyvault`, or `manual`).
+  # Operators running bundled OpenBao in `production-ha` MUST configure auto-unseal (or unseal manually)
+  # and initialize Raft storage (`bao operator init`) before `openmsp-bootstrap` completes, OR set
+  # `openbao.deployInCluster: false` + `openbao.externalAddress` for an external HA OpenBao/Vault cluster.
   autoUnseal:
-    productionMode: transit # "transit" | "cloud-kms"
-    transitAddress: ""
+    productionMode: transit # "transit" | "awskms" | "gcpckms" | "azurekeyvault" | "manual"
+    transitAddress: "" # Legacy shorthand alias for `autoUnseal.transit.address`
+    transit:
+      address: ""
+      keyName: "openmsp-autounseal"
+      mountPath: "transit/"
+      namespace: ""
+      tokenSecretKey: "" # Key in `secrets.existingSecretName` injected as `BAO_TOKEN` / `VAULT_TOKEN` for Transit auto-unseal
+      tlsCaCertFile: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+      disableRenewal: false
+    awskms:
+      region: ""
+      kmsKeyId: ""
+      endpoint: ""
+    gcpckms:
+      project: ""
+      region: ""
+      keyRing: ""
+      cryptoKey: ""
+    azurekeyvault:
+      tenantId: ""
+      clientId: ""
+      vaultName: ""
+      keyName: ""
+  # Optional non-prod/starter auto-init helper Job for bundled Raft OpenBao (default: false).
+  # Only enable in controlled staging/ephemeral environments with auto-unseal configured; in production,
+  # initialize OpenBao out-of-band with operator recovery key custody.
+  autoInit:
+    enabled: false
+    recoveryShares: 3
+    recoveryThreshold: 2
 
 objectStore:
   # Apache-2.0 SeaweedFS S3 + Object Lock WORM (zero AGPLv3 MinIO copyleft!)
+  # Note: Bundled SeaweedFS runs as a single replica with PDB `maxUnavailable: 1` to permit planned node drains.
+  # For zero-downtime HA object storage, set `deploySeaweedFsInCluster: false` and supply managed redundant S3 via `externalS3Endpoint`.
   deploySeaweedFsInCluster: true
   image: "chrislusf/seaweedfs:3.80"
   storageSize: 20Gi

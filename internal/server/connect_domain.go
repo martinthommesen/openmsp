@@ -210,6 +210,9 @@ func (s *ControlPlaneServer) GetProvider(ctx context.Context, req *connect.Reque
 	if _, err := s.State.AuthenticateRequest(ctx, req.Header()); err != nil {
 		return nil, err
 	}
+	if _, err := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency); err != nil {
+		return nil, err
+	}
 	prov, err := s.State.ProviderMetadata(ctx)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -283,7 +286,10 @@ func (s *ControlPlaneServer) GetTenant(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadPortal, false, minZed); err != nil {
 		return nil, err
@@ -315,7 +321,10 @@ func (s *ControlPlaneServer) ListAuthorizedTenants(ctx context.Context, req *con
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 
 	if s.State.PGStore != nil {
 		provID, _ := s.State.ProviderIDs()
@@ -382,16 +391,18 @@ func (s *ControlPlaneServer) ListAuthorizedTenants(ctx context.Context, req *con
 			}
 			return list[i].DisplayName < list[j].DisplayName
 		})
+		paged, pageResp, pErr := paginateSlice(list, req.Msg.Page)
+		if pErr != nil {
+			return nil, pErr
+		}
 		return connect.NewResponse(&v1.ListAuthorizedTenantsResponse{
-			Tenants:     list,
-			Page:        &v1.PageResponse{TotalCount: int64(len(list))},
+			Tenants:     paged,
+			Page:        pageResp,
 			Consistency: s.State.currentConsistency(),
 		}), nil
 	}
 
 	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-
 	var list []*v1.Tenant
 	for _, t := range s.State.tenants {
 		if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
@@ -412,16 +423,22 @@ func (s *ControlPlaneServer) ListAuthorizedTenants(ctx context.Context, req *con
 		}
 		list = append(list, cloned)
 	}
+	cons := s.State.currentConsistency()
+	s.State.mu.RUnlock()
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].IsProviderRootInfra != list[j].IsProviderRootInfra {
 			return !list[i].IsProviderRootInfra
 		}
 		return list[i].DisplayName < list[j].DisplayName
 	})
+	paged, pageResp, pErr := paginateSlice(list, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
 	return connect.NewResponse(&v1.ListAuthorizedTenantsResponse{
-		Tenants:     list,
-		Page:        &v1.PageResponse{TotalCount: int64(len(list))},
-		Consistency: s.State.currentConsistency(),
+		Tenants:     paged,
+		Page:        pageResp,
+		Consistency: cons,
 	}), nil
 }
 
@@ -437,7 +454,7 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 	if slug == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("slug is required"))
 	}
-	provID, _ := s.State.ProviderIDs()
+	provID, rootInfraID := s.State.ProviderIDs()
 	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
 		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
 			ResourceType: authz.TypeProviderOrg,
@@ -457,115 +474,117 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 		}
 	}
 
-	tenantID := id.NewV7()
-	now := timestamppb.Now()
-	gov := proto.Clone(req.Msg.AutonomyGovernance).(*v1.AutonomyGovernancePolicy)
-	if gov == nil {
-		gov = &v1.AutonomyGovernancePolicy{
-			Tier2MaxImpactedCfs:        1,
-			Tier3MaxImpactedCfsPerCall: 3,
-			Tier3HourlyCfsBlastBudget:  5,
-			MinAutoConfidence:          0.85,
-			MinTier3Confidence:         0.92,
+	return runIdempotent(ctx, s.State, caller, rootInfraID, openmspv1connect.PartyServiceCreateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateTenantResponse, error) {
+		tenantID := id.NewV7()
+		now := timestamppb.Now()
+		gov := proto.Clone(req.Msg.AutonomyGovernance).(*v1.AutonomyGovernancePolicy)
+		if gov == nil {
+			gov = &v1.AutonomyGovernancePolicy{
+				Tier2MaxImpactedCfs:        1,
+				Tier3MaxImpactedCfsPerCall: 3,
+				Tier3HourlyCfsBlastBudget:  5,
+				MinAutoConfidence:          0.85,
+				MinTier3Confidence:         0.92,
+			}
 		}
-	}
-	tier := req.Msg.DefaultAutonomyTier
-	if tier == v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		tier = v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED
-	}
-	t := &v1.Tenant{
-		Id:                    tenantID,
-		ProviderId:            provID,
-		Slug:                  slug,
-		DisplayName:           req.Msg.DisplayName,
-		IsProviderRootInfra:   false,
-		Status:                v1.TenantStatus_TENANT_STATUS_ACTIVE,
-		ZitadelOrgId:          req.Msg.ZitadelOrgId,
-		OpenbaoTransitKekName: "tenant-kek-" + tenantID,
-		DefaultAutonomyTier:   tier,
-		LlmRoutingPolicy:      proto.Clone(req.Msg.LlmRoutingPolicy).(*v1.LlmRoutingPolicy),
-		AutonomyGovernance:    gov,
-		WhiteLabelConfig:      proto.Clone(req.Msg.WhiteLabelConfig).(*v1.WhiteLabelConfig),
-		Version:               1,
-		CreatedAt:             now,
-		UpdatedAt:             now,
-	}
+		tier := req.Msg.DefaultAutonomyTier
+		if tier == v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
+			tier = v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED
+		}
+		t := &v1.Tenant{
+			Id:                    tenantID,
+			ProviderId:            provID,
+			Slug:                  slug,
+			DisplayName:           req.Msg.DisplayName,
+			IsProviderRootInfra:   false,
+			Status:                v1.TenantStatus_TENANT_STATUS_ACTIVE,
+			ZitadelOrgId:          req.Msg.ZitadelOrgId,
+			OpenbaoTransitKekName: "tenant-kek-" + tenantID,
+			DefaultAutonomyTier:   tier,
+			LlmRoutingPolicy:      proto.Clone(req.Msg.LlmRoutingPolicy).(*v1.LlmRoutingPolicy),
+			AutonomyGovernance:    gov,
+			WhiteLabelConfig:      proto.Clone(req.Msg.WhiteLabelConfig).(*v1.WhiteLabelConfig),
+			Version:               1,
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		}
 
-	if s.State.PGStore != nil {
-		if _, exists, _ := s.State.LookupTenantInternal(ctx, slug); exists {
-			return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("tenant slug %q already exists", slug))
-		}
-		adminSess := postgres.SessionContext{
-			ScopeMode:           "platform_admin",
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}
-		if err := s.State.PGStore.UpsertTenant(ctx, adminSess, t); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		if s.State.Authz != nil {
-			rels := []authz.Relationship{
-				{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+		if s.State.PGStore != nil {
+			if _, exists, _ := s.State.LookupTenantInternal(ctx, slug); exists {
+				return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("tenant slug %q already exists", slug))
 			}
-			if !gov.GetRequireJitForMsp() {
-				rels = append(rels,
-					authz.Relationship{
+			adminSess := postgres.SessionContext{
+				ScopeMode:           "platform_admin",
+				ProviderID:          provID,
+				ActorPseudonymID:    caller.SubjectID,
+				AuthorizedTenantIDs: []string{tenantID},
+				WriteTenantID:       tenantID,
+			}
+			if err := s.State.PGStore.UpsertTenant(ctx, adminSess, t); err != nil {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+			if s.State.Authz != nil {
+				rels := []authz.Relationship{
+					{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
+				}
+				if !gov.GetRequireJitForMsp() {
+					rels = append(rels,
+						authz.Relationship{
+							ResourceType: authz.TypeTenantOrg,
+							ResourceID:   tenantID,
+							Relation:     "provider_global_access_enabled",
+							SubjectType:  authz.TypeProviderOrg,
+							SubjectID:    provID,
+						},
+						authz.Relationship{
+							ResourceType: authz.TypeTenantOrg,
+							ResourceID:   tenantID,
+							Relation:     "active_agent",
+							SubjectType:  authz.TypeAgentPrincipal,
+							SubjectID:    id.DemoActorAgentID,
+						},
+					)
+				} else {
+					rels = append(rels, authz.Relationship{
 						ResourceType: authz.TypeTenantOrg,
 						ResourceID:   tenantID,
-						Relation:     "provider_global_access_enabled",
-						SubjectType:  authz.TypeProviderOrg,
-						SubjectID:    provID,
-					},
-					authz.Relationship{
-						ResourceType: authz.TypeTenantOrg,
-						ResourceID:   tenantID,
-						Relation:     "active_agent",
-						SubjectType:  authz.TypeAgentPrincipal,
-						SubjectID:    id.DemoActorAgentID,
-					},
-				)
-			} else {
-				rels = append(rels, authz.Relationship{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   tenantID,
-					Relation:     "eligible_jit_operator",
-					SubjectType:  authz.TypeUser,
-					SubjectID:    caller.SubjectID,
-				})
+						Relation:     "eligible_jit_operator",
+						SubjectType:  authz.TypeUser,
+						SubjectID:    caller.SubjectID,
+					})
+				}
+				zed, rErr := s.State.Authz.UpsertRelationships(ctx, rels)
+				if rErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("sync SpiceDB tenant relationships: %w", rErr))
+				}
+				s.State.RecordZedToken(zed)
 			}
-			zed, rErr := s.State.Authz.UpsertRelationships(ctx, rels)
-			if rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("sync SpiceDB tenant relationships: %w", rErr))
+			seal, aErr := s.State.AppendAuditContext(ctx, adminSess, tenantID, caller, "tenant.created", "openmsp://tenant/"+tenantID, map[string]any{"slug": t.Slug, "tier": t.DefaultAutonomyTier.String()})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
-			s.State.RecordZedToken(zed)
+			return &v1.CreateTenantResponse{
+				Tenant:      proto.Clone(t).(*v1.Tenant),
+				Consistency: s.State.nextConsistency(),
+				AuditSeal:   seal,
+			}, nil
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, adminSess, tenantID, caller, "tenant.created", "openmsp://tenant/"+tenantID, map[string]any{"slug": t.Slug, "tier": t.DefaultAutonomyTier.String()})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		for _, existing := range s.State.tenants {
+			if strings.EqualFold(existing.Slug, slug) {
+				return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("tenant slug %q already exists", slug))
+			}
 		}
-		return connect.NewResponse(&v1.CreateTenantResponse{
+		s.State.tenants[tenantID] = t
+		seal := s.State.appendAuditLocked(tenantID, caller, "tenant.created", "openmsp://tenant/"+tenantID, map[string]any{"slug": t.Slug, "tier": t.DefaultAutonomyTier.String()})
+		return &v1.CreateTenantResponse{
 			Tenant:      proto.Clone(t).(*v1.Tenant),
 			Consistency: s.State.nextConsistency(),
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	for _, existing := range s.State.tenants {
-		if strings.EqualFold(existing.Slug, slug) {
-			return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("tenant slug %q already exists", slug))
-		}
-	}
-	s.State.tenants[tenantID] = t
-	seal := s.State.appendAuditLocked(tenantID, caller, "tenant.created", "openmsp://tenant/"+tenantID, map[string]any{"slug": t.Slug, "tier": t.DefaultAutonomyTier.String()})
-	return connect.NewResponse(&v1.CreateTenantResponse{
-		Tenant:      proto.Clone(t).(*v1.Tenant),
-		Consistency: s.State.nextConsistency(),
-		AuditSeal:   seal,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Request[v1.UpdateTenantRequest]) (*connect.Response[v1.UpdateTenantResponse], error) {
@@ -581,23 +600,149 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may change tenant lifecycle status"))
 	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpdateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpdateTenantResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if caller.IsMSP() {
+				sess.ScopeMode = "platform_admin"
+			}
+			var (
+				t          *v1.Tenant
+				prevReqJIT bool
+			)
+			// B02: Lock tenant row FOR UPDATE and validate `expected_version` atomically in SQL!
+			txErr := s.State.PGStore.WithTx(ctx, sess, func(tx pgx.Tx) error {
+				var curVer int64
+				if qErr := tx.QueryRow(ctx, `SELECT version FROM public.tenants WHERE id = $1::UUID FOR UPDATE`, tenantID).Scan(&curVer); qErr != nil {
+					return qErr
+				}
+				if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != curVer {
+					return fmt.Errorf("%w: tenant %s has version %d, expected %d", postgres.ErrVersionConflict, tenantID, curVer, req.Msg.ExpectedVersion)
+				}
+				return nil
+			})
+			if txErr != nil {
+				return nil, mapStoreErrorToConnect(txErr)
+			}
+			t, gErr := s.State.PGStore.GetTenant(ctx, sess, tenantID)
+			if gErr != nil {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
+			}
+			if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != t.Version {
+				return nil, connect.NewError(connect.CodeAborted, errors.New("optimistic concurrency version mismatch"))
+			}
+			prevReqJIT = t.GetAutonomyGovernance().GetRequireJitForMsp()
+			expectedVer := t.Version
+			if req.Msg.ExpectedVersion > 0 {
+				expectedVer = req.Msg.ExpectedVersion
+			}
+			if req.Msg.DisplayName != nil {
+				t.DisplayName = *req.Msg.DisplayName
+			}
+			if req.Msg.Status != nil {
+				t.Status = *req.Msg.Status
+			}
+			if req.Msg.DefaultAutonomyTier != nil {
+				t.DefaultAutonomyTier = *req.Msg.DefaultAutonomyTier
+			}
+			if req.Msg.LlmRoutingPolicy != nil {
+				t.LlmRoutingPolicy = proto.Clone(req.Msg.LlmRoutingPolicy).(*v1.LlmRoutingPolicy)
+			}
+			if req.Msg.AutonomyGovernance != nil {
+				t.AutonomyGovernance = proto.Clone(req.Msg.AutonomyGovernance).(*v1.AutonomyGovernancePolicy)
+			}
+			if req.Msg.WhiteLabelConfig != nil {
+				t.WhiteLabelConfig = proto.Clone(req.Msg.WhiteLabelConfig).(*v1.WhiteLabelConfig)
+			}
+			t.Version = expectedVer + 1
+			t.UpdatedAt = timestamppb.Now()
+
+			marshalObjOrEmpty := func(v any) string {
+				b, mErr := json.Marshal(v)
+				if mErr != nil || len(b) == 0 || string(b) == "null" {
+					return "{}"
+				}
+				return string(b)
+			}
+			llmJSON := marshalObjOrEmpty(t.LlmRoutingPolicy)
+			govJSON := marshalObjOrEmpty(t.AutonomyGovernance)
+			wlJSON := marshalObjOrEmpty(t.WhiteLabelConfig)
+			casErr := s.State.PGStore.WithTx(ctx, sess, func(tx pgx.Tx) error {
+				tag, uErr := tx.Exec(ctx, `
+					UPDATE public.tenants
+					   SET display_name = $2,
+					       status = $3,
+					       default_autonomy_tier = $4::autonomy_tier,
+					       llm_routing_policy = $5::JSONB,
+					       autonomy_governance = $6::JSONB,
+					       white_label_config = $7::JSONB,
+					       version = version + 1,
+					       updated_at = now()
+					 WHERE id = $1::UUID
+					   AND version = $8
+				`, t.Id, t.DisplayName, postgres.ToSQLTenantStatus(t.Status), postgres.ToSQLAutonomyTier(t.DefaultAutonomyTier),
+					llmJSON, govJSON, wlJSON, expectedVer)
+				if uErr != nil {
+					return uErr
+				}
+				if tag.RowsAffected() == 0 {
+					return fmt.Errorf("%w: tenant %s concurrent modification", postgres.ErrVersionConflict, t.Id)
+				}
+				return nil
+			})
+			if casErr != nil {
+				return nil, mapStoreErrorToConnect(casErr)
+			}
+			nowReqJIT := t.GetAutonomyGovernance().GetRequireJitForMsp()
+			if s.State.Authz != nil && prevReqJIT != nowReqJIT {
+				provID, _ := s.State.ProviderIDs()
+				toggleRels := []authz.Relationship{
+					{
+						ResourceType: authz.TypeTenantOrg,
+						ResourceID:   t.Id,
+						Relation:     "provider_global_access_enabled",
+						SubjectType:  authz.TypeProviderOrg,
+						SubjectID:    provID,
+					},
+					{
+						ResourceType: authz.TypeTenantOrg,
+						ResourceID:   t.Id,
+						Relation:     "active_agent",
+						SubjectType:  authz.TypeAgentPrincipal,
+						SubjectID:    id.DemoActorAgentID,
+					},
+				}
+				var zed string
+				if nowReqJIT {
+					zed, _ = s.State.Authz.DeleteRelationships(ctx, toggleRels)
+				} else {
+					zed, _ = s.State.Authz.UpsertRelationships(ctx, toggleRels)
+				}
+				s.State.RecordZedToken(zed)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.updated", "openmsp://tenant/"+t.Id, map[string]any{"version": t.Version, "tier": t.DefaultAutonomyTier.String()})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpdateTenantResponse{
+				Tenant:      t,
+				Consistency: s.State.nextConsistency(),
+				AuditSeal:   seal,
+			}, nil
 		}
-		// Ensure platform_admin scope when MSP operator updates tenant row (tenants_update policy)
-		if caller.IsMSP() {
-			sess.ScopeMode = "platform_admin"
-		}
-		t, gErr := s.State.PGStore.GetTenant(ctx, sess, tenantID)
-		if gErr != nil {
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		t := s.State.tenants[tenantID]
+		if t == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 		}
 		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != t.Version {
 			return nil, connect.NewError(connect.CodeAborted, errors.New("optimistic concurrency version mismatch"))
 		}
-		prevReqJIT := t.GetAutonomyGovernance().GetRequireJitForMsp()
 		if req.Msg.DisplayName != nil {
 			t.DisplayName = *req.Msg.DisplayName
 		}
@@ -618,80 +763,13 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 		}
 		t.Version++
 		t.UpdatedAt = timestamppb.Now()
-
-		if err := s.State.PGStore.UpsertTenant(ctx, sess, t); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		nowReqJIT := t.GetAutonomyGovernance().GetRequireJitForMsp()
-		if s.State.Authz != nil && prevReqJIT != nowReqJIT {
-			provID, _ := s.State.ProviderIDs()
-			toggleRels := []authz.Relationship{
-				{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   t.Id,
-					Relation:     "provider_global_access_enabled",
-					SubjectType:  authz.TypeProviderOrg,
-					SubjectID:    provID,
-				},
-				{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   t.Id,
-					Relation:     "active_agent",
-					SubjectType:  authz.TypeAgentPrincipal,
-					SubjectID:    id.DemoActorAgentID,
-				},
-			}
-			var zed string
-			if nowReqJIT {
-				zed, _ = s.State.Authz.DeleteRelationships(ctx, toggleRels)
-			} else {
-				zed, _ = s.State.Authz.UpsertRelationships(ctx, toggleRels)
-			}
-			s.State.RecordZedToken(zed)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.updated", "openmsp://tenant/"+t.Id, map[string]any{"version": t.Version, "tier": t.DefaultAutonomyTier.String()})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpdateTenantResponse{
-			Tenant:      t,
+		seal := s.State.appendAuditLocked(t.Id, caller, "tenant.updated", "openmsp://tenant/"+t.Id, map[string]any{"version": t.Version, "tier": t.DefaultAutonomyTier.String()})
+		return &v1.UpdateTenantResponse{
+			Tenant:      proto.Clone(t).(*v1.Tenant),
 			Consistency: s.State.nextConsistency(),
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	t := s.State.tenants[tenantID]
-	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != t.Version {
-		return nil, connect.NewError(connect.CodeAborted, errors.New("optimistic concurrency version mismatch"))
-	}
-	if req.Msg.DisplayName != nil {
-		t.DisplayName = *req.Msg.DisplayName
-	}
-	if req.Msg.Status != nil {
-		t.Status = *req.Msg.Status
-	}
-	if req.Msg.DefaultAutonomyTier != nil {
-		t.DefaultAutonomyTier = *req.Msg.DefaultAutonomyTier
-	}
-	if req.Msg.LlmRoutingPolicy != nil {
-		t.LlmRoutingPolicy = proto.Clone(req.Msg.LlmRoutingPolicy).(*v1.LlmRoutingPolicy)
-	}
-	if req.Msg.AutonomyGovernance != nil {
-		t.AutonomyGovernance = proto.Clone(req.Msg.AutonomyGovernance).(*v1.AutonomyGovernancePolicy)
-	}
-	if req.Msg.WhiteLabelConfig != nil {
-		t.WhiteLabelConfig = proto.Clone(req.Msg.WhiteLabelConfig).(*v1.WhiteLabelConfig)
-	}
-	t.Version++
-	t.UpdatedAt = timestamppb.Now()
-	seal := s.State.appendAuditLocked(t.Id, caller, "tenant.updated", "openmsp://tenant/"+t.Id, map[string]any{"version": t.Version, "tier": t.DefaultAutonomyTier.String()})
-	return connect.NewResponse(&v1.UpdateTenantResponse{
-		Tenant:      proto.Clone(t).(*v1.Tenant),
-		Consistency: s.State.nextConsistency(),
-		AuditSeal:   seal,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req *connect.Request[v1.InitiateTenantOffboardingRequest]) (*connect.Response[v1.InitiateTenantOffboardingResponse], error) {
@@ -707,140 +785,142 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 		return nil, err
 	}
 
-	if s.State.PGStore != nil {
-		t, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
-		if !exists || t == nil {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceInitiateTenantOffboardingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.InitiateTenantOffboardingResponse, error) {
+		if s.State.PGStore != nil {
+			t, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
+			if !exists || t == nil {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
+			}
+			if t.IsProviderRootInfra {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("provider root_infra tenant cannot be offboarded or shredded"))
+			}
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, t.Id, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			wfID := "wf-offboard-" + t.Id
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
+			if req.Msg.ShredOpenbaoTransitKek {
+				var tenantTeams []*v1.Team
+				if s.State.Authz != nil {
+					tenantTeams, _ = s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
+				}
+				if err := s.State.PurgeTenantS3Attachments(ctx, sess, t.Id); err != nil {
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
+				if err := s.State.PGStore.ShredTenant(ctx, sess, t.Id); err != nil {
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
+				if s.State.Authz != nil {
+					if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
+						s.State.RecordZedToken(zed)
+					}
+					for _, tm := range tenantTeams {
+						if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
+							s.State.RecordZedToken(zed)
+						}
+					}
+					if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
+						s.State.RecordZedToken(zed)
+					}
+				}
+				if s.State.StreamBus != nil {
+					_, _ = s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "tenant_shredded")
+					_ = s.State.StreamBus.PurgeTenantSubjects(ctx, t.Id)
+				}
+				finalStatus = v1.TenantStatus_TENANT_STATUS_SHREDDED
+			} else {
+				t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
+				t.Version++
+				if err := s.State.PGStore.UpsertTenant(ctx, sess, t); err != nil {
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
+			}
+			return &v1.InitiateTenantOffboardingResponse{
+				Status:                        finalStatus,
+				TemporalOffboardingWorkflowId: wfID,
+				AuditSeal:                     seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		t, ok := s.State.tenants[tenantID]
+		if !ok {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 		}
 		if t.IsProviderRootInfra {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("provider root_infra tenant cannot be offboarded or shredded"))
 		}
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, t.Id, true)
-		if sErr != nil {
-			return nil, sErr
-		}
 		wfID := "wf-offboard-" + t.Id
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
+		seal := s.State.appendAuditLocked(t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
+
+		t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 		if req.Msg.ShredOpenbaoTransitKek {
-			var tenantTeams []*v1.Team
-			if s.State.Authz != nil {
-				tenantTeams, _ = s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
+			if s.State.ObjectStore != nil {
+				keySet := make(map[string]bool)
+				listed, lErr := s.State.ObjectStore.ListObjects(ctx, s.State.ObjectStore.AttachmentsBucket(), fmt.Sprintf("tenants/%s/attachments/", t.Id))
+				if lErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, lErr)
+				}
+				for _, item := range listed {
+					if strings.TrimSpace(item.Key) != "" {
+						keySet[item.Key] = true
+					}
+				}
+				for attID, att := range s.State.attachments {
+					if att != nil && att.TenantId == t.Id {
+						if k := strings.TrimSpace(s.State.attachmentKeys[attID]); k != "" {
+							keySet[k] = true
+						}
+					}
+				}
+				for k := range keySet {
+					if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, dErr)
+					}
+				}
 			}
-			if err := s.State.PurgeTenantS3Attachments(ctx, sess, t.Id); err != nil {
-				return nil, connect.NewError(connect.CodeInternal, err)
+			for attID, att := range s.State.attachments {
+				if att != nil && att.TenantId == t.Id {
+					delete(s.State.attachments, attID)
+					delete(s.State.attachmentKeys, attID)
+				}
 			}
-			if err := s.State.PGStore.ShredTenant(ctx, sess, t.Id); err != nil {
-				return nil, connect.NewError(connect.CodeInternal, err)
+			if s.State.KMS != nil {
+				if err := s.State.KMS.ShredTenantKEK(ctx, t.Id); err != nil {
+					return nil, connect.NewError(connect.CodeInternal, err)
+				}
 			}
 			if s.State.Authz != nil {
 				if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
 					s.State.RecordZedToken(zed)
 				}
-				for _, tm := range tenantTeams {
-					if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
-						s.State.RecordZedToken(zed)
+				for _, tm := range s.State.teams[t.Id] {
+					if tm != nil && tm.Id != "" {
+						if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
+							s.State.RecordZedToken(zed)
+						}
 					}
 				}
 				if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
 					s.State.RecordZedToken(zed)
 				}
 			}
-			if s.State.StreamBus != nil {
-				_, _ = s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "tenant_shredded")
-				_ = s.State.StreamBus.PurgeTenantSubjects(ctx, t.Id)
-			}
-			finalStatus = v1.TenantStatus_TENANT_STATUS_SHREDDED
-		} else {
-			t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
-			t.Version++
-			if err := s.State.PGStore.UpsertTenant(ctx, sess, t); err != nil {
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
+			t.Status = v1.TenantStatus_TENANT_STATUS_SHREDDED
+			s.State.emitDeltaLocked(t.Id, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, "*", 0, v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE, nil)
 		}
-		return connect.NewResponse(&v1.InitiateTenantOffboardingResponse{
-			Status:                        finalStatus,
+		t.Version++
+		return &v1.InitiateTenantOffboardingResponse{
+			Status:                        t.Status,
 			TemporalOffboardingWorkflowId: wfID,
 			AuditSeal:                     seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	t, ok := s.State.tenants[tenantID]
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
-	}
-	if t.IsProviderRootInfra {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("provider root_infra tenant cannot be offboarded or shredded"))
-	}
-	wfID := "wf-offboard-" + t.Id
-	seal := s.State.appendAuditLocked(t.Id, caller, "tenant.offboarding_initiated", "openmsp://tenant/"+t.Id, map[string]any{"shred_kek": req.Msg.ShredOpenbaoTransitKek, "workflow_id": wfID})
-
-	t.Status = v1.TenantStatus_TENANT_STATUS_OFFBOARDING
-	if req.Msg.ShredOpenbaoTransitKek {
-		if s.State.ObjectStore != nil {
-			keySet := make(map[string]bool)
-			listed, lErr := s.State.ObjectStore.ListObjects(ctx, s.State.ObjectStore.AttachmentsBucket(), fmt.Sprintf("tenants/%s/attachments/", t.Id))
-			if lErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, lErr)
-			}
-			for _, item := range listed {
-				if strings.TrimSpace(item.Key) != "" {
-					keySet[item.Key] = true
-				}
-			}
-			for attID, att := range s.State.attachments {
-				if att != nil && att.TenantId == t.Id {
-					if k := strings.TrimSpace(s.State.attachmentKeys[attID]); k != "" {
-						keySet[k] = true
-					}
-				}
-			}
-			for k := range keySet {
-				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, dErr)
-				}
-			}
-		}
-		for attID, att := range s.State.attachments {
-			if att != nil && att.TenantId == t.Id {
-				delete(s.State.attachments, attID)
-				delete(s.State.attachmentKeys, attID)
-			}
-		}
-		if s.State.KMS != nil {
-			if err := s.State.KMS.ShredTenantKEK(ctx, t.Id); err != nil {
-				return nil, connect.NewError(connect.CodeInternal, err)
-			}
-		}
-		if s.State.Authz != nil {
-			if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
-				s.State.RecordZedToken(zed)
-			}
-			for _, tm := range s.State.teams[t.Id] {
-				if tm != nil && tm.Id != "" {
-					if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
-						s.State.RecordZedToken(zed)
-					}
-				}
-			}
-			if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
-				s.State.RecordZedToken(zed)
-			}
-		}
-		t.Status = v1.TenantStatus_TENANT_STATUS_SHREDDED
-		s.State.emitDeltaLocked(t.Id, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, "*", 0, v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE, nil)
-	}
-	t.Version++
-	return connect.NewResponse(&v1.InitiateTenantOffboardingResponse{
-		Status:                        t.Status,
-		TemporalOffboardingWorkflowId: wfID,
-		AuditSeal:                     seal,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Request[v1.UpsertSubUnitRequest]) (*connect.Response[v1.UpsertSubUnitResponse], error) {
@@ -852,46 +932,48 @@ func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		su, uErr := s.State.PGStore.UpsertSubUnit(ctx, sess, &v1.SubUnit{
-			TenantId: tenantID,
-			Slug:     req.Msg.Slug,
-			Name:     req.Msg.Name,
-			UnitKind: req.Msg.UnitKind,
-		})
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		if s.State.Authz != nil {
-			if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
-				{ResourceType: authz.TypeSubUnit, ResourceID: su.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-			}); rErr == nil {
-				s.State.RecordZedToken(zed)
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubUnitProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertSubUnitResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
 			}
+			su, uErr := s.State.PGStore.UpsertSubUnit(ctx, sess, &v1.SubUnit{
+				TenantId: tenantID,
+				Slug:     req.Msg.Slug,
+				Name:     req.Msg.Name,
+				UnitKind: req.Msg.UnitKind,
+			})
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			if s.State.Authz != nil {
+				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+					{ResourceType: authz.TypeSubUnit, ResourceID: su.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
+				}); rErr == nil {
+					s.State.RecordZedToken(zed)
+				}
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subunit.upserted", "openmsp://subunit/"+su.Id, map[string]any{"slug": su.Slug})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertSubUnitResponse{SubUnit: su, AuditSeal: seal}, nil
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subunit.upserted", "openmsp://subunit/"+su.Id, map[string]any{"slug": su.Slug})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		su := &v1.SubUnit{
+			Id:        s.State.nextID("su"),
+			TenantId:  tenantID,
+			Slug:      req.Msg.Slug,
+			Name:      req.Msg.Name,
+			UnitKind:  req.Msg.UnitKind,
+			CreatedAt: timestamppb.Now(),
 		}
-		return connect.NewResponse(&v1.UpsertSubUnitResponse{SubUnit: su, AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	su := &v1.SubUnit{
-		Id:        s.State.nextID("su"),
-		TenantId:  tenantID,
-		Slug:      req.Msg.Slug,
-		Name:      req.Msg.Name,
-		UnitKind:  req.Msg.UnitKind,
-		CreatedAt: timestamppb.Now(),
-	}
-	s.State.subUnits[tenantID] = append(s.State.subUnits[tenantID], su)
-	seal := s.State.appendAuditLocked(tenantID, caller, "subunit.upserted", "openmsp://subunit/"+su.Id, map[string]any{"slug": su.Slug})
-	return connect.NewResponse(&v1.UpsertSubUnitResponse{SubUnit: proto.Clone(su).(*v1.SubUnit), AuditSeal: seal}), nil
+		s.State.subUnits[tenantID] = append(s.State.subUnits[tenantID], su)
+		seal := s.State.appendAuditLocked(tenantID, caller, "subunit.upserted", "openmsp://subunit/"+su.Id, map[string]any{"slug": su.Slug})
+		return &v1.UpsertSubUnitResponse{SubUnit: proto.Clone(su).(*v1.SubUnit), AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Request[v1.ListSubUnitsRequest]) (*connect.Response[v1.ListSubUnitsResponse], error) {
@@ -903,21 +985,27 @@ func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Requ
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
 		return nil, err
 	}
+	var items []*v1.SubUnit
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
 		if sErr != nil {
 			return nil, sErr
 		}
-		items, lErr := s.State.PGStore.ListSubUnits(ctx, sess, tenantID)
+		var lErr error
+		items, lErr = s.State.PGStore.ListSubUnits(ctx, sess, tenantID)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListSubUnitsResponse{SubUnits: items, Page: &v1.PageResponse{TotalCount: int64(len(items))}}), nil
+	} else {
+		s.State.mu.RLock()
+		items = CloneSlice(s.State.subUnits[tenantID])
+		s.State.mu.RUnlock()
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	items := CloneSlice(s.State.subUnits[tenantID])
-	return connect.NewResponse(&v1.ListSubUnitsResponse{SubUnits: items, Page: &v1.PageResponse{TotalCount: int64(len(items))}}), nil
+	paged, pageResp, pErr := paginateSlice(items, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+	return connect.NewResponse(&v1.ListSubUnitsResponse{SubUnits: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) DeleteSubUnit(ctx context.Context, req *connect.Request[v1.DeleteSubUnitRequest]) (*connect.Response[v1.DeleteSubUnitResponse], error) {
@@ -988,51 +1076,53 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("paging_webhook_secret_ref_uri must begin with %q without path traversal", expectedPrefix))
 		}
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertTeamProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertTeamResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			tm := &v1.Team{
+				TenantId:                  tenantID,
+				Slug:                      slug,
+				DisplayName:               displayName,
+				PagingWebhook:             webhookURL,
+				PagingWebhookSecretRefUri: secretRef,
+			}
+			if uErr := s.State.PGStore.UpsertTeam(ctx, sess, tm); uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": tm.Slug})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertTeamResponse{Team: tm, AuditSeal: seal}, nil
+		}
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		for idx, existing := range s.State.teams[tenantID] {
+			if existing != nil && existing.Slug == slug {
+				existing.DisplayName = displayName
+				existing.PagingWebhook = webhookURL
+				existing.PagingWebhookSecretRefUri = secretRef
+				s.State.teams[tenantID][idx] = existing
+				seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+existing.Id, map[string]any{"slug": existing.Slug})
+				return &v1.UpsertTeamResponse{Team: proto.Clone(existing).(*v1.Team), AuditSeal: seal}, nil
+			}
 		}
 		tm := &v1.Team{
+			Id:                        s.State.nextID("team"),
 			TenantId:                  tenantID,
 			Slug:                      slug,
 			DisplayName:               displayName,
 			PagingWebhook:             webhookURL,
 			PagingWebhookSecretRefUri: secretRef,
+			CreatedAt:                 timestamppb.Now(),
 		}
-		if uErr := s.State.PGStore.UpsertTeam(ctx, sess, tm); uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": tm.Slug})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpsertTeamResponse{Team: tm, AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	for idx, existing := range s.State.teams[tenantID] {
-		if existing != nil && existing.Slug == slug {
-			existing.DisplayName = displayName
-			existing.PagingWebhook = webhookURL
-			existing.PagingWebhookSecretRefUri = secretRef
-			s.State.teams[tenantID][idx] = existing
-			seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+existing.Id, map[string]any{"slug": existing.Slug})
-			return connect.NewResponse(&v1.UpsertTeamResponse{Team: proto.Clone(existing).(*v1.Team), AuditSeal: seal}), nil
-		}
-	}
-	tm := &v1.Team{
-		Id:                        s.State.nextID("team"),
-		TenantId:                  tenantID,
-		Slug:                      slug,
-		DisplayName:               displayName,
-		PagingWebhook:             webhookURL,
-		PagingWebhookSecretRefUri: secretRef,
-		CreatedAt:                 timestamppb.Now(),
-	}
-	s.State.teams[tenantID] = append(s.State.teams[tenantID], tm)
-	seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": tm.Slug})
-	return connect.NewResponse(&v1.UpsertTeamResponse{Team: proto.Clone(tm).(*v1.Team), AuditSeal: seal}), nil
+		s.State.teams[tenantID] = append(s.State.teams[tenantID], tm)
+		seal := s.State.appendAuditLocked(tenantID, caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": tm.Slug})
+		return &v1.UpsertTeamResponse{Team: proto.Clone(tm).(*v1.Team), AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request[v1.ListTeamsRequest]) (*connect.Response[v1.ListTeamsResponse], error) {
@@ -1044,21 +1134,27 @@ func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
 		return nil, err
 	}
+	var items []*v1.Team
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
 		if sErr != nil {
 			return nil, sErr
 		}
-		items, lErr := s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
+		var lErr error
+		items, lErr = s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListTeamsResponse{Teams: items, Page: &v1.PageResponse{TotalCount: int64(len(items))}}), nil
+	} else {
+		s.State.mu.RLock()
+		items = CloneSlice(s.State.teams[tenantID])
+		s.State.mu.RUnlock()
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	items := CloneSlice(s.State.teams[tenantID])
-	return connect.NewResponse(&v1.ListTeamsResponse{Teams: items, Page: &v1.PageResponse{TotalCount: int64(len(items))}}), nil
+	paged, pageResp, pErr := paginateSlice(items, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+	return connect.NewResponse(&v1.ListTeamsResponse{Teams: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Request[v1.DeleteTeamRequest]) (*connect.Response[v1.DeleteTeamResponse], error) {
@@ -1121,59 +1217,61 @@ func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Req
 	if req.Msg.IsLead {
 		relName = "lead"
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceSetTeamMemberProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.SetTeamMemberResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
+			if teamID == "" {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("team not found in tenant"))
+			}
+			if s.State.Authz != nil {
+				tuple := authz.Relationship{
+					ResourceType: authz.TypeTeam,
+					ResourceID:   teamID,
+					Relation:     relName,
+					SubjectType:  authz.TypeUser,
+					SubjectID:    memberID,
+				}
+				var zed string
+				var rErr error
+				if req.Msg.Remove {
+					zed, rErr = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{tuple})
+				} else {
+					zed, rErr = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{tuple})
+				}
+				if rErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, rErr)
+				}
+				s.State.RecordZedToken(zed)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.member_updated", "openmsp://team/"+teamID, map[string]any{"subject": memberID, "relation": relName, "remove": req.Msg.Remove})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.SetTeamMemberResponse{Consistency: s.State.nextConsistency(), AuditSeal: seal}, nil
 		}
-		teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		if teamID == "" {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("team not found in tenant"))
-		}
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
 		if s.State.Authz != nil {
 			tuple := authz.Relationship{
 				ResourceType: authz.TypeTeam,
-				ResourceID:   teamID,
+				ResourceID:   req.Msg.TeamId,
 				Relation:     relName,
 				SubjectType:  authz.TypeUser,
 				SubjectID:    memberID,
 			}
-			var zed string
-			var rErr error
 			if req.Msg.Remove {
-				zed, rErr = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{tuple})
+				_, _ = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{tuple})
 			} else {
-				zed, rErr = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{tuple})
+				_, _ = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{tuple})
 			}
-			if rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, rErr)
-			}
-			s.State.RecordZedToken(zed)
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.member_updated", "openmsp://team/"+teamID, map[string]any{"subject": memberID, "relation": relName, "remove": req.Msg.Remove})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.SetTeamMemberResponse{Consistency: s.State.nextConsistency(), AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if s.State.Authz != nil {
-		tuple := authz.Relationship{
-			ResourceType: authz.TypeTeam,
-			ResourceID:   req.Msg.TeamId,
-			Relation:     relName,
-			SubjectType:  authz.TypeUser,
-			SubjectID:    memberID,
-		}
-		if req.Msg.Remove {
-			_, _ = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{tuple})
-		} else {
-			_, _ = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{tuple})
-		}
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "team.member_updated", "openmsp://team/"+req.Msg.TeamId, map[string]any{"subject": memberID, "remove": req.Msg.Remove})
-	return connect.NewResponse(&v1.SetTeamMemberResponse{Consistency: s.State.nextConsistency(), AuditSeal: seal}), nil
+		seal := s.State.appendAuditLocked(tenantID, caller, "team.member_updated", "openmsp://team/"+req.Msg.TeamId, map[string]any{"subject": memberID, "remove": req.Msg.Remove})
+		return &v1.SetTeamMemberResponse{Consistency: s.State.nextConsistency(), AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.Request[v1.UpsertPartyRoleRequest]) (*connect.Response[v1.UpsertPartyRoleResponse], error) {
@@ -1204,55 +1302,57 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 		subType = authz.TypeAgentPrincipal
 	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertPartyRoleProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertPartyRoleResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			pr, uErr := s.State.PGStore.UpsertPartyRole(ctx, sess, &v1.PartyRole{
+				TenantId:         tenantID,
+				RoleName:         req.Msg.RoleName,
+				EngagedSubjectId: subID,
+				SpicedbRelation:  rel,
+			})
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			if s.State.Authz != nil {
+				zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+					{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: rel, SubjectType: subType, SubjectID: subID},
+				})
+				if rErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, rErr)
+				}
+				s.State.RecordZedToken(zed)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "party_role.upserted", "openmsp://party_role/"+pr.Id, map[string]any{"role_name": pr.RoleName, "relation": pr.SpicedbRelation, "subject": subID})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertPartyRoleResponse{PartyRole: pr, Consistency: s.State.nextConsistency(), AuditSeal: seal}, nil
 		}
-		pr, uErr := s.State.PGStore.UpsertPartyRole(ctx, sess, &v1.PartyRole{
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		pr := &v1.PartyRole{
+			Id:               s.State.nextID("pr"),
 			TenantId:         tenantID,
 			RoleName:         req.Msg.RoleName,
 			EngagedSubjectId: subID,
 			SpicedbRelation:  rel,
-		})
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+			Status:           "ACTIVE",
+			CreatedAt:        timestamppb.Now(),
 		}
+		s.State.partyRoles[tenantID] = append(s.State.partyRoles[tenantID], pr)
 		if s.State.Authz != nil {
-			zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+			_, _ = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
 				{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: rel, SubjectType: subType, SubjectID: subID},
 			})
-			if rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, rErr)
-			}
-			s.State.RecordZedToken(zed)
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "party_role.upserted", "openmsp://party_role/"+pr.Id, map[string]any{"role_name": pr.RoleName, "relation": pr.SpicedbRelation, "subject": subID})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpsertPartyRoleResponse{PartyRole: pr, Consistency: s.State.nextConsistency(), AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	pr := &v1.PartyRole{
-		Id:               s.State.nextID("pr"),
-		TenantId:         tenantID,
-		RoleName:         req.Msg.RoleName,
-		EngagedSubjectId: subID,
-		SpicedbRelation:  rel,
-		Status:           "ACTIVE",
-		CreatedAt:        timestamppb.Now(),
-	}
-	s.State.partyRoles[tenantID] = append(s.State.partyRoles[tenantID], pr)
-	if s.State.Authz != nil {
-		_, _ = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
-			{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: rel, SubjectType: subType, SubjectID: subID},
-		})
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "party_role.upserted", "openmsp://party_role/"+pr.Id, map[string]any{"role_name": pr.RoleName, "relation": pr.SpicedbRelation})
-	return connect.NewResponse(&v1.UpsertPartyRoleResponse{PartyRole: proto.Clone(pr).(*v1.PartyRole), Consistency: s.State.nextConsistency(), AuditSeal: seal}), nil
+		seal := s.State.appendAuditLocked(tenantID, caller, "party_role.upserted", "openmsp://party_role/"+pr.Id, map[string]any{"role_name": pr.RoleName, "relation": pr.SpicedbRelation})
+		return &v1.UpsertPartyRoleResponse{PartyRole: proto.Clone(pr).(*v1.PartyRole), Consistency: s.State.nextConsistency(), AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListPartyRoles(ctx context.Context, req *connect.Request[v1.ListPartyRolesRequest]) (*connect.Response[v1.ListPartyRolesResponse], error) {
@@ -1264,21 +1364,27 @@ func (s *ControlPlaneServer) ListPartyRoles(ctx context.Context, req *connect.Re
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
 		return nil, err
 	}
+	var roles []*v1.PartyRole
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
 		if sErr != nil {
 			return nil, sErr
 		}
-		roles, lErr := s.State.PGStore.ListPartyRoles(ctx, sess, tenantID)
+		var lErr error
+		roles, lErr = s.State.PGStore.ListPartyRoles(ctx, sess, tenantID)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListPartyRolesResponse{PartyRoles: roles, Page: &v1.PageResponse{TotalCount: int64(len(roles))}}), nil
+	} else {
+		s.State.mu.RLock()
+		roles = CloneSlice(s.State.partyRoles[tenantID])
+		s.State.mu.RUnlock()
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	roles := CloneSlice(s.State.partyRoles[tenantID])
-	return connect.NewResponse(&v1.ListPartyRolesResponse{PartyRoles: roles, Page: &v1.PageResponse{TotalCount: int64(len(roles))}}), nil
+	paged, pageResp, pErr := paginateSlice(roles, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+	return connect.NewResponse(&v1.ListPartyRolesResponse{PartyRoles: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.Request[v1.RevokePartyRoleRequest]) (*connect.Response[v1.RevokePartyRoleResponse], error) {
@@ -1354,54 +1460,56 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	var hold *time.Time
-	if req.Msg.IsPrivilegedNis2Role {
-		exp := time.Now().UTC().Add(180 * 24 * time.Hour)
-		hold = &exp
-	}
-	emailHMAC := ""
-	if strings.TrimSpace(req.Msg.Email) != "" {
-		emailHMAC = crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, req.Msg.Email)
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubjectProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertSubjectResponse, error) {
+		var hold *time.Time
+		if req.Msg.IsPrivilegedNis2Role {
+			exp := time.Now().UTC().Add(180 * 24 * time.Hour)
+			hold = &exp
 		}
-		subID := ""
-		if strings.TrimSpace(req.Msg.ExternalIdpSubject) != "" {
-			subID = id.CanonicalOrV5("actor", req.Msg.ExternalIdpSubject)
+		emailHMAC := ""
+		if strings.TrimSpace(req.Msg.Email) != "" {
+			emailHMAC = crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, req.Msg.Email)
 		}
-		resolved, rErr := s.State.PGStore.RegisterSubjectWithFlags(
-			ctx, sess, tenantID, subID, req.Msg.ExternalIdpSubject, emailHMAC,
-			req.Msg.DisplayName, req.Msg.Email, req.Msg.IsExternalGuest, hold,
-		)
-		if rErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, rErr)
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			subID := ""
+			if strings.TrimSpace(req.Msg.ExternalIdpSubject) != "" {
+				subID = id.CanonicalOrV5("actor", req.Msg.ExternalIdpSubject)
+			}
+			resolved, rErr := s.State.PGStore.RegisterSubjectWithFlags(
+				ctx, sess, tenantID, subID, req.Msg.ExternalIdpSubject, emailHMAC,
+				req.Msg.DisplayName, req.Msg.Email, req.Msg.IsExternalGuest, hold,
+			)
+			if rErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, rErr)
+			}
+			return &v1.UpsertSubjectResponse{Subject: resolved}, nil
 		}
-		return connect.NewResponse(&v1.UpsertSubjectResponse{Subject: resolved}), nil
-	}
 
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if s.State.subjects[tenantID] == nil {
-		s.State.subjects[tenantID] = make(map[string]*subjectVaultEntry)
-	}
-	pid := s.State.nextID("sub")
-	dekHex, _ := crypto.RandomHexID(16)
-	resolved := &v1.ResolvedSubject{
-		SubjectPseudonymId: pid,
-		DisplayName:        req.Msg.DisplayName,
-		Email:              req.Msg.Email,
-		IsExternalGuest:    req.Msg.IsExternalGuest,
-	}
-	s.State.subjects[tenantID][pid] = &subjectVaultEntry{
-		Resolved:   resolved,
-		EmailHMAC:  emailHMAC,
-		DEK:        []byte(dekHex),
-		NIS2HoldAt: hold,
-	}
-	return connect.NewResponse(&v1.UpsertSubjectResponse{Subject: proto.Clone(resolved).(*v1.ResolvedSubject)}), nil
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		if s.State.subjects[tenantID] == nil {
+			s.State.subjects[tenantID] = make(map[string]*subjectVaultEntry)
+		}
+		pid := s.State.nextID("sub")
+		dekHex, _ := crypto.RandomHexID(16)
+		resolved := &v1.ResolvedSubject{
+			SubjectPseudonymId: pid,
+			DisplayName:        req.Msg.DisplayName,
+			Email:              req.Msg.Email,
+			IsExternalGuest:    req.Msg.IsExternalGuest,
+		}
+		s.State.subjects[tenantID][pid] = &subjectVaultEntry{
+			Resolved:   resolved,
+			EmailHMAC:  emailHMAC,
+			DEK:        []byte(dekHex),
+			NIS2HoldAt: hold,
+		}
+		return &v1.UpsertSubjectResponse{Subject: proto.Clone(resolved).(*v1.ResolvedSubject)}, nil
+	})
 }
 
 func (s *ControlPlaneServer) BatchResolveSubjects(ctx context.Context, req *connect.Request[v1.BatchResolveSubjectsRequest]) (*connect.Response[v1.BatchResolveSubjectsResponse], error) {
@@ -1464,114 +1572,119 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(req.Msg.GdprRequestReference) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("gdpr_request_reference is required"))
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceEraseSubjectPiiProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.EraseSubjectPiiResponse, error) {
+		now := time.Now().UTC()
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		subID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
-		eErr := s.State.PGStore.EraseSubjectPersonalData(ctx, sess, tenantID, subID, now)
-		if eErr != nil {
-			var holdErr *postgres.NIS2ForensicHoldError
-			if errors.As(eErr, &holdErr) {
-				seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
-				if aErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, aErr)
-				}
-				return connect.NewResponse(&v1.EraseSubjectPiiResponse{
-					DekShredded:                false,
-					DeferredByNis2ForensicHold: true,
-					HoldExpiresAt:              timestamppb.New(holdErr.HoldExpiresAt),
-					AuditSeal:                  seal,
-				}), nil
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
 			}
-			return nil, connect.NewError(connect.CodeNotFound, eErr)
+			subID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
+			eErr := s.State.PGStore.EraseSubjectPersonalData(ctx, sess, tenantID, subID, now)
+			if eErr != nil {
+				var holdErr *postgres.NIS2ForensicHoldError
+				if errors.As(eErr, &holdErr) {
+					seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+					if aErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, aErr)
+					}
+					return &v1.EraseSubjectPiiResponse{
+						DekShredded:                false,
+						DeferredByNis2ForensicHold: true,
+						HoldExpiresAt:              timestamppb.New(holdErr.HoldExpiresAt),
+						AuditSeal:                  seal,
+					}, nil
+				}
+				return nil, connect.NewError(connect.CodeNotFound, eErr)
+			}
+			if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, sess, tenantID, subID); rErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
+			}
+			provID, _ := s.State.ProviderIDs()
+			purgeSess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				AuthorizedTenantIDs: []string{tenantID},
+				WriteTenantID:       tenantID,
+			}
+			subjAtts, lErr := s.State.PGStore.ListSubjectAttachmentObjectKeys(ctx, purgeSess, tenantID, subID)
+			if lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr list subject attachments failed: %w", lErr))
+			}
+			for _, item := range subjAtts {
+				if s.State.ObjectStore != nil && strings.TrimSpace(item.ObjectStoreKey) != "" {
+					if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), item.ObjectStoreKey); dErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", item.ID, dErr))
+					}
+				}
+				if dErr := s.State.PGStore.DeleteAttachment(ctx, purgeSess, tenantID, item.ID); dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
+					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject attachment row %s failed: %w", item.ID, dErr))
+				}
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.EraseSubjectPiiResponse{
+				DekShredded: true,
+				AuditSeal:   seal,
+			}, nil
 		}
-		if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, sess, tenantID, subID); rErr != nil {
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		canonSubID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
+		entry, ok := s.State.subjects[tenantID][req.Msg.SubjectPseudonymId]
+		lookupKey := req.Msg.SubjectPseudonymId
+		if !ok {
+			entry, ok = s.State.subjects[tenantID][canonSubID]
+			lookupKey = canonSubID
+		}
+		if !ok {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("subject not found"))
+		}
+		if entry.NIS2HoldAt != nil && now.Before(*entry.NIS2HoldAt) {
+			seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+			return &v1.EraseSubjectPiiResponse{
+				DekShredded:                false,
+				DeferredByNis2ForensicHold: true,
+				HoldExpiresAt:              timestamppb.New(*entry.NIS2HoldAt),
+				AuditSeal:                  seal,
+			}, nil
+		}
+		for attID, att := range s.State.attachments {
+			if att != nil && att.TenantId == tenantID && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) == canonSubID {
+				if k := strings.TrimSpace(s.State.attachmentKeys[attID]); s.State.ObjectStore != nil && k != "" {
+					if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", attID, dErr))
+					}
+				}
+				delete(s.State.attachments, attID)
+				delete(s.State.attachmentKeys, attID)
+			}
+		}
+		entry.DEK = nil
+		entry.EmailHMAC = ""
+		entry.Resolved.DisplayName = "[GDPR-SHREDDED]"
+		entry.Resolved.Email = ""
+		entry.Resolved.IsShredded = true
+		if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, postgres.SessionContext{}, tenantID, lookupKey); rErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
 		}
-		provID, _ := s.State.ProviderIDs()
-		purgeSess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}
-		subjAtts, lErr := s.State.PGStore.ListSubjectAttachmentObjectKeys(ctx, purgeSess, tenantID, subID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr list subject attachments failed: %w", lErr))
-		}
-		for _, item := range subjAtts {
-			if s.State.ObjectStore != nil && strings.TrimSpace(item.ObjectStoreKey) != "" {
-				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), item.ObjectStoreKey); dErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", item.ID, dErr))
-				}
-			}
-			if dErr := s.State.PGStore.DeleteAttachment(ctx, purgeSess, tenantID, item.ID); dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject attachment row %s failed: %w", item.ID, dErr))
-			}
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+subID, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.EraseSubjectPiiResponse{
+		seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
+		return &v1.EraseSubjectPiiResponse{
 			DekShredded: true,
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	canonSubID := id.CanonicalOrV5("actor", req.Msg.SubjectPseudonymId)
-	entry, ok := s.State.subjects[tenantID][req.Msg.SubjectPseudonymId]
-	lookupKey := req.Msg.SubjectPseudonymId
-	if !ok {
-		entry, ok = s.State.subjects[tenantID][canonSubID]
-		lookupKey = canonSubID
-	}
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("subject not found"))
-	}
-	if entry.NIS2HoldAt != nil && now.Before(*entry.NIS2HoldAt) {
-		seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_erasure_deferred_nis2", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
-		return connect.NewResponse(&v1.EraseSubjectPiiResponse{
-			DekShredded:                false,
-			DeferredByNis2ForensicHold: true,
-			HoldExpiresAt:              timestamppb.New(*entry.NIS2HoldAt),
-			AuditSeal:                  seal,
-		}), nil
-	}
-	for attID, att := range s.State.attachments {
-		if att != nil && att.TenantId == tenantID && id.CanonicalOrV5("actor", att.UploadedByPseudonymId) == canonSubID {
-			if k := strings.TrimSpace(s.State.attachmentKeys[attID]); s.State.ObjectStore != nil && k != "" {
-				if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), k); dErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", attID, dErr))
-				}
-			}
-			delete(s.State.attachments, attID)
-			delete(s.State.attachmentKeys, attID)
-		}
-	}
-	entry.DEK = nil
-	entry.EmailHMAC = ""
-	entry.Resolved.DisplayName = "[GDPR-SHREDDED]"
-	entry.Resolved.Email = ""
-	entry.Resolved.IsShredded = true
-	if rErr := s.State.ReembedKnowledgeForErasedSubjectContext(ctx, postgres.SessionContext{}, tenantID, lookupKey); rErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr knowledge vector scrub failed: %w", rErr))
-	}
-	seal := s.State.appendAuditLocked(tenantID, caller, "subject.pii_dek_shredded", "openmsp://subject/"+lookupKey, map[string]any{"gdpr_ref": req.Msg.GdprRequestReference})
-	return connect.NewResponse(&v1.EraseSubjectPiiResponse{
-		DekShredded: true,
-		AuditSeal:   seal,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) hasActiveTenantTicketOrAlarmLocked(tenantID, ticketOrAlarmRef string) (string, bool) {
@@ -1580,7 +1693,7 @@ func (s *ControlPlaneServer) hasActiveTenantTicketOrAlarmLocked(tenantID, ticket
 		return "", false
 	}
 	if wi := s.findWorkItemLocked(tenantID, ref); wi != nil {
-		if wi.LifecycleState != "RESOLVED" && wi.LifecycleState != "CLOSED" {
+		if !isTerminalWorkItemState(wi.LifecycleState) {
 			return wi.Id, true
 		}
 	}
@@ -1657,186 +1770,186 @@ func (s *ControlPlaneServer) RequestJitElevation(ctx context.Context, req *conne
 		}
 	}
 
-	dur := int(req.Msg.DurationSeconds)
-	if dur <= 0 {
-		dur = 1800
-	}
-	if maxDur := int(t.GetAutonomyGovernance().GetMaxJitDurationSecs()); maxDur > 0 && dur > maxDur {
-		dur = maxDur
-	}
-	maxCeilingSecs := int(t.GetAutonomyGovernance().GetMaxJitDurationSecs())
-	if maxCeilingSecs <= 0 {
-		maxCeilingSecs = max(dur, 3600)
-	}
-	now := time.Now().UTC()
-	exp := now.Add(time.Duration(dur) * time.Second)
-	maxAllowedAt := now.Add(time.Duration(maxCeilingSecs) * time.Second)
-	mode := t.GetAutonomyGovernance().GetJitApprovalMode()
+	return runIdempotent(ctx, s.State, caller, t.Id, openmspv1connect.PartyServiceRequestJitElevationProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.RequestJitElevationResponse, error) {
+		dur := int(req.Msg.DurationSeconds)
+		if dur <= 0 {
+			dur = 1800
+		}
+		if maxDur := int(t.GetAutonomyGovernance().GetMaxJitDurationSecs()); maxDur > 0 && dur > maxDur {
+			dur = maxDur
+		}
+		maxCeilingSecs := int(t.GetAutonomyGovernance().GetMaxJitDurationSecs())
+		if maxCeilingSecs <= 0 {
+			maxCeilingSecs = max(dur, 3600)
+		}
+		now := time.Now().UTC()
+		exp := now.Add(time.Duration(dur) * time.Second)
+		maxAllowedAt := now.Add(time.Duration(maxCeilingSecs) * time.Second)
+		mode := t.GetAutonomyGovernance().GetJitApprovalMode()
 
-	if s.State.PGStore != nil {
-		matchedWIID, activeMatch, _ := s.verifyActiveTicketForJITPostgres(ctx, t.Id, ticketRef)
+		if s.State.PGStore != nil {
+			matchedWIID, activeMatch, _ := s.verifyActiveTicketForJITPostgres(ctx, t.Id, ticketRef)
+			if !activeMatch {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("verified_work_item_id %q does not match an active open WorkItem or Alarm in tenant %q", ticketRef, t.Id))
+			}
+			provID, _ := s.State.ProviderIDs()
+			jitReqSess := postgres.SessionContext{
+				ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
+				ProviderID:          provID,
+				ActorPseudonymID:    caller.SubjectID,
+				AuthorizedTenantIDs: []string{t.Id},
+				WriteTenantID:       t.Id,
+			}
+
+			state := v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
+			pendingAprID := ""
+			var requireClientCosign bool
+
+			switch mode {
+			case v1.JitApprovalMode_JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED:
+				state = v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
+			case v1.JitApprovalMode_JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL:
+				state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_MSP_PEER_APPROVAL
+				requireClientCosign = false
+			default:
+				state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX
+				requireClientCosign = true
+			}
+
+			var seal *v1.AuditSeal
+			if state == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
+				if s.State.Authz != nil {
+					zed, gErr := s.State.Authz.GrantJITElevation(ctx, t.Id, caller.SubjectID, matchedWIID, exp, maxAllowedAt)
+					if gErr != nil {
+						return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("SpiceDB JIT grant failed: %w", gErr))
+					}
+					s.State.RecordZedToken(zed)
+				}
+				var aErr error
+				seal, aErr = s.State.AppendAuditContext(ctx, jitReqSess, t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
+					"verified_work_item_id": matchedWIID,
+					"justification":         just,
+					"state":                 state.String(),
+					"duration_seconds":      dur,
+				})
+				if aErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, aErr)
+				}
+			} else {
+				pendingAprID = id.NewV7()
+				payloadMap := map[string]any{
+					"requester_subject_id":    caller.SubjectID,
+					"tenant_id":               t.Id,
+					"verified_work_item_id":   matchedWIID,
+					"verified_ticket_ref":     ticketRef,
+					"duration_seconds":        dur,
+					"max_allowed_ceiling_sec": maxCeilingSecs,
+					"justification":           just,
+				}
+				canonicalBytes, jcsSHA, _ := audit.CanonicalizeJCS(payloadMap)
+				fallbackRel := "tenant_org#approve_jit_msp_peer"
+				if requireClientCosign {
+					fallbackRel = "tenant_org#approve_jit_customer_lockbox"
+				}
+				apr := &v1.ApprovalRequestSummary{
+					Id:                      pendingAprID,
+					TenantId:                t.Id,
+					SubjectKind:             "JIT_BREAK_GLASS",
+					WorkItemId:              matchedWIID,
+					RequesterPseudonymId:    caller.SubjectID,
+					McpToolName:             "jit.elevateMspAccess",
+					CurrentPayloadJson:      string(canonicalBytes),
+					CurrentPayloadJcsSha256: jcsSHA,
+					Quorum: &v1.RequiredApprovalQuorum{
+						RequireClientProdCosign: requireClientCosign,
+						FallbackSpicedbRelation: fallbackRel,
+						EnforceFourEyes:         true,
+					},
+					Status:    "PENDING",
+					ExpiresAt: timestamppb.New(now.Add(30 * time.Minute)),
+					CreatedAt: timestamppb.New(now),
+				}
+				auditIn := s.State.BuildAuditInput(t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
+					"verified_work_item_id": matchedWIID,
+					"justification":         just,
+					"state":                 state.String(),
+					"approval_request_id":   pendingAprID,
+				})
+				sqlSubjectKind := "jit_msp_peer"
+				if requireClientCosign {
+					sqlSubjectKind = "jit_customer_lockbox"
+				}
+				if cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, jitReqSess, apr, sqlSubjectKind, "jit-"+pendingAprID, true, &auditIn); cErr != nil {
+					return nil, connect.NewError(connect.CodeInternal, cErr)
+				}
+				seal = &v1.AuditSeal{
+					TenantId:         t.Id,
+					ActorPseudonymId: caller.SubjectID,
+					ActorKind:        postgres.ToSQLAuditActorKind(caller.Role),
+					Action:           "jit.elevation_requested",
+					TargetUri:        "openmsp://tenant/" + t.Id,
+					JcsPayloadSha256: jcsSHA,
+					TraceId:          auditIn.TraceID,
+				}
+			}
+
+			return &v1.RequestJitElevationResponse{
+				TenantId:                 t.Id,
+				State:                    state,
+				PendingApprovalRequestId: pendingAprID,
+				ExpiresAt:                timestamppb.New(exp),
+				Consistency:              s.State.nextConsistency(),
+				AuditSeal:                seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		matchedWIID, activeMatch := s.hasActiveTenantTicketOrAlarmLocked(t.Id, ticketRef)
 		if !activeMatch {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("verified_work_item_id %q does not match an active open WorkItem or Alarm in tenant %q", ticketRef, t.Id))
-		}
-		provID, _ := s.State.ProviderIDs()
-		// Scoped pre-JIT elevation session authorized strictly for recording the break-glass request & audit entry on `t.Id`
-		jitReqSess := postgres.SessionContext{
-			ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{t.Id},
-			WriteTenantID:       t.Id,
 		}
 
 		state := v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
 		pendingAprID := ""
-		var requireClientCosign bool
-
 		switch mode {
 		case v1.JitApprovalMode_JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED:
 			state = v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
 		case v1.JitApprovalMode_JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL:
 			state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_MSP_PEER_APPROVAL
-			requireClientCosign = false
+			pendingAprID = s.createJitBreakGlassApprovalLocked(t.Id, matchedWIID, caller.SubjectID, ticketRef, just, dur, false, now)
 		default:
 			state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX
-			requireClientCosign = true
+			pendingAprID = s.createJitBreakGlassApprovalLocked(t.Id, matchedWIID, caller.SubjectID, ticketRef, just, dur, true, now)
 		}
 
-		var seal *v1.AuditSeal
-		if state == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
-			if s.State.Authz != nil {
-				zed, gErr := s.State.Authz.GrantJITElevation(ctx, t.Id, caller.SubjectID, matchedWIID, exp, maxAllowedAt)
-				if gErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("SpiceDB JIT grant failed: %w", gErr))
-				}
-				s.State.RecordZedToken(zed)
-			}
-			var aErr error
-			seal, aErr = s.State.AppendAuditContext(ctx, jitReqSess, t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
-				"verified_work_item_id": matchedWIID,
-				"justification":         just,
-				"state":                 state.String(),
-				"duration_seconds":      dur,
-			})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-		} else {
-			pendingAprID = id.NewV7()
-			payloadMap := map[string]any{
-				"requester_subject_id":    caller.SubjectID,
-				"tenant_id":               t.Id,
-				"verified_work_item_id":   matchedWIID,
-				"verified_ticket_ref":     ticketRef,
-				"duration_seconds":        dur,
-				"max_allowed_ceiling_sec": maxCeilingSecs,
-				"justification":           just,
-			}
-			canonicalBytes, jcsSHA, _ := audit.CanonicalizeJCS(payloadMap)
-			fallbackRel := "tenant_org#approve_jit_msp_peer"
-			if requireClientCosign {
-				fallbackRel = "tenant_org#approve_jit_customer_lockbox"
-			}
-			apr := &v1.ApprovalRequestSummary{
-				Id:                      pendingAprID,
-				TenantId:                t.Id,
-				SubjectKind:             "JIT_BREAK_GLASS",
-				WorkItemId:              matchedWIID,
-				RequesterPseudonymId:    caller.SubjectID,
-				McpToolName:             "jit.elevateMspAccess",
-				CurrentPayloadJson:      string(canonicalBytes),
-				CurrentPayloadJcsSha256: jcsSHA,
-				Quorum: &v1.RequiredApprovalQuorum{
-					RequireClientProdCosign: requireClientCosign,
-					FallbackSpicedbRelation: fallbackRel,
-					EnforceFourEyes:         true,
-				},
-				Status:    "PENDING",
-				ExpiresAt: timestamppb.New(now.Add(30 * time.Minute)),
-				CreatedAt: timestamppb.New(now),
-			}
-			auditIn := s.State.BuildAuditInput(t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
-				"verified_work_item_id": matchedWIID,
-				"justification":         just,
-				"state":                 state.String(),
-				"approval_request_id":   pendingAprID,
-			})
-			sqlSubjectKind := "jit_msp_peer"
-			if requireClientCosign {
-				sqlSubjectKind = "jit_customer_lockbox"
-			}
-			if cErr := s.State.PGStore.CreateApprovalRequestWithAudit(ctx, jitReqSess, apr, sqlSubjectKind, "jit-"+pendingAprID, true, &auditIn); cErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, cErr)
-			}
-			// Re-fetch latest audit seal or construct metadata
-			seal = &v1.AuditSeal{
-				TenantId:         t.Id,
-				ActorPseudonymId: caller.SubjectID,
-				ActorKind:        postgres.ToSQLAuditActorKind(caller.Role),
-				Action:           "jit.elevation_requested",
-				TargetUri:        "openmsp://tenant/" + t.Id,
-				JcsPayloadSha256: jcsSHA,
-				TraceId:          auditIn.TraceID,
+		gk := t.Id + "|" + caller.SubjectID
+		if existing, has := s.State.jitGrants[gk]; !has || existing.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE || now.After(existing.ExpiresAt) || state == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
+			s.State.jitGrants[gk] = &jitElevationGrant{
+				TenantID:          t.Id,
+				SubjectID:         caller.SubjectID,
+				ApprovalRequestID: pendingAprID,
+				DurationSeconds:   dur,
+				State:             state,
+				ExpiresAt:         exp,
 			}
 		}
 
-		return connect.NewResponse(&v1.RequestJitElevationResponse{
+		seal := s.State.appendAuditLocked(t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
+			"verified_work_item_id": req.Msg.VerifiedWorkItemId,
+			"justification":         just,
+			"state":                 state.String(),
+			"approval_request_id":   pendingAprID,
+		})
+		return &v1.RequestJitElevationResponse{
 			TenantId:                 t.Id,
 			State:                    state,
 			PendingApprovalRequestId: pendingAprID,
 			ExpiresAt:                timestamppb.New(exp),
 			Consistency:              s.State.nextConsistency(),
 			AuditSeal:                seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	matchedWIID, activeMatch := s.hasActiveTenantTicketOrAlarmLocked(t.Id, ticketRef)
-	if !activeMatch {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("verified_work_item_id %q does not match an active open WorkItem or Alarm in tenant %q", ticketRef, t.Id))
-	}
-
-	state := v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
-	pendingAprID := ""
-	switch mode {
-	case v1.JitApprovalMode_JIT_APPROVAL_MODE_SELF_SERVICE_TICKET_VERIFIED:
-		state = v1.JitGrantState_JIT_GRANT_STATE_ACTIVE
-	case v1.JitApprovalMode_JIT_APPROVAL_MODE_MSP_PEER_DUAL_CONTROL:
-		state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_MSP_PEER_APPROVAL
-		pendingAprID = s.createJitBreakGlassApprovalLocked(t.Id, matchedWIID, caller.SubjectID, ticketRef, just, dur, false, now)
-	default:
-		state = v1.JitGrantState_JIT_GRANT_STATE_PENDING_CUSTOMER_LOCKBOX
-		pendingAprID = s.createJitBreakGlassApprovalLocked(t.Id, matchedWIID, caller.SubjectID, ticketRef, just, dur, true, now)
-	}
-
-	gk := t.Id + "|" + caller.SubjectID
-	if existing, has := s.State.jitGrants[gk]; !has || existing.State != v1.JitGrantState_JIT_GRANT_STATE_ACTIVE || now.After(existing.ExpiresAt) || state == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
-		s.State.jitGrants[gk] = &jitElevationGrant{
-			TenantID:          t.Id,
-			SubjectID:         caller.SubjectID,
-			ApprovalRequestID: pendingAprID,
-			DurationSeconds:   dur,
-			State:             state,
-			ExpiresAt:         exp,
-		}
-	}
-
-	seal := s.State.appendAuditLocked(t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
-		"verified_work_item_id": req.Msg.VerifiedWorkItemId,
-		"justification":         just,
-		"state":                 state.String(),
-		"approval_request_id":   pendingAprID,
+		}, nil
 	})
-	return connect.NewResponse(&v1.RequestJitElevationResponse{
-		TenantId:                 t.Id,
-		State:                    state,
-		PendingApprovalRequestId: pendingAprID,
-		ExpiresAt:                timestamppb.New(exp),
-		Consistency:              s.State.nextConsistency(),
-		AuditSeal:                seal,
-	}), nil
 }
 
 func (s *ControlPlaneServer) createJitBreakGlassApprovalLocked(tenantID, workItemID, requesterSub, ticketRef, justification string, durSecs int, requireClientCosign bool, now time.Time) string {
@@ -2056,21 +2169,23 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceUpsertEntityAliasesProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertEntityAliasesResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			cnt, uErr := s.State.PGStore.UpsertEntityAliases(ctx, sess, tenantID, req.Msg.Aliases)
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			return &v1.UpsertEntityAliasesResponse{UpsertedCount: cnt}, nil
 		}
-		cnt, uErr := s.State.PGStore.UpsertEntityAliases(ctx, sess, tenantID, req.Msg.Aliases)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+		for _, al := range req.Msg.Aliases {
+			s.State.Graph.UpsertAlias(tenantID, al.AliasUri, al.CanonicalSidUri)
 		}
-		return connect.NewResponse(&v1.UpsertEntityAliasesResponse{UpsertedCount: cnt}), nil
-	}
-	for _, al := range req.Msg.Aliases {
-		s.State.Graph.UpsertAlias(tenantID, al.AliasUri, al.CanonicalSidUri)
-	}
-	return connect.NewResponse(&v1.UpsertEntityAliasesResponse{UpsertedCount: int32(len(req.Msg.Aliases))}), nil
+		return &v1.UpsertEntityAliasesResponse{UpsertedCount: int32(len(req.Msg.Aliases))}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
@@ -2082,24 +2197,29 @@ func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
 		return nil, err
 	}
+	var out []*v1.EntityAlias
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
 		if sErr != nil {
 			return nil, sErr
 		}
-		out, lErr := s.State.PGStore.ListEntityAliases(ctx, sess, tenantID, req.Msg.CanonicalSidUri)
+		var lErr error
+		out, lErr = s.State.PGStore.ListEntityAliases(ctx, sess, tenantID, req.Msg.CanonicalSidUri)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListEntityAliasesResponse{Aliases: out, Page: &v1.PageResponse{TotalCount: int64(len(out))}}), nil
+	} else {
+		m := s.State.Graph.ListAliases(tenantID, req.Msg.CanonicalSidUri)
+		for alias, canonical := range m {
+			out = append(out, &v1.EntityAlias{AliasUri: alias, CanonicalSidUri: canonical, UpdatedAt: timestamppb.Now()})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].AliasUri < out[j].AliasUri })
 	}
-	m := s.State.Graph.ListAliases(tenantID, req.Msg.CanonicalSidUri)
-	var out []*v1.EntityAlias
-	for alias, canonical := range m {
-		out = append(out, &v1.EntityAlias{AliasUri: alias, CanonicalSidUri: canonical, UpdatedAt: timestamppb.Now()})
+	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].AliasUri < out[j].AliasUri })
-	return connect.NewResponse(&v1.ListEntityAliasesResponse{Aliases: out, Page: &v1.PageResponse{TotalCount: int64(len(out))}}), nil
+	return connect.NewResponse(&v1.ListEntityAliasesResponse{Aliases: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {
@@ -2141,41 +2261,43 @@ func (s *ControlPlaneServer) IngestAssertions(ctx context.Context, req *connect.
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	sourceConn := "api-direct"
-	maxPrio := 80
-	if caller.IsMSP() && req.Msg.ConnectorBindingId == "" {
-		sourceConn = "human-attestation"
-		maxPrio = 100
-	}
-	if strings.TrimSpace(req.Msg.ConnectorBindingId) != "" {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, "", true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId); gErr == nil && cb != nil {
-				sourceConn = cb.ConnectorType
-				maxPrio = int(cb.MaxSourcePrio)
-			}
-		} else {
-			s.State.mu.RLock()
-			if cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]; ok && cb.TenantId == tenantID {
-				sourceConn = cb.ConnectorType
-				maxPrio = int(cb.MaxSourcePrio)
-			}
-			s.State.mu.RUnlock()
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceIngestAssertionsProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.IngestAssertionsResponse, error) {
+		sourceConn := "api-direct"
+		maxPrio := 80
+		if caller.IsMSP() && req.Msg.ConnectorBindingId == "" {
+			sourceConn = "human-attestation"
+			maxPrio = 100
 		}
-	}
+		if strings.TrimSpace(req.Msg.ConnectorBindingId) != "" {
+			if s.State.PGStore != nil {
+				sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, "", true)
+				if sErr != nil {
+					return nil, sErr
+				}
+				if cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId); gErr == nil && cb != nil {
+					sourceConn = cb.ConnectorType
+					maxPrio = int(cb.MaxSourcePrio)
+				}
+			} else {
+				s.State.mu.RLock()
+				if cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]; ok && cb.TenantId == tenantID {
+					sourceConn = cb.ConnectorType
+					maxPrio = int(cb.MaxSourcePrio)
+				}
+				s.State.mu.RUnlock()
+			}
+		}
 
-	accepted, err := s.applyProtoAssertionsContext(ctx, tenantID, sourceConn, maxPrio, caller.IsMSP(), req.Msg.Assertions)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	seq := s.State.jetstreamSeq.Add(1)
-	return connect.NewResponse(&v1.IngestAssertionsResponse{
-		AcceptedCount:      int32(accepted),
-		LatestJetstreamSeq: seq,
-	}), nil
+		accepted, applyErr := s.applyProtoAssertionsContext(ctx, tenantID, sourceConn, maxPrio, caller.IsMSP(), req.Msg.Assertions)
+		if applyErr != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)
+		}
+		seq := s.State.jetstreamSeq.Add(1)
+		return &v1.IngestAssertionsResponse{
+			AcceptedCount:      int32(accepted),
+			LatestJetstreamSeq: seq,
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) applyProtoAssertions(tenantID, sourceConn string, sourcePrio int, callerIsMSP bool, inputs []*v1.GraphAssertionInput) (int, error) {
@@ -2183,40 +2305,79 @@ func (s *ControlPlaneServer) applyProtoAssertions(tenantID, sourceConn string, s
 }
 
 func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, tenantID, sourceConn string, sourcePrio int, callerIsMSP bool, inputs []*v1.GraphAssertionInput) (int, error) {
+	if len(inputs) == 0 {
+		return 0, nil
+	}
 	now := time.Now().UTC()
-	count := 0
 	provID, rootInfraID := s.State.ProviderIDs()
 
-	for _, in := range inputs {
+	// B16: Pre-validate EVERY assertion in the batch before committing ANY row so malformed
+	// items never leave partial prefixes committed in PostgreSQL or memory!
+	batch := make([]graph.Assertion, 0, len(inputs))
+	authSet := map[string]bool{tenantID: true}
+	if callerIsMSP && rootInfraID != "" {
+		authSet[rootInfraID] = true
+	}
+
+	for idx, in := range inputs {
+		if in == nil {
+			return 0, fmt.Errorf("assertion[%d]: nil assertion input", idx)
+		}
 		kind := "node_upsert"
 		switch in.AssertionKind {
+		case v1.AssertionKind_ASSERTION_KIND_UNSPECIFIED, v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT:
+			kind = "node_upsert"
 		case v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE:
 			kind = "node_retire"
 		case v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT:
 			kind = "edge_upsert"
 		case v1.AssertionKind_ASSERTION_KIND_EDGE_RETIRE:
 			kind = "edge_retire"
+		default:
+			return 0, fmt.Errorf("assertion[%d]: unsupported assertion_kind %v", idx, in.AssertionKind)
+		}
+		subjURI := strings.TrimSpace(in.SubjectUri)
+		if subjURI == "" {
+			return 0, fmt.Errorf("assertion[%d]: subject_uri is required", idx)
+		}
+		if kind == "edge_upsert" || kind == "edge_retire" {
+			if strings.TrimSpace(in.Predicate) == "" {
+				return 0, fmt.Errorf("assertion[%d]: predicate is required for edge assertions", idx)
+			}
+			if strings.TrimSpace(in.ObjectUri) == "" {
+				return 0, fmt.Errorf("assertion[%d]: object_uri is required for edge assertions", idx)
+			}
 		}
 		attrs := map[string]any{}
-		if in.AttributesJson != "" {
+		if strings.TrimSpace(in.AttributesJson) != "" {
 			if err := json.Unmarshal([]byte(in.AttributesJson), &attrs); err != nil {
-				return count, fmt.Errorf("invalid attributes_json: %w", err)
+				return 0, fmt.Errorf("assertion[%d]: invalid attributes_json: %w", idx, err)
 			}
+		}
+		objTID := strings.TrimSpace(in.ObjectTenantId)
+		if objTID != "" && objTID != tenantID {
+			if !callerIsMSP {
+				return 0, fmt.Errorf("assertion[%d]: only MSP operators may assert cross-tenant shared-infrastructure edges", idx)
+			}
+			if tenantID != rootInfraID && objTID != rootInfraID {
+				return 0, fmt.Errorf("assertion[%d]: cross-tenant graph edges are restricted strictly to provider root_infra_tenant_id", idx)
+			}
+			authSet[objTID] = true
 		}
 		fp := "connector_heartbeat_ttl"
 		if in.FreshnessPolicy == v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED {
 			fp = "human_attested"
 		}
-		ga := graph.Assertion{
+		batch = append(batch, graph.Assertion{
 			TenantID:        tenantID,
 			Kind:            kind,
 			SubjectLayer:    sidLayerToString(in.SubjectLayer),
-			SubjectURI:      in.SubjectUri,
-			SubjectSubtype:  in.SubjectSubtype,
-			Predicate:       in.Predicate,
-			ObjectTenantID:  in.ObjectTenantId,
+			SubjectURI:      subjURI,
+			SubjectSubtype:  strings.TrimSpace(in.SubjectSubtype),
+			Predicate:       strings.TrimSpace(in.Predicate),
+			ObjectTenantID:  objTID,
 			ObjectLayer:     sidLayerToString(in.ObjectLayer),
-			ObjectURI:       in.ObjectUri,
+			ObjectURI:       strings.TrimSpace(in.ObjectUri),
 			Attributes:      attrs,
 			SourceConnector: sourceConn,
 			SourcePriority:  sourcePrio,
@@ -2224,45 +2385,67 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 			TTLSeconds:      int(in.TtlSeconds),
 			CallerIsMSP:     callerIsMSP,
 			Now:             now,
+		})
+	}
+
+	if s.State.PGStore != nil {
+		scope := "client_it"
+		if callerIsMSP {
+			scope = "platform_admin"
 		}
-		if s.State.PGStore != nil {
-			scope := "client_it"
-			authIDs := []string{tenantID}
-			if callerIsMSP {
-				scope = "platform_admin"
-				if rootInfraID != "" && rootInfraID != tenantID {
-					authIDs = append(authIDs, rootInfraID)
-				}
-				if in.ObjectTenantId != "" && in.ObjectTenantId != tenantID && in.ObjectTenantId == rootInfraID {
-					authIDs = append(authIDs, in.ObjectTenantId)
+		authIDs := make([]string, 0, len(authSet))
+		for tid := range authSet {
+			authIDs = append(authIDs, tid)
+		}
+		sort.Strings(authIDs)
+		accepted, err := s.State.PGStore.AssertTopologyBatch(ctx, postgres.SessionContext{
+			ProviderID:          provID,
+			ScopeMode:           scope,
+			AuthorizedTenantIDs: authIDs,
+			WriteTenantID:       tenantID,
+		}, batch)
+		if err != nil {
+			return 0, err
+		}
+		// Synchronize CFS SpiceDB anchors after atomic SQL batch commit
+		if s.State.Authz != nil {
+			var cfsRels []authz.Relationship
+			for _, ga := range batch {
+				if ga.Kind == "node_upsert" && ga.SubjectLayer == "customer_facing_service" {
+					cfsObj := authz.SafeObjectID("cfs:"+tenantID, ga.SubjectURI)
+					cfsRels = append(cfsRels, authz.Relationship{
+						ResourceType: authz.TypeCustomerFacingService,
+						ResourceID:   cfsObj,
+						Relation:     "tenant",
+						SubjectType:  authz.TypeTenantOrg,
+						SubjectID:    tenantID,
+					})
 				}
 			}
-			if err := s.State.PGStore.UpsertGraphAssertion(ctx, postgres.SessionContext{
-				ProviderID:          provID,
-				ScopeMode:           scope,
-				AuthorizedTenantIDs: authIDs,
-				WriteTenantID:       tenantID,
-			}, ga); err != nil {
-				return count, err
-			}
-			// Synchronize CFS SpiceDB anchor when customer_facing_service nodes are asserted
-			if s.State.Authz != nil && ga.Kind == "node_upsert" && ga.SubjectLayer == "customer_facing_service" {
-				cfsObj := authz.SafeObjectID("cfs:"+tenantID, ga.SubjectURI)
-				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
-					{ResourceType: authz.TypeCustomerFacingService, ResourceID: cfsObj, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-				}); rErr == nil {
+			if len(cfsRels) > 0 {
+				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, cfsRels); rErr == nil {
 					s.State.RecordZedToken(zed)
 				}
 			}
-			count++
-			continue
 		}
+		return accepted, nil
+	}
 
+	// Memory mode: apply pre-validated batch atomically under state lock, updating temporal
+	// resource presence intervals (`B24`) and emitting TMF638/TMF639 webhook triggers (`B21`).
+	s.State.mu.Lock()
+	defer s.State.mu.Unlock()
+	for idx, ga := range batch {
+		in := inputs[idx]
 		if err := s.State.Graph.ApplyAssertion(ga); err != nil {
-			return count, err
+			return idx, err
 		}
-		s.State.mu.Lock()
-		pk := tenantID + "|" + in.SubjectUri
+		if ga.Kind == "node_upsert" {
+			s.State.recordMemoryResourcePresenceLocked(tenantID, ga.SubjectURI, ga.SubjectLayer, now, false)
+		} else if ga.Kind == "node_retire" {
+			s.State.recordMemoryResourcePresenceLocked(tenantID, ga.SubjectURI, ga.SubjectLayer, now, true)
+		}
+		pk := tenantID + "|" + ga.SubjectURI
 		existing := s.State.provenanceLog[pk]
 		if len(existing) >= 256 {
 			existing = append([]*v1.AssertionProvenanceRecord(nil), existing[len(existing)-255:]...)
@@ -2277,10 +2460,8 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 			AttributesJson:  in.AttributesJson,
 			RecordedAt:      timestamppb.New(now),
 		})
-		s.State.mu.Unlock()
-		count++
 	}
-	return count, nil
+	return len(batch), nil
 }
 
 func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error) {
@@ -2292,21 +2473,27 @@ func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connec
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
 		return nil, err
 	}
+	var recs []*v1.AssertionProvenanceRecord
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
 		if sErr != nil {
 			return nil, sErr
 		}
-		recs, lErr := s.State.PGStore.ListNodeAssertions(ctx, sess, tenantID, req.Msg.SubjectUri)
+		var lErr error
+		recs, lErr = s.State.PGStore.ListNodeAssertions(ctx, sess, tenantID, req.Msg.SubjectUri)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListNodeAssertionsResponse{Assertions: recs, Page: &v1.PageResponse{TotalCount: int64(len(recs))}}), nil
+	} else {
+		s.State.mu.RLock()
+		recs = CloneSlice(s.State.provenanceLog[tenantID+"|"+req.Msg.SubjectUri])
+		s.State.mu.RUnlock()
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	recs := CloneSlice(s.State.provenanceLog[tenantID+"|"+req.Msg.SubjectUri])
-	return connect.NewResponse(&v1.ListNodeAssertionsResponse{Assertions: recs, Page: &v1.PageResponse{TotalCount: int64(len(recs))}}), nil
+	paged, pageResp, pErr := paginateSlice(recs, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+	return connect.NewResponse(&v1.ListNodeAssertionsResponse{Assertions: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v1.GetNodeRequest]) (*connect.Response[v1.GetNodeResponse], error) {
@@ -2314,7 +2501,10 @@ func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2355,7 +2545,10 @@ func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2382,9 +2575,13 @@ func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request
 	for _, n := range snaps {
 		out = append(out, nodeSnapToProto(n, now))
 	}
+	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
 	return connect.NewResponse(&v1.ListNodesResponse{
-		Nodes:       out,
-		Page:        &v1.PageResponse{TotalCount: int64(len(out))},
+		Nodes:       paged,
+		Page:        pageResp,
 		Consistency: s.State.currentConsistency(),
 	}), nil
 }
@@ -2394,7 +2591,10 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	targetTenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TargetTenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, targetTenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2454,7 +2654,10 @@ func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *co
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2493,7 +2696,10 @@ func (s *ControlPlaneServer) GetServiceSubgraph(ctx context.Context, req *connec
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2533,16 +2739,18 @@ func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Reque
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	msgCopy := proto.Clone(req.Msg).(*v1.IngestAlarmRequest)
-	msgCopy.TenantId = tenantID
-	resp, ingErr := s.ingestAlarmContext(ctx, caller, msgCopy)
-	if ingErr != nil {
-		return nil, ingErr
-	}
-	if resp != nil && resp.Msg != nil && !resp.Msg.Deduplicated && !resp.Msg.SuppressedByMaintenance {
-		s.autoTriggerOnCallForAlarm(ctx, caller, resp.Msg.Alarm)
-	}
-	return resp, nil
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceIngestAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.IngestAlarmResponse, error) {
+		msgCopy := proto.Clone(req.Msg).(*v1.IngestAlarmRequest)
+		msgCopy.TenantId = tenantID
+		resp, ingErr := s.ingestAlarmContext(ctx, caller, msgCopy)
+		if ingErr != nil {
+			return nil, ingErr
+		}
+		if resp != nil && resp.Msg != nil && !resp.Msg.Deduplicated && !resp.Msg.SuppressedByMaintenance {
+			s.autoTriggerOnCallForAlarm(ctx, caller, resp.Msg.Alarm)
+		}
+		return resp.Msg, nil
+	})
 }
 
 func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller CallerPrincipal, msg *v1.IngestAlarmRequest) (*connect.Response[v1.IngestAlarmResponse], error) {
@@ -2573,34 +2781,6 @@ func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller Call
 		}
 	}
 
-	correlatedWI := ""
-	if suppressedMaintID == "" && msg.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-		if items, lErr := s.State.PGStore.ListWorkItems(ctx, sess); lErr == nil {
-			for _, wi := range items {
-				if wi.TenantId == msg.TenantId && wi.PrimaryResourceUri == msg.AffectedResourceUri && wi.LifecycleState != "RESOLVED" && wi.LifecycleState != "CLOSED" {
-					correlatedWI = wi.Id
-					break
-				}
-			}
-		}
-		if correlatedWI == "" {
-			newWI, _, cErr := s.createWorkItemContext(ctx, caller, &v1.CreateWorkItemRequest{
-				TenantId:           msg.TenantId,
-				Kind:               v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
-				Title:              fmt.Sprintf("[%s] %s", msg.ProbableCause, msg.SpecificProblem),
-				DescriptionMd:      fmt.Sprintf("Auto-opened from TMF642 alarm `%s` on `%s`.", msg.ExternalAlarmId, msg.AffectedResourceUri),
-				Severity:           msg.PerceivedSeverity,
-				Priority:           1,
-				Visibility:         v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
-				PrimaryResourceUri: msg.AffectedResourceUri,
-			}, false)
-			if cErr != nil {
-				return nil, cErr
-			}
-			correlatedWI = newWI.Id
-		}
-	}
-
 	state := msg.AlarmState
 	if state == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UNSPECIFIED {
 		state = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED
@@ -2620,14 +2800,54 @@ func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller Call
 		IsRootCause:         true,
 		AffectedResourceUri: msg.AffectedResourceUri,
 		SuppressedByMaintId: suppressedMaintID,
-		WorkItemId:          correlatedWI,
 		RaisedAt:            tsNow,
 		UpdatedAt:           tsNow,
 	}
+
+	// B03: Deduplicate / reserve the alarm fingerprint FIRST (serialized via advisory lock
+	// inside `UpsertAlarmWithDedup`) BEFORE searching or creating any Trouble Ticket!
 	stored, deduped, uErr := s.State.PGStore.UpsertAlarmWithDedup(ctx, sess, al, nil, true)
 	if uErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, uErr)
 	}
+
+	if !deduped && suppressedMaintID == "" && stored.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && strings.TrimSpace(stored.WorkItemId) == "" {
+		correlatedWI := ""
+		if eligible, fErr := s.State.PGStore.FindEligibleActiveIncidentForAlarm(ctx, sess, msg.TenantId, msg.AffectedResourceUri); fErr == nil && eligible != nil {
+			correlatedWI = eligible.Id
+		}
+		if correlatedWI == "" {
+			newWI, _, cErr := s.createWorkItemContext(ctx, caller, &v1.CreateWorkItemRequest{
+				TenantId:           msg.TenantId,
+				Kind:               v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+				Title:              fmt.Sprintf("[%s] %s", msg.ProbableCause, msg.SpecificProblem),
+				DescriptionMd:      fmt.Sprintf("Auto-opened from TMF642 alarm `%s` on `%s`.", msg.ExternalAlarmId, msg.AffectedResourceUri),
+				Severity:           msg.PerceivedSeverity,
+				Priority:           1,
+				Visibility:         v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+				PrimaryResourceUri: msg.AffectedResourceUri,
+			}, false)
+			if cErr != nil {
+				return nil, cErr
+			}
+			correlatedWI = newWI.Id
+		}
+		if correlatedWI != "" {
+			stored.WorkItemId = correlatedWI
+			if lErr := s.State.PGStore.WithTx(ctx, sess, func(tx pgx.Tx) error {
+				_, execErr := tx.Exec(ctx, `
+					UPDATE public.signals_alarms
+					   SET work_item_id = COALESCE(work_item_id, $3::UUID),
+					       updated_at = now()
+					 WHERE tenant_id = $1::UUID AND id = $2::UUID
+				`, stored.TenantId, stored.Id, correlatedWI)
+				return execErr
+			}); lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, lErr)
+			}
+		}
+	}
+
 	if !deduped && suppressedMaintID == "" && stored.WorkItemId != "" && stored.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && s.State.Temporal != nil {
 		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
 			DispatchKind: "incident_triage",
@@ -2676,14 +2896,16 @@ func (s *ControlPlaneServer) ingestAlarmLocked(caller CallerPrincipal, msg *v1.I
 	dedupKey := msg.TenantId + "|" + msg.DedupFingerprint
 	if existingID, ok := s.State.alarmDedup[dedupKey]; ok && msg.DedupFingerprint != "" {
 		existing := s.State.alarms[existingID]
-		if !(existing.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && msg.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED) {
-			existing.AlarmState = msg.AlarmState
+		if existing != nil && !(existing.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED && msg.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED) {
+			if msg.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+				existing.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+				existing.ClearedAt = tsNow
+			} else {
+				existing.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
+			}
 			existing.PerceivedSeverity = msg.PerceivedSeverity
 			existing.SpecificProblem = msg.SpecificProblem
 			existing.UpdatedAt = tsNow
-			if msg.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-				existing.ClearedAt = tsNow
-			}
 			s.State.emitDeltaLocked(existing.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, existing.Id, 2, v1.DeltaKind_DELTA_KIND_UPSERT, existing)
 			return connect.NewResponse(&v1.IngestAlarmResponse{
 				Alarm:                   proto.Clone(existing).(*v1.Alarm),
@@ -2695,13 +2917,35 @@ func (s *ControlPlaneServer) ingestAlarmLocked(caller CallerPrincipal, msg *v1.I
 		}
 	}
 
+	// B03: Correlate strictly against active `WORK_ITEM_KIND_TROUBLE_TICKET` rows ordered
+	// deterministically by `(Priority ASC, CreatedAt ASC, Id ASC)` — NEVER completed orders/changes!
 	correlatedWI := ""
 	if suppressedMaintID == "" && msg.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+		var candidates []*v1.WorkItem
 		for _, wi := range s.State.workItems {
-			if wi.TenantId == msg.TenantId && wi.PrimaryResourceUri == msg.AffectedResourceUri && wi.LifecycleState != "RESOLVED" && wi.LifecycleState != "CLOSED" {
-				correlatedWI = wi.Id
-				break
+			if wi == nil {
+				continue
 			}
+			if wi.TenantId == msg.TenantId &&
+				wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET &&
+				wi.PrimaryResourceUri == msg.AffectedResourceUri &&
+				!isTerminalWorkItemState(wi.LifecycleState) {
+				candidates = append(candidates, wi)
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].Priority != candidates[j].Priority {
+				return candidates[i].Priority < candidates[j].Priority
+			}
+			ti := candidates[i].GetCreatedAt().AsTime()
+			tj := candidates[j].GetCreatedAt().AsTime()
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return candidates[i].Id < candidates[j].Id
+		})
+		if len(candidates) > 0 {
+			correlatedWI = candidates[0].Id
 		}
 		if correlatedWI == "" {
 			newWI := s.createWorkItemLocked(caller, &v1.CreateWorkItemRequest{
@@ -2780,7 +3024,10 @@ func (s *ControlPlaneServer) GetAlarm(ctx context.Context, req *connect.Request[
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
 		return nil, err
@@ -2819,7 +3066,10 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 	if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("role cannot access operational TMF642 alarms"))
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	filterT := make(map[string]bool, len(req.Msg.TenantIds))
 	for _, tid := range req.Msg.TenantIds {
 		if resolved := s.State.ResolveTenantIDContext(ctx, tid); resolved != "" {
@@ -2827,12 +3077,12 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 		}
 	}
 
+	var out []*v1.Alarm
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
 		if sErr != nil {
 			return nil, sErr
 		}
-		var out []*v1.Alarm
 		if len(sess.AuthorizedTenantIDs) > 0 {
 			alarms, lErr := s.State.PGStore.ListAlarms(ctx, sess)
 			if lErr != nil {
@@ -2851,35 +3101,34 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 				out = append(out, al)
 			}
 		}
-		return connect.NewResponse(&v1.ListAlarmsResponse{
-			Alarms:      out,
-			Page:        &v1.PageResponse{TotalCount: int64(len(out))},
-			Consistency: s.State.currentConsistency(),
-		}), nil
+	} else {
+		s.State.mu.RLock()
+		for _, al := range s.State.alarms {
+			if len(filterT) > 0 && !filterT[al.TenantId] {
+				continue
+			}
+			if !s.State.CanAccessTenantLocked(caller, al.TenantId) {
+				continue
+			}
+			if req.Msg.WorkItemId != "" && al.WorkItemId != req.Msg.WorkItemId {
+				continue
+			}
+			if req.Msg.AffectedResourceUri != "" && al.AffectedResourceUri != req.Msg.AffectedResourceUri {
+				continue
+			}
+			out = append(out, proto.Clone(al).(*v1.Alarm))
+		}
+		s.State.mu.RUnlock()
+		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
 	}
 
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	var out []*v1.Alarm
-	for _, al := range s.State.alarms {
-		if len(filterT) > 0 && !filterT[al.TenantId] {
-			continue
-		}
-		if !s.State.CanAccessTenantLocked(caller, al.TenantId) {
-			continue
-		}
-		if req.Msg.WorkItemId != "" && al.WorkItemId != req.Msg.WorkItemId {
-			continue
-		}
-		if req.Msg.AffectedResourceUri != "" && al.AffectedResourceUri != req.Msg.AffectedResourceUri {
-			continue
-		}
-		out = append(out, proto.Clone(al).(*v1.Alarm))
+	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
 	return connect.NewResponse(&v1.ListAlarmsResponse{
-		Alarms:      out,
-		Page:        &v1.PageResponse{TotalCount: int64(len(out))},
+		Alarms:      paged,
+		Page:        pageResp,
 		Consistency: s.State.currentConsistency(),
 	}), nil
 }
@@ -2893,40 +3142,42 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAcknowledgeAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AcknowledgeAlarmResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			ack := req.Msg.Acknowledged
+			auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.acknowledged", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"acknowledged": ack})
+			al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, &ack, caller.SubjectID, false, &auditIn)
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeNotFound, uErr)
+			}
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			return &v1.AcknowledgeAlarmResponse{Alarm: al, AuditSeal: seal}, nil
 		}
-		ack := req.Msg.Acknowledged
-		auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.acknowledged", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"acknowledged": ack})
-		al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, &ack, caller.SubjectID, false, &auditIn)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeNotFound, uErr)
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		al, ok := s.State.alarms[req.Msg.AlarmId]
+		if !ok || al.TenantId != tenantID {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
 		}
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
+		if req.Msg.Acknowledged {
+			al.AckState = v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED
+			al.AckActorPseudonymId = caller.SubjectID
+			al.AckAt = timestamppb.Now()
+		} else {
+			al.AckState = v1.AlarmAckState_ALARM_ACK_STATE_UNACKNOWLEDGED
 		}
-		return connect.NewResponse(&v1.AcknowledgeAlarmResponse{Alarm: al, AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	al, ok := s.State.alarms[req.Msg.AlarmId]
-	if !ok || al.TenantId != tenantID {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
-	}
-	if req.Msg.Acknowledged {
-		al.AckState = v1.AlarmAckState_ALARM_ACK_STATE_ACKNOWLEDGED
-		al.AckActorPseudonymId = caller.SubjectID
-		al.AckAt = timestamppb.Now()
-	} else {
-		al.AckState = v1.AlarmAckState_ALARM_ACK_STATE_UNACKNOWLEDGED
-	}
-	al.UpdatedAt = timestamppb.Now()
-	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 2, v1.DeltaKind_DELTA_KIND_UPSERT, al)
-	seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.acknowledged", "openmsp://alarm/"+al.Id, map[string]any{"acknowledged": req.Msg.Acknowledged})
-	return connect.NewResponse(&v1.AcknowledgeAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}), nil
+		al.UpdatedAt = timestamppb.Now()
+		s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 2, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.acknowledged", "openmsp://alarm/"+al.Id, map[string]any{"acknowledged": req.Msg.Acknowledged})
+		return &v1.AcknowledgeAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Request[v1.ClearAlarmRequest]) (*connect.Response[v1.ClearAlarmResponse], error) {
@@ -2938,49 +3189,56 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceClearAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ClearAlarmResponse, error) {
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.cleared", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"reason": req.Msg.ClearReason})
+			al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, nil, caller.SubjectID, true, &auditIn)
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeNotFound, uErr)
+			}
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared")
+			return &v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}, nil
 		}
-		auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.cleared", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"reason": req.Msg.ClearReason})
-		al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, nil, caller.SubjectID, true, &auditIn)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeNotFound, uErr)
+		s.State.mu.Lock()
+		al, ok := s.State.alarms[req.Msg.AlarmId]
+		if !ok || al.TenantId != tenantID {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
 		}
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
-		}
-		s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared")
-		return connect.NewResponse(&v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	al, ok := s.State.alarms[req.Msg.AlarmId]
-	if !ok || al.TenantId != tenantID {
+		now := timestamppb.Now()
+		al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+		al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
+		al.ClearedAt = now
+		al.UpdatedAt = now
+		s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": req.Msg.ClearReason})
+		clonedAlarm := proto.Clone(al).(*v1.Alarm)
 		s.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
-	}
-	now := timestamppb.Now()
-	al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-	al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
-	al.ClearedAt = now
-	al.UpdatedAt = now
-	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
-	seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": req.Msg.ClearReason})
-	clonedAlarm := proto.Clone(al).(*v1.Alarm)
-	s.State.mu.Unlock()
-	s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared")
-	return connect.NewResponse(&v1.ClearAlarmResponse{Alarm: clonedAlarm, AuditSeal: seal}), nil
+		s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared")
+		return &v1.ClearAlarmResponse{Alarm: clonedAlarm, AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest, recordAudit bool) (*v1.WorkItem, *v1.AuditSeal, error) {
+	wi, seal, _, err := s.createWorkItemContextEx(ctx, caller, msg, recordAudit)
+	return wi, seal, err
+}
+
+func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest, recordAudit bool) (*v1.WorkItem, *v1.AuditSeal, bool, error) {
 	if s.State.PGStore == nil {
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
 		wi, lErr := s.createWorkItemLockedWithValidation(ctx, caller, msg)
 		if lErr != nil {
-			return nil, nil, lErr
+			return nil, nil, false, lErr
 		}
 		var seal *v1.AuditSeal
 		if recordAudit {
@@ -2992,12 +3250,12 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		}
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
 		s.dispatchServiceOrderIfApplicable(ctx, wi)
-		return proto.Clone(wi).(*v1.WorkItem), seal, nil
+		return proto.Clone(wi).(*v1.WorkItem), seal, false, nil
 	}
 
 	sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermCreateTicketOrOrder, msg.TenantId, true)
 	if sErr != nil {
-		return nil, nil, sErr
+		return nil, nil, false, sErr
 	}
 	now := timestamppb.Now()
 	wiID := id.NewV7()
@@ -3008,9 +3266,17 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 	}
 	calcPrio, routedTeamRef, pinnedOvID, pinnedOvVer, bpErr := s.validateAndEvaluateWorkItemBlueprints(ctx, sess, msg, prio, explicitPrio)
 	if bpErr != nil {
-		return nil, nil, bpErr
+		return nil, nil, false, bpErr
 	}
 	prio = calcPrio
+
+	// B07: Capture immutable blueprint + override schema snapshot at ticket creation!
+	var pinnedSchema *postgres.WorkItemPinnedSchema
+	if strings.TrimSpace(msg.BlueprintId) != "" {
+		if bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, msg.TenantId, msg.BlueprintId); rErr == nil && bp != nil {
+			pinnedSchema = buildWorkItemPinnedSchema(bp, ov)
+		}
+	}
 
 	vis := msg.Visibility
 	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
@@ -3073,6 +3339,11 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		effPolicyID = matchedPol.Id
 	}
 
+	initialState := "OPEN"
+	if msg.Kind == v1.WorkItemKind_WORK_ITEM_KIND_CHANGE {
+		initialState = "SCHEDULED"
+	}
+
 	wi := &v1.WorkItem{
 		Id:                     wiID,
 		TenantId:               msg.TenantId,
@@ -3080,7 +3351,7 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		Kind:                   msg.Kind,
 		Title:                  msg.Title,
 		DescriptionTokenizedMd: s.State.TokenizeTextContext(ctx, sess, msg.TenantId, msg.DescriptionMd),
-		LifecycleState:         "OPEN",
+		LifecycleState:         initialState,
 		Severity:               msg.Severity,
 		Priority:               prio,
 		Visibility:             vis,
@@ -3113,18 +3384,29 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		})
 		auditPtr = &ai
 	}
-	sealed, dbErr := s.State.PGStore.CreateOrUpsertWorkItem(ctx, sess, wi, true, auditPtr)
+	storedWI, sealed, replayed, dbErr := s.State.PGStore.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{
+		WorkItem:       wi,
+		PinnedSchema:   pinnedSchema,
+		IdempotencyKey: msg.IdempotencyKey,
+		ActorID:        caller.SubjectID,
+		RPCMethod:      openmspv1connect.OperationsServiceCreateWorkItemProcedure,
+		RequestSHA256:  canonicalRequestSHA256(msg),
+		EmitWAL:        true,
+		AuditIn:        auditPtr,
+	})
 	if dbErr != nil {
-		return nil, nil, connect.NewError(connect.CodeInternal, dbErr)
+		return nil, nil, false, mapStoreErrorToConnect(dbErr)
 	}
-	s.State.SyncWorkItemAuthzTuples(ctx, wi)
-	s.dispatchServiceOrderIfApplicable(ctx, wi)
+	if !replayed {
+		s.State.SyncWorkItemAuthzTuples(ctx, storedWI)
+		s.dispatchServiceOrderIfApplicable(ctx, storedWI)
+	}
 
 	var seal *v1.AuditSeal
 	if sealed != nil {
 		seal = auditEntryToProto(*sealed)
 	}
-	return wi, seal, nil
+	return storedWI, seal, replayed, nil
 }
 
 func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Context, wi *v1.WorkItem) {
@@ -3191,13 +3473,22 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 	}
 	prio = calcPrio
 
+	var pinnedSchema *postgres.WorkItemPinnedSchema
+	if strings.TrimSpace(msg.BlueprintId) != "" {
+		if bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, postgres.SessionContext{}, msg.TenantId, msg.BlueprintId); rErr == nil && bp != nil {
+			pinnedSchema = buildWorkItemPinnedSchema(bp, ov)
+		}
+	}
+
 	wiID := s.State.nextID("wi")
 	prefix := "INC"
+	initialState := "OPEN"
 	switch msg.Kind {
 	case v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER:
 		prefix = "ORD"
 	case v1.WorkItemKind_WORK_ITEM_KIND_CHANGE:
 		prefix = "CHG"
+		initialState = "SCHEDULED"
 	case v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM:
 		prefix = "PRB"
 	}
@@ -3268,7 +3559,7 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		DisplayKey:             fmt.Sprintf("%s-%d", prefix, s.State.idCounter.Load()),
 		Title:                  msg.Title,
 		DescriptionTokenizedMd: s.State.tokenizeTextLocked(msg.TenantId, msg.DescriptionMd),
-		LifecycleState:         "OPEN",
+		LifecycleState:         initialState,
 		Severity:               msg.Severity,
 		Priority:               prio,
 		Visibility:             vis,
@@ -3293,6 +3584,12 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		UpdatedAt:              now,
 	}
 	s.State.workItems[wi.Id] = wi
+	if pinnedSchema != nil {
+		if s.State.workItemPinnedSchemas == nil {
+			s.State.workItemPinnedSchemas = make(map[string]*postgres.WorkItemPinnedSchema)
+		}
+		s.State.workItemPinnedSchemas[wi.Id] = pinnedSchema
+	}
 	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
 	return wi, nil
 }
@@ -3318,16 +3615,39 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 	if msgCopy.Kind == v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
 		msgCopy.Kind = v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET
 	}
-	wi, seal, cErr := s.createWorkItemContext(ctx, caller, msgCopy, true)
-	if cErr != nil {
-		return nil, cErr
+
+	// PostgreSQL executes idempotency reservation + insert + pinned schema + WAL + audit in ONE ACID transaction (`CreateWorkItemAtomic`).
+	if s.State.PGStore != nil {
+		wi, seal, replayed, cErr := s.createWorkItemContextEx(ctx, caller, msgCopy, true)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if !replayed {
+			s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
+		}
+		cons := s.State.nextConsistency()
+		if replayed {
+			cons = s.State.currentConsistency()
+		}
+		return connect.NewResponse(&v1.CreateWorkItemResponse{
+			WorkItem:    wi,
+			Consistency: cons,
+			AuditSeal:   seal,
+		}), nil
 	}
-	s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
-	return connect.NewResponse(&v1.CreateWorkItemResponse{
-		WorkItem:    wi,
-		Consistency: s.State.nextConsistency(),
-		AuditSeal:   seal,
-	}), nil
+
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateWorkItemProcedure, msgCopy.IdempotencyKey, msgCopy, func() (*v1.CreateWorkItemResponse, error) {
+		wi, seal, _, cErr := s.createWorkItemContextEx(ctx, caller, msgCopy, true)
+		if cErr != nil {
+			return nil, cErr
+		}
+		s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
+		return &v1.CreateWorkItemResponse{
+			WorkItem:    wi,
+			Consistency: s.State.nextConsistency(),
+			AuditSeal:   seal,
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) findWorkItemLocked(tenantID, idOrKey string) *v1.WorkItem {
@@ -3387,7 +3707,10 @@ func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Reque
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	wi, _, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.IdOrDisplayKey, PermReadPortal, false, minZed)
 	if err != nil {
@@ -3399,6 +3722,23 @@ func (s *ControlPlaneServer) GetWorkItem(ctx context.Context, req *connect.Reque
 	}), nil
 }
 
+func (s *ControlPlaneServer) loadWorkItemPinnedSchemaBlob(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem) (pinnedEffectiveSchemaBlob, bool) {
+	if wi == nil {
+		return pinnedEffectiveSchemaBlob{}, false
+	}
+	if s.State.PGStore != nil {
+		if ps, err := s.State.PGStore.GetWorkItemPinnedSchema(ctx, sess, wi.TenantId, wi.Id); err == nil {
+			return decodeWorkItemPinnedSchema(ps.PinnedEffectiveSchemaJSON)
+		}
+		return pinnedEffectiveSchemaBlob{}, false
+	}
+	// Memory mode: caller holds `s.State.mu.Lock()`.
+	if ps := s.State.workItemPinnedSchemas[wi.Id]; ps != nil {
+		return decodeWorkItemPinnedSchema(ps.PinnedEffectiveSchemaJSON)
+	}
+	return pinnedEffectiveSchemaBlob{}, false
+}
+
 func (s *ControlPlaneServer) validateUpdatedWorkItemCustomFields(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, rawCustomJSON string) (string, error) {
 	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
 		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("custom_fields_json cannot be mutated on dispatched SERVICE_ORDER work items"))
@@ -3406,6 +3746,18 @@ func (s *ControlPlaneServer) validateUpdatedWorkItemCustomFields(ctx context.Con
 	trimmed := strings.TrimSpace(rawCustomJSON)
 	if trimmed == "" {
 		trimmed = "{}"
+	}
+	// B07: Validate strictly against the ticket's PINNED blueprint + override schema snapshot
+	// captured at creation so newer minor blueprint releases never break existing tickets!
+	if blob, hasPin := s.loadWorkItemPinnedSchemaBlob(ctx, sess, wi); hasPin {
+		if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(blob.JsonSchema, blob.OverridePatchJson, trimmed); vErr != nil {
+			label := blob.BlueprintKey
+			if label == "" {
+				label = wi.BlueprintId
+			}
+			return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("pinned blueprint %s: %w", label, vErr))
+		}
+		return trimmed, nil
 	}
 	if strings.TrimSpace(wi.BlueprintId) == "" {
 		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
@@ -3439,17 +3791,130 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	if s.State.PGStore != nil {
-		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
-		if lErr != nil {
-			return nil, lErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpdateWorkItemResponse, error) {
+		shouldCheckAutoPage := req.Msg.Priority != nil || req.Msg.AssignedTeamId != nil || req.Msg.Severity != nil
+
+		if s.State.PGStore != nil {
+			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
+			if lErr != nil {
+				return nil, lErr
+			}
+			expectedVer := wi.Version
+			if req.Msg.ExpectedVersion > 0 {
+				if req.Msg.ExpectedVersion != wi.Version {
+					return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
+				}
+				expectedVer = req.Msg.ExpectedVersion
+			}
+			if req.Msg.CustomFieldsJson != nil {
+				validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, sess, wi, *req.Msg.CustomFieldsJson)
+				if cErr != nil {
+					return nil, cErr
+				}
+				wi.CustomFieldsJson = validatedJSON
+			}
+			oldVis := wi.Visibility
+			if req.Msg.SubUnitId != nil {
+				wi.SubUnitId = strings.TrimSpace(*req.Msg.SubUnitId)
+			}
+			if req.Msg.Title != nil {
+				wi.Title = *req.Msg.Title
+			}
+			if req.Msg.DescriptionMd != nil {
+				wi.DescriptionTokenizedMd = s.State.TokenizeTextContext(ctx, sess, wi.TenantId, *req.Msg.DescriptionMd)
+			}
+			if req.Msg.Severity != nil {
+				wi.Severity = *req.Msg.Severity
+			}
+			if req.Msg.Priority != nil {
+				wi.Priority = *req.Msg.Priority
+			}
+			if req.Msg.Visibility != nil {
+				wi.Visibility = *req.Msg.Visibility
+			}
+			if req.Msg.AssignedTeamId != nil {
+				wi.AssignedTeamId = s.State.ResolveTeamIDContext(ctx, sess, wi.TenantId, *req.Msg.AssignedTeamId)
+			}
+			if req.Msg.AssigneePseudonymId != nil {
+				if strings.TrimSpace(*req.Msg.AssigneePseudonymId) == "" {
+					wi.AssigneePseudonymId = ""
+				} else {
+					wi.AssigneePseudonymId = id.CanonicalOrV5("actor", *req.Msg.AssigneePseudonymId)
+				}
+			}
+			if req.Msg.PrimaryResourceUri != nil {
+				wi.PrimaryResourceUri = strings.TrimSpace(*req.Msg.PrimaryResourceUri)
+			}
+			if req.Msg.SlaPolicyId != nil {
+				wi.SlaPolicyId = strings.TrimSpace(*req.Msg.SlaPolicyId)
+			}
+			if req.Msg.PlannedStartAt != nil {
+				wi.PlannedStartAt = req.Msg.PlannedStartAt
+			}
+			if req.Msg.PlannedEndAt != nil {
+				wi.PlannedEndAt = req.Msg.PlannedEndAt
+			}
+			if req.Msg.ActualStartAt != nil {
+				wi.ActualStartAt = req.Msg.ActualStartAt
+			}
+			if req.Msg.ActualEndAt != nil {
+				wi.ActualEndAt = req.Msg.ActualEndAt
+			}
+			if req.Msg.ChangeType != nil {
+				wi.ChangeType = strings.TrimSpace(*req.Msg.ChangeType)
+			}
+			if req.Msg.RiskLevel != nil {
+				wi.RiskLevel = strings.TrimSpace(*req.Msg.RiskLevel)
+			}
+			if req.Msg.UpdateImpactedCfsUris {
+				wi.ImpactedCfsUris = append([]string(nil), req.Msg.ReplaceImpactedCfsUris...)
+			}
+			wi.UpdatedAt = timestamppb.Now()
+
+			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "work_item.updated", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"version": expectedVer + 1})
+			updatedWI, _, sealed, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
+				WorkItem:        wi,
+				ExpectedVersion: expectedVer,
+				PrevVisibility:  &oldVis,
+				EmitWAL:         true,
+				AuditIn:         &auditIn,
+			})
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			s.State.SyncWorkItemAuthzTuples(ctx, updatedWI)
+			if shouldCheckAutoPage && !isTerminalWorkItemState(updatedWI.LifecycleState) {
+				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
+			}
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			return &v1.UpdateWorkItemResponse{
+				WorkItem:    updatedWI,
+				Consistency: s.State.nextConsistency(),
+				AuditSeal:   seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
+			s.State.mu.Unlock()
+			return nil, err
+		}
+		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
+		if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 		}
 		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
+			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 		}
 		if req.Msg.CustomFieldsJson != nil {
-			validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, sess, wi, *req.Msg.CustomFieldsJson)
+			validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, postgres.SessionContext{}, wi, *req.Msg.CustomFieldsJson)
 			if cErr != nil {
+				s.State.mu.Unlock()
 				return nil, cErr
 			}
 			wi.CustomFieldsJson = validatedJSON
@@ -3462,7 +3927,7 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 			wi.Title = *req.Msg.Title
 		}
 		if req.Msg.DescriptionMd != nil {
-			wi.DescriptionTokenizedMd = s.State.TokenizeTextContext(ctx, sess, wi.TenantId, *req.Msg.DescriptionMd)
+			wi.DescriptionTokenizedMd = s.State.tokenizeTextLocked(wi.TenantId, *req.Msg.DescriptionMd)
 		}
 		if req.Msg.Severity != nil {
 			wi.Severity = *req.Msg.Severity
@@ -3474,14 +3939,10 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 			wi.Visibility = *req.Msg.Visibility
 		}
 		if req.Msg.AssignedTeamId != nil {
-			wi.AssignedTeamId = s.State.ResolveTeamIDContext(ctx, sess, wi.TenantId, *req.Msg.AssignedTeamId)
+			wi.AssignedTeamId = s.State.ResolveTeamIDLocked(wi.TenantId, *req.Msg.AssignedTeamId)
 		}
 		if req.Msg.AssigneePseudonymId != nil {
-			if strings.TrimSpace(*req.Msg.AssigneePseudonymId) == "" {
-				wi.AssigneePseudonymId = ""
-			} else {
-				wi.AssigneePseudonymId = id.CanonicalOrV5("actor", *req.Msg.AssigneePseudonymId)
-			}
+			wi.AssigneePseudonymId = *req.Msg.AssigneePseudonymId
 		}
 		if req.Msg.PrimaryResourceUri != nil {
 			wi.PrimaryResourceUri = strings.TrimSpace(*req.Msg.PrimaryResourceUri)
@@ -3513,130 +3974,60 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 		wi.Version++
 		wi.UpdatedAt = timestamppb.Now()
 
-		auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "work_item.updated", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"version": wi.Version})
-		sealed, uErr := s.State.PGStore.CreateOrUpsertWorkItemWithPrevVis(ctx, sess, wi, &oldVis, true, &auditIn)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+		deltaKind := v1.DeltaKind_DELTA_KIND_UPSERT
+		if oldVis != v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL && wi.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
+			deltaKind = v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE
 		}
+		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, deltaKind, wi)
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
+		seal := s.State.appendAuditLocked(wi.TenantId, caller, "work_item.updated", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"version": wi.Version})
+		clonedWI := proto.Clone(wi).(*v1.WorkItem)
+		cons := s.State.nextConsistency()
+		s.State.mu.Unlock()
+
+		// B25: Trigger on-call escalation when priority promotion or team reassignment qualifies!
+		if shouldCheckAutoPage && !isTerminalWorkItemState(clonedWI.LifecycleState) {
+			s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI)
 		}
-		return connect.NewResponse(&v1.UpdateWorkItemResponse{
-			WorkItem:    wi,
-			Consistency: s.State.nextConsistency(),
+		return &v1.UpdateWorkItemResponse{
+			WorkItem:    clonedWI,
+			Consistency: cons,
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
-		return nil, err
-	}
-	wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
-	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
-	}
-	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
-		return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
-	}
-	if req.Msg.CustomFieldsJson != nil {
-		validatedJSON, cErr := s.validateUpdatedWorkItemCustomFields(ctx, postgres.SessionContext{}, wi, *req.Msg.CustomFieldsJson)
-		if cErr != nil {
-			return nil, cErr
-		}
-		wi.CustomFieldsJson = validatedJSON
-	}
-	oldVis := wi.Visibility
-	if req.Msg.SubUnitId != nil {
-		wi.SubUnitId = strings.TrimSpace(*req.Msg.SubUnitId)
-	}
-	if req.Msg.Title != nil {
-		wi.Title = *req.Msg.Title
-	}
-	if req.Msg.DescriptionMd != nil {
-		wi.DescriptionTokenizedMd = s.State.tokenizeTextLocked(wi.TenantId, *req.Msg.DescriptionMd)
-	}
-	if req.Msg.Severity != nil {
-		wi.Severity = *req.Msg.Severity
-	}
-	if req.Msg.Priority != nil {
-		wi.Priority = *req.Msg.Priority
-	}
-	if req.Msg.Visibility != nil {
-		wi.Visibility = *req.Msg.Visibility
-	}
-	if req.Msg.AssignedTeamId != nil {
-		wi.AssignedTeamId = s.State.ResolveTeamIDLocked(wi.TenantId, *req.Msg.AssignedTeamId)
-	}
-	if req.Msg.AssigneePseudonymId != nil {
-		wi.AssigneePseudonymId = *req.Msg.AssigneePseudonymId
-	}
-	if req.Msg.PrimaryResourceUri != nil {
-		wi.PrimaryResourceUri = strings.TrimSpace(*req.Msg.PrimaryResourceUri)
-	}
-	if req.Msg.SlaPolicyId != nil {
-		wi.SlaPolicyId = strings.TrimSpace(*req.Msg.SlaPolicyId)
-	}
-	if req.Msg.PlannedStartAt != nil {
-		wi.PlannedStartAt = req.Msg.PlannedStartAt
-	}
-	if req.Msg.PlannedEndAt != nil {
-		wi.PlannedEndAt = req.Msg.PlannedEndAt
-	}
-	if req.Msg.ActualStartAt != nil {
-		wi.ActualStartAt = req.Msg.ActualStartAt
-	}
-	if req.Msg.ActualEndAt != nil {
-		wi.ActualEndAt = req.Msg.ActualEndAt
-	}
-	if req.Msg.ChangeType != nil {
-		wi.ChangeType = strings.TrimSpace(*req.Msg.ChangeType)
-	}
-	if req.Msg.RiskLevel != nil {
-		wi.RiskLevel = strings.TrimSpace(*req.Msg.RiskLevel)
-	}
-	if req.Msg.UpdateImpactedCfsUris {
-		wi.ImpactedCfsUris = append([]string(nil), req.Msg.ReplaceImpactedCfsUris...)
-	}
-	wi.Version++
-	wi.UpdatedAt = timestamppb.Now()
-
-	deltaKind := v1.DeltaKind_DELTA_KIND_UPSERT
-	if oldVis != v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL && wi.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
-		deltaKind = v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE
-	}
-	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, deltaKind, wi)
-	s.State.SyncWorkItemAuthzTuples(ctx, wi)
-	seal := s.State.appendAuditLocked(wi.TenantId, caller, "work_item.updated", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"version": wi.Version})
-	return connect.NewResponse(&v1.UpdateWorkItemResponse{
-		WorkItem:    proto.Clone(wi).(*v1.WorkItem),
-		Consistency: s.State.nextConsistency(),
-		AuditSeal:   seal,
-	}), nil
+		}, nil
+	})
 }
 
 func canonicalizeTargetLifecycleState(kind v1.WorkItemKind, rawState string) (string, error) {
-	if strings.TrimSpace(rawState) == "" {
-		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("target_lifecycle_state is required"))
-	}
-	sqlState := postgres.ToSQLLifecycleState(kind, rawState)
-	return postgres.FromSQLLifecycleState(sqlState), nil
+	canonical, _, err := validateWorkItemLifecycleState(kind, rawState)
+	return canonical, err
 }
 
 func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, targetState string) error {
-	if strings.TrimSpace(wi.BlueprintId) == "" || s.State.CEL == nil {
+	if s.State.CEL == nil {
 		return nil
 	}
-	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
-	if rErr != nil {
-		return connect.NewError(connect.CodeInternal, rErr)
+	var baseGuard, extGuard string
+	if blob, hasPin := s.loadWorkItemPinnedSchemaBlob(ctx, sess, wi); hasPin {
+		baseGuard = blob.BaseTransitionGuard
+		extGuard = blob.ExtTransitionGuard
+	} else {
+		if strings.TrimSpace(wi.BlueprintId) == "" {
+			return nil
+		}
+		bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
+		if rErr != nil {
+			return connect.NewError(connect.CodeInternal, rErr)
+		}
+		if bp == nil {
+			return nil
+		}
+		baseGuard = strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr())
+		extGuard = strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr())
 	}
-	if bp == nil {
+	if baseGuard == "" && extGuard == "" {
 		return nil
 	}
+
 	fields, _ := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
 	if fields == nil {
 		fields = map[string]any{}
@@ -3652,13 +4043,13 @@ func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context
 		Environment: envStr,
 		Fields:      fields,
 	}
-	if baseGuard := strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr()); baseGuard != "" {
+	if baseGuard != "" {
 		allowed, gErr := s.State.CEL.EvalGuard(baseGuard, evalCtx)
 		if gErr != nil || !allowed {
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-1 CEL transition guard rejected %s -> %s", fromCanon, targetState))
 		}
 	}
-	if extGuard := strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr()); extGuard != "" {
+	if extGuard != "" {
 		allowed, gErr := s.State.CEL.EvalGuard(extGuard, evalCtx)
 		if gErr != nil || !allowed {
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-2 CEL transition guard rejected %s -> %s", fromCanon, targetState))
@@ -3702,8 +4093,6 @@ func applyWorkItemStateTransitionTimers(
 		timer.MetricKind = metricLower
 		isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
 
-		// Integrate elapsed active business seconds when wall-clock progression is within normal bounds
-		// (leaving synthetic time-travel test clocks pinned months in the past untouched for TickSLATimersAt).
 		syntheticClock := false
 		if timer.LastResumedAt != nil {
 			resumedWhole := timer.LastResumedAt.AsTime().UTC().Truncate(time.Second)
@@ -3733,6 +4122,16 @@ func applyWorkItemStateTransitionTimers(
 				timer.ClockRunning = true
 				timer.LastResumedAt = timestamppb.New(nowWhole)
 				timer.PausedAt = nil
+			}
+		}
+		if timer.ClockRunning && !syntheticClock && timer.TargetDurationSecs > 0 {
+			rem := timer.TargetDurationSecs - timer.AccumulatedActiveSecs
+			if rem <= 0 {
+				timer.ProjectedBreachAt = timestamppb.New(nowWhole)
+			} else {
+				timer.ProjectedBreachAt = timestamppb.New(
+					postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, nowWhole, rem, CalculateActiveBusinessSeconds),
+				)
 			}
 		}
 	}
@@ -3784,127 +4183,149 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	if s.State.PGStore != nil {
-		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
-		if lErr != nil {
-			return nil, lErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.TransitionWorkItemResponse, error) {
+		if s.State.PGStore != nil {
+			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
+			if lErr != nil {
+				return nil, lErr
+			}
+			expectedVer := wi.Version
+			if req.Msg.ExpectedVersion > 0 {
+				if req.Msg.ExpectedVersion != wi.Version {
+					return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
+				}
+				expectedVer = req.Msg.ExpectedVersion
+			}
+			canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, wi, canonicalTarget); gErr != nil {
+				return nil, gErr
+			}
+			now := timestamppb.Now()
+			calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, wi)
+			wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
+			fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
+			wi.Version = expectedVer // UpdateWorkItemCAS checks expectedVer and sets version = expectedVer + 1
+			vis := req.Msg.CommentVisibility
+			if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
+				vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
+			}
+			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
+				"from":   fromState,
+				"to":     wi.LifecycleState,
+				"reason": req.Msg.StatusChangeReason,
+			})
+			tle := &v1.TimelineEntry{
+				TenantId:           wi.TenantId,
+				WorkItemId:         wi.Id,
+				EntryType:          "state_transition",
+				Visibility:         vis,
+				AuthorPseudonymId:  caller.SubjectID,
+				AuthorKind:         caller.Role,
+				FromLifecycleState: fromState,
+				ToLifecycleState:   wi.LifecycleState,
+				StatusChangeReason: req.Msg.StatusChangeReason,
+				BodyTokenizedMd:    s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.CommentMd),
+			}
+			casIn := postgres.UpdateWorkItemCASInput{
+				WorkItem:        wi,
+				ExpectedVersion: expectedVer,
+				TimelineEntry:   tle,
+				EmitWAL:         true,
+				AuditIn:         &auditIn,
+			}
+			if isAutoResolveOnCallLifecycleState(wi.LifecycleState) {
+				casIn.AutoResolvePagesActorID = caller.SubjectID
+				casIn.BuildPageSignalJSON = buildOnCallResolveSignalJSON(wi.TenantId, caller.SubjectID, "work_item_"+strings.ToLower(wi.LifecycleState))
+			}
+			updatedWI, _, sealed, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, casIn)
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			s.State.SyncWorkItemAuthzTuples(ctx, updatedWI)
+			if wasTerminal && !isTerminalWorkItemState(updatedWI.LifecycleState) {
+				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
+			}
+
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			return &v1.TransitionWorkItemResponse{
+				WorkItem:    updatedWI,
+				Consistency: s.State.nextConsistency(),
+				AuditSeal:   seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
+			s.State.mu.Unlock()
+			return nil, err
+		}
+		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
+		if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 		}
 		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
+			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 		}
 		canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
 		if cErr != nil {
+			s.State.mu.Unlock()
 			return nil, cErr
 		}
-		if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, wi, canonicalTarget); gErr != nil {
+		if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, canonicalTarget); gErr != nil {
+			s.State.mu.Unlock()
 			return nil, gErr
 		}
+		wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
 		now := timestamppb.Now()
-		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, wi)
+		calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(wi)
 		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
 		vis := req.Msg.CommentVisibility
 		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
 		}
-		auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
-			"from":   fromState,
-			"to":     wi.LifecycleState,
-			"reason": req.Msg.StatusChangeReason,
-		})
-		sealed, uErr := s.State.PGStore.CreateOrUpsertWorkItem(ctx, sess, wi, true, &auditIn)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		_, _, _ = s.State.PGStore.AppendTimelineEntry(ctx, sess, &v1.TimelineEntry{
+		s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], &v1.TimelineEntry{
+			Id:                 s.State.nextID("tle"),
 			TenantId:           wi.TenantId,
 			WorkItemId:         wi.Id,
-			EntryType:          "state_transition",
+			EntryType:          "STATE_TRANSITION",
 			Visibility:         vis,
 			AuthorPseudonymId:  caller.SubjectID,
 			AuthorKind:         caller.Role,
 			FromLifecycleState: fromState,
 			ToLifecycleState:   wi.LifecycleState,
 			StatusChangeReason: req.Msg.StatusChangeReason,
-			BodyTokenizedMd:    s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.CommentMd),
-		}, nil)
+			BodyTokenizedMd:    s.State.tokenizeTextLocked(wi.TenantId, req.Msg.CommentMd),
+			CreatedAt:          now,
+		})
+		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
-		if isAutoResolveOnCallLifecycleState(wi.LifecycleState) {
-			s.autoResolveOnCallForTarget(ctx, caller, wi.TenantId, wi.Id, "", "work_item_"+strings.ToLower(wi.LifecycleState))
+		seal := s.State.appendAuditLocked(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
+			"from":   fromState,
+			"to":     wi.LifecycleState,
+			"reason": req.Msg.StatusChangeReason,
+		})
+		clonedWI := proto.Clone(wi).(*v1.WorkItem)
+		cons := s.State.nextConsistency()
+		s.State.mu.Unlock()
+		if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
+			s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState))
+		} else if wasTerminal && !isTerminalWorkItemState(clonedWI.LifecycleState) {
+			s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI)
 		}
-
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
-		}
-		return connect.NewResponse(&v1.TransitionWorkItemResponse{
-			WorkItem:    wi,
-			Consistency: s.State.nextConsistency(),
+		return &v1.TransitionWorkItemResponse{
+			WorkItem:    clonedWI,
+			Consistency: cons,
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
-		s.State.mu.Unlock()
-		return nil, err
-	}
-	wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
-	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
-		s.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
-	}
-	if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
-		s.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
-	}
-	canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
-	if cErr != nil {
-		s.State.mu.Unlock()
-		return nil, cErr
-	}
-	if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, canonicalTarget); gErr != nil {
-		s.State.mu.Unlock()
-		return nil, gErr
-	}
-	now := timestamppb.Now()
-	calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(wi)
-	fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
-	vis := req.Msg.CommentVisibility
-	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
-		vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
-	}
-	s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], &v1.TimelineEntry{
-		Id:                 s.State.nextID("tle"),
-		TenantId:           wi.TenantId,
-		WorkItemId:         wi.Id,
-		EntryType:          "STATE_TRANSITION",
-		Visibility:         vis,
-		AuthorPseudonymId:  caller.SubjectID,
-		AuthorKind:         caller.Role,
-		FromLifecycleState: fromState,
-		ToLifecycleState:   wi.LifecycleState,
-		StatusChangeReason: req.Msg.StatusChangeReason,
-		BodyTokenizedMd:    s.State.tokenizeTextLocked(wi.TenantId, req.Msg.CommentMd),
-		CreatedAt:          now,
+		}, nil
 	})
-	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
-	s.State.SyncWorkItemAuthzTuples(ctx, wi)
-	seal := s.State.appendAuditLocked(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
-		"from":   fromState,
-		"to":     wi.LifecycleState,
-		"reason": req.Msg.StatusChangeReason,
-	})
-	clonedWI := proto.Clone(wi).(*v1.WorkItem)
-	cons := s.State.nextConsistency()
-	s.State.mu.Unlock()
-	if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
-		s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState))
-	}
-	return connect.NewResponse(&v1.TransitionWorkItemResponse{
-		WorkItem:    clonedWI,
-		Consistency: cons,
-		AuditSeal:   seal,
-	}), nil
 }
 
 func isAutoResolveOnCallLifecycleState(state string) bool {
@@ -3914,6 +4335,47 @@ func isAutoResolveOnCallLifecycleState(state string) bool {
 	default:
 		return false
 	}
+}
+
+func reconcileServiceOrderParentState(items []*v1.ServiceOrderItem) (string, string) {
+	if len(items) == 0 {
+		return "IN_PROGRESS", ""
+	}
+	allDone := true
+	allCancelled := true
+	anyFailed := false
+	anyCompFailed := false
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		st := strings.ToUpper(strings.TrimSpace(item.ItemState))
+		if st != "COMPLETED" {
+			allDone = false
+		}
+		if st != "CANCELLED" {
+			allCancelled = false
+		}
+		if st == "COMPENSATION_FAILED" {
+			anyCompFailed = true
+		}
+		if st == "FAILED" {
+			anyFailed = true
+		}
+	}
+	if anyCompFailed {
+		return "COMPENSATION_FAILED", "One or more service order items failed rollback compensation"
+	}
+	if allDone {
+		return "COMPLETED", ""
+	}
+	if allCancelled {
+		return "CANCELLED", ""
+	}
+	if anyFailed {
+		return "FAILED", "One or more service order items failed"
+	}
+	return "IN_PROGRESS", ""
 }
 
 func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {
@@ -3927,14 +4389,59 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	if s.State.PGStore != nil {
-		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.OrderWorkItemId, PermManageWorkItemOps, true, "")
-		if lErr != nil {
-			return nil, lErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionServiceOrderItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.TransitionServiceOrderItemResponse, error) {
+		if s.State.PGStore != nil {
+			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.OrderWorkItemId, PermManageWorkItemOps, true, "")
+			if lErr != nil {
+				return nil, lErr
+			}
+			targetCFS := ""
+			if req.Msg.ProvisionedTargetCfsUri != nil {
+				targetCFS = strings.TrimSpace(*req.Msg.ProvisionedTargetCfsUri)
+			}
+			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": req.Msg.ItemCode, "state": canonicalItemState})
+			updatedWI, sealed, uErr := s.State.PGStore.TransitionServiceOrderItemCAS(
+				ctx, sess, wi.TenantId, wi.Id, req.Msg.ItemCode, canonicalItemState, targetCFS, "", 0,
+				func(parent *v1.WorkItem) (string, string) {
+					return reconcileServiceOrderParentState(parent.OrderItems)
+				},
+				&auditIn,
+			)
+			if uErr != nil {
+				return nil, mapStoreErrorToConnect(uErr)
+			}
+			var target *v1.ServiceOrderItem
+			for _, item := range updatedWI.OrderItems {
+				if item.ItemCode == req.Msg.ItemCode {
+					target = item
+					break
+				}
+			}
+			if target == nil {
+				return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
+			}
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			return &v1.TransitionServiceOrderItemResponse{
+				OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
+				ParentOrderLifecycleState: updatedWI.LifecycleState,
+				Consistency:               s.State.nextConsistency(),
+				AuditSeal:                 seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
+			return nil, err
+		}
+		wi := s.findWorkItemLocked(tenantID, req.Msg.OrderWorkItemId)
+		if wi == nil {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
 		}
 		var target *v1.ServiceOrderItem
-		allDone := true
-		anyFailed := false
 		for _, item := range wi.OrderItems {
 			if item.ItemCode == req.Msg.ItemCode {
 				item.ItemState = canonicalItemState
@@ -3944,91 +4451,38 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 				item.UpdatedAt = timestamppb.Now()
 				target = item
 			}
-			if item.ItemState != "COMPLETED" {
-				allDone = false
-			}
-			if item.ItemState == "FAILED" {
-				anyFailed = true
-			}
 		}
 		if target == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
 		}
-		if allDone {
-			wi.LifecycleState = "COMPLETED"
-		} else if anyFailed {
-			wi.LifecycleState = "FAILED"
-		} else {
-			wi.LifecycleState = "IN_PROGRESS"
+		parentState, parentReason := reconcileServiceOrderParentState(wi.OrderItems)
+		wi.LifecycleState = parentState
+		if parentReason != "" {
+			wi.StatusChangeReason = parentReason
 		}
 		wi.Version++
 		wi.UpdatedAt = timestamppb.Now()
-
-		auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
-		sealed, uErr := s.State.PGStore.CreateOrUpsertWorkItem(ctx, sess, wi, true, &auditIn)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
-		}
-		return connect.NewResponse(&v1.TransitionServiceOrderItemResponse{
+		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+		seal := s.State.appendAuditLocked(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
+		return &v1.TransitionServiceOrderItemResponse{
 			OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
 			ParentOrderLifecycleState: wi.LifecycleState,
 			Consistency:               s.State.nextConsistency(),
 			AuditSeal:                 seal,
-		}), nil
-	}
+		}, nil
+	})
+}
 
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
-		return nil, err
-	}
-	wi := s.findWorkItemLocked(tenantID, req.Msg.OrderWorkItemId)
+func workItemMatchesBreachedFilter(wi *v1.WorkItem) bool {
 	if wi == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
+		return false
 	}
-	var target *v1.ServiceOrderItem
-	allDone := true
-	anyFailed := false
-	for _, item := range wi.OrderItems {
-		if item.ItemCode == req.Msg.ItemCode {
-			item.ItemState = canonicalItemState
-			if req.Msg.ProvisionedTargetCfsUri != nil {
-				item.TargetCfsUri = *req.Msg.ProvisionedTargetCfsUri
-			}
-			item.UpdatedAt = timestamppb.Now()
-			target = item
-		}
-		if item.ItemState != "COMPLETED" {
-			allDone = false
-		}
-		if item.ItemState == "FAILED" {
-			anyFailed = true
+	for _, tm := range wi.SlaTimers {
+		if tm != nil && tm.Breached {
+			return true
 		}
 	}
-	if target == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
-	}
-	if allDone {
-		wi.LifecycleState = "COMPLETED"
-	} else if anyFailed {
-		wi.LifecycleState = "PARTIAL_FAILURE"
-	} else {
-		wi.LifecycleState = "IN_PROGRESS"
-	}
-	wi.Version++
-	wi.UpdatedAt = timestamppb.Now()
-	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
-	seal := s.State.appendAuditLocked(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
-	return connect.NewResponse(&v1.TransitionServiceOrderItemResponse{
-		OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
-		ParentOrderLifecycleState: wi.LifecycleState,
-		Consistency:               s.State.nextConsistency(),
-		AuditSeal:                 seal,
-	}), nil
+	return false
 }
 
 func (s *ControlPlaneServer) ListWorkItems(ctx context.Context, req *connect.Request[v1.ListWorkItemsRequest]) (*connect.Response[v1.ListWorkItemsResponse], error) {
@@ -4036,41 +4490,190 @@ func (s *ControlPlaneServer) ListWorkItems(ctx context.Context, req *connect.Req
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
+	offset, pageSize, hasLimit, pErr := parsePageRequest(req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+
+	kindSet := make(map[v1.WorkItemKind]bool, len(req.Msg.Kinds))
+	var singleKind v1.WorkItemKind
+	for _, k := range req.Msg.Kinds {
+		if k != v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
+			kindSet[k] = true
+			singleKind = k
+		}
+	}
+	stateSet := make(map[string]bool, len(req.Msg.LifecycleStates))
+	var stateList []string
+	for _, st := range req.Msg.LifecycleStates {
+		trimmed := strings.TrimSpace(st)
+		if trimmed != "" {
+			stateSet[strings.ToUpper(trimmed)] = true
+			stateList = append(stateList, trimmed)
+		}
+	}
+	assigneeFilter := strings.TrimSpace(req.Msg.AssigneePseudonymId)
+	assigneeCanon := ""
+	if assigneeFilter != "" {
+		assigneeCanon = id.CanonicalOrV5("actor", assigneeFilter)
+	}
+	requesterFilter := strings.TrimSpace(req.Msg.RequesterPseudonymId)
+	requesterCanon := ""
+	if requesterFilter != "" {
+		requesterCanon = id.CanonicalOrV5("actor", requesterFilter)
+	}
+	assignedTeamFilter := strings.TrimSpace(req.Msg.AssignedTeamId)
+	impactedCFSFilter := strings.TrimSpace(req.Msg.ImpactedCfsUri)
+	q := strings.ToLower(strings.TrimSpace(req.Msg.SearchQuery))
+
+	// B15: PostgreSQL SQL push-down via `ListWorkItemsFiltered` BEFORE child hydration!
+	if s.State.PGStore != nil {
+		perm := PermReadOperational
+		if caller.Role == "client_requester" {
+			perm = PermReadPortal
+		}
+		sess, sErr := s.State.SessionForCallerContext(ctx, caller, perm, "", false, minZed)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if len(req.Msg.TenantIds) > 0 {
+			want := make(map[string]bool, len(req.Msg.TenantIds))
+			for _, tid := range req.Msg.TenantIds {
+				if resolved := s.State.ResolveTenantIDContext(ctx, tid); resolved != "" {
+					want[resolved] = true
+				}
+			}
+			var intersected []string
+			for _, authTID := range sess.AuthorizedTenantIDs {
+				if want[authTID] {
+					intersected = append(intersected, authTID)
+				}
+			}
+			sess.AuthorizedTenantIDs = intersected
+		}
+		if len(sess.AuthorizedTenantIDs) == 0 {
+			return connect.NewResponse(&v1.ListWorkItemsResponse{
+				Items:       nil,
+				Page:        &v1.PageResponse{TotalCount: 0},
+				Consistency: s.State.currentConsistency(),
+			}), nil
+		}
+
+		reqFilter := postgres.WorkItemListFilter{
+			LifecycleStates:      stateList,
+			OnlySLABreached:      req.Msg.OnlySlaBreached,
+			AssigneePseudonymID:  assigneeCanon,
+			RequesterPseudonymID: requesterCanon,
+			AssignedTeamID:       assignedTeamFilter,
+			SearchQuery:          strings.TrimSpace(req.Msg.SearchQuery),
+		}
+		if len(sess.AuthorizedTenantIDs) == 1 {
+			reqFilter.TenantID = sess.AuthorizedTenantIDs[0]
+		}
+		if len(kindSet) == 1 {
+			reqFilter.Kind = singleKind
+		}
+		if caller.Role == "client_requester" && reqFilter.RequesterPseudonymID == "" {
+			reqFilter.RequesterPseudonymID = id.CanonicalOrV5("actor", caller.SubjectID)
+		}
+
+		// Direct SQL pagination when no multi-kind / CFS-array post-filter is needed
+		canDirectSQLPage := len(kindSet) <= 1 && impactedCFSFilter == "" && caller.Role != "client_requester"
+		if canDirectSQLPage && hasLimit {
+			reqFilter.PageSize = pageSize
+			reqFilter.Offset = offset
+		}
+		items, totalCount, hasMore, lErr := s.State.PGStore.ListWorkItemsFiltered(ctx, sess, reqFilter)
+		if lErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, lErr)
+		}
+		var visible []*v1.WorkItem
+		for _, wi := range items {
+			if !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
+				continue
+			}
+			if len(kindSet) > 1 && !kindSet[wi.Kind] {
+				continue
+			}
+			if impactedCFSFilter != "" {
+				matched := false
+				for _, u := range wi.ImpactedCfsUris {
+					if u == impactedCFSFilter {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			visible = append(visible, wi)
+		}
+		if canDirectSQLPage && hasLimit {
+			var nextTok string
+			if hasMore || offset+len(items) < int(totalCount) {
+				nextTok = encodePageToken(offset + pageSize)
+			}
+			return connect.NewResponse(&v1.ListWorkItemsResponse{
+				Items:       visible,
+				Page:        &v1.PageResponse{NextPageToken: nextTok, TotalCount: totalCount},
+				Consistency: s.State.currentConsistency(),
+			}), nil
+		}
+		paged, pageResp, pgErr := paginateSlice(visible, req.Msg.Page)
+		if pgErr != nil {
+			return nil, pgErr
+		}
+		return connect.NewResponse(&v1.ListWorkItemsResponse{
+			Items:       paged,
+			Page:        pageResp,
+			Consistency: s.State.currentConsistency(),
+		}), nil
+	}
+
 	all, err := s.State.SortedWorkItemsContext(ctx, caller, req.Msg.TenantIds, minZed)
 	if err != nil {
 		return nil, err
 	}
-
-	kindSet := make(map[v1.WorkItemKind]bool, len(req.Msg.Kinds))
-	for _, k := range req.Msg.Kinds {
-		if k != v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
-			kindSet[k] = true
-		}
-	}
-	stateSet := make(map[string]bool, len(req.Msg.LifecycleStates))
-	for _, st := range req.Msg.LifecycleStates {
-		if st != "" {
-			stateSet[st] = true
-		}
-	}
-	q := strings.ToLower(strings.TrimSpace(req.Msg.SearchQuery))
 
 	var filtered []*v1.WorkItem
 	for _, wi := range all {
 		if len(kindSet) > 0 && !kindSet[wi.Kind] {
 			continue
 		}
-		if len(stateSet) > 0 && !stateSet[wi.LifecycleState] {
+		if len(stateSet) > 0 {
+			wiUpper := strings.ToUpper(strings.TrimSpace(wi.LifecycleState))
+			wiCanon := strings.ToUpper(postgres.FromSQLLifecycleState(postgres.ToSQLLifecycleState(wi.Kind, wi.LifecycleState)))
+			if !stateSet[wiUpper] && !stateSet[wiCanon] {
+				continue
+			}
+		}
+		if assignedTeamFilter != "" && wi.AssignedTeamId != assignedTeamFilter {
 			continue
 		}
-		if req.Msg.AssignedTeamId != "" && wi.AssignedTeamId != req.Msg.AssignedTeamId {
+		if assigneeFilter != "" {
+			wiAssignee := strings.TrimSpace(wi.AssigneePseudonymId)
+			if wiAssignee == "" || (wiAssignee != assigneeFilter && id.CanonicalOrV5("actor", wiAssignee) != assigneeCanon) {
+				continue
+			}
+		}
+		if requesterFilter != "" {
+			wiReq := strings.TrimSpace(wi.RequesterPseudonymId)
+			if wiReq == "" || (wiReq != requesterFilter && id.CanonicalOrV5("actor", wiReq) != requesterCanon) {
+				continue
+			}
+		}
+		if req.Msg.OnlySlaBreached && !workItemMatchesBreachedFilter(wi) {
 			continue
 		}
-		if req.Msg.ImpactedCfsUri != "" {
+		if impactedCFSFilter != "" {
 			matched := false
 			for _, u := range wi.ImpactedCfsUris {
-				if u == req.Msg.ImpactedCfsUri {
+				if u == impactedCFSFilter {
 					matched = true
 					break
 				}
@@ -4084,9 +4687,13 @@ func (s *ControlPlaneServer) ListWorkItems(ctx context.Context, req *connect.Req
 		}
 		filtered = append(filtered, wi)
 	}
+	paged, pageResp, pgErr := paginateSlice(filtered, req.Msg.Page)
+	if pgErr != nil {
+		return nil, pgErr
+	}
 	return connect.NewResponse(&v1.ListWorkItemsResponse{
-		Items:       filtered,
-		Page:        &v1.PageResponse{TotalCount: int64(len(filtered))},
+		Items:       paged,
+		Page:        pageResp,
 		Consistency: s.State.currentConsistency(),
 	}), nil
 }
@@ -4105,74 +4712,76 @@ func (s *ControlPlaneServer) AppendTimelineEntry(ctx context.Context, req *conne
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	if s.State.PGStore != nil {
-		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
-		if lErr != nil {
-			return nil, lErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAppendTimelineEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AppendTimelineEntryResponse, error) {
+		if s.State.PGStore != nil {
+			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
+			if lErr != nil {
+				return nil, lErr
+			}
+			sess.WriteTenantID = wi.TenantId
+			entryType := req.Msg.EntryType
+			if caller.Role == "client_requester" {
+				entryType = "comment"
+			}
+			entry := &v1.TimelineEntry{
+				TenantId:             wi.TenantId,
+				WorkItemId:           wi.Id,
+				EntryType:            entryType,
+				Visibility:           vis,
+				AuthorPseudonymId:    caller.SubjectID,
+				AuthorKind:           caller.Role,
+				BodyTokenizedMd:      s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.BodyMd),
+				EmailMessageId:       req.Msg.EmailMessageId,
+				EmailInReplyTo:       req.Msg.EmailInReplyTo,
+				ExternalChatThreadId: req.Msg.ExternalChatThreadId,
+			}
+			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"visibility": vis.String()})
+			stored, sealed, aErr := s.State.PGStore.AppendTimelineEntry(ctx, sess, entry, &auditIn)
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			var seal *v1.AuditSeal
+			if sealed != nil {
+				seal = auditEntryToProto(*sealed)
+			}
+			return &v1.AppendTimelineEntryResponse{
+				Entry:       stored,
+				Consistency: s.State.nextConsistency(),
+				AuditSeal:   seal,
+			}, nil
 		}
-		sess.WriteTenantID = wi.TenantId
-		entryType := req.Msg.EntryType
-		if caller.Role == "client_requester" {
-			entryType = "comment"
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		if err := s.State.CheckPermissionLocked(caller, tenantID, PermCreateTicketOrOrder); err != nil {
+			return nil, err
+		}
+		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
+		if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 		}
 		entry := &v1.TimelineEntry{
+			Id:                   s.State.nextID("tle"),
 			TenantId:             wi.TenantId,
 			WorkItemId:           wi.Id,
-			EntryType:            entryType,
+			EntryType:            req.Msg.EntryType,
 			Visibility:           vis,
 			AuthorPseudonymId:    caller.SubjectID,
 			AuthorKind:           caller.Role,
-			BodyTokenizedMd:      s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.BodyMd),
+			BodyTokenizedMd:      s.State.tokenizeTextLocked(wi.TenantId, req.Msg.BodyMd),
 			EmailMessageId:       req.Msg.EmailMessageId,
 			EmailInReplyTo:       req.Msg.EmailInReplyTo,
 			ExternalChatThreadId: req.Msg.ExternalChatThreadId,
+			CreatedAt:            timestamppb.Now(),
 		}
-		auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"visibility": vis.String()})
-		stored, sealed, aErr := s.State.PGStore.AppendTimelineEntry(ctx, sess, entry, &auditIn)
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		var seal *v1.AuditSeal
-		if sealed != nil {
-			seal = auditEntryToProto(*sealed)
-		}
-		return connect.NewResponse(&v1.AppendTimelineEntryResponse{
-			Entry:       stored,
+		s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], entry)
+		seal := s.State.appendAuditLocked(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"entry_id": entry.Id, "visibility": vis.String()})
+		return &v1.AppendTimelineEntryResponse{
+			Entry:       proto.Clone(entry).(*v1.TimelineEntry),
 			Consistency: s.State.nextConsistency(),
 			AuditSeal:   seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if err := s.State.CheckPermissionLocked(caller, tenantID, PermCreateTicketOrOrder); err != nil {
-		return nil, err
-	}
-	wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
-	if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
-	}
-	entry := &v1.TimelineEntry{
-		Id:                   s.State.nextID("tle"),
-		TenantId:             wi.TenantId,
-		WorkItemId:           wi.Id,
-		EntryType:            req.Msg.EntryType,
-		Visibility:           vis,
-		AuthorPseudonymId:    caller.SubjectID,
-		AuthorKind:           caller.Role,
-		BodyTokenizedMd:      s.State.tokenizeTextLocked(wi.TenantId, req.Msg.BodyMd),
-		EmailMessageId:       req.Msg.EmailMessageId,
-		EmailInReplyTo:       req.Msg.EmailInReplyTo,
-		ExternalChatThreadId: req.Msg.ExternalChatThreadId,
-		CreatedAt:            timestamppb.Now(),
-	}
-	s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], entry)
-	seal := s.State.appendAuditLocked(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"entry_id": entry.Id, "visibility": vis.String()})
-	return connect.NewResponse(&v1.AppendTimelineEntryResponse{
-		Entry:       proto.Clone(entry).(*v1.TimelineEntry),
-		Consistency: s.State.nextConsistency(),
-		AuditSeal:   seal,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *connect.Request[v1.ListTimelineEntriesRequest]) (*connect.Response[v1.ListTimelineEntriesResponse], error) {
@@ -4180,40 +4789,43 @@ func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *conne
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermReadPortal, false, minZed)
 	if lErr != nil {
 		return nil, lErr
 	}
+	var out []*v1.TimelineEntry
 	if s.State.PGStore != nil {
 		entries, eErr := s.State.PGStore.ListTimelineEntries(ctx, sess, wi.TenantId, wi.Id)
 		if eErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, eErr)
 		}
-		var out []*v1.TimelineEntry
 		for _, e := range entries {
 			if CanViewVisibility(caller, e.Visibility) {
 				out = append(out, e)
 			}
 		}
-		return connect.NewResponse(&v1.ListTimelineEntriesResponse{
-			Entries: out,
-			Page:    &v1.PageResponse{TotalCount: int64(len(out))},
-		}), nil
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	var out []*v1.TimelineEntry
-	for _, e := range s.State.timelines[wi.Id] {
-		if !CanViewVisibility(caller, e.Visibility) {
-			continue
+	} else {
+		s.State.mu.RLock()
+		for _, e := range s.State.timelines[wi.Id] {
+			if !CanViewVisibility(caller, e.Visibility) {
+				continue
+			}
+			out = append(out, proto.Clone(e).(*v1.TimelineEntry))
 		}
-		out = append(out, proto.Clone(e).(*v1.TimelineEntry))
+		s.State.mu.RUnlock()
+	}
+	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
 	}
 	return connect.NewResponse(&v1.ListTimelineEntriesResponse{
-		Entries: out,
-		Page:    &v1.PageResponse{TotalCount: int64(len(out))},
+		Entries: paged,
+		Page:    pageResp,
 	}), nil
 }
 
@@ -4263,36 +4875,92 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 		maxPendingUploadsPerTenant = 128
 	)
 
-	if s.State.PGStore != nil {
-		wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
-		if lErr != nil {
-			return nil, lErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateAttachmentUploadUrlProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateAttachmentUploadUrlResponse, error) {
+		if s.State.PGStore != nil {
+			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
+			if lErr != nil {
+				return nil, lErr
+			}
+			sess.WriteTenantID = wi.TenantId
+			actorPending, tenantPending, cErr := s.State.PGStore.CountPendingAttachments(ctx, sess, wi.TenantId, caller.SubjectID)
+			if cErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, cErr)
+			}
+			if actorPending >= maxPendingUploadsPerActor || tenantPending >= maxPendingUploadsPerTenant {
+				return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many unconfirmed pending attachment uploads; confirm or delete existing pending uploads first"))
+			}
+			attID := id.NewV7()
+			objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", wi.TenantId, attID, safeName)
+			att, _, uErr := s.State.PGStore.UpsertAttachment(ctx, sess, &v1.Attachment{
+				Id:                    attID,
+				TenantId:              wi.TenantId,
+				WorkItemId:            wi.Id,
+				Visibility:            vis,
+				UploadStatus:          "pending_upload",
+				Filename:              safeName,
+				ContentType:           declaredCT,
+				ByteSize:              req.Msg.ByteSize,
+				Sha256Digest:          normalizedSHA,
+				UploadedByPseudonymId: caller.SubjectID,
+			}, objectKey, nil)
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			putURL, pErr := s.State.ObjectStore.PresignPutURL(
+				s.State.ObjectStore.AttachmentsBucket(),
+				objectKey,
+				15*time.Minute,
+				req.Msg.ByteSize,
+				normalizedSHA,
+				declaredCT,
+			)
+			if pErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, pErr)
+			}
+			return &v1.CreateAttachmentUploadUrlResponse{
+				AttachmentId:    att.Id,
+				PresignedPutUrl: putURL,
+			}, nil
 		}
-		sess.WriteTenantID = wi.TenantId
-		actorPending, tenantPending, cErr := s.State.PGStore.CountPendingAttachments(ctx, sess, wi.TenantId, caller.SubjectID)
-		if cErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, cErr)
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		if err := s.State.CheckPermissionLocked(caller, tenantID, PermCreateTicketOrOrder); err != nil {
+			return nil, err
+		}
+		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
+		if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
+		}
+		canonCaller := id.CanonicalOrV5("actor", caller.SubjectID)
+		var actorPending, tenantPending int64
+		for _, existing := range s.State.attachments {
+			if existing != nil && existing.TenantId == tenantID && strings.EqualFold(existing.UploadStatus, "PENDING_UPLOAD") {
+				tenantPending++
+				if id.CanonicalOrV5("actor", existing.UploadedByPseudonymId) == canonCaller {
+					actorPending++
+				}
+			}
 		}
 		if actorPending >= maxPendingUploadsPerActor || tenantPending >= maxPendingUploadsPerTenant {
 			return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many unconfirmed pending attachment uploads; confirm or delete existing pending uploads first"))
 		}
 		attID := id.NewV7()
-		objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", wi.TenantId, attID, safeName)
-		att, _, uErr := s.State.PGStore.UpsertAttachment(ctx, sess, &v1.Attachment{
+		objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", tenantID, attID, safeName)
+		s.State.attachments[attID] = &v1.Attachment{
 			Id:                    attID,
-			TenantId:              wi.TenantId,
+			TenantId:              tenantID,
 			WorkItemId:            wi.Id,
 			Visibility:            vis,
-			UploadStatus:          "pending_upload",
+			UploadStatus:          "PENDING_UPLOAD",
 			Filename:              safeName,
 			ContentType:           declaredCT,
 			ByteSize:              req.Msg.ByteSize,
 			Sha256Digest:          normalizedSHA,
 			UploadedByPseudonymId: caller.SubjectID,
-		}, objectKey, nil)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+			CreatedAt:             timestamppb.Now(),
 		}
+		s.State.attachmentKeys[attID] = objectKey
 		putURL, pErr := s.State.ObjectStore.PresignPutURL(
 			s.State.ObjectStore.AttachmentsBucket(),
 			objectKey,
@@ -4304,65 +4972,11 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 		if pErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, pErr)
 		}
-		return connect.NewResponse(&v1.CreateAttachmentUploadUrlResponse{
-			AttachmentId:    att.Id,
+		return &v1.CreateAttachmentUploadUrlResponse{
+			AttachmentId:    attID,
 			PresignedPutUrl: putURL,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if err := s.State.CheckPermissionLocked(caller, tenantID, PermCreateTicketOrOrder); err != nil {
-		return nil, err
-	}
-	wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
-	if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
-	}
-	canonCaller := id.CanonicalOrV5("actor", caller.SubjectID)
-	var actorPending, tenantPending int64
-	for _, existing := range s.State.attachments {
-		if existing != nil && existing.TenantId == tenantID && strings.EqualFold(existing.UploadStatus, "PENDING_UPLOAD") {
-			tenantPending++
-			if id.CanonicalOrV5("actor", existing.UploadedByPseudonymId) == canonCaller {
-				actorPending++
-			}
-		}
-	}
-	if actorPending >= maxPendingUploadsPerActor || tenantPending >= maxPendingUploadsPerTenant {
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many unconfirmed pending attachment uploads; confirm or delete existing pending uploads first"))
-	}
-	attID := id.NewV7()
-	objectKey := fmt.Sprintf("tenants/%s/attachments/%s/%s", tenantID, attID, safeName)
-	s.State.attachments[attID] = &v1.Attachment{
-		Id:                    attID,
-		TenantId:              tenantID,
-		WorkItemId:            wi.Id,
-		Visibility:            vis,
-		UploadStatus:          "PENDING_UPLOAD",
-		Filename:              safeName,
-		ContentType:           declaredCT,
-		ByteSize:              req.Msg.ByteSize,
-		Sha256Digest:          normalizedSHA,
-		UploadedByPseudonymId: caller.SubjectID,
-		CreatedAt:             timestamppb.Now(),
-	}
-	s.State.attachmentKeys[attID] = objectKey
-	putURL, pErr := s.State.ObjectStore.PresignPutURL(
-		s.State.ObjectStore.AttachmentsBucket(),
-		objectKey,
-		15*time.Minute,
-		req.Msg.ByteSize,
-		normalizedSHA,
-		declaredCT,
-	)
-	if pErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, pErr)
-	}
-	return connect.NewResponse(&v1.CreateAttachmentUploadUrlResponse{
-		AttachmentId:    attID,
-		PresignedPutUrl: putURL,
-	}), nil
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ConfirmAttachmentUpload(ctx context.Context, req *connect.Request[v1.ConfirmAttachmentUploadRequest]) (*connect.Response[v1.ConfirmAttachmentUploadResponse], error) {
@@ -4618,7 +5232,10 @@ func (s *ControlPlaneServer) ListAttachments(ctx context.Context, req *connect.R
 	if err != nil {
 		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
+	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
+	if cErr != nil {
+		return nil, cErr
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermReadPortal, false, minZed)
 	if lErr != nil {
@@ -4729,48 +5346,50 @@ func (s *ControlPlaneServer) LinkWorkItems(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		src, sess, sErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.SourceWorkItemId, PermManageWorkItemOps, true, "")
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceLinkWorkItemsProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.LinkWorkItemsResponse, error) {
+		if s.State.PGStore != nil {
+			src, sess, sErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.SourceWorkItemId, PermManageWorkItemOps, true, "")
+			if sErr != nil {
+				return nil, sErr
+			}
+			dst, _, dErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.TargetWorkItemId, PermManageWorkItemOps, true, "")
+			if dErr != nil {
+				return nil, dErr
+			}
+			lnk, uErr := s.State.PGStore.UpsertWorkItemLink(ctx, sess, tenantID, &v1.WorkItemLink{
+				SourceWorkItemId: src.Id,
+				LinkKind:         req.Msg.LinkKind,
+				TargetWorkItemId: dst.Id,
+			})
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "work_item.linked", "openmsp://work_item/"+src.Id, map[string]any{"target": dst.Id, "kind": lnk.LinkKind})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.LinkWorkItemsResponse{Link: lnk, AuditSeal: seal}, nil
 		}
-		dst, _, dErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.TargetWorkItemId, PermManageWorkItemOps, true, "")
-		if dErr != nil {
-			return nil, dErr
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		src := s.findWorkItemLocked(tenantID, req.Msg.SourceWorkItemId)
+		dst := s.findWorkItemLocked(tenantID, req.Msg.TargetWorkItemId)
+		if src == nil || dst == nil {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("source or target work item not found in tenant"))
 		}
-		lnk, uErr := s.State.PGStore.UpsertWorkItemLink(ctx, sess, tenantID, &v1.WorkItemLink{
+		lnk := &v1.WorkItemLink{
 			SourceWorkItemId: src.Id,
 			LinkKind:         req.Msg.LinkKind,
 			TargetWorkItemId: dst.Id,
+			CreatedAt:        timestamppb.Now(),
+		}
+		s.State.links[src.Id] = append(s.State.links[src.Id], &workItemLinkRecord{
+			TenantID: tenantID,
+			Link:     lnk,
 		})
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "work_item.linked", "openmsp://work_item/"+src.Id, map[string]any{"target": dst.Id, "kind": lnk.LinkKind})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.LinkWorkItemsResponse{Link: lnk, AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	src := s.findWorkItemLocked(tenantID, req.Msg.SourceWorkItemId)
-	dst := s.findWorkItemLocked(tenantID, req.Msg.TargetWorkItemId)
-	if src == nil || dst == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("source or target work item not found in tenant"))
-	}
-	lnk := &v1.WorkItemLink{
-		SourceWorkItemId: src.Id,
-		LinkKind:         req.Msg.LinkKind,
-		TargetWorkItemId: dst.Id,
-		CreatedAt:        timestamppb.Now(),
-	}
-	s.State.links[src.Id] = append(s.State.links[src.Id], &workItemLinkRecord{
-		TenantID: tenantID,
-		Link:     lnk,
+		seal := s.State.appendAuditLocked(tenantID, caller, "work_item.linked", "openmsp://work_item/"+src.Id, map[string]any{"target": dst.Id, "kind": req.Msg.LinkKind})
+		return &v1.LinkWorkItemsResponse{Link: proto.Clone(lnk).(*v1.WorkItemLink), AuditSeal: seal}, nil
 	})
-	seal := s.State.appendAuditLocked(tenantID, caller, "work_item.linked", "openmsp://work_item/"+src.Id, map[string]any{"target": dst.Id, "kind": req.Msg.LinkKind})
-	return connect.NewResponse(&v1.LinkWorkItemsResponse{Link: proto.Clone(lnk).(*v1.WorkItemLink), AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) UnlinkWorkItems(ctx context.Context, req *connect.Request[v1.UnlinkWorkItemsRequest]) (*connect.Response[v1.UnlinkWorkItemsResponse], error) {
@@ -4862,46 +5481,48 @@ func (s *ControlPlaneServer) AttachToMajorIncidentSwarm(ctx context.Context, req
 	if err := s.State.CheckPermissionContext(ctx, caller, childTenant, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
-		if mErr != nil {
-			return nil, mErr
+	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceAttachToMajorIncidentSwarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AttachToMajorIncidentSwarmResponse, error) {
+		if s.State.PGStore != nil {
+			master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
+			if mErr != nil {
+				return nil, mErr
+			}
+			child, _, cErr := s.loadAuthorizedWorkItemContext(ctx, caller, childTenant, req.Msg.ChildWorkItemId, PermManageWorkItemOps, true, "")
+			if cErr != nil {
+				return nil, cErr
+			}
+			provID, _ := s.State.ProviderIDs()
+			sess.ScopeMode = "platform_admin"
+			if err := s.State.PGStore.AttachToIncidentSwarm(ctx, sess, provID, master.TenantId, master.Id, child.TenantId, child.Id, req.Msg.PropagateSanitizedUpdates); err != nil {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, master.TenantId, caller, "swarm.child_attached", "openmsp://swarm/"+master.Id, map[string]any{"child_work_item_id": child.Id, "child_tenant_id": child.TenantId})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.AttachToMajorIncidentSwarmResponse{AuditSeal: seal}, nil
 		}
-		child, _, cErr := s.loadAuthorizedWorkItemContext(ctx, caller, childTenant, req.Msg.ChildWorkItemId, PermManageWorkItemOps, true, "")
-		if cErr != nil {
-			return nil, cErr
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		master := s.findWorkItemLocked(masterTenant, req.Msg.MasterWorkItemId)
+		if master == nil {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("master work item not found in master_tenant_id"))
 		}
-		provID, _ := s.State.ProviderIDs()
-		sess.ScopeMode = "platform_admin"
-		if err := s.State.PGStore.AttachToIncidentSwarm(ctx, sess, provID, master.TenantId, master.Id, child.TenantId, child.Id, req.Msg.PropagateSanitizedUpdates); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
+		child := s.findWorkItemLocked(childTenant, req.Msg.ChildWorkItemId)
+		if child == nil {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("child work item not found in child_tenant_id"))
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, master.TenantId, caller, "swarm.child_attached", "openmsp://swarm/"+master.Id, map[string]any{"child_work_item_id": child.Id, "child_tenant_id": child.TenantId})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.AttachToMajorIncidentSwarmResponse{AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	master := s.findWorkItemLocked(masterTenant, req.Msg.MasterWorkItemId)
-	if master == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("master work item not found in master_tenant_id"))
-	}
-	child := s.findWorkItemLocked(childTenant, req.Msg.ChildWorkItemId)
-	if child == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("child work item not found in child_tenant_id"))
-	}
-	s.State.swarmMasters[master.Id] = master.TenantId
-	s.State.swarmChildren[master.Id] = append(s.State.swarmChildren[master.Id], &v1.SwarmChildSummary{
-		ChildTenantId:             child.TenantId,
-		ChildWorkItemId:           child.Id,
-		ChildDisplayKey:           child.DisplayKey,
-		LifecycleState:            child.LifecycleState,
-		PropagateSanitizedUpdates: req.Msg.PropagateSanitizedUpdates,
+		s.State.swarmMasters[master.Id] = master.TenantId
+		s.State.swarmChildren[master.Id] = append(s.State.swarmChildren[master.Id], &v1.SwarmChildSummary{
+			ChildTenantId:             child.TenantId,
+			ChildWorkItemId:           child.Id,
+			ChildDisplayKey:           child.DisplayKey,
+			LifecycleState:            child.LifecycleState,
+			PropagateSanitizedUpdates: req.Msg.PropagateSanitizedUpdates,
+		})
+		seal := s.State.appendAuditLocked(master.TenantId, caller, "swarm.child_attached", "openmsp://swarm/"+master.Id, map[string]any{"child_work_item_id": child.Id, "child_tenant_id": child.TenantId})
+		return &v1.AttachToMajorIncidentSwarmResponse{AuditSeal: seal}, nil
 	})
-	seal := s.State.appendAuditLocked(master.TenantId, caller, "swarm.child_attached", "openmsp://swarm/"+master.Id, map[string]any{"child_work_item_id": child.Id, "child_tenant_id": child.TenantId})
-	return connect.NewResponse(&v1.AttachToMajorIncidentSwarmResponse{AuditSeal: seal}), nil
 }
 
 func (s *ControlPlaneServer) DetachFromMajorIncidentSwarm(ctx context.Context, req *connect.Request[v1.DetachFromMajorIncidentSwarmRequest]) (*connect.Response[v1.DetachFromMajorIncidentSwarmResponse], error) {
@@ -4966,6 +5587,7 @@ func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect
 	if err := s.State.CheckPermissionContext(ctx, caller, masterTenant, PermReadOperational, false, minZed); err != nil {
 		return nil, err
 	}
+	var out []*v1.SwarmChildSummary
 	if s.State.PGStore != nil {
 		master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermReadOperational, false, minZed)
 		if mErr != nil {
@@ -4973,24 +5595,29 @@ func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect
 		}
 		provID, _ := s.State.ProviderIDs()
 		sess.ScopeMode = "platform_admin"
-		children, lErr := s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
+		var lErr error
+		out, lErr = s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
 		if lErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, lErr)
 		}
-		return connect.NewResponse(&v1.ListSwarmChildrenResponse{Children: children, Page: &v1.PageResponse{TotalCount: int64(len(children))}}), nil
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
-	}
-	var out []*v1.SwarmChildSummary
-	for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
-		if s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
-			out = append(out, proto.Clone(c).(*v1.SwarmChildSummary))
+	} else {
+		s.State.mu.RLock()
+		if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
+			s.State.mu.RUnlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
 		}
+		for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
+			if s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
+				out = append(out, proto.Clone(c).(*v1.SwarmChildSummary))
+			}
+		}
+		s.State.mu.RUnlock()
 	}
-	return connect.NewResponse(&v1.ListSwarmChildrenResponse{Children: out, Page: &v1.PageResponse{TotalCount: int64(len(out))}}), nil
+	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
+	if pErr != nil {
+		return nil, pErr
+	}
+	return connect.NewResponse(&v1.ListSwarmChildrenResponse{Children: paged, Page: pageResp}), nil
 }
 
 func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error) {
@@ -5005,70 +5632,128 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 	if err := s.State.CheckPermissionContext(ctx, caller, masterTenant, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
-		if mErr != nil {
-			return nil, mErr
-		}
-		provID, _ := s.State.ProviderIDs()
-		sess.ScopeMode = "platform_admin"
-		children, lErr := s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		count := int32(0)
-		now := timestamppb.Now()
-		for _, c := range children {
-			if !c.PropagateSanitizedUpdates {
-				continue
+	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceBroadcastSwarmUpdateProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.BroadcastSwarmUpdateResponse, error) {
+		if s.State.PGStore != nil {
+			master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
+			if mErr != nil {
+				return nil, mErr
 			}
-			childSess := sess
-			childSess.WriteTenantID = c.ChildTenantId
-			_, _, _ = s.State.PGStore.AppendTimelineEntry(ctx, childSess, &v1.TimelineEntry{
-				TenantId:          c.ChildTenantId,
-				WorkItemId:        c.ChildWorkItemId,
-				EntryType:         "swarm_broadcast",
-				Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-				AuthorPseudonymId: caller.SubjectID,
-				AuthorKind:        caller.Role,
-				BodyTokenizedMd:   req.Msg.SanitizedPublicMessageMd,
-			}, nil)
-			if req.Msg.ResolveAllChildren {
-				if childWI, gErr := s.State.PGStore.GetWorkItem(ctx, childSess, c.ChildTenantId, c.ChildWorkItemId); gErr == nil && childWI != nil {
+			provID, _ := s.State.ProviderIDs()
+			sess.ScopeMode = "platform_admin"
+			children, lErr := s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
+			if lErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, lErr)
+			}
+			count := int32(0)
+			now := timestamppb.Now()
+			var childErrs []string
+			for _, c := range children {
+				if !c.PropagateSanitizedUpdates {
+					continue
+				}
+				childSess := sess
+				childSess.AuthorizedTenantIDs = []string{c.ChildTenantId}
+				childSess.WriteTenantID = c.ChildTenantId
+				tle := &v1.TimelineEntry{
+					TenantId:          c.ChildTenantId,
+					WorkItemId:        c.ChildWorkItemId,
+					EntryType:         "swarm_broadcast",
+					Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+					AuthorPseudonymId: caller.SubjectID,
+					AuthorKind:        caller.Role,
+					BodyTokenizedMd:   s.State.TokenizeTextContext(ctx, childSess, c.ChildTenantId, req.Msg.SanitizedPublicMessageMd),
+				}
+				if req.Msg.ResolveAllChildren {
+					childWI, gErr := s.State.PGStore.GetWorkItem(ctx, childSess, c.ChildTenantId, c.ChildWorkItemId)
+					if gErr != nil || childWI == nil {
+						childErrs = append(childErrs, fmt.Sprintf("%s: load failed (%v)", c.ChildWorkItemId, gErr))
+						continue
+					}
+					if childWI.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+						childErrs = append(childErrs, fmt.Sprintf("%s: cannot resolve SERVICE_ORDER via incident swarm broadcast", childWI.Id))
+						continue
+					}
+					targetState, sErr := canonicalizeTargetLifecycleState(childWI.Kind, "RESOLVED")
+					if sErr != nil {
+						childErrs = append(childErrs, fmt.Sprintf("%s: invalid resolve state (%v)", childWI.Id, sErr))
+						continue
+					}
+					prevVer := childWI.Version
 					calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, childSess, childWI)
-					applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
-					_, _ = s.State.PGStore.CreateOrUpsertWorkItem(ctx, childSess, childWI, true, nil)
-					s.autoResolveOnCallForTarget(ctx, caller, childWI.TenantId, childWI.Id, "", "swarm_resolved")
+					fromState := applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
+					childWI.Version = prevVer
+					tle.FromLifecycleState = fromState
+					tle.ToLifecycleState = childWI.LifecycleState
+					tle.StatusChangeReason = "Resolved via Major Incident Swarm broadcast"
+					// B04 & B33: Atomically commit child transition + comment + incident page auto-resolve in ONE CAS tx!
+					// Never auto-resolve pages or increment count if the child write fails!
+					if _, _, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, childSess, postgres.UpdateWorkItemCASInput{
+						WorkItem:                childWI,
+						ExpectedVersion:         prevVer,
+						TimelineEntry:           tle,
+						EmitWAL:                 true,
+						AutoResolvePagesActorID: caller.SubjectID,
+						BuildPageSignalJSON:     buildOnCallResolveSignalJSON(childWI.TenantId, caller.SubjectID, "swarm_resolved"),
+					}); uErr != nil {
+						childErrs = append(childErrs, fmt.Sprintf("%s: %v", childWI.Id, uErr))
+						continue
+					}
+					count++
+				} else {
+					if _, _, tErr := s.State.PGStore.AppendTimelineEntry(ctx, childSess, tle, nil); tErr != nil {
+						childErrs = append(childErrs, fmt.Sprintf("%s: %v", c.ChildWorkItemId, tErr))
+						continue
+					}
+					count++
 				}
 			}
-			count++
+			if len(childErrs) > 0 {
+				return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("swarm broadcast failed on %d child ticket(s) (updated %d): %s", len(childErrs), count, strings.Join(childErrs, "; ")))
+			}
+			sess.WriteTenantID = master.TenantId
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, master.TenantId, caller, "swarm.broadcast", "openmsp://swarm/"+master.Id, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}, nil
 		}
-		sess.WriteTenantID = master.TenantId
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, master.TenantId, caller, "swarm.broadcast", "openmsp://swarm/"+master.Id, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}), nil
-	}
 
-	type resolvedChildTarget struct {
-		tenantID   string
-		workItemID string
-	}
-	var resolvedChildren []resolvedChildTarget
-
-	s.State.mu.Lock()
-	if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
-		s.State.mu.Unlock()
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
-	}
-	count := int32(0)
-	now := timestamppb.Now()
-	for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
-		if !c.PropagateSanitizedUpdates || !s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
-			continue
+		type resolvedChildTarget struct {
+			tenantID   string
+			workItemID string
 		}
-		if childWI, ok := s.State.workItems[c.ChildWorkItemId]; ok && childWI.TenantId == c.ChildTenantId {
+		var resolvedChildren []resolvedChildTarget
+
+		s.State.mu.Lock()
+		if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
+			s.State.mu.Unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
+		}
+		count := int32(0)
+		var childErrs []string
+		now := timestamppb.Now()
+		for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
+			if !c.PropagateSanitizedUpdates || !s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
+				continue
+			}
+			childWI, ok := s.State.workItems[c.ChildWorkItemId]
+			if !ok || childWI == nil || childWI.TenantId != c.ChildTenantId {
+				childErrs = append(childErrs, fmt.Sprintf("child %s: work item not found", c.ChildWorkItemId))
+				continue
+			}
+			var targetState string
+			if req.Msg.ResolveAllChildren {
+				if childWI.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+					childErrs = append(childErrs, fmt.Sprintf("child %s: cannot resolve SERVICE_ORDER via incident swarm broadcast", c.ChildWorkItemId))
+					continue
+				}
+				var sErr error
+				targetState, sErr = canonicalizeTargetLifecycleState(childWI.Kind, "RESOLVED")
+				if sErr != nil {
+					childErrs = append(childErrs, fmt.Sprintf("child %s: %v", c.ChildWorkItemId, sErr))
+					continue
+				}
+			}
 			s.State.timelines[childWI.Id] = append(s.State.timelines[childWI.Id], &v1.TimelineEntry{
 				Id:                s.State.nextID("tle"),
 				TenantId:          childWI.TenantId,
@@ -5077,23 +5762,29 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
 				AuthorPseudonymId: caller.SubjectID,
 				AuthorKind:        caller.Role,
-				BodyTokenizedMd:   req.Msg.SanitizedPublicMessageMd,
+				BodyTokenizedMd:   s.State.tokenizeTextLocked(childWI.TenantId, req.Msg.SanitizedPublicMessageMd),
 				CreatedAt:         now,
 			})
 			if req.Msg.ResolveAllChildren {
 				calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(childWI)
-				applyWorkItemStateTransitionTimers(childWI, "RESOLVED", "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
-				c.LifecycleState = "RESOLVED"
+				applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
+				c.LifecycleState = childWI.LifecycleState
 				s.State.emitDeltaLocked(childWI.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, childWI.Id, childWI.Version, v1.DeltaKind_DELTA_KIND_UPSERT, childWI)
 				resolvedChildren = append(resolvedChildren, resolvedChildTarget{tenantID: childWI.TenantId, workItemID: childWI.Id})
 			}
 			count++
 		}
-	}
-	seal := s.State.appendAuditLocked(masterTenant, caller, "swarm.broadcast", "openmsp://swarm/"+req.Msg.MasterWorkItemId, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
-	s.State.mu.Unlock()
-	for _, rc := range resolvedChildren {
-		s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved")
-	}
-	return connect.NewResponse(&v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}), nil
+		var seal *v1.AuditSeal
+		if len(childErrs) == 0 {
+			seal = s.State.appendAuditLocked(masterTenant, caller, "swarm.broadcast", "openmsp://swarm/"+req.Msg.MasterWorkItemId, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
+		}
+		s.State.mu.Unlock()
+		for _, rc := range resolvedChildren {
+			s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved")
+		}
+		if len(childErrs) > 0 {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("swarm broadcast failed on %d child ticket(s) (updated %d): %s", len(childErrs), count, strings.Join(childErrs, "; ")))
+		}
+		return &v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}, nil
+	})
 }

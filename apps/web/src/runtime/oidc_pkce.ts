@@ -1,4 +1,4 @@
-import { Data, Effect, Schema } from "effect"
+import { Data, Effect } from "effect"
 
 export type OidcPersonaRole =
   | "msp_operator"
@@ -8,40 +8,115 @@ export type OidcPersonaRole =
   | "client_approver"
   | "client_requester"
 
-export const ControlPlaneAuthConfigSchema = Schema.Struct({
-  profile: Schema.optionalWith(Schema.String, { default: () => "k3d-dev" }),
-  oidc_issuer: Schema.optionalWith(Schema.String, { default: () => "" }),
-  oidc_audience: Schema.optionalWith(Schema.String, { default: () => "" }),
-  oidc_client_id: Schema.optionalWith(Schema.String, { default: () => "" }),
-  dev_token_endpoint_enabled: Schema.optionalWith(Schema.Boolean, {
-    default: () => false,
-  }),
-  operator_console_enabled: Schema.optionalWith(Schema.Boolean, {
-    default: () => true,
-  }),
-  client_portal_enabled: Schema.optionalWith(Schema.Boolean, {
-    default: () => true,
-  }),
-  authenticated_subject_id: Schema.optional(Schema.String),
-  authenticated_role: Schema.optional(Schema.String),
-  authenticated_tenant_id: Schema.optional(Schema.String),
-})
+export interface ControlPlaneAuthConfig {
+  readonly profile: string
+  readonly oidc_issuer: string
+  readonly oidc_audience: string
+  readonly oidc_client_id: string
+  readonly dev_token_endpoint_enabled: boolean
+  readonly operator_console_enabled: boolean
+  readonly client_portal_enabled: boolean
+  readonly authenticated_subject_id?: string
+  readonly authenticated_role?: string
+  readonly authenticated_tenant_id?: string
+}
 
-export type ControlPlaneAuthConfig = Schema.Schema.Type<
-  typeof ControlPlaneAuthConfigSchema
->
+export const decodeControlPlaneAuthConfig = (
+  raw: unknown,
+): ControlPlaneAuthConfig => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Invalid /auth/config payload: expected JSON object")
+  }
+  const obj = raw as Record<string, unknown>
+  const optStr = (key: string): string | undefined => {
+    const val = obj[key]
+    if (val === undefined) return undefined
+    if (typeof val !== "string") {
+      throw new Error(`Invalid /auth/config field "${key}": expected string`)
+    }
+    return val
+  }
+  const strWithDefault = (key: string, fallback: string): string => {
+    const val = obj[key]
+    if (val === undefined) return fallback
+    if (typeof val !== "string") {
+      throw new Error(`Invalid /auth/config field "${key}": expected string`)
+    }
+    return val
+  }
+  const boolWithDefault = (key: string, fallback: boolean): boolean => {
+    const val = obj[key]
+    if (val === undefined) return fallback
+    if (typeof val !== "boolean") {
+      throw new Error(`Invalid /auth/config field "${key}": expected boolean`)
+    }
+    return val
+  }
+  return {
+    profile: strWithDefault("profile", "k3d-dev"),
+    oidc_issuer: strWithDefault("oidc_issuer", ""),
+    oidc_audience: strWithDefault("oidc_audience", ""),
+    oidc_client_id: strWithDefault("oidc_client_id", ""),
+    dev_token_endpoint_enabled: boolWithDefault(
+      "dev_token_endpoint_enabled",
+      false,
+    ),
+    operator_console_enabled: boolWithDefault("operator_console_enabled", true),
+    client_portal_enabled: boolWithDefault("client_portal_enabled", true),
+    ...(optStr("authenticated_subject_id") !== undefined
+      ? { authenticated_subject_id: optStr("authenticated_subject_id") }
+      : {}),
+    ...(optStr("authenticated_role") !== undefined
+      ? { authenticated_role: optStr("authenticated_role") }
+      : {}),
+    ...(optStr("authenticated_tenant_id") !== undefined
+      ? { authenticated_tenant_id: optStr("authenticated_tenant_id") }
+      : {}),
+  }
+}
 
-export const OidcDiscoveryMetadataSchema = Schema.Struct({
-  issuer: Schema.String,
-  authorization_endpoint: Schema.String,
-  token_endpoint: Schema.String,
-  end_session_endpoint: Schema.optional(Schema.String),
-  jwks_uri: Schema.optional(Schema.String),
-})
+export interface OidcDiscoveryMetadata {
+  readonly issuer: string
+  readonly authorization_endpoint: string
+  readonly token_endpoint: string
+  readonly end_session_endpoint?: string
+  readonly jwks_uri?: string
+}
 
-export type OidcDiscoveryMetadata = Schema.Schema.Type<
-  typeof OidcDiscoveryMetadataSchema
->
+export const decodeOidcDiscoveryMetadata = (
+  raw: unknown,
+): OidcDiscoveryMetadata => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Invalid OIDC discovery metadata: expected JSON object")
+  }
+  const obj = raw as Record<string, unknown>
+  const reqStr = (key: string): string => {
+    const val = obj[key]
+    if (typeof val !== "string" || val.trim() === "") {
+      throw new Error(`Missing required OIDC discovery field "${key}"`)
+    }
+    return val
+  }
+  const optStr = (key: string): string | undefined => {
+    const val = obj[key]
+    if (val === undefined) return undefined
+    if (typeof val !== "string") {
+      throw new Error(`Invalid OIDC discovery field "${key}": expected string`)
+    }
+    return val
+  }
+  return {
+    issuer: reqStr("issuer"),
+    authorization_endpoint: reqStr("authorization_endpoint"),
+    token_endpoint: reqStr("token_endpoint"),
+    ...(optStr("end_session_endpoint") !== undefined
+      ? { end_session_endpoint: optStr("end_session_endpoint") }
+      : {}),
+    ...(optStr("jwks_uri") !== undefined
+      ? { jwks_uri: optStr("jwks_uri") }
+      : {}),
+  }
+}
 
 export interface OidcRamTokenSet {
   readonly accessToken: string
@@ -79,7 +154,7 @@ const PKCE_SESSION_PREFIX = "openmsp:pkce:"
 const PKCE_MAX_AGE_MS = 5 * 60 * 1000
 const TRANSIENT_REFRESH_RETRY_MS = 10_000
 
-// Strictly JS heap RAM only — NEVER written to localStorage, sessionStorage, or IndexedDB.
+// Strictly JS heap RAM only: NEVER written to localStorage, sessionStorage, or IndexedDB.
 let activeRamOidcSession: OidcRamTokenSet | null = null
 let activeAuthConfig: ControlPlaneAuthConfig = {
   profile: "k3d-dev",
@@ -90,8 +165,13 @@ let activeAuthConfig: ControlPlaneAuthConfig = {
   operator_console_enabled: true,
   client_portal_enabled: true,
 }
+export type OidcSessionPurgeReason = "expired" | "signed_out" | "unauthorized"
+
 let silentRenewalTimer: ReturnType<typeof setTimeout> | null = null
-let onSessionPurgeHook: (() => Promise<void> | void) | null = null
+let onSessionPurgeHook:
+  | ((reason?: OidcSessionPurgeReason) => Promise<void> | void)
+  | null = null
+let onSessionUpdatedHook: ((session: OidcRamTokenSet) => void) | null = null
 
 // Single-flight refresh & callback concurrency fences
 let sessionGeneration = 0
@@ -109,9 +189,15 @@ const inFlightCallbacksByState = new Map<
 >()
 
 export const registerOidcSessionPurgeHook = (
-  hook: (() => Promise<void> | void) | null,
+  hook: ((reason?: OidcSessionPurgeReason) => Promise<void> | void) | null,
 ) => {
   onSessionPurgeHook = hook
+}
+
+export const registerOidcSessionUpdatedHook = (
+  hook: ((session: OidcRamTokenSet) => void) | null,
+) => {
+  onSessionUpdatedHook = hook
 }
 
 export const getControlPlaneAuthConfig = (): ControlPlaneAuthConfig =>
@@ -379,7 +465,7 @@ export const discoverOidcProviderEffect = (
         throw new Error(`OIDC discovery HTTP ${res.status}`)
       }
       const raw: unknown = await res.json()
-      const decoded = Schema.decodeUnknownSync(OidcDiscoveryMetadataSchema)(raw)
+      const decoded = decodeOidcDiscoveryMetadata(raw)
       if (decoded.issuer.trim().replace(/\/+$/, "") !== base) {
         throw new Error(
           `OIDC discovery issuer mismatch: expected ${base}, got ${decoded.issuer}`,
@@ -674,6 +760,7 @@ export const completeOidcPkceCallback = async (params: {
       boundTenantId: mergedTenantId,
     }
     activeRamOidcSession = session
+    onSessionUpdatedHook?.(session)
     scheduleSilentRenewal(
       handshake.tokenEndpoint,
       handshake.clientId,
@@ -772,7 +859,7 @@ export const refreshOidcRamSessionSilently = async (params?: {
 
       if (!res.ok) {
         if (res.status === 400 || res.status === 401 || res.status === 403) {
-          await clearOidcRamSessionAndNotifyPurge()
+          await clearOidcRamSessionAndNotifyPurge("expired")
           return null
         }
         // Transient upstream failure (e.g. 502/503/429): keep refresh token in RAM and retry shortly
@@ -795,7 +882,7 @@ export const refreshOidcRamSessionSilently = async (params?: {
         return null
       }
       if (!body.access_token || body.access_token.trim() === "") {
-        await clearOidcRamSessionAndNotifyPurge()
+        await clearOidcRamSessionAndNotifyPurge("expired")
         return null
       }
 
@@ -811,7 +898,7 @@ export const refreshOidcRamSessionSilently = async (params?: {
         effectiveClaims.parsedOk &&
         effectiveClaims.subjectId !== current.subjectId
       ) {
-        await clearOidcRamSessionAndNotifyPurge()
+        await clearOidcRamSessionAndNotifyPurge("expired")
         return null
       }
 
@@ -837,6 +924,7 @@ export const refreshOidcRamSessionSilently = async (params?: {
           : current.boundTenantId,
       }
       activeRamOidcSession = nextSession
+      onSessionUpdatedHook?.(nextSession)
       scheduleSilentRenewal(resolvedEndpoint, clientId, fetchImpl)
       return nextSession
     } catch (err) {
@@ -844,7 +932,7 @@ export const refreshOidcRamSessionSilently = async (params?: {
         return null
       }
       if (err instanceof OidcPkceError) {
-        await clearOidcRamSessionAndNotifyPurge()
+        await clearOidcRamSessionAndNotifyPurge("expired")
         return null
       }
       // Transient network error: preserve refresh token in RAM for retry
@@ -884,7 +972,7 @@ export const getValidOidcRamAccessToken = async (
       return refreshed?.accessToken ?? null
     }
     if (activeRamOidcSession.expiresAtMs <= Date.now()) {
-      await clearOidcRamSessionAndNotifyPurge()
+      await clearOidcRamSessionAndNotifyPurge("expired")
       return null
     }
   }
@@ -916,10 +1004,12 @@ export const clearOidcRamSession = () => {
   }
 }
 
-export const clearOidcRamSessionAndNotifyPurge = async () => {
+export const clearOidcRamSessionAndNotifyPurge = async (
+  reason: OidcSessionPurgeReason = "expired",
+) => {
   clearOidcRamSession()
   if (onSessionPurgeHook) {
-    await onSessionPurgeHook()
+    await onSessionPurgeHook(reason)
   }
 }
 

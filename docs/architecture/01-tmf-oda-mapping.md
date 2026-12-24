@@ -1,24 +1,37 @@
-# TM Forum Open Digital Architecture (ODA) & CTK-Grade v5 Mapping (v0.3)
+# TM Forum Open Digital Architecture (ODA) & TMF Open API v5 Mapping (v1.0.1)
 
-OpenMSP models its core domain ontology on **TM Forum SID** while using fast typed **Protobuf / ConnectRPC** internally and exposing **CTK-grade TMF Open API v5** endpoints and a Helm-templated **ODA Canvas `v1beta4` `Component`** at the interoperability boundary.
+OpenMSP models its core domain ontology on **TM Forum SID** while using fast typed **Protobuf / ConnectRPC** internally and exposing a **TMF Open API v5** REST facade and a Helm-templated **ODA Canvas `v1beta4` `Component`** at the interoperability boundary.
 
 ---
 
-## 1. CTK-Grade TMF Open API v5 & Synchronous Read-Your-Writes
+## 1. Delivered TMF Open API v5 Surface & Supported Operations
 
-1. **Multi-Item `TMF641` ServiceOrder Decomposition (`service_order_items`)**:
-   - Every `ServiceOrder` decomposes into `1..N` `service_order_items` rows keyed by `item_code` with `order_action` (`add` | `modify` | `delete` | `noChange`), canonical TMF641 item state, `relies_on_item_codes` DAG dependencies, and `TransitionServiceOrderItem` RPCs updating target `TMF638` `CustomerFacingService` inventory.
-2. **Synchronous `TMF638` / `TMF639` CTK Read-Your-Writes via `graph_snapshots`**:
-   - Standard TMF638/639 CTKs execute `POST /service -> immediate GET /service/{id} -> PATCH -> immediate GET` without custom consistency headers. The Go TMF v5 Facade serves single-entity `GET`/`LIST` inventory queries directly from PostgreSQL **`graph_snapshots`** (guaranteed synchronous read-your-writes!) while delegating multi-hop blast-radius and dependency traversals to the Active-Standby Neo4j projectors.
-3. **Dual CMDB Freshness (`connector_heartbeat_ttl` vs. `human_attested`)**:
-   - Discovered infrastructure uses short `connector_heartbeat_ttl` intervals, whereas business-authored `CustomerFacingService`, `Agreement`, VIP `Party`, and non-IaC MSP assets use `human_attested` (default 90-day attestation window) so manual business topology never falsely trips outage-staleness gates after 1 hour.
-4. **`TMF632` Individual/Organization + Blind Email Lookup & `TMF669` `party_roles`**:
-   - `subject_encryption_keys` maintains a tenant-peppered `email_hmac_sha256` blind index (wiped on GDPR Art. 17 erasure), enabling O(1) `GET /tmf-api/partyManagement/v5/individual?contactMedium.emailAddress=...` and inbound email sender lookup without unwrapping per-subject DEKs.
-   - `party_roles` persists `TMF669` role resources synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can onboard `OpenMSPPlatformAdmin` cleanly.
-5. **Canonical TMF v5 Event Names & Per-API `/hub` Subscriptions**:
-   - Emits exact TMF v5 event names (`TroubleTicketStatusChangeEvent`, `ChangeRequestStatusChangeEvent`, `AlarmCreateEvent`, `AlarmAckStateChangeEvent`, `ServiceOrderStateChangeEvent`, `ServiceProblemStatusChangeEvent`, `ServiceAttributeValueChangeEvent`) routed via NATS JetStream to `tmf_hub_subscriptions` & `tmf_webhook_deliveries`.
-6. **Helm-Templated ODA Canvas `v1beta4` Component & External IdP Mode**:
-   - Rendered dynamically via `deploy/helm/openmsp/templates/oda-component.yaml` when `global.odaCanvas.emitComponentCRD: true` (using release/namespace-aware URLs and Canvas path prefixes), supporting both `global.iam.mode: "bundled-zitadel"` and `global.iam.mode: "external-oda-canvas"`.
+When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mounts **11 implemented TMF Open API v5 resources**, their OpenAPI 3.0.3 discovery documents at `/openapi/tmf/TMF6xx-v5.0.0.oas.yaml` (plus lowercase aliases `/openapi/tmf/tmf6xx.yaml`), and per-API `/hub` CloudEvents webhook subscription endpoints. Unimplemented TMF specifications (`TMF634` Resource Catalog and `TMF651` Agreement Management) are intentionally omitted from both the OpenAPI registry and the ODA Canvas `Component` CRD.
+
+| TMF Spec | Base Path (`/tmf-api/...`) | Supported HTTP Methods | Event Hub (`/hub`) & Sources | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **`TMF621`** Trouble Ticket | `/troubleTicket/v5/troubleTicket` | `GET` (list/by-ID), `POST`, `PATCH` | `TroubleTicketCreateEvent`, `TroubleTicketStatusChangeEvent` | Delegates writes to the unified Go command layer; `PATCH` supports RFC 7396 Merge-Patch & RFC 6902 JSON-Patch in one version-guarded transaction. |
+| **`TMF632`** Party Management | `/partyManagement/v5/organization`, `/individual` | `GET` (list/by-ID) | Registered `/hub` | Supports O(1) blind-index email lookup (`?contactMedium.emailAddress=...`) via `email_hmac_sha256` without unwrapping Subject DEKs. |
+| **`TMF633`** Service Catalog | `/serviceCatalogManagement/v5/serviceSpecification` | `GET` (list/by-ID) | Registered `/hub` | Serves published tenant-visible Layer-1/Layer-2 blueprints. |
+| **`TMF635`** Usage Management | `/usageManagement/v5/usage` | `GET` (list/by-ID), `POST` | `UsageCreateEvent`, `UsageStateChangeEvent` | `POST` generates/retrieves immutable revisioned monthly usage statements signed with `X-OpenMSP-Transit-HMAC`. |
+| **`TMF638`** Service Inventory | `/serviceInventory/v5/service` | `GET` (list/by-ID) | `ServiceCreateEvent`, `ServiceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` (synchronous read-your-writes after `TopologyService.AssertTopologyBatch` or `TMF641` fulfillment). Direct `POST`/`PATCH` on `/service` is not exposed; mutations flow through connectors, topology assertions, or `ServiceOrder` provisioners, which fan out graph-change webhook events to `/hub`. |
+| **`TMF639`** Resource Inventory | `/resourceInventory/v5/resource` | `GET` (list/by-ID) | `ResourceCreateEvent`, `ResourceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` with graph-change webhook fan-out on `/resourceInventory/v5/hub`. Direct `POST`/`PATCH` on `/resource` is not exposed. |
+| **`TMF641`** Service Ordering | `/serviceOrdering/v5/serviceOrder` | `GET` (list/by-ID), `POST` | `ServiceOrderCreateEvent`, `ServiceOrderStateChangeEvent` | `POST /tmf-api/serviceOrdering/v5/serviceOrder` creates a multi-item `ServiceOrder` (`1..N` `service_order_items` with `add`/`modify`/`delete`/`noChange` DAG actions) orchestrated by Temporal provisioners. |
+| **`TMF642`** Alarm Management | `/alarmManagement/v5/alarm` | `GET` (list/by-ID) | `AlarmCreateEvent`, `AlarmStateChangeEvent`, `AlarmAckStateChangeEvent` | Alarms are ingested via `/ingest/v1/cloudevents` or `OperationsService.IngestAlarm` with active-alarm deduplication before ticket correlation. |
+| **`TMF655`** Change Management | `/changeManagement/v5/changeRequest` | `GET` (list/by-ID), `POST`, `PATCH` | `ChangeRequestCreateEvent`, `ChangeRequestStatusChangeEvent` | Backed by work-item change records and GitOps/ArgoCD change correlation. |
+| **`TMF656`** Service Problem | `/serviceProblemManagement/v5/serviceProblem` | `GET` (list/by-ID), `POST`, `PATCH` | `ServiceProblemCreateEvent`, `ServiceProblemStatusChangeEvent` | `POST`/`PATCH` (RFC 7396 & RFC 6902) route through the shared version-guarded command layer. |
+| **`TMF669`** Party Role | `/partyRoleManagement/v5/partyRole` | `GET` (list/by-ID) | Registered `/hub` | Synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can manage `OpenMSPPlatformAdmin`. |
+
+### Additional TMF & ODA Architecture Notes
+
+1. **Dual CMDB Freshness (`connector_heartbeat_ttl` vs. `human_attested`)**:
+   - Discovered infrastructure uses short `connector_heartbeat_ttl` intervals (refreshed by recurring Temporal discovery schedules), whereas business-authored `CustomerFacingService`, `Agreement`, VIP `Party`, and non-IaC MSP assets use `human_attested` (default 90-day attestation window) so manual business topology never falsely trips outage-staleness gates.
+2. **Helm-Templated ODA Canvas `v1beta4` Component & Gating**:
+   - Rendered dynamically via `deploy/helm/openmsp/templates/oda-component.yaml` (and mirrored 1:1 in `deploy/oda-canvas/openmsp-oda-component.yaml`) **only** when both `global.odaCanvas.emitComponentCRD: true` and `controlPlane.tmfFacade.enabled: true`. Disabling `controlPlane.tmfFacade.enabled` suppresses the ODA `Component` manifest so the cluster never advertises an inactive TMF facade.
+   - Supports both `global.iam.mode: "bundled-zitadel"` (with `zitadel.deployInCluster: true`, or external OIDC issuer + JWKS when `false`) and `global.iam.mode: "external-oda-canvas"`.
+3. **Internal Contract Checks vs. Formal TM Forum Certification**:
+   - OpenMSP ships an automated internal Go TMF v5 contract and smoke test suite (`internal/server/tmf_ctk_conformance_test.go`) covering polymorphic `@type`/`@schemaLocation` metadata, RFC 6902/7396 PATCH validation, OpenAPI discovery parity across all 11 advertised ODA URLs, and `/hub` delivery checks.
+   - These automated repository tests are **internal engineering conformance checks** and do **not** represent formal independent **TM Forum Open API Certification (official CTK accreditation)**—especially for `TMF638`/`TMF639`, which intentionally operate as projection-backed read/discovery + event-hub surfaces rather than mutable CRUD stores.
 
 ---
 

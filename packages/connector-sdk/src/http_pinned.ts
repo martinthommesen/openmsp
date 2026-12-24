@@ -1,6 +1,7 @@
 import * as http from "node:http"
 import * as https from "node:https"
 import { isIP } from "node:net"
+import { StringDecoder } from "node:string_decoder"
 
 import { Context, Effect, Either } from "effect"
 
@@ -17,7 +18,7 @@ export interface SafeConnectorFetchRequest {
   readonly plane: ExecutionPlane
   readonly connectorId?: string
   readonly toolName?: string
-  readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+  readonly method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
   readonly headers?: Readonly<Record<string, string>>
   readonly body?: string | Uint8Array
   readonly timeoutMs?: number
@@ -25,6 +26,23 @@ export interface SafeConnectorFetchRequest {
   readonly maxRedirects?: number
   readonly dnsLookup?: DnsLookupAllFn
   readonly tlsCaPem?: string | Buffer
+  /**
+   * Explicitly marks a non-safe HTTP method (`POST`/`PUT`/`PATCH`/`DELETE`) as safely
+   * idempotent on the provider side, permitting multi-IP failover before response headers arrive.
+   * Defaults to `false` (`K04`) so mutations never replay blindly across alternate IPs after bytes
+   * may have been sent or accepted.
+   */
+  readonly idempotent?: boolean
+  /**
+   * Optional streaming completion predicate evaluated on each response chunk after headers arrive.
+   * Returning `true` resolves immediately with received bytes and closes the stream without
+   * waiting for EOF (used for long-lived `text/event-stream` MCP responses, `K16`).
+   */
+  readonly completeWhen?: (ctx: {
+    readonly status: number
+    readonly headers: Readonly<Record<string, string>>
+    readonly accumulatedText: string
+  }) => boolean
   /**
    * Strictly `false` in production; may only be enabled via `ConnectorHttpTransportConfig`
    * in local E2E / unit test harnesses targeting ephemeral `127.0.0.1` mock servers.
@@ -54,6 +72,15 @@ export class ConnectorHttpTransportConfig extends Context.Tag(
   }
 >() {}
 
+const SAFE_IDEMPOTENT_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
+
+const PRE_CONNECT_SOCKET_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+])
+
 const CROSS_ORIGIN_SAFE_HEADERS = new Set([
   "accept",
   "accept-language",
@@ -70,9 +97,15 @@ const BODY_ENTITY_HEADERS = new Set([
 class PinnedConnectHopError {
   readonly error: ConnectorToolError
   readonly beforeResponse: boolean
-  constructor(error: ConnectorToolError, beforeResponse: boolean) {
+  readonly preConnectZeroBytesWritten: boolean
+  constructor(
+    error: ConnectorToolError,
+    beforeResponse: boolean,
+    preConnectZeroBytesWritten: boolean,
+  ) {
     this.error = error
     this.beforeResponse = beforeResponse
+    this.preConnectZeroBytesWritten = preConnectZeroBytesWritten
   }
 }
 
@@ -98,6 +131,20 @@ const sanitizeCallerHeaders = (
   return clean
 }
 
+const flattenIncomingHeaders = (
+  headers: http.IncomingHttpHeaders,
+): Record<string, string> => {
+  const flatHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof v === "string") {
+      flatHeaders[k.toLowerCase()] = v
+    } else if (Array.isArray(v)) {
+      flatHeaders[k.toLowerCase()] = v.join(", ")
+    }
+  }
+  return flatHeaders
+}
+
 const executeSinglePinnedHop = (params: {
   readonly targetUrl: URL
   readonly pinnedAddress: string
@@ -107,6 +154,8 @@ const executeSinglePinnedHop = (params: {
   readonly timeoutMs: number
   readonly maxResponseBytes: number
   readonly tlsCaPem?: string | Buffer
+  readonly allowPostWriteFailover: boolean
+  readonly completeWhen?: SafeConnectorFetchRequest["completeWhen"]
   readonly connectorId: string
   readonly toolName: string
 }): Effect.Effect<
@@ -184,6 +233,7 @@ const executeSinglePinnedHop = (params: {
     }
 
     let settled = false
+    let socketConnected = false
     let responseReceived = false
     const finish = (
       result: Effect.Effect<
@@ -204,13 +254,29 @@ const executeSinglePinnedHop = (params: {
     const transportMod = isHttps ? https : http
     const req = transportMod.request(requestOpts, (res) => {
       responseReceived = true
+      const status = res.statusCode ?? 0
+      const flatHeaders = flattenIncomingHeaders(res.headers)
+      const isRedirectWithLocation =
+        (status === 301 ||
+          status === 302 ||
+          status === 303 ||
+          status === 307 ||
+          status === 308) &&
+        Boolean(flatHeaders["location"])
+      const decoder =
+        params.completeWhen && !isRedirectWithLocation
+          ? new StringDecoder("utf8")
+          : undefined
+      let accumulatedText = ""
       const chunks: Array<Buffer> = []
       let total = 0
 
       res.on("data", (chunk: Buffer) => {
+        if (settled) {
+          return
+        }
         total += chunk.byteLength
         if (total > params.maxResponseBytes) {
-          req.destroy()
           finish(
             Effect.fail(
               new PinnedConnectHopError(
@@ -221,26 +287,39 @@ const executeSinglePinnedHop = (params: {
                   retryable: false,
                 }),
                 false,
+                false,
               ),
             ),
           )
+          req.destroy()
           return
         }
         chunks.push(chunk)
+        if (decoder && params.completeWhen) {
+          accumulatedText += decoder.write(chunk)
+          if (
+            params.completeWhen({
+              status,
+              headers: flatHeaders,
+              accumulatedText,
+            })
+          ) {
+            finish(
+              Effect.succeed({
+                status,
+                headers: flatHeaders,
+                bodyBytes: Buffer.concat(chunks),
+              }),
+            )
+            req.destroy()
+          }
+        }
       })
 
       res.on("end", () => {
-        const flatHeaders: Record<string, string> = {}
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (typeof v === "string") {
-            flatHeaders[k.toLowerCase()] = v
-          } else if (Array.isArray(v)) {
-            flatHeaders[k.toLowerCase()] = v.join(", ")
-          }
-        }
         finish(
           Effect.succeed({
-            status: res.statusCode ?? 0,
+            status,
             headers: flatHeaders,
             bodyBytes: Buffer.concat(chunks),
           }),
@@ -255,12 +334,25 @@ const executeSinglePinnedHop = (params: {
                 connectorId: params.connectorId,
                 toolName: params.toolName,
                 message: `Outbound HTTP stream error: ${err.message}`,
-                retryable: true,
+                retryable: params.allowPostWriteFailover,
               }),
+              false,
               false,
             ),
           ),
         )
+      })
+    })
+
+    req.on("socket", (socket) => {
+      if (socket.readyState === "open") {
+        socketConnected = true
+      }
+      socket.once("connect", () => {
+        socketConnected = true
+      })
+      socket.once("secureConnect", () => {
+        socketConnected = true
       })
     })
 
@@ -273,15 +365,27 @@ const executeSinglePinnedHop = (params: {
               connectorId: params.connectorId,
               toolName: params.toolName,
               message: `Outbound HTTP request timed out after ${params.timeoutMs}ms`,
-              retryable: true,
+              retryable: params.allowPostWriteFailover,
             }),
             !responseReceived,
+            false,
           ),
         ),
       )
     })
 
     req.on("error", (err) => {
+      const errCode = (err as NodeJS.ErrnoException).code ?? ""
+      // In Node.js, `socket.bytesWritten` includes queued user-space `writableLength` prior to connect!
+      const bytesFlushedToKernel = Math.max(
+        0,
+        (req.socket?.bytesWritten ?? 0) - (req.socket?.writableLength ?? 0),
+      )
+      const preConnectZeroBytes =
+        !responseReceived &&
+        !socketConnected &&
+        bytesFlushedToKernel === 0 &&
+        PRE_CONNECT_SOCKET_ERROR_CODES.has(errCode)
       finish(
         Effect.fail(
           new PinnedConnectHopError(
@@ -289,9 +393,10 @@ const executeSinglePinnedHop = (params: {
               connectorId: params.connectorId,
               toolName: params.toolName,
               message: `Outbound HTTP connection failed: ${err.message}`,
-              retryable: true,
+              retryable: params.allowPostWriteFailover || preConnectZeroBytes,
             }),
             !responseReceived,
+            preConnectZeroBytes,
           ),
         ),
       )
@@ -310,9 +415,10 @@ const executeSinglePinnedHop = (params: {
   })
 
 /**
- * DNS-Pinned, Redirect-Revalidating SSRF-Safe HTTP Client (`M3-Q6` + `M3H-Q4`):
+ * DNS-Pinned, Redirect-Revalidating SSRF-Safe HTTP Client (`M3-Q6` + `M3H-Q4` + `K04`):
  *   - Resolves and validates all DNS A/AAAA records against the execution plane's blocklists
- *   - Pins the TCP/TLS socket directly to validated IPs with multi-IP connect failover
+ *   - Pins the TCP/TLS socket directly to validated IPs with safe multi-IP connect failover
+ *     (non-idempotent methods only fail over on pre-connect zero-byte errors like `ECONNREFUSED`)
  *   - Preserves TLS SNI (`servername`) & enforces non-overridable HTTP `Host`
  *   - Re-validates every `3xx` redirect hop and enforces a strict cross-origin header allowlist
  */
@@ -364,6 +470,10 @@ export const safeConnectorFetch = (
         }
       }
 
+      const allowPostWriteFailover =
+        SAFE_IDEMPOTENT_HTTP_METHODS.has(currentMethod.toUpperCase()) ||
+        request.idempotent === true
+
       let hopRes:
         | {
             readonly status: number
@@ -384,6 +494,8 @@ export const safeConnectorFetch = (
             timeoutMs,
             maxResponseBytes,
             ...(tlsCaPem !== undefined ? { tlsCaPem } : {}),
+            allowPostWriteFailover,
+            ...(request.completeWhen ? { completeWhen: request.completeWhen } : {}),
             connectorId,
             toolName,
           }),
@@ -394,7 +506,10 @@ export const safeConnectorFetch = (
         }
         lastHopErr = attempt.left.error
         const hasMoreCandidates = idx < candidateIps.length - 1
-        if (!attempt.left.beforeResponse || !hasMoreCandidates) {
+        const canFailoverThisError = allowPostWriteFailover
+          ? attempt.left.beforeResponse
+          : attempt.left.preConnectZeroBytesWritten
+        if (!canFailoverThisError || !hasMoreCandidates) {
           return yield* Effect.fail(attempt.left.error)
         }
       }
@@ -406,7 +521,7 @@ export const safeConnectorFetch = (
               connectorId,
               toolName,
               message: "Outbound HTTP connection failed across all resolved IPs",
-              retryable: true,
+              retryable: allowPostWriteFailover,
             }),
         )
       }

@@ -69,11 +69,6 @@ type weeklyWindowSpec struct {
 	End   string `json:"end"`   // "HH:MM"
 }
 
-type timeInterval struct {
-	start time.Time
-	end   time.Time
-}
-
 func parseHHMMMinutes(s string) (int, bool) {
 	parts := strings.Split(strings.TrimSpace(s), ":")
 	if len(parts) != 2 {
@@ -88,13 +83,6 @@ func parseHHMMMinutes(s string) (int, bool) {
 		return 0, false
 	}
 	return hh*60 + mm, true
-}
-
-func isoWeekday(wd time.Weekday) int {
-	if wd == time.Sunday {
-		return 7
-	}
-	return int(wd)
 }
 
 func ValidateBusinessCalendarSpec(ianaTZ, weeklyWindowsJSON string, holidays []string) error {
@@ -141,148 +129,37 @@ func ValidateBusinessCalendarSpec(ianaTZ, weeklyWindowsJSON string, holidays []s
 	return nil
 }
 
-func dayMatchesWindow(day time.Time, days []int) bool {
-	isoDay := isoWeekday(day.Weekday())
-	rawSunZero := int(day.Weekday())
-	for _, d := range days {
-		if d == isoDay || (d == 0 && rawSunZero == 0) {
-			return true
-		}
-	}
-	return false
-}
-
 // CalculateActiveBusinessSeconds integrates active SLA seconds across [from, to)
 // respecting the tenant's IANA timezone, weekly operating windows (including overnight
-// `22:00`–`06:00` shifts and merged overlapping windows!), and holiday ISO dates (`M3H-Q5`).
+// `22:00`–`06:00` shifts, merged overlapping windows, DST shifts, and multi-week outages),
+// and holiday ISO dates (`M3H-Q5`, `B18`).
 func CalculateActiveBusinessSeconds(ianaTZ, weeklyWindowsJSON string, holidays []string, from, to time.Time) int32 {
-	if !to.After(from) {
-		return 0
-	}
-	trimmedWin := strings.TrimSpace(weeklyWindowsJSON)
-	if trimmedWin == "" || trimmedWin == "[]" {
-		return int32(to.Sub(from).Seconds())
-	}
-	var windows []weeklyWindowSpec
-	if err := json.Unmarshal([]byte(trimmedWin), &windows); err != nil || len(windows) == 0 {
-		return int32(to.Sub(from).Seconds())
-	}
-
-	loc := time.UTC
-	if strings.TrimSpace(ianaTZ) != "" {
-		if parsedLoc, err := time.LoadLocation(strings.TrimSpace(ianaTZ)); err == nil && parsedLoc != nil {
-			loc = parsedLoc
-		}
-	}
-
-	holidaySet := make(map[string]bool, len(holidays))
-	for _, h := range holidays {
-		if trimmed := strings.TrimSpace(h); len(trimmed) >= 10 {
-			holidaySet[trimmed[:10]] = true
-		}
-	}
-
-	curLocal := from.In(loc)
-	endLocal := to.In(loc)
-
-	// Start 1 calendar day prior so overnight windows spanning midnight into `curLocal` are captured!
-	anchorDay := time.Date(curLocal.Year(), curLocal.Month(), curLocal.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
-	var intervals []timeInterval
-
-	for days := 0; days < 402 && anchorDay.Before(endLocal); days++ {
-		nextDay := anchorDay.AddDate(0, 0, 1)
-		dateISO := anchorDay.Format("2006-01-02")
-		nextDateISO := nextDay.Format("2006-01-02")
-
-		for _, w := range windows {
-			if !dayMatchesWindow(anchorDay, w.Days) {
-				continue
-			}
-			startMin, ok1 := parseHHMMMinutes(w.Start)
-			endMin, ok2 := parseHHMMMinutes(w.End)
-			if !ok1 || !ok2 || startMin == endMin {
-				continue
-			}
-
-			if endMin > startMin {
-				// Standard intra-day window [startMin, endMin)
-				if !holidaySet[dateISO] {
-					wStart := time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), startMin/60, startMin%60, 0, 0, loc)
-					var wEnd time.Time
-					if endMin == 24*60 {
-						wEnd = nextDay
-					} else {
-						wEnd = time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), endMin/60, endMin%60, 0, 0, loc)
-					}
-					intervals = appendClippedInterval(intervals, wStart, wEnd, curLocal, endLocal)
-				}
-			} else {
-				// Overnight window (e.g. `22:00` -> `06:00`): split across midnight respecting holidays on each calendar date!
-				if !holidaySet[dateISO] {
-					wStart1 := time.Date(anchorDay.Year(), anchorDay.Month(), anchorDay.Day(), startMin/60, startMin%60, 0, 0, loc)
-					intervals = appendClippedInterval(intervals, wStart1, nextDay, curLocal, endLocal)
-				}
-				if endMin > 0 && !holidaySet[nextDateISO] {
-					wEnd2 := time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), endMin/60, endMin%60, 0, 0, loc)
-					intervals = appendClippedInterval(intervals, nextDay, wEnd2, curLocal, endLocal)
-				}
-			}
-		}
-		anchorDay = nextDay
-	}
-
-	if len(intervals) == 0 {
-		return 0
-	}
-	sort.Slice(intervals, func(i, j int) bool {
-		if !intervals[i].start.Equal(intervals[j].start) {
-			return intervals[i].start.Before(intervals[j].start)
-		}
-		return intervals[i].end.Before(intervals[j].end)
-	})
-
-	// Merge overlapping or adjacent intervals so overlapping windows never double-count elapsed time!
-	var totalSecs int64
-	mergedCur := intervals[0]
-	for _, iv := range intervals[1:] {
-		if !iv.start.After(mergedCur.end) {
-			if iv.end.After(mergedCur.end) {
-				mergedCur.end = iv.end
-			}
-		} else {
-			totalSecs += int64(mergedCur.end.Sub(mergedCur.start).Seconds())
-			mergedCur = iv
-		}
-	}
-	totalSecs += int64(mergedCur.end.Sub(mergedCur.start).Seconds())
-
-	if totalSecs > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(totalSecs)
-}
-
-func appendClippedInterval(dst []timeInterval, wStart, wEnd, clipStart, clipEnd time.Time) []timeInterval {
-	if clipStart.After(wStart) {
-		wStart = clipStart
-	}
-	if clipEnd.Before(wEnd) {
-		wEnd = clipEnd
-	}
-	if wEnd.After(wStart) {
-		dst = append(dst, timeInterval{start: wStart, end: wEnd})
-	}
-	return dst
+	return postgres.CalculateActiveBusinessSecondsPG(ianaTZ, weeklyWindowsJSON, holidays, from, to)
 }
 
 // DeriveInitialSLATimers seeds `first_response` and `resolution` SLA timers from matching
 // `SlaPolicy.TargetRules` (falling back to a 3600s `resolution` timer when no policy/rules match).
 func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
+	return DeriveInitialSLATimersWithCalendar(pol, nil, kind, priority, now)
+}
+
+// DeriveInitialSLATimersWithCalendar seeds initial SLA timers projecting `ProjectedBreachAt`
+// strictly through the business calendar (`B18`) so weekends, holidays, and off-hours never
+// compress projected deadlines to raw wall time.
+func DeriveInitialSLATimersWithCalendar(pol *v1.SlaPolicy, cal *v1.BusinessCalendar, kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
 	baseNow := time.Now().UTC().Truncate(time.Second)
 	if now != nil {
 		baseNow = now.AsTime().UTC().Truncate(time.Second)
 	}
 	resumedProto := timestamppb.New(baseNow)
+
+	var calTZ, calWin string
+	var calHolidays []string
+	if cal != nil {
+		calTZ = cal.IanaTimezone
+		calWin = cal.WeeklyWindowsJson
+		calHolidays = cal.HolidayIsoDates
+	}
 
 	var bestRule *v1.SlaTargetRule
 	bestScore := -1
@@ -315,6 +192,10 @@ func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority in
 		}
 	}
 
+	projectBreach := func(targetSecs int32) *timestamppb.Timestamp {
+		return timestamppb.New(postgres.ProjectBusinessDeadline(calTZ, calWin, calHolidays, baseNow, targetSecs))
+	}
+
 	var out []*v1.SlaTimerSnapshot
 	if bestRule != nil {
 		if bestRule.ResponseTargetSecs > 0 {
@@ -324,7 +205,7 @@ func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority in
 				AccumulatedActiveSecs: 0,
 				ClockRunning:          true,
 				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Duration(bestRule.ResponseTargetSecs) * time.Second)),
+				ProjectedBreachAt:     projectBreach(bestRule.ResponseTargetSecs),
 			})
 		}
 		if bestRule.ResolutionTargetSecs > 0 {
@@ -334,7 +215,7 @@ func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority in
 				AccumulatedActiveSecs: 0,
 				ClockRunning:          true,
 				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Duration(bestRule.ResolutionTargetSecs) * time.Second)),
+				ProjectedBreachAt:     projectBreach(bestRule.ResolutionTargetSecs),
 			})
 		}
 	}
@@ -345,7 +226,7 @@ func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority in
 			AccumulatedActiveSecs: 0,
 			ClockRunning:          true,
 			LastResumedAt:         resumedProto,
-			ProjectedBreachAt:     timestamppb.New(baseNow.Add(time.Hour)),
+			ProjectedBreachAt:     projectBreach(3600),
 		})
 	}
 	return out
@@ -376,10 +257,26 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				AuthorizedTenantIDs: []string{tid},
 				WriteTenantID:       tid,
 			}
-			fired, tErr := s.PGStore.AdvanceTenantSLATimers(ctx, sess, tid, sysActor, now, CalculateActiveBusinessSeconds)
+			s.mu.RLock()
+			startCursor := s.slaScanCursors[tid]
+			s.mu.RUnlock()
+
+			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, CalculateActiveBusinessSeconds)
 			if tErr != nil {
 				return all, tErr
 			}
+
+			s.mu.Lock()
+			if s.slaScanCursors == nil {
+				s.slaScanCursors = make(map[string]postgres.SLAScanCursor)
+			}
+			if nextCursor.Exhausted {
+				delete(s.slaScanCursors, tid)
+			} else {
+				s.slaScanCursors[tid] = nextCursor
+			}
+			s.mu.Unlock()
+
 			for _, ev := range fired {
 				_, _ = s.AppendAuditContext(ctx, sess, tid, sysCaller, "sla."+ev.ThresholdKind, "openmsp://work_item/"+ev.WorkItemID, map[string]any{
 					"display_key": ev.DisplayKey,
@@ -399,7 +296,7 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 	sysCaller := CallerPrincipal{SubjectID: sysActor, Role: "msp_operator"}
 
 	for _, wi := range s.workItems {
-		if wi == nil {
+		if wi == nil || len(wi.SlaTimers) == 0 {
 			continue
 		}
 		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarLocked(wi)
@@ -410,6 +307,14 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 			}
 			metricLower := strings.ToLower(strings.TrimSpace(timer.MetricKind))
 			timer.MetricKind = metricLower
+
+			isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
+			isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
+
+			// Fast-skip paused timers whose work item is still paused so paused rows never stall active timers (`B18`).
+			if !timer.ClockRunning && !isTerm && isPaused {
+				continue
+			}
 
 			resumedWhole := tickWhole
 			if timer.LastResumedAt != nil {
@@ -422,13 +327,11 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				cursorAdvanced = true
 			}
 
-			isTerm := postgres.IsTerminalSLAState(wi.LifecycleState, metricLower)
-			isPaused := postgres.IsPausedSLAState(wi.LifecycleState, pauseStates)
-
 			if isTerm {
 				timer.AccumulatedActiveSecs = active
 				timer.ClockRunning = false
 				timer.CompletedAt = timestamppb.New(now)
+				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
 				continue
 			}
 			if isPaused && timer.ClockRunning {
@@ -438,12 +341,17 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				}
 				timer.ClockRunning = false
 				timer.PausedAt = timestamppb.New(now)
+				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
 				continue
 			}
 			if !isPaused && !timer.ClockRunning {
 				timer.ClockRunning = true
 				timer.LastResumedAt = timestamppb.New(tickWhole)
 				timer.PausedAt = nil
+				rem := max(int32(0), timer.TargetDurationSecs-active)
+				projBreach := postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, tickWhole, rem, CalculateActiveBusinessSeconds)
+				timer.ProjectedBreachAt = timestamppb.New(projBreach)
+				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
 				continue
 			}
 			if !timer.ClockRunning {
@@ -455,7 +363,8 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 				timer.LastResumedAt = timestamppb.New(tickWhole)
 			}
 			rem := max(int32(0), timer.TargetDurationSecs-active)
-			timer.ProjectedBreachAt = timestamppb.New(tickWhole.Add(time.Duration(rem) * time.Second))
+			projBreach := postgres.ProjectDeadlineWithCalculator(calTZ, calWin, calHolidays, tickWhole, rem, CalculateActiveBusinessSeconds)
+			timer.ProjectedBreachAt = timestamppb.New(projBreach)
 
 			ratio := float64(active) / float64(max(int32(1), timer.TargetDurationSecs))
 			var threshold string
@@ -485,7 +394,8 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 					BodyTokenizedMd:   fmt.Sprintf("SLA `%s` reached **%s** (%ds / %ds active business time).", metricLower, strings.ToUpper(threshold), active, timer.TargetDurationSecs),
 					CreatedAt:         timestamppb.New(now),
 				})
-				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+				// B12: Emit typed SLA_TIMER_UPDATE delta instead of overwriting/replacing the full WorkItem row.
+				s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
 				s.appendAuditLocked(wi.TenantId, sysCaller, "sla."+threshold, "openmsp://work_item/"+wi.Id, map[string]any{
 					"display_key": wi.DisplayKey,
 					"metric_kind": metricLower,
@@ -493,13 +403,14 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 					"target_secs": timer.TargetDurationSecs,
 				})
 				all = append(all, postgres.SLATimerEscalationEvent{
-					TenantID:      wi.TenantId,
-					WorkItemID:    wi.Id,
-					DisplayKey:    wi.DisplayKey,
-					MetricKind:    metricLower,
-					ThresholdKind: threshold,
-					ActiveSecs:    active,
-					TargetSecs:    timer.TargetDurationSecs,
+					TenantID:          wi.TenantId,
+					WorkItemID:        wi.Id,
+					DisplayKey:        wi.DisplayKey,
+					MetricKind:        metricLower,
+					ThresholdKind:     threshold,
+					ActiveSecs:        active,
+					TargetSecs:        timer.TargetDurationSecs,
+					ProjectedBreachAt: projBreach,
 				})
 			}
 		}
@@ -753,20 +664,67 @@ func ComputeWebhookHMACSignature256(secret string, timestampUnix int64, body []b
 }
 
 func mapCollectionOrSubjectToTMFAPI(natsSubject, ceType string, payload []byte) string {
-	lowerSub := strings.ToLower(natsSubject)
-	lowerCE := strings.ToLower(ceType)
+	lowerSub := strings.ToLower(strings.TrimSpace(natsSubject))
+	lowerCE := strings.ToLower(strings.TrimSpace(ceType))
 	switch {
 	case strings.HasSuffix(lowerSub, ".alarms") || strings.Contains(lowerCE, "alarm"):
 		return "TMF642"
 	case strings.HasSuffix(lowerSub, ".work_items") || strings.Contains(lowerCE, "work_item") || strings.Contains(lowerCE, "sla."):
-		lowerBody := strings.ToLower(string(payload))
-		if strings.Contains(lowerBody, "service_order") {
-			return "TMF641"
+		var doc map[string]any
+		if len(payload) > 0 && json.Unmarshal(payload, &doc) == nil {
+			if kindRaw, ok := doc["kind"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(kindRaw)) {
+				case "service_order", "work_item_kind_service_order":
+					return "TMF641"
+				case "change", "work_item_kind_change":
+					return "TMF655"
+				case "problem", "work_item_kind_problem":
+					return "TMF656"
+				case "trouble_ticket", "work_item_kind_trouble_ticket":
+					return "TMF621"
+				}
+			}
 		}
-		return "TMF621"
-	case strings.HasSuffix(lowerSub, ".approvals") || strings.Contains(lowerCE, "approval"):
-		return "TMF651"
+		lowerBody := strings.ToLower(string(payload))
+		switch {
+		case strings.Contains(lowerBody, "service_order"):
+			return "TMF641"
+		case strings.Contains(lowerBody, "work_item_kind_change") || strings.Contains(lowerBody, `"kind":"change"`):
+			return "TMF655"
+		case strings.Contains(lowerBody, "work_item_kind_problem") || strings.Contains(lowerBody, `"kind":"problem"`):
+			return "TMF656"
+		default:
+			return "TMF621"
+		}
+	case strings.HasSuffix(lowerSub, ".graph_assertions") || strings.HasSuffix(lowerSub, ".graph") || strings.Contains(lowerCE, "topology") || strings.Contains(lowerCE, "graph_assertion"):
+		var doc map[string]any
+		if len(payload) > 0 && json.Unmarshal(payload, &doc) == nil {
+			var layer string
+			for _, k := range []string{"SubjectLayer", "subject_layer", "subjectLayer", "sid_layer", "sidLayer"} {
+				if v, ok := doc[k].(string); ok && strings.TrimSpace(v) != "" {
+					layer = strings.ToLower(strings.TrimSpace(v))
+					break
+				}
+			}
+			switch layer {
+			case "customer_facing_service", "sid_entity_layer_customer_facing_service", "cfs":
+				return "TMF638"
+			case "resource", "sid_entity_layer_resource", "resource_facing_service", "sid_entity_layer_resource_facing_service", "rfs":
+				return "TMF639"
+			}
+		}
+		lowerBody := strings.ToLower(string(payload))
+		if strings.Contains(lowerBody, "customer_facing_service") || strings.Contains(lowerBody, `"sid:cfs:`) {
+			return "TMF638"
+		}
+		if strings.Contains(lowerBody, "resource_facing_service") || strings.Contains(lowerBody, `"sid:rfs:`) || strings.Contains(lowerBody, `"sid:resource:`) || strings.Contains(lowerBody, `"subjectlayer":"resource"`) || strings.Contains(lowerBody, `"subject_layer":"resource"`) {
+			return "TMF639"
+		}
+		return ""
+	case strings.HasSuffix(lowerSub, ".usage") || strings.HasSuffix(lowerSub, ".metering") || strings.Contains(lowerCE, "usage"):
+		return "TMF635"
 	default:
+		// B21: Unimplemented TMF651 (approvals) is intentionally not emitted.
 		return ""
 	}
 }
@@ -774,6 +732,21 @@ func mapCollectionOrSubjectToTMFAPI(natsSubject, ceType string, payload []byte) 
 func isMSPInternalVisibilityString(vis string) bool {
 	v := strings.ToLower(strings.TrimSpace(vis))
 	return v == "msp_internal" || v == "visibility_tier_msp_internal"
+}
+
+// PendingWebhookTriggerCount returns the number of queued WAL webhook triggers awaiting
+// durable enqueueing into PostgreSQL or memory delivery queues (`B13`).
+func (s *State) PendingWebhookTriggerCount() int {
+	if s == nil {
+		return 0
+	}
+	s.webhookQueueMu.Lock()
+	n := len(s.webhookPendingQueue)
+	s.webhookQueueMu.Unlock()
+	if s.webhookEventCh != nil {
+		n += len(s.webhookEventCh)
+	}
+	return n
 }
 
 func (s *State) TriggerWebhookForWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
@@ -795,40 +768,31 @@ func (s *State) TriggerWebhookForWALEvent(seq uint64, ev streaming.RelayedWALEve
 		JetStreamSeq: seq,
 		PayloadJSON:  append([]byte(nil), ev.TokenizedPayload...),
 	}
-	select {
-	case s.webhookEventCh <- trig:
-	default:
+	// B13: Lossless queue append under mutex + non-blocking wake signal (NEVER drop on channel full!).
+	s.webhookQueueMu.Lock()
+	s.webhookPendingQueue = append(s.webhookPendingQueue, trig)
+	s.webhookQueueMu.Unlock()
+	if s.webhookNotifyCh != nil {
+		select {
+		case s.webhookNotifyCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
-func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.SyncCollection, seq uint64, payload proto.Message) {
-	// M3H-Q5 (`C-10`): Drop `VISIBILITY_TIER_MSP_INTERNAL` payloads before outbound customer webhook fan-out!
-	if wi, ok := payload.(*v1.WorkItem); ok && wi.GetVisibility() == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
-		return
-	}
-	var tmfCode, ceType string
-	var raw []byte
-	if payload != nil {
-		raw, _ = protojson.Marshal(payload)
-	}
-	switch coll {
-	case v1.SyncCollection_SYNC_COLLECTION_ALARMS:
-		tmfCode = "TMF642"
-		ceType = "io.openmsp.v1.alarm.upserted"
-	case v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS:
-		tmfCode = "TMF621"
-		if wi, ok := payload.(*v1.WorkItem); ok && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
-			tmfCode = "TMF641"
-		}
-		ceType = "io.openmsp.v1.work_item.upserted"
-	case v1.SyncCollection_SYNC_COLLECTION_APPROVALS:
-		tmfCode = "TMF651"
-		ceType = "io.openmsp.v1.approval.upserted"
-	default:
+func (s *State) enqueueMemoryWebhookTriggerLocked(tenantID, tmfCode, ceType string, seq uint64, raw []byte) {
+	s.enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType, seq, raw, time.Now().UTC())
+}
+
+func (s *State) enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType string, seq uint64, raw []byte, now time.Time) {
+	if tenantID == "" || tmfCode == "" {
 		return
 	}
 	if len(raw) == 0 {
 		raw = []byte("{}")
+	}
+	if s.hubSubLastDispatchedSeq == nil {
+		s.hubSubLastDispatchedSeq = make(map[string]uint64)
 	}
 	payloadLower := strings.ToLower(string(raw))
 	for _, sub := range s.hubSubscriptions {
@@ -837,6 +801,15 @@ func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.Sync
 		}
 		if !strings.EqualFold(sub.TmfApiCode, tmfCode) && sub.TmfApiCode != "*" && !strings.EqualFold(sub.TmfApiCode, "ALL") {
 			continue
+		}
+		// B13: Enforce subscription start boundary (`created_seq <= jetstream_seq`).
+		if seq > 0 && s.hubSubCreatedSeq != nil {
+			if createdSeq := s.hubSubCreatedSeq[sub.Id]; createdSeq > 0 && seq < createdSeq {
+				continue
+			}
+		}
+		if seq > 0 && seq > s.hubSubLastDispatchedSeq[sub.Id] {
+			s.hubSubLastDispatchedSeq[sub.Id] = seq
 		}
 		if !postgres.MatchesSimpleHubQueryFilter(sub.QueryFilter, ceType, payloadLower) {
 			continue
@@ -860,7 +833,7 @@ func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.Sync
 			JetstreamSeq:   seq,
 			AttemptCount:   0,
 			Status:         "pending",
-			NextAttemptAt:  timestamppb.Now(),
+			NextAttemptAt:  timestamppb.New(now),
 		}
 		s.webhookDeliveries[sub.Id] = append(s.webhookDeliveries[sub.Id], rec)
 		s.memWebhookQueue = append(s.memWebhookQueue, &memQueuedWebhook{
@@ -870,9 +843,74 @@ func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.Sync
 			TMFAPICode:       sub.TmfApiCode,
 			HMACSecretRefURI: s.hubSecretRefs[sub.Id],
 			CEType:           ceType,
-			EventPayloadJSON: raw,
+			EventPayloadJSON: append([]byte(nil), raw...),
 		})
 	}
+}
+
+func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.SyncCollection, seq uint64, payload proto.Message) {
+	// M3H-Q5 (`C-10`): Drop `VISIBILITY_TIER_MSP_INTERNAL` payloads before outbound customer webhook fan-out!
+	if wi, ok := payload.(*v1.WorkItem); ok && wi.GetVisibility() == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
+		return
+	}
+	var tmfCode, ceType string
+	var raw []byte
+	if payload != nil {
+		raw, _ = protojson.Marshal(payload)
+	}
+	switch coll {
+	case v1.SyncCollection_SYNC_COLLECTION_ALARMS:
+		tmfCode = "TMF642"
+		ceType = "io.openmsp.v1.alarm.upserted"
+	case v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS:
+		tmfCode = "TMF621"
+		if wi, ok := payload.(*v1.WorkItem); ok {
+			switch wi.Kind {
+			case v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER:
+				tmfCode = "TMF641"
+			case v1.WorkItemKind_WORK_ITEM_KIND_CHANGE:
+				tmfCode = "TMF655"
+			case v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM:
+				tmfCode = "TMF656"
+			}
+		}
+		ceType = "io.openmsp.v1.work_item.upserted"
+	case v1.SyncCollection_SYNC_COLLECTION_CFS_HEALTH:
+		tmfCode = "TMF638"
+		ceType = "io.openmsp.v1.topology.cfs_health"
+	default:
+		switch p := payload.(type) {
+		case *v1.SidGraphNode:
+			switch p.SidLayer {
+			case v1.SidEntityLayer_SID_ENTITY_LAYER_CUSTOMER_FACING_SERVICE:
+				tmfCode = "TMF638"
+				ceType = "io.openmsp.v1.topology.assertion"
+			case v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE, v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE_FACING_SERVICE:
+				tmfCode = "TMF639"
+				ceType = "io.openmsp.v1.topology.assertion"
+			default:
+				return
+			}
+		case *v1.GraphAssertionInput:
+			switch p.SubjectLayer {
+			case v1.SidEntityLayer_SID_ENTITY_LAYER_CUSTOMER_FACING_SERVICE:
+				tmfCode = "TMF638"
+				ceType = "io.openmsp.v1.topology.assertion"
+			case v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE, v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE_FACING_SERVICE:
+				tmfCode = "TMF639"
+				ceType = "io.openmsp.v1.topology.assertion"
+			default:
+				return
+			}
+		case *v1.TenantUsageStatement:
+			tmfCode = "TMF635"
+			ceType = "io.openmsp.v1.metering.usage_statement.generated"
+		default:
+			// B21: Unimplemented TMF651 (approvals) is intentionally not emitted.
+			return
+		}
+	}
+	s.enqueueMemoryWebhookTriggerLocked(tenantID, tmfCode, ceType, seq, raw)
 }
 
 func (s *State) resolveWebhookHMACSecret(ctx context.Context, tenantID, secretRefURI string) (string, error) {
@@ -980,24 +1018,138 @@ func webhookBackoffDuration(attempt int32) time.Duration {
 	}
 }
 
-func (s *State) drainWebhookTriggerChannelToPostgres(ctx context.Context) {
-	if s == nil || s.PGStore == nil {
+func (s *State) popPendingWebhookTriggers(maxBatch int) []webhookTriggerEvent {
+	if s == nil {
+		return nil
+	}
+	var batch []webhookTriggerEvent
+	s.webhookQueueMu.Lock()
+	if len(s.webhookPendingQueue) > 0 {
+		n := len(s.webhookPendingQueue)
+		if maxBatch > 0 && n > maxBatch {
+			n = maxBatch
+		}
+		batch = make([]webhookTriggerEvent, n)
+		copy(batch, s.webhookPendingQueue[:n])
+		remaining := len(s.webhookPendingQueue) - n
+		if remaining > 0 {
+			copy(s.webhookPendingQueue, s.webhookPendingQueue[n:])
+			s.webhookPendingQueue = s.webhookPendingQueue[:remaining]
+		} else {
+			s.webhookPendingQueue = nil
+		}
+	}
+	s.webhookQueueMu.Unlock()
+
+	if s.webhookEventCh != nil {
+		for maxBatch <= 0 || len(batch) < maxBatch {
+			select {
+			case trig := <-s.webhookEventCh:
+				batch = append(batch, trig)
+			default:
+				return batch
+			}
+		}
+	}
+	return batch
+}
+
+func (s *State) requeueWebhookTriggers(failed []webhookTriggerEvent) {
+	if s == nil || len(failed) == 0 {
 		return
 	}
-	provID, _ := s.ProviderIDs()
-	for {
-		select {
-		case trig := <-s.webhookEventCh:
-			sess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				AuthorizedTenantIDs: []string{trig.TenantID},
-				WriteTenantID:       trig.TenantID,
-			}
-			_, _ = s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
-		default:
-			return
+	s.webhookQueueMu.Lock()
+	s.webhookPendingQueue = append(failed, s.webhookPendingQueue...)
+	s.webhookQueueMu.Unlock()
+}
+
+func (s *State) enqueueSingleWebhookTriggerToPostgres(ctx context.Context, provID string, trig webhookTriggerEvent) (int, error) {
+	sess := postgres.SessionContext{
+		ScopeMode:           "system_projector",
+		ProviderID:          provID,
+		AuthorizedTenantIDs: []string{trig.TenantID},
+		WriteTenantID:       trig.TenantID,
+	}
+	subs, lErr := s.PGStore.ListActiveHubSubscriptionsWithCursors(ctx, sess, trig.TenantID)
+	if lErr != nil {
+		return 0, lErr
+	}
+	if len(subs) == 0 {
+		return 0, nil
+	}
+	var eligible []postgres.HubSubscriptionCursor
+	for _, sc := range subs {
+		if sc.Subscription == nil || !sc.Subscription.Active {
+			continue
 		}
+		if trig.JetStreamSeq > 0 && sc.CreatedSeq > 0 && trig.JetStreamSeq < sc.CreatedSeq {
+			continue
+		}
+		if strings.EqualFold(sc.Subscription.TmfApiCode, trig.TMFAPICode) ||
+			sc.Subscription.TmfApiCode == "*" ||
+			strings.EqualFold(sc.Subscription.TmfApiCode, "ALL") {
+			eligible = append(eligible, sc)
+		}
+	}
+	if len(eligible) == 0 {
+		return 0, nil
+	}
+	enq, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
+	if err != nil {
+		return 0, err
+	}
+	if trig.JetStreamSeq > 0 {
+		for _, sc := range eligible {
+			if trig.JetStreamSeq > sc.LastDispatchedSeq {
+				if cErr := s.PGStore.AdvanceHubSubscriptionCursor(ctx, sess, trig.TenantID, sc.Subscription.Id, trig.JetStreamSeq); cErr != nil {
+					return enq, cErr
+				}
+			}
+		}
+	}
+	return enq, nil
+}
+
+// drainWebhookTriggerChannelToPostgres drains BOTH `s.webhookPendingQueue` and `s.webhookEventCh`
+// into PostgreSQL, requeuing any triggers whose DB insert fails so events are never dropped (`B13`).
+func (s *State) drainWebhookTriggerChannelToPostgres(ctx context.Context) {
+	_, _ = s.drainWebhookTriggerBatchToPostgres(ctx)
+}
+
+func (s *State) drainWebhookTriggerBatchToPostgres(ctx context.Context) (enqueuedCount int, hadError bool) {
+	if s == nil || s.PGStore == nil {
+		return 0, false
+	}
+	provID, _ := s.ProviderIDs()
+	batch := s.popPendingWebhookTriggers(0)
+	if len(batch) == 0 {
+		return 0, false
+	}
+	var failed []webhookTriggerEvent
+	for i, trig := range batch {
+		if ctx.Err() != nil {
+			failed = append(failed, batch[i:]...)
+			hadError = true
+			break
+		}
+		n, err := s.enqueueSingleWebhookTriggerToPostgres(ctx, provID, trig)
+		if err != nil {
+			failed = append(failed, trig)
+			hadError = true
+			continue
+		}
+		enqueuedCount += n
+	}
+	if len(failed) > 0 {
+		s.requeueWebhookTriggers(failed)
+	}
+	return enqueuedCount, hadError
+}
+
+func (s *State) drainPendingWebhookTriggersToMemoryLocked(now time.Time) {
+	batch := s.popPendingWebhookTriggers(0)
+	for _, trig := range batch {
+		s.enqueueMemoryWebhookTriggerAtLocked(trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON, now)
 	}
 }
 
@@ -1079,6 +1231,7 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID
 	}
 
 	s.mu.Lock()
+	s.drainPendingWebhookTriggersToMemoryLocked(now)
 	var due []*memQueuedWebhook
 	for _, item := range s.memWebhookQueue {
 		if onlyTenantID != "" && item.TenantID != onlyTenantID {
@@ -1502,37 +1655,48 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 		}
 	}()
 
-	// 2a. Fast Non-Blocking WAL -> PostgreSQL `tmf_webhook_deliveries` Enqueue Loop (`M3H-Q5`)
+	// 2a. Lossless WAL -> PostgreSQL `tmf_webhook_deliveries` Enqueue Loop (`M3H-Q5`, `B13`)
 	wakeDeliveryCh := make(chan struct{}, 1)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		retryTicker := time.NewTicker(1 * time.Second)
+		defer retryTicker.Stop()
+		drainOnce := func() {
+			if s.PGStore == nil {
+				return
+			}
+			eCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			enq, hadErr := s.drainWebhookTriggerBatchToPostgres(eCtx)
+			cancel()
+			if hadErr && ctx.Err() == nil {
+				logger.Warn("tmf_webhook_enqueue transient error; failed triggers requeued", "pending", s.PendingWebhookTriggerCount())
+			}
+			if enq > 0 {
+				select {
+				case wakeDeliveryCh <- struct{}{}:
+				default:
+				}
+			}
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-s.webhookNotifyCh:
+				drainOnce()
 			case trig := <-s.webhookEventCh:
-				if s.PGStore != nil {
-					provID, _ := s.ProviderIDs()
-					sess := postgres.SessionContext{
-						ScopeMode:           "system_projector",
-						ProviderID:          provID,
-						AuthorizedTenantIDs: []string{trig.TenantID},
-						WriteTenantID:       trig.TenantID,
-					}
-					eCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-					_, _ = s.PGStore.EnqueueMatchingHubWebhooks(eCtx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
-					cancel()
-					select {
-					case wakeDeliveryCh <- struct{}{}:
-					default:
-					}
+				s.requeueWebhookTriggers([]webhookTriggerEvent{trig})
+				drainOnce()
+			case <-retryTicker.C:
+				if s.PendingWebhookTriggerCount() > 0 {
+					drainOnce()
 				}
 			}
 		}
 	}()
 
-	// 2b. Decoupled Bounded-Concurrency DNS-Pinned TMF `/hub` CloudEvents Delivery Loop
+	// 2b. Decoupled Bounded-Concurrency DNS-Pinned TMF `/hub` CloudEvents & On-Call Outbox Delivery Loop (`B13`, `K25`)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1542,6 +1706,9 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 			wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			if _, _, err := s.ProcessPendingWebhooksAt(wCtx, at); err != nil && ctx.Err() == nil {
 				logger.Warn("tmf_webhook_dispatcher tick error", "error", err)
+			}
+			if _, _, err := s.ProcessPendingOnCallNotificationsAt(wCtx, at); err != nil && ctx.Err() == nil {
+				logger.Warn("oncall_outbox_dispatcher tick error", "error", err)
 			}
 			cancel()
 		}

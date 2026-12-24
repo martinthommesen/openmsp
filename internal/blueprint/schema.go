@@ -23,41 +23,47 @@ const (
 	maxSchemaRefDepth        = 16
 )
 
-var uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var (
+	uuidRegex      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	uriSchemeRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*$`)
+)
 
 // PropertySpec models OpenMSP's deterministic, RE2-safe JSON Schema Draft 2020-12 subset,
 // including local `#/$defs/*` (`$ref`), `const`, `anyOf` / `oneOf` literal & primitive unions,
 // and `exclusiveMinimum` / `exclusiveMaximum` as emitted by Effect `Schema` (`JSONSchema.make`).
 type PropertySpec struct {
-	Ref              string         `json:"$ref,omitempty"`
-	Comment          string         `json:"$comment,omitempty"`
-	Type             string         `json:"type,omitempty"`
-	Title            string         `json:"title,omitempty"`
-	Description      string         `json:"description,omitempty"`
-	Default          any            `json:"default,omitempty"`
-	Examples         []any          `json:"examples,omitempty"`
-	Const            any            `json:"const,omitempty"`
-	Enum             []any          `json:"enum,omitempty"`
-	AnyOf            []PropertySpec `json:"anyOf,omitempty"`
-	OneOf            []PropertySpec `json:"oneOf,omitempty"`
-	MinLength        *int           `json:"minLength,omitempty"`
-	MaxLength        *int           `json:"maxLength,omitempty"`
-	Pattern          string         `json:"pattern,omitempty"`
-	Patterns         []string       `json:"patterns,omitempty"`
-	Format           string         `json:"format,omitempty"`
-	Minimum          *float64       `json:"minimum,omitempty"`
-	Maximum          *float64       `json:"maximum,omitempty"`
-	ExclusiveMinimum *float64       `json:"exclusiveMinimum,omitempty"`
-	ExclusiveMaximum *float64       `json:"exclusiveMaximum,omitempty"`
-	MinItems         *int           `json:"minItems,omitempty"`
-	MaxItems         *int           `json:"maxItems,omitempty"`
-	UniqueItems      bool           `json:"uniqueItems,omitempty"`
-	Items            *PropertySpec  `json:"items,omitempty"`
+	Ref              string           `json:"$ref,omitempty"`
+	Comment          string           `json:"$comment,omitempty"`
+	Type             string           `json:"type,omitempty"`
+	Title            string           `json:"title,omitempty"`
+	Description      string           `json:"description,omitempty"`
+	Default          any              `json:"default,omitempty"`
+	Examples         []any            `json:"examples,omitempty"`
+	Const            any              `json:"const,omitempty"`
+	Enum             []any            `json:"enum,omitempty"`
+	AnyOf            []PropertySpec   `json:"anyOf,omitempty"`
+	OneOf            []PropertySpec   `json:"oneOf,omitempty"`
+	MinLength        *int             `json:"minLength,omitempty"`
+	MaxLength        *int             `json:"maxLength,omitempty"`
+	Pattern          string           `json:"pattern,omitempty"`
+	Patterns         []string         `json:"patterns,omitempty"`
+	Format           string           `json:"format,omitempty"`
+	Minimum          *float64         `json:"minimum,omitempty"`
+	Maximum          *float64         `json:"maximum,omitempty"`
+	ExclusiveMinimum *float64         `json:"exclusiveMinimum,omitempty"`
+	ExclusiveMaximum *float64         `json:"exclusiveMaximum,omitempty"`
+	MinItems         *int             `json:"minItems,omitempty"`
+	MaxItems         *int             `json:"maxItems,omitempty"`
+	UniqueItems      bool             `json:"uniqueItems,omitempty"`
+	Items            *PropertySpec    `json:"items,omitempty"`
+	extraAnyOf       [][]PropertySpec `json:"-"`
+	extraOneOf       [][]PropertySpec `json:"-"`
 }
 
 type ObjectSchemaSpec struct {
 	Schema               string                  `json:"$schema,omitempty"`
 	ID                   string                  `json:"$id,omitempty"`
+	Ref                  string                  `json:"$ref,omitempty"`
 	Comment              string                  `json:"$comment,omitempty"`
 	Title                string                  `json:"title,omitempty"`
 	Description          string                  `json:"description,omitempty"`
@@ -69,6 +75,26 @@ type ObjectSchemaSpec struct {
 	Definitions          map[string]PropertySpec `json:"definitions,omitempty"`
 	Default              any                     `json:"default,omitempty"`
 	Examples             []any                   `json:"examples,omitempty"`
+}
+
+// rawObjectSchemaSpec mirrors ObjectSchemaSpec while preserving raw `$defs`/`definitions`
+// entries so root-referenced object definitions (emitted by named Effect Schemas) can be
+// decoded strictly alongside scalar property definitions.
+type rawObjectSchemaSpec struct {
+	Schema               string                     `json:"$schema,omitempty"`
+	ID                   string                     `json:"$id,omitempty"`
+	Ref                  string                     `json:"$ref,omitempty"`
+	Comment              string                     `json:"$comment,omitempty"`
+	Title                string                     `json:"title,omitempty"`
+	Description          string                     `json:"description,omitempty"`
+	Type                 string                     `json:"type,omitempty"`
+	Properties           map[string]PropertySpec    `json:"properties,omitempty"`
+	Required             []string                   `json:"required,omitempty"`
+	AdditionalProperties *bool                      `json:"additionalProperties,omitempty"`
+	Defs                 map[string]json.RawMessage `json:"$defs,omitempty"`
+	Definitions          map[string]json.RawMessage `json:"definitions,omitempty"`
+	Default              any                        `json:"default,omitempty"`
+	Examples             []any                      `json:"examples,omitempty"`
 }
 
 func decodeJSONWithNumbers(raw string, target any) error {
@@ -114,11 +140,25 @@ func mergedDefsMap(spec ObjectSchemaSpec) map[string]PropertySpec {
 	return out
 }
 
+func mergedRawDefsMap(spec rawObjectSchemaSpec) map[string]json.RawMessage {
+	if len(spec.Defs) == 0 && len(spec.Definitions) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(spec.Defs)+len(spec.Definitions))
+	for k, v := range spec.Definitions {
+		out[k] = v
+	}
+	for k, v := range spec.Defs {
+		out[k] = v
+	}
+	return out
+}
+
 func unescapeJSONPointerSegment(seg string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
 }
 
-func lookupLocalDef(defs map[string]PropertySpec, ref string) (PropertySpec, error) {
+func parseLocalDefName(ref string) (string, error) {
 	trimmed := strings.TrimSpace(ref)
 	var rawName string
 	switch {
@@ -127,12 +167,22 @@ func lookupLocalDef(defs map[string]PropertySpec, ref string) (PropertySpec, err
 	case strings.HasPrefix(trimmed, "#/definitions/"):
 		rawName = strings.TrimPrefix(trimmed, "#/definitions/")
 	default:
-		return PropertySpec{}, fmt.Errorf("unsupported or external $ref %q (only local #/$defs/<Name> is permitted)", ref)
+		return "", fmt.Errorf("unsupported or external $ref %q (only local #/$defs/<Name> is permitted)", ref)
 	}
 	if rawName == "" || strings.Contains(rawName, "/") {
-		return PropertySpec{}, fmt.Errorf("unsupported nested $ref pointer %q", ref)
+		return "", fmt.Errorf("unsupported nested $ref pointer %q", ref)
 	}
-	defKey := unescapeJSONPointerSegment(rawName)
+	return unescapeJSONPointerSegment(rawName), nil
+}
+
+func lookupLocalDef(defs map[string]PropertySpec, objDefNames map[string]bool, ref string) (PropertySpec, error) {
+	defKey, err := parseLocalDefName(ref)
+	if err != nil {
+		return PropertySpec{}, err
+	}
+	if objDefNames[defKey] {
+		return PropertySpec{}, fmt.Errorf("cannot reference object definition %q from property field", ref)
+	}
 	target, ok := defs[defKey]
 	if !ok {
 		return PropertySpec{}, fmt.Errorf("unresolved local $ref %q", ref)
@@ -140,98 +190,614 @@ func lookupLocalDef(defs map[string]PropertySpec, ref string) (PropertySpec, err
 	return target, nil
 }
 
-func applySiblingKeywords(resolvedTarget, overlay PropertySpec) PropertySpec {
-	out := resolvedTarget
-	out.Ref = ""
-	if overlay.Title != "" {
-		out.Title = overlay.Title
+func isRawObjectDefinition(raw json.RawMessage) (bool, string) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return false, ""
 	}
-	if overlay.Description != "" {
-		out.Description = overlay.Description
+	if rawType, ok := m["type"]; ok {
+		var t string
+		if json.Unmarshal(rawType, &t) == nil && t == "object" {
+			return true, ""
+		}
 	}
-	if overlay.Default != nil {
-		out.Default = overlay.Default
+	if _, ok := m["properties"]; ok {
+		return true, ""
 	}
-	if len(overlay.Examples) > 0 {
-		out.Examples = append([]any(nil), overlay.Examples...)
+	if _, ok := m["required"]; ok {
+		return true, ""
 	}
-	if overlay.Type != "" {
-		out.Type = overlay.Type
+	if _, ok := m["additionalProperties"]; ok {
+		return true, ""
 	}
-	if overlay.Const != nil {
-		out.Const = overlay.Const
+	if rawRef, ok := m["$ref"]; ok {
+		var r string
+		if json.Unmarshal(rawRef, &r) == nil {
+			return false, strings.TrimSpace(r)
+		}
 	}
-	if len(overlay.Enum) > 0 {
-		out.Enum = append([]any(nil), overlay.Enum...)
+	return false, ""
+}
+
+func classifyRawDefs(rawDefs map[string]json.RawMessage) (map[string]rawObjectSchemaSpec, map[string]PropertySpec, error) {
+	if len(rawDefs) == 0 {
+		return nil, nil, nil
 	}
-	if len(overlay.AnyOf) > 0 {
-		out.AnyOf = append([]PropertySpec(nil), overlay.AnyOf...)
+	isObj := make(map[string]bool, len(rawDefs))
+	aliasRefs := make(map[string]string)
+	for name, rawMsg := range rawDefs {
+		directObj, ref := isRawObjectDefinition(rawMsg)
+		if directObj {
+			isObj[name] = true
+		} else if ref != "" {
+			aliasRefs[name] = ref
+		}
 	}
-	if len(overlay.OneOf) > 0 {
-		out.OneOf = append([]PropertySpec(nil), overlay.OneOf...)
+	// Propagate object classification across local `$ref` alias chains in `$defs`.
+	for changed := true; changed; {
+		changed = false
+		for name, ref := range aliasRefs {
+			if isObj[name] {
+				continue
+			}
+			targetName, err := parseLocalDefName(ref)
+			if err == nil && isObj[targetName] {
+				isObj[name] = true
+				changed = true
+			}
+		}
 	}
-	if overlay.MinLength != nil {
-		v := *overlay.MinLength
+
+	objDefs := make(map[string]rawObjectSchemaSpec)
+	propDefs := make(map[string]PropertySpec)
+	for name, rawMsg := range rawDefs {
+		if isObj[name] {
+			var obj rawObjectSchemaSpec
+			if err := decodeStrictSchemaJSON(string(rawMsg), &obj); err != nil {
+				return nil, nil, fmt.Errorf("parse $defs.%s object schema: %w", name, err)
+			}
+			objDefs[name] = obj
+		} else {
+			var prop PropertySpec
+			if err := decodeStrictSchemaJSON(string(rawMsg), &prop); err != nil {
+				return nil, nil, fmt.Errorf("parse $defs.%s property schema: %w", name, err)
+			}
+			propDefs[name] = prop
+		}
+	}
+	return objDefs, propDefs, nil
+}
+
+func clonePropertySpec(p PropertySpec) PropertySpec {
+	out := p
+	if len(p.Examples) > 0 {
+		out.Examples = append([]any(nil), p.Examples...)
+	}
+	if len(p.Enum) > 0 {
+		out.Enum = append([]any(nil), p.Enum...)
+	}
+	if len(p.AnyOf) > 0 {
+		out.AnyOf = make([]PropertySpec, len(p.AnyOf))
+		for i, br := range p.AnyOf {
+			out.AnyOf[i] = clonePropertySpec(br)
+		}
+	}
+	if len(p.OneOf) > 0 {
+		out.OneOf = make([]PropertySpec, len(p.OneOf))
+		for i, br := range p.OneOf {
+			out.OneOf[i] = clonePropertySpec(br)
+		}
+	}
+	if len(p.extraAnyOf) > 0 {
+		out.extraAnyOf = make([][]PropertySpec, len(p.extraAnyOf))
+		for i, grp := range p.extraAnyOf {
+			cl := make([]PropertySpec, len(grp))
+			for j, br := range grp {
+				cl[j] = clonePropertySpec(br)
+			}
+			out.extraAnyOf[i] = cl
+		}
+	}
+	if len(p.extraOneOf) > 0 {
+		out.extraOneOf = make([][]PropertySpec, len(p.extraOneOf))
+		for i, grp := range p.extraOneOf {
+			cl := make([]PropertySpec, len(grp))
+			for j, br := range grp {
+				cl[j] = clonePropertySpec(br)
+			}
+			out.extraOneOf[i] = cl
+		}
+	}
+	if p.MinLength != nil {
+		v := *p.MinLength
 		out.MinLength = &v
 	}
-	if overlay.MaxLength != nil {
-		v := *overlay.MaxLength
+	if p.MaxLength != nil {
+		v := *p.MaxLength
 		out.MaxLength = &v
 	}
-	if overlay.Pattern != "" {
-		out.Pattern = overlay.Pattern
+	if len(p.Patterns) > 0 {
+		out.Patterns = append([]string(nil), p.Patterns...)
 	}
-	if len(overlay.Patterns) > 0 {
-		out.Patterns = append([]string(nil), overlay.Patterns...)
-	}
-	if overlay.Format != "" {
-		out.Format = overlay.Format
-	}
-	if overlay.Minimum != nil {
-		v := *overlay.Minimum
+	if p.Minimum != nil {
+		v := *p.Minimum
 		out.Minimum = &v
 	}
-	if overlay.Maximum != nil {
-		v := *overlay.Maximum
+	if p.Maximum != nil {
+		v := *p.Maximum
 		out.Maximum = &v
 	}
-	if overlay.ExclusiveMinimum != nil {
-		v := *overlay.ExclusiveMinimum
+	if p.ExclusiveMinimum != nil {
+		v := *p.ExclusiveMinimum
 		out.ExclusiveMinimum = &v
 	}
-	if overlay.ExclusiveMaximum != nil {
-		v := *overlay.ExclusiveMaximum
+	if p.ExclusiveMaximum != nil {
+		v := *p.ExclusiveMaximum
 		out.ExclusiveMaximum = &v
 	}
-	if overlay.MinItems != nil {
-		v := *overlay.MinItems
+	if p.MinItems != nil {
+		v := *p.MinItems
 		out.MinItems = &v
 	}
-	if overlay.MaxItems != nil {
-		v := *overlay.MaxItems
+	if p.MaxItems != nil {
+		v := *p.MaxItems
 		out.MaxItems = &v
 	}
-	if overlay.UniqueItems {
-		out.UniqueItems = true
-	}
-	if overlay.Items != nil {
-		cp := *overlay.Items
+	if p.Items != nil {
+		cp := clonePropertySpec(*p.Items)
 		out.Items = &cp
 	}
 	return out
 }
 
-func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, prop PropertySpec, visited map[string]bool, depth int) (PropertySpec, error) {
+func maxIntPtr(a, b *int) *int {
+	if a == nil && b == nil {
+		return nil
+	}
+	var v int
+	if a == nil {
+		v = *b
+	} else if b == nil || *a >= *b {
+		v = *a
+	} else {
+		v = *b
+	}
+	return &v
+}
+
+func minIntPtr(a, b *int) *int {
+	if a == nil && b == nil {
+		return nil
+	}
+	var v int
+	if a == nil {
+		v = *b
+	} else if b == nil || *a <= *b {
+		v = *a
+	} else {
+		v = *b
+	}
+	return &v
+}
+
+func maxFloatPtr(a, b *float64) *float64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var v float64
+	if a == nil {
+		v = *b
+	} else if b == nil || *a >= *b {
+		v = *a
+	} else {
+		v = *b
+	}
+	return &v
+}
+
+func minFloatPtr(a, b *float64) *float64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var v float64
+	if a == nil {
+		v = *b
+	} else if b == nil || *a <= *b {
+		v = *a
+	} else {
+		v = *b
+	}
+	return &v
+}
+
+func conjoinTypes(name, a, b string) (string, error) {
+	if a == "" {
+		return b, nil
+	}
+	if b == "" || a == b {
+		return a, nil
+	}
+	if (a == "number" && b == "integer") || (a == "integer" && b == "number") {
+		return "integer", nil
+	}
+	return "", fmt.Errorf("field %q has conflicting types %q and %q", name, a, b)
+}
+
+func conjoinFormats(name, a, b string) (string, error) {
+	if a == "" {
+		return b, nil
+	}
+	if b == "" || a == b {
+		return a, nil
+	}
+	// `https-url` strictly narrows `url` and `uri`; `url` strictly narrows `uri`.
+	if (a == "uri" && (b == "url" || b == "https-url")) || (a == "url" && b == "https-url") {
+		return b, nil
+	}
+	if (b == "uri" && (a == "url" || a == "https-url")) || (b == "url" && a == "https-url") {
+		return a, nil
+	}
+	return "", fmt.Errorf("field %q has conflicting formats %q and %q", name, a, b)
+}
+
+func valueMatchesSchemaType(v any, schemaType string) bool {
+	switch schemaType {
+	case "":
+		return true
+	case "string":
+		_, ok := v.(string)
+		return ok
+	case "boolean":
+		_, ok := v.(bool)
+		return ok
+	case "integer":
+		_, _, isInt, isNum := asCanonicalNumber(v)
+		return isNum && isInt
+	case "number":
+		_, _, _, isNum := asCanonicalNumber(v)
+		return isNum
+	case "array":
+		_, ok := v.([]any)
+		return ok
+	default:
+		return false
+	}
+}
+
+func propertyBranchCompatibleWithType(br PropertySpec, targetType string) bool {
+	if targetType == "" {
+		return true
+	}
+	if br.Type != "" {
+		_, err := conjoinTypes("", br.Type, targetType)
+		return err == nil
+	}
+	if br.Const != nil {
+		return valueMatchesSchemaType(br.Const, targetType)
+	}
+	if len(br.Enum) > 0 {
+		for _, ev := range br.Enum {
+			if valueMatchesSchemaType(ev, targetType) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(br.AnyOf) > 0 {
+		for _, sub := range br.AnyOf {
+			if propertyBranchCompatibleWithType(sub, targetType) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(br.OneOf) > 0 {
+		for _, sub := range br.OneOf {
+			if propertyBranchCompatibleWithType(sub, targetType) {
+				return true
+			}
+		}
+		return false
+	}
+	if br.MinLength != nil || br.MaxLength != nil || br.Pattern != "" || len(br.Patterns) > 0 || br.Format != "" {
+		return targetType == "string"
+	}
+	if br.Minimum != nil || br.Maximum != nil || br.ExclusiveMinimum != nil || br.ExclusiveMaximum != nil {
+		return targetType == "number" || targetType == "integer"
+	}
+	if br.Items != nil || br.MinItems != nil || br.MaxItems != nil || br.UniqueItems {
+		return targetType == "array"
+	}
+	return true
+}
+
+func hasNonLiteralConstraints(prop PropertySpec) bool {
+	return prop.MinLength != nil ||
+		prop.MaxLength != nil ||
+		prop.Pattern != "" ||
+		len(prop.Patterns) > 0 ||
+		prop.Format != "" ||
+		prop.Minimum != nil ||
+		prop.Maximum != nil ||
+		prop.ExclusiveMinimum != nil ||
+		prop.ExclusiveMaximum != nil ||
+		prop.MinItems != nil ||
+		prop.MaxItems != nil ||
+		prop.UniqueItems ||
+		prop.Items != nil
+}
+
+func extractPureLiteralUnion(branches []PropertySpec, isOneOf bool) ([]any, bool) {
+	if len(branches) == 0 {
+		return nil, false
+	}
+	var collected []any
+	for _, br := range branches {
+		if hasNonLiteralConstraints(br) || len(br.extraAnyOf) > 0 || len(br.extraOneOf) > 0 {
+			return nil, false
+		}
+		var branchLits []any
+		switch {
+		case br.Const != nil && len(br.Enum) == 0 && len(br.AnyOf) == 0 && len(br.OneOf) == 0:
+			branchLits = []any{br.Const}
+		case len(br.Enum) > 0 && br.Const == nil && len(br.AnyOf) == 0 && len(br.OneOf) == 0:
+			branchLits = br.Enum
+		case len(br.AnyOf) > 0 && br.Const == nil && len(br.Enum) == 0 && len(br.OneOf) == 0:
+			lits, ok := extractPureLiteralUnion(br.AnyOf, false)
+			if !ok {
+				return nil, false
+			}
+			branchLits = lits
+		default:
+			return nil, false
+		}
+		for _, lv := range branchLits {
+			if br.Type != "" && !valueMatchesSchemaType(lv, br.Type) {
+				continue
+			}
+			if matchesEnum(collected, lv) {
+				if isOneOf {
+					// Duplicate literal across oneOf branches cannot match exactly 1 branch.
+					return nil, false
+				}
+				continue
+			}
+			collected = append(collected, lv)
+		}
+	}
+	return collected, len(collected) > 0
+}
+
+func intersectLiteralSlices(a, b []any) []any {
+	var inter []any
+	for _, av := range a {
+		for _, bv := range b {
+			if valuesEqual(av, bv) {
+				if !matchesEnum(inter, av) {
+					inter = append(inter, av)
+				}
+				break
+			}
+		}
+	}
+	return inter
+}
+
+// conjoinPropertySpecs evaluates a resolved `$ref` target and its sibling keywords jointly
+// (Draft 2020-12 logical AND) so sibling keywords can only tighten constraints and never relax
+// referenced bounds, types, enums, patterns, or unions (`K29`).
+func conjoinPropertySpecs(name string, target, sibling PropertySpec) (PropertySpec, error) {
+	out := PropertySpec{
+		Comment:     target.Comment,
+		Title:       target.Title,
+		Description: target.Description,
+		Default:     target.Default,
+	}
+	if len(target.Examples) > 0 {
+		out.Examples = append([]any(nil), target.Examples...)
+	}
+	if sibling.Comment != "" {
+		out.Comment = sibling.Comment
+	}
+	if sibling.Title != "" {
+		out.Title = sibling.Title
+	}
+	if sibling.Description != "" {
+		out.Description = sibling.Description
+	}
+	if sibling.Default != nil {
+		out.Default = sibling.Default
+	}
+	if len(sibling.Examples) > 0 {
+		out.Examples = append([]any(nil), sibling.Examples...)
+	}
+
+	mergedType, err := conjoinTypes(name, target.Type, sibling.Type)
+	if err != nil {
+		return PropertySpec{}, err
+	}
+	out.Type = mergedType
+
+	out.MinLength = maxIntPtr(target.MinLength, sibling.MinLength)
+	out.MaxLength = minIntPtr(target.MaxLength, sibling.MaxLength)
+	out.Minimum = maxFloatPtr(target.Minimum, sibling.Minimum)
+	out.Maximum = minFloatPtr(target.Maximum, sibling.Maximum)
+	out.ExclusiveMinimum = maxFloatPtr(target.ExclusiveMinimum, sibling.ExclusiveMinimum)
+	out.ExclusiveMaximum = minFloatPtr(target.ExclusiveMaximum, sibling.ExclusiveMaximum)
+	out.MinItems = maxIntPtr(target.MinItems, sibling.MinItems)
+	out.MaxItems = minIntPtr(target.MaxItems, sibling.MaxItems)
+	out.UniqueItems = target.UniqueItems || sibling.UniqueItems
+
+	var combinedPats []string
+	combinedPats = append(combinedPats, target.Pattern)
+	combinedPats = append(combinedPats, target.Patterns...)
+	combinedPats = append(combinedPats, sibling.Pattern)
+	combinedPats = append(combinedPats, sibling.Patterns...)
+	allPats := collectUniquePatterns(combinedPats...)
+	if len(allPats) == 1 {
+		out.Pattern = allPats[0]
+	} else if len(allPats) > 1 {
+		out.Pattern = allPats[0]
+		out.Patterns = allPats
+	}
+
+	mergedFormat, err := conjoinFormats(name, target.Format, sibling.Format)
+	if err != nil {
+		return PropertySpec{}, err
+	}
+	out.Format = mergedFormat
+
+	if target.Items != nil && sibling.Items != nil {
+		mergedItems, iErr := conjoinPropertySpecs(name+".items", *target.Items, *sibling.Items)
+		if iErr != nil {
+			return PropertySpec{}, iErr
+		}
+		out.Items = &mergedItems
+	} else if target.Items != nil {
+		cp := clonePropertySpec(*target.Items)
+		out.Items = &cp
+	} else if sibling.Items != nil {
+		cp := clonePropertySpec(*sibling.Items)
+		out.Items = &cp
+	}
+
+	// Collect literal constraints (`const`, `enum`, pure-literal `anyOf`/`oneOf`) separately from
+	// non-literal union constraints so every union/enum/const is intersected via logical AND.
+	var literalSets [][]any
+	hasConst := target.Const != nil || sibling.Const != nil
+	var anyOfGroups [][]PropertySpec
+	var oneOfGroups [][]PropertySpec
+
+	collectSideUnionsAndLiterals := func(side PropertySpec) {
+		if side.Const != nil {
+			literalSets = append(literalSets, []any{side.Const})
+		}
+		if len(side.Enum) > 0 {
+			literalSets = append(literalSets, append([]any(nil), side.Enum...))
+		}
+		if len(side.AnyOf) > 0 {
+			if lits, pure := extractPureLiteralUnion(side.AnyOf, false); pure {
+				literalSets = append(literalSets, lits)
+			} else {
+				anyOfGroups = append(anyOfGroups, clonePropertySpec(PropertySpec{AnyOf: side.AnyOf}).AnyOf)
+			}
+		}
+		for _, grp := range side.extraAnyOf {
+			if lits, pure := extractPureLiteralUnion(grp, false); pure {
+				literalSets = append(literalSets, lits)
+			} else if len(grp) > 0 {
+				anyOfGroups = append(anyOfGroups, clonePropertySpec(PropertySpec{AnyOf: grp}).AnyOf)
+			}
+		}
+		if len(side.OneOf) > 0 {
+			if lits, pure := extractPureLiteralUnion(side.OneOf, true); pure {
+				literalSets = append(literalSets, lits)
+			} else {
+				oneOfGroups = append(oneOfGroups, clonePropertySpec(PropertySpec{OneOf: side.OneOf}).OneOf)
+			}
+		}
+		for _, grp := range side.extraOneOf {
+			if lits, pure := extractPureLiteralUnion(grp, true); pure {
+				literalSets = append(literalSets, lits)
+			} else if len(grp) > 0 {
+				oneOfGroups = append(oneOfGroups, clonePropertySpec(PropertySpec{OneOf: grp}).OneOf)
+			}
+		}
+	}
+
+	collectSideUnionsAndLiterals(target)
+	collectSideUnionsAndLiterals(sibling)
+
+	if len(literalSets) > 0 {
+		inter := literalSets[0]
+		for _, nextSet := range literalSets[1:] {
+			inter = intersectLiteralSlices(inter, nextSet)
+		}
+		if out.Type != "" {
+			var typedInter []any
+			for _, lv := range inter {
+				if valueMatchesSchemaType(lv, out.Type) {
+					typedInter = append(typedInter, lv)
+				}
+			}
+			inter = typedInter
+		}
+		if len(inter) == 0 {
+			return PropertySpec{}, fmt.Errorf("field %q has empty enum/const intersection between $ref and sibling constraints", name)
+		}
+		if len(inter) == 1 && hasConst {
+			out.Const = inter[0]
+		} else {
+			out.Enum = inter
+		}
+	}
+
+	if len(anyOfGroups) > 0 {
+		out.AnyOf = anyOfGroups[0]
+		if len(anyOfGroups) > 1 {
+			out.extraAnyOf = anyOfGroups[1:]
+		}
+	}
+	if len(oneOfGroups) > 0 {
+		out.OneOf = oneOfGroups[0]
+		if len(oneOfGroups) > 1 {
+			out.extraOneOf = oneOfGroups[1:]
+		}
+	}
+
+	if out.Type != "" {
+		checkUnionCompat := func(kind string, grp []PropertySpec) error {
+			for _, br := range grp {
+				if propertyBranchCompatibleWithType(br, out.Type) {
+					return nil
+				}
+			}
+			return fmt.Errorf("field %q %s branches conflict with type %q", name, kind, out.Type)
+		}
+		if len(out.AnyOf) > 0 {
+			if err := checkUnionCompat("anyOf", out.AnyOf); err != nil {
+				return PropertySpec{}, err
+			}
+		}
+		for _, grp := range out.extraAnyOf {
+			if err := checkUnionCompat("anyOf", grp); err != nil {
+				return PropertySpec{}, err
+			}
+		}
+		if len(out.OneOf) > 0 {
+			if err := checkUnionCompat("oneOf", out.OneOf); err != nil {
+				return PropertySpec{}, err
+			}
+		}
+		for _, grp := range out.extraOneOf {
+			if err := checkUnionCompat("oneOf", grp); err != nil {
+				return PropertySpec{}, err
+			}
+		}
+	}
+
+	if err := validatePropertyDefinition(name, out); err != nil {
+		return PropertySpec{}, err
+	}
+	if out.Const != nil {
+		if err := validateFieldValue(name, out, out.Const); err != nil {
+			return PropertySpec{}, fmt.Errorf("field %q const violates conjoined constraints: %w", name, err)
+		}
+	}
+	return out, nil
+}
+
+func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, objDefNames map[string]bool, prop PropertySpec, visited map[string]bool, depth int) (PropertySpec, error) {
 	if depth > maxSchemaRefDepth {
 		return PropertySpec{}, fmt.Errorf("field %q exceeds maximum $ref/union nesting depth (%d)", name, maxSchemaRefDepth)
 	}
-	cur := prop
+	cur := clonePropertySpec(prop)
 	if strings.TrimSpace(cur.Ref) != "" {
 		ref := strings.TrimSpace(cur.Ref)
 		if visited[ref] {
 			return PropertySpec{}, fmt.Errorf("field %q contains cyclic $ref %q", name, ref)
 		}
-		target, err := lookupLocalDef(defs, ref)
+		target, err := lookupLocalDef(defs, objDefNames, ref)
 		if err != nil {
 			return PropertySpec{}, fmt.Errorf("field %q: %w", name, err)
 		}
@@ -240,17 +806,24 @@ func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, prop Pro
 			nextVisited[k] = v
 		}
 		nextVisited[ref] = true
-		resolvedTarget, rErr := resolvePropertySpecRefs(name, defs, target, nextVisited, depth+1)
+		resolvedTarget, rErr := resolvePropertySpecRefs(name, defs, objDefNames, target, nextVisited, depth+1)
 		if rErr != nil {
 			return PropertySpec{}, rErr
 		}
-		cur = applySiblingKeywords(resolvedTarget, cur)
+
+		sibling := cur
+		sibling.Ref = ""
+		resolvedSibling, sErr := resolvePropertySpecRefs(name, defs, objDefNames, sibling, visited, depth+1)
+		if sErr != nil {
+			return PropertySpec{}, sErr
+		}
+		return conjoinPropertySpecs(name, resolvedTarget, resolvedSibling)
 	}
 
 	if len(cur.AnyOf) > 0 {
 		resolvedBranches := make([]PropertySpec, len(cur.AnyOf))
 		for i, br := range cur.AnyOf {
-			rBr, bErr := resolvePropertySpecRefs(fmt.Sprintf("%s.anyOf[%d]", name, i), defs, br, visited, depth+1)
+			rBr, bErr := resolvePropertySpecRefs(fmt.Sprintf("%s.anyOf[%d]", name, i), defs, objDefNames, br, visited, depth+1)
 			if bErr != nil {
 				return PropertySpec{}, bErr
 			}
@@ -261,7 +834,7 @@ func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, prop Pro
 	if len(cur.OneOf) > 0 {
 		resolvedBranches := make([]PropertySpec, len(cur.OneOf))
 		for i, br := range cur.OneOf {
-			rBr, bErr := resolvePropertySpecRefs(fmt.Sprintf("%s.oneOf[%d]", name, i), defs, br, visited, depth+1)
+			rBr, bErr := resolvePropertySpecRefs(fmt.Sprintf("%s.oneOf[%d]", name, i), defs, objDefNames, br, visited, depth+1)
 			if bErr != nil {
 				return PropertySpec{}, bErr
 			}
@@ -270,7 +843,7 @@ func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, prop Pro
 		cur.OneOf = resolvedBranches
 	}
 	if cur.Items != nil {
-		rItem, iErr := resolvePropertySpecRefs(name+".items", defs, *cur.Items, visited, depth+1)
+		rItem, iErr := resolvePropertySpecRefs(name+".items", defs, objDefNames, *cur.Items, visited, depth+1)
 		if iErr != nil {
 			return PropertySpec{}, iErr
 		}
@@ -279,9 +852,145 @@ func resolvePropertySpecRefs(name string, defs map[string]PropertySpec, prop Pro
 	return cur, nil
 }
 
+func resolveRootObjectSpec(
+	raw rawObjectSchemaSpec,
+	objDefs map[string]rawObjectSchemaSpec,
+	propDefs map[string]PropertySpec,
+	objDefNames map[string]bool,
+	visited map[string]bool,
+	depth int,
+) (ObjectSchemaSpec, error) {
+	if depth > maxSchemaRefDepth {
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema exceeds maximum $ref nesting depth (%d)", maxSchemaRefDepth)
+	}
+	if raw.Type != "" && raw.Type != "object" {
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema type must be \"object\", got %q", raw.Type)
+	}
+
+	ownProps := make(map[string]PropertySpec, len(raw.Properties))
+	for name, prop := range raw.Properties {
+		resolvedProp, rErr := resolvePropertySpecRefs(name, propDefs, objDefNames, prop, nil, 0)
+		if rErr != nil {
+			return ObjectSchemaSpec{}, rErr
+		}
+		if err := validatePropertyDefinition(name, resolvedProp); err != nil {
+			return ObjectSchemaSpec{}, err
+		}
+		ownProps[name] = resolvedProp
+	}
+
+	own := ObjectSchemaSpec{
+		Schema:               raw.Schema,
+		ID:                   raw.ID,
+		Comment:              raw.Comment,
+		Title:                raw.Title,
+		Description:          raw.Description,
+		Type:                 raw.Type,
+		Properties:           ownProps,
+		Required:             append([]string(nil), raw.Required...),
+		AdditionalProperties: raw.AdditionalProperties,
+		Default:              raw.Default,
+		Examples:             append([]any(nil), raw.Examples...),
+	}
+
+	ref := strings.TrimSpace(raw.Ref)
+	if ref == "" {
+		return own, nil
+	}
+	if visited[ref] {
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema contains cyclic $ref %q", ref)
+	}
+	defKey, err := parseLocalDefName(ref)
+	if err != nil {
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema: %w", err)
+	}
+	targetRaw, ok := objDefs[defKey]
+	if !ok {
+		if propTarget, isProp := propDefs[defKey]; isProp {
+			return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema $ref %q must resolve to type \"object\", got %q", ref, propTarget.Type)
+		}
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema has unresolved local $ref %q", ref)
+	}
+
+	nextVisited := make(map[string]bool, len(visited)+1)
+	for k, v := range visited {
+		nextVisited[k] = v
+	}
+	nextVisited[ref] = true
+
+	resolvedTarget, rErr := resolveRootObjectSpec(targetRaw, objDefs, propDefs, objDefNames, nextVisited, depth+1)
+	if rErr != nil {
+		return ObjectSchemaSpec{}, rErr
+	}
+
+	merged := resolvedTarget
+	merged.Ref = ""
+	if merged.Type == "" {
+		merged.Type = "object"
+	}
+	if own.Schema != "" {
+		merged.Schema = own.Schema
+	}
+	if own.ID != "" {
+		merged.ID = own.ID
+	}
+	if own.Comment != "" {
+		merged.Comment = own.Comment
+	}
+	if own.Title != "" {
+		merged.Title = own.Title
+	}
+	if own.Description != "" {
+		merged.Description = own.Description
+	}
+	if own.Default != nil {
+		merged.Default = own.Default
+	}
+	if len(own.Examples) > 0 {
+		merged.Examples = own.Examples
+	}
+	// Logical AND on additionalProperties: false from either side cannot be relaxed to true.
+	if (resolvedTarget.AdditionalProperties != nil && !*resolvedTarget.AdditionalProperties) ||
+		(own.AdditionalProperties != nil && !*own.AdditionalProperties) {
+		f := false
+		merged.AdditionalProperties = &f
+	} else if own.AdditionalProperties != nil {
+		v := *own.AdditionalProperties
+		merged.AdditionalProperties = &v
+	}
+
+	if merged.Properties == nil {
+		merged.Properties = map[string]PropertySpec{}
+	}
+	for name, ownProp := range own.Properties {
+		if targetProp, exists := merged.Properties[name]; exists {
+			conjoined, cErr := conjoinPropertySpecs(name, targetProp, ownProp)
+			if cErr != nil {
+				return ObjectSchemaSpec{}, cErr
+			}
+			merged.Properties[name] = conjoined
+		} else {
+			merged.Properties[name] = ownProp
+		}
+	}
+
+	reqSet := make(map[string]bool, len(merged.Required))
+	for _, r := range merged.Required {
+		reqSet[r] = true
+	}
+	for _, r := range own.Required {
+		if strings.TrimSpace(r) != "" && !reqSet[r] {
+			reqSet[r] = true
+			merged.Required = append(merged.Required, r)
+		}
+	}
+	return merged, nil
+}
+
 // ParseAndValidateSchemaSpec validates that a Blueprint `json_schema` document conforms
 // to OpenMSP's deterministic, RE2-safe JSON Schema Draft 2020-12 subset, resolving all
-// local `#/$defs/*` references upfront.
+// local `#/$defs/*` references (including root-level `$ref` object specs emitted by named
+// Effect Schemas) upfront via strict logical conjunction.
 func ParseAndValidateSchemaSpec(schemaJSON string) (ObjectSchemaSpec, error) {
 	trimmed := strings.TrimSpace(schemaJSON)
 	if trimmed == "" || trimmed == "{}" {
@@ -290,35 +999,49 @@ func ParseAndValidateSchemaSpec(schemaJSON string) (ObjectSchemaSpec, error) {
 	if len(trimmed) > MaxBlueprintSchemaBytes {
 		return ObjectSchemaSpec{}, fmt.Errorf("blueprint schema exceeds %d bytes", MaxBlueprintSchemaBytes)
 	}
-	var spec ObjectSchemaSpec
-	if err := decodeStrictSchemaJSON(trimmed, &spec); err != nil {
+	var rawSpec rawObjectSchemaSpec
+	if err := decodeStrictSchemaJSON(trimmed, &rawSpec); err != nil {
 		return ObjectSchemaSpec{}, fmt.Errorf("parse blueprint json_schema: %w", err)
 	}
-	if spec.Type != "" && spec.Type != "object" {
-		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema type must be \"object\", got %q", spec.Type)
+	if rawSpec.Type != "" && rawSpec.Type != "object" {
+		return ObjectSchemaSpec{}, fmt.Errorf("blueprint root schema type must be \"object\", got %q", rawSpec.Type)
 	}
-	defs := mergedDefsMap(spec)
-	for defName, defProp := range defs {
-		resolvedDef, rErr := resolvePropertySpecRefs("$defs."+defName, defs, defProp, nil, 0)
+	rawDefs := mergedRawDefsMap(rawSpec)
+	objDefs, propDefs, err := classifyRawDefs(rawDefs)
+	if err != nil {
+		return ObjectSchemaSpec{}, err
+	}
+	objDefNames := make(map[string]bool, len(objDefs))
+	for defName := range objDefs {
+		objDefNames[defName] = true
+	}
+
+	resolvedPropDefs := make(map[string]PropertySpec, len(propDefs))
+	for defName, defProp := range propDefs {
+		resolvedDef, rErr := resolvePropertySpecRefs("$defs."+defName, propDefs, objDefNames, defProp, nil, 0)
 		if rErr != nil {
 			return ObjectSchemaSpec{}, rErr
 		}
 		if err := validatePropertyDefinition("$defs."+defName, resolvedDef); err != nil {
 			return ObjectSchemaSpec{}, err
 		}
+		resolvedPropDefs[defName] = resolvedDef
+	}
+	for defName, objDef := range objDefs {
+		if _, rErr := resolveRootObjectSpec(objDef, objDefs, propDefs, objDefNames, map[string]bool{"#/$defs/" + defName: true, "#/definitions/" + defName: true}, 0); rErr != nil {
+			return ObjectSchemaSpec{}, fmt.Errorf("$defs.%s: %w", defName, rErr)
+		}
+	}
+
+	spec, err := resolveRootObjectSpec(rawSpec, objDefs, propDefs, objDefNames, nil, 0)
+	if err != nil {
+		return ObjectSchemaSpec{}, err
 	}
 	if spec.Properties == nil {
 		spec.Properties = map[string]PropertySpec{}
 	}
-	for name, prop := range spec.Properties {
-		resolvedProp, rErr := resolvePropertySpecRefs(name, defs, prop, nil, 0)
-		if rErr != nil {
-			return ObjectSchemaSpec{}, rErr
-		}
-		if err := validatePropertyDefinition(name, resolvedProp); err != nil {
-			return ObjectSchemaSpec{}, err
-		}
-		spec.Properties[name] = resolvedProp
+	if len(resolvedPropDefs) > 0 {
+		spec.Defs = resolvedPropDefs
 	}
 	return spec, nil
 }
@@ -360,9 +1083,23 @@ func validatePropertyDefinition(name string, prop PropertySpec) error {
 			return err
 		}
 	}
+	for gIdx, grp := range prop.extraAnyOf {
+		for i, br := range grp {
+			if err := validatePropertyDefinition(fmt.Sprintf("%s.anyOf[%d][%d]", name, gIdx+1, i), br); err != nil {
+				return err
+			}
+		}
+	}
 	for i, br := range prop.OneOf {
 		if err := validatePropertyDefinition(fmt.Sprintf("%s.oneOf[%d]", name, i), br); err != nil {
 			return err
+		}
+	}
+	for gIdx, grp := range prop.extraOneOf {
+		for i, br := range grp {
+			if err := validatePropertyDefinition(fmt.Sprintf("%s.oneOf[%d][%d]", name, gIdx+1, i), br); err != nil {
+				return err
+			}
 		}
 	}
 	if prop.Const != nil {
@@ -382,8 +1119,20 @@ func validatePropertyDefinition(name string, prop PropertySpec) error {
 			return fmt.Errorf("field %q has invalid RE2 regex pattern: %w", name, err)
 		}
 	}
+	if prop.MinLength != nil && *prop.MinLength < 0 {
+		return fmt.Errorf("field %q minLength cannot be negative", name)
+	}
+	if prop.MaxLength != nil && *prop.MaxLength < 0 {
+		return fmt.Errorf("field %q maxLength cannot be negative", name)
+	}
 	if prop.MinLength != nil && prop.MaxLength != nil && *prop.MinLength > *prop.MaxLength {
 		return fmt.Errorf("field %q minLength > maxLength", name)
+	}
+	if prop.MinItems != nil && *prop.MinItems < 0 {
+		return fmt.Errorf("field %q minItems cannot be negative", name)
+	}
+	if prop.MaxItems != nil && *prop.MaxItems < 0 {
+		return fmt.Errorf("field %q maxItems cannot be negative", name)
 	}
 	if err := validateNumericBounds(name, prop); err != nil {
 		return err
@@ -587,10 +1336,12 @@ func narrowPropertyDefinition(name string, baseProp, ovProp PropertySpec) (Prope
 		merged.Patterns = allPats
 	}
 
-	if merged.Format == "" && ovProp.Format != "" {
-		merged.Format = ovProp.Format
-	} else if merged.Format != "" && ovProp.Format != "" && ovProp.Format != merged.Format {
-		return PropertySpec{}, fmt.Errorf("field %q layer-2 override cannot change format %q to %q", name, merged.Format, ovProp.Format)
+	if ovProp.Format != "" {
+		mergedFmt, fErr := conjoinFormats(name, merged.Format, ovProp.Format)
+		if fErr != nil {
+			return PropertySpec{}, fmt.Errorf("field %q layer-2 override cannot change format %q to %q", name, merged.Format, ovProp.Format)
+		}
+		merged.Format = mergedFmt
 	}
 
 	narrowedItems, iErr := narrowItemsSpec(name, baseProp.Items, ovProp.Items)
@@ -612,6 +1363,8 @@ func narrowPropertyDefinition(name string, baseProp, ovProp PropertySpec) (Prope
 			merged.Const = nil
 			merged.AnyOf = nil
 			merged.OneOf = nil
+			merged.extraAnyOf = nil
+			merged.extraOneOf = nil
 		} else {
 			var inter []any
 			for _, bVal := range baseLits {
@@ -629,6 +1382,8 @@ func narrowPropertyDefinition(name string, baseProp, ovProp PropertySpec) (Prope
 			merged.Const = nil
 			merged.AnyOf = nil
 			merged.OneOf = nil
+			merged.extraAnyOf = nil
+			merged.extraOneOf = nil
 		}
 	}
 	if err := validatePropertyDefinition(name, merged); err != nil {
@@ -663,7 +1418,7 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 
 	baseDefs := mergedDefsMap(base)
 
-	applyProp := func(k string, prop PropertySpec, extraDefs map[string]PropertySpec) error {
+	applyProp := func(k string, prop PropertySpec, extraDefs map[string]PropertySpec, extraObjDefNames map[string]bool) error {
 		combinedDefs := make(map[string]PropertySpec, len(baseDefs)+len(extraDefs))
 		for dk, dv := range baseDefs {
 			combinedDefs[dk] = dv
@@ -671,7 +1426,7 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 		for dk, dv := range extraDefs {
 			combinedDefs[dk] = dv
 		}
-		resolvedOv, rErr := resolvePropertySpecRefs(k, combinedDefs, prop, nil, 0)
+		resolvedOv, rErr := resolvePropertySpecRefs(k, combinedDefs, extraObjDefNames, prop, nil, 0)
 		if rErr != nil {
 			return rErr
 		}
@@ -696,14 +1451,35 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 	_, hasAddProps := rawMap["additionalProperties"]
 	_, hasDefs := rawMap["$defs"]
 	_, hasLegacyDefs := rawMap["definitions"]
+	_, hasRef := rawMap["$ref"]
 
-	if hasType || hasProps || hasReq || hasAddProps || hasDefs || hasLegacyDefs {
-		var ovObj ObjectSchemaSpec
-		if err := decodeStrictSchemaJSON(ovTrimmed, &ovObj); err != nil {
+	if hasType || hasProps || hasReq || hasAddProps || hasDefs || hasLegacyDefs || hasRef {
+		var rawOv rawObjectSchemaSpec
+		if err := decodeStrictSchemaJSON(ovTrimmed, &rawOv); err != nil {
 			return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 schema object: %w", err)
 		}
-		if ovObj.Type != "" && ovObj.Type != "object" {
-			return ObjectSchemaSpec{}, fmt.Errorf("layer-2 override root schema type must be \"object\", got %q", ovObj.Type)
+		if rawOv.Type != "" && rawOv.Type != "object" {
+			return ObjectSchemaSpec{}, fmt.Errorf("layer-2 override root schema type must be \"object\", got %q", rawOv.Type)
+		}
+		rawOvDefs := mergedRawDefsMap(rawOv)
+		ovObjDefs, ovPropDefs, cErr := classifyRawDefs(rawOvDefs)
+		if cErr != nil {
+			return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 schema object: %w", cErr)
+		}
+		ovObjDefNames := make(map[string]bool, len(ovObjDefs))
+		for defName := range ovObjDefs {
+			ovObjDefNames[defName] = true
+		}
+		combinedPropDefs := make(map[string]PropertySpec, len(baseDefs)+len(ovPropDefs))
+		for dk, dv := range baseDefs {
+			combinedPropDefs[dk] = dv
+		}
+		for dk, dv := range ovPropDefs {
+			combinedPropDefs[dk] = dv
+		}
+		ovObj, rErr := resolveRootObjectSpec(rawOv, ovObjDefs, combinedPropDefs, ovObjDefNames, nil, 0)
+		if rErr != nil {
+			return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 schema object: %w", rErr)
 		}
 		if ovObj.AdditionalProperties != nil {
 			if *ovObj.AdditionalProperties && base.AdditionalProperties != nil && !*base.AdditionalProperties {
@@ -714,9 +1490,8 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 				base.AdditionalProperties = &f
 			}
 		}
-		ovDefs := mergedDefsMap(ovObj)
 		for k, prop := range ovObj.Properties {
-			if mErr := applyProp(k, prop, ovDefs); mErr != nil {
+			if mErr := applyProp(k, prop, ovPropDefs, ovObjDefNames); mErr != nil {
 				return ObjectSchemaSpec{}, mErr
 			}
 		}
@@ -738,7 +1513,7 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 		return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 property map: %w", err)
 	}
 	for k, prop := range directProps {
-		if mErr := applyProp(k, prop, nil); mErr != nil {
+		if mErr := applyProp(k, prop, nil, nil); mErr != nil {
 			return ObjectSchemaSpec{}, mErr
 		}
 	}
@@ -794,13 +1569,35 @@ func allowsEmptyRequiredString(prop PropertySpec) bool {
 	if matchesEnum(prop.Enum, "") {
 		return true
 	}
-	for _, br := range prop.AnyOf {
-		if allowsEmptyRequiredString(br) {
+	groupAllowsEmpty := func(branches []PropertySpec) bool {
+		for _, br := range branches {
+			if allowsEmptyRequiredString(br) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(prop.AnyOf) > 0 && groupAllowsEmpty(prop.AnyOf) {
+		ok := true
+		for _, grp := range prop.extraAnyOf {
+			if !groupAllowsEmpty(grp) {
+				ok = false
+				break
+			}
+		}
+		if ok {
 			return true
 		}
 	}
-	for _, br := range prop.OneOf {
-		if allowsEmptyRequiredString(br) {
+	if len(prop.OneOf) > 0 && groupAllowsEmpty(prop.OneOf) {
+		ok := true
+		for _, grp := range prop.extraOneOf {
+			if !groupAllowsEmpty(grp) {
+				ok = false
+				break
+			}
+		}
+		if ok {
 			return true
 		}
 	}
@@ -977,6 +1774,87 @@ func matchesEnum(enumVals []any, candidate any) bool {
 	return false
 }
 
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isAllowedRFC3986Byte(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '-', '.', '_', '~',
+		':', '/', '?', '#', '[', ']', '@',
+		'!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
+		return true
+	}
+	return false
+}
+
+// isValidRFC3986URI validates an RFC 3986 URI with a valid scheme (including opaque URIs
+// such as `sid:cfs:fjordbank:payments` and `urn:example:123` without `//host`) while
+// rejecting spaces, ASCII control characters, illegal characters, missing schemes, empty
+// scheme-specific parts, and malformed percent-encodings (`W18`).
+func isValidRFC3986URI(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '%' {
+			if i+2 >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if !isAllowedRFC3986Byte(b) {
+			return false
+		}
+	}
+	colonIdx := strings.IndexByte(s, ':')
+	if colonIdx <= 0 || colonIdx >= len(s)-1 {
+		return false
+	}
+	scheme := s[:colonIdx]
+	if !uriSchemeRegex.MatchString(scheme) {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	rest := s[colonIdx+1:]
+	lowerScheme := strings.ToLower(scheme)
+	if lowerScheme == "http" || lowerScheme == "https" {
+		return strings.HasPrefix(rest, "//") && u.Hostname() != ""
+	}
+	if strings.HasPrefix(rest, "//") {
+		return u.Host != "" || (lowerScheme == "file" && u.Path != "")
+	}
+	return u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != ""
+}
+
+func isValidHostURL(s string) bool {
+	if !isValidRFC3986URI(s) {
+		return false
+	}
+	colonIdx := strings.IndexByte(s, ':')
+	if colonIdx <= 0 || !strings.HasPrefix(s[colonIdx+1:], "//") {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Hostname() != ""
+}
+
+func isValidHTTPSURL(s string) bool {
+	if !isValidRFC3986URI(s) {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && strings.EqualFold(u.Scheme, "https") && u.Hostname() != ""
+}
+
 func checkNumericConstraints(name string, prop PropertySpec, num float64) error {
 	if prop.Minimum != nil && num < *prop.Minimum {
 		return fmt.Errorf("field %q must be >= %v", name, *prop.Minimum)
@@ -993,6 +1871,42 @@ func checkNumericConstraints(name string, prop PropertySpec, num float64) error 
 	return nil
 }
 
+func validateAnyOfGroup(name string, branches []PropertySpec, val any) error {
+	matched := false
+	var firstErr error
+	for i, br := range branches {
+		if bErr := validateFieldValue(fmt.Sprintf("%s.anyOf[%d]", name, i), br, val); bErr == nil {
+			matched = true
+			break
+		} else if firstErr == nil {
+			firstErr = bErr
+		}
+	}
+	if !matched {
+		return fmt.Errorf("field %q value %v does not match any allowed anyOf branch (%v)", name, val, firstErr)
+	}
+	return nil
+}
+
+func validateOneOfGroup(name string, branches []PropertySpec, val any) error {
+	matches := 0
+	var firstErr error
+	for i, br := range branches {
+		if bErr := validateFieldValue(fmt.Sprintf("%s.oneOf[%d]", name, i), br, val); bErr == nil {
+			matches++
+		} else if firstErr == nil {
+			firstErr = bErr
+		}
+	}
+	if matches != 1 {
+		if matches == 0 {
+			return fmt.Errorf("field %q value %v does not match any oneOf branch (%v)", name, val, firstErr)
+		}
+		return fmt.Errorf("field %q value %v matched %d oneOf branches (expected 1)", name, val, matches)
+	}
+	return nil
+}
+
 func validateFieldValue(name string, prop PropertySpec, val any) error {
 	if prop.Const != nil && !valuesEqual(prop.Const, val) {
 		return fmt.Errorf("field %q value %v must equal const %v", name, val, prop.Const)
@@ -1001,41 +1915,33 @@ func validateFieldValue(name string, prop PropertySpec, val any) error {
 		return fmt.Errorf("field %q value %v is not in allowed enum values", name, val)
 	}
 	if len(prop.AnyOf) > 0 {
-		matched := false
-		var firstErr error
-		for i, br := range prop.AnyOf {
-			if bErr := validateFieldValue(fmt.Sprintf("%s.anyOf[%d]", name, i), br, val); bErr == nil {
-				matched = true
-				break
-			} else if firstErr == nil {
-				firstErr = bErr
-			}
+		if err := validateAnyOfGroup(name, prop.AnyOf, val); err != nil {
+			return err
 		}
-		if !matched {
-			return fmt.Errorf("field %q value %v does not match any allowed anyOf branch (%v)", name, val, firstErr)
+	}
+	for _, grp := range prop.extraAnyOf {
+		if len(grp) > 0 {
+			if err := validateAnyOfGroup(name, grp, val); err != nil {
+				return err
+			}
 		}
 	}
 	if len(prop.OneOf) > 0 {
-		matches := 0
-		var firstErr error
-		for i, br := range prop.OneOf {
-			if bErr := validateFieldValue(fmt.Sprintf("%s.oneOf[%d]", name, i), br, val); bErr == nil {
-				matches++
-			} else if firstErr == nil {
-				firstErr = bErr
-			}
+		if err := validateOneOfGroup(name, prop.OneOf, val); err != nil {
+			return err
 		}
-		if matches != 1 {
-			if matches == 0 {
-				return fmt.Errorf("field %q value %v does not match any oneOf branch (%v)", name, val, firstErr)
+	}
+	for _, grp := range prop.extraOneOf {
+		if len(grp) > 0 {
+			if err := validateOneOfGroup(name, grp, val); err != nil {
+				return err
 			}
-			return fmt.Errorf("field %q value %v matched %d oneOf branches (expected 1)", name, val, matches)
 		}
 	}
 
 	fieldType := prop.Type
 	if fieldType == "" {
-		if prop.Const != nil || len(prop.Enum) > 0 || len(prop.AnyOf) > 0 || len(prop.OneOf) > 0 {
+		if prop.Const != nil || len(prop.Enum) > 0 || len(prop.AnyOf) > 0 || len(prop.OneOf) > 0 || len(prop.extraAnyOf) > 0 || len(prop.extraOneOf) > 0 {
 			// If sibling string/numeric constraints exist, validate them only when applicable or infer type.
 			if prop.MinLength != nil || prop.MaxLength != nil || prop.Pattern != "" || len(prop.Patterns) > 0 || prop.Format != "" {
 				fieldType = "string"
@@ -1076,10 +1982,17 @@ func validateFieldValue(name string, prop PropertySpec, val any) error {
 			if _, err := mail.ParseAddress(s); err != nil {
 				return fmt.Errorf("field %q must be a valid email address", name)
 			}
-		case "uri", "url":
-			u, err := url.Parse(s)
-			if err != nil || u.Scheme == "" || u.Host == "" {
+		case "uri":
+			if !isValidRFC3986URI(s) {
 				return fmt.Errorf("field %q must be a valid URI", name)
+			}
+		case "url":
+			if !isValidHostURL(s) {
+				return fmt.Errorf("field %q must be a valid URL", name)
+			}
+		case "https-url":
+			if !isValidHTTPSURL(s) {
+				return fmt.Errorf("field %q must be a valid HTTPS URL", name)
 			}
 		case "uuid":
 			if !uuidRegex.MatchString(s) {
@@ -1145,7 +2058,7 @@ func validateFieldValue(name string, prop PropertySpec, val any) error {
 		for idx, item := range arr {
 			if prop.Items != nil {
 				itemSpec := *prop.Items
-				if itemSpec.Type == "" && itemSpec.Const == nil && len(itemSpec.Enum) == 0 && len(itemSpec.AnyOf) == 0 && len(itemSpec.OneOf) == 0 {
+				if itemSpec.Type == "" && itemSpec.Const == nil && len(itemSpec.Enum) == 0 && len(itemSpec.AnyOf) == 0 && len(itemSpec.OneOf) == 0 && len(itemSpec.extraAnyOf) == 0 && len(itemSpec.extraOneOf) == 0 {
 					itemSpec.Type = "string"
 				}
 				if iErr := validateFieldValue(fmt.Sprintf("%s[%d]", name, idx), itemSpec, item); iErr != nil {

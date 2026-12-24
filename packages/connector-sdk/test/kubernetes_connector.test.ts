@@ -332,7 +332,19 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           JSON.stringify({
             metadata: {
               name: "managed-pod-0",
+              uid: "uid-managed-pod-0",
               ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-7f8d" }],
+            },
+            status: {
+              phase: "Running",
+              conditions: [{ type: "Ready", status: "False", reason: "ContainersNotReady" }],
+              containerStatuses: [
+                {
+                  name: "api",
+                  ready: false,
+                  state: { waiting: { reason: "CrashLoopBackOff" } },
+                },
+              ],
             },
           }),
         )
@@ -913,6 +925,618 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
     } finally {
       await mockApi.close()
       await redirectTarget.close()
+    }
+  })
+
+  it("enforces K20/K21/K24: control-plane discovery requires agentExecutionId, fails with KubernetesDiscoveryError on 503 outage without pre-emitting namespace nodes, distinguishes empty 200 namespaces, and prevents >64-char SID collisions", async () => {
+    const {
+      isValidSidUri,
+      k8sDescribeWorkloadTool,
+      KubernetesDiscoveryError,
+      makeControlPlaneSecretVaultLayer,
+      SecretResolutionError,
+    } = await import("../src/index.js")
+
+    const longDeployA = `${"a".repeat(64)}1`
+    const longDeployB = `${"a".repeat(64)}2`
+    const longClusterA = `${"cluster-prod-eu-north-zone-".repeat(3)}a`
+    const longClusterB = `${"cluster-prod-eu-north-zone-".repeat(3)}b`
+
+    let mode: "503" | "empty" | "long-names" = "503"
+    let apiHits = 0
+    const leaseBodies: Array<Record<string, unknown>> = []
+
+    const mockApi = await startMockK8sApiServer((req, res) => {
+      apiHits += 1
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/"
+      res.setHeader("Content-Type", "application/json")
+      if (mode === "503") {
+        res.writeHead(503)
+        res.end(JSON.stringify({ message: "apiserver unavailable" }))
+        return
+      }
+      if (mode === "empty") {
+        if (urlPath.endsWith("/events")) {
+          // Simulate RBAC 403 on optional events while all 5 core reads return 200 items: []
+          res.writeHead(403)
+          res.end(JSON.stringify({ message: "events forbidden" }))
+          return
+        }
+        res.writeHead(200)
+        res.end(JSON.stringify({ items: [] }))
+        return
+      }
+      if (urlPath === "/apis/apps/v1/namespaces/payments/deployments") {
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                metadata: { name: longDeployA, namespace: "payments", resourceVersion: "11" },
+                spec: { replicas: 1 },
+                status: { replicas: 1, readyReplicas: 1 },
+              },
+              {
+                metadata: { name: longDeployB, namespace: "payments", resourceVersion: "12" },
+                spec: { replicas: 1 },
+                status: { replicas: 1, readyReplicas: 1 },
+              },
+            ],
+          }),
+        )
+        return
+      }
+      if (urlPath === `/apis/apps/v1/namespaces/payments/deployments/${longDeployB}`) {
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            metadata: { name: longDeployB, namespace: "payments", resourceVersion: "12" },
+            spec: { replicas: 1 },
+            status: { replicas: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 },
+          }),
+        )
+        return
+      }
+      res.writeHead(200)
+      res.end(JSON.stringify({ items: [] }))
+    })
+
+    const secretUri = `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s-cp`
+    const cpVaultLayer = Layer.mergeAll(
+      makeControlPlaneSecretVaultLayer({
+        controlPlaneUrl: "http://control-plane.internal:8080",
+        getBearerToken: () => "worker-jwt",
+        fetchFn: (async (_u: string | URL | Request, init?: RequestInit) => {
+          leaseBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
+          return new Response(
+            JSON.stringify({ data: { token: "cp-k8s-token" }, lease_duration_secs: 60 }),
+            { status: 200 },
+          )
+        }) as typeof globalThis.fetch,
+      }),
+      makeLocalHmacCapabilityVerifierLayer("k8s-k20-k24-secret-key-32bytes!!"),
+      Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
+    )
+
+    try {
+      // K20: CONTROL_PLANE discovery WITHOUT agentExecutionId fails explicitly BEFORE calling vault or K8s API!
+      const missingExecRes = await Effect.runPromise(
+        Effect.either(
+          Effect.scoped(
+            kubernetesConnector.discoverTopology!(
+              {
+                tenantId: DEMO_IDS.tenantFjordBank,
+                connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+                executionPlane: "CONTROL_PLANE",
+                secretRefUri: secretUri,
+                configuredEndpointUrl: mockApi.baseUrl,
+              },
+              {
+                cluster_name: "blue",
+                api_server_url: mockApi.baseUrl,
+                namespaces: ["payments"],
+              },
+            ),
+          ).pipe(Effect.provide(cpVaultLayer)),
+        ),
+      )
+      expect(Either.isLeft(missingExecRes)).toBe(true)
+      if (Either.isLeft(missingExecRes)) {
+        expect(missingExecRes.left).toBeInstanceOf(SecretResolutionError)
+      }
+      expect(leaseBodies).toHaveLength(0)
+      expect(apiHits).toBe(0)
+
+      // K21: Total 503 outage on configured namespace fails with KubernetesDiscoveryError (0 assertions, NO pre-emitted namespace node!)
+      mode = "503"
+      const outageRes = await Effect.runPromise(
+        Effect.either(
+          Effect.scoped(
+            kubernetesConnector.discoverTopology!(
+              {
+                tenantId: DEMO_IDS.tenantFjordBank,
+                agentExecutionId: DEMO_IDS.agentExec701,
+                connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+                executionPlane: "CONTROL_PLANE",
+                secretRefUri: secretUri,
+                configuredEndpointUrl: mockApi.baseUrl,
+              },
+              {
+                cluster_name: "blue",
+                api_server_url: mockApi.baseUrl,
+                namespaces: ["payments"],
+              },
+            ),
+          ).pipe(Effect.provide(cpVaultLayer)),
+        ),
+      )
+      expect(Either.isLeft(outageRes)).toBe(true)
+      if (Either.isLeft(outageRes)) {
+        expect(outageRes.left).toBeInstanceOf(KubernetesDiscoveryError)
+        const kErr = outageRes.left as InstanceType<typeof KubernetesDiscoveryError>
+        expect(kErr.assertionsReturned).toBe(0)
+        expect(kErr.retryable).toBe(true)
+        expect(kErr.failedReads.length).toBeGreaterThanOrEqual(5)
+      }
+      // K20: Verify agent_execution_id and connector_binding_id were threaded into OpenBao lease!
+      expect(leaseBodies[0]?.["agent_execution_id"]).toBe(DEMO_IDS.agentExec701)
+      expect(leaseBodies[0]?.["connector_binding_id"]).toBe(DEMO_IDS.connectorFjordBankArgo)
+
+      // K21: Genuine empty namespace (all 5 core reads return 200 items: [], even with 403 on optional events) -> succeeds cleanly!
+      mode = "empty"
+      const emptyNsAssertions = await Effect.runPromise(
+        Effect.scoped(
+          kubernetesConnector.discoverTopology!(
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              agentExecutionId: DEMO_IDS.agentExec701,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: secretUri,
+              configuredEndpointUrl: mockApi.baseUrl,
+            },
+            {
+              cluster_name: "blue",
+              api_server_url: mockApi.baseUrl,
+              namespaces: ["payments"],
+            },
+          ),
+        ).pipe(Effect.provide(cpVaultLayer)),
+      )
+      expect(emptyNsAssertions).toHaveLength(1)
+      expect(emptyNsAssertions[0]?.subjectUri).toBe("sid:rfs:k8s:blue:ns/payments")
+      expect(emptyNsAssertions[0]?.confidence).toBe(1.0)
+      const nsAttrs = JSON.parse(emptyNsAssertions[0]?.attributesJson ?? "{}") as Record<
+        string,
+        unknown
+      >
+      expect(nsAttrs["core_reads_succeeded"]).toBe(5)
+      expect(nsAttrs["events_available"]).toBe(false)
+
+      // K24: Two 65-char Deployment names differing only at char 65 AND two >64-char cluster names NEVER collide!
+      mode = "long-names"
+      const discA = await Effect.runPromise(
+        Effect.scoped(
+          kubernetesConnector.discoverTopology!(
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              agentExecutionId: DEMO_IDS.agentExec701,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: secretUri,
+              configuredEndpointUrl: mockApi.baseUrl,
+            },
+            {
+              cluster_name: longClusterA,
+              api_server_url: mockApi.baseUrl,
+              namespaces: ["payments"],
+            },
+          ),
+        ).pipe(Effect.provide(cpVaultLayer)),
+      )
+      const discB = await Effect.runPromise(
+        Effect.scoped(
+          kubernetesConnector.discoverTopology!(
+            {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              agentExecutionId: DEMO_IDS.agentExec701,
+              connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+              executionPlane: "CONTROL_PLANE",
+              secretRefUri: secretUri,
+              configuredEndpointUrl: mockApi.baseUrl,
+            },
+            {
+              cluster_name: longClusterB,
+              api_server_url: mockApi.baseUrl,
+              namespaces: ["payments"],
+            },
+          ),
+        ).pipe(Effect.provide(cpVaultLayer)),
+      )
+
+      const deployUrisA = discA
+        .filter((a) => a.subjectSubtype === "KubernetesDeployment")
+        .map((a) => a.subjectUri ?? "")
+      const deployUrisB = discB
+        .filter((a) => a.subjectSubtype === "KubernetesDeployment")
+        .map((a) => a.subjectUri ?? "")
+
+      expect(deployUrisA).toHaveLength(2)
+      expect(deployUrisA[0]).not.toBe(deployUrisA[1])
+      expect(deployUrisA[0]).not.toBe(deployUrisB[0])
+      for (const uri of [...deployUrisA, ...deployUrisB]) {
+        expect(isValidSidUri(uri), `expected valid SID URI: ${uri}`).toBe(true)
+      }
+
+      // Verify k8s.describeWorkload matches the collision-free hashed SID URI for the 65-char deployment!
+      const descOut = await Effect.runPromise(
+        executeGatedMcpTool(
+          k8sDescribeWorkloadTool,
+          {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            agentExecutionId: DEMO_IDS.agentExec701,
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            executionPlane: "CONTROL_PLANE",
+            secretRefUri: secretUri,
+            configuredEndpointUrl: mockApi.baseUrl,
+          },
+          {
+            namespace: "payments",
+            kind: "Deployment",
+            name: longDeployB,
+            target_sid_uri: deployUrisA[1]!,
+          },
+        ).pipe(Effect.provide(cpVaultLayer)),
+      )
+      expect(descOut.name).toBe(longDeployB)
+    } finally {
+      await mockApi.close()
+    }
+  })
+
+  it("enforces K22 & K23: rolloutRestart/rolloutUndo return SUBMITTED + verifyKubernetesWorkloadReady checks observedGeneration & replicas; deletePod blocks healthy pods & verifyControllerPodReplacementReady confirms replacement", async () => {
+    const {
+      verifyControllerPodReplacementReady,
+      verifyKubernetesWorkloadReady,
+    } = await import("../src/index.js")
+
+    const signingSecret = "k8s-k22-k23-capability-secret-32bytes!!"
+    let deletePodCalls = 0
+    let deployState: {
+      generation: number
+      observedGeneration: number
+      replicas: number
+      updatedReplicas: number
+      readyReplicas: number
+      availableReplicas: number
+      deadlineExceeded?: boolean
+    } = {
+      generation: 4,
+      observedGeneration: 4,
+      replicas: 2,
+      updatedReplicas: 2,
+      readyReplicas: 2,
+      availableReplicas: 2,
+    }
+    let podListItems: Array<Record<string, unknown>> = []
+
+    const mockApi = await startMockK8sApiServer((req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/"
+      res.setHeader("Content-Type", "application/json")
+
+      if (req.method === "GET" && urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api") {
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            metadata: {
+              name: "checkout-api",
+              namespace: "payments",
+              uid: "uid-deploy-1",
+              generation: deployState.generation,
+              resourceVersion: "7001",
+            },
+            spec: { replicas: deployState.replicas },
+            status: {
+              observedGeneration: deployState.observedGeneration,
+              replicas: deployState.replicas,
+              updatedReplicas: deployState.updatedReplicas,
+              readyReplicas: deployState.readyReplicas,
+              availableReplicas: deployState.availableReplicas,
+              ...(deployState.deadlineExceeded
+                ? {
+                    conditions: [
+                      {
+                        type: "Progressing",
+                        status: "False",
+                        reason: "ProgressDeadlineExceeded",
+                        message: "Deployment exceeded its progress deadline",
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          }),
+        )
+        return
+      }
+      if (req.method === "PATCH" && urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api") {
+        deployState.generation += 1
+        deployState.readyReplicas = 0
+        deployState.updatedReplicas = 0
+        deployState.availableReplicas = 0
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            metadata: {
+              name: "checkout-api",
+              generation: deployState.generation,
+              resourceVersion: "7002",
+            },
+          }),
+        )
+        return
+      }
+      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods/healthy-pod-0") {
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            metadata: {
+              name: "healthy-pod-0",
+              uid: "uid-healthy-0",
+              ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+            },
+            status: {
+              phase: "Running",
+              conditions: [{ type: "Ready", status: "True" }],
+              containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+            },
+          }),
+        )
+        return
+      }
+      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods/crashloop-pod-0") {
+        res.writeHead(200)
+        res.end(
+          JSON.stringify({
+            metadata: {
+              name: "crashloop-pod-0",
+              uid: "uid-crash-0",
+              ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+            },
+            status: {
+              phase: "Running",
+              conditions: [{ type: "Ready", status: "False" }],
+              containerStatuses: [
+                {
+                  name: "api",
+                  ready: false,
+                  state: { waiting: { reason: "CrashLoopBackOff" } },
+                },
+              ],
+            },
+          }),
+        )
+        return
+      }
+      if (req.method === "DELETE" && urlPath.startsWith("/api/v1/namespaces/payments/pods/")) {
+        deletePodCalls += 1
+        res.writeHead(200)
+        res.end(JSON.stringify({ status: "Success" }))
+        return
+      }
+      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods") {
+        res.writeHead(200)
+        res.end(JSON.stringify({ items: podListItems }))
+        return
+      }
+      res.writeHead(404).end(JSON.stringify({ message: "not found" }))
+    })
+
+    const secretUri = `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s-k22`
+    const testLayer = Layer.mergeAll(
+      makeScopedMemorySecretVaultLayer({ [secretUri]: { token: "k8s-tok" } }),
+      makeLocalHmacCapabilityVerifierLayer(signingSecret),
+      Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
+    )
+    const baseCtx = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      agentExecutionId: DEMO_IDS.agentExec701,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      executionPlane: "CONTROL_PLANE" as const,
+      secretRefUri: secretUri,
+      configuredEndpointUrl: mockApi.baseUrl,
+    }
+
+    try {
+      // K22: rolloutRestart returns SUBMITTED (converged: false) with targetGeneration = 5
+      const restartInput = {
+        namespace: "payments",
+        kind: "Deployment" as const,
+        name: "checkout-api",
+        expected_resource_version: "7001",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const restartCap = mintLocalHmacCapabilityToken(signingSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        agentExecutionId: DEMO_IDS.agentExec701,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sRolloutRestartTool.name,
+        canonicalInputJson: canonicalizeJcs(restartInput),
+      })
+      const restartOut = await Effect.runPromise(
+        executeGatedMcpTool(
+          k8sRolloutRestartTool,
+          { ...baseCtx, actionCapabilityToken: restartCap.token },
+          restartInput,
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(restartOut.outcome).toBe("SUBMITTED")
+      expect(restartOut.converged).toBe(false)
+      expect(restartOut.targetGeneration).toBe(5)
+      expect(restartOut.resourceVersion).toBe("7002")
+
+      // K22: verifyKubernetesWorkloadReady reports PROGRESSING while observedGeneration (4) < targetGeneration (5) and readyReplicas === 0
+      const notReady = await Effect.runPromise(
+        Effect.scoped(
+          verifyKubernetesWorkloadReady(baseCtx, {
+            namespace: "payments",
+            kind: "Deployment",
+            name: "checkout-api",
+            targetGeneration: restartOut.targetGeneration,
+            targetSidUri: restartInput.target_sid_uri,
+          }),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(notReady.ready).toBe(false)
+      expect(notReady.converged).toBe(false)
+      expect(notReady.outcome).toBe("PROGRESSING")
+
+      // K22: ProgressDeadlineExceeded -> FAILED!
+      deployState.deadlineExceeded = true
+      const failedRollout = await Effect.runPromise(
+        Effect.scoped(
+          verifyKubernetesWorkloadReady(baseCtx, {
+            namespace: "payments",
+            kind: "Deployment",
+            name: "checkout-api",
+            targetGeneration: restartOut.targetGeneration,
+          }),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(failedRollout.ready).toBe(false)
+      expect(failedRollout.outcome).toBe("FAILED")
+
+      // K22: Replicas updated, ready, available, and observedGeneration >= targetGeneration -> CONVERGED!
+      deployState = {
+        generation: 5,
+        observedGeneration: 5,
+        replicas: 2,
+        updatedReplicas: 2,
+        readyReplicas: 2,
+        availableReplicas: 2,
+      }
+      const readyOut = await Effect.runPromise(
+        Effect.scoped(
+          verifyKubernetesWorkloadReady(baseCtx, {
+            namespace: "payments",
+            kind: "Deployment",
+            name: "checkout-api",
+            targetGeneration: restartOut.targetGeneration,
+          }),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(readyOut.ready).toBe(true)
+      expect(readyOut.converged).toBe(true)
+      expect(readyOut.outcome).toBe("CONVERGED")
+
+      // K23: deletePod FAILS CLOSED on a healthy Running+Ready pod with ZERO DELETE calls!
+      const healthyDelInput = {
+        namespace: "payments",
+        pod_name: "healthy-pod-0",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const healthyDelCap = mintLocalHmacCapabilityToken(signingSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        agentExecutionId: DEMO_IDS.agentExec701,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sDeletePodTool.name,
+        canonicalInputJson: canonicalizeJcs(healthyDelInput),
+      })
+      const healthyDelRes = await Effect.runPromise(
+        Effect.either(
+          executeGatedMcpTool(
+            k8sDeletePodTool,
+            { ...baseCtx, actionCapabilityToken: healthyDelCap.token },
+            healthyDelInput,
+          ).pipe(Effect.provide(testLayer)),
+        ),
+      )
+      expect(Either.isLeft(healthyDelRes)).toBe(true)
+      expect(deletePodCalls).toBe(0)
+
+      // K23: deletePod succeeds on CrashLoopBackOff pod returning SUBMITTED + controller owner metadata
+      const crashDelInput = {
+        namespace: "payments",
+        pod_name: "crashloop-pod-0",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const crashDelCap = mintLocalHmacCapabilityToken(signingSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        agentExecutionId: DEMO_IDS.agentExec701,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sDeletePodTool.name,
+        canonicalInputJson: canonicalizeJcs(crashDelInput),
+      })
+      const crashDelOut = await Effect.runPromise(
+        executeGatedMcpTool(
+          k8sDeletePodTool,
+          { ...baseCtx, actionCapabilityToken: crashDelCap.token },
+          crashDelInput,
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(deletePodCalls).toBe(1)
+      expect(crashDelOut.outcome).toBe("SUBMITTED")
+      expect(crashDelOut.converged).toBe(false)
+      expect(crashDelOut.controllerOwnerKind).toBe("ReplicaSet")
+      expect(crashDelOut.controllerOwnerName).toBe("checkout-api-abc")
+      expect(crashDelOut.deletedPodUid).toBe("uid-crash-0")
+
+      // K23: verifyControllerPodReplacementReady -> PROGRESSING while only Pending pod exists, then CONVERGED once new Running+Ready replacement exists!
+      podListItems = [
+        {
+          metadata: {
+            name: "checkout-api-abc-new1",
+            uid: "uid-new-1",
+            ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+          },
+          status: { phase: "Pending" },
+        },
+      ]
+      const repProg = await Effect.runPromise(
+        Effect.scoped(
+          verifyControllerPodReplacementReady(baseCtx, {
+            namespace: "payments",
+            deletedPodName: crashDelOut.deletedPodName,
+            ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),
+            controllerOwnerKind: crashDelOut.controllerOwnerKind,
+            controllerOwnerName: crashDelOut.controllerOwnerName,
+          }),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(repProg.replacementReady).toBe(false)
+      expect(repProg.outcome).toBe("PROGRESSING")
+
+      podListItems = [
+        {
+          metadata: {
+            name: "checkout-api-abc-new1",
+            uid: "uid-new-1",
+            ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+          },
+          status: {
+            phase: "Running",
+            conditions: [{ type: "Ready", status: "True" }],
+            containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+          },
+        },
+      ]
+      const repReady = await Effect.runPromise(
+        Effect.scoped(
+          verifyControllerPodReplacementReady(baseCtx, {
+            namespace: "payments",
+            deletedPodName: crashDelOut.deletedPodName,
+            ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),
+            controllerOwnerKind: crashDelOut.controllerOwnerKind,
+            controllerOwnerName: crashDelOut.controllerOwnerName,
+          }),
+        ).pipe(Effect.provide(testLayer)),
+      )
+      expect(repReady.replacementReady).toBe(true)
+      expect(repReady.converged).toBe(true)
+      expect(repReady.outcome).toBe("CONVERGED")
+      expect(repReady.replacementPodName).toBe("checkout-api-abc-new1")
+    } finally {
+      await mockApi.close()
     }
   })
 })

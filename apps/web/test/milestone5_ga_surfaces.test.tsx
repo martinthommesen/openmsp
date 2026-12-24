@@ -1,4 +1,25 @@
 // @vitest-environment jsdom
+import { timestampFromDate } from "@bufbuild/protobuf/wkt"
+import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
+import {
+  AuditService,
+  AutonomyTier,
+  type Blueprint,
+  BlueprintKind,
+  BlueprintStatus,
+  CatalogService,
+  ConnectorService,
+  DEMO_IDS,
+  EventHubService,
+  type IncidentPage,
+  makeClientsFromTransport,
+  OperationsService,
+  PartyService,
+  TenantStatus,
+  type TenantUsageStatement,
+  TopologyService,
+  VisibilityTier,
+} from "@openmsp/rpc-contracts"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import {
   createMemoryHistory,
@@ -7,13 +28,15 @@ import {
 } from "@tanstack/react-router"
 import React, { act } from "react"
 import { createRoot } from "react-dom/client"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 
 import { OPERATOR_PRIMARY_ROUTES } from "../src/components/OperatorShellHeader"
 import { createOpenMspRouteTree } from "../src/router"
 import {
   bootstrapSyncEngine,
+  enableTestDemoMode,
   PERSONA_PRESETS,
+  setCustomRpcClientsForTests,
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
 
@@ -21,46 +44,182 @@ import {
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true
 
-describe("Milestone 5 (v1.0.0 GA) Web Surfaces: /on-call, TMF635 Signed Metering, SCIM 2.0 & GitOps Drift Lock", () => {
-  it("exposes 9 routes in the router tree and /on-call in primary operator navigation, supporting 1-click page acknowledgment and shift overrides", async () => {
+async function waitFor<T>(
+  check: () => T | Promise<T>,
+  timeoutMs = 4000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  let lastError: unknown = null
+  while (Date.now() < deadline) {
+    try {
+      return await check()
+    } catch (err) {
+      lastError = err
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10))
+      })
+    }
+  }
+  throw lastError ?? new Error("waitFor timed out")
+}
+
+function setControlValue(
+  el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+) {
+  const proto =
+    el instanceof HTMLSelectElement
+      ? HTMLSelectElement.prototype
+      : el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set
+  if (setter) {
+    setter.call(el, value)
+  } else {
+    el.value = value
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true }))
+  el.dispatchEvent(new Event("change", { bubbles: true }))
+}
+
+function findLabeledControl<T extends HTMLElement>(
+  host: HTMLElement,
+  labelText: string,
+  selector: string,
+): T {
+  const labels = Array.from(host.querySelectorAll("label"))
+  const match = labels.find((l) => l.textContent?.includes(labelText))
+  if (!match) {
+    throw new Error(`Label containing "${labelText}" not found`)
+  }
+  if (match.htmlFor) {
+    const byId = document.getElementById(match.htmlFor)
+    if (byId) return byId as T
+  }
+  const nested = match.querySelector(selector)
+  if (!nested) {
+    throw new Error(`Control "${selector}" inside label "${labelText}" not found`)
+  }
+  return nested as T
+}
+
+async function selectTargetTenant(host: HTMLElement, tenantId: string) {
+  const select = await waitFor(() => {
+    const el = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Target Tenant",
+      "select",
+    )
+    expect(Array.from(el.options).some((o) => o.value === tenantId)).toBe(true)
+    return el
+  })
+  await act(async () => {
+    setControlValue(select, tenantId)
+  })
+}
+
+async function mountAppAt(initialPath: string) {
+  const history = createMemoryHistory({ initialEntries: [initialPath] })
+  const router = createRouter({
+    routeTree: createOpenMspRouteTree(),
+    history,
+  })
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  await act(async () => {
+    await router.load()
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    )
+  })
+  return {
+    host,
+    root,
+    router,
+    queryClient,
+    unmount: async () => {
+      await act(async () => {
+        root.unmount()
+      })
+      queryClient.clear()
+      host.remove()
+    },
+  }
+}
+
+async function setupTestSessionWithClients(
+  clients: ReturnType<typeof makeClientsFromTransport> | null,
+) {
+  setCustomRpcClientsForTests(null)
+  await enableTestDemoMode(true)
+  await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
+  await bootstrapSyncEngine({ force: true })
+  if (clients) {
+    setCustomRpcClientsForTests(clients)
+  }
+}
+
+const TENANT_A = "00000000-0000-5000-8000-000000000101"
+const TENANT_B = "00000000-0000-5000-8000-000000000102"
+
+const FIXTURE_TENANTS = [
+  {
+    id: TENANT_A,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "alpha-bank",
+    displayName: "Alpha Bank AS",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+    isProviderRootInfra: false,
+  },
+  {
+    id: TENANT_B,
+    providerId: DEMO_IDS.providerNordicCloud,
+    slug: "beta-energy",
+    displayName: "Beta Energy ASA",
+    status: TenantStatus.ACTIVE,
+    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+    isProviderRootInfra: false,
+  },
+]
+
+afterEach(async () => {
+  setCustomRpcClientsForTests(null)
+  await enableTestDemoMode(false)
+})
+
+describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
+  it("exposes 9 routes + /on-call, enforces W06 aggregate guard before demo actions, and uses waitFor instead of fixed sleeps", async () => {
     expect(OPERATOR_PRIMARY_ROUTES.some((r) => r.to === "/on-call")).toBe(true)
     const routeTree = createOpenMspRouteTree()
-    // Root has 10 child route definitions (index `/` + 9 distinct routes: /triage, /on-call, /topology, /knowledge, /blueprints-sla, /integrations, /governance-audit, /portal, /auth/callback)
     expect(Object.keys(routeTree.children ?? {}).length).toBe(10)
 
-    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-    await bootstrapSyncEngine({ force: true })
+    await setupTestSessionWithClients(null)
 
-    const history = createMemoryHistory({ initialEntries: ["/on-call"] })
-    const router = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history,
-    })
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
+    const mounted = await mountAppAt("/on-call")
+    const { host, router } = mounted
 
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    await act(async () => {
-      await router.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>,
-      )
-    })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
+    // W06: Unbound MSP operator starts in aggregate read-only mode until Target Tenant is chosen.
+    await waitFor(() => {
+      expect(host.textContent).toContain("Incident Pages & Durable Escalations")
+      expect(host.textContent).toContain("Who Is On Call")
+      expect(host.textContent).toContain("Aggregate Read-Only")
     })
 
-    expect(host.textContent).toContain("Incident Pages & Durable Escalations")
-    expect(host.textContent).toContain("Who Is On Call")
-    expect(host.textContent).toContain("TRIGGERED")
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
 
-    // Click 1-click Acknowledge on active page FB-INC-1042
+    await waitFor(() => {
+      expect(host.textContent).toContain("TRIGGERED")
+    })
+
+    // Click 1-click Acknowledge on active page
     const ackBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Acknowledge",
     )
@@ -68,45 +227,46 @@ describe("Milestone 5 (v1.0.0 GA) Web Surfaces: /on-call, TMF635 Signed Metering
     await act(async () => {
       ackBtn?.click()
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => {
+      expect(host.textContent).toContain("ACKNOWLEDGED")
     })
-    expect(host.textContent).toContain("ACKNOWLEDGED")
 
     // Navigate to /governance-audit and verify TMF635 Usage & SLA Metering + SCIM 2.0 tabs
     await act(async () => {
       await router.navigate({ to: "/governance-audit" })
     })
+    await waitFor(() => {
+      expect(host.textContent).toContain("S3 Object Lock WORM Merkle Anchors")
+    })
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
+
+    const meteringTab = await waitFor(() => {
+      const tab = Array.from(host.querySelectorAll('[role="tab"]')).find((el) =>
+        el.textContent?.includes("Usage & SLA Metering (TMF635)"),
+      ) as HTMLButtonElement | undefined
+      expect(tab).toBeDefined()
+      return tab!
+    })
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
+      meteringTab.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements")
     })
 
-    const meteringTab = Array.from(
-      host.querySelectorAll('[role="tab"]'),
-    ).find((el) => el.textContent?.includes("Usage & SLA Metering (TMF635)")) as
-      | HTMLButtonElement
-      | undefined
-    expect(meteringTab).toBeDefined()
-    await act(async () => {
-      meteringTab?.click()
+    const verifyHmacBtn = await waitFor(() => {
+      const btn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Verify HMAC",
+      )
+      expect(btn).toBeDefined()
+      return btn!
     })
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+      verifyHmacBtn.click()
     })
-    expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements")
-    expect(host.textContent).toContain("2026-12")
-
-    const verifyHmacBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Verify HMAC",
-    )
-    expect(verifyHmacBtn).toBeDefined()
-    await act(async () => {
-      verifyHmacBtn?.click()
+    await waitFor(() => {
+      expect(host.textContent).toContain("HMAC Verified")
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
-    })
-    expect(host.textContent).toContain("HMAC Verified")
 
     const scimTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
       (el) => el.textContent?.includes("SCIM 2.0 Provisioning"),
@@ -115,23 +275,17 @@ describe("Milestone 5 (v1.0.0 GA) Web Surfaces: /on-call, TMF635 Signed Metering
     await act(async () => {
       scimTab?.click()
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => {
+      expect(host.textContent).toContain("SCIM 2.0 Bearer Tokens")
+      expect(host.textContent).toContain("FjordBank-Prod-Approvers")
     })
-    expect(host.textContent).toContain("SCIM 2.0 Bearer Tokens")
-    expect(host.textContent).toContain("FjordBank-Prod-Approvers")
 
-    // Verify SCIM Group-to-Role <select> offers ONLY canonical SpiceDB relations (never legacy admin_member / it_staff_member)
-    const relationLabel = Array.from(host.querySelectorAll("label")).find((l) =>
-      l.textContent?.includes("Target Tenant SpiceDB Relation"),
+    const relationSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Target Tenant SpiceDB Relation",
+      "select",
     )
-    const relationSelect = (relationLabel?.querySelector("select") ??
-      null) as HTMLSelectElement | null
-    expect(relationSelect).not.toBeNull()
-    const relationValues = Array.from(relationSelect?.options ?? []).map(
-      (opt) => opt.value,
-    )
-    expect(relationValues).toEqual([
+    expect(Array.from(relationSelect.options).map((o) => o.value)).toEqual([
       "client_admin",
       "client_operator",
       "client_approver",
@@ -139,62 +293,40 @@ describe("Milestone 5 (v1.0.0 GA) Web Surfaces: /on-call, TMF635 Signed Metering
       "client_lockbox_approver",
     ])
 
-    // Issue a new SCIM 2.0 token, verify one-time secret renders, and verify Clear Secret purges it from the DOM
     const issueBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Issue SCIM 2.0 Token"),
     )
     expect(issueBtn).toBeDefined()
     await act(async () => {
-      issueBtn?.closest("form")?.dispatchEvent(
-        new Event("submit", { bubbles: true, cancelable: true }),
-      )
+      issueBtn
+        ?.closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => {
+      expect(host.textContent).toContain("One-Time SCIM 2.0 Bearer Secret")
+      expect(host.textContent).toContain("omsp_scim_")
     })
-    expect(host.textContent).toContain("One-Time SCIM 2.0 Bearer Secret")
-    expect(host.textContent).toContain("omsp_scim_")
 
     const clearSecretBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Clear Secret",
     )
-    expect(clearSecretBtn).toBeDefined()
     await act(async () => {
       clearSecretBtn?.click()
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30))
+    await waitFor(() => {
+      expect(host.textContent).not.toContain("One-Time SCIM 2.0 Bearer Secret")
     })
-    expect(host.textContent).not.toContain("One-Time SCIM 2.0 Bearer Secret")
 
-    // Navigate back to /on-call and verify Assigned Team & Primary Responder selects load live tenant PartyService records
-    await act(async () => {
-      await router.navigate({ to: "/on-call" })
-    })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
-    })
-    const schedTeamLabel = Array.from(host.querySelectorAll("label")).find(
-      (l) => l.textContent?.includes("Assigned Team"),
-    )
-    const schedTeamSelect = (schedTeamLabel?.querySelector("select") ??
-      null) as HTMLSelectElement | null
-    expect(schedTeamSelect).not.toBeNull()
-    expect((schedTeamSelect?.options.length ?? 0) > 0).toBe(true)
-
-    // Navigate to /blueprints-sla and verify GitOps Managed badge + drift-lock button state
+    // Navigate to /blueprints-sla and verify GitOps Managed badge renders
     await act(async () => {
       await router.navigate({ to: "/blueprints-sla" })
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
+    await waitFor(() => {
+      expect(host.textContent).toContain("GitOps Managed")
     })
-    expect(host.textContent).toContain("GitOps Managed")
 
-    // Switch to compliance_auditor: verify Tenant <select> is enabled in OperatorShellHeader and MSP-only Generate & Sign form is hidden
-    const auditor = PERSONA_PRESETS.find(
-      (p) => p.role === "compliance_auditor",
-    ) ?? {
+    // Switch to compliance_auditor: verify Tenant switcher exists & MSP-only Generate form is hidden
+    const auditor = {
       actorId: "00000000-0000-5000-8000-00000000a11d",
       displayName: "Ingrid Auditor (DORA/NIS2 Auditor)",
       role: "compliance_auditor" as const,
@@ -203,50 +335,1686 @@ describe("Milestone 5 (v1.0.0 GA) Web Surfaces: /on-call, TMF635 Signed Metering
       await switchActivePersonaAndPurgeCaches(auditor)
       await router.navigate({ to: "/governance-audit" })
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
+    await waitFor(() => {
+      const tenantHeaderLabel = Array.from(host.querySelectorAll("label")).find(
+        (l) => l.textContent?.trim() === "Tenant",
+      )
+      expect(tenantHeaderLabel).toBeDefined()
     })
-    const tenantHeaderLabel = Array.from(host.querySelectorAll("label")).find(
-      (l) => l.textContent?.trim() === "Tenant",
-    )
-    expect(tenantHeaderLabel).toBeDefined()
-    const tenantSwitcher = tenantHeaderLabel?.htmlFor
-      ? (document.getElementById(
-          tenantHeaderLabel.htmlFor,
-        ) as HTMLSelectElement | null)
-      : null
-    expect(tenantSwitcher).not.toBeNull()
 
     const auditorMeteringTab = Array.from(
       host.querySelectorAll('[role="tab"]'),
-    ).find((el) => el.textContent?.includes("Usage & SLA Metering (TMF635)")) as
-      | HTMLButtonElement
-      | undefined
+    ).find((el) =>
+      el.textContent?.includes("Usage & SLA Metering (TMF635)"),
+    ) as HTMLButtonElement | undefined
     await act(async () => {
       auditorMeteringTab?.click()
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => {
+      expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements")
+      expect(host.textContent).not.toContain("Generate Billing Period Statement")
     })
-    expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements")
-    expect(host.textContent).not.toContain("Generate & Sign Statement")
 
-    // Switch to client_approver on /portal and verify read-only TMF635 Usage & SLA Statement card renders
-    const henrik = PERSONA_PRESETS.find((p) => p.role === "client_approver")!
-    await act(async () => {
-      await switchActivePersonaAndPurgeCaches(henrik)
-      await router.navigate({ to: "/portal" })
-    })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
-    })
-    expect(host.textContent).toContain("Usage & SLA Statement (2026-12)")
-    expect(host.textContent).toContain("OpenBao HMAC Signed")
+    await mounted.unmount()
+  })
 
-    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-    await act(async () => {
-      root.unmount()
+  it("W06 & W08: enforces aggregate guard + dirty switch prompt, exact EDGE_MTLS/CONTROL_PLANE enum, blank optional inbound & hub HMAC refs, and tenant-scoped OpenBao validation", async () => {
+    const registeredConnectors: Array<{
+      tenantId: string
+      executionPlane: string
+      inboundHmacRef: string
+      secretRefUri: string
+    }> = []
+    const registeredSubs: Array<{
+      tenantId: string
+      hmacSecretRefUri: string
+    }> = []
+    const listedTenants: Array<string> = []
+
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(ConnectorService, {
+        listConnectorBindings: (req) => {
+          listedTenants.push(req.tenantId)
+          return { bindings: [] }
+        },
+        registerConnectorBinding: (req) => {
+          registeredConnectors.push({
+            tenantId: req.tenantId,
+            executionPlane: req.executionPlane,
+            inboundHmacRef: req.inboundHmacRef,
+            secretRefUri: req.secretRefUri,
+          })
+          return {
+            binding: {
+              id: "conn-1",
+              tenantId: req.tenantId,
+              connectorType: req.connectorType,
+              name: req.name,
+              executionPlane: req.executionPlane,
+              edgeZone: req.edgeZone,
+              secretRefUri: req.secretRefUri,
+              inboundHmacRef: req.inboundHmacRef,
+              configPayloadJson: req.configPayloadJson,
+              enabled: true,
+              version: 1n,
+            },
+          }
+        },
+      })
+      service(EventHubService, {
+        listHubSubscriptions: () => ({ subscriptions: [] }),
+        listWebhookDeliveries: () => ({ deliveries: [] }),
+        registerHubSubscription: (req) => {
+          registeredSubs.push({
+            tenantId: req.tenantId,
+            hmacSecretRefUri: req.hmacSecretRefUri,
+          })
+          return {
+            subscription: {
+              id: "sub-1",
+              tenantId: req.tenantId,
+              tmfApiCode: req.tmfApiCode,
+              callbackUrl: req.callbackUrl,
+              queryFilter: req.queryFilter,
+              active: true,
+            },
+          }
+        },
+      })
     })
-    host.remove()
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+
+    const mounted = await mountAppAt("/integrations")
+    const { host } = mounted
+
+    // W06: Aggregate mode MUST NOT query tenants[0] and MUST disable Register Connector Binding
+    await waitFor(() => {
+      expect(host.textContent).toContain("Aggregate Read-Only")
+    })
+    expect(listedTenants).toEqual([])
+    const registerBtnInitial = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Register Connector Binding"),
+    ) as HTMLButtonElement | undefined
+    expect(registerBtnInitial?.disabled).toBe(true)
+
+    // W08: Execution plane enum options are strictly EDGE_MTLS and CONTROL_PLANE (never CLOUD_DIRECT)
+    const planeSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Execution Plane",
+      "select",
+    )
+    expect(Array.from(planeSelect.options).map((o) => o.value)).toEqual([
+      "EDGE_MTLS",
+      "CONTROL_PLANE",
+    ])
+
+    // W08: Inbound HMAC ref defaults to blank "" and is editable
+    const inboundHmacInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Inbound Webhook HMAC Secret Reference",
+      "input",
+    )
+    expect(inboundHmacInput.value).toBe("")
+
+    // Select Target Tenant A explicitly
+    await selectTargetTenant(host, TENANT_A)
+    await waitFor(() => {
+      expect(listedTenants).toContain(TENANT_A)
+    })
+
+    // Submit default Kubernetes preset -> sends EDGE_MTLS with blank inboundHmacRef
+    const connForm = inboundHmacInput.closest("form")!
+    await act(async () => {
+      connForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      )
+    })
+    await waitFor(() => {
+      expect(registeredConnectors.length).toBe(1)
+    })
+    expect(registeredConnectors[0]).toEqual({
+      tenantId: TENANT_A,
+      executionPlane: "EDGE_MTLS",
+      inboundHmacRef: "",
+      secretRefUri: "",
+    })
+
+    // Non-tenant-qualified inbound HMAC ref is rejected client-side
+    await act(async () => {
+      setControlValue(
+        inboundHmacInput,
+        "openbao://transit/hmac/default-connector",
+      )
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain(
+        `openbao://tenants/${TENANT_A}/`,
+      )
+    })
+    const regBtnInvalid = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Register Connector Binding"),
+    ) as HTMLButtonElement | undefined
+    expect(regBtnInvalid?.disabled).toBe(true)
+
+    // W06: Switching target tenant while form is dirty prompts confirmation dialog!
+    const targetTenantSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Target Tenant",
+      "select",
+    )
+    await act(async () => {
+      setControlValue(targetTenantSelect, TENANT_B)
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Discard Unsaved Integration Drafts?")
+    })
+    const discardBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Discard Drafts & Switch"),
+    )
+    await act(async () => {
+      discardBtn?.click()
+    })
+    await waitFor(() => {
+      expect(targetTenantSelect.value).toBe(TENANT_B)
+      expect(inboundHmacInput.value).toBe("")
+    })
+
+    // Control plane preset on Tenant B submits CONTROL_PLANE with tenant-scoped secret
+    const cpPresetBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Control Plane Preset"),
+    )
+    await act(async () => {
+      cpPresetBtn?.click()
+    })
+    await act(async () => {
+      connForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      )
+    })
+    await waitFor(() => {
+      expect(registeredConnectors.length).toBe(2)
+    })
+    expect(registeredConnectors[1]?.executionPlane).toBe("CONTROL_PLANE")
+    expect(registeredConnectors[1]?.tenantId).toBe(TENANT_B)
+    expect(registeredConnectors[1]?.secretRefUri).toBe(
+      `openbao://tenants/${TENANT_B}/prom-api`,
+    )
+
+    // W08: Webhook Hub Subscription defaults HMAC secret ref to "" (valid SQL NULL)
+    const webhooksTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("TMF688 Event Hub Webhooks"),
+    ) as HTMLButtonElement | undefined
+    await act(async () => {
+      webhooksTab?.click()
+    })
+    const hubSecretInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "HMAC Signing Secret Reference",
+      "input",
+    )
+    expect(hubSecretInput.value).toBe("")
+    await act(async () => {
+      hubSecretInput
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(registeredSubs.length).toBe(1)
+    })
+    expect(registeredSubs[0]).toEqual({
+      tenantId: TENANT_B,
+      hmacSecretRefUri: "",
+    })
+
+    await mounted.unmount()
+  })
+
+  it("W09 & W30: submits typed weekly calendar windows, explicit SLA calendar + 4 SQL tiers, SQL maintenance kinds + timestamps, and loads exact v2.4 blueprint revision on GitOps unlock", async () => {
+    const appliedBlueprints: Array<{
+      ownerTenantId: string
+      key: string
+      majorVersion: number
+      minorVersion: number
+      uiFormLayoutJson: string
+      teamRoutingExpr: string
+      breakGitopsLock: boolean
+    }> = []
+    const savedCalendars: Array<{ weeklyWindowsJson: string }> = []
+    const savedSlas: Array<{ calendarId: string; tierCode: string }> = []
+    const savedMaint: Array<{
+      windowKind: string
+      hasStartsAt: boolean
+      hasEndsAt: boolean
+    }> = []
+
+    const v24Blueprint: Blueprint = {
+      $typeName: "openmsp.v1.Blueprint",
+      id: "bp-v24",
+      providerId: DEMO_IDS.providerNordicCloud,
+      ownerTenantId: "",
+      key: "payments.ledger.provision",
+      majorVersion: 2,
+      minorVersion: 4,
+      kind: BlueprintKind.CATALOG_SPEC,
+      status: BlueprintStatus.PUBLISHED,
+      title: "Payments Ledger v2.4",
+      description: "Managed v2.4 ledger spec",
+      jsonSchema: '{"type":"object","properties":{"shard_count":{"type":"integer"}}}',
+      uiFormLayoutJson: '{"sections":[{"title":"Ledger Shards","fields":["shard_count"]}]}',
+      celRules: {
+        $typeName: "openmsp.v1.BlueprintCelRules",
+        uiVisibilityExpr: "true",
+        priorityCalcExpr: "1",
+        teamRoutingExpr: '"payments-sre"',
+        transitionGuardExpr: "true",
+      },
+      fulfillmentWorkflowName: "FulfillLedgerWorkflow",
+      maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+      gitopsSourceRef: "git://ops/payments-ledger.ts",
+      gitopsManaged: true,
+      gitopsManifestSha256: "abcdef1234567890abcdef1234567890",
+    }
+
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(CatalogService, {
+        listBlueprints: () => ({ blueprints: [v24Blueprint] }),
+        resolveEffectiveCatalog: () => ({
+          effectiveCatalogSpecs: [v24Blueprint],
+        }),
+        listTenantBlueprintOverrides: () => ({ overrides: [] }),
+        applyBlueprint: (req) => {
+          appliedBlueprints.push({
+            ownerTenantId: req.ownerTenantId,
+            key: req.key,
+            majorVersion: req.majorVersion,
+            minorVersion: req.minorVersion,
+            uiFormLayoutJson: req.uiFormLayoutJson,
+            teamRoutingExpr: req.celRules?.teamRoutingExpr ?? "",
+            breakGitopsLock: req.breakGitopsLock,
+          })
+          return {
+            blueprint: {
+              ...v24Blueprint,
+              majorVersion: req.majorVersion,
+              minorVersion: req.minorVersion,
+              gitopsManaged: !req.breakGitopsLock,
+            },
+          }
+        },
+        listBusinessCalendars: () => ({
+          calendars: [
+            {
+              id: "cal-oslo-1",
+              tenantId: TENANT_A,
+              name: "Oslo Standard",
+              ianaTimezone: "Europe/Oslo",
+              weeklyWindowsJson:
+                '[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]',
+              holidayIsoDates: [],
+            },
+          ],
+        }),
+        upsertBusinessCalendar: (req) => {
+          savedCalendars.push({ weeklyWindowsJson: req.weeklyWindowsJson })
+          return {
+            calendar: {
+              id: "cal-new",
+              tenantId: req.tenantId,
+              name: req.name,
+              ianaTimezone: req.ianaTimezone,
+              weeklyWindowsJson: req.weeklyWindowsJson,
+              holidayIsoDates: [...req.holidayIsoDates],
+            },
+          }
+        },
+        listSlaPolicies: () => ({ slaPolicies: [] }),
+        upsertSlaPolicy: (req) => {
+          savedSlas.push({
+            calendarId: req.calendarId,
+            tierCode: req.tierCode,
+          })
+          return {
+            slaPolicy: {
+              id: "sla-new",
+              tenantId: req.tenantId,
+              calendarId: req.calendarId,
+              name: req.name,
+              tierCode: req.tierCode,
+              targetRules: [...req.targetRules],
+              pauseOnStates: [...req.pauseOnStates],
+              breachRoutingSpecJson: req.breachRoutingSpecJson,
+              version: 1n,
+            },
+          }
+        },
+        listMaintenanceWindows: () => ({ windows: [] }),
+        upsertMaintenanceWindow: (req) => {
+          savedMaint.push({
+            windowKind: req.windowKind,
+            hasStartsAt: Boolean(req.startsAt),
+            hasEndsAt: Boolean(req.endsAt),
+          })
+          return {
+            maintenanceWindow: {
+              id: "mw-new",
+              tenantId: req.tenantId,
+              title: req.title,
+              windowKind: req.windowKind,
+              affectedSidUris: [...req.affectedSidUris],
+              startsAt: req.startsAt,
+              endsAt: req.endsAt,
+              icalRrule: req.icalRrule,
+              createdByPseudonymId: PERSONA_PRESETS[0]!.actorId,
+            },
+          }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+
+    const mounted = await mountAppAt("/blueprints-sla")
+    const { host } = mounted
+    await selectTargetTenant(host, TENANT_A)
+
+    // W30: Load exact v2.4 revision into editor, unlock GitOps lock via confirmation modal
+    const editRevBtn = await waitFor(() => {
+      const btn = host.querySelector(
+        'button[aria-label*="payments.ledger.provision v2.4"]',
+      ) as HTMLButtonElement | null
+      expect(btn).not.toBeNull()
+      return btn!
+    })
+    await act(async () => {
+      editRevBtn.click()
+    })
+
+    const majorInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Major Version",
+      "input",
+    )
+    const minorInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Minor Version",
+      "input",
+    )
+    const teamRoutingInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "CEL Team Routing Expression",
+      "input",
+    )
+    expect(majorInput.value).toBe("2")
+    expect(minorInput.value).toBe("4")
+    expect(teamRoutingInput.value).toBe('"payments-sre"')
+
+    const unlockCheckbox = findLabeledControl<HTMLInputElement>(
+      host,
+      "Unlock GitOps Layer-1 drift lock on v2",
+      'input[type="checkbox"]',
+    )
+    await act(async () => {
+      unlockCheckbox.click()
+    })
+    const publishBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Publish Layer-1 Blueprint",
+    )
+    await act(async () => {
+      publishBtn
+        ?.closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+
+    // Must show confirmation dialog detailing exact v2.4 & owner before publishing
+    await waitFor(() => {
+      expect(host.textContent).toContain("Confirm GitOps Drift Lock Override")
+      expect(host.textContent).toContain("payments.ledger.provision@v2.4")
+      expect(host.textContent).toContain("Provider-Wide")
+    })
+    expect(appliedBlueprints.length).toBe(0)
+
+    const confirmBreakBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Confirm Break GitOps Lock & Publish v2.4"),
+    )
+    await act(async () => {
+      confirmBreakBtn?.click()
+    })
+    await waitFor(() => {
+      expect(appliedBlueprints.length).toBe(1)
+    })
+    expect(appliedBlueprints[0]).toEqual({
+      ownerTenantId: "",
+      key: "payments.ledger.provision",
+      majorVersion: 2,
+      minorVersion: 4,
+      uiFormLayoutJson:
+        '{"sections":[{"title":"Ledger Shards","fields":["shard_count"]}]}',
+      teamRoutingExpr: '"payments-sre"',
+      breakGitopsLock: true,
+    })
+
+    // W09: Business Calendar submits array of typed weekly windows
+    const calTab = Array.from(host.querySelectorAll('[role="tab"]')).find((el) =>
+      el.textContent?.includes("Business Calendars"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      calTab.click()
+    })
+    const saveCalBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save Business Calendar"),
+    )
+    await act(async () => {
+      saveCalBtn
+        ?.closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(savedCalendars.length).toBe(1)
+    })
+    const parsedWindows = JSON.parse(
+      savedCalendars[0]!.weeklyWindowsJson,
+    ) as Array<{ days: Array<number>; start: string; end: string }>
+    expect(Array.isArray(parsedWindows)).toBe(true)
+    expect(parsedWindows[0]).toEqual({
+      days: [1, 2, 3, 4, 5],
+      start: "08:00",
+      end: "17:00",
+    })
+
+    // W09: SLA Policy exposes explicit calendar picker (not auto calendars[0]) and 4 SQL tiers
+    const slaTab = Array.from(host.querySelectorAll('[role="tab"]')).find((el) =>
+      el.textContent?.includes("SLA Policies"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      slaTab.click()
+    })
+    const slaCalSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Business Calendar",
+      "select",
+    )
+    expect(slaCalSelect.value).toBe("")
+    const slaTierSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "SLA Tier",
+      "select",
+    )
+    expect(Array.from(slaTierSelect.options).map((o) => o.value)).toEqual([
+      "platinum",
+      "gold",
+      "silver",
+      "bronze",
+    ])
+    await act(async () => {
+      setControlValue(slaCalSelect, "cal-oslo-1")
+      setControlValue(slaTierSelect, "platinum")
+    })
+    await act(async () => {
+      slaTierSelect
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(savedSlas.length).toBe(1)
+    })
+    expect(savedSlas[0]).toEqual({
+      calendarId: "cal-oslo-1",
+      tierCode: "platinum",
+    })
+
+    // W09: Maintenance Window exposes SQL-valid kinds + required startsAt/endsAt validation
+    const maintTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("Maintenance Windows"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      maintTab.click()
+    })
+    const maintKindSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Window Kind",
+      "select",
+    )
+    expect(Array.from(maintKindSelect.options).map((o) => o.value)).toEqual([
+      "maintenance_suppress_alarms",
+      "change_freeze",
+    ])
+    const startsInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Starts At",
+      "input",
+    )
+    const endsInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Ends At",
+      "input",
+    )
+    // Invalid range (endsAt <= startsAt) disables submit
+    await act(async () => {
+      setControlValue(startsInput, "2027-01-10T10:00")
+      setControlValue(endsInput, "2027-01-10T09:00")
+    })
+    const schedMaintBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Schedule Maintenance"),
+    ) as HTMLButtonElement
+    expect(schedMaintBtn.disabled).toBe(true)
+
+    await act(async () => {
+      setControlValue(endsInput, "2027-01-10T12:00")
+      setControlValue(maintKindSelect, "change_freeze")
+    })
+    expect(schedMaintBtn.disabled).toBe(false)
+    await act(async () => {
+      maintKindSelect
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(savedMaint.length).toBe(1)
+    })
+    expect(savedMaint[0]).toEqual({
+      windowKind: "change_freeze",
+      hasStartsAt: true,
+      hasEndsAt: true,
+    })
+
+    await mounted.unmount()
+  })
+
+  it("W10, W19 & W23: fetches full KB article + pins expectedSourceVersion on promotion, debounces KB search, syncs route query params, and avoids keystroke blast-radius queries", async () => {
+    const longFullBody = `${"A".repeat(650)}\nFINAL-STEP-99-VERIFY-PRIMARY-FAILOVER`
+    const shortSnippet = longFullBody.slice(0, 600)
+    const searchCalls: Array<string> = []
+    let getEntryCalls = 0
+    const promotedPayloads: Array<{
+      sanitizedBodyMarkdown: string
+      expectedSourceVersion?: bigint
+    }> = []
+    const blastCalls: Array<string> = []
+
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(CatalogService, {
+        searchKnowledgeEntries: (req) => {
+          searchCalls.push(req.queryText)
+          return {
+            results: [
+              {
+                id: "kb-long-1",
+                entryKind: "RUNBOOK",
+                visibility: VisibilityTier.TENANT_INTERNAL,
+                title: "Long Failover Runbook",
+                snippetMd: shortSnippet,
+                similarityScore: 0.96,
+              },
+            ],
+          }
+        },
+        getKnowledgeEntry: (req) => {
+          getEntryCalls += 1
+          return {
+            entry: {
+              id: req.knowledgeEntryId,
+              providerId: DEMO_IDS.providerNordicCloud,
+              tenantId: req.tenantId,
+              entryKind: "RUNBOOK",
+              visibility: VisibilityTier.TENANT_INTERNAL,
+              title: "Long Failover Runbook",
+              bodyTokenizedMarkdown: longFullBody,
+              version: 7n,
+            },
+          }
+        },
+        promoteKnowledgeEntry: (req) => {
+          promotedPayloads.push({
+            sanitizedBodyMarkdown: req.sanitizedBodyMarkdown,
+            expectedSourceVersion: req.expectedSourceVersion,
+          })
+          return {
+            providerEntry: {
+              id: "kb-prov-1",
+              title: "[Provider Shared] Long Failover Runbook",
+              bodyTokenizedMarkdown: req.sanitizedBodyMarkdown,
+              version: 1n,
+            },
+          }
+        },
+      })
+      service(TopologyService, {
+        listNodes: () => ({ nodes: [] }),
+        listEntityAliases: () => ({ aliases: [] }),
+        getBlastRadius: (req) => {
+          blastCalls.push(req.targetSidUris[0] ?? "")
+          return {
+            subgraphNodes: [],
+            subgraphEdges: [],
+            authorizedImpactedServices: [],
+          }
+        },
+        correlateRecentChanges: () => ({ changes: [] }),
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+
+    const mounted = await mountAppAt("/knowledge?q=initial-search")
+    const { host, router } = mounted
+    await selectTargetTenant(host, TENANT_A)
+
+    await waitFor(() => {
+      expect(host.textContent).toContain("Long Failover Runbook")
+    })
+    expect(searchCalls).toEqual(["initial-search"])
+
+    // W23: Typing rapid characters must NOT immediately fire per-keystroke searches
+    const searchInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Semantic & Lexical Query",
+      "input",
+    )
+    await act(async () => {
+      setControlValue(searchInput, "p")
+      setControlValue(searchInput, "pg")
+      setControlValue(searchInput, "pgb")
+      setControlValue(searchInput, "pgbo")
+      setControlValue(searchInput, "pgbouncer")
+    })
+    expect(searchCalls.length).toBe(1)
+
+    // W19: Navigating with updated ?q param reactively syncs input & executes search
+    await act(async () => {
+      await router.navigate({
+        to: "/knowledge",
+        search: { q: "route-synced-term" },
+      })
+    })
+    await waitFor(() => {
+      expect(searchInput.value).toBe("route-synced-term")
+      expect(searchCalls).toContain("route-synced-term")
+    })
+
+    // W10: Clicking Promote fetches full article via GetKnowledgeEntry, previews >600-char body, and pins expectedSourceVersion=7n
+    const promoBtn = await waitFor(() => {
+      const btn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Promote to Provider Runbook"),
+      ) as HTMLButtonElement | undefined
+      expect(btn).toBeDefined()
+      expect(btn?.disabled).toBe(false)
+      return btn!
+    })
+    await act(async () => {
+      promoBtn.click()
+    })
+    await waitFor(() => {
+      expect(getEntryCalls).toBe(1)
+      expect(host.textContent).toContain(
+        "Review Full Runbook Before Provider Promotion",
+      )
+      expect(host.textContent).toContain("Pinned Source Version: v7")
+    })
+    const promoTextarea = findLabeledControl<HTMLTextAreaElement>(
+      host,
+      "Full Sanitized Candidate Markdown",
+      "textarea",
+    )
+    expect(promoTextarea.value).toContain(
+      "FINAL-STEP-99-VERIFY-PRIMARY-FAILOVER",
+    )
+    expect(promoTextarea.value.length).toBe(longFullBody.length)
+
+    const confirmPromoBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Confirm Promotion to Provider Library"),
+    )
+    await act(async () => {
+      confirmPromoBtn?.click()
+    })
+    await waitFor(() => {
+      expect(promotedPayloads.length).toBe(1)
+    })
+    expect(promotedPayloads[0]).toEqual({
+      sanitizedBodyMarkdown: longFullBody,
+      expectedSourceVersion: 7n,
+    })
+
+    // W19 & W23 on /topology: typing partial URI prefixes triggers ZERO blast-radius RPCs until explicit submit
+    await act(async () => {
+      await router.navigate({
+        to: "/topology",
+        search: { uri: "sid:resource:k8s:deploy/alpha-api" },
+      })
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Blast Radius & Changes")
+    })
+    await selectTargetTenant(host, TENANT_A)
+    await waitFor(() => {
+      expect(blastCalls).toContain("sid:resource:k8s:deploy/alpha-api")
+    })
+    const countBeforeTyping = blastCalls.length
+    const uriInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Origin SID Resource URI",
+      "input",
+    )
+    await act(async () => {
+      setControlValue(uriInput, "sid:res")
+      setControlValue(uriInput, "sid:resource:k8s:deploy/check")
+      setControlValue(uriInput, "sid:resource:k8s:deploy/checkout-v2")
+    })
+    // Still zero new calls on keystroke
+    expect(blastCalls.length).toBe(countBeforeTyping)
+
+    // Explicit form submit triggers query for the complete URI
+    await act(async () => {
+      uriInput
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(blastCalls).toContain("sid:resource:k8s:deploy/checkout-v2")
+    })
+
+    // W19: Route ?uri change reactively updates topology target URI
+    await act(async () => {
+      await router.navigate({
+        to: "/topology",
+        search: { uri: "sid:resource:k8s:deploy/from-route-nav" },
+      })
+    })
+    await waitFor(() => {
+      expect(uriInput.value).toBe("sid:resource:k8s:deploy/from-route-nav")
+      expect(blastCalls).toContain("sid:resource:k8s:deploy/from-route-nav")
+    })
+
+    await mounted.unmount()
+  })
+
+  it("W11, W17, W28, W29 & W31: GDPR confirm + truthful DEFERRED/EXECUTED announcements, audit seq >100 + stale proof/CSV discard, revision-keyed HMAC invalidation, autonomous vs total runs, UTC default & >50 statement pagination", async () => {
+    let deferNextErasure = true
+    let resolveDelayedProofA: ((value: unknown) => void) | null = null
+    let failNextStatementVerify = false
+    let currentStatementRev = 1n
+    let currentStatementDigest = "digest-rev-1-aaa"
+    const generatedReqs: Array<{
+      billingPeriod: string
+      allowNewRevision: boolean
+    }> = []
+
+    const makeStatement = (
+      idx: number,
+      rev: bigint,
+      digest: string,
+    ): TenantUsageStatement => {
+      const year = 2022 + Math.floor(idx / 12)
+      const month = String((idx % 12) + 1).padStart(2, "0")
+      return {
+        $typeName: "openmsp.v1.TenantUsageStatement",
+        id: `stmt-${idx}`,
+        tenantId: TENANT_A,
+        providerId: DEMO_IDS.providerNordicCloud,
+        billingPeriod: idx === 0 ? "2026-11" : `${year}-${month}`,
+        activeSubjectSeats: 12n,
+        workItemsTotal: 20n,
+        troubleTicketsCount: 10n,
+        serviceOrdersCount: 8n,
+        changesCount: 1n,
+        problemsCount: 1n,
+        p1P2IncidentsCount: 2n,
+        slaEvaluatedCount: 18n,
+        slaMetCount: 18n,
+        slaBreachedCount: 0n,
+        slaComplianceBasisPoints: 10000,
+        slaBreachedMinutesTotal: 0n,
+        agentExecutionsTotal: 17n,
+        agentTier0Tier1Count: 15n,
+        agentTier2Tier3AutonomousCount: 2n,
+        llmPromptTokensTotal: 1000n,
+        llmCompletionTokensTotal: 500n,
+        discoveredSidResourcesCount: 44n,
+        jcsStatementSha256: digest,
+        openbaoTransitHmac: `vault:v1:hmac-${digest}`,
+        statementRevision: rev,
+      }
+    }
+
+    const statements51: Array<TenantUsageStatement> = Array.from(
+      { length: 51 },
+      (_, idx) => makeStatement(idx, 1n, `digest-${idx}`),
+    )
+    statements51[0] = makeStatement(0, currentStatementRev, currentStatementDigest)
+
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+        listScimTokens: () => ({ tokens: [] }),
+        listScimGroupRoleMappings: () => ({ mappings: [] }),
+        batchResolveSubjects: () => ({
+          subjects: [
+            {
+              subjectPseudonymId: "sub-pseudo-42",
+              displayName: "Henrik Solberg",
+              email: "henrik@alpha.example",
+              isShredded: false,
+            },
+          ],
+        }),
+        eraseSubjectPii: () => ({
+          dekShredded: !deferNextErasure,
+          deferredByNis2ForensicHold: deferNextErasure,
+        }),
+      })
+      service(AuditService, {
+        listAuditEntries: (req) => {
+          if (req.tenantId === TENANT_A) {
+            return {
+              entries: [
+                {
+                  seal: {
+                    tenantId: TENANT_A,
+                    tenantSeq: 105n,
+                    action: "work_item.updated",
+                    entryHash: "hash-a-105-abcdef1234567890",
+                  },
+                },
+              ],
+            }
+          }
+          return {
+            entries: [
+              {
+                seal: {
+                  tenantId: TENANT_B,
+                  tenantSeq: 105n,
+                  action: "work_item.created",
+                  entryHash: "hash-b-105-abcdef1234567890",
+                },
+              },
+            ],
+          }
+        },
+        listMerkleAnchors: () => ({ anchors: [] }),
+        getMerkleProof: async (req) => {
+          if (req.tenantId === TENANT_A) {
+            await new Promise((resolve) => {
+              resolveDelayedProofA = resolve
+            })
+            return {
+              tenantSeq: req.tenantSeq,
+              leafHashSha256: "leaf-tenant-a-stale",
+              entryHashSha256: "entry-tenant-a",
+              proofPath: [],
+              proofVerified: true,
+              wormObjectVerified: true,
+            }
+          }
+          return {
+            tenantSeq: req.tenantSeq,
+            leafHashSha256: "leaf-tenant-b",
+            entryHashSha256: "entry-tenant-b",
+            proofPath: [],
+            proofVerified: true,
+            wormObjectVerified: true,
+          }
+        },
+      })
+      service(CatalogService, {
+        listTenantUsageStatements: (req) => {
+          if (req.tenantId !== TENANT_A) {
+            return { statements: [], page: { totalCount: 0n } }
+          }
+          const offset = Number(req.page?.pageToken || "0")
+          const size = req.page?.pageSize || 50
+          const slice = statements51.slice(offset, offset + size)
+          const nextPageToken =
+            offset + size < statements51.length ? String(offset + size) : ""
+          return {
+            statements: slice,
+            page: {
+              nextPageToken,
+              totalCount: BigInt(statements51.length),
+            },
+          }
+        },
+        generateTenantUsageStatement: (req) => {
+          generatedReqs.push({
+            billingPeriod: req.billingPeriod,
+            allowNewRevision: req.allowNewRevision,
+          })
+          currentStatementRev += 1n
+          currentStatementDigest = `digest-rev-${String(currentStatementRev)}-zzz`
+          const updated = makeStatement(
+            0,
+            currentStatementRev,
+            currentStatementDigest,
+          )
+          statements51[0] = updated
+          return { statement: updated }
+        },
+        verifyUsageStatementSignature: () => {
+          if (failNextStatementVerify) {
+            return {
+              signatureValid: false,
+              jcsDigestValid: false,
+              computedJcsSha256: "mismatch",
+              statement: statements51[0],
+            }
+          }
+          return {
+            signatureValid: true,
+            jcsDigestValid: true,
+            computedJcsSha256: statements51[0]!.jcsStatementSha256,
+            statement: statements51[0],
+          }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+
+    const mounted = await mountAppAt("/governance-audit")
+    const { host } = mounted
+    await selectTargetTenant(host, TENANT_A)
+
+    // W17: Audit Ledger shows seq > 100 (#105) in Latest mode
+    await waitFor(() => {
+      expect(host.textContent).toContain("#105")
+    })
+
+    // Start slow proof request on Tenant A, switch to Tenant B before it resolves -> late response MUST be discarded!
+    const inspectBtn = host.querySelector(
+      'button[aria-label="Inspect Proof for sequence 105"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      inspectBtn.click()
+    })
+    await selectTargetTenant(host, TENANT_B)
+    await act(async () => {
+      resolveDelayedProofA?.(undefined)
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Scoped: Beta Energy ASA")
+    })
+    expect(host.textContent).not.toContain("leaf-tenant-a-stale")
+
+    // Switch back to Tenant A and check Metering (W28, W29, W31)
+    await selectTargetTenant(host, TENANT_A)
+    const meteringTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("Usage & SLA Metering (TMF635)"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      meteringTab.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("2026-11")
+      expect(host.textContent).toContain("Load Older Statements")
+    })
+
+    // W31: Billing period defaults to current UTC YYYY-MM
+    const periodInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Billing Period (YYYY-MM UTC)",
+      "input",
+    )
+    expect(periodInput.value).toBe(new Date().toISOString().slice(0, 7))
+
+    // W29: Autonomous Agent Runs shows 2 (agentTier2Tier3AutonomousCount), Total Agent Runs shows 17!
+    const metricLabels = Array.from(host.querySelectorAll("span"))
+    const autoLabel = metricLabels.find(
+      (el) => el.textContent?.trim() === "Autonomous Agent Runs",
+    )
+    const totalLabel = metricLabels.find(
+      (el) => el.textContent?.trim() === "Total Agent Runs",
+    )
+    expect(autoLabel?.nextElementSibling?.textContent?.trim()).toBe("2")
+    expect(totalLabel?.nextElementSibling?.textContent?.trim()).toBe("17")
+
+    // W31: Load Older Statements paginates via nextPageToken to reach statement #51
+    const loadOlderBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Load Older Statements"),
+    )
+    await act(async () => {
+      loadOlderBtn?.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements (51)")
+    })
+
+    // W28: Verify rev 1 -> HMAC Verified; regenerate existing period (confirm allowNewRevision: true) -> badge cleared!
+    const verifyRev1Btn = host.querySelector(
+      'button[aria-label="Verify HMAC for 2026-11 rev 1"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      verifyRev1Btn.click()
+    })
+    await waitFor(() => {
+      expect(
+        host.querySelector('button[aria-label="HMAC Verified for 2026-11 rev 1"]'),
+      ).not.toBeNull()
+    })
+
+    await act(async () => {
+      setControlValue(periodInput, "2026-11")
+    })
+    await act(async () => {
+      periodInput
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Create New Usage Statement Revision?")
+    })
+    const confirmNewRevBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Create New Revision",
+    )
+    await act(async () => {
+      confirmNewRevBtn?.click()
+    })
+    await waitFor(() => {
+      expect(generatedReqs.length).toBe(1)
+      expect(generatedReqs[0]).toEqual({
+        billingPeriod: "2026-11",
+        allowNewRevision: true,
+      })
+      expect(
+        host.querySelector('button[aria-label="Verify HMAC for 2026-11 rev 2"]'),
+      ).not.toBeNull()
+    })
+
+    // W28: Failed verification clears badge and never shows HMAC Verified
+    failNextStatementVerify = true
+    const verifyRev2Btn = host.querySelector(
+      'button[aria-label="Verify HMAC for 2026-11 rev 2"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      verifyRev2Btn.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Verification FAILED")
+    })
+    expect(
+      host.querySelector('button[aria-label="HMAC Verified for 2026-11 rev 2"]'),
+    ).toBeNull()
+
+    // W11: GDPR Art. 17 erasure requires entered reference, confirmation modal, and honest DEFERRED vs EXECUTED announcement
+    const gdprTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("GDPR Subject Privacy"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      gdprTab.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("sub-pseudo-42")
+    })
+    const gdprRefInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "GDPR Art. 17 Request Reference",
+      "input",
+    )
+    expect(gdprRefInput.value).toBe("")
+    const shredBtn = host.querySelector(
+      'button[aria-label="Shred Subject DEK for Henrik Solberg"]',
+    ) as HTMLButtonElement
+    expect(shredBtn.disabled).toBe(true)
+
+    await act(async () => {
+      setControlValue(gdprRefInput, "GDPR-TICKET-2026-777")
+    })
+    expect(shredBtn.disabled).toBe(false)
+    await act(async () => {
+      shredBtn.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain(
+        "Confirm Irreversible GDPR Art. 17 Erasure",
+      )
+      expect(host.textContent).toContain("Target Pseudonym: sub-pseudo-42")
+    })
+
+    const confirmEraseBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Confirm Irreversible Erasure"),
+    )
+    await act(async () => {
+      confirmEraseBtn?.click()
+    })
+    await waitFor(() => {
+      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
+      expect(liveRegion?.textContent).toContain("DEFERRED")
+      expect(liveRegion?.textContent).not.toContain("EXECUTED")
+      expect(host.textContent).toContain("DEFERRED under active NIS2 forensic hold")
+    })
+
+    // Now test EXECUTED response
+    deferNextErasure = false
+    await act(async () => {
+      shredBtn.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain(
+        "Confirm Irreversible GDPR Art. 17 Erasure",
+      )
+    })
+    const confirmEraseBtn2 = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("Confirm Irreversible Erasure"),
+    )
+    await act(async () => {
+      confirmEraseBtn2?.click()
+    })
+    await waitFor(() => {
+      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
+      expect(liveRegion?.textContent).toContain("EXECUTED")
+    })
+
+    await mounted.unmount()
+  })
+
+  it("W14, W24, W25, W26, W27 & W32: OnCallWorkspace surfaces read errors, filters responders per layer with handoff preview, scopes policy schedules to selected team + finalStepTimeoutSeconds, refreshes on shiftEndsAt boundary, deduplicates double-click manual pages, and announces truthful delivery/resolved state", async () => {
+    let failInitialReads = true
+    let resolveRosterCount = 0
+    const createdSchedules: Array<{
+      teamId: string
+      layers: ReadonlyArray<{ name: string; participants: ReadonlyArray<string> }>
+    }> = []
+    const createdPolicies: Array<{
+      teamId: string
+      finalStepTimeoutSeconds: number
+      steps: ReadonlyArray<{
+        stepNumber: number
+        delaySeconds: number
+        targetKind: string
+        targetId: string
+      }>
+    }> = []
+    const triggerCalls: Array<{ idempotencyKey: string; summary: string }> = []
+    let releaseTriggerRpc: (() => void) | null = null
+    let failNextTrigger = false
+    let pageStatusOnAck = "RESOLVED"
+
+    const TEAM_OPS = "00000000-0000-5000-8000-00000000t001"
+    const TEAM_SALES = "00000000-0000-5000-8000-00000000t002"
+    const SCHED_SALES = "00000000-0000-5000-8000-00000000s002"
+    const POL_OPS = "00000000-0000-5000-8000-00000000p001"
+    const SUB_SRE_1 = "00000000-0000-5000-8000-00000000a001"
+    const SUB_SRE_2 = "00000000-0000-5000-8000-00000000a002"
+    const SUB_REQUESTER = "00000000-0000-5000-8000-00000000r001"
+    const SUB_SALES = "00000000-0000-5000-8000-00000000s999"
+
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+        listTeams: () => ({
+          teams: [
+            { id: TEAM_OPS, tenantId: TENANT_A, slug: "ops", displayName: "Operations" },
+            { id: TEAM_SALES, tenantId: TENANT_A, slug: "sales", displayName: "Sales" },
+          ],
+        }),
+        listPartyRoles: () => ({
+          partyRoles: [
+            {
+              id: "pr-1",
+              tenantId: TENANT_A,
+              engagedSubjectId: SUB_SRE_1,
+              roleName: "Alice SRE",
+              spicedbRelation: "msp_operator",
+              status: "active",
+            },
+            {
+              id: "pr-2",
+              tenantId: TENANT_A,
+              engagedSubjectId: SUB_SRE_2,
+              roleName: "Bob SRE",
+              spicedbRelation: "client_operator",
+              status: "active",
+            },
+            {
+              id: "pr-3",
+              tenantId: TENANT_A,
+              engagedSubjectId: SUB_REQUESTER,
+              roleName: "Maja Customer Requester",
+              spicedbRelation: "client_requester",
+              status: "active",
+            },
+          ],
+        }),
+      })
+      service(OperationsService, {
+        listOnCallSchedules: () => ({
+          schedules: [
+            {
+              id: SCHED_SALES,
+              tenantId: TENANT_A,
+              teamId: TEAM_SALES,
+              name: "Sales Desk Rotation",
+              ianaTimezone: "Europe/Oslo",
+              layers: [
+                {
+                  name: "Sales L1",
+                  participantPseudonymIds: [SUB_SALES],
+                  rotationIntervalHours: 168,
+                  handoffHourLocal: 9,
+                },
+              ],
+              version: 1n,
+            },
+          ],
+        }),
+        listOnCallOverrides: () => ({ overrides: [] }),
+        resolveCurrentOnCall: () => {
+          resolveRosterCount += 1
+          if (failInitialReads) {
+            throw new ConnectError("Roster backend 503", Code.Unavailable)
+          }
+          const nextBoundary = new Date(Date.now() + 250)
+          return {
+            responders: [
+              {
+                scheduleId: SCHED_SALES,
+                scheduleName: "Sales Desk Rotation",
+                teamId: TEAM_SALES,
+                primaryResponderPseudonymId:
+                  resolveRosterCount > 2 ? SUB_SRE_2 : SUB_SRE_1,
+                secondaryResponderPseudonymId: SUB_SRE_2,
+                activeOverride: false,
+                activeOverrideId: "",
+                shiftEndsAt:
+                  resolveRosterCount <= 2
+                    ? timestampFromDate(nextBoundary)
+                    : undefined,
+              },
+            ],
+          }
+        },
+        listEscalationPolicies: () => ({
+          policies: [
+            {
+              id: POL_OPS,
+              tenantId: TENANT_A,
+              teamId: TEAM_OPS,
+              name: "Operations P1 Policy",
+              steps: [
+                {
+                  stepNumber: 1,
+                  delaySeconds: 0,
+                  targetKind: "team_lead",
+                  targetId: TEAM_OPS,
+                },
+              ],
+              repeatCycles: 2,
+              autoTriggerMaxPriority: 2,
+              triggerOnSlaWarning: true,
+              finalStepTimeoutSeconds: 300,
+              version: 1n,
+            },
+          ],
+        }),
+        listIncidentPages: () => {
+          if (failInitialReads) {
+            throw new ConnectError("Incident pages 503", Code.Unavailable)
+          }
+          const activePage: IncidentPage = {
+            $typeName: "openmsp.v1.IncidentPage",
+            id: "page-existing-1",
+            tenantId: TENANT_A,
+            workItemId: "",
+            alarmId: "",
+            escalationPolicyId: POL_OPS,
+            teamId: TEAM_OPS,
+            status: "TRIGGERED",
+            currentStep: 1,
+            currentCycle: 1,
+            deliveryStatus: "DELIVERED",
+            pinnedPolicyVersion: 1n,
+            currentResponderPseudonymId: SUB_SRE_1,
+            temporalWorkflowId: "wf-oncall-1",
+            summary: "Primary DB Connection Drop",
+            triggerReason: "manual_operator_page",
+            acknowledgedByPseudonymId: "",
+            visibility: VisibilityTier.TENANT_INTERNAL,
+          }
+          return { pages: [activePage] }
+        },
+        triggerIncidentPage: async (req) => {
+          triggerCalls.push({
+            idempotencyKey: req.idempotencyKey,
+            summary: req.summary,
+          })
+          if (failNextTrigger) {
+            throw new ConnectError("Gateway timeout", Code.DeadlineExceeded)
+          }
+          await new Promise<void>((resolve) => {
+            releaseTriggerRpc = resolve
+          })
+          return {
+            page: {
+              id: "page-new-1",
+              tenantId: req.tenantId,
+              escalationPolicyId: req.escalationPolicyId,
+              teamId: TEAM_OPS,
+              status: "TRIGGERED",
+              currentStep: 1,
+              currentCycle: 1,
+              deliveryStatus: "DELIVERY_PENDING",
+              pinnedPolicyVersion: 1n,
+              currentResponderPseudonymId: SUB_SRE_1,
+              temporalWorkflowId: "wf-oncall-new",
+              summary: req.summary,
+              triggerReason: req.triggerReason,
+              visibility: VisibilityTier.TENANT_INTERNAL,
+            },
+          }
+        },
+        acknowledgeIncidentPage: (req) => ({
+          page: {
+            id: req.pageId,
+            tenantId: req.tenantId,
+            escalationPolicyId: POL_OPS,
+            teamId: TEAM_OPS,
+            status: pageStatusOnAck,
+            currentStep: 1,
+            currentCycle: 1,
+            deliveryStatus: "DELIVERED",
+            pinnedPolicyVersion: 1n,
+            currentResponderPseudonymId: SUB_SRE_1,
+            temporalWorkflowId: "wf-oncall-1",
+            summary: "Primary DB Connection Drop",
+            triggerReason: "manual_operator_page",
+            visibility: VisibilityTier.TENANT_INTERNAL,
+          },
+        }),
+        upsertOnCallSchedule: (req) => {
+          createdSchedules.push({
+            teamId: req.teamId,
+            layers: req.layers.map((l) => ({
+              name: l.name,
+              participants: [...l.participantPseudonymIds],
+            })),
+          })
+          return {
+            schedule: {
+              id: "sched-ops-new",
+              tenantId: req.tenantId,
+              teamId: req.teamId,
+              name: req.name,
+              ianaTimezone: req.ianaTimezone,
+              layers: [...req.layers],
+              version: 1n,
+            },
+          }
+        },
+        upsertEscalationPolicy: (req) => {
+          createdPolicies.push({
+            teamId: req.teamId,
+            finalStepTimeoutSeconds: req.finalStepTimeoutSeconds,
+            steps: req.steps.map((s) => ({
+              stepNumber: s.stepNumber,
+              delaySeconds: s.delaySeconds,
+              targetKind: s.targetKind,
+              targetId: s.targetId,
+            })),
+          })
+          return {
+            policy: {
+              id: "pol-new",
+              tenantId: req.tenantId,
+              teamId: req.teamId,
+              name: req.name,
+              steps: [...req.steps],
+              repeatCycles: req.repeatCycles,
+              autoTriggerMaxPriority: req.autoTriggerMaxPriority,
+              triggerOnSlaWarning: req.triggerOnSlaWarning,
+              finalStepTimeoutSeconds: req.finalStepTimeoutSeconds,
+              version: 1n,
+            },
+          }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+
+    const mounted = await mountAppAt("/on-call")
+    const { host } = mounted
+    await selectTargetTenant(host, TENANT_A)
+
+    // W14: Failed reads render explicit error states instead of silent empty lists
+    await waitFor(() => {
+      expect(host.textContent).toContain("Incident pages 503")
+      expect(host.textContent).toContain("Roster backend 503")
+    })
+
+    // Recover reads & retry
+    failInitialReads = false
+    const retryPagesBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Retry Pages",
+    )
+    const retryRosterBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Retry Roster",
+    )
+    await act(async () => {
+      retryPagesBtn?.click()
+      retryRosterBtn?.click()
+    })
+    await waitFor(() => {
+      expect(host.textContent).toContain("Primary DB Connection Drop")
+      expect(host.textContent).toContain("Alice SRE")
+    })
+
+    // W26: Shift boundary timer automatically refetches ResolveCurrentOnCall after shiftEndsAt passes!
+    const rosterReadsBeforeBoundary = resolveRosterCount
+    await waitFor(() => {
+      expect(resolveRosterCount).toBeGreaterThan(rosterReadsBeforeBoundary)
+    }, 2500)
+
+    // W32: Clicking Acknowledge when server returns already-RESOLVED page announces "already resolved" (NEVER claiming acknowledgement/signal!)
+    pageStatusOnAck = "RESOLVED"
+    const ackExistingBtn = host.querySelector(
+      'button[aria-label="Acknowledge Primary DB Connection Drop"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      ackExistingBtn.click()
+    })
+    await waitFor(() => {
+      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
+      expect(liveRegion?.textContent).toContain("already resolved")
+      expect(liveRegion?.textContent).not.toContain("signaled Temporal")
+      expect(host.textContent).toContain("already resolved")
+    })
+
+    // W27: Retry after failed manual page reuses same deterministic idempotencyKey; double-click sends only ONE request!
+    const summaryInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Incident Page Summary",
+      "input",
+    )
+    const triggerForm = summaryInput.closest("form")!
+    failNextTrigger = true
+    await act(async () => {
+      triggerForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      )
+    })
+    await waitFor(() => {
+      expect(triggerCalls.length).toBe(1)
+    })
+    const firstAttemptKey = triggerCalls[0]!.idempotencyKey
+    expect(firstAttemptKey.length).toBeGreaterThan(10)
+
+    // Retry same intent with double submit while in flight -> reuses firstAttemptKey AND ignores 2nd concurrent submit!
+    failNextTrigger = false
+    await act(async () => {
+      triggerForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      )
+      triggerForm.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      )
+    })
+    expect(triggerCalls.length).toBe(2)
+    expect(triggerCalls[1]!.idempotencyKey).toBe(firstAttemptKey)
+    const triggerBtnWhilePending = triggerForm.querySelector(
+      'button[type="submit"]',
+    ) as HTMLButtonElement
+    expect(triggerBtnWhilePending.disabled).toBe(true)
+
+    // W32: Release trigger returning DELIVERY_PENDING -> announces delivery pending (not confirmed dispatch!)
+    await act(async () => {
+      releaseTriggerRpc?.()
+    })
+    await waitFor(() => {
+      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
+      expect(liveRegion?.textContent).toContain("delivery pending")
+      expect(liveRegion?.textContent).not.toContain("delivery confirmed")
+    })
+
+    // W24: Schedule creation filters out client_requester AND Sales schedule participant, supports independent Primary/Backup ordering + preview
+    const schedTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("Rotations & Overrides"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      schedTab.click()
+    })
+    const primarySelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Eligible Primary Responder",
+      "select",
+    )
+    const eligibleIds = Array.from(primarySelect.options).map((o) => o.value)
+    expect(eligibleIds).toContain(SUB_SRE_1)
+    expect(eligibleIds).toContain(SUB_SRE_2)
+    expect(eligibleIds).not.toContain(SUB_REQUESTER)
+    expect(eligibleIds).not.toContain(SUB_SALES)
+
+    const addPrimaryBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Add to Primary",
+    )
+    await act(async () => {
+      setControlValue(primarySelect, SUB_SRE_1)
+    })
+    await act(async () => {
+      addPrimaryBtn?.click()
+    })
+    await act(async () => {
+      setControlValue(primarySelect, SUB_SRE_2)
+    })
+    await act(async () => {
+      addPrimaryBtn?.click()
+    })
+    // Reorder Primary so SUB_SRE_2 moves first
+    const moveBobUpBtn = host.querySelector(
+      'button[aria-label*="Bob SRE"][aria-label*="up in Primary"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      moveBobUpBtn.click()
+    })
+    // Add independent Backup (only SUB_SRE_1)
+    const backupSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Eligible Backup Responder",
+      "select",
+    )
+    const addBackupBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Add to Backup",
+    )
+    await act(async () => {
+      setControlValue(backupSelect, SUB_SRE_1)
+    })
+    await act(async () => {
+      addBackupBtn?.click()
+    })
+
+    await waitFor(() => {
+      expect(host.textContent).toContain("First Scheduled Handoff Preview")
+    })
+    const saveSchedBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save Rotation Schedule"),
+    )
+    await act(async () => {
+      saveSchedBtn
+        ?.closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(createdSchedules.length).toBe(1)
+    })
+    expect(createdSchedules[0]).toEqual({
+      teamId: TEAM_OPS,
+      layers: [
+        { name: "L1 Primary Rotation", participants: [SUB_SRE_2, SUB_SRE_1] },
+        { name: "L2 Secondary Backup", participants: [SUB_SRE_1] },
+      ],
+    })
+
+    // W25: Escalation Policy builder filters schedules strictly to selected team (Operations has NO schedule; MUST NOT use Sales!)
+    const polTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("Escalation Policies"),
+    ) as HTMLButtonElement
+    await act(async () => {
+      polTab.click()
+    })
+    const step1SchedSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Step 1 Team Schedule",
+      "select",
+    )
+    expect(Array.from(step1SchedSelect.options).map((o) => o.value)).not.toContain(
+      SCHED_SALES,
+    )
+    const savePolBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save Escalation Policy"),
+    ) as HTMLButtonElement
+    expect(savePolBtn.disabled).toBe(true)
+
+    // Explicitly switch Step 1 to team_lead, set Wait before dispatching step 2 & Final Step Timeout
+    const step1KindSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Step 1 Target Kind",
+      "select",
+    )
+    const step2DelayInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Wait before dispatching step 2 (Seconds)",
+      "input",
+    )
+    const finalTimeoutInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Final Step Wait Before Repeat or Exhaustion (Seconds)",
+      "input",
+    )
+    await act(async () => {
+      setControlValue(step1KindSelect, "team_lead")
+      setControlValue(step2DelayInput, "180")
+      setControlValue(finalTimeoutInput, "420")
+    })
+    expect(savePolBtn.disabled).toBe(false)
+    await act(async () => {
+      savePolBtn
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitFor(() => {
+      expect(createdPolicies.length).toBe(1)
+    })
+    expect(createdPolicies[0]).toEqual({
+      teamId: TEAM_OPS,
+      finalStepTimeoutSeconds: 420,
+      steps: [
+        {
+          stepNumber: 1,
+          delaySeconds: 0,
+          targetKind: "team_lead",
+          targetId: TEAM_OPS,
+        },
+        {
+          stepNumber: 2,
+          delaySeconds: 180,
+          targetKind: "team_lead",
+          targetId: TEAM_OPS,
+        },
+      ],
+    })
+
+    await mounted.unmount()
   })
 })

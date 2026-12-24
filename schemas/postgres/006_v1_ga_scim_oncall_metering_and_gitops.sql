@@ -42,7 +42,9 @@ ALTER TABLE public.blueprints
     ADD COLUMN IF NOT EXISTS gitops_managed         BOOLEAN NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS gitops_manifest_sha256 TEXT;
 
--- Replace 5-column (major, minor) unique constraint with canonical 4-column (provider, owner_tenant, key, major_version)
+-- Preserve immutable 5-column `(provider_id, owner_tenant_id, key, major_version, minor_version)` uniqueness
+-- under canonical constraint name `blueprints_provider_tenant_key_major_minor_uniq` so pre-006 catalogs
+-- containing multiple minor versions (e.g. `1.0` and `1.1`) upgrade cleanly without crashing (`B23`).
 DO $$
 DECLARE
     c_rec RECORD;
@@ -52,14 +54,22 @@ BEGIN
           FROM pg_constraint
          WHERE conrelid = 'public.blueprints'::regclass
            AND contype = 'u'
+           AND conname <> 'blueprints_provider_tenant_key_major_minor_uniq'
     LOOP
         EXECUTE format('ALTER TABLE public.blueprints DROP CONSTRAINT IF EXISTS %I;', c_rec.conname);
     END LOOP;
-END $$;
 
-ALTER TABLE public.blueprints
-    ADD CONSTRAINT blueprints_provider_tenant_key_major_uniq
-    UNIQUE NULLS NOT DISTINCT (provider_id, owner_tenant_id, key, major_version);
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_constraint
+         WHERE conrelid = 'public.blueprints'::regclass
+           AND conname = 'blueprints_provider_tenant_key_major_minor_uniq'
+    ) THEN
+        ALTER TABLE public.blueprints
+            ADD CONSTRAINT blueprints_provider_tenant_key_major_minor_uniq
+            UNIQUE NULLS NOT DISTINCT (provider_id, owner_tenant_id, key, major_version, minor_version);
+    END IF;
+END $$;
 
 -- Expand `connector_bindings` private_edge secret schemes (`edge-secret://`, `k8s-secret://`, `edge-openbao://`, `openbao://`, or empty for `cloud.kubernetes` in-cluster SA)
 DO $$

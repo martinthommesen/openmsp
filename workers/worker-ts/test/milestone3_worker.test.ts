@@ -103,96 +103,134 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
             JSON.stringify({
               items: [
                 {
-                  metadata: {
-                    name: "payments-checkout",
-                    labels: { environment: "production" },
-                  },
-                  status: {
-                    sync: { revision: argoCurrentRev },
-                    health: { status: "Healthy" },
-                    resources: [
-                      {
-                        kind: "Deployment",
-                        namespace: "payments",
-                        name: "checkout-api",
-                      },
-                    ],
+                metadata: {
+                  name: "payments-checkout",
+                  namespace: "argocd",
+                  labels: { environment: "production" },
+                },
+                spec: {
+                  destination: {
+                    name: "fjord-prod",
+                    namespace: "payments",
                   },
                 },
-              ],
-            }),
-          )
-          return
-        }
-
-        // 3. ArgoCD GET /api/v1/applications/payments-checkout
-        if (
-          req.method === "GET" &&
-          url.pathname === "/api/v1/applications/payments-checkout"
-        ) {
-          seenArgoAuth = String(req.headers["authorization"] ?? "")
-          res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { revision: argoCurrentRev },
-                health: { status: "Healthy" },
+                status: {
+                  sync: { status: "Synced", revision: argoCurrentRev },
+                  health: { status: "Healthy" },
+                  resources: [
+                    {
+                      kind: "Deployment",
+                      namespace: "payments",
+                      name: "checkout-api",
+                    },
+                  ],
+                },
               },
-            }),
-          )
-          return
-        }
+            ],
+          }),
+        )
+        return
+      }
 
-        // 4. ArgoCD POST /api/v1/applications/payments-checkout/sync
-        if (
-          req.method === "POST" &&
-          url.pathname === "/api/v1/applications/payments-checkout/sync"
-        ) {
-          argoSyncCalls += 1
-          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-            revision?: string
-          }
-          argoCurrentRev = body.revision ?? argoCurrentRev
-          res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { revision: argoCurrentRev },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
-          return
-        }
+      // 3. ArgoCD GET /api/v1/applications/payments-checkout
+      if (
+        req.method === "GET" &&
+        url.pathname === "/api/v1/applications/payments-checkout"
+      ) {
+        seenArgoAuth = String(req.headers["authorization"] ?? "")
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            status: {
+              sync: { status: "Synced", revision: argoCurrentRev },
+              health: { status: "Healthy" },
+            },
+          }),
+        )
+        return
+      }
 
-        // 5. GitHub POST /repos/fjordbank/gitops/pulls
-        if (req.method === "POST" && url.pathname === "/repos/fjordbank/gitops/pulls") {
-          res.writeHead(201, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              number: 904,
-              html_url: "https://github.com/fjordbank/gitops/pull/904",
-            }),
-          )
-          return
+      // 4. ArgoCD POST /api/v1/applications/payments-checkout/sync
+      if (
+        req.method === "POST" &&
+        url.pathname === "/api/v1/applications/payments-checkout/sync"
+      ) {
+        argoSyncCalls += 1
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          revision?: string
         }
+        argoCurrentRev = body.revision ?? argoCurrentRev
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            status: {
+              sync: { status: "Synced", revision: argoCurrentRev },
+              health: { status: "Healthy" },
+            },
+          }),
+        )
+        return
+      }
 
-        // 6. GitLab POST /api/v4/projects/fjordbank%2Fgitops/merge_requests
-        if (
-          req.method === "POST" &&
-          url.pathname === "/api/v4/projects/fjordbank%2Fgitops/merge_requests"
-        ) {
-          res.writeHead(201, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              iid: 312,
-              web_url: "https://gitlab.com/fjordbank/gitops/-/merge_requests/312",
-            }),
-          )
-          return
-        }
+      // 5a. GitHub GET branch verification (`K15`)
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            name: "openmsp/revert-a81f2c9",
+            commit: { sha: "7f3d901abcdef1234567890" },
+          }),
+        )
+        return
+      }
 
-        res.writeHead(404).end()
+      // 5b. GitHub POST /repos/fjordbank/gitops/pulls
+      if (req.method === "POST" && url.pathname === "/repos/fjordbank/gitops/pulls") {
+        res.writeHead(201, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            number: 904,
+            html_url: "https://github.com/fjordbank/gitops/pull/904",
+          }),
+        )
+        return
+      }
+
+      // 6a. GitLab GET branch verification (`K15`)
+      if (
+        req.method === "GET" &&
+        url.pathname ===
+          "/api/v4/projects/fjordbank%2Fgitops/repository/branches/openmsp%2Frevert-a81f2c9"
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            name: "openmsp/revert-a81f2c9",
+            commit: { id: "7f3d901abcdef1234567890" },
+          }),
+        )
+        return
+      }
+
+      // 6b. GitLab POST /api/v4/projects/fjordbank%2Fgitops/merge_requests
+      if (
+        req.method === "POST" &&
+        url.pathname === "/api/v4/projects/fjordbank%2Fgitops/merge_requests"
+      ) {
+        res.writeHead(201, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            iid: 312,
+            web_url: "https://gitlab.com/fjordbank/gitops/-/merge_requests/312",
+          }),
+        )
+        return
+      }
+
+      res.writeHead(404).end()
       })
     })
 
@@ -270,7 +308,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
       )
       expect(discovered).toHaveLength(3)
       expect(discovered[0]?.subjectUri).toBe(
-        `sid:rfs:${DEMO_IDS.tenantFjordBank}:payments-checkout`,
+        "sid:rfs:argocd:fjord-prod:payments/payments-checkout",
       )
 
       // Live ArgoCD rollback succeeds when live revision === expected_current_revision ("a81f2c9")
@@ -909,16 +947,20 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
 
     // 4. `prepareAndEvaluateTriageActivity` strips untrusted `endpoint_url` (`C-02`),
     // downgrades `read_only` tools (`C-05`) & mismatched `target_sid_uri` (`H-10`),
-    // and `executeControlPlaneRemediationActivity` redeems zero-token `approvalRequestId` (`C-07`)
+    // and 3-phase remediation (`submitProviderRemediationActivity` -> `verifyRemediationConvergenceActivity` -> `finalizeRemediationOutcomeActivity`) redeems zero-token `approvalRequestId` (`C-07`)
     const { ConnectorService, IntelligenceService, OperationsService } =
       await import("@openmsp/rpc-contracts")
 
+    let mockArgoLiveRev = "a81f2c9"
     const mockArgoUpstream = await startLocalServer((req, res) => {
       if (req.url === "/api/v1/applications/payments-checkout" && req.method === "GET") {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            status: { sync: { revision: "a81f2c9" }, health: { status: "Healthy" } },
+            status: {
+              sync: { status: "Synced", revision: mockArgoLiveRev },
+              health: { status: "Healthy" },
+            },
           }),
         )
         return
@@ -927,10 +969,14 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         req.url === "/api/v1/applications/payments-checkout/sync" &&
         req.method === "POST"
       ) {
+        mockArgoLiveRev = "7f3d901"
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            status: { sync: { revision: "7f3d901" }, health: { status: "Healthy" } },
+            status: {
+              sync: { status: "Synced", revision: mockArgoLiveRev },
+              health: { status: "Healthy" },
+            },
           }),
         )
         return
@@ -1140,11 +1186,10 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         pinnedOrigin,
       )
 
-      // 4d. Zero-token Quorum approval executes by redeeming `sealed_capability_token` via `/internal/v1/kms/capability/redeem` (`C-07`)
-      const remOut = await acts.executeControlPlaneRemediationActivity({
+      // 4d. Zero-token Quorum approval executes 3-phase verified remediation (`C-07`, `K01`, `K04`)
+      const subOut = await acts.submitProviderRemediationActivity({
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
-        alarmId: DEMO_IDS.alarm9001,
         agentExecutionId: DEMO_IDS.agentExec701,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
@@ -1153,10 +1198,38 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         actionCapabilityToken: "", // Zero bearer token on WAL/NATS or Temporal signal!
         capabilityTokenJti: sealedMint.jti,
         approvalRequestId: "apr-zero-tok-1",
-        rootCauseMarkdown: validEval.rootCauseMarkdown,
       })
       expect(redeemCalls).toBe(1)
-      expect(remOut.syncedRevision).toBe("7f3d901")
+      expect(subOut.outcome).toBe("SUBMITTED")
+
+      const verOut = await acts.verifyRemediationConvergenceActivity({
+        tenantId: DEMO_IDS.tenantFjordBank,
+        workItemId: DEMO_IDS.workItemFjordBank1042,
+        agentExecutionId: DEMO_IDS.agentExec701,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
+        mcpToolName: argoCdRollbackTool.name,
+        toolInputJson: validEval.proposedToolInputJson,
+        submission: subOut,
+        correlatedAlarmIds: [DEMO_IDS.alarm9001],
+      })
+      expect(verOut.converged).toBe(true)
+      expect(verOut.verifiedRevision).toBe("7f3d901")
+
+      const finOut = await acts.finalizeRemediationOutcomeActivity({
+        tenantId: DEMO_IDS.tenantFjordBank,
+        workItemId: DEMO_IDS.workItemFjordBank1042,
+        correlatedAlarmIds: verOut.recoverableAlarmIds,
+        agentExecutionId: DEMO_IDS.agentExec701,
+        mcpToolName: argoCdRollbackTool.name,
+        capabilityTokenJti: sealedMint.jti,
+        rootCauseMarkdown: validEval.rootCauseMarkdown,
+        outcome: "CONVERGED",
+        verifiedRevision: verOut.verifiedRevision,
+        summary: verOut.summary,
+      })
+      expect(finOut.resolved).toBe(true)
+      expect(finOut.clearedAlarmIds).toEqual([DEMO_IDS.alarm9001])
     } finally {
       await mockInternalCp.close()
       await mockArgoUpstream.close()

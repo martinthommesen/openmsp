@@ -1,7 +1,5 @@
-import type { MessageInitShape } from "@bufbuild/protobuf"
 import {
   AlarmLifecycleState,
-  type IngestAlarmRequestSchema,
   SeverityLevel,
 } from "@openmsp/rpc-contracts"
 import { Effect, Redacted, Schema } from "effect"
@@ -9,17 +7,20 @@ import { Effect, Redacted, Schema } from "effect"
 import { safeConnectorFetch } from "./http_pinned.js"
 import {
   ConnectorToolError,
+  ConnectorUnconfiguredError,
   defineConnector,
   defineMcpTool,
   isValidSidUri,
+  type NormalizedInboundAlarm,
   resolvePinnedConnectorEndpointUrl,
+  sanitizeCollisionSafeSidSegment,
   SecretVault,
   type ToolExecutionContext,
   validateOutboundEndpointUrl,
 } from "./index.js"
 
 const sanitizeSidSegment = (raw: string): string =>
-  raw.replace(/[^a-zA-Z0-9._:-]/g, "-").slice(0, 64) || "unknown"
+  sanitizeCollisionSafeSidSegment(raw, 64)
 
 const resolveValidatedSidUri = (
   candidate: string | undefined,
@@ -150,13 +151,15 @@ export const prometheusQueryRangeTool = defineMcpTool({
         "prometheus.queryRange",
       )
       if (!resolvedEndpoint) {
-        return {
-          metricName: input.promql.includes("5xx")
-            ? "http_requests_5xx_ratio"
-            : "promql_series",
-          latestSampleValue: input.promql.includes("5xx") ? 0.384 : 1.0,
-          seriesCount: 6,
-        }
+        return yield* Effect.fail(
+          new ConnectorUnconfiguredError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "prometheus.queryRange",
+            message:
+              "Prometheus connector endpoint is not configured; refusing synthetic query result",
+            retryable: false,
+          }),
+        )
       }
 
       const secrets = yield* leaseOptionalSecretMap(ctx)
@@ -228,12 +231,9 @@ export const prometheusQueryRangeTool = defineMcpTool({
 
 const normalizeAlertmanagerBatch = (
   tenantId: string,
-  connectorBindingId: string,
+  sourceConnectorBindingId: string,
   rawPayload: unknown,
-): Effect.Effect<
-  ReadonlyArray<MessageInitShape<typeof IngestAlarmRequestSchema>>,
-  ConnectorToolError
-> =>
+): Effect.Effect<ReadonlyArray<NormalizedInboundAlarm>, ConnectorToolError> =>
   Effect.gen(function* () {
     const payload = yield* Schema.decodeUnknown(AlertmanagerWebhookSchema)(
       rawPayload,
@@ -241,7 +241,7 @@ const normalizeAlertmanagerBatch = (
       Effect.mapError(
         (err) =>
           new ConnectorToolError({
-            connectorId: connectorBindingId,
+            connectorId: sourceConnectorBindingId,
             toolName: "normalizeInboundAlerts",
             message: `Invalid Alertmanager v4 payload: ${err.message}`,
             retryable: false,
@@ -252,7 +252,7 @@ const normalizeAlertmanagerBatch = (
     if (payload.alerts.length === 0) {
       return yield* Effect.fail(
         new ConnectorToolError({
-          connectorId: connectorBindingId,
+          connectorId: sourceConnectorBindingId,
           toolName: "normalizeInboundAlerts",
           message: "Alertmanager webhook contained zero alerts",
           retryable: false,
@@ -278,7 +278,11 @@ const normalizeAlertmanagerBatch = (
       return {
         idempotencyKey: `prom-${item.fingerprint}-${effectiveStatus}-${transitionAnchor}`,
         tenantId,
-        connectorBindingId,
+        // Keep alert-source provenance separate (`K05`): never overload `connectorBindingId`
+        // for downstream remediation tool routing.
+        connectorBindingId: "",
+        sourceConnectorBindingId,
+        sourceConnectorType: "observability.prometheus-alertmanager",
         externalAlarmId: `alertmanager-${item.fingerprint}`,
         dedupFingerprint: `prom-${item.fingerprint}`,
         alarmType: "QualityOfServiceAlarm",
@@ -364,10 +368,15 @@ export const grafanaInspectSloBurnTool = defineMcpTool({
         "grafana.inspectSloBurn",
       )
       if (!resolvedEndpoint) {
-        return {
-          fastBurnMultiplier: 14.4,
-          exemplarTraceId: "4bf92f3577b34da6a3ce929d0e0e4736",
-        }
+        return yield* Effect.fail(
+          new ConnectorUnconfiguredError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "grafana.inspectSloBurn",
+            message:
+              "Grafana connector endpoint is not configured; refusing synthetic SLO burn result",
+            retryable: false,
+          }),
+        )
       }
 
       const secrets = yield* leaseOptionalSecretMap(ctx)
@@ -422,9 +431,9 @@ export const grafanaInspectSloBurnTool = defineMcpTool({
 
 const normalizeGrafanaSingle = (
   tenantId: string,
-  connectorBindingId: string,
+  sourceConnectorBindingId: string,
   rawPayload: unknown,
-): Effect.Effect<MessageInitShape<typeof IngestAlarmRequestSchema>, ConnectorToolError> =>
+): Effect.Effect<NormalizedInboundAlarm, ConnectorToolError> =>
   Effect.gen(function* () {
     const payload = yield* Schema.decodeUnknown(GrafanaOtelWebhookSchema)(
       rawPayload,
@@ -432,7 +441,7 @@ const normalizeGrafanaSingle = (
       Effect.mapError(
         (err) =>
           new ConnectorToolError({
-            connectorId: connectorBindingId,
+            connectorId: sourceConnectorBindingId,
             toolName: "normalizeInboundAlert",
             message: `Invalid Grafana OTel payload: ${err.message}`,
             retryable: false,
@@ -446,7 +455,9 @@ const normalizeGrafanaSingle = (
     return {
       idempotencyKey: `grafana-${payload.ruleId}-${payload.state}-${anchor}`,
       tenantId,
-      connectorBindingId,
+      connectorBindingId: "",
+      sourceConnectorBindingId,
+      sourceConnectorType: "observability.grafana-otel",
       externalAlarmId: `grafana-${payload.ruleId}`,
       dedupFingerprint: `grafana-${payload.ruleId}`,
       alarmType: "ProcessingErrorAlarm",
@@ -534,7 +545,15 @@ export const datadogQueryMetricsTool = defineMcpTool({
         "datadog.queryMetrics",
       )
       if (!resolvedEndpoint) {
-        return { seriesCount: 1, latestPointValue: 0.42 }
+        return yield* Effect.fail(
+          new ConnectorUnconfiguredError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "datadog.queryMetrics",
+            message:
+              "Datadog connector endpoint is not configured; refusing synthetic metric query result",
+            retryable: false,
+          }),
+        )
       }
       const secrets = yield* leaseOptionalSecretMap(ctx)
       const headers: Record<string, string> = {}
@@ -597,9 +616,9 @@ export const datadogQueryMetricsTool = defineMcpTool({
 
 const normalizeDatadogSingle = (
   tenantId: string,
-  connectorBindingId: string,
+  sourceConnectorBindingId: string,
   rawPayload: unknown,
-): Effect.Effect<MessageInitShape<typeof IngestAlarmRequestSchema>, ConnectorToolError> =>
+): Effect.Effect<NormalizedInboundAlarm, ConnectorToolError> =>
   Effect.gen(function* () {
     const payload = yield* Schema.decodeUnknown(DatadogWebhookSchema)(
       rawPayload,
@@ -607,7 +626,7 @@ const normalizeDatadogSingle = (
       Effect.mapError(
         (err) =>
           new ConnectorToolError({
-            connectorId: connectorBindingId,
+            connectorId: sourceConnectorBindingId,
             toolName: "normalizeInboundAlert",
             message: `Invalid Datadog webhook payload: ${err.message}`,
             retryable: false,
@@ -624,7 +643,9 @@ const normalizeDatadogSingle = (
     return {
       idempotencyKey: `dd-${payload.id}-${eventSuffix}`,
       tenantId,
-      connectorBindingId,
+      connectorBindingId: "",
+      sourceConnectorBindingId,
+      sourceConnectorType: "observability.datadog",
       externalAlarmId: `dd-${payload.id}`,
       dedupFingerprint: `dd-${payload.id}`,
       alarmType: "QualityOfServiceAlarm",
@@ -701,7 +722,17 @@ export const cloudEventsVerifyEndpointTool = defineMcpTool({
           ctx,
           input.endpoint_url,
           "cloudevents.verifyEndpoint",
-        )) ?? input.endpoint_url
+        )) ?? input.endpoint_url.trim()
+      if (!resolvedEndpoint) {
+        return yield* Effect.fail(
+          new ConnectorUnconfiguredError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "cloudevents.verifyEndpoint",
+            message: "CloudEvents connector endpoint_url is required",
+            retryable: false,
+          }),
+        )
+      }
       yield* validateOutboundEndpointUrl(resolvedEndpoint, ctx.executionPlane)
       // Never attach leased bearer tokens unless the ConnectorBinding explicitly pinned the origin!
       const secrets = ctx.configuredEndpointUrl?.trim()
@@ -719,7 +750,7 @@ export const cloudEventsVerifyEndpointTool = defineMcpTool({
         },
       })
       return {
-        allowedOrigin: res.headers["webhook-allowed-origin"] ?? "openmsp.control-plane",
+        allowedOrigin: res.headers["webhook-allowed-origin"] ?? "",
         statusCode: res.status,
       }
     }),
@@ -727,15 +758,15 @@ export const cloudEventsVerifyEndpointTool = defineMcpTool({
 
 const normalizeCloudEventsSingle = (
   tenantId: string,
-  connectorBindingId: string,
+  sourceConnectorBindingId: string,
   rawPayload: unknown,
-): Effect.Effect<MessageInitShape<typeof IngestAlarmRequestSchema>, ConnectorToolError> =>
+): Effect.Effect<NormalizedInboundAlarm, ConnectorToolError> =>
   Effect.gen(function* () {
     const payload = yield* Schema.decodeUnknown(CloudEventV1Schema)(rawPayload).pipe(
       Effect.mapError(
         (err) =>
           new ConnectorToolError({
-            connectorId: connectorBindingId,
+            connectorId: sourceConnectorBindingId,
             toolName: "normalizeInboundAlert",
             message: `Invalid CloudEvents v1.0 payload: ${err.message}`,
             retryable: false,
@@ -749,7 +780,9 @@ const normalizeCloudEventsSingle = (
     return {
       idempotencyKey: `ce-${payload.source}-${payload.id}`,
       tenantId,
-      connectorBindingId,
+      connectorBindingId: "",
+      sourceConnectorBindingId,
+      sourceConnectorType: "observability.cloudevents",
       externalAlarmId: payload.id,
       dedupFingerprint: `ce-${payload.source}-${payload.subject ?? payload.type}`,
       alarmType: "EquipmentAlarm",

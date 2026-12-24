@@ -22,6 +22,7 @@ type ZitadelBootstrapConfig struct {
 	HostHeader     string
 	ProjectName    string
 	WebAppName     string
+	PublicOrigin   string
 	RedirectURIs   []string
 	PostLogoutURIs []string
 	DevModeHTTP    bool
@@ -62,16 +63,24 @@ func validateZitadelURLScheme(rawURL, label string, devModeHTTP bool) error {
 	return nil
 }
 
-// BootstrapZitadelOIDC idempotently provisions the OpenMSP Project, 7 role assertions,
-// and the zero-secret OIDC + PKCE (S256) Web Application via Zitadel's Management API v1.
-func BootstrapZitadelOIDC(ctx context.Context, cfg ZitadelBootstrapConfig) (ZitadelBootstrapResult, error) {
+func cleanNonEmptyURIs(uris []string) []string {
+	var out []string
+	for _, u := range uris {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func normalizeZitadelBootstrapConfig(cfg ZitadelBootstrapConfig) (ZitadelBootstrapConfig, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.AdminURL), "/")
 	pat := strings.TrimSpace(cfg.AdminPAT)
 	if baseURL == "" || pat == "" {
-		return ZitadelBootstrapResult{}, errors.New("zitadel bootstrap: AdminURL and AdminPAT are required")
+		return ZitadelBootstrapConfig{}, errors.New("zitadel bootstrap: AdminURL and AdminPAT are required")
 	}
 	if err := validateZitadelURLScheme(baseURL, "AdminURL", cfg.DevModeHTTP); err != nil {
-		return ZitadelBootstrapResult{}, err
+		return ZitadelBootstrapConfig{}, err
 	}
 	projectName := strings.TrimSpace(cfg.ProjectName)
 	if projectName == "" {
@@ -81,30 +90,79 @@ func BootstrapZitadelOIDC(ctx context.Context, cfg ZitadelBootstrapConfig) (Zita
 	if webAppName == "" {
 		webAppName = "openmsp-web"
 	}
-	redirectURIs := cfg.RedirectURIs
-	if len(redirectURIs) == 0 {
-		if !cfg.DevModeHTTP {
-			return ZitadelBootstrapResult{}, errors.New("zitadel bootstrap: RedirectURIs are required when DevModeHTTP is false")
+	origin := strings.TrimRight(strings.TrimSpace(cfg.PublicOrigin), "/")
+	if origin != "" {
+		if err := validateZitadelURLScheme(origin, "PublicOrigin", cfg.DevModeHTTP); err != nil {
+			return ZitadelBootstrapConfig{}, err
 		}
-		redirectURIs = []string{"http://localhost:8080/auth/callback"}
+	}
+
+	redirectURIs := cleanNonEmptyURIs(cfg.RedirectURIs)
+	if len(redirectURIs) == 0 {
+		if origin != "" {
+			redirectURIs = []string{origin + "/auth/callback"}
+		} else if cfg.DevModeHTTP {
+			redirectURIs = []string{"http://localhost:8080/auth/callback"}
+		} else {
+			return ZitadelBootstrapConfig{}, errors.New("zitadel bootstrap: RedirectURIs are required when DevModeHTTP is false (or set PublicOrigin / OPENMSP_PUBLIC_ORIGIN)")
+		}
 	}
 	for _, u := range redirectURIs {
 		if err := validateZitadelURLScheme(u, "redirectUri", cfg.DevModeHTTP); err != nil {
-			return ZitadelBootstrapResult{}, err
+			return ZitadelBootstrapConfig{}, err
 		}
 	}
-	postLogoutURIs := cfg.PostLogoutURIs
+
+	postLogoutURIs := cleanNonEmptyURIs(cfg.PostLogoutURIs)
 	if len(postLogoutURIs) == 0 {
-		if !cfg.DevModeHTTP {
-			return ZitadelBootstrapResult{}, errors.New("zitadel bootstrap: PostLogoutURIs are required when DevModeHTTP is false")
+		if origin != "" {
+			postLogoutURIs = []string{origin + "/"}
+		} else if cfg.DevModeHTTP {
+			postLogoutURIs = []string{"http://localhost:8080/"}
+		} else {
+			return ZitadelBootstrapConfig{}, errors.New("zitadel bootstrap: PostLogoutURIs are required when DevModeHTTP is false (or set PublicOrigin / OPENMSP_PUBLIC_ORIGIN)")
 		}
-		postLogoutURIs = []string{"http://localhost:8080/"}
 	}
 	for _, u := range postLogoutURIs {
 		if err := validateZitadelURLScheme(u, "postLogoutRedirectUri", cfg.DevModeHTTP); err != nil {
-			return ZitadelBootstrapResult{}, err
+			return ZitadelBootstrapConfig{}, err
 		}
 	}
+
+	out := cfg
+	out.AdminURL = baseURL
+	out.AdminPAT = pat
+	out.HostHeader = strings.TrimSpace(cfg.HostHeader)
+	out.ProjectName = projectName
+	out.WebAppName = webAppName
+	out.PublicOrigin = origin
+	out.RedirectURIs = redirectURIs
+	out.PostLogoutURIs = postLogoutURIs
+	return out, nil
+}
+
+// ValidateZitadelBootstrapConfig validates Zitadel Management API v1 OIDC bootstrap inputs
+// (including optional PublicOrigin URI derivation) so misconfigurations fail cleanly in
+// preflight before any database migrations execute (`D21`).
+func ValidateZitadelBootstrapConfig(cfg ZitadelBootstrapConfig) error {
+	_, err := normalizeZitadelBootstrapConfig(cfg)
+	return err
+}
+
+// BootstrapZitadelOIDC idempotently provisions the OpenMSP Project, 7 role assertions,
+// and the zero-secret OIDC + PKCE (S256) Web Application via Zitadel's Management API v1.
+func BootstrapZitadelOIDC(ctx context.Context, cfg ZitadelBootstrapConfig) (ZitadelBootstrapResult, error) {
+	norm, err := normalizeZitadelBootstrapConfig(cfg)
+	if err != nil {
+		return ZitadelBootstrapResult{}, err
+	}
+	baseURL := norm.AdminURL
+	pat := norm.AdminPAT
+	projectName := norm.ProjectName
+	webAppName := norm.WebAppName
+	redirectURIs := norm.RedirectURIs
+	postLogoutURIs := norm.PostLogoutURIs
+	cfg = norm
 
 	tr := &http.Transport{
 		TLSClientConfig:   cfg.TLSConfig,

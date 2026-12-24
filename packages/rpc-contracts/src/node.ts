@@ -1,3 +1,4 @@
+import { Code, ConnectError } from "@connectrpc/connect"
 import { createConnectTransport, Http2SessionManager } from "@connectrpc/connect-node"
 import { Effect, Layer } from "effect"
 
@@ -8,6 +9,8 @@ import {
   OpenMspRpc,
   type RpcConfig,
 } from "./index.js"
+
+export { newDefaultEdgeWorkerId, newInstanceId } from "./ids.js"
 
 export interface NodeSpiffeMtlsOptions {
   readonly certPem: string | Buffer
@@ -41,7 +44,13 @@ export const createManagedNodeRpcClients = (
       >[0],
     ) =>
     async (req: Parameters<typeof next>[0]) => {
+      if (req.signal.aborted) {
+        throw new ConnectError("request aborted", Code.Canceled)
+      }
       const extra = (await config.getHeaders?.()) ?? {}
+      if (req.signal.aborted) {
+        throw new ConnectError("request aborted", Code.Canceled)
+      }
       for (const [k, v] of Object.entries(extra)) {
         req.header.set(k, v)
       }
@@ -63,6 +72,10 @@ export const createManagedNodeRpcClients = (
     : undefined
 
   let sessionManager: Http2SessionManager | undefined
+  const timeoutOpt =
+    config.defaultTimeoutMs !== undefined
+      ? { defaultTimeoutMs: config.defaultTimeoutMs }
+      : {}
   const transport =
     (config.httpVersion ?? "2") === "2"
       ? (() => {
@@ -78,6 +91,7 @@ export const createManagedNodeRpcClients = (
             baseUrl: config.baseUrl,
             httpVersion: "2",
             sessionManager,
+            ...timeoutOpt,
             ...(nodeOptions ? { nodeOptions } : {}),
             interceptors: [interceptor],
           })
@@ -85,6 +99,7 @@ export const createManagedNodeRpcClients = (
       : createConnectTransport({
           baseUrl: config.baseUrl,
           httpVersion: "1.1",
+          ...timeoutOpt,
           ...(nodeOptions ? { nodeOptions } : {}),
           interceptors: [interceptor],
         })

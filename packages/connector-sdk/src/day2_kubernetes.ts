@@ -15,7 +15,10 @@ import {
   defineConnector,
   defineMcpTool,
   type ExecutionPlane,
+  KubernetesDiscoveryError,
+  type KubernetesNamespaceDiscoveryReadSummary,
   resolvePinnedConnectorEndpointUrl,
+  sanitizeCollisionSafeSidSegment,
   SecretResolutionError,
   SecretVault,
   type ToolExecutionContext,
@@ -337,6 +340,7 @@ export const resolveKubernetesClusterAccess = (
     readonly toolName: string
     readonly explicitEndpointUrl?: string | undefined
     readonly authMode?: "in_cluster_service_account" | "kubeconfig_bearer_secret" | undefined
+    readonly requireAgentExecutionId?: boolean | undefined
   },
 ): Effect.Effect<
   ResolvedKubernetesAccess,
@@ -524,6 +528,19 @@ export const resolveKubernetesClusterAccess = (
       )
     }
 
+    const agentExecutionId = (ctx.agentExecutionId ?? "").trim()
+    const requireExecId =
+      options.requireAgentExecutionId ?? options.toolName === "k8s.discoverTopology"
+    if (ctx.executionPlane === "CONTROL_PLANE" && requireExecId && !agentExecutionId) {
+      return yield* Effect.fail(
+        new SecretResolutionError({
+          secretRefUri: ctx.secretRefUri,
+          reason:
+            "Control-plane Kubernetes secret lease requires a non-empty agentExecutionId",
+        }),
+      )
+    }
+
     const vault = yield* SecretVault
     const lease = yield* vault.leaseSecret(
       ctx.tenantId,
@@ -531,7 +548,7 @@ export const resolveKubernetesClusterAccess = (
       ctx.executionPlane,
       {
         connectorBindingId: ctx.connectorBindingId,
-        ...(ctx.agentExecutionId ? { agentExecutionId: ctx.agentExecutionId } : {}),
+        ...(agentExecutionId ? { agentExecutionId } : {}),
       },
     )
     const secrets = { ...Redacted.value(lease.value) }
@@ -644,6 +661,7 @@ const k8sRequestJson = <T>(params: {
       connectorId: params.connectorId,
       toolName: params.toolName,
       method: params.method,
+      idempotent: params.method === "GET",
       headers,
       ...(params.body !== undefined ? { body: params.body } : {}),
       ...(params.access.tlsCaPem ? { tlsCaPem: params.access.tlsCaPem } : {}),
@@ -673,7 +691,13 @@ const k8sRequestJson = <T>(params: {
       )
     }
     return yield* Effect.try({
-      try: () => JSON.parse(res.bodyText || "{}") as T,
+      try: () => {
+        const parsed = JSON.parse(res.bodyText || "{}") as unknown
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          throw new Error("Expected JSON object")
+        }
+        return parsed as T
+      },
       catch: (err) =>
         new ConnectorToolError({
           connectorId: params.connectorId,
@@ -710,8 +734,10 @@ const workloadSidPrefix = (
   }
 }
 
-const sanitizeSidSegment = (s: string): string =>
-  s.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64) || "default"
+export const sanitizeKubernetesSidSegment = (s: string): string =>
+  sanitizeCollisionSafeSidSegment(s, 64)
+
+const sanitizeSidSegment = sanitizeKubernetesSidSegment
 
 const verifyWorkloadSidBinding = (params: {
   readonly connectorId: string
@@ -727,7 +753,8 @@ const verifyWorkloadSidBinding = (params: {
     )
     const expectedPrefix = workloadSidPrefix(params.kind)
     const expectedName = sanitizeSidSegment(params.name)
-    if (!m || m[2] !== params.namespace || m[3] !== expectedPrefix || m[4] !== expectedName) {
+    const matchesName = m?.[4] === expectedName || m?.[4] === params.name
+    if (!m || m[2] !== params.namespace || m[3] !== expectedPrefix || !matchesName) {
       return Effect.fail(
         new ConnectorToolError({
           connectorId: params.connectorId,
@@ -767,7 +794,7 @@ const verifyPodSidBinding = (params: {
     if (
       podMatch &&
       podMatch[2] === params.namespace &&
-      podMatch[3] === sanitizeSidSegment(params.podName)
+      (podMatch[3] === sanitizeSidSegment(params.podName) || podMatch[3] === params.podName)
     ) {
       return Effect.succeed({})
     }
@@ -824,7 +851,9 @@ interface K8sMetadata {
   readonly name?: string
   readonly namespace?: string
   readonly uid?: string
+  readonly generation?: number
   readonly resourceVersion?: string
+  readonly deletionTimestamp?: string
   readonly labels?: Readonly<Record<string, string>>
   readonly annotations?: Readonly<Record<string, string>>
 }
@@ -845,17 +874,180 @@ interface K8sWorkloadObject {
     }
   }
   readonly status?: {
+    readonly observedGeneration?: number
     readonly replicas?: number
     readonly readyReplicas?: number
     readonly availableReplicas?: number
     readonly updatedReplicas?: number
+    readonly currentReplicas?: number
     readonly desiredNumberScheduled?: number
+    readonly updatedNumberScheduled?: number
     readonly numberReady?: number
+    readonly numberAvailable?: number
+    readonly currentRevision?: string
+    readonly updateRevision?: string
+    readonly conditions?: ReadonlyArray<{
+      readonly type?: string
+      readonly status?: string
+      readonly reason?: string
+      readonly message?: string
+    }>
+  }
+}
+
+interface K8sContainerState {
+  readonly waiting?: { readonly reason?: string; readonly message?: string }
+  readonly terminated?: {
+    readonly reason?: string
+    readonly exitCode?: number
+    readonly message?: string
+  }
+  readonly running?: { readonly startedAt?: string }
+}
+
+interface K8sContainerStatus {
+  readonly name?: string
+  readonly ready?: boolean
+  readonly restartCount?: number
+  readonly state?: K8sContainerState
+  readonly lastState?: K8sContainerState
+}
+
+interface K8sPodOwnerReference {
+  readonly kind?: string
+  readonly name?: string
+  readonly uid?: string
+  readonly controller?: boolean
+}
+
+interface K8sPodObject {
+  readonly metadata?: K8sMetadata & {
+    readonly ownerReferences?: ReadonlyArray<K8sPodOwnerReference>
+  }
+  readonly status?: {
+    readonly phase?: string
+    readonly reason?: string
+    readonly message?: string
     readonly conditions?: ReadonlyArray<{
       readonly type?: string
       readonly status?: string
       readonly reason?: string
     }>
+    readonly initContainerStatuses?: ReadonlyArray<K8sContainerStatus>
+    readonly containerStatuses?: ReadonlyArray<K8sContainerStatus>
+  }
+}
+
+const UNHEALTHY_CONTAINER_REASONS = new Set([
+  "CrashLoopBackOff",
+  "ImagePullBackOff",
+  "ErrImagePull",
+  "OOMKilled",
+  "Error",
+  "CreateContainerConfigError",
+  "CreateContainerError",
+  "RunContainerError",
+])
+
+const findFailingContainerReason = (pod: K8sPodObject): string | null => {
+  const statuses = [
+    ...(pod.status?.initContainerStatuses ?? []),
+    ...(pod.status?.containerStatuses ?? []),
+  ]
+  for (const cs of statuses) {
+    const waitReason = (cs.state?.waiting?.reason ?? "").trim()
+    if (UNHEALTHY_CONTAINER_REASONS.has(waitReason)) {
+      return `${cs.name ?? "container"}:${waitReason}`
+    }
+    const termReason = (cs.state?.terminated?.reason ?? "").trim()
+    if (UNHEALTHY_CONTAINER_REASONS.has(termReason)) {
+      return `${cs.name ?? "container"}:${termReason}`
+    }
+    const exitCode = cs.state?.terminated?.exitCode
+    if (typeof exitCode === "number" && exitCode !== 0) {
+      return `${cs.name ?? "container"}:ExitCode(${exitCode})`
+    }
+  }
+  return null
+}
+
+const isPodHealthyAndReady = (pod: K8sPodObject): boolean => {
+  if (!pod.status || pod.metadata?.deletionTimestamp) {
+    return false
+  }
+  const phase = (pod.status.phase ?? "").trim()
+  if (phase !== "Running") {
+    return false
+  }
+  const readyCond = (pod.status.conditions ?? []).find((c) => c.type === "Ready")
+  if (readyCond?.status !== "True") {
+    return false
+  }
+  if (findFailingContainerReason(pod) !== null) {
+    return false
+  }
+  const statuses = [
+    ...(pod.status.initContainerStatuses ?? []),
+    ...(pod.status.containerStatuses ?? []),
+  ]
+  if (statuses.some((cs) => cs.ready === false)) {
+    return false
+  }
+  return true
+}
+
+const evaluatePodUnhealthyForDeletion = (
+  pod: K8sPodObject,
+): { readonly allowed: boolean; readonly reason: string } => {
+  if (!pod.status) {
+    return {
+      allowed: false,
+      reason: "Pod status is missing; refusing blind deletion without live failure evidence",
+    }
+  }
+  const phase = (pod.status.phase ?? "").trim()
+  const statusReason = (pod.status.reason ?? "").trim()
+  const failingContainer = findFailingContainerReason(pod)
+  const readyCond = (pod.status.conditions ?? []).find((c) => c.type === "Ready")
+  const statuses = [
+    ...(pod.status.initContainerStatuses ?? []),
+    ...(pod.status.containerStatuses ?? []),
+  ]
+  const hasUnreadyContainer = statuses.some((cs) => cs.ready === false)
+
+  if (phase === "Running" && readyCond?.status === "True" && !failingContainer && !hasUnreadyContainer) {
+    return {
+      allowed: false,
+      reason: "Pod is currently Running and Ready with no failing containers",
+    }
+  }
+  if (phase === "Succeeded") {
+    return {
+      allowed: false,
+      reason: "Pod completed with phase Succeeded",
+    }
+  }
+  if (statusReason === "Evicted") {
+    return { allowed: true, reason: "Evicted" }
+  }
+  if (phase === "Failed") {
+    return { allowed: true, reason: statusReason || "PhaseFailed" }
+  }
+  if (failingContainer) {
+    return { allowed: true, reason: failingContainer }
+  }
+  if (phase === "Running" && (readyCond?.status === "False" || hasUnreadyContainer)) {
+    return {
+      allowed: true,
+      reason: readyCond?.reason ? `Unready:${readyCond.reason}` : "UnreadyRunningPod",
+    }
+  }
+  if (phase === "Unknown") {
+    return { allowed: true, reason: "PhaseUnknown" }
+  }
+  return {
+    allowed: false,
+    reason: `Pod phase "${phase || "empty"}" is not in a confirmed unhealthy failure state`,
   }
 }
 
@@ -1088,10 +1280,422 @@ const verifyWorkloadResourceVersionPrecondition = (params: {
     return live
   })
 
+export type KubernetesRolloutConvergenceOutcome =
+  | "CONVERGED"
+  | "PROGRESSING"
+  | "DEGRADED"
+  | "FAILED"
+
+export interface KubernetesWorkloadReadinessResult {
+  readonly namespace: string
+  readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+  readonly name: string
+  readonly targetGeneration: number
+  readonly observedGeneration: number
+  readonly resourceVersion: string
+  readonly desiredReplicas: number
+  readonly updatedReplicas: number
+  readonly readyReplicas: number
+  readonly availableReplicas: number
+  readonly ready: boolean
+  readonly converged: boolean
+  readonly outcome: KubernetesRolloutConvergenceOutcome
+  readonly reason?: string
+}
+
+export interface KubernetesPodReplacementReadinessResult {
+  readonly namespace: string
+  readonly deletedPodName: string
+  readonly deletedPodUid?: string
+  readonly controllerOwnerKind: "ReplicaSet" | "StatefulSet" | "DaemonSet"
+  readonly controllerOwnerName: string
+  readonly replacementPodName?: string
+  readonly replacementPodUid?: string
+  readonly replacementReady: boolean
+  readonly converged: boolean
+  readonly outcome: "CONVERGED" | "PROGRESSING" | "FAILED"
+  readonly reason?: string
+}
+
+const matchesControllerWorkloadSid = (params: {
+  readonly owner: K8sPodOwnerReference
+  readonly workloadPrefix: "deploy" | "sts" | "ds"
+  readonly expectedWorkloadSegment: string
+}): boolean => {
+  const rawName = (params.owner.name ?? "").trim()
+  if (!rawName) {
+    return false
+  }
+  const ownerSlug = sanitizeSidSegment(rawName)
+  const expected = params.expectedWorkloadSegment
+  if (params.workloadPrefix === "deploy") {
+    if (params.owner.kind !== "ReplicaSet") {
+      return false
+    }
+    const lastDash = rawName.lastIndexOf("-")
+    const rsParentCandidate = lastDash > 0 ? rawName.slice(0, lastDash) : rawName
+    return (
+      ownerSlug === expected ||
+      ownerSlug.startsWith(`${expected}-`) ||
+      rawName === expected ||
+      rawName.startsWith(`${expected}-`) ||
+      sanitizeSidSegment(rsParentCandidate) === expected
+    )
+  }
+  if (params.workloadPrefix === "sts") {
+    return (
+      params.owner.kind === "StatefulSet" &&
+      (ownerSlug === expected || rawName === expected)
+    )
+  }
+  return (
+    params.owner.kind === "DaemonSet" &&
+    (ownerSlug === expected || rawName === expected)
+  )
+}
+
+/**
+ * Read-only Kubernetes rollout convergence check (`K22`):
+ * Verifies `status.observedGeneration >= targetGeneration`, `spec.replicas`,
+ * `updatedReplicas === replicas`, `readyReplicas === replicas`, and `availableReplicas === replicas`
+ * (`replicas > 0` by default for restart/undo). Never reports ready on stale generation or 0 ready replicas.
+ */
+export const verifyKubernetesWorkloadReady = (
+  ctx: ToolExecutionContext,
+  input: {
+    readonly namespace: string
+    readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+    readonly name: string
+    readonly targetGeneration: number
+    readonly targetSidUri?: string
+    readonly endpointUrl?: string
+    readonly requirePositiveReplicas?: boolean
+    readonly expectedReplicas?: number
+  },
+): Effect.Effect<
+  KubernetesWorkloadReadinessResult,
+  ConnectorToolError | SecretResolutionError,
+  SecretVault | Scope.Scope
+> =>
+  Effect.gen(function* () {
+    if (input.targetSidUri) {
+      yield* verifyWorkloadSidBinding({
+        connectorId: ctx.connectorBindingId,
+        toolName: "k8s.verifyWorkloadReady",
+        targetSidUri: input.targetSidUri,
+        namespace: input.namespace,
+        kind: input.kind,
+        name: input.name,
+      })
+    }
+    const access = yield* resolveKubernetesClusterAccess(ctx, {
+      toolName: "k8s.verifyWorkloadReady",
+      explicitEndpointUrl: input.endpointUrl,
+    })
+    const plural = workloadPlural(input.kind)
+    const wl = yield* k8sRequestJson<K8sWorkloadObject>({
+      access,
+      plane: ctx.executionPlane,
+      connectorId: ctx.connectorBindingId,
+      toolName: "k8s.verifyWorkloadReady",
+      method: "GET",
+      apiPath: `/apis/apps/v1/namespaces/${input.namespace}/${plural}/${input.name}`,
+    })
+
+    const resourceVersion = (wl.metadata?.resourceVersion ?? "").trim()
+    const liveMetadataGen =
+      typeof wl.metadata?.generation === "number" ? wl.metadata.generation : 0
+    const requiredGeneration = Math.max(input.targetGeneration, liveMetadataGen)
+    const observedGeneration =
+      typeof wl.status?.observedGeneration === "number"
+        ? wl.status.observedGeneration
+        : 0
+
+    const conditions = wl.status?.conditions ?? []
+    const deadlineExceeded = conditions.find(
+      (c) =>
+        c.type === "Progressing" &&
+        (c.status === "False" || c.reason === "ProgressDeadlineExceeded"),
+    )
+    const replicaFailure = conditions.find(
+      (c) => c.type === "ReplicaFailure" && c.status === "True",
+    )
+
+    const requirePositive =
+      input.requirePositiveReplicas ??
+      (input.expectedReplicas === undefined || input.expectedReplicas > 0)
+
+    let desiredReplicas = 0
+    let updatedReplicas = 0
+    let readyReplicas = 0
+    let availableReplicas = 0
+    let extraCheckOk = true
+    let extraReason = ""
+
+    if (input.kind === "DaemonSet") {
+      desiredReplicas = wl.status?.desiredNumberScheduled ?? 0
+      updatedReplicas = wl.status?.updatedNumberScheduled ?? 0
+      readyReplicas = wl.status?.numberReady ?? 0
+      availableReplicas = wl.status?.numberAvailable ?? wl.status?.numberReady ?? 0
+    } else if (input.kind === "StatefulSet") {
+      desiredReplicas = wl.spec?.replicas ?? wl.status?.replicas ?? 0
+      updatedReplicas = wl.status?.updatedReplicas ?? 0
+      readyReplicas = wl.status?.readyReplicas ?? 0
+      availableReplicas = wl.status?.availableReplicas ?? wl.status?.readyReplicas ?? 0
+      if (
+        wl.status?.currentRevision &&
+        wl.status?.updateRevision &&
+        wl.status.currentRevision !== wl.status.updateRevision
+      ) {
+        extraCheckOk = false
+        extraReason = `StatefulSet currentRevision "${wl.status.currentRevision}" != updateRevision "${wl.status.updateRevision}"`
+      }
+    } else {
+      desiredReplicas = wl.spec?.replicas ?? wl.status?.replicas ?? 0
+      updatedReplicas = wl.status?.updatedReplicas ?? 0
+      readyReplicas = wl.status?.readyReplicas ?? 0
+      availableReplicas = wl.status?.availableReplicas ?? 0
+      if (
+        typeof wl.status?.replicas === "number" &&
+        wl.status.replicas !== desiredReplicas
+      ) {
+        extraCheckOk = false
+        extraReason = `status.replicas (${wl.status.replicas}) != spec.replicas (${desiredReplicas})`
+      }
+    }
+
+    if (deadlineExceeded || replicaFailure) {
+      const failReason =
+        deadlineExceeded?.message ||
+        deadlineExceeded?.reason ||
+        replicaFailure?.message ||
+        replicaFailure?.reason ||
+        "Kubernetes rollout failed"
+      return {
+        namespace: input.namespace,
+        kind: input.kind,
+        name: input.name,
+        targetGeneration: requiredGeneration,
+        observedGeneration,
+        resourceVersion,
+        desiredReplicas,
+        updatedReplicas,
+        readyReplicas,
+        availableReplicas,
+        ready: false,
+        converged: false,
+        outcome: "FAILED",
+        reason: failReason,
+      }
+    }
+
+    const generationOk = observedGeneration >= requiredGeneration
+    const expectedReplicasOk =
+      input.expectedReplicas === undefined || desiredReplicas === input.expectedReplicas
+    const positiveOk = !requirePositive || desiredReplicas > 0
+    const updatedOk = updatedReplicas === desiredReplicas
+    const readyOk = readyReplicas === desiredReplicas
+    const availableOk = availableReplicas === desiredReplicas
+
+    const converged =
+      generationOk &&
+      expectedReplicasOk &&
+      positiveOk &&
+      updatedOk &&
+      readyOk &&
+      availableOk &&
+      extraCheckOk
+
+    if (converged) {
+      return {
+        namespace: input.namespace,
+        kind: input.kind,
+        name: input.name,
+        targetGeneration: requiredGeneration,
+        observedGeneration,
+        resourceVersion,
+        desiredReplicas,
+        updatedReplicas,
+        readyReplicas,
+        availableReplicas,
+        ready: true,
+        converged: true,
+        outcome: "CONVERGED",
+      }
+    }
+
+    const reasons: Array<string> = []
+    if (!generationOk) {
+      reasons.push(
+        `observedGeneration (${observedGeneration}) < targetGeneration (${requiredGeneration})`,
+      )
+    }
+    if (!expectedReplicasOk) {
+      reasons.push(
+        `desiredReplicas (${desiredReplicas}) != expectedReplicas (${input.expectedReplicas})`,
+      )
+    }
+    if (!positiveOk) {
+      reasons.push(`desiredReplicas (${desiredReplicas}) must be > 0`)
+    }
+    if (!updatedOk) {
+      reasons.push(`updatedReplicas (${updatedReplicas}) != desired (${desiredReplicas})`)
+    }
+    if (!readyOk) {
+      reasons.push(`readyReplicas (${readyReplicas}) != desired (${desiredReplicas})`)
+    }
+    if (!availableOk) {
+      reasons.push(`availableReplicas (${availableReplicas}) != desired (${desiredReplicas})`)
+    }
+    if (!extraCheckOk && extraReason) {
+      reasons.push(extraReason)
+    }
+
+    return {
+      namespace: input.namespace,
+      kind: input.kind,
+      name: input.name,
+      targetGeneration: requiredGeneration,
+      observedGeneration,
+      resourceVersion,
+      desiredReplicas,
+      updatedReplicas,
+      readyReplicas,
+      availableReplicas,
+      ready: false,
+      converged: false,
+      outcome: "PROGRESSING",
+      reason: reasons.join("; "),
+    }
+  })
+
+/**
+ * Read-only replacement Pod verification after `k8s.deletePod` (`K23`):
+ * Confirms that the owning ReplicaSet/StatefulSet/DaemonSet has brought up a non-terminating,
+ * distinct (`uid` or `name`) replacement Pod that is `Running` and `Ready === "True"` with no failing containers.
+ */
+export const verifyControllerPodReplacementReady = (
+  ctx: ToolExecutionContext,
+  input: {
+    readonly namespace: string
+    readonly deletedPodName: string
+    readonly deletedPodUid?: string
+    readonly controllerOwnerKind: "ReplicaSet" | "StatefulSet" | "DaemonSet"
+    readonly controllerOwnerName: string
+    readonly endpointUrl?: string
+  },
+): Effect.Effect<
+  KubernetesPodReplacementReadinessResult,
+  ConnectorToolError | SecretResolutionError,
+  SecretVault | Scope.Scope
+> =>
+  Effect.gen(function* () {
+    const access = yield* resolveKubernetesClusterAccess(ctx, {
+      toolName: "k8s.verifyControllerPodReplacementReady",
+      explicitEndpointUrl: input.endpointUrl,
+    })
+    const podList = yield* k8sRequestJson<{
+      readonly items?: ReadonlyArray<K8sPodObject>
+    }>({
+      access,
+      plane: ctx.executionPlane,
+      connectorId: ctx.connectorBindingId,
+      toolName: "k8s.verifyControllerPodReplacementReady",
+      method: "GET",
+      apiPath: `/api/v1/namespaces/${input.namespace}/pods`,
+    })
+
+    const ownedCandidates = (podList.items ?? []).filter((pod) => {
+      if (pod.metadata?.deletionTimestamp) {
+        return false
+      }
+      const owners = pod.metadata?.ownerReferences ?? []
+      const ownedByController = owners.some(
+        (o) =>
+          o.kind === input.controllerOwnerKind &&
+          o.name === input.controllerOwnerName &&
+          o.controller !== false,
+      )
+      if (!ownedByController) {
+        return false
+      }
+      const uid = (pod.metadata?.uid ?? "").trim()
+      const name = (pod.metadata?.name ?? "").trim()
+      if (input.deletedPodUid && uid && uid === input.deletedPodUid) {
+        return false
+      }
+      if (!input.deletedPodUid && input.controllerOwnerKind !== "StatefulSet" && name === input.deletedPodName) {
+        return false
+      }
+      return true
+    })
+
+    const readyReplacement = ownedCandidates.find((pod) => isPodHealthyAndReady(pod))
+    if (readyReplacement) {
+      const replacementName = (readyReplacement.metadata?.name ?? "").trim()
+      const replacementUid = (readyReplacement.metadata?.uid ?? "").trim()
+      return {
+        namespace: input.namespace,
+        deletedPodName: input.deletedPodName,
+        ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
+        controllerOwnerKind: input.controllerOwnerKind,
+        controllerOwnerName: input.controllerOwnerName,
+        ...(replacementName ? { replacementPodName: replacementName } : {}),
+        ...(replacementUid ? { replacementPodUid: replacementUid } : {}),
+        replacementReady: true,
+        converged: true,
+        outcome: "CONVERGED",
+      }
+    }
+
+    const failingReplacement = ownedCandidates.find(
+      (pod) =>
+        pod.status?.phase === "Failed" || findFailingContainerReason(pod) !== null,
+    )
+    if (failingReplacement) {
+      const failReason =
+        findFailingContainerReason(failingReplacement) ??
+        failingReplacement.status?.reason ??
+        "ReplacementPodFailed"
+      return {
+        namespace: input.namespace,
+        deletedPodName: input.deletedPodName,
+        ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
+        controllerOwnerKind: input.controllerOwnerKind,
+        controllerOwnerName: input.controllerOwnerName,
+        ...(failingReplacement.metadata?.name
+          ? { replacementPodName: failingReplacement.metadata.name }
+          : {}),
+        ...(failingReplacement.metadata?.uid
+          ? { replacementPodUid: failingReplacement.metadata.uid }
+          : {}),
+        replacementReady: false,
+        converged: false,
+        outcome: "FAILED",
+        reason: `Replacement pod "${failingReplacement.metadata?.name ?? "unknown"}" is failing (${failReason})`,
+      }
+    }
+
+    return {
+      namespace: input.namespace,
+      deletedPodName: input.deletedPodName,
+      ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
+      controllerOwnerKind: input.controllerOwnerKind,
+      controllerOwnerName: input.controllerOwnerName,
+      replacementReady: false,
+      converged: false,
+      outcome: "PROGRESSING",
+      reason:
+        ownedCandidates.length === 0
+          ? `No active replacement Pod scheduled yet for ${input.controllerOwnerKind}/${input.controllerOwnerName}`
+          : `Replacement Pod for ${input.controllerOwnerKind}/${input.controllerOwnerName} is not yet Running and Ready`,
+    }
+  })
+
 export const k8sDeletePodTool = defineMcpTool({
   name: "k8s.deletePod",
   description:
-    "Gracefully deletes a single evicted or CrashLoopBackOff Pod managed by a higher-level controller (forbids gracePeriodSeconds=0 force deletion)",
+    "Inspects live Pod status, fails closed on healthy Running/Ready Pods, and gracefully deletes an unhealthy evicted/crash-looping controller-managed Pod (must be followed by verifyControllerPodReplacementReady)",
   mutationClass: "low_risk_catalog",
   inputSchema: Schema.Struct({
     namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
@@ -1105,7 +1709,13 @@ export const k8sDeletePodTool = defineMcpTool({
   outputSchema: Schema.Struct({
     namespace: Schema.String,
     deletedPodName: Schema.String,
+    deletedPodUid: Schema.optional(Schema.String),
+    controllerOwnerKind: Schema.Literal("ReplicaSet", "StatefulSet", "DaemonSet"),
+    controllerOwnerName: Schema.String,
+    unhealthyReason: Schema.String,
     gracePeriodSeconds: Schema.Number,
+    outcome: Schema.Literal("SUBMITTED"),
+    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1132,15 +1742,7 @@ export const k8sDeletePodTool = defineMcpTool({
         explicitEndpointUrl: input.endpoint_url,
       })
       const grace = input.grace_period_seconds ?? 30
-      const podObj = yield* k8sRequestJson<{
-        readonly metadata?: K8sMetadata & {
-          readonly ownerReferences?: ReadonlyArray<{
-            readonly kind?: string
-            readonly name?: string
-            readonly controller?: boolean
-          }>
-        }
-      }>({
+      const podObj = yield* k8sRequestJson<K8sPodObject>({
         access,
         plane: ctx.executionPlane,
         connectorId: ctx.connectorBindingId,
@@ -1166,22 +1768,16 @@ export const k8sDeletePodTool = defineMcpTool({
           }),
         )
       }
+      let primaryOwner = controllerOwners[0]!
       if (sidBinding.workloadPrefix && sidBinding.workloadName) {
-        const expectedWl = sidBinding.workloadName
-        const matchesBoundWorkload = controllerOwners.some((o) => {
-          const ownerSlug = sanitizeSidSegment(o.name ?? "")
-          if (sidBinding.workloadPrefix === "deploy") {
-            return (
-              o.kind === "ReplicaSet" &&
-              (ownerSlug === expectedWl || ownerSlug.startsWith(`${expectedWl}-`))
-            )
-          }
-          if (sidBinding.workloadPrefix === "sts") {
-            return o.kind === "StatefulSet" && ownerSlug === expectedWl
-          }
-          return o.kind === "DaemonSet" && ownerSlug === expectedWl
-        })
-        if (!matchesBoundWorkload) {
+        const matchedOwner = controllerOwners.find((o) =>
+          matchesControllerWorkloadSid({
+            owner: o,
+            workloadPrefix: sidBinding.workloadPrefix!,
+            expectedWorkloadSegment: sidBinding.workloadName!,
+          }),
+        )
+        if (!matchedOwner) {
           return yield* Effect.fail(
             new ConnectorToolError({
               connectorId: ctx.connectorBindingId,
@@ -1191,7 +1787,22 @@ export const k8sDeletePodTool = defineMcpTool({
             }),
           )
         }
+        primaryOwner = matchedOwner
       }
+
+      // Live Pod health gate (`K23`): FAIL CLOSED if the pod is healthy or lacks failure evidence!
+      const unhealthyCheck = evaluatePodUnhealthyForDeletion(podObj)
+      if (!unhealthyCheck.allowed) {
+        return yield* Effect.fail(
+          new ConnectorToolError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "k8s.deletePod",
+            message: `Refusing to delete healthy or unverified Pod "${input.namespace}/${input.pod_name}": ${unhealthyCheck.reason}`,
+            retryable: false,
+          }),
+        )
+      }
+
       const podUid = (podObj.metadata?.uid ?? "").trim()
       const podRv = (podObj.metadata?.resourceVersion ?? "").trim()
       yield* k8sRequestJson<Record<string, unknown>>({
@@ -1219,7 +1830,13 @@ export const k8sDeletePodTool = defineMcpTool({
       return {
         namespace: input.namespace,
         deletedPodName: input.pod_name,
+        ...(podUid ? { deletedPodUid: podUid } : {}),
+        controllerOwnerKind: primaryOwner.kind as "ReplicaSet" | "StatefulSet" | "DaemonSet",
+        controllerOwnerName: primaryOwner.name!.trim(),
+        unhealthyReason: unhealthyCheck.reason,
         gracePeriodSeconds: grace,
+        outcome: "SUBMITTED" as const,
+        converged: false as const,
       }
     }),
 })
@@ -1227,7 +1844,7 @@ export const k8sDeletePodTool = defineMcpTool({
 export const k8sRolloutRestartTool = defineMcpTool({
   name: "k8s.rolloutRestart",
   description:
-    "Triggers a zero-downtime rolling restart on a Deployment, StatefulSet, or DaemonSet after verifying live metadata.resourceVersion",
+    "Submits a zero-downtime rolling restart on a Deployment, StatefulSet, or DaemonSet after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
     namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
@@ -1242,7 +1859,11 @@ export const k8sRolloutRestartTool = defineMcpTool({
     kind: Schema.Literal("Deployment", "StatefulSet", "DaemonSet"),
     name: Schema.String,
     newResourceVersion: Schema.String,
+    resourceVersion: Schema.String,
+    targetGeneration: Schema.Number,
     restartedAt: Schema.String,
+    outcome: Schema.Literal("SUBMITTED"),
+    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1259,7 +1880,7 @@ export const k8sRolloutRestartTool = defineMcpTool({
         toolName: "k8s.rolloutRestart",
         explicitEndpointUrl: input.endpoint_url,
       })
-      yield* verifyWorkloadResourceVersionPrecondition({
+      const live = yield* verifyWorkloadResourceVersionPrecondition({
         ctx,
         access,
         toolName: "k8s.rolloutRestart",
@@ -1268,6 +1889,7 @@ export const k8sRolloutRestartTool = defineMcpTool({
         name: input.name,
         expectedResourceVersion: input.expected_resource_version,
       })
+      const previousGeneration = live.metadata?.generation ?? 0
       const restartedAt = new Date().toISOString()
       const plural = workloadPlural(input.kind)
       const patched = yield* k8sRequestJson<K8sWorkloadObject>({
@@ -1291,12 +1913,24 @@ export const k8sRolloutRestartTool = defineMcpTool({
           },
         }),
       })
+      const newResourceVersion =
+        (patched.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
+      const targetGeneration =
+        typeof patched.metadata?.generation === "number" && patched.metadata.generation > 0
+          ? patched.metadata.generation
+          : previousGeneration > 0
+            ? previousGeneration + 1
+            : 1
       return {
         namespace: input.namespace,
         kind: input.kind,
         name: input.name,
-        newResourceVersion: patched.metadata?.resourceVersion ?? input.expected_resource_version,
+        newResourceVersion,
+        resourceVersion: newResourceVersion,
+        targetGeneration,
         restartedAt,
+        outcome: "SUBMITTED" as const,
+        converged: false as const,
       }
     }),
 })
@@ -1304,7 +1938,7 @@ export const k8sRolloutRestartTool = defineMcpTool({
 export const k8sRolloutUndoTool = defineMcpTool({
   name: "k8s.rolloutUndo",
   description:
-    "Rolls a Deployment back to the previous (or explicitly specified) ReplicaSet revision after verifying live metadata.resourceVersion",
+    "Submits a Deployment rollback to the previous (or explicitly specified) ReplicaSet revision after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
     namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
@@ -1319,6 +1953,10 @@ export const k8sRolloutUndoTool = defineMcpTool({
     deploymentName: Schema.String,
     restoredRevision: Schema.Number,
     newResourceVersion: Schema.String,
+    resourceVersion: Schema.String,
+    targetGeneration: Schema.Number,
+    outcome: Schema.Literal("SUBMITTED"),
+    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1344,6 +1982,7 @@ export const k8sRolloutUndoTool = defineMcpTool({
         name: input.deployment_name,
         expectedResourceVersion: input.expected_resource_version,
       })
+      const previousGeneration = liveDeploy.metadata?.generation ?? 0
       const deployUid = (liveDeploy.metadata?.uid ?? "").trim()
       if (!deployUid) {
         return yield* Effect.fail(
@@ -1457,11 +2096,23 @@ export const k8sRolloutUndoTool = defineMcpTool({
           },
         ]),
       })
+      const newResourceVersion =
+        (patched.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
+      const targetGeneration =
+        typeof patched.metadata?.generation === "number" && patched.metadata.generation > 0
+          ? patched.metadata.generation
+          : previousGeneration > 0
+            ? previousGeneration + 1
+            : 1
       return {
         namespace: input.namespace,
         deploymentName: input.deployment_name,
         restoredRevision: targetEntry.revision,
-        newResourceVersion: patched.metadata?.resourceVersion ?? input.expected_resource_version,
+        newResourceVersion,
+        resourceVersion: newResourceVersion,
+        targetGeneration,
+        outcome: "SUBMITTED" as const,
+        converged: false as const,
       }
     }),
 })
@@ -1469,7 +2120,7 @@ export const k8sRolloutUndoTool = defineMcpTool({
 export const k8sScaleWorkloadTool = defineMcpTool({
   name: "k8s.scaleWorkload",
   description:
-    "Scales a Deployment or StatefulSet within bounded [0..64] replica limits after verifying live metadata.resourceVersion",
+    "Submits a bounded [0..64] replica scale request on a Deployment or StatefulSet after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
     namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
@@ -1490,6 +2141,10 @@ export const k8sScaleWorkloadTool = defineMcpTool({
     previousReplicas: Schema.Number,
     newReplicas: Schema.Number,
     newResourceVersion: Schema.String,
+    resourceVersion: Schema.String,
+    targetGeneration: Schema.Number,
+    outcome: Schema.Literal("SUBMITTED"),
+    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1527,6 +2182,7 @@ export const k8sScaleWorkloadTool = defineMcpTool({
         expectedResourceVersion: input.expected_resource_version,
       })
       const previousReplicas = live.spec?.replicas ?? live.status?.replicas ?? 0
+      const previousGeneration = live.metadata?.generation ?? 0
       const liveUid = (live.metadata?.uid ?? "").trim()
       const plural = workloadPlural(input.kind)
       const scaled = yield* k8sRequestJson<{
@@ -1554,13 +2210,25 @@ export const k8sScaleWorkloadTool = defineMcpTool({
           },
         }),
       })
+      const newResourceVersion =
+        (scaled.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
+      const targetGeneration =
+        typeof scaled.metadata?.generation === "number" && scaled.metadata.generation > 0
+          ? scaled.metadata.generation
+          : previousGeneration > 0
+            ? previousGeneration + 1
+            : 1
       return {
         namespace: input.namespace,
         kind: input.kind,
         name: input.name,
         previousReplicas,
         newReplicas: scaled.spec?.replicas ?? input.target_replicas,
-        newResourceVersion: scaled.metadata?.resourceVersion ?? input.expected_resource_version,
+        newResourceVersion,
+        resourceVersion: newResourceVersion,
+        targetGeneration,
+        outcome: "SUBMITTED" as const,
+        converged: false as const,
       }
     }),
 })
@@ -1625,339 +2293,417 @@ export const kubernetesConnector = defineConnector<KubernetesConnectorConfig>({
           toolName: "k8s.discoverTopology",
           explicitEndpointUrl: config.api_server_url,
           authMode: config.auth_mode,
-        }).pipe(
-          Effect.mapError((err) =>
-            err instanceof ConnectorToolError
-              ? err
-              : new ConnectorToolError({
-                  connectorId: ctx.connectorBindingId,
-                  toolName: "k8s.discoverTopology",
-                  message: err.reason || err.message,
-                  retryable: false,
-                }),
-          ),
-        )
-
-      const clusterSlug = sanitizeSidSegment(config.cluster_name)
-      let targetNamespaces: Array<string> = []
-      if (config.namespaces && config.namespaces.length > 0) {
-        targetNamespaces = [...config.namespaces]
-      } else {
-        const nsList = yield* k8sRequestJson<{
-          readonly items?: ReadonlyArray<{ readonly metadata?: K8sMetadata }>
-        }>({
-          access,
-          plane: ctx.executionPlane,
-          connectorId: ctx.connectorBindingId,
-          toolName: "k8s.discoverTopology",
-          method: "GET",
-          apiPath: "/api/v1/namespaces",
-        })
-        for (const item of nsList.items ?? []) {
-          const nsName = (item.metadata?.name ?? "").trim()
-          if (!nsName || !K8S_NAMESPACE_PATTERN.test(nsName)) {
-            continue
-          }
-          if (!config.include_system_namespaces && SYSTEM_NAMESPACES.has(nsName)) {
-            continue
-          }
-          targetNamespaces.push(nsName)
-        }
-      }
-
-      const assertions: Array<MessageInitShape<typeof GraphAssertionInputSchema>> = []
-
-      for (const ns of targetNamespaces) {
-        const nsUri = `sid:rfs:k8s:${clusterSlug}:ns/${ns}`
-        assertions.push({
-          assertionKind: AssertionKind.NODE_UPSERT,
-          subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-          subjectUri: nsUri,
-          subjectSubtype: "KubernetesNamespace",
-          attributesJson: JSON.stringify({
-            display_name: `${config.cluster_name}/${ns}`,
-            cluster: config.cluster_name,
-            namespace: ns,
-          }),
-          freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-          ttlSeconds: 900,
-          confidence: 1.0,
+          requireAgentExecutionId: ctx.executionPlane === "CONTROL_PLANE",
         })
 
-        // Fetch Warning Events in namespace (optional graceful degradation on RBAC 403)
-        const eventsEither = yield* Effect.either(
-          k8sRequestJson<{
-            readonly items?: ReadonlyArray<{
-              readonly type?: string
-              readonly reason?: string
-              readonly message?: string
-              readonly involvedObject?: {
-                readonly kind?: string
-                readonly name?: string
-              }
-            }>
-          }>({
-            access,
-            plane: ctx.executionPlane,
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.discoverTopology",
-            method: "GET",
-            apiPath: `/api/v1/namespaces/${ns}/events`,
-          }),
-        )
-        const warningReasonsByObject = new Map<string, Array<string>>()
-        if (Either.isRight(eventsEither)) {
-          for (const ev of eventsEither.right.items ?? []) {
-            if (ev.type === "Warning" && ev.reason && ev.involvedObject?.name) {
-              const key = `${ev.involvedObject.kind ?? "Pod"}/${ev.involvedObject.name}`
-              const cur = warningReasonsByObject.get(key) ?? []
-              if (!cur.includes(ev.reason)) {
-                cur.push(ev.reason)
-              }
-              warningReasonsByObject.set(key, cur)
-            }
-          }
-        }
-
-        const discoveredWorkloads: Array<{
-          readonly uri: string
-          readonly podLabels: Readonly<Record<string, string>> | undefined
-        }> = []
-
-        const workloadSpecs: ReadonlyArray<{
-          readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
-          readonly subtype: string
-          readonly prefix: string
-        }> = [
-          { kind: "Deployment", subtype: "KubernetesDeployment", prefix: "deploy" },
-          { kind: "StatefulSet", subtype: "KubernetesStatefulSet", prefix: "sts" },
-          { kind: "DaemonSet", subtype: "KubernetesDaemonSet", prefix: "ds" },
-        ]
-
-        for (const spec of workloadSpecs) {
-          const plural = workloadPlural(spec.kind)
-          const listEither = yield* Effect.either(
-            k8sRequestJson<{ readonly items?: ReadonlyArray<K8sWorkloadObject> }>({
+        const clusterSlug = sanitizeSidSegment(config.cluster_name)
+        let targetNamespaces: Array<string> = []
+        if (config.namespaces && config.namespaces.length > 0) {
+          targetNamespaces = [...config.namespaces]
+        } else {
+          const nsListEither = yield* Effect.either(
+            k8sRequestJson<{
+              readonly items?: ReadonlyArray<{ readonly metadata?: K8sMetadata }>
+            }>({
               access,
               plane: ctx.executionPlane,
               connectorId: ctx.connectorBindingId,
               toolName: "k8s.discoverTopology",
               method: "GET",
-              apiPath: `/apis/apps/v1/namespaces/${ns}/${plural}`,
+              apiPath: "/api/v1/namespaces",
             }),
           )
-          if (Either.isLeft(listEither)) {
-            continue
+          if (Either.isLeft(nsListEither)) {
+            return yield* Effect.fail(
+              new KubernetesDiscoveryError({
+                connectorId: ctx.connectorBindingId,
+                clusterName: config.cluster_name,
+                message: `Kubernetes namespace listing failed: ${nsListEither.left.message}`,
+                retryable: nsListEither.left.retryable,
+                assertionsReturned: 0,
+                failedReads: [`namespaces: ${nsListEither.left.message}`],
+              }),
+            )
           }
-          for (const item of listEither.right.items ?? []) {
-            const wName = (item.metadata?.name ?? "").trim()
-            if (!wName) {
+          for (const item of nsListEither.right.items ?? []) {
+            const nsName = (item.metadata?.name ?? "").trim()
+            if (!nsName || !K8S_NAMESPACE_PATTERN.test(nsName)) {
               continue
             }
-            const wlUri = `sid:resource:k8s:${clusterSlug}:${ns}/${spec.prefix}/${sanitizeSidSegment(wName)}`
-            const desired =
-              spec.kind === "DaemonSet"
-                ? (item.status?.desiredNumberScheduled ?? 0)
-                : (item.spec?.replicas ?? item.status?.replicas ?? 0)
-            const ready =
-              spec.kind === "DaemonSet"
-                ? (item.status?.numberReady ?? 0)
-                : (item.status?.readyReplicas ?? 0)
-            const warnings = warningReasonsByObject.get(`${spec.kind}/${wName}`) ?? []
-            const podLabels =
-              item.spec?.template?.metadata?.labels ?? item.spec?.selector?.matchLabels
-            const images = (item.spec?.template?.spec?.containers ?? [])
-              .map((c) => c.image ?? "")
-              .filter((img) => img !== "")
-
-            discoveredWorkloads.push({ uri: wlUri, podLabels })
-
-            assertions.push({
-              assertionKind: AssertionKind.NODE_UPSERT,
-              subjectLayer: SidEntityLayer.RESOURCE,
-              subjectUri: wlUri,
-              subjectSubtype: spec.subtype,
-              attributesJson: JSON.stringify({
-                display_name: `${ns}/${spec.prefix}/${wName}`,
-                cluster: config.cluster_name,
-                namespace: ns,
-                kind: spec.kind,
-                name: wName,
-                resource_version: item.metadata?.resourceVersion ?? "",
-                desired_replicas: desired,
-                ready_replicas: ready,
-                healthy: (desired === 0 || ready >= desired) && warnings.length === 0,
-                warning_reasons: warnings,
-                images,
-              }),
-              freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-              ttlSeconds: 900,
-              confidence: 1.0,
-            })
-
-            assertions.push({
-              assertionKind: AssertionKind.EDGE_UPSERT,
-              subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-              subjectUri: nsUri,
-              predicate: "DEPENDS_ON",
-              objectTenantId: ctx.tenantId,
-              objectLayer: SidEntityLayer.RESOURCE,
-              objectUri: wlUri,
-              freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-              ttlSeconds: 900,
-              confidence: 1.0,
-            })
+            if (!config.include_system_namespaces && SYSTEM_NAMESPACES.has(nsName)) {
+              continue
+            }
+            targetNamespaces.push(nsName)
           }
         }
 
-        // Discover Kubernetes Services and link `Service -> REALIZED_BY -> Workload` via label selector
-        const svcUriByName = new Map<string, string>()
-        const svcListEither = yield* Effect.either(
-          k8sRequestJson<{
-            readonly items?: ReadonlyArray<{
-              readonly metadata?: K8sMetadata
-              readonly spec?: {
+        if (targetNamespaces.length === 0) {
+          return []
+        }
+
+        const assertions: Array<MessageInitShape<typeof GraphAssertionInputSchema>> = []
+        const namespaceSummaries: Array<KubernetesNamespaceDiscoveryReadSummary> = []
+        const allFailedReads: Array<string> = []
+        let totalSucceededCoreReads = 0
+        let anyRetryableFailure = false
+
+        for (const ns of targetNamespaces) {
+          const nsUri = `sid:rfs:k8s:${clusterSlug}:ns/${ns}`
+          const nsAssertions: Array<MessageInitShape<typeof GraphAssertionInputSchema>> = []
+          let succeededCoreReads = 0
+          const failedCoreReads: Array<string> = []
+
+          // Fetch Warning Events in namespace (optional graceful degradation on RBAC 403)
+          const eventsEither = yield* Effect.either(
+            k8sRequestJson<{
+              readonly items?: ReadonlyArray<{
                 readonly type?: string
-                readonly selector?: Readonly<Record<string, string>>
-                readonly ports?: ReadonlyArray<{ readonly port?: number }>
-              }
-            }>
-          }>({
-            access,
-            plane: ctx.executionPlane,
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.discoverTopology",
-            method: "GET",
-            apiPath: `/api/v1/namespaces/${ns}/services`,
-          }),
-        )
-        if (Either.isRight(svcListEither)) {
-          for (const svc of svcListEither.right.items ?? []) {
-            const sName = (svc.metadata?.name ?? "").trim()
-            if (!sName) {
-              continue
-            }
-            const svcUri = `sid:rfs:k8s:${clusterSlug}:${ns}/svc/${sanitizeSidSegment(sName)}`
-            svcUriByName.set(sName, svcUri)
-            assertions.push({
-              assertionKind: AssertionKind.NODE_UPSERT,
-              subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-              subjectUri: svcUri,
-              subjectSubtype: "KubernetesService",
-              attributesJson: JSON.stringify({
-                display_name: `${ns}/svc/${sName}`,
-                cluster: config.cluster_name,
-                namespace: ns,
-                service_type: svc.spec?.type ?? "ClusterIP",
-                ports: (svc.spec?.ports ?? []).map((p) => p.port).filter(Boolean),
-              }),
-              freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-              ttlSeconds: 900,
-              confidence: 1.0,
-            })
-            for (const wl of discoveredWorkloads) {
-              if (labelsIncludeSelector(wl.podLabels, svc.spec?.selector)) {
-                assertions.push({
-                  assertionKind: AssertionKind.EDGE_UPSERT,
-                  subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-                  subjectUri: svcUri,
-                  predicate: "REALIZED_BY",
-                  objectTenantId: ctx.tenantId,
-                  objectLayer: SidEntityLayer.RESOURCE,
-                  objectUri: wl.uri,
-                  freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-                  ttlSeconds: 900,
-                  confidence: 1.0,
-                })
+                readonly reason?: string
+                readonly message?: string
+                readonly involvedObject?: {
+                  readonly kind?: string
+                  readonly name?: string
+                }
+              }>
+            }>({
+              access,
+              plane: ctx.executionPlane,
+              connectorId: ctx.connectorBindingId,
+              toolName: "k8s.discoverTopology",
+              method: "GET",
+              apiPath: `/api/v1/namespaces/${ns}/events`,
+            }),
+          )
+          const warningReasonsByObject = new Map<string, Array<string>>()
+          const eventsSucceeded = Either.isRight(eventsEither)
+          const eventsError = Either.isLeft(eventsEither)
+            ? eventsEither.left.message
+            : undefined
+          if (Either.isRight(eventsEither)) {
+            for (const ev of eventsEither.right.items ?? []) {
+              if (ev.type === "Warning" && ev.reason && ev.involvedObject?.name) {
+                const key = `${ev.involvedObject.kind ?? "Pod"}/${ev.involvedObject.name}`
+                const cur = warningReasonsByObject.get(key) ?? []
+                if (!cur.includes(ev.reason)) {
+                  cur.push(ev.reason)
+                }
+                warningReasonsByObject.set(key, cur)
               }
             }
           }
-        }
 
-        // Discover Kubernetes Ingresses and link `Ingress -> DEPENDS_ON -> Service`
-        const ingListEither = yield* Effect.either(
-          k8sRequestJson<{
-            readonly items?: ReadonlyArray<{
-              readonly metadata?: K8sMetadata
-              readonly spec?: {
-                readonly rules?: ReadonlyArray<{
-                  readonly host?: string
-                  readonly http?: {
-                    readonly paths?: ReadonlyArray<{
-                      readonly path?: string
-                      readonly backend?: {
-                        readonly service?: { readonly name?: string }
-                      }
-                    }>
-                  }
-                }>
+          const discoveredWorkloads: Array<{
+            readonly uri: string
+            readonly podLabels: Readonly<Record<string, string>> | undefined
+          }> = []
+
+          const workloadSpecs: ReadonlyArray<{
+            readonly kind: "Deployment" | "StatefulSet" | "DaemonSet"
+            readonly subtype: string
+            readonly prefix: string
+          }> = [
+            { kind: "Deployment", subtype: "KubernetesDeployment", prefix: "deploy" },
+            { kind: "StatefulSet", subtype: "KubernetesStatefulSet", prefix: "sts" },
+            { kind: "DaemonSet", subtype: "KubernetesDaemonSet", prefix: "ds" },
+          ]
+
+          for (const spec of workloadSpecs) {
+            const plural = workloadPlural(spec.kind)
+            const listEither = yield* Effect.either(
+              k8sRequestJson<{ readonly items?: ReadonlyArray<K8sWorkloadObject> }>({
+                access,
+                plane: ctx.executionPlane,
+                connectorId: ctx.connectorBindingId,
+                toolName: "k8s.discoverTopology",
+                method: "GET",
+                apiPath: `/apis/apps/v1/namespaces/${ns}/${plural}`,
+              }),
+            )
+            if (Either.isLeft(listEither)) {
+              const errMsg = `${ns}/${plural}: ${listEither.left.message}`
+              failedCoreReads.push(errMsg)
+              allFailedReads.push(errMsg)
+              if (listEither.left.retryable) {
+                anyRetryableFailure = true
               }
-            }>
-          }>({
-            access,
-            plane: ctx.executionPlane,
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.discoverTopology",
-            method: "GET",
-            apiPath: `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses`,
-          }),
-        )
-        if (Either.isRight(ingListEither)) {
-          for (const ing of ingListEither.right.items ?? []) {
-            const iName = (ing.metadata?.name ?? "").trim()
-            if (!iName) {
               continue
             }
-            const ingUri = `sid:rfs:k8s:${clusterSlug}:${ns}/ing/${sanitizeSidSegment(iName)}`
-            const hosts: Array<string> = []
-            const backendServices = new Set<string>()
-            for (const rule of ing.spec?.rules ?? []) {
-              if (rule.host) {
-                hosts.push(rule.host)
+            succeededCoreReads += 1
+            for (const item of listEither.right.items ?? []) {
+              const wName = (item.metadata?.name ?? "").trim()
+              if (!wName) {
+                continue
               }
-              for (const p of rule.http?.paths ?? []) {
-                if (p.backend?.service?.name) {
-                  backendServices.add(p.backend.service.name)
+              const wlUri = `sid:resource:k8s:${clusterSlug}:${ns}/${spec.prefix}/${sanitizeSidSegment(wName)}`
+              const desired =
+                spec.kind === "DaemonSet"
+                  ? (item.status?.desiredNumberScheduled ?? 0)
+                  : (item.spec?.replicas ?? item.status?.replicas ?? 0)
+              const ready =
+                spec.kind === "DaemonSet"
+                  ? (item.status?.numberReady ?? 0)
+                  : (item.status?.readyReplicas ?? 0)
+              const warnings = warningReasonsByObject.get(`${spec.kind}/${wName}`) ?? []
+              const podLabels =
+                item.spec?.template?.metadata?.labels ?? item.spec?.selector?.matchLabels
+              const images = (item.spec?.template?.spec?.containers ?? [])
+                .map((c) => c.image ?? "")
+                .filter((img) => img !== "")
+
+              discoveredWorkloads.push({ uri: wlUri, podLabels })
+
+              nsAssertions.push({
+                assertionKind: AssertionKind.NODE_UPSERT,
+                subjectLayer: SidEntityLayer.RESOURCE,
+                subjectUri: wlUri,
+                subjectSubtype: spec.subtype,
+                attributesJson: JSON.stringify({
+                  display_name: `${ns}/${spec.prefix}/${wName}`,
+                  cluster: config.cluster_name,
+                  namespace: ns,
+                  kind: spec.kind,
+                  name: wName,
+                  resource_version: item.metadata?.resourceVersion ?? "",
+                  desired_replicas: desired,
+                  ready_replicas: ready,
+                  healthy: (desired === 0 || ready >= desired) && warnings.length === 0,
+                  warning_reasons: warnings,
+                  images,
+                }),
+                freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                ttlSeconds: 900,
+                confidence: 1.0,
+              })
+
+              nsAssertions.push({
+                assertionKind: AssertionKind.EDGE_UPSERT,
+                subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                subjectUri: nsUri,
+                predicate: "DEPENDS_ON",
+                objectTenantId: ctx.tenantId,
+                objectLayer: SidEntityLayer.RESOURCE,
+                objectUri: wlUri,
+                freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                ttlSeconds: 900,
+                confidence: 1.0,
+              })
+            }
+          }
+
+          // Discover Kubernetes Services and link `Service -> REALIZED_BY -> Workload` via label selector
+          const svcUriByName = new Map<string, string>()
+          const svcListEither = yield* Effect.either(
+            k8sRequestJson<{
+              readonly items?: ReadonlyArray<{
+                readonly metadata?: K8sMetadata
+                readonly spec?: {
+                  readonly type?: string
+                  readonly selector?: Readonly<Record<string, string>>
+                  readonly ports?: ReadonlyArray<{ readonly port?: number }>
+                }
+              }>
+            }>({
+              access,
+              plane: ctx.executionPlane,
+              connectorId: ctx.connectorBindingId,
+              toolName: "k8s.discoverTopology",
+              method: "GET",
+              apiPath: `/api/v1/namespaces/${ns}/services`,
+            }),
+          )
+          if (Either.isLeft(svcListEither)) {
+            const errMsg = `${ns}/services: ${svcListEither.left.message}`
+            failedCoreReads.push(errMsg)
+            allFailedReads.push(errMsg)
+            if (svcListEither.left.retryable) {
+              anyRetryableFailure = true
+            }
+          } else {
+            succeededCoreReads += 1
+            for (const svc of svcListEither.right.items ?? []) {
+              const sName = (svc.metadata?.name ?? "").trim()
+              if (!sName) {
+                continue
+              }
+              const svcUri = `sid:rfs:k8s:${clusterSlug}:${ns}/svc/${sanitizeSidSegment(sName)}`
+              svcUriByName.set(sName, svcUri)
+              nsAssertions.push({
+                assertionKind: AssertionKind.NODE_UPSERT,
+                subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                subjectUri: svcUri,
+                subjectSubtype: "KubernetesService",
+                attributesJson: JSON.stringify({
+                  display_name: `${ns}/svc/${sName}`,
+                  cluster: config.cluster_name,
+                  namespace: ns,
+                  service_type: svc.spec?.type ?? "ClusterIP",
+                  ports: (svc.spec?.ports ?? []).map((p) => p.port).filter(Boolean),
+                }),
+                freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                ttlSeconds: 900,
+                confidence: 1.0,
+              })
+              for (const wl of discoveredWorkloads) {
+                if (labelsIncludeSelector(wl.podLabels, svc.spec?.selector)) {
+                  nsAssertions.push({
+                    assertionKind: AssertionKind.EDGE_UPSERT,
+                    subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                    subjectUri: svcUri,
+                    predicate: "REALIZED_BY",
+                    objectTenantId: ctx.tenantId,
+                    objectLayer: SidEntityLayer.RESOURCE,
+                    objectUri: wl.uri,
+                    freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                    ttlSeconds: 900,
+                    confidence: 1.0,
+                  })
                 }
               }
             }
-            assertions.push({
-              assertionKind: AssertionKind.NODE_UPSERT,
-              subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-              subjectUri: ingUri,
-              subjectSubtype: "KubernetesIngress",
-              attributesJson: JSON.stringify({
-                display_name: `${ns}/ing/${iName}`,
-                cluster: config.cluster_name,
-                namespace: ns,
-                hosts,
-              }),
-              freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-              ttlSeconds: 900,
-              confidence: 1.0,
-            })
-            for (const svcName of backendServices) {
-              const targetSvcUri = svcUriByName.get(svcName)
-              if (targetSvcUri) {
-                assertions.push({
-                  assertionKind: AssertionKind.EDGE_UPSERT,
-                  subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-                  subjectUri: ingUri,
-                  predicate: "DEPENDS_ON",
-                  objectTenantId: ctx.tenantId,
-                  objectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
-                  objectUri: targetSvcUri,
-                  freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
-                  ttlSeconds: 900,
-                  confidence: 1.0,
-                })
+          }
+
+          // Discover Kubernetes Ingresses and link `Ingress -> DEPENDS_ON -> Service`
+          const ingListEither = yield* Effect.either(
+            k8sRequestJson<{
+              readonly items?: ReadonlyArray<{
+                readonly metadata?: K8sMetadata
+                readonly spec?: {
+                  readonly rules?: ReadonlyArray<{
+                    readonly host?: string
+                    readonly http?: {
+                      readonly paths?: ReadonlyArray<{
+                        readonly path?: string
+                        readonly backend?: {
+                          readonly service?: { readonly name?: string }
+                        }
+                      }>
+                    }
+                  }>
+                }
+              }>
+            }>({
+              access,
+              plane: ctx.executionPlane,
+              connectorId: ctx.connectorBindingId,
+              toolName: "k8s.discoverTopology",
+              method: "GET",
+              apiPath: `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses`,
+            }),
+          )
+          if (Either.isLeft(ingListEither)) {
+            const errMsg = `${ns}/ingresses: ${ingListEither.left.message}`
+            failedCoreReads.push(errMsg)
+            allFailedReads.push(errMsg)
+            if (ingListEither.left.retryable) {
+              anyRetryableFailure = true
+            }
+          } else {
+            succeededCoreReads += 1
+            for (const ing of ingListEither.right.items ?? []) {
+              const iName = (ing.metadata?.name ?? "").trim()
+              if (!iName) {
+                continue
+              }
+              const ingUri = `sid:rfs:k8s:${clusterSlug}:${ns}/ing/${sanitizeSidSegment(iName)}`
+              const hosts: Array<string> = []
+              const backendServices = new Set<string>()
+              for (const rule of ing.spec?.rules ?? []) {
+                if (rule.host) {
+                  hosts.push(rule.host)
+                }
+                for (const p of rule.http?.paths ?? []) {
+                  if (p.backend?.service?.name) {
+                    backendServices.add(p.backend.service.name)
+                  }
+                }
+              }
+              nsAssertions.push({
+                assertionKind: AssertionKind.NODE_UPSERT,
+                subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                subjectUri: ingUri,
+                subjectSubtype: "KubernetesIngress",
+                attributesJson: JSON.stringify({
+                  display_name: `${ns}/ing/${iName}`,
+                  cluster: config.cluster_name,
+                  namespace: ns,
+                  hosts,
+                }),
+                freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                ttlSeconds: 900,
+                confidence: 1.0,
+              })
+              for (const svcName of backendServices) {
+                const targetSvcUri = svcUriByName.get(svcName)
+                if (targetSvcUri) {
+                  nsAssertions.push({
+                    assertionKind: AssertionKind.EDGE_UPSERT,
+                    subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                    subjectUri: ingUri,
+                    predicate: "DEPENDS_ON",
+                    objectTenantId: ctx.tenantId,
+                    objectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+                    objectUri: targetSvcUri,
+                    freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+                    ttlSeconds: 900,
+                    confidence: 1.0,
+                  })
+                }
               }
             }
           }
-        }
-      }
 
-      return assertions
+          namespaceSummaries.push({
+            namespace: ns,
+            succeededCoreReads,
+            failedCoreReads,
+            eventsSucceeded,
+            ...(eventsError ? { eventsError } : {}),
+          })
+          totalSucceededCoreReads += succeededCoreReads
+
+          // Never pre-emit a namespace node unless >= 1 core inventory read actually succeeded (`K21`)!
+          if (succeededCoreReads > 0) {
+            const confidence =
+              failedCoreReads.length === 0
+                ? 1.0
+                : Number((succeededCoreReads / 5).toFixed(2))
+            assertions.push({
+              assertionKind: AssertionKind.NODE_UPSERT,
+              subjectLayer: SidEntityLayer.RESOURCE_FACING_SERVICE,
+              subjectUri: nsUri,
+              subjectSubtype: "KubernetesNamespace",
+              attributesJson: JSON.stringify({
+                display_name: `${config.cluster_name}/${ns}`,
+                cluster: config.cluster_name,
+                namespace: ns,
+                core_reads_succeeded: succeededCoreReads,
+                core_reads_total: 5,
+                partial_read_failures: failedCoreReads,
+                events_available: eventsSucceeded,
+              }),
+              freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
+              ttlSeconds: 900,
+              confidence,
+            })
+            assertions.push(...nsAssertions)
+          }
+        }
+
+        if (totalSucceededCoreReads === 0) {
+          return yield* Effect.fail(
+            new KubernetesDiscoveryError({
+              connectorId: ctx.connectorBindingId,
+              clusterName: config.cluster_name,
+              message: `Kubernetes discovery failed across all ${targetNamespaces.length} namespace(s): ${allFailedReads.slice(0, 3).join("; ")}`,
+              retryable: anyRetryableFailure,
+              assertionsReturned: 0,
+              failedReads: allFailedReads,
+              namespaceSummaries,
+            }),
+          )
+        }
+
+        return assertions
       }),
     ),
 })

@@ -3,6 +3,7 @@ package drivers
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -47,10 +48,11 @@ type Config struct {
 	KMS     KMSDriver
 	Graph   GraphDriver
 
-	// PostgreSQL 17 (RLS application pool + direct primary logical replication + bootstrap)
+	// PostgreSQL 17 (RLS application pool + direct primary logical replication + bootstrap + platform)
 	PostgresAppDSN         string
 	PostgresReplicationDSN string
 	PostgresBootstrapDSN   string
+	PostgresPlatformDSN    string
 
 	// NATS JetStream (3-node Raft stream + KV leader election)
 	NATSURL       string
@@ -80,11 +82,12 @@ type Config struct {
 	Neo4jMaxReplicationLag time.Duration
 
 	// Temporal Workflow Orchestration & Out-of-Process 1024d `BAAI/bge-m3` Embeddings (`M3`)
-	TemporalAddr      string
-	TemporalNamespace string
-	EmbeddingEndpoint string
-	EmbeddingModel    string
-	EmbeddingAPIKey   string
+	TemporalAddr        string
+	TemporalNamespace   string
+	EmbeddingEndpoint   string
+	EmbeddingModel      string
+	EmbeddingAPIKey     string
+	EmbeddingDimensions int
 
 	// Split-Endpoint S3 SigV4 Attachments & Object Lock WORM Store (`M4`)
 	S3ObjectStoreDriver  string // "" | "s3" | "memory"
@@ -96,6 +99,12 @@ type Config struct {
 	S3AttachmentsBucket  string
 	S3AuditWORMBucket    string
 	S3MaxAttachmentBytes int64
+
+	// Runtime feature, policy, connector, and telemetry switches (`D07`, `D18`)
+	EdgeEnabled         bool
+	OTelSamplingRatio   float64
+	K8sConnectorEnabled bool
+	OPAMode             string
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -162,13 +171,15 @@ func FromEnv(getenv func(string) string) (Config, error) {
 	pgDB := firstNonEmpty(getenv("OPENMSP_PG_DATABASE"), "openmsp")
 	pgPort := firstNonEmpty(getenv("OPENMSP_PG_PORT"), "5432")
 
+	pgHost := firstNonEmpty(getenv("OPENMSP_PG_HOST"), getenv("OPENMSP_PG_CORE_HOST"))
+	pgAppPass := firstNonEmpty(getenv("OPENMSP_PG_PASSWORD"), getenv("OPENMSP_PG_APP_PASSWORD"))
 	pgAppDSN := firstNonEmpty(getenv("OPENMSP_PG_DSN"))
-	if pgAppDSN == "" && strings.TrimSpace(getenv("OPENMSP_PG_HOST")) != "" {
+	if pgAppDSN == "" && pgHost != "" {
 		pgAppDSN = buildPostgresDSN(
-			strings.TrimSpace(getenv("OPENMSP_PG_HOST")),
+			pgHost,
 			pgPort,
 			firstNonEmpty(getenv("OPENMSP_PG_ROLE"), "openmsp_app"),
-			getenv("OPENMSP_PG_PASSWORD"),
+			pgAppPass,
 			pgDB,
 			pgSSL,
 			nil,
@@ -192,16 +203,43 @@ func FromEnv(getenv func(string) string) (Config, error) {
 	}
 
 	pgBootDSN := firstNonEmpty(getenv("OPENMSP_PG_BOOTSTRAP_DSN"))
-	if pgBootDSN == "" && strings.TrimSpace(getenv("OPENMSP_PG_CORE_HOST")) != "" {
-		pgBootDSN = buildPostgresDSN(
-			strings.TrimSpace(getenv("OPENMSP_PG_CORE_HOST")),
-			pgPort,
-			firstNonEmpty(getenv("OPENMSP_PG_SUPER_USER"), "postgres"),
-			getenv("OPENMSP_PG_SUPER_PASSWORD"),
-			pgDB,
-			pgSSL,
-			nil,
-		)
+	if pgBootDSN == "" {
+		bootHost := firstNonEmpty(getenv("OPENMSP_PG_CORE_HOST"))
+		if bootHost == "" && (strings.TrimSpace(getenv("OPENMSP_PG_SUPER_PASSWORD")) != "" || strings.TrimSpace(getenv("OPENMSP_PG_SUPER_USER")) != "") {
+			bootHost = pgHost
+		}
+		if bootHost != "" {
+			pgBootDSN = buildPostgresDSN(
+				bootHost,
+				pgPort,
+				firstNonEmpty(getenv("OPENMSP_PG_SUPER_USER"), "postgres"),
+				getenv("OPENMSP_PG_SUPER_PASSWORD"),
+				pgDB,
+				pgSSL,
+				nil,
+			)
+		}
+	}
+
+	pgPlatformDSN := firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_DSN"))
+	if pgPlatformDSN == "" {
+		if platHost := firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_HOST")); platHost != "" {
+			platPort := firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_PORT"), pgPort, "5432")
+			platDB := firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_DATABASE"), "postgres")
+			platSSL := firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_SSLMODE"), pgSSL)
+			var platUser, platPass string
+			if superUser := strings.TrimSpace(getenv("OPENMSP_PG_PLATFORM_SUPER_USER")); superUser != "" {
+				platUser = superUser
+				platPass = firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_SUPER_PASSWORD"), getenv("OPENMSP_PG_PLATFORM_PASSWORD"))
+			} else if superPass := strings.TrimSpace(getenv("OPENMSP_PG_PLATFORM_SUPER_PASSWORD")); superPass != "" {
+				platUser = firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_USER"), "postgres")
+				platPass = superPass
+			} else {
+				platUser = firstNonEmpty(getenv("OPENMSP_PG_PLATFORM_USER"), "openmsp_platform")
+				platPass = getenv("OPENMSP_PG_PLATFORM_PASSWORD")
+			}
+			pgPlatformDSN = buildPostgresDSN(platHost, platPort, platUser, platPass, platDB, platSSL, nil)
+		}
 	}
 
 	natsURL := firstNonEmpty(getenv("OPENMSP_NATS_URL"))
@@ -304,6 +342,44 @@ func FromEnv(getenv func(string) string) (Config, error) {
 
 	internalCA := strings.TrimSpace(getenv("OPENMSP_INTERNAL_TLS_CA_FILE"))
 
+	edgeEnabled := true
+	if rawEdge := strings.TrimSpace(getenv("OPENMSP_EDGE_ENABLED")); rawEdge != "" {
+		parsed, err := strconv.ParseBool(rawEdge)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid OPENMSP_EDGE_ENABLED %q: %w", rawEdge, err)
+		}
+		edgeEnabled = parsed
+	}
+
+	otelSamplingRatio := 1.0
+	if rawRatio := strings.TrimSpace(getenv("OPENMSP_OTEL_SAMPLING_RATIO")); rawRatio != "" {
+		parsed, err := strconv.ParseFloat(rawRatio, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+			return Config{}, fmt.Errorf("invalid OPENMSP_OTEL_SAMPLING_RATIO %q (must be finite float in [0.0, 1.0])", rawRatio)
+		}
+		otelSamplingRatio = parsed
+	}
+
+	k8sConnectorEnabled := true
+	if rawK8s := strings.TrimSpace(getenv("OPENMSP_K8S_CONNECTOR_ENABLED")); rawK8s != "" {
+		parsed, err := strconv.ParseBool(rawK8s)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid OPENMSP_K8S_CONNECTOR_ENABLED %q: %w", rawK8s, err)
+		}
+		k8sConnectorEnabled = parsed
+	}
+
+	opaMode := strings.ToLower(firstNonEmpty(getenv("OPENMSP_OPA_MODE"), "embedded"))
+
+	embeddingDimensions := 1024
+	if rawDims := firstNonEmpty(getenv("OPENMSP_EMBEDDING_DIMENSIONS"), getenv("OPENMSP_EMBEDDING_DIMS")); rawDims != "" {
+		parsed, err := strconv.Atoi(rawDims)
+		if err != nil || parsed <= 0 || strings.HasPrefix(rawDims, "+") {
+			return Config{}, fmt.Errorf("invalid OPENMSP_EMBEDDING_DIMENSIONS %q", rawDims)
+		}
+		embeddingDimensions = parsed
+	}
+
 	cfg := Config{
 		Profile:                profile,
 		Storage:                storageDrv,
@@ -314,6 +390,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		PostgresAppDSN:         pgAppDSN,
 		PostgresReplicationDSN: pgReplDSN,
 		PostgresBootstrapDSN:   pgBootDSN,
+		PostgresPlatformDSN:    pgPlatformDSN,
 		NATSURL:                natsURL,
 		NATSToken:              strings.TrimSpace(getenv("OPENMSP_NATS_TOKEN")),
 		NATSCredsFile:          strings.TrimSpace(getenv("OPENMSP_NATS_CREDS_FILE")),
@@ -336,6 +413,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		EmbeddingEndpoint:      strings.TrimSpace(getenv("OPENMSP_EMBEDDING_ENDPOINT")),
 		EmbeddingModel:         firstNonEmpty(getenv("OPENMSP_EMBEDDING_MODEL"), "BAAI/bge-m3"),
 		EmbeddingAPIKey:        strings.TrimSpace(getenv("OPENMSP_EMBEDDING_API_KEY")),
+		EmbeddingDimensions:    embeddingDimensions,
 		S3ObjectStoreDriver:    strings.ToLower(strings.TrimSpace(getenv("OPENMSP_OBJECT_STORE_DRIVER"))),
 		S3InternalEndpoint:     firstNonEmpty(getenv("OPENMSP_S3_INTERNAL_ENDPOINT"), getenv("OPENMSP_S3_ENDPOINT")),
 		S3PublicEndpoint:       firstNonEmpty(getenv("OPENMSP_S3_PUBLIC_ENDPOINT"), getenv("OPENMSP_S3_EXTERNAL_ENDPOINT")),
@@ -344,6 +422,10 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		S3SecretKey:            strings.TrimSpace(getenv("OPENMSP_S3_SECRET_KEY")),
 		S3AttachmentsBucket:    firstNonEmpty(getenv("OPENMSP_S3_ATTACHMENTS_BUCKET"), "openmsp-attachments"),
 		S3AuditWORMBucket:      firstNonEmpty(getenv("OPENMSP_S3_AUDIT_WORM_BUCKET"), "openmsp-audit-worm"),
+		EdgeEnabled:            edgeEnabled,
+		OTelSamplingRatio:      otelSamplingRatio,
+		K8sConnectorEnabled:    k8sConnectorEnabled,
+		OPAMode:                opaMode,
 	}
 	if cfg.S3ObjectStoreDriver == "" {
 		if isProd || strings.TrimSpace(cfg.S3InternalEndpoint) != "" {
@@ -354,7 +436,7 @@ func FromEnv(getenv func(string) string) (Config, error) {
 	}
 	if rawMax := strings.TrimSpace(getenv("OPENMSP_S3_MAX_ATTACHMENT_BYTES")); rawMax != "" {
 		parsedMax, pErr := strconv.ParseInt(rawMax, 10, 64)
-		if pErr != nil || parsedMax <= 0 {
+		if pErr != nil || parsedMax <= 0 || strings.HasPrefix(rawMax, "+") {
 			return Config{}, fmt.Errorf("invalid OPENMSP_S3_MAX_ATTACHMENT_BYTES %q", rawMax)
 		}
 		cfg.S3MaxAttachmentBytes = parsedMax
@@ -373,6 +455,23 @@ func (c Config) Validate() error {
 	}
 	isProd := c.Profile == "production-ha"
 
+	if math.IsNaN(c.OTelSamplingRatio) || math.IsInf(c.OTelSamplingRatio, 0) || c.OTelSamplingRatio < 0 || c.OTelSamplingRatio > 1 {
+		return fmt.Errorf("drivers: invalid OPENMSP_OTEL_SAMPLING_RATIO %v (must be in [0.0, 1.0])", c.OTelSamplingRatio)
+	}
+
+	opaMode := strings.ToLower(strings.TrimSpace(c.OPAMode))
+	if opaMode != "" && opaMode != "embedded" {
+		return fmt.Errorf("drivers: unsupported OPENMSP_OPA_MODE %q (only \"embedded\" is supported)", c.OPAMode)
+	}
+
+	if c.EmbeddingDimensions != 0 && c.EmbeddingDimensions != 1024 {
+		return fmt.Errorf("drivers: unsupported OPENMSP_EMBEDDING_DIMENSIONS %d (pgvector knowledge_entries.embedding schema requires 1024)", c.EmbeddingDimensions)
+	}
+
+	if c.S3MaxAttachmentBytes < 0 {
+		return fmt.Errorf("drivers: invalid OPENMSP_S3_MAX_ATTACHMENT_BYTES %d (must be positive)", c.S3MaxAttachmentBytes)
+	}
+
 	switch c.Storage {
 	case StorageMemory:
 		if isProd {
@@ -387,6 +486,10 @@ func (c Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("drivers: unsupported OPENMSP_STORAGE_DRIVER %q", c.Storage)
+	}
+
+	if isProd && strings.TrimSpace(c.PostgresPlatformDSN) != "" && strings.Contains(strings.ToLower(c.PostgresPlatformDSN), "sslmode=disable") {
+		return errors.New("drivers: sslmode=disable on OPENMSP_PG_PLATFORM_DSN is forbidden in production-ha")
 	}
 
 	switch c.Stream {

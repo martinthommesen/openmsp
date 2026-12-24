@@ -1,7 +1,10 @@
 # =============================================================================
-# OpenMSP Local Kubernetes Development Cluster (k3d v0.3 — 100% In-Cluster)
-# Driven by `openmsp dev up` + `tilt up` (see root `Tiltfile`).
+# OpenMSP Local Kubernetes Development Cluster (k3d v1.0.1 — 100% In-Cluster)
+# Driven by `k3d cluster create --config deploy/k3d/k3d-cluster.yaml` + `tilt up`
+# (see root `Tiltfile` and `openmsp dev up`).
 #   - Registry & host ports bound strictly to `127.0.0.1`.
+#   - LoadBalancer HTTP uses `127.0.0.1:8088:80` so `127.0.0.1:8080` remains
+#     reserved exclusively for Tilt's `openmsp-control-plane` port-forward!
 #   - No hardcoded `hostAliases`: preserves k3d's automatic cross-platform
 #     `host.k3d.internal` bridge IP injection across Linux, macOS, and Windows!
 #   - Temporal `:7233` & Neo4j `:7687` remain strictly internal behind default-
@@ -20,7 +23,7 @@ registries:
     host: "127.0.0.1"
     hostPort: "5111"
 ports:
-  - port: 127.0.0.1:8080:80
+  - port: 127.0.0.1:8088:80
     nodeFilters:
       - loadbalancer
   - port: 127.0.0.1:8443:443

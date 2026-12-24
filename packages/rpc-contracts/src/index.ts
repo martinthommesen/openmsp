@@ -1,4 +1,10 @@
-import { createClient, ConnectError, type Client, type Transport } from "@connectrpc/connect"
+import {
+  Code,
+  ConnectError,
+  createClient,
+  type Client,
+  type Transport,
+} from "@connectrpc/connect"
 import { createConnectTransport } from "@connectrpc/connect-web"
 import { Context, Data, Effect, Layer } from "effect"
 
@@ -53,6 +59,12 @@ export class OpenMspRpc extends Context.Tag("@openmsp/OpenMspRpc")<
 export interface RpcConfig {
   readonly baseUrl: string
   readonly getHeaders?: () => Record<string, string> | Promise<Record<string, string>>
+  readonly defaultTimeoutMs?: number
+}
+
+export interface CallRpcOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
 }
 
 export const makeClientsFromTransport = (transport: Transport): OpenMspClients => ({
@@ -97,13 +109,28 @@ export const generateW3cTraceparent = (): string => {
   return `00-${traceId}-${spanId}-01`
 }
 
+const isAbortSignalLike = (value: unknown): value is AbortSignal =>
+  typeof value === "object" &&
+  value !== null &&
+  "aborted" in value &&
+  typeof (value as AbortSignal).addEventListener === "function"
+
 export const makeWebRpcLayer = (config: RpcConfig): Layer.Layer<OpenMspRpc> =>
   Layer.sync(OpenMspRpc, () => {
     const transport = createConnectTransport({
       baseUrl: config.baseUrl,
+      ...(config.defaultTimeoutMs !== undefined
+        ? { defaultTimeoutMs: config.defaultTimeoutMs }
+        : {}),
       interceptors: [
         (next) => async (req) => {
+          if (req.signal.aborted) {
+            throw new ConnectError("request aborted", Code.Canceled)
+          }
           const extra = (await config.getHeaders?.()) ?? {}
+          if (req.signal.aborted) {
+            throw new ConnectError("request aborted", Code.Canceled)
+          }
           for (const [k, v] of Object.entries(extra)) {
             req.header.set(k, v)
           }
@@ -117,19 +144,106 @@ export const makeWebRpcLayer = (config: RpcConfig): Layer.Layer<OpenMspRpc> =>
     return makeClientsFromTransport(transport)
   })
 
-/** Wraps any unary ConnectRPC promise into a typed Effect<Res, RpcCallError>. */
+/**
+ * Wraps any unary ConnectRPC promise into a typed `Effect<Res, RpcCallError>`,
+ * forwarding both Effect fiber interruption and an optional caller `AbortSignal`
+ * (e.g. TanStack Query cancellation) plus optional per-call `timeoutMs` into the
+ * underlying ConnectRPC transport call.
+ */
 export const callRpc = <Res>(
   procedure: string,
   invoke: (signal: AbortSignal) => Promise<Res>,
-): Effect.Effect<Res, RpcCallError> =>
-  Effect.tryPromise({
-    try: (signal) => invoke(signal),
+  options?: CallRpcOptions | AbortSignal,
+): Effect.Effect<Res, RpcCallError> => {
+  const callerSignal = isAbortSignalLike(options) ? options : options?.signal
+  const timeoutMs = isAbortSignalLike(options) ? undefined : options?.timeoutMs
+  let linkedController: AbortController | undefined
+
+  return Effect.tryPromise({
+    try: async (effectSignal) => {
+      if (!callerSignal && (timeoutMs === undefined || timeoutMs <= 0)) {
+        return invoke(effectSignal)
+      }
+
+      const controller = new AbortController()
+      linkedController = controller
+      const abortFrom = (source: AbortSignal) => {
+        if (!controller.signal.aborted) {
+          controller.abort(source.reason)
+        }
+      }
+
+      if (effectSignal.aborted) {
+        abortFrom(effectSignal)
+      } else if (callerSignal?.aborted) {
+        abortFrom(callerSignal)
+      }
+
+      const onEffectAbort = () => abortFrom(effectSignal)
+      const onCallerAbort = () => {
+        if (callerSignal) {
+          abortFrom(callerSignal)
+        }
+      }
+
+      effectSignal.addEventListener("abort", onEffectAbort, { once: true })
+      callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
+
+      let timer: ReturnType<typeof setTimeout> | undefined
+      if (timeoutMs !== undefined && timeoutMs > 0 && !controller.signal.aborted) {
+        timer = setTimeout(() => {
+          if (!controller.signal.aborted) {
+            controller.abort(
+              new ConnectError(
+                `RPC ${procedure} timed out after ${timeoutMs}ms`,
+                Code.DeadlineExceeded,
+              ),
+            )
+          }
+        }, timeoutMs)
+      }
+
+      try {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason instanceof ConnectError
+            ? controller.signal.reason
+            : new ConnectError("request aborted", Code.Canceled)
+        }
+        return await invoke(controller.signal)
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+        }
+        effectSignal.removeEventListener("abort", onEffectAbort)
+        callerSignal?.removeEventListener("abort", onCallerAbort)
+      }
+    },
     catch: (cause) => {
       if (cause instanceof ConnectError) {
         return new RpcCallError({
           procedure,
           code: cause.code,
           message: cause.rawMessage,
+          cause,
+        })
+      }
+      if (linkedController?.signal.reason instanceof ConnectError) {
+        const reason = linkedController.signal.reason
+        return new RpcCallError({
+          procedure,
+          code: reason.code,
+          message: reason.rawMessage,
+          cause,
+        })
+      }
+      if (
+        (cause instanceof Error && cause.name === "AbortError") ||
+        callerSignal?.aborted
+      ) {
+        return new RpcCallError({
+          procedure,
+          code: Code.Canceled,
+          message: cause instanceof Error ? cause.message : "request aborted",
           cause,
         })
       }
@@ -141,3 +255,4 @@ export const callRpc = <Res>(
       })
     },
   })
+}

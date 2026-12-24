@@ -33,9 +33,9 @@ func TestEmbeddedOPAAgentAutonomyPolicy(t *testing.T) {
 
 	// 1. Tier 1 (100% Supervised) MUST pause even on untainted low_risk_catalog
 	d1, err := eng.Evaluate(ctx, EvaluationInput{
-		Tenant: baseTenant("tier_1_supervised"),
-		Agent:  AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.99, TaintedUntrustedInput: false},
-		Tool:   ToolInput{Name: "argocd.syncApplication", MutationClass: "low_risk_catalog"},
+		Tenant:  baseTenant("tier_1_supervised"),
+		Agent:   AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.99, TaintedUntrustedInput: false},
+		Tool:    ToolInput{Name: "argocd.syncApplication", MutationClass: "low_risk_catalog"},
 		Targets: []TargetInput{{TenantID: "tenant-acme", SidURI: "sid:resource:k8s:dev:app"}},
 	})
 	if err != nil || d1.Outcome != "REQUIRE_HUMAN_APPROVAL" {
@@ -44,9 +44,9 @@ func TestEmbeddedOPAAgentAutonomyPolicy(t *testing.T) {
 
 	// 2. Tainted input MUST block unattended low_risk_catalog in Tier 3
 	d2, err := eng.Evaluate(ctx, EvaluationInput{
-		Tenant: baseTenant("tier_3_autonomous"),
-		Agent:  AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.99, TaintedUntrustedInput: true},
-		Tool:   ToolInput{Name: "argocd.syncApplication", MutationClass: "low_risk_catalog"},
+		Tenant:  baseTenant("tier_3_autonomous"),
+		Agent:   AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.99, TaintedUntrustedInput: true},
+		Tool:    ToolInput{Name: "argocd.syncApplication", MutationClass: "low_risk_catalog"},
 		Targets: []TargetInput{{TenantID: "tenant-acme", SidURI: "sid:resource:k8s:dev:app"}},
 	})
 	if err != nil || d2.Outcome != "REQUIRE_HUMAN_APPROVAL" {
@@ -55,9 +55,9 @@ func TestEmbeddedOPAAgentAutonomyPolicy(t *testing.T) {
 
 	// 3. Clean Tier 3 within sliding budget auto-executes and charges >= 1 blast unit
 	d3, err := eng.Evaluate(ctx, EvaluationInput{
-		Tenant: baseTenant("tier_3_autonomous"),
-		Agent:  AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.96, TaintedUntrustedInput: false},
-		Tool:   ToolInput{Name: "argocd.rollbackToRevision", MutationClass: "state_mutation"},
+		Tenant:  baseTenant("tier_3_autonomous"),
+		Agent:   AgentInput{BoundTenantID: "tenant-acme", Confidence: 0.96, TaintedUntrustedInput: false},
+		Tool:    ToolInput{Name: "argocd.rollbackToRevision", MutationClass: "state_mutation"},
 		Targets: []TargetInput{{TenantID: "tenant-acme", SidURI: "sid:resource:k8s:prod:worker"}},
 		BlastRadius: BlastRadiusInput{
 			AuthorizedImpactedServices: []ServiceImpactInput{{

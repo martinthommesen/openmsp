@@ -19,8 +19,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/authz"
@@ -30,6 +28,8 @@ import (
 	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/nats-io/nats.go"
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	temporalclient "go.temporal.io/sdk/client"
@@ -312,11 +312,11 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		embeddedTexts      []string
 		llmPromptsReceived []string
 		argoRevisionByApp  = map[string]string{
-			"bergen-checkout":  "a81f2c9",
-			"fjord-payments":   "a81f2c9",
+			"bergen-checkout": "a81f2c9",
+			"fjord-payments":  "a81f2c9",
 		}
-		argoAuthHeaders    = map[string]string{}
-		webhookDeliveries  []struct {
+		argoAuthHeaders   = map[string]string{}
+		webhookDeliveries []struct {
 			Timestamp string
 			Signature string
 			Body      string
@@ -443,7 +443,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 							"labels": map[string]string{"environment": "production"},
 						},
 						"status": map[string]any{
-							"sync":   map[string]any{"revision": fjordRev},
+							"sync":   map[string]any{"status": "Synced", "revision": fjordRev},
 							"health": map[string]any{"status": "Healthy"},
 							"resources": []map[string]any{
 								{
@@ -475,8 +475,9 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": map[string]any{
-					"sync":   map[string]any{"revision": currRev},
-					"health": map[string]any{"status": "Healthy"},
+					"sync":           map[string]any{"status": "Synced", "revision": currRev},
+					"health":         map[string]any{"status": "Healthy"},
+					"operationState": map[string]any{"phase": "Succeeded"},
 				},
 			})
 			return
@@ -495,8 +496,9 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": map[string]any{
-					"sync":   map[string]any{"revision": currRev},
-					"health": map[string]any{"status": "Healthy"},
+					"sync":           map[string]any{"status": "Synced", "revision": currRev},
+					"health":         map[string]any{"status": "Healthy"},
+					"operationState": map[string]any{"phase": "Succeeded"},
 				},
 			})
 			return
@@ -531,10 +533,11 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	defer mockWebhookSrv.Close()
 
 	// =========================================================================
-	// 3. Bootstrap Schema 001..004 & Start Go Control Plane (:8080 + :8444 mTLS 1.3)
+	// 3. Bootstrap Schema 001..007 & Start Go Control Plane (:8080 + :8444 mTLS 1.3)
 	// =========================================================================
 	bootOpts := bootstrap.Options{
 		Profile:              "k3d-dev",
+		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
 		PostgresBootstrapDSN: pgSuperDSN,
 		PostgresAppDSN:       pgAppDSN,

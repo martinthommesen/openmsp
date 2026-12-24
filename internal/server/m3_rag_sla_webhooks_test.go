@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -540,5 +542,213 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	}))
 	if len(delivsAfter.Msg.GetDeliveries()) != 1 || delivsAfter.Msg.Deliveries[0].Status != "delivered" {
 		t.Fatalf("expected status delivered after replay, got %+v", delivsAfter.Msg.GetDeliveries())
+	}
+}
+
+func TestSLABusinessCalendarDeadlineProjectionPausedPrefixAndTypedDelta(t *testing.T) {
+	ctx := context.Background()
+	state, err := NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+
+	winJSON := `[{"days":[1,2,3,4,5],"start":"08:00","end":"17:00"}]`
+	cal := &v1.BusinessCalendar{
+		Id:                id.NewV7(),
+		TenantId:          id.DemoTenantOsloLogisticsID,
+		Name:              "UTC Mon-Fri 08-17",
+		IanaTimezone:      "UTC",
+		WeeklyWindowsJson: winJSON,
+	}
+	pol := &v1.SlaPolicy{
+		Id:            id.NewV7(),
+		TenantId:      id.DemoTenantOsloLogisticsID,
+		Name:          "B18 60m Resolution",
+		TierCode:      "gold",
+		CalendarId:    cal.Id,
+		PauseOnStates: []string{"held", "pending"},
+		TargetRules: []*v1.SlaTargetRule{
+			{
+				Kind:                 v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+				Priority:             1,
+				ResolutionTargetSecs: 3600,
+			},
+		},
+	}
+
+	// B18: Friday 2026-05-15 16:30 UTC + 60 business minutes -> Monday 2026-05-18 08:30 UTC (NOT Friday 17:30!)
+	fri1630 := time.Date(2026, 5, 15, 16, 30, 0, 0, time.UTC)
+	fri1631 := time.Date(2026, 5, 15, 16, 31, 0, 0, time.UTC)
+	wantMon0830 := time.Date(2026, 5, 18, 8, 30, 0, 0, time.UTC)
+
+	timers := DeriveInitialSLATimersWithCalendar(pol, cal, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
+	if len(timers) != 1 || !timers[0].ProjectedBreachAt.AsTime().Equal(wantMon0830) {
+		t.Fatalf("B18: expected DeriveInitialSLATimersWithCalendar projected breach %v, got %+v", wantMon0830, timers)
+	}
+
+	// Populate 1,024 paused work items plus 1 active work item to verify paused prefix never starves active SLA scanning.
+	wiActiveID := id.NewV7()
+	state.mu.Lock()
+	state.calendars[id.DemoTenantOsloLogisticsID] = []*v1.BusinessCalendar{cal}
+	state.slaPolicies[id.DemoTenantOsloLogisticsID] = []*v1.SlaPolicy{pol}
+	for i := 0; i < 1024; i++ {
+		pid := id.NewV7()
+		state.workItems[pid] = &v1.WorkItem{
+			Id:             pid,
+			TenantId:       id.DemoTenantOsloLogisticsID,
+			Kind:           v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+			DisplayKey:     fmt.Sprintf("INC-PAUSED-%d", i),
+			LifecycleState: "AWAITING_CLIENT_INFO",
+			Priority:       2,
+			SlaPolicyId:    pol.Id,
+			Version:        1,
+			SlaTimers: []*v1.SlaTimerSnapshot{
+				{
+					MetricKind:         "resolution",
+					TargetDurationSecs: 3600,
+					ClockRunning:       false,
+					LastResumedAt:      timestamppb.New(fri1630),
+					PausedAt:           timestamppb.New(fri1630),
+				},
+			},
+		}
+	}
+	state.workItems[wiActiveID] = &v1.WorkItem{
+		Id:             wiActiveID,
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		Kind:           v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		DisplayKey:     "INC-ACTIVE-B18",
+		LifecycleState: "OPEN",
+		Priority:       1,
+		SlaPolicyId:    pol.Id,
+		Version:        1,
+		SlaTimers:      timers,
+	}
+	state.mu.Unlock()
+
+	if _, err := state.TickSLATimersAt(ctx, fri1631); err != nil {
+		t.Fatalf("TickSLATimersAt(16:31): %v", err)
+	}
+	state.mu.RLock()
+	activeTimer := state.workItems[wiActiveID].SlaTimers[0]
+	gotProj := activeTimer.ProjectedBreachAt.AsTime().UTC()
+	gotActive := activeTimer.AccumulatedActiveSecs
+	state.mu.RUnlock()
+	if gotActive != 60 || !gotProj.Equal(wantMon0830) {
+		t.Fatalf("B18: at Friday 16:31 expected active=60s and projected=%v, got active=%ds projected=%v", wantMon0830, gotActive, gotProj)
+	}
+
+	// Week-long outage gap (Friday 16:31 -> next Monday 2026-05-25 08:30): MUST accrue full business time & breach + emit typed SLA_TIMER_UPDATE delta (B12)!
+	nextMon := time.Date(2026, 5, 25, 8, 30, 0, 0, time.UTC)
+	evs, err := state.TickSLATimersAt(ctx, nextMon)
+	if err != nil {
+		t.Fatalf("TickSLATimersAt(week gap): %v", err)
+	}
+	foundBreach := false
+	for _, ev := range evs {
+		if ev.WorkItemID == wiActiveID && ev.ThresholdKind == "breached" {
+			foundBreach = true
+			break
+		}
+	}
+	if !foundBreach {
+		t.Fatalf("B18: expected active work item after 1,024 paused timers to breach across week gap, got %+v", evs)
+	}
+
+	state.mu.RLock()
+	foundTypedDelta := false
+	for i := 0; i < state.deltaCount; i++ {
+		d := state.deltaLog[(state.deltaHead+i)%len(state.deltaLog)]
+		if d != nil && d.EntityId == wiActiveID && d.EnvelopeKind == v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE && len(d.SlaTimers) == 1 && d.SlaTimers[0].Breached {
+			foundTypedDelta = true
+			break
+		}
+	}
+	state.mu.RUnlock()
+	if !foundTypedDelta {
+		t.Fatal("B12: expected SLA escalation in memory mode to emit DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE delta with SlaTimers")
+	}
+}
+
+func TestWebhookLosslessQueueCursorBoundaryAndTMFMapping(t *testing.T) {
+	ctx := context.Background()
+	state, err := NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+	state.AllowLoopbackWebhooksForTest = true
+
+	// B21: Verify TMF API routing for TMF638, TMF639, TMF655, TMF656, TMF635 and removal of TMF651
+	cases := []struct {
+		subject string
+		ceType  string
+		payload string
+		want    string
+	}{
+		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"change"}`, "TMF655"},
+		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"problem"}`, "TMF656"},
+		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"service_order"}`, "TMF641"},
+		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"trouble_ticket"}`, "TMF621"},
+		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"customer_facing_service","SubjectURI":"sid:cfs:t1:payments"}`, "TMF638"},
+		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"resource_facing_service","SubjectURI":"sid:rfs:t1:gateway"}`, "TMF639"},
+		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"resource","SubjectURI":"sid:resource:k8s:deploy/api"}`, "TMF639"},
+		{"openmsp.t1.usage", "io.openmsp.v1.metering.usage_statement.generated", `{"billing_period":"2026-03"}`, "TMF635"},
+		{"openmsp.t1.approvals", "io.openmsp.v1.approval.created", `{"id":"apr-1"}`, ""},
+	}
+	for _, tc := range cases {
+		if got := mapCollectionOrSubjectToTMFAPI(tc.subject, tc.ceType, []byte(tc.payload)); got != tc.want {
+			t.Fatalf("B21: mapCollectionOrSubjectToTMFAPI(%q, %q, %s) = %q, want %q", tc.subject, tc.ceType, tc.payload, got, tc.want)
+		}
+	}
+
+	// B13: With background reader paused, 513 eligible WAL webhook triggers MUST ALL be buffered (0 dropped!).
+	var deliveredCount atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deliveredCount.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer receiver.Close()
+
+	subID := id.NewV7()
+	state.mu.Lock()
+	state.hubSubscriptions[subID] = &v1.HubSubscription{
+		Id:          subID,
+		TenantId:    id.DemoTenantOsloLogisticsID,
+		TmfApiCode:  "TMF638",
+		CallbackUrl: receiver.URL + "/events",
+		Active:      true,
+	}
+	// Subscription starts at seq 501 — historical seqs 1..500 MUST NOT be delivered to it!
+	state.hubSubCreatedSeq[subID] = 501
+	state.mu.Unlock()
+
+	for seq := uint64(1); seq <= 513; seq++ {
+		state.TriggerWebhookForWALEvent(seq, streaming.RelayedWALEvent{
+			TenantID:         id.DemoTenantOsloLogisticsID,
+			NATSSubject:      "openmsp." + id.DemoTenantOsloLogisticsID + ".graph_assertions",
+			Visibility:       "tenant_internal",
+			CEType:           "io.openmsp.v1.topology.assertion",
+			TokenizedPayload: []byte(`{"SubjectLayer":"customer_facing_service","SubjectURI":"sid:cfs:oslo:fleet"}`),
+		})
+	}
+	if pending := state.PendingWebhookTriggerCount(); pending != 513 {
+		t.Fatalf("B13: expected all 513 triggers buffered while reader paused (zero drops), got %d", pending)
+	}
+
+	attempted, delivered, err := state.ProcessPendingWebhooksAt(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ProcessPendingWebhooksAt: %v", err)
+	}
+	if attempted != 13 || delivered != 13 || deliveredCount.Load() != 13 {
+		t.Fatalf("B13: expected exactly 13 post-registration events (seqs 501..513) delivered, got attempted=%d delivered=%d hits=%d",
+			attempted, delivered, deliveredCount.Load())
+	}
+	state.mu.RLock()
+	lastDisp := state.hubSubLastDispatchedSeq[subID]
+	state.mu.RUnlock()
+	if lastDisp != 513 {
+		t.Fatalf("B13: expected hubSubLastDispatchedSeq=513, got %d", lastDisp)
 	}
 }

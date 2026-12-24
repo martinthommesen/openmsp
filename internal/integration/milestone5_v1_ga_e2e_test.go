@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +29,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/nats-io/nats.go"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	temporalclient "go.temporal.io/sdk/client"
@@ -270,40 +274,42 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	defer mockZitadel.Close()
 
 	bootRes, err := bootstrap.Run(ctx, bootstrap.Options{
-		Profile:              "k3d-dev",
-		IAMMode:              "bundled-zitadel",
-		PostgresBootstrapDSN: pgSuperDSN,
-		PostgresAppDSN:       pgAppDSN,
-		PostgresAppPassword:  pgAppPass,
-		PostgresWALPassword:  pgWALPass,
-		OpenBaoAddr:          baoAddr,
-		OpenBaoToken:         baoRootToken,
-		OpenBaoTransitMount:  "transit",
-		SpiceDBAddr:          spiceC.HostPort,
-		SpiceDBPSK:           spicePSK,
-		SpiceDBInsecure:      true,
-		NATSURL:              natsURL,
-		Neo4jBoltURIs:        []string{neoURI},
-		Neo4jUsername:        "neo4j",
-		Neo4jPassword:        neo4jPass,
-		S3InternalEndpoint:   s3Endpoint,
-		S3Region:             "eu-north-1",
-		S3AccessKey:          s3AccessKey,
-		S3SecretKey:          s3SecretKey,
-		S3AttachmentsBucket:  "openmsp-attachments",
-		S3AuditWORMBucket:    "openmsp-audit-worm",
-		ZitadelAdminURL:      mockZitadel.URL,
-		ZitadelAdminPAT:      "zitadel-bootstrap-pat",
-		ZitadelRedirectURIs:  []string{"http://localhost:8080/auth/callback"},
+		Profile:               "k3d-dev",
+		SeedDemo:              true,
+		IAMMode:               "bundled-zitadel",
+		PostgresBootstrapDSN:  pgSuperDSN,
+		PostgresAppDSN:        pgAppDSN,
+		PostgresAppPassword:   pgAppPass,
+		PostgresWALPassword:   pgWALPass,
+		OpenBaoAddr:           baoAddr,
+		OpenBaoToken:          baoRootToken,
+		OpenBaoTransitMount:   "transit",
+		SpiceDBAddr:           spiceC.HostPort,
+		SpiceDBPSK:            spicePSK,
+		SpiceDBInsecure:       true,
+		NATSURL:               natsURL,
+		Neo4jBoltURIs:         []string{neoURI},
+		Neo4jUsername:         "neo4j",
+		Neo4jPassword:         neo4jPass,
+		S3InternalEndpoint:    s3Endpoint,
+		S3Region:              "eu-north-1",
+		S3AccessKey:           s3AccessKey,
+		S3SecretKey:           s3SecretKey,
+		S3AttachmentsBucket:   "openmsp-attachments",
+		S3AuditWORMBucket:     "openmsp-audit-worm",
+		ZitadelAdminURL:       mockZitadel.URL,
+		ZitadelAdminPAT:       "zitadel-bootstrap-pat",
+		ZitadelRedirectURIs:   []string{"http://localhost:8080/auth/callback"},
+		ZitadelPostLogoutURIs: []string{"http://localhost:8080/"},
 	})
 	if err != nil {
-		t.Fatalf("bootstrap.Run(v1.0.0) failed: %v", err)
+		t.Fatalf("bootstrap.Run(v1.0.1) failed: %v", err)
 	}
 	if bootRes.OIDCWebClientID != "openmsp-web-pkce-v1@openmsp" || bootRes.ZitadelProjectID != "zit-proj-v1-ga" {
 		t.Fatalf("expected Stage 2b Zitadel OIDC IDs in bootstrap result, got %+v", bootRes)
 	}
 
-	// Verify schema_version = '1.0.0' AND FORCE ROW LEVEL SECURITY under openmsp_app (`NOBYPASSRLS`)!
+	// Verify schema_version = '1.0.1' AND FORCE ROW LEVEL SECURITY under openmsp_app (`NOBYPASSRLS`)!
 	rlsConn, err := pgx.Connect(ctx, pgAppDSN)
 	if err != nil {
 		t.Fatalf("connect openmsp_app: %v", err)
@@ -321,8 +327,8 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("read store_metadata.schema_version: %v", err)
 	}
 	_ = metaTx.Commit(ctx)
-	if schemaVer != "1.0.0" {
-		t.Fatalf("expected PostgreSQL schema_version = '1.0.0', got %q", schemaVer)
+	if schemaVer != "1.0.1" {
+		t.Fatalf("expected PostgreSQL schema_version = '1.0.1', got %q", schemaVer)
 	}
 	// With empty GUC context under FORCE RLS, selecting from public.scim_tokens / incident_pages / tenant_usage_statements MUST return 0 rows!
 	for _, tbl := range []string{"public.scim_tokens", "public.oncall_schedules", "public.incident_pages", "public.tenant_usage_statements"} {
@@ -583,8 +589,8 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	//    Over `:8443` SPIFFE mTLS -> Signal `openmsp.oncall.ack` Completion!
 	// =========================================================================
 	var (
-		pagerMu     sync.Mutex
-		pagedSteps  []float64
+		pagerMu    sync.Mutex
+		pagedSteps []float64
 	)
 	pagerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -636,14 +642,14 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("UpsertOnCallSchedule: %v", err)
 	}
 
-	// Step 1 paged immediately with 2s ack window -> advances to Step 2 after 2-second Temporal durable timer!
+	// Step 1 paged synchronously at t=0 (`DelaySeconds: 0`), Step 2 waits 2s (`K28`) before advancing!
 	polRes, err := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
 		TenantId: id.DemoTenantFjordBankID,
 		TeamId:   teamID,
 		Name:     "Fast 2s Live Temporal Escalation",
 		Steps: []*v1.EscalationStep{
-			{StepNumber: 1, DelaySeconds: 2, TargetKind: "schedule", TargetId: schedRes.Msg.Schedule.Id},
-			{StepNumber: 2, DelaySeconds: 30, TargetKind: "team_lead", TargetId: teamID},
+			{StepNumber: 1, DelaySeconds: 0, TargetKind: "schedule", TargetId: schedRes.Msg.Schedule.Id},
+			{StepNumber: 2, DelaySeconds: 2, TargetKind: "team_lead", TargetId: teamID},
 		},
 		RepeatCycles:           1,
 		AutoTriggerMaxPriority: 0,
@@ -689,6 +695,14 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("expected at least 2 CloudEvents paging webhooks (Step 1 + Step 2), got %d", gotSteps)
 	}
 
+	// B27 (active): Deleting escalation policy while active TRIGGERED page exists MUST fail closed and keep page active!
+	if _, delActiveErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		TenantId: id.DemoTenantFjordBankID,
+		PolicyId: polRes.Msg.Policy.Id,
+	})); connect.CodeOf(delActiveErr) != connect.CodeFailedPrecondition {
+		t.Fatalf("B27: expected CodeFailedPrecondition deleting policy with active page in live PG17, got %v", delActiveErr)
+	}
+
 	// Acknowledge & resolve -> signals `openmsp.oncall.ack` to complete Temporal workflow!
 	ackRes, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
 		TenantId: id.DemoTenantFjordBankID,
@@ -700,9 +714,92 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("AcknowledgeIncidentPage(resolve): err=%v page=%+v", err, ackRes.Msg.GetPage())
 	}
 
+	// B33 (live PG17): A failed child ticket CAS write with AutoResolvePagesActorID MUST roll back and keep its active page TRIGGERED!
+	b33WI, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId: id.DemoTenantFjordBankID,
+		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:    "B33 Live PG17 Child Ticket",
+		Priority: 2,
+	}))
+	if err != nil {
+		t.Fatalf("B33 CreateWorkItem: %v", err)
+	}
+	b33PageRes, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		TenantId:           id.DemoTenantFjordBankID,
+		EscalationPolicyId: polRes.Msg.Policy.Id,
+		WorkItemId:         b33WI.Msg.WorkItem.Id,
+		Summary:            "B33 Active Page Must Survive Failed Child CAS",
+	}))
+	if err != nil {
+		t.Fatalf("B33 TriggerIncidentPage: %v", err)
+	}
+	b33Sess := postgres.SessionContext{
+		ScopeMode:           "platform_admin",
+		ActorPseudonymID:    id.DemoActorAstridID,
+		ProviderID:          id.DemoProviderNordicCloudID,
+		AuthorizedTenantIDs: []string{id.DemoTenantFjordBankID},
+		WriteTenantID:       id.DemoTenantFjordBankID,
+	}
+	b33StaleWI := b33WI.Msg.WorkItem
+	b33StaleWI.LifecycleState = "RESOLVED"
+	if _, _, _, casErr := cpState.PGStore.UpdateWorkItemCAS(ctx, b33Sess, postgres.UpdateWorkItemCASInput{
+		WorkItem:                b33StaleWI,
+		ExpectedVersion:         99, // deliberate CAS conflict!
+		AutoResolvePagesActorID: id.DemoActorAstridID,
+	}); !errors.Is(casErr, postgres.ErrVersionConflict) {
+		t.Fatalf("B33: expected ErrVersionConflict on stale UpdateWorkItemCAS, got %v", casErr)
+	}
+	b33Pages, err := opsClient.ListIncidentPages(ctx, connect.NewRequest(&v1.ListIncidentPagesRequest{
+		TenantId: id.DemoTenantFjordBankID,
+	}))
+	if err != nil {
+		t.Fatalf("B33 ListIncidentPages: %v", err)
+	}
+	b33StillActive := false
+	for _, p := range b33Pages.Msg.Pages {
+		if p.Id == b33PageRes.Msg.Page.Id && p.Status == "TRIGGERED" {
+			b33StillActive = true
+		}
+	}
+	if !b33StillActive {
+		t.Fatalf("B33 VIOLATION: failed child CAS closed active incident page %s!", b33PageRes.Msg.Page.Id)
+	}
+	if _, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
+		TenantId: id.DemoTenantFjordBankID,
+		PageId:   b33PageRes.Msg.Page.Id,
+		Resolve:  true,
+		Note:     "Cleanup after B33 check",
+	})); err != nil {
+		t.Fatalf("B33 cleanup resolve page: %v", err)
+	}
+
+	// B27 (historical): Deleting policy once all pages are RESOLVED soft-archives it and preserves resolved pages!
+	if _, delHistErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		TenantId: id.DemoTenantFjordBankID,
+		PolicyId: polRes.Msg.Policy.Id,
+	})); delHistErr != nil {
+		t.Fatalf("B27: expected DeleteEscalationPolicy to soft-archive cleanly once pages resolved, got %v", delHistErr)
+	}
+	histPagesAfterDel, err := opsClient.ListIncidentPages(ctx, connect.NewRequest(&v1.ListIncidentPagesRequest{
+		TenantId: id.DemoTenantFjordBankID,
+	}))
+	if err != nil {
+		t.Fatalf("B27 ListIncidentPages after policy delete: %v", err)
+	}
+	foundResolvedPage := false
+	for _, p := range histPagesAfterDel.Msg.Pages {
+		if p.Id == pageID && p.Status == "RESOLVED" {
+			foundResolvedPage = true
+			break
+		}
+	}
+	if !foundResolvedPage {
+		t.Fatalf("B27 VIOLATION: resolved page %s disappeared after DeleteEscalationPolicy!", pageID)
+	}
+
 	// =========================================================================
-	// 6. Live OpenBao-Signed `TMF635` Usage Statement, GitOps Drift Lock,
-	//    S3 WORM Merkle Seal & Isolated `:9090/metrics` Verification
+	// 6. Live OpenBao-Signed `TMF635` Usage Statement (`B24` Temporal Invariance),
+	//    GitOps Drift Lock (`B07`/`B23`), S3 WORM Merkle Seal & `:9090/metrics` (`D15`)
 	// =========================================================================
 	usgReq, _ := http.NewRequestWithContext(
 		ctx,
@@ -735,6 +832,93 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("expected live OpenBao Transit HMAC verification on TMF635 statement, got err=%v msg=%+v", err, verUsg.Msg)
 	}
 
+	// B24 (live PG17): Post-period resource rename MUST leave earlier billing month invariant,
+	// and regenerating requires AllowNewRevision=true creating immutable Revision 2!
+	topoClient := openmspv1connect.NewTopologyServiceClient(http.DefaultClient, cpSrv.URL, astridOpt)
+	b24TenantRes, err := partyClient.CreateTenant(ctx, connect.NewRequest(&v1.CreateTenantRequest{
+		Slug:        "m5-b24-metering-corp",
+		DisplayName: "M5 B24 Metering Corp",
+	}))
+	if err != nil {
+		t.Fatalf("B24 CreateTenant: %v", err)
+	}
+	b24TID := b24TenantRes.Msg.Tenant.Id
+	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
+		TenantId: b24TID,
+		Assertions: []*v1.GraphAssertionInput{
+			{
+				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
+				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
+				SubjectUri:     "sid:resource:k8s:m5b24:deploy/ledger-orig",
+				SubjectSubtype: "Deployment",
+				AttributesJson: `{"display_name":"ledger-orig"}`,
+			},
+		},
+	})); err != nil {
+		t.Fatalf("B24 IngestAssertions(orig): %v", err)
+	}
+	// Backdate first_observed_at in PostgreSQL 17 `resource_presence_intervals` to `2026-01-10` so `2026-01` sees 1 resource.
+	b24SuperConn, err := pgx.Connect(ctx, pgSuperDSN)
+	if err != nil {
+		t.Fatalf("B24 connect super: %v", err)
+	}
+	if _, err := b24SuperConn.Exec(ctx, `
+		UPDATE public.resource_presence_intervals
+		   SET first_observed_at = '2026-01-10T00:00:00Z'::TIMESTAMPTZ
+		 WHERE tenant_id = $1::UUID AND canonical_uri = 'sid:resource:k8s:m5b24:deploy/ledger-orig'
+	`, b24TID); err != nil {
+		_ = b24SuperConn.Close(ctx)
+		t.Fatalf("B24 backdate presence interval: %v", err)
+	}
+	_ = b24SuperConn.Close(ctx)
+
+	b24Rev1, err := catClient.GenerateTenantUsageStatement(ctx, connect.NewRequest(&v1.GenerateTenantUsageStatementRequest{
+		IdempotencyKey: "m5-b24-2026-01-r1",
+		TenantId:       b24TID,
+		BillingPeriod:  "2026-01",
+	}))
+	if err != nil || b24Rev1.Msg.Statement.DiscoveredSidResourcesCount != 1 || b24Rev1.Msg.Statement.StatementRevision != 1 {
+		t.Fatalf("B24 rev1 expected resources=1 rev=1, got err=%v stmt=%+v", err, b24Rev1.Msg.GetStatement())
+	}
+	// Post-period rename in current month (retire old URI + upsert renamed URI)
+	if _, err := topoClient.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
+		TenantId: b24TID,
+		Assertions: []*v1.GraphAssertionInput{
+			{
+				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE,
+				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
+				SubjectUri:     "sid:resource:k8s:m5b24:deploy/ledger-orig",
+				SubjectSubtype: "Deployment",
+			},
+			{
+				AssertionKind:  v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
+				SubjectLayer:   v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
+				SubjectUri:     "sid:resource:k8s:m5b24:deploy/ledger-renamed",
+				SubjectSubtype: "Deployment",
+				AttributesJson: `{"display_name":"ledger-renamed"}`,
+			},
+		},
+	})); err != nil {
+		t.Fatalf("B24 post-period rename: %v", err)
+	}
+	if _, dupErr := catClient.GenerateTenantUsageStatement(ctx, connect.NewRequest(&v1.GenerateTenantUsageStatementRequest{
+		IdempotencyKey:   "m5-b24-2026-01-no-rev",
+		TenantId:         b24TID,
+		BillingPeriod:    "2026-01",
+		AllowNewRevision: false,
+	})); connect.CodeOf(dupErr) != connect.CodeAlreadyExists {
+		t.Fatalf("B24: expected CodeAlreadyExists when AllowNewRevision=false, got %v", dupErr)
+	}
+	b24Rev2, err := catClient.GenerateTenantUsageStatement(ctx, connect.NewRequest(&v1.GenerateTenantUsageStatementRequest{
+		IdempotencyKey:   "m5-b24-2026-01-r2",
+		TenantId:         b24TID,
+		BillingPeriod:    "2026-01",
+		AllowNewRevision: true,
+	}))
+	if err != nil || b24Rev2.Msg.Statement.StatementRevision != 2 || b24Rev2.Msg.Statement.Id == b24Rev1.Msg.Statement.Id || b24Rev2.Msg.Statement.DiscoveredSidResourcesCount != 1 {
+		t.Fatalf("B24 VIOLATION: post-period rename changed 2026-01 billing count or failed revisioning! err=%v rev2=%+v", err, b24Rev2.Msg.GetStatement())
+	}
+
 	// MSP-only TMF635 enforcement + compliance_auditor RLS read/verify in live PostgreSQL 17 (`M5-P0-10`, `M5-P1-09`)
 	henrikOpt, _ := bearerOptWithToken(t, cpState, id.DemoActorHenrikID, "client_admin", id.DemoTenantFjordBankID)
 	henrikCat := openmspv1connect.NewCatalogServiceClient(http.DefaultClient, cpSrv.URL, henrikOpt)
@@ -761,7 +945,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("expected compliance_auditor VerifyUsageStatementSignature to pass under live Postgres RLS, got err=%v msg=%+v", err, audVer.Msg)
 	}
 
-	// GitOps Blueprint apply + in-place minor_version bump (0 -> 1) + cross-major drift lock in PostgreSQL 17 (`M5-P0-11`, `M5-P0-12`)
+	// GitOps Blueprint apply + immutable minor_version bump (0 -> 1 preserving v1.0 for B07/B23) + cross-major drift lock in PostgreSQL 17!
 	tmpYAML := filepath.Join(t.TempDir(), "live-gitops-bp.yaml")
 	_ = os.WriteFile(tmpYAML, []byte(`
 key: k8s.pg_bouncer_pool
@@ -816,10 +1000,16 @@ cel_rules:
 	applyReqV11, _ := cli.ToApplyBlueprintRequest(specV11, true, false, "")
 	bpV11, err := catClient.ApplyBlueprint(ctx, connect.NewRequest(applyReqV11))
 	if err != nil {
-		t.Fatalf("ApplyBlueprint(gitops v1.1 in-place update in Postgres): %v", err)
+		t.Fatalf("ApplyBlueprint(gitops v1.1 immutable minor publish in Postgres): %v", err)
 	}
-	if bpV11.Msg.Blueprint.Id != bpV10.Msg.Blueprint.Id || bpV11.Msg.Blueprint.MinorVersion != 1 {
-		t.Fatalf("expected Postgres UpsertBlueprint to update minor_version=1 in place on ID %s, got %+v", bpV10.Msg.Blueprint.Id, bpV11.Msg.Blueprint)
+	if bpV11.Msg.Blueprint.Id == bpV10.Msg.Blueprint.Id || bpV11.Msg.Blueprint.MinorVersion != 1 {
+		t.Fatalf("B07/B23: expected Postgres ApplyBlueprint v1.1 to create distinct immutable minor revision (v1.0=%s), got %+v", bpV10.Msg.Blueprint.Id, bpV11.Msg.Blueprint)
+	}
+	gotV10Still, err := catClient.GetBlueprint(ctx, connect.NewRequest(&v1.GetBlueprintRequest{
+		BlueprintId: bpV10.Msg.Blueprint.Id,
+	}))
+	if err != nil || gotV10Still.Msg.Blueprint.MinorVersion != 0 || gotV10Still.Msg.Blueprint.Title != "Managed PgBouncer Pooler" {
+		t.Fatalf("B07/B23: expected immutable v1.0 blueprint row preserved after publishing v1.1, got err=%v bp=%+v", err, gotV10Still.Msg.GetBlueprint())
 	}
 
 	_, driftErr := catClient.ApplyBlueprint(ctx, connect.NewRequest(&v1.ApplyBlueprintRequest{
@@ -854,17 +1044,32 @@ cel_rules:
 		TenantId: id.DemoTenantFjordBankID,
 	}))
 	if err != nil || !chainRes.Msg.ChainIntact || !chainRes.Msg.OpenbaoHmacsVerified || !chainRes.Msg.WormAnchorsVerified {
-		t.Fatalf("VerifyAuditChain failed on live v1.0.0 stack: err=%v msg=%+v", err, chainRes.Msg)
+		t.Fatalf("VerifyAuditChain failed on live v1.0.1 stack: err=%v msg=%+v", err, chainRes.Msg)
 	}
 
-	// Verify isolated :9090/metrics endpoint exposes zero-PII Prometheus metrics
+	// D15: Verify isolated `:9090/metrics` exposes zero-PII Prometheus metrics AND nonzero live PG17 fleet gauges as `openmsp_app`!
 	mResp, err := http.Get(metricsSrv.URL + "/metrics")
 	if err != nil {
 		t.Fatalf("GET :9090/metrics: %v", err)
 	}
 	mRaw, _ := io.ReadAll(mResp.Body)
 	_ = mResp.Body.Close()
-	if !strings.Contains(string(mRaw), "openmsp_rpc_requests_total") || strings.Contains(string(mRaw), "karen.lunde@") {
-		t.Fatalf("unexpected :9090/metrics payload:\n%s", string(mRaw))
+	mBody := string(mRaw)
+	if !strings.Contains(mBody, "openmsp_rpc_requests_total") || strings.Contains(mBody, "karen.lunde@") {
+		t.Fatalf("unexpected :9090/metrics payload:\n%s", mBody)
+	}
+	if !strings.Contains(mBody, "openmsp_metrics_scrape_ok 1\n") || !strings.Contains(mBody, "openmsp_metrics_scrape_errors_total 0\n") {
+		t.Fatalf("D15: expected healthy live PG17 metrics scrape_ok=1 and scrape_errors_total=0, got:\n%s", mBody)
+	}
+	for _, gaugeName := range []string{"openmsp_tenants_total", "openmsp_work_items_total", "openmsp_alarms_total"} {
+		re := regexp.MustCompile(`(?m)^` + gaugeName + `\s+([0-9]+(?:\.[0-9]+)?)$`)
+		match := re.FindStringSubmatch(mBody)
+		if len(match) != 2 {
+			t.Fatalf("D15: missing gauge %s on :9090/metrics:\n%s", gaugeName, mBody)
+		}
+		val, pErr := strconv.ParseFloat(match[1], 64)
+		if pErr != nil || val <= 0 {
+			t.Fatalf("D15: expected nonzero gauge %s on live PG17 stack, got %q (err=%v)", gaugeName, match[1], pErr)
+		}
 	}
 }

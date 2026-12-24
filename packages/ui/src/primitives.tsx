@@ -1,159 +1,26 @@
 import * as stylex from "@stylexjs/stylex"
 import type { StyleXStyles } from "@stylexjs/stylex"
-import { Either, Schema } from "effect"
 import React, { useEffect, useId, useRef } from "react"
 
+import {
+  computeRelativeLuminance,
+  computeWcagContrastRatio,
+  type PortalBrandPalette,
+  resolvePortalBrandPalette,
+  type RgbTuple,
+} from "./palette"
 import { darkTheme, lightTheme } from "./themes.stylex"
 import { tokens } from "./tokens.stylex"
 
+export {
+  computeRelativeLuminance,
+  computeWcagContrastRatio,
+  type PortalBrandPalette,
+  resolvePortalBrandPalette,
+  type RgbTuple,
+}
+
 export type ColorSchemePreference = "system" | "light" | "dark"
-
-const HexColorSchema = Schema.String.pipe(Schema.pattern(/^#[0-9A-Fa-f]{6}$/))
-
-type RgbTuple = readonly [number, number, number]
-
-const parseHexRgb = (hex: string): RgbTuple => [
-  Number.parseInt(hex.slice(1, 3), 16),
-  Number.parseInt(hex.slice(3, 5), 16),
-  Number.parseInt(hex.slice(5, 7), 16),
-]
-
-const toHexByte = (n: number): string =>
-  Math.max(0, Math.min(255, Math.round(n)))
-    .toString(16)
-    .padStart(2, "0")
-    .toUpperCase()
-
-const rgbToHex = ([r, g, b]: RgbTuple): string =>
-  `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`
-
-const srgbChannelToLinear = (c8: number): number => {
-  const c = c8 / 255
-  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
-}
-
-/** IEC 61966-2-1 / WCAG 2.2 relative luminance in [0, 1]. */
-export const computeRelativeLuminance = (hexOrRgb: string | RgbTuple): number => {
-  const [r, g, b] = typeof hexOrRgb === "string" ? parseHexRgb(hexOrRgb) : hexOrRgb
-  return (
-    0.2126 * srgbChannelToLinear(r) +
-    0.7152 * srgbChannelToLinear(g) +
-    0.0722 * srgbChannelToLinear(b)
-  )
-}
-
-/** WCAG 2.2 contrast ratio in [1, 21]. */
-export const computeWcagContrastRatio = (
-  colorA: string | RgbTuple,
-  colorB: string | RgbTuple,
-): number => {
-  const lumA = computeRelativeLuminance(colorA)
-  const lumB = computeRelativeLuminance(colorB)
-  const lighter = Math.max(lumA, lumB)
-  const darker = Math.min(lumA, lumB)
-  return (lighter + 0.05) / (darker + 0.05)
-}
-
-const mixRgb = (from: RgbTuple, target: RgbTuple, weight: number): RgbTuple => [
-  from[0] + (target[0] - from[0]) * weight,
-  from[1] + (target[1] - from[1]) * weight,
-  from[2] + (target[2] - from[2]) * weight,
-]
-
-const DARK_INK: RgbTuple = [15, 23, 42] // #0F172A
-const PURE_WHITE: RgbTuple = [255, 255, 255] // #FFFFFF
-const DARK_SURFACE: RgbTuple = [17, 23, 32] // #111720
-const LIGHT_SURFACE: RgbTuple = [255, 255, 255] // #FFFFFF
-
-const pickAccessibleForeground = (bg: RgbTuple): { fg: string; ratio: number } => {
-  const whiteRatio = computeWcagContrastRatio(bg, PURE_WHITE)
-  const darkRatio = computeWcagContrastRatio(bg, DARK_INK)
-  return darkRatio >= whiteRatio
-    ? { fg: "#0F172A", ratio: darkRatio }
-    : { fg: "#FFFFFF", ratio: whiteRatio }
-}
-
-/**
- * Validates an untrusted runtime tenant `WhiteLabelConfig.primaryColorHex` via
- * Effect Schema and computes WCAG 2.2 AA (>= 4.5:1) foreground & dark-mode-lifted
- * accent palettes bound via CSS `light-dark()`.
- */
-export const resolvePortalBrandPalette = (rawHex: string | undefined) => {
-  const decoded = Schema.decodeUnknownEither(HexColorSchema)(rawHex ?? "")
-  const baseHex = (Either.isRight(decoded) ? decoded.right : "#0F766E").toUpperCase()
-  let lightRgb = parseHexRgb(baseHex)
-
-  // Ensure light-mode accent achieves >= 3:1 against light surface (#FFFFFF) AND >= 4.5:1 with its foreground
-  if (computeWcagContrastRatio(lightRgb, LIGHT_SURFACE) < 3.0) {
-    for (let step = 1; step <= 20; step++) {
-      const candidate = mixRgb(lightRgb, DARK_INK, step / 20)
-      if (computeWcagContrastRatio(candidate, LIGHT_SURFACE) >= 3.1) {
-        lightRgb = candidate
-        break
-      }
-    }
-  }
-
-  let lightPick = pickAccessibleForeground(lightRgb)
-  if (lightPick.ratio < 4.5) {
-    for (let step = 1; step <= 20; step++) {
-      const candidate = mixRgb(lightRgb, DARK_INK, step / 20)
-      const pick = pickAccessibleForeground(candidate)
-      if (pick.ratio >= 4.5) {
-        lightRgb = candidate
-        lightPick = pick
-        break
-      }
-    }
-  }
-
-  // Ensure dark-mode accent achieves >= 4.5:1 against dark surface (#111720) so borders, marks, and accents never vanish
-  let darkRgb = lightRgb
-  if (computeWcagContrastRatio(darkRgb, DARK_SURFACE) < 4.5) {
-    for (let step = 1; step <= 25; step++) {
-      const candidate = mixRgb(lightRgb, PURE_WHITE, step / 25)
-      if (computeWcagContrastRatio(candidate, DARK_SURFACE) >= 4.55) {
-        darkRgb = candidate
-        break
-      }
-    }
-  }
-  let darkPick = pickAccessibleForeground(darkRgb)
-  if (darkPick.ratio < 4.5) {
-    for (let step = 1; step <= 20; step++) {
-      const candidate = mixRgb(darkRgb, PURE_WHITE, step / 20)
-      const pick = pickAccessibleForeground(candidate)
-      if (pick.ratio >= 4.5) {
-        darkRgb = candidate
-        darkPick = pick
-        break
-      }
-    }
-  }
-
-  const accent = rgbToHex(lightRgb)
-  const accentFg = lightPick.fg
-  const accentDark = rgbToHex(darkRgb)
-  const accentFgDark = darkPick.fg
-
-  const [lr, lg, lb] = lightRgb.map((c) => Math.round(c)) as [number, number, number]
-  const [dr, dg, db] = darkRgb.map((c) => Math.round(c)) as [number, number, number]
-  const subtleLight = `rgba(${lr}, ${lg}, ${lb}, 0.14)`
-  const subtleDark = `rgba(${dr}, ${dg}, ${db}, 0.18)`
-
-  return {
-    accent,
-    accentFg,
-    accentDark,
-    accentFgDark,
-    accentCss: `light-dark(${accent}, ${accentDark})`,
-    accentFgCss: `light-dark(${accentFg}, ${accentFgDark})`,
-    accentSubtle: `light-dark(${subtleLight}, ${subtleDark})`,
-    lightContrastRatio: lightPick.ratio,
-    darkSurfaceContrastRatio: computeWcagContrastRatio(darkRgb, DARK_SURFACE),
-    darkFgContrastRatio: darkPick.ratio,
-  }
-}
 
 const styles = stylex.create({
   rootShell: {

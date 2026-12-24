@@ -37,6 +37,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	opaPolicy "github.com/martinthommesen/openmsp/policies/opa"
 	"google.golang.org/protobuf/proto"
@@ -311,6 +312,8 @@ var registeredMCPToolClasses = map[string]string{
 	"openmsp.discoverTopology":          "read_only",
 	"prometheus.queryRange":             "read_only",
 	"grafana.inspectSloBurn":            "read_only",
+	"datadog.queryMetrics":              "read_only",
+	"cloudevents.verifyEndpoint":        "read_only",
 	"argocd.inspectAppDiff":             "read_only",
 	"opentofu.inspectDrift":             "read_only",
 	"k8s.discoverTopology":              "read_only",
@@ -348,29 +351,32 @@ type browserCacheNonceEntry struct {
 }
 
 type State struct {
-	mu                 sync.RWMutex
-	Config             StateConfig
-	Drivers            drivers.Config
-	instanceID         string
-	storeEpochID       string
-	browserCacheMu     sync.Mutex
-	browserCacheNonces map[string]browserCacheNonceEntry
-	merkleSealMu       sync.Mutex
-	merkleIdem         map[string]*v1.SealMerkleAnchorResponse
-	jetstreamSeq       atomic.Uint64
-	zedCounter         atomic.Uint64
-	idCounter          atomic.Uint64
-	latestZedToken     atomic.Value // string
-	providerIDs        atomic.Pointer[[2]string]
+	mu                  sync.RWMutex
+	Config              StateConfig
+	Drivers             drivers.Config
+	instanceID          string
+	storeEpochID        string
+	browserCacheMu      sync.Mutex
+	browserCacheNonces  map[string]browserCacheNonceEntry
+	idempotencyMu       sync.Mutex
+	idempotencyLedger   map[idempotencyKeyComposite]*memIdempotencyEntry
+	merkleSealMu        sync.Mutex
+	merkleIdem          map[string]*v1.SealMerkleAnchorResponse
+	jetstreamSeq        atomic.Uint64
+	zedCounter          atomic.Uint64
+	idCounter           atomic.Uint64
+	metricsScrapeErrors atomic.Uint64
+	latestZedToken      atomic.Value // string
+	providerIDs         atomic.Pointer[[2]string]
 
-	emailPepper  []byte
-	KMS          kms.Provider
-	Authz        authz.Engine
-	PGStore      *postgres.Store
-	StreamBus    *streaming.NATSStreamBus
-	WALRelay     *streaming.WALRelay
-	Neo4j        *graph.Neo4jRouter
-	Projectors   []*streaming.Neo4jProjector
+	emailPepper    []byte
+	KMS            kms.Provider
+	Authz          authz.Engine
+	PGStore        *postgres.Store
+	StreamBus      *streaming.NATSStreamBus
+	WALRelay       *streaming.WALRelay
+	Neo4j          *graph.Neo4jRouter
+	Projectors     []*streaming.Neo4jProjector
 	Temporal       *temporal.Bridge
 	Embedder       *rag.Embedder
 	ObjectStore    storage.ObjectStore
@@ -386,65 +392,83 @@ type State struct {
 
 	AllowLoopbackWebhooksForTest bool
 
-	provider            *v1.Provider
-	tenants             map[string]*v1.Tenant
-	subUnits            map[string][]*v1.SubUnit
-	teams               map[string][]*v1.Team
-	partyRoles          map[string][]*v1.PartyRole
-	subjects            map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
-	jitGrants           map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
-	blueprints          map[string]*v1.Blueprint
-	overrides           map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
-	calendars           map[string][]*v1.BusinessCalendar
-	slaPolicies         map[string][]*v1.SlaPolicy
-	maintWindows        map[string][]*v1.MaintenanceWindow
-	knowledge           map[string]*v1.KnowledgeEntry
-	knowledgeEmbeddings map[string][]float32
-	alarms              map[string]*v1.Alarm
-	alarmDedup          map[string]string // "tenantID|dedupFingerprint" -> alarmID
-	workItems           map[string]*v1.WorkItem
-	timelines           map[string][]*v1.TimelineEntry // workItemID -> entries
-	attachments         map[string]*v1.Attachment
-	attachmentKeys      map[string]string                  // attachmentID -> objectStoreKey
-	links               map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
-	swarmMasters        map[string]string                  // masterWorkItemID -> masterTenantID
-	swarmChildren       map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
-	agentExecs          map[string]*v1.AgentExecution
-	execByIdemKey       map[string]string // "tenantID|idemKey" -> execID
-	evalByIdemKey       map[string]*v1.EvaluateAgentActionResponse
-	capConsumeByIdem    map[string]*v1.ConsumeActionCapabilityResponse
-	agentTraces         map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
-	approvals           map[string]*v1.ApprovalRequestSummary
-	sealedApprovalCaps  map[string]string // "tenantID|approvalID" -> KMS-sealed capability token
-	connectors          map[string]*v1.ConnectorBinding
-	edgeTasks           map[string]*queuedEdgeTask // rawTokenID -> task
-	edgeTaskByIdem      map[string]string          // "tenantID|idemKey" -> rawTokenID
-	codecAuditDedup     map[string]time.Time       // "actorID|tenantID" -> lastAuditTime
-	hubSubscriptions    map[string]*v1.HubSubscription
-	hubSecretRefs       map[string]string
-	webhookDeliveries   map[string][]*v1.WebhookDeliveryRecord
-	memWebhookQueue     []*memQueuedWebhook
-	merkleAnchors       map[string][]*v1.MerkleAnchorView
-	blastCharges        map[string][]blastChargeRecord // tenantID -> 1h sliding charges
-	provenanceLog       map[string][]*v1.AssertionProvenanceRecord
+	provider                *v1.Provider
+	tenants                 map[string]*v1.Tenant
+	subUnits                map[string][]*v1.SubUnit
+	teams                   map[string][]*v1.Team
+	partyRoles              map[string][]*v1.PartyRole
+	subjects                map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
+	jitGrants               map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
+	blueprints              map[string]*v1.Blueprint
+	overrides               map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
+	calendars               map[string][]*v1.BusinessCalendar
+	slaPolicies             map[string][]*v1.SlaPolicy
+	maintWindows            map[string][]*v1.MaintenanceWindow
+	knowledge               map[string]*v1.KnowledgeEntry
+	knowledgeEmbeddings     map[string][]float32
+	alarms                  map[string]*v1.Alarm
+	alarmDedup              map[string]string // "tenantID|dedupFingerprint" -> alarmID
+	workItems               map[string]*v1.WorkItem
+	workItemPinnedSchemas   map[string]*postgres.WorkItemPinnedSchema // workItemID -> pinned schema (B07)
+	timelines               map[string][]*v1.TimelineEntry            // workItemID -> entries
+	attachments             map[string]*v1.Attachment
+	attachmentKeys          map[string]string                  // attachmentID -> objectStoreKey
+	links                   map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
+	swarmMasters            map[string]string                  // masterWorkItemID -> masterTenantID
+	swarmChildren           map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
+	agentExecs              map[string]*v1.AgentExecution
+	execByIdemKey           map[string]string // "tenantID|idemKey" -> execID
+	evalByIdemKey           map[string]*v1.EvaluateAgentActionResponse
+	capConsumeByIdem        map[string]*v1.ConsumeActionCapabilityResponse
+	agentTraces             map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
+	traceFrameSeen          map[string]map[string]int64      // agentExecutionID -> frameID -> stepIndex (B17)
+	approvals               map[string]*v1.ApprovalRequestSummary
+	sealedApprovalCaps      map[string]string // "tenantID|approvalID" -> KMS-sealed capability token
+	connectors              map[string]*v1.ConnectorBinding
+	edgeTasks               map[string]*queuedEdgeTask // rawTokenID -> task
+	edgeTaskByIdem          map[string]string          // "tenantID|idemKey" -> rawTokenID
+	codecAuditDedup         map[string]time.Time       // "actorID|tenantID" -> lastAuditTime
+	hubSubscriptions        map[string]*v1.HubSubscription
+	hubSecretRefs           map[string]string
+	hubSubCreatedSeq        map[string]uint64 // subID -> created_seq (B13)
+	hubSubLastDispatchedSeq map[string]uint64 // subID -> last_dispatched_seq (B13)
+	webhookDeliveries       map[string][]*v1.WebhookDeliveryRecord
+	memWebhookQueue         []*memQueuedWebhook
+	merkleAnchors           map[string][]*v1.MerkleAnchorView
+	blastCharges            map[string][]blastChargeRecord // tenantID -> 1h sliding charges
+	provenanceLog           map[string][]*v1.AssertionProvenanceRecord
+	slaScanCursors          map[string]postgres.SLAScanCursor // tenantID -> active SLA scan cursor (B18)
 
-	// v1.0.0 GA: SCIM 2.0, On-Call Rotations/Escalations & TMF635 Signed Usage Metering
-	scimTokens         map[string][]*memScimTokenRecord
-	scimExternalIds    map[string][]postgres.ScimExternalIdentityRecord
-	scimGroupMappings  map[string][]*v1.ScimGroupRoleMapping
-	oncallSchedules    map[string][]*v1.OnCallSchedule
-	oncallOverrides    map[string][]*v1.OnCallOverride
-	escalationPolicies map[string][]*v1.EscalationPolicy
-	incidentPages      map[string][]*v1.IncidentPage
-	usageStatements    map[string][]*v1.TenantUsageStatement
+	// v1.0.0 GA / v1.0.1 Hardening: SCIM 2.0, On-Call Rotations/Escalations & TMF635 Signed Usage Metering
+	scimTokens              map[string][]*memScimTokenRecord
+	scimExternalIds         map[string][]postgres.ScimExternalIdentityRecord
+	scimGroupMappings       map[string][]*v1.ScimGroupRoleMapping
+	oncallSchedules         map[string][]*v1.OnCallSchedule
+	oncallOverrides         map[string][]*v1.OnCallOverride
+	escalationPolicies      map[string][]*v1.EscalationPolicy
+	incidentPages           map[string][]*v1.IncidentPage
+	incidentPagePinnedSteps map[string][]*v1.EscalationStep                 // pageID -> pinned policy steps (K27)
+	incidentPageLastOpID    map[string]string                               // pageID -> last applied operation_id (K26)
+	oncallOutbox            map[string][]*postgres.OnCallNotificationRecord // pageID -> durable notifications (K25)
+	usageStatements         map[string][]*v1.TenantUsageStatement
+	resourcePresence        map[string][]*memResourcePresenceInterval // tenantID -> temporal presence intervals (B24)
 
+	// Fixed-capacity circular buffers (`B14`) — zero full-slice copies on steady-state append!
 	deltaLog                      []*v1.EntityDelta
+	deltaHead                     int
+	deltaCount                    int
 	minRetainedSeq                uint64
 	relayedLog                    []relayedRingItem
+	relayedHead                   int
+	relayedCount                  int
 	minRelayedSeq                 uint64
 	deltaWaitCh                   chan struct{}
+	deltaWaiters                  int
 	traceWaitCh                   chan struct{}
 	webhookEventCh                chan webhookTriggerEvent
+	webhookQueueMu                sync.Mutex
+	webhookPendingQueue           []webhookTriggerEvent
+	webhookNotifyCh               chan struct{}
 	forceConsistentAuthzUntilNano atomic.Int64
 
 	oidcClientCacheMu  sync.Mutex
@@ -506,20 +530,33 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		if err := drvCfg.Validate(); err != nil {
 			return nil, err
 		}
+		telemetry.Default().SetSamplingRatio(drvCfg.OTelSamplingRatio)
 	} else {
 		drvCfg = drivers.Config{
-			Profile: cfg.Profile,
-			Storage: drivers.StorageMemory,
-			Stream:  drivers.StreamMemory,
-			Authz:   drivers.AuthzEmbedded,
-			KMS:     drivers.KMSLocal,
-			Graph:   drivers.GraphMemory,
+			Profile:             cfg.Profile,
+			Storage:             drivers.StorageMemory,
+			Stream:              drivers.StreamMemory,
+			Authz:               drivers.AuthzEmbedded,
+			KMS:                 drivers.KMSLocal,
+			Graph:               drivers.GraphMemory,
+			EdgeEnabled:         true,
+			OTelSamplingRatio:   1.0,
+			K8sConnectorEnabled: true,
+			OPAMode:             "embedded",
+			EmbeddingDimensions: rag.EmbeddingDimensions,
 		}
 		if isProd {
 			if err := drvCfg.Validate(); err != nil {
 				return nil, err
 			}
 		}
+	}
+
+	if mode := strings.TrimSpace(drvCfg.OPAMode); mode != "" && !strings.EqualFold(mode, "embedded") {
+		return nil, fmt.Errorf("server: unsupported OPENMSP_OPA_MODE %q (only \"embedded\" is supported)", mode)
+	}
+	if drvCfg.EmbeddingDimensions != 0 && drvCfg.EmbeddingDimensions != rag.EmbeddingDimensions {
+		return nil, fmt.Errorf("server: OPENMSP_EMBEDDING_DIMENSIONS=%d does not match rag.EmbeddingDimensions=%d", drvCfg.EmbeddingDimensions, rag.EmbeddingDimensions)
 	}
 
 	aeadKey, err := randomSecretOrEnv(cfg.EdgeTokenAEADKey, isProd, "OPENMSP_EDGE_TOKEN_AEAD_KEY")
@@ -677,12 +714,15 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 			return nil, err
 		}
 	}
+	if pgStore != nil && streamBus != nil {
+		streamBus.SetPayloadResolver(pgStore.FetchWALRelayEventPayload)
+	}
 
 	holderID := id.NewV7()
 	var walRelay *streaming.WALRelay
 	if pgStore != nil && streamBus != nil && strings.TrimSpace(drvCfg.PostgresReplicationDSN) != "" {
 		walRelay, err = streaming.NewWALRelay(streaming.WALRelayConfig{
-			InstanceID:     "cp-wal-" + holderID[:8],
+			InstanceID:     "cp-wal-" + holderID,
 			ReplicationDSN: drvCfg.PostgresReplicationDSN,
 			Bus:            streamBus,
 			AppStore:       pgStore,
@@ -746,6 +786,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	}
 	if pgStore != nil && temporalBridge != nil {
 		temporalBridge.SetClaimCheckHydrator(pgStore.FetchWALRelayEventPayload)
+		temporalBridge.SetEventDeduplicator(pgStore)
 	}
 
 	embedModel := strings.TrimSpace(drvCfg.EmbeddingModel)
@@ -837,80 +878,93 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	}
 
 	s := &State{
-		Config:              cfg,
-		Drivers:             drvCfg,
-		instanceID:          holderID,
-		storeEpochID:        id.DeterministicV5("epoch:openmsp-v03-primary"),
-		browserCacheNonces:  make(map[string]browserCacheNonceEntry),
-		pagingWebhookSem:    make(chan struct{}, 32),
-		emailPepper:         pepper,
-		KMS:                 kmsProvider,
-		Authz:               authzEngine,
-		PGStore:             pgStore,
-		StreamBus:           streamBus,
-		WALRelay:            walRelay,
-		Neo4j:               neo4jRouter,
-		Temporal:            temporalBridge,
-		Embedder:            embedder,
-		ObjectStore:         objStore,
-		MemObjectStore:      memObjStore,
-		AuditLedger:         audit.NewLedger(hmacKey),
-		Graph:               graph.NewEngine(id.DemoTenantSharedInfraID),
-		OPA:                 opaEngine,
-		CEL:                 celEval,
-		EdgeSealer:          edgeSealer,
-		Capabilities:        capAuth,
-		TokenAuth:           tokenAuth,
-		SpiffeDev:           spiffeDev,
-		tenants:             make(map[string]*v1.Tenant),
-		subUnits:            make(map[string][]*v1.SubUnit),
-		teams:               make(map[string][]*v1.Team),
-		partyRoles:          make(map[string][]*v1.PartyRole),
-		subjects:            make(map[string]map[string]*subjectVaultEntry),
-		jitGrants:           make(map[string]*jitElevationGrant),
-		blueprints:          make(map[string]*v1.Blueprint),
-		overrides:           make(map[string]*v1.TenantBlueprintOverride),
-		calendars:           make(map[string][]*v1.BusinessCalendar),
-		slaPolicies:         make(map[string][]*v1.SlaPolicy),
-		maintWindows:        make(map[string][]*v1.MaintenanceWindow),
-		knowledge:           make(map[string]*v1.KnowledgeEntry),
-		knowledgeEmbeddings: make(map[string][]float32),
-		alarms:              make(map[string]*v1.Alarm),
-		alarmDedup:          make(map[string]string),
-		workItems:           make(map[string]*v1.WorkItem),
-		timelines:           make(map[string][]*v1.TimelineEntry),
-		attachments:         make(map[string]*v1.Attachment),
-		attachmentKeys:      make(map[string]string),
-		links:               make(map[string][]*workItemLinkRecord),
-		swarmMasters:        make(map[string]string),
-		swarmChildren:       make(map[string][]*v1.SwarmChildSummary),
-		agentExecs:          make(map[string]*v1.AgentExecution),
-		execByIdemKey:       make(map[string]string),
-		evalByIdemKey:       make(map[string]*v1.EvaluateAgentActionResponse),
-		agentTraces:         make(map[string][]*v1.AgentTraceFrame),
-		approvals:           make(map[string]*v1.ApprovalRequestSummary),
-		sealedApprovalCaps:  make(map[string]string),
-		connectors:          make(map[string]*v1.ConnectorBinding),
-		edgeTasks:           make(map[string]*queuedEdgeTask),
-		edgeTaskByIdem:      make(map[string]string),
-		codecAuditDedup:     make(map[string]time.Time),
-		hubSubscriptions:    make(map[string]*v1.HubSubscription),
-		hubSecretRefs:       make(map[string]string),
-		webhookDeliveries:   make(map[string][]*v1.WebhookDeliveryRecord),
-		merkleAnchors:       make(map[string][]*v1.MerkleAnchorView),
-		blastCharges:        make(map[string][]blastChargeRecord),
-		provenanceLog:       make(map[string][]*v1.AssertionProvenanceRecord),
-		scimTokens:          make(map[string][]*memScimTokenRecord),
-		scimExternalIds:     make(map[string][]postgres.ScimExternalIdentityRecord),
-		scimGroupMappings:   make(map[string][]*v1.ScimGroupRoleMapping),
-		oncallSchedules:     make(map[string][]*v1.OnCallSchedule),
-		oncallOverrides:     make(map[string][]*v1.OnCallOverride),
-		escalationPolicies:  make(map[string][]*v1.EscalationPolicy),
-		incidentPages:       make(map[string][]*v1.IncidentPage),
-		usageStatements:     make(map[string][]*v1.TenantUsageStatement),
-		deltaWaitCh:         make(chan struct{}),
-		traceWaitCh:         make(chan struct{}),
-		webhookEventCh:      make(chan webhookTriggerEvent, 512),
+		Config:                  cfg,
+		Drivers:                 drvCfg,
+		instanceID:              holderID,
+		storeEpochID:            id.DeterministicV5("epoch:openmsp-v03-primary"),
+		browserCacheNonces:      make(map[string]browserCacheNonceEntry),
+		idempotencyLedger:       make(map[idempotencyKeyComposite]*memIdempotencyEntry),
+		pagingWebhookSem:        make(chan struct{}, 32),
+		emailPepper:             pepper,
+		KMS:                     kmsProvider,
+		Authz:                   authzEngine,
+		PGStore:                 pgStore,
+		StreamBus:               streamBus,
+		WALRelay:                walRelay,
+		Neo4j:                   neo4jRouter,
+		Temporal:                temporalBridge,
+		Embedder:                embedder,
+		ObjectStore:             objStore,
+		MemObjectStore:          memObjStore,
+		AuditLedger:             audit.NewLedger(hmacKey),
+		Graph:                   graph.NewEngine(id.DemoTenantSharedInfraID),
+		OPA:                     opaEngine,
+		CEL:                     celEval,
+		EdgeSealer:              edgeSealer,
+		Capabilities:            capAuth,
+		TokenAuth:               tokenAuth,
+		SpiffeDev:               spiffeDev,
+		tenants:                 make(map[string]*v1.Tenant),
+		subUnits:                make(map[string][]*v1.SubUnit),
+		teams:                   make(map[string][]*v1.Team),
+		partyRoles:              make(map[string][]*v1.PartyRole),
+		subjects:                make(map[string]map[string]*subjectVaultEntry),
+		jitGrants:               make(map[string]*jitElevationGrant),
+		blueprints:              make(map[string]*v1.Blueprint),
+		overrides:               make(map[string]*v1.TenantBlueprintOverride),
+		calendars:               make(map[string][]*v1.BusinessCalendar),
+		slaPolicies:             make(map[string][]*v1.SlaPolicy),
+		maintWindows:            make(map[string][]*v1.MaintenanceWindow),
+		knowledge:               make(map[string]*v1.KnowledgeEntry),
+		knowledgeEmbeddings:     make(map[string][]float32),
+		alarms:                  make(map[string]*v1.Alarm),
+		alarmDedup:              make(map[string]string),
+		workItems:               make(map[string]*v1.WorkItem),
+		workItemPinnedSchemas:   make(map[string]*postgres.WorkItemPinnedSchema),
+		timelines:               make(map[string][]*v1.TimelineEntry),
+		attachments:             make(map[string]*v1.Attachment),
+		attachmentKeys:          make(map[string]string),
+		links:                   make(map[string][]*workItemLinkRecord),
+		swarmMasters:            make(map[string]string),
+		swarmChildren:           make(map[string][]*v1.SwarmChildSummary),
+		agentExecs:              make(map[string]*v1.AgentExecution),
+		execByIdemKey:           make(map[string]string),
+		evalByIdemKey:           make(map[string]*v1.EvaluateAgentActionResponse),
+		agentTraces:             make(map[string][]*v1.AgentTraceFrame),
+		traceFrameSeen:          make(map[string]map[string]int64),
+		approvals:               make(map[string]*v1.ApprovalRequestSummary),
+		sealedApprovalCaps:      make(map[string]string),
+		connectors:              make(map[string]*v1.ConnectorBinding),
+		edgeTasks:               make(map[string]*queuedEdgeTask),
+		edgeTaskByIdem:          make(map[string]string),
+		codecAuditDedup:         make(map[string]time.Time),
+		hubSubscriptions:        make(map[string]*v1.HubSubscription),
+		hubSecretRefs:           make(map[string]string),
+		hubSubCreatedSeq:        make(map[string]uint64),
+		hubSubLastDispatchedSeq: make(map[string]uint64),
+		webhookDeliveries:       make(map[string][]*v1.WebhookDeliveryRecord),
+		merkleAnchors:           make(map[string][]*v1.MerkleAnchorView),
+		blastCharges:            make(map[string][]blastChargeRecord),
+		provenanceLog:           make(map[string][]*v1.AssertionProvenanceRecord),
+		slaScanCursors:          make(map[string]postgres.SLAScanCursor),
+		scimTokens:              make(map[string][]*memScimTokenRecord),
+		scimExternalIds:         make(map[string][]postgres.ScimExternalIdentityRecord),
+		scimGroupMappings:       make(map[string][]*v1.ScimGroupRoleMapping),
+		oncallSchedules:         make(map[string][]*v1.OnCallSchedule),
+		oncallOverrides:         make(map[string][]*v1.OnCallOverride),
+		escalationPolicies:      make(map[string][]*v1.EscalationPolicy),
+		incidentPages:           make(map[string][]*v1.IncidentPage),
+		incidentPagePinnedSteps: make(map[string][]*v1.EscalationStep),
+		incidentPageLastOpID:    make(map[string]string),
+		oncallOutbox:            make(map[string][]*postgres.OnCallNotificationRecord),
+		usageStatements:         make(map[string][]*v1.TenantUsageStatement),
+		resourcePresence:        make(map[string][]*memResourcePresenceInterval),
+		deltaLog:                make([]*v1.EntityDelta, MaxDeltaRingSize),
+		relayedLog:              make([]relayedRingItem, MaxDeltaRingSize),
+		deltaWaitCh:             make(chan struct{}),
+		traceWaitCh:             make(chan struct{}),
+		webhookEventCh:          make(chan webhookTriggerEvent, 512),
+		webhookNotifyCh:         make(chan struct{}, 1),
 	}
 	s.zedCounter.Store(100)
 	s.idCounter.Store(5000)
@@ -928,7 +982,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		var projectors []*streaming.Neo4jProjector
 		for _, pod := range neo4jRouter.Pods {
 			proj, pErr := streaming.NewNeo4jProjector(streaming.Neo4jProjectorConfig{
-				InstanceID:   fmt.Sprintf("cp-proj-%d-%s", pod.Ordinal, holderID[:8]),
+				InstanceID:   fmt.Sprintf("cp-proj-%d-%s", pod.Ordinal, holderID),
 				StoreEpochID: s.storeEpochID,
 				Pod:          pod,
 				Bus:          streamBus,
@@ -944,6 +998,17 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	}
 
 	return s, nil
+}
+
+// StoreEpochID returns the immutable epoch identifier for the active store.
+func (s *State) StoreEpochID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	ep := s.storeEpochID
+	s.mu.RUnlock()
+	return ep
 }
 
 // hydrateFromPostgres loads ONLY immutable bootstrap identity (`store_epoch_id` & `provider`).
@@ -968,6 +1033,77 @@ func (s *State) hydrateFromPostgres(ctx context.Context) error {
 	return nil
 }
 
+func (s *State) subscribeDeltaWait() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.subscribeDeltaWaitLocked()
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *State) subscribeDeltaWaitLocked() <-chan struct{} {
+	if s.deltaWaitCh == nil {
+		s.deltaWaitCh = make(chan struct{})
+	}
+	s.deltaWaiters++
+	return s.deltaWaitCh
+}
+
+func (s *State) notifyDeltaWaitersLocked() {
+	if s.deltaWaiters > 0 && s.deltaWaitCh != nil {
+		close(s.deltaWaitCh)
+		s.deltaWaitCh = make(chan struct{})
+		s.deltaWaiters = 0
+	}
+}
+
+func (s *State) hasRelayedEntriesLocked() bool {
+	return s.relayedCount > 0
+}
+
+func (s *State) readRelayedSinceLocked(afterSeq uint64) []relayedRingItem {
+	n := s.relayedCount
+	if n == 0 || len(s.relayedLog) == 0 {
+		return nil
+	}
+	ringCap := len(s.relayedLog)
+	startOffset := 0
+	if afterSeq > 0 {
+		startOffset = sort.Search(n, func(i int) bool {
+			return s.relayedLog[(s.relayedHead+i)%ringCap].Seq > afterSeq
+		})
+	}
+	if startOffset >= n {
+		return nil
+	}
+	out := make([]relayedRingItem, n-startOffset)
+	for i := startOffset; i < n; i++ {
+		out[i-startOffset] = s.relayedLog[(s.relayedHead+i)%ringCap]
+	}
+	return out
+}
+
+func (s *State) readDeltasSinceLocked(afterSeq uint64) []*v1.EntityDelta {
+	n := s.deltaCount
+	if n == 0 || len(s.deltaLog) == 0 {
+		return nil
+	}
+	ringCap := len(s.deltaLog)
+	startOffset := 0
+	if afterSeq > 0 {
+		startOffset = sort.Search(n, func(i int) bool {
+			return s.deltaLog[(s.deltaHead+i)%ringCap].JetstreamSeq > afterSeq
+		})
+	}
+	if startOffset >= n {
+		return nil
+	}
+	out := make([]*v1.EntityDelta, n-startOffset)
+	for i := startOffset; i < n; i++ {
+		out[i-startOffset] = s.deltaLog[(s.deltaHead+i)%ringCap]
+	}
+	return out
+}
+
 func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
 	for {
 		cur := s.jetstreamSeq.Load()
@@ -979,16 +1115,36 @@ func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) 
 		s.forceConsistentAuthzUntilNano.Store(time.Now().Add(6 * time.Second).UnixNano())
 	}
 	s.mu.Lock()
-	s.relayedLog = append(s.relayedLog, relayedRingItem{Seq: seq, Event: ev})
-	if len(s.relayedLog) > MaxDeltaRingSize {
-		drop := len(s.relayedLog) - MaxDeltaRingSize
-		s.relayedLog = append([]relayedRingItem(nil), s.relayedLog[drop:]...)
-		s.minRelayedSeq = s.relayedLog[0].Seq
-	} else if s.minRelayedSeq == 0 {
-		s.minRelayedSeq = seq
+	if len(s.relayedLog) != MaxDeltaRingSize {
+		buf := make([]relayedRingItem, MaxDeltaRingSize)
+		if s.relayedCount > 0 && len(s.relayedLog) > 0 {
+			keep := min(s.relayedCount, MaxDeltaRingSize)
+			start := s.relayedCount - keep
+			oldCap := len(s.relayedLog)
+			for i := 0; i < keep; i++ {
+				buf[i] = s.relayedLog[(s.relayedHead+start+i)%oldCap]
+			}
+			s.relayedHead = 0
+			s.relayedCount = keep
+		} else {
+			s.relayedHead = 0
+			s.relayedCount = 0
+		}
+		s.relayedLog = buf
 	}
-	close(s.deltaWaitCh)
-	s.deltaWaitCh = make(chan struct{})
+	if s.relayedCount < MaxDeltaRingSize {
+		writeIdx := (s.relayedHead + s.relayedCount) % MaxDeltaRingSize
+		s.relayedLog[writeIdx] = relayedRingItem{Seq: seq, Event: ev}
+		s.relayedCount++
+		if s.minRelayedSeq == 0 {
+			s.minRelayedSeq = seq
+		}
+	} else {
+		s.relayedLog[s.relayedHead] = relayedRingItem{Seq: seq, Event: ev}
+		s.relayedHead = (s.relayedHead + 1) % MaxDeltaRingSize
+		s.minRelayedSeq = s.relayedLog[s.relayedHead].Seq
+	}
+	s.notifyDeltaWaitersLocked()
 	s.mu.Unlock()
 	s.TriggerWebhookForWALEvent(seq, ev)
 }
@@ -2229,23 +2385,56 @@ func (s *State) emitDeltaLocked(tenantID string, coll v1.SyncCollection, entityI
 	switch p := payload.(type) {
 	case *v1.WorkItem:
 		d.Payload = &v1.EntityDelta_WorkItem{WorkItem: proto.Clone(p).(*v1.WorkItem)}
+		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL
 	case *v1.Alarm:
 		d.Payload = &v1.EntityDelta_Alarm{Alarm: proto.Clone(p).(*v1.Alarm)}
+		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL
 	case *v1.ApprovalRequestSummary:
 		d.Payload = &v1.EntityDelta_Approval{Approval: proto.Clone(p).(*v1.ApprovalRequestSummary)}
+		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL
 	case *v1.CfsHealthSummary:
 		d.Payload = &v1.EntityDelta_CfsHealth{CfsHealth: proto.Clone(p).(*v1.CfsHealthSummary)}
+		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL
+	case []*v1.SlaTimerSnapshot:
+		clonedTimers := make([]*v1.SlaTimerSnapshot, 0, len(p))
+		for _, tm := range p {
+			if tm != nil {
+				clonedTimers = append(clonedTimers, proto.Clone(tm).(*v1.SlaTimerSnapshot))
+			}
+		}
+		d.SlaTimers = clonedTimers
+		d.EnvelopeKind = v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE
 	}
-	s.deltaLog = append(s.deltaLog, d)
-	if len(s.deltaLog) > MaxDeltaRingSize {
-		drop := len(s.deltaLog) - MaxDeltaRingSize
-		s.deltaLog = append([]*v1.EntityDelta(nil), s.deltaLog[drop:]...)
-		s.minRetainedSeq = s.deltaLog[0].JetstreamSeq
-	} else if s.minRetainedSeq == 0 {
-		s.minRetainedSeq = d.JetstreamSeq
+	if len(s.deltaLog) != MaxDeltaRingSize {
+		buf := make([]*v1.EntityDelta, MaxDeltaRingSize)
+		if s.deltaCount > 0 && len(s.deltaLog) > 0 {
+			keep := min(s.deltaCount, MaxDeltaRingSize)
+			start := s.deltaCount - keep
+			oldCap := len(s.deltaLog)
+			for i := 0; i < keep; i++ {
+				buf[i] = s.deltaLog[(s.deltaHead+start+i)%oldCap]
+			}
+			s.deltaHead = 0
+			s.deltaCount = keep
+		} else {
+			s.deltaHead = 0
+			s.deltaCount = 0
+		}
+		s.deltaLog = buf
 	}
-	close(s.deltaWaitCh)
-	s.deltaWaitCh = make(chan struct{})
+	if s.deltaCount < MaxDeltaRingSize {
+		writeIdx := (s.deltaHead + s.deltaCount) % MaxDeltaRingSize
+		s.deltaLog[writeIdx] = d
+		s.deltaCount++
+		if s.minRetainedSeq == 0 {
+			s.minRetainedSeq = d.JetstreamSeq
+		}
+	} else {
+		s.deltaLog[s.deltaHead] = d
+		s.deltaHead = (s.deltaHead + 1) % MaxDeltaRingSize
+		s.minRetainedSeq = s.deltaLog[s.deltaHead].JetstreamSeq
+	}
+	s.notifyDeltaWaitersLocked()
 	if msg, ok := payload.(proto.Message); ok {
 		s.TriggerWebhookForMemoryDeltaLocked(tenantID, coll, seq, msg)
 	}
@@ -2839,6 +3028,11 @@ func (s *State) seedReferenceEnvironment() {
 	}
 	for _, a := range seedAssertions {
 		_ = s.Graph.ApplyAssertion(a)
+		if a.Kind == "node_upsert" {
+			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, false)
+		} else if a.Kind == "node_retire" {
+			s.recordMemoryResourcePresenceLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.Now, true)
+		}
 	}
 	s.Graph.UpsertAlias(tFjord, "prom://prod-payments/deployment/checkout-api", "sid:resource:k8s:deploy/checkout-api")
 

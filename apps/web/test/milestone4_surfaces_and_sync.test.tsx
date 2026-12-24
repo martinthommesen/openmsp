@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { create } from "@bufbuild/protobuf"
+import { Code, ConnectError } from "@connectrpc/connect"
 import {
   DeltaKind,
   DEMO_IDS,
@@ -9,6 +10,9 @@ import {
   type ScopeCollectionCursor,
   ScopeCollectionCursorSchema,
   SeverityLevel,
+  SidEntityLayer,
+  SidGraphEdgeSchema,
+  SidGraphNodeSchema,
   SyncCollection,
   VisibilityTier,
   WorkItemKind,
@@ -23,9 +27,11 @@ import {
 } from "@tanstack/react-router"
 import React, { act } from "react"
 import { createRoot } from "react-dom/client"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 
+import { BlastRadiusGraph } from "../src/components/BlastRadiusGraph"
 import { DynamicBlueprintForm } from "../src/components/DynamicBlueprintForm"
+import { WorkItemAttachmentsPanel } from "../src/components/WorkItemAttachmentsPanel"
 import { createOpenMspRouteTree } from "../src/router"
 import {
   applyEntityDelta,
@@ -35,10 +41,12 @@ import {
   completeOidcPkceCallback,
   computePkceS256Challenge,
   deserializeRowWithBigInt,
+  enableTestDemoMode,
   extractPersonaClaimsFromJwt,
   generatePkceCodeVerifier,
   getActiveRamCryptoKey,
   getOidcRamSession,
+  getSessionState,
   inspectEncryptedEnvelopeMirror,
   inspectPersistedTokenLeakage,
   K8S_NAMESPACE_FORM_LAYOUT,
@@ -46,17 +54,21 @@ import {
   loadSealedDurableCursors,
   MultiTabSyncCoordinator,
   PERSONA_PRESETS,
+  type PortableCursorSnapshot,
   type PortableRowSnapshot,
   purgeAllSessionStateOnUnauthorizedOrLogout,
+  reconcileRequesterWorkItems,
   refreshOidcRamSessionSilently,
   registerUiQueryCachePurgeListener,
   sanitizeInternalReturnPath,
   sealDurableCursorIfEligible,
   serializeRowWithBigInt,
   setControlPlaneAuthConfig,
+  setCustomRpcClientsForTests,
   switchActivePersonaAndPurgeCaches,
   type SyncBroadcastMessage,
   uploadVerifiedWorkItemAttachment,
+  upsertCollectionRow,
   validateAttachmentFileBeforeRead,
   type WebLockAcquireFn,
   type WorkItemRow,
@@ -76,7 +88,41 @@ const encodeJwtSegment = (obj: Record<string, unknown>): string =>
 const makeFakeUnsignedJwt = (claims: Record<string, unknown>): string =>
   `${encodeJwtSegment({ alg: "EdDSA", typ: "JWT" })}.${encodeJwtSegment(claims)}.sig`
 
-describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lock Sync & 8 StyleX Routes", () => {
+const setNativeInputValue = (
+  el: HTMLInputElement | HTMLTextAreaElement,
+  val: string,
+) => {
+  const proto =
+    el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set
+  setter?.call(el, val)
+  el.dispatchEvent(new Event("input", { bubbles: true }))
+  el.dispatchEvent(new Event("change", { bubbles: true }))
+}
+
+const waitForText = async (
+  host: HTMLElement,
+  expected: string,
+  timeoutMs = 2000,
+) => {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (host.textContent?.includes(expected)) return
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25))
+    })
+  }
+  expect(host.textContent).toContain(expected)
+}
+
+afterEach(async () => {
+  setCustomRpcClientsForTests(null)
+  await enableTestDemoMode(false)
+})
+
+describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, Blueprint Parity & Operator/Portal Hardening", () => {
   it("executes OIDC + PKCE (S256) strictly in JS heap RAM with Discovery issuer validation, single-flight refresh dedup, and 401/logout wipe", async () => {
     window.localStorage.clear()
     window.sessionStorage.clear()
@@ -253,12 +299,26 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
     }
     expect(inspectPersistedTokenLeakage()).toEqual([])
 
-    // 401 / Logout cryptographic wipe zeroes RAM session, crypto key, collections, and IndexedDB envelopes
+    // W16: Terminal 401 refresh rejection transitions single reactive session state to EXPIRED!
+    const failedRefresh = await refreshOidcRamSessionSilently({
+      tokenEndpoint: "https://auth.openmsp.example/oauth/v2/token",
+      fetchImpl: async () => new Response("invalid_grant", { status: 401 }),
+    })
+    expect(failedRefresh).toBeNull()
+    expect(getOidcRamSession()).toBeNull()
+    expect(getSessionState().status).toBe("EXPIRED")
+
+    // Explicit demo mode bootstrap + 401/logout wipe
+    await enableTestDemoMode(true)
     await bootstrapSyncEngine({ force: true })
     expect(getActiveRamCryptoKey()).not.toBeNull()
-    await purgeAllSessionStateOnUnauthorizedOrLogout({ broadcast: true })
+    await purgeAllSessionStateOnUnauthorizedOrLogout({
+      broadcast: true,
+      reason: "signed_out",
+    })
     expect(getOidcRamSession()).toBeNull()
     expect(getActiveRamCryptoKey()).toBeNull()
+    expect(getSessionState().status).toBe("SIGNED_OUT")
     expect(workItemsCollection.size).toBe(0)
     expect(inspectEncryptedEnvelopeMirror().length).toBe(0)
 
@@ -274,7 +334,8 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
     })
   })
 
-  it("coordinates multi-tab leader failover via Web Locks + BroadcastChannel and guarantees zero post-TOMBSTONE_SCOPE cursor/query leaks", async () => {
+  it("coordinates multi-tab leader failover via Web Locks + BroadcastChannel and handles epoch resets across leader & follower without resetting backoff (W04)", async () => {
+    await enableTestDemoMode(true)
     const vault = await bootstrapSyncEngine({ force: true })
     expect(vault.cryptoKeyPresent).toBe(true)
 
@@ -351,226 +412,368 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
 
     const tabARows = new Map<string, WorkItemRow>()
     const tabBRows = new Map<string, WorkItemRow>()
+    let tabAEpoch = vault.storeEpochId
+    let tabBEpoch = vault.storeEpochId
     const ephemeralTenants = new Set<string>([DEMO_IDS.tenantNordicDefense])
     const openedStreamCursorsByTab: Array<{
       readonly tab: string
+      readonly epoch: string
       readonly cursors: ReadonlyArray<ScopeCollectionCursor>
     }> = []
     let tabBPurged = false
+    let epochResetCount = 0
 
     const durableWorkItemId = newUuidV7()
     const ephemeralWorkItemId = newUuidV7()
+    const postResetWorkItemId = newUuidV7()
+    const staleGenWorkItemId = newUuidV7()
 
     const makeTabAdapter = (
       tabLabel: string,
       rowsMap: Map<string, WorkItemRow>,
-      batches: ReadonlyArray<{
+      getEpoch: () => string,
+      setEpoch: (next: string) => void,
+      streamFactory: (
+        callIndex: number,
+        signal: AbortSignal,
+      ) => AsyncIterable<{
         readonly deltas: ReadonlyArray<EntityDelta>
         readonly updatedCursors: ReadonlyArray<ScopeCollectionCursor>
+        readonly consistency?: { readonly storeEpochId?: string }
       }>,
-    ) => ({
-      getActorId: () => DEMO_IDS.actorAstrid,
-      getStoreEpochId: () => vault.storeEpochId,
-      isEphemeralTenant: (tid: string) => ephemeralTenants.has(tid),
-      applyDeltaAndProjectRow: async (
-        d: EntityDelta,
-      ): Promise<PortableRowSnapshot | null> => {
-        if (d.kind === DeltaKind.TOMBSTONE_SCOPE) {
-          for (const [k, r] of rowsMap.entries()) {
-            if (r.tenantId === d.tenantId) rowsMap.delete(k)
+    ) => {
+      let streamCalls = 0
+      return {
+        getActorId: () => DEMO_IDS.actorAstrid,
+        getStoreEpochId: getEpoch,
+        isEphemeralTenant: (tid: string) => ephemeralTenants.has(tid),
+        applyDeltaAndProjectRow: async (
+          d: EntityDelta,
+        ): Promise<PortableRowSnapshot | null> => {
+          if (d.kind === DeltaKind.TOMBSTONE_SCOPE) {
+            for (const [k, r] of rowsMap.entries()) {
+              if (r.tenantId === d.tenantId) rowsMap.delete(k)
+            }
+            await applyEntityDelta(d)
+            return {
+              collection: "work-items",
+              kind: "tombstone_scope",
+              tenantId: d.tenantId,
+              entityId: "",
+              ephemeralRamOnly: true,
+            }
           }
-          await applyEntityDelta(d)
-          return {
-            collection: "work-items",
-            kind: "tombstone_scope",
-            tenantId: d.tenantId,
-            entityId: "",
-            ephemeralRamOnly: true,
+          if (d.payload.case === "workItem" && d.payload.value) {
+            const wi = d.payload.value
+            const row: WorkItemRow = {
+              id: wi.id,
+              displayKey: wi.displayKey,
+              tenantId: wi.tenantId,
+              kind: wi.kind,
+              title: wi.title,
+              descriptionMd: wi.descriptionTokenizedMd,
+              lifecycleState: wi.lifecycleState,
+              severity: wi.severity,
+              priority: wi.priority,
+              visibility: wi.visibility,
+              assignedTeamId: wi.assignedTeamId,
+              primaryResourceUri: wi.primaryResourceUri,
+              impactedCfsUris: wi.impactedCfsUris,
+              slaRemainingSecs: 1800,
+              slaClockRunning: true,
+              orderItemCount: 0,
+              version: wi.version,
+              ephemeralRamOnly: d.ephemeralRamOnly,
+            }
+            rowsMap.set(row.id, row)
+            return {
+              collection: "work-items",
+              kind: "upsert",
+              tenantId: row.tenantId,
+              entityId: row.id,
+              ephemeralRamOnly: d.ephemeralRamOnly,
+              serializedRowJson: serializeRowWithBigInt(row),
+            }
           }
-        }
-        if (d.payload.case === "workItem" && d.payload.value) {
-          const wi = d.payload.value
-          const row: WorkItemRow = {
-            id: wi.id,
-            displayKey: wi.displayKey,
-            tenantId: wi.tenantId,
-            kind: wi.kind,
-            title: wi.title,
-            descriptionMd: wi.descriptionTokenizedMd,
-            lifecycleState: wi.lifecycleState,
-            severity: wi.severity,
-            priority: wi.priority,
-            visibility: wi.visibility,
-            assignedTeamId: wi.assignedTeamId,
-            primaryResourceUri: wi.primaryResourceUri,
-            impactedCfsUris: wi.impactedCfsUris,
-            slaRemainingSecs: 1800,
+          return null
+        },
+        applyProjectedFollowerRow: async (snap: PortableRowSnapshot) => {
+          if (snap.kind === "tombstone_scope") {
+            for (const [k, r] of rowsMap.entries()) {
+              if (r.tenantId === snap.tenantId) rowsMap.delete(k)
+            }
+            return
+          }
+          if (snap.kind === "upsert" && snap.serializedRowJson) {
+            const row = deserializeRowWithBigInt<WorkItemRow>(
+              snap.serializedRowJson,
+            )
+            rowsMap.set(row.id, row)
+          }
+        },
+        onEpochOrResetRequired: async (observedEpoch?: string) => {
+          epochResetCount++
+          const nextEpoch = observedEpoch ?? "epoch-2"
+          setEpoch(nextEpoch)
+          rowsMap.clear()
+          const freshRow: WorkItemRow = {
+            id: postResetWorkItemId,
+            displayKey: "FB-RESET-2",
+            tenantId: DEMO_IDS.tenantFjordBank,
+            kind: WorkItemKind.TROUBLE_TICKET,
+            title: "Fresh Post-Reset Snapshot Row",
+            descriptionMd: "",
+            lifecycleState: "OPEN",
+            severity: SeverityLevel.MAJOR,
+            priority: 2,
+            visibility: VisibilityTier.TENANT_INTERNAL,
+            assignedTeamId: "",
+            primaryResourceUri: "",
+            impactedCfsUris: [],
+            slaRemainingSecs: 1200,
             slaClockRunning: true,
             orderItemCount: 0,
-            version: wi.version,
-            ephemeralRamOnly: d.ephemeralRamOnly,
+            version: 1n,
           }
-          rowsMap.set(row.id, row)
+          rowsMap.set(freshRow.id, freshRow)
+          const freshCursor: PortableCursorSnapshot = {
+            tenantId: DEMO_IDS.tenantFjordBank,
+            collection: SyncCollection.WORK_ITEMS,
+            lastJetstreamSeq: "42",
+          }
+          await sealDurableCursorIfEligible(freshCursor)
           return {
-            collection: "work-items",
-            kind: "upsert",
-            tenantId: row.tenantId,
-            entityId: row.id,
-            ephemeralRamOnly: d.ephemeralRamOnly,
-            serializedRowJson: serializeRowWithBigInt(row),
+            storeEpochId: nextEpoch,
+            rows: [
+              {
+                collection: "work-items" as const,
+                kind: "upsert" as const,
+                tenantId: freshRow.tenantId,
+                entityId: freshRow.id,
+                ephemeralRamOnly: false,
+                serializedRowJson: serializeRowWithBigInt(freshRow),
+              },
+            ],
+            cursors: [freshCursor],
           }
-        }
-        return null
-      },
-      applyProjectedFollowerRow: async (snap: PortableRowSnapshot) => {
-        if (snap.kind === "tombstone_scope") {
-          for (const [k, r] of rowsMap.entries()) {
-            if (r.tenantId === snap.tenantId) rowsMap.delete(k)
+        },
+        onRemoteEpochReset: async (msg: {
+          readonly storeEpochId: string
+          readonly rows: ReadonlyArray<PortableRowSnapshot>
+        }) => {
+          setEpoch(msg.storeEpochId)
+          rowsMap.clear()
+          for (const snap of msg.rows) {
+            if (snap.kind === "upsert" && snap.serializedRowJson) {
+              const row = deserializeRowWithBigInt<WorkItemRow>(
+                snap.serializedRowJson,
+              )
+              rowsMap.set(row.id, row)
+            }
           }
-          return
-        }
-        if (snap.kind === "upsert" && snap.serializedRowJson) {
-          const row = deserializeRowWithBigInt<WorkItemRow>(
-            snap.serializedRowJson,
-          )
-          rowsMap.set(row.id, row)
-        }
-      },
-      sealDurableCursor: (cur: {
-        readonly tenantId: string
-        readonly collection: SyncCollection
-        readonly lastJetstreamSeq: string
-      }) => {
-        if (ephemeralTenants.has(cur.tenantId)) return Promise.resolve()
-        return sealDurableCursorIfEligible(cur)
-      },
-      loadSealedDurableCursors,
-      openDeltaStream: async function* (
-        cursors: ReadonlyArray<ScopeCollectionCursor>,
-        signal: AbortSignal,
-      ) {
-        openedStreamCursorsByTab.push({ tab: tabLabel, cursors })
-        for (const b of batches) {
-          if (signal.aborted) return
-          yield b
-        }
-        await new Promise<void>((resolve) => {
-          signal.addEventListener("abort", () => resolve(), { once: true })
-        })
-      },
-      onRemoteSessionPurged: async () => {
-        rowsMap.clear()
-        if (tabLabel === "tab-B") tabBPurged = true
-      },
-    })
-
-    const tabABatches = [
-      {
-        deltas: [
-          create(EntityDeltaSchema, {
-            jetstreamSeq: 42n,
-            tenantId: DEMO_IDS.tenantFjordBank,
-            collection: SyncCollection.WORK_ITEMS,
-            entityId: durableWorkItemId,
-            entityVersion: 1n,
-            kind: DeltaKind.UPSERT,
-            ephemeralRamOnly: false,
-            payload: {
-              case: "workItem",
-              value: create(WorkItemSchema, {
-                id: durableWorkItemId,
-                tenantId: DEMO_IDS.tenantFjordBank,
-                displayKey: "FB-INC-2042",
-                kind: WorkItemKind.TROUBLE_TICKET,
-                title: "Leader Streamed Durable Incident",
-                lifecycleState: "OPEN",
-                severity: SeverityLevel.MAJOR,
-                priority: 2,
-                visibility: VisibilityTier.TENANT_INTERNAL,
-                version: 1n,
-              }),
-            },
-          }),
-          create(EntityDeltaSchema, {
-            jetstreamSeq: 7n,
-            tenantId: DEMO_IDS.tenantNordicDefense,
-            collection: SyncCollection.WORK_ITEMS,
-            entityId: ephemeralWorkItemId,
-            entityVersion: 1n,
-            kind: DeltaKind.UPSERT,
-            ephemeralRamOnly: true,
-            payload: {
-              case: "workItem",
-              value: create(WorkItemSchema, {
-                id: ephemeralWorkItemId,
-                tenantId: DEMO_IDS.tenantNordicDefense,
-                displayKey: "ND-JIT-777",
-                kind: WorkItemKind.TROUBLE_TICKET,
-                title: "Ephemeral Lockbox Incident",
-                lifecycleState: "OPEN",
-                severity: SeverityLevel.CRITICAL,
-                priority: 1,
-                visibility: VisibilityTier.TENANT_INTERNAL,
-                version: 1n,
-              }),
-            },
-          }),
-        ],
-        updatedCursors: [
-          create(ScopeCollectionCursorSchema, {
-            tenantId: DEMO_IDS.tenantFjordBank,
-            collection: SyncCollection.WORK_ITEMS,
-            lastJetstreamSeq: 42n,
-          }),
-          create(ScopeCollectionCursorSchema, {
-            tenantId: DEMO_IDS.tenantNordicDefense,
-            collection: SyncCollection.WORK_ITEMS,
-            lastJetstreamSeq: 7n,
-          }),
-        ],
-      },
-      // Second chunk: TOMBSTONE_SCOPE WITH a simultaneous updatedCursor for the tombstoned tenant!
-      {
-        deltas: [
-          create(EntityDeltaSchema, {
-            jetstreamSeq: 8n,
-            tenantId: DEMO_IDS.tenantNordicDefense,
-            collection: SyncCollection.WORK_ITEMS,
-            kind: DeltaKind.TOMBSTONE_SCOPE,
-          }),
-        ],
-        updatedCursors: [
-          create(ScopeCollectionCursorSchema, {
-            tenantId: DEMO_IDS.tenantNordicDefense,
-            collection: SyncCollection.WORK_ITEMS,
-            lastJetstreamSeq: 8n,
-          }),
-        ],
-      },
-    ]
+        },
+        sealDurableCursor: (cur: {
+          readonly tenantId: string
+          readonly collection: SyncCollection
+          readonly lastJetstreamSeq: string
+        }) => {
+          if (ephemeralTenants.has(cur.tenantId)) return Promise.resolve()
+          return sealDurableCursorIfEligible(cur)
+        },
+        loadSealedDurableCursors,
+        openDeltaStream: (
+          cursors: ReadonlyArray<ScopeCollectionCursor>,
+          signal: AbortSignal,
+        ) => {
+          const idx = streamCalls++
+          openedStreamCursorsByTab.push({
+            tab: tabLabel,
+            epoch: getEpoch(),
+            cursors,
+          })
+          return streamFactory(idx, signal)
+        },
+        onRemoteSessionPurged: async () => {
+          rowsMap.clear()
+          if (tabLabel === "tab-B") tabBPurged = true
+        },
+      }
+    }
 
     const tabA = new MultiTabSyncCoordinator({
       tabId: "tab-A",
+      baseBackoffMs: 15,
+      maxBackoffMs: 60,
       channelFactory: makeChannel,
       acquireLock: acquireSimulatedWebLock,
-      adapter: makeTabAdapter("tab-A", tabARows, tabABatches),
+      adapter: makeTabAdapter(
+        "tab-A",
+        tabARows,
+        () => tabAEpoch,
+        (next) => {
+          tabAEpoch = next
+        },
+        async function* (callIdx, signal) {
+          if (callIdx === 0) {
+            yield {
+              deltas: [
+                create(EntityDeltaSchema, {
+                  jetstreamSeq: 41n,
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  collection: SyncCollection.WORK_ITEMS,
+                  entityId: durableWorkItemId,
+                  entityVersion: 1n,
+                  kind: DeltaKind.UPSERT,
+                  ephemeralRamOnly: false,
+                  payload: {
+                    case: "workItem",
+                    value: create(WorkItemSchema, {
+                      id: durableWorkItemId,
+                      tenantId: DEMO_IDS.tenantFjordBank,
+                      displayKey: "FB-INC-2042",
+                      kind: WorkItemKind.TROUBLE_TICKET,
+                      title: "Leader Streamed Durable Incident",
+                      lifecycleState: "OPEN",
+                      severity: SeverityLevel.MAJOR,
+                      priority: 2,
+                      visibility: VisibilityTier.TENANT_INTERNAL,
+                      version: 1n,
+                    }),
+                  },
+                }),
+                create(EntityDeltaSchema, {
+                  jetstreamSeq: 7n,
+                  tenantId: DEMO_IDS.tenantNordicDefense,
+                  collection: SyncCollection.WORK_ITEMS,
+                  entityId: ephemeralWorkItemId,
+                  entityVersion: 1n,
+                  kind: DeltaKind.UPSERT,
+                  ephemeralRamOnly: true,
+                  payload: {
+                    case: "workItem",
+                    value: create(WorkItemSchema, {
+                      id: ephemeralWorkItemId,
+                      tenantId: DEMO_IDS.tenantNordicDefense,
+                      displayKey: "ND-JIT-777",
+                      kind: WorkItemKind.TROUBLE_TICKET,
+                      title: "Ephemeral Lockbox Incident",
+                      lifecycleState: "OPEN",
+                      severity: SeverityLevel.CRITICAL,
+                      priority: 1,
+                      visibility: VisibilityTier.TENANT_INTERNAL,
+                      version: 1n,
+                    }),
+                  },
+                }),
+              ],
+              updatedCursors: [
+                create(ScopeCollectionCursorSchema, {
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  collection: SyncCollection.WORK_ITEMS,
+                  lastJetstreamSeq: 41n,
+                }),
+                create(ScopeCollectionCursorSchema, {
+                  tenantId: DEMO_IDS.tenantNordicDefense,
+                  collection: SyncCollection.WORK_ITEMS,
+                  lastJetstreamSeq: 7n,
+                }),
+              ],
+            }
+            yield {
+              deltas: [
+                create(EntityDeltaSchema, {
+                  jetstreamSeq: 8n,
+                  tenantId: DEMO_IDS.tenantNordicDefense,
+                  collection: SyncCollection.WORK_ITEMS,
+                  kind: DeltaKind.TOMBSTONE_SCOPE,
+                }),
+              ],
+              updatedCursors: [
+                create(ScopeCollectionCursorSchema, {
+                  tenantId: DEMO_IDS.tenantNordicDefense,
+                  collection: SyncCollection.WORK_ITEMS,
+                  lastJetstreamSeq: 8n,
+                }),
+              ],
+            }
+            // W04: Emit RESET_REQUIRED + new epoch-2 followed by a late stale gen-1 chunk (must be discarded!)
+            yield {
+              deltas: [
+                create(EntityDeltaSchema, {
+                  kind: DeltaKind.RESET_REQUIRED,
+                }),
+              ],
+              updatedCursors: [],
+              consistency: { storeEpochId: "epoch-2" },
+            }
+            yield {
+              deltas: [
+                create(EntityDeltaSchema, {
+                  jetstreamSeq: 99n,
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  collection: SyncCollection.WORK_ITEMS,
+                  entityId: staleGenWorkItemId,
+                  entityVersion: 1n,
+                  kind: DeltaKind.UPSERT,
+                  payload: {
+                    case: "workItem",
+                    value: create(WorkItemSchema, {
+                      id: staleGenWorkItemId,
+                      tenantId: DEMO_IDS.tenantFjordBank,
+                      displayKey: "STALE-GEN",
+                      title: "Should Be Discarded",
+                      version: 1n,
+                    }),
+                  },
+                }),
+              ],
+              updatedCursors: [],
+            }
+            return
+          }
+          // Reconnected on epoch-2!
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true })
+          })
+        },
+      ),
     })
+
     const tabB = new MultiTabSyncCoordinator({
       tabId: "tab-B",
+      baseBackoffMs: 15,
+      maxBackoffMs: 60,
       channelFactory: makeChannel,
       acquireLock: acquireSimulatedWebLock,
-      adapter: makeTabAdapter("tab-B", tabBRows, []),
+      adapter: makeTabAdapter(
+        "tab-B",
+        tabBRows,
+        () => tabBEpoch,
+        (next) => {
+          tabBEpoch = next
+        },
+        async function* (_callIdx, signal) {
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true })
+          })
+        },
+      ),
     })
 
     tabA.start()
     tabB.start()
-    await new Promise((r) => setTimeout(r, 50))
+    await new Promise((r) => setTimeout(r, 100))
 
-    // Only Tab A holds the Web Lock & opened a stream; Tab B received durable row and purged ephemeral row on TOMBSTONE_SCOPE!
+    // W04: Both leader Tab A AND follower Tab B converged to epoch-2, stale gen-1 row discarded, ephemeral purged!
     expect(tabA.isLeader).toBe(true)
     expect(tabB.isLeader).toBe(false)
-    expect(openedStreamCursorsByTab.length).toBe(1)
-    expect(tabBRows.get(durableWorkItemId)?.displayKey).toBe("FB-INC-2042")
+    expect(epochResetCount).toBe(1)
+    expect(tabAEpoch).toBe("epoch-2")
+    expect(tabBEpoch).toBe("epoch-2")
+    expect(tabARows.has(postResetWorkItemId)).toBe(true)
+    expect(tabBRows.has(postResetWorkItemId)).toBe(true)
+    expect(tabARows.has(staleGenWorkItemId)).toBe(false)
+    expect(tabBRows.has(staleGenWorkItemId)).toBe(false)
     expect(tabARows.has(ephemeralWorkItemId)).toBe(false)
     expect(tabBRows.has(ephemeralWorkItemId)).toBe(false)
     expect(purgedScopes).toContain(`tenant:${DEMO_IDS.tenantNordicDefense}`)
@@ -586,40 +789,43 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
         .getCursors()
         .some((c) => c.tenantId === DEMO_IDS.tenantNordicDefense),
     ).toBe(false)
-    const sealedCursors = await loadSealedDurableCursors()
-    expect(
-      sealedCursors.some(
-        (c) =>
-          c.tenantId === DEMO_IDS.tenantFjordBank &&
-          c.lastJetstreamSeq === "42",
-      ),
-    ).toBe(true)
     expect(
       inspectEncryptedEnvelopeMirror().some(
         (e) => e.tenantId === DEMO_IDS.tenantNordicDefense,
       ),
     ).toBe(false)
 
-    // Close Tab A -> Tab B promotes to leader and resumes StreamDeltas from seq 42!
+    // Close Tab A -> Tab B promotes to leader on epoch-2 and resumes StreamDeltas from seq 42!
     tabA.stop()
-    await new Promise((r) => setTimeout(r, 40))
+    await new Promise((r) => setTimeout(r, 60))
     expect(tabB.isLeader).toBe(true)
-    expect(openedStreamCursorsByTab.length).toBe(2)
-    const tabBOpened = openedStreamCursorsByTab[1]!
-    expect(tabBOpened.tab).toBe("tab-B")
+    const tabBOpened = openedStreamCursorsByTab.find((x) => x.tab === "tab-B")!
+    expect(tabBOpened.epoch).toBe("epoch-2")
     const fbCursor = tabBOpened.cursors.find(
       (c) => c.tenantId === DEMO_IDS.tenantFjordBank,
     )
     expect(fbCursor?.lastJetstreamSeq).toBe(42n)
 
-    // Re-open Tab A as follower and broadcast SESSION_PURGED from Tab B
+    // Broadcast SESSION_PURGED from Tab B to follower Tab A2
     let tabAPurged = false
     const tabA2 = new MultiTabSyncCoordinator({
       tabId: "tab-A2",
       channelFactory: makeChannel,
       acquireLock: acquireSimulatedWebLock,
       adapter: {
-        ...makeTabAdapter("tab-A2", tabARows, []),
+        ...makeTabAdapter(
+          "tab-A2",
+          tabARows,
+          () => tabAEpoch,
+          (next) => {
+            tabAEpoch = next
+          },
+          async function* (_callIdx, signal) {
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            })
+          },
+        ),
         onRemoteSessionPurged: async () => {
           tabARows.clear()
           tabAPurged = true
@@ -627,8 +833,8 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
       },
     })
     tabA2.start()
-    tabB.broadcastSessionPurged()
-    await new Promise((r) => setTimeout(r, 20))
+    tabB.broadcastSessionPurged("signed_out")
+    await new Promise((r) => setTimeout(r, 25))
     expect(tabAPurged).toBe(true)
     expect(tabBPurged).toBe(false)
 
@@ -701,7 +907,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
     expect(capturedPutHeaders["X-Amz-Content-Sha256"]).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it("validates DynamicBlueprintForm post-interaction with aria-invalid, conditional aria-describedby, and mounted hidden TabPanels", async () => {
+  it("validates DynamicBlueprintForm with W18 Go/SDK parity: boolean arrays, Unicode code points, opaque sid: URIs, oneOf variants, and fail-closed unsupported keywords", async () => {
     const host = document.createElement("div")
     document.body.appendChild(host)
     const root = createRoot(host)
@@ -749,9 +955,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
     expect(inactivePanel).not.toBeNull()
     expect(inactivePanel?.hasAttribute("hidden")).toBe(true)
 
-    const slugInput = host.querySelector<HTMLInputElement>(
-      'input[type="text"]',
-    )!
+    const slugInput = host.querySelector<HTMLInputElement>('input[type="text"]')!
     expect(slugInput).not.toBeNull()
     // Before blur/submit, untouched fields must NOT show premature errors
     expect(slugInput.getAttribute("aria-invalid")).toBe("false")
@@ -774,13 +978,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
 
     // Fix slug value and re-submit -> clears error and invokes onSubmitValidated
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLInputElement.prototype,
-        "value",
-      )?.set
-      setter?.call(slugInput, "payments-staging")
-      slugInput.dispatchEvent(new Event("input", { bubbles: true }))
-      slugInput.dispatchEvent(new Event("change", { bubbles: true }))
+      setNativeInputValue(slugInput, "payments-staging")
     })
     await act(async () => {
       formEl.dispatchEvent(
@@ -794,13 +992,753 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
       cost_center: "CC-100",
     })
 
+    // W18a: Unsupported schema keyword fails closed BEFORE submission
+    await act(async () => {
+      root.render(
+        <DynamicBlueprintForm
+          blueprintKey="unsupported.schema"
+          jsonSchema={JSON.stringify({
+            type: "object",
+            properties: {
+              foo: { type: "string", dependentRequired: ["bar"] },
+            },
+          })}
+          submitLabel="Submit"
+          onSubmitValidated={() => {}}
+        />,
+      )
+    })
+    expect(host.textContent).toContain("dependentRequired")
+    expect(host.querySelector('button[type="submit"]')).toBeNull()
+
+    // W18b: Boolean arrays (minItems/maxItems/uniqueItems), Unicode code points (3 emojis = 3 code points),
+    // opaque sid: URI, and oneOf mixed scalar variant!
+    let w18Payload: Record<string, unknown> | null = null
+    const w18Schema = JSON.stringify({
+      type: "object",
+      additionalProperties: false,
+      required: ["feature_flags", "short_tag", "target_uri", "quota_or_tier"],
+      properties: {
+        feature_flags: {
+          type: "array",
+          title: "Feature Flags",
+          minItems: 1,
+          maxItems: 2,
+          uniqueItems: true,
+          items: { type: "boolean" },
+        },
+        short_tag: {
+          type: "string",
+          title: "Short Tag",
+          minLength: 3,
+          maxLength: 3,
+        },
+        target_uri: {
+          type: "string",
+          title: "Target SID URI",
+          format: "uri",
+        },
+        quota_or_tier: {
+          title: "Quota or Tier",
+          oneOf: [
+            { type: "string", enum: ["standard", "enterprise"] },
+            { type: "integer", minimum: 1, maximum: 10 },
+          ],
+        },
+      },
+    })
+
+    await act(async () => {
+      root.render(
+        <DynamicBlueprintForm
+          blueprintKey="w18.parity"
+          jsonSchema={w18Schema}
+          prefilledValues={{
+            feature_flags: "true, true",
+            short_tag: "🚀🔥✨",
+            target_uri: "sid:cfs:fjordbank:payments",
+            quota_or_tier: 5,
+          }}
+          submitLabel="Validate W18"
+          onSubmitValidated={(p) => {
+            w18Payload = p
+          }}
+        />,
+      )
+    })
+
+    // Duplicate booleans violate uniqueItems
+    await act(async () => {
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(w18Payload).toBeNull()
+    expect(host.textContent).toContain("duplicate")
+
+    // Fix boolean array to "true, false" -> emits real boolean[] AND accepts 3-emoji Unicode code points + sid: URI + integer oneOf!
+    const flagInput = host.querySelector<HTMLInputElement>(
+      'input[placeholder*="true/false"]',
+    )!
+    await act(async () => {
+      setNativeInputValue(flagInput, "true, false")
+    })
+    await act(async () => {
+      host
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(w18Payload).toEqual({
+      feature_flags: [true, false],
+      short_tag: "🚀🔥✨",
+      target_uri: "sid:cfs:fjordbank:payments",
+      quota_or_tier: 5,
+    })
+
     await act(async () => {
       root.unmount()
     })
     host.remove()
   })
 
-  it("renders all 8 TanStack Router StyleX routes for MSP operators and enforces role route guards for client_requester", async () => {
+  it("enforces W01 amend-only modal, W05 canonical transitions, W07 per-item drafts & scoped attachments, W14 query errors, W19 filter clearing, and W20 scoped shortcuts + BlastRadiusGraph textual list", async () => {
+    await enableTestDemoMode(true)
+    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
+    await bootstrapSyncEngine({ force: true })
+
+    const capturedDecisions: Array<Record<string, unknown>> = []
+    const capturedTransitions: Array<Record<string, unknown>> = []
+    let resolveDelayedDownload!: (url: string) => void
+
+    setCustomRpcClientsForTests({
+      party: {
+        listAuthorizedTenants: async () => ({
+          tenants: [
+            {
+              id: DEMO_IDS.tenantFjordBank,
+              displayName: "FjordBank ASA",
+              defaultAutonomyTier: 1,
+            },
+            {
+              id: DEMO_IDS.tenantOsloLogistics,
+              displayName: "Oslo Logistics AS",
+              defaultAutonomyTier: 2,
+            },
+          ],
+        }),
+      },
+      operations: {
+        listTimelineEntries: async () => ({ entries: [] }),
+        listAttachments: async (req: { workItemId: string }) => ({
+          attachments: [
+            {
+              id: `att-${req.workItemId}`,
+              tenantId: DEMO_IDS.tenantFjordBank,
+              workItemId: req.workItemId,
+              filename: `diag-${req.workItemId.slice(0, 6)}.log`,
+              byteSize: 128n,
+              sha256Digest: "abcd1234abcd1234abcd1234",
+              visibility: VisibilityTier.TENANT_INTERNAL,
+              uploadedByPseudonymId: DEMO_IDS.actorAstrid,
+            },
+          ],
+        }),
+        createAttachmentDownloadUrl: async () =>
+          new Promise<{ presignedGetUrl: string }>((resolve) => {
+            resolveDelayedDownload = (url: string) =>
+              resolve({ presignedGetUrl: url })
+          }),
+        transitionWorkItem: async (req: Record<string, unknown>) => {
+          capturedTransitions.push(req)
+          return {
+            workItem: create(WorkItemSchema, {
+              id: String(req["workItemId"]),
+              tenantId: String(req["tenantId"]),
+              displayKey: "FB-INC-1042",
+              title: "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
+              lifecycleState: "COMPLETED",
+              severity: SeverityLevel.CRITICAL,
+              priority: 1,
+              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              version: BigInt(req["expectedVersion"] as bigint) + 1n,
+            }),
+          }
+        },
+        appendTimelineEntry: async () => ({ entry: { id: newUuidV7() } }),
+      },
+      topology: {
+        getBlastRadius: async () => {
+          throw new ConnectError("Graph unavailable", Code.Unavailable)
+        },
+        correlateRecentChanges: async () => ({ changes: [] }),
+      },
+      intelligence: {
+        listAgentExecutions: async () => {
+          throw new ConnectError("Execution store unavailable", Code.Unavailable)
+        },
+        decideApprovalRequest: async (req: Record<string, unknown>) => {
+          capturedDecisions.push(req)
+          return {
+            quorumFullySatisfied: false,
+            approval: {
+              id: String(req["approvalRequestId"]),
+              tenantId: String(req["tenantId"]),
+              workItemId: DEMO_IDS.workItemFjordBank1042,
+              agentExecutionId: DEMO_IDS.agentExec701,
+              mcpToolName: "argocd.rollbackToRevision",
+              currentPayloadJson: String(req["modifiedPayloadJson"] ?? "{}"),
+              currentPayloadJcsSha256: "new-jcs-sha256-hash",
+              status: "PENDING",
+              lastModifierPseudonymId: DEMO_IDS.actorAstrid,
+              quorum: { requireClientProdCosign: true },
+              decisions: [],
+            },
+          }
+        },
+      },
+      sync: {
+        issueBrowserCacheSessionKey: async () => ({
+          aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
+          storeEpochId: "epoch-ui-1",
+        }),
+        streamDeltas: async function* () {
+          yield { deltas: [], updatedCursors: [] }
+        },
+      },
+    } as never)
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const history = createMemoryHistory({
+      initialEntries: [`/triage?item=${DEMO_IDS.workItemFjordBank1042}&q=FB-INC-1042`],
+    })
+    const router = createRouter({
+      routeTree: createOpenMspRouteTree(),
+      history,
+    })
+
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+
+    await act(async () => {
+      await router.load()
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      )
+    })
+    await waitForText(host, "FB-INC-1042 Timeline")
+
+    // W14: Blast Radius & Agent Execution query errors show explicit failure badges, NOT "0 Services Impacted" / "IDLE"!
+    await waitForText(host, "Impact Query Failed")
+    await waitForText(host, "Execution Query Failed")
+    expect(host.textContent).not.toContain("0 Services Impacted")
+    expect(host.textContent).not.toContain("IDLE")
+
+    // W20: Pressing bare "a" on document.body outside queue MUST NOT acknowledge!
+    await act(async () => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "a", bubbles: true }),
+      )
+    })
+    expect(capturedTransitions.length).toBe(0)
+
+    // W01: Open Modify Payload modal -> unchanged/empty/whitespace/invalid JSON disables button & blocks submit
+    const modifyBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Modify Payload",
+    )!
+    expect(modifyBtn).toBeDefined()
+    await act(async () => {
+      modifyBtn.click()
+    })
+    const amendSubmitBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Amend Payload & Reset Quorum"),
+    ) as HTMLButtonElement
+    expect(amendSubmitBtn).toBeDefined()
+    expect(amendSubmitBtn.disabled).toBe(true)
+
+    const modalTextarea = host.querySelector<HTMLTextAreaElement>(
+      'dialog textarea',
+    )!
+    // Whitespace-only must stay disabled & programmatic submit MUST NOT call decideApprovalRequest
+    await act(async () => {
+      setNativeInputValue(modalTextarea, "   ")
+    })
+    expect(amendSubmitBtn.disabled).toBe(true)
+    await act(async () => {
+      modalTextarea
+        .closest("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(capturedDecisions.length).toBe(0)
+
+    // Valid modified JSON -> enables button & sends amendOnly: true, approved: false!
+    await act(async () => {
+      setNativeInputValue(
+        modalTextarea,
+        '{"application":"payments-checkout","target_revision":"9c1e222"}',
+      )
+    })
+    expect(amendSubmitBtn.disabled).toBe(false)
+    await act(async () => {
+      modalTextarea
+        .closest("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(capturedDecisions.length).toBe(1)
+    expect(capturedDecisions[0]?.["amendOnly"]).toBe(true)
+    expect(capturedDecisions[0]?.["approved"]).toBe(false)
+    expect(capturedDecisions[0]?.["approvalRequestId"]).toBe(
+      DEMO_IDS.approvalApr501,
+    )
+
+    // W05: Clicking "Mark Resolved" sends expectedVersion and applies canonical server state "COMPLETED"!
+    const resolveBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Mark Resolved",
+    )!
+    await act(async () => {
+      resolveBtn.click()
+    })
+    expect(capturedTransitions.length).toBe(1)
+    expect(capturedTransitions[0]?.["expectedVersion"]).toBe(2n)
+    expect(workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)?.lifecycleState).toBe(
+      "COMPLETED",
+    )
+
+    // W07: Note draft on FB-INC-1042 does NOT leak onto OL-ORD-2018 when switching via W19 route navigation!
+    const noteArea = host.querySelector<HTMLTextAreaElement>(
+      'textarea[placeholder="Diagnostic finding or client update"]',
+    )!
+    await act(async () => {
+      setNativeInputValue(noteArea, "Private draft for FB-INC-1042")
+    })
+    expect(noteArea.value).toBe("Private draft for FB-INC-1042")
+
+    // W19: Navigating to OL-ORD-2018 with q="" clears stale FB-INC-1042 filter & shows OL-ORD-2018!
+    await act(async () => {
+      await router.navigate({
+        to: "/triage",
+        search: { item: DEMO_IDS.workItemOsloOrder2018, q: "" },
+      })
+    })
+    await waitForText(host, "OL-ORD-2018 Timeline")
+    const noteAreaAfterSwitch = host.querySelector<HTMLTextAreaElement>(
+      'textarea[placeholder="Diagnostic finding or client update"]',
+    )!
+    expect(noteAreaAfterSwitch.value).toBe("")
+
+    // W20: Focusing queue row and pressing "j" updates aria-selected AND real DOM focus!
+    const tbodyRows = Array.from(host.querySelectorAll("tbody tr")) as Array<HTMLTableRowElement>
+    expect(tbodyRows.length).toBeGreaterThanOrEqual(2)
+    await act(async () => {
+      tbodyRows[0]!.click()
+      tbodyRows[0]!.focus()
+    })
+    await act(async () => {
+      tbodyRows[0]!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "j", bubbles: true }),
+      )
+    })
+    expect(tbodyRows[1]!.getAttribute("aria-selected")).toBe("true")
+    expect(document.activeElement).toBe(tbodyRows[1]!)
+
+    // W19: Unavailable target item shows explicit warning banner
+    await act(async () => {
+      await router.navigate({
+        to: "/triage",
+        search: { item: "non-existent-item-999", q: "" },
+      })
+    })
+    await waitForText(host, "non-existent-item-999 is unavailable")
+
+    // W07: In-flight WorkItemAttachmentsPanel download link for Ticket A resolving after switching to Ticket B MUST NOT render on Ticket B!
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <WorkItemAttachmentsPanel
+            tenantId={DEMO_IDS.tenantFjordBank}
+            workItemId={DEMO_IDS.workItemFjordBank1042}
+            persona={PERSONA_PRESETS[0]!}
+          />
+        </QueryClientProvider>,
+      )
+    })
+    await waitForText(host, "Download")
+    const dlBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Download",
+    )!
+    await act(async () => {
+      dlBtn.click()
+    })
+    // Switch panel to Ticket B before Ticket A's download RPC resolves
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <WorkItemAttachmentsPanel
+            tenantId={DEMO_IDS.tenantFjordBank}
+            workItemId={DEMO_IDS.workItemOsloOrder2018}
+            persona={PERSONA_PRESETS[0]!}
+          />
+        </QueryClientProvider>,
+      )
+    })
+    await act(async () => {
+      resolveDelayedDownload("https://s3.openmsp.example/ticket-a-secret.log")
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(host.textContent).not.toContain("Signed attachment download ready")
+
+    // W20: BlastRadiusGraph renders accessible textual Dependency Relationships list with zero arrows/em dashes
+    await act(async () => {
+      root.render(
+        <BlastRadiusGraph
+          nodes={[
+            create(SidGraphNodeSchema, {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              sidUri: "sid:cfs:fjordbank:payments",
+              sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
+              subtype: "PaymentCFS",
+              displayName: "Instant Checkout",
+              requireClientProdCosign: true,
+            }),
+            create(SidGraphNodeSchema, {
+              tenantId: DEMO_IDS.tenantFjordBank,
+              sidUri: "sid:resource:k8s:deploy/checkout-api",
+              sidLayer: SidEntityLayer.RESOURCE,
+              subtype: "Deployment",
+              displayName: "deploy/checkout-api",
+            }),
+          ]}
+          edges={[
+            create(SidGraphEdgeSchema, {
+              subjectTenantId: DEMO_IDS.tenantFjordBank,
+              sourceUri: "sid:cfs:fjordbank:payments",
+              predicate: "DEPENDS_ON",
+              objectTenantId: DEMO_IDS.tenantFjordBank,
+              targetUri: "sid:resource:k8s:deploy/checkout-api",
+            }),
+          ]}
+          impactedServices={[]}
+          correlatedChanges={[]}
+          primaryResourceUri="sid:resource:k8s:deploy/checkout-api"
+        />,
+      )
+    })
+    const relList = host.querySelector("ul")
+    expect(relList).not.toBeNull()
+    expect(relList?.textContent).toContain("Instant Checkout")
+    expect(relList?.textContent).toContain("DEPENDS_ON")
+    expect(relList?.textContent).toContain("deploy/checkout-api")
+    expect(relList?.textContent).not.toMatch(/→|—/)
+
+    await act(async () => {
+      root.unmount()
+    })
+    host.remove()
+  })
+
+  it("enforces ClientPortal W02 503 draft preservation, W07 org-scoped drafts, W15 requester CFS + optional service + terminal states + vanished reconciliation, and W06/W16 router guards", async () => {
+    const maja = PERSONA_PRESETS.find((p) => p.role === "client_requester")!
+    await purgeAllSessionStateOnUnauthorizedOrLogout({ broadcast: false })
+    await switchActivePersonaAndPurgeCaches(maja)
+
+    let cfsQueriedByRequester = false
+    const capturedCreateWorkItems: Array<Record<string, unknown>> = []
+    let failCreateWith503 = true
+
+    setCustomRpcClientsForTests({
+      sync: {
+        issueBrowserCacheSessionKey: async () => ({
+          aes256GcmKeyMaterial: new Uint8Array(32).fill(5),
+          storeEpochId: "epoch-portal-req-1",
+        }),
+        streamDeltas: async function* () {
+          yield { deltas: [], updatedCursors: [] }
+        },
+      },
+      party: {
+        listAuthorizedTenants: async () => ({
+          tenants: [
+            {
+              id: DEMO_IDS.tenantOsloLogistics,
+              displayName: "Oslo Logistics AS",
+              isProviderRootInfra: false,
+              whiteLabelConfig: {
+                brandName: "Oslo Logistics IT Portal",
+                primaryColorHex: "#0369A1",
+              },
+            },
+          ],
+        }),
+      },
+      topology: {
+        listNodes: async () => {
+          cfsQueriedByRequester = true
+          return {
+            nodes: [
+              {
+                tenantId: DEMO_IDS.tenantOsloLogistics,
+                sidUri: "sid:cfs:oslologistics:fleet-routing",
+                sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
+                displayName: "Nordic Fleet Dispatch API",
+              },
+            ],
+          }
+        },
+      },
+      catalog: {
+        resolveEffectiveCatalog: async () => ({ effectiveCatalogSpecs: [] }),
+        listTenantUsageStatements: async () => ({ statements: [] }),
+      },
+      operations: {
+        listWorkItems: async () => ({
+          items: [
+            create(WorkItemSchema, {
+              id: "closed-ticket-1",
+              tenantId: DEMO_IDS.tenantOsloLogistics,
+              displayKey: "OL-INC-500",
+              kind: WorkItemKind.TROUBLE_TICKET,
+              title: "Previously Closed Dispatch Blip",
+              lifecycleState: "CLOSED",
+              severity: SeverityLevel.MAJOR,
+              priority: 2,
+              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              impactedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
+              version: 2n,
+            }),
+          ],
+        }),
+        listAttachments: async () => ({ attachments: [] }),
+        createWorkItem: async (req: Record<string, unknown>) => {
+          capturedCreateWorkItems.push(req)
+          if (failCreateWith503) {
+            throw new ConnectError("Control plane 503", Code.Unavailable)
+          }
+          return {
+            workItem: create(WorkItemSchema, {
+              id: "created-real-ticket-1",
+              tenantId: String(req["tenantId"]),
+              displayKey: "OL-INC-999",
+              kind: WorkItemKind.TROUBLE_TICKET,
+              title: String(req["title"]),
+              lifecycleState: "OPEN",
+              severity: SeverityLevel.MINOR,
+              priority: 3,
+              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              impactedCfsUris: (req["impactedCfsUris"] as Array<string>) ?? [],
+              version: 1n,
+            }),
+          }
+        },
+      },
+    } as never)
+
+    await bootstrapSyncEngine({ force: true })
+
+    // Pre-insert a stale vanished ticket to verify W15 reconciliation deletes it
+    const vanishedRow: WorkItemRow = {
+      id: "vanished-ticket-old",
+      displayKey: "OL-OLD-1",
+      tenantId: DEMO_IDS.tenantOsloLogistics,
+      kind: WorkItemKind.TROUBLE_TICKET,
+      title: "Vanished Deleted Ticket",
+      descriptionMd: "",
+      lifecycleState: "OPEN",
+      severity: SeverityLevel.MINOR,
+      priority: 3,
+      visibility: VisibilityTier.PUBLIC_REQUESTER,
+      assignedTeamId: "",
+      primaryResourceUri: "",
+      impactedCfsUris: [],
+      slaRemainingSecs: 0,
+      slaClockRunning: false,
+      orderItemCount: 0,
+      version: 1n,
+    }
+    upsertCollectionRow(workItemsCollection, vanishedRow)
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const portalHistory = createMemoryHistory({ initialEntries: ["/portal"] })
+    const portalRouter = createRouter({
+      routeTree: createOpenMspRouteTree(),
+      history: portalHistory,
+    })
+
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+
+    await act(async () => {
+      await portalRouter.load()
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={portalRouter} />
+        </QueryClientProvider>,
+      )
+    })
+    await waitForText(host, "Nordic Fleet Dispatch API")
+    await waitForText(host, "OL-INC-500")
+
+    // W15: client_requester queried CFS, CLOSED incident shows Operational (NOT Degraded!), and vanished ticket removed!
+    expect(cfsQueriedByRequester).toBe(true)
+    expect(host.textContent).toContain("Operational")
+    expect(host.textContent).not.toContain("Degraded")
+    expect(workItemsCollection.has("vanished-ticket-old")).toBe(false)
+
+    // Open support ticket composer
+    const openTicketBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Open Support Ticket",
+    )!
+    await act(async () => {
+      openTicketBtn.click()
+    })
+
+    const summaryInput = host.querySelector<HTMLInputElement>(
+      'input[placeholder="API gateway timeout in staging"]',
+    )!
+    await act(async () => {
+      setNativeInputValue(summaryInput, "Gateway 503 during peak checkout")
+    })
+
+    // W02: Submitting on 503 preserves draft, keeps composer open, shows error alert, and mints ZERO fake tickets!
+    await act(async () => {
+      summaryInput
+        .closest("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitForText(host, "Your draft has been preserved")
+    expect(summaryInput.value).toBe("Gateway 503 during peak checkout")
+    expect(host.textContent).not.toContain("ORD-")
+
+    // W15: Retry when service recovers with "No specific service" -> impactedCfsUris is [] (NEVER sid:cfs:<tenant>:default!)
+    failCreateWith503 = false
+    await act(async () => {
+      summaryInput
+        .closest("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    await waitForText(host, "Opened Support Ticket OL-INC-999")
+    const lastCreateReq =
+      capturedCreateWorkItems[capturedCreateWorkItems.length - 1]!
+    expect(lastCreateReq["impactedCfsUris"]).toEqual([])
+
+    // W15 direct reconciliation check
+    await reconcileRequesterWorkItems(DEMO_IDS.tenantOsloLogistics)
+    expect(workItemsCollection.has("created-real-ticket-1")).toBe(false)
+
+    // W07: Switching organization in ClientPortal isolates support drafts by (actorId, tenantId)!
+    setCustomRpcClientsForTests(null)
+    await enableTestDemoMode(true)
+    await act(async () => {
+      await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
+      await bootstrapSyncEngine({ force: true })
+    })
+    const orgPortalHistory = createMemoryHistory({
+      initialEntries: ["/portal"],
+    })
+    const orgPortalRouter = createRouter({
+      routeTree: createOpenMspRouteTree(),
+      history: orgPortalHistory,
+    })
+    await act(async () => {
+      await orgPortalRouter.load()
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={orgPortalRouter} />
+        </QueryClientProvider>,
+      )
+    })
+    await waitForText(host, "Organization")
+    const openSupportBtn2 = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Open Support Ticket",
+    )!
+    await act(async () => {
+      openSupportBtn2.click()
+    })
+    const orgDraftInput = host.querySelector<HTMLInputElement>(
+      'input[placeholder="API gateway timeout in staging"]',
+    )!
+    await act(async () => {
+      setNativeInputValue(orgDraftInput, "FjordBank-only private draft")
+    })
+    expect(orgDraftInput.value).toBe("FjordBank-only private draft")
+
+    const orgLabel = Array.from(host.querySelectorAll("label")).find(
+      (l) => l.textContent?.trim() === "Organization",
+    )
+    const orgSelect = orgLabel?.htmlFor
+      ? (document.getElementById(orgLabel.htmlFor) as HTMLSelectElement | null)
+      : null
+    expect(orgSelect).not.toBeNull()
+    await act(async () => {
+      orgSelect!.value = DEMO_IDS.tenantOsloLogistics
+      orgSelect!.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    const orgDraftAfterSwitch = host.querySelector<HTMLInputElement>(
+      'input[placeholder="API gateway timeout in staging"]',
+    )!
+    expect(orgDraftAfterSwitch.value).toBe("")
+
+    // W06 & W16: Verify Aggregate Read-Only indicator, cross-tab storage logout, and bootstrap 503 retry screen!
+    const baseTree = createOpenMspRouteTree()
+    const history = createMemoryHistory({ initialEntries: ["/triage"] })
+    const router = createRouter({ routeTree: baseTree, history })
+    await act(async () => {
+      await router.load()
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>,
+      )
+    })
+    await waitForText(host, "Aggregate Read-Only")
+
+    // W16: Cross-tab storage event ("openmsp:session-event") immediately signs out this tab!
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "openmsp:session-event",
+          newValue: JSON.stringify({
+            type: "SESSION_PURGED",
+            sourceTabId: "other-remote-tab",
+            reason: "expired",
+            ts: Date.now(),
+          }),
+        }),
+      )
+      await new Promise((r) => setTimeout(r, 40))
+    })
+    await waitForText(host, "OpenMSP Session Expired")
+    expect(getSessionState().status).toBe("EXPIRED")
+
+    // W16: Bootstrap 503 exception renders explicit Control Plane Unavailable retry screen!
+    await enableTestDemoMode(false)
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response("Service Unavailable", { status: 503 })) as typeof fetch
+    try {
+      await act(async () => {
+        await bootstrapSyncEngine({ force: true }).catch(() => {})
+      })
+      await waitForText(host, "Control Plane Unavailable")
+      expect(host.textContent).toContain("Retry Connection")
+    } finally {
+      globalThis.fetch = origFetch
+    }
+
+    await act(async () => {
+      root.unmount()
+    })
+    host.remove()
+  })
+
+  it("renders all 9 lazy-loaded TanStack Router StyleX routes for MSP operators and enforces role route guards for client_requester", async () => {
+    await enableTestDemoMode(true)
     await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
     await bootstrapSyncEngine({ force: true })
     const history = createMemoryHistory({ initialEntries: ["/triage"] })
@@ -824,9 +1762,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
         </QueryClientProvider>,
       )
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
-    })
+    await waitForText(host, "Triage Queue")
 
     // 1. /triage
     const primaryNav = host.querySelector('nav[aria-label="Primary"]')
@@ -863,10 +1799,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
       await act(async () => {
         await router.navigate({ to: check.path })
       })
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 40))
-      })
-      expect(host.textContent).toContain(check.expectedText)
+      await waitForText(host, check.expectedText)
     }
 
     // Switch to client_requester and attempt to navigate to /triage -> role guard redirects/renders Client Portal!
@@ -887,10 +1820,7 @@ describe("Milestone 4 Web Runtime: Zero-localStorage OIDC PKCE, Multi-Tab Web-Lo
         </QueryClientProvider>,
       )
     })
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60))
-    })
-    expect(host.textContent).toContain("Conversational Intake & Catalog")
+    await waitForText(host, "Conversational Intake & Catalog")
     expect(host.textContent).not.toContain("OpenMSP Command Console")
 
     await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)

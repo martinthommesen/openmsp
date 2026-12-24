@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,9 +22,61 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const nodeBlueprintEvalTimeout = 10 * time.Second
+const nodeBlueprintEvalTimeout = 45 * time.Second
 
 var blueprintKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,63}$`)
+
+var allowedTopLevelManifestKeys = map[string]bool{
+	"key":                       true,
+	"owner_tenant_id":           true,
+	"ownerTenantId":             true,
+	"major_version":             true,
+	"majorVersion":              true,
+	"minor_version":             true,
+	"minorVersion":              true,
+	"kind":                      true,
+	"status":                    true,
+	"title":                     true,
+	"description":               true,
+	"json_schema":               true,
+	"jsonSchema":                true,
+	"jsonSchemaObj":             true,
+	"ui_form_layout_json":       true,
+	"uiFormLayoutJson":          true,
+	"ui_form_layout":            true,
+	"uiFormLayout":              true,
+	"cel_rules":                 true,
+	"celRules":                  true,
+	"fulfillment_workflow_name": true,
+	"fulfillmentWorkflowName":   true,
+	"max_autonomy_tier":         true,
+	"maxAutonomyTier":           true,
+	"gitops_source_ref":         true,
+	"gitopsSourceRef":           true,
+	"gitops_manifest_sha256":    true,
+	"gitopsManifestSha256":      true,
+}
+
+var allowedCelRuleKeys = map[string]bool{
+	"ui_visibility_expr":    true,
+	"uiVisibilityExpr":      true,
+	"transition_guard_expr": true,
+	"transitionGuardExpr":   true,
+	"team_routing_expr":     true,
+	"teamRoutingExpr":       true,
+	"priority_calc_expr":    true,
+	"priorityCalcExpr":      true,
+}
+
+var allowedUILayoutKeys = map[string]bool{
+	"sections": true,
+}
+
+var allowedUILayoutSectionKeys = map[string]bool{
+	"title":       true,
+	"fields":      true,
+	"description": true,
+}
 
 type BlueprintCelManifest struct {
 	UIVisibilityExpr    string `json:"ui_visibility_expr,omitempty" yaml:"ui_visibility_expr,omitempty"`
@@ -47,33 +103,412 @@ type BlueprintManifestSpec struct {
 	ManifestSHA256          string               `json:"gitops_manifest_sha256,omitempty" yaml:"gitops_manifest_sha256,omitempty"`
 }
 
-func asString(v any) string {
+func validateAllowedKeys(m map[string]any, allowed map[string]bool, scope string) error {
+	var unknown []string
+	for k := range m {
+		if !allowed[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("unknown %s field %q", scope, unknown[0])
+	}
+	return nil
+}
+
+func pickSingleAlias(m map[string]any, scope string, keys ...string) (val any, present bool, matchedKey string, err error) {
+	var found []string
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			found = append(found, k)
+		}
+	}
+	if len(found) > 1 {
+		return nil, false, "", fmt.Errorf("conflicting %s alias fields specified together: %s", scope, strings.Join(found, ", "))
+	}
+	if len(found) == 0 {
+		return nil, false, "", nil
+	}
+	return m[found[0]], true, found[0], nil
+}
+
+func requireStringField(fieldName string, v any) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("blueprint field %q must be a string (got %T)", fieldName, v)
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func requireEnumInput(fieldName string, v any) (string, error) {
+	if v == nil {
+		return "", nil
+	}
 	switch t := v.(type) {
 	case string:
-		return strings.TrimSpace(t)
-	case nil:
-		return ""
+		return strings.TrimSpace(t), nil
+	case int:
+		return strconv.Itoa(t), nil
+	case int32:
+		return strconv.FormatInt(int64(t), 10), nil
+	case int64:
+		return strconv.FormatInt(t, 10), nil
+	case uint64:
+		return strconv.FormatUint(t, 10), nil
+	case json.Number:
+		s := strings.TrimSpace(string(t))
+		if strings.ContainsAny(s, ".eE") {
+			return "", fmt.Errorf("blueprint field %q must be a string or integer enum (got %q)", fieldName, s)
+		}
+		if _, err := strconv.ParseInt(s, 10, 64); err != nil {
+			return "", fmt.Errorf("blueprint field %q must be a string or integer enum (got %q)", fieldName, s)
+		}
+		return s, nil
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || math.Trunc(t) != t {
+			return "", fmt.Errorf("blueprint field %q must be a string or integer enum (got %v)", fieldName, t)
+		}
+		return strconv.FormatInt(int64(t), 10), nil
 	default:
-		return strings.TrimSpace(fmt.Sprint(t))
+		return "", fmt.Errorf("blueprint field %q must be a string or integer enum (got %T)", fieldName, v)
 	}
 }
 
-func asInt32(v any, fallback int32) int32 {
-	switch t := v.(type) {
+func parseStrictVersionInt32(fieldName string, raw any, present bool, defaultVal, minVal int32) (int32, error) {
+	if !present {
+		return defaultVal, nil
+	}
+	if raw == nil {
+		return 0, fmt.Errorf("invalid %s: expected integer >= %d (got null)", fieldName, minVal)
+	}
+	var parsed int64
+	switch t := raw.(type) {
 	case int:
-		return int32(t)
+		parsed = int64(t)
 	case int32:
-		return t
+		parsed = int64(t)
 	case int64:
-		return int32(t)
-	case float64:
-		return int32(t)
+		parsed = t
+	case uint64:
+		if t > math.MaxInt32 {
+			return 0, fmt.Errorf("invalid %s %d: exceeds int32 range", fieldName, t)
+		}
+		parsed = int64(t)
 	case json.Number:
-		if i, err := t.Int64(); err == nil {
-			return int32(i)
+		s := strings.TrimSpace(string(t))
+		if s == "" || strings.ContainsAny(s, ".eE") {
+			return 0, fmt.Errorf("invalid %s %q: must be an integer >= %d", fieldName, s, minVal)
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s %q: must be an integer >= %d", fieldName, s, minVal)
+		}
+		parsed = n
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || math.Trunc(t) != t {
+			return 0, fmt.Errorf("invalid %s %v: must be an integer >= %d", fieldName, t, minVal)
+		}
+		if t < float64(minVal) || t > float64(math.MaxInt32) {
+			return 0, fmt.Errorf("invalid %s %v: out of range [%d, %d]", fieldName, t, minVal, math.MaxInt32)
+		}
+		parsed = int64(t)
+	default:
+		return 0, fmt.Errorf("invalid %s (%v): must be an integer >= %d", fieldName, raw, minVal)
+	}
+	if parsed < int64(minVal) || parsed > math.MaxInt32 {
+		return 0, fmt.Errorf("invalid %s %d: must be in range [%d, %d]", fieldName, parsed, minVal, math.MaxInt32)
+	}
+	return int32(parsed), nil
+}
+
+func decodeStrictJSONValue(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch d := tok.(type) {
+	case json.Delim:
+		switch d {
+		case '{':
+			obj := make(map[string]any)
+			for dec.More() {
+				keyTok, kErr := dec.Token()
+				if kErr != nil {
+					return nil, kErr
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return nil, fmt.Errorf("expected JSON object string key, got %T", keyTok)
+				}
+				if _, exists := obj[key]; exists {
+					return nil, fmt.Errorf("duplicate JSON key %q", key)
+				}
+				val, vErr := decodeStrictJSONValue(dec)
+				if vErr != nil {
+					return nil, vErr
+				}
+				obj[key] = val
+			}
+			endTok, eErr := dec.Token()
+			if eErr != nil {
+				return nil, eErr
+			}
+			if endTok != json.Delim('}') {
+				return nil, fmt.Errorf("expected closing '}', got %v", endTok)
+			}
+			return obj, nil
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				val, vErr := decodeStrictJSONValue(dec)
+				if vErr != nil {
+					return nil, vErr
+				}
+				arr = append(arr, val)
+			}
+			endTok, eErr := dec.Token()
+			if eErr != nil {
+				return nil, eErr
+			}
+			if endTok != json.Delim(']') {
+				return nil, fmt.Errorf("expected closing ']', got %v", endTok)
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter %q", d)
+		}
+	default:
+		return tok, nil
+	}
+}
+
+func decodeStrictJSONObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := decodeStrictJSONValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	if _, trailingErr := dec.Token(); trailingErr != io.EOF {
+		return nil, errors.New("unexpected trailing content after JSON object")
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("expected JSON object, got %T", val)
+	}
+	return obj, nil
+}
+
+func decodeStrictYAMLNode(node *yaml.Node) (any, error) {
+	if node == nil {
+		return nil, nil
+	}
+	switch node.Kind {
+	case yaml.DocumentNode:
+		if len(node.Content) == 0 {
+			return nil, nil
+		}
+		return decodeStrictYAMLNode(node.Content[0])
+	case yaml.AliasNode:
+		return decodeStrictYAMLNode(node.Alias)
+	case yaml.MappingNode:
+		obj := make(map[string]any, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			kNode := node.Content[i]
+			vNode := node.Content[i+1]
+			if kNode.Kind != yaml.ScalarNode || kNode.ShortTag() != "!!str" {
+				return nil, fmt.Errorf("YAML mapping key %q must be a string", kNode.Value)
+			}
+			key := kNode.Value
+			if _, exists := obj[key]; exists {
+				return nil, fmt.Errorf("duplicate YAML key %q", key)
+			}
+			val, err := decodeStrictYAMLNode(vNode)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = val
+		}
+		return obj, nil
+	case yaml.SequenceNode:
+		arr := make([]any, 0, len(node.Content))
+		for _, child := range node.Content {
+			val, err := decodeStrictYAMLNode(child)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, val)
+		}
+		return arr, nil
+	case yaml.ScalarNode:
+		switch node.ShortTag() {
+		case "!!null":
+			return nil, nil
+		case "!!bool":
+			var b bool
+			if err := node.Decode(&b); err != nil {
+				return nil, err
+			}
+			return b, nil
+		case "!!int":
+			var n int64
+			if err := node.Decode(&n); err != nil {
+				var u uint64
+				if uErr := node.Decode(&u); uErr != nil {
+					return nil, err
+				}
+				return u, nil
+			}
+			return n, nil
+		case "!!float":
+			var f float64
+			if err := node.Decode(&f); err != nil {
+				return nil, err
+			}
+			return f, nil
+		default:
+			var s string
+			if err := node.Decode(&s); err != nil {
+				return nil, err
+			}
+			return s, nil
+		}
+	default:
+		return nil, fmt.Errorf("unsupported YAML node kind %d", node.Kind)
+	}
+}
+
+func decodeStrictYAMLObject(raw []byte) (map[string]any, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Kind == 0 {
+		return nil, errors.New("empty blueprint manifest")
+	}
+	val, err := decodeStrictYAMLNode(&doc)
+	if err != nil {
+		return nil, err
+	}
+	if val == nil {
+		return nil, errors.New("empty blueprint manifest")
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("expected YAML mapping at root, got %T", val)
+	}
+	return obj, nil
+}
+
+func validateUILayoutObject(layout map[string]any) error {
+	if err := validateAllowedKeys(layout, allowedUILayoutKeys, "ui_form_layout"); err != nil {
+		return err
+	}
+	rawSections, ok := layout["sections"]
+	if !ok || rawSections == nil {
+		return nil
+	}
+	sections, ok := rawSections.([]any)
+	if !ok {
+		return fmt.Errorf("ui_form_layout.sections must be an array (got %T)", rawSections)
+	}
+	for i, elem := range sections {
+		secMap, ok := elem.(map[string]any)
+		if !ok {
+			return fmt.Errorf("ui_form_layout.sections[%d] must be an object (got %T)", i, elem)
+		}
+		if err := validateAllowedKeys(secMap, allowedUILayoutSectionKeys, fmt.Sprintf("ui_form_layout.sections[%d]", i)); err != nil {
+			return err
+		}
+		if rawTitle, exists := secMap["title"]; exists && rawTitle != nil {
+			if _, ok := rawTitle.(string); !ok {
+				return fmt.Errorf("ui_form_layout.sections[%d].title must be a string", i)
+			}
+		}
+		if rawDesc, exists := secMap["description"]; exists && rawDesc != nil {
+			if _, ok := rawDesc.(string); !ok {
+				return fmt.Errorf("ui_form_layout.sections[%d].description must be a string", i)
+			}
+		}
+		if rawFields, exists := secMap["fields"]; exists && rawFields != nil {
+			fields, ok := rawFields.([]any)
+			if !ok {
+				return fmt.Errorf("ui_form_layout.sections[%d].fields must be an array of strings", i)
+			}
+			for j, f := range fields {
+				if _, ok := f.(string); !ok {
+					return fmt.Errorf("ui_form_layout.sections[%d].fields[%d] must be a string", i, j)
+				}
+			}
 		}
 	}
-	return fallback
+	return nil
+}
+
+func validateAndMarshalUILayout(raw any, fieldName string) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	switch t := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" || trimmed == "{}" {
+			return "", nil
+		}
+		parsed, err := decodeStrictJSONObject([]byte(trimmed))
+		if err != nil {
+			return "", fmt.Errorf("invalid %s: %w", fieldName, err)
+		}
+		if len(parsed) == 0 {
+			return "", nil
+		}
+		if err := validateUILayoutObject(parsed); err != nil {
+			return "", err
+		}
+		return trimmed, nil
+	case map[string]any:
+		if len(t) == 0 {
+			return "", nil
+		}
+		if err := validateUILayoutObject(t); err != nil {
+			return "", err
+		}
+		b, err := json.Marshal(t)
+		if err != nil {
+			return "", fmt.Errorf("marshal %s: %w", fieldName, err)
+		}
+		return string(b), nil
+	default:
+		return "", fmt.Errorf("%s must be a JSON object or JSON object string (got %T)", fieldName, raw)
+	}
+}
+
+func extractSchemaString(fieldName string, raw any) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	switch t := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(t)
+		if trimmed != "" {
+			if _, err := decodeStrictJSONObject([]byte(trimmed)); err != nil {
+				return "", fmt.Errorf("invalid %s JSON: %w", fieldName, err)
+			}
+		}
+		return trimmed, nil
+	case map[string]any:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return "", fmt.Errorf("marshal inline %s object: %w", fieldName, err)
+		}
+		return string(b), nil
+	default:
+		return "", fmt.Errorf("%s must be a JSON object or JSON schema string (got %T)", fieldName, raw)
+	}
 }
 
 func parseBlueprintKindStrict(raw string) (v1.BlueprintKind, error) {
@@ -130,96 +565,250 @@ func parseAutonomyTierStrict(raw string) (v1.AutonomyTier, error) {
 }
 
 func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) {
-	pick := func(keys ...string) any {
-		for _, k := range keys {
-			if v, ok := m[k]; ok && v != nil {
-				return v
-			}
-		}
-		return nil
+	if err := validateAllowedKeys(m, allowedTopLevelManifestKeys, "blueprint manifest"); err != nil {
+		return BlueprintManifestSpec{}, err
 	}
 
+	// Schema alias handling: reject snake_case + camelCase conflicts, while allowing
+	// `@openmsp/blueprint-sdk`'s paired `jsonSchema` + `jsonSchemaObj` when identical.
+	_, hasSnakeSchema := m["json_schema"]
+	_, hasCamelSchema := m["jsonSchema"]
+	_, hasCamelSchemaObj := m["jsonSchemaObj"]
+	if hasSnakeSchema && (hasCamelSchema || hasCamelSchemaObj) {
+		return BlueprintManifestSpec{}, errors.New("conflicting manifest alias fields specified together: json_schema with jsonSchema/jsonSchemaObj")
+	}
 	var schemaStr string
-	switch rawSchema := pick("json_schema", "jsonSchema", "jsonSchemaObj").(type) {
-	case string:
-		schemaStr = strings.TrimSpace(rawSchema)
-	case map[string]any:
-		b, err := json.Marshal(rawSchema)
+	switch {
+	case hasSnakeSchema:
+		s, err := extractSchemaString("json_schema", m["json_schema"])
 		if err != nil {
-			return BlueprintManifestSpec{}, fmt.Errorf("marshal inline json_schema object: %w", err)
+			return BlueprintManifestSpec{}, err
 		}
-		schemaStr = string(b)
-	default:
-		if rawSchema != nil {
-			b, err := json.Marshal(rawSchema)
-			if err != nil {
-				return BlueprintManifestSpec{}, fmt.Errorf("marshal json_schema: %w", err)
-			}
-			schemaStr = string(b)
+		schemaStr = s
+	case hasCamelSchema && hasCamelSchemaObj:
+		s1, err := extractSchemaString("jsonSchema", m["jsonSchema"])
+		if err != nil {
+			return BlueprintManifestSpec{}, err
 		}
+		if _, ok := m["jsonSchemaObj"].(map[string]any); !ok && m["jsonSchemaObj"] != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("jsonSchemaObj must be a JSON object (got %T)", m["jsonSchemaObj"])
+		}
+		s2, err := extractSchemaString("jsonSchemaObj", m["jsonSchemaObj"])
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		c1, err := blueprint.CanonicalSchemaJCS(s1)
+		if err != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("invalid jsonSchema: %w", err)
+		}
+		c2, err := blueprint.CanonicalSchemaJCS(s2)
+		if err != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("invalid jsonSchemaObj: %w", err)
+		}
+		if c1 != c2 {
+			return BlueprintManifestSpec{}, errors.New("conflicting manifest alias fields: jsonSchema and jsonSchemaObj do not match")
+		}
+		schemaStr = s1
+	case hasCamelSchema:
+		s, err := extractSchemaString("jsonSchema", m["jsonSchema"])
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		schemaStr = s
+	case hasCamelSchemaObj:
+		if _, ok := m["jsonSchemaObj"].(map[string]any); !ok && m["jsonSchemaObj"] != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("jsonSchemaObj must be a JSON object (got %T)", m["jsonSchemaObj"])
+		}
+		s, err := extractSchemaString("jsonSchemaObj", m["jsonSchemaObj"])
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		schemaStr = s
 	}
 
+	rawUI, uiPresent, uiKey, err := pickSingleAlias(m, "manifest", "ui_form_layout_json", "uiFormLayoutJson", "ui_form_layout", "uiFormLayout")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
 	var uiLayoutStr string
-	switch rawUI := pick("ui_form_layout_json", "uiFormLayoutJson", "ui_form_layout").(type) {
-	case string:
-		uiLayoutStr = strings.TrimSpace(rawUI)
-	case nil:
-		uiLayoutStr = ""
-	default:
-		b, err := json.Marshal(rawUI)
+	if uiPresent {
+		uiLayoutStr, err = validateAndMarshalUILayout(rawUI, uiKey)
 		if err != nil {
-			return BlueprintManifestSpec{}, fmt.Errorf("marshal ui_form_layout_json: %w", err)
+			return BlueprintManifestSpec{}, err
 		}
-		uiLayoutStr = string(b)
 	}
 
-	kindEnum, err := parseBlueprintKindStrict(asString(pick("kind")))
+	kindInput, err := requireEnumInput("kind", m["kind"])
 	if err != nil {
 		return BlueprintManifestSpec{}, err
 	}
-	statusEnum, err := parseBlueprintStatusStrict(asString(pick("status")))
+	kindEnum, err := parseBlueprintKindStrict(kindInput)
 	if err != nil {
 		return BlueprintManifestSpec{}, err
 	}
-	tierEnum, err := parseAutonomyTierStrict(asString(pick("max_autonomy_tier", "maxAutonomyTier")))
+
+	statusInput, err := requireEnumInput("status", m["status"])
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	statusEnum, err := parseBlueprintStatusStrict(statusInput)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+
+	rawTier, _, tierKey, err := pickSingleAlias(m, "manifest", "max_autonomy_tier", "maxAutonomyTier")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	if tierKey == "" {
+		tierKey = "max_autonomy_tier"
+	}
+	tierInput, err := requireEnumInput(tierKey, rawTier)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	tierEnum, err := parseAutonomyTierStrict(tierInput)
 	if err != nil {
 		return BlueprintManifestSpec{}, err
 	}
 
 	var cel BlueprintCelManifest
-	if rawCel, ok := pick("cel_rules", "celRules").(map[string]any); ok {
+	rawCel, celPresent, celKey, err := pickSingleAlias(m, "manifest", "cel_rules", "celRules")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	if celPresent && rawCel != nil {
+		celMap, ok := rawCel.(map[string]any)
+		if !ok {
+			return BlueprintManifestSpec{}, fmt.Errorf("%s must be an object (got %T)", celKey, rawCel)
+		}
+		if err := validateAllowedKeys(celMap, allowedCelRuleKeys, "cel_rules"); err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		rawVis, _, visKey, err := pickSingleAlias(celMap, "cel_rules", "ui_visibility_expr", "uiVisibilityExpr")
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		rawGuard, _, guardKey, err := pickSingleAlias(celMap, "cel_rules", "transition_guard_expr", "transitionGuardExpr")
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		rawRoute, _, routeKey, err := pickSingleAlias(celMap, "cel_rules", "team_routing_expr", "teamRoutingExpr")
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		rawPrio, _, prioKey, err := pickSingleAlias(celMap, "cel_rules", "priority_calc_expr", "priorityCalcExpr")
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		visExpr, err := requireStringField("cel_rules."+visKey, rawVis)
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		guardExpr, err := requireStringField("cel_rules."+guardKey, rawGuard)
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		routeExpr, err := requireStringField("cel_rules."+routeKey, rawRoute)
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
+		prioExpr, err := requireStringField("cel_rules."+prioKey, rawPrio)
+		if err != nil {
+			return BlueprintManifestSpec{}, err
+		}
 		cel = BlueprintCelManifest{
-			UIVisibilityExpr:    asString(firstPresent(rawCel, "ui_visibility_expr", "uiVisibilityExpr")),
-			TransitionGuardExpr: asString(firstPresent(rawCel, "transition_guard_expr", "transitionGuardExpr")),
-			TeamRoutingExpr:     asString(firstPresent(rawCel, "team_routing_expr", "teamRoutingExpr")),
-			PriorityCalcExpr:    asString(firstPresent(rawCel, "priority_calc_expr", "priorityCalcExpr")),
+			UIVisibilityExpr:    visExpr,
+			TransitionGuardExpr: guardExpr,
+			TeamRoutingExpr:     routeExpr,
+			PriorityCalcExpr:    prioExpr,
 		}
 	}
 
-	major := asInt32(pick("major_version", "majorVersion"), 1)
-	if major <= 0 {
-		major = 1
+	rawMajor, majorPresent, majorKey, err := pickSingleAlias(m, "manifest", "major_version", "majorVersion")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
 	}
-	minor := asInt32(pick("minor_version", "minorVersion"), 0)
-	if minor < 0 {
-		minor = 0
+	if majorKey == "" {
+		majorKey = "major_version"
+	}
+	major, err := parseStrictVersionInt32(majorKey, rawMajor, majorPresent, 1, 1)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+
+	rawMinor, minorPresent, minorKey, err := pickSingleAlias(m, "manifest", "minor_version", "minorVersion")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	if minorKey == "" {
+		minorKey = "minor_version"
+	}
+	minor, err := parseStrictVersionInt32(minorKey, rawMinor, minorPresent, 0, 0)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+
+	rawOwner, _, ownerKey, err := pickSingleAlias(m, "manifest", "owner_tenant_id", "ownerTenantId")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	rawWorkflow, _, wfKey, err := pickSingleAlias(m, "manifest", "fulfillment_workflow_name", "fulfillmentWorkflowName")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	rawSourceRef, _, srcKey, err := pickSingleAlias(m, "manifest", "gitops_source_ref", "gitopsSourceRef")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	rawSHA, _, shaKey, err := pickSingleAlias(m, "manifest", "gitops_manifest_sha256", "gitopsManifestSha256")
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	if _, err := requireStringField(shaKey, rawSHA); err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+
+	keyStr, err := requireStringField("key", m["key"])
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	ownerStr, err := requireStringField(ownerKey, rawOwner)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	titleStr, err := requireStringField("title", m["title"])
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	descStr, err := requireStringField("description", m["description"])
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	wfStr, err := requireStringField(wfKey, rawWorkflow)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
+	}
+	srcStr, err := requireStringField(srcKey, rawSourceRef)
+	if err != nil {
+		return BlueprintManifestSpec{}, err
 	}
 
 	spec := BlueprintManifestSpec{
-		Key:                     asString(pick("key")),
-		OwnerTenantID:           asString(pick("owner_tenant_id", "ownerTenantId")),
+		Key:                     keyStr,
+		OwnerTenantID:           ownerStr,
 		MajorVersion:            major,
 		MinorVersion:            minor,
 		Kind:                    kindEnum.String(),
 		Status:                  statusEnum.String(),
-		Title:                   asString(pick("title")),
-		Description:             asString(pick("description")),
+		Title:                   titleStr,
+		Description:             descStr,
 		JSONSchema:              schemaStr,
 		UIFormLayoutJSON:        uiLayoutStr,
 		CelRules:                cel,
-		FulfillmentWorkflowName: asString(pick("fulfillment_workflow_name", "fulfillmentWorkflowName")),
+		FulfillmentWorkflowName: wfStr,
 		MaxAutonomyTier:         tierEnum.String(),
-		GitopsSourceRef:         asString(pick("gitops_source_ref", "gitopsSourceRef")),
+		GitopsSourceRef:         srcStr,
 	}
 	shaHex, err := ComputeManifestSHA256(spec)
 	if err != nil {
@@ -227,15 +816,6 @@ func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) 
 	}
 	spec.ManifestSHA256 = shaHex
 	return spec, nil
-}
-
-func firstPresent(m map[string]any, keys ...string) any {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			return v
-		}
-	}
-	return nil
 }
 
 const nodeTSBlueprintLoaderScript = `
@@ -324,7 +904,7 @@ func appendUniqueRealPath(paths []string, seen map[string]bool, p string) []stri
 // compileTypeScriptBlueprintViaNode evaluates `.ts`/`.mts`/`.mjs`/`.js` Blueprint modules
 // inside Node 22's `--permission` capability sandbox (read-only on the target directory +
 // trusted SDK workspace + Node installation prefix, zero fs writes, zero child processes,
-// stripped environment without ambient tokens/secrets, and a hard 10s wall-clock timeout).
+// stripped environment without ambient tokens/secrets, and a bounded 45s wall-clock timeout).
 func compileTypeScriptBlueprintViaNode(ctx context.Context, filePath string) ([]byte, error) {
 	absFile, err := filepath.Abs(filePath)
 	if err != nil {
@@ -384,7 +964,21 @@ func compileTypeScriptBlueprintViaNode(ctx context.Context, filePath string) ([]
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if runErr := cmd.Run(); runErr != nil {
-		return nil, fmt.Errorf("compile TypeScript blueprint %q via sandboxed node: %w (%s)", filePath, runErr, strings.TrimSpace(stderr.String()))
+		var diagParts []string
+		if errors.Is(evalCtx.Err(), context.DeadlineExceeded) {
+			diagParts = append(diagParts, fmt.Sprintf("exceeded %s wall-clock timeout", nodeBlueprintEvalTimeout))
+		}
+		if errTxt := strings.TrimSpace(stderr.String()); errTxt != "" {
+			diagParts = append(diagParts, "stderr: "+errTxt)
+		}
+		if outTxt := strings.TrimSpace(stdout.String()); outTxt != "" {
+			diagParts = append(diagParts, "stdout: "+outTxt)
+		}
+		diag := strings.Join(diagParts, "; ")
+		if diag == "" {
+			return nil, fmt.Errorf("compile TypeScript blueprint %q via sandboxed node: %w", filePath, runErr)
+		}
+		return nil, fmt.Errorf("compile TypeScript blueprint %q via sandboxed node: %w (%s)", filePath, runErr, diag)
 	}
 	return stdout.Bytes(), nil
 }
@@ -413,17 +1007,21 @@ func LoadBlueprintManifest(ctx context.Context, filePath string) (BlueprintManif
 	var genericMap map[string]any
 	switch {
 	case ext == ".yaml" || ext == ".yml":
-		if yErr := yaml.Unmarshal(rawBytes, &genericMap); yErr != nil {
-			return BlueprintManifestSpec{}, fmt.Errorf("parse YAML blueprint manifest: %w", yErr)
+		genericMap, err = decodeStrictYAMLObject(rawBytes)
+		if err != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("parse YAML blueprint manifest: %w", err)
 		}
 	case isNodeModule || ext == ".json":
-		if jErr := json.Unmarshal(rawBytes, &genericMap); jErr != nil {
-			return BlueprintManifestSpec{}, fmt.Errorf("parse JSON blueprint manifest: %w", jErr)
+		genericMap, err = decodeStrictJSONObject(rawBytes)
+		if err != nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("parse JSON blueprint manifest: %w", err)
 		}
 	default:
-		if jErr := json.Unmarshal(rawBytes, &genericMap); jErr != nil {
-			if yErr := yaml.Unmarshal(rawBytes, &genericMap); yErr != nil {
-				return BlueprintManifestSpec{}, fmt.Errorf("parse JSON/YAML blueprint manifest: %w", jErr)
+		genericMap, err = decodeStrictJSONObject(rawBytes)
+		if err != nil {
+			genericMap, err = decodeStrictYAMLObject(rawBytes)
+			if err != nil {
+				return BlueprintManifestSpec{}, fmt.Errorf("parse JSON/YAML blueprint manifest: %w", err)
 			}
 		}
 	}
@@ -485,6 +1083,12 @@ func LintBlueprintManifest(spec BlueprintManifestSpec) error {
 	if !blueprintKeyPattern.MatchString(spec.Key) {
 		return fmt.Errorf("blueprint key %q must match ^[a-z][a-z0-9_.-]{2,63}$", spec.Key)
 	}
+	if spec.MajorVersion < 1 {
+		return fmt.Errorf("blueprint major_version must be >= 1 (got %d)", spec.MajorVersion)
+	}
+	if spec.MinorVersion < 0 {
+		return fmt.Errorf("blueprint minor_version must be >= 0 (got %d)", spec.MinorVersion)
+	}
 	if _, err := parseBlueprintKindStrict(spec.Kind); err != nil {
 		return err
 	}
@@ -502,6 +1106,9 @@ func LintBlueprintManifest(spec BlueprintManifestSpec) error {
 	}
 	if _, err := blueprint.ParseAndValidateSchemaSpec(spec.JSONSchema); err != nil {
 		return fmt.Errorf("json_schema validation failed: %w", err)
+	}
+	if _, err := validateAndMarshalUILayout(spec.UIFormLayoutJSON, "ui_form_layout_json"); err != nil {
+		return err
 	}
 	if _, err := blueprint.CanonicalUIFormLayoutJCS(spec.UIFormLayoutJSON); err != nil {
 		return err

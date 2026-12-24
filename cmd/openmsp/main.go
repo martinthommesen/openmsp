@@ -157,8 +157,8 @@ func main() {
 
 	rootCmd := &cobra.Command{
 		Use:     "openmsp",
-		Version: "1.0.0",
-		Short:   "OpenMSP v1.0.0 Operator, GitOps Blueprint-as-Code, JIT Lockbox & WORM Audit CLI",
+		Version: "1.0.1",
+		Short:   "OpenMSP v1.0.1 Operator, GitOps Blueprint-as-Code, JIT Lockbox & WORM Audit CLI",
 	}
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", defaultURL, "OpenMSP Control Plane URL")
 	rootCmd.PersistentFlags().StringVar(&authToken, "token", "", "OIDC Bearer JWT (or set OPENMSP_AUTH_TOKEN; auto-mints signed dev JWT in k3d-dev)")
@@ -167,20 +167,44 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&actorTenant, "bound-tenant", "", "Bound tenant ID for client_* dev JWTs")
 	rootCmd.PersistentFlags().BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "Allow plaintext http:// to non-loopback control-plane hosts (dev/cluster-internal only)")
 
-	devCmd := &cobra.Command{Use: "dev", Short: "Local k3d + Helm developer cluster helpers"}
+	devCmd := &cobra.Command{Use: "dev", Short: "Local k3d + Tilt persistent dev stack and disposable smoke helpers"}
 	devUpCmd := &cobra.Command{
 		Use:   "up",
-		Short: "Print canonical k3d + Helm startup sequence",
+		Short: "Print canonical persistent k3d + Tilt startup sequence and unified port map",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			fmt.Println("OpenMSP v1.0.0 Canonical Dev Environment:")
-			fmt.Println("  1. ./scripts/k3d-smoke.sh   # Automated ephemeral k3d + Helm 1.0.0 smoke suite")
-			fmt.Println("  2. Control Plane ConnectRPC, SCIM 2.0 & TMF v5: http://localhost:8080")
-			fmt.Println("  3. Internal Prometheus Metrics:                 http://localhost:9090/metrics")
-			fmt.Println("  4. Operator Console & Client Portal:            http://localhost:5173")
+			fmt.Println("OpenMSP v1.0.1 Persistent Local Development Stack (k3d + Tilt):")
+			fmt.Println("  1. k3d cluster create --config deploy/k3d/k3d-cluster.yaml")
+			fmt.Println("  2. tilt up   # Creates namespace 'openmsp', deploys Helm k3d-dev, and forwards ports")
+			fmt.Println()
+			fmt.Println("Unified 127.0.0.1 Port Map (zero host :8080 clash):")
+			fmt.Println("  - Control Plane ConnectRPC, SCIM 2.0 & TMF v5: http://localhost:8080")
+			fmt.Println("  - Isolated Internal Prometheus Metrics:        http://localhost:9090/metrics")
+			fmt.Println("  - Operator Command Console & Client Portal:    http://localhost:5173")
+			fmt.Println("  - SeaweedFS S3 Presigned Attachments Endpoint: http://localhost:8333")
+			fmt.Println("  - k3d LoadBalancer HTTP / HTTPS / Edge mTLS:   127.0.0.1:8088 / 127.0.0.1:8443 / 127.0.0.1:7443")
+			fmt.Println()
+			fmt.Println("For disposable end-to-end smoke verification (torn down automatically on exit):")
+			fmt.Println("  openmsp dev smoke")
 			return nil
 		},
 	}
-	devCmd.AddCommand(devUpCmd)
+	devSmokeCmd := &cobra.Command{
+		Use:   "smoke",
+		Short: "Print disposable end-to-end k3d + Helm smoke verification command",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			fmt.Println("OpenMSP v1.0.1 Disposable End-to-End Smoke Verification:")
+			fmt.Println("  ./scripts/k3d-smoke.sh")
+			fmt.Println()
+			fmt.Println("Behavior:")
+			fmt.Println("  - Builds all 5 images and provisions an ephemeral k3d cluster on randomized ports")
+			fmt.Println("    (or a clearly labeled [DOCKER-FALLBACK] topology on hosts without /proc/sys/kernel/keys).")
+			fmt.Println("  - Injects actual Helm-rendered environment variables and verifies nonzero Prometheus")
+			fmt.Println("    fleet gauges, SCIM 2.0, On-Call, TMF v5, and Web CSP headers, then tears down on exit.")
+			fmt.Println("  - For a persistent local stack that remains running, use: openmsp dev up")
+			return nil
+		},
+	}
+	devCmd.AddCommand(devUpCmd, devSmokeCmd)
 
 	tenantsCmd := &cobra.Command{Use: "tenants", Short: "Inspect multi-tenant hierarchy and autonomy policies"}
 	tenantsListCmd := &cobra.Command{
@@ -597,6 +621,51 @@ func main() {
 		return nil
 	}
 
+	isTransientAuditVerificationErr := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		switch connect.CodeOf(err) {
+		case connect.CodeUnavailable, connect.CodeDeadlineExceeded, connect.CodeAborted, connect.CodeResourceExhausted:
+			return true
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return true
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			return true
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return true
+		}
+		lower := strings.ToLower(err.Error())
+		for _, marker := range []string{
+			"storage unavailable",
+			"verification unavailable",
+			"object store",
+			"temporarily unavailable",
+			"connection refused",
+			"connection reset",
+			"i/o timeout",
+			"context deadline exceeded",
+			"concurrent seal",
+		} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+		return false
+	}
+
+	classifyAuditVerificationErr := func(action string, err error) error {
+		if isTransientAuditVerificationErr(err) {
+			return fmt.Errorf("verification unavailable / transient storage error during %s (no cryptographic tampering determined): %w", action, err)
+		}
+		return fmt.Errorf("audit %s failed before cryptographic verification completed (no cryptographic tampering determined): %w", action, err)
+	}
+
 	auditVerifyCmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Cryptographically verify a tenant's SHA-256 hash chain, OpenBao Transit HMACs, and S3 Object Lock WORM Merkle anchors",
@@ -610,7 +679,10 @@ func main() {
 				TenantId: auditTenant,
 			}))
 			if err != nil {
-				return err
+				return classifyAuditVerificationErr("VerifyAuditChain", err)
+			}
+			if res == nil || res.Msg == nil {
+				return errors.New("verification unavailable / transient storage error: empty VerifyAuditChain response (no cryptographic tampering determined)")
 			}
 			fmt.Printf("Tenant: %s | Chain Intact: %v | OpenBao HMACs Verified: %v | Entries Verified: %d | WORM Anchors Verified: %v | Anchors Checked: %d\n",
 				auditTenant,
@@ -621,10 +693,11 @@ func main() {
 				res.Msg.VerifiedAnchorCount,
 			)
 			if !res.Msg.ChainIntact || !res.Msg.OpenbaoHmacsVerified {
-				return fmt.Errorf("tampering detected in audit_ledger at sequence %d", res.Msg.FirstCorruptedSeq)
+				return fmt.Errorf("cryptographic tampering detected in audit_ledger at sequence %d (chain_intact=%v, openbao_hmacs_verified=%v)",
+					res.Msg.FirstCorruptedSeq, res.Msg.ChainIntact, res.Msg.OpenbaoHmacsVerified)
 			}
 			if !res.Msg.WormAnchorsVerified {
-				return fmt.Errorf("tampering or missing WORM proof bundle detected on Merkle anchor id=%d", res.Msg.CorruptedAnchorId)
+				return fmt.Errorf("cryptographic tampering or missing WORM proof bundle detected on Merkle anchor id=%d", res.Msg.CorruptedAnchorId)
 			}
 			if res.Msg.VerifiedAnchorCount > 0 && res.Msg.VerifiedEntryCount > 0 {
 				proofRes, pErr := c.GetMerkleProof(cmd.Context(), connect.NewRequest(&v1.GetMerkleProofRequest{
@@ -632,7 +705,7 @@ func main() {
 					TenantSeq: 1,
 				}))
 				if pErr != nil {
-					return fmt.Errorf("fetch RFC-6962 Merkle inclusion proof for seq=1: %w", pErr)
+					return classifyAuditVerificationErr("GetMerkleProof(seq=1)", pErr)
 				}
 				if cErr := verifyMerkleProofClientSide(proofRes.Msg); cErr != nil {
 					return fmt.Errorf("RFC-6962 Merkle inclusion proof failed for seq=1: %w", cErr)
@@ -684,7 +757,7 @@ func main() {
 				TenantSeq: proofSeq,
 			}))
 			if err != nil {
-				return err
+				return classifyAuditVerificationErr("GetMerkleProof", err)
 			}
 			p := res.Msg
 			clientErr := verifyMerkleProofClientSide(p)

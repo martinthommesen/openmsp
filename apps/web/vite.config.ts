@@ -49,6 +49,44 @@ export default defineConfig({
       },
     ],
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("/node_modules/react/") ||
+            id.includes("/node_modules/react-dom/") ||
+            id.includes("/node_modules/scheduler/")
+          ) {
+            return "vendor-react"
+          }
+          if (id.includes("/node_modules/effect/")) {
+            return "vendor-effect"
+          }
+          if (
+            id.includes("/node_modules/@bufbuild/") ||
+            id.includes("/node_modules/@connectrpc/") ||
+            id.includes("/packages/rpc-contracts/")
+          ) {
+            return "vendor-rpc"
+          }
+          if (
+            id.includes("/node_modules/@tanstack/react-router") ||
+            id.includes("/node_modules/@tanstack/router-core") ||
+            id.includes("/node_modules/@tanstack/history") ||
+            id.includes("/node_modules/@tanstack/react-query") ||
+            id.includes("/node_modules/@tanstack/query-core") ||
+            id.includes("/node_modules/@tanstack/react-db") ||
+            id.includes("/node_modules/@tanstack/db") ||
+            id.includes("/node_modules/@tanstack/store")
+          ) {
+            return "vendor-tanstack"
+          }
+          return undefined
+        },
+      },
+    },
+  },
   plugins: [
     virtualStylexBundleAnchor(),
     stylex({

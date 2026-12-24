@@ -245,12 +245,12 @@ func VerifyUploadedAttachmentStream(
 	)
 	buf := make([]byte, 32*1024)
 	var (
-		total           int64
-		sniffedMIME     string
-		sniffDone       bool
-		isTextStream    bool
-		markupOverlap   []byte
-		utf8Carry       []byte
+		total         int64
+		sniffedMIME   string
+		sniffDone     bool
+		isTextStream  bool
+		markupOverlap []byte
+		utf8Carry     []byte
 	)
 
 	checkTextChunk := func(data []byte, isFinal bool) error {

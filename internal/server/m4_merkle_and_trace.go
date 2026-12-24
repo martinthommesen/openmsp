@@ -7,19 +7,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go/jetstream"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
+	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -28,6 +30,24 @@ const (
 	DefaultMerkleBatchSize     = 256
 	DefaultWORMRetentionPeriod = 365 * 24 * time.Hour
 )
+
+// ErrWORMStorageUnavailable indicates a transient or transport-level object-storage error
+// during WORM Merkle anchor verification, distinct from cryptographic tampering (`B20`).
+var ErrWORMStorageUnavailable = errors.New("audit WORM object storage unavailable")
+
+func isWORMIntegrityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, storage.ErrObjectNotFound) || errors.Is(err, storage.ErrWORMImmutable) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "does not match dedicated worm bucket") ||
+		strings.Contains(msg, "malformed s3:// uri") ||
+		strings.Contains(msg, "disallowed path sequence") ||
+		strings.Contains(msg, "empty s3 uri")
+}
 
 // =============================================================================
 // 1. RFC-6962 WORM Merkle Anchor Rollup, Signing & Verification (`M4`)
@@ -67,6 +87,14 @@ func extractWORMMerkleKey(wormURI, expectedBucket, tenantID string) (string, boo
 	return keyPart, true
 }
 
+func expectedWORMMerkleKey(tenantID string, fromSeq, toSeq int64, rootHex string) string {
+	prefix := rootHex
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	return fmt.Sprintf("tenants/%s/merkle/%012d-%012d-%s.json", tenantID, fromSeq, toSeq, prefix)
+}
+
 func (s *State) verifySingleAuditEntry(ctx context.Context, e audit.Entry) bool {
 	storedSum := sha256.Sum256([]byte(e.TenantKEKForensicEnvelope))
 	if !strings.EqualFold(e.StoredPayloadSHA256, hex.EncodeToString(storedSum[:])) {
@@ -89,9 +117,12 @@ func (s *State) verifySingleAuditEntry(ctx context.Context, e audit.Entry) bool 
 }
 
 // SealTenantMerkleAnchorContext seals any unanchored `audit_ledger` sequences for `tenantID`
-// into an RFC-6962 binary Merkle tree, signs the root frame via OpenBao Transit, uploads
-// the canonical RFC-8785 JCS proof bundle into S3 Object Lock WORM storage (`COMPLIANCE`),
-// and persists the anchor row under a per-tenant PostgreSQL advisory lock (`M4-P0-05`).
+// into an RFC-6962 binary Merkle tree using two-phase anchoring (`B19`):
+//  1. Reserve (or resume) a durable `PENDING_SEAL` intent for `[from_seq, to_seq]` in SQL.
+//  2. Upload (or cryptographically reuse an already-uploaded) canonical RFC-8785 JCS proof
+//     bundle into S3 Object Lock WORM storage (`COMPLIANCE`) outside the DB transaction.
+//  3. Atomically finalize `PENDING_SEAL` -> `SEALED` in SQL.
+//
 // Returns `(nil, true, nil)` when there are zero unanchored entries.
 func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID string, maxBatch int) (*v1.MerkleAnchorView, bool, error) {
 	if s == nil || s.ObjectStore == nil {
@@ -109,11 +140,61 @@ func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID stri
 
 	nowUTC := time.Now().UTC()
 
+	tryReuseExistingWORMBundle := func(callCtx context.Context, fromSeq, toSeq int64, rootHex, wormKey string) (*v1.MerkleAnchorView, bool, error) {
+		canonicalURI := fmt.Sprintf("s3://%s/%s", s.ObjectStore.AuditWORMBucket(), wormKey)
+		existingRaw, meta, gErr := s.ObjectStore.GetWORMObject(callCtx, canonicalURI)
+		if gErr != nil {
+			if errors.Is(gErr, storage.ErrObjectNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, gErr
+		}
+		sum := sha256.Sum256(existingRaw)
+		actualSHA := hex.EncodeToString(sum[:])
+		bundle, pErr := audit.ParseAndValidateWORMBundle(existingRaw, actualSHA, tenantID, fromSeq, toSeq, rootHex)
+		if pErr != nil {
+			return nil, false, fmt.Errorf("existing WORM object %s failed validation: %w", canonicalURI, pErr)
+		}
+		sigOK, sErr := s.verifyMerkleRootSignature(ctx, tenantID, fromSeq, toSeq, rootHex, bundle.OpenBaoTransitSig)
+		if sErr != nil {
+			return nil, false, sErr
+		}
+		if !sigOK {
+			return nil, false, fmt.Errorf("existing WORM object %s has invalid OpenBao Transit signature", canonicalURI)
+		}
+		resolvedURI := canonicalURI
+		if strings.TrimSpace(meta.VersionID) != "" && !strings.EqualFold(strings.TrimSpace(meta.VersionID), "null") {
+			resolvedURI += "?versionId=" + url.QueryEscape(strings.TrimSpace(meta.VersionID))
+		}
+		return &v1.MerkleAnchorView{
+			TenantId:          tenantID,
+			FromSeq:           fromSeq,
+			ToSeq:             toSeq,
+			MerkleRootSha256:  rootHex,
+			OpenbaoTransitSig: bundle.OpenBaoTransitSig,
+			WormObjectUri:     resolvedURI,
+			WormBundleSha256:  actualSHA,
+		}, true, nil
+	}
+
 	buildAndUploadWORMBundle := func(fromSeq, toSeq int64, entryHashes []string, terminalEpochUS int64) (*v1.MerkleAnchorView, error) {
 		rootHex, rErr := audit.ComputeMerkleRoot(entryHashes)
 		if rErr != nil {
 			return nil, rErr
 		}
+		wormKey := expectedWORMMerkleKey(tenantID, fromSeq, toSeq, rootHex)
+
+		putCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+
+		// B19 reconciliation: if a prior attempt already wrote this exact immutable WORM object
+		// before SQL finalization failed, validate and reuse it idempotently!
+		if reused, ok, rCheckErr := tryReuseExistingWORMBundle(putCtx, fromSeq, toSeq, rootHex, wormKey); rCheckErr != nil {
+			return nil, rCheckErr
+		} else if ok && reused != nil {
+			return reused, nil
+		}
+
 		sig, sErr := s.signMerkleRootFrame(ctx, tenantID, fromSeq, toSeq, rootHex)
 		if sErr != nil {
 			return nil, sErr
@@ -136,11 +217,13 @@ func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID stri
 		if mErr != nil {
 			return nil, mErr
 		}
-		wormKey := fmt.Sprintf("tenants/%s/merkle/%012d-%012d-%s.json", tenantID, fromSeq, toSeq, rootHex[:16])
-		putCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
 		wormURI, wErr := s.ObjectStore.PutWORMObject(putCtx, wormKey, jcsBytes, "application/json", nowUTC.Add(DefaultWORMRetentionPeriod))
 		if wErr != nil {
+			if errors.Is(wErr, storage.ErrWORMImmutable) {
+				if reused, ok, rCheckErr := tryReuseExistingWORMBundle(putCtx, fromSeq, toSeq, rootHex, wormKey); rCheckErr == nil && ok && reused != nil {
+					return reused, nil
+				}
+			}
 			return nil, wErr
 		}
 		return &v1.MerkleAnchorView{
@@ -162,7 +245,33 @@ func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID stri
 			AuthorizedTenantIDs: []string{tenantID},
 			WriteTenantID:       tenantID,
 		}
-		return s.PGStore.SealMerkleAnchorWithUpload(ctx, sysSess, tenantID, maxBatch, buildAndUploadWORMBundle)
+		// Phase 1 (`B19`): Reserve (or deterministically resume) `PENDING_SEAL` intent in SQL.
+		intent, nonePending, rErr := s.PGStore.ReservePendingMerkleSeal(ctx, sysSess, tenantID, maxBatch)
+		if rErr != nil {
+			return nil, false, rErr
+		}
+		if nonePending || intent == nil {
+			return nil, true, nil
+		}
+		// Phase 2: Upload or idempotently reuse the WORM bundle in S3 outside any SQL transaction.
+		prepared, uErr := buildAndUploadWORMBundle(intent.FromSeq, intent.ToSeq, intent.EntryHashes, intent.TerminalEpochUS)
+		if uErr != nil {
+			return nil, false, uErr
+		}
+		if prepared.MerkleRootSha256 != "" && prepared.MerkleRootSha256 != intent.MerkleRootSHA {
+			return nil, false, fmt.Errorf("merkle root mismatch for pending seal [%d..%d]: expected=%s got=%s",
+				intent.FromSeq, intent.ToSeq, intent.MerkleRootSHA, prepared.MerkleRootSha256)
+		}
+		// Phase 3: Atomically finalize `PENDING_SEAL` -> `SEALED` in SQL.
+		saved, fErr := s.PGStore.FinalizePendingMerkleSeal(
+			ctx, sysSess, tenantID,
+			intent.FromSeq, intent.ToSeq,
+			prepared.OpenbaoTransitSig, prepared.WormObjectUri, prepared.WormBundleSha256,
+		)
+		if fErr != nil {
+			return nil, false, fErr
+		}
+		return saved, false, nil
 	}
 
 	// In-Memory Mode
@@ -216,9 +325,9 @@ func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID stri
 	return proto.Clone(anchor).(*v1.MerkleAnchorView), false, nil
 }
 
-// RollupPendingMerkleAnchors iterates active tenants and seals any unanchored `audit_ledger`
-// ranges into S3 Object Lock WORM storage, using the per-pod `s.InstanceID()` leader lease
-// (`merkle_anchor_leader`) and isolating per-tenant errors (`M4-P0-05`).
+// RollupPendingMerkleAnchors reconciles any interrupted `PENDING_SEAL` two-phase intents (`B19`)
+// and seals unanchored `audit_ledger` ranges into S3 Object Lock WORM storage across active tenants,
+// using the per-pod `s.InstanceID()` leader lease (`merkle_anchor_leader`) and isolating per-tenant errors.
 func (s *State) RollupPendingMerkleAnchors(ctx context.Context) (int, error) {
 	if s == nil || s.ObjectStore == nil {
 		return 0, nil
@@ -255,6 +364,41 @@ func (s *State) RollupPendingMerkleAnchors(ctx context.Context) (int, error) {
 	sealedCount := 0
 	var firstErr error
 	for _, tid := range tenantIDs {
+		// Reconcile any interrupted `PENDING_SEAL` rows first (`B19`).
+		if s.PGStore != nil {
+			provID, _ := s.ProviderIDs()
+			sysSess := postgres.SessionContext{
+				ScopeMode:           "system_projector",
+				ProviderID:          provID,
+				AuthorizedTenantIDs: []string{tid},
+				WriteTenantID:       tid,
+			}
+			pendingIntents, pErr := s.PGStore.ListPendingMerkleSeals(ctx, sysSess, tid)
+			if pErr != nil {
+				if firstErr == nil {
+					firstErr = pErr
+				}
+				continue
+			}
+			pendingFailed := false
+			for range pendingIntents {
+				anchor, nonePending, sErr := s.SealTenantMerkleAnchorContext(ctx, tid, DefaultMerkleBatchSize)
+				if sErr != nil {
+					if firstErr == nil {
+						firstErr = sErr
+					}
+					pendingFailed = true
+					break
+				}
+				if !nonePending && anchor != nil {
+					sealedCount++
+				}
+			}
+			if pendingFailed {
+				continue
+			}
+		}
+
 		anchor, nonePending, err := s.SealTenantMerkleAnchorContext(ctx, tid, DefaultMerkleBatchSize)
 		if err != nil {
 			if firstErr == nil {
@@ -276,116 +420,223 @@ func (s *State) VerifyTenantWORMAnchorsContext(ctx context.Context, sess postgre
 }
 
 func (s *State) VerifyTenantWORMAnchorsWithSnapshotContext(ctx context.Context, sess postgres.SessionContext, tenantID string, snapshotHashes []string) (verified bool, count int64, corruptedAnchorID int64, err error) {
+	return s.VerifyTenantWORMAnchorsWithConsistentSnapshotContext(ctx, sess, tenantID, snapshotHashes, nil)
+}
+
+func (s *State) VerifyTenantWORMAnchorsWithConsistentSnapshotContext(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	tenantID string,
+	snapshotHashes []string,
+	snapshotAnchors []*v1.MerkleAnchorView,
+) (verified bool, count int64, corruptedAnchorID int64, err error) {
 	if s == nil {
 		return false, 0, 0, errors.New("state is not initialized")
 	}
 	if s.ObjectStore == nil {
 		if strings.EqualFold(strings.TrimSpace(s.Drivers.S3ObjectStoreDriver), "s3") || s.Config.Profile == "production-ha" {
-			return false, 0, 0, errors.New("object storage is required for WORM Merkle anchor verification")
+			return false, 0, 0, fmt.Errorf("%w: object storage is required for WORM Merkle anchor verification", ErrWORMStorageUnavailable)
 		}
 		return true, 0, 0, nil
 	}
-	var anchors []*v1.MerkleAnchorView
-	if s.PGStore != nil {
-		var lErr error
-		anchors, lErr = s.PGStore.ListMerkleAnchors(ctx, sess, tenantID)
-		if lErr != nil {
-			return false, 0, 0, lErr
-		}
-	} else {
-		s.mu.RLock()
-		anchors = CloneSlice(s.merkleAnchors[tenantID])
-		s.mu.RUnlock()
-	}
 
-	listedWORM, lErr := s.ObjectStore.ListWORMObjects(ctx, fmt.Sprintf("tenants/%s/merkle/", tenantID))
-	if lErr != nil {
-		return false, 0, 0, lErr
-	}
+	const maxBoundaryRetries = 2
+	curHashes := snapshotHashes
+	curAnchors := snapshotAnchors
 
-	anchoredKeys := make(map[string]bool, len(anchors))
-	for _, a := range anchors {
-		key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID)
-		if !ok {
-			return false, 0, a.Id, nil
-		}
-		anchoredKeys[key] = true
-	}
-	for _, obj := range listedWORM {
-		if strings.HasSuffix(obj.Key, ".json") && !anchoredKeys[obj.Key] {
-			// S3 Object Lock WORM storage contains an anchor bundle whose PostgreSQL row was deleted or truncated!
-			return false, 0, -1, nil
-		}
-	}
-
-	if len(anchors) == 0 {
-		return true, 0, 0, nil
-	}
-
-	sort.Slice(anchors, func(i, j int) bool {
-		if anchors[i].FromSeq != anchors[j].FromSeq {
-			return anchors[i].FromSeq < anchors[j].FromSeq
-		}
-		return anchors[i].Id < anchors[j].Id
-	})
-	if anchors[0].FromSeq != 1 {
-		return false, 0, anchors[0].Id, nil
-	}
-	for i := 1; i < len(anchors); i++ {
-		if anchors[i].FromSeq != anchors[i-1].ToSeq+1 {
-			return false, int64(i), anchors[i].Id, nil
-		}
-	}
-
-	maxToSeq := anchors[len(anchors)-1].ToSeq
-	dbHashes := snapshotHashes
-	if dbHashes == nil {
-		if s.PGStore != nil {
-			var hErr error
-			dbHashes, hErr = s.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenantID, 1, maxToSeq)
-			if hErr != nil {
-				return false, 0, anchors[0].Id, nil
+	for attempt := 0; attempt <= maxBoundaryRetries; attempt++ {
+		var anchors []*v1.MerkleAnchorView
+		var dbHashes []string
+		if curAnchors != nil {
+			anchors = CloneSlice(curAnchors)
+			dbHashes = curHashes
+		} else if s.PGStore != nil {
+			if curHashes == nil {
+				snap, sErr := s.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID)
+				if sErr != nil {
+					return false, 0, 0, sErr
+				}
+				anchors = snap.SealedAnchors
+				dbHashes = snap.EntryHashes
+			} else {
+				var lErr error
+				anchors, lErr = s.PGStore.ListMerkleAnchors(ctx, sess, tenantID)
+				if lErr != nil {
+					return false, 0, 0, lErr
+				}
+				dbHashes = curHashes
 			}
 		} else {
-			entries := s.AuditLedger.List(tenantID, 1, maxToSeq)
-			dbHashes = make([]string, 0, len(entries))
-			for _, e := range entries {
-				dbHashes = append(dbHashes, e.EntryHash)
+			s.mu.RLock()
+			anchors = CloneSlice(s.merkleAnchors[tenantID])
+			s.mu.RUnlock()
+			dbHashes = curHashes
+		}
+
+		listedWORM, lErr := s.ObjectStore.ListWORMObjects(ctx, fmt.Sprintf("tenants/%s/merkle/", tenantID))
+		if lErr != nil {
+			return false, 0, 0, fmt.Errorf("%w: list WORM anchors: %w", ErrWORMStorageUnavailable, lErr)
+		}
+
+		anchoredKeys := make(map[string]bool, len(anchors))
+		for _, a := range anchors {
+			key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID)
+			if !ok {
+				return false, 0, a.Id, nil
+			}
+			anchoredKeys[key] = true
+		}
+
+		var unindexedKeys []string
+		for _, obj := range listedWORM {
+			if strings.HasSuffix(obj.Key, ".json") && !anchoredKeys[obj.Key] {
+				unindexedKeys = append(unindexedKeys, obj.Key)
 			}
 		}
-	}
-	if int64(len(dbHashes)) < maxToSeq {
-		return false, 0, anchors[len(anchors)-1].Id, nil
-	}
 
-	for idx, a := range anchors {
-		rawBundle, _, wErr := s.ObjectStore.GetWORMObject(ctx, a.WormObjectUri)
-		if wErr != nil {
-			return false, int64(idx), a.Id, nil
-		}
-		bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, a.WormBundleSha256, tenantID, a.FromSeq, a.ToSeq, a.MerkleRootSha256)
-		if pErr != nil {
-			return false, int64(idx), a.Id, nil
-		}
-		if strings.TrimSpace(bundle.OpenBaoTransitSig) != strings.TrimSpace(a.OpenbaoTransitSig) {
-			return false, int64(idx), a.Id, nil
-		}
-		sigOK, sErr := s.verifyMerkleRootSignature(ctx, tenantID, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
-		if sErr != nil {
-			return false, int64(idx), a.Id, sErr
-		}
-		if !sigOK {
-			return false, int64(idx), a.Id, nil
+		if len(unindexedKeys) > 0 {
+			// Check whether any unindexed WORM objects belong to an active two-phase `PENDING_SEAL`
+			// or a legitimate concurrent seal that committed between our DB snapshot and S3 listing (`B19`, `B20`).
+			pendingKeySet := make(map[string]bool)
+			if s.PGStore != nil {
+				if pSeals, pErr := s.PGStore.ListPendingMerkleSeals(ctx, sess, tenantID); pErr == nil {
+					for _, ps := range pSeals {
+						pendingKeySet[expectedWORMMerkleKey(tenantID, ps.FromSeq, ps.ToSeq, ps.MerkleRootSHA)] = true
+					}
+				}
+			}
+
+			var unexplained []string
+			for _, k := range unindexedKeys {
+				if pendingKeySet[k] {
+					continue
+				}
+				unexplained = append(unexplained, k)
+			}
+
+			if len(unexplained) > 0 && attempt < maxBoundaryRetries {
+				// Re-read anchors once to check if a concurrent seal just finalized them (`B20`).
+				var refreshedAnchors []*v1.MerkleAnchorView
+				var refreshedHashes []string
+				if s.PGStore != nil {
+					if snap, rErr := s.PGStore.VerifyAuditChainAndAnchorsSnapshot(ctx, sess, tenantID); rErr == nil && snap != nil {
+						refreshedAnchors = snap.SealedAnchors
+						refreshedHashes = snap.EntryHashes
+					}
+				} else {
+					s.mu.RLock()
+					refreshedAnchors = CloneSlice(s.merkleAnchors[tenantID])
+					s.mu.RUnlock()
+					entries := s.AuditLedger.List(tenantID, 1, 0)
+					refreshedHashes = make([]string, 0, len(entries))
+					for _, e := range entries {
+						refreshedHashes = append(refreshedHashes, e.EntryHash)
+					}
+				}
+				refreshedKeySet := make(map[string]bool, len(refreshedAnchors))
+				for _, a := range refreshedAnchors {
+					if key, ok := extractWORMMerkleKey(a.WormObjectUri, s.ObjectStore.AuditWORMBucket(), tenantID); ok {
+						refreshedKeySet[key] = true
+					}
+				}
+				boundaryMoved := false
+				for _, k := range unexplained {
+					if refreshedKeySet[k] {
+						boundaryMoved = true
+						break
+					}
+				}
+				if boundaryMoved {
+					curAnchors = refreshedAnchors
+					curHashes = refreshedHashes
+					continue
+				}
+			}
+			if len(unexplained) > 0 {
+				// S3 Object Lock WORM storage contains an anchor bundle whose DB row was deleted or truncated!
+				return false, 0, -1, nil
+			}
 		}
 
-		for i, leafHash := range bundle.LeafEntryHashes {
-			dbIdx := int(a.FromSeq-1) + i
-			if dbIdx < 0 || dbIdx >= len(dbHashes) || !strings.EqualFold(dbHashes[dbIdx], leafHash) {
+		if len(anchors) == 0 {
+			return true, 0, 0, nil
+		}
+
+		sort.Slice(anchors, func(i, j int) bool {
+			if anchors[i].FromSeq != anchors[j].FromSeq {
+				return anchors[i].FromSeq < anchors[j].FromSeq
+			}
+			return anchors[i].Id < anchors[j].Id
+		})
+		if anchors[0].FromSeq != 1 {
+			return false, 0, anchors[0].Id, nil
+		}
+		for i := 1; i < len(anchors); i++ {
+			if anchors[i].FromSeq != anchors[i-1].ToSeq+1 {
+				return false, int64(i), anchors[i].Id, nil
+			}
+		}
+
+		maxToSeq := anchors[len(anchors)-1].ToSeq
+		if dbHashes == nil {
+			if s.PGStore != nil {
+				var hErr error
+				dbHashes, hErr = s.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenantID, 1, maxToSeq)
+				if hErr != nil {
+					return false, 0, anchors[0].Id, hErr
+				}
+			} else {
+				entries := s.AuditLedger.List(tenantID, 1, maxToSeq)
+				dbHashes = make([]string, 0, len(entries))
+				for _, e := range entries {
+					dbHashes = append(dbHashes, e.EntryHash)
+				}
+			}
+		}
+		if int64(len(dbHashes)) < maxToSeq {
+			if attempt < maxBoundaryRetries {
+				// A concurrent seal may have committed past the caller's earlier snapshotHashes (`B20`);
+				// re-acquire a single consistent snapshot before declaring ledger truncation.
+				curAnchors = nil
+				curHashes = nil
+				continue
+			}
+			return false, 0, anchors[len(anchors)-1].Id, nil
+		}
+
+		for idx, a := range anchors {
+			rawBundle, _, wErr := s.ObjectStore.GetWORMObject(ctx, a.WormObjectUri)
+			if wErr != nil {
+				if isWORMIntegrityError(wErr) {
+					return false, int64(idx), a.Id, nil
+				}
+				return false, int64(idx), a.Id, fmt.Errorf("%w: fetch WORM bundle %s: %w", ErrWORMStorageUnavailable, a.WormObjectUri, wErr)
+			}
+			bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, a.WormBundleSha256, tenantID, a.FromSeq, a.ToSeq, a.MerkleRootSha256)
+			if pErr != nil {
 				return false, int64(idx), a.Id, nil
 			}
+			if strings.TrimSpace(bundle.OpenBaoTransitSig) != strings.TrimSpace(a.OpenbaoTransitSig) {
+				return false, int64(idx), a.Id, nil
+			}
+			sigOK, sErr := s.verifyMerkleRootSignature(ctx, tenantID, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
+			if sErr != nil {
+				return false, int64(idx), a.Id, sErr
+			}
+			if !sigOK {
+				return false, int64(idx), a.Id, nil
+			}
+
+			for i, leafHash := range bundle.LeafEntryHashes {
+				dbIdx := int(a.FromSeq-1) + i
+				if dbIdx < 0 || dbIdx >= len(dbHashes) || !strings.EqualFold(dbHashes[dbIdx], leafHash) {
+					return false, int64(idx), a.Id, nil
+				}
+			}
 		}
+		return true, int64(len(anchors)), 0, nil
 	}
-	return true, int64(len(anchors)), 0, nil
+	return false, 0, 0, fmt.Errorf("%w: exceeded concurrent seal reconciliation retries", ErrWORMStorageUnavailable)
 }
 
 func (s *ControlPlaneServer) SealMerkleAnchor(ctx context.Context, req *connect.Request[v1.SealMerkleAnchorRequest]) (*connect.Response[v1.SealMerkleAnchorResponse], error) {
@@ -409,64 +660,19 @@ func (s *ControlPlaneServer) SealMerkleAnchor(ctx context.Context, req *connect.
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("active full audit or JIT elevation required to seal Merkle anchors on tenant"))
 	}
 
-	idemKey := strings.TrimSpace(req.Msg.IdempotencyKey)
-	if idemKey != "" {
-		if s.State.PGStore != nil {
-			provID, _ := s.State.ProviderIDs()
-			idemSess := postgres.SessionContext{
-				ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
-				ProviderID:          provID,
-				ActorPseudonymID:    caller.SubjectID,
-				AuthorizedTenantIDs: []string{tenant.Id},
-				WriteTenantID:       tenant.Id,
+	return runIdempotent(ctx, s.State, caller, tenant.Id, "SealMerkleAnchor", req.Msg.IdempotencyKey, req.Msg, func() (*v1.SealMerkleAnchorResponse, error) {
+		anchor, nonePending, sErr := s.State.SealTenantMerkleAnchorContext(ctx, tenant.Id, int(req.Msg.MaxBatchEntries))
+		if sErr != nil {
+			if errors.Is(sErr, ErrWORMStorageUnavailable) {
+				return nil, connect.NewError(connect.CodeUnavailable, sErr)
 			}
-			var cached v1.SealMerkleAnchorResponse
-			if hit, _ := s.State.PGStore.LookupIdempotencyResponse(ctx, idemSess, tenant.Id, caller.SubjectID, "SealMerkleAnchor", idemKey, &cached); hit {
-				return connect.NewResponse(&cached), nil
-			}
-		} else {
-			s.State.mu.RLock()
-			cached := s.State.merkleIdem[tenant.Id+"|"+caller.SubjectID+"|"+idemKey]
-			s.State.mu.RUnlock()
-			if cached != nil {
-				return connect.NewResponse(proto.Clone(cached).(*v1.SealMerkleAnchorResponse)), nil
-			}
+			return nil, connect.NewError(connect.CodeInternal, sErr)
 		}
-	}
-
-	anchor, nonePending, sErr := s.State.SealTenantMerkleAnchorContext(ctx, tenant.Id, int(req.Msg.MaxBatchEntries))
-	if sErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, sErr)
-	}
-	resp := &v1.SealMerkleAnchorResponse{
-		Anchor:              anchor,
-		NoUnanchoredEntries: nonePending,
-	}
-	if idemKey != "" {
-		if s.State.PGStore != nil {
-			provID, _ := s.State.ProviderIDs()
-			idemSess := postgres.SessionContext{
-				ScopeMode:           postgres.MapRoleToScopeMode(caller.Role),
-				ProviderID:          provID,
-				ActorPseudonymID:    caller.SubjectID,
-				AuthorizedTenantIDs: []string{tenant.Id},
-				WriteTenantID:       tenant.Id,
-			}
-			resID := tenant.Id
-			if anchor != nil {
-				resID = fmt.Sprintf("%s:%d", tenant.Id, anchor.Id)
-			}
-			_ = s.State.PGStore.SaveIdempotencyResponse(ctx, idemSess, tenant.Id, caller.SubjectID, "SealMerkleAnchor", idemKey, resID, resp)
-		} else {
-			s.State.mu.Lock()
-			if s.State.merkleIdem == nil {
-				s.State.merkleIdem = make(map[string]*v1.SealMerkleAnchorResponse)
-			}
-			s.State.merkleIdem[tenant.Id+"|"+caller.SubjectID+"|"+idemKey] = proto.Clone(resp).(*v1.SealMerkleAnchorResponse)
-			s.State.mu.Unlock()
-		}
-	}
-	return connect.NewResponse(resp), nil
+		return &v1.SealMerkleAnchorResponse{
+			Anchor:              anchor,
+			NoUnanchoredEntries: nonePending,
+		}, nil
+	})
 }
 
 func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error) {
@@ -549,6 +755,9 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	}
 	rawBundle, _, wErr := s.State.ObjectStore.GetWORMObject(ctx, anchor.WormObjectUri)
 	if wErr != nil {
+		if !isWORMIntegrityError(wErr) {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("%w: fetch WORM Merkle bundle %s: %w", ErrWORMStorageUnavailable, anchor.WormObjectUri, wErr))
+		}
 		return nil, connect.NewError(connect.CodeDataLoss, fmt.Errorf("fetch WORM Merkle bundle %s: %w", anchor.WormObjectUri, wErr))
 	}
 	bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, anchor.WormBundleSha256, tenant.Id, anchor.FromSeq, anchor.ToSeq, anchor.MerkleRootSha256)
@@ -614,16 +823,22 @@ func (s *State) notifyTraceUpdatedLocked() {
 	s.traceWaitCh = make(chan struct{})
 }
 
-func isTerminalAgentExecutionStatus(status string) bool {
+func isTerminalTraceExecutionStatus(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "COMPLETED",
 		"COMPLETED_REMEDIATED",
 		"COMPLETED_OBSERVED",
+		"REMEDIATED",
+		"OBSERVED_NO_ACTION",
+		"OBSERVE_ONLY_UNCONFIGURED",
 		"DENIED",
 		"DENIED_BY_POLICY",
 		"REJECTED",
 		"REJECTED_BY_QUORUM",
+		"APPROVAL_REJECTED",
+		"APPROVAL_EXPIRED",
 		"FAILED",
+		"REMEDIATION_FAILED",
 		"CANCELLED",
 		"CANCELLED_BY_OPERATOR":
 		return true
@@ -655,7 +870,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 			if lErr != nil {
 				return nil, true, nil, connect.NewError(connect.CodeInternal, lErr)
 			}
-			terminal := ex.CompletedAt != nil || isTerminalAgentExecutionStatus(ex.Status)
+			terminal := ex.CompletedAt != nil || isTerminalTraceExecutionStatus(ex.Status)
 			for _, f := range frames {
 				if f.Phase == v1.TracePhase_TRACE_PHASE_COMPLETE || f.Phase == v1.TracePhase_TRACE_PHASE_ERROR {
 					terminal = true
@@ -671,7 +886,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 		if !ok || ex.TenantId != tenantID {
 			return nil, true, waitCh, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 		}
-		terminal := ex.CompletedAt != nil || isTerminalAgentExecutionStatus(ex.Status)
+		terminal := ex.CompletedAt != nil || isTerminalTraceExecutionStatus(ex.Status)
 		var out []*v1.AgentTraceFrame
 		for _, f := range s.State.agentTraces[ex.Id] {
 			if f.StepIndex > lastSentStep {
@@ -755,6 +970,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 							Summary             string `json:"summary"`
 							TokenizedDetailJSON string `json:"tokenized_detail_json"`
 							CreatedAtUnixMS     int64  `json:"created_at_unix_ms"`
+							FrameID             string `json:"frame_id"`
 						}
 						if json.Unmarshal(ev.TokenizedPayload, &payload) != nil || payload.ClaimCheck || payload.StepIndex <= 0 {
 							signalWake()
@@ -770,6 +986,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 							Summary:             payload.Summary,
 							TokenizedDetailJson: payload.TokenizedDetailJSON,
 							Timestamp:           ts,
+							FrameId:             payload.FrameID,
 						}
 						select {
 						case jsFrameCh <- frame:
@@ -781,7 +998,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 							Status   string `json:"status"`
 							Terminal bool   `json:"terminal"`
 						}
-						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || isTerminalAgentExecutionStatus(payload.Status)) {
+						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || isTerminalTraceExecutionStatus(payload.Status)) {
 							select {
 							case jsTerminalCh <- struct{}{}:
 							default:
@@ -1042,6 +1259,62 @@ func (s *ControlPlaneServer) resolveBlueprintAndOverride(
 	return bp, ov, nil
 }
 
+// pinnedEffectiveSchemaSnapshot is persisted inside `work_items.pinned_effective_schema`
+// (and `State.workItemPinnedSchemas` in memory) at creation time so subsequent minor blueprint
+// releases or tenant override edits never retroactively change validation or transition rules
+// for existing tickets (`B07`).
+type pinnedEffectiveSchemaSnapshot struct {
+	BlueprintKey            string `json:"blueprint_key,omitempty"`
+	JSONSchema              string `json:"json_schema,omitempty"`
+	OverridePatchJSON       string `json:"override_patch_json,omitempty"`
+	BaseTransitionGuard     string `json:"base_transition_guard,omitempty"`
+	ExtTransitionGuard      string `json:"ext_transition_guard,omitempty"`
+	BaseTransitionGuardExpr string `json:"base_transition_guard_expr,omitempty"`
+	OverrideTransitionGuard string `json:"override_transition_guard_expr,omitempty"`
+	TransitionGuardExpr     string `json:"transition_guard_expr,omitempty"`
+	TeamRoutingExpr         string `json:"team_routing_expr,omitempty"`
+	PriorityCalcExpr        string `json:"priority_calc_expr,omitempty"`
+}
+
+func buildPinnedEffectiveSchemaSnapshot(bp *v1.Blueprint, ov *v1.TenantBlueprintOverride, prioExpr, routeExpr string) *postgres.WorkItemPinnedSchema {
+	if bp == nil {
+		return nil
+	}
+	baseGuard := strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr())
+	extGuard := strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr())
+	combinedGuard := baseGuard
+	if extGuard != "" {
+		if combinedGuard != "" {
+			combinedGuard = "(" + combinedGuard + ") && (" + extGuard + ")"
+		} else {
+			combinedGuard = extGuard
+		}
+	}
+	snap := pinnedEffectiveSchemaSnapshot{
+		BlueprintKey:            bp.Key,
+		JSONSchema:              bp.JsonSchema,
+		OverridePatchJSON:       ov.GetSchemaSubtypePatchJson(),
+		BaseTransitionGuard:     baseGuard,
+		ExtTransitionGuard:      extGuard,
+		BaseTransitionGuardExpr: baseGuard,
+		OverrideTransitionGuard: extGuard,
+		TransitionGuardExpr:     combinedGuard,
+		TeamRoutingExpr:         strings.TrimSpace(routeExpr),
+		PriorityCalcExpr:        strings.TrimSpace(prioExpr),
+	}
+	raw, _ := json.Marshal(snap)
+	var ovVer int64
+	if ov != nil {
+		ovVer = int64(ov.OverrideVersion)
+	}
+	return &postgres.WorkItemPinnedSchema{
+		BlueprintMajorVersion:     bp.MajorVersion,
+		BlueprintMinorVersion:     bp.MinorVersion,
+		TenantOverrideVersion:     ovVer,
+		PinnedEffectiveSchemaJSON: raw,
+	}
+}
+
 // validateAndEvaluateWorkItemBlueprints enforces merged Layer-1 + Layer-2 Blueprint JSON Schemas,
 // canonicalizes Blueprint `Key` -> UUID (`msg.BlueprintId` and `item.BlueprintId`), rejects unknown
 // or non-`PUBLISHED` Blueprints (`M4-P0-08`), populates `(pinnedOverrideID, pinnedOverrideVersion)`,
@@ -1053,6 +1326,21 @@ func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprints(
 	currentPrio int32,
 	explicitPriorityProvided bool,
 ) (effectivePrio int32, routedTeamRef string, pinnedOvID string, pinnedOvVer int32, err error) {
+	effectivePrio, routedTeamRef, pinnedOvID, pinnedOvVer, _, err = s.validateAndEvaluateWorkItemBlueprintsWithPin(
+		ctx, sess, msg, currentPrio, explicitPriorityProvided,
+	)
+	return effectivePrio, routedTeamRef, pinnedOvID, pinnedOvVer, err
+}
+
+// validateAndEvaluateWorkItemBlueprintsWithPin performs full Layer-1 + Layer-2 validation and
+// returns an immutable `*postgres.WorkItemPinnedSchema` snapshot captured at creation time (`B07`).
+func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprintsWithPin(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	msg *v1.CreateWorkItemRequest,
+	currentPrio int32,
+	explicitPriorityProvided bool,
+) (effectivePrio int32, routedTeamRef string, pinnedOvID string, pinnedOvVer int32, pinnedSchema *postgres.WorkItemPinnedSchema, err error) {
 	effectivePrio = currentPrio
 
 	// 1. Validate & canonicalize each ServiceOrderItem's Blueprint and `service_characteristics_json`
@@ -1062,13 +1350,13 @@ func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprints(
 		}
 		itemBP, itemOv, rErr := s.resolveBlueprintAndOverride(ctx, sess, msg.TenantId, item.BlueprintId)
 		if rErr != nil {
-			return 0, "", "", 0, connect.NewError(connect.CodeInternal, rErr)
+			return 0, "", "", 0, nil, connect.NewError(connect.CodeInternal, rErr)
 		}
 		if itemBP == nil {
-			return 0, "", "", 0, connect.NewError(connect.CodeNotFound, fmt.Errorf("order_items[%d]: blueprint %q not found", idx, item.BlueprintId))
+			return 0, "", "", 0, nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("order_items[%d]: blueprint %q not found", idx, item.BlueprintId))
 		}
 		if itemBP.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
-			return 0, "", "", 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("order_items[%d]: blueprint %q is not PUBLISHED (status=%s)", idx, itemBP.Key, itemBP.Status.String()))
+			return 0, "", "", 0, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("order_items[%d]: blueprint %q is not PUBLISHED (status=%s)", idx, itemBP.Key, itemBP.Status.String()))
 		}
 		item.BlueprintId = itemBP.Id
 		itemPayload := strings.TrimSpace(item.ServiceCharacteristicsJson)
@@ -1076,23 +1364,23 @@ func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprints(
 			itemPayload = "{}"
 		}
 		if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(itemBP.JsonSchema, itemOv.GetSchemaSubtypePatchJson(), itemPayload); vErr != nil {
-			return 0, "", "", 0, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", idx, itemBP.Key, vErr))
+			return 0, "", "", 0, nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", idx, itemBP.Key, vErr))
 		}
 	}
 
 	// 2. Validate & canonicalize root `msg.BlueprintId` + `msg.CustomFieldsJson` and evaluate CEL rules
 	if strings.TrimSpace(msg.BlueprintId) == "" {
-		return effectivePrio, "", "", 0, nil
+		return effectivePrio, "", "", 0, nil, nil
 	}
 	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, msg.TenantId, msg.BlueprintId)
 	if rErr != nil {
-		return 0, "", "", 0, connect.NewError(connect.CodeInternal, rErr)
+		return 0, "", "", 0, nil, connect.NewError(connect.CodeInternal, rErr)
 	}
 	if bp == nil {
-		return 0, "", "", 0, connect.NewError(connect.CodeNotFound, fmt.Errorf("blueprint %q not found", msg.BlueprintId))
+		return 0, "", "", 0, nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("blueprint %q not found", msg.BlueprintId))
 	}
 	if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
-		return 0, "", "", 0, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q is not PUBLISHED (status=%s)", bp.Key, bp.Status.String()))
+		return 0, "", "", 0, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q is not PUBLISHED (status=%s)", bp.Key, bp.Status.String()))
 	}
 	msg.BlueprintId = bp.Id
 	if ov != nil {
@@ -1110,7 +1398,7 @@ func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprints(
 		}
 		decoded, vErr := blueprint.ValidatePayloadAgainstBlueprint(bp.JsonSchema, ov.GetSchemaSubtypePatchJson(), payloadToValidate)
 		if vErr != nil {
-			return 0, "", "", 0, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, vErr))
+			return 0, "", "", 0, nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, vErr))
 		}
 		fields = decoded
 	} else if len(msg.OrderItems) > 0 && strings.TrimSpace(msg.OrderItems[0].ServiceCharacteristicsJson) != "" {
@@ -1151,5 +1439,192 @@ func (s *ControlPlaneServer) validateAndEvaluateWorkItemBlueprints(
 		}
 	}
 
-	return effectivePrio, routedTeamRef, pinnedOvID, pinnedOvVer, nil
+	pinnedSchema = buildPinnedEffectiveSchemaSnapshot(bp, ov, prioExpr, routeExpr)
+	return effectivePrio, routedTeamRef, pinnedOvID, pinnedOvVer, pinnedSchema, nil
+}
+
+// loadWorkItemPinnedSchema reads the immutable blueprint/override snapshot pinned to `wi` at creation time (`B07`).
+// In memory mode callers may hold `s.State.mu.Lock()`, so this helper never acquires `s.State.mu`.
+func (s *ControlPlaneServer) loadWorkItemPinnedSchema(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	wi *v1.WorkItem,
+) (*postgres.WorkItemPinnedSchema, *pinnedEffectiveSchemaSnapshot, error) {
+	if wi == nil || strings.TrimSpace(wi.Id) == "" {
+		return nil, nil, nil
+	}
+	var ps *postgres.WorkItemPinnedSchema
+	if s.State.PGStore != nil {
+		fetched, err := s.State.PGStore.GetWorkItemPinnedSchema(ctx, sess, wi.TenantId, wi.Id)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, nil
+			}
+			return nil, nil, err
+		}
+		if fetched.BlueprintMajorVersion > 0 || len(fetched.PinnedEffectiveSchemaJSON) > 0 {
+			ps = &fetched
+		}
+	} else if s.State.workItemPinnedSchemas != nil {
+		ps = s.State.workItemPinnedSchemas[wi.Id]
+	}
+	if ps == nil || len(ps.PinnedEffectiveSchemaJSON) == 0 {
+		return ps, nil, nil
+	}
+	rawTrimmed := strings.TrimSpace(string(ps.PinnedEffectiveSchemaJSON))
+	if rawTrimmed == "" || rawTrimmed == "{}" || rawTrimmed == "null" {
+		return ps, nil, nil
+	}
+	var snap pinnedEffectiveSchemaSnapshot
+	if err := json.Unmarshal(ps.PinnedEffectiveSchemaJSON, &snap); err != nil {
+		return ps, nil, nil
+	}
+	if snap.BaseTransitionGuardExpr == "" && snap.BaseTransitionGuard != "" {
+		snap.BaseTransitionGuardExpr = snap.BaseTransitionGuard
+	}
+	if snap.OverrideTransitionGuard == "" && snap.ExtTransitionGuard != "" {
+		snap.OverrideTransitionGuard = snap.ExtTransitionGuard
+	}
+	if strings.TrimSpace(snap.JSONSchema) == "" &&
+		strings.TrimSpace(snap.OverridePatchJSON) == "" &&
+		strings.TrimSpace(snap.BaseTransitionGuardExpr) == "" &&
+		strings.TrimSpace(snap.OverrideTransitionGuard) == "" &&
+		strings.TrimSpace(snap.TransitionGuardExpr) == "" {
+		return ps, nil, nil
+	}
+	return ps, &snap, nil
+}
+
+// validateWorkItemPayloadWithPinnedSchema validates an existing WorkItem's updated `custom_fields_json`
+// strictly against the blueprint & override rules pinned when the ticket was created (`B07`), falling
+// back to live blueprint lookup only for legacy pre-v1.0.1 tickets that lack a pinned snapshot.
+func (s *ControlPlaneServer) validateWorkItemPayloadWithPinnedSchema(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	wi *v1.WorkItem,
+	customFieldsJSON string,
+) (string, error) {
+	if wi == nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("work item is required"))
+	}
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("custom_fields_json cannot be mutated after SERVICE_ORDER dispatch"))
+	}
+	trimmed := strings.TrimSpace(customFieldsJSON)
+	if trimmed == "" {
+		trimmed = "{}"
+	}
+	if strings.TrimSpace(wi.BlueprintId) == "" {
+		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return trimmed, nil
+	}
+
+	_, snap, pErr := s.loadWorkItemPinnedSchema(ctx, sess, wi)
+	if pErr != nil {
+		return "", connect.NewError(connect.CodeInternal, pErr)
+	}
+	if snap != nil && strings.TrimSpace(snap.JSONSchema) != "" {
+		if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(snap.JSONSchema, snap.OverridePatchJSON, trimmed); vErr != nil {
+			label := firstNonEmptyString(snap.BlueprintKey, wi.BlueprintId)
+			return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s (pinned): %w", label, vErr))
+		}
+		return trimmed, nil
+	}
+
+	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
+	if rErr != nil {
+		return "", connect.NewError(connect.CodeInternal, rErr)
+	}
+	if bp == nil {
+		if _, err := blueprint.DecodeNormalizedFields(trimmed); err != nil {
+			return "", connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return trimmed, nil
+	}
+	if _, vErr := blueprint.ValidatePayloadAgainstBlueprint(bp.JsonSchema, ov.GetSchemaSubtypePatchJson(), trimmed); vErr != nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, vErr))
+	}
+	return trimmed, nil
+}
+
+// evaluateWorkItemTransitionGuardWithPinnedSchema enforces CEL `transition_guard_expr` rules strictly
+// from the ticket's creation-time pinned blueprint/override snapshot (`B07`), falling back to live
+// blueprint lookup only for legacy unpinned tickets.
+func (s *ControlPlaneServer) evaluateWorkItemTransitionGuardWithPinnedSchema(
+	ctx context.Context,
+	sess postgres.SessionContext,
+	wi *v1.WorkItem,
+	targetState string,
+) error {
+	if wi == nil || strings.TrimSpace(wi.BlueprintId) == "" || s.State.CEL == nil {
+		return nil
+	}
+	fields, _ := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	envStr, _ := fields["environment"].(string)
+	fromCanon := postgres.FromSQLLifecycleState(postgres.ToSQLLifecycleState(wi.Kind, wi.LifecycleState))
+	evalCtx := blueprint.EvalContext{
+		Kind:        wi.Kind.String(),
+		Severity:    wi.Severity.String(),
+		Priority:    int64(wi.Priority),
+		FromState:   fromCanon,
+		ToState:     targetState,
+		Environment: envStr,
+		Fields:      fields,
+	}
+
+	_, snap, pErr := s.loadWorkItemPinnedSchema(ctx, sess, wi)
+	if pErr != nil {
+		return connect.NewError(connect.CodeInternal, pErr)
+	}
+	if snap != nil {
+		baseGuard := strings.TrimSpace(snap.BaseTransitionGuardExpr)
+		extGuard := strings.TrimSpace(snap.OverrideTransitionGuard)
+		if baseGuard != "" {
+			allowed, gErr := s.State.CEL.EvalGuard(baseGuard, evalCtx)
+			if gErr != nil || !allowed {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-1 CEL transition guard rejected %s -> %s", fromCanon, targetState))
+			}
+		}
+		if extGuard != "" {
+			allowed, gErr := s.State.CEL.EvalGuard(extGuard, evalCtx)
+			if gErr != nil || !allowed {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-2 CEL transition guard rejected %s -> %s", fromCanon, targetState))
+			}
+		}
+		if baseGuard == "" && extGuard == "" {
+			if combined := strings.TrimSpace(snap.TransitionGuardExpr); combined != "" {
+				allowed, gErr := s.State.CEL.EvalGuard(combined, evalCtx)
+				if gErr != nil || !allowed {
+					return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("pinned blueprint CEL transition guard rejected %s -> %s", fromCanon, targetState))
+				}
+			}
+		}
+		return nil
+	}
+
+	bp, ov, rErr := s.resolveBlueprintAndOverride(ctx, sess, wi.TenantId, wi.BlueprintId)
+	if rErr != nil {
+		return connect.NewError(connect.CodeInternal, rErr)
+	}
+	if bp == nil {
+		return nil
+	}
+	if baseGuard := strings.TrimSpace(bp.GetCelRules().GetTransitionGuardExpr()); baseGuard != "" {
+		allowed, gErr := s.State.CEL.EvalGuard(baseGuard, evalCtx)
+		if gErr != nil || !allowed {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-1 CEL transition guard rejected %s -> %s", fromCanon, targetState))
+		}
+	}
+	if extGuard := strings.TrimSpace(ov.GetCelGuardExtensions().GetTransitionGuardExpr()); extGuard != "" {
+		allowed, gErr := s.State.CEL.EvalGuard(extGuard, evalCtx)
+		if gErr != nil || !allowed {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint Layer-2 CEL transition guard rejected %s -> %s", fromCanon, targetState))
+		}
+	}
+	return nil
 }

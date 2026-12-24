@@ -74,11 +74,11 @@ func (g *EdgeGatewayServer) Handler() http.Handler {
 			return
 		}
 		writeTMFJSON(w, http.StatusOK, map[string]any{
-			"status":                          "ready",
-			"plane":                           "edge-gateway-spiffe-mtls13",
-			"capability_ed25519_active_kid":   g.State.Capabilities.ActiveKID(),
-			"capability_ed25519_public_key":   g.State.Capabilities.Ed25519PublicKeyBase64URL(),
-			"capability_ed25519_public_keys":  g.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
+			"status":                         "ready",
+			"plane":                          "edge-gateway-spiffe-mtls13",
+			"capability_ed25519_active_kid":  g.State.Capabilities.ActiveKID(),
+			"capability_ed25519_public_key":  g.State.Capabilities.Ed25519PublicKeyBase64URL(),
+			"capability_ed25519_public_keys": g.State.Capabilities.Ed25519PublicKeyRingBase64URL(),
 		})
 	})
 	return telemetry.Default().WrapHTTPHandler("edge_gateway", mux)
@@ -193,6 +193,9 @@ func (g *EdgeGatewayServer) EnqueueEdgeTaskIdempotentContext(ctx context.Context
 	}
 	if !cb.Enabled {
 		return "", errors.New("connector binding is disabled")
+	}
+	if (strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes" || strings.HasPrefix(strings.TrimSpace(env.McpToolName), "k8s.")) && !g.State.Drivers.K8sConnectorEnabled {
+		return "", errors.New("Kubernetes connector is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)")
 	}
 	if cb.ExecutionPlane != "EDGE_MTLS" {
 		return "", fmt.Errorf("connector binding %q is on plane %q (expected EDGE_MTLS)", cb.Id, cb.ExecutionPlane)
@@ -625,6 +628,11 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 	if err != nil {
 		return nil, err
 	}
+	edgeCaller := CallerPrincipal{
+		SubjectID:     id.CanonicalOrV5("actor", "edge-"+spiffeZone),
+		Role:          "agent_worker",
+		BoundTenantID: tenantID,
+	}
 
 	totalAccepted := 0
 	chunksReceived := 0
@@ -642,11 +650,23 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 		if cbErr != nil || cb == nil || !cb.Enabled || cb.TenantId != tenantID || cb.ExecutionPlane != "EDGE_MTLS" || (cb.EdgeZone != "" && cb.EdgeZone != spiffeZone) {
 			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("connector_binding_id does not belong to caller SPIFFE (tenant_id, edge_zone)"))
 		}
-		accepted, applyErr := g.cp.applyProtoAssertionsContext(ctx, tenantID, cb.ConnectorType, int(cb.MaxSourcePrio), false, chunk.Assertions)
-		if applyErr != nil {
-			return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)
+		if strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes" && !g.State.Drivers.K8sConnectorEnabled {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 		}
-		totalAccepted += accepted
+		resp, idErr := runIdempotent(ctx, g.State, edgeCaller, tenantID, "/openmsp.v1.EdgeGatewayService/StreamEdgeAssertions", chunk.IdempotencyKey, chunk, func() (*v1.StreamEdgeAssertionsResponse, error) {
+			accepted, applyErr := g.cp.applyProtoAssertionsContext(ctx, tenantID, cb.ConnectorType, int(cb.MaxSourcePrio), false, chunk.Assertions)
+			if applyErr != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)
+			}
+			return &v1.StreamEdgeAssertionsResponse{
+				TotalAccepted:       int32(accepted),
+				LastAckedChunkIndex: chunk.ChunkIndex,
+			}, nil
+		})
+		if idErr != nil {
+			return nil, idErr
+		}
+		totalAccepted += int(resp.Msg.TotalAccepted)
 		lastChunk = chunk.ChunkIndex
 	}
 	if err := stream.Err(); err != nil {

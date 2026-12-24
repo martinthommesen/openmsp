@@ -13,6 +13,7 @@ export {
   grafanaOtelConnector,
   type GrafanaOtelWebhookPayload,
   GrafanaOtelWebhookSchema,
+  type NormalizedInboundAlarm,
   prometheusAlertmanagerConnector,
   prometheusQueryRangeTool,
 } from "@openmsp/connector-sdk"

@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,9 +16,6 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
@@ -30,6 +29,10 @@ import (
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/schemas"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -296,6 +299,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// =========================================================================
 	bootOpts := bootstrap.Options{
 		Profile:              "k3d-dev",
+		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
 		PostgresBootstrapDSN: pgSuperDSN,
 		PostgresAppDSN:       pgAppDSN,
@@ -319,10 +323,6 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if bootRes.SeededTenants != 5 || bootRes.LatestZedToken == "" {
 		t.Fatalf("unexpected k3d-dev bootstrap result: %+v", bootRes)
 	}
-	// Verify second bootstrap run is 100% idempotent (checksums + ON CONFLICT)!
-	if _, err := bootstrap.Run(ctx, bootOpts); err != nil {
-		t.Fatalf("idempotent second bootstrap.Run(k3d-dev) failed: %v", err)
-	}
 
 	baoKMS, err := kms.NewOpenBaoTransitProvider(kms.OpenBaoConfig{
 		Addr:         baoAddr,
@@ -344,6 +344,104 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("postgres.NewStore(openmsp_app) failed: %v", err)
 	}
 	defer pgStore.Close()
+
+	// D05: Edit a seeded tenant + mark a starter blueprint `gitops_managed=true`, then replay bootstrap
+	// and verify operator edits, GitOps metadata, and work item counts are preserved non-destructively!
+	d05Sess := postgres.SessionContext{
+		ScopeMode:           "platform_admin",
+		ActorPseudonymID:    id.DemoActorAstridID,
+		ProviderID:          id.DemoProviderNordicCloudID,
+		AuthorizedTenantIDs: []string{id.DemoTenantSharedInfraID, id.DemoTenantOsloLogisticsID, id.DemoTenantFjordBankID},
+		WriteTenantID:       id.DemoTenantOsloLogisticsID,
+	}
+	osloBeforeBoot, err := pgStore.GetTenant(ctx, d05Sess, id.DemoTenantOsloLogisticsID)
+	if err != nil || osloBeforeBoot == nil {
+		t.Fatalf("D05 GetTenant(Oslo): %v", err)
+	}
+	osloBeforeBoot.DisplayName = "Oslo Logistics AS (Operator Edited)"
+	osloBeforeBoot.Version++
+	if err := pgStore.UpsertTenant(ctx, d05Sess, osloBeforeBoot); err != nil {
+		t.Fatalf("D05 UpsertTenant(Oslo): %v", err)
+	}
+	starterBP, err := pgStore.GetBlueprint(ctx, d05Sess, id.DemoBlueprintK8sNamespaceID)
+	if err != nil || starterBP == nil {
+		t.Fatalf("D05 GetBlueprint(starter): %v", err)
+	}
+	starterBP.GitopsManaged = true
+	starterBP.GitopsManifestSha256 = strings.Repeat("b", 64)
+	starterBP.Title = "Managed Namespace (GitOps Locked)"
+	if err := pgStore.UpsertBlueprint(ctx, d05Sess, starterBP); err != nil {
+		t.Fatalf("D05 UpsertBlueprint(starter): %v", err)
+	}
+	wiBeforeBoot, err := pgStore.ListWorkItems(ctx, d05Sess)
+	if err != nil {
+		t.Fatalf("D05 ListWorkItems before repeat bootstrap: %v", err)
+	}
+	if _, err := bootstrap.Run(ctx, bootOpts); err != nil {
+		t.Fatalf("idempotent second bootstrap.Run(k3d-dev) failed: %v", err)
+	}
+	osloAfterBoot, err := pgStore.GetTenant(ctx, d05Sess, id.DemoTenantOsloLogisticsID)
+	if err != nil || osloAfterBoot.DisplayName != "Oslo Logistics AS (Operator Edited)" || osloAfterBoot.Version != osloBeforeBoot.Version {
+		t.Fatalf("D05 VIOLATION: repeat bootstrap reset edited tenant: got %+v err=%v", osloAfterBoot, err)
+	}
+	starterAfterBoot, err := pgStore.GetBlueprint(ctx, d05Sess, id.DemoBlueprintK8sNamespaceID)
+	if err != nil || !starterAfterBoot.GitopsManaged || starterAfterBoot.GitopsManifestSha256 != strings.Repeat("b", 64) || starterAfterBoot.Title != "Managed Namespace (GitOps Locked)" {
+		t.Fatalf("D05 VIOLATION: repeat bootstrap clobbered gitops_managed starter blueprint: got %+v err=%v", starterAfterBoot, err)
+	}
+	wiAfterBoot, err := pgStore.ListWorkItems(ctx, d05Sess)
+	if err != nil || len(wiAfterBoot) != len(wiBeforeBoot) {
+		t.Fatalf("D05 VIOLATION: repeat bootstrap altered work_items count (%d -> %d, err=%v)", len(wiBeforeBoot), len(wiAfterBoot), err)
+	}
+
+	// B05: Deleting an assigned team MUST null out `assigned_team_id` without SQLSTATE 23502 on `tenant_id`!
+	b05Sess := postgres.SessionContext{
+		ScopeMode:           "platform_admin",
+		ActorPseudonymID:    id.DemoActorAstridID,
+		ProviderID:          id.DemoProviderNordicCloudID,
+		AuthorizedTenantIDs: []string{id.DemoTenantFjordBankID},
+		WriteTenantID:       id.DemoTenantFjordBankID,
+	}
+	b05Team := &v1.Team{
+		Id:          id.NewV7(),
+		TenantId:    id.DemoTenantFjordBankID,
+		Slug:        "b05-ephemeral-team",
+		DisplayName: "B05 Ephemeral Assigned Team",
+	}
+	if err := pgStore.UpsertTeam(ctx, b05Sess, b05Team); err != nil {
+		t.Fatalf("B05 UpsertTeam: %v", err)
+	}
+	b05WI := &v1.WorkItem{
+		Id:                   id.NewV7(),
+		TenantId:             id.DemoTenantFjordBankID,
+		Kind:                 v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:                "B05 Ticket Assigned To Ephemeral Team",
+		LifecycleState:       "OPEN",
+		Severity:             v1.SeverityLevel_SEVERITY_LEVEL_MINOR,
+		Priority:             3,
+		Visibility:           v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+		RequesterPseudonymId: id.DemoActorAstridID,
+		AssignedTeamId:       b05Team.Id,
+		Version:              1,
+	}
+	if _, err := pgStore.CreateOrUpsertWorkItem(ctx, b05Sess, b05WI, false, nil); err != nil {
+		t.Fatalf("B05 insert assigned work item: %v", err)
+	}
+	if err := pgStore.DeleteTeam(ctx, b05Sess, id.DemoTenantFjordBankID, b05Team.Id); err != nil {
+		t.Fatalf("B05 VIOLATION: deleting assigned team failed (expected PG15 column-scoped ON DELETE SET NULL): %v", err)
+	}
+	b05After, err := pgStore.GetWorkItem(ctx, b05Sess, id.DemoTenantFjordBankID, b05WI.Id)
+	if err != nil || b05After.AssignedTeamId != "" || b05After.TenantId != id.DemoTenantFjordBankID {
+		t.Fatalf("B05: expected ticket retained with cleared assigned_team_id after team delete, got %+v err=%v", b05After, err)
+	}
+
+	// D15: Real nonzero fleet aggregate metrics executed as `openmsp_app` (`NOBYPASSRLS`)!
+	fleetMetrics, err := pgStore.ReadPrometheusFleetMetricsForSlot(ctx, id.DemoProviderNordicCloudID, streaming.DefaultReplicationSlot)
+	if err != nil {
+		t.Fatalf("D15 ReadPrometheusFleetMetricsForSlot(openmsp_app): %v", err)
+	}
+	if fleetMetrics.TenantCount < 5 || fleetMetrics.WorkItemCount == 0 || fleetMetrics.AlarmCount == 0 || !fleetMetrics.SlotPresent {
+		t.Fatalf("D15 VIOLATION: expected nonzero seeded fleet metrics and active slot as openmsp_app, got %+v", fleetMetrics)
+	}
 
 	// 1B. Cross-tenant & 3-tier visibility RLS isolation inside PostgreSQL 17!
 	adminFjordSess := postgres.SessionContext{
@@ -1570,6 +1668,15 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatal("expected production-ha bootstrap to reject demo NordicCloud / Astrid identifiers")
 	}
 
+	seedProdOpts := baseProdOpts
+	seedProdOpts.InitialProviderSlug = "scandia-sovereign-ops"
+	seedProdOpts.InitialProviderName = "Scandia Sovereign Operations AS"
+	seedProdOpts.InitialPlatformAdmin = id.NewV7()
+	seedProdOpts.SeedDemo = true
+	if _, err := bootstrap.Run(ctx, seedProdOpts); err == nil {
+		t.Fatal("D05 VIOLATION! Expected production-ha bootstrap with SeedDemo=true to fail closed")
+	}
+
 	validProdOpts := baseProdOpts
 	validProdOpts.InitialProviderSlug = "scandia-sovereign-ops"
 	validProdOpts.InitialProviderName = "Scandia Sovereign Operations AS"
@@ -1580,5 +1687,150 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	if prodRes.SeededTenants != 1 {
 		t.Fatalf("M2-Q7 VIOLATION! Expected production-ha bootstrap to seed ONLY 1 root shared-infra tenant (zero demo customers), got %d", prodRes.SeededTenants)
+	}
+
+	// =========================================================================
+	// PHASE 7: Live PostgreSQL 17 `B23` Upgrade Matrix
+	//   (A) Pre-006 catalog with multi-minor `1.0` + `1.1` -> fixed `006` -> `007`
+	//   (B) Legacy v1.0.0 `006` checksum + 4-col constraint -> `007`
+	// =========================================================================
+	migs := schemas.OrderedPostgresMigrations()
+	sha256Str := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+	b23AdminConn, err := pgx.Connect(ctx, pgSuperDSN)
+	if err != nil {
+		t.Fatalf("B23 connect super: %v", err)
+	}
+	for _, dbName := range []string{"openmsp_b23_pre006", "openmsp_b23_legacy006"} {
+		if _, err := b23AdminConn.Exec(ctx, "CREATE DATABASE "+dbName); err != nil {
+			_ = b23AdminConn.Close(ctx)
+			t.Fatalf("B23 CREATE DATABASE %s: %v", dbName, err)
+		}
+	}
+	_ = b23AdminConn.Close(ctx)
+
+	// (A) Pre-006 multi-minor 1.0 + 1.1 -> fixed 006 -> 007
+	pre006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_pre006?sslmode=disable", pgSuperPass, pgC.HostPort)
+	preConn, err := pgx.Connect(ctx, pre006DSN)
+	if err != nil {
+		t.Fatalf("B23(A) connect: %v", err)
+	}
+	for _, m := range migs[:5] {
+		if _, err := preConn.Exec(ctx, m.SQL); err != nil {
+			_ = preConn.Close(ctx)
+			t.Fatalf("B23(A) apply %s: %v", m.Version, err)
+		}
+	}
+	if _, err := preConn.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', false)`); err != nil {
+		_ = preConn.Close(ctx)
+		t.Fatalf("B23(A) set_config: %v", err)
+	}
+	for _, m := range migs[:5] {
+		if _, err := preConn.Exec(ctx, `INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.Version, sha256Str(m.SQL)); err != nil {
+			_ = preConn.Close(ctx)
+			t.Fatalf("B23(A) record %s: %v", m.Version, err)
+		}
+	}
+	b23ProvID, b23RootID := id.NewV7(), id.NewV7()
+	if _, err := preConn.Exec(ctx, `INSERT INTO public.providers (id, slug, display_name) VALUES ($1::UUID, 'b23-prov', 'B23 Provider')`, b23ProvID); err != nil {
+		_ = preConn.Close(ctx)
+		t.Fatalf("B23(A) seed provider: %v", err)
+	}
+	if _, err := preConn.Exec(ctx, `
+		INSERT INTO public.tenants (id, provider_id, slug, display_name, is_provider_root_infra, status, openbao_transit_kek_name)
+		VALUES ($2::UUID, $1::UUID, 'b23-root', 'B23 Root', true, 'active', $3)
+	`, b23ProvID, b23RootID, "tenant-kek-"+b23RootID); err != nil {
+		_ = preConn.Close(ctx)
+		t.Fatalf("B23(A) seed root tenant: %v", err)
+	}
+	if _, err := preConn.Exec(ctx, `
+		INSERT INTO public.blueprints (id, provider_id, owner_tenant_id, key, major_version, minor_version, kind, status, title, json_schema)
+		VALUES
+			($2::UUID, $1::UUID, NULL, 'b23.multi.minor', 1, 0, 'catalog_spec', 'published', 'Multi Minor v1.0', '{"type":"object"}'),
+			($3::UUID, $1::UUID, NULL, 'b23.multi.minor', 1, 1, 'catalog_spec', 'published', 'Multi Minor v1.1', '{"type":"object"}')
+	`, b23ProvID, id.NewV7(), id.NewV7()); err != nil {
+		_ = preConn.Close(ctx)
+		t.Fatalf("B23(A) seed pre-006 multi-minor 1.0+1.1: %v", err)
+	}
+	_ = preConn.Close(ctx)
+
+	if err := postgres.ApplyMigrationsWithOptions(ctx, pre006DSN, pgAppPass, pgWALPass, true); err != nil {
+		t.Fatalf("B23(A) VIOLATION: pre-006 multi-minor upgrade -> 006 -> 007 failed: %v", err)
+	}
+	preVerify, err := pgx.Connect(ctx, pre006DSN)
+	if err != nil {
+		t.Fatalf("B23(A) verify connect: %v", err)
+	}
+	var b23Count, b23LatestCount int
+	var b23SchemaVer string
+	_, _ = preVerify.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', false)`)
+	if err := preVerify.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE is_latest_in_major AND minor_version = 1)
+		  FROM public.blueprints
+		 WHERE provider_id = $1::UUID AND key = 'b23.multi.minor' AND major_version = 1
+	`, b23ProvID).Scan(&b23Count, &b23LatestCount); err != nil {
+		_ = preVerify.Close(ctx)
+		t.Fatalf("B23(A) verify rows: %v", err)
+	}
+	if err := preVerify.QueryRow(ctx, `SELECT schema_version FROM public.store_metadata WHERE singleton_key = TRUE`).Scan(&b23SchemaVer); err != nil {
+		_ = preVerify.Close(ctx)
+		t.Fatalf("B23(A) verify schema_version: %v", err)
+	}
+	_ = preVerify.Close(ctx)
+	if b23Count != 2 || b23LatestCount != 1 || b23SchemaVer != "1.0.1" {
+		t.Fatalf("B23(A) unexpected post-upgrade state: count=%d latestV11=%d schema_version=%q", b23Count, b23LatestCount, b23SchemaVer)
+	}
+
+	// (B) Legacy v1.0.0 `006` checksum + 4-col unique constraint -> `007`
+	legacy006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_legacy006?sslmode=disable", pgSuperPass, pgC.HostPort)
+	legConn, err := pgx.Connect(ctx, legacy006DSN)
+	if err != nil {
+		t.Fatalf("B23(B) connect: %v", err)
+	}
+	for _, m := range migs[:6] {
+		if _, err := legConn.Exec(ctx, m.SQL); err != nil {
+			_ = legConn.Close(ctx)
+			t.Fatalf("B23(B) apply %s: %v", m.Version, err)
+		}
+	}
+	_, _ = legConn.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', false)`)
+	for _, m := range migs[:6] {
+		sum := sha256Str(m.SQL)
+		if m.Version == "006_v1_ga_scim_oncall_metering_and_gitops.sql" && len(m.AcceptedLegacyChecksums) > 0 {
+			sum = m.AcceptedLegacyChecksums[0]
+		}
+		if _, err := legConn.Exec(ctx, `INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES ($1, $2) ON CONFLICT DO NOTHING`, m.Version, sum); err != nil {
+			_ = legConn.Close(ctx)
+			t.Fatalf("B23(B) record %s: %v", m.Version, err)
+		}
+	}
+	// Simulate legacy 4-col constraint from original v1.0.0 006 before applying 007!
+	if _, err := legConn.Exec(ctx, `ALTER TABLE public.blueprints DROP CONSTRAINT IF EXISTS blueprints_provider_tenant_key_major_minor_uniq`); err != nil {
+		_ = legConn.Close(ctx)
+		t.Fatalf("B23(B) drop 5-col constraint: %v", err)
+	}
+	if _, err := legConn.Exec(ctx, `ALTER TABLE public.blueprints ADD CONSTRAINT blueprints_provider_tenant_key_major_uniq UNIQUE NULLS NOT DISTINCT (provider_id, owner_tenant_id, key, major_version)`); err != nil {
+		_ = legConn.Close(ctx)
+		t.Fatalf("B23(B) simulate legacy 4-col constraint: %v", err)
+	}
+	_ = legConn.Close(ctx)
+
+	if err := postgres.ApplyMigrationsWithOptions(ctx, legacy006DSN, pgAppPass, pgWALPass, true); err != nil {
+		t.Fatalf("B23(B) VIOLATION: legacy v1.0.0 006 -> 007 upgrade failed: %v", err)
+	}
+	legVerify, err := pgx.Connect(ctx, legacy006DSN)
+	if err != nil {
+		t.Fatalf("B23(B) verify connect: %v", err)
+	}
+	var legVer string
+	var has5Col bool
+	_, _ = legVerify.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', false)`)
+	_ = legVerify.QueryRow(ctx, `SELECT schema_version FROM public.store_metadata WHERE singleton_key = TRUE`).Scan(&legVer)
+	_ = legVerify.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'blueprints_provider_tenant_key_major_minor_uniq')`).Scan(&has5Col)
+	_ = legVerify.Close(ctx)
+	if legVer != "1.0.1" || !has5Col {
+		t.Fatalf("B23(B) unexpected post-upgrade state: schema_version=%q has5Col=%v", legVer, has5Col)
 	}
 }

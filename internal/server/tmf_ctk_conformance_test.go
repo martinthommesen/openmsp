@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,9 +19,12 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/cli"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
 func TestTMFv5CTKConformanceOTelMetricsAndSignedTMF635(t *testing.T) {
@@ -371,11 +376,11 @@ cel_rules:
 
 	// Meanwhile, tenant client_admin Layer-2 subtype override MUST still compose freely!
 	_, ovErr := tenantAdminCat.ApplyTenantBlueprintOverride(ctx, connect.NewRequest(&v1.ApplyTenantBlueprintOverrideRequest{
-		TenantId:                id.DemoTenantFjordBankID,
-		BlueprintKey:            spec.Key,
-		CompatibleMajorVersion:  1,
-		SchemaSubtypePatchJson:  `{"properties":{"memory_gb":{"maximum":32}}}`,
-		Enabled:                 true,
+		TenantId:               id.DemoTenantFjordBankID,
+		BlueprintKey:           spec.Key,
+		CompatibleMajorVersion: 1,
+		SchemaSubtypePatchJson: `{"properties":{"memory_gb":{"maximum":32}}}`,
+		Enabled:                true,
 	}))
 	if ovErr != nil {
 		t.Fatalf("expected Layer-2 tenant override to succeed on GitOps-managed blueprint, got %v", ovErr)
@@ -534,7 +539,7 @@ cel_rules:
 		t.Fatalf("expected CodeInvalidArgument on spoofed GitopsManifestSha256, got %v", spoofErr)
 	}
 
-	// Valid GitOps apply v1.0 -> in-place minor_version bump v1.1 preserves deterministic Blueprint ID (`M5-P0-11`)
+	// Valid GitOps apply v1.0 -> immutable minor_version bump v1.1 gets a distinct deterministic revision ID so v1.0 remains intact (`B07`, `B23`)
 	validV10Req, _ := cli.ToApplyBlueprintRequest(specV10, true, false, "")
 	resV10, err := leadCat.ApplyBlueprint(ctx, connect.NewRequest(validV10Req))
 	if err != nil {
@@ -544,10 +549,10 @@ cel_rules:
 	validV11Req, _ := cli.ToApplyBlueprintRequest(specV11, true, false, "")
 	resV11, err := leadCat.ApplyBlueprint(ctx, connect.NewRequest(validV11Req))
 	if err != nil {
-		t.Fatalf("ApplyBlueprint v1.1 in-place minor update: %v", err)
+		t.Fatalf("ApplyBlueprint v1.1 immutable minor revision: %v", err)
 	}
-	if resV11.Msg.Blueprint.Id != resV10.Msg.Blueprint.Id || resV11.Msg.Blueprint.MinorVersion != 1 {
-		t.Fatalf("expected in-place minor_version=1 on same Blueprint ID %s, got %+v", resV10.Msg.Blueprint.Id, resV11.Msg.Blueprint)
+	if resV11.Msg.Blueprint.Id == resV10.Msg.Blueprint.Id || resV11.Msg.Blueprint.MinorVersion != 1 {
+		t.Fatalf("expected immutable minor_version=1 to receive a distinct Blueprint ID from v1.0 (%s), got %+v", resV10.Msg.Blueprint.Id, resV11.Msg.Blueprint)
 	}
 
 	// 3. Unlocked major_version=2 shadowing of GitOps-locked v1 key MUST fail closed (`M5-P0-12`),
@@ -664,5 +669,731 @@ export const blueprint = {
 	_ = csvResp.Body.Close()
 	if csvResp.StatusCode != http.StatusOK || !strings.Contains(csvResp.Header.Get("Content-Disposition"), "attachment") || csvResp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("expected CSV Content-Disposition: attachment and X-Content-Type-Options: nosniff, got status=%d headers=%+v", csvResp.StatusCode, csvResp.Header)
+	}
+}
+
+type fakeProjectorSeqReporter struct {
+	epoch string
+	seq   uint64
+}
+
+func (f fakeProjectorSeqReporter) AppliedJetStreamSeq(epoch string) uint64 {
+	if epoch != "" && f.epoch != "" && epoch != f.epoch {
+		return 0
+	}
+	return f.seq
+}
+
+type failingReadyzAuthzEngine struct {
+	authz.Engine
+	err error
+}
+
+func (f failingReadyzAuthzEngine) CheckPermission(_ context.Context, _ authz.CheckRequest) (bool, string, error) {
+	return false, "", f.err
+}
+
+func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
+	ctx := context.Background()
+	state, err := server.NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+	state.AllowLoopbackWebhooksForTest = true
+
+	cp := server.NewControlPlaneServer(state)
+	srv := httptest.NewServer(cp.Handler())
+	defer srv.Close()
+
+	// 1. D08: ALL 11 advertised ODA versioned URLs + lowercase/alias/json variants MUST return 200;
+	//    unimplemented TMF634 & TMF651 MUST return 404.
+	implementedODA := []string{
+		"/openapi/tmf/TMF621-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF632-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF633-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF635-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF638-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF639-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF641-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF642-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF655-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF656-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF669-v5.0.0.oas.yaml",
+		"/openapi/tmf/tmf621.yaml",
+		"/openapi/tmf/trouble-ticket.yaml",
+		"/openapi/tmf/service-order.yaml",
+		"/openapi/tmf/TMF641-v5.0.0.oas.json",
+	}
+	for _, p := range implementedODA {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d: %s", p, resp.StatusCode, string(raw))
+		}
+		if strings.Contains(strings.ToLower(p), "tmf641") {
+			if !strings.Contains(string(raw), `"post"`) && !strings.Contains(string(raw), "post:") {
+				t.Fatalf("expected TMF641 OpenAPI spec (%s) to advertise POST /serviceOrder:\n%s", p, string(raw))
+			}
+		}
+	}
+	for _, unimplemented := range []string{
+		"/openapi/tmf/TMF634-v5.0.0.oas.yaml",
+		"/openapi/tmf/TMF651-v5.0.0.oas.yaml",
+		"/openapi/tmf/tmf634.yaml",
+		"/openapi/tmf/tmf651.yaml",
+	} {
+		resp, err := http.Get(srv.URL + unimplemented)
+		if err != nil {
+			t.Fatalf("GET %s: %v", unimplemented, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for unimplemented %s, got %d", unimplemented, resp.StatusCode)
+		}
+	}
+
+	// Verify disabled TMF facade suppresses `/openapi/tmf/*`
+	disabledState, err := server.NewStateWithConfig(ctx, server.StateConfig{Profile: "k3d-dev", TMFEnabled: false})
+	if err != nil {
+		t.Fatalf("NewStateWithConfig(TMFEnabled=false): %v", err)
+	}
+	defer disabledState.Close(ctx)
+	disRec := httptest.NewRecorder()
+	server.NewControlPlaneServer(disabledState).Handler().ServeHTTP(disRec, httptest.NewRequest(http.MethodGet, "/openapi/tmf/TMF621-v5.0.0.oas.yaml", nil))
+	if disRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when TMF facade disabled, got %d", disRec.Code)
+	}
+
+	// 2. B21: POST /tmf-api/serviceOrdering/v5/serviceOrder delegates to CreateWorkItem with WORK_ITEM_KIND_SERVICE_ORDER
+	now := time.Now().UTC()
+	mspJWT, _ := state.TokenAuth.MintDevToken(id.DemoActorAstridID, "msp_lead", "", time.Hour, now)
+	auditorJWT, _ := state.TokenAuth.MintDevToken(id.DemoActorAuditorID, "compliance_auditor", "", time.Hour, now)
+
+	doReq := func(method, path, jwt, idemKey, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, srv.URL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if idemKey != "" {
+			req.Header.Set("Idempotency-Key", idemKey)
+		}
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("%s %s: %v", method, path, dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	orderBody := `{
+		"externalId": "erp-order-901",
+		"category": "Managed Kubernetes",
+		"description": "Provision FjordBank Staging Namespace",
+		"priority": "2",
+		"relatedParty": [{"id": "` + id.DemoTenantFjordBankID + `", "role": "customer"}],
+		"serviceOrderItem": [
+			{
+				"id": "item-a",
+				"action": "add",
+				"service": {
+					"id": "sid:cfs:fjordbank:k8s-staging",
+					"serviceCharacteristic": [{"name": "namespace", "value": "staging-payments"}]
+				}
+			},
+			{
+				"id": "item-b",
+				"action": "modify",
+				"service": {"id": "sid:cfs:fjordbank:ingress-staging"},
+				"serviceOrderItemRelationship": [{"relationshipType": "reliesOn", "id": "item-a"}]
+			}
+		]
+	}`
+
+	// Compliance auditor is forbidden from POST /serviceOrder
+	audResp, _ := doReq(http.MethodPost, "/tmf-api/serviceOrdering/v5/serviceOrder", auditorJWT, "", orderBody)
+	if audResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for compliance_auditor on POST /serviceOrder, got %d", audResp.StatusCode)
+	}
+
+	// Valid POST creates a ServiceOrder with mapped serviceOrderItems
+	ordResp, ordRaw := doReq(http.MethodPost, "/tmf-api/serviceOrdering/v5/serviceOrder", mspJWT, "tmf641-idem-1", orderBody)
+	if ordResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /serviceOrder expected 201, got %d: %s", ordResp.StatusCode, string(ordRaw))
+	}
+	var ordDoc map[string]any
+	if err := json.Unmarshal(ordRaw, &ordDoc); err != nil {
+		t.Fatalf("decode TMF641 response: %v", err)
+	}
+	orderID, _ := ordDoc["id"].(string)
+	if orderID == "" || ordDoc["@type"] != "ServiceOrder" || ordDoc["description"] != "Provision FjordBank Staging Namespace" {
+		t.Fatalf("unexpected TMF641 ServiceOrder payload: %+v", ordDoc)
+	}
+	rawItems, _ := ordDoc["serviceOrderItem"].([]any)
+	if len(rawItems) != 2 {
+		t.Fatalf("expected 2 serviceOrderItems, got %d: %+v", len(rawItems), ordDoc["serviceOrderItem"])
+	}
+
+	// Verify created ServiceOrder via Connect OperationsService.GetWorkItem
+	opsClient := openmspv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL, connect.WithInterceptors(
+		connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+			return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+				req.Header().Set("Authorization", "Bearer "+mspJWT)
+				return next(ctx, req)
+			}
+		}),
+	))
+	gotWI, gErr := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantFjordBankID,
+		IdOrDisplayKey: orderID,
+	}))
+	if gErr != nil {
+		t.Fatalf("GetWorkItem for TMF641 order: %v", gErr)
+	}
+	if gotWI.Msg.WorkItem.Kind != v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || len(gotWI.Msg.WorkItem.OrderItems) != 2 {
+		t.Fatalf("expected WORK_ITEM_KIND_SERVICE_ORDER with 2 items, got kind=%v items=%d", gotWI.Msg.WorkItem.Kind, len(gotWI.Msg.WorkItem.OrderItems))
+	}
+	if gotWI.Msg.WorkItem.OrderItems[1].OrderAction != v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY ||
+		len(gotWI.Msg.WorkItem.OrderItems[1].ReliesOnItemCodes) != 1 || gotWI.Msg.WorkItem.OrderItems[1].ReliesOnItemCodes[0] != "item-a" {
+		t.Fatalf("expected order item[1] modify relying on item-a, got %+v", gotWI.Msg.WorkItem.OrderItems[1])
+	}
+
+	// 3. Verify TMF638 & TMF639 event hubs are mounted and accept POST/GET/DELETE
+	for _, hubPath := range []string{
+		"/tmf-api/serviceInventory/v5/hub",
+		"/tmf-api/resourceInventory/v5/hub",
+	} {
+		hResp, hRaw := doReq(http.MethodPost, hubPath, mspJWT, "", `{"tenantId":"`+id.DemoTenantFjordBankID+`","callback":"http://127.0.0.1:9999/webhook","query":"eventType=ServiceCreateEvent"}`)
+		if hResp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST %s expected 201, got %d: %s", hubPath, hResp.StatusCode, string(hRaw))
+		}
+		var subDoc map[string]any
+		_ = json.Unmarshal(hRaw, &subDoc)
+		subID, _ := subDoc["id"].(string)
+		getResp, _ := doReq(http.MethodGet, hubPath+"/"+subID, mspJWT, "", "")
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s/%s expected 200, got %d", hubPath, subID, getResp.StatusCode)
+		}
+		delResp, _ := doReq(http.MethodDelete, hubPath+"/"+subID, mspJWT, "", "")
+		if delResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE %s/%s expected 204, got %d", hubPath, subID, delResp.StatusCode)
+		}
+	}
+}
+
+func TestTMFv5RFC6902PatchRealRemovalAndAtomicTransition(t *testing.T) {
+	ctx := context.Background()
+	state, err := server.NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+
+	cp := server.NewControlPlaneServer(state)
+	srv := httptest.NewServer(cp.Handler())
+	defer srv.Close()
+
+	now := time.Now().UTC()
+	mspJWT, _ := state.TokenAuth.MintDevToken(id.DemoActorAstridID, "msp_lead", "", time.Hour, now)
+
+	authOpt := connect.WithInterceptors(connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			req.Header().Set("Authorization", "Bearer "+mspJWT)
+			return next(ctx, req)
+		}
+	}))
+	opsClient := openmspv1connect.NewOperationsServiceClient(http.DefaultClient, srv.URL, authOpt)
+	catClient := openmspv1connect.NewCatalogServiceClient(http.DefaultClient, srv.URL, authOpt)
+
+	doPatch := func(path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPatch, srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+mspJWT)
+		req.Header.Set("Content-Type", "application/json-patch+json")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("PATCH %s: %v", path, dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// Create a TroubleTicket with a non-empty description (version 1)
+	created, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:      id.DemoTenantFjordBankID,
+		Kind:          v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:         "B31 Patch Test Ticket",
+		DescriptionMd: "Initial ticket details",
+		Severity:      v1.SeverityLevel_SEVERITY_LEVEL_MAJOR,
+		Priority:      2,
+	}))
+	if err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+	ticketID := created.Msg.WorkItem.Id
+	patchPath := "/tmf-api/troubleTicket/v5/troubleTicket/" + ticketID
+
+	// 1. Consecutive double-remove of /description MUST fail with HTTP 422 and commit NOTHING!
+	dupResp, dupRaw := doPatch(patchPath, `[
+		{"op":"replace","path":"/name","value":"Mutated Before Failure"},
+		{"op":"remove","path":"/description"},
+		{"op":"remove","path":"/description"}
+	]`)
+	if dupResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("B31: expected 422 on duplicate remove /description, got %d: %s", dupResp.StatusCode, string(dupRaw))
+	}
+	afterDup, err := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantFjordBankID,
+		IdOrDisplayKey: ticketID,
+	}))
+	if err != nil {
+		t.Fatalf("GetWorkItem after rejected double remove: %v", err)
+	}
+	if afterDup.Msg.WorkItem.Version != 1 || afterDup.Msg.WorkItem.Title != "B31 Patch Test Ticket" || afterDup.Msg.WorkItem.DescriptionTokenizedMd != "Initial ticket details" {
+		t.Fatalf("B31: rejected double remove mutated ticket: v=%d title=%q desc=%q", afterDup.Msg.WorkItem.Version, afterDup.Msg.WorkItem.Title, afterDup.Msg.WorkItem.DescriptionTokenizedMd)
+	}
+
+	// 2. Single remove /description succeeds (v1 -> v2) and omits "description" from subsequent working doc
+	rmOkResp, rmOkRaw := doPatch(patchPath, `[{"op":"remove","path":"/description"}]`)
+	if rmOkResp.StatusCode != http.StatusOK {
+		t.Fatalf("single remove /description expected 200, got %d: %s", rmOkResp.StatusCode, string(rmOkRaw))
+	}
+	var rmDoc map[string]any
+	_ = json.Unmarshal(rmOkRaw, &rmDoc)
+	if _, hasDesc := rmDoc["description"]; hasDesc {
+		t.Fatalf("expected removed description omitted from response, got %+v", rmDoc)
+	}
+
+	// 3. Subsequent remove / replace / test on now-absent /description MUST fail with HTTP 422!
+	for _, opBody := range []string{
+		`[{"op":"remove","path":"/description"}]`,
+		`[{"op":"replace","path":"/description","value":"cannot replace missing"}]`,
+		`[{"op":"test","path":"/description","value":""}]`,
+	} {
+		resp, raw := doPatch(patchPath, opBody)
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 for absent /description op %s, got %d: %s", opBody, resp.StatusCode, string(raw))
+		}
+	}
+
+	// 4. Combined field update + state transition commits ATOMICALLY in ONE version increment (v2 -> v3)!
+	combResp, combRaw := doPatch(patchPath, `[
+		{"op":"add","path":"/description","value":"Restored atomically"},
+		{"op":"replace","path":"/priority","value":"1"},
+		{"op":"replace","path":"/status","value":"inProgress"}
+	]`)
+	if combResp.StatusCode != http.StatusOK {
+		t.Fatalf("combined field+state PATCH expected 200, got %d: %s", combResp.StatusCode, string(combRaw))
+	}
+	afterComb, err := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantFjordBankID,
+		IdOrDisplayKey: ticketID,
+	}))
+	if err != nil {
+		t.Fatalf("GetWorkItem after combined PATCH: %v", err)
+	}
+	if afterComb.Msg.WorkItem.Version != 3 ||
+		afterComb.Msg.WorkItem.Priority != 1 ||
+		afterComb.Msg.WorkItem.LifecycleState != "IN_PROGRESS" ||
+		afterComb.Msg.WorkItem.DescriptionTokenizedMd != "Restored atomically" {
+		t.Fatalf("expected single atomic version=3 commit with priority=1 & IN_PROGRESS, got v=%d prio=%d state=%q desc=%q",
+			afterComb.Msg.WorkItem.Version, afterComb.Msg.WorkItem.Priority, afterComb.Msg.WorkItem.LifecycleState, afterComb.Msg.WorkItem.DescriptionTokenizedMd)
+	}
+
+	// 5. Combined field update + CEL-rejected transition MUST fail atomically without committing the field update!
+	bpRes, err := catClient.ApplyBlueprint(ctx, connect.NewRequest(&v1.ApplyBlueprintRequest{
+		Key:          "b31.guarded_ticket",
+		MajorVersion: 1,
+		MinorVersion: 0,
+		Kind:         v1.BlueprintKind_BLUEPRINT_KIND_WORK_ITEM_EXTENSION,
+		Status:       v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+		Title:        "B31 Guarded Ticket",
+		JsonSchema:   `{"type":"object"}`,
+		CelRules: &v1.BlueprintCelRules{
+			TransitionGuardExpr: `to_state != "CLOSED"`,
+		},
+	}))
+	if err != nil {
+		t.Fatalf("ApplyBlueprint(b31.guarded_ticket): %v", err)
+	}
+	guardedRes, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
+		TenantId:      id.DemoTenantFjordBankID,
+		Kind:          v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
+		Title:         "Guarded Original Title",
+		DescriptionMd: "Guarded desc",
+		BlueprintId:   bpRes.Msg.Blueprint.Id,
+		Priority:      2,
+	}))
+	if err != nil {
+		t.Fatalf("CreateWorkItem(guarded): %v", err)
+	}
+	guardedID := guardedRes.Msg.WorkItem.Id
+	guardPatchResp, guardPatchRaw := doPatch("/tmf-api/troubleTicket/v5/troubleTicket/"+guardedID, `[
+		{"op":"replace","path":"/name","value":"Must Not Persist"},
+		{"op":"replace","path":"/status","value":"closed"}
+	]`)
+	if guardPatchResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when CEL guard rejects combined PATCH transition, got %d: %s", guardPatchResp.StatusCode, string(guardPatchRaw))
+	}
+	afterGuard, err := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
+		TenantId:       id.DemoTenantFjordBankID,
+		IdOrDisplayKey: guardedID,
+	}))
+	if err != nil {
+		t.Fatalf("GetWorkItem(guarded): %v", err)
+	}
+	if afterGuard.Msg.WorkItem.Version != 1 || afterGuard.Msg.WorkItem.Title != "Guarded Original Title" {
+		t.Fatalf("B31: failed combined transition leaked field update! v=%d title=%q", afterGuard.Msg.WorkItem.Version, afterGuard.Msg.WorkItem.Title)
+	}
+}
+
+func TestReadinessMetricsScrapeErrorAndProjectorLag(t *testing.T) {
+	ctx := context.Background()
+	state, err := server.NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+
+	cp := server.NewControlPlaneServer(state)
+	apiSrv := httptest.NewServer(cp.Handler())
+	defer apiSrv.Close()
+	metricsSrv := httptest.NewServer(cp.MetricsHandler())
+	defer metricsSrv.Close()
+
+	getBody := func(targetURL string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(targetURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", targetURL, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1. D14: Healthy memory mode -> /livez 200 and /readyz 200
+	if code, body := getBody(apiSrv.URL + "/livez"); code != http.StatusOK {
+		t.Fatalf("/livez expected 200, got %d: %s", code, body)
+	}
+	if code, body := getBody(apiSrv.URL + "/readyz"); code != http.StatusOK || !strings.Contains(body, `"status":"ready"`) {
+		t.Fatalf("/readyz expected 200 ready, got %d: %s", code, body)
+	}
+
+	// Healthy metrics scrape reports scrape_ok=1, errors_total=0, slot_present, and real fleet gauges
+	if code, mBody := getBody(metricsSrv.URL + "/metrics"); code != http.StatusOK ||
+		!strings.Contains(mBody, "openmsp_metrics_scrape_ok 1\n") ||
+		!strings.Contains(mBody, "openmsp_metrics_scrape_errors_total 0\n") ||
+		!strings.Contains(mBody, "openmsp_wal_relay_slot_present 0\n") ||
+		!strings.Contains(mBody, "openmsp_tenants_total ") {
+		t.Fatalf("expected healthy metrics scrape gauges, got status=%d:\n%s", code, mBody)
+	}
+
+	// 2. D14 + D15: Simulated Postgres outage (uninitialized pool) -> /livez stays 200, /readyz returns 503,
+	//    and /metrics emits openmsp_metrics_scrape_ok 0 + increments error counter WITHOUT fabricated 0 fleet gauges!
+	state.PGStore = &postgres.Store{}
+	if code, _ := getBody(apiSrv.URL + "/livez"); code != http.StatusOK {
+		t.Fatalf("D14: /livez MUST stay 200 during Postgres outage, got %d", code)
+	}
+	if code, rBody := getBody(apiSrv.URL + "/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(rBody, `"postgres"`) {
+		t.Fatalf("D14: /readyz MUST return 503 during Postgres outage, got %d: %s", code, rBody)
+	}
+
+	mCode1, mBody1 := getBody(metricsSrv.URL + "/metrics")
+	if mCode1 != http.StatusOK ||
+		!strings.Contains(mBody1, "openmsp_metrics_scrape_ok 0\n") ||
+		!strings.Contains(mBody1, "openmsp_metrics_scrape_errors_total 1\n") {
+		t.Fatalf("D15: expected scrape_ok=0 and scrape_errors_total=1 on Postgres failure, got %d:\n%s", mCode1, mBody1)
+	}
+	for _, forbiddenZeroGauge := range []string{
+		"openmsp_tenants_total",
+		"openmsp_work_items_total",
+		"openmsp_alarms_total",
+		"openmsp_approval_requests_total",
+		"openmsp_wal_relay_lag_bytes",
+		"openmsp_sla_active_breaches",
+		"openmsp_worm_unanchored_entries",
+		"openmsp_oncall_active_pages",
+	} {
+		if strings.Contains(mBody1, forbiddenZeroGauge) {
+			t.Fatalf("D15: fabricated fleet gauge %q MUST NOT be emitted on scrape error:\n%s", forbiddenZeroGauge, mBody1)
+		}
+	}
+	// Second failed scrape increments counter to 2
+	_, mBody2 := getBody(metricsSrv.URL + "/metrics")
+	if !strings.Contains(mBody2, "openmsp_metrics_scrape_errors_total 2\n") {
+		t.Fatalf("D15: expected scrape_errors_total=2 on second error, got:\n%s", mBody2)
+	}
+	state.PGStore = nil
+
+	// 3. D14: Simulated SpiceDB outage -> /readyz returns 503 with spicedb check failure
+	origAuthz := state.Authz
+	origAuthzDriver := state.Drivers.Authz
+	state.Drivers.Authz = drivers.AuthzSpiceDB
+	state.Authz = failingReadyzAuthzEngine{Engine: origAuthz, err: errors.New("spicedb connection refused")}
+	if code, rBody := getBody(apiSrv.URL + "/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(rBody, `"spicedb"`) {
+		t.Fatalf("D14: /readyz MUST return 503 during SpiceDB outage, got %d: %s", code, rBody)
+	}
+	state.Authz = origAuthz
+	state.Drivers.Authz = origAuthzDriver
+
+	// 4. D19: Projector lag uses AppliedJetStreamSeq(epoch) and reports WORST (max) lag across replicas!
+	epochA := state.StoreEpochID()
+	if lag := server.ComputeNeo4jProjectorLagSeq(100, epochA, []server.ProjectorSeqReporter{
+		fakeProjectorSeqReporter{epoch: epochA, seq: 100},
+	}); lag != 0 {
+		t.Fatalf("D19: expected lag 0 when projector applied seq 100 == watermark 100, got %d", lag)
+	}
+	if lag := server.ComputeNeo4jProjectorLagSeq(100, epochA, []server.ProjectorSeqReporter{
+		fakeProjectorSeqReporter{epoch: epochA, seq: 100},
+		fakeProjectorSeqReporter{epoch: epochA, seq: 40},
+	}); lag != 60 {
+		t.Fatalf("D19: expected worst lag 60 across healthy(100) + stalled(40) replicas, got %d", lag)
+	}
+	if lag := server.ComputeNeo4jProjectorLagSeq(100, "epoch-rotated", []server.ProjectorSeqReporter{
+		fakeProjectorSeqReporter{epoch: epochA, seq: 100},
+	}); lag != 100 {
+		t.Fatalf("D19: expected lag 100 on epoch mismatch, got %d", lag)
+	}
+	if lag := server.ComputeNeo4jProjectorLagSeq(100, epochA, []server.ProjectorSeqReporter{
+		fakeProjectorSeqReporter{epoch: epochA, seq: 115},
+	}); lag != 0 {
+		t.Fatalf("D19: expected lag 0 when appliedSeq >= wmSeq, got %d", lag)
+	}
+}
+
+func TestSCIMv2FilterASTAtomicPatchAndCommandIdempotency(t *testing.T) {
+	ctx := context.Background()
+	state, err := server.NewState(ctx)
+	if err != nil {
+		t.Fatalf("NewState: %v", err)
+	}
+	defer state.Close(ctx)
+
+	cp := server.NewControlPlaneServer(state)
+	srv := httptest.NewServer(cp.Handler())
+	defer srv.Close()
+
+	now := time.Now().UTC()
+	mspJWT, _ := state.TokenAuth.MintDevToken(id.DemoActorAstridID, "msp_lead", "", time.Hour, now)
+	partyClient := openmspv1connect.NewPartyServiceClient(http.DefaultClient, srv.URL, connect.WithInterceptors(
+		connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+			return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+				req.Header().Set("Authorization", "Bearer "+mspJWT)
+				return next(ctx, req)
+			}
+		}),
+	))
+
+	// 1. B01: Command idempotency on CreateScimToken and UpsertScimGroupRoleMapping
+	tok1, err := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
+		IdempotencyKey: "scim-tok-idem-1",
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "Primary Entra SCIM",
+	}))
+	if err != nil {
+		t.Fatalf("CreateScimToken #1: %v", err)
+	}
+	tok2, err := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
+		IdempotencyKey: "scim-tok-idem-1",
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "Primary Entra SCIM",
+	}))
+	if err != nil {
+		t.Fatalf("CreateScimToken replay: %v", err)
+	}
+	if tok1.Msg.Token.Id != tok2.Msg.Token.Id || tok1.Msg.PlaintextBearerToken != tok2.Msg.PlaintextBearerToken {
+		t.Fatalf("B01: expected identical CreateScimToken replay, got %s vs %s", tok1.Msg.Token.Id, tok2.Msg.Token.Id)
+	}
+	if _, conflictErr := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
+		IdempotencyKey: "scim-tok-idem-1",
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "Conflicting Modified Description",
+	})); connect.CodeOf(conflictErr) != connect.CodeAlreadyExists {
+		t.Fatalf("B01: expected CodeAlreadyExists on modified CreateScimToken replay, got %v", conflictErr)
+	}
+
+	map1, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  "scim-map-idem-1",
+		TenantId:        id.DemoTenantFjordBankID,
+		ScimGroupKey:    "Fjord-Review-Ops",
+		SpicedbRelation: "client_operator",
+	}))
+	if err != nil {
+		t.Fatalf("UpsertScimGroupRoleMapping #1: %v", err)
+	}
+	map2, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  "scim-map-idem-1",
+		TenantId:        id.DemoTenantFjordBankID,
+		ScimGroupKey:    "Fjord-Review-Ops",
+		SpicedbRelation: "client_operator",
+	}))
+	if err != nil || map1.Msg.Mapping.Id != map2.Msg.Mapping.Id {
+		t.Fatalf("B01: expected idempotent UpsertScimGroupRoleMapping replay, err=%v", err)
+	}
+
+	scimBearer := tok1.Msg.PlaintextBearerToken
+	doSCIM := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, srv.URL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+scimBearer)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/scim+json")
+		}
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("SCIM %s %s: %v", method, path, dErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// Provision active Ada and inactive Bob
+	u1Code, u1Raw := doSCIM(http.MethodPost, "/scim/v2/Users", `{
+		"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],
+		"externalId":"ext-ada-review",
+		"userName":"ada.review@fjordbank.no",
+		"displayName":"Ada Review",
+		"active":true,
+		"emails":[{"value":"ada.review@fjordbank.no","primary":true}]
+	}`)
+	if u1Code != http.StatusCreated {
+		t.Fatalf("POST Ada expected 201, got %d: %s", u1Code, string(u1Raw))
+	}
+	var adaDoc struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(u1Raw, &adaDoc)
+
+	u2Code, u2Raw := doSCIM(http.MethodPost, "/scim/v2/Users", `{
+		"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],
+		"externalId":"ext-bob-inactive",
+		"userName":"bob.inactive@fjordbank.no",
+		"displayName":"Bob Inactive",
+		"active":false,
+		"emails":[{"value":"bob.inactive@fjordbank.no","primary":true}]
+	}`)
+	if u2Code != http.StatusCreated {
+		t.Fatalf("POST Bob expected 201, got %d: %s", u2Code, string(u2Raw))
+	}
+
+	// 2. B29: RFC 7644 SCIM Filter AST evaluation & strict invalidFilter rejections
+	assertFilterTotal := func(endpoint, filter string, wantTotal int) {
+		t.Helper()
+		code, raw := doSCIM(http.MethodGet, endpoint+"?filter="+url.QueryEscape(filter), "")
+		if code != http.StatusOK {
+			t.Fatalf("B29: %s filter=%q expected 200, got %d: %s", endpoint, filter, code, string(raw))
+		}
+		var list struct {
+			TotalResults int `json:"totalResults"`
+		}
+		_ = json.Unmarshal(raw, &list)
+		if list.TotalResults != wantTotal {
+			t.Fatalf("B29: %s filter=%q expected totalResults=%d, got %d (body=%s)", endpoint, filter, wantTotal, list.TotalResults, string(raw))
+		}
+	}
+
+	assertFilterTotal("/scim/v2/Users", `externalId eq "not-there"`, 0)
+	assertFilterTotal("/scim/v2/Users", `active eq false`, 1)
+	assertFilterTotal("/scim/v2/Users", `active eq true`, 1)
+	assertFilterTotal("/scim/v2/Users", `userName sw "nobody"`, 0)
+	assertFilterTotal("/scim/v2/Users", `userName eq "Ada Review"`, 0) // MUST NOT match displayName!
+	assertFilterTotal("/scim/v2/Users", `displayName eq "Ada Review"`, 1)
+	assertFilterTotal("/scim/v2/Users", `userName sw "ada." and active eq true`, 1)
+	assertFilterTotal("/scim/v2/Users", `not (active eq false) and emails.value ew "@fjordbank.no"`, 1)
+	assertFilterTotal("/scim/v2/Users", `(userName co "ada" or userName co "bob") and active pr`, 2)
+	assertFilterTotal("/scim/v2/Users", `userName ne "ada.review@fjordbank.no"`, 1)
+
+	for _, badFilter := range []string{
+		`unknownField eq "abc"`,
+		`userName gt "a"`,
+		`active co "tr"`,
+		`active eq "true"`,
+		`userName eq unquoted`,
+		`userName eq "ada" and (`,
+		`()`,
+	} {
+		code, raw := doSCIM(http.MethodGet, "/scim/v2/Users?filter="+url.QueryEscape(badFilter), "")
+		if code != http.StatusBadRequest || !strings.Contains(string(raw), `"scimType":"invalidFilter"`) {
+			t.Fatalf("B29: expected 400 invalidFilter for %q, got %d: %s", badFilter, code, string(raw))
+		}
+	}
+
+	// Provision SCIM Group and verify Group filter AST + invalid attribute rejection
+	gCode, gRaw := doSCIM(http.MethodPost, "/scim/v2/Groups", `{
+		"schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"],
+		"externalId":"grp-review-ops",
+		"displayName":"Fjord-Review-Ops",
+		"members":[{"value":"`+adaDoc.ID+`"}]
+	}`)
+	if gCode != http.StatusCreated {
+		t.Fatalf("POST Group expected 201, got %d: %s", gCode, string(gRaw))
+	}
+	var grpDoc struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(gRaw, &grpDoc)
+
+	assertFilterTotal("/scim/v2/Groups", `displayName sw "Fjord" and externalId eq "grp-review-ops"`, 1)
+	assertFilterTotal("/scim/v2/Groups", `displayName eq "nonexistent"`, 0)
+	if badGCode, badGRaw := doSCIM(http.MethodGet, "/scim/v2/Groups?filter="+url.QueryEscape(`active eq true`), ""); badGCode != http.StatusBadRequest || !strings.Contains(string(badGRaw), `"scimType":"invalidFilter"`) {
+		t.Fatalf("B29: expected 400 invalidFilter for active on /Groups, got %d: %s", badGCode, string(badGRaw))
+	}
+
+	// 3. B30: Atomic SCIM PATCH rejection on unknown path / unsupported op leaves resource completely unchanged!
+	badUserPatchCode, badUserPatchRaw := doSCIM(http.MethodPatch, "/scim/v2/Users/"+adaDoc.ID, `{
+		"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+		"Operations":[
+			{"op":"replace","path":"displayName","value":"Updated Review"},
+			{"op":"replace","path":"unknownAttribute","value":"nope"}
+		]
+	}`)
+	if badUserPatchCode != http.StatusBadRequest || !strings.Contains(string(badUserPatchRaw), `"scimType":"invalidPath"`) {
+		t.Fatalf("B30: expected 400 invalidPath on User PATCH with unknown attribute, got %d: %s", badUserPatchCode, string(badUserPatchRaw))
+	}
+	_, adaAfterRaw := doSCIM(http.MethodGet, "/scim/v2/Users/"+adaDoc.ID, "")
+	if !strings.Contains(string(adaAfterRaw), `"displayName":"Ada Review"`) || strings.Contains(string(adaAfterRaw), "Updated Review") {
+		t.Fatalf("B30: rejected User PATCH mutated displayName! got: %s", string(adaAfterRaw))
+	}
+
+	// Unsupported op name on User PATCH -> 400 invalidSyntax
+	if badOpCode, badOpRaw := doSCIM(http.MethodPatch, "/scim/v2/Users/"+adaDoc.ID, `{
+		"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+		"Operations":[{"op":"upsert","path":"displayName","value":"Nope"}]
+	}`); badOpCode != http.StatusBadRequest || !strings.Contains(string(badOpRaw), `"scimType":"invalidSyntax"`) {
+		t.Fatalf("B30: expected 400 invalidSyntax on unsupported SCIM op, got %d: %s", badOpCode, string(badOpRaw))
+	}
+
+	// Atomic Group PATCH rejection: valid displayName replace followed by unknown path MUST NOT mutate Group/Team!
+	badGrpPatchCode, badGrpPatchRaw := doSCIM(http.MethodPatch, "/scim/v2/Groups/"+grpDoc.ID, `{
+		"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+		"Operations":[
+			{"op":"replace","path":"displayName","value":"Mutated Group Name"},
+			{"op":"replace","path":"nonexistentAttr","value":"bad"}
+		]
+	}`)
+	if badGrpPatchCode != http.StatusBadRequest || !strings.Contains(string(badGrpPatchRaw), `"scimType":"invalidPath"`) {
+		t.Fatalf("B30: expected 400 invalidPath on Group PATCH with unknown attribute, got %d: %s", badGrpPatchCode, string(badGrpPatchRaw))
+	}
+	_, grpAfterRaw := doSCIM(http.MethodGet, "/scim/v2/Groups/"+grpDoc.ID, "")
+	if !strings.Contains(string(grpAfterRaw), `"displayName":"Fjord-Review-Ops"`) || strings.Contains(string(grpAfterRaw), "Mutated Group Name") {
+		t.Fatalf("B30: rejected Group PATCH mutated displayName! got: %s", string(grpAfterRaw))
 	}
 }

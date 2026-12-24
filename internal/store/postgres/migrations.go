@@ -4,12 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/martinthommesen/openmsp/schemas"
 )
+
+var validPGIdentRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$`)
 
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -18,6 +24,71 @@ func sha256Hex(s string) string {
 
 func quoteSQLLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quoteSQLIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+// EnsureDatabaseExists idempotently provisions `dbName` on the target PostgreSQL cluster
+// (connecting to the `postgres` maintenance database derived from `adminDSN`). Used during
+// bootstrap upgrades (`D23`) to ensure `temporal` and `temporal_visibility` exist on existing
+// platform clusters that never re-run `initdb`.
+func EnsureDatabaseExists(ctx context.Context, adminDSN, dbName, ownerRole string) error {
+	cleanDSN := strings.TrimSpace(adminDSN)
+	cleanDB := strings.TrimSpace(dbName)
+	cleanOwner := strings.TrimSpace(ownerRole)
+	if cleanDSN == "" {
+		return errors.New("postgres: adminDSN is required for EnsureDatabaseExists")
+	}
+	if !validPGIdentRe.MatchString(cleanDB) {
+		return fmt.Errorf("postgres: invalid database identifier %q", dbName)
+	}
+	if cleanOwner != "" && !validPGIdentRe.MatchString(cleanOwner) {
+		return fmt.Errorf("postgres: invalid owner role identifier %q", ownerRole)
+	}
+
+	cfg, err := pgx.ParseConfig(cleanDSN)
+	if err != nil {
+		return fmt.Errorf("postgres: parse admin DSN: %w", err)
+	}
+	origDB := cfg.Database
+	cfg.Database = "postgres"
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil && origDB != "" && origDB != "postgres" {
+		cfg.Database = origDB
+		conn, err = pgx.ConnectConfig(ctx, cfg)
+	}
+	if err != nil {
+		return fmt.Errorf("postgres: connect maintenance database for %s: %w", cleanDB, err)
+	}
+	defer func() {
+		_ = conn.Close(ctx)
+	}()
+
+	var exists bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, cleanDB).Scan(&exists); err != nil {
+		return fmt.Errorf("postgres: inspect database %s: %w", cleanDB, err)
+	}
+	if exists {
+		return nil
+	}
+
+	stmt := "CREATE DATABASE " + quoteSQLIdent(cleanDB)
+	if cleanOwner != "" {
+		var ownerExists bool
+		if qErr := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, cleanOwner).Scan(&ownerExists); qErr == nil && ownerExists {
+			stmt += " OWNER " + quoteSQLIdent(cleanOwner)
+		}
+	}
+	if _, err := conn.Exec(ctx, stmt); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "42P04" || pgErr.Code == "23505") {
+			return nil
+		}
+		return fmt.Errorf("postgres: create database %s: %w", cleanDB, err)
+	}
+	return nil
 }
 
 func recordAppliedMigrations(ctx context.Context, conn *pgx.Conn, entries []schemas.SQLMigration) error {
@@ -106,7 +177,7 @@ func ApplyMigrationsWithOptions(ctx context.Context, bootstrapDSN, appPassword, 
 	for _, mig := range schemas.OrderedPostgresMigrations() {
 		expectedSum := sha256Hex(mig.SQL)
 		if existingSum, ok := applied[mig.Version]; ok {
-			if existingSum != expectedSum {
+			if existingSum != expectedSum && !slices.Contains(mig.AcceptedLegacyChecksums, existingSum) {
 				return fmt.Errorf("postgres migration %s checksum mismatch: db=%s embedded=%s", mig.Version, existingSum, expectedSum)
 			}
 			continue
@@ -160,11 +231,28 @@ func ApplyMigrationsWithOptions(ctx context.Context, bootstrapDSN, appPassword, 
 		return nil
 	}
 
+	// On PostgreSQL 17+ (`server_version_num >= 170000`), create the logical replication slot
+	// with `failover => true` so standby promotion preserves the slot and its flush LSN (`D09`).
+	// Note: replication slot names are cluster-global across databases in PostgreSQL, so the
+	// existence guard must check `slot_name` cluster-wide (while `m5_ga_repo.go` metrics still
+	// filter by `database = current_database()` for `D25`).
 	if _, err := conn.Exec(ctx, `
 		DO $$
 		BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'openmsp_jetstream_slot') THEN
-				PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput');
+			IF NOT EXISTS (
+				SELECT 1
+				  FROM pg_replication_slots
+				 WHERE slot_name = 'openmsp_jetstream_slot'
+			) THEN
+				BEGIN
+					IF current_setting('server_version_num')::INT >= 170000 THEN
+						PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput', false, false, true);
+					ELSE
+						PERFORM pg_create_logical_replication_slot('openmsp_jetstream_slot', 'pgoutput');
+					END IF;
+				EXCEPTION WHEN duplicate_object THEN
+					NULL;
+				END;
 			END IF;
 		END;
 		$$;

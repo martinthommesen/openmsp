@@ -36,6 +36,9 @@ const (
 	// SyncServiceIssueBrowserCacheSessionKeyProcedure is the fully-qualified name of the SyncService's
 	// IssueBrowserCacheSessionKey RPC.
 	SyncServiceIssueBrowserCacheSessionKeyProcedure = "/openmsp.v1.SyncService/IssueBrowserCacheSessionKey"
+	// SyncServiceBootstrapSyncSnapshotProcedure is the fully-qualified name of the SyncService's
+	// BootstrapSyncSnapshot RPC.
+	SyncServiceBootstrapSyncSnapshotProcedure = "/openmsp.v1.SyncService/BootstrapSyncSnapshot"
 	// SyncServiceStreamDeltasProcedure is the fully-qualified name of the SyncService's StreamDeltas
 	// RPC.
 	SyncServiceStreamDeltasProcedure = "/openmsp.v1.SyncService/StreamDeltas"
@@ -44,6 +47,7 @@ const (
 // SyncServiceClient is a client for the openmsp.v1.SyncService service.
 type SyncServiceClient interface {
 	IssueBrowserCacheSessionKey(context.Context, *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error)
+	BootstrapSyncSnapshot(context.Context, *connect.Request[v1.BootstrapSyncSnapshotRequest]) (*connect.Response[v1.BootstrapSyncSnapshotResponse], error)
 	StreamDeltas(context.Context, *connect.Request[v1.StreamDeltasRequest]) (*connect.ServerStreamForClient[v1.StreamDeltasResponse], error)
 }
 
@@ -64,6 +68,12 @@ func NewSyncServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(syncServiceMethods.ByName("IssueBrowserCacheSessionKey")),
 			connect.WithClientOptions(opts...),
 		),
+		bootstrapSyncSnapshot: connect.NewClient[v1.BootstrapSyncSnapshotRequest, v1.BootstrapSyncSnapshotResponse](
+			httpClient,
+			baseURL+SyncServiceBootstrapSyncSnapshotProcedure,
+			connect.WithSchema(syncServiceMethods.ByName("BootstrapSyncSnapshot")),
+			connect.WithClientOptions(opts...),
+		),
 		streamDeltas: connect.NewClient[v1.StreamDeltasRequest, v1.StreamDeltasResponse](
 			httpClient,
 			baseURL+SyncServiceStreamDeltasProcedure,
@@ -76,12 +86,18 @@ func NewSyncServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 // syncServiceClient implements SyncServiceClient.
 type syncServiceClient struct {
 	issueBrowserCacheSessionKey *connect.Client[v1.IssueBrowserCacheSessionKeyRequest, v1.IssueBrowserCacheSessionKeyResponse]
+	bootstrapSyncSnapshot       *connect.Client[v1.BootstrapSyncSnapshotRequest, v1.BootstrapSyncSnapshotResponse]
 	streamDeltas                *connect.Client[v1.StreamDeltasRequest, v1.StreamDeltasResponse]
 }
 
 // IssueBrowserCacheSessionKey calls openmsp.v1.SyncService.IssueBrowserCacheSessionKey.
 func (c *syncServiceClient) IssueBrowserCacheSessionKey(ctx context.Context, req *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error) {
 	return c.issueBrowserCacheSessionKey.CallUnary(ctx, req)
+}
+
+// BootstrapSyncSnapshot calls openmsp.v1.SyncService.BootstrapSyncSnapshot.
+func (c *syncServiceClient) BootstrapSyncSnapshot(ctx context.Context, req *connect.Request[v1.BootstrapSyncSnapshotRequest]) (*connect.Response[v1.BootstrapSyncSnapshotResponse], error) {
+	return c.bootstrapSyncSnapshot.CallUnary(ctx, req)
 }
 
 // StreamDeltas calls openmsp.v1.SyncService.StreamDeltas.
@@ -92,6 +108,7 @@ func (c *syncServiceClient) StreamDeltas(ctx context.Context, req *connect.Reque
 // SyncServiceHandler is an implementation of the openmsp.v1.SyncService service.
 type SyncServiceHandler interface {
 	IssueBrowserCacheSessionKey(context.Context, *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error)
+	BootstrapSyncSnapshot(context.Context, *connect.Request[v1.BootstrapSyncSnapshotRequest]) (*connect.Response[v1.BootstrapSyncSnapshotResponse], error)
 	StreamDeltas(context.Context, *connect.Request[v1.StreamDeltasRequest], *connect.ServerStream[v1.StreamDeltasResponse]) error
 }
 
@@ -108,6 +125,12 @@ func NewSyncServiceHandler(svc SyncServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(syncServiceMethods.ByName("IssueBrowserCacheSessionKey")),
 		connect.WithHandlerOptions(opts...),
 	)
+	syncServiceBootstrapSyncSnapshotHandler := connect.NewUnaryHandler(
+		SyncServiceBootstrapSyncSnapshotProcedure,
+		svc.BootstrapSyncSnapshot,
+		connect.WithSchema(syncServiceMethods.ByName("BootstrapSyncSnapshot")),
+		connect.WithHandlerOptions(opts...),
+	)
 	syncServiceStreamDeltasHandler := connect.NewServerStreamHandler(
 		SyncServiceStreamDeltasProcedure,
 		svc.StreamDeltas,
@@ -118,6 +141,8 @@ func NewSyncServiceHandler(svc SyncServiceHandler, opts ...connect.HandlerOption
 		switch r.URL.Path {
 		case SyncServiceIssueBrowserCacheSessionKeyProcedure:
 			syncServiceIssueBrowserCacheSessionKeyHandler.ServeHTTP(w, r)
+		case SyncServiceBootstrapSyncSnapshotProcedure:
+			syncServiceBootstrapSyncSnapshotHandler.ServeHTTP(w, r)
 		case SyncServiceStreamDeltasProcedure:
 			syncServiceStreamDeltasHandler.ServeHTTP(w, r)
 		default:
@@ -131,6 +156,10 @@ type UnimplementedSyncServiceHandler struct{}
 
 func (UnimplementedSyncServiceHandler) IssueBrowserCacheSessionKey(context.Context, *connect.Request[v1.IssueBrowserCacheSessionKeyRequest]) (*connect.Response[v1.IssueBrowserCacheSessionKeyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.SyncService.IssueBrowserCacheSessionKey is not implemented"))
+}
+
+func (UnimplementedSyncServiceHandler) BootstrapSyncSnapshot(context.Context, *connect.Request[v1.BootstrapSyncSnapshotRequest]) (*connect.Response[v1.BootstrapSyncSnapshotResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.SyncService.BootstrapSyncSnapshot is not implemented"))
 }
 
 func (UnimplementedSyncServiceHandler) StreamDeltas(context.Context, *connect.Request[v1.StreamDeltasRequest], *connect.ServerStream[v1.StreamDeltasResponse]) error {

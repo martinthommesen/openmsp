@@ -21,6 +21,8 @@ COPY packages/rpc-contracts/ ./packages/rpc-contracts/
 COPY packages/blueprint-sdk/ ./packages/blueprint-sdk/
 COPY packages/ui/ ./packages/ui/
 COPY apps/web/ ./apps/web/
+ARG VITE_OPENMSP_DEMO_MODE=false
+ENV VITE_OPENMSP_DEMO_MODE=${VITE_OPENMSP_DEMO_MODE}
 RUN pnpm --filter "@openmsp/rpc-contracts" build && \
     pnpm --filter "@openmsp/blueprint-sdk" build && \
     pnpm --filter "@openmsp/web" build

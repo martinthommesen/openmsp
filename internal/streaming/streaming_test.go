@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pglogrepl"
-	"github.com/nats-io/nats.go/jetstream"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 type stalledMockKV struct {
@@ -273,5 +275,517 @@ func TestDecodeWALRelayInsertProtoJSONCodecsAndScopeTombstones(t *testing.T) {
 	}, true)
 	if len(tombDeltas) != 3 || tombDeltas[0].Kind != v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
 		t.Fatalf("expected 3 TOMBSTONE_SCOPE deltas, got %+v", tombDeltas)
+	}
+}
+
+// =============================================================================
+// D10 Tests: Revision-Fenced Lease Release & Full UUIDv7 Default Identities
+// =============================================================================
+
+type handoffMockEntry struct {
+	jetstream.KeyValueEntry
+	owner string
+	rev   uint64
+}
+
+func (e *handoffMockEntry) Value() []byte    { return []byte(e.owner) }
+func (e *handoffMockEntry) Revision() uint64 { return e.rev }
+
+type handoffMockKV struct {
+	jetstream.KeyValue
+	mu             sync.Mutex
+	owner          string
+	rev            uint64
+	deleted        bool
+	deleteCalls    int
+	lastDeleteOpts int
+	createdHolders []string
+}
+
+func (m *handoffMockKV) Create(_ context.Context, _ string, value []byte, _ ...jetstream.KVCreateOpt) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.owner = string(value)
+	m.rev++
+	m.createdHolders = append(m.createdHolders, m.owner)
+	return m.rev, nil
+}
+
+func (m *handoffMockKV) Update(_ context.Context, _ string, value []byte, last uint64) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rev != last {
+		return 0, jetstream.ErrKeyRevisionMismatch
+	}
+	m.owner = string(value)
+	m.rev++
+	return m.rev, nil
+}
+
+func (m *handoffMockKV) Get(_ context.Context, _ string) (jetstream.KeyValueEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return &handoffMockEntry{owner: m.owner, rev: m.rev}, nil
+}
+
+func (m *handoffMockKV) Delete(_ context.Context, _ string, opts ...jetstream.KVDeleteOpt) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleted = true
+	m.deleteCalls++
+	m.lastDeleteOpts = len(opts)
+	return nil
+}
+
+func TestLeaderLeaseDelayedShutdownNeverDeletesSuccessor(t *testing.T) {
+	first, second := id.NewV7(), id.NewV7()
+	// Regression test for D10: test BOTH colliding 8-char prefixes (a == b) AND full 36-char UUIDs.
+	for _, size := range []int{8, 36} {
+		a := "cp-wal-" + first[:size]
+		b := "cp-wal-" + second[:size]
+		ctx, cancel := context.WithCancel(context.Background())
+		lease := &handoffMockKV{}
+		err := runWithKVLeaderLeaseConfig(
+			ctx,
+			lease,
+			"wal_relay",
+			a,
+			500*time.Millisecond,
+			50*time.Millisecond,
+			1500*time.Millisecond,
+			200*time.Millisecond,
+			func(leaseCtx context.Context) error {
+				cancel()
+				<-leaseCtx.Done()
+				// Simulated delayed shutdown while TTL expired and successor acquired revision 2.
+				time.Sleep(40 * time.Millisecond)
+				_, _ = lease.Create(context.Background(), "wal_relay", []byte(b))
+				return leaseCtx.Err()
+			},
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("size=%d: expected context.Canceled, got %v", size, err)
+		}
+		if lease.deleted {
+			t.Fatalf("size=%d (sameHolder=%v): delayed shutdown MUST NEVER delete successor revision %d", size, a == b, lease.rev)
+		}
+	}
+
+	// Clean release when still owning our latest renewed revision MUST delete with LastRevision opt.
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		lease := &handoffMockKV{}
+		err := runWithKVLeaderLeaseConfig(
+			ctx,
+			lease,
+			"wal_relay",
+			"", // Empty holderID must generate a unique 36-char UUIDv7!
+			20*time.Millisecond,
+			50*time.Millisecond,
+			1500*time.Millisecond,
+			200*time.Millisecond,
+			func(leaseCtx context.Context) error {
+				time.Sleep(55 * time.Millisecond) // Allow >= 1 heartbeat renewal updating lastRevision > 1
+				cancel()
+				<-leaseCtx.Done()
+				return leaseCtx.Err()
+			},
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("clean shutdown: expected context.Canceled, got %v", err)
+		}
+		if !lease.deleted || lease.deleteCalls != 1 || lease.lastDeleteOpts == 0 {
+			t.Fatalf("clean shutdown: expected conditional Delete with LastRevision opt, got deleted=%v calls=%d opts=%d", lease.deleted, lease.deleteCalls, lease.lastDeleteOpts)
+		}
+		if len(lease.createdHolders) != 1 || !id.IsUUID(lease.createdHolders[0]) {
+			t.Fatalf("empty holderID must derive a valid 36-char UUIDv7, got %v", lease.createdHolders)
+		}
+		if lease.rev < 2 {
+			t.Fatalf("expected heartbeat to advance revision >= 2 before clean release, got rev=%d", lease.rev)
+		}
+	}
+
+	// Verify WALRelay and Neo4jProjector default InstanceIDs embed full 36-char UUIDv7 and WALRelay retains >= 8 days.
+	relay, err := NewWALRelay(WALRelayConfig{
+		ReplicationDSN: "postgres://user:pass@127.0.0.1:5432/openmsp",
+		Bus:            &NATSStreamBus{},
+	})
+	if err != nil {
+		t.Fatalf("NewWALRelay failed: %v", err)
+	}
+	if !strings.HasPrefix(relay.cfg.InstanceID, "wal-relay-") || !id.IsUUID(strings.TrimPrefix(relay.cfg.InstanceID, "wal-relay-")) {
+		t.Fatalf("expected WALRelay default InstanceID to use full 36-char UUIDv7, got %q", relay.cfg.InstanceID)
+	}
+	if relay.cfg.PartitionRetainWindow < 8*24*time.Hour {
+		t.Fatalf("expected WALRelay PartitionRetainWindow >= 8d (exceeding 7d JetStream MaxAge), got %s", relay.cfg.PartitionRetainWindow)
+	}
+
+	proj, err := NewNeo4jProjector(Neo4jProjectorConfig{
+		Pod: &graph.Neo4jPodClient{Ordinal: 0},
+		Bus: &NATSStreamBus{},
+	})
+	if err != nil {
+		t.Fatalf("NewNeo4jProjector failed: %v", err)
+	}
+	if !strings.HasPrefix(proj.cfg.InstanceID, "projector-holder-0-") || !id.IsUUID(strings.TrimPrefix(proj.cfg.InstanceID, "projector-holder-0-")) {
+		t.Fatalf("expected Neo4jProjector default InstanceID to use full 36-char UUIDv7, got %q", proj.cfg.InstanceID)
+	}
+}
+
+// =============================================================================
+// D09 Tests: PG17 Server Version Parsing & Idempotent Outbox Reconciliation
+// =============================================================================
+
+func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want int
+	}{
+		{"170004", 170004},
+		{"17.4 (Debian 17.4-1.pgdg120+1)", 170004},
+		{"16.8", 160008},
+		{"18.0", 180000},
+		{"", 0},
+	}
+	for _, tc := range cases {
+		if got := parsePGServerVersionNum(tc.raw); got != tc.want {
+			t.Fatalf("parsePGServerVersionNum(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	relay, err := NewWALRelay(WALRelayConfig{
+		ReplicationDSN: "postgres://user:pass@127.0.0.1:5432/openmsp",
+		Bus:            &NATSStreamBus{},
+	})
+	if err != nil {
+		t.Fatalf("NewWALRelay failed: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	tenantID := id.DemoTenantFjordBankID
+	smallEvID := id.NewV7()
+	hugeEvID := id.NewV7()
+	slaEvID := id.NewV7()
+	smallPayload := postgres.MarshalProtoWALPayload(&v1.WorkItem{
+		Id:       id.NewV7(),
+		TenantId: tenantID,
+		Title:    "Committed before promotion",
+		Version:  1,
+	})
+	hugePayload := postgres.MarshalProtoWALPayload(&v1.WorkItem{
+		Id:                     id.NewV7(),
+		TenantId:               tenantID,
+		Title:                  "Large promoted ticket",
+		DescriptionTokenizedMd: strings.Repeat("x", 800*1024),
+		Version:                2,
+	})
+	slaPayload := []byte(`{"id":"w-1","tenantId":"` + tenantID + `","metricKind":"resolution","slaEscalation":"warned_75","activeSecs":75,"targetSecs":100}`)
+
+	outboxRows := []postgres.WALRelayOutboxRow{
+		{
+			EventID:          smallEvID,
+			TenantID:         tenantID,
+			NATSSubject:      "openmsp." + tenantID + ".work_items",
+			Visibility:       "tenant_internal",
+			EntityType:       "work_item",
+			EntityID:         id.NewV7(),
+			EntityVersion:    1,
+			Operation:        "upsert",
+			TokenizedPayload: smallPayload,
+			CEType:           "io.openmsp.v1.work_item.upserted",
+			CreatedAt:        t0,
+		},
+		{
+			EventID:          hugeEvID,
+			TenantID:         tenantID,
+			NATSSubject:      "openmsp." + tenantID + ".work_items",
+			Visibility:       "tenant_internal",
+			EntityType:       "work_item",
+			EntityID:         id.NewV7(),
+			EntityVersion:    2,
+			Operation:        "upsert",
+			TokenizedPayload: hugePayload,
+			CEType:           "io.openmsp.v1.work_item.upserted",
+			CreatedAt:        t0.Add(time.Second),
+		},
+		{
+			EventID:          slaEvID,
+			TenantID:         tenantID,
+			NATSSubject:      "openmsp." + tenantID + ".work_items",
+			Visibility:       "tenant_internal",
+			EntityType:       "work_item",
+			EntityID:         "w-1",
+			EntityVersion:    1,
+			Operation:        "state_change",
+			TokenizedPayload: slaPayload,
+			CEType:           "io.openmsp.v1.sla.warned_75",
+			CreatedAt:        t0.Add(2 * time.Second),
+		},
+	}
+
+	relay.listOutboxFn = func(_ context.Context, since time.Time, _ int) ([]postgres.WALRelayOutboxRow, error) {
+		var res []postgres.WALRelayOutboxRow
+		for _, r := range outboxRows {
+			if !r.CreatedAt.Before(since) {
+				res = append(res, r)
+			}
+		}
+		return res, nil
+	}
+
+	publishedByID := make(map[string]RelayedWALEvent)
+	relay.publishEventFn = func(_ context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error) {
+		if _, dup := publishedByID[ev.EventID]; dup {
+			return &jetstream.PubAck{Duplicate: true}, nil
+		}
+		publishedByID[ev.EventID] = ev
+		return &jetstream.PubAck{Sequence: uint64(len(publishedByID))}, nil
+	}
+
+	n, err := relay.ReconcileOutboxCatchUp(context.Background(), t0.Add(-time.Minute))
+	if err != nil {
+		t.Fatalf("ReconcileOutboxCatchUp pass #1 failed: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("expected 3 newly reconciled events on pass #1, got %d", n)
+	}
+	if publishedByID[smallEvID].EnvelopeKind != WALEnvelopeKindRecordFull {
+		t.Fatalf("expected small event EnvelopeKind=%s, got %q", WALEnvelopeKindRecordFull, publishedByID[smallEvID].EnvelopeKind)
+	}
+	if publishedByID[hugeEvID].EnvelopeKind != WALEnvelopeKindRecordPointer || !strings.Contains(string(publishedByID[hugeEvID].TokenizedPayload), `"created_at"`) {
+		t.Fatalf("expected huge event EnvelopeKind=%s with created_at, got kind=%q payload=%s", WALEnvelopeKindRecordPointer, publishedByID[hugeEvID].EnvelopeKind, string(publishedByID[hugeEvID].TokenizedPayload))
+	}
+	if publishedByID[slaEvID].EnvelopeKind != WALEnvelopeKindSLATimerUpdate {
+		t.Fatalf("expected SLA event EnvelopeKind=%s, got %q", WALEnvelopeKindSLATimerUpdate, publishedByID[slaEvID].EnvelopeKind)
+	}
+
+	// Second pass must be 100% idempotent via Nats-Msg-Id deduplication.
+	n2, err := relay.ReconcileOutboxCatchUp(context.Background(), t0.Add(-time.Minute))
+	if err != nil {
+		t.Fatalf("ReconcileOutboxCatchUp pass #2 failed: %v", err)
+	}
+	if n2 != 0 {
+		t.Fatalf("expected 0 new events on idempotent replay pass #2, got %d", n2)
+	}
+}
+
+// =============================================================================
+// B12 Tests: Typed DeltaEnvelopeKind, RECORD_POINTER Resolution & SLA Timers
+// =============================================================================
+
+func TestWALEventEnvelopeKindsPointerResolutionAndSLATimers(t *testing.T) {
+	ctx := context.Background()
+	tenantID := id.DemoTenantFjordBankID
+
+	// 1. Small WorkItem -> DELTA_ENVELOPE_KIND_RECORD_FULL
+	smallWI := &v1.WorkItem{
+		Id:                     id.NewV7(),
+		TenantId:               tenantID,
+		DisplayKey:             "FB-INC-2001",
+		Title:                  "Small normal work item",
+		DescriptionTokenizedMd: strings.Repeat("a", 100),
+		Visibility:             v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+		Version:                3,
+	}
+	smallEv := boundWALPayloadSize(RelayedWALEvent{
+		EventID:          id.NewV7(),
+		TenantID:         tenantID,
+		NATSSubject:      "openmsp." + tenantID + ".work_items",
+		Visibility:       "tenant_internal",
+		EntityType:       "work_item",
+		EntityID:         smallWI.Id,
+		EntityVersion:    3,
+		Operation:        "upsert",
+		TokenizedPayload: postgres.MarshalProtoWALPayload(smallWI),
+		CreatedAt:        "2026-12-23T21:00:00Z",
+	})
+	smallDeltas := WALEventToEntityDeltas(10, smallEv, false)
+	if len(smallDeltas) != 1 {
+		t.Fatalf("expected 1 delta for small work item, got %d", len(smallDeltas))
+	}
+	if smallDeltas[0].EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL {
+		t.Fatalf("expected RECORD_FULL, got %v", smallDeltas[0].EnvelopeKind)
+	}
+	if smallDeltas[0].GetWorkItem() == nil || smallDeltas[0].GetWorkItem().Title != "Small normal work item" || smallDeltas[0].GetWorkItem().Version != 3 {
+		t.Fatalf("unexpected decoded small WorkItem: %+v", smallDeltas[0].GetWorkItem())
+	}
+
+	// 2. Oversized (>768 KiB) WorkItem -> RECORD_POINTER without resolver, RECORD_FULL with resolver
+	largeBody := strings.Repeat("a", 800*1024)
+	largeWI := &v1.WorkItem{
+		Id:                     id.NewV7(),
+		TenantId:               tenantID,
+		DisplayKey:             "FB-INC-2002",
+		Title:                  "Review relay size",
+		DescriptionTokenizedMd: largeBody,
+		Visibility:             v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+		Version:                4,
+	}
+	largePayloadBytes := postgres.MarshalProtoWALPayload(largeWI)
+	largeEventID := id.NewV7()
+	largeCreated := time.Date(2026, 12, 23, 21, 5, 0, 0, time.UTC)
+	largeEv := boundWALPayloadSize(RelayedWALEvent{
+		EventID:          largeEventID,
+		TenantID:         tenantID,
+		NATSSubject:      "openmsp." + tenantID + ".work_items",
+		Visibility:       "public_requester",
+		EntityType:       "work_item",
+		EntityID:         largeWI.Id,
+		EntityVersion:    4,
+		Operation:        "upsert",
+		TokenizedPayload: largePayloadBytes,
+		CreatedAt:        largeCreated.Format(time.RFC3339Nano),
+	})
+	if largeEv.EnvelopeKind != WALEnvelopeKindRecordPointer {
+		t.Fatalf("expected boundWALPayloadSize to emit RECORD_POINTER, got %q", largeEv.EnvelopeKind)
+	}
+
+	// 2a. Without resolver: NEVER fabricate blank WorkItem{Title: "", Version: 0}
+	ptrDeltas := WALEventToEntityDeltas(11, largeEv, false)
+	if len(ptrDeltas) != 1 {
+		t.Fatalf("expected 1 pointer delta, got %d", len(ptrDeltas))
+	}
+	if ptrDeltas[0].EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_POINTER {
+		t.Fatalf("expected DELTA_ENVELOPE_KIND_RECORD_POINTER without resolver, got %v", ptrDeltas[0].EnvelopeKind)
+	}
+	if ptrDeltas[0].Payload != nil || ptrDeltas[0].GetWorkItem() != nil {
+		t.Fatalf("expected Payload == nil on unresolved RECORD_POINTER, got %+v", ptrDeltas[0].Payload)
+	}
+
+	// 2b. With resolver returning error: still RECORD_POINTER with Payload == nil
+	failedHydrateDeltas := WALEventToEntityDeltasWithResolver(ctx, 11, largeEv, false, func(_ context.Context, _ string, _ time.Time) ([]byte, error) {
+		return nil, errors.New("db unavailable")
+	})
+	if len(failedHydrateDeltas) != 1 || failedHydrateDeltas[0].EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_POINTER || failedHydrateDeltas[0].Payload != nil {
+		t.Fatalf("expected RECORD_POINTER + nil payload when resolver fails, got %+v", failedHydrateDeltas)
+	}
+
+	// 2c. With working resolver: hydrated to DELTA_ENVELOPE_KIND_RECORD_FULL with full 800 KiB description, title, and version
+	var resolvedEventID string
+	var resolvedCreatedAt time.Time
+	hydratedDeltas := WALEventToEntityDeltasWithResolver(ctx, 11, largeEv, false, func(_ context.Context, evID string, createdAt time.Time) ([]byte, error) {
+		resolvedEventID = evID
+		resolvedCreatedAt = createdAt
+		return largePayloadBytes, nil
+	})
+	if len(hydratedDeltas) != 1 {
+		t.Fatalf("expected 1 hydrated delta, got %d", len(hydratedDeltas))
+	}
+	if resolvedEventID != largeEventID || !resolvedCreatedAt.Equal(largeCreated) {
+		t.Fatalf("resolver called with unexpected args: id=%q createdAt=%v", resolvedEventID, resolvedCreatedAt)
+	}
+	hd := hydratedDeltas[0]
+	if hd.EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_RECORD_FULL {
+		t.Fatalf("expected DELTA_ENVELOPE_KIND_RECORD_FULL after hydration, got %v", hd.EnvelopeKind)
+	}
+	if hd.GetWorkItem() == nil || hd.GetWorkItem().Title != "Review relay size" || hd.GetWorkItem().Version != 4 || len(hd.GetWorkItem().DescriptionTokenizedMd) != len(largeBody) {
+		t.Fatalf("hydrated WorkItem mismatch: title=%q version=%d descLen=%d", hd.GetWorkItem().GetTitle(), hd.GetWorkItem().GetVersion(), len(hd.GetWorkItem().GetDescriptionTokenizedMd()))
+	}
+
+	// 3. SLA timer update event (exact probe shape + uppercase metricKind + breached threshold)
+	slaEv := RelayedWALEvent{
+		EventID:            id.NewV7(),
+		EntityType:         "work_item",
+		TenantID:           tenantID,
+		EntityID:           smallWI.Id,
+		Visibility:         "msp_internal",
+		PreviousVisibility: "tenant_internal",
+		Operation:          "state_change",
+		EntityVersion:      3,
+		TokenizedPayload:   []byte(`{"id":"` + smallWI.Id + `","tenantId":"` + tenantID + `","displayKey":"INC-100","metricKind":"RESOLUTION","slaEscalation":"warned_75","activeSecs":80,"targetSecs":100,"projectedBreachAt":"2026-12-23T22:00:00Z"}`),
+	}
+	slaDeltas := WALEventToEntityDeltas(12, slaEv, false)
+	if len(slaDeltas) != 1 {
+		t.Fatalf("expected 1 SLA delta, got %d", len(slaDeltas))
+	}
+	sd := slaDeltas[0]
+	if sd.EnvelopeKind != v1.DeltaEnvelopeKind_DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE {
+		t.Fatalf("expected DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE, got %v", sd.EnvelopeKind)
+	}
+	if sd.GetWorkItem() != nil || sd.Payload != nil {
+		t.Fatalf("SLA_TIMER_UPDATE must NOT fabricate a WorkItem payload, got %+v", sd.Payload)
+	}
+	if len(sd.SlaTimers) != 1 {
+		t.Fatalf("expected 1 SlaTimerSnapshot, got %d", len(sd.SlaTimers))
+	}
+	tm := sd.SlaTimers[0]
+	if tm.MetricKind != "resolution" || tm.AccumulatedActiveSecs != 80 || tm.TargetDurationSecs != 100 || !tm.Warned_75Pct || tm.Breached || !tm.ClockRunning || tm.ProjectedBreachAt == nil {
+		t.Fatalf("unexpected SlaTimerSnapshot: %+v", tm)
+	}
+
+	// Visibility tightening on SLA delta strips both Payload and SlaTimers on tombstone conversion.
+	stripped := FilterDeltaForVisibility(sd, slaEv, func(vis v1.VisibilityTier) bool {
+		return vis != v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL
+	})
+	if stripped == nil || stripped.Kind != v1.DeltaKind_DELTA_KIND_DELETE || stripped.Payload != nil || len(stripped.SlaTimers) != 0 {
+		t.Fatalf("expected stripped DELETE delta with zero SlaTimers, got %+v", stripped)
+	}
+}
+
+// =============================================================================
+// D19 Tests: Actual Applied JetStream Sequence & Store Epoch Isolation
+// =============================================================================
+
+func TestNeo4jProjectorAppliedJetStreamSeqAndEpochIsolation(t *testing.T) {
+	epochA := id.NewV7()
+	epochB := id.NewV7()
+
+	proj, err := NewNeo4jProjector(Neo4jProjectorConfig{
+		InstanceID:   "projector-test-" + id.NewV7(),
+		StoreEpochID: epochA,
+		Pod:          &graph.Neo4jPodClient{Ordinal: 0},
+		Bus:          &NATSStreamBus{},
+	})
+	if err != nil {
+		t.Fatalf("NewNeo4jProjector failed: %v", err)
+	}
+	if proj.StoreEpochID() != epochA {
+		t.Fatalf("expected StoreEpochID=%q, got %q", epochA, proj.StoreEpochID())
+	}
+
+	// Simulate 99 unrelated work_items events (seq 1..99) followed by 1 graph_assertion at seq 100.
+	proj.projectedCount.Add(1)
+	proj.recordAppliedSeq(100, epochA, true)
+
+	if !proj.Healthy() {
+		t.Fatal("expected projector Healthy() == true after applying seq 100")
+	}
+	const watermarkSeq uint64 = 100
+	gotSeq := proj.AppliedJetStreamSeq(epochA)
+	if gotSeq != 100 {
+		t.Fatalf("expected AppliedJetStreamSeq(%q) == 100, got %d (projectedCount=%d)", epochA, gotSeq, proj.ProjectedCount())
+	}
+	if lag := watermarkSeq - gotSeq; lag != 0 {
+		t.Fatalf("expected 0 lag after applying seq 100 (NOT 99!), got %d", lag)
+	}
+
+	// Mismatched epoch MUST return 0 so cross-epoch sequences are never subtracted.
+	if mismatchSeq := proj.AppliedJetStreamSeq(epochB); mismatchSeq != 0 {
+		t.Fatalf("expected AppliedJetStreamSeq(%q) == 0 for mismatched epoch, got %d", epochB, mismatchSeq)
+	}
+
+	// Fresh restarted / standby projector (local appliedSeq == 0) resolves from persisted checkpoint.
+	standby, err := NewNeo4jProjector(Neo4jProjectorConfig{
+		StoreEpochID: epochA,
+		Pod:          &graph.Neo4jPodClient{Ordinal: 1},
+		Bus:          &NATSStreamBus{},
+	})
+	if err != nil {
+		t.Fatalf("NewNeo4jProjector standby failed: %v", err)
+	}
+	standby.loadCheckpointFn = func(_ context.Context, projectorID string) (string, uint64, bool, bool, error) {
+		if projectorID != "neo4j_projector_1" {
+			t.Errorf("unexpected projectorID %q", projectorID)
+		}
+		return epochA, 250, true, true, nil
+	}
+	if got := standby.AppliedJetStreamSeq(epochA); got != 250 {
+		t.Fatalf("expected standby projector to return persisted checkpoint seq 250, got %d", got)
+	}
+	if !standby.Healthy() {
+		t.Fatal("expected standby Healthy() == true from persisted checkpoint")
+	}
+	if got := standby.AppliedJetStreamSeq(epochB); got != 0 {
+		t.Fatalf("expected standby projector to return 0 for mismatched epoch, got %d", got)
 	}
 }

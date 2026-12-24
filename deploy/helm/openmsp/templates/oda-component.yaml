@@ -1,4 +1,5 @@
-{{- if .Values.global.odaCanvas.emitComponentCRD }}
+{{- $tmfEnabled := eq (include "openmsp.tmfFacadeEnabled" .) "true" -}}
+{{- if and .Values.global.odaCanvas.emitComponentCRD $tmfEnabled }}
 {{- $comp := .Values.global.odaCanvas.componentName -}}
 {{- $oasBase := printf "http://openmsp-control-plane.%s.svc.cluster.local:8080/openapi/tmf" .Release.Namespace -}}
 apiVersion: oda.tmforum.org/v1beta4
@@ -30,14 +31,12 @@ spec:
       {{- range $api := list
         (dict "name" "party-management" "spec" "TMF632-v5.0.0.oas.yaml" "sub" "partyManagement/v5")
         (dict "name" "service-catalog-management" "spec" "TMF633-v5.0.0.oas.yaml" "sub" "serviceCatalogManagement/v5")
-        (dict "name" "resource-catalog-management" "spec" "TMF634-v5.0.0.oas.yaml" "sub" "resourceCatalogManagement/v5")
         (dict "name" "usage-management" "spec" "TMF635-v5.0.0.oas.yaml" "sub" "usageManagement/v5")
         (dict "name" "service-ordering-management" "spec" "TMF641-v5.0.0.oas.yaml" "sub" "serviceOrdering/v5")
         (dict "name" "service-inventory-management" "spec" "TMF638-v5.0.0.oas.yaml" "sub" "serviceInventory/v5")
         (dict "name" "resource-inventory-management" "spec" "TMF639-v5.0.0.oas.yaml" "sub" "resourceInventory/v5")
         (dict "name" "alarm-management" "spec" "TMF642-v5.0.0.oas.yaml" "sub" "alarmManagement/v5")
         (dict "name" "trouble-ticket-management" "spec" "TMF621-v5.0.0.oas.yaml" "sub" "troubleTicket/v5")
-        (dict "name" "agreement-management" "spec" "TMF651-v5.0.0.oas.yaml" "sub" "agreementManagement/v5")
         (dict "name" "change-management" "spec" "TMF655-v5.0.0.oas.yaml" "sub" "changeManagement/v5")
         (dict "name" "service-problem-management" "spec" "TMF656-v5.0.0.oas.yaml" "sub" "serviceProblemManagement/v5")
       }}
@@ -110,6 +109,14 @@ spec:
         resources:
           - ServiceCreateEvent
           - ServiceAttributeValueChangeEvent
+      - name: resource-inventory-events
+        implementation: openmsp-event-hub
+        apiType: cloudevents
+        port: 8080
+        hub: {{ printf "/%s%s/resourceInventory/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        resources:
+          - ResourceCreateEvent
+          - ResourceAttributeValueChangeEvent
     subscribedEvents:
       - name: observability-and-gitops-events
         implementation: openmsp-signal-ingestor

@@ -329,6 +329,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	// =========================================================================
 	bootOpts := bootstrap.Options{
 		Profile:              "k3d-dev",
+		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
 		PostgresBootstrapDSN: pgSuperDSN,
 		PostgresAppDSN:       pgAppDSN,

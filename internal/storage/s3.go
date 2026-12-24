@@ -747,7 +747,7 @@ func (c *S3Client) HeadObject(ctx context.Context, bucket, key string) (ObjectMe
 }
 
 type listBucketResultXML struct {
-	IsTruncated           bool `xml:"IsTruncated"`
+	IsTruncated           bool   `xml:"IsTruncated"`
 	NextContinuationToken string `xml:"NextContinuationToken"`
 	Contents              []struct {
 		Key          string `xml:"Key"`

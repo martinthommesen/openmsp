@@ -29,11 +29,22 @@ spec:
       owner: openmsp_app
       secret:
         name: {{ .Values.postgresql.cloudNativePg.coreAppSecretName | quote }}
+  {{- if .Values.postgresql.cloudNativePg.failoverSlotSyncEnabled }}
+  replicationSlots:
+    highAvailability:
+      enabled: true
+    synchronizeReplicas:
+      enabled: true
+  {{- end }}
   postgresql:
     parameters:
       wal_level: "logical"
       max_replication_slots: "16"
       max_wal_senders: "16"
+      {{- if .Values.postgresql.cloudNativePg.failoverSlotSyncEnabled }}
+      sync_replication_slots: "on"
+      hot_standby_feedback: "on"
+      {{- end }}
       hnsw.iterative_scan: "relaxed_order"
       idle_in_transaction_session_timeout: "10s"
       statement_timeout: "30s"
@@ -92,6 +103,7 @@ spec:
       secret:
         name: {{ .Values.postgresql.cloudNativePg.platformAppSecretName | quote }}
       postInitSQL:
+        - ALTER ROLE openmsp_platform CREATEDB;
         - CREATE DATABASE temporal OWNER openmsp_platform;
         - CREATE DATABASE temporal_visibility OWNER openmsp_platform;
       postInitApplicationSQL:
@@ -102,6 +114,30 @@ spec:
       idle_in_transaction_session_timeout: "15s"
   storage:
     size: {{ .Values.postgresql.cloudNativePg.storageSizePlatform }}
+{{- if and .Values.postgresql.cloudNativePg.declarativeDatabases .Values.temporal.deployInCluster }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: openmsp-pg-platform-temporal
+  namespace: {{ .Release.Namespace }}
+spec:
+  name: temporal
+  owner: openmsp_platform
+  cluster:
+    name: openmsp-pg-platform
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: openmsp-pg-platform-temporal-visibility
+  namespace: {{ .Release.Namespace }}
+spec:
+  name: temporal_visibility
+  owner: openmsp_platform
+  cluster:
+    name: openmsp-pg-platform
+{{- end }}
 {{- if .Values.postgresql.cloudNativePg.pgBouncerEnabled }}
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -229,6 +265,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
 data:
   nats.conf: |
+    server_name: $POD_NAME
     port: 4222
     http_port: 8222
     jetstream {
@@ -296,6 +333,15 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+      {{- if $isProd }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openmsp-nats
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
       containers:
         - name: nats
           image: {{ .Values.nats.image | quote }}
@@ -304,6 +350,10 @@ spec:
           {{- if $isProd }}
           args: ["-c", "/etc/nats/nats.conf"]
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: NATS_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:

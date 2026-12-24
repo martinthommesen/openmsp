@@ -126,6 +126,17 @@ func (s *ControlPlaneServer) authenticateInternalWorker(r *http.Request, targetT
 	return caller, tenant.Id, http.StatusOK, nil
 }
 
+func isTerminalAgentExecutionStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "CANCELLED", "CANCELLED_BY_OPERATOR", "DENIED_BY_POLICY",
+		"REJECTED_BY_QUORUM", "APPROVAL_REJECTED", "APPROVAL_EXPIRED",
+		"OBSERVED_NO_ACTION", "COMPLETED", "FAILED", "REMEDIATED":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, tenantID, agentExecID string) error {
 	execID := strings.TrimSpace(agentExecID)
 	if execID == "" || !id.IsUUID(execID) {
@@ -142,7 +153,7 @@ func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, te
 		if err != nil || ex == nil || ex.TenantId != tenantID {
 			return errors.New("agent_execution_id not found for tenant")
 		}
-		if ex.Status == "CANCELLED" || ex.Status == "CANCELLED_BY_OPERATOR" || ex.Status == "DENIED_BY_POLICY" {
+		if isTerminalAgentExecutionStatus(ex.Status) {
 			return fmt.Errorf("agent_execution_id %q is in terminal state %s", execID, ex.Status)
 		}
 		return nil
@@ -158,7 +169,7 @@ func (s *ControlPlaneServer) verifyActiveWorkerExecution(ctx context.Context, te
 	if !ok || exTenant != tenantID {
 		return errors.New("agent_execution_id not found for tenant")
 	}
-	if status == "CANCELLED" || status == "CANCELLED_BY_OPERATOR" || status == "REJECTED_BY_QUORUM" {
+	if isTerminalAgentExecutionStatus(status) {
 		return fmt.Errorf("agent_execution_id %q is in terminal state %s", execID, status)
 	}
 	return nil
@@ -390,6 +401,10 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			writeTMFError(w, http.StatusForbidden, "403", "OpenBao control-plane secret lease requires an enabled CONTROL_PLANE connector binding")
 			return
 		}
+		if strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes" && !s.State.Drivers.K8sConnectorEnabled {
+			writeTMFError(w, http.StatusForbidden, "403", "Kubernetes connector is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)")
+			return
+		}
 		if strings.TrimSpace(req.SecretRefURI) != "" && strings.TrimSpace(req.SecretRefURI) != strings.TrimSpace(cb.SecretRefUri) {
 			writeTMFError(w, http.StatusForbidden, "403", "secret_ref_uri does not match connector_binding.secret_ref_uri")
 			return
@@ -551,8 +566,9 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 		})
 	})
 
-	// 6. Authenticated Temporal Worker -> Durable On-Call Escalation Step Advance (`v1.0.0` GA)
+	// 6. Authenticated Temporal Worker -> Durable On-Call Escalation Step Advance (`v1.0.0` GA / `v1.0.1` K25–K27)
 	mux.HandleFunc("/internal/v1/oncall/advance-step", s.handleInternalAdvanceOnCallStep)
+	mux.HandleFunc("/internal/v1/oncall/pages/advance", s.handleInternalAdvanceOnCallStep)
 }
 
 func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r *http.Request, isEncode bool) {
@@ -753,14 +769,15 @@ func (s *ControlPlaneServer) resolveExecutionWorkflowID(ctx context.Context, ten
 				WriteTenantID:       tenantID,
 			}
 			if ex, err := s.State.PGStore.GetAgentExecution(ctx, sysSess, tenantID, agentExecID); err == nil && ex != nil && strings.TrimSpace(ex.TemporalWorkflowId) != "" {
-				return strings.TrimSpace(ex.TemporalWorkflowId), ""
+				return strings.TrimSpace(ex.TemporalWorkflowId), strings.TrimSpace(ex.TemporalRunId)
 			}
 		} else {
 			s.State.mu.RLock()
 			if ex, ok := s.State.agentExecs[agentExecID]; ok && ex.TenantId == tenantID && strings.TrimSpace(ex.TemporalWorkflowId) != "" {
 				wfID := strings.TrimSpace(ex.TemporalWorkflowId)
+				runID := strings.TrimSpace(ex.TemporalRunId)
 				s.State.mu.RUnlock()
-				return wfID, ""
+				return wfID, runID
 			}
 			s.State.mu.RUnlock()
 		}

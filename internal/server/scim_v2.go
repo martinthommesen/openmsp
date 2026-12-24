@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
@@ -31,10 +32,10 @@ import (
 )
 
 const (
-	scimMediaType        = "application/scim+json; charset=utf-8"
-	maxSCIMBodyLen       = 1 << 20 // 1 MiB
-	maxSCIMPageResults   = 200
-	oidcClientCacheTTL   = 30 * time.Second
+	scimMediaType      = "application/scim+json; charset=utf-8"
+	maxSCIMBodyLen     = 1 << 20 // 1 MiB
+	maxSCIMPageResults = 200
+	oidcClientCacheTTL = 30 * time.Second
 )
 
 var allowedSCIMGroupRelations = map[string]bool{
@@ -231,55 +232,58 @@ func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.R
 	if req.Msg.TtlSeconds < 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("ttl_seconds cannot be negative"))
 	}
-	plaintext, prefix, shaHex, mErr := mintSCIMPlaintextToken(tenantID)
-	if mErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, mErr)
-	}
-	now := time.Now().UTC()
-	tok := &v1.ScimToken{
-		Id:                   id.NewV7(),
-		TenantId:             tenantID,
-		Description:          desc,
-		TokenPrefix:          prefix,
-		CreatedByPseudonymId: caller.SubjectID,
-		CreatedAt:            timestamppb.New(now),
-	}
-	if req.Msg.TtlSeconds > 0 {
-		tok.ExpiresAt = timestamppb.New(now.Add(time.Duration(req.Msg.TtlSeconds) * time.Second))
-	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceCreateScimTokenProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateScimTokenResponse, error) {
+		plaintext, prefix, shaHex, mErr := mintSCIMPlaintextToken(tenantID)
+		if mErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, mErr)
 		}
-		saved, iErr := s.State.PGStore.InsertScimToken(ctx, sess, tok, shaHex)
-		if iErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, iErr)
+		now := time.Now().UTC()
+		tok := &v1.ScimToken{
+			Id:                   id.NewV7(),
+			TenantId:             tenantID,
+			Description:          desc,
+			TokenPrefix:          prefix,
+			CreatedByPseudonymId: caller.SubjectID,
+			CreatedAt:            timestamppb.New(now),
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.token_created", "openmsp://scim_token/"+saved.Id, map[string]any{"description": desc, "prefix": prefix})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
+		if req.Msg.TtlSeconds > 0 {
+			tok.ExpiresAt = timestamppb.New(now.Add(time.Duration(req.Msg.TtlSeconds) * time.Second))
 		}
-		return connect.NewResponse(&v1.CreateScimTokenResponse{
-			Token:                saved,
+
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			saved, iErr := s.State.PGStore.InsertScimToken(ctx, sess, tok, shaHex)
+			if iErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, iErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.token_created", "openmsp://scim_token/"+saved.Id, map[string]any{"description": desc, "prefix": prefix})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.CreateScimTokenResponse{
+				Token:                saved,
+				PlaintextBearerToken: plaintext,
+				AuditSeal:            seal,
+			}, nil
+		}
+
+		s.State.mu.Lock()
+		defer s.State.mu.Unlock()
+		s.State.scimTokens[tenantID] = append(s.State.scimTokens[tenantID], &memScimTokenRecord{
+			Meta:        proto.Clone(tok).(*v1.ScimToken),
+			TokenSHA256: shaHex,
+		})
+		seal := s.State.appendAuditLocked(tenantID, caller, "scim.token_created", "openmsp://scim_token/"+tok.Id, map[string]any{"description": desc, "prefix": prefix})
+		return &v1.CreateScimTokenResponse{
+			Token:                proto.Clone(tok).(*v1.ScimToken),
 			PlaintextBearerToken: plaintext,
 			AuditSeal:            seal,
-		}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	s.State.scimTokens[tenantID] = append(s.State.scimTokens[tenantID], &memScimTokenRecord{
-		Meta:        proto.Clone(tok).(*v1.ScimToken),
-		TokenSHA256: shaHex,
+		}, nil
 	})
-	seal := s.State.appendAuditLocked(tenantID, caller, "scim.token_created", "openmsp://scim_token/"+tok.Id, map[string]any{"description": desc, "prefix": prefix})
-	return connect.NewResponse(&v1.CreateScimTokenResponse{
-		Token:                proto.Clone(tok).(*v1.ScimToken),
-		PlaintextBearerToken: plaintext,
-		AuditSeal:            seal,
-	}), nil
 }
 
 func (s *ControlPlaneServer) ListScimTokens(ctx context.Context, req *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error) {
@@ -380,57 +384,60 @@ func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req
 	if grpKey == "" || !allowedSCIMGroupRelations[rel] {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("scim_group_key is required and spicedb_relation must be one of client_admin, client_operator, client_approver, client_requester, client_lockbox_approver"))
 	}
-	now := timestamppb.Now()
-	m := &v1.ScimGroupRoleMapping{
-		Id:              id.NewV7(),
-		TenantId:        tenantID,
-		ScimGroupKey:    grpKey,
-		SpicedbRelation: rel,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertScimGroupRoleMappingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertScimGroupRoleMappingResponse, error) {
+		now := timestamppb.Now()
+		m := &v1.ScimGroupRoleMapping{
+			Id:              id.NewV7(),
+			TenantId:        tenantID,
+			ScimGroupKey:    grpKey,
+			SpicedbRelation: rel,
+			CreatedAt:       now,
+			UpdatedAt:       now,
 		}
-		saved, uErr := s.State.PGStore.UpsertScimGroupRoleMapping(ctx, sess, m)
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
+		if s.State.PGStore != nil {
+			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
+			if sErr != nil {
+				return nil, sErr
+			}
+			saved, uErr := s.State.PGStore.UpsertScimGroupRoleMapping(ctx, sess, m)
+			if uErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, uErr)
+			}
+			if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID); rErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, rErr)
+			}
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+saved.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
+			if aErr != nil {
+				return nil, connect.NewError(connect.CodeInternal, aErr)
+			}
+			return &v1.UpsertScimGroupRoleMappingResponse{Mapping: saved, AuditSeal: seal}, nil
 		}
-		if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID); rErr != nil {
+
+		s.State.mu.Lock()
+		var savedMapping *v1.ScimGroupRoleMapping
+		for idx, existing := range s.State.scimGroupMappings[tenantID] {
+			if existing.ScimGroupKey == grpKey && existing.SpicedbRelation == rel {
+				existing.UpdatedAt = now
+				s.State.scimGroupMappings[tenantID][idx] = existing
+				savedMapping = proto.Clone(existing).(*v1.ScimGroupRoleMapping)
+				break
+			}
+		}
+		if savedMapping == nil {
+			s.State.scimGroupMappings[tenantID] = append(s.State.scimGroupMappings[tenantID], proto.Clone(m).(*v1.ScimGroupRoleMapping))
+			savedMapping = proto.Clone(m).(*v1.ScimGroupRoleMapping)
+		}
+		s.State.mu.Unlock()
+
+		if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, postgres.SessionContext{}, tenantID); rErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, rErr)
 		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+saved.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.UpsertScimGroupRoleMappingResponse{Mapping: saved, AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	var savedMapping *v1.ScimGroupRoleMapping
-	for idx, existing := range s.State.scimGroupMappings[tenantID] {
-		if existing.ScimGroupKey == grpKey && existing.SpicedbRelation == rel {
-			existing.UpdatedAt = now
-			s.State.scimGroupMappings[tenantID][idx] = existing
-			savedMapping = proto.Clone(existing).(*v1.ScimGroupRoleMapping)
-			break
-		}
-	}
-	if savedMapping == nil {
-		s.State.scimGroupMappings[tenantID] = append(s.State.scimGroupMappings[tenantID], proto.Clone(m).(*v1.ScimGroupRoleMapping))
-		savedMapping = proto.Clone(m).(*v1.ScimGroupRoleMapping)
-	}
-	s.State.mu.Unlock()
-
-	if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, postgres.SessionContext{}, tenantID); rErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, rErr)
-	}
-	s.State.mu.Lock()
-	seal := s.State.appendAuditLocked(tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+savedMapping.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
-	s.State.mu.Unlock()
-	return connect.NewResponse(&v1.UpsertScimGroupRoleMappingResponse{Mapping: savedMapping, AuditSeal: seal}), nil
+		s.State.mu.Lock()
+		seal := s.State.appendAuditLocked(tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+savedMapping.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
+		s.State.mu.Unlock()
+		return &v1.UpsertScimGroupRoleMappingResponse{Mapping: savedMapping, AuditSeal: seal}, nil
+	})
 }
 
 func (s *ControlPlaneServer) ListScimGroupRoleMappings(ctx context.Context, req *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error) {
@@ -798,26 +805,29 @@ func parseSCIMPatchBool(raw json.RawMessage) (bool, bool) {
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		parsed, pErr := strconv.ParseBool(strings.TrimSpace(s))
-		if pErr == nil {
-			return parsed, true
-		}
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err == nil {
-		for k, v := range obj {
-			if strings.EqualFold(k, "active") {
-				return parseSCIMPatchBool(v)
-			}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
 		}
 	}
 	return false, false
 }
 
-func formatSCIMUserResource(rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) map[string]any {
-	userName := rec.DisplayLabel
+type scimUserAttrs struct {
+	ID          string
+	ExternalID  string
+	UserName    string
+	DisplayName string
+	Email       string
+	Active      bool
+}
+
+func resolveSCIMUserAttributes(rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) scimUserAttrs {
 	displayName := rec.DisplayLabel
 	email := ""
+	userName := ""
 	if resolved != nil {
 		if resolved.Email != "" {
 			email = resolved.Email
@@ -830,23 +840,35 @@ func formatSCIMUserResource(rec postgres.ScimExternalIdentityRecord, resolved *v
 	if userName == "" {
 		userName = rec.ScimExternalID
 	}
+	return scimUserAttrs{
+		ID:          rec.InternalEntityID,
+		ExternalID:  rec.ScimExternalID,
+		UserName:    userName,
+		DisplayName: displayName,
+		Email:       email,
+		Active:      rec.Active,
+	}
+}
+
+func formatSCIMUserResource(rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) map[string]any {
+	attrs := resolveSCIMUserAttributes(rec, resolved)
 	out := map[string]any{
 		"schemas":     []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
-		"id":          rec.InternalEntityID,
-		"externalId":  rec.ScimExternalID,
-		"userName":    userName,
-		"displayName": displayName,
-		"active":      rec.Active,
+		"id":          attrs.ID,
+		"externalId":  attrs.ExternalID,
+		"userName":    attrs.UserName,
+		"displayName": attrs.DisplayName,
+		"active":      attrs.Active,
 		"meta": map[string]any{
 			"resourceType": "User",
 			"created":      rec.CreatedAt.UTC().Format(time.RFC3339),
 			"lastModified": rec.UpdatedAt.UTC().Format(time.RFC3339),
-			"location":     "/scim/v2/Users/" + rec.InternalEntityID,
+			"location":     "/scim/v2/Users/" + attrs.ID,
 		},
 	}
-	if email != "" {
+	if attrs.Email != "" {
 		out["emails"] = []map[string]any{
-			{"value": email, "primary": true, "type": "work"},
+			{"value": attrs.Email, "primary": true, "type": "work"},
 		}
 	}
 	return out
@@ -1306,18 +1328,915 @@ func (s *ControlPlaneServer) upsertSubjectForSCIM(ctx context.Context, sess post
 	return proto.Clone(resolved).(*v1.ResolvedSubject), nil
 }
 
-func parseSCIMFilterEq(filter string) (attr string, val string) {
-	trimmed := strings.TrimSpace(filter)
+// =============================================================================
+// 2A. RFC 7644 SCIM 2.0 Filter Lexer, Recursive-Descent AST Parser & Evaluator (`B29`)
+// =============================================================================
+
+type scimAttrKind int
+
+const (
+	scimAttrKindString scimAttrKind = iota + 1
+	scimAttrKindBool
+)
+
+var scimUserFilterSchema = map[string]scimAttrKind{
+	"username":       scimAttrKindString,
+	"externalid":     scimAttrKindString,
+	"displayname":    scimAttrKindString,
+	"active":         scimAttrKindBool,
+	"emails.value":   scimAttrKindString,
+	"id":             scimAttrKindString,
+	"name.formatted": scimAttrKindString,
+}
+
+var scimGroupFilterSchema = map[string]scimAttrKind{
+	"displayname": scimAttrKindString,
+	"externalid":  scimAttrKindString,
+	"id":          scimAttrKindString,
+}
+
+type scimFilterTokenKind int
+
+const (
+	scimTokEOF scimFilterTokenKind = iota
+	scimTokLParen
+	scimTokRParen
+	scimTokString
+	scimTokIdent
+)
+
+type scimFilterToken struct {
+	kind scimFilterTokenKind
+	val  string
+	pos  int
+}
+
+func lexSCIMFilter(input string) ([]scimFilterToken, error) {
+	var tokens []scimFilterToken
+	n := len(input)
+	i := 0
+	for i < n {
+		c := input[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '(' {
+			tokens = append(tokens, scimFilterToken{kind: scimTokLParen, val: "(", pos: i})
+			i++
+			continue
+		}
+		if c == ')' {
+			tokens = append(tokens, scimFilterToken{kind: scimTokRParen, val: ")", pos: i})
+			i++
+			continue
+		}
+		if c == '"' {
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < n {
+				ch := input[i]
+				if escaped {
+					escaped = false
+					i++
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					i++
+					continue
+				}
+				if ch == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated string literal at position %d", start)
+			}
+			var decoded string
+			if err := json.Unmarshal([]byte(input[start:i]), &decoded); err != nil {
+				return nil, fmt.Errorf("invalid quoted string at position %d: %w", start, err)
+			}
+			tokens = append(tokens, scimFilterToken{kind: scimTokString, val: decoded, pos: start})
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			start := i
+			i++
+			for i < n {
+				ch := input[i]
+				if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+					ch == '_' || ch == '-' || ch == '.' || ch == ':' {
+					i++
+					continue
+				}
+				break
+			}
+			tokens = append(tokens, scimFilterToken{kind: scimTokIdent, val: input[start:i], pos: start})
+			continue
+		}
+		return nil, fmt.Errorf("unexpected character %q at position %d in SCIM filter", c, i)
+	}
+	tokens = append(tokens, scimFilterToken{kind: scimTokEOF, pos: n})
+	return tokens, nil
+}
+
+type scimFilterExpr interface {
+	needsResolvedSubject() bool
+}
+
+type scimFilterOr struct {
+	left, right scimFilterExpr
+}
+
+func (n *scimFilterOr) needsResolvedSubject() bool {
+	return n.left.needsResolvedSubject() || n.right.needsResolvedSubject()
+}
+
+type scimFilterAnd struct {
+	left, right scimFilterExpr
+}
+
+func (n *scimFilterAnd) needsResolvedSubject() bool {
+	return n.left.needsResolvedSubject() || n.right.needsResolvedSubject()
+}
+
+type scimFilterNot struct {
+	inner scimFilterExpr
+}
+
+func (n *scimFilterNot) needsResolvedSubject() bool {
+	return n.inner.needsResolvedSubject()
+}
+
+type scimFilterAttr struct {
+	attr    string // canonical lowercase attribute name
+	op      string // eq, ne, co, sw, ew, pr
+	strVal  string
+	boolVal bool
+	isBool  bool
+}
+
+func (n *scimFilterAttr) needsResolvedSubject() bool {
+	switch n.attr {
+	case "id", "externalid", "active":
+		return false
+	default:
+		return true
+	}
+}
+
+type scimFilterParser struct {
+	tokens       []scimFilterToken
+	pos          int
+	schema       map[string]scimAttrKind
+	schemaPrefix string
+	depth        int
+}
+
+const maxSCIMFilterDepth = 32
+
+func (p *scimFilterParser) peek() scimFilterToken {
+	if p.pos >= len(p.tokens) {
+		return scimFilterToken{kind: scimTokEOF}
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *scimFilterParser) next() scimFilterToken {
+	tok := p.peek()
+	if p.pos < len(p.tokens) {
+		p.pos++
+	}
+	return tok
+}
+
+func (p *scimFilterParser) parseOr() (scimFilterExpr, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == scimTokIdent && strings.EqualFold(p.peek().val, "or") {
+		p.next()
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = &scimFilterOr{left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *scimFilterParser) parseAnd() (scimFilterExpr, error) {
+	left, err := p.parseNot()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == scimTokIdent && strings.EqualFold(p.peek().val, "and") {
+		p.next()
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		left = &scimFilterAnd{left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *scimFilterParser) parseNot() (scimFilterExpr, error) {
+	if p.peek().kind == scimTokIdent && strings.EqualFold(p.peek().val, "not") {
+		p.next()
+		p.depth++
+		if p.depth > maxSCIMFilterDepth {
+			return nil, errors.New("SCIM filter exceeds maximum nesting depth")
+		}
+		defer func() { p.depth-- }()
+		inner, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		return &scimFilterNot{inner: inner}, nil
+	}
+	return p.parsePrimary()
+}
+
+func (p *scimFilterParser) parsePrimary() (scimFilterExpr, error) {
+	tok := p.peek()
+	if tok.kind == scimTokLParen {
+		p.next()
+		p.depth++
+		if p.depth > maxSCIMFilterDepth {
+			return nil, errors.New("SCIM filter exceeds maximum nesting depth")
+		}
+		defer func() { p.depth-- }()
+		if p.peek().kind == scimTokRParen {
+			return nil, fmt.Errorf("empty parenthesized expression at position %d", tok.pos)
+		}
+		inner, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != scimTokRParen {
+			return nil, fmt.Errorf("expected closing ')' at position %d", p.peek().pos)
+		}
+		p.next()
+		return inner, nil
+	}
+	if tok.kind != scimTokIdent {
+		return nil, fmt.Errorf("expected SCIM attribute path at position %d", tok.pos)
+	}
+	attrTok := p.next()
+	attrLower := strings.ToLower(attrTok.val)
+	switch attrLower {
+	case "and", "or", "not", "true", "false", "null":
+		return nil, fmt.Errorf("unexpected keyword %q where attribute path was expected at position %d", attrTok.val, attrTok.pos)
+	}
+	if p.schemaPrefix != "" && strings.HasPrefix(attrLower, p.schemaPrefix) {
+		attrLower = strings.TrimPrefix(attrLower, p.schemaPrefix)
+	}
+	attrKind, allowed := p.schema[attrLower]
+	if !allowed {
+		return nil, fmt.Errorf("unsupported SCIM filter attribute %q", attrTok.val)
+	}
+
+	opTok := p.next()
+	if opTok.kind != scimTokIdent {
+		return nil, fmt.Errorf("expected SCIM filter operator after %q at position %d", attrTok.val, opTok.pos)
+	}
+	opLower := strings.ToLower(opTok.val)
+	switch opLower {
+	case "pr":
+		return &scimFilterAttr{
+			attr:   attrLower,
+			op:     "pr",
+			isBool: attrKind == scimAttrKindBool,
+		}, nil
+	case "eq", "ne", "co", "sw", "ew":
+	default:
+		return nil, fmt.Errorf("unsupported SCIM filter operator %q", opTok.val)
+	}
+
+	if attrKind == scimAttrKindBool {
+		if opLower != "eq" && opLower != "ne" {
+			return nil, fmt.Errorf("SCIM operator %q is not supported for boolean attribute %q", opTok.val, attrTok.val)
+		}
+		valTok := p.next()
+		if valTok.kind != scimTokIdent {
+			return nil, fmt.Errorf("boolean attribute %q requires true or false literal at position %d", attrTok.val, valTok.pos)
+		}
+		var bVal bool
+		switch strings.ToLower(valTok.val) {
+		case "true":
+			bVal = true
+		case "false":
+			bVal = false
+		default:
+			return nil, fmt.Errorf("boolean attribute %q requires true or false literal, got %q", attrTok.val, valTok.val)
+		}
+		return &scimFilterAttr{
+			attr:    attrLower,
+			op:      opLower,
+			boolVal: bVal,
+			isBool:  true,
+		}, nil
+	}
+
+	valTok := p.next()
+	if valTok.kind != scimTokString {
+		return nil, fmt.Errorf("string attribute %q requires a double-quoted string value at position %d", attrTok.val, valTok.pos)
+	}
+	return &scimFilterAttr{
+		attr:   attrLower,
+		op:     opLower,
+		strVal: valTok.val,
+	}, nil
+}
+
+func parseSCIMFilter(raw string, schema map[string]scimAttrKind, schemaPrefix string) (scimFilterExpr, error) {
+	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", ""
+		return nil, nil
 	}
-	parts := strings.Fields(trimmed)
-	if len(parts) >= 3 && strings.EqualFold(parts[1], "eq") {
-		rawVal := strings.Join(parts[2:], " ")
-		rawVal = strings.Trim(rawVal, `"'`)
-		return strings.ToLower(parts[0]), rawVal
+	tokens, err := lexSCIMFilter(trimmed)
+	if err != nil {
+		return nil, err
 	}
-	return "", ""
+	p := &scimFilterParser{
+		tokens:       tokens,
+		schema:       schema,
+		schemaPrefix: strings.ToLower(schemaPrefix),
+	}
+	expr, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().kind != scimTokEOF {
+		return nil, fmt.Errorf("unexpected trailing token %q at position %d", p.peek().val, p.peek().pos)
+	}
+	return expr, nil
+}
+
+func evalSCIMStringCompare(op, actual, target string) bool {
+	switch op {
+	case "pr":
+		return strings.TrimSpace(actual) != ""
+	case "eq":
+		return strings.EqualFold(actual, target)
+	case "ne":
+		return !strings.EqualFold(actual, target)
+	case "co":
+		return strings.Contains(strings.ToLower(actual), strings.ToLower(target))
+	case "sw":
+		return strings.HasPrefix(strings.ToLower(actual), strings.ToLower(target))
+	case "ew":
+		return strings.HasSuffix(strings.ToLower(actual), strings.ToLower(target))
+	default:
+		return false
+	}
+}
+
+func evalSCIMUserFilter(expr scimFilterExpr, rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) bool {
+	if expr == nil {
+		return true
+	}
+	switch node := expr.(type) {
+	case *scimFilterOr:
+		return evalSCIMUserFilter(node.left, rec, resolved) || evalSCIMUserFilter(node.right, rec, resolved)
+	case *scimFilterAnd:
+		return evalSCIMUserFilter(node.left, rec, resolved) && evalSCIMUserFilter(node.right, rec, resolved)
+	case *scimFilterNot:
+		return !evalSCIMUserFilter(node.inner, rec, resolved)
+	case *scimFilterAttr:
+		attrs := resolveSCIMUserAttributes(rec, resolved)
+		switch node.attr {
+		case "id":
+			return evalSCIMStringCompare(node.op, attrs.ID, node.strVal)
+		case "externalid":
+			return evalSCIMStringCompare(node.op, attrs.ExternalID, node.strVal)
+		case "username":
+			return evalSCIMStringCompare(node.op, attrs.UserName, node.strVal)
+		case "displayname", "name.formatted":
+			return evalSCIMStringCompare(node.op, attrs.DisplayName, node.strVal)
+		case "emails.value":
+			if attrs.Email == "" {
+				return false
+			}
+			return evalSCIMStringCompare(node.op, attrs.Email, node.strVal)
+		case "active":
+			switch node.op {
+			case "pr":
+				return true
+			case "eq":
+				return attrs.Active == node.boolVal
+			case "ne":
+				return attrs.Active != node.boolVal
+			}
+		}
+	}
+	return false
+}
+
+func evalSCIMGroupFilter(expr scimFilterExpr, rec postgres.ScimExternalIdentityRecord) bool {
+	if expr == nil {
+		return true
+	}
+	switch node := expr.(type) {
+	case *scimFilterOr:
+		return evalSCIMGroupFilter(node.left, rec) || evalSCIMGroupFilter(node.right, rec)
+	case *scimFilterAnd:
+		return evalSCIMGroupFilter(node.left, rec) && evalSCIMGroupFilter(node.right, rec)
+	case *scimFilterNot:
+		return !evalSCIMGroupFilter(node.inner, rec)
+	case *scimFilterAttr:
+		switch node.attr {
+		case "id":
+			return evalSCIMStringCompare(node.op, rec.InternalEntityID, node.strVal)
+		case "externalid":
+			return evalSCIMStringCompare(node.op, rec.ScimExternalID, node.strVal)
+		case "displayname":
+			return evalSCIMStringCompare(node.op, rec.DisplayLabel, node.strVal)
+		}
+	}
+	return false
+}
+
+// =============================================================================
+// 2B. Atomic SCIM 2.0 PATCH Pre-Validators (`B30`)
+// =============================================================================
+
+type scimPatchOperation struct {
+	Op    string          `json:"op"`
+	Path  string          `json:"path"`
+	Value json.RawMessage `json:"value"`
+}
+
+type scimPatchErr struct {
+	scimType string
+	detail   string
+}
+
+func decodeStrictSCIMNonEmptyString(raw json.RawMessage, attrName string) (string, *scimPatchErr) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", &scimPatchErr{scimType: "invalidValue", detail: fmt.Sprintf("SCIM attribute %q must be a JSON string", attrName)}
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "", &scimPatchErr{scimType: "invalidValue", detail: fmt.Sprintf("SCIM attribute %q cannot be empty", attrName)}
+	}
+	return trimmed, nil
+}
+
+func decodeStrictSCIMString(raw json.RawMessage, attrName string) (string, *scimPatchErr) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", &scimPatchErr{scimType: "invalidValue", detail: fmt.Sprintf("SCIM attribute %q must be a JSON string", attrName)}
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func isAllowedSCIMUserEmailValueFilterPath(pathLower string) bool {
+	if pathLower == "emails.value" {
+		return true
+	}
+	if !strings.HasPrefix(pathLower, "emails[") || !strings.HasSuffix(pathLower, "].value") {
+		return false
+	}
+	inner := strings.TrimSpace(pathLower[len("emails[") : len(pathLower)-len("].value")])
+	if inner == "" {
+		return false
+	}
+	// Accept common RFC 7644 IdP email valuePath selectors such as `type eq "work"` or `primary eq true`.
+	tokens, err := lexSCIMFilter(inner)
+	if err != nil || len(tokens) != 4 || tokens[0].kind != scimTokIdent || tokens[1].kind != scimTokIdent || !strings.EqualFold(tokens[1].val, "eq") {
+		return false
+	}
+	attr := strings.ToLower(tokens[0].val)
+	if attr == "type" && tokens[2].kind == scimTokString {
+		return true
+	}
+	if attr == "primary" && tokens[2].kind == scimTokIdent && (strings.EqualFold(tokens[2].val, "true") || strings.EqualFold(tokens[2].val, "false")) {
+		return true
+	}
+	return false
+}
+
+func validateAndStageSCIMUserPatch(
+	ops []scimPatchOperation,
+	matched postgres.ScimExternalIdentityRecord,
+	resolved *v1.ResolvedSubject,
+) (newActive bool, newExtID, newDisplay, newEmail string, pErr *scimPatchErr) {
+	if len(ops) == 0 {
+		return false, "", "", "", &scimPatchErr{scimType: "invalidSyntax", detail: "SCIM PatchOp Operations array must not be empty"}
+	}
+	newActive = matched.Active
+	newDisplay = matched.DisplayLabel
+	newExtID = matched.ScimExternalID
+	if resolved != nil {
+		newEmail = resolved.Email
+		if resolved.DisplayName != "" {
+			newDisplay = resolved.DisplayName
+		}
+	}
+	var givenName, familyName string
+	namePartsModified := false
+	explicitDisplaySetAfterParts := false
+
+	applyUserAttr := func(rawPath string, rawVal json.RawMessage) *scimPatchErr {
+		trimmedVal := bytes.TrimSpace(rawVal)
+		if len(trimmedVal) == 0 {
+			return &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM PATCH attribute %q requires a value", rawPath)}
+		}
+		pathLower := strings.ToLower(strings.TrimSpace(rawPath))
+		pathLower = strings.TrimPrefix(pathLower, "urn:ietf:params:scim:schemas:core:2.0:user:")
+
+		switch {
+		case pathLower == "active":
+			b, ok := parseSCIMPatchBool(trimmedVal)
+			if !ok {
+				return &scimPatchErr{scimType: "invalidValue", detail: "SCIM attribute \"active\" must be a boolean"}
+			}
+			newActive = b
+		case pathLower == "displayname" || pathLower == "name.formatted":
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			newDisplay = sv
+			explicitDisplaySetAfterParts = true
+		case pathLower == "name.givenname":
+			sv, err := decodeStrictSCIMString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			givenName = sv
+			namePartsModified = true
+			explicitDisplaySetAfterParts = false
+		case pathLower == "name.familyname":
+			sv, err := decodeStrictSCIMString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			familyName = sv
+			namePartsModified = true
+			explicitDisplaySetAfterParts = false
+		case pathLower == "name":
+			var nameObj map[string]json.RawMessage
+			if err := json.Unmarshal(trimmedVal, &nameObj); err != nil || len(nameObj) == 0 {
+				return &scimPatchErr{scimType: "invalidValue", detail: "SCIM attribute \"name\" must be a non-empty JSON object"}
+			}
+			keys := make([]string, 0, len(nameObj))
+			for k := range nameObj {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				kl := strings.ToLower(strings.TrimSpace(k))
+				switch kl {
+				case "formatted":
+					sv, err := decodeStrictSCIMNonEmptyString(nameObj[k], "name.formatted")
+					if err != nil {
+						return err
+					}
+					newDisplay = sv
+					explicitDisplaySetAfterParts = true
+				case "givenname":
+					sv, err := decodeStrictSCIMString(nameObj[k], "name.givenName")
+					if err != nil {
+						return err
+					}
+					givenName = sv
+					namePartsModified = true
+					explicitDisplaySetAfterParts = false
+				case "familyname":
+					sv, err := decodeStrictSCIMString(nameObj[k], "name.familyName")
+					if err != nil {
+						return err
+					}
+					familyName = sv
+					namePartsModified = true
+					explicitDisplaySetAfterParts = false
+				default:
+					return &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("unknown SCIM User PATCH attribute \"name.%s\"", k)}
+				}
+			}
+		case pathLower == "externalid":
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			newExtID = sv
+		case pathLower == "username":
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(sv, "@") {
+				newEmail = strings.ToLower(sv)
+			} else if newExtID == "" {
+				newExtID = sv
+			}
+		case pathLower == "emails":
+			var ems []struct {
+				Value   string `json:"value"`
+				Primary bool   `json:"primary"`
+			}
+			if err := json.Unmarshal(trimmedVal, &ems); err != nil {
+				var single struct {
+					Value   string `json:"value"`
+					Primary bool   `json:"primary"`
+				}
+				if sErr := json.Unmarshal(trimmedVal, &single); sErr != nil || strings.TrimSpace(single.Value) == "" {
+					return &scimPatchErr{scimType: "invalidValue", detail: "SCIM attribute \"emails\" must be an array of email objects with value"}
+				}
+				ems = append(ems, single)
+			}
+			if len(ems) == 0 {
+				return &scimPatchErr{scimType: "invalidValue", detail: "SCIM attribute \"emails\" must contain at least one email entry"}
+			}
+			chosen := ""
+			for _, em := range ems {
+				val := strings.ToLower(strings.TrimSpace(em.Value))
+				if val == "" {
+					return &scimPatchErr{scimType: "invalidValue", detail: "SCIM email entry value cannot be empty"}
+				}
+				chosen = val
+				if em.Primary {
+					break
+				}
+			}
+			newEmail = chosen
+		case isAllowedSCIMUserEmailValueFilterPath(pathLower):
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			newEmail = strings.ToLower(sv)
+		default:
+			return &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("unknown or unsupported SCIM User PATCH path %q", rawPath)}
+		}
+		return nil
+	}
+
+	for idx, op := range ops {
+		opLower := strings.ToLower(strings.TrimSpace(op.Op))
+		pathTrimmed := strings.TrimSpace(op.Path)
+		pathLower := strings.ToLower(pathTrimmed)
+		pathLower = strings.TrimPrefix(pathLower, "urn:ietf:params:scim:schemas:core:2.0:user:")
+
+		switch opLower {
+		case "add", "replace":
+			trimmedVal := bytes.TrimSpace(op.Value)
+			if len(trimmedVal) == 0 {
+				return false, "", "", "", &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM PATCH Operations[%d] (%s) requires a value", idx, opLower)}
+			}
+			if pathTrimmed == "" {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(trimmedVal, &obj); err != nil || len(obj) == 0 {
+					return false, "", "", "", &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM PATCH Operations[%d] without path requires a non-empty JSON object value", idx)}
+				}
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if err := applyUserAttr(k, obj[k]); err != nil {
+						return false, "", "", "", err
+					}
+				}
+			} else {
+				if err := applyUserAttr(pathTrimmed, trimmedVal); err != nil {
+					return false, "", "", "", err
+				}
+			}
+		case "remove":
+			if pathTrimmed == "" {
+				return false, "", "", "", &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("SCIM PATCH Operations[%d] remove requires a target path", idx)}
+			}
+			switch pathLower {
+			case "emails", "emails.value":
+				newEmail = ""
+			case "name.givenname":
+				givenName = ""
+				namePartsModified = true
+			case "name.familyname":
+				familyName = ""
+				namePartsModified = true
+			case "id", "username", "externalid", "active", "displayname", "name.formatted", "name":
+				return false, "", "", "", &scimPatchErr{scimType: "mutability", detail: fmt.Sprintf("SCIM User attribute %q cannot be removed", pathTrimmed)}
+			default:
+				return false, "", "", "", &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("unknown or unsupported SCIM User PATCH path %q", pathTrimmed)}
+			}
+		default:
+			return false, "", "", "", &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("unsupported SCIM PATCH op %q in Operations[%d]", op.Op, idx)}
+		}
+	}
+
+	if namePartsModified && !explicitDisplaySetAfterParts {
+		if combined := strings.TrimSpace(strings.TrimSpace(givenName) + " " + strings.TrimSpace(familyName)); combined != "" {
+			newDisplay = combined
+		}
+	}
+	return newActive, newExtID, newDisplay, newEmail, nil
+}
+
+func parseStrictSCIMGroupMemberIDs(raw json.RawMessage, allowEmpty bool) ([]string, *scimPatchErr) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, &scimPatchErr{scimType: "invalidSyntax", detail: "SCIM Group members operation requires a value"}
+	}
+	if trimmed[0] == '[' {
+		var arr []struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return nil, &scimPatchErr{scimType: "invalidValue", detail: "SCIM Group members value must be an array of objects with string value"}
+		}
+		if len(arr) == 0 && !allowEmpty {
+			return nil, &scimPatchErr{scimType: "invalidValue", detail: "SCIM Group members array must not be empty"}
+		}
+		ids := make([]string, 0, len(arr))
+		for idx, item := range arr {
+			v := strings.TrimSpace(item.Value)
+			if v == "" {
+				return nil, &scimPatchErr{scimType: "invalidValue", detail: fmt.Sprintf("SCIM Group members[%d].value must be a non-empty string", idx)}
+			}
+			ids = append(ids, v)
+		}
+		return ids, nil
+	}
+	if trimmed[0] == '{' {
+		var single struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(trimmed, &single); err != nil || strings.TrimSpace(single.Value) == "" {
+			return nil, &scimPatchErr{scimType: "invalidValue", detail: "SCIM Group member object requires non-empty string value"}
+		}
+		return []string{strings.TrimSpace(single.Value)}, nil
+	}
+	return nil, &scimPatchErr{scimType: "invalidValue", detail: "SCIM Group members value must be a JSON array or member object"}
+}
+
+func parseStrictSCIMGroupMemberRemoveFilter(rawPath string) (string, bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	lower := strings.ToLower(trimmed)
+	lower = strings.TrimPrefix(lower, "urn:ietf:params:scim:schemas:core:2.0:group:")
+	if !strings.HasPrefix(lower, "members[") || !strings.HasSuffix(lower, "]") {
+		return "", false
+	}
+	// Slice from original trimmed string after "members[" to preserve target value characters cleanly.
+	idxOpen := strings.IndexByte(trimmed, '[')
+	idxClose := strings.LastIndexByte(trimmed, ']')
+	if idxOpen < 0 || idxClose <= idxOpen+1 {
+		return "", false
+	}
+	inner := strings.TrimSpace(trimmed[idxOpen+1 : idxClose])
+	tokens, err := lexSCIMFilter(inner)
+	if err != nil || len(tokens) != 4 {
+		return "", false
+	}
+	if tokens[0].kind != scimTokIdent || !strings.EqualFold(tokens[0].val, "value") {
+		return "", false
+	}
+	if tokens[1].kind != scimTokIdent || !strings.EqualFold(tokens[1].val, "eq") {
+		return "", false
+	}
+	if tokens[2].kind != scimTokString || strings.TrimSpace(tokens[2].val) == "" {
+		return "", false
+	}
+	if tokens[3].kind != scimTokEOF {
+		return "", false
+	}
+	return strings.TrimSpace(tokens[2].val), true
+}
+
+func validateAndStageSCIMGroupPatch(
+	ops []scimPatchOperation,
+	matched postgres.ScimExternalIdentityRecord,
+) (nextDisplay, nextExtID string, memberSet map[string]bool, pErr *scimPatchErr) {
+	if len(ops) == 0 {
+		return "", "", nil, &scimPatchErr{scimType: "invalidSyntax", detail: "SCIM PatchOp Operations array must not be empty"}
+	}
+	nextDisplay = matched.DisplayLabel
+	nextExtID = matched.ScimExternalID
+	memberSet = make(map[string]bool, len(matched.MemberIDs))
+	for _, mid := range matched.MemberIDs {
+		memberSet[strings.ToLower(strings.TrimSpace(mid))] = true
+	}
+
+	applyGroupAttr := func(opLower, rawPath string, rawVal json.RawMessage) *scimPatchErr {
+		trimmedVal := bytes.TrimSpace(rawVal)
+		if len(trimmedVal) == 0 {
+			return &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM Group PATCH attribute %q requires a value", rawPath)}
+		}
+		pathLower := strings.ToLower(strings.TrimSpace(rawPath))
+		pathLower = strings.TrimPrefix(pathLower, "urn:ietf:params:scim:schemas:core:2.0:group:")
+		switch pathLower {
+		case "displayname":
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			nextDisplay = sv
+		case "externalid":
+			sv, err := decodeStrictSCIMNonEmptyString(trimmedVal, rawPath)
+			if err != nil {
+				return err
+			}
+			nextExtID = sv
+		case "members":
+			ids, err := parseStrictSCIMGroupMemberIDs(trimmedVal, opLower == "replace")
+			if err != nil {
+				return err
+			}
+			if opLower == "replace" {
+				memberSet = make(map[string]bool, len(ids))
+			}
+			for _, mid := range ids {
+				memberSet[strings.ToLower(strings.TrimSpace(mid))] = true
+			}
+		default:
+			return &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("unknown or unsupported SCIM Group PATCH path %q", rawPath)}
+		}
+		return nil
+	}
+
+	for idx, op := range ops {
+		opLower := strings.ToLower(strings.TrimSpace(op.Op))
+		pathTrimmed := strings.TrimSpace(op.Path)
+		pathLower := strings.ToLower(pathTrimmed)
+		pathLower = strings.TrimPrefix(pathLower, "urn:ietf:params:scim:schemas:core:2.0:group:")
+
+		switch opLower {
+		case "add", "replace":
+			trimmedVal := bytes.TrimSpace(op.Value)
+			if len(trimmedVal) == 0 {
+				return "", "", nil, &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM Group PATCH Operations[%d] (%s) requires a value", idx, opLower)}
+			}
+			if pathTrimmed == "" {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(trimmedVal, &obj); err != nil || len(obj) == 0 {
+					return "", "", nil, &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("SCIM Group PATCH Operations[%d] without path requires a non-empty JSON object value", idx)}
+				}
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if err := applyGroupAttr(opLower, k, obj[k]); err != nil {
+						return "", "", nil, err
+					}
+				}
+			} else {
+				if err := applyGroupAttr(opLower, pathTrimmed, trimmedVal); err != nil {
+					return "", "", nil, err
+				}
+			}
+		case "remove":
+			if pathTrimmed == "" {
+				return "", "", nil, &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("SCIM Group PATCH Operations[%d] remove requires a target path", idx)}
+			}
+			if strings.HasPrefix(pathLower, "members[") {
+				target, ok := parseStrictSCIMGroupMemberRemoveFilter(pathTrimmed)
+				if !ok {
+					return "", "", nil, &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("malformed SCIM Group member filter path %q", pathTrimmed)}
+				}
+				for cur := range memberSet {
+					if strings.EqualFold(cur, target) {
+						delete(memberSet, cur)
+					}
+				}
+			} else if pathLower == "members" {
+				trimmedVal := bytes.TrimSpace(op.Value)
+				if len(trimmedVal) == 0 || string(trimmedVal) == "null" || string(trimmedVal) == "[]" {
+					memberSet = make(map[string]bool)
+				} else {
+					ids, err := parseStrictSCIMGroupMemberIDs(trimmedVal, false)
+					if err != nil {
+						return "", "", nil, err
+					}
+					for _, mid := range ids {
+						delete(memberSet, strings.ToLower(strings.TrimSpace(mid)))
+					}
+				}
+			} else if pathLower == "id" || pathLower == "displayname" || pathLower == "externalid" {
+				return "", "", nil, &scimPatchErr{scimType: "mutability", detail: fmt.Sprintf("SCIM Group attribute %q cannot be removed", pathTrimmed)}
+			} else {
+				return "", "", nil, &scimPatchErr{scimType: "invalidPath", detail: fmt.Sprintf("unknown or unsupported SCIM Group PATCH path %q", pathTrimmed)}
+			}
+		default:
+			return "", "", nil, &scimPatchErr{scimType: "invalidSyntax", detail: fmt.Sprintf("unsupported SCIM PATCH op %q in Operations[%d]", op.Op, idx)}
+		}
+	}
+
+	return nextDisplay, nextExtID, memberSet, nil
 }
 
 func parseSCIMPagination(r *http.Request) (startIndex int, count int) {
@@ -1446,31 +2365,43 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		if subPath == "" {
 			switch r.Method {
 			case http.MethodGet:
+				filterExpr, fErr := parseSCIMFilter(r.URL.Query().Get("filter"), scimUserFilterSchema, "urn:ietf:params:scim:schemas:core:2.0:user:")
+				if fErr != nil {
+					writeSCIMError(w, http.StatusBadRequest, "invalidFilter", fErr.Error())
+					return
+				}
 				records, err := s.listSCIMIdentities(ctx, sess, tenantID, "User")
 				if err != nil {
 					writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
 					return
 				}
-				fAttr, fVal := parseSCIMFilterEq(r.URL.Query().Get("filter"))
+				sort.Slice(records, func(i, j int) bool {
+					return records[i].InternalEntityID < records[j].InternalEntityID
+				})
 				startIndex, count := parseSCIMPagination(r)
 
-				// Pre-filter in O(1)/O(N) metadata BEFORE KMS DEK unwrapping (`M5-P1-04`)
+				resolvedCache := make(map[string]*v1.ResolvedSubject)
 				var matchedRecords []postgres.ScimExternalIdentityRecord
-				switch fAttr {
-				case "":
+
+				if filterExpr == nil {
 					matchedRecords = records
-				case "externalid":
+				} else if !filterExpr.needsResolvedSubject() {
+					// Pre-filter in O(N) metadata BEFORE KMS DEK unwrapping when filter only inspects id/externalId/active.
 					for _, rec := range records {
-						if strings.EqualFold(rec.ScimExternalID, fVal) {
+						if evalSCIMUserFilter(filterExpr, rec, nil) {
 							matchedRecords = append(matchedRecords, rec)
 						}
 					}
-				case "username":
-					var hmacTargetSubj string
-					if strings.Contains(fVal, "@") {
-						emailHMAC := crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, strings.ToLower(strings.TrimSpace(fVal)))
+				} else {
+					candidates := records
+					// Fast-path exact email equality lookup via blind HMAC when root expression is `userName eq "<email>"` or `emails.value eq "<email>"`.
+					if attrNode, ok := filterExpr.(*scimFilterAttr); ok && attrNode.op == "eq" &&
+						(attrNode.attr == "username" || attrNode.attr == "emails.value") &&
+						strings.Contains(attrNode.strVal, "@") {
+						var hmacTargetSubj string
+						emailHMAC := crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, strings.ToLower(strings.TrimSpace(attrNode.strVal)))
 						if s.State.PGStore != nil {
-							if sid, fErr := s.State.PGStore.FindSubjectPseudonymByEmailHMAC(ctx, sess, tenantID, emailHMAC); fErr == nil {
+							if sid, hErr := s.State.PGStore.FindSubjectPseudonymByEmailHMAC(ctx, sess, tenantID, emailHMAC); hErr == nil {
 								hmacTargetSubj = sid
 							}
 						} else {
@@ -1483,23 +2414,33 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 							}
 							s.State.mu.RUnlock()
 						}
+						var narrowed []postgres.ScimExternalIdentityRecord
+						for _, rec := range records {
+							if (hmacTargetSubj != "" && rec.InternalEntityID == hmacTargetSubj) ||
+								(attrNode.attr == "username" && strings.EqualFold(rec.ScimExternalID, attrNode.strVal)) {
+								narrowed = append(narrowed, rec)
+							}
+						}
+						candidates = narrowed
 					}
-					for _, rec := range records {
-						if (hmacTargetSubj != "" && rec.InternalEntityID == hmacTargetSubj) ||
-							strings.EqualFold(rec.ScimExternalID, fVal) ||
-							strings.EqualFold(rec.DisplayLabel, fVal) {
+
+					for _, rec := range candidates {
+						res := s.resolveSubjectForSCIM(ctx, sess, tenantID, rec.InternalEntityID)
+						resolvedCache[rec.InternalEntityID] = res
+						if evalSCIMUserFilter(filterExpr, rec, res) {
 							matchedRecords = append(matchedRecords, rec)
 						}
 					}
-				default:
-					matchedRecords = records
 				}
 
 				totalResults := len(matchedRecords)
 				pageSlice := sliceSCIMWindow(matchedRecords, startIndex, count)
 				resources := make([]map[string]any, 0, len(pageSlice))
 				for _, rec := range pageSlice {
-					resolved := s.resolveSubjectForSCIM(ctx, sess, tenantID, rec.InternalEntityID)
+					resolved, cached := resolvedCache[rec.InternalEntityID]
+					if !cached {
+						resolved = s.resolveSubjectForSCIM(ctx, sess, tenantID, rec.InternalEntityID)
+					}
 					resources = append(resources, formatSCIMUserResource(rec, resolved))
 				}
 				writeSCIMJSON(w, http.StatusOK, map[string]any{
@@ -1659,116 +2600,21 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		case http.MethodPatch:
 			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var patchReq struct {
-				Operations []struct {
-					Op    string          `json:"op"`
-					Path  string          `json:"path"`
-					Value json.RawMessage `json:"value"`
-				} `json:"Operations"`
+				Operations []scimPatchOperation `json:"Operations"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patchReq); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM PatchOp JSON")
 				return
 			}
 			resolved := s.resolveSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID)
-			newActive := matched.Active
-			newDisplay := matched.DisplayLabel
-			newExtID := matched.ScimExternalID
-			newEmail := ""
-			var givenName, familyName string
+			prevEmail := ""
 			if resolved != nil {
-				newEmail = resolved.Email
-				if resolved.DisplayName != "" {
-					newDisplay = resolved.DisplayName
-				}
+				prevEmail = resolved.Email
 			}
-			for _, op := range patchReq.Operations {
-				opLower := strings.ToLower(strings.TrimSpace(op.Op))
-				pathLower := strings.ToLower(strings.TrimSpace(op.Path))
-				if opLower != "replace" && opLower != "add" && opLower != "" {
-					continue
-				}
-				switch pathLower {
-				case "active":
-					if b, ok := parseSCIMPatchBool(op.Value); ok {
-						newActive = b
-					}
-				case "displayname", "name.formatted":
-					var sVal string
-					if json.Unmarshal(op.Value, &sVal) == nil && strings.TrimSpace(sVal) != "" {
-						newDisplay = strings.TrimSpace(sVal)
-					}
-				case "name.givenname":
-					_ = json.Unmarshal(op.Value, &givenName)
-				case "name.familyname":
-					_ = json.Unmarshal(op.Value, &familyName)
-				case "externalid":
-					var sVal string
-					if json.Unmarshal(op.Value, &sVal) == nil && strings.TrimSpace(sVal) != "" {
-						newExtID = strings.TrimSpace(sVal)
-					}
-				case "username":
-					var sVal string
-					if json.Unmarshal(op.Value, &sVal) == nil && strings.TrimSpace(sVal) != "" {
-						if strings.Contains(sVal, "@") {
-							newEmail = strings.ToLower(strings.TrimSpace(sVal))
-						} else if newDisplay == "" {
-							newDisplay = strings.TrimSpace(sVal)
-						}
-					}
-				case "emails":
-					var ems []struct {
-						Value   string `json:"value"`
-						Primary bool   `json:"primary"`
-					}
-					if json.Unmarshal(op.Value, &ems) == nil {
-						for _, em := range ems {
-							if strings.TrimSpace(em.Value) != "" {
-								newEmail = strings.ToLower(strings.TrimSpace(em.Value))
-								if em.Primary {
-									break
-								}
-							}
-						}
-					}
-				case "":
-					if b, ok := parseSCIMPatchBool(op.Value); ok {
-						newActive = b
-					}
-					var obj map[string]any
-					if json.Unmarshal(op.Value, &obj) == nil {
-						for k, rawV := range obj {
-							kl := strings.ToLower(strings.TrimSpace(k))
-							switch kl {
-							case "displayname", "name.formatted":
-								if dn, ok := rawV.(string); ok && strings.TrimSpace(dn) != "" {
-									newDisplay = strings.TrimSpace(dn)
-								}
-							case "externalid":
-								if ex, ok := rawV.(string); ok && strings.TrimSpace(ex) != "" {
-									newExtID = strings.TrimSpace(ex)
-								}
-							case "username":
-								if un, ok := rawV.(string); ok && strings.Contains(un, "@") {
-									newEmail = strings.ToLower(strings.TrimSpace(un))
-								}
-							case "name.givenname":
-								if gn, ok := rawV.(string); ok {
-									givenName = strings.TrimSpace(gn)
-								}
-							case "name.familyname":
-								if fn, ok := rawV.(string); ok {
-									familyName = strings.TrimSpace(fn)
-								}
-							}
-						}
-					}
-				}
-			}
-			if givenName != "" || familyName != "" {
-				combined := strings.TrimSpace(strings.TrimSpace(givenName) + " " + strings.TrimSpace(familyName))
-				if combined != "" {
-					newDisplay = combined
-				}
+			newActive, newExtID, newDisplay, newEmail, pErr := validateAndStageSCIMUserPatch(patchReq.Operations, *matched, resolved)
+			if pErr != nil {
+				writeSCIMError(w, http.StatusBadRequest, pErr.scimType, pErr.detail)
+				return
 			}
 			if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "User", newExtID, matched.InternalEntityID); cErr != nil {
 				writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
@@ -1777,7 +2623,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
 				return
 			}
-			if newDisplay != matched.DisplayLabel || newExtID != matched.ScimExternalID || newEmail != "" {
+			if newDisplay != matched.DisplayLabel || newExtID != matched.ScimExternalID || newEmail != prevEmail {
 				var uErr error
 				resolved, uErr = s.upsertSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID, newExtID, newEmail, newDisplay)
 				if uErr != nil {
@@ -1904,22 +2750,25 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		if subPath == "" {
 			switch r.Method {
 			case http.MethodGet:
+				filterExpr, fErr := parseSCIMFilter(r.URL.Query().Get("filter"), scimGroupFilterSchema, "urn:ietf:params:scim:schemas:core:2.0:group:")
+				if fErr != nil {
+					writeSCIMError(w, http.StatusBadRequest, "invalidFilter", fErr.Error())
+					return
+				}
 				records, err := s.listSCIMIdentities(ctx, sess, tenantID, "Group")
 				if err != nil {
 					writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
 					return
 				}
-				fAttr, fVal := parseSCIMFilterEq(r.URL.Query().Get("filter"))
+				sort.Slice(records, func(i, j int) bool {
+					return records[i].InternalEntityID < records[j].InternalEntityID
+				})
 				startIndex, count := parseSCIMPagination(r)
 				var matched []postgres.ScimExternalIdentityRecord
 				for _, rec := range records {
-					if fAttr == "displayname" && !strings.EqualFold(rec.DisplayLabel, fVal) {
-						continue
+					if evalSCIMGroupFilter(filterExpr, rec) {
+						matched = append(matched, rec)
 					}
-					if fAttr == "externalid" && !strings.EqualFold(rec.ScimExternalID, fVal) {
-						continue
-					}
-					matched = append(matched, rec)
 				}
 				totalResults := len(matched)
 				pageSlice := sliceSCIMWindow(matched, startIndex, count)
@@ -2092,83 +2941,24 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		case http.MethodPatch:
 			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var patchReq struct {
-				Operations []struct {
-					Op    string          `json:"op"`
-					Path  string          `json:"path"`
-					Value json.RawMessage `json:"value"`
-				} `json:"Operations"`
+				Operations []scimPatchOperation `json:"Operations"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patchReq); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM PatchOp JSON")
 				return
 			}
-			memberSet := make(map[string]bool, len(matched.MemberIDs))
-			for _, mid := range matched.MemberIDs {
-				memberSet[strings.ToLower(strings.TrimSpace(mid))] = true
+			nextDisplay, nextExtID, memberSet, pErr := validateAndStageSCIMGroupPatch(patchReq.Operations, *matched)
+			if pErr != nil {
+				writeSCIMError(w, http.StatusBadRequest, pErr.scimType, pErr.detail)
+				return
 			}
-			extractMemberIDs := func(raw json.RawMessage) []string {
-				var arr []struct {
-					Value string `json:"value"`
-				}
-				if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
-					var ids []string
-					for _, a := range arr {
-						ids = append(ids, a.Value)
-					}
-					return ids
-				}
-				var single struct {
-					Value string `json:"value"`
-				}
-				if json.Unmarshal(raw, &single) == nil && single.Value != "" {
-					return []string{single.Value}
-				}
-				return nil
-			}
-			for _, op := range patchReq.Operations {
-				opLower := strings.ToLower(strings.TrimSpace(op.Op))
-				pathLower := strings.ToLower(strings.TrimSpace(op.Path))
-				switch opLower {
-				case "add":
-					if strings.HasPrefix(pathLower, "members") || pathLower == "" {
-						for _, mid := range extractMemberIDs(op.Value) {
-							memberSet[strings.ToLower(strings.TrimSpace(mid))] = true
-						}
-					}
-				case "replace":
-					if pathLower == "displayname" {
-						var dn string
-						if json.Unmarshal(op.Value, &dn) == nil && strings.TrimSpace(dn) != "" {
-							matched.DisplayLabel = strings.TrimSpace(dn)
-							if tErr := upsertTeamForGroup(matched.InternalEntityID, matched.DisplayLabel); tErr != nil {
-								writeSCIMError(w, http.StatusInternalServerError, "", tErr.Error())
-								return
-							}
-						}
-					} else if strings.HasPrefix(pathLower, "members") {
-						memberSet = make(map[string]bool)
-						for _, mid := range extractMemberIDs(op.Value) {
-							memberSet[strings.ToLower(strings.TrimSpace(mid))] = true
-						}
-					}
-				case "remove":
-					// Supports `members[value eq "<uuid>"]`, `value: [{"value":"<uuid>"}]`, AND RFC 7644 §3.5.2.2 value-less `{"op":"remove","path":"members"}`!
-					if strings.HasPrefix(pathLower, "members[") {
-						if idx := strings.Index(pathLower, "eq"); idx > 0 {
-							target := strings.Trim(pathLower[idx+2:], " []\"'")
-							for cur := range memberSet {
-								if strings.EqualFold(cur, target) {
-									delete(memberSet, cur)
-								}
-							}
-						}
-					} else if (pathLower == "members" || pathLower == "") && (len(bytes.TrimSpace(op.Value)) == 0 || string(bytes.TrimSpace(op.Value)) == "null" || string(bytes.TrimSpace(op.Value)) == "[]") {
-						memberSet = make(map[string]bool)
-					} else {
-						for _, mid := range extractMemberIDs(op.Value) {
-							delete(memberSet, strings.ToLower(strings.TrimSpace(mid)))
-						}
-					}
+			if nextExtID != matched.ScimExternalID {
+				if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "Group", nextExtID, matched.InternalEntityID); cErr != nil {
+					writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
+					return
+				} else if conflict {
+					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
+					return
 				}
 			}
 			var nextList []string
@@ -2180,9 +2970,21 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
 				return
 			}
+			if nextDisplay != matched.DisplayLabel {
+				if tErr := upsertTeamForGroup(matched.InternalEntityID, nextDisplay); tErr != nil {
+					writeSCIMError(w, http.StatusInternalServerError, "", tErr.Error())
+					return
+				}
+			}
+			matched.DisplayLabel = nextDisplay
+			matched.ScimExternalID = nextExtID
 			matched.MemberIDs = members
 			saved, sErr := s.saveSCIMIdentity(ctx, sess, *matched)
 			if sErr != nil {
+				if isPostgresUniqueViolation(sErr) {
+					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
+					return
+				}
 				writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
 				return
 			}

@@ -1,11 +1,15 @@
 {{- include "openmsp.validateProfile" . -}}
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
-{{- $replicas := ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd -}}
+{{- $replicas := int64 (ternary .Values.controlPlane.replicas.productionHa .Values.controlPlane.replicas.k3dDev $isProd) -}}
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $internalTlsSecret := include "openmsp.internalTlsSecretName" . -}}
 {{- $pgCoreHost := include "openmsp.pgCoreHost" . -}}
-{{- $inClusterZitadel := and (eq .Values.global.iam.mode "bundled-zitadel") .Values.zitadel.deployInCluster -}}
-{{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) -}}
+{{- $edgeEnabled := eq (include "openmsp.edgeGatewayEnabled" .) "true" -}}
+{{- $edgePort := int64 (include "openmsp.edgeGatewayPort" .) -}}
+{{- $tmfEnabled := eq (include "openmsp.tmfFacadeEnabled" .) "true" -}}
+{{- $inClusterZitadel := eq (include "openmsp.deployBundledZitadel" .) "true" -}}
+{{- $defaultIssuerUrl := ternary (ternary (printf "https://auth.%s" .Values.global.domain) (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080" .Release.Namespace) $isProd) (printf "http://%s" .Values.global.domain) $inClusterZitadel -}}
+{{- $issuerUrl := coalesce .Values.global.iam.externalIssuerUrl $defaultIssuerUrl -}}
 {{- $jwksUrl := coalesce .Values.global.iam.jwksUrl (ternary (printf "http://openmsp-zitadel.%s.svc.cluster.local:8080/oauth/v2/keys" .Release.Namespace) "" $inClusterZitadel) -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -39,10 +43,10 @@ spec:
             - name: http-rpc
               containerPort: 8080
             - name: internal-mtls
-              containerPort: {{ .Values.controlPlane.internalWorkerGateway.port }}
-            {{- if .Values.controlPlane.edgeGateway.enabled }}
+              containerPort: {{ int64 .Values.controlPlane.internalWorkerGateway.port }}
+            {{- if $edgeEnabled }}
             - name: edge-mtls
-              containerPort: {{ .Values.controlPlane.edgeGateway.port }}
+              containerPort: {{ $edgePort }}
             {{- end }}
             - name: metrics
               containerPort: 9090
@@ -52,7 +56,11 @@ spec:
             - name: OPENMSP_DOMAIN
               value: {{ .Values.global.domain | quote }}
             - name: OPENMSP_INTERNAL_WORKER_ADDR
-              value: {{ printf ":%v" .Values.controlPlane.internalWorkerGateway.port | quote }}
+              value: {{ printf ":%d" (int64 .Values.controlPlane.internalWorkerGateway.port) | quote }}
+            - name: OPENMSP_EDGE_ENABLED
+              value: {{ $edgeEnabled | toString | quote }}
+            - name: OPENMSP_EDGE_ADDR
+              value: {{ ternary (printf ":%d" $edgePort) "disabled" $edgeEnabled | quote }}
             - name: OPENMSP_IAM_MODE
               value: {{ .Values.global.iam.mode | quote }}
             - name: OPENMSP_EXTERNAL_ISSUER_URL
@@ -69,8 +77,10 @@ spec:
               value: {{ .Values.web.surfaces.clientPortalEnabled | toString | quote }}
             - name: OPENMSP_OPA_MODE
               value: {{ .Values.controlPlane.opa.mode | quote }}
+            - name: OPENMSP_K8S_CONNECTOR_ENABLED
+              value: {{ include "openmsp.k8sConnectorEnabled" . | quote }}
             - name: OPENMSP_TMF_ENABLED
-              value: {{ .Values.controlPlane.tmfFacade.enabled | quote }}
+              value: {{ $tmfEnabled | toString | quote }}
             - name: OPENMSP_TMF_BASE_PATH
               value: {{ .Values.controlPlane.tmfFacade.basePath | quote }}
             - name: OPENMSP_PG_HOST
@@ -103,7 +113,7 @@ spec:
                   key: nats-auth-token
             {{- end }}
             - name: OPENMSP_NEO4J_PROJECTOR_COUNT
-              value: {{ ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd | toString | quote }}
+              value: {{ printf "%d" (int64 (ternary .Values.neo4j.projectors.productionHa .Values.neo4j.projectors.k3dDev $isProd)) | quote }}
             - name: OPENMSP_NEO4J_HEADLESS_SVC
               value: "openmsp-neo4j-projector"
             - name: OPENMSP_NEO4J_PASSWORD
@@ -142,7 +152,7 @@ spec:
             - name: OPENMSP_S3_AUDIT_WORM_BUCKET
               value: {{ .Values.objectStore.wormAuditBucket | quote }}
             - name: OPENMSP_S3_MAX_ATTACHMENT_BYTES
-              value: {{ .Values.objectStore.maxAttachmentBytes | toString | quote }}
+              value: {{ printf "%d" (int64 .Values.objectStore.maxAttachmentBytes) | quote }}
             - name: OPENMSP_S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -157,8 +167,10 @@ spec:
               value: {{ coalesce .Values.embeddings.externalEndpoint (ternary "http://openmsp-embeddings:8080" "" .Values.embeddings.deployInCluster) | quote }}
             - name: OPENMSP_EMBEDDING_MODEL
               value: {{ .Values.embeddings.model | quote }}
+            - name: OPENMSP_EMBEDDING_DIMENSIONS
+              value: {{ printf "%d" (int64 .Values.embeddings.dimensions) | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
-              value: {{ .Values.embeddings.dimensions | toString | quote }}
+              value: {{ printf "%d" (int64 .Values.embeddings.dimensions) | quote }}
             - name: OPENMSP_EDGE_TOKEN_AEAD_KEY
               valueFrom:
                 secretKeyRef:
@@ -205,7 +217,7 @@ spec:
               value: "/var/run/secrets/openmsp-internal-tls/tls.key"
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
               value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
-            {{- if .Values.secrets.edgeMtlsSecretName }}
+            {{- if and $edgeEnabled .Values.secrets.edgeMtlsSecretName }}
             - name: OPENMSP_EDGE_TLS_CERT_FILE
               value: "/var/run/secrets/openmsp-spiffe/tls.crt"
             - name: OPENMSP_EDGE_TLS_KEY_FILE
@@ -213,6 +225,8 @@ spec:
             - name: OPENMSP_EDGE_SPIFFE_CA_FILE
               value: "/var/run/secrets/openmsp-spiffe/ca.crt"
             {{- end }}
+            - name: OPENMSP_OTEL_SAMPLING_RATIO
+              value: {{ include "openmsp.otelSamplingRatio" . | quote }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
@@ -220,7 +234,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.secrets.edgeMtlsSecretName }}
+            {{- if and $edgeEnabled .Values.secrets.edgeMtlsSecretName }}
             - name: edge-spiffe-tls
               mountPath: /var/run/secrets/openmsp-spiffe
               readOnly: true
@@ -245,7 +259,7 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if .Values.secrets.edgeMtlsSecretName }}
+        {{- if and $edgeEnabled .Values.secrets.edgeMtlsSecretName }}
         - name: edge-spiffe-tls
           secret:
             secretName: {{ .Values.secrets.edgeMtlsSecretName | quote }}
@@ -267,7 +281,7 @@ spec:
       port: 8080
       targetPort: http-rpc
     - name: internal-mtls
-      port: {{ .Values.controlPlane.internalWorkerGateway.port }}
+      port: {{ int64 .Values.controlPlane.internalWorkerGateway.port }}
       targetPort: internal-mtls
     - name: metrics
       port: 9090
@@ -298,7 +312,7 @@ spec:
     - name: http
       port: 8080
       targetPort: http-rpc
-{{- if .Values.controlPlane.edgeGateway.enabled }}
+{{- if $edgeEnabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -317,9 +331,9 @@ spec:
     app.kubernetes.io/name: openmsp-control-plane
   ports:
     - name: edge-mtls
-      port: {{ .Values.controlPlane.edgeGateway.port }}
+      port: {{ $edgePort }}
       targetPort: edge-mtls
       {{- if not $isProd }}
-      nodePort: {{ .Values.controlPlane.edgeGateway.k3dNodePort }}
+      nodePort: {{ int64 .Values.controlPlane.edgeGateway.k3dNodePort }}
       {{- end }}
 {{- end }}

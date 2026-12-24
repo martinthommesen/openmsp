@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
-# OpenMSP v1.0.0 Production GA — Live k3d + Helm 1.0.0 Smoke Gate
+# OpenMSP v1.0.1 Production GA — Live k3d + Helm 1.0.1 Smoke Gate
 # =============================================================================
 # Self-bootstraps SHA-256-verified `kubectl`, `helm`, and `k3d` into
 # `~/.local/bin` when absent, validates Helm `k3d-dev` & fail-closed
 # `production-ha` guardrails, builds all 5 production container images, deploys
-# the stack into an ephemeral `k3d` Kubernetes cluster, verifies `/livez`,
-# `/readyz`, `/auth/config`, isolated `:9090/metrics`, ConnectRPC, SCIM 2.0,
-# TMF621/TMF635 signed usage statements, and Web Nginx proxying, and tears down
-# cleanly on exit.
+# the stack into an ephemeral `k3d` Kubernetes cluster (or a clearly labeled
+# `[DOCKER-FALLBACK]` network consuming the exact Helm-rendered env & args on
+# hosts lacking CONFIG_KEYS), verifies `/livez`, `/readyz`, `/auth/config`,
+# isolated `:9090/metrics` with nonzero seeded fleet gauges, ConnectRPC,
+# SCIM 2.0, TMF621/TMF635 signed usage statements, and Web Nginx proxying,
+# and tears down cleanly on exit.
 # =============================================================================
 set -euo pipefail
 
@@ -23,7 +25,7 @@ K3D_VERSION="${OPENMSP_K3D_VERSION:-v5.8.3}"
 K3S_IMAGE="${OPENMSP_K3S_IMAGE:-rancher/k3s:v1.32.2-k3s1}"
 CLUSTER_NAME="${OPENMSP_K3D_CLUSTER:-openmsp-v1-smoke-$$}"
 NAMESPACE="${OPENMSP_K3D_NAMESPACE:-openmsp}"
-IMAGE_TAG="${OPENMSP_IMAGE_TAG:-1.0.0}"
+IMAGE_TAG="${OPENMSP_IMAGE_TAG:-1.0.1}"
 REGISTRY="ghcr.io/martinthommesen"
 
 UNAME_M="$(uname -m)"
@@ -41,6 +43,7 @@ CLUSTER_CREATED=0
 DOCKER_NET=""
 DOCKER_CONTAINERS=()
 SEAWEED_TMP_DIR=""
+SMOKE_BACKEND_LABEL="[K3D-CLUSTER]"
 KUBECONFIG_FILE="$(mktemp)"
 export KUBECONFIG="${KUBECONFIG_FILE}"
 
@@ -54,7 +57,7 @@ cleanup() {
   done
   if [[ "${#DOCKER_CONTAINERS[@]}" -gt 0 ]]; then
     if [[ "${exit_code}" -ne 0 ]]; then
-      echo "=== Container topology smoke failed (exit=${exit_code}); dumping container logs ===" >&2
+      echo "=== ${SMOKE_BACKEND_LABEL} Container topology smoke failed (exit=${exit_code}); dumping container logs ===" >&2
       for cname in "${DOCKER_CONTAINERS[@]}"; do
         echo "--- Logs for ${cname} ---" >&2
         docker logs --tail 60 "${cname}" >&2 || true
@@ -70,7 +73,7 @@ cleanup() {
   fi
   if [[ "${CLUSTER_CREATED}" -eq 1 ]]; then
     if [[ "${exit_code}" -ne 0 ]]; then
-      echo "=== Smoke failed (exit=${exit_code}); dumping cluster diagnostics ===" >&2
+      echo "=== ${SMOKE_BACKEND_LABEL} Smoke failed (exit=${exit_code}); dumping cluster diagnostics ===" >&2
       kubectl -n "${NAMESPACE}" get pods,jobs,pvc,svc -o wide >&2 || true
       kubectl -n "${NAMESPACE}" get events --sort-by=.lastTimestamp | tail -n 40 >&2 || true
       for pod in $(kubectl -n "${NAMESPACE}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
@@ -137,13 +140,188 @@ ensure_k3d() {
   rm -rf "${tmpdir}"
 }
 
+extract_helm_container_spec() {
+  local yaml_file="$1"
+  local target_kind="$2"
+  local target_name_prefix="$3"
+  local target_container="$4"
+  local out_env_file="$5"
+  local out_args_file="${6:-}"
+  local secrets_json="$7"
+
+  python3 - "${yaml_file}" "${target_kind}" "${target_name_prefix}" "${target_container}" "${out_env_file}" "${out_args_file}" "${secrets_json}" <<'PYEOF'
+import json
+import re
+import sys
+
+yaml_path, target_kind, name_prefix, container_name, env_out, args_out, secrets_raw = sys.argv[1:8]
+secrets = json.loads(secrets_raw)
+
+with open(yaml_path, "r", encoding="utf-8") as fh:
+    content = fh.read()
+
+def unquote(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return json.loads(val)
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+docs = re.split(r"(?m)^---\s*$", content)
+matched_doc = None
+for doc in docs:
+    kind_m = re.search(r"(?m)^kind:\s*(\S+)\s*$", doc)
+    meta_m = re.search(r"(?ms)^metadata:\s*\n((?:  [^\n]*\n?)*)", doc)
+    if not kind_m or not meta_m:
+        continue
+    if kind_m.group(1).strip() != target_kind:
+        continue
+    name_m = re.search(r"(?m)^  name:\s*(\S+)\s*$", meta_m.group(1))
+    if not name_m:
+        continue
+    doc_name = unquote(name_m.group(1))
+    if doc_name == name_prefix or doc_name.startswith(name_prefix):
+        matched_doc = doc
+        break
+
+if matched_doc is None:
+    sys.stderr.write(f"Failed to locate {target_kind}/{name_prefix}* in rendered Helm manifest\n")
+    sys.exit(1)
+
+lines = matched_doc.splitlines()
+in_containers = False
+containers_indent = -1
+in_target = False
+target_indent = -1
+section = None
+section_indent = -1
+
+args = []
+env_pairs = []
+cur_env = None
+
+def flush_env():
+    global cur_env
+    if not cur_env:
+        return
+    name = cur_env.get("name")
+    if not name:
+        cur_env = None
+        return
+    if "value" in cur_env:
+        env_pairs.append((name, cur_env["value"]))
+    elif "secretKey" in cur_env:
+        key = cur_env["secretKey"]
+        if key in secrets:
+            env_pairs.append((name, secrets[key]))
+        elif not cur_env.get("optional", False):
+            sys.stderr.write(f"Missing smoke secret mapping for secretKeyRef key={key!r} (env {name})\n")
+            sys.exit(1)
+    cur_env = None
+
+for raw in lines:
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    indent = len(raw) - len(raw.lstrip(" "))
+
+    if stripped == "containers:":
+        in_containers = True
+        containers_indent = indent
+        in_target = False
+        continue
+
+    if in_containers and indent <= containers_indent and stripped != "containers:":
+        if in_target:
+            flush_env()
+        in_containers = False
+        in_target = False
+
+    if not in_containers:
+        continue
+
+    m_cname = re.match(r"^-\s+name:\s*(.+)$", stripped)
+    if m_cname and indent == containers_indent + 2:
+        if in_target:
+            flush_env()
+            break
+        if unquote(m_cname.group(1)) == container_name:
+            in_target = True
+            target_indent = indent
+            section = None
+        continue
+
+    if not in_target:
+        continue
+
+    if indent <= target_indent:
+        flush_env()
+        break
+
+    if indent == target_indent + 2 and stripped.endswith(":") and not stripped.startswith("- "):
+        flush_env()
+        key = stripped[:-1]
+        if key in ("env", "args"):
+            section = key
+            section_indent = indent
+        else:
+            section = None
+        continue
+
+    if section == "args" and indent > section_indent:
+        m_arg = re.match(r"^-\s+(.+)$", stripped)
+        if m_arg:
+            args.append(unquote(m_arg.group(1)))
+    elif section == "env" and indent > section_indent:
+        m_env_name = re.match(r"^-\s+name:\s*(.+)$", stripped)
+        if m_env_name and indent == section_indent + 2:
+            flush_env()
+            cur_env = {"name": unquote(m_env_name.group(1))}
+            continue
+        if cur_env is not None:
+            m_val = re.match(r"^value:\s*(.*)$", stripped)
+            if m_val:
+                cur_env["value"] = unquote(m_val.group(1))
+                continue
+            m_skey = re.match(r"^key:\s*(.+)$", stripped)
+            if m_skey:
+                cur_env["secretKey"] = unquote(m_skey.group(1))
+                continue
+            m_opt = re.match(r"^optional:\s*(true|false)$", stripped)
+            if m_opt:
+                cur_env["optional"] = m_opt.group(1) == "true"
+                continue
+
+flush_env()
+
+if not env_pairs:
+    sys.stderr.write(f"Extracted zero env vars for {target_kind}/{name_prefix}* container={container_name}\n")
+    sys.exit(1)
+
+with open(env_out, "w", encoding="utf-8") as ef:
+    for k, v in env_pairs:
+        ef.write(f"{k}={v}\n")
+
+if args_out:
+    with open(args_out, "w", encoding="utf-8") as af:
+        for a in args:
+            af.write(f"{a}\n")
+PYEOF
+}
+
 ensure_kubectl
 ensure_helm
 ensure_k3d
 
-echo "=== 1. Validating Helm 1.0.0 Chart (--strict + ODA parity + production-ha fail-closed gates) ==="
+echo "=== 1. Validating Helm ${IMAGE_TAG} Chart (--strict + ODA parity + production-ha fail-closed gates) ==="
 helm lint --strict "${REPO_ROOT}/deploy/helm/openmsp"
-helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" --set global.profile=k3d-dev >/dev/null
+DEV_RENDER_CHECK="$(helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" --set global.profile=k3d-dev)"
+grep -Fq 'value: "26214400"' <<<"${DEV_RENDER_CHECK}"
+if grep -qE 'e\+0[0-9]' <<<"${DEV_RENDER_CHECK}"; then
+  echo "Detected scientific notation in rendered k3d-dev manifest (D01 regression)!" >&2
+  exit 1
+fi
 diff -u \
   <(grep -vE '^[[:space:]]*(#|---|$)' "${REPO_ROOT}/deploy/oda-canvas/openmsp-oda-component.yaml") \
   <(helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" -n openmsp -s templates/oda-component.yaml --set global.odaCanvas.emitComponentCRD=true | grep -vE '^[[:space:]]*(#|---|$)')
@@ -184,6 +362,9 @@ echo "=== 3. Pre-pulling backing service images on host Docker daemon ==="
 USE_REAL_K3D=0
 if [[ -d /proc/sys/kernel/keys || "${GITHUB_ACTIONS:-}" == "true" ]]; then
   USE_REAL_K3D=1
+  SMOKE_BACKEND_LABEL="[K3D-CLUSTER]"
+else
+  SMOKE_BACKEND_LABEL="[DOCKER-FALLBACK]"
 fi
 BACKING_IMAGES=(
   "pgvector/pgvector:pg17"
@@ -237,7 +418,7 @@ wait_http_ok() {
 }
 
 if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
-  echo "=== 4. Creating ephemeral k3d cluster ${CLUSTER_NAME} & importing images ==="
+  echo "=== 4. ${SMOKE_BACKEND_LABEL} Creating ephemeral k3d cluster ${CLUSTER_NAME} & importing images ==="
   CLUSTER_CREATED=1
   k3d cluster create "${CLUSTER_NAME}" \
     --image "${K3S_IMAGE}" \
@@ -249,11 +430,12 @@ if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
 
   k3d image import "${APP_IMAGES[@]}" "${BACKING_IMAGES[@]}" -c "${CLUSTER_NAME}"
 
-  echo "=== 5. Installing OpenMSP Helm chart v${IMAGE_TAG} into namespace ${NAMESPACE} ==="
+  echo "=== 5. ${SMOKE_BACKEND_LABEL} Installing OpenMSP Helm chart v${IMAGE_TAG} into namespace ${NAMESPACE} ==="
   helm install openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
     --namespace "${NAMESPACE}" \
     --create-namespace \
     --set global.profile=k3d-dev \
+    --set bootstrapJob.seedDemo=true \
     --set embeddings.deployInCluster=false \
     --set zitadel.deployInCluster=false \
     --set postgresql.devStorageSize=1Gi \
@@ -268,7 +450,7 @@ if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
     --wait \
     --timeout 7m
 
-  echo "=== 6. Verifying Bootstrap Job completion & Pod readiness ==="
+  echo "=== 6. ${SMOKE_BACKEND_LABEL} Verifying Bootstrap Job completion & Pod readiness ==="
   kubectl -n "${NAMESPACE}" wait --for=condition=complete job -l app.kubernetes.io/name=openmsp-bootstrap --timeout=120s
   kubectl -n "${NAMESPACE}" get pods -o wide
 
@@ -280,12 +462,18 @@ if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
   kubectl -n "${NAMESPACE}" port-forward deploy/openmsp-worker-ts "${WORKER_HEALTH_PORT}:8081" >/dev/null 2>&1 &
   PF_PIDS+=("$!")
 else
-  echo "=== 4. Host microVM kernel lacks CONFIG_KEYS (/proc/sys/kernel/keys); validating rendered Helm manifests & launching Helm-equivalent Docker network topology ==="
+  echo "=== 4. ${SMOKE_BACKEND_LABEL} Host microVM kernel lacks CONFIG_KEYS (/proc/sys/kernel/keys); k3d cluster test SKIPPED — extracting actual Helm-rendered envs & args into Docker topology ==="
+  SEAWEED_TMP_DIR="$(mktemp -d)"
+  chmod 0755 "${SEAWEED_TMP_DIR}"
+
+  RENDERED_HELM_YAML="${SEAWEED_TMP_DIR}/rendered-helm.yaml"
   helm template openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
     --namespace "${NAMESPACE}" \
     --set global.profile=k3d-dev \
+    --set bootstrapJob.seedDemo=true \
     --set embeddings.deployInCluster=false \
-    --set zitadel.deployInCluster=false >/dev/null
+    --set zitadel.deployInCluster=false \
+    --set objectStore.publicS3Endpoint=http://localhost:8333 > "${RENDERED_HELM_YAML}"
 
   DOCKER_NET="openmsp-v1-smoke-net-$$"
   docker network create "${DOCKER_NET}" >/dev/null
@@ -298,6 +486,41 @@ else
   NEO_PW="openmsp-smoke-neo4j-secret"
   S3_AK="openmsp-smoke-s3-ak"
   S3_SK="openmsp-smoke-s3-secret-key-01234567"
+
+  SMOKE_SECRETS_JSON="$(jq -cn \
+    --arg pgSuper "${PG_SUPER_PW}" \
+    --arg pgApp "${PG_APP_PW}" \
+    --arg pgWal "${PG_WAL_PW}" \
+    --arg baoTok "${BAO_TOK}" \
+    --arg spicePsk "${SPICE_PSK}" \
+    --arg neoPw "${NEO_PW}" \
+    --arg s3Ak "${S3_AK}" \
+    --arg s3Sk "${S3_SK}" \
+    '{
+      "postgres-superuser-password": $pgSuper,
+      "postgres-platform-password": $pgSuper,
+      "postgres-app-password": $pgApp,
+      "postgres-wal-password": $pgWal,
+      "neo4j-password": $neoPw,
+      "spicedb-preshared-key": $spicePsk,
+      "openbao-token": $baoTok,
+      "seaweedfs-s3-access-key": $s3Ak,
+      "seaweedfs-s3-secret-key": $s3Sk,
+      "edge-token-aead-key": "0123456789abcdef0123456789abcdef",
+      "openbao-transit-hmac-key": "dev-openbao-transit-hmac-32byte!",
+      "capability-signing-key": "dev-capability-jti-hmac-32byte!!",
+      "pseudonym-email-pepper": "dev-gdpr-email-hmac-32byte-pep!!",
+      "zitadel-masterkey": "MasterkeyNeedsToHave32Characters"
+    }')"
+
+  # Extract the exact Helm-rendered environment variables & args so any D01/D02/D07/D18 chart defect fails here too!
+  BOOTSTRAP_ENV_FILE="${SEAWEED_TMP_DIR}/bootstrap.env"
+  BOOTSTRAP_ARGS_FILE="${SEAWEED_TMP_DIR}/bootstrap.args"
+  CP_ENV_FILE="${SEAWEED_TMP_DIR}/control-plane.env"
+  WORKER_ENV_FILE="${SEAWEED_TMP_DIR}/worker-ts.env"
+  extract_helm_container_spec "${RENDERED_HELM_YAML}" "Job" "openmsp-bootstrap-" "bootstrap" "${BOOTSTRAP_ENV_FILE}" "${BOOTSTRAP_ARGS_FILE}" "${SMOKE_SECRETS_JSON}"
+  extract_helm_container_spec "${RENDERED_HELM_YAML}" "Deployment" "openmsp-control-plane" "control-plane" "${CP_ENV_FILE}" "" "${SMOKE_SECRETS_JSON}"
+  extract_helm_container_spec "${RENDERED_HELM_YAML}" "Deployment" "openmsp-worker-ts" "worker-ts" "${WORKER_ENV_FILE}" "" "${SMOKE_SECRETS_JSON}"
 
   start_net_container() {
     local cname="$1"
@@ -332,8 +555,6 @@ else
     -e NEO4J_server_memory_pagecache_size=64m \
     neo4j:5.26-community
 
-  SEAWEED_TMP_DIR="$(mktemp -d)"
-  chmod 0755 "${SEAWEED_TMP_DIR}"
   cat > "${SEAWEED_TMP_DIR}/s3.json" <<EOF
 {"identities":[{"name":"openmsp-s3","credentials":[{"accessKey":"${S3_AK}","secretKey":"${S3_SK}"}],"actions":["Admin","Read","List","Tagging","Write"]}]}
 EOF
@@ -424,34 +645,15 @@ EOF
     sleep 0.5
   done
 
-  echo "=== 5. Executing built openmsp-bootstrap:${IMAGE_TAG} container (--user 65532:65532 --read-only) ==="
+  echo "=== 5. ${SMOKE_BACKEND_LABEL} Executing built openmsp-bootstrap:${IMAGE_TAG} with Helm-rendered env & args (--user 65532:65532 --read-only) ==="
+  mapfile -t BOOTSTRAP_ARGS < "${BOOTSTRAP_ARGS_FILE}"
   docker run --rm --network "${DOCKER_NET}" \
     --user 65532:65532 --read-only --tmpfs /tmp \
-    -e OPENMSP_PG_CORE_HOST=openmsp-pg-dev \
-    -e OPENMSP_PG_DATABASE=openmsp_core \
-    -e "OPENMSP_PG_SUPER_PASSWORD=${PG_SUPER_PW}" \
-    -e "OPENMSP_PG_APP_PASSWORD=${PG_APP_PW}" \
-    -e "OPENMSP_PG_WAL_PASSWORD=${PG_WAL_PW}" \
-    -e OPENMSP_NATS_URL=nats://openmsp-nats:4222 \
-    -e OPENMSP_OPENBAO_ADDR=http://openmsp-openbao:8200 \
-    -e "OPENMSP_OPENBAO_TOKEN=${BAO_TOK}" \
-    -e OPENMSP_SPICEDB_ADDR=openmsp-spicedb:50051 \
-    -e "OPENMSP_SPICEDB_PSK=${SPICE_PSK}" \
-    -e OPENMSP_NEO4J_PROJECTOR_COUNT=1 \
-    -e OPENMSP_NEO4J_HEADLESS_SVC=openmsp-neo4j-projector \
-    -e "OPENMSP_NEO4J_PASSWORD=${NEO_PW}" \
-    -e OPENMSP_OBJECT_STORE_DRIVER=s3 \
-    -e OPENMSP_S3_INTERNAL_ENDPOINT=http://openmsp-seaweedfs:8333 \
-    -e OPENMSP_S3_PUBLIC_ENDPOINT=http://localhost:8333 \
-    -e OPENMSP_S3_REGION=eu-north-1 \
-    -e OPENMSP_S3_ATTACHMENTS_BUCKET=openmsp-attachments \
-    -e OPENMSP_S3_AUDIT_WORM_BUCKET=openmsp-audit-worm \
-    -e "OPENMSP_S3_ACCESS_KEY=${S3_AK}" \
-    -e "OPENMSP_S3_SECRET_KEY=${S3_SK}" \
+    --env-file "${BOOTSTRAP_ENV_FILE}" \
     "${REGISTRY}/openmsp-bootstrap:${IMAGE_TAG}" \
-    bootstrap --profile=k3d-dev --iam-mode=bundled-zitadel --temporal-namespace=openmsp-system
+    "${BOOTSTRAP_ARGS[@]}"
 
-  echo "=== 6. Launching built openmsp-control-plane:${IMAGE_TAG}, openmsp-worker-ts:${IMAGE_TAG} (:8443 SPIFFE mTLS), and openmsp-web:${IMAGE_TAG} ==="
+  echo "=== 6. ${SMOKE_BACKEND_LABEL} Launching built openmsp-control-plane:${IMAGE_TAG}, openmsp-worker-ts:${IMAGE_TAG} (:8443 SPIFFE mTLS), and openmsp-web:${IMAGE_TAG} with Helm-rendered envs ==="
   allocate_unique_smoke_ports
   start_net_container "openmsp-control-plane-$$" \
     --network-alias openmsp-control-plane \
@@ -459,36 +661,7 @@ EOF
     -p "127.0.0.1:${CP_PORT}:8080" \
     -p "127.0.0.1:${METRICS_PORT}:9090" \
     -v "${TLS_DIR}/server:/var/run/secrets/openmsp-internal-tls:ro" \
-    -e OPENMSP_PROFILE=k3d-dev \
-    -e OPENMSP_DOMAIN=openmsp.local \
-    -e OPENMSP_INTERNAL_WORKER_ADDR=:8443 \
-    -e OPENMSP_INTERNAL_TLS_CERT_FILE=/var/run/secrets/openmsp-internal-tls/tls.crt \
-    -e OPENMSP_INTERNAL_TLS_KEY_FILE=/var/run/secrets/openmsp-internal-tls/tls.key \
-    -e OPENMSP_INTERNAL_TLS_CA_FILE=/var/run/secrets/openmsp-internal-tls/ca.crt \
-    -e OPENMSP_PG_HOST=openmsp-pg-dev \
-    -e OPENMSP_PG_REPLICATION_HOST=openmsp-pg-dev \
-    -e OPENMSP_PG_DATABASE=openmsp_core \
-    -e OPENMSP_PG_ROLE=openmsp_app \
-    -e "OPENMSP_PG_PASSWORD=${PG_APP_PW}" \
-    -e "OPENMSP_PG_WAL_PASSWORD=${PG_WAL_PW}" \
-    -e OPENMSP_NATS_URL=nats://openmsp-nats:4222 \
-    -e OPENMSP_OPENBAO_ADDR=http://openmsp-openbao:8200 \
-    -e "OPENMSP_OPENBAO_TOKEN=${BAO_TOK}" \
-    -e OPENMSP_SPICEDB_ADDR=openmsp-spicedb:50051 \
-    -e "OPENMSP_SPICEDB_PSK=${SPICE_PSK}" \
-    -e OPENMSP_NEO4J_PROJECTOR_COUNT=1 \
-    -e OPENMSP_NEO4J_HEADLESS_SVC=openmsp-neo4j-projector \
-    -e "OPENMSP_NEO4J_PASSWORD=${NEO_PW}" \
-    -e OPENMSP_TEMPORAL_ADDR=openmsp-temporal:7233 \
-    -e OPENMSP_TEMPORAL_NAMESPACE=openmsp-system \
-    -e OPENMSP_OBJECT_STORE_DRIVER=s3 \
-    -e OPENMSP_S3_INTERNAL_ENDPOINT=http://openmsp-seaweedfs:8333 \
-    -e OPENMSP_S3_PUBLIC_ENDPOINT=http://localhost:8333 \
-    -e OPENMSP_S3_REGION=eu-north-1 \
-    -e OPENMSP_S3_ATTACHMENTS_BUCKET=openmsp-attachments \
-    -e OPENMSP_S3_AUDIT_WORM_BUCKET=openmsp-audit-worm \
-    -e "OPENMSP_S3_ACCESS_KEY=${S3_AK}" \
-    -e "OPENMSP_S3_SECRET_KEY=${S3_SK}" \
+    --env-file "${CP_ENV_FILE}" \
     "${REGISTRY}/openmsp-control-plane:${IMAGE_TAG}"
 
   start_net_container "openmsp-worker-ts-$$" \
@@ -496,16 +669,7 @@ EOF
     --user 65532:65532 --read-only --tmpfs /tmp \
     -p "127.0.0.1:${WORKER_HEALTH_PORT}:8081" \
     -v "${TLS_DIR}/worker:/var/run/secrets/openmsp-worker-spiffe:ro" \
-    -e OPENMSP_PROFILE=k3d-dev \
-    -e OPENMSP_WORKER_HEALTH_PORT=8081 \
-    -e OPENMSP_TEMPORAL_ADDR=openmsp-temporal:7233 \
-    -e OPENMSP_TEMPORAL_NAMESPACE=openmsp-system \
-    -e OPENMSP_CONTROL_PLANE_URL=https://openmsp-control-plane:8443 \
-    -e OPENMSP_CONTROL_PLANE_INTERNAL_URL=https://openmsp-control-plane:8443 \
-    -e OPENMSP_INTERNAL_TLS_CERT_FILE=/var/run/secrets/openmsp-worker-spiffe/tls.crt \
-    -e OPENMSP_INTERNAL_TLS_KEY_FILE=/var/run/secrets/openmsp-worker-spiffe/tls.key \
-    -e OPENMSP_INTERNAL_TLS_CA_FILE=/var/run/secrets/openmsp-worker-spiffe/ca.crt \
-    -e NODE_EXTRA_CA_CERTS=/var/run/secrets/openmsp-worker-spiffe/ca.crt \
+    --env-file "${WORKER_ENV_FILE}" \
     "${REGISTRY}/openmsp-worker-ts:${IMAGE_TAG}"
 
   start_net_container "openmsp-web-$$" \
@@ -517,13 +681,13 @@ EOF
     -p "127.0.0.1:${WEB_PORT}:8080" \
     "${REGISTRY}/openmsp-web:${IMAGE_TAG}"
 
-  # Verify openmsp-edge-worker:1.0.0 entrypoint loads cleanly under --user 65532:65532 --read-only
+  # Verify openmsp-edge-worker:${IMAGE_TAG} entrypoint loads cleanly under --user 65532:65532 --read-only
   docker run --rm --user 65532:65532 --read-only --tmpfs /tmp \
     --entrypoint node "${REGISTRY}/openmsp-edge-worker:${IMAGE_TAG}" \
     -e "import('/app/dist/index.js').then(() => process.exit(0))"
 fi
 
-echo "=== 7. Verifying live Control-Plane (:8080), Isolated Metrics (:9090), Worker-TS (:8081), SCIM 2.0, On-Call, TMF v5 & Web (:80) ==="
+echo "=== 7. ${SMOKE_BACKEND_LABEL} Verifying live Control-Plane (:8080), Isolated Metrics (:9090), Worker-TS (:8081), SCIM 2.0, On-Call, TMF v5 & Web (:80) ==="
 wait_http_ok "http://127.0.0.1:${CP_PORT}/livez" "Control-Plane /livez"
 wait_http_ok "http://127.0.0.1:${CP_PORT}/readyz" "Control-Plane /readyz"
 wait_http_ok "http://127.0.0.1:${WORKER_HEALTH_PORT}/readyz" "Worker-TS /readyz (Temporal openmsp-system connected)"
@@ -552,6 +716,25 @@ for metric in \
     exit 1
   fi
 done
+
+# Verify nonzero seeded Prometheus fleet gauges on :9090/metrics (D15 regression gate)
+for gauge in \
+  "openmsp_tenants_total" \
+  "openmsp_work_items_total" \
+  "openmsp_alarms_total"; do
+  gauge_val="$(awk -v m="${gauge}" '$1 == m { print $2; exit }' <<<"${METRICS_BODY}")"
+  if [[ -z "${gauge_val}" ]] || ! awk -v v="${gauge_val}" 'BEGIN { exit !(v + 0 > 0) }'; then
+    echo "Expected nonzero seeded Prometheus fleet gauge ${gauge} > 0 on :9090/metrics, got '${gauge_val}'" >&2
+    exit 1
+  fi
+done
+if grep -q '^openmsp_metrics_scrape_errors_total ' <<<"${METRICS_BODY}"; then
+  scrape_errs="$(awk '$1 == "openmsp_metrics_scrape_errors_total" { print $2; exit }' <<<"${METRICS_BODY}")"
+  if ! awk -v v="${scrape_errs}" 'BEGIN { exit !(v + 0 == 0) }'; then
+    echo "Expected openmsp_metrics_scrape_errors_total == 0 on healthy stack, got '${scrape_errs}'" >&2
+    exit 1
+  fi
+fi
 
 # Mint signed dev JWT for MSP Lead SRE Astrid
 DEV_JWT="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/auth/dev/token" \
@@ -641,4 +824,8 @@ curl -fsS -D "${WEB_HEADERS}" "http://127.0.0.1:${WEB_PORT}/on-call" >/dev/null
 grep -qi "^Content-Security-Policy:" "${WEB_HEADERS}"
 rm -f "${WEB_HEADERS}"
 
-echo "=== OpenMSP v${IMAGE_TAG} k3d + Helm live cluster smoke PASSED ==="
+if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
+  echo "=== [K3D-CLUSTER] OpenMSP v${IMAGE_TAG} live k3d + Helm cluster smoke PASSED ==="
+else
+  echo "=== [DOCKER-FALLBACK] OpenMSP v${IMAGE_TAG} Helm-rendered container smoke PASSED (Kubernetes k3d cluster test SKIPPED: /proc/sys/kernel/keys unavailable) ==="
+fi

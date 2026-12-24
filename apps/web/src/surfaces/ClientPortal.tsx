@@ -21,7 +21,7 @@ import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import React, { useEffect, useId, useState } from "react"
+import React, { useCallback, useEffect, useId, useMemo, useState } from "react"
 
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
@@ -30,14 +30,17 @@ import {
   approvalsCollection,
   beginOidcPkceAuthorizeFlow,
   getControlPlaneAuthConfig,
+  isTerminalWorkItemState,
   isWorkspaceEligibleRole,
   JIT_ROLE_FORM_LAYOUT,
   JIT_ROLE_JSON_SCHEMA,
   K8S_NAMESPACE_FORM_LAYOUT,
   K8S_NAMESPACE_JSON_SCHEMA,
   PERSONA_PRESETS,
+  projectApprovalMutationResponse,
+  projectWorkItemMutationResponse,
+  reconcileRequesterWorkItems,
   runWithResilientRpc,
-  upsertCollectionRow,
   workItemsCollection,
 } from "../runtime/openmsp_data"
 
@@ -213,7 +216,7 @@ const styles = stylex.create({
   intentStack: {
     display: "flex",
     flexDirection: "column",
-    gap: "0.375rem",
+    gap: "0.5rem",
   },
   intentRow: {
     display: "flex",
@@ -251,6 +254,11 @@ const styles = stylex.create({
     fontWeight: 550,
     color: tokens.textSecondary,
   },
+  mutedText: {
+    margin: 0,
+    fontSize: "0.75rem",
+    color: tokens.textSecondary,
+  },
   buttonRow: {
     display: "flex",
     alignItems: "center",
@@ -258,6 +266,20 @@ const styles = stylex.create({
     flexWrap: "wrap",
   },
 })
+
+interface PortalScopedDraft {
+  readonly intentInput: string
+  readonly supportTitle: string
+  readonly supportDescription: string
+  readonly selectedServiceUri: string
+}
+
+const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
+  intentInput: "",
+  supportTitle: "",
+  supportDescription: "",
+  selectedServiceUri: "",
+}
 
 export function ClientPortal(props: {
   readonly scheme: ColorSchemePreference
@@ -274,6 +296,8 @@ export function ClientPortal(props: {
   const blueprintSelectId = useId()
   const ticketTitleId = useId()
   const ticketDescId = useId()
+  const ticketServiceSelectId = useId()
+  const orderServiceSelectId = useId()
 
   const [tenantId, setTenantId] = useState<string>(persona.boundTenantId ?? "")
   const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("")
@@ -285,17 +309,20 @@ export function ClientPortal(props: {
   >([])
   const [showSupportTicketComposer, setShowSupportTicketComposer] =
     useState(false)
-  const [supportTitle, setSupportTitle] = useState("")
-  const [supportDescription, setSupportDescription] = useState("")
   const [selectedWorkItemForFiles, setSelectedWorkItemForFiles] = useState<
     string | null
   >(null)
 
-  const [intentInput, setIntentInput] = useState<string>(
-    "Provision a staging Kubernetes namespace for payments-sandbox",
-  )
+  // W07: Scope all portal drafts strictly by (actorId, effectiveTenantId)
+  const [draftsByScope, setDraftsByScope] = useState<
+    Record<string, PortalScopedDraft>
+  >({})
+
   const [intentFeedback, setIntentFeedback] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
+  const [ticketSubmitting, setTicketSubmitting] = useState(false)
+  const [reconcilingTickets, setReconcilingTickets] = useState(false)
+  const [reconcileError, setReconcileError] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string>("")
 
   useEffect(() => {
@@ -309,9 +336,12 @@ export function ClientPortal(props: {
 
   const tenantsQuery = useQuery({
     queryKey: ["portal-tenants", persona.actorId, persona.role],
-    queryFn: () =>
-      runWithResilientRpc("PartyService.ListAuthorizedTenants", (c, signal) =>
-        c.party.listAuthorizedTenants({}, { signal }),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "PartyService.ListAuthorizedTenants",
+        (c, rpcSignal) =>
+          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
+        { signal },
       ),
   })
 
@@ -322,20 +352,92 @@ export function ClientPortal(props: {
     portalTenants.find((t) => t.id === tenantId) ?? portalTenants[0]
   const effectiveTenantId = activeTenant?.id ?? (persona.boundTenantId ?? "")
 
+  const draftScopeKey = `${persona.actorId}|${effectiveTenantId}`
+  const currentDraft = draftsByScope[draftScopeKey] ?? DEFAULT_PORTAL_DRAFT
+
+  const patchCurrentDraft = useCallback(
+    (patch: Partial<PortalScopedDraft>, scopeOverride?: string) => {
+      const targetScope = scopeOverride ?? draftScopeKey
+      setDraftsByScope((prev) => ({
+        ...prev,
+        [targetScope]: {
+          ...(prev[targetScope] ?? DEFAULT_PORTAL_DRAFT),
+          ...patch,
+        },
+      }))
+    },
+    [draftScopeKey],
+  )
+
+  useEffect(() => {
+    setSelectedWorkItemForFiles(null)
+    setCitedKnowledge([])
+    setIntentFeedback(null)
+    setFormError(null)
+  }, [effectiveTenantId, persona.actorId])
+
+  // W15: Enable subscribed service (CFS) query for ALL portal personas including client_requester!
   const cfsQuery = useQuery({
     queryKey: ["portal-cfs", persona.actorId, persona.role, effectiveTenantId],
-    enabled: Boolean(effectiveTenantId) && persona.role !== "client_requester",
-    queryFn: () =>
-      runWithResilientRpc("TopologyService.ListNodes", (c, signal) =>
-        c.topology.listNodes(
-          {
-            tenantId: effectiveTenantId,
-            sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-          },
-          { signal },
-        ),
+    enabled: Boolean(effectiveTenantId),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "TopologyService.ListNodes",
+        (c, rpcSignal) =>
+          c.topology.listNodes(
+            {
+              tenantId: effectiveTenantId,
+              sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
+            },
+            { signal: rpcSignal },
+          ),
+        { signal },
       ),
   })
+
+  const subscribedServices = cfsQuery.data?.nodes ?? []
+
+  // Validate selectedServiceUri belongs to the current tenant's real subscribed services (or "" for no association)
+  const validSelectedServiceUri = useMemo(() => {
+    if (!currentDraft.selectedServiceUri) return ""
+    return subscribedServices.some(
+      (s) => s.sidUri === currentDraft.selectedServiceUri,
+    )
+      ? currentDraft.selectedServiceUri
+      : ""
+  }, [currentDraft.selectedServiceUri, subscribedServices])
+
+  // W15: Reconcile complete requester work-item list on tenant change & window focus (removing vanished items)
+  const runRequesterReconcile = useCallback(async () => {
+    if (persona.role !== "client_requester" || !effectiveTenantId) {
+      return
+    }
+    setReconcilingTickets(true)
+    setReconcileError(null)
+    try {
+      await reconcileRequesterWorkItems(effectiveTenantId)
+    } catch (err) {
+      setReconcileError(
+        err instanceof Error
+          ? err.message
+          : "Failed to refresh support tickets.",
+      )
+    } finally {
+      setReconcilingTickets(false)
+    }
+  }, [persona.role, effectiveTenantId])
+
+  useEffect(() => {
+    if (persona.role !== "client_requester" || !effectiveTenantId) {
+      return
+    }
+    void runRequesterReconcile()
+    const onFocus = () => {
+      void runRequesterReconcile()
+    }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [persona.role, effectiveTenantId, runRequesterReconcile])
 
   const catalogQuery = useQuery({
     queryKey: [
@@ -345,14 +447,15 @@ export function ClientPortal(props: {
       effectiveTenantId,
     ],
     enabled: Boolean(effectiveTenantId),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       runWithResilientRpc(
         "CatalogService.ResolveEffectiveCatalog",
-        (c, signal) =>
+        (c, rpcSignal) =>
           c.catalog.resolveEffectiveCatalog(
             { tenantId: effectiveTenantId },
-            { signal },
+            { signal: rpcSignal },
           ),
+        { signal },
       ),
   })
 
@@ -364,14 +467,15 @@ export function ClientPortal(props: {
       effectiveTenantId,
     ],
     enabled: Boolean(effectiveTenantId) && persona.role !== "client_requester",
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       runWithResilientRpc(
         "CatalogService.ListTenantUsageStatements",
-        (c, signal) =>
+        (c, rpcSignal) =>
           c.catalog.listTenantUsageStatements(
             { tenantId: effectiveTenantId },
-            { signal },
+            { signal: rpcSignal },
           ),
+        { signal },
       ),
   })
   const latestUsageStatement = usageStatementsQuery.data?.statements[0]
@@ -394,13 +498,16 @@ export function ClientPortal(props: {
 
   const handleRouteIntent = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!effectiveTenantId || !currentDraft.intentInput.trim()) return
+    const capturedScope = draftScopeKey
+    const utterance = currentDraft.intentInput.trim()
     setFormError(null)
     try {
       const routed = await runWithResilientRpc(
         "CatalogService.RouteConversationalIntent",
         (c, signal) =>
           c.catalog.routeConversationalIntent(
-            { tenantId: effectiveTenantId, userUtterance: intentInput },
+            { tenantId: effectiveTenantId, userUtterance: utterance },
             { signal },
           ),
       )
@@ -408,8 +515,13 @@ export function ClientPortal(props: {
       setCitedKnowledge(routed.citedKnowledge ?? [])
       if (routed.recommendedWorkItemKind === WorkItemKind.TROUBLE_TICKET) {
         setShowSupportTicketComposer(true)
-        setSupportTitle(intentInput.slice(0, 96))
-        setSupportDescription(intentInput)
+        patchCurrentDraft(
+          {
+            supportTitle: utterance.slice(0, 96),
+            supportDescription: utterance,
+          },
+          capturedScope,
+        )
       }
       if (routed.recommendedBlueprintId) {
         setSelectedBlueprintId(routed.recommendedBlueprintId)
@@ -425,18 +537,19 @@ export function ClientPortal(props: {
       setFormError(
         err instanceof Error
           ? err.message
-          : "Conversational intent routing failed.",
+          : "Conversational intent routing failed. Your input has been preserved.",
       )
     }
   }
 
+  // W02 & W15: Never fabricate a default CFS URI; preserve form state on failure!
   const handleSubmitDynamicCatalogOrder = async (
     validatedFields: Record<string, unknown>,
   ) => {
-    if (!activeBlueprint) return
+    if (!activeBlueprint || !effectiveTenantId) return
     setFormError(null)
-    const targetCfs =
-      cfsQuery.data?.nodes[0]?.sidUri ?? `sid:cfs:${effectiveTenantId}:default`
+    const targetCfs = validSelectedServiceUri
+    const impactedUris = targetCfs ? [targetCfs] : []
     const charsJson = JSON.stringify(validatedFields)
     const primarySlug =
       String(
@@ -447,122 +560,121 @@ export function ClientPortal(props: {
     const orderTitle = `${activeBlueprint.title}: ${primarySlug}`
     const orderDescription = `Ordered ${activeBlueprint.key}@v${activeBlueprint.majorVersion}.${activeBlueprint.minorVersion} from ${activeTenant?.whiteLabelConfig?.brandName ?? "Service Portal"}.`
 
-    const created = await runWithResilientRpc(
-      "OperationsService.CreateWorkItem",
-      (c, signal) =>
-        c.operations.createWorkItem(
-          {
-            tenantId: effectiveTenantId,
-            kind: WorkItemKind.SERVICE_ORDER,
-            title: orderTitle,
-            descriptionMd: orderDescription,
-            severity: SeverityLevel.MINOR,
-            priority: 3,
-            visibility: VisibilityTier.PUBLIC_REQUESTER,
-            blueprintId: activeBlueprint.id,
-            customFieldsJson: charsJson,
-            impactedCfsUris: [targetCfs],
-            orderItems: [
-              {
-                itemCode: `item-${primarySlug}`,
-                orderAction: OrderItemAction.ADD,
-                blueprintId: activeBlueprint.id,
-                targetCfsUri: targetCfs,
-                serviceCharacteristicsJson: charsJson,
-              },
-            ],
-          },
-          { signal },
-        ),
-    )
-
-    if (created.workItem) {
-      upsertCollectionRow(workItemsCollection, {
-        id: created.workItem.id,
-        displayKey: created.workItem.displayKey,
-        tenantId: created.workItem.tenantId,
-        kind: WorkItemKind.SERVICE_ORDER,
-        title: created.workItem.title,
-        descriptionMd: created.workItem.descriptionTokenizedMd,
-        lifecycleState: created.workItem.lifecycleState,
-        severity: created.workItem.severity,
-        priority: created.workItem.priority,
-        visibility: VisibilityTier.PUBLIC_REQUESTER,
-        assignedTeamId: created.workItem.assignedTeamId || "",
-        primaryResourceUri: targetCfs,
-        impactedCfsUris: [targetCfs],
-        slaRemainingSecs: 7200,
-        slaClockRunning: true,
-        orderItemCount: created.workItem.orderItems.length,
-        version: created.workItem.version,
-      })
-      setSelectedWorkItemForFiles(created.workItem.id)
-      setIntentFeedback(
-        `Submitted Service Order ${created.workItem.displayKey} (${created.workItem.orderItems.length} item queued).`,
-      )
-      setStatusMsg(`Submitted service order ${created.workItem.displayKey}`)
-    }
-  }
-
-  const handleCreateSupportTicket = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!supportTitle.trim()) return
-    setFormError(null)
     try {
-      const targetCfs =
-        cfsQuery.data?.nodes[0]?.sidUri ??
-        `sid:cfs:${effectiveTenantId}:default`
       const created = await runWithResilientRpc(
         "OperationsService.CreateWorkItem",
         (c, signal) =>
           c.operations.createWorkItem(
             {
+              idempotencyKey: newUuidV7(),
               tenantId: effectiveTenantId,
-              kind: WorkItemKind.TROUBLE_TICKET,
-              title: supportTitle.trim(),
-              descriptionMd:
-                supportDescription.trim() || supportTitle.trim(),
+              kind: WorkItemKind.SERVICE_ORDER,
+              title: orderTitle,
+              descriptionMd: orderDescription,
               severity: SeverityLevel.MINOR,
               priority: 3,
               visibility: VisibilityTier.PUBLIC_REQUESTER,
-              impactedCfsUris: [targetCfs],
+              blueprintId: activeBlueprint.id,
+              customFieldsJson: charsJson,
+              impactedCfsUris: impactedUris,
+              orderItems: [
+                {
+                  itemCode: `item-${primarySlug}`,
+                  orderAction: OrderItemAction.ADD,
+                  blueprintId: activeBlueprint.id,
+                  targetCfsUri: targetCfs,
+                  serviceCharacteristicsJson: charsJson,
+                },
+              ],
             },
             { signal },
           ),
       )
+
       if (created.workItem) {
-        upsertCollectionRow(workItemsCollection, {
-          id: created.workItem.id,
-          displayKey: created.workItem.displayKey,
-          tenantId: created.workItem.tenantId,
-          kind: WorkItemKind.TROUBLE_TICKET,
-          title: created.workItem.title,
-          descriptionMd: created.workItem.descriptionTokenizedMd,
-          lifecycleState: created.workItem.lifecycleState,
-          severity: created.workItem.severity,
-          priority: created.workItem.priority,
-          visibility: VisibilityTier.PUBLIC_REQUESTER,
-          assignedTeamId: created.workItem.assignedTeamId || "",
-          primaryResourceUri: targetCfs,
-          impactedCfsUris: [targetCfs],
-          slaRemainingSecs: 3600,
-          slaClockRunning: true,
-          orderItemCount: 0,
-          version: created.workItem.version,
+        await projectWorkItemMutationResponse(created.workItem, {
+          ephemeralRamOnly: false,
         })
         setSelectedWorkItemForFiles(created.workItem.id)
-        setShowSupportTicketComposer(false)
-        setSupportTitle("")
-        setSupportDescription("")
         setIntentFeedback(
-          `Opened Support Ticket ${created.workItem.displayKey}. You can attach diagnostic files below.`,
+          `Submitted Service Order ${created.workItem.displayKey} (${created.workItem.orderItems.length} item queued).`,
         )
-        setStatusMsg(`Opened support ticket ${created.workItem.displayKey}`)
+        setStatusMsg(`Submitted service order ${created.workItem.displayKey}`)
       }
     } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : "Support ticket creation failed",
+      const msg =
+        err instanceof Error
+          ? `${err.message} Your order form inputs have been preserved; retry once the service is available.`
+          : "Service order submission failed. Your form inputs have been preserved."
+      setFormError(msg)
+      throw err
+    }
+  }
+
+  // W02, W07 & W15: Fail-closed on 503 preserving unsent draft; NEVER fabricate default CFS URI!
+  const handleCreateSupportTicket = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!effectiveTenantId || ticketSubmitting) return
+    const trimmedTitle = currentDraft.supportTitle.trim()
+    if (!trimmedTitle) return
+
+    const capturedScope = draftScopeKey
+    const capturedDescription =
+      currentDraft.supportDescription.trim() || trimmedTitle
+    const targetCfs = validSelectedServiceUri
+    const impactedUris = targetCfs ? [targetCfs] : []
+
+    setFormError(null)
+    setTicketSubmitting(true)
+    try {
+      const created = await runWithResilientRpc(
+        "OperationsService.CreateWorkItem",
+        (c, signal) =>
+          c.operations.createWorkItem(
+            {
+              idempotencyKey: newUuidV7(),
+              tenantId: effectiveTenantId,
+              kind: WorkItemKind.TROUBLE_TICKET,
+              title: trimmedTitle,
+              descriptionMd: capturedDescription,
+              severity: SeverityLevel.MINOR,
+              priority: 3,
+              visibility: VisibilityTier.PUBLIC_REQUESTER,
+              impactedCfsUris: impactedUris,
+            },
+            { signal },
+          ),
       )
+      if (!created.workItem) {
+        throw new Error(
+          "Server did not confirm ticket creation. Your draft has been preserved; please retry.",
+        )
+      }
+      await projectWorkItemMutationResponse(created.workItem, {
+        ephemeralRamOnly: false,
+      })
+      setSelectedWorkItemForFiles(created.workItem.id)
+      setShowSupportTicketComposer(false)
+      patchCurrentDraft(
+        {
+          supportTitle: "",
+          supportDescription: "",
+        },
+        capturedScope,
+      )
+      setIntentFeedback(
+        `Opened Support Ticket ${created.workItem.displayKey}. You can attach diagnostic files below.`,
+      )
+      setStatusMsg(`Opened support ticket ${created.workItem.displayKey}`)
+    } catch (err) {
+      // W02: Preserve supportTitle and supportDescription in composer so user can retry!
+      setFormError(
+        err instanceof Error
+          ? `Support ticket could not be submitted (${err.message}). Your draft has been preserved; retry when connectivity returns.`
+          : "Support ticket could not be submitted. Your draft has been preserved; retry when connectivity returns.",
+      )
+    } finally {
+      setTicketSubmitting(false)
     }
   }
 
@@ -595,10 +707,12 @@ export function ClientPortal(props: {
         (c, signal) =>
           c.intelligence.decideApprovalRequest(
             {
+              idempotencyKey: newUuidV7(),
               tenantId: effectiveTenantId,
               approvalRequestId: aprId,
               expectedPayloadJcsSha256: expectedJcs,
               approved: true,
+              amendOnly: false,
               decisionReason:
                 "Client Production Owner co-sign from Service Portal",
             },
@@ -606,19 +720,7 @@ export function ClientPortal(props: {
           ),
       )
       if (res.approval) {
-        upsertCollectionRow(approvalsCollection, {
-          id: res.approval.id,
-          tenantId: res.approval.tenantId,
-          workItemId: res.approval.workItemId,
-          agentExecutionId: res.approval.agentExecutionId,
-          mcpToolName: res.approval.mcpToolName,
-          currentPayloadJson: res.approval.currentPayloadJson,
-          currentPayloadJcsSha256: res.approval.currentPayloadJcsSha256,
-          requireClientProdCosign: true,
-          decisionCount: res.approval.decisions.length,
-          status: res.approval.status,
-          lastModifierPseudonymId: res.approval.lastModifierPseudonymId ?? "",
-        })
+        await projectApprovalMutationResponse(res.approval)
       }
       setIntentFeedback(
         res.quorumFullySatisfied
@@ -706,8 +808,6 @@ export function ClientPortal(props: {
                   value={effectiveTenantId}
                   onChange={(e) => {
                     setTenantId(e.target.value)
-                    setIntentFeedback(null)
-                    setCitedKnowledge([])
                   }}
                   {...stylex.props(styles.select)}
                 >
@@ -811,6 +911,17 @@ export function ClientPortal(props: {
         </header>
 
         <main {...stylex.props(styles.container)}>
+          {tenantsQuery.isError ? (
+            <InlineAlert
+              tone="error"
+              message={
+                tenantsQuery.error instanceof Error
+                  ? `Unable to load authorized organizations: ${tenantsQuery.error.message}`
+                  : "Unable to load authorized organizations."
+              }
+            />
+          ) : null}
+
           {intentFeedback ? (
             <InlineAlert
               tone="healthy"
@@ -832,15 +943,42 @@ export function ClientPortal(props: {
             <section {...stylex.props(styles.card)}>
               <div {...stylex.props(styles.cardHeader)}>
                 <h2 {...stylex.props(styles.cardTitle)}>Subscribed Services</h2>
-                <StatusBadge tone="accent">
-                  {(cfsQuery.data?.nodes ?? []).length} Active
-                </StatusBadge>
+                {cfsQuery.isPending ? (
+                  <StatusBadge tone="neutral">Loading</StatusBadge>
+                ) : cfsQuery.isError ? (
+                  <StatusBadge tone="critical">Query Failed</StatusBadge>
+                ) : (
+                  <StatusBadge tone="accent">
+                    {subscribedServices.length} Active
+                  </StatusBadge>
+                )}
               </div>
 
-              {(cfsQuery.data?.nodes ?? []).map((cfs) => {
+              {cfsQuery.isError ? (
+                <InlineAlert
+                  tone="error"
+                  message={
+                    cfsQuery.error instanceof Error
+                      ? cfsQuery.error.message
+                      : "Failed to load subscribed services."
+                  }
+                />
+              ) : null}
+
+              {!cfsQuery.isPending &&
+              !cfsQuery.isError &&
+              subscribedServices.length === 0 ? (
+                <p {...stylex.props(styles.mutedText)}>
+                  No subscribed customer-facing services are currently attached
+                  to this organization.
+                </p>
+              ) : null}
+
+              {subscribedServices.map((cfs) => {
+                // W15: Share canonical terminal-state rule (RESOLVED, CLOSED, COMPLETED, CANCELLED are NOT degraded!)
                 const hasActiveIncident = clientVisibleItems.some(
                   (wi) =>
-                    wi.lifecycleState !== "RESOLVED" &&
+                    !isTerminalWorkItemState(wi.lifecycleState) &&
                     wi.kind === WorkItemKind.TROUBLE_TICKET &&
                     wi.impactedCfsUris.includes(cfs.sidUri),
                 )
@@ -880,7 +1018,7 @@ export function ClientPortal(props: {
                         <div>
                           <strong>{apr.mcpToolName}</strong>
                           <div {...stylex.props(styles.domainText)}>
-                            JCS {apr.currentPayloadJcsSha256.slice(0, 16)}…
+                            JCS {apr.currentPayloadJcsSha256.slice(0, 16)}...
                           </div>
                         </div>
                         <Button
@@ -888,7 +1026,7 @@ export function ClientPortal(props: {
                           variant="primary"
                           disabled={blockedByOwnEdit}
                           onClick={() =>
-                            handleClientCosign(
+                            void handleClientCosign(
                               apr.id,
                               apr.currentPayloadJcsSha256,
                             )
@@ -910,7 +1048,24 @@ export function ClientPortal(props: {
                 <h3 {...stylex.props(styles.cardTitle)}>
                   Tickets &amp; Service Orders ({clientVisibleItems.length})
                 </h3>
+                {persona.role === "client_requester" ? (
+                  <Button
+                    compact
+                    disabled={reconcilingTickets}
+                    onClick={() => void runRequesterReconcile()}
+                  >
+                    {reconcilingTickets ? "Refreshing..." : "Refresh"}
+                  </Button>
+                ) : null}
               </div>
+
+              {reconcileError ? (
+                <InlineAlert
+                  tone="error"
+                  message={reconcileError}
+                  onDismiss={() => setReconcileError(null)}
+                />
+              ) : null}
 
               {clientVisibleItems.map((wi) => {
                 const isSelected = activeFileWorkItem?.id === wi.id
@@ -935,7 +1090,7 @@ export function ClientPortal(props: {
                     <div {...stylex.props(styles.buttonRow)}>
                       <StatusBadge
                         tone={
-                          wi.lifecycleState === "RESOLVED"
+                          isTerminalWorkItemState(wi.lifecycleState)
                             ? "healthy"
                             : "neutral"
                         }
@@ -957,6 +1112,7 @@ export function ClientPortal(props: {
 
               {activeFileWorkItem ? (
                 <WorkItemAttachmentsPanel
+                  key={`${persona.actorId}|${activeFileWorkItem.tenantId}|${activeFileWorkItem.id}`}
                   tenantId={activeFileWorkItem.tenantId}
                   workItemId={activeFileWorkItem.id}
                   persona={persona}
@@ -991,7 +1147,8 @@ export function ClientPortal(props: {
                       </div>
                       <div {...stylex.props(styles.domainText)}>
                         JCS SHA-256:{" "}
-                        {latestUsageStatement.jcsStatementSha256.slice(0, 18)}…
+                        {latestUsageStatement.jcsStatementSha256.slice(0, 18)}
+                        ...
                       </div>
                     </div>
                     <StatusBadge tone="accent">TMF635 v5</StatusBadge>
@@ -1020,7 +1177,7 @@ export function ClientPortal(props: {
 
               <search>
                 <form
-                  onSubmit={handleRouteIntent}
+                  onSubmit={(e) => void handleRouteIntent(e)}
                   {...stylex.props(styles.intentStack)}
                 >
                   <label
@@ -1037,8 +1194,11 @@ export function ClientPortal(props: {
                       <input
                         id={intentInputId}
                         type="search"
-                        value={intentInput}
-                        onChange={(e) => setIntentInput(e.target.value)}
+                        value={currentDraft.intentInput}
+                        placeholder="Provision a staging Kubernetes namespace for payments-sandbox"
+                        onChange={(e) =>
+                          patchCurrentDraft({ intentInput: e.target.value })
+                        }
                         {...stylex.props(styles.input)}
                       />
                     </div>
@@ -1084,8 +1244,13 @@ export function ClientPortal(props: {
                           compact
                           onClick={() => {
                             setShowSupportTicketComposer(true)
-                            setSupportTitle(intentInput.slice(0, 96))
-                            setSupportDescription(intentInput)
+                            patchCurrentDraft({
+                              supportTitle: currentDraft.intentInput.slice(
+                                0,
+                                96,
+                              ),
+                              supportDescription: currentDraft.intentInput,
+                            })
                           }}
                         >
                           Still Need Support Ticket
@@ -1098,7 +1263,7 @@ export function ClientPortal(props: {
 
               {showSupportTicketComposer ? (
                 <form
-                  onSubmit={handleCreateSupportTicket}
+                  onSubmit={(e) => void handleCreateSupportTicket(e)}
                   {...stylex.props(styles.intentStack)}
                 >
                   <label
@@ -1110,8 +1275,10 @@ export function ClientPortal(props: {
                       id={ticketTitleId}
                       type="text"
                       required
-                      value={supportTitle}
-                      onChange={(e) => setSupportTitle(e.target.value)}
+                      value={currentDraft.supportTitle}
+                      onChange={(e) =>
+                        patchCurrentDraft({ supportTitle: e.target.value })
+                      }
                       placeholder="API gateway timeout in staging"
                       {...stylex.props(styles.input)}
                     />
@@ -1121,20 +1288,88 @@ export function ClientPortal(props: {
                     <input
                       id={ticketDescId}
                       type="text"
-                      value={supportDescription}
-                      onChange={(e) => setSupportDescription(e.target.value)}
+                      value={currentDraft.supportDescription}
+                      onChange={(e) =>
+                        patchCurrentDraft({
+                          supportDescription: e.target.value,
+                        })
+                      }
                       placeholder="Include request IDs or affected endpoints"
                       {...stylex.props(styles.input)}
                     />
                   </label>
+                  <label
+                    htmlFor={ticketServiceSelectId}
+                    {...stylex.props(styles.label)}
+                  >
+                    <span>Affected Subscribed Service (Optional)</span>
+                    <select
+                      id={ticketServiceSelectId}
+                      value={validSelectedServiceUri}
+                      onChange={(e) =>
+                        patchCurrentDraft({
+                          selectedServiceUri: e.target.value,
+                        })
+                      }
+                      {...stylex.props(styles.select)}
+                    >
+                      <option value="">No specific service</option>
+                      {subscribedServices.map((cfs) => (
+                        <option key={cfs.sidUri} value={cfs.sidUri}>
+                          {cfs.displayName} ({cfs.sidUri})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <div>
-                    <Button type="submit" variant="primary">
-                      Create Support Ticket
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      disabled={ticketSubmitting || !effectiveTenantId}
+                    >
+                      {ticketSubmitting
+                        ? "Submitting Support Ticket..."
+                        : "Create Support Ticket"}
                     </Button>
                   </div>
                 </form>
               ) : (
                 <>
+                  {catalogQuery.isError ? (
+                    <InlineAlert
+                      tone="error"
+                      message={
+                        catalogQuery.error instanceof Error
+                          ? catalogQuery.error.message
+                          : "Failed to resolve tenant service catalog."
+                      }
+                    />
+                  ) : null}
+
+                  <label
+                    htmlFor={orderServiceSelectId}
+                    {...stylex.props(styles.label)}
+                  >
+                    <span>Target Subscribed Service (Optional)</span>
+                    <select
+                      id={orderServiceSelectId}
+                      value={validSelectedServiceUri}
+                      onChange={(e) =>
+                        patchCurrentDraft({
+                          selectedServiceUri: e.target.value,
+                        })
+                      }
+                      {...stylex.props(styles.select)}
+                    >
+                      <option value="">No specific service</option>
+                      {subscribedServices.map((cfs) => (
+                        <option key={cfs.sidUri} value={cfs.sidUri}>
+                          {cfs.displayName} ({cfs.sidUri})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
                   <label
                     htmlFor={blueprintSelectId}
                     {...stylex.props(styles.label)}

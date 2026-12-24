@@ -13,6 +13,7 @@ import "openmsp/v1/operations.proto";
 // server-held RAM-only session key wrapping `IndexedDB` ciphertext.
 service SyncService {
   rpc IssueBrowserCacheSessionKey(IssueBrowserCacheSessionKeyRequest) returns (IssueBrowserCacheSessionKeyResponse);
+  rpc BootstrapSyncSnapshot(BootstrapSyncSnapshotRequest) returns (BootstrapSyncSnapshotResponse);
   rpc StreamDeltas(StreamDeltasRequest) returns (stream StreamDeltasResponse);
 }
 
@@ -31,6 +32,13 @@ enum DeltaKind {
   DELTA_KIND_TOMBSTONE_SCOPE = 3;
   DELTA_KIND_RESET_REQUIRED = 4;
   DELTA_KIND_HEARTBEAT = 5;
+}
+
+enum DeltaEnvelopeKind {
+  DELTA_ENVELOPE_KIND_UNSPECIFIED = 0;
+  DELTA_ENVELOPE_KIND_RECORD_FULL = 1;
+  DELTA_ENVELOPE_KIND_RECORD_POINTER = 2;
+  DELTA_ENVELOPE_KIND_SLA_TIMER_UPDATE = 3;
 }
 
 message IssueBrowserCacheSessionKeyRequest {
@@ -61,6 +69,23 @@ message CfsHealthSummary {
   bool sla_at_risk = 6;
 }
 
+message BootstrapSyncSnapshotRequest {
+  repeated string tenant_ids = 1;
+  repeated SyncCollection subscribed_collections = 2;
+  string expected_store_epoch_id = 3;
+  ReadConsistency consistency = 4;
+}
+
+message BootstrapSyncSnapshotResponse {
+  string store_epoch_id = 1;
+  repeated ScopeCollectionCursor cursors = 2;
+  repeated WorkItem work_items = 3;
+  repeated Alarm alarms = 4;
+  repeated ApprovalRequestSummary approvals = 5;
+  repeated CfsHealthSummary cfs_health = 6;
+  ConsistencyMetadata consistency = 7;
+}
+
 message StreamDeltasRequest {
   string expected_store_epoch_id = 1;
   repeated ScopeCollectionCursor cursors = 2;
@@ -83,6 +108,8 @@ message EntityDelta {
     CfsHealthSummary cfs_health = 11;
   }
   google.protobuf.Timestamp emitted_at = 12;
+  DeltaEnvelopeKind envelope_kind = 13;
+  repeated SlaTimerSnapshot sla_timers = 14;
 }
 
 // Buf STANDARD `RPC_RESPONSE_STANDARD_NAME` compliant response wrapper

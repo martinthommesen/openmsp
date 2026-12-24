@@ -168,11 +168,11 @@ func DeterministicSemanticEmbed1024(cleanText string) []float32 {
 }
 
 type EmbedderConfig struct {
-	Endpoint                 string
-	Model                    string
-	APIKey                   string
-	AllowDeterministicInDev  bool
-	HTTPClient               *http.Client
+	Endpoint                string
+	Model                   string
+	APIKey                  string
+	AllowDeterministicInDev bool
+	HTTPClient              *http.Client
 }
 
 // Embedder produces 1024-dimensional `BAAI/bge-m3` embeddings over sanitized text via

@@ -415,26 +415,80 @@ export const makeEffectAiTriageReasoningLayer = (
     }),
   )
 
+export const UNCONFIGURED_REASONING_MODEL_ID = "unconfigured/observe-only"
+
 /**
- * Policy-Enforcing Local / `k3d-dev` Deterministic Reasoning Adapter (`M3H-Q10`):
- * Used when `OPENMSP_LLM_API_URL == ""` in local development so `k3d-dev` runs with zero
- * broken external endpoint dependencies while STILL enforcing `PartyService.GetTenant`
- * `LlmRoutingPolicy` and `scrubUntrustedTelemetryPii`!
+ * Fail-Closed Observe-Only Reasoning Layer (`K02`):
+ * Selected whenever `OPENMSP_LLM_API_URL` is absent so unconfigured workers NEVER invent
+ * synthetic remediation tool calls or hardcoded example revisions (`OBSERVE_ONLY_UNCONFIGURED`).
+ */
+export const makeUnconfiguredObserveOnlyReasoningLayer = (options?: {
+  readonly reason?: string
+}): Layer.Layer<TriageReasoningModel> => {
+  const detail =
+    options?.reason?.trim() ||
+    "OPENMSP_LLM_API_URL is not configured; automated remediation proposals are disabled (fail-closed)."
+
+  return Layer.succeed(TriageReasoningModel, {
+    modelId: UNCONFIGURED_REASONING_MODEL_ID,
+    synthesizeRemediation: (ctx) =>
+      Effect.sync(() => {
+        const scrubbedProblem = scrubUntrustedTelemetryPii(ctx.alarmProblem, "strict")
+        const scrubbedResource = scrubUntrustedTelemetryPii(
+          ctx.affectedResourceUri,
+          "strict",
+        )
+        return {
+          rootCauseMarkdown: `Observe-only diagnostic (unconfigured LLM): ${detail} Observed \`${scrubbedResource}\` (${scrubbedProblem}).`,
+          confidence: 0,
+          proposedMcpTool: "",
+          proposedToolInput: {},
+          observeOnlyReason: "OBSERVE_ONLY_UNCONFIGURED",
+        } satisfies TriageHypothesis
+      }),
+  })
+}
+
+/**
+ * Explicit Test/Demo Opt-In Policy-Enforcing Reasoning Adapter (`M3H-Q10` + `K02`):
+ * Fails closed to `OBSERVE_ONLY_UNCONFIGURED` by default and whenever `recentChanges` lacks
+ * real rollback evidence. Only emits a rollback proposal when `allowSyntheticDevProposals: true`
+ * is explicitly passed in a controlled test/demo fixture AND a real correlated ChangeEvent carries
+ * both `rollbackTarget` and `commitOrRunId`.
  */
 export const makePolicyEnforcingDevReasoningLayer = (options?: {
   readonly providerId?: string
   readonly modelName?: string
   readonly residencyRegion?: string
+  readonly allowSyntheticDevProposals?: boolean
   readonly resolveTenantPolicy?: EffectAiTriageLayerOptions["resolveTenantPolicy"]
 }): Layer.Layer<TriageReasoningModel> => {
   const providerId = options?.providerId ?? "ollama-eu-north"
   const modelName = options?.modelName ?? "qwen2.5-coder:32b"
   const residencyRegion = options?.residencyRegion ?? "eu-north-1"
+  const allowSynthetic = options?.allowSyntheticDevProposals === true
 
   return Layer.succeed(TriageReasoningModel, {
-    modelId: `${providerId}/${modelName}`,
+    modelId: allowSynthetic
+      ? `${providerId}/${modelName}`
+      : UNCONFIGURED_REASONING_MODEL_ID,
     synthesizeRemediation: (ctx) =>
       Effect.gen(function* () {
+        const scrubbedProblem = scrubUntrustedTelemetryPii(ctx.alarmProblem, "strict")
+        const scrubbedResource = scrubUntrustedTelemetryPii(
+          ctx.affectedResourceUri,
+          "strict",
+        )
+        if (!allowSynthetic) {
+          return {
+            rootCauseMarkdown: `Observe-only diagnostic: OPENMSP_LLM_API_URL is absent and synthetic dev proposals are disabled (fail-closed) for \`${scrubbedResource}\` (${scrubbedProblem}).`,
+            confidence: 0,
+            proposedMcpTool: "",
+            proposedToolInput: {},
+            observeOnlyReason: "OBSERVE_ONLY_UNCONFIGURED",
+          } satisfies TriageHypothesis
+        }
+
         const tenantId = (
           ctx.tenantId ??
           ctx.impactedServices[0]?.tenantId ??
@@ -483,15 +537,25 @@ export const makePolicyEnforcingDevReasoningLayer = (options?: {
         }
 
         const suspect = ctx.recentChanges[0]
-        const rollbackRev = suspect?.rollbackTarget || "7f3d901"
-        const commitId = suspect?.commitOrRunId || "a81f2c9"
-        const scrubbedProblem = scrubUntrustedTelemetryPii(ctx.alarmProblem, "strict")
+        const rollbackRev = (suspect?.rollbackTarget ?? "").trim()
+        const commitId = (suspect?.commitOrRunId ?? "").trim()
+        if (!suspect || !rollbackRev || !commitId) {
+          return {
+            rootCauseMarkdown: `Observe-only diagnostic: no correlated GitOps change with verified rollback target found for \`${scrubbedResource}\` (${scrubbedProblem}).`,
+            confidence: 0,
+            proposedMcpTool: "",
+            proposedToolInput: {},
+          } satisfies TriageHypothesis
+        }
+
+        const inferredApp =
+          ctx.affectedResourceUri.split("/").pop()?.trim() || "target-application"
         return {
-          rootCauseMarkdown: `Correlated alarm (${scrubbedProblem}) on \`${ctx.affectedResourceUri}\` with recent GitOps ChangeEvent \`${commitId}\`. Recommending rollback to verified revision \`${rollbackRev}\`.`,
+          rootCauseMarkdown: `Correlated alarm (${scrubbedProblem}) on \`${scrubbedResource}\` with recent GitOps ChangeEvent \`${commitId}\`. Recommending rollback to verified revision \`${rollbackRev}\`.`,
           confidence: 0.96,
           proposedMcpTool: argoCdRollbackTool.name,
           proposedToolInput: {
-            application: "payments-checkout",
+            application: inferredApp,
             target_sid_uri: ctx.affectedResourceUri,
             target_revision: rollbackRev,
             expected_current_revision: commitId,

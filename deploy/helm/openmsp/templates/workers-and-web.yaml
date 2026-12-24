@@ -2,7 +2,8 @@
 {{- $isProd := eq .Values.global.profile "production-ha" -}}
 {{- $secretName := include "openmsp.secretName" . -}}
 {{- $workerSpiffeSecret := include "openmsp.workerSpiffeSecretName" . -}}
-{{- $internalCpUrl := printf "https://openmsp-control-plane:%v" .Values.controlPlane.internalWorkerGateway.port -}}
+{{- $internalCpUrl := printf "https://openmsp-control-plane:%d" (int64 .Values.controlPlane.internalWorkerGateway.port) -}}
+{{- $edgeGatewayUrl := include "openmsp.edgeGatewayUrl" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,7 +13,7 @@ metadata:
     app.kubernetes.io/name: openmsp-worker-ts
     app.kubernetes.io/part-of: openmsp
 spec:
-  replicas: {{ ternary .Values.workerTs.replicas.productionHa .Values.workerTs.replicas.k3dDev $isProd }}
+  replicas: {{ int64 (ternary .Values.workerTs.replicas.productionHa .Values.workerTs.replicas.k3dDev $isProd) }}
   selector:
     matchLabels:
       app.kubernetes.io/name: openmsp-worker-ts
@@ -52,8 +53,28 @@ spec:
               value: {{ coalesce .Values.embeddings.externalEndpoint (ternary "http://openmsp-embeddings:8080" "" .Values.embeddings.deployInCluster) | quote }}
             - name: OPENMSP_EMBEDDING_MODEL
               value: {{ .Values.embeddings.model | quote }}
+            - name: OPENMSP_EMBEDDING_DIMENSIONS
+              value: {{ printf "%d" (int64 .Values.embeddings.dimensions) | quote }}
             - name: OPENMSP_EMBEDDING_DIMS
-              value: {{ .Values.embeddings.dimensions | toString | quote }}
+              value: {{ printf "%d" (int64 .Values.embeddings.dimensions) | quote }}
+            - name: OPENMSP_K8S_CONNECTOR_ENABLED
+              value: {{ include "openmsp.k8sConnectorEnabled" . | quote }}
+            - name: OPENMSP_CONNECTORS_PROMETHEUS_ENABLED
+              value: {{ .Values.workerTs.connectors.observability.prometheus | toString | quote }}
+            - name: OPENMSP_CONNECTORS_GRAFANA_OTEL_ENABLED
+              value: {{ .Values.workerTs.connectors.observability.grafanaOtel | toString | quote }}
+            - name: OPENMSP_CONNECTORS_DATADOG_ENABLED
+              value: {{ .Values.workerTs.connectors.observability.datadog | toString | quote }}
+            - name: OPENMSP_CONNECTORS_CLOUDEVENTS_ENABLED
+              value: {{ .Values.workerTs.connectors.observability.cloudevents | toString | quote }}
+            - name: OPENMSP_CONNECTORS_GITHUB_ENABLED
+              value: {{ .Values.workerTs.connectors.gitops.github | toString | quote }}
+            - name: OPENMSP_CONNECTORS_GITLAB_ENABLED
+              value: {{ .Values.workerTs.connectors.gitops.gitlab | toString | quote }}
+            - name: OPENMSP_CONNECTORS_ARGOCD_ENABLED
+              value: {{ .Values.workerTs.connectors.gitops.argocd | toString | quote }}
+            - name: OPENMSP_CONNECTORS_OPENTOFU_ENABLED
+              value: {{ .Values.workerTs.connectors.gitops.opentofu | toString | quote }}
             - name: OPENMSP_LLM_PROVIDER_ID
               value: {{ ternary .Values.workerTs.llm.productionProvider .Values.workerTs.llm.k3dDevProvider $isProd | quote }}
             - name: OPENMSP_LLM_API_URL
@@ -75,8 +96,12 @@ spec:
               value: "/var/run/secrets/openmsp-worker-spiffe/tls.key"
             - name: OPENMSP_INTERNAL_TLS_CA_FILE
               value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
+            - name: OPENMSP_INTERNAL_TLS_RELOAD_INTERVAL_MS
+              value: {{ printf "%d" (int64 .Values.internalTls.workerReloadIntervalMs) | quote }}
             - name: NODE_EXTRA_CA_CERTS
               value: "/var/run/secrets/openmsp-worker-spiffe/ca.crt"
+            - name: OPENMSP_OTEL_SAMPLING_RATIO
+              value: {{ include "openmsp.otelSamplingRatio" . | quote }}
             {{- if .Values.global.telemetry.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.global.telemetry.otlpEndpoint | quote }}
@@ -84,6 +109,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            # Mounted without subPath so cert-manager Secret rotations propagate atomically for in-process TLS reload
             - name: worker-spiffe-tls
               mountPath: /var/run/secrets/openmsp-worker-spiffe
               readOnly: true
@@ -116,7 +142,7 @@ metadata:
     app.kubernetes.io/name: openmsp-edge-worker
     app.kubernetes.io/part-of: openmsp
 spec:
-  replicas: {{ .Values.edgeWorker.replicas }}
+  replicas: {{ int64 .Values.edgeWorker.replicas }}
   selector:
     matchLabels:
       app.kubernetes.io/name: openmsp-edge-worker
@@ -141,7 +167,7 @@ spec:
             - name: OPENMSP_PROFILE
               value: {{ .Values.global.profile | quote }}
             - name: OPENMSP_EDGE_GATEWAY_URL
-              value: {{ .Values.edgeWorker.edgeGatewayUrl | quote }}
+              value: {{ $edgeGatewayUrl | quote }}
             - name: OPENMSP_EDGE_HEALTH_PORT
               value: "8082"
             - name: OPENMSP_EDGE_TLS_CERT_FILE
@@ -156,6 +182,8 @@ spec:
             {{- end }}
             - name: OPENMSP_EDGE_SECRET_MOUNT_DIR
               value: "/var/run/secrets/openmsp-edge-secrets"
+            - name: OPENMSP_K8S_CONNECTOR_ENABLED
+              value: {{ include "openmsp.k8sConnectorEnabled" . | quote }}
             {{- if .Values.edgeWorker.inClusterKubernetesAccess.enabled }}
             - name: OPENMSP_EDGE_IN_CLUSTER_K8S_ENABLED
               value: "true"

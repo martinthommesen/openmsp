@@ -6,8 +6,8 @@ description: >-
   NATS JetStream, Active-Standby Neo4j, Temporal, SpiceDB, Zitadel, OpenBao,
   SeaweedFS S3 (WORM), OPA, and TM Forum ODA v1beta4.
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+version: 1.0.1
+appVersion: "1.0.1"
 keywords:
   - itsm
   - itom

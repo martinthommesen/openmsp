@@ -152,10 +152,10 @@ var (
 	DemoBlueprintArgoCdRollbackID = DeterministicV5("blueprint:gitops.argocd.rollback@v1")
 	DemoBlueprintJitRoleAccessID  = DeterministicV5("blueprint:iam.zitadel.jit-group@v1")
 
-	DemoWorkItemFjordBank1042ID  = DeterministicV5("work_item:FB-INC-1042")
-	DemoWorkItemOsloOrder2018ID  = DeterministicV5("work_item:OL-ORD-2018")
-	DemoWorkItemBergen3009ID     = DeterministicV5("work_item:BE-INC-3009")
-	DemoWorkItemNordicSec881ID   = DeterministicV5("work_item:ND-SEC-881")
+	DemoWorkItemFjordBank1042ID = DeterministicV5("work_item:FB-INC-1042")
+	DemoWorkItemOsloOrder2018ID = DeterministicV5("work_item:OL-ORD-2018")
+	DemoWorkItemBergen3009ID    = DeterministicV5("work_item:BE-INC-3009")
+	DemoWorkItemNordicSec881ID  = DeterministicV5("work_item:ND-SEC-881")
 
 	DemoAlarm9001ID = DeterministicV5("alarm:alm-9001")
 	DemoAlarm9002ID = DeterministicV5("alarm:alm-9002")

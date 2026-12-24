@@ -13,6 +13,23 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 )
 
+var (
+	// ErrVersionConflict indicates an optimistic-concurrency CAS mismatch (`WHERE version = $expected` matched 0 rows).
+	ErrVersionConflict = errors.New("postgres: optimistic concurrency version conflict")
+	// ErrIdempotencyConflict indicates an idempotency key was reused with a different request SHA-256 digest.
+	ErrIdempotencyConflict = errors.New("postgres: idempotency key reused with different request payload")
+	// ErrIdempotencyInFlight indicates an identical idempotent command is still executing concurrently.
+	ErrIdempotencyInFlight = errors.New("postgres: idempotent command currently in flight")
+	// ErrPolicyReferencedByPages indicates an escalation policy cannot be hard-deleted because incident pages reference it.
+	ErrPolicyReferencedByPages = errors.New("postgres: escalation policy is referenced by incident pages; archive instead")
+	// ErrPolicyArchived indicates an escalation policy has been soft-archived and cannot accept new active triggers.
+	ErrPolicyArchived = errors.New("postgres: escalation policy is archived")
+	// ErrStaleEscalationStep indicates an out-of-order or stale escalation `(cycle, step)` callback.
+	ErrStaleEscalationStep = errors.New("postgres: stale or out-of-order escalation step transition")
+	// ErrInvalidLifecycleState indicates a work item target lifecycle state is not valid for its kind.
+	ErrInvalidLifecycleState = errors.New("postgres: invalid work item lifecycle state")
+)
+
 // SessionContext carries transaction-scoped PostgreSQL GUC parameters (`SET LOCAL` / `set_config(..., true)`)
 // evaluated by the `FORCE ROW LEVEL SECURITY` policies in `001`..`006`.
 type SessionContext struct {
@@ -436,6 +453,40 @@ func FromSQLTracePhase(s string) v1.TracePhase {
 	}
 }
 
+// ValidateSQLLifecycleState validates and normalizes `state` into its canonical SQL storage
+// token matching `work_items_lifecycle_state_check` in `007_v1_0_1_hardening.sql` (`B06`).
+// Unlike `ToSQLLifecycleState`, it rejects unknown or kind-incompatible states with `ErrInvalidLifecycleState`.
+func ValidateSQLLifecycleState(kind v1.WorkItemKind, state string) (string, error) {
+	sqlState := ToSQLLifecycleState(kind, state)
+	switch kind {
+	case v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER:
+		switch sqlState {
+		case "acknowledged", "rejected", "pending", "held", "inProgress",
+			"cancelled", "completed", "failed", "partial",
+			"assessingCancellation", "pendingCancellation",
+			"awaiting_client_info", "awaiting_client_sign_off",
+			"waiting_customer", "waiting_vendor", "waiting_change",
+			"compensation_failed":
+			return sqlState, nil
+		}
+	case v1.WorkItemKind_WORK_ITEM_KIND_CHANGE:
+		switch sqlState {
+		case "scheduled", "inProgress", "completed", "aborted", "cancelled", "closed",
+			"waiting_customer", "waiting_vendor", "waiting_change":
+			return sqlState, nil
+		}
+	default: // trouble_ticket, problem
+		switch sqlState {
+		case "acknowledged", "rejected", "inProgress", "held", "pending",
+			"resolved", "closed", "cancelled",
+			"awaiting_client_info", "awaiting_client_sign_off",
+			"waiting_customer", "waiting_vendor", "waiting_change":
+			return sqlState, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %q is not valid for kind %s", ErrInvalidLifecycleState, state, ToSQLWorkItemKind(kind))
+}
+
 func ToSQLLifecycleState(kind v1.WorkItemKind, state string) string {
 	norm := strings.ToUpper(strings.TrimSpace(state))
 	switch norm {
@@ -446,10 +497,28 @@ func ToSQLLifecycleState(kind v1.WorkItemKind, state string) string {
 		return "acknowledged"
 	case "IN_PROGRESS", "INPROGRESS":
 		return "inProgress"
-	case "AWAITING_CLIENT_INFO", "AWAITING_CLIENT_SIGN_OFF", "HELD":
+	case "AWAITING_CLIENT_INFO":
+		return "awaiting_client_info"
+	case "AWAITING_CLIENT_SIGN_OFF":
+		return "awaiting_client_sign_off"
+	case "WAITING_CUSTOMER":
+		return "waiting_customer"
+	case "WAITING_VENDOR":
+		return "waiting_vendor"
+	case "WAITING_CHANGE":
+		return "waiting_change"
+	case "COMPENSATION_FAILED":
+		return "compensation_failed"
+	case "HELD":
 		return "held"
 	case "PENDING":
 		return "pending"
+	case "PARTIAL":
+		return "partial"
+	case "ASSESSING_CANCELLATION", "ASSESSINGCANCELLATION":
+		return "assessingCancellation"
+	case "PENDING_CANCELLATION", "PENDINGCANCELLATION":
+		return "pendingCancellation"
 	case "RESOLVED":
 		if kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || kind == v1.WorkItemKind_WORK_ITEM_KIND_CHANGE {
 			return "completed"
@@ -480,10 +549,28 @@ func FromSQLLifecycleState(sqlState string) string {
 		return "OPEN"
 	case "inProgress":
 		return "IN_PROGRESS"
-	case "held":
+	case "awaiting_client_info", "AWAITING_CLIENT_INFO":
+		return "AWAITING_CLIENT_INFO"
+	case "awaiting_client_sign_off", "AWAITING_CLIENT_SIGN_OFF":
 		return "AWAITING_CLIENT_SIGN_OFF"
+	case "waiting_customer", "WAITING_CUSTOMER":
+		return "WAITING_CUSTOMER"
+	case "waiting_vendor", "WAITING_VENDOR":
+		return "WAITING_VENDOR"
+	case "waiting_change", "WAITING_CHANGE":
+		return "WAITING_CHANGE"
+	case "compensation_failed", "COMPENSATION_FAILED":
+		return "COMPENSATION_FAILED"
+	case "held":
+		return "HELD"
 	case "pending":
 		return "PENDING"
+	case "partial":
+		return "PARTIAL"
+	case "assessingCancellation":
+		return "ASSESSING_CANCELLATION"
+	case "pendingCancellation":
+		return "PENDING_CANCELLATION"
 	case "resolved":
 		return "RESOLVED"
 	case "completed":
@@ -509,9 +596,15 @@ func ToSQLAgentExecStatus(status string) string {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL", "AWAITING_HUMAN_QUORUM":
 		return "awaiting_approval"
-	case "COMPLETED", "COMPLETED_REMEDIATED", "COMPLETED_OBSERVED":
+	case "OBSERVED_NO_ACTION", "COMPLETED_OBSERVED":
+		return "observed_no_action"
+	case "APPROVAL_REJECTED", "REJECTED_BY_QUORUM":
+		return "approval_rejected"
+	case "APPROVAL_EXPIRED":
+		return "approval_expired"
+	case "COMPLETED", "COMPLETED_REMEDIATED":
 		return "completed"
-	case "DENIED", "DENIED_BY_POLICY", "REJECTED_BY_QUORUM":
+	case "DENIED", "DENIED_BY_POLICY":
 		return "denied"
 	case "FAILED":
 		return "failed"
@@ -523,9 +616,15 @@ func ToSQLAgentExecStatus(status string) string {
 }
 
 func FromSQLAgentExecStatus(sqlStatus string) string {
-	switch sqlStatus {
+	switch strings.ToLower(strings.TrimSpace(sqlStatus)) {
 	case "awaiting_approval":
 		return "AWAITING_HUMAN_APPROVAL"
+	case "observed_no_action":
+		return "OBSERVED_NO_ACTION"
+	case "approval_rejected":
+		return "APPROVAL_REJECTED"
+	case "approval_expired":
+		return "APPROVAL_EXPIRED"
 	case "completed":
 		return "COMPLETED_REMEDIATED"
 	case "denied":

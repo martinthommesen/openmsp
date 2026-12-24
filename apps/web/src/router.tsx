@@ -4,6 +4,7 @@ import {
   Button,
   type ColorSchemePreference,
   InlineAlert,
+  ProgressBar,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -19,9 +20,12 @@ import {
 } from "@tanstack/react-router"
 import React, {
   createContext,
+  lazy,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react"
@@ -31,11 +35,11 @@ import {
   beginOidcPkceAuthorizeFlow,
   bootstrapSyncEngine,
   type BrowserRamSessionVault,
-  getActivePersona,
+  type BrowserSessionState,
   getControlPlaneAuthConfig,
-  getEncryptedEnvelopeSnapshotCount,
+  getSessionState,
+  getSyncRuntimeStatus,
   isComplianceAuditorRole,
-  isDevAuthEnabled,
   isPortalOnlyRole,
   isWorkspaceEligibleRole,
   logoutAndShredBrowserSession,
@@ -43,18 +47,58 @@ import {
   PERSONA_PRESETS,
   registerUiQueryCachePurgeListener,
   runWithResilientRpc,
-  subscribeAuthState,
+  subscribeSessionState,
+  subscribeSyncStatus,
   switchActivePersonaAndPurgeCaches,
+  type SyncRuntimeStatus,
 } from "./runtime/openmsp_data"
-import { BlueprintsSlaWorkspace } from "./surfaces/BlueprintsSlaWorkspace"
-import { ClientPortal } from "./surfaces/ClientPortal"
-import { GovernanceAuditWorkspace } from "./surfaces/GovernanceAuditWorkspace"
-import { IntegrationsWorkspace } from "./surfaces/IntegrationsWorkspace"
-import { KnowledgeWorkspace } from "./surfaces/KnowledgeWorkspace"
-import { OidcCallbackView } from "./surfaces/OidcCallbackView"
-import { OnCallWorkspace } from "./surfaces/OnCallWorkspace"
-import { OperatorConsole } from "./surfaces/OperatorConsole"
-import { TopologyWorkspace } from "./surfaces/TopologyWorkspace"
+
+// W22: Lazy-load all workspace routes so initial entry bundles stay lean
+const BlueprintsSlaWorkspace = lazy(() =>
+  import("./surfaces/BlueprintsSlaWorkspace").then((m) => ({
+    default: m.BlueprintsSlaWorkspace,
+  })),
+)
+const ClientPortal = lazy(() =>
+  import("./surfaces/ClientPortal").then((m) => ({
+    default: m.ClientPortal,
+  })),
+)
+const GovernanceAuditWorkspace = lazy(() =>
+  import("./surfaces/GovernanceAuditWorkspace").then((m) => ({
+    default: m.GovernanceAuditWorkspace,
+  })),
+)
+const IntegrationsWorkspace = lazy(() =>
+  import("./surfaces/IntegrationsWorkspace").then((m) => ({
+    default: m.IntegrationsWorkspace,
+  })),
+)
+const KnowledgeWorkspace = lazy(() =>
+  import("./surfaces/KnowledgeWorkspace").then((m) => ({
+    default: m.KnowledgeWorkspace,
+  })),
+)
+const OidcCallbackView = lazy(() =>
+  import("./surfaces/OidcCallbackView").then((m) => ({
+    default: m.OidcCallbackView,
+  })),
+)
+const OnCallWorkspace = lazy(() =>
+  import("./surfaces/OnCallWorkspace").then((m) => ({
+    default: m.OnCallWorkspace,
+  })),
+)
+const OperatorConsole = lazy(() =>
+  import("./surfaces/OperatorConsole").then((m) => ({
+    default: m.OperatorConsole,
+  })),
+)
+const TopologyWorkspace = lazy(() =>
+  import("./surfaces/TopologyWorkspace").then((m) => ({
+    default: m.TopologyWorkspace,
+  })),
+)
 
 const SCHEME_STORAGE_KEY = "openmsp:color-scheme"
 
@@ -129,35 +173,133 @@ export interface ShellContextValue {
   readonly scheme: ColorSchemePreference
   readonly setScheme: (next: ColorSchemePreference) => void
   readonly sessionVault: BrowserRamSessionVault | null
+  readonly sessionState: BrowserSessionState
+  readonly syncStatus: SyncRuntimeStatus
   readonly persona: ActivePersona
   readonly devAuthEnabled: boolean
   readonly selectedTenantId: string
   readonly setSelectedTenantId: (tenantId: string) => void
   readonly authorizedTenants: ReadonlyArray<Tenant>
+  readonly isAllTenantsAggregate: boolean
+  readonly activeTenantId: string
   readonly effectiveTenantId: string
+  readonly selectedMutationTenantId: string
   readonly switchPersona: (next: ActivePersona) => Promise<void>
   readonly signOut: () => Promise<void>
+  readonly retryBootstrap: () => Promise<void>
   readonly notifyOidcSessionReady: (persona: ActivePersona) => void
+}
+
+const DEFAULT_SESSION_STATE: BrowserSessionState = {
+  status: "PENDING",
+  persona: PERSONA_PRESETS[0]!,
+  devAuthEnabled: false,
+  demoMode: false,
+  oidcAuthenticated: false,
+  errorMessage: null,
+  vault: null,
+}
+
+const DEFAULT_SYNC_STATUS: SyncRuntimeStatus = {
+  status: "LOADING",
+  connectionMode: "disconnected",
+  lastSyncedAtMs: null,
+  errorMessage: null,
+  storeEpochId: "",
+  cryptoKeyPresent: false,
+  usingPollingFallback: false,
 }
 
 const ShellContext = createContext<ShellContextValue>({
   scheme: "system",
   setScheme: () => {},
   sessionVault: null,
+  sessionState: DEFAULT_SESSION_STATE,
+  syncStatus: DEFAULT_SYNC_STATUS,
   persona: PERSONA_PRESETS[0]!,
-  devAuthEnabled: true,
+  devAuthEnabled: false,
   selectedTenantId: "ALL",
   setSelectedTenantId: () => {},
   authorizedTenants: [],
+  isAllTenantsAggregate: true,
+  activeTenantId: "",
   effectiveTenantId: "",
+  selectedMutationTenantId: "",
   switchPersona: async () => {},
   signOut: async () => {},
+  retryBootstrap: async () => {},
   notifyOidcSessionReady: () => {},
 })
 
 export const useShellContext = () => useContext(ShellContext)
 
-function OidcSignInGateCard(props: { readonly returnToPath: string }) {
+function WorkspaceLoadingCard(props: { readonly label?: string }) {
+  return (
+    <main {...stylex.props(gateStyles.page)}>
+      <section {...stylex.props(gateStyles.card)}>
+        <div {...stylex.props(gateStyles.header)}>
+          <h1 {...stylex.props(gateStyles.title)}>OpenMSP</h1>
+          <StatusBadge tone="neutral">Loading</StatusBadge>
+        </div>
+        <ProgressBar
+          label={props.label ?? "Loading workspace module"}
+          indeterminate
+        />
+      </section>
+    </main>
+  )
+}
+
+function SessionBootstrapErrorCard(props: {
+  readonly errorMessage: string
+  readonly onRetry: () => Promise<void>
+}) {
+  const [retrying, setRetrying] = useState(false)
+  const handleRetry = async () => {
+    setRetrying(true)
+    try {
+      await props.onRetry()
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  return (
+    <main {...stylex.props(gateStyles.page)}>
+      <section {...stylex.props(gateStyles.card)}>
+        <div {...stylex.props(gateStyles.header)}>
+          <h1 {...stylex.props(gateStyles.title)}>
+            Control Plane Unavailable
+          </h1>
+          <StatusBadge tone="critical">Sync Offline</StatusBadge>
+        </div>
+        <InlineAlert
+          tone="error"
+          message={props.errorMessage}
+        />
+        <p {...stylex.props(gateStyles.body)}>
+          OpenMSP does not fall back to synthetic demo records during outages.
+          Retry once the control plane endpoint is reachable.
+        </p>
+        <div {...stylex.props(gateStyles.actions)}>
+          <Button
+            variant="primary"
+            disabled={retrying}
+            onClick={() => void handleRetry()}
+          >
+            {retrying ? "Retrying Connection..." : "Retry Connection"}
+          </Button>
+        </div>
+      </section>
+    </main>
+  )
+}
+
+function OidcSignInGateCard(props: {
+  readonly returnToPath: string
+  readonly expired?: boolean
+  readonly notice?: string | null
+}) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
 
@@ -185,9 +327,21 @@ function OidcSignInGateCard(props: { readonly returnToPath: string }) {
     <main {...stylex.props(gateStyles.page)}>
       <section {...stylex.props(gateStyles.card)}>
         <div {...stylex.props(gateStyles.header)}>
-          <h1 {...stylex.props(gateStyles.title)}>OpenMSP Sign In Required</h1>
-          <StatusBadge tone="accent">OIDC PKCE S256</StatusBadge>
+          <h1 {...stylex.props(gateStyles.title)}>
+            {props.expired
+              ? "OpenMSP Session Expired"
+              : "OpenMSP Sign In Required"}
+          </h1>
+          <StatusBadge tone={props.expired ? "warning" : "accent"}>
+            {props.expired ? "Re-Authentication Needed" : "OIDC PKCE S256"}
+          </StatusBadge>
         </div>
+        {props.notice ? (
+          <InlineAlert
+            tone={props.expired ? "warning" : "info"}
+            message={props.notice}
+          />
+        ) : null}
         <p {...stylex.props(gateStyles.body)}>
           Authenticate with your organization identity provider. Access and
           refresh tokens stay exclusively in volatile browser RAM.
@@ -205,7 +359,7 @@ function OidcSignInGateCard(props: { readonly returnToPath: string }) {
             disabled={starting}
             onClick={() => void handleStartOidc()}
           >
-            {starting ? "Redirecting to Identity Provider…" : "Sign in with OIDC"}
+            {starting ? "Redirecting to Identity Provider..." : "Sign in with OIDC"}
           </Button>
         </div>
       </section>
@@ -233,9 +387,8 @@ function SurfaceDisabledGateCard(props: { readonly surfaceLabel: string }) {
 function GuardedWorkspaceOutlet(props: {
   readonly scheme: ColorSchemePreference
   readonly setScheme: (next: ColorSchemePreference) => void
-  readonly sessionVault: BrowserRamSessionVault | null
-  readonly devAuth: boolean
-  readonly persona: ActivePersona
+  readonly sessionState: BrowserSessionState
+  readonly retryBootstrap: () => Promise<void>
 }) {
   const location = useLocation()
   const navigate = useNavigate()
@@ -248,24 +401,18 @@ function GuardedWorkspaceOutlet(props: {
   const isPortalRoute = pathname === "/portal"
   const isGovernanceRoute = pathname === "/governance-audit"
 
-  const requiresOidcGate =
-    !isCallbackRoute &&
-    props.sessionVault !== null &&
-    !props.devAuth &&
-    !props.sessionVault.oidcAuthenticated
-
-  const isAuthenticated =
-    props.devAuth || Boolean(props.sessionVault?.oidcAuthenticated)
+  const isAuthenticated = props.sessionState.status === "AUTHENTICATED"
+  const persona = props.sessionState.persona
 
   useEffect(() => {
-    if (isCallbackRoute || requiresOidcGate || !isAuthenticated) {
+    if (isCallbackRoute || !isAuthenticated) {
       return
     }
     if (
       isPortalRoute &&
       authCfg.client_portal_enabled === false &&
       authCfg.operator_console_enabled !== false &&
-      isWorkspaceEligibleRole(props.persona.role)
+      isWorkspaceEligibleRole(persona.role)
     ) {
       void navigate({ to: "/triage", replace: true })
       return
@@ -278,35 +425,59 @@ function GuardedWorkspaceOutlet(props: {
       void navigate({ to: "/portal", replace: true })
       return
     }
-    if (isPortalOnlyRole(props.persona.role) && !isPortalRoute) {
+    if (isPortalOnlyRole(persona.role) && !isPortalRoute) {
       void navigate({ to: "/portal", replace: true })
       return
     }
-    if (isComplianceAuditorRole(props.persona.role) && !isGovernanceRoute) {
+    if (isComplianceAuditorRole(persona.role) && !isGovernanceRoute) {
       void navigate({ to: "/governance-audit", replace: true })
     }
   }, [
     isCallbackRoute,
     isPortalRoute,
     isGovernanceRoute,
-    requiresOidcGate,
     isAuthenticated,
     authCfg.client_portal_enabled,
     authCfg.operator_console_enabled,
-    props.persona.role,
+    persona.role,
     navigate,
   ])
 
   if (isCallbackRoute) {
-    return <Outlet />
+    return (
+      <Suspense fallback={<WorkspaceLoadingCard label="Completing OIDC handshake" />}>
+        <Outlet />
+      </Suspense>
+    )
   }
 
-  if (props.sessionVault === null && !props.devAuth) {
-    return null
+  if (props.sessionState.status === "PENDING") {
+    return <WorkspaceLoadingCard label="Connecting to OpenMSP session" />
   }
 
-  if (requiresOidcGate) {
-    return <OidcSignInGateCard returnToPath={`${pathname}${searchSuffix}`} />
+  if (props.sessionState.status === "ERROR") {
+    return (
+      <SessionBootstrapErrorCard
+        errorMessage={
+          props.sessionState.errorMessage ??
+          "Failed to connect to the OpenMSP control plane."
+        }
+        onRetry={props.retryBootstrap}
+      />
+    )
+  }
+
+  if (
+    props.sessionState.status === "EXPIRED" ||
+    props.sessionState.status === "SIGNED_OUT"
+  ) {
+    return (
+      <OidcSignInGateCard
+        returnToPath={`${pathname}${searchSuffix}`}
+        expired={props.sessionState.status === "EXPIRED"}
+        notice={props.sessionState.errorMessage}
+      />
+    )
   }
 
   if (isPortalRoute && authCfg.client_portal_enabled === false) {
@@ -316,27 +487,39 @@ function GuardedWorkspaceOutlet(props: {
   if (!isPortalRoute && authCfg.operator_console_enabled === false) {
     if (authCfg.client_portal_enabled !== false) {
       return (
-        <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+        <Suspense fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}>
+          <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+        </Suspense>
       )
     }
     return <SurfaceDisabledGateCard surfaceLabel="Operator Console" />
   }
 
-  if (isAuthenticated && isPortalOnlyRole(props.persona.role) && !isPortalRoute) {
+  if (isAuthenticated && isPortalOnlyRole(persona.role) && !isPortalRoute) {
     return (
-      <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+      <Suspense fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}>
+        <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+      </Suspense>
     )
   }
 
   if (
     isAuthenticated &&
-    isComplianceAuditorRole(props.persona.role) &&
+    isComplianceAuditorRole(persona.role) &&
     !isGovernanceRoute
   ) {
-    return <GovernanceAuditWorkspace initialTab="audit" />
+    return (
+      <Suspense fallback={<WorkspaceLoadingCard label="Loading Governance Workspace" />}>
+        <GovernanceAuditWorkspace initialTab="audit" />
+      </Suspense>
+    )
   }
 
-  return <Outlet />
+  return (
+    <Suspense fallback={<WorkspaceLoadingCard />}>
+      <Outlet />
+    </Suspense>
+  )
 }
 
 function RootShell() {
@@ -344,55 +527,100 @@ function RootShell() {
   const location = useLocation()
   const [scheme, setSchemeState] =
     useState<ColorSchemePreference>(readStoredScheme)
-  const [sessionVault, setSessionVault] =
-    useState<BrowserRamSessionVault | null>(null)
-  const persona = useSyncExternalStore(
-    subscribeAuthState,
-    getActivePersona,
-    getActivePersona,
+
+  // W16: Single reactive session observable shared across tabs, expiry, and bootstrap errors
+  const sessionState = useSyncExternalStore(
+    subscribeSessionState,
+    getSessionState,
+    getSessionState,
   )
-  const devAuth = useSyncExternalStore(
-    subscribeAuthState,
-    isDevAuthEnabled,
-    isDevAuthEnabled,
+  const syncStatus = useSyncExternalStore(
+    subscribeSyncStatus,
+    getSyncRuntimeStatus,
+    getSyncRuntimeStatus,
   )
-  const [selectedTenantId, setSelectedTenantId] = useState<string>("ALL")
+
+  const persona = sessionState.persona
+  const devAuth = sessionState.devAuthEnabled
+  const sessionVault = sessionState.vault
+
+  const [selectedTenantId, setSelectedTenantId] = useState<string>(
+    persona.boundTenantId ?? "ALL",
+  )
+  const bootstrapInitiatedRef = useRef(false)
 
   const canQueryTenants =
     location.pathname !== "/auth/callback" &&
-    (devAuth || Boolean(sessionVault?.oidcAuthenticated))
+    sessionState.status === "AUTHENTICATED"
 
   const tenantsQuery = useQuery({
     queryKey: ["tenants", persona.actorId, persona.role],
     enabled: canQueryTenants,
-    queryFn: () =>
-      runWithResilientRpc("PartyService.ListAuthorizedTenants", (c, signal) =>
-        c.party.listAuthorizedTenants({}, { signal }),
+    queryFn: ({ signal }) =>
+      runWithResilientRpc(
+        "PartyService.ListAuthorizedTenants",
+        (c, rpcSignal) =>
+          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
+        { signal },
       ),
   })
 
   const authorizedTenants = tenantsQuery.data?.tenants ?? []
-  const effectiveTenantId =
+
+  // W06: Never silently fall back to tenants[0] when MSP operator is in All Authorized Tenants aggregate view!
+  const isAllTenantsAggregate =
+    persona.role === "msp_operator" &&
+    !persona.boundTenantId &&
+    selectedTenantId === "ALL"
+
+  const resolvedSingleTenantId =
     selectedTenantId !== "ALL" &&
     (authorizedTenants.length === 0 ||
       authorizedTenants.some((t) => t.id === selectedTenantId))
       ? selectedTenantId
-      : (persona.boundTenantId ??
-        authorizedTenants.find((t) => !t.isProviderRootInfra)?.id ??
-        authorizedTenants[0]?.id ??
-        "")
+      : persona.boundTenantId
+        ? persona.boundTenantId
+        : persona.role !== "msp_operator"
+          ? (authorizedTenants.find((t) => !t.isProviderRootInfra)?.id ??
+            authorizedTenants[0]?.id ??
+            "")
+          : ""
+
+  const activeTenantId = isAllTenantsAggregate ? "" : resolvedSingleTenantId
+  const effectiveTenantId = activeTenantId
+  const selectedMutationTenantId = activeTenantId
+
+  useEffect(() => {
+    setSelectedTenantId(persona.boundTenantId ?? "ALL")
+  }, [persona.actorId, persona.role, persona.boundTenantId])
 
   useEffect(() => {
     if (
+      persona.role === "msp_operator" &&
+      !persona.boundTenantId &&
+      selectedTenantId !== "ALL" &&
+      authorizedTenants.length > 0 &&
+      !authorizedTenants.some((t) => t.id === selectedTenantId)
+    ) {
+      setSelectedTenantId("ALL")
+      return
+    }
+    if (
       persona.role !== "msp_operator" &&
-      effectiveTenantId !== "" &&
+      resolvedSingleTenantId !== "" &&
       (selectedTenantId === "ALL" ||
         (authorizedTenants.length > 0 &&
           !authorizedTenants.some((t) => t.id === selectedTenantId)))
     ) {
-      setSelectedTenantId(effectiveTenantId)
+      setSelectedTenantId(resolvedSingleTenantId)
     }
-  }, [persona.role, effectiveTenantId, selectedTenantId, authorizedTenants])
+  }, [
+    persona.role,
+    persona.boundTenantId,
+    resolvedSingleTenantId,
+    selectedTenantId,
+    authorizedTenants,
+  ])
 
   const setScheme = useCallback((next: ColorSchemePreference) => {
     setSchemeState(next)
@@ -437,35 +665,30 @@ function RootShell() {
   }, [queryClient])
 
   useEffect(() => {
-    if (location.pathname === "/auth/callback" || sessionVault !== null) {
+    if (location.pathname === "/auth/callback") {
       return
     }
-    let active = true
-    bootstrapSyncEngine()
-      .then((vault) => {
-        if (active) {
-          setSessionVault(vault)
-        }
-      })
-      .catch(() => {})
-    return () => {
-      active = false
+    if (sessionState.status !== "PENDING" || bootstrapInitiatedRef.current) {
+      return
     }
-  }, [location.pathname, sessionVault])
+    bootstrapInitiatedRef.current = true
+    bootstrapSyncEngine().catch(() => {
+      // Error state is recorded in sessionState ("ERROR") for the retry screen.
+    })
+  }, [location.pathname, sessionState.status])
+
+  const retryBootstrap = useCallback(async () => {
+    bootstrapInitiatedRef.current = true
+    await bootstrapSyncEngine({ force: true }).catch(() => {
+      // Error remains surfaced on the SessionBootstrapErrorCard.
+    })
+  }, [])
 
   const switchPersona = useCallback(
     async (next: ActivePersona) => {
       setSelectedTenantId(next.boundTenantId ?? "ALL")
       await switchActivePersonaAndPurgeCaches(next)
       queryClient.clear()
-      setSessionVault((prev) =>
-        prev
-          ? {
-              ...prev,
-              encryptedSnapshotsCount: getEncryptedEnvelopeSnapshotCount(),
-            }
-          : prev,
-      )
     },
     [queryClient],
   )
@@ -473,30 +696,12 @@ function RootShell() {
   const signOut = useCallback(async () => {
     await logoutAndShredBrowserSession()
     queryClient.clear()
-    setSessionVault((prev) =>
-      prev
-        ? {
-            ...prev,
-            cryptoKeyPresent: false,
-            encryptedSnapshotsCount: 0,
-            oidcAuthenticated: false,
-          }
-        : prev,
-    )
   }, [queryClient])
 
   const notifyOidcSessionReady = useCallback(
     (nextPersona: ActivePersona) => {
       setSelectedTenantId(nextPersona.boundTenantId ?? "ALL")
       queryClient.clear()
-      setSessionVault((prev) => ({
-        storeEpochId: prev?.storeEpochId ?? "",
-        cryptoKeyPresent: !isComplianceAuditorRole(nextPersona.role),
-        connectionMode: prev?.connectionMode ?? "live-connectrpc",
-        devAuthEnabled: false,
-        encryptedSnapshotsCount: getEncryptedEnvelopeSnapshotCount(),
-        oidcAuthenticated: true,
-      }))
     },
     [queryClient],
   )
@@ -507,14 +712,20 @@ function RootShell() {
         scheme,
         setScheme,
         sessionVault,
+        sessionState,
+        syncStatus,
         persona,
         devAuthEnabled: devAuth,
         selectedTenantId,
         setSelectedTenantId,
         authorizedTenants,
+        isAllTenantsAggregate,
+        activeTenantId,
         effectiveTenantId,
+        selectedMutationTenantId,
         switchPersona,
         signOut,
+        retryBootstrap,
         notifyOidcSessionReady,
       }}
     >
@@ -522,9 +733,8 @@ function RootShell() {
         <GuardedWorkspaceOutlet
           scheme={scheme}
           setScheme={setScheme}
-          sessionVault={sessionVault}
-          devAuth={devAuth}
-          persona={persona}
+          sessionState={sessionState}
+          retryBootstrap={retryBootstrap}
         />
       </AppThemeRoot>
     </ShellContext.Provider>
@@ -557,6 +767,10 @@ function IndexRouteView() {
   return <OperatorConsole />
 }
 
+function OnCallRouteView() {
+  return <OnCallWorkspace />
+}
+
 function TopologyRouteView() {
   const search = topologyRoute.useSearch()
   return <TopologyWorkspace initialTargetUri={search.uri} />
@@ -565,6 +779,18 @@ function TopologyRouteView() {
 function KnowledgeRouteView() {
   const search = knowledgeRoute.useSearch()
   return <KnowledgeWorkspace initialQuery={search.q} />
+}
+
+function BlueprintsSlaRouteView() {
+  return <BlueprintsSlaWorkspace />
+}
+
+function IntegrationsRouteView() {
+  return <IntegrationsWorkspace />
+}
+
+function GovernanceAuditRouteView() {
+  return <GovernanceAuditWorkspace />
 }
 
 function PortalRouteView() {
@@ -605,7 +831,7 @@ export const triageRoute = createRoute({
 export const onCallRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/on-call",
-  component: OnCallWorkspace,
+  component: OnCallRouteView,
 })
 
 export const topologyRoute = createRoute({
@@ -629,19 +855,19 @@ export const knowledgeRoute = createRoute({
 export const blueprintsSlaRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/blueprints-sla",
-  component: BlueprintsSlaWorkspace,
+  component: BlueprintsSlaRouteView,
 })
 
 export const integrationsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/integrations",
-  component: IntegrationsWorkspace,
+  component: IntegrationsRouteView,
 })
 
 export const governanceAuditRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/governance-audit",
-  component: GovernanceAuditWorkspace,
+  component: GovernanceAuditRouteView,
 })
 
 export const portalRoute = createRoute({

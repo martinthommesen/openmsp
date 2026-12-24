@@ -285,3 +285,371 @@ func TestDraft202012DefsRefConstAnyOfExclusiveBoundsAndUnknownKeywordFailClosed(
 		t.Fatal("expected unsupported keyword patternProperties to fail closed")
 	}
 }
+
+func TestK29RefAndSiblingJointEvaluation(t *testing.T) {
+	// Exact review repro (K29): looser sibling maximum: 8 MUST NOT relax referenced Plan maximum: 4!
+	looserSiblingSchema := `{"type":"object","$defs":{"Plan":{"type":"integer","maximum":4}},"properties":{"cpu":{"$ref":"#/$defs/Plan","maximum":8}}}`
+	if _, err := ValidatePayloadAgainstBlueprint(looserSiblingSchema, "", `{"cpu":6}`); err == nil {
+		t.Fatal("expected cpu=6 to fail referenced maximum=4 despite looser sibling maximum=8")
+	} else if !containsStr(err.Error(), "must be <= 4") {
+		t.Fatalf("expected error containing 'must be <= 4', got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(looserSiblingSchema, "", `{"cpu":4}`); err != nil {
+		t.Fatalf("expected cpu=4 to pass, got %v", err)
+	}
+
+	// Stricter sibling maximum: 2 MUST tighten referenced Plan maximum: 4
+	stricterSiblingSchema := `{"type":"object","$defs":{"Plan":{"type":"integer","maximum":4}},"properties":{"cpu":{"$ref":"#/$defs/Plan","maximum":2}}}`
+	if _, err := ValidatePayloadAgainstBlueprint(stricterSiblingSchema, "", `{"cpu":3}`); err == nil {
+		t.Fatal("expected cpu=3 to fail stricter sibling maximum=2")
+	} else if !containsStr(err.Error(), "must be <= 2") {
+		t.Fatalf("expected error containing 'must be <= 2', got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(stricterSiblingSchema, "", `{"cpu":2}`); err != nil {
+		t.Fatalf("expected cpu=2 to pass, got %v", err)
+	}
+
+	// Looser & stricter minimum + exclusive bounds + type relaxation guard (integer AND number -> integer)
+	boundsAndTypeSchema := `{
+		"type": "object",
+		"$defs": {
+			"BaseCores": {"type": "integer", "minimum": 4, "exclusiveMaximum": 9}
+		},
+		"properties": {
+			"cpu": {"$ref": "#/$defs/BaseCores", "type": "number", "minimum": 1, "maximum": 12}
+		}
+	}`
+	if _, err := ValidatePayloadAgainstBlueprint(boundsAndTypeSchema, "", `{"cpu":2}`); err == nil {
+		t.Fatal("expected cpu=2 to fail referenced minimum=4")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(boundsAndTypeSchema, "", `{"cpu":9}`); err == nil {
+		t.Fatal("expected cpu=9 to fail referenced exclusiveMaximum=9")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(boundsAndTypeSchema, "", `{"cpu":5.5}`); err == nil {
+		t.Fatal("expected cpu=5.5 to fail integer constraint despite sibling type=number")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(boundsAndTypeSchema, "", `{"cpu":8}`); err != nil {
+		t.Fatalf("expected cpu=8 to pass, got %v", err)
+	}
+
+	// Conflicting types between $ref target and sibling MUST fail closed
+	conflictingTypeSchema := `{"type":"object","$defs":{"Plan":{"type":"integer","maximum":4}},"properties":{"cpu":{"$ref":"#/$defs/Plan","type":"string"}}}`
+	if _, err := ParseAndValidateSchemaSpec(conflictingTypeSchema); err == nil {
+		t.Fatal("expected conflicting types between $ref (integer) and sibling (string) to fail")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(conflictingTypeSchema, "", `{"cpu":2}`); err == nil {
+		t.Fatal("expected validation on conflicting-type schema to fail")
+	}
+
+	// Enum intersection between $ref target and sibling
+	enumInterSchema := `{
+		"type": "object",
+		"$defs": {
+			"Env": {"type": "string", "enum": ["dev", "staging", "prod"]}
+		},
+		"properties": {
+			"env": {"$ref": "#/$defs/Env", "enum": ["staging", "prod", "qa"]}
+		}
+	}`
+	if _, err := ValidatePayloadAgainstBlueprint(enumInterSchema, "", `{"env":"staging"}`); err != nil {
+		t.Fatalf("expected env=staging in intersection to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(enumInterSchema, "", `{"env":"dev"}`); err == nil {
+		t.Fatal("expected env=dev excluded by sibling enum to fail")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(enumInterSchema, "", `{"env":"qa"}`); err == nil {
+		t.Fatal("expected env=qa excluded by $ref enum to fail")
+	}
+
+	// Disjoint enum intersection MUST fail closed
+	disjointEnumSchema := `{
+		"type": "object",
+		"$defs": {
+			"Env": {"type": "string", "enum": ["dev", "staging"]}
+		},
+		"properties": {
+			"env": {"$ref": "#/$defs/Env", "enum": ["prod", "qa"]}
+		}
+	}`
+	if _, err := ParseAndValidateSchemaSpec(disjointEnumSchema); err == nil {
+		t.Fatal("expected disjoint enum intersection to fail")
+	}
+
+	// Nested chained $refs + sibling patterns + sibling anyOf conjunction
+	nestedRefSchema := `{
+		"type": "object",
+		"$defs": {
+			"BaseCpu": {"type": "integer", "minimum": 2, "maximum": 4},
+			"MidCpu": {"$ref": "#/$defs/BaseCpu", "minimum": 1, "maximum": 8},
+			"Slug": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+			"PrefixUnion": {"anyOf": [{"type":"string","pattern":"^a"},{"type":"string","pattern":"^b"}]}
+		},
+		"properties": {
+			"cpu": {"$ref": "#/$defs/MidCpu", "maximum": 6},
+			"slug": {"$ref": "#/$defs/Slug", "pattern": "^fb-"},
+			"code": {"$ref": "#/$defs/PrefixUnion", "anyOf": [{"type":"string","pattern":"1$"},{"type":"string","pattern":"2$"}]}
+		}
+	}`
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"cpu":3,"slug":"fb-payments","code":"a1"}`); err != nil {
+		t.Fatalf("expected valid nested ref payload to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"cpu":5}`); err == nil || !containsStr(err.Error(), "must be <= 4") {
+		t.Fatalf("expected nested $ref cpu=5 to fail with must be <= 4, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"cpu":1}`); err == nil || !containsStr(err.Error(), "must be >= 2") {
+		t.Fatalf("expected nested $ref cpu=1 to fail with must be >= 2, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"slug":"fb-UPPER"}`); err == nil {
+		t.Fatal("expected referenced regex ^[a-z0-9-]+$ to remain enforced alongside sibling ^fb-")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"slug":"oslo-app"}`); err == nil {
+		t.Fatal("expected sibling regex ^fb- to be enforced")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"code":"a3"}`); err == nil {
+		t.Fatal("expected sibling anyOf suffix (1$|2$) to reject a3")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedRefSchema, "", `{"code":"c1"}`); err == nil {
+		t.Fatal("expected referenced anyOf prefix (^a|^b) to reject c1")
+	}
+}
+
+func TestK12RootRefNamedSchemasAndLayer2OverridePatch(t *testing.T) {
+	// Exact K12 review fixture: named Effect Schema emitted with root $ref + required inside $defs
+	namedRootRefSchema := `{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"NamedSchema": {
+				"type": "object",
+				"required": ["namespace_slug", "environment", "cpu_quota_cores", "cost_center"],
+				"properties": {
+					"namespace_slug": {"type": "string", "description": "a string matching the pattern ^[a-z0-9-]{3,32}$", "pattern": "^[a-z0-9-]{3,32}$"},
+					"environment": {"type": "string", "enum": ["dev", "staging", "production"]},
+					"cpu_quota_cores": {"type": "integer", "description": "a number less than or equal to 64", "title": "lessThanOrEqualTo(64)", "minimum": 2, "maximum": 64},
+					"cost_center": {"type": "string", "description": "a string at least 3 character(s) long", "title": "minLength(3)", "minLength": 3}
+				},
+				"additionalProperties": false
+			}
+		},
+		"$ref": "#/$defs/NamedSchema"
+	}`
+
+	spec, err := ParseAndValidateSchemaSpec(namedRootRefSchema)
+	if err != nil {
+		t.Fatalf("expected root $ref named schema to parse cleanly, got %v", err)
+	}
+	if len(spec.Required) != 4 || len(spec.Properties) != 4 {
+		t.Fatalf("expected 4 required fields and 4 properties after root $ref resolution, got req=%v props=%d", spec.Required, len(spec.Properties))
+	}
+
+	// Empty payload MUST fail missing required field (matching flat reference schema)
+	if _, err := ValidatePayloadAgainstBlueprint(namedRootRefSchema, "", `{}`); err == nil || !containsStr(err.Error(), `missing required blueprint field "namespace_slug"`) {
+		t.Fatalf("expected missing required field namespace_slug, got %v", err)
+	}
+
+	// Layer-2 override patch JSON emitted by @openmsp/blueprint-sdk compileTenantOverridePatchJson
+	sdkOverridePatch := `{"type":"object","properties":{"cpu_quota_cores":{"type":"integer","maximum":4}}}`
+	if _, err := ValidatePayloadAgainstBlueprint(
+		namedRootRefSchema,
+		sdkOverridePatch,
+		`{"namespace_slug":"payments-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-100"}`,
+	); err == nil || !containsStr(err.Error(), "must be <= 4") {
+		t.Fatalf("expected Layer-2 override max=4 to reject cpu_quota_cores=8, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(
+		namedRootRefSchema,
+		sdkOverridePatch,
+		`{"namespace_slug":"payments-prod","environment":"production","cpu_quota_cores":4,"cost_center":"CC-100"}`,
+	); err != nil {
+		t.Fatalf("expected compliant payload under named root $ref + Layer-2 override to pass, got %v", err)
+	}
+
+	// Named root $ref + nested property $refs together
+	nestedNamedSchema := `{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"TargetEnv": {"type": "string", "enum": ["dev", "staging", "production"]},
+			"CpuCores": {"type": "integer", "minimum": 2, "maximum": 64},
+			"NamespaceRootSpec": {
+				"type": "object",
+				"required": ["environment", "cpu_quota_cores"],
+				"properties": {
+					"environment": {"$ref": "#/$defs/TargetEnv"},
+					"cpu_quota_cores": {"$ref": "#/$defs/CpuCores"}
+				},
+				"additionalProperties": false
+			}
+		},
+		"$ref": "#/$defs/NamespaceRootSpec"
+	}`
+	if _, err := ValidatePayloadAgainstBlueprint(nestedNamedSchema, "", `{"environment":"dev","cpu_quota_cores":8}`); err != nil {
+		t.Fatalf("expected nested named root $ref payload to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(nestedNamedSchema, "", `{"environment":"dev","cpu_quota_cores":8,"rogue":1}`); err == nil {
+		t.Fatal("expected additionalProperties: false from root $defs object to reject rogue field")
+	}
+
+	// Reject cyclic root $ref, non-object root $ref, property $ref to object def, and unknown keywords inside $defs object
+	for _, bad := range []struct {
+		name   string
+		schema string
+	}{
+		{
+			"cyclic_root_ref",
+			`{"$defs":{"A":{"type":"object","$ref":"#/$defs/B"},"B":{"type":"object","$ref":"#/$defs/A"}},"$ref":"#/$defs/A"}`,
+		},
+		{
+			"scalar_root_ref",
+			`{"$defs":{"Port":{"type":"integer"}},"$ref":"#/$defs/Port"}`,
+		},
+		{
+			"property_refs_object_def",
+			`{"$defs":{"Obj":{"type":"object","properties":{"a":{"type":"string"}}}},"type":"object","properties":{"nested":{"$ref":"#/$defs/Obj"}}}`,
+		},
+		{
+			"unknown_keyword_in_defs_object",
+			`{"$defs":{"Bad":{"type":"object","patternProperties":{"^x-":{"type":"string"}}}},"$ref":"#/$defs/Bad"}`,
+		},
+	} {
+		if _, err := ParseAndValidateSchemaSpec(bad.schema); err == nil {
+			t.Fatalf("expected invalid schema %s to fail ParseAndValidateSchemaSpec", bad.name)
+		}
+	}
+}
+
+func TestW18FormatsUnicodeBooleanArraysAndOneOfParity(t *testing.T) {
+	schema := `{
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"resource_uri": {"type": "string", "format": "uri"},
+			"endpoint_https": {"type": "string", "format": "https-url"},
+			"endpoint_url": {"type": "string", "format": "url"},
+			"emoji_tag": {"type": "string", "minLength": 2, "maxLength": 3},
+			"feature_flags": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 2,
+				"uniqueItems": true,
+				"items": {"type": "boolean"}
+			},
+			"target_ref": {
+				"oneOf": [
+					{"type": "string", "pattern": "^sid:"},
+					{"type": "string", "format": "https-url"}
+				]
+			}
+		}
+	}`
+
+	// Valid RFC 3986 URIs (opaque SID, URN, HTTPS, openmsp, git::)
+	for _, validURI := range []string{
+		"sid:cfs:fjordbank:payments",
+		"urn:example:123",
+		"https://console.fjordbank.no/tickets?id=1#top",
+		"openmsp://work_items/123",
+		"git::https://github.com/nordiccloud/openmsp-blueprints//catalog/k8s@v1.0.0",
+		"file:///etc/hosts",
+	} {
+		if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"resource_uri":"`+validURI+`"}`); err != nil {
+			t.Fatalf("expected valid RFC 3986 URI %q to pass, got %v", validURI, err)
+		}
+	}
+
+	// Invalid URIs (missing scheme, spaces, control chars, empty body, malformed percent, bare https://)
+	for _, badURI := range []string{
+		"not-a-uri",
+		"sid:cfs:fjordbank payments",
+		"sid:cfs:fjordbank\\tpayments",
+		"sid:cfs:fjordbank\\npayments",
+		"://missing-scheme",
+		"1bad:scheme",
+		"sid:",
+		"https://",
+		"https:no-slashes",
+		"https://example.com/%ZZ",
+	} {
+		if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"resource_uri":"`+badURI+`"}`); err == nil {
+			t.Fatalf("expected malformed URI %q to fail validation", badURI)
+		}
+	}
+
+	// Strict format: "https-url"
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"endpoint_https":"https://console.fjordbank.no/v1"}`); err != nil {
+		t.Fatalf("expected valid https-url to pass, got %v", err)
+	}
+	for _, badHttps := range []string{
+		"http://console.fjordbank.no/v1",
+		"sid:cfs:fjordbank:payments",
+		"urn:example:123",
+		"https://",
+		"https://bad host.example",
+	} {
+		if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"endpoint_https":"`+badHttps+`"}`); err == nil {
+			t.Fatalf("expected non-https URL %q to fail format=https-url", badHttps)
+		}
+	}
+
+	// Layer-2 narrowing format uri -> https-url succeeds and enforces strict https-url
+	uriNarrowOverride := `{"type":"object","properties":{"resource_uri":{"type":"string","format":"https-url"}}}`
+	if _, err := ValidatePayloadAgainstBlueprint(schema, uriNarrowOverride, `{"resource_uri":"sid:cfs:fjordbank:payments"}`); err == nil {
+		t.Fatal("expected Layer-2 format narrowing uri->https-url to reject opaque sid: URI")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, uriNarrowOverride, `{"resource_uri":"https://console.fjordbank.no"}`); err != nil {
+		t.Fatalf("expected Layer-2 format narrowing uri->https-url to accept https URL, got %v", err)
+	}
+
+	// Unicode code-point lengths (each emoji is 1 rune / 2 UTF-16 code units)
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"emoji_tag":"🚀🔥"}`); err != nil {
+		t.Fatalf("expected 2-rune emoji string to pass minLength=2/maxLength=3, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"emoji_tag":"🚀🔥⚡"}`); err != nil {
+		t.Fatalf("expected 3-rune emoji string to pass minLength=2/maxLength=3, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"emoji_tag":"🚀"}`); err == nil {
+		t.Fatal("expected 1-rune emoji string to fail minLength=2")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"emoji_tag":"🚀🔥⚡✨"}`); err == nil {
+		t.Fatal("expected 4-rune emoji string to fail maxLength=3")
+	}
+
+	// Typed boolean arrays with minItems/maxItems/uniqueItems
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"feature_flags":[true,false]}`); err != nil {
+		t.Fatalf("expected [true, false] boolean array to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"feature_flags":["true","false"]}`); err == nil {
+		t.Fatal("expected string elements in boolean array to fail")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"feature_flags":[true,true]}`); err == nil {
+		t.Fatal("expected duplicate boolean array items to fail uniqueItems")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"feature_flags":[]}`); err == nil {
+		t.Fatal("expected empty array to fail minItems=1")
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"feature_flags":[true,false,true]}`); err == nil {
+		t.Fatal("expected 3-item array to fail maxItems=2")
+	}
+
+	// oneOf composition with opaque sid: URI vs https-url
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"target_ref":"sid:cfs:fjordbank:payments"}`); err != nil {
+		t.Fatalf("expected oneOf branch 0 (sid:) to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"target_ref":"https://api.fjordbank.no"}`); err != nil {
+		t.Fatalf("expected oneOf branch 1 (https-url) to pass, got %v", err)
+	}
+	if _, err := ValidatePayloadAgainstBlueprint(schema, "", `{"target_ref":"plain-text"}`); err == nil {
+		t.Fatal("expected plain-text to fail oneOf")
+	}
+}
+
+func containsStr(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && indexStr(haystack, needle) >= 0)
+}
+
+func indexStr(haystack, needle string) int {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}

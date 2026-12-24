@@ -213,11 +213,60 @@ func (s *Store) ListNodeAssertions(ctx context.Context, sess SessionContext, ten
 	return out, err
 }
 
+func validateGraphAssertion(a graph.Assertion) error {
+	if !isValidUUIDStr(a.TenantID) {
+		return fmt.Errorf("invalid tenant_id %q", a.TenantID)
+	}
+	switch a.Kind {
+	case "node_upsert", "node_retire":
+		if strings.TrimSpace(a.SubjectLayer) == "" || strings.TrimSpace(a.SubjectURI) == "" {
+			return fmt.Errorf("%s requires non-empty subject_layer and subject_uri", a.Kind)
+		}
+	case "edge_upsert", "edge_retire":
+		if strings.TrimSpace(a.SubjectLayer) == "" || strings.TrimSpace(a.SubjectURI) == "" ||
+			strings.TrimSpace(a.Predicate) == "" || strings.TrimSpace(a.ObjectLayer) == "" || strings.TrimSpace(a.ObjectURI) == "" {
+			return fmt.Errorf("%s requires non-empty subject_layer, subject_uri, predicate, object_layer, and object_uri", a.Kind)
+		}
+	default:
+		return fmt.Errorf("unsupported assertion kind %q", a.Kind)
+	}
+	return nil
+}
+
+func isValidUUIDStr(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) != 36 {
+		return false
+	}
+	for i, c := range trimmed {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func lockGraphSnapshotKeyTx(ctx context.Context, tx pgx.Tx, tenantID, keySHA string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('graph_snapshot:' || $1::TEXT || ':' || $2, 0))`, tenantID, keySHA)
+	if err != nil {
+		return fmt.Errorf("lock graph_snapshot key: %w", err)
+	}
+	return nil
+}
+
 // UpsertGraphAssertion persists a SID topology assertion into `graph_assertions`
-// (triggering `trg_enforce_cross_tenant_graph_edge` in PostgreSQL!), performs
-// `SELECT ... FOR UPDATE` multi-connector `SourcePriority` compaction into `graph_snapshots`,
-// and emits the **compacted merged assertion** to `wal_relay_events` (`openmsp.<tenant_id>.graph_assertions`)
-// so Neo4j `TEMPLATE A1/A2` (`SET n = $complete_node_map`) never clobbers higher-priority attributes (**Hardening-Q4**)!
+// (triggering `trg_enforce_cross_tenant_graph_edge` in PostgreSQL!), acquires a per-entity
+// transaction-scoped advisory lock (`B10`) before `SELECT ... FOR UPDATE` multi-connector
+// `SourcePriority` compaction into `graph_snapshots`, maintains temporal `resource_presence_intervals`
+// (`B24`), and emits the **compacted merged assertion** to `wal_relay_events`
+// (`openmsp.<tenant_id>.graph_assertions`) so Neo4j `TEMPLATE A1/A2` never clobbers higher-priority
+// attributes (**Hardening-Q4**)!
 func (s *Store) UpsertGraphAssertion(ctx context.Context, sess SessionContext, a graph.Assertion) error {
 	if sess.ScopeMode == "platform_admin" || sess.ScopeMode == "system_projector" {
 		a.CallerIsMSP = true
@@ -225,6 +274,73 @@ func (s *Store) UpsertGraphAssertion(ctx context.Context, sess SessionContext, a
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return UpsertGraphAssertionTx(ctx, tx, a)
 	})
+}
+
+// AssertTopologyBatch validates EVERY assertion up front and commits the entire batch inside
+// ONE atomic PostgreSQL transaction (`B16`). If any entry fails validation or SQL constraints,
+// zero rows or WAL events are committed. Advisory locks are pre-acquired in deterministic key
+// order to eliminate cross-batch deadlocks (`B10`).
+func (s *Store) AssertTopologyBatch(ctx context.Context, sess SessionContext, assertions []graph.Assertion) (int, error) {
+	if len(assertions) == 0 {
+		return 0, nil
+	}
+	prepared := make([]graph.Assertion, len(assertions))
+	for i, a := range assertions {
+		if sess.ScopeMode == "platform_admin" || sess.ScopeMode == "system_projector" {
+			a.CallerIsMSP = true
+		}
+		if err := validateGraphAssertion(a); err != nil {
+			return 0, fmt.Errorf("topology batch assertion[%d]: %w", i, err)
+		}
+		prepared[i] = a
+	}
+
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		type lockTarget struct {
+			tenantID string
+			keySHA   string
+		}
+		seen := make(map[string]lockTarget, len(prepared))
+		for i := range prepared {
+			a := &prepared[i]
+			a.SubjectURI = resolveAliasURITx(ctx, tx, a.TenantID, a.SubjectURI)
+			objTenant := strings.TrimSpace(a.ObjectTenantID)
+			isEdge := strings.HasPrefix(a.Kind, "edge_")
+			if isEdge {
+				if objTenant == "" {
+					objTenant = a.TenantID
+				}
+				if objTenant == a.TenantID {
+					a.ObjectURI = resolveAliasURITx(ctx, tx, objTenant, a.ObjectURI)
+				}
+				a.ObjectTenantID = objTenant
+			}
+			keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
+			dedupKey := a.TenantID + "|" + keySHA
+			seen[dedupKey] = lockTarget{tenantID: a.TenantID, keySHA: keySHA}
+		}
+		order := make([]string, 0, len(seen))
+		for k := range seen {
+			order = append(order, k)
+		}
+		sort.Strings(order)
+		for _, k := range order {
+			lt := seen[k]
+			if err := lockGraphSnapshotKeyTx(ctx, tx, lt.tenantID, lt.keySHA); err != nil {
+				return err
+			}
+		}
+		for i, a := range prepared {
+			if err := UpsertGraphAssertionTx(ctx, tx, a); err != nil {
+				return fmt.Errorf("topology batch assertion[%d]: %w", i, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(prepared), nil
 }
 
 func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) error {
@@ -270,6 +386,16 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 		}
 	}
 
+	isEdge := strings.HasPrefix(a.Kind, "edge_")
+	keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
+	staleAfterMS := a.Now.Add(time.Duration(ttl) * time.Second).UnixMilli()
+
+	// Serialize concurrent first-time discoveries and concurrent updates/retires for the
+	// exact `(tenant_id, entity_key_sha256)` BEFORE reading `graph_snapshots` (`B10`).
+	if err := lockGraphSnapshotKeyTx(ctx, tx, a.TenantID, keySHA); err != nil {
+		return err
+	}
+
 	var objLayer any
 	if strings.TrimSpace(a.ObjectLayer) != "" {
 		objLayer = a.ObjectLayer
@@ -297,10 +423,6 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 	if err != nil {
 		return fmt.Errorf("insert graph_assertion: %w", err)
 	}
-
-	isEdge := strings.HasPrefix(a.Kind, "edge_")
-	keySHA := snapshotKeySHA256(isEdge, a.SubjectURI, a.Predicate, objTenant, a.ObjectURI)
-	staleAfterMS := a.Now.Add(time.Duration(ttl) * time.Second).UnixMilli()
 
 	// Lock any existing `graph_snapshots` row for `(tenant_id, entity_key_sha256)` (`FOR UPDATE`)
 	var (
@@ -358,10 +480,24 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 
 	compactedAssertion := a
 	compactedAssertion.ObjectTenantID = objTenant
+	obsUTC := a.Now.UTC()
 
 	if len(activeSources) == 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM public.graph_snapshots WHERE tenant_id = $1::UUID AND entity_key_sha256 = $2`, a.TenantID, keySHA); err != nil {
 			return err
+		}
+		if !isEdge {
+			// Close the open temporal presence interval (`B24`) while preserving historical months intact!
+			if _, pErr := tx.Exec(ctx, `
+				UPDATE public.resource_presence_intervals
+				   SET retired_at = GREATEST(first_observed_at, $3),
+				       last_seen_at = GREATEST(last_seen_at, $3)
+				 WHERE tenant_id = $1::UUID
+				   AND canonical_uri = $2
+				   AND retired_at IS NULL
+			`, a.TenantID, a.SubjectURI, obsUTC); pErr != nil {
+				return fmt.Errorf("retire resource_presence_interval: %w", pErr)
+			}
 		}
 		if isEdge {
 			compactedAssertion.Kind = "edge_retire"
@@ -455,6 +591,36 @@ func UpsertGraphAssertionTx(ctx context.Context, tx pgx.Tx, a graph.Assertion) e
 			reqCosign, mergedBytes, sourcesBytes, assertionID,
 		); err != nil {
 			return fmt.Errorf("upsert graph_snapshot: %w", err)
+		}
+
+		if !isEdge {
+			// Maintain temporal `resource_presence_intervals` so post-period renames/updates
+			// preserve `first_observed_at` and never alter historical billing months (`B24`)!
+			resKind := firstNonEmptyStr(winningSubtype, a.SubjectLayer)
+			tag, pErr := tx.Exec(ctx, `
+				UPDATE public.resource_presence_intervals
+				   SET resource_kind = $3,
+				       last_seen_at = GREATEST(last_seen_at, $4)
+				 WHERE tenant_id = $1::UUID
+				   AND canonical_uri = $2
+				   AND retired_at IS NULL
+			`, a.TenantID, a.SubjectURI, resKind, obsUTC)
+			if pErr != nil {
+				return fmt.Errorf("update resource_presence_interval: %w", pErr)
+			}
+			if tag.RowsAffected() == 0 {
+				if _, iErr := tx.Exec(ctx, `
+					INSERT INTO public.resource_presence_intervals (
+						tenant_id, canonical_uri, resource_kind, first_observed_at, last_seen_at, retired_at
+					) VALUES ($1::UUID, $2, $3, $4, $4, NULL)
+					ON CONFLICT (tenant_id, canonical_uri, first_observed_at) DO UPDATE
+					   SET resource_kind = EXCLUDED.resource_kind,
+					       last_seen_at = GREATEST(public.resource_presence_intervals.last_seen_at, EXCLUDED.last_seen_at),
+					       retired_at = NULL
+				`, a.TenantID, a.SubjectURI, resKind, obsUTC); iErr != nil {
+					return fmt.Errorf("insert resource_presence_interval: %w", iErr)
+				}
+			}
 		}
 
 		// Even if a lower-priority source issued `node_retire`, other active sources remain,
@@ -836,4 +1002,67 @@ func (s *Store) UpsertGraphProjectorCheckpoint(ctx context.Context, projectorID,
 		`, projectorID, storeEpochID, int64(lastSeq), healthy)
 		return err
 	})
+}
+
+type GraphProjectorCheckpointRecord struct {
+	ProjectorID      string
+	StoreEpochID     string
+	LastJetStreamSeq uint64
+	Healthy          bool
+	UpdatedAt        time.Time
+}
+
+// GetGraphProjectorCheckpoint reads a single projector's persisted JetStream sequence and epoch (`D19`).
+func (s *Store) GetGraphProjectorCheckpoint(ctx context.Context, projectorID string) (storeEpochID string, lastSeq uint64, healthy bool, found bool, err error) {
+	sess := SessionContext{ScopeMode: "system_projector"}
+	var seqSigned int64
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		qErr := tx.QueryRow(ctx, `
+			SELECT store_epoch_id::TEXT, last_jetstream_seq, healthy
+			  FROM public.graph_projector_checkpoints
+			 WHERE projector_id = $1
+		`, strings.TrimSpace(projectorID)).Scan(&storeEpochID, &seqSigned, &healthy)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		found = true
+		if seqSigned > 0 {
+			lastSeq = uint64(seqSigned)
+		}
+		return nil
+	})
+	return storeEpochID, lastSeq, healthy, found, err
+}
+
+// ListGraphProjectorCheckpoints lists all persisted Neo4j projector checkpoints under `system_projector` scope (`D19`).
+func (s *Store) ListGraphProjectorCheckpoints(ctx context.Context) ([]GraphProjectorCheckpointRecord, error) {
+	sess := SessionContext{ScopeMode: "system_projector"}
+	var out []GraphProjectorCheckpointRecord
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, qErr := tx.Query(ctx, `
+			SELECT projector_id, store_epoch_id::TEXT, last_jetstream_seq, healthy, updated_at
+			  FROM public.graph_projector_checkpoints
+			 ORDER BY projector_id ASC
+		`)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec GraphProjectorCheckpointRecord
+			var seqSigned int64
+			if sErr := rows.Scan(&rec.ProjectorID, &rec.StoreEpochID, &seqSigned, &rec.Healthy, &rec.UpdatedAt); sErr != nil {
+				return sErr
+			}
+			if seqSigned > 0 {
+				rec.LastJetStreamSeq = uint64(seqSigned)
+			}
+			out = append(out, rec)
+		}
+		return rows.Err()
+	})
+	return out, err
 }

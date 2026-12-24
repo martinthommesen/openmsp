@@ -37,7 +37,19 @@ const (
 	SignalOnCallAck         = "openmsp.oncall.ack"
 
 	JetStreamTemporalConsumerName = "openmsp-temporal-dispatcher"
+	JetStreamTemporalDedupBucket  = "openmsp_temporal_dedup"
+
+	DefaultTemporalDedupTTL       = 7 * 24 * time.Hour
+	DefaultTemporalDedupStaleLock = 30 * time.Second
+	DefaultDispatcherBatchSize    = 4
+	MaxDispatcherBatchSize        = 4
+	DefaultDispatcherAckHeartbeat = 4 * time.Second
+	DefaultDispatcherCallTimeout  = 8 * time.Second
 )
+
+// ErrEventDispatchInProgress indicates another replica currently holds an active
+// reservation for the same WAL event and JetStream should retry shortly (`K07`).
+var ErrEventDispatchInProgress = errors.New("temporal bridge: event dispatch already in progress on another replica")
 
 type ServiceOrderItemSpec struct {
 	ItemCode                 string   `json:"itemCode"`
@@ -68,17 +80,18 @@ type OnCallEscalationWorkflowInput struct {
 }
 
 type OnCallAckSignalPayload struct {
-	TenantID             string `json:"tenantId"`
-	PageID               string `json:"pageId"`
-	AcknowledgedBySubID  string `json:"acknowledgedByPseudonymId"`
-	Resolved             bool   `json:"resolved"`
-	Note                 string `json:"note,omitempty"`
+	TenantID            string `json:"tenantId"`
+	PageID              string `json:"pageId"`
+	AcknowledgedBySubID string `json:"acknowledgedByPseudonymId"`
+	Resolved            bool   `json:"resolved"`
+	Note                string `json:"note,omitempty"`
 }
 
 // WALDispatchEnvelope is persisted inside `wal_relay_events.tokenized_payload` on
 // subject `openmsp.<tenant_id>.temporal` for `'start_workflow'` and `'signal_workflow'`.
 // Live bearer `ActionCapabilityToken`s are NEVER placed in this envelope (`M3H-Q3`).
 type WALDispatchEnvelope struct {
+	EventID      string `json:"eventId,omitempty"`
 	DispatchKind string `json:"dispatchKind"` // "incident_triage", "service_order", "connector_discovery", "oncall_escalation", "signal_approval", "signal_edge", "signal_oncall_ack", "cancel_workflow"
 	TenantID     string `json:"tenantId"`
 	WorkflowID   string `json:"workflowId"`
@@ -216,27 +229,220 @@ func ExtractTenantIDFromWorkflowID(workflowID string) string {
 
 type ClaimCheckHydrator func(ctx context.Context, eventID string, createdAt time.Time) ([]byte, error)
 
+// EventDeduplicator provides durable cross-replica deduplication keyed by `(tenantID, eventID)`
+// so late WAL redeliveries (>60s or on peer replicas) never start duplicate triage runs (`K07`).
+type EventDeduplicator interface {
+	ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (alreadyDispatched bool, err error)
+	CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error
+	ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) error
+}
+
+type temporalDedupRecord struct {
+	TenantID     string `json:"tenant_id"`
+	EventID      string `json:"event_id"`
+	DispatchKind string `json:"dispatch_kind"`
+	WorkflowID   string `json:"workflow_id"`
+	RunID        string `json:"run_id,omitempty"`
+	Status       string `json:"status"` // "reserved" | "completed"
+	UpdatedAt    string `json:"updated_at"`
+}
+
+// JetStreamKVEventDeduplicator implements `EventDeduplicator` backed by a NATS JetStream KV
+// bucket (`openmsp_temporal_dedup`, 7-day TTL) using atomic `kv.Create` CAS (`K07`).
+type JetStreamKVEventDeduplicator struct {
+	kv              jetstream.KeyValue
+	staleLockWindow time.Duration
+}
+
+// NewJetStreamKVEventDeduplicator opens or creates the `openmsp_temporal_dedup` KV bucket
+// (7-day TTL) on `js` for durable cross-replica Temporal event deduplication (`K07`).
+func NewJetStreamKVEventDeduplicator(ctx context.Context, js jetstream.JetStream) (*JetStreamKVEventDeduplicator, error) {
+	if js == nil {
+		return nil, errors.New("temporal bridge: JetStream handle is required for KV deduplicator")
+	}
+	kv, err := js.KeyValue(ctx, JetStreamTemporalDedupBucket)
+	if err != nil {
+		kv, err = js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket:  JetStreamTemporalDedupBucket,
+			TTL:     DefaultTemporalDedupTTL,
+			Storage: jetstream.FileStorage,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("temporal bridge: ensure KV %s: %w", JetStreamTemporalDedupBucket, err)
+		}
+	}
+	return NewJetStreamKVEventDeduplicatorFromKV(kv), nil
+}
+
+// NewJetStreamKVEventDeduplicatorFromKV wraps an existing `jetstream.KeyValue` bucket.
+func NewJetStreamKVEventDeduplicatorFromKV(kv jetstream.KeyValue) *JetStreamKVEventDeduplicator {
+	return &JetStreamKVEventDeduplicator{
+		kv:              kv,
+		staleLockWindow: DefaultTemporalDedupStaleLock,
+	}
+}
+
+func sanitizeKVKeyToken(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "_"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func temporalDedupKVKey(tenantID, eventID string) string {
+	return sanitizeKVKeyToken(tenantID) + "." + sanitizeKVKeyToken(eventID)
+}
+
+func (d *JetStreamKVEventDeduplicator) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (bool, error) {
+	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
+		return false, nil
+	}
+	key := temporalDedupKVKey(tenantID, eventID)
+	now := time.Now().UTC()
+	recBytes, err := json.Marshal(temporalDedupRecord{
+		TenantID:     strings.TrimSpace(tenantID),
+		EventID:      strings.TrimSpace(eventID),
+		DispatchKind: strings.TrimSpace(dispatchKind),
+		WorkflowID:   strings.TrimSpace(workflowID),
+		Status:       "reserved",
+		UpdatedAt:    now.Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return false, err
+	}
+
+	if _, cErr := d.kv.Create(ctx, key, recBytes); cErr == nil {
+		return false, nil
+	} else if !errors.Is(cErr, jetstream.ErrKeyExists) {
+		return false, cErr
+	}
+
+	entry, gErr := d.kv.Get(ctx, key)
+	if errors.Is(gErr, jetstream.ErrKeyNotFound) {
+		if _, retryErr := d.kv.Create(ctx, key, recBytes); retryErr == nil {
+			return false, nil
+		} else if !errors.Is(retryErr, jetstream.ErrKeyExists) {
+			return false, retryErr
+		}
+		return false, ErrEventDispatchInProgress
+	}
+	if gErr != nil {
+		return false, gErr
+	}
+
+	var existing temporalDedupRecord
+	if uErr := json.Unmarshal(entry.Value(), &existing); uErr != nil {
+		// Unparseable existing marker: fail safe as already dispatched so we never double-start.
+		return true, nil
+	}
+	if existing.Status == "completed" {
+		return true, nil
+	}
+
+	staleWindow := d.staleLockWindow
+	if staleWindow <= 0 {
+		staleWindow = DefaultTemporalDedupStaleLock
+	}
+	if existing.UpdatedAt != "" {
+		if ts, pErr := time.Parse(time.RFC3339Nano, existing.UpdatedAt); pErr == nil && now.Sub(ts) >= staleWindow {
+			if _, updErr := d.kv.Update(ctx, key, recBytes, entry.Revision()); updErr == nil {
+				return false, nil
+			} else if errors.Is(updErr, jetstream.ErrKeyRevisionMismatch) {
+				return false, ErrEventDispatchInProgress
+			} else {
+				return false, updErr
+			}
+		}
+	}
+	return false, ErrEventDispatchInProgress
+}
+
+func (d *JetStreamKVEventDeduplicator) CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error {
+	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	key := temporalDedupKVKey(tenantID, eventID)
+	recBytes, err := json.Marshal(temporalDedupRecord{
+		TenantID:     strings.TrimSpace(tenantID),
+		EventID:      strings.TrimSpace(eventID),
+		DispatchKind: strings.TrimSpace(dispatchKind),
+		WorkflowID:   strings.TrimSpace(workflowID),
+		RunID:        strings.TrimSpace(runID),
+		Status:       "completed",
+		UpdatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	_, err = d.kv.Put(ctx, key, recBytes)
+	return err
+}
+
+func (d *JetStreamKVEventDeduplicator) ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) error {
+	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
+		return nil
+	}
+	key := temporalDedupKVKey(tenantID, eventID)
+	entry, err := d.kv.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var existing temporalDedupRecord
+	if json.Unmarshal(entry.Value(), &existing) == nil && existing.Status == "completed" {
+		// Never delete a completed deduplication record.
+		return nil
+	}
+	if delErr := d.kv.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); delErr != nil &&
+		!errors.Is(delErr, jetstream.ErrKeyNotFound) &&
+		!errors.Is(delErr, jetstream.ErrKeyRevisionMismatch) {
+		return delErr
+	}
+	return nil
+}
+
 type BridgeConfig struct {
-	HostPort           string
-	Namespace          string
-	KMS                kms.Provider
-	Logger             *slog.Logger
-	ClaimCheckHydrator ClaimCheckHydrator
+	HostPort            string
+	Namespace           string
+	KMS                 kms.Provider
+	Logger              *slog.Logger
+	ClaimCheckHydrator  ClaimCheckHydrator
+	EventDeduplicator   EventDeduplicator
+	DispatcherBatchSize int
 }
 
 // Bridge coordinates idempotent Temporal Workflow starts, signals, and cancellations
 // with per-tenant `TenantPayloadCodec` envelope encryption and NATS JetStream at-least-once relay.
 type Bridge struct {
-	hostPort   string
-	namespace  string
-	kms        kms.Provider
-	logger     *slog.Logger
-	baseClient client.Client
-	hydrator   ClaimCheckHydrator
+	hostPort     string
+	namespace    string
+	kms          kms.Provider
+	logger       *slog.Logger
+	baseClient   client.Client
+	hydrator     ClaimCheckHydrator
+	deduplicator EventDeduplicator
+
+	clientFactory func(ctx context.Context, tenantID string) (client.Client, error)
+	batchSize     int
+	ackHeartbeat  time.Duration
+	callTimeout   time.Duration
 
 	mu         sync.Mutex
 	dispatched []WALDispatchEnvelope // Bounded inspection ring for unit tests / diagnostics
-	recentKeys map[string]time.Time  // 60s dedup window preventing `DispatchNow` + JetStream double-signal
+	recentKeys map[string]time.Time  // 60s local fast-path dedup cache
 }
 
 func NewBridge(cfg BridgeConfig) (*Bridge, error) {
@@ -262,14 +468,22 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 	if err != nil {
 		return nil, fmt.Errorf("temporal bridge: init lazy client (%s): %w", hp, err)
 	}
+	batchSize := cfg.DispatcherBatchSize
+	if batchSize <= 0 || batchSize > MaxDispatcherBatchSize {
+		batchSize = DefaultDispatcherBatchSize
+	}
 	return &Bridge{
-		hostPort:   hp,
-		namespace:  ns,
-		kms:        cfg.KMS,
-		logger:     logger,
-		baseClient: c,
-		hydrator:   cfg.ClaimCheckHydrator,
-		recentKeys: make(map[string]time.Time),
+		hostPort:     hp,
+		namespace:    ns,
+		kms:          cfg.KMS,
+		logger:       logger,
+		baseClient:   c,
+		hydrator:     cfg.ClaimCheckHydrator,
+		deduplicator: cfg.EventDeduplicator,
+		batchSize:    batchSize,
+		ackHeartbeat: DefaultDispatcherAckHeartbeat,
+		callTimeout:  DefaultDispatcherCallTimeout,
+		recentKeys:   make(map[string]time.Time),
 	}, nil
 }
 
@@ -277,10 +491,13 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 // is unset in bare `<2s` unit tests while still exercising dispatch envelope generation.
 func NewRecorderBridge(provider kms.Provider) *Bridge {
 	return &Bridge{
-		namespace:  DefaultTemporalNamespace,
-		kms:        provider,
-		logger:     slog.Default(),
-		recentKeys: make(map[string]time.Time),
+		namespace:    DefaultTemporalNamespace,
+		kms:          provider,
+		logger:       slog.Default(),
+		batchSize:    DefaultDispatcherBatchSize,
+		ackHeartbeat: DefaultDispatcherAckHeartbeat,
+		callTimeout:  DefaultDispatcherCallTimeout,
+		recentKeys:   make(map[string]time.Time),
 	}
 }
 
@@ -293,6 +510,47 @@ func (b *Bridge) SetClaimCheckHydrator(h ClaimCheckHydrator) {
 	b.mu.Unlock()
 }
 
+// SetEventDeduplicator installs a durable cross-replica event deduplicator on `b` (`K07`).
+func (b *Bridge) SetEventDeduplicator(d EventDeduplicator) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.deduplicator = d
+	b.mu.Unlock()
+}
+
+func (b *Bridge) getEventDeduplicator() EventDeduplicator {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	d := b.deduplicator
+	b.mu.Unlock()
+	return d
+}
+
+func (b *Bridge) effectiveBatchSize() int {
+	if b == nil || b.batchSize <= 0 || b.batchSize > MaxDispatcherBatchSize {
+		return DefaultDispatcherBatchSize
+	}
+	return b.batchSize
+}
+
+func (b *Bridge) effectiveAckHeartbeat() time.Duration {
+	if b == nil || b.ackHeartbeat <= 0 {
+		return DefaultDispatcherAckHeartbeat
+	}
+	return b.ackHeartbeat
+}
+
+func (b *Bridge) effectiveCallTimeout() time.Duration {
+	if b == nil || b.callTimeout <= 0 {
+		return DefaultDispatcherCallTimeout
+	}
+	return b.callTimeout
+}
+
 func (b *Bridge) Close() {
 	if b != nil && b.baseClient != nil {
 		b.baseClient.Close()
@@ -300,7 +558,7 @@ func (b *Bridge) Close() {
 }
 
 func (b *Bridge) IsLive() bool {
-	return b != nil && b.baseClient != nil
+	return b != nil && (b.baseClient != nil || b.clientFactory != nil)
 }
 
 func (b *Bridge) RecordedDispatches() []WALDispatchEnvelope {
@@ -321,6 +579,32 @@ func (b *Bridge) recordDispatch(env WALDispatchEnvelope) {
 		b.dispatched = b.dispatched[1:]
 	}
 	b.dispatched = append(b.dispatched, env)
+}
+
+func resolveEnvelopeWorkflowID(env WALDispatchEnvelope) string {
+	if wfID := strings.TrimSpace(env.WorkflowID); wfID != "" {
+		return wfID
+	}
+	tid := strings.TrimSpace(env.TenantID)
+	switch env.DispatchKind {
+	case "incident_triage":
+		if env.IncidentInput != nil {
+			return IncidentWorkflowID(tid, env.IncidentInput.WorkItemID)
+		}
+	case "service_order":
+		if env.ServiceOrderInput != nil {
+			return ServiceOrderWorkflowID(tid, env.ServiceOrderInput.WorkItemID)
+		}
+	case "connector_discovery":
+		if env.DiscoveryInput != nil {
+			return ConnectorDiscoveryWorkflowID(tid, env.DiscoveryInput.ConnectorBindingID)
+		}
+	case "oncall_escalation":
+		if env.OnCallInput != nil {
+			return OnCallEscalationWorkflowID(tid, env.OnCallInput.PageID)
+		}
+	}
+	return ""
 }
 
 func envelopeDedupeKey(env WALDispatchEnvelope) string {
@@ -350,9 +634,20 @@ func envelopeDedupeKey(env WALDispatchEnvelope) string {
 			return fmt.Sprintf("sig_oncall:%s:%s:%v", env.TenantID, env.WorkflowID, env.OnCallAckSignal.Resolved)
 		}
 	case "cancel_workflow":
+		if rid := strings.TrimSpace(env.RunID); rid != "" {
+			return fmt.Sprintf("cancel:%s:%s:%s", env.TenantID, env.WorkflowID, rid)
+		}
 		return fmt.Sprintf("cancel:%s:%s", env.TenantID, env.WorkflowID)
 	}
 	return ""
+}
+
+func eventCacheKey(tenantID, eventID string) string {
+	evID := strings.TrimSpace(eventID)
+	if evID == "" {
+		return ""
+	}
+	return "event:" + strings.TrimSpace(tenantID) + ":" + evID
 }
 
 func (b *Bridge) wasRecentlyDispatched(key string, now time.Time) bool {
@@ -382,48 +677,123 @@ func (b *Bridge) markDispatched(key string, now time.Time) {
 	b.recentKeys[key] = now.Add(60 * time.Second)
 }
 
-func (b *Bridge) tenantClient(tenantID string) (client.Client, error) {
+func (b *Bridge) tenantClient(ctx context.Context, tenantID string) (client.Client, error) {
+	if b.clientFactory != nil {
+		return b.clientFactory(ctx, tenantID)
+	}
 	dc := NewTenantDataConverter(b.kms, tenantID)
-	return client.NewClientFromExisting(b.baseClient, client.Options{
+	return client.NewClientFromExistingWithContext(ctx, b.baseClient, client.Options{
 		Namespace:        b.namespace,
 		DataConverter:    dc,
 		FailureConverter: NewTenantFailureConverter(dc),
 	})
 }
 
+func (b *Bridge) dispatchWithDeduplication(
+	ctx context.Context,
+	env WALDispatchEnvelope,
+	eventCreatedAt time.Time,
+	checkLegacyDedupeKey bool,
+) (string, error) {
+	tid := strings.TrimSpace(env.TenantID)
+	evID := strings.TrimSpace(env.EventID)
+	wfID := resolveEnvelopeWorkflowID(env)
+	now := time.Now().UTC()
+
+	evKey := eventCacheKey(tid, evID)
+	if evKey != "" && b.wasRecentlyDispatched(evKey, now) {
+		return "", nil
+	}
+	legacyKey := envelopeDedupeKey(env)
+	if checkLegacyDedupeKey && legacyKey != "" && b.wasRecentlyDispatched(legacyKey, now) {
+		return "", nil
+	}
+
+	dedup := b.getEventDeduplicator()
+	reserved := false
+	if evID != "" && dedup != nil {
+		alreadyDispatched, rErr := dedup.ReserveEventDispatch(ctx, tid, evID, env.DispatchKind, wfID)
+		if rErr != nil {
+			return "", rErr
+		}
+		if alreadyDispatched {
+			b.markDispatched(evKey, now)
+			return "", nil
+		}
+		reserved = true
+	}
+
+	runID, err := b.executeEnvelope(ctx, env, eventCreatedAt)
+	if err != nil {
+		if reserved {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = dedup.ReleaseEventDispatch(relCtx, tid, evID, env.DispatchKind, wfID)
+			relCancel()
+		}
+		return "", err
+	}
+
+	if reserved {
+		compCtx, compCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if cErr := dedup.CompleteEventDispatch(compCtx, tid, evID, env.DispatchKind, wfID, runID); cErr != nil && b.logger != nil {
+			b.logger.Warn("temporal bridge failed to persist completed event dedup marker",
+				"tenant_id", tid,
+				"event_id", evID,
+				"workflow_id", wfID,
+				"run_id", runID,
+				"error", cErr,
+			)
+		}
+		compCancel()
+	}
+
+	if evKey != "" {
+		b.markDispatched(evKey, time.Now().UTC())
+	} else {
+		b.markDispatched(legacyKey, time.Now().UTC())
+	}
+	return runID, nil
+}
+
 // DispatchNow executes an immediate fast-path Temporal dispatch (bounded timeout)
 // alongside the durable transactional `wal_relay_events` -> NATS JetStream relay (`M3-Q2`).
 func (b *Bridge) DispatchNow(parentCtx context.Context, env WALDispatchEnvelope) error {
-	if b == nil {
-		return nil
-	}
-	b.recordDispatch(env)
-	if b.baseClient == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
-	defer cancel()
-	err := b.executeEnvelope(ctx, env, time.Now().UTC())
-	if err == nil {
-		b.markDispatched(envelopeDedupeKey(env), time.Now().UTC())
-	}
+	_, err := b.DispatchNowWithRunID(parentCtx, env)
 	return err
 }
 
-func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, eventCreatedAt time.Time) error {
+// DispatchNowWithRunID executes an immediate fast-path Temporal dispatch and returns
+// the started Temporal workflow run ID (when applicable), participating in durable
+// `EventDeduplicator` coordination whenever `env.EventID` is populated (`K07`).
+func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatchEnvelope) (string, error) {
+	if b == nil {
+		return "", nil
+	}
+	b.recordDispatch(env)
+	if !b.IsLive() {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
+	defer cancel()
+	return b.dispatchWithDeduplication(ctx, env, time.Now().UTC(), false)
+}
+
+func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, eventCreatedAt time.Time) (string, error) {
 	tid := strings.TrimSpace(env.TenantID)
 	if tid == "" {
-		return ErrMissingPayloadTenantID
+		return "", ErrMissingPayloadTenantID
 	}
-	tc, err := b.tenantClient(tid)
+	tc, err := b.tenantClient(ctx, tid)
 	if err != nil {
-		return fmt.Errorf("temporal bridge: bind tenant client (%s): %w", tid, err)
+		return "", fmt.Errorf("temporal bridge: bind tenant client (%s): %w", tid, err)
 	}
+	// Always release the derived client's shared gRPC connection refcount (`K17`).
+	defer tc.Close()
 
 	switch env.DispatchKind {
 	case "incident_triage":
 		if env.IncidentInput == nil {
-			return errors.New("temporal bridge: missing incidentInput")
+			return "", errors.New("temporal bridge: missing incidentInput")
 		}
 		wfID := strings.TrimSpace(env.WorkflowID)
 		if wfID == "" {
@@ -431,7 +801,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		tq := firstNonEmpty(env.TaskQueue, TaskQueueTriage)
 		wfName := firstNonEmpty(env.WorkflowName, WorkflowIncidentTriage)
-		_, err := tc.SignalWithStartWorkflow(
+		wr, err := tc.SignalWithStartWorkflow(
 			ctx,
 			wfID,
 			SignalAlarmCorrelated,
@@ -445,13 +815,19 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			*env.IncidentInput,
 		)
 		if isAlreadyStartedOrCompletedErr(err) {
-			return nil
+			return "", nil
 		}
-		return err
+		if err != nil {
+			return "", err
+		}
+		if wr != nil {
+			return wr.GetRunID(), nil
+		}
+		return "", nil
 
 	case "service_order":
 		if env.ServiceOrderInput == nil {
-			return errors.New("temporal bridge: missing serviceOrderInput")
+			return "", errors.New("temporal bridge: missing serviceOrderInput")
 		}
 		wfID := strings.TrimSpace(env.WorkflowID)
 		if wfID == "" {
@@ -459,7 +835,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		tq := firstNonEmpty(env.TaskQueue, TaskQueueCatalog)
 		wfName := firstNonEmpty(env.WorkflowName, WorkflowServiceOrderFulfillment)
-		_, err := tc.ExecuteWorkflow(
+		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{
 				ID:                    wfID,
@@ -470,13 +846,19 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			*env.ServiceOrderInput,
 		)
 		if isAlreadyStartedOrCompletedErr(err) {
-			return nil
+			return "", nil
 		}
-		return err
+		if err != nil {
+			return "", err
+		}
+		if wr != nil {
+			return wr.GetRunID(), nil
+		}
+		return "", nil
 
 	case "connector_discovery":
 		if env.DiscoveryInput == nil {
-			return errors.New("temporal bridge: missing discoveryInput")
+			return "", errors.New("temporal bridge: missing discoveryInput")
 		}
 		wfID := strings.TrimSpace(env.WorkflowID)
 		if wfID == "" {
@@ -484,7 +866,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		tq := firstNonEmpty(env.TaskQueue, TaskQueueDiscovery)
 		wfName := firstNonEmpty(env.WorkflowName, WorkflowConnectorDiscoverySync)
-		_, err := tc.ExecuteWorkflow(
+		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{
 				ID:                    wfID,
@@ -495,31 +877,37 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			*env.DiscoveryInput,
 		)
 		if isAlreadyStartedOrCompletedErr(err) {
-			return nil
+			return "", nil
 		}
-		return err
+		if err != nil {
+			return "", err
+		}
+		if wr != nil {
+			return wr.GetRunID(), nil
+		}
+		return "", nil
 
 	case "signal_approval":
 		if env.ApprovalSignal == nil || strings.TrimSpace(env.WorkflowID) == "" {
-			return nil
+			return "", nil
 		}
 		// Never broadcast bearer capability tokens over WAL/NATS; workflows redeem via authenticated RPC.
 		sigName := firstNonEmpty(env.SignalName, SignalApprovalDecided)
 		// Pass runID="" so signals always target the active run of `WorkflowID` (`C-07`).
 		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.ApprovalSignal)
-		return classifySignalOrCancelErr(err, eventCreatedAt)
+		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "signal_edge":
 		if env.EdgeSignal == nil || strings.TrimSpace(env.WorkflowID) == "" {
-			return nil
+			return "", nil
 		}
 		sigName := firstNonEmpty(env.SignalName, SignalEdgeTaskCompleted)
 		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.EdgeSignal)
-		return classifySignalOrCancelErr(err, eventCreatedAt)
+		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "oncall_escalation":
 		if env.OnCallInput == nil {
-			return errors.New("temporal bridge: missing onCallInput")
+			return "", errors.New("temporal bridge: missing onCallInput")
 		}
 		wfID := strings.TrimSpace(env.WorkflowID)
 		if wfID == "" {
@@ -527,7 +915,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		tq := firstNonEmpty(env.TaskQueue, TaskQueueTriage)
 		wfName := firstNonEmpty(env.WorkflowName, WorkflowOnCallEscalation)
-		_, err := tc.ExecuteWorkflow(
+		wr, err := tc.ExecuteWorkflow(
 			ctx,
 			client.StartWorkflowOptions{
 				ID:                    wfID,
@@ -538,28 +926,53 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			*env.OnCallInput,
 		)
 		if isAlreadyStartedOrCompletedErr(err) {
-			return nil
+			return "", nil
 		}
-		return err
+		if err != nil {
+			return "", err
+		}
+		if wr != nil {
+			return wr.GetRunID(), nil
+		}
+		return "", nil
 
 	case "signal_oncall_ack":
 		if env.OnCallAckSignal == nil || strings.TrimSpace(env.WorkflowID) == "" {
-			return nil
+			return "", nil
 		}
 		sigName := firstNonEmpty(env.SignalName, SignalOnCallAck)
 		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.OnCallAckSignal)
-		return classifySignalOrCancelErr(err, eventCreatedAt)
+		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "cancel_workflow":
-		if strings.TrimSpace(env.WorkflowID) == "" {
-			return nil
+		wfID := strings.TrimSpace(env.WorkflowID)
+		if wfID == "" {
+			return "", nil
 		}
-		err := tc.CancelWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "")
-		return classifySignalOrCancelErr(err, eventCreatedAt)
+		// Scope cancellation to the exact target RunID when provided so a delayed
+		// cancellation can never cancel a newer successor run (`K07`).
+		runID := strings.TrimSpace(env.RunID)
+		err := tc.CancelWorkflow(ctx, wfID, runID)
+		return runID, classifyCancelErr(err, runID, eventCreatedAt)
 
 	default:
-		return fmt.Errorf("temporal bridge: unknown dispatchKind %q", env.DispatchKind)
+		return "", fmt.Errorf("temporal bridge: unknown dispatchKind %q", env.DispatchKind)
 	}
+}
+
+func classifyCancelErr(err error, runID string, eventCreatedAt time.Time) error {
+	if err == nil {
+		return nil
+	}
+	if isWorkflowAlreadyCompletedErr(err) {
+		return nil
+	}
+	if runID != "" && isWorkflowNotFoundErr(err) {
+		// An explicit RunID only exists once started; NotFound means that exact run has
+		// already completed or been superseded by a newer run (`K07`).
+		return nil
+	}
+	return classifySignalOrCancelErr(err, eventCreatedAt)
 }
 
 func classifySignalOrCancelErr(err error, eventCreatedAt time.Time) error {
@@ -580,6 +993,25 @@ func classifySignalOrCancelErr(err error, eventCreatedAt time.Time) error {
 	return err
 }
 
+func parseWALCreatedAt(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05-07",
+	} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed.UTC()
+		}
+	}
+	return time.Time{}
+}
+
 func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEvent) error {
 	if b == nil {
 		return nil
@@ -595,11 +1027,9 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 	var claimProbe struct {
 		ClaimCheck bool   `json:"claim_check"`
 		EventID    string `json:"event_id"`
+		CreatedAt  string `json:"created_at"`
 	}
-	var createdAt time.Time
-	if ev.CreatedAt != "" {
-		createdAt, _ = time.Parse(time.RFC3339Nano, ev.CreatedAt)
-	}
+	createdAt := parseWALCreatedAt(ev.CreatedAt)
 	if json.Unmarshal(rawPayload, &claimProbe) == nil && claimProbe.ClaimCheck {
 		b.mu.Lock()
 		hydrator := b.hydrator
@@ -608,6 +1038,9 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 			return errors.New("temporal bridge: WAL claim_check payload requires ClaimCheckHydrator")
 		}
 		evID := firstNonEmpty(claimProbe.EventID, ev.EventID)
+		if createdAt.IsZero() && claimProbe.CreatedAt != "" {
+			createdAt = parseWALCreatedAt(claimProbe.CreatedAt)
+		}
 		hydrated, hErr := hydrator(ctx, evID, createdAt)
 		if hErr != nil {
 			return fmt.Errorf("temporal bridge: hydrate WAL claim_check %s: %w", evID, hErr)
@@ -622,23 +1055,18 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 	if env.TenantID == "" {
 		env.TenantID = ev.TenantID
 	}
-	b.recordDispatch(env)
-	if b.baseClient == nil {
-		return nil
+	if strings.TrimSpace(env.EventID) == "" {
+		env.EventID = strings.TrimSpace(ev.EventID)
 	}
-	dedupeKey := envelopeDedupeKey(env)
-	now := time.Now().UTC()
-	if b.wasRecentlyDispatched(dedupeKey, now) {
+	b.recordDispatch(env)
+	if !b.IsLive() {
 		return nil
 	}
 	if createdAt.IsZero() {
-		createdAt = now
+		createdAt = time.Now().UTC()
 	}
-	if err := b.executeEnvelope(ctx, env, createdAt); err != nil {
-		return err
-	}
-	b.markDispatched(dedupeKey, now)
-	return nil
+	_, err := b.dispatchWithDeduplication(ctx, env, createdAt, true)
+	return err
 }
 
 func jetStreamExponentialBackoff(numDelivered uint64) time.Duration {
@@ -660,14 +1088,101 @@ func jetStreamExponentialBackoff(numDelivered uint64) time.Duration {
 	}
 }
 
+// dispatchJetStreamMsg processes a single JetStream message while extending `AckWait`
+// via `InProgress()` heartbeats on `msg` and any remaining queued messages in the
+// current bounded batch (`pendingMsgs`) so slow dispatches never trigger premature
+// redelivery (`K17`).
+func (b *Bridge) dispatchJetStreamMsg(
+	ctx context.Context,
+	msg jetstream.Msg,
+	pendingMsgs []jetstream.Msg,
+	logger *slog.Logger,
+) {
+	if msg == nil {
+		return
+	}
+	if logger == nil {
+		logger = b.logger
+	}
+	var ev streaming.RelayedWALEvent
+	if uErr := json.Unmarshal(msg.Data(), &ev); uErr != nil {
+		logger.Warn("temporal dispatcher terminating malformed WAL JSON", "error", uErr)
+		_ = msg.Term()
+		return
+	}
+
+	hbInterval := b.effectiveAckHeartbeat()
+	hbStop := make(chan struct{})
+	hbDone := make(chan struct{})
+	targets := pendingMsgs
+	if len(targets) == 0 {
+		targets = []jetstream.Msg{msg}
+	}
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(hbInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				for _, m := range targets {
+					if m != nil {
+						_ = m.InProgress()
+					}
+				}
+			}
+		}
+	}()
+
+	callCtx, cancel := context.WithTimeout(ctx, b.effectiveCallTimeout())
+	dErr := b.DispatchWALEvent(callCtx, ev)
+	cancel()
+	close(hbStop)
+	<-hbDone
+
+	if dErr != nil {
+		if errors.Is(dErr, kms.ErrKeyShredded) {
+			_ = msg.Ack()
+			return
+		}
+		if strings.Contains(dErr.Error(), "decode WAL dispatch envelope") || strings.Contains(dErr.Error(), "unknown dispatchKind") {
+			logger.Error("temporal dispatcher terminating poison WAL dispatch envelope", "event_id", ev.EventID, "error", dErr)
+			_ = msg.Term()
+			return
+		}
+		var numDelivered uint64 = 1
+		if meta, mErr := msg.Metadata(); mErr == nil && meta != nil && meta.NumDelivered > 0 {
+			numDelivered = meta.NumDelivered
+		}
+		delay := jetStreamExponentialBackoff(numDelivered)
+		logger.Warn("temporal dispatcher retrying WAL event", "event_id", ev.EventID, "tenant_id", ev.TenantID, "attempt", numDelivered, "delay", delay.String(), "error", dErr)
+		_ = msg.NakWithDelay(delay)
+		return
+	}
+	_ = msg.Ack()
+}
+
 // RunJetStreamDispatcher runs a durable NATS JetStream consumer over `openmsp.*.temporal`
-// (`OPENMSP_WAL`) with exponential redelivery backoff (`MaxDeliver: 200`, surviving >90m outages).
+// (`OPENMSP_WAL`) with exponential redelivery backoff (`MaxDeliver: 200`, surviving >90m outages),
+// bounded per-pull batching (`<= 4`), `InProgress()` ack heartbeats (`K17`), and automatic
+// durable `JetStreamKVEventDeduplicator` initialization (`K07`).
 func (b *Bridge) RunJetStreamDispatcher(ctx context.Context, js jetstream.JetStream, logger *slog.Logger) error {
-	if b == nil || js == nil || b.baseClient == nil {
+	if b == nil || js == nil || !b.IsLive() {
 		return nil
 	}
 	if logger == nil {
 		logger = b.logger
+	}
+	if b.getEventDeduplicator() == nil {
+		dedup, dErr := NewJetStreamKVEventDeduplicator(ctx, js)
+		if dErr != nil {
+			return fmt.Errorf("temporal bridge: init durable event deduplicator: %w", dErr)
+		}
+		b.SetEventDeduplicator(dedup)
 	}
 	cons, err := js.CreateOrUpdateConsumer(ctx, "OPENMSP_WAL", jetstream.ConsumerConfig{
 		Durable:       JetStreamTemporalConsumerName,
@@ -680,11 +1195,13 @@ func (b *Bridge) RunJetStreamDispatcher(ctx context.Context, js jetstream.JetStr
 		return fmt.Errorf("temporal bridge: create JetStream consumer: %w", err)
 	}
 
+	batchSize := b.effectiveBatchSize()
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		batch, fErr := cons.Fetch(16, jetstream.FetchMaxWait(1*time.Second))
+		batch, fErr := cons.Fetch(batchSize, jetstream.FetchMaxWait(1*time.Second))
 		if fErr != nil {
 			if errors.Is(fErr, context.Canceled) || errors.Is(fErr, context.DeadlineExceeded) {
 				continue
@@ -696,36 +1213,14 @@ func (b *Bridge) RunJetStreamDispatcher(ctx context.Context, js jetstream.JetStr
 				continue
 			}
 		}
+		msgs := make([]jetstream.Msg, 0, batchSize)
 		for msg := range batch.Messages() {
-			var ev streaming.RelayedWALEvent
-			if uErr := json.Unmarshal(msg.Data(), &ev); uErr != nil {
-				logger.Warn("temporal dispatcher terminating malformed WAL JSON", "error", uErr)
-				_ = msg.Term()
-				continue
+			if msg != nil {
+				msgs = append(msgs, msg)
 			}
-			callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			dErr := b.DispatchWALEvent(callCtx, ev)
-			cancel()
-			if dErr != nil {
-				if errors.Is(dErr, kms.ErrKeyShredded) {
-					_ = msg.Ack()
-					continue
-				}
-				if strings.Contains(dErr.Error(), "decode WAL dispatch envelope") || strings.Contains(dErr.Error(), "unknown dispatchKind") {
-					logger.Error("temporal dispatcher terminating poison WAL dispatch envelope", "event_id", ev.EventID, "error", dErr)
-					_ = msg.Term()
-					continue
-				}
-				var numDelivered uint64 = 1
-				if meta, mErr := msg.Metadata(); mErr == nil && meta != nil && meta.NumDelivered > 0 {
-					numDelivered = meta.NumDelivered
-				}
-				delay := jetStreamExponentialBackoff(numDelivered)
-				logger.Warn("temporal dispatcher retrying WAL event", "event_id", ev.EventID, "tenant_id", ev.TenantID, "attempt", numDelivered, "delay", delay.String(), "error", dErr)
-				_ = msg.NakWithDelay(delay)
-				continue
-			}
-			_ = msg.Ack()
+		}
+		for i, msg := range msgs {
+			b.dispatchJetStreamMsg(ctx, msg, msgs[i:], logger)
 		}
 	}
 }

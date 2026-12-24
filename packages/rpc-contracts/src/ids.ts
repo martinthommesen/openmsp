@@ -75,6 +75,20 @@ export const newUuidV7 = (): string => {
 }
 
 /**
+ * Generates a collision-free runtime instance identifier (`<prefix>-<36-char-uuidv7>`)
+ * using the full RFC 9562 UUIDv7 rather than truncating to the upper timestamp bits.
+ */
+export const newInstanceId = (prefix = "edge"): string => {
+  const normalized = prefix.trim().replace(/[^a-zA-Z0-9._-]/g, "") || "edge"
+  return `${normalized}-${newUuidV7()}`
+}
+
+/**
+ * Generates a collision-free default edge worker identifier (`edge-<36-char-uuidv7>`).
+ */
+export const newDefaultEdgeWorkerId = (): string => newInstanceId("edge")
+
+/**
  * Deterministic RFC 9562 UUIDv5 seed constants derived under `OPENMSP_NAMESPACE_UUID`.
  * Every value matches `internal/id/uuid.go` 1:1.
  */

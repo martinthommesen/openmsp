@@ -208,12 +208,42 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       const chunks: Array<Buffer> = []
       req.on("data", (c: Buffer) => chunks.push(c))
       req.on("end", () => {
+        if (req.method === "GET" && req.url === "/api/v1/applications") {
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(
+            JSON.stringify({
+              items: [
+                {
+                  metadata: { name: "payments-checkout", namespace: "argocd" },
+                  spec: {
+                    destination: { name: "no-oslo-edge-1", namespace: "payments" },
+                  },
+                  status: {
+                    sync: { status: "Synced", revision: argoRev },
+                    health: { status: "Healthy" },
+                    resources: [
+                      { kind: "Deployment", namespace: "payments", name: "checkout-api" },
+                    ],
+                  },
+                },
+              ],
+            }),
+          )
+          return
+        }
         if (
           req.method === "GET" &&
           req.url === "/api/v1/applications/payments-checkout"
         ) {
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(JSON.stringify({ status: { sync: { revision: argoRev } } }))
+          res.end(
+            JSON.stringify({
+              status: {
+                sync: { status: "Synced", revision: argoRev },
+                health: { status: "Healthy" },
+              },
+            }),
+          )
           return
         }
         if (
@@ -227,7 +257,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(
             JSON.stringify({
-              status: { sync: { revision: argoRev }, health: { status: "Healthy" } },
+              status: {
+                sync: { status: "Synced", revision: argoRev },
+                health: { status: "Healthy" },
+              },
             }),
           )
           return
@@ -391,9 +424,14 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           tenantId: DEMO_IDS.tenantFjordBank,
           workerInstanceId: "edge-test-1",
           allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
         }).pipe(Effect.provide(edgeLayer)),
       )
-      expect(out1?.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(out1.kind).toBe("executed")
+      if (out1.kind === "executed") {
+        expect(out1.outcome.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+        expect(JSON.parse(out1.outcome.outputSummaryJson).outcome).toBe("CONVERGED")
+      }
       expect(argoRev).toBe("7f3d901")
       expect(completedResults[0]?.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
 
@@ -421,7 +459,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           allowLoopbackForLocalTest: true,
         }).pipe(Effect.provide(edgeLayer)),
       )
-      expect(outStale?.status).toBe(EdgeTaskResultStatus.PRECONDITION_FAILED_STALE)
+      expect(outStale.kind).toBe("executed")
+      if (outStale.kind === "executed") {
+        expect(outStale.outcome.status).toBe(EdgeTaskResultStatus.PRECONDITION_FAILED_STALE)
+      }
 
       // 3. Long-running tool + HeartbeatEdgeTask cancelRequested === true -> Fiber.interrupt -> CANCELLED!
       const slowDiagTool = defineMcpTool({
@@ -460,7 +501,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         }).pipe(Effect.provide(edgeLayer)),
       )
       const cancelElapsedMs = Date.now() - cancelStart
-      expect(outCancel?.status).toBe(EdgeTaskResultStatus.CANCELLED)
+      expect(outCancel.kind).toBe("executed")
+      if (outCancel.kind === "executed") {
+        expect(outCancel.outcome.status).toBe(EdgeTaskResultStatus.CANCELLED)
+      }
       expect(cancelElapsedMs).toBeLessThan(2000)
 
       // 4. HTTP/2 Client-Streaming StreamEdgeAssertions (600 assertions -> 3 chunks of 250/250/100)
@@ -530,7 +574,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           allowLoopbackForLocalTest: true,
         }).pipe(Effect.provide(edgeLayer)),
       )
-      expect(outDisc?.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(outDisc.kind).toBe("executed")
+      if (outDisc.kind === "executed") {
+        expect(outDisc.outcome.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      }
       expect(streamedAssertionsCount).toBeGreaterThanOrEqual(3)
 
       // 7. Re-polled duplicate idempotencyKey hits local completion cache without re-executing!
@@ -579,7 +626,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           toolRegistry: new Map([[onceTool.name, onceTool]]),
         }).pipe(Effect.provide(edgeLayer)),
       )
-      expect(cachedReplay?.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(cachedReplay.kind).toBe("executed")
+      if (cachedReplay.kind === "executed") {
+        expect(cachedReplay.outcome.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      }
       expect(duplicateToolExecuted).toBe(false)
 
       // 8. Fail-closed when OPENMSP_CAPABILITY_ED25519_PUBLIC_KEY is unset outside k3d-dev!
@@ -647,6 +697,686 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       await new Promise<void>((resolve) => h2Server.close(() => resolve()))
       await new Promise<void>((resolve) => vpcArgo.close(() => resolve()))
       await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it("enforces K14: full 36-char UUID edge IDs, discriminated idle/error poll results, bounded RPC timeouts, and /readyz 503 degradation on poll or completion ack failures", async () => {
+    const { Code, ConnectError, createRouterTransport } = await import("@connectrpc/connect")
+    const { makeClientsFromTransport, OpenMspRpc } = await import("@openmsp/rpc-contracts")
+    const { makeScopedMemorySecretVaultLayer } = await import("@openmsp/connector-sdk")
+    const {
+      acquireEdgeHealthServer,
+      EdgeReadinessTracker,
+      generateDefaultEdgeWorkerId,
+    } = await import("../src/index.js")
+
+    // 1. 12 burst default edge worker IDs MUST be 12 distinct full 36-char UUIDs (`edge-<uuid>`)
+    const burstIds = Array.from({ length: 12 }, () => generateDefaultEdgeWorkerId())
+    expect(new Set(burstIds).size).toBe(12)
+    for (const id of burstIds) {
+      expect(id).toMatch(
+        /^edge-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      )
+    }
+
+    // 2. Discriminated idle vs error poll results, bounded RPC timeout, and /readyz 503 degradation
+    let pollMode: "idle" | "fail" | "hang" | "task" = "idle"
+    let completeShouldFail = false
+    const ackedCompletions: Array<EdgeTaskResultStatus> = []
+
+    const noopTool = defineMcpTool({
+      name: "edge.quickRead",
+      description: "Quick read tool",
+      mutationClass: "read_only",
+      inputSchema: Schema.Struct({ target_sid_uri: Schema.String }),
+      outputSchema: Schema.Struct({ ok: Schema.Boolean }),
+      resolveTargetUris: (i) => [i.target_sid_uri],
+      execute: () => Effect.succeed({ ok: true }),
+    })
+
+    const transport = createRouterTransport(({ service }) => {
+      service(EdgeGatewayService, {
+        pollEdgeTask: async (_req, ctx) => {
+          if (pollMode === "fail") {
+            throw new ConnectError("gateway unavailable", Code.Unavailable)
+          }
+          if (pollMode === "hang") {
+            await new Promise<void>((_, reject) => {
+              ctx.signal.addEventListener("abort", () =>
+                reject(new ConnectError("aborted by timeout", Code.DeadlineExceeded)),
+              )
+            })
+          }
+          if (pollMode === "task") {
+            pollMode = "idle"
+            return {
+              hasTask: true,
+              task: {
+                aeadSealedTaskToken: new Uint8Array([7, 7, 7]),
+                idempotencyKey: "k14-unacked-task-1",
+                actionCapabilityToken: "",
+                connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+                mcpToolName: noopTool.name,
+                secretRefUri: "",
+                toolInputJson: JSON.stringify({
+                  target_sid_uri: "sid:resource:k8s:node/oslo-1",
+                }),
+                expectedTargetPreconditionRevision: "",
+              } as EdgeTaskEnvelope,
+            }
+          }
+          return { hasTask: false }
+        },
+        heartbeatEdgeTask: () => ({ cancelRequested: false }),
+        completeEdgeTask: (req) => {
+          if (completeShouldFail) {
+            throw new ConnectError("transient complete outage", Code.Unavailable)
+          }
+          ackedCompletions.push(req.status)
+          return {}
+        },
+        streamEdgeAssertions: async () => ({
+          totalAccepted: 0,
+          lastAckedChunkIndex: 0,
+          latestJetstreamSeq: 0n,
+        }),
+      })
+    })
+
+    const pubMint = mintDualHmacEd25519CapabilityToken("k14-test-cap-secret-32bytes!!!!!", {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      mcpToolName: "argocd.rollbackToRevision",
+      canonicalInputJson: "{}",
+    })
+    const layer = Layer.mergeAll(
+      Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
+      makeScopedMemorySecretVaultLayer({}),
+      makeEd25519CapabilityVerifierLayer(pubMint.ed25519PublicKeyBase64Url),
+    )
+
+    const tracker = new EdgeReadinessTracker({
+      maxConsecutivePollErrors: 3,
+      maxUnackedCompletions: 1,
+      maxPollStalenessMs: 60_000,
+    })
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const healthSrv = yield* acquireEdgeHealthServer(
+            0,
+            () => ({ workerInstanceId: burstIds[0]! }),
+            () => tracker.getSnapshot(),
+          )
+          const healthPort = (healthSrv.address() as { port: number }).port
+
+          const checkProbe = async (p: "/livez" | "/readyz") => {
+            const resp = await fetch(`http://127.0.0.1:${healthPort}${p}`)
+            const json = (await resp.json()) as Record<string, unknown>
+            return { status: resp.status, json }
+          }
+
+          // Idle poll -> { kind: "idle" } and /readyz === 200
+          const idleRes = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+            toolRegistry: new Map([[noopTool.name, noopTool]]),
+          }).pipe(Effect.provide(layer))
+          expect(idleRes.kind).toBe("idle")
+          const ready1 = yield* Effect.promise(() => checkProbe("/readyz"))
+          expect(ready1.status).toBe(200)
+
+          // Bounded RPC timeout aborts hung PollEdgeTask cleanly with kind: "error"
+          pollMode = "hang"
+          const hangStart = Date.now()
+          const hangRes = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            pollTimeoutMs: 120,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(Date.now() - hangStart).toBeLessThan(1_500)
+          expect(hangRes.kind).toBe("error")
+
+          // Two more poll failures -> consecutivePollErrors === 3 -> /readyz returns 503 while /livez stays 200!
+          pollMode = "fail"
+          const fail2 = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          const fail3 = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(fail2.kind).toBe("error")
+          expect(fail3.kind).toBe("error")
+
+          const degradedReady = yield* Effect.promise(() => checkProbe("/readyz"))
+          const liveDuringOutage = yield* Effect.promise(() => checkProbe("/livez"))
+          expect(degradedReady.status).toBe(503)
+          expect(degradedReady.json["ready"]).toBe(false)
+          expect(degradedReady.json["consecutivePollErrors"]).toBe(3)
+          expect(liveDuringOutage.status).toBe(200)
+
+          // Poll recovery resets consecutivePollErrors -> /readyz returns 200
+          pollMode = "idle"
+          const recovered = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(recovered.kind).toBe("idle")
+          const ready2 = yield* Effect.promise(() => checkProbe("/readyz"))
+          expect(ready2.status).toBe(200)
+
+          // Unacknowledged completion receipt pushes /readyz to 503 until flushed!
+          pollMode = "task"
+          completeShouldFail = true
+          const execRes = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+            completeRetryCount: 1,
+            completeRetryBaseMs: 10,
+            toolRegistry: new Map([[noopTool.name, noopTool]]),
+          }).pipe(Effect.provide(layer))
+          expect(execRes.kind).toBe("executed")
+          if (execRes.kind === "executed") {
+            expect(execRes.outcome.completionAcked).toBe(false)
+          }
+          const unackedReady = yield* Effect.promise(() => checkProbe("/readyz"))
+          expect(unackedReady.status).toBe(503)
+          expect(unackedReady.json["unackedCompletionCount"]).toBe(1)
+
+          // Once gateway recovers, next poll cycle flushes pending unacked completion -> /readyz returns 200!
+          completeShouldFail = false
+          const flushCycle = yield* pollAndExecuteSingleEdgeTask({
+            tenantId: DEMO_IDS.tenantFjordBank,
+            workerInstanceId: burstIds[0]!,
+            readinessTracker: tracker,
+          }).pipe(Effect.provide(layer))
+          expect(flushCycle.kind).toBe("idle")
+          expect(ackedCompletions).toEqual([EdgeTaskResultStatus.SUCCEEDED])
+          const readyAfterFlush = yield* Effect.promise(() => checkProbe("/readyz"))
+          expect(readyAfterFlush.status).toBe(200)
+          expect(readyAfterFlush.json["unackedCompletionCount"]).toBe(0)
+        }),
+      ),
+    )
+  })
+
+  it("enforces K01/K04/K15/K22/K23 on Edge: refuses SUCCEEDED on Progressing/Degraded/unready rollouts, deduplicates submission on convergence retry, propagates CHANGE_SUBMITTED, and blocks healthy pod deletion", async () => {
+    const { createRouterTransport } = await import("@connectrpc/connect")
+    const {
+      githubCreateRollbackPrTool,
+      k8sDeletePodTool,
+      k8sRolloutRestartTool,
+      makeScopedMemorySecretVaultLayer,
+    } = await import("@openmsp/connector-sdk")
+    const { makeClientsFromTransport, OpenMspRpc } = await import("@openmsp/rpc-contracts")
+    const { Redacted } = await import("effect")
+    const { executePolledEdgeTask } = await import("../src/index.js")
+
+    let argoSyncPosts = 0
+    let argoState: "progressing" | "converged" | "degraded" = "progressing"
+    let k8sRestartPatches = 0
+    let k8sRolloutReady = false
+    let k8sReplacementReady = false
+    let k8sDeleteCalls = 0
+
+    const vpcProvider = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      req.resume()
+      req.on("end", () => {
+        res.setHeader("Content-Type", "application/json")
+        // ArgoCD endpoints
+        if (req.method === "GET" && url.pathname === "/api/v1/applications/edge-app") {
+          res.writeHead(200)
+          if (argoSyncPosts === 0) {
+            res.end(
+              JSON.stringify({
+                status: {
+                  sync: { status: "Synced", revision: "a81f2c9" },
+                  health: { status: "Healthy" },
+                },
+              }),
+            )
+            return
+          }
+          if (argoState === "degraded") {
+            res.end(
+              JSON.stringify({
+                status: {
+                  sync: { status: "OutOfSync", revision: "a81f2c9" },
+                  health: { status: "Degraded" },
+                },
+              }),
+            )
+            return
+          }
+          if (argoState === "progressing") {
+            res.end(
+              JSON.stringify({
+                status: {
+                  sync: { status: "Synced", revision: "7f3d901" },
+                  health: { status: "Progressing" },
+                },
+              }),
+            )
+            return
+          }
+          res.end(
+            JSON.stringify({
+              status: {
+                sync: { status: "Synced", revision: "7f3d901" },
+                health: { status: "Healthy" },
+              },
+            }),
+          )
+          return
+        }
+        if (req.method === "POST" && url.pathname === "/api/v1/applications/edge-app/sync") {
+          argoSyncPosts += 1
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              status: {
+                sync: { status: "OutOfSync", revision: "a81f2c9" },
+                health: { status: "Progressing" },
+              },
+            }),
+          )
+          return
+        }
+        // GitHub endpoints
+        if (
+          req.method === "GET" &&
+          url.pathname === "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
+        ) {
+          res.writeHead(200)
+          res.end(JSON.stringify({ name: "openmsp/revert-a81f2c9", commit: { sha: "beef1234" } }))
+          return
+        }
+        if (req.method === "POST" && url.pathname === "/repos/fjordbank/gitops/pulls") {
+          res.writeHead(201)
+          res.end(
+            JSON.stringify({
+              number: 777,
+              html_url: "https://github.com/fjordbank/gitops/pull/777",
+            }),
+          )
+          return
+        }
+        // Kubernetes endpoints
+        if (
+          req.method === "GET" &&
+          url.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+        ) {
+          res.writeHead(200)
+          if (k8sRestartPatches === 0) {
+            res.end(
+              JSON.stringify({
+                metadata: { name: "checkout-api", generation: 2, resourceVersion: "100" },
+                spec: { replicas: 2 },
+                status: {
+                  observedGeneration: 2,
+                  replicas: 2,
+                  updatedReplicas: 2,
+                  readyReplicas: 2,
+                  availableReplicas: 2,
+                },
+              }),
+            )
+            return
+          }
+          res.end(
+            JSON.stringify({
+              metadata: { name: "checkout-api", generation: 3, resourceVersion: "101" },
+              spec: { replicas: 2 },
+              status: k8sRolloutReady
+                ? {
+                    observedGeneration: 3,
+                    replicas: 2,
+                    updatedReplicas: 2,
+                    readyReplicas: 2,
+                    availableReplicas: 2,
+                  }
+                : {
+                    observedGeneration: 2,
+                    replicas: 2,
+                    updatedReplicas: 0,
+                    readyReplicas: 0,
+                    availableReplicas: 0,
+                  },
+            }),
+          )
+          return
+        }
+        if (
+          req.method === "PATCH" &&
+          url.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+        ) {
+          k8sRestartPatches += 1
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              metadata: { name: "checkout-api", generation: 3, resourceVersion: "101" },
+            }),
+          )
+          return
+        }
+        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods/healthy-0") {
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              metadata: {
+                name: "healthy-0",
+                uid: "uid-h0",
+                ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
+              },
+              status: {
+                phase: "Running",
+                conditions: [{ type: "Ready", status: "True" }],
+                containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+              },
+            }),
+          )
+          return
+        }
+        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods/bad-0") {
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              metadata: {
+                name: "bad-0",
+                uid: "uid-bad-0",
+                ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
+              },
+              status: {
+                phase: "Running",
+                conditions: [{ type: "Ready", status: "False" }],
+                containerStatuses: [
+                  { name: "api", ready: false, state: { waiting: { reason: "CrashLoopBackOff" } } },
+                ],
+              },
+            }),
+          )
+          return
+        }
+        if (req.method === "DELETE" && url.pathname.startsWith("/api/v1/namespaces/payments/pods/")) {
+          k8sDeleteCalls += 1
+          res.writeHead(200)
+          res.end(JSON.stringify({ status: "Success" }))
+          return
+        }
+        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods") {
+          res.writeHead(200)
+          res.end(
+            JSON.stringify({
+              items: k8sReplacementReady
+                ? [
+                    {
+                      metadata: {
+                        name: "checkout-api-rs1-rep",
+                        uid: "uid-rep-1",
+                        ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
+                      },
+                      status: {
+                        phase: "Running",
+                        conditions: [{ type: "Ready", status: "True" }],
+                        containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+                      },
+                    },
+                  ]
+                : [],
+            }),
+          )
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+    await new Promise<void>((resolve) => vpcProvider.listen(0, "127.0.0.1", () => resolve()))
+    const baseUrl = `http://127.0.0.1:${(vpcProvider.address() as { port: number }).port}`
+
+    const capSecret = "edge-convergence-test-secret-key-32bytes"
+    const samplePub = mintDualHmacEd25519CapabilityToken(capSecret, {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      mcpToolName: argoCdRollbackTool.name,
+      canonicalInputJson: "{}",
+    })
+
+    const transport = createRouterTransport(({ service }) => {
+      service(EdgeGatewayService, {
+        pollEdgeTask: () => ({ hasTask: false }),
+        heartbeatEdgeTask: () => ({ cancelRequested: false }),
+        completeEdgeTask: () => ({}),
+        streamEdgeAssertions: async () => ({
+          totalAccepted: 0,
+          lastAckedChunkIndex: 0,
+          latestJetstreamSeq: 0n,
+        }),
+      })
+    })
+    const layer = Layer.mergeAll(
+      Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
+      makeScopedMemorySecretVaultLayer({
+        "edge-secret://vpc": { token: "vpc-tok" },
+      }),
+      makeEd25519CapabilityVerifierLayer(samplePub.ed25519PublicKeyBase64Url),
+    )
+
+    try {
+      // 1. K01 + K04: ArgoCD stays Progressing -> RETRYABLE_ERROR; retry with same idempotencyKey reuses submission receipt (ZERO duplicate POST /sync!) and converges!
+      const argoInput = {
+        application: "edge-app",
+        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        target_revision: "7f3d901",
+        expected_current_revision: "a81f2c9",
+      }
+      const argoCap = mintDualHmacEd25519CapabilityToken(capSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: argoCdRollbackTool.name,
+        canonicalInputJson: canonicalizeJcs(argoInput),
+      })
+      const argoTask = {
+        aeadSealedTaskToken: new Uint8Array([1, 2]),
+        idempotencyKey: "edge-k01-argo-retry-1",
+        actionCapabilityToken: Redacted.value(argoCap.token),
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: argoCdRollbackTool.name,
+        secretRefUri: "edge-secret://vpc",
+        configuredEndpointUrl: baseUrl,
+        toolInputJson: JSON.stringify(argoInput),
+        expectedTargetPreconditionRevision: "a81f2c9",
+      } as EdgeTaskEnvelope
+
+      const progOut = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: argoTask,
+          allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(progOut.status).toBe(EdgeTaskResultStatus.RETRYABLE_ERROR)
+      expect(argoSyncPosts).toBe(1)
+
+      argoState = "converged"
+      const convOut = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: argoTask,
+          allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(convOut.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(argoSyncPosts).toBe(1) // ZERO duplicate POST /sync on retry!
+      expect(JSON.parse(convOut.outputSummaryJson).outcome).toBe("CONVERGED")
+
+      // 2. K15: GitHub PR propagates CHANGE_SUBMITTED + awaitingExternalMerge: true
+      const ghInput = {
+        target_sid_uri: "sid:resource:k8s:deploy/checkout-api",
+        repo: "fjordbank/gitops",
+        revert_commit_sha: "a81f2c9",
+      }
+      const ghCap = mintDualHmacEd25519CapabilityToken(capSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: githubCreateRollbackPrTool.name,
+        canonicalInputJson: canonicalizeJcs(ghInput),
+      })
+      const ghOut = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: {
+            aeadSealedTaskToken: new Uint8Array([3, 4]),
+            idempotencyKey: "edge-k15-pr-1",
+            actionCapabilityToken: Redacted.value(ghCap.token),
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            mcpToolName: githubCreateRollbackPrTool.name,
+            secretRefUri: "edge-secret://vpc",
+            configuredEndpointUrl: baseUrl,
+            toolInputJson: JSON.stringify(ghInput),
+          } as EdgeTaskEnvelope,
+          allowLoopbackForLocalTest: true,
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(ghOut.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      const ghSummary = JSON.parse(ghOut.outputSummaryJson) as Record<string, unknown>
+      expect(ghSummary["outcome"]).toBe("CHANGE_SUBMITTED")
+      expect(ghSummary["awaitingExternalMerge"]).toBe(true)
+      expect(ghSummary["converged"]).toBe(false)
+      expect(ghSummary["pullRequestNumber"]).toBe(777)
+
+      // 3. K22: k8s.rolloutRestart does NOT succeed while readyReplicas === 0; succeeds after convergence without double-PATCH!
+      const k8sInput = {
+        namespace: "payments",
+        kind: "Deployment" as const,
+        name: "checkout-api",
+        expected_resource_version: "100",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const k8sCap = mintDualHmacEd25519CapabilityToken(capSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sRolloutRestartTool.name,
+        canonicalInputJson: canonicalizeJcs(k8sInput),
+      })
+      const k8sTask = {
+        aeadSealedTaskToken: new Uint8Array([5, 6]),
+        idempotencyKey: "edge-k22-restart-1",
+        actionCapabilityToken: Redacted.value(k8sCap.token),
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sRolloutRestartTool.name,
+        secretRefUri: "edge-secret://vpc",
+        configuredEndpointUrl: baseUrl,
+        toolInputJson: JSON.stringify(k8sInput),
+      } as EdgeTaskEnvelope
+
+      const k8sUnready = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: k8sTask,
+          allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(k8sUnready.status).toBe(EdgeTaskResultStatus.RETRYABLE_ERROR)
+      expect(k8sRestartPatches).toBe(1)
+
+      k8sRolloutReady = true
+      const k8sReady = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: k8sTask,
+          allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(k8sReady.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(k8sRestartPatches).toBe(1) // ZERO duplicate PATCH on retry!
+      expect(JSON.parse(k8sReady.outputSummaryJson).outcome).toBe("CONVERGED")
+
+      // 4. K23: k8s.deletePod blocks healthy Running+Ready pod (zero DELETE), and verifies replacement on CrashLoopBackOff pod!
+      const healthyPodInput = {
+        namespace: "payments",
+        pod_name: "healthy-0",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const healthyCap = mintDualHmacEd25519CapabilityToken(capSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sDeletePodTool.name,
+        canonicalInputJson: canonicalizeJcs(healthyPodInput),
+      })
+      const healthyPodOut = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: {
+            aeadSealedTaskToken: new Uint8Array([7, 8]),
+            idempotencyKey: "edge-k23-healthy-pod",
+            actionCapabilityToken: Redacted.value(healthyCap.token),
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            mcpToolName: k8sDeletePodTool.name,
+            secretRefUri: "edge-secret://vpc",
+            configuredEndpointUrl: baseUrl,
+            toolInputJson: JSON.stringify(healthyPodInput),
+          } as EdgeTaskEnvelope,
+          allowLoopbackForLocalTest: true,
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(healthyPodOut.status).toBe(EdgeTaskResultStatus.NON_RETRYABLE_ERROR)
+      expect(k8sDeleteCalls).toBe(0)
+
+      k8sReplacementReady = true
+      const badPodInput = {
+        namespace: "payments",
+        pod_name: "bad-0",
+        target_sid_uri: "sid:resource:k8s:prod:payments/deploy/checkout-api",
+      }
+      const badCap = mintDualHmacEd25519CapabilityToken(capSecret, {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        mcpToolName: k8sDeletePodTool.name,
+        canonicalInputJson: canonicalizeJcs(badPodInput),
+      })
+      const badPodOut = await Effect.runPromise(
+        executePolledEdgeTask({
+          tenantId: DEMO_IDS.tenantFjordBank,
+          workerInstanceId: "edge-conv-1",
+          task: {
+            aeadSealedTaskToken: new Uint8Array([9, 10]),
+            idempotencyKey: "edge-k23-bad-pod",
+            actionCapabilityToken: Redacted.value(badCap.token),
+            connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+            mcpToolName: k8sDeletePodTool.name,
+            secretRefUri: "edge-secret://vpc",
+            configuredEndpointUrl: baseUrl,
+            toolInputJson: JSON.stringify(badPodInput),
+          } as EdgeTaskEnvelope,
+          allowLoopbackForLocalTest: true,
+          convergence: { maxAttempts: 2, pollIntervalMs: 10 },
+        }).pipe(Effect.provide(layer)),
+      )
+      expect(badPodOut.status).toBe(EdgeTaskResultStatus.SUCCEEDED)
+      expect(k8sDeleteCalls).toBe(1)
+      expect(JSON.parse(badPodOut.outputSummaryJson).replacementPodName).toBe(
+        "checkout-api-rs1-rep",
+      )
+    } finally {
+      await new Promise<void>((resolve) => vpcProvider.close(() => resolve()))
     }
   })
 })

@@ -1,14 +1,22 @@
 # -*- mode: Python -*-
 # =============================================================================
-# OpenMSP Canonical In-Cluster Live-Reload Orchestrator (`Tiltfile`)
+# OpenMSP Canonical In-Cluster Persistent Dev Orchestrator (`Tiltfile`)
 # Runs 100% of Go, Effect-TS, TanStack, and Stateful/Platform workloads inside
-# the `openmsp-dev` k3d cluster with scoped build contexts and `live_update` sync.
+# the `openmsp-dev` k3d cluster with scoped rebuild contexts.
+# Unified local port map (zero host clashes with `deploy/k3d/k3d-cluster.yaml`):
+#   - http://localhost:8080         Control Plane ConnectRPC, SCIM 2.0 & TMF v5
+#   - http://localhost:9090/metrics Isolated Prometheus metrics
+#   - http://localhost:5173         Operator Command Console & Client Portal
+#   - http://localhost:8333         SeaweedFS S3 presigned attachment endpoint
 # =============================================================================
 
 allow_k8s_contexts('k3d-openmsp-dev')
 default_registry('localhost:5111', host_from_cluster='registry.openmsp.local:5111')
 
-# Render the hardened Helm chart in `k3d-dev` profile
+# Ensure target namespace exists before applying Helm-rendered resources
+k8s_yaml(blob('apiVersion: v1\nkind: Namespace\nmetadata:\n  name: openmsp\n'))
+
+# Render the hardened Helm chart in `k3d-dev` profile with opt-in demo seeding
 yaml = helm(
     './deploy/helm/openmsp',
     name='openmsp',
@@ -16,12 +24,13 @@ yaml = helm(
     set=[
         'global.profile=k3d-dev',
         'global.imageRegistry=localhost:5111',
+        'bootstrapJob.seedDemo=true',
         'objectStore.publicS3Endpoint=http://localhost:8333',
     ],
 )
 k8s_yaml(yaml)
 
-# Group stateful & security plane vs. live-reloaded application containers in Tilt UI
+# Group stateful & security plane vs. application workloads in Tilt UI
 k8s_resource('openmsp-pg-dev', labels=['1-data-plane'])
 k8s_resource('openmsp-nats', labels=['1-data-plane'])
 k8s_resource('openmsp-neo4j-projector', labels=['1-data-plane'])
@@ -48,7 +57,9 @@ k8s_resource(
 )
 k8s_resource('openmsp-embeddings', labels=['2-security-and-workflow'])
 
-# Build first-party multi-stage containers with strict `only=[...]` path filters
+# Build first-party multi-stage containers with strict `only=[...]` path filters.
+# Note: All runtime containers enforce `readOnlyRootFilesystem: true`, so Tilt triggers
+# fast cached image rebuilds on source edits rather than mutating container filesystems.
 docker_build(
     'localhost:5111/openmsp-bootstrap',
     context='.',
@@ -93,9 +104,6 @@ docker_build(
         'workers/edge-worker/package.json',
         'apps/web/package.json',
     ],
-    live_update=[
-        sync('./workers/worker-ts/dist', '/app/dist'),
-    ],
 )
 
 docker_build(
@@ -111,9 +119,6 @@ docker_build(
         'workers/worker-ts/package.json',
         'workers/edge-worker',
         'apps/web/package.json',
-    ],
-    live_update=[
-        sync('./workers/edge-worker/dist', '/app/dist'),
     ],
 )
 
@@ -132,9 +137,6 @@ docker_build(
         'workers/edge-worker/package.json',
         'apps/web',
     ],
-    live_update=[
-        sync('./apps/web/dist', '/usr/share/nginx/html'),
-    ],
 )
 
 # Application workloads & ordered bootstrap dependencies
@@ -152,6 +154,6 @@ k8s_resource(
 k8s_resource(
     'openmsp-web',
     labels=['3-openmsp-apps'],
-    port_forwards=['3000:8080'],
+    port_forwards=['5173:8080'],
     resource_deps=['openmsp-control-plane'],
 )

@@ -232,11 +232,13 @@ export function OperatorShellHeader(props: {
     scheme,
     setScheme,
     sessionVault,
+    syncStatus,
     persona,
     devAuthEnabled,
     selectedTenantId,
     setSelectedTenantId,
     authorizedTenants,
+    isAllTenantsAggregate,
     effectiveTenantId,
     switchPersona,
     signOut,
@@ -360,31 +362,44 @@ export function OperatorShellHeader(props: {
   const currentPath =
     location.pathname === "/" ? "/triage" : location.pathname
 
+  const syncBadgeMeta = (() => {
+    switch (syncStatus.status) {
+      case "LIVE":
+      case "VERIFIED_EMPTY":
+        return {
+          tone: "accent" as const,
+          label: syncStatus.usingPollingFallback
+            ? "ConnectRPC Live (Polling)"
+            : "ConnectRPC Live",
+        }
+      case "STALE":
+        return { tone: "warning" as const, label: "Sync Stale" }
+      case "SYNC_ERROR":
+        return { tone: "critical" as const, label: "Sync Failed" }
+      case "DEMO":
+        return { tone: "neutral" as const, label: "Demo Mode" }
+      default:
+        return { tone: "neutral" as const, label: "Connecting Sync" }
+    }
+  })()
+
   return (
     <>
       <header {...stylex.props(styles.headerWrap)}>
         <div {...stylex.props(styles.topBar)}>
           <div {...stylex.props(styles.brandCluster)}>
             <h1 {...stylex.props(styles.appTitle)}>OpenMSP Command Console</h1>
-            <StatusBadge
-              tone={
-                sessionVault === null
-                  ? "neutral"
-                  : sessionVault.connectionMode === "live-connectrpc"
-                    ? "accent"
-                    : "neutral"
-              }
-            >
-              {sessionVault === null
-                ? "Connecting Sync"
-                : sessionVault.connectionMode === "live-connectrpc"
-                  ? "ConnectRPC Live"
-                  : "Offline Demo Fallback"}
+            <StatusBadge tone={syncBadgeMeta.tone}>
+              {syncBadgeMeta.label}
             </StatusBadge>
             <StatusBadge
-              tone={sessionVault?.cryptoKeyPresent ? "healthy" : "neutral"}
+              tone={
+                syncStatus.cryptoKeyPresent || sessionVault?.cryptoKeyPresent
+                  ? "healthy"
+                  : "neutral"
+              }
             >
-              {sessionVault?.cryptoKeyPresent
+              {syncStatus.cryptoKeyPresent || sessionVault?.cryptoKeyPresent
                 ? "RAM AES-256-GCM Vault"
                 : "RAM Vault Pending"}
             </StatusBadge>
@@ -465,6 +480,9 @@ export function OperatorShellHeader(props: {
                   </option>
                 ))}
               </select>
+              {isAllTenantsAggregate ? (
+                <StatusBadge tone="neutral">Aggregate Read-Only</StatusBadge>
+              ) : null}
             </div>
 
             <Button compact onClick={() => setPaletteOpen(true)}>
@@ -552,6 +570,7 @@ export function OperatorShellHeader(props: {
                 key={r.to}
                 onClick={() => {
                   setPaletteOpen(false)
+                  setPaletteQuery("")
                   void navigate({ to: r.to })
                 }}
               >
@@ -573,6 +592,14 @@ export function OperatorShellHeader(props: {
                     key={wi.id}
                     onClick={() => {
                       setPaletteOpen(false)
+                      setPaletteQuery("")
+                      if (
+                        persona.role === "msp_operator" &&
+                        selectedTenantId !== "ALL" &&
+                        selectedTenantId !== wi.tenantId
+                      ) {
+                        setSelectedTenantId("ALL")
+                      }
                       void navigate({
                         to: "/triage",
                         search: { item: wi.id, q: "" },

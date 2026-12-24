@@ -126,6 +126,8 @@ spec:
 ---
 {{- if .Values.openbao.deployInCluster }}
 {{- if $isProd }}
+{{- $baoMode := .Values.openbao.autoUnseal.productionMode -}}
+{{- $baoTransitAddr := coalesce .Values.openbao.autoUnseal.transit.address .Values.openbao.autoUnseal.transitAddress -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -157,12 +159,48 @@ data:
         leader_ca_cert_file = "/var/run/secrets/openmsp-internal-tls/ca.crt"
       }
     }
-    {{- if and (eq .Values.openbao.autoUnseal.productionMode "transit") .Values.openbao.autoUnseal.transitAddress }}
+    {{- if and (eq $baoMode "transit") $baoTransitAddr }}
     seal "transit" {
-      address    = {{ .Values.openbao.autoUnseal.transitAddress | quote }}
-      key_name   = "openmsp-autounseal"
-      mount_path = "transit/"
+      address         = {{ $baoTransitAddr | quote }}
+      key_name        = {{ .Values.openbao.autoUnseal.transit.keyName | quote }}
+      mount_path      = {{ .Values.openbao.autoUnseal.transit.mountPath | quote }}
+      {{- if .Values.openbao.autoUnseal.transit.namespace }}
+      namespace       = {{ .Values.openbao.autoUnseal.transit.namespace | quote }}
+      {{- end }}
+      {{- if .Values.openbao.autoUnseal.transit.tlsCaCertFile }}
+      tls_ca_cert     = {{ .Values.openbao.autoUnseal.transit.tlsCaCertFile | quote }}
+      {{- end }}
+      disable_renewal = {{ .Values.openbao.autoUnseal.transit.disableRenewal }}
     }
+    {{- else if eq $baoMode "awskms" }}
+    seal "awskms" {
+      region     = {{ .Values.openbao.autoUnseal.awskms.region | quote }}
+      kms_key_id = {{ .Values.openbao.autoUnseal.awskms.kmsKeyId | quote }}
+      {{- if .Values.openbao.autoUnseal.awskms.endpoint }}
+      endpoint   = {{ .Values.openbao.autoUnseal.awskms.endpoint | quote }}
+      {{- end }}
+    }
+    {{- else if eq $baoMode "gcpckms" }}
+    seal "gcpckms" {
+      project    = {{ .Values.openbao.autoUnseal.gcpckms.project | quote }}
+      region     = {{ .Values.openbao.autoUnseal.gcpckms.region | quote }}
+      key_ring   = {{ .Values.openbao.autoUnseal.gcpckms.keyRing | quote }}
+      crypto_key = {{ .Values.openbao.autoUnseal.gcpckms.cryptoKey | quote }}
+    }
+    {{- else if eq $baoMode "azurekeyvault" }}
+    seal "azurekeyvault" {
+      {{- if .Values.openbao.autoUnseal.azurekeyvault.tenantId }}
+      tenant_id  = {{ .Values.openbao.autoUnseal.azurekeyvault.tenantId | quote }}
+      {{- end }}
+      {{- if .Values.openbao.autoUnseal.azurekeyvault.clientId }}
+      client_id  = {{ .Values.openbao.autoUnseal.azurekeyvault.clientId | quote }}
+      {{- end }}
+      vault_name = {{ .Values.openbao.autoUnseal.azurekeyvault.vaultName | quote }}
+      key_name   = {{ .Values.openbao.autoUnseal.azurekeyvault.keyName | quote }}
+    }
+    {{- else }}
+    # No automatic seal stanza configured: operator must initialize and unseal Raft cluster
+    # (`bao operator init` + `bao operator unseal`) before `openmsp-bootstrap` Stage 2 can run.
     {{- end }}
 ---
 {{- end }}
@@ -206,6 +244,15 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- if $isProd }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openmsp-openbao
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
       containers:
         - name: openbao
           image: {{ .Values.openbao.image | quote }}
@@ -225,6 +272,18 @@ spec:
               value: {{ printf "https://$(POD_NAME).openmsp-openbao.%s.svc.cluster.local:8200" .Release.Namespace | quote }}
             - name: BAO_CLUSTER_ADDR
               value: {{ printf "https://$(POD_NAME).openmsp-openbao.%s.svc.cluster.local:8201" .Release.Namespace | quote }}
+            {{- if and (eq .Values.openbao.autoUnseal.productionMode "transit") .Values.openbao.autoUnseal.transit.tokenSecretKey }}
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.openbao.autoUnseal.transit.tokenSecretKey | quote }}
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.openbao.autoUnseal.transit.tokenSecretKey | quote }}
+            {{- end }}
           {{- else }}
           env:
             - name: BAO_DEV_ROOT_TOKEN_ID
@@ -281,6 +340,67 @@ spec:
           requests:
             storage: {{ .Values.openbao.storageSize }}
   {{- end }}
+{{- if and $isProd .Values.openbao.autoInit.enabled }}
+---
+# Optional starter auto-init helper Job for bundled Raft OpenBao (opt-in via openbao.autoInit.enabled=true).
+# Initializes pod-0 only if uninitialized; requires configured auto-unseal (transit/awskms/gcpckms/azurekeyvault).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openmsp-openbao-autoinit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: openmsp-openbao
+    app.kubernetes.io/part-of: openmsp
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openmsp-openbao
+    spec:
+      serviceAccountName: openmsp-stateful
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        {{- include "openmsp.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: openbao-autoinit
+          image: {{ .Values.openbao.image | quote }}
+          securityContext:
+            {{- include "openmsp.containerSecurityContext" . | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              until bao status -format=json >/tmp/bao-status.json 2>/dev/null || [ -s /tmp/bao-status.json ]; do
+                sleep 2
+              done
+              if grep -q '"initialized": true' /tmp/bao-status.json || grep -q '"initialized":true' /tmp/bao-status.json; then
+                echo "OpenBao Raft cluster is already initialized."
+                exit 0
+              fi
+              bao operator init -recovery-shares={{ int64 .Values.openbao.autoInit.recoveryShares }} -recovery-threshold={{ int64 .Values.openbao.autoInit.recoveryThreshold }} >/dev/null
+              echo "OpenBao Raft cluster initialized via auto-unseal."
+          env:
+            - name: BAO_ADDR
+              value: {{ printf "https://openmsp-openbao-0.openmsp-openbao.%s.svc.cluster.local:8200" .Release.Namespace | quote }}
+            - name: BAO_CACERT
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: internal-tls
+              mountPath: /var/run/secrets/openmsp-internal-tls
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: internal-tls
+          secret:
+            secretName: {{ $internalTlsSecret | quote }}
+{{- end }}
 {{- end }}
 ---
 {{- if .Values.temporal.deployInCluster }}
@@ -344,13 +464,29 @@ spec:
             - /bin/sh
             - -ec
             - |
+              # Idempotent upgrade-safe Temporal database & schema provisioning (`D23`):
+              # 1. Verifies each database exists (creating it if the platform role has CREATEDB, or
+              #    failing with an actionable operator error if missing on a pre-existing CNPG cluster).
+              # 2. Initializes schema_version only when absent, then runs idempotent update-schema.
               for db_spec in "temporal:/etc/temporal/schema/postgresql/v12/temporal/versioned" "temporal_visibility:/etc/temporal/schema/postgresql/v12/visibility/versioned"; do
                 db_name="${db_spec%%:*}"
                 schema_dir="${db_spec#*:}"
-                if ! temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" update-schema -d "${schema_dir}"; then
-                  temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" setup-schema -v 0.0
-                  temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" update-schema -d "${schema_dir}"
+                exists="$(psql -h "${POSTGRES_SEEDS}" -U "${POSTGRES_USER}" -d openmsp_core -tAc "SELECT 1 FROM pg_database WHERE datname = '${db_name}'" || true)"
+                if [ "${exists}" != "1" ]; then
+                  echo "Temporal database '${db_name}' missing on ${POSTGRES_SEEDS}; attempting idempotent CREATE DATABASE..."
+                  if ! psql -h "${POSTGRES_SEEDS}" -U "${POSTGRES_USER}" -d openmsp_core -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${db_name}\" OWNER \"${POSTGRES_USER}\""; then
+                    exists_after="$(psql -h "${POSTGRES_SEEDS}" -U "${POSTGRES_USER}" -d openmsp_core -tAc "SELECT 1 FROM pg_database WHERE datname = '${db_name}'" || true)"
+                    if [ "${exists_after}" != "1" ]; then
+                      echo "ERROR: Temporal database '${db_name}' does not exist and role '${POSTGRES_USER}' lacks CREATEDB. Upgrade existing CloudNativePG clusters by running openmsp-bootstrap, enabling postgresql.cloudNativePg.declarativeDatabases=true (CNPG >=1.25), or pre-creating '${db_name}' owned by '${POSTGRES_USER}'." >&2
+                      exit 1
+                    fi
+                  fi
                 fi
+                has_schema="$(psql -h "${POSTGRES_SEEDS}" -U "${POSTGRES_USER}" -d "${db_name}" -tAc "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'schema_version'" || true)"
+                if [ "${has_schema}" != "1" ]; then
+                  temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" setup-schema -v 0.0 || true
+                fi
+                temporal-sql-tool --plugin postgres12 --ep "${POSTGRES_SEEDS}" -u "${POSTGRES_USER}" -p 5432 --db "${db_name}" update-schema -d "${schema_dir}"
               done
           env:
             - name: POSTGRES_SEEDS
@@ -362,6 +498,15 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: {{ $pgPlatformSecretKey }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $pgPlatformSecretKey }}
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: "/var/run/secrets/openmsp-internal-tls/ca.crt"
             - name: SQL_TLS
               value: "true"
             - name: SQL_TLS_CA_FILE

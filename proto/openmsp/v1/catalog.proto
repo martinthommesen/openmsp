@@ -417,6 +417,7 @@ message PromoteKnowledgeEntryRequest {
   string source_tenant_id = 2;
   string knowledge_entry_id = 3;
   string sanitized_body_markdown = 4;
+  optional int64 expected_source_version = 5;
 }
 
 message PromoteKnowledgeEntryResponse {
@@ -489,6 +490,7 @@ message TenantUsageStatement {
   string jcs_statement_sha256 = 25;
   string openbao_transit_hmac = 26;
   google.protobuf.Timestamp generated_at = 27;
+  int64 statement_revision = 28;
 }
 
 message GenerateTenantUsageStatementRequest {
@@ -497,6 +499,7 @@ message GenerateTenantUsageStatementRequest {
   string billing_period = 3; // Optional "YYYY-MM"; defaults to current UTC month when empty and timestamps omitted
   optional google.protobuf.Timestamp period_start = 4;
   optional google.protobuf.Timestamp period_end = 5;
+  bool allow_new_revision = 6;
 }
 
 message GenerateTenantUsageStatementResponse {

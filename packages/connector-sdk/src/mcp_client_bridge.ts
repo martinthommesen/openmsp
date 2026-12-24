@@ -97,6 +97,67 @@ const isAllowedStdioEnvVarName = (envVarName: string): boolean => {
   return true
 }
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v)
+
+/**
+ * Incrementally parses Server-Sent Events (`text/event-stream`) strictly by `\n\n` event frame
+ * boundaries, joining multiline `data:` fields per the WHATWG SSE specification and ignoring
+ * keepalive comment lines (`: ...`) (`K16`).
+ */
+export const parseSseJsonRpcResponse = (
+  bodyText: string,
+  expectedId: number,
+  options?: { readonly includeIncompleteTrailingFrame?: boolean },
+): JsonRpcResponse | null => {
+  const normalized = bodyText.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  const includeTrailing = options?.includeIncompleteTrailingFrame ?? true
+  const rawFrames = normalized.split("\n\n")
+  const frames = includeTrailing ? rawFrames : rawFrames.slice(0, -1)
+
+  for (const frame of frames) {
+    if (!frame.trim()) {
+      continue
+    }
+    const dataLines: Array<string> = []
+    for (const line of frame.split("\n")) {
+      if (line.startsWith(":")) {
+        continue
+      }
+      if (line.startsWith("data:")) {
+        dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5))
+      }
+    }
+    if (dataLines.length === 0) {
+      continue
+    }
+    const payloadStr = dataLines.join("\n").trim()
+    if (!payloadStr) {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(payloadStr) as unknown
+      if (isPlainObject(parsed) && parsed["id"] === expectedId) {
+        return parsed as JsonRpcResponse
+      }
+    } catch {
+      // ignore non-JSON keepalive or diagnostic event frames
+    }
+  }
+  return null
+}
+
+const isSseContent = (bodyText: string, contentType: string): boolean => {
+  const ct = contentType.toLowerCase()
+  const trimmed = bodyText.trimStart()
+  return (
+    ct.includes("text/event-stream") ||
+    trimmed.startsWith("event:") ||
+    trimmed.startsWith("data:") ||
+    trimmed.startsWith(":")
+  )
+}
+
 const parseStreamableHttpJsonRpc = (
   bodyText: string,
   contentType: string,
@@ -106,32 +167,81 @@ const parseStreamableHttpJsonRpc = (
   if (!trimmed) {
     return null
   }
-  if (
-    contentType.includes("text/event-stream") ||
-    trimmed.startsWith("event:") ||
-    trimmed.startsWith("data:")
-  ) {
-    for (const line of trimmed.split(/\r?\n/)) {
-      if (line.startsWith("data:")) {
-        const rawData = line.slice("data:".length).trim()
-        if (!rawData) {
-          continue
-        }
-        try {
-          const parsed = JSON.parse(rawData) as JsonRpcResponse
-          if (parsed.id === expectedId) {
-            return parsed
-          }
-        } catch {
-          // ignore non-JSON keepalive frames
-        }
+  if (isSseContent(bodyText, contentType)) {
+    return parseSseJsonRpcResponse(bodyText, expectedId, {
+      includeIncompleteTrailingFrame: true,
+    })
+  }
+  const parsed = JSON.parse(trimmed) as unknown
+  if (!isPlainObject(parsed)) {
+    throw new Error("Expected JSON-RPC 2.0 response object")
+  }
+  return parsed["id"] === expectedId ? (parsed as JsonRpcResponse) : null
+}
+
+const validateJsonRpcSuccessResult = (params: {
+  readonly response: JsonRpcResponse | null
+  readonly stage: string
+  readonly connectorId: string
+  readonly toolName: string
+  readonly requireProtocolVersion?: boolean
+}): Effect.Effect<Record<string, unknown>, ConnectorToolError> =>
+  Effect.suspend(() => {
+    const res = params.response
+    if (!res) {
+      return Effect.fail(
+        new ConnectorToolError({
+          connectorId: params.connectorId,
+          toolName: params.toolName,
+          message: `Empty or mismatched-id MCP JSON-RPC 2.0 response during ${params.stage}`,
+          retryable: false,
+        }),
+      )
+    }
+    if (res.error !== undefined && res.error !== null) {
+      const code =
+        isPlainObject(res.error) && typeof res.error["code"] === "number"
+          ? res.error["code"]
+          : -1
+      const msg =
+        isPlainObject(res.error) && typeof res.error["message"] === "string"
+          ? res.error["message"]
+          : "unknown"
+      return Effect.fail(
+        new ConnectorToolError({
+          connectorId: params.connectorId,
+          toolName: params.toolName,
+          message: `MCP ${params.stage} JSON-RPC error (${code}): ${msg}`,
+          retryable: false,
+        }),
+      )
+    }
+    if (!isPlainObject(res.result)) {
+      return Effect.fail(
+        new ConnectorToolError({
+          connectorId: params.connectorId,
+          toolName: params.toolName,
+          message: `MCP ${params.stage} response omitted a valid JSON-RPC result object`,
+          retryable: false,
+        }),
+      )
+    }
+    if (params.requireProtocolVersion) {
+      const proto = res.result["protocolVersion"]
+      if (typeof proto !== "string" || proto.trim() === "") {
+        return Effect.fail(
+          new ConnectorToolError({
+            connectorId: params.connectorId,
+            toolName: params.toolName,
+            message:
+              "MCP initialize response result omitted a valid non-empty protocolVersion",
+            retryable: false,
+          }),
+        )
       }
     }
-    return null
-  }
-  const parsed = JSON.parse(trimmed) as JsonRpcResponse
-  return parsed.id === expectedId ? parsed : null
-}
+    return Effect.succeed(res.result)
+  })
 
 const callStreamableHttpMcp = (params: {
   readonly ctx: ToolExecutionContext
@@ -142,7 +252,7 @@ const callStreamableHttpMcp = (params: {
   readonly secretKeyName?: string
   readonly timeoutMs: number
 }): Effect.Effect<
-  unknown,
+  Record<string, unknown>,
   ConnectorToolError | SecretResolutionError | SsrfBlockedUrlError,
   SecretVault | Scope.Scope
 > =>
@@ -202,7 +312,28 @@ const callStreamableHttpMcp = (params: {
       }
     }
 
-    // Step 1: MCP `initialize` handshake (captures optional `Mcp-Session-Id`)
+    const makeSseEarlyComplete =
+      (expectedId: number) =>
+      (ctx: {
+        readonly status: number
+        readonly headers: Readonly<Record<string, string>>
+        readonly accumulatedText: string
+      }): boolean => {
+        if (ctx.status < 200 || ctx.status >= 300) {
+          return false
+        }
+        const ct = (ctx.headers["content-type"] ?? "").toLowerCase()
+        if (!ct.includes("text/event-stream")) {
+          return false
+        }
+        return (
+          parseSseJsonRpcResponse(ctx.accumulatedText, expectedId, {
+            includeIncompleteTrailingFrame: false,
+          }) !== null
+        )
+      }
+
+    // Step 1: MCP `initialize` handshake (strictly validate JSON-RPC result BEFORE proceeding, `K16`)
     const initRes = yield* safeConnectorFetch({
       url: targetEndpoint,
       plane: params.ctx.executionPlane,
@@ -211,6 +342,7 @@ const callStreamableHttpMcp = (params: {
       method: "POST",
       headers,
       timeoutMs: params.timeoutMs,
+      completeWhen: makeSseEarlyComplete(1),
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
@@ -229,17 +361,41 @@ const callStreamableHttpMcp = (params: {
           connectorId: params.ctx.connectorBindingId,
           toolName: params.method,
           message: `External MCP server initialize failed with HTTP ${initRes.status}`,
-          retryable: initRes.status >= 500,
+          retryable: initRes.status >= 500 || initRes.status === 429,
         }),
       )
     }
+
+    const parsedInit = yield* Effect.try({
+      try: () =>
+        parseStreamableHttpJsonRpc(
+          initRes.bodyText,
+          initRes.headers["content-type"] ?? "application/json",
+          1,
+        ),
+      catch: (err) =>
+        new ConnectorToolError({
+          connectorId: params.ctx.connectorBindingId,
+          toolName: params.method,
+          message: `Malformed MCP initialize JSON-RPC 2.0 response: ${err instanceof Error ? err.message : String(err)}`,
+          retryable: false,
+        }),
+    })
+
+    yield* validateJsonRpcSuccessResult({
+      response: parsedInit,
+      stage: "initialize",
+      connectorId: params.ctx.connectorBindingId,
+      toolName: params.method,
+      requireProtocolVersion: true,
+    })
 
     const sessionId = initRes.headers["mcp-session-id"]
     if (sessionId && !sessionId.includes("\r") && !sessionId.includes("\n")) {
       headers["Mcp-Session-Id"] = sessionId
     }
 
-    // Step 1b: MCP 2025-03-26 `notifications/initialized` notification before method call
+    // Step 1b: MCP 2025-03-26 `notifications/initialized` notification BEFORE method call (`K16`)
     const notifRes = yield* safeConnectorFetch({
       url: targetEndpoint,
       plane: params.ctx.executionPlane,
@@ -253,15 +409,40 @@ const callStreamableHttpMcp = (params: {
         method: "notifications/initialized",
       }),
     })
-    if (notifRes.status >= 500) {
+    if (notifRes.status < 200 || notifRes.status >= 300) {
       return yield* Effect.fail(
         new ConnectorToolError({
           connectorId: params.ctx.connectorBindingId,
           toolName: params.method,
-          message: `External MCP server notifications/initialized failed with HTTP ${notifRes.status}`,
-          retryable: true,
+          message: `External MCP server notifications/initialized rejected with HTTP ${notifRes.status}`,
+          retryable: notifRes.status >= 500 || notifRes.status === 429,
         }),
       )
+    }
+    if (notifRes.bodyText.trim().length > 0) {
+      const notifBodyErr = yield* Effect.sync(() => {
+        try {
+          const parsedNotif = JSON.parse(notifRes.bodyText.trim()) as unknown
+          if (
+            isPlainObject(parsedNotif) &&
+            parsedNotif["error"] !== undefined &&
+            parsedNotif["error"] !== null
+          ) {
+            return parsedNotif as JsonRpcResponse
+          }
+          return null
+        } catch {
+          return null
+        }
+      })
+      if (notifBodyErr) {
+        return yield* validateJsonRpcSuccessResult({
+          response: notifBodyErr,
+          stage: "notifications/initialized",
+          connectorId: params.ctx.connectorBindingId,
+          toolName: params.method,
+        })
+      }
     }
 
     // Step 2: Execute requested JSON-RPC 2.0 method (`tools/list` or `tools/call`)
@@ -273,6 +454,7 @@ const callStreamableHttpMcp = (params: {
       method: "POST",
       headers,
       timeoutMs: params.timeoutMs,
+      completeWhen: makeSseEarlyComplete(2),
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 2,
@@ -287,7 +469,7 @@ const callStreamableHttpMcp = (params: {
           connectorId: params.ctx.connectorBindingId,
           toolName: params.method,
           message: `External MCP server ${params.method} failed with HTTP ${callRes.status}`,
-          retryable: callRes.status >= 500,
+          retryable: callRes.status >= 500 || callRes.status === 429,
         }),
       )
     }
@@ -308,27 +490,12 @@ const callStreamableHttpMcp = (params: {
         }),
     })
 
-    if (!parsed) {
-      return yield* Effect.fail(
-        new ConnectorToolError({
-          connectorId: params.ctx.connectorBindingId,
-          toolName: params.method,
-          message: "Empty or mismatched-id MCP JSON-RPC 2.0 response",
-          retryable: false,
-        }),
-      )
-    }
-    if (parsed.error) {
-      return yield* Effect.fail(
-        new ConnectorToolError({
-          connectorId: params.ctx.connectorBindingId,
-          toolName: params.method,
-          message: `MCP JSON-RPC error (${parsed.error.code ?? -1}): ${parsed.error.message ?? "unknown"}`,
-          retryable: false,
-        }),
-      )
-    }
-    return parsed.result
+    return yield* validateJsonRpcSuccessResult({
+      response: parsed,
+      stage: params.method,
+      connectorId: params.ctx.connectorBindingId,
+      toolName: params.method,
+    })
   })
 
 const callAllowlistedStdioMcp = (params: {
@@ -339,7 +506,7 @@ const callAllowlistedStdioMcp = (params: {
   readonly rpcParams: Record<string, unknown>
   readonly timeoutMs: number
 }): Effect.Effect<
-  unknown,
+  Record<string, unknown>,
   ConnectorToolError | SecretResolutionError,
   SecretVault | Scope.Scope
 > =>
@@ -421,7 +588,7 @@ const callAllowlistedStdioMcp = (params: {
       }
     }
 
-    return yield* Effect.async<unknown, ConnectorToolError>((resume) => {
+    return yield* Effect.async<Record<string, unknown>, ConnectorToolError>((resume) => {
       const child = spawn(binarySpec.command, [...binarySpec.args], {
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
@@ -434,6 +601,7 @@ const callAllowlistedStdioMcp = (params: {
 
       let settled = false
       let childExited = false
+      let initialized = false
       let stdoutBuffer = ""
       let totalStdoutBytes = 0
       let stderrSnippet = ""
@@ -460,7 +628,9 @@ const callAllowlistedStdioMcp = (params: {
         killTimer.unref()
       }
 
-      const finish = (res: Effect.Effect<unknown, ConnectorToolError>) => {
+      const finish = (
+        res: Effect.Effect<Record<string, unknown>, ConnectorToolError>,
+      ) => {
         if (!settled) {
           settled = true
           clearTimeout(timer)
@@ -519,9 +689,53 @@ const callAllowlistedStdioMcp = (params: {
             continue
           }
           try {
-            const msg = JSON.parse(line) as JsonRpcResponse
+            const parsedRaw = JSON.parse(line) as unknown
+            if (!isPlainObject(parsedRaw)) {
+              continue
+            }
+            const msg = parsedRaw as JsonRpcResponse
             if (msg.id === 1) {
-              // Initialize acked -> send initialized notification + method call
+              // Strictly validate `initialize` JSON-RPC response BEFORE sending notifications/initialized or tools/call (`K16`)!
+              if (msg.error !== undefined && msg.error !== null) {
+                const code =
+                  isPlainObject(msg.error) && typeof msg.error["code"] === "number"
+                    ? msg.error["code"]
+                    : -1
+                const errMsg =
+                  isPlainObject(msg.error) && typeof msg.error["message"] === "string"
+                    ? msg.error["message"]
+                    : "unknown"
+                finish(
+                  Effect.fail(
+                    new ConnectorToolError({
+                      connectorId: params.ctx.connectorBindingId,
+                      toolName: params.method,
+                      message: `MCP stdio initialize JSON-RPC error (${code}): ${errMsg}`,
+                      retryable: false,
+                    }),
+                  ),
+                )
+                return
+              }
+              if (
+                !isPlainObject(msg.result) ||
+                typeof msg.result["protocolVersion"] !== "string" ||
+                msg.result["protocolVersion"].trim() === ""
+              ) {
+                finish(
+                  Effect.fail(
+                    new ConnectorToolError({
+                      connectorId: params.ctx.connectorBindingId,
+                      toolName: params.method,
+                      message:
+                        "MCP stdio initialize response omitted a valid result object with protocolVersion",
+                      retryable: false,
+                    }),
+                  ),
+                )
+                return
+              }
+              initialized = true
               child.stdin.write(
                 `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
               )
@@ -534,13 +748,46 @@ const callAllowlistedStdioMcp = (params: {
                 })}\n`,
               )
             } else if (msg.id === 2) {
-              if (msg.error) {
+              if (!initialized) {
                 finish(
                   Effect.fail(
                     new ConnectorToolError({
                       connectorId: params.ctx.connectorBindingId,
                       toolName: params.method,
-                      message: `MCP stdio JSON-RPC error (${msg.error.code ?? -1}): ${msg.error.message ?? "unknown"}`,
+                      message:
+                        "MCP stdio server responded to method call before initialize handshake succeeded",
+                      retryable: false,
+                    }),
+                  ),
+                )
+                return
+              }
+              if (msg.error !== undefined && msg.error !== null) {
+                const code =
+                  isPlainObject(msg.error) && typeof msg.error["code"] === "number"
+                    ? msg.error["code"]
+                    : -1
+                const errMsg =
+                  isPlainObject(msg.error) && typeof msg.error["message"] === "string"
+                    ? msg.error["message"]
+                    : "unknown"
+                finish(
+                  Effect.fail(
+                    new ConnectorToolError({
+                      connectorId: params.ctx.connectorBindingId,
+                      toolName: params.method,
+                      message: `MCP stdio JSON-RPC error (${code}): ${errMsg}`,
+                      retryable: false,
+                    }),
+                  ),
+                )
+              } else if (!isPlainObject(msg.result)) {
+                finish(
+                  Effect.fail(
+                    new ConnectorToolError({
+                      connectorId: params.ctx.connectorBindingId,
+                      toolName: params.method,
+                      message: `MCP stdio ${params.method} response omitted a valid JSON-RPC result object`,
                       retryable: false,
                     }),
                   ),
@@ -637,20 +884,26 @@ export const listExternalMcpTools = (
             timeoutMs,
           })
 
-    const toolsArr =
-      typeof raw === "object" &&
-      raw !== null &&
-      Array.isArray((raw as { tools?: unknown }).tools)
-        ? ((raw as { tools: ReadonlyArray<Record<string, unknown>> }).tools ?? [])
-        : []
+    if (!Array.isArray(raw["tools"])) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName: "tools/list",
+          message: "External MCP tools/list response omitted 'tools' array",
+          retryable: false,
+        }),
+      )
+    }
 
+    const toolsArr = raw["tools"] as ReadonlyArray<unknown>
     return toolsArr
+      .filter((t): t is Record<string, unknown> => isPlainObject(t))
       .filter((t) => typeof t["name"] === "string" && t["name"].length > 0)
       .map((t) => ({
         name: t["name"] as string,
         description:
           typeof t["description"] === "string" ? t["description"] : "External MCP tool",
-        ...(typeof t["inputSchema"] === "object" && t["inputSchema"] !== null
+        ...(isPlainObject(t["inputSchema"])
           ? { inputSchemaJson: t["inputSchema"] as Record<string, unknown> }
           : {}),
       }))
@@ -698,11 +951,44 @@ export const callExternalMcpTool = (
             timeoutMs,
           })
 
-    const resObj =
-      typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {}
+    if (!isPlainObject(raw)) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName: remoteToolName,
+          message: `External MCP tool "${remoteToolName}" returned missing or non-object result`,
+          retryable: false,
+        }),
+      )
+    }
+
+    const resObj = raw
+    const hasContent = Array.isArray(resObj["content"])
+    const hasStructured = isPlainObject(resObj["structuredContent"])
+    if (resObj["content"] !== undefined && !hasContent) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName: remoteToolName,
+          message: `External MCP tool "${remoteToolName}" returned non-array 'content' field`,
+          retryable: false,
+        }),
+      )
+    }
+    if (!hasContent && !hasStructured) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName: remoteToolName,
+          message: `External MCP tool "${remoteToolName}" result omitted both 'content' and 'structuredContent'`,
+          retryable: false,
+        }),
+      )
+    }
+
     const isError = resObj["isError"] === true
-    const contentArr = Array.isArray(resObj["content"])
-      ? (resObj["content"] as ReadonlyArray<Record<string, unknown>>)
+    const contentArr = hasContent
+      ? (resObj["content"] as ReadonlyArray<unknown>).filter(isPlainObject)
       : []
     const textParts = contentArr
       .map((item) => (typeof item["text"] === "string" ? item["text"] : ""))
@@ -720,12 +1006,9 @@ export const callExternalMcpTool = (
       )
     }
 
-    const structured =
-      typeof resObj["structuredContent"] === "object" &&
-      resObj["structuredContent"] !== null &&
-      !Array.isArray(resObj["structuredContent"])
-        ? (resObj["structuredContent"] as Record<string, unknown>)
-        : undefined
+    const structured = hasStructured
+      ? (resObj["structuredContent"] as Record<string, unknown>)
+      : undefined
 
     return {
       isError: false,

@@ -11,14 +11,14 @@ import (
 
 // Canonical SID domain labels & predicates strictly allowlisted by CypherGuard.
 var allowedSidLabels = map[string]string{
-	"party":                    "Party",
-	"identity":                 "Identity",
-	"agreement":                "Agreement",
-	"customer_facing_service":  "CustomerFacingService",
-	"resource_facing_service":  "ResourceFacingService",
-	"resource":                 "Resource",
-	"change_event":             "ChangeEvent",
-	"alarm":                    "Alarm",
+	"party":                   "Party",
+	"identity":                "Identity",
+	"agreement":               "Agreement",
+	"customer_facing_service": "CustomerFacingService",
+	"resource_facing_service": "ResourceFacingService",
+	"resource":                "Resource",
+	"change_event":            "ChangeEvent",
+	"alarm":                   "Alarm",
 }
 
 var allowedPredicates = map[string]bool{
@@ -112,17 +112,17 @@ type BlastRadiusReport struct {
 }
 
 type CorrelatedChange struct {
-	ChangeTenantID     string
-	ChangeURI          string
-	ChangeKind         string
-	CommitOrRunID      string
-	RepoURL            string
-	RollbackTarget     string
-	ModifiedNodeURIs   []string
-	AnyModifiedStale   bool
-	MinDependencyHops  int
-	AuthorIdentityURI  string
-	OccurredAt         time.Time
+	ChangeTenantID    string
+	ChangeURI         string
+	ChangeKind        string
+	CommitOrRunID     string
+	RepoURL           string
+	RollbackTarget    string
+	ModifiedNodeURIs  []string
+	AnyModifiedStale  bool
+	MinDependencyHops int
+	AuthorIdentityURI string
+	OccurredAt        time.Time
 }
 
 // SanitizeAttributes strips all reserved system keys so untrusted connector maps
