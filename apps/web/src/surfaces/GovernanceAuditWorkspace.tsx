@@ -1,6 +1,5 @@
 import {
   type GetMerkleProofResponse,
-  JitGrantState,
   type TenantUsageStatement,
 } from "@openmsp/rpc-contracts"
 import {
@@ -32,14 +31,10 @@ import {
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
+import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
-import {
-  listAuditLedger,
-  purgeTenantScopeFromClient,
-  refreshCollectionsFromStream,
-  runWithResilientRpc,
-} from "../runtime/openmsp_data"
+import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 
 export type GovernanceTab = "audit" | "metering" | "scim" | "jit" | "gdpr"
 
@@ -188,8 +183,7 @@ function GovernanceAuditEditor(
 ) {
   const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
-    useShellContext()
+  const { persona, authorizedTenants } = useShellContext()
 
   const tabPrefix = useId()
   const ledgerCaptionId = useId()
@@ -200,9 +194,6 @@ function GovernanceAuditEditor(
   const scimDescInputId = useId()
   const scimGroupKeyInputId = useId()
   const scimRelationSelectId = useId()
-  const jitTenantId = useId()
-  const jitTicketId = useId()
-  const jitReasonId = useId()
   const emailLookupId = useId()
   const gdprRefId = useId()
   const gdprRefHintId = useId()
@@ -254,10 +245,6 @@ function GovernanceAuditEditor(
   const [scimGroupKey, setScimGroupKey] = useState("SecOps-Tenant-Admins")
   const [scimRelation, setScimRelation] = useState("client_admin")
 
-  const [jitTargetTenant, setJitTargetTenant] = useState<string>("")
-  const [jitTicket, setJitTicket] = useState("")
-  const [jitJustification, setJitJustification] = useState("")
-
   // W11: Blank GDPR request reference by default + confirmation dialog + pending lock
   const [lookupEmail, setLookupEmail] = useState("")
   const [gdprRef, setGdprRef] = useState("")
@@ -274,7 +261,7 @@ function GovernanceAuditEditor(
   const statementDraft = useDraft()
   const tokenDraft = useDraft()
   const mappingDraft = useDraft()
-  const jitDraft = useDraft()
+  const [jitDirty, setJitDirty] = useState(false)
   const erasureDraft = useDraft()
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
@@ -320,7 +307,7 @@ function GovernanceAuditEditor(
       statementDraft.dirty ||
         tokenDraft.dirty ||
         mappingDraft.dirty ||
-        jitDraft.dirty ||
+        jitDirty ||
         erasureDraft.dirty,
       "Governance",
     )
@@ -1021,71 +1008,6 @@ function GovernanceAuditEditor(
         tone: "error",
         message:
           err instanceof Error ? err.message : "Failed to delete SCIM mapping",
-      })
-    }
-  }
-
-  const handleRequestJit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const targetJit = jitTargetTenant.trim()
-    if (!targetJit) return
-    try {
-      const res = await runWithResilientRpc(
-        "PartyService.RequestJitElevation",
-        (c, signal) =>
-          c.party.requestJitElevation(
-            {
-              tenantId: targetJit,
-              verifiedWorkItemId: jitTicket.trim(),
-              durationSeconds: 1800,
-              justification: jitJustification.trim(),
-            },
-            { signal },
-          ),
-      )
-      setBanner({
-        tone: "healthy",
-        message:
-          res.state === JitGrantState.ACTIVE
-            ? `JIT Break-Glass active on ${res.tenantId} (RAM-only vault scope enabled).`
-            : `Customer Lockbox request ${res.pendingApprovalRequestId} queued on ${res.tenantId}.`,
-      })
-      if (res.state === JitGrantState.ACTIVE) {
-        requestHeaderTenantChange(targetJit)
-      }
-      await queryClient.invalidateQueries({ queryKey: ["tenants"] })
-      await refreshCollectionsFromStream()
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message: err instanceof Error ? err.message : "JIT elevation rejected",
-      })
-    }
-  }
-
-  const handleRevokeJit = async () => {
-    const targetJit = jitTargetTenant.trim()
-    if (!targetJit) return
-    try {
-      await runWithResilientRpc(
-        "PartyService.RevokeJitElevation",
-        (c, signal) =>
-          c.party.revokeJitElevation({ tenantId: targetJit }, { signal }),
-      )
-      await purgeTenantScopeFromClient(targetJit)
-      if (selectedTenantId === targetJit) {
-        setSelectedTenantId("ALL")
-      }
-      setStatusMsg(`Revoked JIT grant and purged RAM rows for ${targetJit}`)
-      setBanner({
-        tone: "healthy",
-        message: `Revoked JIT grant on ${targetJit} and evicted ephemeral RAM slices.`,
-      })
-      await queryClient.invalidateQueries({ queryKey: ["tenants"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message: err instanceof Error ? err.message : "JIT revocation failed",
       })
     }
   }
@@ -1898,90 +1820,14 @@ function GovernanceAuditEditor(
           <TabPanel idPrefix={tabPrefix} tabId="jit" activeTab={safeActiveTab}>
             <div {...stylex.props(ui.columns)}>
               <section {...stylex.props(ui.panel)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Request Ticket-Verified JIT / Customer Lockbox
-                </h2>
-                <form
-                  onChange={jitDraft.edit}
-                  onSubmit={handleRequestJit}
-                  {...stylex.props(ui.formStack)}
-                >
-                  <label htmlFor={jitTenantId} {...stylex.props(ui.label)}>
-                    <span>Restricted Tenant</span>
-                    <select
-                      id={jitTenantId}
-                      value={jitTargetTenant}
-                      onChange={(e) => {
-                        setJitTargetTenant(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    >
-                      <option value="">
-                        Select restricted tenant explicitly
-                      </option>
-                      {authorizedTenants.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.displayName} (
-                          {t.autonomyGovernance?.requireJitForMsp
-                            ? "JIT Lockbox Required"
-                            : "Standard"}
-                          )
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label htmlFor={jitTicketId} {...stylex.props(ui.label)}>
-                    <span>Active Incident Display Key</span>
-                    <input
-                      id={jitTicketId}
-                      type="text"
-                      required
-                      placeholder="ND-SEC-881"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={jitTicket}
-                      onChange={(e) => {
-                        setJitTicket(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <label htmlFor={jitReasonId} {...stylex.props(ui.label)}>
-                    <span>Audit Justification</span>
-                    <input
-                      id={jitReasonId}
-                      type="text"
-                      required
-                      placeholder="Document incident scope and access justification"
-                      value={jitJustification}
-                      onChange={(e) => {
-                        setJitJustification(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <div {...stylex.props(styles.buttonRow)}>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={
-                        !jitTargetTenant.trim() ||
-                        !jitTicket.trim() ||
-                        !jitJustification.trim()
-                      }
-                    >
-                      Request 30m JIT Elevation
-                    </Button>
-                    <Button
-                      variant="danger"
-                      disabled={!jitTargetTenant.trim()}
-                      onClick={() => void handleRevokeJit()}
-                    >
-                      Revoke JIT &amp; Evict RAM Scope
-                    </Button>
-                  </div>
-                </form>
+                <h2 {...stylex.props(ui.heading)}>Temporary access</h2>
+                <JitAccessForm
+                  onDirty={setJitDirty}
+                  onResult={({ message, active }) => {
+                    setStatusMsg(message)
+                    setBanner({ tone: active ? "healthy" : "info", message })
+                  }}
+                />
               </section>
             </div>
           </TabPanel>

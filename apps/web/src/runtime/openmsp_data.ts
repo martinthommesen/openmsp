@@ -805,10 +805,6 @@ const ensureDemoClientsLoaded = async (): Promise<OpenMspClients> => {
   const mod = await ensureDemoModuleLoaded()
   loadedDemoClients = mod.createDemoFallbackClients({
     getCurrentPersona: () => currentPersona,
-    onJitWorkItemUnlocked: (row) => {
-      void projectMutation("work-items", { ...row, ephemeralRamOnly: true })
-    },
-    onJitTenantRevoked: (tenantId) => purgeTenantScopeFromClient(tenantId),
     getWorkItemRow: (id) => workItemsCollection.get(id),
     schemas: {
       k8sNamespaceJsonSchema: K8S_NAMESPACE_JSON_SCHEMA,
@@ -2053,8 +2049,24 @@ async function evictTenant(tenantId: string, signal: AbortSignal) {
   await deleteTenantEnvelopes(tenantId, signal)
 }
 
+function scopeTombstone(tenantId: string): PortableRowSnapshot {
+  return {
+    kind: "tombstone_scope",
+    collection: "work-items",
+    tenantId,
+    entityId: "",
+    ephemeralRamOnly: true,
+  }
+}
+
 export const purgeTenantScopeFromClient = (tenantId: string) =>
-  enqueueSync((signal) => evictTenant(tenantId, signal))
+  enqueueSync(async (signal) => {
+    activeTabSyncCoordinator?.broadcastProjectedRows(
+      [scopeTombstone(tenantId)],
+      [],
+    )
+    await evictTenant(tenantId, signal)
+  })
 
 const rowCollections = {
   "work-items": workItemsCollection,
@@ -2383,13 +2395,7 @@ export const commitStreamBatchAtomically = (
     for (const tenantId of tombstonedTenants) {
       await evictTenant(tenantId, signal)
       signal.throwIfAborted()
-      projectedRows.push({
-        kind: "tombstone_scope",
-        collection: "work-items",
-        tenantId,
-        entityId: "",
-        ephemeralRamOnly: true,
-      })
+      projectedRows.push(scopeTombstone(tenantId))
     }
     for (const cursor of chunk.updatedCursors) {
       if (
@@ -2628,6 +2634,22 @@ async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {
   )
   signal.throwIfAborted()
   return installSnapshot(snap, signal)
+}
+
+// The pre-grant cursor set cannot supply existing tickets for the new tenant.
+export async function activateJitScope(tenantId: string, signal: AbortSignal) {
+  await enqueueSync(async (session) => {
+    const request = AbortSignal.any([session, signal])
+    const snap = await fetchAuthoritativeBootstrapSnapshot(request)
+    request.throwIfAborted()
+    if (!grantedTenants.has(tenantId))
+      throw new Error("Access is not active in the current session.")
+    activeTabSyncCoordinator?.broadcastReset({
+      storeEpochId: activeStoreEpochId,
+      rows: snap.projectedRows,
+      cursors: snap.cursors,
+    })
+  })
 }
 
 // Stream resets invalidate both the session policy and the projection. All

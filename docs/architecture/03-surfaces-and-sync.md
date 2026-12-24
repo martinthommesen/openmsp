@@ -40,3 +40,9 @@
 The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
 
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. Sorting by SLA uses the displayed countdown, including pauses.
+
+### Temporary access
+
+Operators select a restricted tenant in the header or open JIT Lockbox & Elevation in Governance & Audit. Both forms require an active ticket or alarm reference and an audit justification. Requests are capped at the lesser of 30 minutes and the tenant limit. A pending peer or customer approval leaves the current scope unchanged. Only the header switches tenants automatically, after the active grant has been confirmed in a new snapshot.
+
+If a response is lost, retry the unchanged form before closing it. The browser keeps the command ID with that draft in memory. Closing the view stops waiting and can discard that ID. It cannot recall a request the server has already accepted. Check access before submitting a new one. Revocation removes the tenant’s rows, cursors and query cache entries and notifies other tabs in the same session.

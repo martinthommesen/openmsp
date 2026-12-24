@@ -1,5 +1,6 @@
 import { canonicalizeJsonForCompare } from "./json_compare"
 import { create } from "@bufbuild/protobuf"
+import { timestampFromDate } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AlarmAckState,
@@ -220,8 +221,9 @@ export const SEEDED_APPROVALS: ReadonlyArray<ApprovalRow> = [
   },
 ]
 
-export const getSeededDemoCollectionsForPersona = (
+const demoCollectionsForPersona = (
   persona: ActivePersona,
+  items: ReadonlyArray<WorkItemRow>,
 ): {
   readonly workItems: ReadonlyArray<WorkItemRow>
   readonly alarms: ReadonlyArray<AlarmRow>
@@ -231,28 +233,30 @@ export const getSeededDemoCollectionsForPersona = (
     return { workItems: [], alarms: [], approvals: [] }
   }
   const nowMs = Date.now()
-  const workItems = SEEDED_WORK_ITEMS.filter((wi) => {
-    if (
-      persona.role !== "msp_operator" &&
-      persona.boundTenantId &&
-      wi.tenantId !== persona.boundTenantId
-    ) {
-      return false
-    }
-    if (
-      persona.role === "client_requester" &&
-      wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
-    ) {
-      return false
-    }
-    if (
-      persona.role !== "msp_operator" &&
-      wi.visibility === VisibilityTier.MSP_INTERNAL
-    ) {
-      return false
-    }
-    return true
-  }).map((wi) => ({ ...wi, slaSnapshotAtMs: nowMs }))
+  const workItems = items
+    .filter((wi) => {
+      if (
+        persona.role !== "msp_operator" &&
+        persona.boundTenantId &&
+        wi.tenantId !== persona.boundTenantId
+      ) {
+        return false
+      }
+      if (
+        persona.role === "client_requester" &&
+        wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
+      ) {
+        return false
+      }
+      if (
+        persona.role !== "msp_operator" &&
+        wi.visibility === VisibilityTier.MSP_INTERNAL
+      ) {
+        return false
+      }
+      return true
+    })
+    .map((wi) => ({ ...wi, slaSnapshotAtMs: nowMs }))
 
   if (persona.role === "client_requester") {
     return { workItems, alarms: [], approvals: [] }
@@ -291,8 +295,6 @@ function blueprintContent(bp: Blueprint) {
 
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
-  readonly onJitWorkItemUnlocked: (row: WorkItemRow) => void
-  readonly onJitTenantRevoked: (tenantId: string) => Promise<void>
   readonly getWorkItemRow: (id: string) => WorkItemRow | undefined
   readonly schemas: {
     readonly k8sNamespaceJsonSchema: string
@@ -305,10 +307,24 @@ export interface DemoRuntimeHooks {
 export const createDemoFallbackClients = (
   hooks: DemoRuntimeHooks,
 ): OpenMspClients => {
-  const localJitUnlocked = new Set<string>()
+  const jitExpires = new Map<string, number>()
+  const hasGrant = () => {
+    const persona = hooks.getCurrentPersona()
+    return (
+      persona.role === "msp_operator" &&
+      (jitExpires.get(persona.actorId) ?? 0) > Date.now()
+    )
+  }
   const localWorkItems = new Map<string, WorkItemRow>(
     SEEDED_WORK_ITEMS.map((wi) => [wi.id, { ...wi }]),
   )
+  const visibleCollections = () =>
+    demoCollectionsForPersona(
+      hooks.getCurrentPersona(),
+      Array.from(localWorkItems.values()).filter(
+        (item) => item.tenantId !== DEMO_IDS.tenantNordicDefense || hasGrant(),
+      ),
+    )
   const localVotes = new Map<
     string,
     Array<{
@@ -963,9 +979,7 @@ export const createDemoFallbackClients = (
               defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
               autonomyGovernance: {
                 requireClientProductionSignoff: true,
-                requireJitForMsp: !localJitUnlocked.has(
-                  DEMO_IDS.tenantNordicDefense,
-                ),
+                requireJitForMsp: !hasGrant(),
                 jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
                 maxJitDurationSecs: 3600,
               },
@@ -986,29 +1000,32 @@ export const createDemoFallbackClients = (
       requestJitElevation: (req) => {
         const ticket = req.verifiedWorkItemId.trim()
         if (
-          ticket !== "ND-SEC-881" &&
-          ticket !== DEMO_IDS.workItemNordicSec881
+          req.tenantId !== DEMO_IDS.tenantNordicDefense ||
+          !req.justification.trim() ||
+          (ticket !== "ND-SEC-881" && ticket !== DEMO_IDS.workItemNordicSec881)
         ) {
           throw new Error(
             `Active incident verification failed: ticket "${ticket}" was not found or is resolved in ${req.tenantId}`,
           )
         }
-        localJitUnlocked.add(req.tenantId)
-        localWorkItems.set(
-          SEEDED_ND_SOVEREIGN_WORK_ITEM.id,
-          SEEDED_ND_SOVEREIGN_WORK_ITEM,
-        )
-        hooks.onJitWorkItemUnlocked(SEEDED_ND_SOVEREIGN_WORK_ITEM)
+        const expiresAt = Date.now() + req.durationSeconds * 1000
+        jitExpires.set(hooks.getCurrentPersona().actorId, expiresAt)
+        if (!localWorkItems.has(SEEDED_ND_SOVEREIGN_WORK_ITEM.id)) {
+          localWorkItems.set(
+            SEEDED_ND_SOVEREIGN_WORK_ITEM.id,
+            SEEDED_ND_SOVEREIGN_WORK_ITEM,
+          )
+        }
         return {
           tenantId: req.tenantId,
           state: JitGrantState.ACTIVE,
+          expiresAt: timestampFromDate(new Date(expiresAt)),
           auditSeal: { entryHash: "9f0c81b3a12e7744c0b8f391a6d2e418" },
         }
       },
       revokeJitElevation: (req) => {
-        localJitUnlocked.delete(req.tenantId)
-        localWorkItems.delete(SEEDED_ND_SOVEREIGN_WORK_ITEM.id)
-        void hooks.onJitTenantRevoked(req.tenantId)
+        if (req.tenantId === DEMO_IDS.tenantNordicDefense)
+          jitExpires.delete(hooks.getCurrentPersona().actorId)
         return {
           auditSeal: { entryHash: "c41d90a8b7e6f51234098765fedcba11" },
         }
@@ -1379,48 +1396,20 @@ export const createDemoFallbackClients = (
     service(OperationsService, {
       getWorkItem: (req) => {
         const key = req.idOrDisplayKey
-        const found =
-          localWorkItems.get(key) ??
-          Array.from(localWorkItems.values()).find(
-            (wi) => wi.displayKey === key,
-          ) ??
-          hooks.getWorkItemRow(key)
+        const found = visibleCollections().workItems.find(
+          (wi) => wi.id === key || wi.displayKey === key,
+        )
         if (!found || (req.tenantId && found.tenantId !== req.tenantId)) {
           throw new ConnectError("Work item not found", Code.NotFound)
         }
         return { workItem: toWorkItemProto(found) }
       },
       listWorkItems: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const items = Array.from(localWorkItems.values())
-          .filter((wi) => {
-            if (
-              req.tenantIds.length > 0 &&
-              !req.tenantIds.includes(wi.tenantId)
-            ) {
-              return false
-            }
-            if (
-              persona.role !== "msp_operator" &&
-              persona.boundTenantId &&
-              wi.tenantId !== persona.boundTenantId
-            ) {
-              return false
-            }
-            if (
-              persona.role === "client_requester" &&
-              wi.visibility !== VisibilityTier.PUBLIC_REQUESTER
-            ) {
-              return false
-            }
-            if (
-              persona.role !== "msp_operator" &&
-              wi.visibility === VisibilityTier.MSP_INTERNAL
-            ) {
-              return false
-            }
-            return true
-          })
+        const items = visibleCollections()
+          .workItems.filter(
+            (wi) =>
+              !req.tenantIds.length || req.tenantIds.includes(wi.tenantId),
+          )
           .map(toWorkItemProto)
         return { items }
       },
@@ -2685,7 +2674,7 @@ export const createDemoFallbackClients = (
     service(SyncService, {
       issueBrowserCacheSessionKey: () => ({
         tenantScopes: Array.from(
-          new Set(SEEDED_WORK_ITEMS.map((item) => item.tenantId)),
+          new Set(visibleCollections().workItems.map((item) => item.tenantId)),
           (tenantId) => ({
             tenantId,
             ephemeralRamOnly: tenantId === DEMO_IDS.tenantNordicDefense,
@@ -2696,7 +2685,7 @@ export const createDemoFallbackClients = (
       }),
       bootstrapSyncSnapshot: (req) => {
         const persona = hooks.getCurrentPersona()
-        const seeded = getSeededDemoCollectionsForPersona(persona)
+        const seeded = visibleCollections()
         const tenantFilter = new Set(req.tenantIds)
         const matchTenant = (tid: string) =>
           tenantFilter.size === 0 || tenantFilter.has(tid)
@@ -2813,8 +2802,7 @@ export const createDemoFallbackClients = (
           spicedbZedToken: `zed-${100 + i}`,
           opaDecisionId: `opa-dec-${200 + i}`,
           decryptedForensicPayloadJson:
-            req.tenantId === DEMO_IDS.tenantNordicDefense &&
-            !localJitUnlocked.has(DEMO_IDS.tenantNordicDefense)
+            req.tenantId === DEMO_IDS.tenantNordicDefense && !hasGrant()
               ? ""
               : JSON.stringify({ seq: i + 1, verified: true }),
         }))

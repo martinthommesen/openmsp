@@ -1,9 +1,9 @@
-import { AutonomyTier, JitGrantState } from "@openmsp/rpc-contracts"
+import { AutonomyTier } from "@openmsp/rpc-contracts"
 import { Button, KbdShortcut, ModalDialog, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useQueryClient } from "@tanstack/react-query"
+import { JitAccessForm } from "./JitAccessForm"
 import { Link, useLocation, useNavigate } from "@tanstack/react-router"
 import React, {
   useEffect,
@@ -19,8 +19,6 @@ import { useShellContext } from "../router"
 import {
   getControlPlaneAuthConfig,
   isComplianceAuditorRole,
-  refreshCollectionsFromStream,
-  runWithResilientRpc,
   workItemsCollection,
 } from "../runtime/openmsp_data"
 
@@ -204,7 +202,6 @@ export function OperatorShellHeader(props: {
     readonly message: string
   }) => void
 }) {
-  const queryClient = useQueryClient()
   const navigate = useNavigate()
   const location = useLocation()
   const {
@@ -225,16 +222,14 @@ export function OperatorShellHeader(props: {
 
   const tenantSelectId = useId()
   const paletteInputId = useId()
-  const jitTicketInputId = useId()
-  const jitReasonInputId = useId()
 
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [paletteQuery, setPaletteQuery] = useState("")
   const [jitModalTenantId, setJitModalTenantId] = useState<string | null>(null)
-  const [jitTicketKey, setJitTicketKey] = useState("ND-SEC-881")
-  const [jitReason, setJitReason] = useState(
-    "Investigate sovereign airgap alert ND-SEC-881",
-  )
+  const jitTenant =
+    persona.role === "msp_operator"
+      ? authorizedTenants.find((tenant) => tenant.id === jitModalTenantId)
+      : undefined
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
   const tenants = authorizedTenants
@@ -291,47 +286,6 @@ export function OperatorShellHeader(props: {
       }
     }
     requestTenant(nextTenantId)
-  }
-
-  const handleRequestJit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!jitModalTenantId) return
-    try {
-      const res = await runWithResilientRpc(
-        "PartyService.RequestJitElevation",
-        (c, signal) =>
-          c.party.requestJitElevation(
-            {
-              tenantId: jitModalTenantId,
-              verifiedWorkItemId: jitTicketKey,
-              durationSeconds: 1800,
-              justification: jitReason,
-            },
-            { signal },
-          ),
-      )
-      const isPending = res.state !== JitGrantState.ACTIVE
-      props.onBannerMessage?.({
-        tone: "info",
-        message: isPending
-          ? `JIT Break-Glass pending approval (${res.pendingApprovalRequestId}) on ${res.tenantId}.`
-          : `JIT Break-Glass granted on ${res.tenantId} (audit seal ${res.auditSeal?.entryHash.slice(0, 14) ?? "verified"}).`,
-      })
-      if (!isPending) {
-        requestTenant(jitModalTenantId)
-      }
-      setJitModalTenantId(null)
-      await queryClient.invalidateQueries({ queryKey: ["tenants"] })
-      await refreshCollectionsFromStream()
-    } catch (err) {
-      props.onBannerMessage?.({
-        tone: "error",
-        message:
-          err instanceof Error
-            ? err.message
-            : "JIT break-glass verification failed",
-      })
-    }
   }
 
   useLayoutEffect(() => {
@@ -593,44 +547,23 @@ export function OperatorShellHeader(props: {
       </ModalDialog>
 
       <ModalDialog
-        open={jitModalTenantId !== null}
+        open={!!jitTenant}
         onClose={() => setJitModalTenantId(null)}
         allowBackdropDismiss={false}
-        title="Ticket-Verified JIT Break-Glass"
+        title="Request temporary access"
       >
-        <form onSubmit={handleRequestJit} {...stylex.props(ui.formStack)}>
-          <label htmlFor={jitTicketInputId} {...stylex.props(ui.label)}>
-            <span>Active Incident Display Key or UUID</span>
-            <input
-              id={jitTicketInputId}
-              type="text"
-              autoFocus
-              data-autofocus=""
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              value={jitTicketKey}
-              onChange={(e) => setJitTicketKey(e.target.value)}
-              {...stylex.props(ui.field, ui.full)}
-            />
-          </label>
-          <label htmlFor={jitReasonInputId} {...stylex.props(ui.label)}>
-            <span>Forensic Audit Justification</span>
-            <input
-              id={jitReasonInputId}
-              type="text"
-              value={jitReason}
-              onChange={(e) => setJitReason(e.target.value)}
-              {...stylex.props(ui.field, ui.full)}
-            />
-          </label>
-          <div {...stylex.props(ui.actions)}>
-            <Button type="submit" variant="primary">
-              Verify Ticket &amp; Elevate (30m)
-            </Button>
-            <Button onClick={() => setJitModalTenantId(null)}>Cancel</Button>
-          </div>
-        </form>
+        {jitTenant && (
+          <JitAccessForm
+            key={persona.actorId + "|" + jitTenant.id}
+            tenant={jitTenant}
+            onClose={() => setJitModalTenantId(null)}
+            onResult={({ message, active }) => {
+              setJitModalTenantId(null)
+              props.onBannerMessage?.({ tone: "info", message })
+              if (active) requestTenant(jitTenant.id)
+            }}
+          />
+        )}
       </ModalDialog>
     </>
   )

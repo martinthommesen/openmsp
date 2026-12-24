@@ -12,6 +12,8 @@ import {
   DEMO_IDS,
   EventHubService,
   type IncidentPage,
+  JitGrantState,
+  type RequestJitElevationRequest,
   makeClientsFromTransport,
   OperationsService,
   PartyService,
@@ -356,6 +358,95 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
 
     await mounted.unmount()
+  })
+
+  it("requires fresh access details and retries a lost response without switching on pending approval", async () => {
+    const attempts: RequestJitElevationRequest[] = []
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({
+          tenants: FIXTURE_TENANTS.map((t) => ({
+            ...t,
+            autonomyGovernance: {
+              requireJitForMsp: true,
+              maxJitDurationSecs: 900,
+            },
+          })),
+        }),
+        requestJitElevation: (req) => {
+          attempts.push(req)
+          if (attempts.length === 1)
+            throw new ConnectError("response lost", Code.Unavailable)
+          return {
+            tenantId: req.tenantId,
+            state: JitGrantState.PENDING_MSP_PEER_APPROVAL,
+            pendingApprovalRequestId: "review-42",
+          }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const mounted = await mountAppAt("/governance-audit")
+    const { host } = mounted
+    try {
+      const header = await waitFor(() => {
+        const select = host.querySelector<HTMLSelectElement>("header select")!
+        expect(
+          Array.from(select.options).some((t) => t.value === TENANT_B),
+        ).toBe(true)
+        return select
+      })
+      const open = async (id: string) => {
+        await act(async () => setControlValue(header, id))
+        return waitFor(() => {
+          const dialog = host.querySelector<HTMLElement>("dialog[open]")!
+          const ticket = dialog.querySelector("input")!
+          const reason = dialog.querySelector("textarea")!
+          const button = dialog.querySelector<HTMLButtonElement>(
+            "button[type=submit]",
+          )!
+          expect(ticket.value).toBe("")
+          expect(reason.value).toBe("")
+          expect(button.disabled).toBe(true)
+          return { dialog, ticket, reason, button }
+        })
+      }
+      const form = await open(TENANT_A)
+      expect(form.dialog.textContent).toContain("Alpha Bank")
+      expect(form.dialog.textContent).toContain("15 minutes")
+      await act(async () => {
+        setControlValue(form.ticket, "  INC-123 ")
+        setControlValue(form.reason, "   ")
+      })
+      expect(form.button.disabled).toBe(true)
+      await act(async () =>
+        setControlValue(form.reason, " Investigate failures "),
+      )
+      await act(async () => form.button.click())
+      await waitFor(() =>
+        expect(
+          form.dialog.querySelector('[role="alert"]')?.textContent,
+        ).toContain("response lost"),
+      )
+      await act(async () => form.button.click())
+      await waitFor(() =>
+        expect(host.textContent).toContain("awaiting MSP peer approval"),
+      )
+      expect(attempts).toHaveLength(2)
+      expect(attempts[0]!.idempotencyKey).toBeTruthy()
+      expect(attempts[1]).toMatchObject({
+        tenantId: TENANT_A,
+        verifiedWorkItemId: "INC-123",
+        justification: "Investigate failures",
+        durationSeconds: 900,
+        idempotencyKey: attempts[0]!.idempotencyKey,
+      })
+      expect(header.value).toBe("ALL")
+      const next = await open(TENANT_B)
+      expect(next.dialog.textContent).toContain("Beta Energy")
+    } finally {
+      await mounted.unmount()
+    }
   })
 
   it("W06 & W08: enforces aggregate guard + dirty switch prompt, exact EDGE_MTLS/CONTROL_PLANE enum, blank optional inbound & hub HMAC refs, and tenant-scoped OpenBao validation", async () => {

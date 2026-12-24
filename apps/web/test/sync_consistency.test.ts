@@ -22,6 +22,8 @@ import type {
   PortableCursorSnapshot,
 } from "../src/runtime/leader_sync"
 import {
+  activateJitScope,
+  purgeTenantScopeFromClient,
   alarmsCollection,
   approvalsCollection,
   bootstrapSyncEngine,
@@ -186,6 +188,24 @@ describe("authoritative sync checkpoints", () => {
     await Promise.all([reading, creating])
     expect(workItemsCollection.get("new")?.title).toBe("created")
     expect(workItemsCollection.has("item")).toBe(false)
+  })
+
+  it("loads pre-existing JIT tickets, keeps them off disk and evicts them on revocation", async () => {
+    const { tenantScopes } = fixture()
+    const { signal } = new AbortController()
+    await boot()
+    await expect(activateJitScope("new", signal)).rejects.toThrow(/not active/)
+    tenantScopes.push({ tenantId: "new", ephemeralRamOnly: true })
+    await activateJitScope("new", signal)
+    expect(workItemsCollection.get("other")?.ephemeralRamOnly).toBe(true)
+    expect(
+      inspectEncryptedEnvelopeMirror().some((e) => e.tenantId === "new"),
+    ).toBe(false)
+    await purgeTenantScopeFromClient("new")
+    expect(workItemsCollection.has("other")).toBe(false)
+    expect(workItemsCollection.has("item")).toBe(true)
+    await activateJitScope("new", signal)
+    expect(workItemsCollection.has("other")).toBe(true)
   })
 
   it("uses a separate checkpoint for every grant and excludes RAM-only scopes before the first seal and on reset", async () => {
