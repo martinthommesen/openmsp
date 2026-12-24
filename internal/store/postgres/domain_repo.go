@@ -2448,10 +2448,12 @@ func (s *Store) ReplayDeadLetterDeliveries(ctx context.Context, sess SessionCont
 			UPDATE public.tmf_webhook_deliveries
 			   SET status = 'pending',
 			       attempt_count = 0,
+			       claim_id = NULL,
+			       last_http_status = NULL,
 			       last_error = NULL,
 			       next_attempt_at = now()
 			 WHERE tenant_id = $1::UUID
-			   AND ($2::TEXT = '' OR subscription_id = NULLIF($2::TEXT, '')::UUID)
+			   AND subscription_id = $2::UUID
 			   AND status = 'dead_letter'
 		`, tenantID, strings.TrimSpace(subID))
 		if err != nil {

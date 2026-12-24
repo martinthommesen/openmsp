@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -4738,6 +4739,9 @@ func (s *ControlPlaneServer) UnregisterHubSubscription(ctx context.Context, req 
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 	}
 	delete(s.State.hubSubscriptions, req.Msg.SubscriptionId)
+	delete(s.State.hubSecretRefs, req.Msg.SubscriptionId)
+	delete(s.State.webhookDeliveries, req.Msg.SubscriptionId)
+	s.State.memWebhookQueue = slices.DeleteFunc(s.State.memWebhookQueue, func(p *memQueuedWebhook) bool { return p.Record.SubscriptionId == req.Msg.SubscriptionId })
 	delete(s.State.hubSubCreatedSeq, req.Msg.SubscriptionId)
 	delete(s.State.hubSubLastDispatchedSeq, req.Msg.SubscriptionId)
 	seal := s.State.appendAuditLocked(tenantID, caller, "hub.unsubscribed", "openmsp://hub/"+req.Msg.SubscriptionId, map[string]any{"id": req.Msg.SubscriptionId})
@@ -4865,6 +4869,7 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 			if strings.EqualFold(rec.Status, "dead_letter") {
 				rec.Status = "pending"
 				rec.AttemptCount = 0
+				rec.LastHttpStatus = 0
 				rec.NextAttemptAt = timestamppb.Now()
 				count++
 			}
@@ -4877,7 +4882,7 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 	}
 	// A replay commits its queue changes and response first. Parallel HTTP
 	// completions must each acquire a separate database transaction.
-	if _, _, err := s.State.ProcessTenantPendingWebhooksAt(ctx, tenantID, time.Now().UTC()); err != nil {
+	if _, _, err := s.State.processPendingWebhooksScopedAt(ctx, tenantID, req.Msg.SubscriptionId, time.Now().UTC()); err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("deliveries requeued, retry with the same key: %w", err))
 	}
 	return res, nil

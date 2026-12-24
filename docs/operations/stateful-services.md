@@ -44,6 +44,10 @@ Registration stores the last sequence already published to `OPENMSP_WAL`. Only g
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.
 
+Before migration 020, pause dispatchers and allow in-flight callbacks to finish. Queued rows retain their attempts and use the cutover time as their event time. Resume with all dispatchers on the same release. A worker can finish a delivery only while its claim is current. A late result cannot overwrite a replacement worker's receipt.
+
+Expect at-least-once delivery. Deduplicate on CloudEvents `source` and `id`. The HTTP `Idempotency-Key` equals the event ID and stays stable across retries and manual replays. Verify each attempt with the delivery timestamp in its header. Event time records enqueue time. A dead-letter replay requeues the selected subscription and may send a first batch immediately. Check the delivery list for the final outcome.
+
 ## Blueprint publication and ticket recovery
 
 Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.

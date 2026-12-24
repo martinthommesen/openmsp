@@ -1107,6 +1107,8 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 // =============================================================================
 
 type ClaimedWebhookDelivery struct {
+	ClaimID          string
+	QueuedAt         time.Time
 	DeliveryID       int64
 	TenantID         string
 	SubscriptionID   string
@@ -1220,7 +1222,7 @@ func MatchesSimpleHubQueryFilter(filter, ceType, payloadLower string) bool {
 func (s *Store) ClaimPendingWebhookDeliveries(
 	ctx context.Context,
 	sess SessionContext,
-	tenantID string,
+	tenantID, subscriptionID string,
 	now time.Time,
 	batchSize int,
 ) ([]ClaimedWebhookDelivery, error) {
@@ -1240,6 +1242,7 @@ func (s *Store) ClaimPendingWebhookDeliveries(
 				    ON h.tenant_id = d.tenant_id AND h.id = d.subscription_id
 				 WHERE d.tenant_id = $1::UUID
 				   AND d.status = 'pending'
+				   AND ($4::TEXT = '' OR d.subscription_id = NULLIF($4::TEXT, '')::UUID)
 				   AND d.next_attempt_at <= $2
 				   AND h.active = true
 				 ORDER BY d.next_attempt_at ASC, d.id ASC
@@ -1248,17 +1251,17 @@ func (s *Store) ClaimPendingWebhookDeliveries(
 			),
 			leased AS (
 				UPDATE public.tmf_webhook_deliveries d
-				   SET next_attempt_at = $2 + interval '30 seconds'
+				   SET next_attempt_at = GREATEST($2, clock_timestamp()) + interval '30 seconds', claim_id=gen_random_uuid()
 				  FROM due
 				 WHERE d.id = due.id
-				 RETURNING d.id, d.tenant_id::TEXT, d.subscription_id::TEXT, d.jetstream_seq, d.attempt_count, d.ce_type, d.event_payload,
+				 RETURNING d.id, d.claim_id::TEXT, d.queued_at, d.tenant_id::TEXT, d.subscription_id::TEXT, d.jetstream_seq, d.attempt_count, d.ce_type, d.event_payload,
 				           due.callback_url, due.tmf_api_code, due.hmac_secret_ref_uri
 			)
-			SELECT l.id, l.tenant_id, l.subscription_id, l.callback_url, l.tmf_api_code,
+			SELECT l.id, l.claim_id, l.queued_at, l.tenant_id, l.subscription_id, l.callback_url, l.tmf_api_code,
 			       l.hmac_secret_ref_uri, l.jetstream_seq, l.attempt_count, l.ce_type, l.event_payload
 			  FROM leased l
 			 ORDER BY l.id ASC
-		`, tenantID, now, batchSize)
+		`, tenantID, now, batchSize, subscriptionID)
 		if err != nil {
 			return err
 		}
@@ -1267,7 +1270,7 @@ func (s *Store) ClaimPendingWebhookDeliveries(
 			var c ClaimedWebhookDelivery
 			var seq int64
 			if err := rows.Scan(
-				&c.DeliveryID, &c.TenantID, &c.SubscriptionID, &c.CallbackURL, &c.TMFAPICode,
+				&c.DeliveryID, &c.ClaimID, &c.QueuedAt, &c.TenantID, &c.SubscriptionID, &c.CallbackURL, &c.TMFAPICode,
 				&c.HMACSecretRefURI, &seq, &c.AttemptCount, &c.CEType, &c.EventPayloadJSON,
 			); err != nil {
 				return err
@@ -1280,37 +1283,27 @@ func (s *Store) ClaimPendingWebhookDeliveries(
 	return out, err
 }
 
-func (s *Store) CompleteWebhookDeliveryAttempt(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID string,
-	deliveryID int64,
-	delivered bool,
-	httpStatus int,
-	errMsg string,
-	attemptCount int32,
-	maxAttempts int32,
-	nextAttemptAt time.Time,
-) error {
-	if maxAttempts <= 0 {
-		maxAttempts = 3
-	}
-	newStatus := "pending"
-	if delivered {
-		newStatus = "delivered"
-	} else if attemptCount >= maxAttempts {
-		newStatus = "dead_letter"
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			UPDATE public.tmf_webhook_deliveries
-			   SET status = $3,
-			       attempt_count = $4,
-			       last_http_status = $5,
-			       next_attempt_at = $6,
-			       last_error = NULLIF($7, '')
-			 WHERE tenant_id = $1::UUID AND id = $2
-		`, tenantID, deliveryID, newStatus, attemptCount, httpStatus, nextAttemptAt, strings.TrimSpace(errMsg))
+type WebhookAttemptResult struct {
+	Status        string
+	AttemptCount  int32
+	HTTPStatus    int
+	Error         string
+	NextAttemptAt time.Time
+}
+
+// A lease can expire while the request is still in flight. A superseded
+// worker has no receipt to commit and must not count a delivery.
+func (s *Store) CompleteWebhookDeliveryAttempt(ctx context.Context, sess SessionContext, claim ClaimedWebhookDelivery, result WebhookAttemptResult) (bool, error) {
+	applied := false
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+   UPDATE public.tmf_webhook_deliveries
+      SET status=$4, attempt_count=$5, last_http_status=$6, next_attempt_at=$7,
+          last_error=NULLIF($8,''), claim_id=NULL
+    WHERE tenant_id=$1::UUID AND id=$2 AND claim_id=$3::UUID AND status='pending'
+  `, claim.TenantID, claim.DeliveryID, claim.ClaimID, result.Status, result.AttemptCount, result.HTTPStatus, result.NextAttemptAt, strings.TrimSpace(result.Error))
+		applied = tag.RowsAffected() == 1
 		return err
 	})
+	return applied, err
 }

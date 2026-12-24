@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -52,9 +50,8 @@ type webhookTriggerEvent struct {
 type memQueuedWebhook struct {
 	Record           *v1.WebhookDeliveryRecord
 	TenantID         string
-	CallbackURL      string
-	TMFAPICode       string
-	HMACSecretRefURI string
+	ClaimID          string
+	QueuedAt         time.Time
 	CEType           string
 	EventPayloadJSON []byte
 }
@@ -711,9 +708,7 @@ func (s *State) enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType st
 		s.memWebhookQueue = append(s.memWebhookQueue, &memQueuedWebhook{
 			Record:           rec,
 			TenantID:         tenantID,
-			CallbackURL:      sub.CallbackUrl,
-			TMFAPICode:       sub.TmfApiCode,
-			HMACSecretRefURI: s.hubSecretRefs[sub.Id],
+			QueuedAt:         now,
 			CEType:           ceType,
 			EventPayloadJSON: append([]byte(nil), raw...),
 		})
@@ -807,13 +802,9 @@ func (s *State) resolveWebhookHMACSecret(ctx context.Context, tenantID, secretRe
 	return "", errors.New("webhook HMAC secret KV map is empty")
 }
 
-func (s *State) deliverSingleCloudEvent(
-	ctx context.Context,
-	tenantID, subscriptionID, callbackURL, tmfAPICode, hmacSecretRefURI, ceType string,
-	jetstreamSeq uint64,
-	eventPayloadJSON []byte,
-	now time.Time,
-) (delivered bool, httpStatus int, errMsg string) {
+func (s *State) deliverSingleCloudEvent(ctx context.Context, delivery postgres.ClaimedWebhookDelivery, now time.Time) (bool, int, string) {
+	tenantID, subscriptionID, callbackURL := delivery.TenantID, delivery.SubscriptionID, delivery.CallbackURL
+	tmfAPICode, hmacSecretRefURI := delivery.TMFAPICode, delivery.HMACSecretRefURI
 	isProd := s.Config.Profile == "production-ha"
 	// M3H-Q5 (`C-10`): Block private/loopback/RFC1918/link-local addresses across ALL profiles unless explicitly unlocked for unit tests!
 	blockPrivate := !s.AllowLoopbackWebhooksForTest
@@ -822,25 +813,19 @@ func (s *State) deliverSingleCloudEvent(
 		return false, 0, pinErr.Error()
 	}
 
-	var dataObj any = map[string]any{}
-	if len(eventPayloadJSON) > 0 {
-		_ = json.Unmarshal(eventPayloadJSON, &dataObj)
-	}
-	ceID := fmt.Sprintf("ce-%s-%d", subscriptionID, jetstreamSeq)
-	if jetstreamSeq == 0 {
-		var rnd [4]byte
-		binary.BigEndian.PutUint32(rnd[:], uint32(now.UnixNano()))
-		ceID = fmt.Sprintf("ce-%s-%s", subscriptionID, hex.EncodeToString(rnd[:]))
+	ceID := fmt.Sprintf("ce-%s-%d", subscriptionID, delivery.JetStreamSeq)
+	if delivery.JetStreamSeq == 0 {
+		ceID = fmt.Sprintf("ce-%s-local-%d", subscriptionID, delivery.DeliveryID)
 	}
 	cloudEvent := map[string]any{
 		"specversion":     "1.0",
 		"id":              ceID,
 		"source":          fmt.Sprintf("openmsp://tenants/%s/%s", tenantID, strings.ToLower(tmfAPICode)),
-		"type":            firstNonEmptyString(ceType, "io.openmsp.v1.event"),
+		"type":            firstNonEmptyString(delivery.CEType, "io.openmsp.v1.event"),
 		"subject":         tmfAPICode,
-		"time":            now.UTC().Format(time.RFC3339),
+		"time":            delivery.QueuedAt.UTC().Format(time.RFC3339Nano),
 		"datacontenttype": "application/json",
-		"data":            dataObj,
+		"data":            json.RawMessage(delivery.EventPayloadJSON),
 	}
 	bodyBytes, err := json.Marshal(cloudEvent)
 	if err != nil {
@@ -853,7 +838,8 @@ func (s *State) deliverSingleCloudEvent(
 	}
 	tsUnix := now.UTC().Unix()
 	req.Header.Set("Content-Type", "application/cloudevents+json")
-	req.Header.Set("User-Agent", "OpenMSP-EventHub/0.4")
+	req.Header.Set("User-Agent", "OpenMSP-EventHub")
+	req.Header.Set("Idempotency-Key", ceID)
 	req.Header.Set("X-OpenMSP-Tenant-Id", tenantID)
 	req.Header.Set("X-OpenMSP-Subscription-Id", subscriptionID)
 	req.Header.Set("X-OpenMSP-Delivery-Timestamp", strconv.FormatInt(tsUnix, 10))
@@ -988,137 +974,6 @@ func (s *State) drainPendingWebhookTriggersToMemoryLocked(now time.Time) {
 	}
 }
 
-// ProcessPendingWebhooksAt claims and delivers due `pending` TMF `/hub` CloudEvents
-// across all active tenants with bounded concurrency (`FOR UPDATE SKIP LOCKED` in Postgres).
-func (s *State) ProcessPendingWebhooksAt(ctx context.Context, now time.Time) (attempted int, deliveredCount int, err error) {
-	return s.processPendingWebhooksScopedAt(ctx, "", now)
-}
-
-// ProcessTenantPendingWebhooksAt claims and delivers due `pending` webhooks strictly for a single tenant
-// (used by `ReplayDeadLetterDeliveries` so tenant replay never sweeps unrelated tenants!).
-func (s *State) ProcessTenantPendingWebhooksAt(ctx context.Context, tenantID string, now time.Time) (attempted int, deliveredCount int, err error) {
-	return s.processPendingWebhooksScopedAt(ctx, strings.TrimSpace(tenantID), now)
-}
-
-func (s *State) processPendingWebhooksScopedAt(ctx context.Context, onlyTenantID string, now time.Time) (int, int, error) {
-	now = now.UTC()
-	if s.PGStore != nil {
-		s.drainWebhookTriggerChannelToPostgres(ctx)
-		provID, _ := s.ProviderIDs()
-		var tenants []string
-		if onlyTenantID != "" {
-			tenants = []string{onlyTenantID}
-		} else {
-			var lErr error
-			tenants, lErr = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
-			if lErr != nil {
-				return 0, 0, lErr
-			}
-		}
-
-		var attemptedAtomic, deliveredAtomic atomic.Int32
-		var resultMu sync.Mutex
-		var resultErr error
-		sem := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-
-		for _, tid := range tenants {
-			sess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				AuthorizedTenantIDs: []string{tid},
-				WriteTenantID:       tid,
-			}
-			claimed, cErr := s.PGStore.ClaimPendingWebhookDeliveries(ctx, sess, tid, now, 16)
-			if cErr != nil {
-				wg.Wait()
-				return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), errors.Join(resultErr, cErr)
-			}
-			for _, item := range claimed {
-				itemCopy := item
-				sessCopy := sess
-				wg.Add(1)
-				sem <- struct{}{}
-				go func() {
-					defer wg.Done()
-					defer func() { <-sem }()
-					attemptedAtomic.Add(1)
-					nextAttemptNum := itemCopy.AttemptCount + 1
-					ok, status, errStr := s.deliverSingleCloudEvent(
-						ctx, itemCopy.TenantID, itemCopy.SubscriptionID, itemCopy.CallbackURL,
-						itemCopy.TMFAPICode, itemCopy.HMACSecretRefURI, itemCopy.CEType,
-						itemCopy.JetStreamSeq, itemCopy.EventPayloadJSON, now,
-					)
-					nextAt := now.Add(webhookBackoffDuration(nextAttemptNum))
-					// Persist attempt outcome under an uncanceled bounded context so completed HTTP POSTs are never orphaned!
-					completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					writeErr := s.PGStore.CompleteWebhookDeliveryAttempt(
-						completeCtx, sessCopy, itemCopy.TenantID, itemCopy.DeliveryID,
-						ok, status, errStr, nextAttemptNum, MaxWebhookDeliveryAttempts, nextAt,
-					)
-					cancel()
-					if writeErr != nil {
-						resultMu.Lock()
-						resultErr = errors.Join(resultErr, writeErr)
-						resultMu.Unlock()
-					} else if ok {
-						deliveredAtomic.Add(1)
-					}
-				}()
-			}
-		}
-		wg.Wait()
-		return int(attemptedAtomic.Load()), int(deliveredAtomic.Load()), resultErr
-	}
-
-	s.mu.Lock()
-	s.drainPendingWebhookTriggersToMemoryLocked(now)
-	var due []*memQueuedWebhook
-	for _, item := range s.memWebhookQueue {
-		if onlyTenantID != "" && item.TenantID != onlyTenantID {
-			continue
-		}
-		sub := s.hubSubscriptions[item.Record.SubscriptionId]
-		if sub == nil || !sub.Active {
-			continue
-		}
-		if (item.Record.Status == "pending" || item.Record.Status == "REQUEUED") &&
-			(item.Record.NextAttemptAt == nil || !item.Record.NextAttemptAt.AsTime().After(now)) {
-			// Reserve the memory delivery before dropping the lock for HTTP.
-			item.Record.NextAttemptAt = timestamppb.New(now.Add(30 * time.Second))
-			due = append(due, item)
-		}
-	}
-	s.mu.Unlock()
-
-	var attempted, deliveredCount int
-	for _, item := range due {
-		attempted++
-		ok, status, _ := s.deliverSingleCloudEvent(
-			ctx, item.TenantID, item.Record.SubscriptionId, item.CallbackURL,
-			item.TMFAPICode, item.HMACSecretRefURI, item.CEType,
-			item.Record.JetstreamSeq, item.EventPayloadJSON, now,
-		)
-		s.mu.Lock()
-		item.Record.AttemptCount++
-		item.Record.LastHttpStatus = int32(status)
-		if ok {
-			deliveredCount++
-			item.Record.Status = "delivered"
-			item.Record.NextAttemptAt = timestamppb.New(now)
-		} else if item.Record.AttemptCount >= MaxWebhookDeliveryAttempts {
-			item.Record.Status = "dead_letter"
-			item.Record.NextAttemptAt = timestamppb.New(now)
-		} else {
-			item.Record.Status = "pending"
-			item.Record.NextAttemptAt = timestamppb.New(now.Add(webhookBackoffDuration(item.Record.AttemptCount)))
-		}
-		s.mu.Unlock()
-	}
-	return attempted, deliveredCount, nil
-}
-
-// =============================================================================
 // 4. GDPR Art. 17 Knowledge Re-Embedding (`NULL` Vector Fallback) & Hybrid RRF
 // =============================================================================
 
@@ -1539,33 +1394,29 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 		}
 	}()
 
-	// 2b. Decoupled Bounded-Concurrency DNS-Pinned TMF `/hub` CloudEvents & On-Call Outbox Delivery Loop (`B13`, `K25`)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-		runDelivery := func(at time.Time) {
-			wCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if _, _, err := s.ProcessPendingWebhooksAt(wCtx, at); err != nil && ctx.Err() == nil {
-				logger.Warn("tmf_webhook_dispatcher tick error", "error", err)
+	// Slow tenant callbacks must never spend the on-call worker's deadline.
+	startDelivery := func(name string, wake <-chan struct{}, dispatch func(context.Context, time.Time) (int, int, error)) {
+		wg.Go(func() {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-wake:
+				case <-ticker.C:
+				}
+				tick, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_, _, err := dispatch(tick, time.Now().UTC())
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					logger.Warn(name+" tick error", "error", err)
+				}
 			}
-			if _, _, err := s.ProcessPendingOnCallNotificationsAt(wCtx, at); err != nil && ctx.Err() == nil {
-				logger.Warn("oncall_outbox_dispatcher tick error", "error", err)
-			}
-			cancel()
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-wakeDeliveryCh:
-				runDelivery(time.Now().UTC())
-			case now := <-ticker.C:
-				runDelivery(now)
-			}
-		}
-	}()
+		})
+	}
+	startDelivery("tmf_webhook_dispatcher", wakeDeliveryCh, s.ProcessPendingWebhooksAt)
+	startDelivery("oncall_outbox_dispatcher", nil, s.ProcessPendingOnCallNotificationsAt)
 
 	// 3. 30-Minute Unconfirmed S3 Attachment Orphan Reaper & Periodic WORM Merkle Anchor Rollup (`M4`)
 	wg.Add(1)
