@@ -240,10 +240,6 @@ export interface SubmitProviderRemediationResult {
   readonly workloadKind?: "Deployment" | "StatefulSet" | "DaemonSet"
   readonly workloadName?: string
   readonly expectedReplicas?: number
-  readonly deletedPodName?: string
-  readonly deletedPodUid?: string
-  readonly controllerOwnerKind?: "ReplicaSet" | "StatefulSet" | "DaemonSet"
-  readonly controllerOwnerName?: string
   readonly pullRequestUrl?: string
   readonly pullRequestNumber?: number
   readonly awaitingExternalMerge?: boolean

@@ -1139,34 +1139,14 @@ export const createOpenMspTemporalActivities = (
               ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
             }
           } else if (resolvedTool.name === "k8s.deletePod") {
-            const namespace = String(
-              outObj["namespace"] ?? parsedInput["namespace"] ?? "",
-            )
-            const deletedPodName = String(
-              outObj["deletedPodName"] ?? parsedInput["pod_name"] ?? "",
-            )
-            const deletedPodUid =
-              typeof outObj["deletedPodUid"] === "string" &&
-              outObj["deletedPodUid"].trim() !== ""
-                ? outObj["deletedPodUid"].trim()
-                : undefined
-            const controllerOwnerKind = String(
-              outObj["controllerOwnerKind"] ?? "ReplicaSet",
-            ) as "ReplicaSet" | "StatefulSet" | "DaemonSet"
-            const controllerOwnerName = String(outObj["controllerOwnerName"] ?? "")
             submission = {
               tenantId: input.tenantId,
               agentExecutionId: input.agentExecutionId,
               connectorBindingId: input.connectorBindingId,
               mcpToolName: resolvedTool.name,
               outcome: "SUBMITTED",
-              providerReceipt: `k8s:deletePod:${namespace}/${deletedPodName}:${deletedPodUid ?? "no-uid"}`,
+              providerReceipt: `k8s:deletePod:${outObj["namespace"]}/${outObj["deletedPodName"]}:${outObj["deletedPodUid"]}`,
               providerOutputJson: JSON.stringify(outObj),
-              namespace,
-              deletedPodName,
-              ...(deletedPodUid ? { deletedPodUid } : {}),
-              controllerOwnerKind,
-              controllerOwnerName,
             }
           } else {
             submission = {
@@ -1420,26 +1400,15 @@ export const createOpenMspTemporalActivities = (
             )
           }
 
-          // 3. Kubernetes DeletePod Replacement Convergence (`K23`)
           if (input.mcpToolName === "k8s.deletePod") {
-            const namespace = String(sub.namespace ?? parsedInput["namespace"] ?? "")
-            const deletedPodName = String(
-              sub.deletedPodName ?? parsedInput["pod_name"] ?? "",
-            )
-            const controllerOwnerKind = (sub.controllerOwnerKind ?? "ReplicaSet") as
-              | "ReplicaSet"
-              | "StatefulSet"
-              | "DaemonSet"
-            const controllerOwnerName = String(sub.controllerOwnerName ?? "")
-
+            const namespace = String(parsedInput["namespace"] ?? "")
+            const deletedPodName = String(parsedInput["pod_name"] ?? "")
             const ver = yield* Effect.scoped(
               verifyControllerPodReplacementReady(toolCtx, {
                 targetSidUri,
                 namespace,
-                deletedPodName,
-                ...(sub.deletedPodUid ? { deletedPodUid: sub.deletedPodUid } : {}),
-                controllerOwnerKind,
-                controllerOwnerName,
+                podName: deletedPodName,
+                receipt: parsePropertiesRecord(sub.providerOutputJson),
                 ...(explicitEndpoint ? { endpointUrl: explicitEndpoint } : {}),
               }),
             )
@@ -1450,7 +1419,7 @@ export const createOpenMspTemporalActivities = (
                 converged: true,
                 outcome: "CONVERGED" as const,
                 verifiedRevision: ver.replacementPodName ?? ver.deletedPodName,
-                summary: `Replacement Pod "${ver.replacementPodName ?? "ready"}" for ${controllerOwnerKind}/${controllerOwnerName} is Running and Ready`,
+                summary: `Replacement Pod "${ver.replacementPodName ?? "ready"}" for ${ver.controllerOwnerKind}/${ver.controllerOwnerName} is Running and Ready`,
                 detailJson: JSON.stringify(ver),
                 recoverableAlarmIds,
               }

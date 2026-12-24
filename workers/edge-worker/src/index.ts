@@ -974,38 +974,22 @@ const verifyEdgeRemediationConvergence = (params: {
       )
     }
 
-    // 4. Kubernetes Pod deletion (`K23`): verify controller spawned a healthy Ready replacement Pod!
     if (params.toolName === "k8s.deletePod") {
-      const namespace = String(submitObj["namespace"] ?? inputObj["namespace"] ?? "")
-      const deletedPodName = String(
-        submitObj["deletedPodName"] ?? inputObj["pod_name"] ?? "",
-      )
-      const deletedPodUid =
-        typeof submitObj["deletedPodUid"] === "string" &&
-        submitObj["deletedPodUid"].trim() !== ""
-          ? submitObj["deletedPodUid"].trim()
-          : undefined
-      const controllerOwnerKind = String(
-        submitObj["controllerOwnerKind"] ?? "ReplicaSet",
-      ) as "ReplicaSet" | "StatefulSet" | "DaemonSet"
-      const controllerOwnerName = String(submitObj["controllerOwnerName"] ?? "")
-
+      const namespace = String(inputObj["namespace"] ?? "")
+      const deletedPodName = String(inputObj["pod_name"] ?? "")
       let lastReason = "replacement pod not yet ready"
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const ver = yield* Effect.scoped(
           verifyControllerPodReplacementReady(params.toolCtx, {
             targetSidUri,
             namespace,
-            deletedPodName,
-            ...(deletedPodUid ? { deletedPodUid } : {}),
-            controllerOwnerKind,
-            controllerOwnerName,
+            podName: deletedPodName,
+            receipt: submitObj,
             ...(inputEndpoint ? { endpointUrl: inputEndpoint } : {}),
           }),
         )
         if (ver.converged && ver.outcome === "CONVERGED") {
           return {
-            ...submitObj,
             ...ver,
             outcome: "CONVERGED",
             converged: true,

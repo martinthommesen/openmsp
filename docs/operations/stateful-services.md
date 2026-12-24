@@ -146,6 +146,12 @@ Set `cluster_name` to the destination’s lowercase DNS name. Set `namespaces` t
 
 Before updating workers, stop new remediation, finish queued edge tasks and verify each configured cluster name against the actual API server and credentials. Correct incomplete bindings and reissue pending proposals. Deploy the control plane and workers together. Edge tasks carry a scope supplied by the control plane. Workers reject tasks without that scope. For each `k8s.*` operation the binding, `target_sid_uri` and input namespace must agree. If no binding matches or the best matches tie, check the incident and select a verified binding explicitly.
 
+For workload-scoped pod logs, grant `get` on pods, pods/log and the owning ReplicaSet, StatefulSet or DaemonSet. For pod replacement, grant `get`, `list` and `delete` on pods and `get` on the same controllers. A Deployment pod must belong to a ReplicaSet whose controlling owner names the approved Deployment. Grant access only in the managed namespaces.
+
+Finish all in-flight pod deletions with the worker that started them before deploying. Each new deletion records the controller UID, generation, desired count and original member UIDs, and supplies the live pod UID and resource version as delete preconditions. The worker refuses to delete when it cannot establish membership within 128 pages of 50 pods or the controller has more than 2,048 members. Earlier receipts lack this evidence. If verification cannot finish, inspect the original controller and pod UIDs before authorizing any new change.
+
+A replacement needs a new UID and all desired members ready under the same controller generation. StatefulSets must restore the original ordinal and DaemonSets must restore the pod on the original node. A concurrent rollout or a changed desired count requires fresh assessment.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

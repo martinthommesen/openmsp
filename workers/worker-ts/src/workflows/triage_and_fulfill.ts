@@ -883,20 +883,12 @@ export const runClosedLoopIncidentTriageWorkflow = (params: {
             const ver = yield* Effect.scoped(
               verifyControllerPodReplacementReady(toolCtx, {
                 targetSidUri: expectedResourceUri,
-                namespace: String(
-                  outputObj["namespace"] ?? enrichedToolInput["namespace"] ?? "",
-                ),
-                deletedPodName: String(
-                  outputObj["deletedPodName"] ?? enrichedToolInput["pod_name"] ?? "",
-                ),
-                ...(typeof outputObj["deletedPodUid"] === "string"
-                  ? { deletedPodUid: outputObj["deletedPodUid"] }
+                namespace: String(enrichedToolInput["namespace"] ?? ""),
+                podName: String(enrichedToolInput["pod_name"] ?? ""),
+                receipt: outputObj,
+                ...(configuredEndpoint
+                  ? { endpointUrl: configuredEndpoint }
                   : {}),
-                controllerOwnerKind: String(
-                  outputObj["controllerOwnerKind"] ?? "ReplicaSet",
-                ) as "ReplicaSet" | "StatefulSet" | "DaemonSet",
-                controllerOwnerName: String(outputObj["controllerOwnerName"] ?? ""),
-                ...(configuredEndpoint ? { endpointUrl: configuredEndpoint } : {}),
               }),
             )
             if (!ver.converged || ver.outcome !== "CONVERGED") {

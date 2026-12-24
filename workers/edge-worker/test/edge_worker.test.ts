@@ -1068,14 +1068,54 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           )
           return
         }
-        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods/healthy-0") {
+        if (
+          req.method === "GET" &&
+          url.pathname ===
+            "/apis/apps/v1/namespaces/payments/replicasets/checkout-api-rs1"
+        ) {
+          res.end(
+            JSON.stringify({
+              kind: "ReplicaSet",
+              metadata: {
+                generation: 3,
+                namespace: "payments",
+                name: "checkout-api-rs1",
+                uid: "controller",
+                ownerReferences: [
+                  {
+                    kind: "Deployment",
+                    name: "checkout-api",
+                    uid: "app",
+                    controller: true,
+                  },
+                ],
+              },
+              spec: { replicas: 1 },
+              status: { observedGeneration: 3, readyReplicas: 1 },
+            }),
+          )
+          return
+        }
+        if (
+          req.method === "GET" &&
+          url.pathname === "/api/v1/namespaces/payments/pods/healthy-0"
+        ) {
           res.writeHead(200)
           res.end(
             JSON.stringify({
               metadata: {
                 name: "healthy-0",
                 uid: "uid-h0",
-                ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
+                namespace: "payments",
+                resourceVersion: "42",
+                ownerReferences: [
+                  {
+                    kind: "ReplicaSet",
+                    name: "checkout-api-rs1",
+                    uid: "controller",
+                    controller: true,
+                  },
+                ],
               },
               status: {
                 phase: "Running",
@@ -1093,7 +1133,16 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
               metadata: {
                 name: "bad-0",
                 uid: "uid-bad-0",
-                ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
+                namespace: "payments",
+                resourceVersion: "42",
+                ownerReferences: [
+                  {
+                    kind: "ReplicaSet",
+                    name: "checkout-api-rs1",
+                    uid: "controller",
+                    controller: true,
+                  },
+                ],
               },
               status: {
                 phase: "Running",
@@ -1114,26 +1163,37 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         }
         if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods") {
           res.writeHead(200)
-          res.end(
-            JSON.stringify({
-              items: k8sReplacementReady
+          const member = (name: string, uid: string) => ({
+            name,
+            uid,
+            namespace: "payments",
+            ownerReferences: [
+              {
+                kind: "ReplicaSet",
+                name: "checkout-api-rs1",
+                uid: "controller",
+                controller: true,
+              },
+            ],
+          })
+          const items =
+            k8sDeleteCalls === 0
+              ? [{ metadata: member("bad-0", "uid-bad-0") }]
+              : k8sReplacementReady
                 ? [
                     {
-                      metadata: {
-                        name: "checkout-api-rs1-rep",
-                        uid: "uid-rep-1",
-                        ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-rs1" }],
-                      },
+                      metadata: member("checkout-api-rs1-rep", "uid-new-1"),
                       status: {
                         phase: "Running",
                         conditions: [{ type: "Ready", status: "True" }],
-                        containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+                        containerStatuses: [
+                          { name: "api", ready: true, state: { running: {} } },
+                        ],
                       },
                     },
                   ]
-                : [],
-            }),
-          )
+                : []
+          res.end(JSON.stringify({ items }))
           return
         }
         res.writeHead(404).end()

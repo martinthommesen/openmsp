@@ -11,7 +11,28 @@ import {
 } from "@openmsp/rpc-contracts"
 import { Effect, Either, Redacted, Schema, type Scope } from "effect"
 
-import { ConnectorHttpTransportConfig, safeConnectorFetch } from "./http_pinned.js"
+import {
+  type K8sMetadata,
+  type K8sPodObject,
+  type K8sWorkloadObject,
+  type KubernetesPodReplacementReadinessResult,
+  type PodController,
+  podController,
+  controllerMatches,
+  podOwnedBy,
+  controllerReplicas,
+  podReceipt,
+  assessReplacement,
+  evaluatePodUnhealthyForDeletion,
+  isUid,
+  maxRecordedPodUids,
+} from "./kubernetes_pods.js"
+export type { KubernetesPodReplacementReadinessResult } from "./kubernetes_pods.js"
+
+import {
+  ConnectorHttpTransportConfig,
+  safeConnectorFetch,
+} from "./http_pinned.js"
 import {
   ConnectorToolError,
   defineConnector,
@@ -44,12 +65,6 @@ const SYSTEM_NAMESPACES = new Set([
   "kube-public",
   "kube-node-lease",
 ])
-const CONTROLLER_OWNER_KINDS = new Set([
-  "ReplicaSet",
-  "StatefulSet",
-  "DaemonSet",
-])
-
 const FORBIDDEN_K8S_PATH_SEGMENTS = [
   "/secrets",
   "/tokenreviews",
@@ -138,6 +153,8 @@ export const assertAllowedKubernetesApiPath = (
         "gracePeriodSeconds",
         "container",
         "limit",
+        "continue",
+        "previous",
       ])
       const qp = new URLSearchParams(qParts[1])
       for (const k of qp.keys()) {
@@ -839,210 +856,6 @@ const truncateUtf8CodepointSafe = (
   }
 }
 
-interface K8sMetadata {
-  readonly name?: string
-  readonly namespace?: string
-  readonly uid?: string
-  readonly generation?: number
-  readonly resourceVersion?: string
-  readonly deletionTimestamp?: string
-  readonly labels?: Readonly<Record<string, string>>
-  readonly annotations?: Readonly<Record<string, string>>
-}
-
-interface K8sWorkloadObject {
-  readonly metadata?: K8sMetadata
-  readonly spec?: {
-    readonly replicas?: number
-    readonly selector?: { readonly matchLabels?: Readonly<Record<string, string>> }
-    readonly template?: {
-      readonly metadata?: K8sMetadata
-      readonly spec?: {
-        readonly containers?: ReadonlyArray<{
-          readonly name?: string
-          readonly image?: string
-        }>
-      }
-    }
-  }
-  readonly status?: {
-    readonly observedGeneration?: number
-    readonly replicas?: number
-    readonly readyReplicas?: number
-    readonly availableReplicas?: number
-    readonly updatedReplicas?: number
-    readonly currentReplicas?: number
-    readonly desiredNumberScheduled?: number
-    readonly updatedNumberScheduled?: number
-    readonly numberReady?: number
-    readonly numberAvailable?: number
-    readonly currentRevision?: string
-    readonly updateRevision?: string
-    readonly conditions?: ReadonlyArray<{
-      readonly type?: string
-      readonly status?: string
-      readonly reason?: string
-      readonly message?: string
-    }>
-  }
-}
-
-interface K8sContainerState {
-  readonly waiting?: { readonly reason?: string; readonly message?: string }
-  readonly terminated?: {
-    readonly reason?: string
-    readonly exitCode?: number
-    readonly message?: string
-  }
-  readonly running?: { readonly startedAt?: string }
-}
-
-interface K8sContainerStatus {
-  readonly name?: string
-  readonly ready?: boolean
-  readonly restartCount?: number
-  readonly state?: K8sContainerState
-  readonly lastState?: K8sContainerState
-}
-
-interface K8sPodOwnerReference {
-  readonly kind?: string
-  readonly name?: string
-  readonly uid?: string
-  readonly controller?: boolean
-}
-
-interface K8sPodObject {
-  readonly metadata?: K8sMetadata & {
-    readonly ownerReferences?: ReadonlyArray<K8sPodOwnerReference>
-  }
-  readonly status?: {
-    readonly phase?: string
-    readonly reason?: string
-    readonly message?: string
-    readonly conditions?: ReadonlyArray<{
-      readonly type?: string
-      readonly status?: string
-      readonly reason?: string
-    }>
-    readonly initContainerStatuses?: ReadonlyArray<K8sContainerStatus>
-    readonly containerStatuses?: ReadonlyArray<K8sContainerStatus>
-  }
-}
-
-const UNHEALTHY_CONTAINER_REASONS = new Set([
-  "CrashLoopBackOff",
-  "ImagePullBackOff",
-  "ErrImagePull",
-  "OOMKilled",
-  "Error",
-  "CreateContainerConfigError",
-  "CreateContainerError",
-  "RunContainerError",
-])
-
-const findFailingContainerReason = (pod: K8sPodObject): string | null => {
-  const statuses = [
-    ...(pod.status?.initContainerStatuses ?? []),
-    ...(pod.status?.containerStatuses ?? []),
-  ]
-  for (const cs of statuses) {
-    const waitReason = (cs.state?.waiting?.reason ?? "").trim()
-    if (UNHEALTHY_CONTAINER_REASONS.has(waitReason)) {
-      return `${cs.name ?? "container"}:${waitReason}`
-    }
-    const termReason = (cs.state?.terminated?.reason ?? "").trim()
-    if (UNHEALTHY_CONTAINER_REASONS.has(termReason)) {
-      return `${cs.name ?? "container"}:${termReason}`
-    }
-    const exitCode = cs.state?.terminated?.exitCode
-    if (typeof exitCode === "number" && exitCode !== 0) {
-      return `${cs.name ?? "container"}:ExitCode(${exitCode})`
-    }
-  }
-  return null
-}
-
-const isPodHealthyAndReady = (pod: K8sPodObject): boolean => {
-  if (!pod.status || pod.metadata?.deletionTimestamp) {
-    return false
-  }
-  const phase = (pod.status.phase ?? "").trim()
-  if (phase !== "Running") {
-    return false
-  }
-  const readyCond = (pod.status.conditions ?? []).find((c) => c.type === "Ready")
-  if (readyCond?.status !== "True") {
-    return false
-  }
-  if (findFailingContainerReason(pod) !== null) {
-    return false
-  }
-  const statuses = [
-    ...(pod.status.initContainerStatuses ?? []),
-    ...(pod.status.containerStatuses ?? []),
-  ]
-  if (statuses.some((cs) => cs.ready === false)) {
-    return false
-  }
-  return true
-}
-
-const evaluatePodUnhealthyForDeletion = (
-  pod: K8sPodObject,
-): { readonly allowed: boolean; readonly reason: string } => {
-  if (!pod.status) {
-    return {
-      allowed: false,
-      reason: "Pod status is missing; refusing blind deletion without live failure evidence",
-    }
-  }
-  const phase = (pod.status.phase ?? "").trim()
-  const statusReason = (pod.status.reason ?? "").trim()
-  const failingContainer = findFailingContainerReason(pod)
-  const readyCond = (pod.status.conditions ?? []).find((c) => c.type === "Ready")
-  const statuses = [
-    ...(pod.status.initContainerStatuses ?? []),
-    ...(pod.status.containerStatuses ?? []),
-  ]
-  const hasUnreadyContainer = statuses.some((cs) => cs.ready === false)
-
-  if (phase === "Running" && readyCond?.status === "True" && !failingContainer && !hasUnreadyContainer) {
-    return {
-      allowed: false,
-      reason: "Pod is currently Running and Ready with no failing containers",
-    }
-  }
-  if (phase === "Succeeded") {
-    return {
-      allowed: false,
-      reason: "Pod completed with phase Succeeded",
-    }
-  }
-  if (statusReason === "Evicted") {
-    return { allowed: true, reason: "Evicted" }
-  }
-  if (phase === "Failed") {
-    return { allowed: true, reason: statusReason || "PhaseFailed" }
-  }
-  if (failingContainer) {
-    return { allowed: true, reason: failingContainer }
-  }
-  if (phase === "Running" && (readyCond?.status === "False" || hasUnreadyContainer)) {
-    return {
-      allowed: true,
-      reason: readyCond?.reason ? `Unready:${readyCond.reason}` : "UnreadyRunningPod",
-    }
-  }
-  if (phase === "Unknown") {
-    return { allowed: true, reason: "PhaseUnknown" }
-  }
-  return {
-    allowed: false,
-    reason: `Pod phase "${phase || "empty"}" is not in a confirmed unhealthy failure state`,
-  }
-}
-
 // =============================================================================
 // 1. Read-Only Kubernetes Inspection & Taint-Fenced Log Tools
 // =============================================================================
@@ -1153,7 +966,7 @@ export const k8sGetPodLogsTool = defineMcpTool({
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
     Effect.gen(function* () {
-      yield* verifyPodSidBinding({
+      const sid = yield* verifyPodSidBinding({
         scope: ctx.kubernetesScope,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.getPodLogs",
@@ -1165,6 +978,37 @@ export const k8sGetPodLogsTool = defineMcpTool({
         toolName: "k8s.getPodLogs",
         explicitEndpointUrl: input.endpoint_url,
       })
+      if (sid.workloadPrefix) {
+        const reader = {
+          access,
+          plane: ctx.executionPlane,
+          connectorId: ctx.connectorBindingId,
+          toolName: "k8s.getPodLogs",
+        }
+        const pod = yield* k8sRequestJson<K8sPodObject>({
+          ...reader,
+          method: "GET",
+          apiPath:
+            "/api/v1/namespaces/" + input.namespace + "/pods/" + input.pod_name,
+        })
+        const owner = podController(pod)
+        if (
+          !owner ||
+          pod.metadata?.name !== input.pod_name ||
+          pod.metadata.namespace !== input.namespace
+        ) {
+          return yield* podFailure(
+            reader,
+            "The pod has no matching controller in the requested namespace",
+          )
+        }
+        const controller = yield* readController(reader, input.namespace, owner)
+        if (!controllerMatches(controller, owner, input.namespace, sid))
+          return yield* podFailure(
+            reader,
+            "The pod is outside the requested workload",
+          )
+      }
       const tailLines = input.tail_lines ?? 120
       const limitBytes = 65_536
       const qs = new URLSearchParams({
@@ -1295,57 +1139,6 @@ export interface KubernetesWorkloadReadinessResult {
   readonly converged: boolean
   readonly outcome: KubernetesRolloutConvergenceOutcome
   readonly reason?: string
-}
-
-export interface KubernetesPodReplacementReadinessResult {
-  readonly namespace: string
-  readonly deletedPodName: string
-  readonly deletedPodUid?: string
-  readonly controllerOwnerKind: "ReplicaSet" | "StatefulSet" | "DaemonSet"
-  readonly controllerOwnerName: string
-  readonly replacementPodName?: string
-  readonly replacementPodUid?: string
-  readonly replacementReady: boolean
-  readonly converged: boolean
-  readonly outcome: "CONVERGED" | "PROGRESSING" | "FAILED"
-  readonly reason?: string
-}
-
-const matchesControllerWorkloadSid = (params: {
-  readonly owner: K8sPodOwnerReference
-  readonly workloadPrefix: "deploy" | "sts" | "ds"
-  readonly expectedWorkloadSegment: string
-}): boolean => {
-  const rawName = (params.owner.name ?? "").trim()
-  if (!rawName) {
-    return false
-  }
-  const ownerSlug = sanitizeSidSegment(rawName)
-  const expected = params.expectedWorkloadSegment
-  if (params.workloadPrefix === "deploy") {
-    if (params.owner.kind !== "ReplicaSet") {
-      return false
-    }
-    const lastDash = rawName.lastIndexOf("-")
-    const rsParentCandidate = lastDash > 0 ? rawName.slice(0, lastDash) : rawName
-    return (
-      ownerSlug === expected ||
-      ownerSlug.startsWith(`${expected}-`) ||
-      rawName === expected ||
-      rawName.startsWith(`${expected}-`) ||
-      sanitizeSidSegment(rsParentCandidate) === expected
-    )
-  }
-  if (params.workloadPrefix === "sts") {
-    return (
-      params.owner.kind === "StatefulSet" &&
-      (ownerSlug === expected || rawName === expected)
-    )
-  }
-  return (
-    params.owner.kind === "DaemonSet" &&
-    (ownerSlug === expected || rawName === expected)
-  )
 }
 
 /**
@@ -1562,20 +1355,115 @@ export const verifyKubernetesWorkloadReady = (
     }
   })
 
-/**
- * Read-only replacement Pod verification after `k8s.deletePod` (`K23`):
- * Confirms that the owning ReplicaSet/StatefulSet/DaemonSet has brought up a non-terminating,
- * distinct (`uid` or `name`) replacement Pod that is `Running` and `Ready === "True"` with no failing containers.
- */
+type PodReader = {
+  access: ResolvedKubernetesAccess
+  plane: ExecutionPlane
+  connectorId: string
+  toolName: string
+}
+
+const podFailure = (reader: PodReader, message: string) =>
+  Effect.fail(
+    new ConnectorToolError({
+      connectorId: reader.connectorId,
+      toolName: reader.toolName,
+      message,
+      retryable: false,
+    }),
+  )
+
+function readController(
+  reader: PodReader,
+  namespace: string,
+  owner: PodController,
+) {
+  const plural = owner.kind.toLowerCase() + "s"
+  return k8sRequestJson<K8sWorkloadObject>({
+    ...reader,
+    method: "GET",
+    apiPath:
+      "/apis/apps/v1/namespaces/" + namespace + "/" + plural + "/" + owner.name,
+  })
+}
+
+function listMembers(
+  reader: PodReader,
+  namespace: string,
+  owner: PodController,
+  controller: K8sWorkloadObject,
+) {
+  return Effect.gen(function* () {
+    const selector = Object.entries(
+      controller.spec?.selector?.matchLabels ?? {},
+    )
+      .map(([k, v]) => k + "=" + v)
+      .join(",")
+    const query = new URLSearchParams({ limit: "50" })
+    if (selector) query.set("labelSelector", selector)
+    const members: K8sPodObject[] = []
+    const seen = new Set<string>()
+    const uids = new Set<string>()
+    const names = new Set<string>()
+    for (;;) {
+      const page = yield* k8sRequestJson<{
+        metadata?: { continue?: string }
+        items?: K8sPodObject[]
+      }>({
+        ...reader,
+        method: "GET",
+        apiPath:
+          "/api/v1/namespaces/" + namespace + "/pods?" + query.toString(),
+      })
+      if (!Array.isArray(page.items))
+        return yield* podFailure(
+          reader,
+          "Invalid pod list returned by the Kubernetes API",
+        )
+      for (const pod of page.items) {
+        if (!podOwnedBy(pod, owner)) continue
+        const meta = pod.metadata
+        if (
+          meta?.namespace !== namespace ||
+          !meta.name ||
+          !K8S_NAME_PATTERN.test(meta.name) ||
+          !isUid(meta.uid) ||
+          uids.has(meta.uid) ||
+          names.has(meta.name)
+        ) {
+          return yield* podFailure(
+            reader,
+            "Missing, inconsistent or duplicate identity in the controller's pod list",
+          )
+        }
+        if (members.length >= maxRecordedPodUids)
+          return yield* podFailure(
+            reader,
+            "Controller membership exceeds the pod receipt limit",
+          )
+        members.push(pod)
+        names.add(meta.name)
+        uids.add(meta.uid)
+      }
+      const next = page.metadata?.continue
+      if (!next) return members
+      if (typeof next !== "string" || seen.has(next) || seen.size >= 127)
+        return yield* podFailure(
+          reader,
+          "Could not establish complete Kubernetes controller membership",
+        )
+      seen.add(next)
+      query.set("continue", next)
+    }
+  })
+}
+
 export const verifyControllerPodReplacementReady = (
   ctx: ToolExecutionContext,
   input: {
     readonly namespace: string
     readonly targetSidUri: string
-    readonly deletedPodName: string
-    readonly deletedPodUid?: string
-    readonly controllerOwnerKind: "ReplicaSet" | "StatefulSet" | "DaemonSet"
-    readonly controllerOwnerName: string
+    readonly podName: string
+    readonly receipt: unknown
     readonly endpointUrl?: string
   },
 ): Effect.Effect<
@@ -1584,114 +1472,71 @@ export const verifyControllerPodReplacementReady = (
   SecretVault | Scope.Scope
 > =>
   Effect.gen(function* () {
-    yield* verifyPodSidBinding({
+    const toolName = "k8s.verifyControllerPodReplacementReady"
+    const decoded = Schema.decodeUnknownEither(podReceipt)(input.receipt)
+    if (
+      Either.isLeft(decoded) ||
+      decoded.right.deletedPodName !== input.podName ||
+      decoded.right.namespace !== input.namespace ||
+      (decoded.right.controllerOwnerKind === "DaemonSet" &&
+        !decoded.right.deletedPodNode) ||
+      !decoded.right.previousPodUids.includes(decoded.right.deletedPodUid)
+    ) {
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName,
+          message:
+            "Pod deletion receipt missing or inconsistent with the requested target",
+          retryable: false,
+        }),
+      )
+    }
+    const receipt = decoded.right
+    const sid = yield* verifyPodSidBinding({
       scope: ctx.kubernetesScope,
       connectorId: ctx.connectorBindingId,
-      toolName: "k8s.verifyControllerPodReplacementReady",
+      toolName,
       targetSidUri: input.targetSidUri,
       namespace: input.namespace,
-      podName: input.deletedPodName,
+      podName: input.podName,
     })
     const access = yield* resolveKubernetesClusterAccess(ctx, {
-      toolName: "k8s.verifyControllerPodReplacementReady",
+      toolName,
       explicitEndpointUrl: input.endpointUrl,
     })
-    const podList = yield* k8sRequestJson<{
-      readonly items?: ReadonlyArray<K8sPodObject>
-    }>({
+    const reader = {
+      toolName,
+      connectorId: ctx.connectorBindingId,
       access,
       plane: ctx.executionPlane,
-      connectorId: ctx.connectorBindingId,
-      toolName: "k8s.verifyControllerPodReplacementReady",
-      method: "GET",
-      apiPath: `/api/v1/namespaces/${input.namespace}/pods`,
-    })
-
-    const ownedCandidates = (podList.items ?? []).filter((pod) => {
-      if (pod.metadata?.deletionTimestamp) {
-        return false
-      }
-      const owners = pod.metadata?.ownerReferences ?? []
-      const ownedByController = owners.some(
-        (o) =>
-          o.kind === input.controllerOwnerKind &&
-          o.name === input.controllerOwnerName &&
-          o.controller !== false,
-      )
-      if (!ownedByController) {
-        return false
-      }
-      const uid = (pod.metadata?.uid ?? "").trim()
-      const name = (pod.metadata?.name ?? "").trim()
-      if (input.deletedPodUid && uid && uid === input.deletedPodUid) {
-        return false
-      }
-      if (!input.deletedPodUid && input.controllerOwnerKind !== "StatefulSet" && name === input.deletedPodName) {
-        return false
-      }
-      return true
-    })
-
-    const readyReplacement = ownedCandidates.find((pod) => isPodHealthyAndReady(pod))
-    if (readyReplacement) {
-      const replacementName = (readyReplacement.metadata?.name ?? "").trim()
-      const replacementUid = (readyReplacement.metadata?.uid ?? "").trim()
-      return {
-        namespace: input.namespace,
-        deletedPodName: input.deletedPodName,
-        ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
-        controllerOwnerKind: input.controllerOwnerKind,
-        controllerOwnerName: input.controllerOwnerName,
-        ...(replacementName ? { replacementPodName: replacementName } : {}),
-        ...(replacementUid ? { replacementPodUid: replacementUid } : {}),
-        replacementReady: true,
-        converged: true,
-        outcome: "CONVERGED",
-      }
     }
-
-    const failingReplacement = ownedCandidates.find(
-      (pod) =>
-        pod.status?.phase === "Failed" || findFailingContainerReason(pod) !== null,
-    )
-    if (failingReplacement) {
-      const failReason =
-        findFailingContainerReason(failingReplacement) ??
-        failingReplacement.status?.reason ??
-        "ReplacementPodFailed"
+    const owner = {
+      kind: receipt.controllerOwnerKind,
+      name: receipt.controllerOwnerName,
+      uid: receipt.controllerOwnerUid,
+    }
+    const controller = yield* readController(reader, input.namespace, owner)
+    if (!controllerMatches(controller, owner, input.namespace, sid)) {
       return {
         namespace: input.namespace,
-        deletedPodName: input.deletedPodName,
-        ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
-        controllerOwnerKind: input.controllerOwnerKind,
-        controllerOwnerName: input.controllerOwnerName,
-        ...(failingReplacement.metadata?.name
-          ? { replacementPodName: failingReplacement.metadata.name }
-          : {}),
-        ...(failingReplacement.metadata?.uid
-          ? { replacementPodUid: failingReplacement.metadata.uid }
-          : {}),
-        replacementReady: false,
+        deletedPodName: input.podName,
+        deletedPodUid: receipt.deletedPodUid,
+        controllerOwnerKind: owner.kind,
+        controllerOwnerName: owner.name,
         converged: false,
-        outcome: "FAILED",
-        reason: `Replacement pod "${failingReplacement.metadata?.name ?? "unknown"}" is failing (${failReason})`,
+        replacementReady: false,
+        outcome: "FAILED" as const,
+        reason: "The original pod controller no longer owns this target",
       }
     }
-
-    return {
-      namespace: input.namespace,
-      deletedPodName: input.deletedPodName,
-      ...(input.deletedPodUid ? { deletedPodUid: input.deletedPodUid } : {}),
-      controllerOwnerKind: input.controllerOwnerKind,
-      controllerOwnerName: input.controllerOwnerName,
-      replacementReady: false,
-      converged: false,
-      outcome: "PROGRESSING",
-      reason:
-        ownedCandidates.length === 0
-          ? `No active replacement Pod scheduled yet for ${input.controllerOwnerKind}/${input.controllerOwnerName}`
-          : `Replacement Pod for ${input.controllerOwnerKind}/${input.controllerOwnerName} is not yet Running and Ready`,
-    }
+    const members = yield* listMembers(
+      reader,
+      input.namespace,
+      owner,
+      controller,
+    )
+    return assessReplacement(receipt, controller, members)
   })
 
 export const k8sDeletePodTool = defineMcpTool({
@@ -1709,11 +1554,7 @@ export const k8sDeletePodTool = defineMcpTool({
     endpoint_url: Schema.optional(Schema.String),
   }),
   outputSchema: Schema.Struct({
-    namespace: Schema.String,
-    deletedPodName: Schema.String,
-    deletedPodUid: Schema.optional(Schema.String),
-    controllerOwnerKind: Schema.Literal("ReplicaSet", "StatefulSet", "DaemonSet"),
-    controllerOwnerName: Schema.String,
+    ...podReceipt.fields,
     unhealthyReason: Schema.String,
     gracePeriodSeconds: Schema.Number,
     outcome: Schema.Literal("SUBMITTED"),
@@ -1753,90 +1594,111 @@ export const k8sDeletePodTool = defineMcpTool({
         method: "GET",
         apiPath: `/api/v1/namespaces/${input.namespace}/pods/${input.pod_name}`,
       })
-      const controllerOwners = (podObj.metadata?.ownerReferences ?? []).filter(
-        (o) =>
-          typeof o.kind === "string" &&
-          CONTROLLER_OWNER_KINDS.has(o.kind) &&
-          typeof o.name === "string" &&
-          o.name.trim() !== "" &&
-          o.controller !== false,
-      )
-      if (controllerOwners.length === 0) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.deletePod",
-            message: `Refusing to delete Pod "${input.namespace}/${input.pod_name}" without a workload controller ownerReference (ReplicaSet, StatefulSet, or DaemonSet)`,
-            retryable: false,
-          }),
-        )
-      }
-      let primaryOwner = controllerOwners[0]!
-      if (sidBinding.workloadPrefix && sidBinding.workloadName) {
-        const matchedOwner = controllerOwners.find((o) =>
-          matchesControllerWorkloadSid({
-            owner: o,
-            workloadPrefix: sidBinding.workloadPrefix!,
-            expectedWorkloadSegment: sidBinding.workloadName!,
-          }),
-        )
-        if (!matchedOwner) {
-          return yield* Effect.fail(
-            new ConnectorToolError({
-              connectorId: ctx.connectorBindingId,
-              toolName: "k8s.deletePod",
-              message: `Pod "${input.namespace}/${input.pod_name}" ownerReferences do not belong to approved target_sid_uri "${input.target_sid_uri}"`,
-              retryable: false,
-            }),
-          )
-        }
-        primaryOwner = matchedOwner
-      }
-
-      // Live Pod health gate (`K23`): FAIL CLOSED if the pod is healthy or lacks failure evidence!
-      const unhealthyCheck = evaluatePodUnhealthyForDeletion(podObj)
-      if (!unhealthyCheck.allowed) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.deletePod",
-            message: `Refusing to delete healthy or unverified Pod "${input.namespace}/${input.pod_name}": ${unhealthyCheck.reason}`,
-            retryable: false,
-          }),
-        )
-      }
-
-      const podUid = (podObj.metadata?.uid ?? "").trim()
-      const podRv = (podObj.metadata?.resourceVersion ?? "").trim()
-      yield* k8sRequestJson<Record<string, unknown>>({
+      const reader = {
         access,
         plane: ctx.executionPlane,
         connectorId: ctx.connectorBindingId,
         toolName: "k8s.deletePod",
+      }
+      const meta = podObj.metadata
+      const owner = podController(podObj)
+      if (
+        !owner ||
+        meta?.name !== input.pod_name ||
+        meta.namespace !== input.namespace ||
+        !isUid(meta.uid) ||
+        typeof meta.resourceVersion !== "string" ||
+        !meta.resourceVersion.trim() ||
+        meta.deletionTimestamp
+      ) {
+        return yield* podFailure(
+          reader,
+          "Refusing to delete a pod without a live identity, version and unique controller",
+        )
+      }
+      if (
+        ctx.expectedPreconditionRevision &&
+        ctx.expectedPreconditionRevision !== meta.resourceVersion
+      )
+        return yield* podFailure(
+          reader,
+          "Pod resourceVersion does not match the approved precondition",
+        )
+      const unhealthy = evaluatePodUnhealthyForDeletion(podObj)
+      if (!unhealthy.allowed)
+        return yield* podFailure(
+          reader,
+          "Refusing to delete healthy or unverified pod: " + unhealthy.reason,
+        )
+      const controller = yield* readController(reader, input.namespace, owner)
+      if (!controllerMatches(controller, owner, input.namespace, sidBinding))
+        return yield* podFailure(
+          reader,
+          "The live pod controller does not match the approved workload",
+        )
+      const node = podObj.spec?.nodeName
+      if (owner.kind === "DaemonSet" && !node)
+        return yield* podFailure(
+          reader,
+          "Cannot identify the node of the DaemonSet pod",
+        )
+      const members = yield* listMembers(
+        reader,
+        input.namespace,
+        owner,
+        controller,
+      )
+      if (
+        !members.some(
+          (p) => p.metadata?.uid === meta.uid && p.metadata?.name === meta.name,
+        )
+      ) {
+        return yield* podFailure(
+          reader,
+          "The requested pod is no longer a member of this controller",
+        )
+      }
+      const decoded = Schema.decodeUnknownEither(podReceipt)({
+        namespace: input.namespace,
+        deletedPodName: input.pod_name,
+        deletedPodUid: meta.uid,
+        controllerOwnerKind: owner.kind,
+        controllerOwnerName: owner.name,
+        controllerOwnerUid: owner.uid,
+        controllerGeneration: controller.metadata?.generation,
+        desiredReplicas: controllerReplicas(controller),
+        previousPodUids: members.map((p) => p.metadata!.uid!),
+        ...(node ? { deletedPodNode: node } : {}),
+      })
+      if (Either.isLeft(decoded))
+        return yield* podFailure(
+          reader,
+          "Cannot establish a bounded deletion receipt with this controller's generation, desired replicas and member UIDs",
+        )
+      yield* k8sRequestJson<Record<string, unknown>>({
+        ...reader,
         method: "DELETE",
         contentType: "application/json",
-        apiPath: `/api/v1/namespaces/${input.namespace}/pods/${input.pod_name}?gracePeriodSeconds=${grace}`,
+        apiPath:
+          "/api/v1/namespaces/" +
+          input.namespace +
+          "/pods/" +
+          input.pod_name +
+          "?gracePeriodSeconds=" +
+          grace,
         body: JSON.stringify({
           apiVersion: "v1",
           kind: "DeleteOptions",
           gracePeriodSeconds: grace,
-          ...(podUid || podRv
-            ? {
-                preconditions: {
-                  ...(podUid ? { uid: podUid } : {}),
-                  ...(podRv ? { resourceVersion: podRv } : {}),
-                },
-              }
-            : {}),
+          preconditions: {
+            uid: meta.uid,
+            resourceVersion: meta.resourceVersion,
+          },
         }),
       })
       return {
-        namespace: input.namespace,
-        deletedPodName: input.pod_name,
-        ...(podUid ? { deletedPodUid: podUid } : {}),
-        controllerOwnerKind: primaryOwner.kind as "ReplicaSet" | "StatefulSet" | "DaemonSet",
-        controllerOwnerName: primaryOwner.name!.trim(),
-        unhealthyReason: unhealthyCheck.reason,
+        ...decoded.right,
+        unhealthyReason: unhealthy.reason,
         gracePeriodSeconds: grace,
         outcome: "SUBMITTED" as const,
         converged: false as const,

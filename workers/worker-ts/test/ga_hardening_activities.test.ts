@@ -720,7 +720,12 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
               uid: "uid-old-0",
               resourceVersion: "100",
               ownerReferences: [
-                { kind: "StatefulSet", name: "api", controller: true },
+                {
+                  kind: "StatefulSet",
+                  name: "api",
+                  controller: true,
+                  uid: "sts-api",
+                },
               ],
             },
             status:
@@ -753,31 +758,64 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.end(JSON.stringify({ status: "Success" }))
         return
       }
-      if (req.method === "GET" && req.url === "/api/v1/namespaces/payments/pods") {
-        res.writeHead(200, { "Content-Type": "application/json" })
+      if (
+        req.method === "GET" &&
+        req.url === "/apis/apps/v1/namespaces/payments/statefulsets/api"
+      ) {
         res.end(
           JSON.stringify({
-            items: replacementReady
+            kind: "StatefulSet",
+            metadata: {
+              namespace: "payments",
+              name: "api",
+              uid: "sts-api",
+              generation: 2,
+            },
+            spec: { replicas: 1 },
+            status: {
+              observedGeneration: 2,
+              readyReplicas: replacementReady ? 1 : 0,
+            },
+          }),
+        )
+        return
+      }
+      if (
+        req.method === "GET" &&
+        req.url?.startsWith("/api/v1/namespaces/payments/pods?")
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        const member = (name: string, uid: string) => ({
+          name,
+          uid,
+          namespace: "payments",
+          ownerReferences: [
+            {
+              kind: "StatefulSet",
+              name: "api",
+              uid: "sts-api",
+              controller: true,
+            },
+          ],
+        })
+        const items =
+          podDeleteCalls === 0
+            ? [{ metadata: member("api-0", "uid-old-0") }]
+            : replacementReady
               ? [
                   {
-                    metadata: {
-                      name: "api-0",
-                      namespace: "payments",
-                      uid: "uid-new-1",
-                      ownerReferences: [
-                        { kind: "StatefulSet", name: "api", controller: true },
-                      ],
-                    },
+                    metadata: member("api-0", "uid-new-1"),
                     status: {
                       phase: "Running",
                       conditions: [{ type: "Ready", status: "True" }],
-                      containerStatuses: [{ ready: true, state: { running: {} } }],
+                      containerStatuses: [
+                        { name: "api", ready: true, state: { running: {} } },
+                      ],
                     },
                   },
                 ]
-              : [],
-          }),
-        )
+              : []
+        res.end(JSON.stringify({ items }))
         return
       }
       res.writeHead(404).end()
@@ -932,7 +970,9 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         capabilityTokenJti: "jti-k8s",
       })
       expect(podDeleteCalls).toBe(1)
-      expect(delSub.deletedPodUid).toBe("uid-old-0")
+      expect(JSON.parse(delSub.providerOutputJson).deletedPodUid).toBe(
+        "uid-old-0",
+      )
 
       await expect(
         acts.verifyRemediationConvergenceActivity({

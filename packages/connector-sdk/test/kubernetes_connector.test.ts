@@ -1,5 +1,5 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import * as http from "node:http"
+import { startMockK8sApiServer } from "./mock_kubernetes.js"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 
@@ -24,22 +24,40 @@ import {
   mintLocalHmacCapabilityToken,
 } from "../src/index.js"
 
-const startMockK8sApiServer = async (
-  handler: http.RequestListener,
-): Promise<{ readonly baseUrl: string; readonly close: () => Promise<void> }> => {
-  const srv = http.createServer(handler)
-  await new Promise<void>((resolve, reject) => {
-    srv.once("error", reject)
-    srv.listen(0, "127.0.0.1", () => resolve())
-  })
-  const addr = srv.address()
-  const port = typeof addr === "object" && addr !== null ? addr.port : 0
+const replicaSetRef = (name: string) => ({
+  kind: "ReplicaSet",
+  name,
+  controller: true,
+  uid: "rs-" + name,
+})
+function replicaSet(name: string, readyReplicas = 1) {
   return {
-    baseUrl: `http://127.0.0.1:${port}`,
-    close: () =>
-      new Promise<void>((resolve) => {
-        srv.close(() => resolve())
-      }),
+    kind: "ReplicaSet",
+    metadata: {
+      name,
+      namespace: "payments",
+      uid: "rs-" + name,
+      generation: 2,
+      ownerReferences: [
+        {
+          kind: "Deployment",
+          controller: true,
+          name: "checkout-api",
+          uid: "uid-deploy-checkout",
+        },
+      ],
+    },
+    spec: { replicas: 1 },
+    status: { observedGeneration: 2, replicas: 1, readyReplicas },
+  }
+}
+function member(name: string, uid: string, owner: string) {
+  return {
+    name,
+    uid,
+    namespace: "payments",
+    resourceVersion: "17",
+    ownerReferences: [replicaSetRef(owner)],
   }
 }
 
@@ -327,13 +345,56 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
     const signingSecret = "k8s-remediation-capability-hmac-secret-32b"
     let liveResourceVersion = "9001"
     let liveReplicas = 3
+    let previousRequest: string | null = null
     let deletedPodGrace: string | null = null
 
     const mockApi = await startMockK8sApiServer((req, res) => {
       const parsed = new URL(req.url ?? "/", "http://127.0.0.1")
       const urlPath = parsed.pathname
 
-      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods/checkout-pod-0/log") {
+      if (
+        req.method === "GET" &&
+        urlPath ===
+          "/apis/apps/v1/namespaces/payments/replicasets/checkout-api-7f8d"
+      ) {
+        res.end(JSON.stringify(replicaSet("checkout-api-7f8d")))
+        return
+      }
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods"
+      ) {
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                metadata: member(
+                  "managed-pod-0",
+                  "uid-managed-pod-0",
+                  "checkout-api-7f8d",
+                ),
+              },
+            ],
+          }),
+        )
+        return
+      }
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods/checkout-pod-0"
+      ) {
+        res.end(
+          JSON.stringify({
+            metadata: member("checkout-pod-0", "uid-log", "checkout-api-7f8d"),
+          }),
+        )
+        return
+      }
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods/checkout-pod-0/log"
+      ) {
+        previousRequest = parsed.searchParams.get("previous")
         res.writeHead(200, { "Content-Type": "text/plain" })
         res.end("2026-12-23T09:00:00Z ERROR upstream connection reset\n")
         return
@@ -350,7 +411,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             metadata: {
               name: "managed-pod-0",
               uid: "uid-managed-pod-0",
-              ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-7f8d" }],
+              namespace: "payments",
+              resourceVersion: "17",
+              ownerReferences: [replicaSetRef("checkout-api-7f8d")],
             },
             status: {
               phase: "Running",
@@ -496,10 +559,12 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         executeGatedMcpTool(k8sGetPodLogsTool, baseCtx, {
           namespace: "payments",
           pod_name: "checkout-pod-0",
+          previous: true,
           tail_lines: 50,
           target_sid_uri: "sid:resource:k8s:fjord-prod:payments/deploy/checkout-api",
         }).pipe(Effect.provide(testLayer)),
       )
+      expect(previousRequest).toBe("true")
       expect(logsOut.taintedUntrustedOutput).toBe(true)
       expect(logsOut.logTail).toContain("upstream connection reset")
 
@@ -857,7 +922,8 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           executeGatedMcpTool(k8sGetPodLogsTool, baseCtx, {
             namespace: "payments",
             pod_name: "redirect-pod",
-            target_sid_uri: "sid:resource:k8s:fjord-prod:payments/deploy/checkout-api",
+            target_sid_uri:
+              "sid:resource:k8s:fjord-prod:payments/pod/redirect-pod",
           }).pipe(Effect.provide(testLayer)),
         ),
       )
@@ -1241,7 +1307,11 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       readyReplicas: 2,
       availableReplicas: 2,
     }
-    let podListItems: Array<Record<string, unknown>> = []
+    let podListItems: Array<Record<string, unknown>> = [
+      {
+        metadata: member("crashloop-pod-0", "uid-crash-0", "checkout-api-abc"),
+      },
+    ]
 
     const mockApi = await startMockK8sApiServer((req, res) => {
       const urlPath = (req.url ?? "/").split("?")[0] ?? "/"
@@ -1299,14 +1369,27 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         )
         return
       }
-      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods/healthy-pod-0") {
+      if (
+        req.method === "GET" &&
+        urlPath ===
+          "/apis/apps/v1/namespaces/payments/replicasets/checkout-api-abc"
+      ) {
+        res.end(JSON.stringify(replicaSet("checkout-api-abc")))
+        return
+      }
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods/healthy-pod-0"
+      ) {
         res.writeHead(200)
         res.end(
           JSON.stringify({
             metadata: {
               name: "healthy-pod-0",
               uid: "uid-healthy-0",
-              ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+              namespace: "payments",
+              resourceVersion: "17",
+              ownerReferences: [replicaSetRef("checkout-api-abc")],
             },
             status: {
               phase: "Running",
@@ -1324,7 +1407,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             metadata: {
               name: "crashloop-pod-0",
               uid: "uid-crash-0",
-              ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+              namespace: "payments",
+              resourceVersion: "17",
+              ownerReferences: [replicaSetRef("checkout-api-abc")],
             },
             status: {
               phase: "Running",
@@ -1513,7 +1598,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           metadata: {
             name: "checkout-api-abc-new1",
             uid: "uid-new-1",
-            ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+            namespace: "payments",
+            resourceVersion: "17",
+            ownerReferences: [replicaSetRef("checkout-api-abc")],
           },
           status: { phase: "Pending" },
         },
@@ -1523,10 +1610,8 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           verifyControllerPodReplacementReady(baseCtx, {
             targetSidUri: restartInput.target_sid_uri,
             namespace: "payments",
-            deletedPodName: crashDelOut.deletedPodName,
-            ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),
-            controllerOwnerKind: crashDelOut.controllerOwnerKind,
-            controllerOwnerName: crashDelOut.controllerOwnerName,
+            podName: crashDelInput.pod_name,
+            receipt: crashDelOut,
           }),
         ).pipe(Effect.provide(testLayer)),
       )
@@ -1538,7 +1623,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           metadata: {
             name: "checkout-api-abc-new1",
             uid: "uid-new-1",
-            ownerReferences: [{ kind: "ReplicaSet", name: "checkout-api-abc" }],
+            namespace: "payments",
+            resourceVersion: "17",
+            ownerReferences: [replicaSetRef("checkout-api-abc")],
           },
           status: {
             phase: "Running",
@@ -1552,10 +1639,8 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           verifyControllerPodReplacementReady(baseCtx, {
             targetSidUri: restartInput.target_sid_uri,
             namespace: "payments",
-            deletedPodName: crashDelOut.deletedPodName,
-            ...(crashDelOut.deletedPodUid ? { deletedPodUid: crashDelOut.deletedPodUid } : {}),
-            controllerOwnerKind: crashDelOut.controllerOwnerKind,
-            controllerOwnerName: crashDelOut.controllerOwnerName,
+            podName: crashDelInput.pod_name,
+            receipt: crashDelOut,
           }),
         ).pipe(Effect.provide(testLayer)),
       )
