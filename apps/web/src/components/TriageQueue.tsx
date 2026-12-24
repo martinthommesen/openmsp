@@ -1,4 +1,4 @@
-import { SeverityLevel, WorkItemKind } from "@openmsp/rpc-contracts"
+import { SeverityLevel } from "@openmsp/rpc-contracts"
 import {
   ResponsiveTableRegion,
   SortableTh,
@@ -29,6 +29,8 @@ import React, {
 import {
   computeLiveSlaRemainingSecs,
   isTerminalWorkItemState,
+  workItemTone,
+  workItemKindName,
   type WorkItemRow,
 } from "../runtime/openmsp_data"
 import { ui } from "./workspace.styles"
@@ -113,8 +115,6 @@ const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 const columnHelper = createColumnHelper<
   WorkItemRow & { sortSeconds?: number | undefined }
 >()
-const kindName = (kind: WorkItemKind) =>
-  kind === WorkItemKind.SERVICE_ORDER ? "Service Order" : "Incident Ticket"
 const Clock = React.createContext(0)
 
 function SlaCell({ item }: { readonly item: WorkItemRow }) {
@@ -123,7 +123,12 @@ function SlaCell({ item }: { readonly item: WorkItemRow }) {
   if (item.slaBreached)
     return <StatusBadge tone="critical">Breached</StatusBadge>
   return (
-    formatDuration(remaining) + (item.slaClockRunning ? " active" : " paused")
+    formatDuration(remaining) +
+    (isTerminalWorkItemState(item.lifecycleState)
+      ? " left"
+      : item.slaClockRunning
+        ? " active"
+        : " paused")
   )
 }
 
@@ -221,10 +226,10 @@ export function TriageQueue({
         header: "Type",
         sortingFn: (a, b) =>
           collator.compare(
-            kindName(a.original.kind),
-            kindName(b.original.kind),
+            workItemKindName(a.original.kind),
+            workItemKindName(b.original.kind),
           ),
-        cell: (info) => kindName(info.getValue()),
+        cell: (info) => workItemKindName(info.getValue()),
       }),
       columnHelper.accessor("lifecycleState", {
         header: "State",
@@ -234,11 +239,7 @@ export function TriageQueue({
             b.original.lifecycleState,
           ),
         cell: (info) => (
-          <StatusBadge
-            tone={
-              isTerminalWorkItemState(info.getValue()) ? "healthy" : "neutral"
-            }
-          >
+          <StatusBadge tone={workItemTone(info.getValue())}>
             {info.getValue()}
           </StatusBadge>
         ),

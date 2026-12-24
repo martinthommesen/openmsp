@@ -31,10 +31,7 @@ import {
 } from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
-import {
-  K8S_NAMESPACE_JSON_SCHEMA,
-  runWithResilientRpc,
-} from "../runtime/openmsp_data"
+import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 type StudioTab = "blueprints" | "calendars" | "sla" | "maintenance"
 type SlaTierCode = "platinum" | "gold" | "silver" | "bronze"
@@ -932,9 +929,12 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                   </div>
                   <DynamicBlueprintForm
                     blueprintKey={previewBp.key}
-                    jsonSchema={
-                      previewBp.jsonSchema || K8S_NAMESPACE_JSON_SCHEMA
-                    }
+                    key={JSON.stringify([
+                      previewBp.id,
+                      previewBp.jsonSchema,
+                      previewBp.uiFormLayoutJson,
+                    ])}
+                    jsonSchema={previewBp.jsonSchema}
                     uiFormLayoutJson={previewBp.uiFormLayoutJson}
                     submitLabel="Validate Sample Payload"
                     onSubmitValidated={(payload) => {

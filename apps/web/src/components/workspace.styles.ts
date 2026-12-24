@@ -134,6 +134,23 @@ export const ui = stylex.create({
     resize: "vertical",
     lineHeight: 1.5,
   },
+  codeBlock: {
+    margin: 0,
+    padding: "0.5rem 0.625rem",
+    borderRadius: tokens.radiusSm,
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderColor: tokens.borderDefault,
+    backgroundColor: tokens.bgCanvas,
+    color: tokens.textPrimary,
+    fontFamily: tokens.fontMono,
+    fontSize: "0.8125rem",
+    overflowWrap: "anywhere",
+    overflowX: "auto",
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-all",
+  },
+
   codeInput: {
     fontFamily: tokens.fontMono,
   },

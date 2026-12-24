@@ -360,6 +360,52 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await mounted.unmount()
   })
 
+  it("separates choosing a portal persona from reviewing and signing a specific change", async () => {
+    await setupTestSessionWithClients(null)
+    for (const role of ["msp_operator", "client_approver"]) {
+      const persona = PERSONA_PRESETS.find((p) => p.role === role)!
+      if (role === "client_approver")
+        await switchActivePersonaAndPurgeCaches(persona)
+      const mounted = await mountAppAt("/portal")
+      const { host } = mounted
+      const button = (text: string) =>
+        Array.from(host.querySelectorAll("button")).find(
+          (b) => b.textContent === text,
+        )
+      try {
+        await waitFor(() =>
+          expect(host.textContent).toContain("argocd.rollbackToRevision"),
+        )
+        expect(host.textContent).not.toContain("Switch to Approver & Co-Sign")
+        if (role === "msp_operator") {
+          expect(button("Review change")).toBeUndefined()
+          continue
+        }
+        await act(async () => {
+          button("Review change")!.click()
+        })
+        const modal = host.querySelector("dialog[open]")!
+        expect(modal.textContent).toContain("target_revision")
+        await act(async () => {
+          button("Back to list")!.click()
+        })
+        expect(host.querySelector("dialog[open]")).toBeNull()
+        await act(async () => {
+          button("Review change")!.click()
+        })
+        await act(async () => {
+          button("Co-sign change")!.click()
+        })
+        await waitFor(() =>
+          expect(host.textContent).toContain("Your vote was recorded"),
+        )
+        expect(host.querySelector("dialog[open]")).toBeNull()
+      } finally {
+        await mounted.unmount()
+      }
+    }
+  })
+
   it("requires fresh access details and retries a lost response without switching on pending approval", async () => {
     const attempts: RequestJitElevationRequest[] = []
     const transport = createRouterTransport(({ service }) => {

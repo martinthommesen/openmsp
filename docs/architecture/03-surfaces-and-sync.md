@@ -46,3 +46,9 @@ The triage queue uses ticket IDs for both Table and Virtual. Rows are measured a
 Operators select a restricted tenant in the header or open JIT Lockbox & Elevation in Governance & Audit. Both forms require an active ticket or alarm reference and an audit justification. Requests are capped at the lesser of 30 minutes and the tenant limit. A pending peer or customer approval leaves the current scope unchanged. Only the header switches tenants automatically, after the active grant has been confirmed in a new snapshot.
 
 If a response is lost, retry the unchanged form before closing it. The browser keeps the command ID with that draft in memory. Closing the view stops waiting and can discard that ID. It cannot recall a request the server has already accepted. Check access before submitting a new one. Revocation removes the tenant’s rows, cursors and query cache entries and notifies other tabs in the same session.
+
+### Decisions, drafts and execution history
+
+The portal requires an explicitly signed-in client approver for the current organization. An approver reviews the proposed payload before co-signing. If a proposal changes while it is open, return to the list and review the new revision. Switching a development persona never submits a vote.
+
+The portal order form and the studio preview use the selected blueprint’s schema. Correct missing or invalid definitions in the catalog before submitting an order. Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.

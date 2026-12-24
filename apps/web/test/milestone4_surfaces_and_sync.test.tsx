@@ -1132,6 +1132,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
     await bootstrapSyncEngine({ force: true })
 
+    const capturedNotes: Array<Record<string, unknown>> = []
+    let releaseNote!: () => void
     const capturedDecisions: Array<Record<string, unknown>> = []
     const capturedTransitions: Array<Record<string, unknown>> = []
     let resolveDelayedDownload!: (url: string) => void
@@ -1190,7 +1192,21 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             }),
           }
         },
-        appendTimelineEntry: async () => ({ entry: { id: newUuidV7() } }),
+        appendTimelineEntry: async (req: Record<string, unknown>) => {
+          capturedNotes.push(req)
+          if (capturedNotes.length === 1)
+            throw new ConnectError("note reply lost", Code.Unavailable)
+          await new Promise<void>((resolve) => {
+            releaseNote = resolve
+          })
+          return {
+            entry: {
+              id: newUuidV7(),
+              tenantId: req["tenantId"],
+              workItemId: req["workItemId"],
+            },
+          }
+        },
       },
       topology: {
         getBlastRadius: async () => {
@@ -1350,6 +1366,35 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       setNativeInputValue(noteArea, "Private draft for FB-INC-1042")
     })
     expect(noteArea.value).toBe("Private draft for FB-INC-1042")
+
+    const submitNote = () =>
+      noteArea
+        .closest("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await act(async () => {
+      submitNote()
+    })
+    await waitForText(host, "note reply lost")
+    await act(async () => {
+      submitNote()
+      submitNote()
+    })
+    expect(capturedNotes).toHaveLength(2)
+    expect(capturedNotes[0]!["idempotencyKey"]).toBeTruthy()
+    expect(capturedNotes[1]).toEqual(capturedNotes[0])
+    await act(async () => {
+      setNativeInputValue(noteArea, "Newer diagnosis")
+    })
+    await act(async () => {
+      releaseNote()
+    })
+    await waitForText(host, "Posted timeline note")
+    expect(noteArea.value).toBe("Newer diagnosis")
+    expect(
+      Array.from(host.querySelectorAll("button")).some(
+        (b) => b.textContent === "Mark Resolved",
+      ),
+    ).toBe(false)
 
     // W19: Navigating to OL-ORD-2018 with q="" clears stale FB-INC-1042 filter & shows OL-ORD-2018!
     await act(async () => {

@@ -1,7 +1,7 @@
 import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import {
   type AgentTraceFrame,
-  newUuidV7,
+  WorkItemKind,
   TracePhase,
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
@@ -29,17 +29,17 @@ import { ui } from "../components/workspace.styles"
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
+import { useApprovalDecision } from "../runtime/useApprovalDecision"
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import {
   alarmsCollection,
   approvalsCollection,
   computeLiveSlaRemainingSecs,
   getClients,
-  projectApprovalMutationResponse,
+  isTerminalWorkItemState,
   projectWorkItemMutationResponse,
-  refreshCollectionsFromStream,
   runWithResilientRpc,
-  type WorkItemRow,
   workItemsCollection,
 } from "../runtime/openmsp_data"
 
@@ -210,11 +210,6 @@ const styles = stylex.create({
     fontSize: "0.6875rem",
     color: tokens.textSecondary,
   },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-  },
   quorumBox: {
     display: "flex",
     flexDirection: "column",
@@ -225,21 +220,6 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: tokens.warningBorder,
     backgroundColor: tokens.warningBg,
-  },
-  codeBlock: {
-    margin: 0,
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontMono,
-    fontSize: "0.6875rem",
-    overflowX: "auto",
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-all",
   },
 })
 
@@ -258,9 +238,16 @@ export function OperatorConsole(props?: {
   }) => void
 }) {
   const queryClient = useQueryClient()
-  const { persona, selectedTenantId, syncStatus, retryBootstrap } =
-    useShellContext()
+  const {
+    persona,
+    selectedTenantId,
+    syncStatus,
+    retryBootstrap,
+    authorizedTenants: tenants,
+  } = useShellContext()
 
+  const commands = useCommandAttempts(persona.actorId)
+  const decisions = useApprovalDecision(persona.actorId)
   const headingId = useId()
 
   const searchInputId = useId()
@@ -283,18 +270,21 @@ export function OperatorConsole(props?: {
   const [liveStatus, setLiveStatus] = useState<string>("")
   const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now())
 
-  // W01: Pin exact approval snapshot (ID + JCS SHA-256 + original JSON) when opening Modify Payload modal
   const [pinnedModifyApproval, setPinnedModifyApproval] =
     useState<PinnedModifyApproval | null>(null)
   const [modifiedPayloadDraft, setModifiedPayloadDraft] = useState("")
-  const [amendSubmitting, setAmendSubmitting] = useState(false)
+  const amendSubmitting =
+    !!pinnedModifyApproval &&
+    decisions.pending(pinnedModifyApproval.approvalRequestId)
+  const [amendError, setAmendError] = useState("")
 
-  const [traceDrawerOpen, setTraceDrawerOpen] = useState(false)
+  const [traceId, setTraceId] = useState("")
+  const [traceError, setTraceError] = useState("")
+  const [cancelError, setCancelError] = useState("")
   const [liveDrawerFrames, setLiveDrawerFrames] = useState<
     ReadonlyArray<AgentTraceFrame>
   >([])
 
-  // W07: Key note drafts & note visibility strictly by (actorId, tenantId, itemId)
   const [noteDraftsByKey, setNoteDraftsByKey] = useState<
     Record<string, string>
   >({})
@@ -311,18 +301,6 @@ export function OperatorConsole(props?: {
   const { data: liveAlarms } = useLiveQuery(alarmsCollection)
   const { data: liveApprovals } = useLiveQuery(approvalsCollection)
 
-  const tenantsQuery = useQuery({
-    queryKey: ["tenants", persona.actorId, persona.role],
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "PartyService.ListAuthorizedTenants",
-        (c, rpcSignal) =>
-          c.party.listAuthorizedTenants({}, { signal: rpcSignal }),
-        { signal },
-      ),
-  })
-
-  const tenants = tenantsQuery.data?.tenants ?? []
   const tenantNameById = useMemo(() => {
     const m = new Map<string, string>()
     for (const t of tenants) m.set(t.id, t.displayName)
@@ -548,7 +526,7 @@ export function OperatorConsole(props?: {
       activeWorkItem?.tenantId,
       activeWorkItem?.id,
     ],
-    enabled: Boolean(activeWorkItem) && persona.role !== "client_requester",
+    enabled: Boolean(activeWorkItem) && persona.role === "msp_operator",
     queryFn: async ({ signal }) => {
       const list = await runWithResilientRpc(
         "IntelligenceService.ListAgentExecutions",
@@ -580,17 +558,43 @@ export function OperatorConsole(props?: {
         )) {
           if (msg.frame) frames.push(msg.frame)
         }
-      } catch {
-        // Stream closed cleanly
+      } catch (err) {
+        signal.throwIfAborted()
+        return {
+          execution: first,
+          frames,
+          traceError:
+            err instanceof Error
+              ? err.message
+              : "Trace history could not be loaded.",
+        }
       }
       return { execution: first, frames }
     },
   })
 
-  // On-demand live WAL-to-JetStream `StreamAgentTrace` tailing inside SlideOverDrawer
+  const currentExecution = agentExecQuery.data?.execution
+  const traceDrawerOpen = !!traceId && currentExecution?.id === traceId
+  const cancelling = commands.pending("cancel:" + traceId)
+  const canCancelExecution =
+    !!currentExecution &&
+    !currentExecution.completedAt &&
+    [
+      "RUNNING",
+      "AWAITING_HUMAN_QUORUM",
+      "AWAITING_HUMAN_APPROVAL",
+      "WAITING_CHANGE",
+      "APPROVED_READY_FOR_WORKER",
+      "DISPATCHED_TO_EDGE",
+    ].includes(currentExecution.status)
+
+  // Trace frames and cancellation must belong to the execution the operator opened.
   useEffect(() => {
     const exec = agentExecQuery.data?.execution
     if (!traceDrawerOpen || !exec) {
+      setTraceId("")
+      setTraceError("")
+      setLiveDrawerFrames([])
       return
     }
     const ctrl = new AbortController()
@@ -621,12 +625,18 @@ export function OperatorConsole(props?: {
             )
           }
         }
-      } catch {
-        // Closed on drawer close or terminal execution status
+        if (!ctrl.signal.aborted && canCancelExecution) {
+          void queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
+        }
+      } catch (err) {
+        if (!ctrl.signal.aborted)
+          setTraceError(
+            err instanceof Error ? err.message : "The live trace disconnected.",
+          )
       }
     })()
     return () => ctrl.abort()
-  }, [traceDrawerOpen, agentExecQuery.data?.execution?.id])
+  }, [traceDrawerOpen, traceId, canCancelExecution, queryClient])
 
   // W01: Prefer active PENDING approval for the work item (never letting an older closed approval shadow a newer pending one)
   const activeApproval = useMemo(() => {
@@ -646,43 +656,69 @@ export function OperatorConsole(props?: {
     (a) => a.workItemId === activeWorkItem?.id,
   )
 
-  // W05 & W12: Send expectedVersion and project the canonical server-returned WorkItem state!
+  const transitioning =
+    !!activeWorkItem && commands.pending("state:" + activeWorkItem.id)
+  const posting = commands.pending("note:" + activeNoteDraftKey)
+  const deciding = !!activeApproval && decisions.pending(activeApproval.id)
+
   const handleTransitionState = async (
     targetState: string,
     reason: string,
-    itemOverride?: WorkItemRow,
+    target = activeWorkItem,
   ) => {
-    const targetItem = itemOverride ?? activeWorkItem
-    if (!targetItem) return
+    if (
+      !target ||
+      isTerminalWorkItemState(target.lifecycleState) ||
+      target.lifecycleState === targetState
+    )
+      return
     try {
-      const res = await runWithResilientRpc(
-        "OperationsService.TransitionWorkItem",
-        (c, signal) =>
-          c.operations.transitionWorkItem(
-            {
-              idempotencyKey: newUuidV7(),
-              tenantId: targetItem.tenantId,
-              workItemId: targetItem.id,
-              expectedVersion: targetItem.version,
-              targetLifecycleState: targetState,
-              statusChangeReason: reason,
-              commentMd: `Transitioned to ${targetState}: ${reason}`,
-              commentVisibility:
-                persona.role === "client_requester"
-                  ? VisibilityTier.PUBLIC_REQUESTER
-                  : VisibilityTier.TENANT_INTERNAL,
-            },
-            { signal },
-          ),
+      const updated = await commands.run(
+        "state:" + target.id,
+        {
+          tenantId: target.tenantId,
+          workItemId: target.id,
+          expectedVersion: target.version,
+          targetLifecycleState: targetState,
+          statusChangeReason: reason,
+          commentMd: reason,
+          commentVisibility: VisibilityTier.TENANT_INTERNAL,
+        },
+        async (body, signal) => {
+          const res = await runWithResilientRpc(
+            "OperationsService.TransitionWorkItem",
+            (c, rpcSignal) =>
+              c.operations.transitionWorkItem(body, { signal: rpcSignal }),
+            signal,
+          )
+          if (
+            !res.workItem ||
+            res.workItem.id !== target.id ||
+            res.workItem.tenantId !== target.tenantId ||
+            !res.workItem.lifecycleState
+          )
+            throw new Error(
+              "The ticket change could not be confirmed. Refresh and retry.",
+            )
+          await projectWorkItemMutationResponse(res.workItem, {
+            ephemeralRamOnly: target.ephemeralRamOnly,
+          })
+          return res.workItem
+        },
       )
-      if (res.workItem) {
-        await projectWorkItemMutationResponse(res.workItem, {
-          ephemeralRamOnly: targetItem.ephemeralRamOnly,
-        })
-      }
-      const canonicalState = res.workItem?.lifecycleState || targetState
-      setLiveStatus(`${targetItem.displayKey} transitioned to ${canonicalState}`)
-      await queryClient.invalidateQueries({ queryKey: ["timeline"] })
+      if (!updated) return
+      setLiveStatus(
+        target.displayKey + " transitioned to " + updated.lifecycleState,
+      )
+      await queryClient.invalidateQueries({
+        queryKey: [
+          "timeline",
+          persona.actorId,
+          persona.role,
+          target.tenantId,
+          target.id,
+        ],
+      })
     } catch (err) {
       setBannerState({
         tone: "error",
@@ -693,37 +729,47 @@ export function OperatorConsole(props?: {
   }
 
   const handleCancelAgentExecution = async () => {
-    const exec = agentExecQuery.data?.execution
-    if (!exec) return
+    const exec = currentExecution
+    if (!exec || !traceDrawerOpen || !canCancelExecution) return
+    setCancelError("")
     try {
-      await runWithResilientRpc(
-        "IntelligenceService.CancelAgentExecution",
-        (c, signal) =>
-          c.intelligence.cancelAgentExecution(
-            {
-              tenantId: exec.tenantId,
-              agentExecutionId: exec.id,
-              reason: "Operator invoked Flight Recorder kill switch",
-            },
-            { signal },
-          ),
+      const cancelled = await commands.run(
+        "cancel:" + traceId,
+        {
+          tenantId: exec.tenantId,
+          agentExecutionId: exec.id,
+          reason: "Operator cancelled the execution from the flight recorder",
+        },
+        async (body, signal) => {
+          const res = await runWithResilientRpc(
+            "IntelligenceService.CancelAgentExecution",
+            (c, rpcSignal) =>
+              c.intelligence.cancelAgentExecution(body, { signal: rpcSignal }),
+            signal,
+          )
+          if (
+            !res.execution ||
+            res.execution.id !== exec.id ||
+            res.execution.tenantId !== exec.tenantId ||
+            res.execution.status !== "CANCELLED"
+          )
+            throw new Error("The server did not confirm cancellation.")
+          return res.execution
+        },
       )
-      setLiveStatus(`Cancelled agent execution ${exec.id}`)
-      setBannerState({
-        tone: "info",
-        message: `Cancelled agent workflow ${exec.temporalWorkflowId} and sealed kill-switch audit entry.`,
-      })
-      await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
+      if (!cancelled) return
+      const message = "Recorded cancellation for execution " + exec.id + "."
+      setLiveStatus(message)
+      setBannerState({ tone: "info", message })
     } catch (err) {
-      setBannerState({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to cancel execution",
-      })
+      setCancelError(
+        err instanceof Error ? err.message : "Failed to cancel execution.",
+      )
+    } finally {
+      void queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
     }
   }
 
-  // W07: Pin work item & draft key before async submit so switching rows never cross-posts or clears the wrong draft
   const handleAppendNote = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!activeWorkItem || !activeNoteDraftKey) return
@@ -735,21 +781,36 @@ export function OperatorConsole(props?: {
     const capturedVisibility = activeNoteVisibility
 
     try {
-      await runWithResilientRpc(
-        "OperationsService.AppendTimelineEntry",
-        (c, signal) =>
-          c.operations.appendTimelineEntry(
-            {
-              tenantId: capturedItem.tenantId,
-              workItemId: capturedItem.id,
-              entryType: "OPERATOR_NOTE",
-              visibility: capturedVisibility,
-              bodyMd: trimmedBody,
-            },
-            { signal },
-          ),
+      const entry = await commands.run(
+        "note:" + capturedDraftKey,
+        {
+          tenantId: capturedItem.tenantId,
+          workItemId: capturedItem.id,
+          entryType: "OPERATOR_NOTE",
+          visibility: capturedVisibility,
+          bodyMd: trimmedBody,
+        },
+        async (body, signal) => {
+          const res = await runWithResilientRpc(
+            "OperationsService.AppendTimelineEntry",
+            (c, rpcSignal) =>
+              c.operations.appendTimelineEntry(body, { signal: rpcSignal }),
+            signal,
+          )
+          if (
+            !res.entry?.id ||
+            res.entry.workItemId !== capturedItem.id ||
+            res.entry.tenantId !== capturedItem.tenantId
+          )
+            throw new Error(
+              "The note could not be confirmed. Retry the unchanged draft.",
+            )
+          return res.entry
+        },
       )
+      if (!entry) return
       setNoteDraftsByKey((prev) => {
+        if (prev[capturedDraftKey] !== activeNoteBody) return prev
         const next = { ...prev }
         delete next[capturedDraftKey]
         return next
@@ -773,45 +834,29 @@ export function OperatorConsole(props?: {
     }
   }
 
-  // W01: Explicit vote-only handler (never accepts a modified payload)
   const handleVoteApproval = async (approved: boolean) => {
-    if (!activeApproval) return
-    const targetApproval = activeApproval
+    if (!activeApproval || activeApproval.status !== "PENDING" || deciding)
+      return
     try {
-      const res = await runWithResilientRpc(
-        "IntelligenceService.DecideApprovalRequest",
-        (c, signal) =>
-          c.intelligence.decideApprovalRequest(
-            {
-              idempotencyKey: newUuidV7(),
-              tenantId: targetApproval.tenantId,
-              approvalRequestId: targetApproval.id,
-              expectedPayloadJcsSha256: targetApproval.currentPayloadJcsSha256,
-              approved,
-              amendOnly: false,
-              decisionReason: approved
-                ? `Signed by ${persona.displayName}`
-                : `Rejected by ${persona.displayName}`,
-            },
-            { signal },
-          ),
-      )
-      if (res.approval) {
-        await projectApprovalMutationResponse(res.approval, {
-          ephemeralRamOnly: targetApproval.ephemeralRamOnly,
-        })
-      }
+      const res = await decisions.decide({
+        tenantId: activeApproval.tenantId,
+        approvalRequestId: activeApproval.id,
+        expectedPayloadJcsSha256: activeApproval.currentPayloadJcsSha256,
+        approved,
+        amendOnly: false,
+        decisionReason: approved
+          ? "Approved by " + persona.displayName
+          : "Rejected by " + persona.displayName,
+      })
+      if (!res) return
       setBannerState({
         tone: "info",
-        message: res.quorumFullySatisfied
-          ? `Four-eyes quorum satisfied (${targetApproval.id}). Minted single-use JTI ${res.capabilityTokenJti || "token"} and released execution.`
-          : !approved
-            ? `Rejected approval request ${targetApproval.id}.`
-            : `Recorded vote from ${persona.displayName}. Awaiting second co-signer to complete quorum.`,
+        message: !approved
+          ? "Rejected request " + activeApproval.id + "."
+          : res.quorumFullySatisfied
+            ? "Approval complete for " + activeApproval.id + "."
+            : "Vote recorded. Awaiting the remaining approvals.",
       })
-      await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
-      await queryClient.invalidateQueries({ queryKey: ["timeline"] })
-      await refreshCollectionsFromStream()
     } catch (err) {
       setBannerState({
         tone: "error",
@@ -821,7 +866,6 @@ export function OperatorConsole(props?: {
     }
   }
 
-  // W01: Dedicated amend-only mutation pinning approvalRequestId & expectedPayloadJcsSha256
   const amendValidation = useMemo(
     () =>
       pinnedModifyApproval
@@ -841,53 +885,37 @@ export function OperatorConsole(props?: {
       pinnedModifyApproval.originalPayloadJson,
     )
     if (!check.valid) {
-      setBannerState({
-        tone: "error",
-        message: check.errorMessage ?? "Invalid payload amendment.",
-      })
+      setAmendError(check.errorMessage ?? "Invalid payload amendment.")
       return
     }
     const pinned = pinnedModifyApproval
     const trimmedPayload = modifiedPayloadDraft.trim()
-    setAmendSubmitting(true)
+    setAmendError("")
     try {
-      const res = await runWithResilientRpc(
-        "IntelligenceService.DecideApprovalRequest",
-        (c, signal) =>
-          c.intelligence.decideApprovalRequest(
-            {
-              idempotencyKey: newUuidV7(),
-              tenantId: pinned.tenantId,
-              approvalRequestId: pinned.approvalRequestId,
-              expectedPayloadJcsSha256: pinned.expectedPayloadJcsSha256,
-              approved: false,
-              amendOnly: true,
-              modifiedPayloadJson: trimmedPayload,
-              decisionReason: `Amended payload by ${persona.displayName}`,
-            },
-            { signal },
-          ),
-      )
-      if (res.approval) {
-        await projectApprovalMutationResponse(res.approval)
-      }
+      const res = await decisions.decide({
+        tenantId: pinned.tenantId,
+        approvalRequestId: pinned.approvalRequestId,
+        expectedPayloadJcsSha256: pinned.expectedPayloadJcsSha256,
+        approved: false,
+        amendOnly: true,
+        modifiedPayloadJson: trimmedPayload,
+        decisionReason: "Amended payload by " + persona.displayName,
+      })
+      if (!res) return
       setBannerState({
         tone: "info",
-        message: `Payload amended and re-validated via OPA + CypherGuard (${pinned.approvalRequestId}). Prior votes cleared; two independent approvers other than ${persona.displayName} must now sign.`,
-      })
-      setPinnedModifyApproval(null)
-      setModifiedPayloadDraft("")
-      await queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
-      await queryClient.invalidateQueries({ queryKey: ["timeline"] })
-      await refreshCollectionsFromStream()
-    } catch (err) {
-      setBannerState({
-        tone: "error",
         message:
-          err instanceof Error ? err.message : "Payload amendment rejected",
+          "Payload amended for " +
+          pinned.approvalRequestId +
+          ". Prior votes were cleared.",
       })
-    } finally {
-      setAmendSubmitting(false)
+      setPinnedModifyApproval((current) =>
+        current === pinned ? null : current,
+      )
+    } catch (err) {
+      setAmendError(
+        err instanceof Error ? err.message : "Payload amendment rejected",
+      )
     }
   }
 
@@ -896,12 +924,15 @@ export function OperatorConsole(props?: {
   const isCurrentPersonaModifier =
     Boolean(activeApproval?.lastModifierPseudonymId) &&
     activeApproval?.lastModifierPseudonymId === persona.actorId
-  const currentExecution = agentExecQuery.data?.execution
-  const canCancelExecution =
-    Boolean(currentExecution) &&
-    currentExecution?.status !== "COMPLETED" &&
-    currentExecution?.status !== "CANCELLED"
-
+  const terminal =
+    !!activeWorkItem && isTerminalWorkItemState(activeWorkItem.lifecycleState)
+  const needsCompletion =
+    activeWorkItem?.kind === WorkItemKind.SERVICE_ORDER ||
+    activeWorkItem?.kind === WorkItemKind.CHANGE
+  const waitState =
+    activeWorkItem?.kind === WorkItemKind.CHANGE
+      ? "WAITING_CUSTOMER"
+      : "AWAITING_CLIENT_SIGN_OFF"
   const activeWorkItemLiveSlaSecs = activeWorkItem
     ? computeLiveSlaRemainingSecs(activeWorkItem, slaNowMs)
     : null
@@ -1030,64 +1061,75 @@ export function OperatorConsole(props?: {
                   {activeWorkItem.displayKey} Timeline
                 </h2>
                 <StatusBadge
-                  tone={
-                    activeWorkItemLiveSlaSecs === null
-                      ? "neutral"
-                      : activeWorkItem.slaClockRunning
-                        ? "warning"
-                        : "neutral"
-                  }
+                  tone={activeWorkItem.slaBreached ? "critical" : "neutral"}
                 >
                   {activeWorkItemLiveSlaSecs === null
-                    ? "No SLA Timer"
-                    : `SLA ${formatDuration(activeWorkItemLiveSlaSecs)} ${activeWorkItem.slaClockRunning ? "Running" : "Paused"}`}
+                    ? "No SLA timer"
+                    : activeWorkItem.slaBreached
+                      ? "SLA breached"
+                      : "SLA " +
+                        formatDuration(activeWorkItemLiveSlaSecs) +
+                        (terminal
+                          ? " left"
+                          : activeWorkItem.slaClockRunning
+                            ? " running"
+                            : " paused")}
                 </StatusBadge>
               </div>
-
               {activeWorkItem.descriptionMd.trim() && (
                 <p {...stylex.props(ui.description)}>
                   {renderInlineMarkdown(activeWorkItem.descriptionMd)}
                 </p>
               )}
-
-              {persona.role !== "client_requester" ? (
+              {persona.role !== "client_requester" && !terminal && (
                 <div {...stylex.props(ui.actions)}>
-                  <Button
-                    compact
-                    onClick={() =>
-                      void handleTransitionState(
-                        "AWAITING_CLIENT_SIGN_OFF",
-                        "Paused SLA awaiting client window confirmation",
-                      )
-                    }
-                  >
-                    Pause SLA
-                  </Button>
-                  <Button
-                    compact
-                    onClick={() =>
-                      void handleTransitionState(
-                        "IN_PROGRESS",
-                        "Resumed active investigation",
-                      )
-                    }
-                  >
-                    Resume Active
-                  </Button>
+                  {activeWorkItem.lifecycleState !== waitState && (
+                    <Button
+                      compact
+                      disabled={transitioning}
+                      onClick={() =>
+                        void handleTransitionState(
+                          waitState,
+                          "Waiting for customer confirmation",
+                        )
+                      }
+                    >
+                      Await customer
+                    </Button>
+                  )}
+                  {activeWorkItem.lifecycleState !== "IN_PROGRESS" && (
+                    <Button
+                      compact
+                      disabled={transitioning}
+                      onClick={() =>
+                        void handleTransitionState(
+                          "IN_PROGRESS",
+                          "Operator started work",
+                        )
+                      }
+                    >
+                      {activeWorkItem.lifecycleState === waitState
+                        ? "Resume work"
+                        : "Start work"}
+                    </Button>
+                  )}
                   <Button
                     compact
                     variant="primary"
+                    disabled={transitioning}
                     onClick={() =>
                       void handleTransitionState(
-                        "RESOLVED",
-                        "Service SLO restored and verified",
+                        needsCompletion ? "COMPLETED" : "RESOLVED",
+                        needsCompletion
+                          ? "Operator marked work complete"
+                          : "Operator marked the ticket resolved",
                       )
                     }
                   >
-                    Mark Resolved
+                    {needsCompletion ? "Mark complete" : "Mark Resolved"}
                   </Button>
                 </div>
-              ) : null}
+              )}
 
               {activeAlarms.length > 0 ? (
                 <div>
@@ -1141,7 +1183,7 @@ export function OperatorConsole(props?: {
 
               <form
                 onSubmit={(e) => void handleAppendNote(e)}
-                {...stylex.props(styles.formStack)}
+                {...stylex.props(ui.formStack)}
               >
                 <div {...stylex.props(styles.sectionBar)}>
                   <div {...stylex.props(ui.control)}>
@@ -1182,8 +1224,13 @@ export function OperatorConsole(props?: {
                       </option>
                     </select>
                   </div>
-                  <Button type="submit" compact variant="primary">
-                    Post Note
+                  <Button
+                    type="submit"
+                    compact
+                    variant="primary"
+                    disabled={posting || !activeNoteBody.trim()}
+                  >
+                    {posting ? "Posting…" : "Post Note"}
                   </Button>
                 </div>
                 <label htmlFor={noteTextareaId} {...stylex.props(ui.label)}>
@@ -1293,10 +1340,13 @@ export function OperatorConsole(props?: {
             >
               <div {...stylex.props(ui.panelHeader)}>
                 <h2 {...stylex.props(ui.heading)}>
-                  Flight Recorder &amp; Quorum
+                  {persona.role === "msp_operator"
+                    ? "Flight Recorder & Quorum"
+                    : "Approvals"}
                 </h2>
                 <div {...stylex.props(ui.actions)}>
-                  {agentExecQuery.isPending ? (
+                  {persona.role !==
+                  "msp_operator" ? null : agentExecQuery.isPending ? (
                     <StatusBadge tone="neutral">Loading</StatusBadge>
                   ) : agentExecQuery.isError ? (
                     <StatusBadge tone="critical">
@@ -1308,7 +1358,13 @@ export function OperatorConsole(props?: {
                     </StatusBadge>
                   )}
                   {currentExecution ? (
-                    <Button compact onClick={() => setTraceDrawerOpen(true)}>
+                    <Button
+                      compact
+                      onClick={() => {
+                        setCancelError("")
+                        setTraceId(currentExecution.id)
+                      }}
+                    >
                       Live Trace
                     </Button>
                   ) : null}
@@ -1326,6 +1382,17 @@ export function OperatorConsole(props?: {
                 />
               ) : null}
 
+              {agentExecQuery.data?.traceError && (
+                <InlineAlert
+                  tone="error"
+                  message={agentExecQuery.data.traceError}
+                />
+              )}
+              {!activeApproval && persona.role !== "msp_operator" && (
+                <p {...stylex.props(ui.meta)}>
+                  No approval requests for this item.
+                </p>
+              )}
               {activeApproval ? (
                 <div {...stylex.props(styles.quorumBox)}>
                   <div {...stylex.props(styles.sectionBar)}>
@@ -1366,7 +1433,7 @@ export function OperatorConsole(props?: {
                       (independent approvers required)
                     </div>
                   ) : null}
-                  <pre {...stylex.props(styles.codeBlock)}>
+                  <pre {...stylex.props(ui.codeBlock)}>
                     {activeApproval.currentPayloadJson}
                   </pre>
 
@@ -1376,7 +1443,7 @@ export function OperatorConsole(props?: {
                       <Button
                         compact
                         variant="primary"
-                        disabled={isCurrentPersonaModifier}
+                        disabled={isCurrentPersonaModifier || deciding}
                         onClick={() => void handleVoteApproval(true)}
                       >
                         {isCurrentPersonaModifier
@@ -1385,7 +1452,9 @@ export function OperatorConsole(props?: {
                       </Button>
                       <Button
                         compact
+                        disabled={deciding}
                         onClick={() => {
+                          setAmendError("")
                           setPinnedModifyApproval({
                             approvalRequestId: activeApproval.id,
                             tenantId: activeApproval.tenantId,
@@ -1405,6 +1474,7 @@ export function OperatorConsole(props?: {
                       <Button
                         compact
                         variant="danger"
+                        disabled={deciding}
                         onClick={() => void handleVoteApproval(false)}
                       >
                         Reject
@@ -1415,30 +1485,7 @@ export function OperatorConsole(props?: {
               ) : null}
 
               <div {...stylex.props(styles.timelineList)}>
-                {(agentExecQuery.data?.frames ?? []).map((frame) => (
-                  <div
-                    key={frame.frameId || String(frame.stepIndex)}
-                    {...stylex.props(styles.timelineCard)}
-                  >
-                    <div {...stylex.props(styles.timelineMeta)}>
-                      <span>Step {String(frame.stepIndex)}</span>
-                      <StatusBadge
-                        tone={
-                          frame.phase === TracePhase.COMPLETE
-                            ? "healthy"
-                            : frame.phase === TracePhase.ERROR
-                              ? "critical"
-                              : frame.phase === TracePhase.AWAITING_APPROVAL
-                                ? "warning"
-                                : "neutral"
-                        }
-                      >
-                        {TracePhase[frame.phase]}
-                      </StatusBadge>
-                    </div>
-                    <div>{renderInlineMarkdown(frame.summary)}</div>
-                  </div>
-                ))}
+                <TraceFrames frames={agentExecQuery.data?.frames ?? []} />
               </div>
             </section>
           </div>
@@ -1457,7 +1504,7 @@ export function OperatorConsole(props?: {
       >
         <form
           onSubmit={(e) => void handleAmendApprovalPayload(e)}
-          {...stylex.props(styles.formStack)}
+          {...stylex.props(ui.formStack)}
         >
           {pinnedModifyApproval ? (
             <p {...stylex.props(ui.meta)}>
@@ -1481,6 +1528,7 @@ export function OperatorConsole(props?: {
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
+              disabled={amendSubmitting}
               value={modifiedPayloadDraft}
               aria-invalid={!amendValidation.valid ? "true" : "false"}
               aria-describedby={
@@ -1490,6 +1538,7 @@ export function OperatorConsole(props?: {
               {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
             />
           </label>
+          {amendError && <InlineAlert tone="error" message={amendError} />}
           {amendValidation.errorMessage ? (
             <p
               id={modifyPayloadErrId}
@@ -1523,16 +1572,17 @@ export function OperatorConsole(props?: {
       {/* On-Demand Live WAL-to-JetStream Agent Flight Recorder Drawer */}
       <SlideOverDrawer
         open={traceDrawerOpen}
-        onClose={() => setTraceDrawerOpen(false)}
+        onClose={() => setTraceId("")}
         title={`Agent Flight Recorder (${currentExecution?.temporalWorkflowId ?? "none"})`}
         headerActions={
           canCancelExecution && persona.role === "msp_operator" ? (
             <Button
               compact
               variant="danger"
+              disabled={cancelling}
               onClick={() => void handleCancelAgentExecution()}
             >
-              Kill Execution
+              {cancelling ? "Cancelling…" : "Cancel execution"}
             </Button>
           ) : undefined
         }
@@ -1545,43 +1595,53 @@ export function OperatorConsole(props?: {
                 {currentExecution.llmProviderModel}
               </span>
             </div>
+            {cancelError && <InlineAlert tone="error" message={cancelError} />}
+            {traceError && <InlineAlert tone="error" message={traceError} />}
             {currentExecution.rootCauseTokenizedMd ? (
               <p {...stylex.props(ui.description)}>
                 {renderInlineMarkdown(currentExecution.rootCauseTokenizedMd)}
               </p>
             ) : null}
-            {liveDrawerFrames.map((frame) => (
-              <div
-                key={frame.frameId || String(frame.stepIndex)}
-                {...stylex.props(styles.timelineCard)}
-              >
-                <div {...stylex.props(styles.timelineMeta)}>
-                  <span>Step {String(frame.stepIndex)}</span>
-                  <StatusBadge
-                    tone={
-                      frame.phase === TracePhase.COMPLETE
-                        ? "healthy"
-                        : frame.phase === TracePhase.ERROR
-                          ? "critical"
-                          : frame.phase === TracePhase.AWAITING_APPROVAL
-                            ? "warning"
-                            : "neutral"
-                    }
-                  >
-                    {TracePhase[frame.phase]}
-                  </StatusBadge>
-                </div>
-                <div>{renderInlineMarkdown(frame.summary)}</div>
-                {frame.tokenizedDetailJson ? (
-                  <pre {...stylex.props(styles.codeBlock)}>
-                    {frame.tokenizedDetailJson}
-                  </pre>
-                ) : null}
-              </div>
-            ))}
+            <TraceFrames frames={liveDrawerFrames} details />
           </>
         ) : null}
       </SlideOverDrawer>
     </div>
   )
+}
+
+function TraceFrames({
+  frames,
+  details = false,
+}: {
+  frames: ReadonlyArray<AgentTraceFrame>
+  details?: boolean
+}) {
+  return frames.map((frame) => (
+    <div
+      key={frame.frameId || String(frame.stepIndex)}
+      {...stylex.props(styles.timelineCard)}
+    >
+      <div {...stylex.props(styles.timelineMeta)}>
+        <span>Step {String(frame.stepIndex)}</span>
+        <StatusBadge
+          tone={
+            frame.phase === TracePhase.COMPLETE
+              ? "healthy"
+              : frame.phase === TracePhase.ERROR
+                ? "critical"
+                : frame.phase === TracePhase.AWAITING_APPROVAL
+                  ? "warning"
+                  : "neutral"
+          }
+        >
+          {TracePhase[frame.phase]}
+        </StatusBadge>
+      </div>
+      <div>{renderInlineMarkdown(frame.summary)}</div>
+      {details && frame.tokenizedDetailJson ? (
+        <pre {...stylex.props(ui.codeBlock)}>{frame.tokenizedDetailJson}</pre>
+      ) : null}
+    </div>
+  ))
 }

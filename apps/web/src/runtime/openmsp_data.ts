@@ -93,15 +93,37 @@ export const isPortalOnlyRole = (role: OidcPersonaRole): boolean =>
 export const isComplianceAuditorRole = (role: OidcPersonaRole): boolean =>
   role === "compliance_auditor"
 
-export const TERMINAL_WORK_ITEM_STATES: ReadonlySet<string> = new Set([
-  "RESOLVED",
-  "CLOSED",
-  "COMPLETED",
-  "CANCELLED",
+const terminalStates = new Map<string, "healthy" | "critical" | "neutral">([
+  ["RESOLVED", "healthy"],
+  ["CLOSED", "healthy"],
+  ["COMPLETED", "healthy"],
+  ["CANCELLED", "neutral"],
+  ["REJECTED", "critical"],
+  ["FAILED", "critical"],
+  ["ABORTED", "critical"],
+  ["COMPENSATION_FAILED", "critical"],
 ])
 
 export const isTerminalWorkItemState = (state: string): boolean =>
-  TERMINAL_WORK_ITEM_STATES.has(state.trim().toUpperCase())
+  terminalStates.has(state.trim().toUpperCase())
+
+export const workItemTone = (state: string) =>
+  terminalStates.get(state.trim().toUpperCase()) ?? "neutral"
+
+export function workItemKindName(kind: WorkItemKind) {
+  switch (kind) {
+    case WorkItemKind.TROUBLE_TICKET:
+      return "Incident Ticket"
+    case WorkItemKind.SERVICE_ORDER:
+      return "Service Order"
+    case WorkItemKind.CHANGE:
+      return "Change"
+    case WorkItemKind.PROBLEM:
+      return "Problem"
+    default:
+      return "Work item"
+  }
+}
 
 export const PERSONA_PRESETS: ReadonlyArray<ActivePersona> = [
   {

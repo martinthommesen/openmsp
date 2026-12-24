@@ -1,7 +1,6 @@
 import {
   BlueprintKind,
   type KnowledgeEntrySummary,
-  newUuidV7,
   OrderItemAction,
   SeverityLevel,
   type OpenMspClients,
@@ -13,6 +12,7 @@ import {
   ClientPortalBrandScope,
   InlineAlert,
   LiveStatusRegion,
+  ModalDialog,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -34,18 +34,17 @@ import { AccountControls } from "../components/AccountControls"
 import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
+import { useApprovalDecision } from "../runtime/useApprovalDecision"
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import {
   approvalsCollection,
+  type ApprovalRow,
+  workItemKindName,
+  workItemTone,
   getControlPlaneAuthConfig,
   isTerminalWorkItemState,
   isWorkspaceEligibleRole,
-  JIT_ROLE_FORM_LAYOUT,
-  JIT_ROLE_JSON_SCHEMA,
-  K8S_NAMESPACE_FORM_LAYOUT,
-  K8S_NAMESPACE_JSON_SCHEMA,
-  PERSONA_PRESETS,
-  projectApprovalMutationResponse,
   projectWorkItemMutationResponse,
   reconcileRequesterWorkItems,
   runWithResilientRpc,
@@ -177,7 +176,11 @@ const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
 }
 
 export function ClientPortal() {
-  const { persona, devAuthEnabled, switchPersona } = useShellContext()
+  const { persona } = useShellContext()
+  const submissions = useCommandAttempts(persona.actorId)
+  const decisions = useApprovalDecision(persona.actorId)
+  const [review, setReview] = useState<ApprovalRow>()
+  const [decisionError, setDecisionError] = useState("")
   const authCfg = getControlPlaneAuthConfig()
 
   const orgSelectId = useId()
@@ -196,9 +199,6 @@ export function ClientPortal() {
   }>()
   const pendingIntent = useRef<AbortController | null>(null)
   const activeScope = useRef("")
-  const submissions = useRef(
-    new Map<string, { payload: string; key: string }>(),
-  )
   const [citedKnowledge, setCitedKnowledge] = useState<
     ReadonlyArray<KnowledgeEntrySummary>
   >([])
@@ -214,7 +214,6 @@ export function ClientPortal() {
 
   const [intentFeedback, setIntentFeedback] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
-  const [ticketSubmitting, setTicketSubmitting] = useState(false)
   const [reconcilingTickets, setReconcilingTickets] = useState(false)
   const [reconcileError, setReconcileError] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string>("")
@@ -251,6 +250,7 @@ export function ClientPortal() {
     persona.role,
     effectiveTenantId,
   ])
+  const ticketSubmitting = submissions.pending(draftScopeKey)
   const currentDraft = draftsByScope[draftScopeKey] ?? DEFAULT_PORTAL_DRAFT
 
   const patchCurrentDraft = useCallback(
@@ -273,7 +273,7 @@ export function ClientPortal() {
     setSuggestion(undefined)
     setSelection(undefined)
     setStatusMsg("")
-    setTicketSubmitting(false)
+    setReview(undefined)
     setCitedKnowledge([])
     setIntentFeedback(null)
     setFormError(null)
@@ -464,40 +464,25 @@ export function ClientPortal() {
     }
   }
 
-  // Keep one unresolved command per draft. Losing the response must not
-  // change the server's operation identity when the user retries.
   const submitWorkItem = async (
     request: Parameters<OpenMspClients["operations"]["createWorkItem"]>[0],
-    scope: string,
+    slot: string,
   ) => {
-    const slot = JSON.stringify([scope, request.kind])
-    const payload = JSON.stringify(request)
-    const previous = submissions.current.get(slot)
-    const attempt =
-      previous?.payload === payload ? previous : { payload, key: newUuidV7() }
-    submissions.current.set(slot, attempt)
-    const created = await runWithResilientRpc(
-      "OperationsService.CreateWorkItem",
-      (c, signal) =>
-        c.operations.createWorkItem(
-          { ...request, idempotencyKey: attempt.key },
-          { signal },
-        ),
-    )
-    if (!created.workItem)
-      throw new Error("The server did not confirm creation. Please retry.")
-    if (activeScope.current !== draftScopeKey) return
-    await projectWorkItemMutationResponse(created.workItem, {
-      ephemeralRamOnly: false,
+    const item = await submissions.run(slot, request, async (body, signal) => {
+      const { workItem } = await runWithResilientRpc(
+        "OperationsService.CreateWorkItem",
+        (c, rpcSignal) =>
+          c.operations.createWorkItem(body, { signal: rpcSignal }),
+        signal,
+      )
+      if (!workItem?.id || workItem.tenantId !== request.tenantId)
+        throw new Error("The server did not confirm creation. Please retry.")
+      await projectWorkItemMutationResponse(workItem)
+      return workItem
     })
-    if (
-      submissions.current.get(slot) !== attempt ||
-      activeScope.current !== draftScopeKey
-    )
-      return
-    submissions.current.delete(slot)
-    setSelectedWorkItemForFiles(created.workItem.id)
-    return created.workItem
+    if (!item || activeScope.current !== draftScopeKey) return
+    setSelectedWorkItemForFiles(item.id)
+    return item
   }
 
   const handleSubmitDynamicCatalogOrder = async (
@@ -572,7 +557,6 @@ export function ClientPortal() {
     const impactedUris = targetCfs ? [targetCfs] : []
 
     setFormError(null)
-    setTicketSubmitting(true)
     try {
       const item = await submitWorkItem(
         {
@@ -607,63 +591,6 @@ export function ClientPortal() {
           ? `Support ticket could not be submitted (${err.message}). Your draft has been preserved; retry when connectivity returns.`
           : "Support ticket could not be submitted. Your draft has been preserved; retry when connectivity returns.",
       )
-    } finally {
-      if (activeScope.current === capturedScope) setTicketSubmitting(false)
-    }
-  }
-
-  const handleClientCosign = async (aprId: string, expectedJcs: string) => {
-    setFormError(null)
-    try {
-      if (persona.role !== "client_approver") {
-        if (!devAuthEnabled) {
-          setFormError(
-            "Sign in with a Client Production Approver account to co-sign production changes.",
-          )
-          return
-        }
-        const approverPreset = PERSONA_PRESETS.find(
-          (p) =>
-            p.role === "client_approver" &&
-            p.boundTenantId === effectiveTenantId,
-        ) ?? {
-          actorId: newUuidV7(),
-          displayName: `Client Production Approver (${activeTenant?.displayName ?? effectiveTenantId})`,
-          role: "client_approver" as const,
-          boundTenantId: effectiveTenantId,
-        }
-        await switchPersona(approverPreset)
-      }
-
-      const res = await runWithResilientRpc(
-        "IntelligenceService.DecideApprovalRequest",
-        (c, signal) =>
-          c.intelligence.decideApprovalRequest(
-            {
-              idempotencyKey: newUuidV7(),
-              tenantId: effectiveTenantId,
-              approvalRequestId: aprId,
-              expectedPayloadJcsSha256: expectedJcs,
-              approved: true,
-              amendOnly: false,
-              decisionReason:
-                "Client Production Owner co-sign from Service Portal",
-            },
-            { signal },
-          ),
-      )
-      if (res.approval) {
-        await projectApprovalMutationResponse(res.approval)
-      }
-      setIntentFeedback(
-        res.quorumFullySatisfied
-          ? `Production co-sign complete for ${aprId}. Quorum satisfied and automated remediation released.`
-          : `Recorded Client Production Owner signature on ${aprId}. Waiting for MSP SRE co-signature.`,
-      )
-    } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : "Client co-sign rejected",
-      )
     }
   }
 
@@ -693,20 +620,54 @@ export function ClientPortal() {
             apr.status === "PENDING",
         )
 
-  const resolvedSchema =
-    activeBlueprint?.jsonSchema && activeBlueprint.jsonSchema.trim() !== ""
-      ? activeBlueprint.jsonSchema
-      : activeBlueprint?.key === "iam.zitadel.jit-group"
-        ? JIT_ROLE_JSON_SCHEMA
-        : K8S_NAMESPACE_JSON_SCHEMA
-
-  const resolvedLayout =
-    activeBlueprint?.uiFormLayoutJson &&
-    activeBlueprint.uiFormLayoutJson.trim() !== ""
-      ? activeBlueprint.uiFormLayoutJson
-      : activeBlueprint?.key === "iam.zitadel.jit-group"
-        ? JIT_ROLE_FORM_LAYOUT
-        : K8S_NAMESPACE_FORM_LAYOUT
+  const canSign =
+    persona.role === "client_approver" &&
+    persona.boundTenantId === effectiveTenantId
+  const currentReview =
+    review &&
+    pendingClientApprovals.find(
+      (apr) =>
+        apr.id === review.id &&
+        apr.tenantId === review.tenantId &&
+        apr.currentPayloadJcsSha256 === review.currentPayloadJcsSha256 &&
+        apr.currentPayloadJson === review.currentPayloadJson,
+    )
+  const signing = !!review && decisions.pending(review.id)
+  const handleClientCosign = async () => {
+    if (
+      !currentReview ||
+      !canSign ||
+      signing ||
+      currentReview.lastModifierPseudonymId === persona.actorId
+    )
+      return
+    try {
+      setDecisionError("")
+      const res = await decisions.decide({
+        tenantId: currentReview.tenantId,
+        approvalRequestId: currentReview.id,
+        expectedPayloadJcsSha256: currentReview.currentPayloadJcsSha256,
+        approved: true,
+        amendOnly: false,
+        decisionReason:
+          "Client production owner co-signature from the service portal",
+      })
+      if (!res || activeScope.current !== draftScopeKey) return
+      setReview((previous) => (previous === review ? undefined : previous))
+      setIntentFeedback(
+        res.quorumFullySatisfied
+          ? "Approval complete for " + currentReview.id + "."
+          : "Your vote was recorded. Waiting for the remaining approvals.",
+      )
+    } catch (err) {
+      if (activeScope.current === draftScopeKey)
+        setDecisionError(
+          err instanceof Error
+            ? err.message
+            : "Could not confirm the co-signature.",
+        )
+    }
+  }
 
   return (
     <ClientPortalBrandScope
@@ -825,7 +786,6 @@ export function ClientPortal() {
               ) : null}
 
               {subscribedServices.map((cfs) => {
-                // W15: Share canonical terminal-state rule (RESOLVED, CLOSED, COMPLETED, CANCELLED are NOT degraded!)
                 const hasActiveIncident = clientVisibleItems.some(
                   (wi) =>
                     !isTerminalWorkItemState(wi.lifecycleState) &&
@@ -871,23 +831,24 @@ export function ClientPortal() {
                             JCS {apr.currentPayloadJcsSha256.slice(0, 16)}...
                           </div>
                         </div>
-                        <Button
-                          compact
-                          variant="primary"
-                          disabled={blockedByOwnEdit}
-                          onClick={() =>
-                            void handleClientCosign(
-                              apr.id,
-                              apr.currentPayloadJcsSha256,
-                            )
-                          }
-                        >
-                          {blockedByOwnEdit
-                            ? "Edited by You"
-                            : persona.role === "client_approver"
-                              ? "Co-Sign Production Change"
-                              : "Switch to Approver & Co-Sign"}
-                        </Button>
+                        {canSign && !blockedByOwnEdit ? (
+                          <Button
+                            compact
+                            disabled={decisions.pending(apr.id)}
+                            onClick={() => {
+                              setDecisionError("")
+                              setReview(apr)
+                            }}
+                          >
+                            Review change
+                          </Button>
+                        ) : (
+                          <span {...stylex.props(ui.meta)}>
+                            {blockedByOwnEdit
+                              ? "An independent approver must sign your edit."
+                              : "Awaiting a client approver."}
+                          </span>
+                        )}
                       </div>
                     )
                   })}
@@ -934,17 +895,11 @@ export function ClientPortal() {
                       <div {...stylex.props(styles.domainText)}>
                         {wi.kind === WorkItemKind.SERVICE_ORDER
                           ? `Service Order (${wi.orderItemCount} items)`
-                          : "Support Ticket"}
+                          : workItemKindName(wi.kind)}
                       </div>
                     </div>
                     <div {...stylex.props(ui.actions)}>
-                      <StatusBadge
-                        tone={
-                          isTerminalWorkItemState(wi.lifecycleState)
-                            ? "healthy"
-                            : "neutral"
-                        }
-                      >
+                      <StatusBadge tone={workItemTone(wi.lifecycleState)}>
                         {wi.lifecycleState}
                       </StatusBadge>
                       <Button
@@ -1123,6 +1078,7 @@ export function ClientPortal() {
                     <span>Support Ticket Summary (required)</span>
                     <input
                       id={ticketTitleId}
+                      disabled={ticketSubmitting}
                       name="title"
                       type="text"
                       required
@@ -1136,10 +1092,10 @@ export function ClientPortal() {
                   </label>
                   <label htmlFor={ticketDescId} {...stylex.props(ui.label)}>
                     <span>Impact &amp; Reproduction Details</span>
-                    <input
+                    <textarea
                       id={ticketDescId}
                       name="description"
-                      type="text"
+                      disabled={ticketSubmitting}
                       value={currentDraft.supportDescription}
                       onChange={(e) =>
                         patchCurrentDraft({
@@ -1147,7 +1103,7 @@ export function ClientPortal() {
                         })
                       }
                       placeholder="Include request IDs or affected endpoints"
-                      {...stylex.props(ui.field, ui.full)}
+                      {...stylex.props(ui.field, ui.textarea)}
                     />
                   </label>
                   <label
@@ -1157,6 +1113,7 @@ export function ClientPortal() {
                     <span>Affected Subscribed Service (Optional)</span>
                     <select
                       id={ticketServiceSelectId}
+                      disabled={ticketSubmitting}
                       name="service"
                       value={validSelectedServiceUri}
                       onChange={(e) =>
@@ -1178,7 +1135,11 @@ export function ClientPortal() {
                     <Button
                       type="submit"
                       variant="primary"
-                      disabled={ticketSubmitting || !effectiveTenantId}
+                      disabled={
+                        ticketSubmitting ||
+                        !effectiveTenantId ||
+                        !currentDraft.supportTitle.trim()
+                      }
                     >
                       {ticketSubmitting
                         ? "Submitting Support Ticket..."
@@ -1188,6 +1149,16 @@ export function ClientPortal() {
                 </form>
               ) : (
                 <>
+                  {catalogQuery.isPending && effectiveTenantId && (
+                    <p role="status" {...stylex.props(ui.meta)}>
+                      Loading catalog…
+                    </p>
+                  )}
+                  {catalogQuery.isSuccess && !catalogSpecs.length && (
+                    <p {...stylex.props(ui.meta)}>
+                      No catalog items are available for this organization.
+                    </p>
+                  )}
                   {catalogQuery.isError ? (
                     <InlineAlert
                       tone="error"
@@ -1199,62 +1170,65 @@ export function ClientPortal() {
                     />
                   ) : null}
 
-                  <label
-                    htmlFor={orderServiceSelectId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>Target Subscribed Service (Optional)</span>
-                    <select
-                      id={orderServiceSelectId}
-                      value={validSelectedServiceUri}
-                      onChange={(e) =>
-                        patchCurrentDraft({
-                          selectedServiceUri: e.target.value,
-                        })
-                      }
-                      {...stylex.props(ui.field)}
-                    >
-                      <option value="">No specific service</option>
-                      {subscribedServices.map((cfs) => (
-                        <option key={cfs.sidUri} value={cfs.sidUri}>
-                          {cfs.displayName} ({cfs.sidUri})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {!!activeBlueprint && (
+                    <>
+                      <label
+                        htmlFor={orderServiceSelectId}
+                        {...stylex.props(ui.label)}
+                      >
+                        <span>Target Subscribed Service (Optional)</span>
+                        <select
+                          id={orderServiceSelectId}
+                          value={validSelectedServiceUri}
+                          onChange={(e) =>
+                            patchCurrentDraft({
+                              selectedServiceUri: e.target.value,
+                            })
+                          }
+                          {...stylex.props(ui.field)}
+                        >
+                          <option value="">No specific service</option>
+                          {subscribedServices.map((cfs) => (
+                            <option key={cfs.sidUri} value={cfs.sidUri}>
+                              {cfs.displayName} ({cfs.sidUri})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
 
-                  <label
-                    htmlFor={blueprintSelectId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>Catalog Blueprint</span>
-                    <select
-                      id={blueprintSelectId}
-                      value={activeBlueprint?.id ?? selectedBlueprintId}
-                      onChange={(e) => {
-                        setSelection({
-                          scope: draftScopeKey,
-                          id: e.target.value,
-                        })
-                        setSuggestion(undefined)
-                        setFormError(null)
-                      }}
-                      {...stylex.props(ui.field)}
-                    >
-                      {catalogSpecs.map((bp) => (
-                        <option key={bp.id} value={bp.id}>
-                          {bp.title} (v{bp.majorVersion}.{bp.minorVersion})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
+                      <label
+                        htmlFor={blueprintSelectId}
+                        {...stylex.props(ui.label)}
+                      >
+                        <span>Catalog Blueprint</span>
+                        <select
+                          id={blueprintSelectId}
+                          value={activeBlueprint?.id ?? selectedBlueprintId}
+                          onChange={(e) => {
+                            setSelection({
+                              scope: draftScopeKey,
+                              id: e.target.value,
+                            })
+                            setSuggestion(undefined)
+                            setFormError(null)
+                          }}
+                          {...stylex.props(ui.field)}
+                        >
+                          {catalogSpecs.map((bp) => (
+                            <option key={bp.id} value={bp.id}>
+                              {bp.title} (v{bp.majorVersion}.{bp.minorVersion})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
                   {activeBlueprint ? (
                     <DynamicBlueprintForm
                       key={orderRevision}
                       blueprintKey={activeBlueprint.key}
-                      jsonSchema={resolvedSchema}
-                      uiFormLayoutJson={resolvedLayout}
+                      jsonSchema={activeBlueprint.jsonSchema}
+                      uiFormLayoutJson={activeBlueprint.uiFormLayoutJson}
                       prefilledValues={
                         suggestion?.revision === orderRevision
                           ? suggestion.fields
@@ -1269,6 +1243,55 @@ export function ClientPortal() {
             </section>
           </div>
         </main>
+        <ModalDialog
+          open={!!review}
+          title="Review production change"
+          onClose={() => setReview(undefined)}
+          allowBackdropDismiss={false}
+        >
+          {review && (
+            <div {...stylex.props(ui.formStack)}>
+              <strong>
+                {activeTenant?.displayName} · {review.mcpToolName}
+              </strong>
+              <span {...stylex.props(ui.meta)}>Proposal {review.id}</span>
+              <pre {...stylex.props(ui.codeBlock)}>
+                {review.currentPayloadJson}
+              </pre>
+              <p {...stylex.props(ui.description)}>
+                Co-signing this revision may authorize immediate execution.
+              </p>
+              {!currentReview && (
+                <InlineAlert
+                  tone="warning"
+                  message="This proposal changed or closed. Return to the list to review the current revision."
+                />
+              )}
+              {decisionError && (
+                <InlineAlert tone="error" message={decisionError} />
+              )}
+              <div {...stylex.props(ui.actions)}>
+                <Button data-autofocus="" onClick={() => setReview(undefined)}>
+                  Back to list
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={
+                    !currentReview ||
+                    !canSign ||
+                    signing ||
+                    !review.currentPayloadJson.trim() ||
+                    !review.currentPayloadJcsSha256 ||
+                    currentReview.lastModifierPseudonymId === persona.actorId
+                  }
+                  onClick={() => void handleClientCosign()}
+                >
+                  {signing ? "Signing…" : "Co-sign change"}
+                </Button>
+              </div>
+            </div>
+          )}
+        </ModalDialog>
       </div>
     </ClientPortalBrandScope>
   )
