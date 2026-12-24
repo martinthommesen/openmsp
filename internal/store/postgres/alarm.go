@@ -144,7 +144,7 @@ func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {
 		"dispatchKind": "incident_triage",
 		"tenantId":     al.TenantId,
 		"workflowId":   wfID,
-		"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V3.String(),
+		"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V4.String(),
 		"workflowName": "incidentTriageWorkflow",
 		"incidentInput": map[string]any{
 			"tenantId":                 al.TenantId,

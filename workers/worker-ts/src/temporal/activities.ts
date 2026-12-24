@@ -1,4 +1,4 @@
-import {appendTraceFrame} from "./trace.js"
+import { appendTraceFrame } from "./trace.js"
 import { Code } from "@connectrpc/connect"
 import {
   chunkGraphAssertions,
@@ -21,6 +21,7 @@ import {
   verifyKubernetesWorkloadReady,
 } from "@openmsp/connector-sdk"
 import {
+  ActionApprovalOutcome,
   callRpc,
   type ConnectorBinding,
   newUuidV7,
@@ -47,7 +48,11 @@ import {
 import { UNCONFIGURED_REASONING_MODEL_ID } from "../ai/reasoning.js"
 import { TriageReasoningModel } from "../ai/reasoning.js"
 import type { OpenMspTemporalActivities } from "./contracts.js"
-import {applyOrderStep, startOrderRun, finishOrderRun} from "./order_operations.js"
+import {
+  applyOrderStep,
+  startOrderRun,
+  finishOrderRun,
+} from "./order_operations.js"
 
 export interface TemporalActivityRuntimeOptions {
   readonly runtimeLayer: Layer.Layer<
@@ -57,7 +62,10 @@ export interface TemporalActivityRuntimeOptions {
   >
   readonly controlPlaneUrl: string
   readonly getBearerToken: () => string | Promise<string>
-  readonly toolRegistry?: ReadonlyMap<string, McpToolDefinition<any, any, any, any>>
+  readonly toolRegistry?: ReadonlyMap<
+    string,
+    McpToolDefinition<any, any, any, any>
+  >
   readonly connectorRegistry?: ReadonlyArray<ConnectorDefinition<any, any>>
   readonly allowLoopbackForLocalTest?: boolean
   readonly k8sConnectorEnabled?: boolean
@@ -82,7 +90,10 @@ const mapActivityErrorToTemporal = (err: unknown): Error => {
     return ApplicationFailure.nonRetryable(err.message, "ConnectorUnconfigured")
   }
   if (err instanceof ConnectorToolError && !err.retryable) {
-    return ApplicationFailure.nonRetryable(err.message, "ConnectorToolNonRetryable")
+    return ApplicationFailure.nonRetryable(
+      err.message,
+      "ConnectorToolNonRetryable",
+    )
   }
   if (err instanceof ConnectorDiscoveryError && !err.retryable) {
     return ApplicationFailure.nonRetryable(
@@ -159,7 +170,9 @@ export const createOpenMspTemporalActivities = (
 ): OpenMspTemporalActivities => {
   const baseUrl = options.controlPlaneUrl.replace(/\/+$/, "")
   const doFetch = options.fetchFn ?? globalThis.fetch
-  const k8sEnabled = isKubernetesConnectorEnabledFromEnv(options.k8sConnectorEnabled)
+  const k8sEnabled = isKubernetesConnectorEnabledFromEnv(
+    options.k8sConnectorEnabled,
+  )
   const connectorRegistry = options.connectorRegistry ?? DAY1_CONNECTOR_REGISTRY
   const registry = options.toolRegistry ?? DAY1_MCP_TOOLS_BY_NAME
   const transportLayer = options.allowLoopbackForLocalTest
@@ -346,6 +359,7 @@ export const createOpenMspTemporalActivities = (
                 tenantId: input.tenantId,
                 agentExecutionId,
                 connectorBindingId: b?.id || "",
+                connectorBindingVersion: b?.version.toString() ?? "",
                 ...(params.sourceConnectorBindingId
                   ? {
                       sourceConnectorBindingId: params.sourceConnectorBindingId,
@@ -518,12 +532,7 @@ export const createOpenMspTemporalActivities = (
                 ? enrichedToolInput["expected_resource_version"].trim()
                 : ""
 
-          const effectiveBindingId =
-            binding?.id ||
-            (sourceConnectorBindingId === input.connectorBindingId.trim()
-              ? ""
-              : input.connectorBindingId.trim())
-
+          const effectiveBindingId = binding.id
           const decision = yield* callRpc(
             "IntelligenceService.EvaluateAgentAction",
             (signal) =>
@@ -544,11 +553,33 @@ export const createOpenMspTemporalActivities = (
               ),
           )
 
-          if (decision.outcome === PolicyOutcome.ALLOW_AUTO) {
-            return {
+          if (
+            decision.outcome === PolicyOutcome.ALLOW_AUTO ||
+            decision.outcome === PolicyOutcome.REQUIRE_HUMAN_APPROVAL
+          ) {
+            if (
+              decision.connectorBindingId !== binding.id ||
+              decision.connectorBindingVersion <= 0n ||
+              decision.connectorBindingVersion !== binding.version ||
+              decision.expectedTargetPreconditionRevision !==
+                expectedPreconditionRevision
+            )
+              return yield* returnTerminalObserve({
+                gateOutcome: "OBSERVE_ONLY_OR_DENIED",
+                executionStatus: "DENIED_BY_POLICY",
+                reasons: ["evaluated_target_changed"],
+                sourceConnectorBindingId,
+                remediationBinding: binding,
+                summary:
+                  "Connector or resource changed during evaluation. Request a fresh proposal.",
+                frameSuffix: "stale-evaluation",
+              })
+            const evaluated = {
               tenantId: input.tenantId,
               agentExecutionId,
-              connectorBindingId: effectiveBindingId,
+              connectorBindingId: decision.connectorBindingId,
+              connectorBindingVersion:
+                decision.connectorBindingVersion.toString(),
               ...(sourceConnectorBindingId ? { sourceConnectorBindingId } : {}),
               executionPlane,
               edgeZone,
@@ -556,16 +587,19 @@ export const createOpenMspTemporalActivities = (
               rootCauseMarkdown: hypothesis.rootCauseMarkdown,
               proposedMcpTool: proposedToolName,
               proposedToolInputJson,
-              expectedPreconditionRevision,
-              gateOutcome: "ALLOW_AUTO" as const,
-              actionCapabilityToken: decision.actionCapabilityToken,
-              capabilityTokenJti: decision.capabilityTokenJti,
-              approvalRequestId: "",
+              expectedPreconditionRevision:
+                decision.expectedTargetPreconditionRevision,
               denyReasons: [],
             }
-          }
-
-          if (decision.outcome === PolicyOutcome.REQUIRE_HUMAN_APPROVAL) {
+            if (decision.outcome === PolicyOutcome.ALLOW_AUTO) {
+              return {
+                ...evaluated,
+                gateOutcome: "ALLOW_AUTO" as const,
+                actionCapabilityToken: decision.actionCapabilityToken,
+                capabilityTokenJti: decision.capabilityTokenJti,
+                approvalRequestId: "",
+              }
+            }
             yield* appendTraceFrame(rpc, {
               tenantId: input.tenantId,
               agentExecutionId,
@@ -583,22 +617,11 @@ export const createOpenMspTemporalActivities = (
               frameId: `${agentExecutionId}:awaiting-approval:${decision.approvalRequestId}`,
             })
             return {
-              tenantId: input.tenantId,
-              agentExecutionId,
-              connectorBindingId: effectiveBindingId,
-              ...(sourceConnectorBindingId ? { sourceConnectorBindingId } : {}),
-              executionPlane,
-              edgeZone,
-              secretRefUri,
-              rootCauseMarkdown: hypothesis.rootCauseMarkdown,
-              proposedMcpTool: proposedToolName,
-              proposedToolInputJson,
-              expectedPreconditionRevision,
+              ...evaluated,
               gateOutcome: "REQUIRE_HUMAN_APPROVAL" as const,
               actionCapabilityToken: "",
               capabilityTokenJti: "",
               approvalRequestId: decision.approvalRequestId,
-              denyReasons: [],
             }
           }
 
@@ -1153,37 +1176,65 @@ export const createOpenMspTemporalActivities = (
         }),
       ),
 
-    recordApprovalRejectionActivity: (input) =>
+    getActionApprovalDecisionActivity: (input) =>
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          const outcome = input.outcome ?? "APPROVAL_REJECTED"
-          const frameSuffix =
-            outcome === "APPROVAL_EXPIRED"
-              ? `approval-expired:${input.approvalRequestId || "none"}`
-              : `approval-rejected:${input.approvalRequestId || "none"}`
+          const result = yield* callRpc(
+            "IntelligenceService.GetActionApprovalDecision",
+            (signal) =>
+              rpc.intelligence.getActionApprovalDecision(input, { signal }),
+          )
+          switch (result.outcome) {
+            case ActionApprovalOutcome.PENDING:
+              if (result.remainingMs > 0)
+                return {
+                  outcome: "PENDING" as const,
+                  remainingMs: result.remainingMs,
+                }
+              break
+            case ActionApprovalOutcome.EXPIRED:
+              return { outcome: "EXPIRED" as const }
+            case ActionApprovalOutcome.REJECTED:
+              return {
+                outcome: "REJECTED" as const,
+                reason: result.decisionReason,
+              }
+            case ActionApprovalOutcome.APPROVED:
+              if (result.approvedPayloadJson.trim())
+                return {
+                  outcome: "APPROVED" as const,
+                  approvalRequestId: input.approvalRequestId,
+                  approvedPayloadJson: result.approvedPayloadJson,
+                  dispatchedEdgeTaskId: result.dispatchedEdgeTaskId,
+                }
+          }
+          return yield* Effect.fail(
+            ApplicationFailure.nonRetryable(
+              "The stored approval is missing a decision, deadline or approved input.",
+              "InvalidActionDecision",
+            ),
+          )
+        }),
+      ),
+
+    recordApprovalExpiryActivity: (input) =>
+      runActivityEffect(
+        Effect.gen(function* () {
+          const rpc = yield* OpenMspRpc
           yield* appendTraceFrame(rpc, {
             tenantId: input.tenantId,
             agentExecutionId: input.agentExecutionId,
             stepIndex: 4n,
             phase: TracePhase.COMPLETE,
-            summary:
-              outcome === "APPROVAL_EXPIRED"
-                ? `Four-Eyes Approval expired: ${input.reason}`
-                : `Four-Eyes Approval rejected: ${input.reason}`,
+            summary: input.reason,
             tokenizedDetailJson: JSON.stringify({
-              executionStatus: outcome,
-              outcome,
+              executionStatus: "APPROVAL_EXPIRED",
               approvalRequestId: input.approvalRequestId,
               reason: input.reason,
             }),
-            frameId: `${input.agentExecutionId}:${frameSuffix}`,
+            frameId: "approval-expired:" + input.approvalRequestId,
           })
-          return {
-            tenantId: input.tenantId,
-            recorded: true,
-            outcome,
-          }
         }),
       ),
 

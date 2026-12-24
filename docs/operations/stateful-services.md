@@ -120,7 +120,7 @@ A workflow history belongs to the worker generation that started it. The current
 3. Confirm the previous queues have no open executions or outstanding tasks. Stop the old deployment, back up state, run migrations and deploy the matching dispatcher and worker images. Remove custom queue overrides unless deliberately polling a subset. Verify pollers on all current queues before resuming traffic.
 4. A delayed start for a different queue requires the matching deployment. Keep the event pending while reconciling it. Never change a queued event's target to replay it on a new worker.
 
-Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay exercises an in-flight automatic remediation. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.
+Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay covers an automatic remediation and a supervised action whose notification never arrived. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.
 
 ## Connector bindings
 
@@ -172,7 +172,7 @@ If a response is lost, the retry checks the Argo CD application's operation for 
 
 ### Incident completion and manual checks
 
-Drain the previous triage queue, including pending edge tasks, before migration 027. Stop writers while the migration validates execution statuses and builds the incident alarm index. Start the matching dispatcher and workers on `TEMPORAL_TASK_QUEUE_TRIAGE_V3`. Refresh clients to discard outstanding `ListAlarms` page tokens. The API returns 100 alarms by default and up to 500 per page. Follow `next_page_token` until empty and set `include_total_count` when a count is needed.
+Drain the previous triage queue, including pending edge tasks, before migration 027. Stop writers while the migration validates execution statuses and builds the incident alarm index. Refresh clients to discard outstanding `ListAlarms` page tokens. The API returns 100 alarms by default and up to 500 per page. Follow `next_page_token` until empty and set `include_total_count` when a count is needed.
 
 In **Triage**, select the ticket and open **Agent activity & approvals → View trace**. The execution ID identifies a single attempt. Check the latest status before authorizing another change.
 
@@ -201,7 +201,9 @@ Before migration 029, stop new temporary access requests, resolve pending lockbo
 
 For migration 030, pause approval and execution writers and drain the relay before updating the database. Deploy the API and web client together. Close old tabs and start a new browser session from a fresh sync snapshot. The migration preserves the approval history and initializes each version to one plus the number of retained decisions. It cannot recover past edits or cleared votes. Earlier stream records and local cache rows lack the new version and editor history fields.
 
-Before migration 031, pause new evaluations and let workers finish pending commands. Resolve or expire every pending proposal with a connector and drain outstanding edge tasks and capability grants. Then stop writers and apply the migration. It refuses to run with pending connector approvals. Historical closed approvals retain their original evidence. A zero connector version on a historical record means no revision was recorded. Deploy the API, workers and web client together and refresh the browser snapshot.
+Before migration 031, pause new evaluations and let workers finish pending commands. Resolve or expire every pending proposal with a connector and drain outstanding edge tasks and capability grants. Drain the previous triage queue and any pending workflow dispatches using the matching dispatcher and workers. Include running escalations that share the triage queue. Reconcile provider changes for cancelled workflows before retrying. Then stop writers and apply the migration. It refuses to run with pending connector approvals. Historical closed approvals retain their original evidence. A zero connector version on a historical record means no revision was recorded.
+
+Deploy the API, dispatcher, workers and web client together. Start triage workers on `TEMPORAL_TASK_QUEUE_TRIAGE_V4` and refresh the browser snapshot. Do not replay earlier triage histories on this queue.
 
 A proposal pins its tenant, ticket, execution, tool, connector revision, resource targets and observed target revision. Changing a desired value such as a deployment's replica count can be reviewed as an edit. Moving the action to another resource, replacing its connector or changing the observed revision requires a fresh evaluation. If a binding changed while the request was pending, reject the old proposal and request a new evaluation. Rotating the connector also invalidates outstanding grants for its old version.
 

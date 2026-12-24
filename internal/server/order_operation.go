@@ -17,7 +17,7 @@ import (
 
 func (s *ControlPlaneServer) AdvanceServiceOrderOperation(ctx context.Context, req *connect.Request[v1.AdvanceServiceOrderOperationRequest]) (*connect.Response[v1.AdvanceServiceOrderOperationResponse], error) {
 	r := req.Msg
-	caller, sess, err := s.providerWorker(ctx, req.Header(), r.TenantId)
+	caller, sess, err := s.executionWorker(ctx, req.Header(), r.TenantId)
 	if err != nil {
 		return nil, err
 	}

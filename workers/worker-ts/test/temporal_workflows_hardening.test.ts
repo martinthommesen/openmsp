@@ -27,7 +27,8 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   verifyRemediationConvergenceActivity: vi.fn(),
   finalizeRemediationOutcomeActivity: vi.fn(),
   enqueueAutoEdgeRemediationActivity: vi.fn(),
-  recordApprovalRejectionActivity: vi.fn(),
+  getActionApprovalDecisionActivity: vi.fn(),
+  recordApprovalExpiryActivity: vi.fn(),
   cleanupCancelledExecutionActivity: vi.fn(),
   transitionServiceOrderStateActivity: vi.fn(),
   transitionServiceOrderItemStateActivity: vi.fn(),
@@ -323,8 +324,10 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
   })
 
   it("enforces distinct APPROVAL_EXPIRED, APPROVAL_REJECTED, OBSERVED_NO_ACTION, OBSERVE_ONLY_UNCONFIGURED, and CANCELLED states without self-cancelling on rejection (K09, H-09)", async () => {
-    const { incidentTriageWorkflow } = await import("../src/temporal/workflows.js")
-    const { SIGNAL_APPROVAL_DECIDED } = await import("../src/temporal/contracts.js")
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_APPROVAL_DECIDED } =
+      await import("../src/temporal/contracts.js")
 
     currentWorkflowId = `wf-triage-${DEMO_IDS.tenantFjordBank}-${DEMO_IDS.workItemFjordBank1042}`
 
@@ -423,21 +426,21 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         }
       },
     )
-    mockActivities["recordApprovalRejectionActivity"]!.mockResolvedValue({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      recorded: true,
-      outcome: "APPROVAL_EXPIRED",
+    mockActivities["getActionApprovalDecisionActivity"]!.mockResolvedValueOnce({
+      outcome: "EXPIRED",
     })
     nextConditionResult = false
     const expiredOut = await incidentTriageWorkflow(baseInput)
     expect(expiredOut.status).toBe("APPROVAL_EXPIRED")
-    expect(mockActivities["recordApprovalRejectionActivity"]).toHaveBeenCalledWith(
-      expect.objectContaining({ outcome: "APPROVAL_EXPIRED" }),
+    expect(mockActivities["recordApprovalExpiryActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({ approvalRequestId: "apr-legit-1" }),
     )
-    expect(mockActivities["cleanupCancelledExecutionActivity"]).not.toHaveBeenCalled()
+    expect(
+      mockActivities["cleanupCancelledExecutionActivity"],
+    ).not.toHaveBeenCalled()
 
     // 4. Explicit human rejection yields APPROVAL_REJECTED and NEVER calls cleanupCancelledExecutionActivity!
-    mockActivities["recordApprovalRejectionActivity"]!.mockClear()
+    mockActivities["recordApprovalExpiryActivity"]!.mockClear()
     mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementationOnce(
       async () => {
         signalHandlers.get(SIGNAL_APPROVAL_DECIDED)?.({
@@ -469,16 +472,20 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         }
       },
     )
+    mockActivities["getActionApprovalDecisionActivity"]!.mockResolvedValueOnce({
+      outcome: "REJECTED",
+      reason: "Maintenance window active",
+    })
     nextConditionResult = true
     const rejOut = await incidentTriageWorkflow(baseInput)
     expect(rejOut.status).toBe("APPROVAL_REJECTED")
-    expect(mockActivities["recordApprovalRejectionActivity"]).toHaveBeenCalledWith(
-      expect.objectContaining({
-        outcome: "APPROVAL_REJECTED",
-        reason: "Maintenance window active",
-      }),
-    )
-    expect(mockActivities["cleanupCancelledExecutionActivity"]).not.toHaveBeenCalled()
+    expect(rejOut.detail).toBe("Maintenance window active")
+    expect(
+      mockActivities["recordApprovalExpiryActivity"],
+    ).not.toHaveBeenCalled()
+    expect(
+      mockActivities["cleanupCancelledExecutionActivity"],
+    ).not.toHaveBeenCalled()
 
     // 5. Genuine cancellation invokes cleanupCancelledExecutionActivity and returns CANCELLED
     mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValueOnce({
@@ -507,12 +514,115 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     })
     const cancelOut = await incidentTriageWorkflow(baseInput)
     expect(cancelOut.status).toBe("CANCELLED")
-    expect(mockActivities["cleanupCancelledExecutionActivity"]).toHaveBeenCalledTimes(1)
+    expect(
+      mockActivities["cleanupCancelledExecutionActivity"],
+    ).toHaveBeenCalledTimes(1)
+  })
+
+  it("uses the stored edit after an early notification and a lost final signal", async () => {
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_APPROVAL_DECIDED } =
+      await import("../src/temporal/contracts.js")
+    const identity = {
+      tenantId: "tenant",
+      workItemId: "ticket",
+      agentExecutionId: "execution",
+    }
+    const input = {
+      ...identity,
+      alarmId: "alarm",
+      connectorBindingId: "binding",
+      affectedResourceUri: "sid:resource:k8s:prod:payments/deploy/checkout",
+      probableCause: "5xx",
+      specificProblem: "sample",
+      severity: "MAJOR",
+      taintedUntrustedInput: true,
+    }
+    const review = { ...identity, approvalRequestId: "request" }
+    const evalResult = {
+      ...review,
+      connectorBindingId: "binding",
+      connectorBindingVersion: "5",
+      gateOutcome: "REQUIRE_HUMAN_APPROVAL",
+      executionPlane: "CONTROL_PLANE",
+      proposedMcpTool: "k8s.scaleDeployment",
+      proposedToolInputJson: '{"replicas":4}',
+      expectedPreconditionRevision: "rv30",
+      secretRefUri: "openbao://payments",
+      rootCauseMarkdown: "Insufficient capacity",
+    }
+    const edited = '{"replicas":3}'
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockImplementationOnce(
+      async () => {
+        // Even a matching notification cannot select a payload or grant.
+        signalHandlers.get(SIGNAL_APPROVAL_DECIDED)?.({
+          ...review,
+          approved: true,
+          approvedPayloadJson: '{"replicas":100}',
+          actionCapabilityToken: "unused",
+        })
+        return evalResult
+      },
+    )
+    const lookup = mockActivities["getActionApprovalDecisionActivity"]!
+    lookup
+      .mockResolvedValueOnce({ outcome: "PENDING", remainingMs: 125 })
+      .mockResolvedValueOnce({
+        outcome: "APPROVED",
+        approvalRequestId: "request",
+        approvedPayloadJson: edited,
+        dispatchedEdgeTaskId: "",
+      })
+    nextConditionResult = false
+    const submit = mockActivities["submitProviderRemediationActivity"]!
+    submit.mockResolvedValueOnce({
+      ...identity,
+      outcome: "SUBMITTED",
+      operationId: "op",
+    })
+    mockActivities[
+      "verifyRemediationConvergenceActivity"
+    ]!.mockResolvedValueOnce({
+      ...identity,
+      converged: true,
+      outcome: "CONVERGED",
+      recoverableAlarmIds: [],
+      summary: "Ready",
+    })
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce(
+      {
+        ...identity,
+        resolved: true,
+        outcome: "RESOLVED",
+        clearedAlarmIds: ["alarm"],
+      },
+    )
+    const result = await incidentTriageWorkflow(input)
+    expect(result.status).toBe("QUORUM_APPROVED_AND_REMEDIATED")
+    expect(lookup).toHaveBeenCalledTimes(2)
+    expect(lookup).toHaveBeenLastCalledWith(review)
+    expect(simulatedElapsedMs).toBe(125)
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        approvalRequestId: "request",
+        toolInputJson: edited,
+        connectorBindingVersion: "5",
+        expectedPreconditionRevision: "rv30",
+        actionCapabilityToken: "",
+      }),
+    )
+    expect(
+      mockActivities["recordApprovalExpiryActivity"],
+    ).not.toHaveBeenCalled()
   })
 
   it("executes 3-phase control-plane remediation forwarding ALL correlated alarms (K10) and transitions PR rollbacks to WAITING_CHANGE (K15)", async () => {
-    const { incidentTriageWorkflow } = await import("../src/temporal/workflows.js")
-    const { SIGNAL_ALARM_CORRELATED } = await import("../src/temporal/contracts.js")
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_ALARM_CORRELATED } =
+      await import("../src/temporal/contracts.js")
 
     currentWorkflowId = `wf-triage-${DEMO_IDS.tenantFjordBank}-${DEMO_IDS.workItemFjordBank1042}`
     const baseInput = {
@@ -563,7 +673,9 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       providerOutputJson: "{}",
       targetRevision: "7f3d901",
     })
-    mockActivities["verifyRemediationConvergenceActivity"]!.mockResolvedValueOnce({
+    mockActivities[
+      "verifyRemediationConvergenceActivity"
+    ]!.mockResolvedValueOnce({
       tenantId: DEMO_IDS.tenantFjordBank,
       agentExecutionId: "exec-3phase-1",
       converged: true,
@@ -573,21 +685,27 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       detailJson: "{}",
       recoverableAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
     })
-    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      outcome: "RESOLVED",
-      resolved: true,
-      clearedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
-    })
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce(
+      {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        outcome: "RESOLVED",
+        resolved: true,
+        clearedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
+      },
+    )
 
     const okOut = await incidentTriageWorkflow(baseInput)
     expect(okOut.status).toBe("AUTO_REMEDIATED")
-    expect(mockActivities["verifyRemediationConvergenceActivity"]).toHaveBeenCalledWith(
+    expect(
+      mockActivities["verifyRemediationConvergenceActivity"],
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
         correlatedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
       }),
     )
-    expect(mockActivities["finalizeRemediationOutcomeActivity"]).toHaveBeenCalledWith(
+    expect(
+      mockActivities["finalizeRemediationOutcomeActivity"],
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
         outcome: "CONVERGED",
         correlatedAlarmIds: ["alarm-primary-1", "alarm-correlated-2"],
@@ -626,17 +744,23 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       pullRequestNumber: 904,
       awaitingExternalMerge: true,
     })
-    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      outcome: "WAITING_CHANGE",
-      resolved: false,
-      clearedAlarmIds: [],
-    })
+    mockActivities["finalizeRemediationOutcomeActivity"]!.mockResolvedValueOnce(
+      {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        outcome: "WAITING_CHANGE",
+        resolved: false,
+        clearedAlarmIds: [],
+      },
+    )
 
     const prOut = await incidentTriageWorkflow(baseInput)
     expect(prOut.status).toBe("WAITING_CHANGE")
-    expect(mockActivities["verifyRemediationConvergenceActivity"]).not.toHaveBeenCalled()
-    expect(mockActivities["finalizeRemediationOutcomeActivity"]).toHaveBeenCalledWith(
+    expect(
+      mockActivities["verifyRemediationConvergenceActivity"],
+    ).not.toHaveBeenCalled()
+    expect(
+      mockActivities["finalizeRemediationOutcomeActivity"],
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
         outcome: "WAITING_CHANGE",
         pullRequestUrl: "https://github.com/fjordbank/gitops/pull/904",

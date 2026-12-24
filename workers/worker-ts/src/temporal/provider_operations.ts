@@ -199,6 +199,14 @@ export function submitRemediation(
   return Effect.gen(function* () {
     const rpc = yield* OpenMspRpc
     const binding = yield* loadControlPlaneBinding(input, registry)
+    if (binding.version.toString() !== input.connectorBindingVersion) {
+      return yield* Effect.fail(
+        ApplicationFailure.nonRetryable(
+          "The connector changed after evaluation. Review the provider before creating a new request.",
+          "StaleRemediationBinding",
+        ),
+      )
+    }
     const configuredEndpointUrl = extractEndpointFromBindingConfig(
       binding.configPayloadJson,
     )

@@ -101,7 +101,7 @@ func TestPostgresWorkerLostAfterSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload, err := json.Marshal(map[string]any{"url": server.URL, "jwt": jwt, "request": map[string]string{
-		"tenantId": tenant, "agentExecutionId": ex.Id, "connectorBindingId": cb.Id, "workItemId": "", "secretRefUri": secret, "mcpToolName": tool,
+		"tenantId": tenant, "agentExecutionId": ex.Id, "connectorBindingId": cb.Id, "connectorBindingVersion": "1", "workItemId": "", "secretRefUri": secret, "mcpToolName": tool,
 		"toolInputJson": input, "actionCapabilityToken": token, "capabilityTokenJti": jti,
 	}})
 	if err != nil {

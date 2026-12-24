@@ -475,3 +475,36 @@ func (s *ControlPlaneServer) commitApprovalPostgres(ctx context.Context, c *appr
 	res.Consistency = s.State.nextConsistency()
 	return res, nil
 }
+
+// GetActionApprovalDecision lets a worker verify both early notifications
+// and timeouts using the exact execution and ticket that requested review.
+func (s *ControlPlaneServer) GetActionApprovalDecision(ctx context.Context, req *connect.Request[v1.GetActionApprovalDecisionRequest]) (*connect.Response[v1.GetActionApprovalDecisionResponse], error) {
+	m := req.Msg
+	_, sess, err := s.executionWorker(ctx, req.Header(), m.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	if !id.IsUUID(m.ApprovalRequestId) || !id.IsUUID(m.AgentExecutionId) || m.WorkItemId != "" && !id.IsUUID(m.WorkItemId) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("approval, execution and ticket IDs must be canonical UUIDs"))
+	}
+	var result *v1.GetActionApprovalDecisionResponse
+	if db := s.State.PGStore; db != nil {
+		result, err = db.GetActionApprovalDecision(ctx, sess, m)
+	} else {
+		s.State.mu.RLock()
+		defer s.State.mu.RUnlock()
+		a := s.State.approvals[m.ApprovalRequestId]
+		if a == nil || a.SubjectKind != "AGENT_MCP_ACTION" || a.TenantId != m.TenantId || a.AgentExecutionId != m.AgentExecutionId || a.WorkItemId != m.WorkItemId {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("action approval not found"))
+		}
+		grant := s.State.approvalGrants[a.TenantId+"|"+a.Id]
+		result, err = execution.ActionDecision(a.Status, a.CurrentPayloadJson, grant.edgeID, a.ExpiresAt.AsTime(), time.Now())
+		if err == nil && a.Status == "REJECTED" && len(a.Decisions) > 0 {
+			result.DecisionReason = a.Decisions[len(a.Decisions)-1].DecisionReason
+		}
+	}
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
+	}
+	return connect.NewResponse(result), nil
+}

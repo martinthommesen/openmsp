@@ -8,6 +8,7 @@ import {
   makeScopedMemorySecretVaultLayer,
 } from "@openmsp/connector-sdk"
 import {
+  ActionApprovalOutcome,
   ConnectorService,
   DEMO_IDS,
   IntelligenceService,
@@ -57,6 +58,77 @@ const startLoopbackServer = async (
 }
 
 describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)", () => {
+  it("reads each stored decision and rejects incomplete approval evidence", async () => {
+    const identity = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      workItemId: DEMO_IDS.workItemFjordBank1042,
+      agentExecutionId: "run",
+    }
+    const transport = createRouterTransport(({ service }) => {
+      service(IntelligenceService, {
+        getActionApprovalDecision(request) {
+          expect(request).toMatchObject(identity)
+          switch (request.approvalRequestId) {
+            case "waiting":
+              return {
+                outcome: ActionApprovalOutcome.PENDING,
+                remainingMs: 432,
+              }
+            case "expired":
+              return { outcome: ActionApprovalOutcome.EXPIRED }
+            case "rejected":
+              return {
+                outcome: ActionApprovalOutcome.REJECTED,
+                decisionReason: "Use another revision",
+              }
+            case "edge":
+              return {
+                outcome: ActionApprovalOutcome.APPROVED,
+                approvedPayloadJson: '{"revision":"432"}',
+                dispatchedEdgeTaskId: "edge-task",
+              }
+            case "missing-clock":
+              return { outcome: ActionApprovalOutcome.PENDING }
+            default:
+              return { outcome: ActionApprovalOutcome.APPROVED }
+          }
+        },
+      })
+    })
+    const acts = createOpenMspTemporalActivities({
+      runtimeLayer: Layer.mergeAll(
+        Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
+        makeUnconfiguredObserveOnlyReasoningLayer(),
+        makeScopedMemorySecretVaultLayer({}, { allowDevFallback: true }),
+      ),
+      controlPlaneUrl: "http://127.0.0.1:1",
+      getBearerToken: () => "tok",
+    })
+    const read = (approvalRequestId: string) =>
+      acts.getActionApprovalDecisionActivity({ ...identity, approvalRequestId })
+    await expect(read("waiting")).resolves.toEqual({
+      outcome: "PENDING",
+      remainingMs: 432,
+    })
+    await expect(read("expired")).resolves.toEqual({ outcome: "EXPIRED" })
+    await expect(read("rejected")).resolves.toEqual({
+      outcome: "REJECTED",
+      reason: "Use another revision",
+    })
+    await expect(read("edge")).resolves.toEqual({
+      outcome: "APPROVED",
+      approvalRequestId: "edge",
+      approvedPayloadJson: '{"revision":"432"}',
+      dispatchedEdgeTaskId: "edge-task",
+    })
+    for (const id of ["missing-clock", "missing-input"]) {
+      await expect(read(id)).rejects.toMatchObject({
+        type: "InvalidActionDecision",
+        nonRetryable: true,
+      })
+    }
+  })
+
   it("K08: unwraps Effect Exit so nonRetryable ApplicationFailure is NEVER hidden inside FiberFailure", async () => {
     const transport = createRouterTransport(({ service }) => {
       service(OperationsService, {
@@ -206,6 +278,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
                 id: "0193ea40-0000-7000-8000-00000000a001",
                 tenantId: req.tenantId,
                 connectorType: "gitops.argocd",
+                version: 1n,
                 name: swapNames ? "ZZZ-ArgoCD-Staging" : "AAA-ArgoCD-Staging",
                 enabled: true,
                 executionPlane: "CONTROL_PLANE",
@@ -218,6 +291,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
                 id: "0193ea40-0000-7000-8000-00000000a002",
                 tenantId: req.tenantId,
                 connectorType: "gitops.argocd",
+                version: 1n,
                 name: swapNames ? "AAA-ArgoCD-Prod-Edge" : "ZZZ-ArgoCD-Prod-Edge",
                 enabled: true,
                 executionPlane: "EDGE_MTLS",
@@ -247,6 +321,9 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           evaluateAgentAction: (req) => {
             evaluatedBindings.push(req.connectorBindingId)
             return {
+              connectorBindingId: req.connectorBindingId,
+              connectorBindingVersion: 1n,
+              expectedTargetPreconditionRevision: req.expectedTargetPreconditionRevision,
               outcome: PolicyOutcome.REQUIRE_HUMAN_APPROVAL,
               approvalRequestId: "apr-k05-1",
             }
@@ -575,6 +652,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k04-1",
+        connectorBindingVersion: "1",
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
         mcpToolName: argoCdRollbackTool.name,
@@ -582,6 +660,12 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         actionCapabilityToken: "cap-tok-1",
         capabilityTokenJti: "jti-k04",
       }
+      bindingVersion = 2n
+      await expect(
+        acts.submitProviderRemediationActivity(retryInput),
+      ).rejects.toThrow(/connector changed after evaluation/)
+      expect(argoPostCount).toBe(0)
+      bindingVersion = 1n
       await expect(
         acts.submitProviderRemediationActivity(retryInput),
       ).rejects.toThrow(/transient trace rpc outage/)
@@ -717,6 +801,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k15-pr",
+        connectorBindingVersion: "1",
         connectorBindingId: "gh-bind",
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/gitops`,
         mcpToolName: githubCreateRollbackPrTool.name,
@@ -1009,6 +1094,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k22",
+        connectorBindingVersion: "1",
         connectorBindingId: "k8s-bind-1",
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s`,
         mcpToolName: k8sRolloutRestartTool.name,
@@ -1074,6 +1160,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           tenantId: DEMO_IDS.tenantFjordBank,
           workItemId: DEMO_IDS.workItemFjordBank1042,
           agentExecutionId: "exec-k23-healthy",
+          connectorBindingVersion: "1",
           connectorBindingId: "k8s-bind-1",
           secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s`,
           mcpToolName: k8sDeletePodTool.name,
@@ -1094,6 +1181,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: "exec-k23-crash",
+        connectorBindingVersion: "1",
         connectorBindingId: "k8s-bind-1",
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s`,
         mcpToolName: k8sDeletePodTool.name,

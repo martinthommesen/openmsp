@@ -511,7 +511,7 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			if apr != nil && apr.TenantId == tenantID {
 				dbExecID = apr.AgentExecutionId
 				aprStatus = strings.ToLower(apr.Status)
-				sealedCap = s.State.sealedApprovalCaps[tenantID+"|"+aprID]
+				sealedCap = s.State.approvalGrants[tenantID+"|"+aprID].sealed
 			}
 			s.State.mu.RUnlock()
 			if aprStatus == "" {

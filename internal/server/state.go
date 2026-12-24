@@ -428,7 +428,7 @@ type State struct {
 	agentTraces             map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
 	traceFrameSeen          map[string]map[string]struct{}
 	approvals               map[string]*v1.ApprovalRequestSummary
-	sealedApprovalCaps      map[string]string // "tenantID|approvalID" -> KMS-sealed capability token
+	approvalGrants          map[string]approvalGrant
 	connectors              map[string]*v1.ConnectorBinding
 	edgeTasks               map[string]*queuedEdgeTask // rawTokenID -> task
 	edgeTaskByIdem          map[string]string          // "tenantID|idemKey" -> rawTokenID
@@ -936,7 +936,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		agentTraces:             make(map[string][]*v1.AgentTraceFrame),
 		traceFrameSeen:          make(map[string]map[string]struct{}),
 		approvals:               make(map[string]*v1.ApprovalRequestSummary),
-		sealedApprovalCaps:      make(map[string]string),
+		approvalGrants:          make(map[string]approvalGrant),
 		connectors:              make(map[string]*v1.ConnectorBinding),
 		edgeTasks:               make(map[string]*queuedEdgeTask),
 		edgeTaskByIdem:          make(map[string]string),

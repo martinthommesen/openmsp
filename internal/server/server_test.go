@@ -247,6 +247,14 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 		t.Fatalf("expected quorum satisfied + real Edge task queued with JTI, got %+v", vote2.Msg)
 	}
 
+	decision, err := agentIntel.GetActionApprovalDecision(ctx, connect.NewRequest(&v1.GetActionApprovalDecisionRequest{
+		TenantId: id.DemoTenantFjordBankID, WorkItemId: id.DemoWorkItemFjordBank1042ID,
+		AgentExecutionId: id.DemoAgentExec701ID, ApprovalRequestId: aprID,
+	}))
+	if err != nil || decision.Msg.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_APPROVED || decision.Msg.DispatchedEdgeTaskId != vote2.Msg.QueuedEdgeTaskId || decision.Msg.ApprovedPayloadJson != modRes.Msg.Approval.CurrentPayloadJson {
+		t.Fatalf("approved edge task missing from worker decision: %v, %v", decision, err)
+	}
+
 	// 5. Verify Tier-2 Catalog Autopilot + single-use ConsumeActionCapability RPC
 	olAgentOpt, _ := bearerOption(t, state, id.DeterministicV5("actor:agent-fulfill-v1"), "agent_worker", id.DemoTenantOsloLogisticsID)
 	olIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, olAgentOpt)

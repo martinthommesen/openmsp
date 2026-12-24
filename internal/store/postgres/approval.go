@@ -472,3 +472,33 @@ func (s *Store) CastApprovalDecisionAtomic(
 	})
 	return updated, quorumSatisfied, sealed, err
 }
+
+// GetActionApprovalDecision waits for any vote already updating this row.
+// An unlocked snapshot at the deadline could incorrectly expire an approved action.
+func (s *Store) GetActionApprovalDecision(ctx context.Context, sess SessionContext, req *v1.GetActionApprovalDecisionRequest) (*v1.GetActionApprovalDecisionResponse, error) {
+	var result *v1.GetActionApprovalDecisionResponse
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var status, payload, edgeID string
+		var expires, now time.Time
+		err := tx.QueryRow(ctx, `
+            SELECT status, current_payload::text, COALESCE(dispatched_edge_task_id,''),expires_at,clock_timestamp()
+              FROM public.approval_requests
+             WHERE tenant_id=$1 AND id=$2 AND subject_kind='agent_mcp_action'
+               AND agent_execution_id=$3 AND work_item_id IS NOT DISTINCT FROM NULLIF($4::text,'')::uuid
+               FOR SHARE`, req.TenantId, req.ApprovalRequestId, req.AgentExecutionId, req.WorkItemId).Scan(&status, &payload, &edgeID, &expires, &now)
+		if err != nil {
+			return err
+		}
+		result, err = execution.ActionDecision(strings.ToUpper(status), payload, edgeID, expires, now)
+		if err != nil || result.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_REJECTED {
+			return err
+		}
+		// Query after taking the lock so we also see a just-committed rejection.
+		return tx.QueryRow(ctx, `
+            SELECT COALESCE(decision_reason,'')
+              FROM public.approval_decisions
+             WHERE tenant_id=$1 AND approval_request_id=$2 AND NOT approved
+             ORDER BY decided_at DESC LIMIT 1`, req.TenantId, req.ApprovalRequestId).Scan(&result.DecisionReason)
+	})
+	return result, err
+}

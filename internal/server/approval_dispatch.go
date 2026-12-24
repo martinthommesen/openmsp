@@ -17,6 +17,11 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type approvalGrant struct {
+	sealed string
+	edgeID string
+}
+
 // The final vote, capability and worker notification describe one action.
 // Build that action once and commit it with the approval in the selected store.
 type approvalDispatch struct {
@@ -37,11 +42,29 @@ func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, 
 	if ex == nil || ex.TemporalWorkflowId == "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the execution has no workflow to notify"))
 	}
-	d := &approvalDispatch{status: "APPROVAL_REJECTED"}
+	d := &approvalDispatch{frame: &v1.AgentTraceFrame{
+		FrameId:   "decision:" + apr.Id,
+		Timestamp: timestamppb.New(now),
+	}}
 	if apr.Status == "APPROVED" {
 		if err := d.grant(ctx, s, c, apr, now); err != nil {
 			return nil, err
 		}
+	} else {
+		// Readers stop tailing on the first terminal update. Commit the
+		// rejection and the reason before waking the waiting workflow.
+		d.status = "APPROVAL_REJECTED"
+		detail, err := json.Marshal(map[string]string{
+			"executionStatus":   d.status,
+			"approvalRequestId": apr.Id,
+			"reason":            c.request.DecisionReason,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.frame.Phase = v1.TracePhase_TRACE_PHASE_COMPLETE
+		d.frame.Summary = fmt.Sprintf("Reviewers rejected %s. %s", apr.McpToolName, c.request.DecisionReason)
+		d.frame.TokenizedDetailJson = string(detail)
 	}
 	d.signal = temporal.WALDispatchEnvelope{
 		DispatchKind: "signal_approval",
@@ -50,16 +73,10 @@ func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, 
 		RunID:        ex.TemporalRunId,
 		SignalName:   temporal.SignalApprovalDecided,
 		ApprovalSignal: &temporal.ApprovalDecisionSignalPayload{
-			TenantID:              apr.TenantId,
-			ApprovalRequestID:     apr.Id,
-			AgentExecutionID:      ex.Id,
-			WorkItemID:            apr.WorkItemId,
-			Approved:              apr.Status == "APPROVED",
-			ApprovedPayloadJSON:   apr.CurrentPayloadJson,
-			ApprovedPayloadSHA256: apr.CurrentPayloadJcsSha256,
-			CapabilityTokenJTI:    d.jti,
-			DispatchedEdgeTaskID:  d.edgeID,
-			DecisionReason:        c.request.DecisionReason,
+			TenantID:          apr.TenantId,
+			ApprovalRequestID: apr.Id,
+			AgentExecutionID:  ex.Id,
+			WorkItemID:        apr.WorkItemId,
 		},
 	}
 	return d, nil
@@ -81,10 +98,7 @@ func (d *approvalDispatch) grant(ctx context.Context, s *State, c *approvalChoic
 	if err != nil {
 		return err
 	}
-	d.frame = &v1.AgentTraceFrame{
-		Timestamp:           timestamppb.New(now),
-		TokenizedDetailJson: apr.CurrentPayloadJson,
-	}
+	d.frame.TokenizedDetailJson = apr.CurrentPayloadJson
 	if cb := c.binding; cb != nil && cb.ExecutionPlane == "EDGE_MTLS" {
 		if cb.EdgeZone == "" {
 			return errors.New("the approved connector requires an edge zone")
@@ -153,14 +167,12 @@ func (d *approvalDispatch) persist(ctx context.Context, tx pgx.Tx, apr *v1.Appro
 			return errors.New("an edge task already exists for this approval")
 		}
 	}
-	var frames []*v1.AgentTraceFrame
-	if d.frame != nil {
+	if apr.Status == "APPROVED" {
 		if err := postgres.StoreApprovalSealedCapabilityTx(ctx, tx, tenant, apr.Id, d.sealedCapability, d.edgeID); err != nil {
 			return err
 		}
-		frames = append(frames, d.frame)
 	}
-	if err := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenant, execID, d.status, frames); err != nil {
+	if err := postgres.UpdateAgentExecutionStatusTx(ctx, tx, tenant, execID, d.status, []*v1.AgentTraceFrame{d.frame}); err != nil {
 		return err
 	}
 	if d.entry != nil {
@@ -203,14 +215,14 @@ func (d *approvalDispatch) commitLocked(ctx context.Context, s *State, apr *v1.A
 	}
 	if d.task != nil {
 		s.enqueueEdgeTaskLocked(apr.TenantId, d.zone, ex.Id, d.edgeID, ClassifyRegisteredMCPTool(apr.McpToolName), d.task, now)
-	} else if d.sealedCapability != "" {
-		s.sealedApprovalCaps[apr.TenantId+"|"+apr.Id] = d.sealedCapability
+	}
+	if apr.Status == "APPROVED" {
+		s.approvalGrants[apr.TenantId+"|"+apr.Id] = approvalGrant{sealed: d.sealedCapability, edgeID: d.edgeID}
 	}
 	ex.Status = d.status
-	if d.frame != nil {
-		d.frame.StepIndex = int64(len(s.agentTraces[ex.Id]) + 1)
-		s.agentTraces[ex.Id] = append(s.agentTraces[ex.Id], d.frame)
-	} else {
+	d.frame.StepIndex = int64(len(s.agentTraces[ex.Id]) + 1)
+	s.agentTraces[ex.Id] = append(s.agentTraces[ex.Id], d.frame)
+	if apr.Status == "REJECTED" {
 		ex.CompletedAt = apr.ResolvedAt
 	}
 	s.notifyTraceUpdatedLocked()

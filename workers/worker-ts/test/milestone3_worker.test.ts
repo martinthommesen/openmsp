@@ -1016,6 +1016,9 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
             evaluateCalls += 1
             recordedEvaluatedInputJson = req.proposedToolInputJson
             return {
+              connectorBindingId: req.connectorBindingId,
+              connectorBindingVersion: 1n,
+              expectedTargetPreconditionRevision: req.expectedTargetPreconditionRevision,
               outcome: 2, // REQUIRE_HUMAN_APPROVAL
               approvalRequestId: "apr-zero-tok-1",
             }
@@ -1149,6 +1152,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
         agentExecutionId: DEMO_IDS.agentExec701,
+        connectorBindingVersion: validEval.connectorBindingVersion,
         connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
         secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
         mcpToolName: argoCdRollbackTool.name,

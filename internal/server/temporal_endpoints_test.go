@@ -517,9 +517,10 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 			sawOrder = true
 		}
 		if d.DispatchKind == "signal_approval" && d.TenantID == id.DemoTenantOsloLogisticsID && d.ApprovalSignal != nil && d.ApprovalSignal.ApprovalRequestID == approvalID {
-			// M3H-Q3: ApprovalDecisionSignalPayload struct does not even carry an ActionCapabilityToken field!
+			// A notification carries only the IDs needed to read the decision.
 			rawSig, _ := json.Marshal(d.ApprovalSignal)
-			if strings.Contains(string(rawSig), "omsp.cap.v1") || strings.Contains(string(rawSig), "action_capability_token") {
+			var fields map[string]string
+			if json.Unmarshal(rawSig, &fields) != nil || len(fields) != 4 || fields["agentExecutionId"] == "" || fields["workItemId"] == "" || fields["tenantId"] != d.TenantID || fields["approvalRequestId"] != approvalID {
 				t.Fatalf("expected zero bearer token in ApprovalDecisionSignalPayload, got %s", string(rawSig))
 			}
 			sawZeroTokenSignal = true

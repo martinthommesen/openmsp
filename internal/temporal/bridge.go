@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V3.String()
+	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V4.String()
 	TaskQueueDiscovery = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_DISCOVERY_V2.String()
 )
 
@@ -127,17 +127,12 @@ type TopologyRefreshInput struct {
 	ConnectorBindingID string `json:"connectorBindingId"`
 }
 
+// Approval notifications only wake the workflow. The worker reads the committed decision.
 type ApprovalDecisionSignalPayload struct {
-	TenantID              string `json:"tenantId"`
-	ApprovalRequestID     string `json:"approvalRequestId"`
-	AgentExecutionID      string `json:"agentExecutionId"`
-	WorkItemID            string `json:"workItemId"`
-	Approved              bool   `json:"approved"`
-	ApprovedPayloadJSON   string `json:"approvedPayloadJson"`
-	ApprovedPayloadSHA256 string `json:"approvedPayloadJcsSha256"`
-	CapabilityTokenJTI    string `json:"capabilityTokenJti,omitempty"`
-	DispatchedEdgeTaskID  string `json:"dispatchedEdgeTaskId,omitempty"`
-	DecisionReason        string `json:"decisionReason,omitempty"`
+	TenantID          string `json:"tenantId"`
+	ApprovalRequestID string `json:"approvalRequestId"`
+	AgentExecutionID  string `json:"agentExecutionId"`
+	WorkItemID        string `json:"workItemId"`
 }
 
 type EdgeCompletionSignalPayload struct {

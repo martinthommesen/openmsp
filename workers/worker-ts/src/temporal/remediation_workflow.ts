@@ -6,7 +6,7 @@ import {
 } from "@temporalio/workflow"
 
 import type {
-  ApprovalDecisionSignalPayload,
+  ApprovedAction,
   EdgeCompletionSignalPayload,
   FinalizeRemediationOutcomeInput,
   IncidentTriageWorkflowInput,
@@ -114,7 +114,7 @@ export async function remediateIncident(
   evaluation: TriageEvaluationActivityResult,
   correlated: ReadonlySet<string>,
   edgeBuffer: ReadonlyArray<EdgeCompletionSignalPayload>,
-  approval?: ApprovalDecisionSignalPayload,
+  approval?: ApprovedAction,
 ): Promise<IncidentTriageWorkflowOutput> {
   const { tenantId, workItemId } = input
   const {
@@ -132,18 +132,15 @@ export async function remediateIncident(
     connectorBindingId,
     secretRefUri,
     mcpToolName,
-    toolInputJson:
-      approval?.approvedPayloadJson || evaluation.proposedToolInputJson,
+    toolInputJson: approval
+      ? approval.approvedPayloadJson
+      : evaluation.proposedToolInputJson,
   }
   const authorization = {
-    actionCapabilityToken:
-      approval?.actionCapabilityToken || evaluation.actionCapabilityToken,
-    capabilityTokenJti:
-      approval?.capabilityTokenJti || evaluation.capabilityTokenJti,
+    actionCapabilityToken: approval ? "" : evaluation.actionCapabilityToken,
+    capabilityTokenJti: approval ? "" : evaluation.capabilityTokenJti,
   }
-  const edge =
-    evaluation.executionPlane === "EDGE_MTLS" ||
-    !!approval?.dispatchedEdgeTaskId
+  const edge = evaluation.executionPlane === "EDGE_MTLS"
 
   async function finish(
     decision: Decision,
@@ -202,6 +199,18 @@ export async function remediateIncident(
     }
   }
 
+  if (
+    approval &&
+    (!approval.approvedPayloadJson.trim() ||
+      approval.approvalRequestId !== evaluation.approvalRequestId ||
+      edge !== Boolean(approval.dispatchedEdgeTaskId))
+  ) {
+    return finish({
+      outcome: "RECONCILIATION_REQUIRED",
+      summary:
+        "The recorded approval does not match the evaluated action. Check the request and dispatch before retrying.",
+    })
+  }
   if (edge) {
     let taskId = approval?.dispatchedEdgeTaskId
     if (!approval) {
@@ -294,6 +303,7 @@ export async function remediateIncident(
   try {
     submission = await submitActivities.submitProviderRemediationActivity({
       ...tool,
+      connectorBindingVersion: evaluation.connectorBindingVersion,
       ...authorization,
       ...(approval ? { approvalRequestId: approval.approvalRequestId } : {}),
       ...(expectedPreconditionRevision ? { expectedPreconditionRevision } : {}),

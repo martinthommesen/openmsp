@@ -1,6 +1,9 @@
 package execution
 
 import (
+	"errors"
+	"time"
+
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 )
 
@@ -59,4 +62,34 @@ type Amendment struct {
 	Digest      string
 	BlastRadius string
 	Decision    string
+}
+
+// ActionDecision hides the draft until approved. The deadline only applies
+// to pending proposals. A delayed worker may still observe an earlier commit.
+func ActionDecision(status, body, edgeID string, expires, now time.Time) (*v1.GetActionApprovalDecisionResponse, error) {
+	r := &v1.GetActionApprovalDecisionResponse{}
+	switch status {
+	case "PENDING":
+		if !now.Before(expires) {
+			r.Outcome = v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_EXPIRED
+			break
+		}
+		r.Outcome = v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_PENDING
+		remaining := min(45*time.Minute, expires.Sub(now))
+		r.RemainingMs = uint32((remaining + time.Millisecond - 1) / time.Millisecond)
+	case "REJECTED":
+		r.Outcome = v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_REJECTED
+	case "EXPIRED":
+		r.Outcome = v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_EXPIRED
+	case "APPROVED":
+		if body == "" {
+			return nil, errors.New("approved action has no tool input")
+		}
+		r.Outcome = v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_APPROVED
+		r.ApprovedPayloadJson = body
+		r.DispatchedEdgeTaskId = edgeID
+	default:
+		return nil, errors.New("unknown action approval status")
+	}
+	return r, nil
 }

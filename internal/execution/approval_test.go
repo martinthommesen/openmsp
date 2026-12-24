@@ -3,6 +3,7 @@ package execution
 import (
 	"slices"
 	"testing"
+	"time"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 )
@@ -28,5 +29,28 @@ func TestProductionServicesRequireIndependentCoverage(t *testing.T) {
 	vote(false, "new", "orders")
 	if !UpdateQuorum(apr) || !slices.Equal(q.SatisfiedCfsUris, q.AllProductionCfsUris) {
 		t.Fatalf("complete coverage: %v", q)
+	}
+}
+
+func TestCommittedApprovalBeatsDelayedNotification(t *testing.T) {
+	deadline := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		status string
+		want   v1.ActionApprovalOutcome
+	}{
+		{"APPROVED", v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_APPROVED},
+		{"REJECTED", v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_REJECTED},
+		{"PENDING", v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_EXPIRED},
+		{"EXPIRED", v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_EXPIRED},
+	} {
+		for _, now := range []time.Time{deadline, deadline.Add(time.Minute)} {
+			result, err := ActionDecision(test.status, "{}", "edge", deadline, now)
+			if err != nil || result.Outcome != test.want || result.RemainingMs != 0 {
+				t.Fatalf("%s: %v %v", test.status, result, err)
+			}
+			if test.status != "APPROVED" && (result.ApprovedPayloadJson != "" || result.DispatchedEdgeTaskId != "") {
+				t.Fatalf("unexpected dispatch: %v", result)
+			}
+		}
 	}
 }

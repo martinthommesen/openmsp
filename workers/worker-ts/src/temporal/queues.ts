@@ -9,7 +9,7 @@ export const workerTaskQueues = (
   requested: readonly string[] = [],
 ): string[] => {
   const current = [
-    TemporalTaskQueue.TRIAGE_V3,
+    TemporalTaskQueue.TRIAGE_V4,
     TemporalTaskQueue.CATALOG_V3,
     TemporalTaskQueue.DISCOVERY_V2,
   ].map((value) => String(enumToJson(TemporalTaskQueueSchema, value)))

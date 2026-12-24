@@ -24,6 +24,9 @@ service IntelligenceService {
   rpc ListApprovalRequests(ListApprovalRequestsRequest) returns (ListApprovalRequestsResponse);
   rpc GetApprovalRequest(GetApprovalRequestRequest) returns (GetApprovalRequestResponse);
   rpc DecideApprovalRequest(DecideApprovalRequestRequest) returns (DecideApprovalRequestResponse);
+  // Worker read after a review notification or deadline. Decisions live in the
+  // control plane and a delayed notification must not override the final vote.
+  rpc GetActionApprovalDecision(GetActionApprovalDecisionRequest) returns (GetActionApprovalDecisionResponse);
 
   rpc AppendAgentTraceFrames(AppendAgentTraceFramesRequest) returns (AppendAgentTraceFramesResponse);
   rpc StreamAgentTrace(StreamAgentTraceRequest) returns (stream StreamAgentTraceResponse);
@@ -195,6 +198,32 @@ message RecordProviderOutcomeRequest {
 }
 
 message RecordProviderOutcomeResponse {}
+
+enum ActionApprovalOutcome {
+  ACTION_APPROVAL_OUTCOME_UNSPECIFIED = 0;
+  ACTION_APPROVAL_OUTCOME_PENDING = 1;
+  ACTION_APPROVAL_OUTCOME_APPROVED = 2;
+  ACTION_APPROVAL_OUTCOME_REJECTED = 3;
+  ACTION_APPROVAL_OUTCOME_EXPIRED = 4;
+}
+
+message GetActionApprovalDecisionRequest {
+  string tenant_id = 1;
+  string work_item_id = 2;
+  string agent_execution_id = 3;
+  string approval_request_id = 4;
+}
+
+message GetActionApprovalDecisionResponse {
+  ActionApprovalOutcome outcome = 1;
+  // Only present while pending. Calculated by the store that accepts the vote.
+  uint32 remaining_ms = 2;
+  // Only present on approval. Capabilities are redeemed separately.
+  string approved_payload_json = 3;
+  string dispatched_edge_task_id = 4;
+  // Only present for a rejection.
+  string decision_reason = 5;
+}
 
 message ApprovalDecisionRecord {
   string id = 1;

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -168,5 +169,69 @@ func TestConcurrentBlastReservationsRespectTenantLimit(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Errorf("reservations after %v: got %d want %d (%v)", tc.after, got, tc.want, err)
 		}
+	}
+}
+
+func TestWorkerDecisionWaitsForUncommittedVote(t *testing.T) {
+	st, _, tenant, _, sess := openHardeningTestStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ex, err := st.CreateOrGetAgentExecution(ctx, sess, &v1.AgentExecution{
+		TenantId: tenant, Status: "RUNNING", EffectiveTier: v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, digest, err := audit.CanonicalizeJCS(map[string]any{"replicas": 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr := &v1.ApprovalRequestSummary{
+		TenantId: tenant, SubjectKind: "AGENT_MCP_ACTION", AgentExecutionId: ex.Id,
+		RequesterPseudonymId: id.NewV7(), McpToolName: "k8s.scaleDeployment",
+		CurrentPayloadJson: string(input), CurrentPayloadJcsSha256: digest,
+	}
+	if _, err := st.CreateApprovalRequest(ctx, sess, apr, nil); err != nil {
+		t.Fatal(err)
+	}
+	outcome := make(chan error, 1)
+	_, _, _, err = st.CastApprovalDecisionAtomic(ctx, sess, tenant, apr.Id, sess.ActorPseudonymID, apr.RequesterPseudonymId, digest, false, false, nil, "deployment on hold", nil, func(tx pgx.Tx, _ *v1.ApprovalRequestSummary, _ string) error {
+		go func() {
+			d, err := st.GetActionApprovalDecision(ctx, sess, &v1.GetActionApprovalDecisionRequest{
+				TenantId: tenant, AgentExecutionId: ex.Id, ApprovalRequestId: apr.Id,
+			})
+			if err == nil && (d.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_REJECTED || d.DecisionReason != "deployment on hold" || d.ApprovedPayloadJson != "") {
+				err = fmt.Errorf("unexpected worker decision: %v", d)
+			}
+			outcome <- err
+		}()
+		// Release the transaction only once the reader has reached our row.
+		for {
+			var waiting bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))").Scan(&waiting); err != nil {
+				return err
+			}
+			if waiting {
+				return nil
+			}
+			select {
+			case err := <-outcome:
+				return fmt.Errorf("reader bypassed uncommitted vote: %v", err)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-outcome:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

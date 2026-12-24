@@ -111,26 +111,6 @@ export async function incidentTriageWorkflow(
     }
   })
 
-  const findMatchingApproval = (
-    agentExecutionId: string,
-    expectedApprovalRequestId: string,
-  ): ApprovalDecisionSignalPayload | undefined => {
-    for (let i = approvalBuffer.length - 1; i >= 0; i -= 1) {
-      const candidate = approvalBuffer[i]!
-      if (candidate.agentExecutionId !== agentExecutionId) {
-        continue
-      }
-      if (
-        expectedApprovalRequestId &&
-        candidate.approvalRequestId !== expectedApprovalRequestId
-      ) {
-        continue
-      }
-      return candidate
-    }
-    return undefined
-  }
-
   try {
     const evalRes = await activities.prepareAndEvaluateTriageActivity({
       ...input,
@@ -173,60 +153,70 @@ export async function incidentTriageWorkflow(
       return await remediateIncident(input, evalRes, correlatedAlarmIds, edgeBuffer)
     }
 
-    // REQUIRE_HUMAN_APPROVAL -> suspend cleanly awaiting Four-Eyes Quorum signal (`45m` aligned TTL)
-    const quorumArrived = await condition(
-      () =>
-        findMatchingApproval(
-          evalRes.agentExecutionId,
-          evalRes.approvalRequestId,
-        ) !== undefined,
-      "45 minutes",
-    )
-    const matchedApproval = findMatchingApproval(
-      evalRes.agentExecutionId,
-      evalRes.approvalRequestId,
-    )
-    // K09: Distinguish APPROVAL_EXPIRED vs APPROVAL_REJECTED cleanly; NEVER call cleanupCancelledExecutionActivity!
-    if (!quorumArrived || !matchedApproval) {
-      const reason = "Four-Eyes Approval quorum expired after 45m"
-      await activities.recordApprovalRejectionActivity({
-        tenantId: input.tenantId,
-        workItemId: input.workItemId,
-        agentExecutionId: evalRes.agentExecutionId,
-        approvalRequestId: evalRes.approvalRequestId,
-        outcome: "APPROVAL_EXPIRED",
-        reason,
-      })
-      return {
-        tenantId: input.tenantId,
-        workItemId: input.workItemId,
-        agentExecutionId: evalRes.agentExecutionId,
-        status: "APPROVAL_EXPIRED",
-        detail: reason,
-      }
+    const review = {
+      tenantId: input.tenantId,
+      workItemId: input.workItemId,
+      agentExecutionId: evalRes.agentExecutionId,
+      approvalRequestId: evalRes.approvalRequestId,
     }
+    if (
+      evalRes.gateOutcome !== "REQUIRE_HUMAN_APPROVAL" ||
+      !review.approvalRequestId
+    )
+      throw ApplicationFailure.nonRetryable(
+        "Missing approval identity",
+        "InvalidApprovalRequest",
+      )
 
-    if (!matchedApproval.approved) {
+    // Signals only wake this workflow. Check the durable record at least twice
+    // per ten-minute grant lifetime in case delivery is delayed or lost.
+    const recoveryInterval = 5 * 60_000
+    let wait = recoveryInterval
+    for (;;) {
+      await condition(
+        () =>
+          approvalBuffer.some(
+            (candidate) =>
+              candidate.agentExecutionId === review.agentExecutionId &&
+              candidate.approvalRequestId === review.approvalRequestId,
+          ),
+        wait,
+      )
+      approvalBuffer.length = 0
+      const decision =
+        await activities.getActionApprovalDecisionActivity(review)
+      if (decision.outcome === "PENDING") {
+        wait = Math.min(recoveryInterval, decision.remainingMs)
+        continue
+      }
+      if (decision.outcome === "APPROVED")
+        return await remediateIncident(
+          input,
+          evalRes,
+          correlatedAlarmIds,
+          edgeBuffer,
+          decision,
+        )
+
+      const outcome =
+        decision.outcome === "EXPIRED"
+          ? "APPROVAL_EXPIRED"
+          : "APPROVAL_REJECTED"
       const reason =
-        matchedApproval.decisionReason || "Rejected by human reviewer"
-      await activities.recordApprovalRejectionActivity({
-        tenantId: input.tenantId,
-        workItemId: input.workItemId,
-        agentExecutionId: evalRes.agentExecutionId,
-        approvalRequestId: evalRes.approvalRequestId,
-        outcome: "APPROVAL_REJECTED",
-        reason,
-      })
+        decision.outcome === "EXPIRED"
+          ? "The review deadline passed without approval."
+          : decision.reason || "Rejected by a reviewer"
+      if (decision.outcome === "EXPIRED") {
+        await activities.recordApprovalExpiryActivity({ ...review, reason })
+      }
       return {
         tenantId: input.tenantId,
         workItemId: input.workItemId,
         agentExecutionId: evalRes.agentExecutionId,
-        status: "APPROVAL_REJECTED",
+        status: outcome,
         detail: reason,
       }
     }
-
-    return await remediateIncident(input, evalRes, correlatedAlarmIds, edgeBuffer, matchedApproval)
   } catch (err) {
     if (isCancellation(err)) {
       if (activeAgentExecutionId) {

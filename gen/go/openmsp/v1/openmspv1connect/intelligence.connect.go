@@ -66,6 +66,9 @@ const (
 	// IntelligenceServiceDecideApprovalRequestProcedure is the fully-qualified name of the
 	// IntelligenceService's DecideApprovalRequest RPC.
 	IntelligenceServiceDecideApprovalRequestProcedure = "/openmsp.v1.IntelligenceService/DecideApprovalRequest"
+	// IntelligenceServiceGetActionApprovalDecisionProcedure is the fully-qualified name of the
+	// IntelligenceService's GetActionApprovalDecision RPC.
+	IntelligenceServiceGetActionApprovalDecisionProcedure = "/openmsp.v1.IntelligenceService/GetActionApprovalDecision"
 	// IntelligenceServiceAppendAgentTraceFramesProcedure is the fully-qualified name of the
 	// IntelligenceService's AppendAgentTraceFrames RPC.
 	IntelligenceServiceAppendAgentTraceFramesProcedure = "/openmsp.v1.IntelligenceService/AppendAgentTraceFrames"
@@ -89,6 +92,9 @@ type IntelligenceServiceClient interface {
 	ListApprovalRequests(context.Context, *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error)
 	GetApprovalRequest(context.Context, *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error)
 	DecideApprovalRequest(context.Context, *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error)
+	// Worker read after a review notification or deadline. Decisions live in the
+	// control plane and a delayed notification must not override the final vote.
+	GetActionApprovalDecision(context.Context, *connect.Request[v1.GetActionApprovalDecisionRequest]) (*connect.Response[v1.GetActionApprovalDecisionResponse], error)
 	AppendAgentTraceFrames(context.Context, *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error)
 	StreamAgentTrace(context.Context, *connect.Request[v1.StreamAgentTraceRequest]) (*connect.ServerStreamForClient[v1.StreamAgentTraceResponse], error)
 }
@@ -170,6 +176,12 @@ func NewIntelligenceServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithSchema(intelligenceServiceMethods.ByName("DecideApprovalRequest")),
 			connect.WithClientOptions(opts...),
 		),
+		getActionApprovalDecision: connect.NewClient[v1.GetActionApprovalDecisionRequest, v1.GetActionApprovalDecisionResponse](
+			httpClient,
+			baseURL+IntelligenceServiceGetActionApprovalDecisionProcedure,
+			connect.WithSchema(intelligenceServiceMethods.ByName("GetActionApprovalDecision")),
+			connect.WithClientOptions(opts...),
+		),
 		appendAgentTraceFrames: connect.NewClient[v1.AppendAgentTraceFramesRequest, v1.AppendAgentTraceFramesResponse](
 			httpClient,
 			baseURL+IntelligenceServiceAppendAgentTraceFramesProcedure,
@@ -187,19 +199,20 @@ func NewIntelligenceServiceClient(httpClient connect.HTTPClient, baseURL string,
 
 // intelligenceServiceClient implements IntelligenceServiceClient.
 type intelligenceServiceClient struct {
-	createAgentExecution     *connect.Client[v1.CreateAgentExecutionRequest, v1.CreateAgentExecutionResponse]
-	getAgentExecution        *connect.Client[v1.GetAgentExecutionRequest, v1.GetAgentExecutionResponse]
-	listAgentExecutions      *connect.Client[v1.ListAgentExecutionsRequest, v1.ListAgentExecutionsResponse]
-	cancelAgentExecution     *connect.Client[v1.CancelAgentExecutionRequest, v1.CancelAgentExecutionResponse]
-	evaluateAgentAction      *connect.Client[v1.EvaluateAgentActionRequest, v1.EvaluateAgentActionResponse]
-	consumeActionCapability  *connect.Client[v1.ConsumeActionCapabilityRequest, v1.ConsumeActionCapabilityResponse]
-	reserveProviderOperation *connect.Client[v1.ReserveProviderOperationRequest, v1.ReserveProviderOperationResponse]
-	recordProviderOutcome    *connect.Client[v1.RecordProviderOutcomeRequest, v1.RecordProviderOutcomeResponse]
-	listApprovalRequests     *connect.Client[v1.ListApprovalRequestsRequest, v1.ListApprovalRequestsResponse]
-	getApprovalRequest       *connect.Client[v1.GetApprovalRequestRequest, v1.GetApprovalRequestResponse]
-	decideApprovalRequest    *connect.Client[v1.DecideApprovalRequestRequest, v1.DecideApprovalRequestResponse]
-	appendAgentTraceFrames   *connect.Client[v1.AppendAgentTraceFramesRequest, v1.AppendAgentTraceFramesResponse]
-	streamAgentTrace         *connect.Client[v1.StreamAgentTraceRequest, v1.StreamAgentTraceResponse]
+	createAgentExecution      *connect.Client[v1.CreateAgentExecutionRequest, v1.CreateAgentExecutionResponse]
+	getAgentExecution         *connect.Client[v1.GetAgentExecutionRequest, v1.GetAgentExecutionResponse]
+	listAgentExecutions       *connect.Client[v1.ListAgentExecutionsRequest, v1.ListAgentExecutionsResponse]
+	cancelAgentExecution      *connect.Client[v1.CancelAgentExecutionRequest, v1.CancelAgentExecutionResponse]
+	evaluateAgentAction       *connect.Client[v1.EvaluateAgentActionRequest, v1.EvaluateAgentActionResponse]
+	consumeActionCapability   *connect.Client[v1.ConsumeActionCapabilityRequest, v1.ConsumeActionCapabilityResponse]
+	reserveProviderOperation  *connect.Client[v1.ReserveProviderOperationRequest, v1.ReserveProviderOperationResponse]
+	recordProviderOutcome     *connect.Client[v1.RecordProviderOutcomeRequest, v1.RecordProviderOutcomeResponse]
+	listApprovalRequests      *connect.Client[v1.ListApprovalRequestsRequest, v1.ListApprovalRequestsResponse]
+	getApprovalRequest        *connect.Client[v1.GetApprovalRequestRequest, v1.GetApprovalRequestResponse]
+	decideApprovalRequest     *connect.Client[v1.DecideApprovalRequestRequest, v1.DecideApprovalRequestResponse]
+	getActionApprovalDecision *connect.Client[v1.GetActionApprovalDecisionRequest, v1.GetActionApprovalDecisionResponse]
+	appendAgentTraceFrames    *connect.Client[v1.AppendAgentTraceFramesRequest, v1.AppendAgentTraceFramesResponse]
+	streamAgentTrace          *connect.Client[v1.StreamAgentTraceRequest, v1.StreamAgentTraceResponse]
 }
 
 // CreateAgentExecution calls openmsp.v1.IntelligenceService.CreateAgentExecution.
@@ -257,6 +270,11 @@ func (c *intelligenceServiceClient) DecideApprovalRequest(ctx context.Context, r
 	return c.decideApprovalRequest.CallUnary(ctx, req)
 }
 
+// GetActionApprovalDecision calls openmsp.v1.IntelligenceService.GetActionApprovalDecision.
+func (c *intelligenceServiceClient) GetActionApprovalDecision(ctx context.Context, req *connect.Request[v1.GetActionApprovalDecisionRequest]) (*connect.Response[v1.GetActionApprovalDecisionResponse], error) {
+	return c.getActionApprovalDecision.CallUnary(ctx, req)
+}
+
 // AppendAgentTraceFrames calls openmsp.v1.IntelligenceService.AppendAgentTraceFrames.
 func (c *intelligenceServiceClient) AppendAgentTraceFrames(ctx context.Context, req *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error) {
 	return c.appendAgentTraceFrames.CallUnary(ctx, req)
@@ -282,6 +300,9 @@ type IntelligenceServiceHandler interface {
 	ListApprovalRequests(context.Context, *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error)
 	GetApprovalRequest(context.Context, *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error)
 	DecideApprovalRequest(context.Context, *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error)
+	// Worker read after a review notification or deadline. Decisions live in the
+	// control plane and a delayed notification must not override the final vote.
+	GetActionApprovalDecision(context.Context, *connect.Request[v1.GetActionApprovalDecisionRequest]) (*connect.Response[v1.GetActionApprovalDecisionResponse], error)
 	AppendAgentTraceFrames(context.Context, *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error)
 	StreamAgentTrace(context.Context, *connect.Request[v1.StreamAgentTraceRequest], *connect.ServerStream[v1.StreamAgentTraceResponse]) error
 }
@@ -359,6 +380,12 @@ func NewIntelligenceServiceHandler(svc IntelligenceServiceHandler, opts ...conne
 		connect.WithSchema(intelligenceServiceMethods.ByName("DecideApprovalRequest")),
 		connect.WithHandlerOptions(opts...),
 	)
+	intelligenceServiceGetActionApprovalDecisionHandler := connect.NewUnaryHandler(
+		IntelligenceServiceGetActionApprovalDecisionProcedure,
+		svc.GetActionApprovalDecision,
+		connect.WithSchema(intelligenceServiceMethods.ByName("GetActionApprovalDecision")),
+		connect.WithHandlerOptions(opts...),
+	)
 	intelligenceServiceAppendAgentTraceFramesHandler := connect.NewUnaryHandler(
 		IntelligenceServiceAppendAgentTraceFramesProcedure,
 		svc.AppendAgentTraceFrames,
@@ -395,6 +422,8 @@ func NewIntelligenceServiceHandler(svc IntelligenceServiceHandler, opts ...conne
 			intelligenceServiceGetApprovalRequestHandler.ServeHTTP(w, r)
 		case IntelligenceServiceDecideApprovalRequestProcedure:
 			intelligenceServiceDecideApprovalRequestHandler.ServeHTTP(w, r)
+		case IntelligenceServiceGetActionApprovalDecisionProcedure:
+			intelligenceServiceGetActionApprovalDecisionHandler.ServeHTTP(w, r)
 		case IntelligenceServiceAppendAgentTraceFramesProcedure:
 			intelligenceServiceAppendAgentTraceFramesHandler.ServeHTTP(w, r)
 		case IntelligenceServiceStreamAgentTraceProcedure:
@@ -450,6 +479,10 @@ func (UnimplementedIntelligenceServiceHandler) GetApprovalRequest(context.Contex
 
 func (UnimplementedIntelligenceServiceHandler) DecideApprovalRequest(context.Context, *connect.Request[v1.DecideApprovalRequestRequest]) (*connect.Response[v1.DecideApprovalRequestResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.IntelligenceService.DecideApprovalRequest is not implemented"))
+}
+
+func (UnimplementedIntelligenceServiceHandler) GetActionApprovalDecision(context.Context, *connect.Request[v1.GetActionApprovalDecisionRequest]) (*connect.Response[v1.GetActionApprovalDecisionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.IntelligenceService.GetActionApprovalDecision is not implemented"))
 }
 
 func (UnimplementedIntelligenceServiceHandler) AppendAgentTraceFrames(context.Context, *connect.Request[v1.AppendAgentTraceFramesRequest]) (*connect.Response[v1.AppendAgentTraceFramesResponse], error) {

@@ -532,6 +532,9 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           evaluateAgentAction: (req) => {
             lastMintedInputSha = computeJcsSha256Hex(req.proposedToolInputJson)
             return {
+              connectorBindingId: req.connectorBindingId,
+              connectorBindingVersion: 1n,
+              expectedTargetPreconditionRevision: req.expectedTargetPreconditionRevision,
               outcome,
               effectiveTier:
                 outcome === PolicyOutcome.ALLOW_AUTO

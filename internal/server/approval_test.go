@@ -91,6 +91,15 @@ func TestPostgresAgentActionReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, worker := bearerOption(t, st, id.NewV7(), "agent_worker", tenant.Id)
+	decision, err := cp.GetActionApprovalDecision(ctx, v101AuthReq(&v1.GetActionApprovalDecisionRequest{
+		TenantId: tenant.Id, AgentExecutionId: ex.Id, ApprovalRequestId: reviewed.Id,
+	}, worker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Msg.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_APPROVED || decision.Msg.ApprovedPayloadJson != reviewed.CurrentPayloadJson || decision.Msg.RemainingMs != 0 || decision.Msg.DispatchedEdgeTaskId != "" {
+		t.Fatalf("worker decision: %v", decision.Msg)
+	}
 	_, err = cp.ConsumeActionCapability(ctx, v101AuthReq(&v1.ConsumeActionCapabilityRequest{
 		TenantId:              tenant.Id,
 		AgentExecutionId:      ex.Id,
@@ -144,6 +153,27 @@ func checkActionReview(t *testing.T, cp *ControlPlaneServer, ex *v1.AgentExecuti
 		t.Fatal(err)
 	}
 	reviewed := res.Msg.Approval
+	query := &v1.GetActionApprovalDecisionRequest{TenantId: ex.TenantId, AgentExecutionId: ex.Id, WorkItemId: ex.WorkItemId, ApprovalRequestId: reviewed.Id}
+	pending, err := cp.GetActionApprovalDecision(ctx, v101AuthReq(query, worker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending.Msg.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_PENDING || pending.Msg.RemainingMs == 0 || pending.Msg.ApprovedPayloadJson != "" || pending.Msg.DispatchedEdgeTaskId != "" {
+		t.Fatalf("pending worker read exposed a grant: %v", pending.Msg)
+	}
+	if _, err := cp.GetActionApprovalDecision(ctx, v101AuthReq(query, lead)); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("non-worker read: %v", err)
+	}
+	query.AgentExecutionId = id.NewV7()
+	if _, err := cp.GetActionApprovalDecision(ctx, v101AuthReq(query, worker)); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("wrong execution: %v", err)
+	}
+	query.AgentExecutionId = ex.Id
+	query.WorkItemId = id.NewV7()
+	if _, err := cp.GetActionApprovalDecision(ctx, v101AuthReq(query, worker)); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("wrong ticket: %v", err)
+	}
+
 	if reviewed.ConnectorBindingId == "" || reviewed.ConnectorBindingId != eval.Msg.ConnectorBindingId || reviewed.ConnectorBindingVersion != 1 || eval.Msg.ConnectorBindingVersion != 1 || eval.Msg.ExpectedTargetPreconditionRevision != "before" {
 		t.Fatalf("proposal lost evaluated revisions: %v", reviewed)
 	}
@@ -215,6 +245,24 @@ func TestApprovalChecksLivePolicyAndBindingBeforeVoting(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := rejected.Msg.Approval
+			st.mu.RLock()
+			frames := st.agentTraces[apr.AgentExecutionId]
+			completed := st.agentExecs[apr.AgentExecutionId].CompletedAt != nil
+			st.mu.RUnlock()
+			if !completed || len(frames) == 0 {
+				t.Fatal("rejection must immediately complete the execution with a trace")
+			}
+			if last := frames[len(frames)-1]; last.Phase != v1.TracePhase_TRACE_PHASE_COMPLETE || !strings.Contains(last.Summary, "review latest scope") {
+				t.Fatalf("rejection frame: %v", last)
+			}
+			_, worker := bearerOption(t, st, id.NewV7(), "agent_worker", apr.TenantId)
+			decision, err := cp.GetActionApprovalDecision(t.Context(), v101AuthReq(&v1.GetActionApprovalDecisionRequest{
+				TenantId: apr.TenantId, WorkItemId: apr.WorkItemId, AgentExecutionId: apr.AgentExecutionId, ApprovalRequestId: apr.Id,
+			}, worker))
+			if err != nil || decision.Msg.Outcome != v1.ActionApprovalOutcome_ACTION_APPROVAL_OUTCOME_REJECTED || decision.Msg.DecisionReason != "review latest scope" || decision.Msg.ApprovedPayloadJson != "" {
+				t.Fatalf("rejection receipt: %v %v", decision, err)
+			}
+
 			if got.Status != "REJECTED" || len(got.Decisions) != 1 || got.Decisions[0].Approved || rejected.Msg.QueuedEdgeTaskId != "" || rejected.Msg.CapabilityTokenJti != "" {
 				t.Fatalf("failed vote changed request: %v", got)
 			}

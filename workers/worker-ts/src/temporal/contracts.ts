@@ -39,14 +39,19 @@ export interface ApprovalDecisionSignalPayload {
   readonly approvalRequestId: string
   readonly agentExecutionId: string
   readonly workItemId: string
-  readonly approved: boolean
-  readonly approvedPayloadJson: string
-  readonly approvedPayloadJcsSha256: string
-  readonly actionCapabilityToken?: string
-  readonly capabilityTokenJti?: string
-  readonly dispatchedEdgeTaskId?: string
-  readonly decisionReason?: string
 }
+
+export type ApprovedAction = {
+  readonly outcome: "APPROVED"
+  readonly approvalRequestId: string
+  readonly approvedPayloadJson: string
+  readonly dispatchedEdgeTaskId: string
+}
+export type ActionDecision =
+  | ApprovedAction
+  | { readonly outcome: "PENDING"; readonly remainingMs: number }
+  | { readonly outcome: "EXPIRED" }
+  | { readonly outcome: "REJECTED"; readonly reason: string }
 
 export interface EdgeCompletionSignalPayload {
   readonly tenantId: string
@@ -173,6 +178,7 @@ export interface TriageEvaluationActivityResult {
    * Authoritative remediation connector binding ID resolved by `(tenantId, targetResourceUri, proposedToolName)` (`K05`).
    */
   readonly connectorBindingId: string
+  readonly connectorBindingVersion: string
   /**
    * Alert-source observability connector binding ID preserved strictly for provenance (`K05`).
    */
@@ -201,6 +207,7 @@ export interface SubmitProviderRemediationInput {
   readonly workItemId: string
   readonly agentExecutionId: string
   readonly connectorBindingId: string
+  readonly connectorBindingVersion: string
   readonly secretRefUri: string
   readonly mcpToolName: string
   readonly toolInputJson: string
@@ -259,7 +266,8 @@ export interface FinalizeRemediationOutcomeInput {
   readonly mcpToolName: string
   readonly capabilityTokenJti?: string
   readonly rootCauseMarkdown: string
-  readonly outcome: "CONVERGED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
+  readonly outcome:
+    "CONVERGED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
   readonly verifiedRevision?: string
   readonly pullRequestUrl?: string
   readonly summary: string
@@ -270,7 +278,8 @@ export interface FinalizeRemediationOutcomeInput {
 
 export interface FinalizeRemediationOutcomeResult {
   readonly tenantId: string
-  readonly outcome: "RESOLVED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
+  readonly outcome:
+    "RESOLVED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
   readonly resolved: boolean
   readonly clearedAlarmIds: ReadonlyArray<string>
 }
@@ -339,18 +348,13 @@ export interface OpenMspTemporalActivities {
     readonly expectedPreconditionRevision: string
   }): Promise<{ readonly tenantId: string; readonly edgeTaskId: string }>
 
-  recordApprovalRejectionActivity(input: {
-    readonly tenantId: string
-    readonly workItemId: string
-    readonly agentExecutionId: string
-    readonly approvalRequestId: string
-    readonly outcome?: "APPROVAL_REJECTED" | "APPROVAL_EXPIRED"
-    readonly reason: string
-  }): Promise<{
-    readonly tenantId: string
-    readonly recorded: boolean
-    readonly outcome: "APPROVAL_REJECTED" | "APPROVAL_EXPIRED"
-  }>
+  getActionApprovalDecisionActivity(
+    input: ApprovalDecisionSignalPayload,
+  ): Promise<ActionDecision>
+
+  recordApprovalExpiryActivity(
+    input: ApprovalDecisionSignalPayload & { readonly reason: string },
+  ): Promise<void>
 
   cleanupCancelledExecutionActivity(input: {
     readonly tenantId: string
@@ -381,13 +385,16 @@ export interface OpenMspTemporalActivities {
   }>
 
   startOrderRunActivity(
-    input: ServiceOrderItemChildInput & { readonly workflowId: string; readonly runId: string }
+    input: ServiceOrderItemChildInput & {
+      readonly workflowId: string
+      readonly runId: string
+    },
   ): Promise<string>
 
   applyOrderStepActivity(input: OrderRun): Promise<ServiceOrderItemChildOutput>
 
   finishOrderRunActivity(
-    input: OrderRun & { readonly failed: boolean }
+    input: OrderRun & { readonly failed: boolean },
   ): Promise<void>
 
   loadDiscoveryBindingActivity(
@@ -510,7 +517,9 @@ export const planServiceOrderTopologicalWaves = (
       .sort()
 
     if (readyCodes.length === 0) {
-      throw new Error("Cycle detected in service order item reliesOnItemCodes DAG")
+      throw new Error(
+        "Cycle detected in service order item reliesOnItemCodes DAG",
+      )
     }
 
     const waveItems: Array<ServiceOrderItemSpec> = []
