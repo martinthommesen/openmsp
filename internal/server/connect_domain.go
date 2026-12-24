@@ -2287,7 +2287,7 @@ func (s *ControlPlaneServer) IngestAssertions(ctx context.Context, req *connect.
 		if applyErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)
 		}
-		seq := s.State.jetstreamSeq.Add(1)
+		seq := s.State.jetstreamSeq.Load()
 		return &v1.IngestAssertionsResponse{
 			AcceptedCount:      int32(accepted),
 			LatestJetstreamSeq: seq,

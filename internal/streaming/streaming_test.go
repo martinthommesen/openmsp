@@ -274,8 +274,8 @@ func TestDecodeWALRelayInsertProtoJSONCodecsAndScopeTombstones(t *testing.T) {
 		EntityID:   "*",
 		Operation:  "delete",
 	}, true)
-	if len(tombDeltas) != 3 || tombDeltas[0].Kind != v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
-		t.Fatalf("expected 3 TOMBSTONE_SCOPE deltas, got %+v", tombDeltas)
+	if len(tombDeltas) != 4 || tombDeltas[0].Kind != v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE {
+		t.Fatalf("expected 4 TOMBSTONE_SCOPE deltas, got %+v", tombDeltas)
 	}
 }
 

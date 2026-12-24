@@ -57,7 +57,10 @@ message IssueBrowserCacheSessionKeyResponse {
 message ScopeCollectionCursor {
   string tenant_id = 1;
   SyncCollection collection = 2;
+  // Last sequence fully scanned, even if no visible entity changed.
   uint64 last_jetstream_seq = 3;
+  // Applies to all rows and checkpoints in this scope, including snapshots.
+  bool ephemeral_ram_only = 4;
 }
 
 message CfsHealthSummary {

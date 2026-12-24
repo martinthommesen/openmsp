@@ -675,7 +675,11 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	})
 
 	// Commit a brand-new WorkItem in Postgres AFTER leader failover and prove the new WALRelay streams it via `pgoutput`!
-	_, seqBefore, _ := bus1.FetchAuthorizedDeltas(ctx, 0, 500, map[string]bool{id.DemoTenantFjordBankID: true}, nil, nil)
+	before, err := bus1.FetchAuthorizedDeltas(ctx, 0, 0, 500, map[string]bool{id.DemoTenantFjordBankID: true}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqBefore := before.Target
 	postFailoverWI := &v1.WorkItem{
 		Id:                     id.NewV7(),
 		TenantId:               id.DemoTenantFjordBankID,
@@ -694,11 +698,11 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	waitReady("post-failover pgoutput delta delivery on NATS JetStream", 15*time.Second, func() error {
-		deltas, _, fErr := bus1.FetchAuthorizedDeltas(ctx, seqBefore, 64, map[string]bool{id.DemoTenantFjordBankID: true}, nil, nil)
+		page, fErr := bus1.FetchAuthorizedDeltas(ctx, seqBefore, 0, 64, map[string]bool{id.DemoTenantFjordBankID: true}, nil, nil)
 		if fErr != nil {
 			return fErr
 		}
-		for _, d := range deltas {
+		for _, d := range page.Deltas {
 			if d.EntityId == postFailoverWI.Id && d.GetWorkItem() != nil {
 				return nil
 			}

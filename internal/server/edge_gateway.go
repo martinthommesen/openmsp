@@ -672,7 +672,7 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 	if err := stream.Err(); err != nil {
 		return nil, err
 	}
-	seq := g.State.jetstreamSeq.Add(1)
+	seq := g.State.jetstreamSeq.Load()
 	return connect.NewResponse(&v1.StreamEdgeAssertionsResponse{
 		TotalAccepted:       int32(totalAccepted),
 		LastAckedChunkIndex: lastChunk,

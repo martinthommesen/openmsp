@@ -367,114 +367,101 @@ func (b *NATSStreamBus) RunPodSyncFanout(ctx context.Context, startAfterSeq uint
 	}
 }
 
-// FetchAuthorizedDeltas performs paginated, subject-filtered catch-up from `OPENMSP_WAL`
-// for `afterSeq < seq <= LastSeq` (used on initial connect / reconnect when a client cursor
-// predates the pod's in-memory broadcast ring), returning `ErrCursorOutOfRange` when
-// `afterSeq + 1 < FirstSeq` (**Hardening-Q2**).
+// DeltaPage tracks the range examined independently of how many events were
+// visible. The caller drains through Target before switching to live updates.
+type DeltaPage struct {
+	Deltas         []*v1.EntityDelta
+	ScannedThrough uint64
+	Target         uint64
+}
+
+// FetchAuthorizedDeltas scans a single bounded page. Pass zero for target on
+// the first call and reuse the returned target throughout this catch-up.
 func (b *NATSStreamBus) FetchAuthorizedDeltas(
 	ctx context.Context,
-	afterSeq uint64,
+	after, target uint64,
 	maxBatch int,
-	authorizedTenants map[string]bool,
-	isEphemeralTenant func(tenantID string) bool,
+	authorizedTenants, ephemeralTenants map[string]bool,
 	canViewVisibility func(vis v1.VisibilityTier) bool,
-) ([]*v1.EntityDelta, uint64, error) {
+) (DeltaPage, error) {
+	page := DeltaPage{ScannedThrough: after, Target: target}
 	if maxBatch <= 0 {
-		maxBatch = 128
+		maxBatch = 256
 	}
 	stream, err := b.JS.Stream(ctx, bootstrap.JetStreamWALStreamName)
 	if err != nil {
-		return nil, afterSeq, err
+		return page, err
 	}
-	info, err := stream.Info(ctx)
-	if err != nil {
-		return nil, afterSeq, err
+	state := stream.CachedInfo().State
+	if page.Target == 0 {
+		page.Target = state.LastSeq
 	}
-	if err := ValidateStreamCursorRange(afterSeq, info.State.FirstSeq, info.State.Msgs); err != nil {
-		return nil, afterSeq, err
+	if after > state.LastSeq || page.Target > state.LastSeq || (state.Msgs == 0 && after < state.LastSeq) {
+		return page, ErrCursorOutOfRange
 	}
-	if info.State.Msgs == 0 || info.State.LastSeq <= afterSeq {
-		return nil, afterSeq, nil
+	if err := ValidateStreamCursorRange(after, state.FirstSeq, state.Msgs); err != nil {
+		return page, err
+	}
+	if after >= page.Target {
+		return page, nil
 	}
 
-	targetLastSeq := info.State.LastSeq
-	cfg := jetstream.OrderedConsumerConfig{
-		FilterSubjects:    SyncFilterSubjects,
-		DeliverPolicy:     jetstream.DeliverAllPolicy,
-		InactiveThreshold: 15 * time.Second,
-	}
-	if afterSeq > 0 {
-		cfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
-		cfg.OptStartSeq = afterSeq + 1
-	}
-	cons, err := stream.OrderedConsumer(ctx, cfg)
+	cons, err := stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{
+		FilterSubjects: SyncFilterSubjects, DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
+		OptStartSeq: after + 1, InactiveThreshold: 15 * time.Second,
+	})
 	if err != nil {
-		return nil, afterSeq, err
+		return page, err
 	}
 	defer func() {
 		if info := cons.CachedInfo(); info != nil && info.Name != "" {
 			delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
 			_ = stream.DeleteConsumer(delCtx, info.Name)
-			cancel()
 		}
 	}()
-
-	var out []*v1.EntityDelta
-	highestSeq := afterSeq
-	pageFetch := max(256, maxBatch*2)
-
-	for highestSeq < targetLastSeq && len(out) < maxBatch {
-		batch, fErr := cons.Fetch(pageFetch, jetstream.FetchMaxWait(250*time.Millisecond))
-		if fErr != nil {
-			if errors.Is(fErr, context.DeadlineExceeded) || errors.Is(fErr, jetstream.ErrNoMessages) {
-				break
-			}
-			return out, highestSeq, fErr
+	// No-wait lets the server report a drained filtered range explicitly.
+	// A transport timeout must never be interpreted as a completed scan.
+	batch, err := cons.FetchNoWait(maxBatch)
+	if err != nil {
+		return page, err
+	}
+	count := 0
+	for msg := range batch.Messages() {
+		count++
+		if err := ctx.Err(); err != nil {
+			return page, err
 		}
-		gotMsg := false
-		for msg := range batch.Messages() {
-			if msg == nil {
-				continue
-			}
-			gotMsg = true
-			meta, mErr := msg.Metadata()
-			if mErr != nil {
-				continue
-			}
-			seq := meta.Sequence.Stream
-			if seq > highestSeq {
-				highestSeq = seq
-			}
-			var ev RelayedWALEvent
-			if uErr := json.Unmarshal(msg.Data(), &ev); uErr != nil {
-				continue
-			}
-			if !authorizedTenants[ev.TenantID] {
-				continue
-			}
-			ramOnly := isEphemeralTenant != nil && isEphemeralTenant(ev.TenantID)
-			for _, delta := range WALEventToEntityDeltasWithResolver(ctx, seq, ev, ramOnly, b.getPayloadResolver()) {
-				filtered := FilterDeltaForVisibility(delta, ev, canViewVisibility)
-				if filtered != nil {
-					out = append(out, filtered)
-				}
-			}
-			if len(out) >= maxBatch || highestSeq >= targetLastSeq {
-				break
-			}
+		meta, err := msg.Metadata()
+		if err != nil {
+			return page, err
 		}
-		if bErr := batch.Error(); bErr != nil && !errors.Is(bErr, jetstream.ErrNoMessages) && !errors.Is(bErr, context.DeadlineExceeded) {
-			return out, highestSeq, bErr
+		seq := meta.Sequence.Stream
+		if seq > page.Target {
+			page.ScannedThrough = page.Target
+			continue
 		}
-		if !gotMsg {
-			// Remaining sequences up to targetLastSeq were filtered out (e.g. `graph_assertions`).
-			if len(out) == 0 {
-				highestSeq = targetLastSeq
+		var ev RelayedWALEvent
+		if err := json.Unmarshal(msg.Data(), &ev); err != nil {
+			return page, fmt.Errorf("decode WAL sequence %d: %w", seq, err)
+		}
+		page.ScannedThrough = seq
+		if !authorizedTenants[ev.TenantID] {
+			continue
+		}
+		for _, delta := range WALEventToEntityDeltasWithResolver(ctx, seq, ev, ephemeralTenants[ev.TenantID], b.getPayloadResolver()) {
+			if filtered := FilterDeltaForVisibility(delta, ev, canViewVisibility); filtered != nil {
+				page.Deltas = append(page.Deltas, filtered)
 			}
-			break
 		}
 	}
-	return out, highestSeq, nil
+	if err := batch.Error(); err != nil && !errors.Is(err, jetstream.ErrNoMessages) {
+		return page, err
+	}
+	if count == 0 {
+		page.ScannedThrough = page.Target
+	}
+	return page, ctx.Err()
 }
 
 func parseWALVisibilityTier(raw string, fallback v1.VisibilityTier) v1.VisibilityTier {
@@ -527,7 +514,7 @@ func FilterDeltaForVisibility(delta *v1.EntityDelta, ev RelayedWALEvent, canView
 
 // WALEventToEntityDeltas converts a relayed WAL envelope into one or more typed `EntityDelta`
 // protobuf messages (`WorkItem`, `Alarm`, `ApprovalRequestSummary`, `SLA_TIMER_UPDATE`,
-// `RECORD_POINTER`, or 3-collection `TOMBSTONE_SCOPE`).
+// `RECORD_POINTER`, or a per-collection `TOMBSTONE_SCOPE`).
 func WALEventToEntityDeltas(seq uint64, ev RelayedWALEvent, ramOnly bool) []*v1.EntityDelta {
 	return WALEventToEntityDeltasWithResolver(context.Background(), seq, ev, ramOnly, nil)
 }
@@ -548,6 +535,7 @@ func WALEventToEntityDeltasWithResolver(
 			v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS,
 			v1.SyncCollection_SYNC_COLLECTION_ALARMS,
 			v1.SyncCollection_SYNC_COLLECTION_APPROVALS,
+			v1.SyncCollection_SYNC_COLLECTION_CFS_HEALTH,
 		}
 		out := make([]*v1.EntityDelta, 0, len(colls))
 		for _, c := range colls {
