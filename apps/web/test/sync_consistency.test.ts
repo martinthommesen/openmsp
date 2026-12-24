@@ -437,6 +437,55 @@ describe("authoritative sync checkpoints", () => {
     expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
   })
 
+  it("orders alarm updates by stored version even when producer clocks disagree", async () => {
+    fixture()
+    await boot()
+    const collection = SyncCollection.ALARMS
+    const event = (
+      seq: bigint,
+      version: bigint,
+      seconds: bigint,
+      entityVersion = version,
+    ) =>
+      create(EntityDeltaSchema, {
+        tenantId,
+        collection,
+        entityId: "db",
+        kind: DeltaKind.UPSERT,
+        jetstreamSeq: seq,
+        entityVersion,
+        payload: {
+          case: "alarm",
+          value: create(AlarmSchema, {
+            tenantId,
+            id: "db",
+            version,
+            updatedAt: { seconds },
+          }),
+        },
+      })
+    await commitStreamBatchAtomically({
+      deltas: [
+        event(12n, 1n, 800n),
+        event(13n, 3n, 700n),
+        event(14n, 2n, 900n),
+      ],
+      updatedCursors: [cursor(14n, collection)],
+    })
+    expect(alarmsCollection.get("db")?.version).toBe(3n)
+    await expect(
+      commitStreamBatchAtomically({
+        deltas: [event(15n, 3n, 905n, 4n)],
+        updatedCursors: [cursor(15n, collection)],
+      }),
+    ).rejects.toMatchObject({ code: Code.FailedPrecondition })
+    await commitStreamBatchAtomically({
+      deltas: [event(15n, 4n, 650n)],
+      updatedCursors: [cursor(15n, collection)],
+    })
+    expect(alarmsCollection.get("db")?.version).toBe(4n)
+  })
+
   it("keeps amended approvals ahead of delayed votes and rejects a mismatched stream revision", async () => {
     fixture()
     await boot()
@@ -561,7 +610,7 @@ describe("authoritative sync checkpoints", () => {
         name: "alarms",
         payload: {
           case: "alarm",
-          value: create(AlarmSchema, { tenantId, id: "a" }),
+          value: create(AlarmSchema, { tenantId, id: "a", version: 7n }),
         },
         id: "a",
       },

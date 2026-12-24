@@ -8,6 +8,7 @@ import {
   BlueprintKind,
   BlueprintStatus,
   CatalogService,
+  MaintenanceWindowKind,
   ConnectorService,
   DEMO_IDS,
   EventHubService,
@@ -1116,8 +1117,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     const savedCalendars: Array<{ weeklyWindowsJson: string }> = []
     const savedSlas: Array<{ calendarId: string; tierCode: string }> = []
     const savedMaint: Array<{
-      icalRrule: string
-      windowKind: string
+      tenantWide:boolean
+      windowKind: MaintenanceWindowKind
       hasStartsAt: boolean
       hasEndsAt: boolean
     }> = []
@@ -1233,7 +1234,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listMaintenanceWindows: () => ({ windows: [] }),
         upsertMaintenanceWindow: (req) => {
           savedMaint.push({
-            icalRrule: req.icalRrule,
+            tenantWide: req.tenantWide,
             windowKind: req.windowKind,
             hasStartsAt: Boolean(req.startsAt),
             hasEndsAt: Boolean(req.endsAt),
@@ -1247,7 +1248,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
               affectedSidUris: [...req.affectedSidUris],
               startsAt: req.startsAt,
               endsAt: req.endsAt,
-              icalRrule: req.icalRrule,
+              version:1n,
               createdByPseudonymId: PERSONA_PRESETS[0]!.actorId,
             },
           }
@@ -1416,55 +1417,66 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       maintTab.click()
     })
-    const maintKindSelect = findLabeledControl<HTMLSelectElement>(
-      host,
-      "Window Kind",
-      "select",
+    const maintKindSelect = await waitFor(() =>
+      findLabeledControl<HTMLSelectElement>(host, "Effect", "select"),
     )
-    expect(Array.from(maintKindSelect.options).map((o) => o.value)).toEqual([
-      "maintenance_suppress_alarms",
-      "change_freeze",
+    expect(
+      Array.from(maintKindSelect.options).map((o) => Number(o.value)),
+    ).toEqual([
+      MaintenanceWindowKind.SUPPRESS_ALARMS,
+      MaintenanceWindowKind.CHANGE_FREEZE,
     ])
     const startsInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Starts At",
+      "Starts",
       "input",
     )
     const endsInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Ends At",
+      "Ends",
       "input",
     )
     await act(async () => {
-      setControlValue(findLabeledControl<HTMLInputElement>(host, "Window Title", "input"), "Network upgrade")
-      setControlValue(findLabeledControl<HTMLInputElement>(host, "Affected SID URI", "input"), "sid:rfs:alpha:gateway")
+      setControlValue(
+        findLabeledControl<HTMLInputElement>(host, "Window title", "input"),
+        "Network upgrade",
+      )
+      setControlValue(
+        findLabeledControl<HTMLInputElement>(host, "Affected SID URI", "input"),
+        "sid:rfs:alpha:gateway",
+      )
     })
     // Invalid range (endsAt <= startsAt) disables submit
     await act(async () => {
-      setControlValue(startsInput, "2027-01-10T10:00")
-      setControlValue(endsInput, "2027-01-10T09:00")
+      setControlValue(startsInput, "2099-01-10T10:00")
+      setControlValue(endsInput, "2099-01-10T09:00")
     })
     const schedMaintBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Schedule Maintenance"),
+      (b) => b.textContent?.includes("Schedule window"),
     ) as HTMLButtonElement
     expect(schedMaintBtn.disabled).toBe(true)
 
     await act(async () => {
-      setControlValue(endsInput, "2027-01-10T12:00")
-      setControlValue(maintKindSelect, "change_freeze")
+      setControlValue(endsInput, "2099-01-10T12:00")
+      setControlValue(
+        maintKindSelect,
+        String(MaintenanceWindowKind.CHANGE_FREEZE),
+      )
     })
     expect(schedMaintBtn.disabled).toBe(false)
     await act(async () => {
       maintKindSelect
         .closest("form")
-        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+        ?.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        )
     })
     await waitFor(() => {
       expect(savedMaint.length).toBe(1)
     })
     expect(savedMaint[0]).toEqual({
-      icalRrule: "",
-      windowKind: "change_freeze",
+      tenantWide: false,
+      windowKind: MaintenanceWindowKind.CHANGE_FREEZE,
       hasStartsAt: true,
       hasEndsAt: true,
     })

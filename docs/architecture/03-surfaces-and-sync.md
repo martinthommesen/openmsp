@@ -27,6 +27,7 @@
 - Cold starts, newly subscribed collections (`last_jetstream_seq = 0`), and `RESET_REQUIRED` epoch transitions bootstrap from `SyncService.BootstrapSyncSnapshot` returning an authoritative SQL working-set snapshot paired with exact per-`(tenant_id, collection)` watermark cursors and `store_epoch_id`.
 - Clients pass `repeated ScopeCollectionCursor cursors` (`{ tenant_id, collection, last_jetstream_seq }`) plus `expected_store_epoch_id` to `SyncService.StreamDeltas`, ensuring each `(tenant_id, collection)` replays from its own exact boundary without skipping older collections.
 - Stream deltas carry explicit typed envelopes (`RECORD_FULL`, `RECORD_POINTER` hydrated prior to delivery or via point `GetWorkItem`, and `SLA_TIMER_UPDATE` with the ticket’s complete set of timer snapshots) routed through one shared monotonic version-aware browser projector. Timer patches apply only at the same ticket version. A missing or older cached ticket requires a fresh read. Each timer carries its own warning, breach and completion state.
+- Alarm and approval snapshots include the stored version. A delta must carry that same version in its envelope and payload. Browsers reject inconsistent records and ignore older versions even when their timestamps are later. Each new report on an open alarm, acknowledgement change or clear advances the version.
 
 ---
 
@@ -66,3 +67,12 @@ Use **Open a ticket** to report a problem with an existing service. **Place orde
 Unavailable services stay visible. **Check availability** refreshes the catalog and **Ask support** opens the ticket form. Operators can check the published workflow and the tenant’s connector in the [fulfillment guide](../operations/service-orders.md).
 
 Expand a service order in the portal or open it in triage to see each item’s action and progress. Fulfillment controls the order state. If rollback fails, check which changes are still in place before requesting the service again.
+
+### Maintenance windows
+
+In **Blueprints & SLA**, select the target tenant and open **Maintenance Windows**. Set the time zone before entering the local times. Changing the zone keeps the clock values and changes the UTC interval. Check the preview. During a clock change, enter a skipped or ambiguous time in UTC using the intended offset. Each window runs once and applies from its start up to, but excluding, its end.
+
+- **Suppress alarms** records matching alerts for the specified SID URI without opening new incidents or paging responders. Existing incidents remain open. A fresh report after the window can open an incident even when it repeats a known fingerprint. An upstream clear resolves pages for that alarm.
+- **Freeze changes** requires human review for automated changes to the named target. Select **Apply to all resources** to freeze the entire tenant. Alerts still open incidents and can page responders.
+
+Select **Cancel window** to stop applying an active or scheduled interval. Other matching windows remain in effect. **Show history** lists ended and cancelled intervals. See [maintenance and alarm cutover](../operations/stateful-services.md#maintenance-and-alarm-cutover) for the API and migration procedure.

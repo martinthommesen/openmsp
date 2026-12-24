@@ -42,16 +42,21 @@ func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller Call
 		}
 	}
 	return runIdempotent(ctx, s.State, caller, msg.TenantId, openmspv1connect.OperationsServiceIngestAlarmProcedure, msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.IngestAlarmResponse, error) {
-		resp, err := s.recordAlarm(ctx, caller, msg)
+		current, previous, err := s.recordAlarm(ctx, caller, msg)
 		if err != nil {
 			return nil, err
 		}
-		if !resp.Deduplicated && !resp.SuppressedByMaintenance && resp.Alarm.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-			if err := s.autoTriggerOnCallForAlarm(ctx, caller, resp.Alarm); err != nil {
+		if current.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+			if err := s.autoResolveOnCallForTarget(ctx, caller, current.TenantId, "", current.Id, "alarm_cleared"); err != nil {
 				return nil, err
 			}
+		} else if err := s.autoTriggerOnCallForAlarm(ctx, caller, previous, current); err != nil {
+			return nil, err
 		}
-		return resp, nil
+		return &v1.IngestAlarmResponse{
+			Alarm: current, CorrelatedWorkItemId: current.WorkItemId, Deduplicated: previous != nil,
+			SuppressedByMaintenance: current.SuppressedByMaintId != "", Consistency: s.State.nextConsistency(),
+		}, nil
 	})
 }
 
@@ -66,18 +71,7 @@ func incidentRequest(al *v1.Alarm) *v1.CreateWorkItemRequest {
 
 func alarmFromRequest(msg *v1.IngestAlarmRequest, mws []*v1.MaintenanceWindow, now time.Time) *v1.Alarm {
 	tsNow := timestamppb.New(now)
-	suppressedMaintID := ""
-	for _, mw := range mws {
-		if mw.StartsAt != nil && mw.EndsAt != nil && !now.Before(mw.StartsAt.AsTime()) && now.Before(mw.EndsAt.AsTime()) {
-			for _, u := range mw.AffectedSidUris {
-				if u == msg.AffectedResourceUri {
-					suppressedMaintID = mw.Id
-					break
-				}
-			}
-		}
-	}
-
+	suppressedMaintID := matchingWindow(mws, suppressAlarms, msg.AffectedResourceUri, now)
 	state := msg.AlarmState
 	if state == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UNSPECIFIED {
 		state = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED
@@ -102,17 +96,19 @@ func alarmFromRequest(msg *v1.IngestAlarmRequest, mws []*v1.MaintenanceWindow, n
 		UpdatedAt:                tsNow,
 	}
 
+	al.Version = 1
 	al.DedupFingerprint = strings.TrimSpace(al.DedupFingerprint)
 	if al.DedupFingerprint == "" {
 		al.DedupFingerprint = al.ExternalAlarmId + "|" + al.AffectedResourceUri
 	}
 	if state == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
 		al.ClearedAt = tsNow
+		al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	}
 	return al
 }
 
-func (s *ControlPlaneServer) recordAlarm(ctx context.Context, caller CallerPrincipal, msg *v1.IngestAlarmRequest) (*v1.IngestAlarmResponse, error) {
+func (s *ControlPlaneServer) recordAlarm(ctx context.Context, caller CallerPrincipal, msg *v1.IngestAlarmRequest) (*v1.Alarm, *v1.Alarm, error) {
 	if s.State.PGStore == nil {
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
@@ -121,35 +117,31 @@ func (s *ControlPlaneServer) recordAlarm(ctx context.Context, caller CallerPrinc
 
 	sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, msg.TenantId, true)
 	if sErr != nil {
-		return nil, sErr
+		return nil, nil, sErr
 	}
 
-	mws, err := s.State.PGStore.ListMaintenanceWindows(ctx, sess, msg.TenantId)
+	now := time.Now().UTC()
+	mws, err := s.State.PGStore.ListMaintenanceWindows(ctx, sess, msg.TenantId, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	al := alarmFromRequest(msg, mws, time.Now().UTC())
-	stored, deduped, err := s.State.PGStore.IngestAlarm(ctx, sess, al, nil, func(ctx context.Context, al *v1.Alarm) (string, error) {
+	al := alarmFromRequest(msg, mws, now)
+	return s.State.PGStore.IngestAlarm(ctx, sess, al, nil, func(ctx context.Context, al *v1.Alarm) (string, error) {
 		wi, _, err := s.createWorkItemContext(ctx, caller, incidentRequest(al), false)
 		if err != nil {
 			return "", err
 		}
 		return wi.Id, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &v1.IngestAlarmResponse{Alarm: stored, CorrelatedWorkItemId: stored.WorkItemId, Deduplicated: deduped, SuppressedByMaintenance: stored.SuppressedByMaintId != "", Consistency: s.State.nextConsistency()}, nil
 }
 
-func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller CallerPrincipal, al *v1.Alarm) (*v1.IngestAlarmResponse, error) {
+func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller CallerPrincipal, al *v1.Alarm) (*v1.Alarm, *v1.Alarm, error) {
 	key := al.TenantId + "|" + al.DedupFingerprint
 	existing := s.State.alarms[s.State.alarmDedup[key]]
 	repeated := existing != nil && existing.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-	version := int64(1)
 	if repeated {
-		version++
 		prior := proto.Clone(existing).(*v1.Alarm)
+		prior.Version++
 		prior.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
 		if al.ClearedAt != nil {
 			prior.AlarmState = al.AlarmState
@@ -196,14 +188,14 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 		if al.WorkItemId == "" {
 			wi, err := s.createWorkItemLockedWithValidation(ctx, caller, incidentRequest(al))
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			al.WorkItemId = wi.Id
 		}
 	}
 	s.State.alarms[al.Id] = al
 	s.State.alarmDedup[key] = al.Id
-	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 	if dispatch && s.State.Temporal != nil {
 		_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
 			DispatchKind: "incident_triage",
@@ -225,13 +217,10 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 			},
 		})
 	}
-	return &v1.IngestAlarmResponse{
-		Alarm:                   proto.Clone(al).(*v1.Alarm),
-		CorrelatedWorkItemId:    al.WorkItemId,
-		Deduplicated:            repeated,
-		SuppressedByMaintenance: al.SuppressedByMaintId != "",
-		Consistency:             s.State.nextConsistency(),
-	}, nil
+	if !repeated {
+		existing = nil
+	}
+	return proto.Clone(al).(*v1.Alarm), existing, nil
 }
 
 func alarmQuery(req *v1.ListAlarmsRequest) (postgres.AlarmQuery, error) {

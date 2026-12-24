@@ -2393,7 +2393,7 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 			auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.acknowledged", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"acknowledged": ack})
 			al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, &ack, caller.SubjectID, false, &auditIn)
 			if uErr != nil {
-				return nil, connect.NewError(connect.CodeNotFound, uErr)
+				return nil, mapStoreErrorToConnect(uErr)
 			}
 			var seal *v1.AuditSeal
 			if sealed != nil {
@@ -2413,9 +2413,12 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 			al.AckAt = timestamppb.Now()
 		} else {
 			al.AckState = v1.AlarmAckState_ALARM_ACK_STATE_UNACKNOWLEDGED
+			al.AckActorPseudonymId = ""
+			al.AckAt = nil
 		}
 		al.UpdatedAt = timestamppb.Now()
-		s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 2, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		al.Version++
+		s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 		seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.acknowledged", "openmsp://alarm/"+al.Id, map[string]any{"acknowledged": req.Msg.Acknowledged})
 		return &v1.AcknowledgeAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}, nil
 	})
@@ -2443,7 +2446,8 @@ func (s *State) clearAlarmLocked(caller CallerPrincipal, al *v1.Alarm, reason st
 	al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	al.ClearedAt = now
 	al.UpdatedAt = now
-	s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+	al.Version++
+	s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 	seal := s.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": reason})
 	return &v1.ClearAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}
 }

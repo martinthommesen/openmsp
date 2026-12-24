@@ -35,22 +35,22 @@ func incidentForAlarmTx(ctx context.Context, tx pgx.Tx, tenant, uri string) (str
 
 // IngestAlarm publishes the alarm only after the ticket is known. An active,
 // unlinked alarm is eligible for correlation even on a repeated fingerprint.
-func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, openTicket func(context.Context, *v1.Alarm) (string, error)) (*v1.Alarm, bool, error) {
+func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Alarm, rawPayloadJSON []byte, openTicket func(context.Context, *v1.Alarm) (string, error)) (*v1.Alarm, *v1.Alarm, error) {
 	if openTicket != nil {
 		if c, ok := ctx.Value(commandKey{}).(*commandTx); !ok || c.store != s || c.delivering {
-			return nil, false, errors.New("alarm correlation requires a command transaction")
+			return nil, nil, errors.New("alarm correlation requires a command transaction")
 		}
 	}
 	var stored *v1.Alarm
-	var repeated bool
+	var previous *v1.Alarm
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var err error
-		stored, repeated, err = reserveAlarmTx(ctx, tx, al, rawPayloadJSON)
+		stored, previous, err = reserveAlarmTx(ctx, tx, al, rawPayloadJSON)
 		if err != nil {
 			return err
 		}
 		active := stored.SuppressedByMaintId == "" && stored.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-		dispatch := active && !repeated
+		dispatch := active && previous == nil
 		if active && stored.WorkItemId == "" {
 			ticket, err := incidentForAlarmTx(ctx, tx, stored.TenantId, stored.AffectedResourceUri)
 			if errors.Is(err, pgx.ErrNoRows) && openTicket != nil {
@@ -71,7 +71,7 @@ func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Ala
 		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
 			TenantID: stored.TenantId, NATSSubject: fmt.Sprintf("openmsp.%s.alarms", stored.TenantId),
 			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, EntityType: "alarm", EntityID: stored.Id,
-			EntityVersion: 1, Operation: "upsert", PayloadJSON: MarshalProtoWALPayload(stored), CEType: "io.openmsp.v1.alarm.upserted",
+			EntityVersion: stored.Version, Operation: "upsert", PayloadJSON: MarshalProtoWALPayload(stored), CEType: "io.openmsp.v1.alarm.upserted",
 		}); err != nil {
 			return err
 		}
@@ -81,38 +81,37 @@ func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Ala
 		return nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	return stored, repeated, nil
+	return stored, previous, nil
 }
 
-func reserveAlarmTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm, raw []byte) (*v1.Alarm, bool, error) {
+func reserveAlarmTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm, raw []byte) (*v1.Alarm, *v1.Alarm, error) {
 	fp := strings.TrimSpace(al.DedupFingerprint)
 	if fp == "" {
 		fp = al.ExternalAlarmId + "|" + al.AffectedResourceUri
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('alarm_dedup:' || $1::text || ':' || $2,0))`, al.TenantId, fp); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	var found string
-	err := tx.QueryRow(ctx, `
-        SELECT id::text FROM public.signals_alarms
+	previous, err := scanAlarmRow(tx.QueryRow(ctx, `
+        SELECT `+alarmSelectCols+` FROM public.signals_alarms
          WHERE tenant_id=$1 AND dedup_fingerprint=$2 AND alarm_state IN ('raised','updated')
-         ORDER BY raised_at,id LIMIT 1 FOR UPDATE`, al.TenantId, fp).Scan(&found)
+         ORDER BY raised_at,id LIMIT 1 FOR UPDATE`, al.TenantId, fp).Scan)
 	if err == nil {
 		stored, err := scanAlarmRow(tx.QueryRow(ctx, `
            UPDATE public.signals_alarms SET
-               perceived_severity=$3::severity_level,
+               version=version+1, perceived_severity=$3::severity_level,
                alarm_state=CASE WHEN $4 THEN 'cleared' ELSE 'updated' END,
                specific_problem=$5, suppressed_by_maint=$6::uuid,
-               cleared_at=CASE WHEN $4 THEN now() END,
-               source_connector_binding_id=COALESCE(source_connector_binding_id,$7::uuid), updated_at=now()
+               cleared_at=CASE WHEN $4 THEN clock_timestamp() END,
+               source_connector_binding_id=COALESCE(source_connector_binding_id,$7::uuid), updated_at=clock_timestamp()
             WHERE tenant_id=$1 AND id=$2 RETURNING `+alarmSelectCols,
-			al.TenantId, found, ToSQLSeverity(al.PerceivedSeverity), al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED, al.SpecificProblem, nullableUUID(al.SuppressedByMaintId), nullableUUID(al.SourceConnectorBindingId)).Scan)
-		return stored, true, err
+			al.TenantId, previous.Id, ToSQLSeverity(al.PerceivedSeverity), al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED, al.SpecificProblem, nullableUUID(al.SuppressedByMaintId), nullableUUID(al.SourceConnectorBindingId)).Scan)
+		return stored, previous, err
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, err
+		return nil, nil, err
 	}
 	alarmID := al.Id
 	if !id.IsUUID(alarmID) {
@@ -135,7 +134,7 @@ func reserveAlarmTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm, raw []byte) (*
 		ToSQLSeverity(al.PerceivedSeverity), ToSQLAlarmState(al.AlarmState), ToSQLAlarmAckState(al.AckState),
 		strings.TrimSpace(al.ProbableCause), al.SpecificProblem, al.IsRootCause, al.CorrelatedAlarmIds, al.AffectedResourceUri, nullableString(al.ProposedRepair),
 		nullableUUID(al.SuppressedByMaintId), raw, nullableUUID(al.WorkItemId), nullableUUID(al.SourceConnectorBindingId)).Scan)
-	return stored, false, err
+	return stored, nil, err
 }
 
 func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {

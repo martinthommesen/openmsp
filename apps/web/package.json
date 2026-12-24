@@ -34,7 +34,8 @@
     "@tanstack/react-virtual": "^3.15.4",
     "effect": "^3.22.6",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "temporal-polyfill": "1.0.9"
   },
   "devDependencies": {
     "@stylexjs/babel-plugin": "0.19.2",

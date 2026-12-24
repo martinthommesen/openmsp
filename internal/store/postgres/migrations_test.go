@@ -94,3 +94,53 @@ func TestWorkloadAliasMigrationLeavesExternalNamesAndUnscopedTargetsIntact(t *te
 		t.Fatal(err)
 	}
 }
+
+func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *testing.T) {
+	dsn := os.Getenv("OPENMSP_TEST_PG_ADMIN_DSN")
+	if dsn == "" {
+		t.Skip("OPENMSP_TEST_PG_ADMIN_DSN not set")
+	}
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	// Run the upgrade against pre-migration rows without touching the shared schema.
+	body, err := migrationBody(schemas.SQLMigration{SQL: schemas.PostgresMaintenanceWindows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = strings.ReplaceAll(body, "public.maintenance_windows", "pg_temp.maintenance_windows")
+	if _, err = conn.Exec(ctx, `
+        CREATE TEMP TABLE maintenance_windows(
+          tenant_id uuid, title text, window_kind text, affected_sid_uris text[],
+          starts_at timestamptz, ends_at timestamptz, ical_rrule text,
+          UNIQUE(tenant_id,title,starts_at)
+        );
+        INSERT INTO pg_temp.maintenance_windows VALUES
+          (gen_random_uuid(),'Review scope','maintenance_suppress_alarms','{}',now(),now()+interval '1 hour','FREQ=MONTHLY');`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ expect, review string }{
+		{"recurrences", `UPDATE pg_temp.maintenance_windows SET ical_rrule=NULL`},
+		{"explicit targets", `UPDATE pg_temp.maintenance_windows SET affected_sid_uris=ARRAY['sid:resource:db:pay']`},
+	} {
+		if _, err = conn.Exec(ctx, body); err == nil || !strings.Contains(err.Error(), tc.expect) {
+			t.Fatalf("expected review of %s, got %v", tc.expect, err)
+		}
+		if _, err = conn.Exec(ctx, tc.review); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = conn.Exec(ctx, body); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err = conn.QueryRow(ctx, `
+         SELECT count(*) FROM pg_temp.maintenance_windows
+          WHERE version=1 AND cancelled_at IS NULL AND title='Review scope'
+            AND affected_sid_uris=ARRAY['sid:resource:db:pay']`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("reviewed window lost: count=%d err=%v", n, err)
+	}
+}

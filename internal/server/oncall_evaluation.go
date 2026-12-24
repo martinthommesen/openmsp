@@ -21,8 +21,25 @@ func (s *ControlPlaneServer) autoTriggerOnCallForWorkItem(ctx context.Context, c
 	return s.State.submitDelivery(ctx, wi.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Ticket: wi.Id})
 }
 
-func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, caller CallerPrincipal, alarm *v1.Alarm) error {
-	if alarm == nil || (alarm.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL && alarm.PerceivedSeverity != v1.SeverityLevel_SEVERITY_LEVEL_MAJOR) {
+func alarmPagePriority(alarm *v1.Alarm) int32 {
+	if alarm == nil || alarm.SuppressedByMaintId != "" || alarm.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+		return 0
+	}
+	switch alarm.PerceivedSeverity {
+	case v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL:
+		return 1
+	case v1.SeverityLevel_SEVERITY_LEVEL_MAJOR:
+		return 2
+	default:
+		return 0
+	}
+}
+
+// An existing fingerprint can become actionable when a window ends, a lost
+// ticket link is repaired or the alarm crosses a paging threshold.
+func (s *ControlPlaneServer) autoTriggerOnCallForAlarm(ctx context.Context, caller CallerPrincipal, previous, alarm *v1.Alarm) error {
+	before, after := alarmPagePriority(previous), alarmPagePriority(alarm)
+	if after == 0 || (before > 0 && before <= after && previous.WorkItemId == alarm.WorkItemId) {
 		return nil
 	}
 	return s.State.submitDelivery(ctx, alarm.TenantId, commandDelivery{Action: "evaluate_page", Actor: caller.SubjectID, Role: caller.Role, Alarm: alarm.Id, Ticket: alarm.WorkItemId})
@@ -87,15 +104,8 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 	summary, reason := "", ""
 	switch {
 	case d.Alarm != "":
-		if alarm == nil || alarm.SuppressedByMaintId != "" || alarm.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
-			return nil
-		}
-		switch alarm.PerceivedSeverity {
-		case v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL:
-			priority = 1
-		case v1.SeverityLevel_SEVERITY_LEVEL_MAJOR:
-			priority = 2
-		default:
+		priority = alarmPagePriority(alarm)
+		if priority == 0 {
 			return nil
 		}
 		summary = fmt.Sprintf("[Alarm %s] %s (%s)", alarm.PerceivedSeverity.String(), alarm.SpecificProblem, alarm.AffectedResourceUri)

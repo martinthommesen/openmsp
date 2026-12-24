@@ -128,7 +128,7 @@ var allowedConnectProcedures = map[string]bool{
 	openmspv1connect.CatalogServiceDeleteSlaPolicyProcedure:               true,
 	openmspv1connect.CatalogServiceUpsertMaintenanceWindowProcedure:       true,
 	openmspv1connect.CatalogServiceListMaintenanceWindowsProcedure:        true,
-	openmspv1connect.CatalogServiceDeleteMaintenanceWindowProcedure:       true,
+	openmspv1connect.CatalogServiceCancelMaintenanceWindowProcedure:       true,
 	openmspv1connect.CatalogServiceUpsertKnowledgeEntryProcedure:          true,
 	openmspv1connect.CatalogServiceGetKnowledgeEntryProcedure:             true,
 	openmspv1connect.CatalogServicePromoteKnowledgeEntryProcedure:         true,

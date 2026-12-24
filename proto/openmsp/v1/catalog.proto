@@ -31,7 +31,7 @@ service CatalogService {
 
   rpc UpsertMaintenanceWindow(UpsertMaintenanceWindowRequest) returns (UpsertMaintenanceWindowResponse);
   rpc ListMaintenanceWindows(ListMaintenanceWindowsRequest) returns (ListMaintenanceWindowsResponse);
-  rpc DeleteMaintenanceWindow(DeleteMaintenanceWindowRequest) returns (DeleteMaintenanceWindowResponse);
+  rpc CancelMaintenanceWindow(CancelMaintenanceWindowRequest) returns (CancelMaintenanceWindowResponse);
 
   rpc UpsertKnowledgeEntry(UpsertKnowledgeEntryRequest) returns (UpsertKnowledgeEntryResponse);
   rpc GetKnowledgeEntry(GetKnowledgeEntryRequest) returns (GetKnowledgeEntryResponse);
@@ -129,16 +129,26 @@ message SlaPolicy {
   int64 version = 11;
 }
 
+enum MaintenanceWindowKind {
+  MAINTENANCE_WINDOW_KIND_UNSPECIFIED = 0;
+  MAINTENANCE_WINDOW_KIND_SUPPRESS_ALARMS = 1;
+  MAINTENANCE_WINDOW_KIND_CHANGE_FREEZE = 2;
+}
+
+// One interval, inclusive at the start and exclusive at the end.
+// An empty list applies only to a tenant-wide change freeze.
 message MaintenanceWindow {
   string id = 1;
   string tenant_id = 2;
   string title = 3;
-  string window_kind = 4;
+  MaintenanceWindowKind window_kind = 4;
   repeated string affected_sid_uris = 5;
   google.protobuf.Timestamp starts_at = 6;
   google.protobuf.Timestamp ends_at = 7;
-  string ical_rrule = 8;
+  reserved 8;
   string created_by_pseudonym_id = 9;
+  int64 version = 10;
+  google.protobuf.Timestamp cancelled_at = 11;
 }
 
 message KnowledgeEntry {
@@ -355,11 +365,15 @@ message UpsertMaintenanceWindowRequest {
   string tenant_id = 2;
   optional string maintenance_window_id = 3;
   string title = 4;
-  string window_kind = 5;
+  MaintenanceWindowKind window_kind = 5;
   repeated string affected_sid_uris = 6;
   google.protobuf.Timestamp starts_at = 7;
   google.protobuf.Timestamp ends_at = 8;
-  string ical_rrule = 9;
+  reserved 9;
+  // Required when editing a future window. Omit the ID and version for creation.
+  int64 expected_version = 10;
+  // A tenant-wide freeze requires this explicit choice and no target URIs.
+  bool tenant_wide = 11;
 }
 
 message UpsertMaintenanceWindowResponse {
@@ -377,13 +391,16 @@ message ListMaintenanceWindowsResponse {
   PageResponse page = 2;
 }
 
-message DeleteMaintenanceWindowRequest {
-  string tenant_id = 1;
-  string maintenance_window_id = 2;
+message CancelMaintenanceWindowRequest {
+  string idempotency_key = 1;
+  string tenant_id = 2;
+  string maintenance_window_id = 3;
+  int64 expected_version = 4;
 }
 
-message DeleteMaintenanceWindowResponse {
-  AuditSeal audit_seal = 1;
+message CancelMaintenanceWindowResponse {
+  MaintenanceWindow maintenance_window = 1;
+  AuditSeal audit_seal = 2;
 }
 
 message UpsertKnowledgeEntryRequest {

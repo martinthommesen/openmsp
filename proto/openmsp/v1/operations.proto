@@ -108,6 +108,7 @@ message Alarm {
   google.protobuf.Timestamp cleared_at = 21;
   google.protobuf.Timestamp updated_at = 22;
   string source_connector_binding_id = 23; // Observability connector that reported the alarm.
+  int64 version = 24;
 }
 
 message ServiceOrderItem {

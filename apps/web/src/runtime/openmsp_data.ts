@@ -197,8 +197,7 @@ export interface AlarmRow {
   readonly specificProblem: string
   readonly affectedResourceUri: string
   readonly workItemId: string
-  readonly version?: bigint
-  readonly updatedAtMs?: number
+  readonly version: bigint
   readonly lastSeq?: bigint
   readonly ephemeralRamOnly?: boolean
 }
@@ -1410,7 +1409,6 @@ export const projectAlarmFromProto = (
   al: Alarm,
   opts?: {
     readonly ephemeralRamOnly?: boolean
-    readonly entityVersion?: bigint
     readonly jetstreamSeq?: bigint
   },
 ): AlarmRow => ({
@@ -1424,8 +1422,7 @@ export const projectAlarmFromProto = (
   specificProblem: al.specificProblem,
   affectedResourceUri: al.affectedResourceUri,
   workItemId: al.workItemId,
-  version: opts?.entityVersion,
-  updatedAtMs: protoTimestampToMs(al.updatedAt) ?? undefined,
+  version: al.version,
   lastSeq: opts?.jetstreamSeq,
   ephemeralRamOnly:
     opts?.ephemeralRamOnly ?? isTenantEphemeralInRam(al.tenantId),
@@ -1949,6 +1946,8 @@ function portableChange(change: Change): PortableRowSnapshot {
 }
 
 function hasProjectionFields(collection: string, row: SyncRow) {
+  if (collection === "alarms")
+    return "ackState" in row && typeof row.version === "bigint" && row.version > 0n
   if (collection === "approvals")
     return (
       "subjectKind" in row &&
@@ -2047,16 +2046,20 @@ async function stageDelta(
       }
       row = projectWorkItemFromProto(fetched.workItem, opts)
     }
-  } else if (collection === "alarms" && payload.case === "alarm") {
-    row = projectAlarmFromProto(payload.value, opts)
-  } else if (collection === "approvals" && payload.case === "approval") {
+  } else if (
+    (collection === "alarms" && payload.case === "alarm") ||
+    (collection === "approvals" && payload.case === "approval")
+  ) {
     if (version <= 0n || payload.value.version !== version) {
       throw new ConnectError(
-        "Approval version does not match the stream. A fresh snapshot is required.",
+        "Record version does not match the stream. A fresh snapshot is required.",
         Code.FailedPrecondition,
       )
     }
-    row = projectApprovalFromProto(payload.value, opts)
+    row =
+      payload.case === "alarm"
+        ? projectAlarmFromProto(payload.value, opts)
+        : projectApprovalFromProto(payload.value, opts)
   } else if (collection === "cfs-health" && payload.case === "cfsHealth") {
     row = {
       ...projectCfsHealthFromProto(payload.value, opts),
@@ -2361,7 +2364,7 @@ function applyFollowerBatch(
           row.tenantId !== tenantId ||
           row.id !== id ||
           !hasProjectionFields(collection, row) ||
-          (collection === "approvals" && version !== row.version)
+          ((collection === "approvals" || collection === "alarms") && version !== row.version)
         )
           throw new Error("Invalid broadcast row")
         batch.stage({
@@ -2405,6 +2408,7 @@ async function installSnapshot(
   const stage = (name: CollectionName, row: SyncRow) => {
     const seq = positions.get(cursorMapKey(row.tenantId, collections[name]))
     if (seq === undefined) throw new Error("Snapshot row has no storage policy")
+    if (!hasProjectionFields(name, row)) throw new Error("Invalid snapshot record")
     batch.stage(upsert(name, { ...row, lastSeq: seq }))
   }
   for (const wi of resp.workItems)

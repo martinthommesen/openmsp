@@ -3386,7 +3386,8 @@ func (s *State) seedReferenceEnvironment() {
 		s.appendAuditLocked(wi.TenantId, caller, "work_item.seeded", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"display_key": wi.DisplayKey, "state": wi.LifecycleState})
 	}
 	for _, al := range []*v1.Alarm{alm1, alm2, alm3} {
-		s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 1, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		al.Version = 1
+		s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
 	}
 	s.emitApprovalLocked(apr1)
 

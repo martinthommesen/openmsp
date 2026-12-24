@@ -77,7 +77,7 @@ func (s *ControlPlaneServer) loadActionPolicy(ctx context.Context, tenantID, wor
 	if a.tenant, err = db.GetTenant(ctx, sess, tenantID); err != nil {
 		return a, mapStoreErrorToConnect(err)
 	}
-	if a.windows, err = db.ListMaintenanceWindows(ctx, sess, tenantID); err != nil {
+	if a.windows, err = db.ListMaintenanceWindows(ctx, sess, tenantID, now); err != nil {
 		return a, mapStoreErrorToConnect(err)
 	}
 	if a.hourlyUsed, err = db.SlidingHourUnits(ctx, sess, tenantID, now); err != nil {
@@ -112,17 +112,8 @@ func (s *ControlPlaneServer) loadActionPolicy(ctx context.Context, tenantID, wor
 	return a, nil
 }
 
-func activeWindow(mw *v1.MaintenanceWindow, now time.Time, kind string) bool {
-	return mw != nil && mw.WindowKind == kind && mw.StartsAt != nil && mw.EndsAt != nil && !now.Before(mw.StartsAt.AsTime()) && now.Before(mw.EndsAt.AsTime())
-}
-
 func (a actionPolicy) frozen(uri string, now time.Time) bool {
-	for _, mw := range a.windows {
-		if activeWindow(mw, now, "change_freeze") && (len(mw.AffectedSidUris) == 0 || slices.Contains(mw.AffectedSidUris, uri)) {
-			return true
-		}
-	}
-	return false
+	return matchingWindow(a.windows, freezeChanges, uri, now) != ""
 }
 
 type actionContext struct {

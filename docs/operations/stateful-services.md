@@ -219,6 +219,23 @@ Use `ListApprovalRequests` with `for_jit_peer_review` to list only unexpired pee
 
 The approval `version` increases on each vote, amendment and resolution. A single vote that resolves a request advances it once. The stream envelope and approval carry the same version. Ignore delayed older records, including votes from before a payload edit. Use the payload digest for the reviewer’s decision so two different reviewers can vote on the same proposal.
 
+## Maintenance and alarm cutover
+
+Before migration 032, stop writers, drain the relay, and back up the database. Use an authorized maintenance session to check for schedules that need an operator decision.
+
+```sql
+SELECT tenant_id, id, title, window_kind, affected_sid_uris, starts_at, ends_at, ical_rrule
+FROM public.maintenance_windows
+WHERE NULLIF(btrim(ical_rrule), '') IS NOT NULL
+   OR (window_kind = 'maintenance_suppress_alarms' AND cardinality(affected_sid_uris) = 0);
+```
+
+The migration stops if this query finds any rows. Export them before editing. Stored recurrence rules have never triggered additional intervals. Confirm the intended dates with the tenant, clear the reviewed rules, and schedule each additional interval explicitly after cutover. For a suppression window with no targets, assign the intended resources. Keep evidence of earlier configuration and review any still-active windows before resuming alert ingestion. Migration 032 removes `ical_rrule`, retains existing schedules at version 1 and builds indexes under a table lock.
+
+Deploy the API, workers and web client together. `window_kind` is now a `MaintenanceWindowKind` enum. Use `UpsertMaintenanceWindow` with an idempotency key, title, effect, explicit timestamps and SID targets. For a tenant-wide freeze set `tenant_wide` and omit the targets. To edit a future window pass its ID and `expected_version`. Use `CancelMaintenanceWindow` with a fresh key, ID and expected version to end an active or upcoming window. Cancellation preserves earlier alarm references. Refresh the schedule on a version conflict. Replay a lost response with the original key and unchanged request.
+
+Migration 033 starts each existing alarm at version 1. Earlier relay versions cannot reconstruct prior updates. Close old tabs and start a fresh sync session after cutover. Compare the current alarm state and active pages with the monitoring source. A suppressed alarm needs another alert from the source to open an incident when the window ends.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

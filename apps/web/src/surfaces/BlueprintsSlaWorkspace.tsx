@@ -1,4 +1,3 @@
-import { timestampFromDate } from "@bufbuild/protobuf/wkt"
 import {
   AutonomyTier,
   type Blueprint,
@@ -21,6 +20,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useId, useMemo, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
+import { MaintenanceSchedule } from "../components/MaintenanceSchedule"
 import { CommandForm } from "../components/CommandForm"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import {
@@ -41,7 +41,6 @@ import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 type StudioTab = "blueprints" | "calendars" | "sla" | "maintenance"
 type SlaTierCode = "platinum" | "gold" | "silver" | "bronze"
-type MaintenanceWindowKind = "maintenance_suppress_alarms" | "change_freeze"
 
 interface WeeklyWindowDraft {
   readonly id: string
@@ -71,25 +70,6 @@ const DEFAULT_WEEKLY_WINDOWS: ReadonlyArray<WeeklyWindowDraft> = [
     end: "17:00",
   },
 ]
-
-const formatDatetimeLocalInput = (date: Date): string => {
-  const pad = (n: number) => String(n).padStart(2, "0")
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-const defaultMaintenanceRange = (): {
-  readonly start: string
-  readonly end: string
-} => {
-  const start = new Date()
-  start.setMinutes(0, 0, 0)
-  start.setHours(start.getHours() + 1)
-  const end = new Date(start.getTime() + 2 * 3600 * 1000)
-  return {
-    start: formatDatetimeLocalInput(start),
-    end: formatDatetimeLocalInput(end),
-  }
-}
 
 const blueprintRevisionId = (bp: Blueprint): string =>
   `${bp.ownerTenantId || "provider"}::${bp.key}::${bp.majorVersion}::${bp.minorVersion}`
@@ -175,14 +155,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const slaNameId = useId()
   const slaCalendarId = useId()
   const slaTierId = useId()
-  const maintTitleId = useId()
-  const maintKindId = useId()
-  const maintUriId = useId()
-  const maintStartsAtId = useId()
-  const maintEndsAtId = useId()
-
-  const initialMaint = useMemo(() => defaultMaintenanceRange(), [])
-
   const [activeTab, setActiveTab] = useState<StudioTab>("blueprints")
   const [selectedPreviewKey, setSelectedPreviewKey] = useState(
     "k8s.namespace.provision",
@@ -234,14 +206,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const [slaName, setSlaName] = useState("Gold Managed Platform SLA")
   const [slaSelectedCalendarId, setSlaSelectedCalendarId] = useState("")
   const [slaTier, setSlaTier] = useState<SlaTierCode>("gold")
-
-  const [maintTitle, setMaintTitle] = useState("")
-  const [maintWindowKind, setMaintWindowKind] = useState<MaintenanceWindowKind>(
-    "maintenance_suppress_alarms",
-  )
-  const [maintUri, setMaintUri] = useState("")
-  const [maintStartsAt, setMaintStartsAt] = useState(initialMaint.start)
-  const [maintEndsAt, setMaintEndsAt] = useState(initialMaint.end)
 
   const blueprintDraft = useDraft()
   const overrideDraft = useDraft()
@@ -767,74 +731,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       setBanner({
         tone: "error",
         message: err instanceof Error ? err.message : "SLA policy save failed",
-      })
-    }
-  }
-
-  const maintenanceTimeError = useMemo(() => {
-    if (!maintStartsAt || !maintEndsAt) {
-      return "Both start and end timestamps are required."
-    }
-    const startDate = new Date(maintStartsAt)
-    const endDate = new Date(maintEndsAt)
-    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
-      return "Enter valid start and end date-time values."
-    }
-    if (endDate.getTime() <= startDate.getTime()) {
-      return "Maintenance window end time must be strictly after start time."
-    }
-    return null
-  }, [maintStartsAt, maintEndsAt])
-
-  const handleCreateMaint = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (
-      !activeTenantId ||
-      !maintTitle.trim() ||
-      !maintUri.trim() ||
-      maintenanceTimeError
-    ) {
-      if (maintenanceTimeError) {
-        setBanner({ tone: "error", message: maintenanceTimeError })
-      }
-      return
-    }
-    const startDate = new Date(maintStartsAt)
-    const endDate = new Date(maintEndsAt)
-    try {
-      const res = await commands.run(
-        "maintenance",
-        {
-          tenantId: activeTenantId,
-          title: maintTitle.trim(),
-          windowKind: maintWindowKind,
-          affectedSidUris: [maintUri.trim()],
-          startsAt: timestampFromDate(startDate),
-          endsAt: timestampFromDate(endDate),
-        },
-        (body, signal) =>
-          runWithResilientRpc(
-            "CatalogService.UpsertMaintenanceWindow",
-            (client, rpcSignal) =>
-              client.catalog.upsertMaintenanceWindow(body, {
-                signal: rpcSignal,
-              }),
-            signal,
-          ),
-      )
-      if (!res) return
-      maintenanceDraft.saved()
-      setStatusMsg(`Scheduled maintenance window ${maintTitle}`)
-      setBanner({
-        tone: "healthy",
-        message: `Scheduled ${maintWindowKind} maintenance window "${maintTitle.trim()}" (${startDate.toISOString()} to ${endDate.toISOString()}).`,
-      })
-      await queryClient.invalidateQueries({ queryKey: ["studio-maint"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Maintenance window save failed",
       })
     }
   }
@@ -1786,159 +1682,17 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
           tabId="maintenance"
           activeTab={activeTab}
         >
-          <div {...stylex.props(ui.columns)}>
-            <section {...stylex.props(ui.panel)}>
-              <h2 {...stylex.props(ui.heading)}>
-                Scheduled Maintenance Windows
-              </h2>
-              {maintQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    maintQuery.error instanceof Error
-                      ? maintQuery.error.message
-                      : "Failed to load maintenance windows."
-                  }
-                />
-              ) : null}
-              {!activeTenantId ? (
-                <p {...stylex.props(ui.meta)}>
-                  Select a Target Tenant to inspect maintenance windows.
-                </p>
-              ) : maintWindows.length === 0 && !maintQuery.isLoading ? (
-                <p {...stylex.props(ui.meta)}>
-                  No maintenance windows scheduled for this tenant.
-                </p>
-              ) : null}
-              {maintWindows.map((win) => (
-                <div key={win.id} {...stylex.props(ui.listItem)}>
-                  <div {...stylex.props(ui.rowBetween)}>
-                    <strong>{win.title}</strong>
-                    <StatusBadge tone="warning">{win.windowKind}</StatusBadge>
-                  </div>
-                  <span {...stylex.props(ui.mono)}>
-                    {win.affectedSidUris.join(", ")} |{" "}
-                    {win.icalRrule || "One-off"}
-                  </span>
-                </div>
-              ))}
-            </section>
-            {canManageTenantCatalog ? (
-              <section {...stylex.props(ui.panel)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Schedule Maintenance Window
-                </h2>
-                <CommandForm
-                  pending={commands.pending("maintenance")}
-                  onChange={maintenanceDraft.edit}
-                  onSubmit={handleCreateMaint}
-                >
-                  <label htmlFor={maintTitleId} {...stylex.props(ui.label)}>
-                    <span>Window Title</span>
-                    <input
-                      id={maintTitleId}
-                      name="title"
-                      type="text"
-                      required
-                      value={maintTitle}
-                      onChange={(e) => {
-                        setMaintTitle(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <label htmlFor={maintKindId} {...stylex.props(ui.label)}>
-                    <span>Window Kind</span>
-                    <select
-                      id={maintKindId}
-                      name="windowKind"
-                      value={maintWindowKind}
-                      onChange={(e) => {
-                        setMaintWindowKind(
-                          e.target.value as MaintenanceWindowKind,
-                        )
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    >
-                      <option value="maintenance_suppress_alarms">
-                        Planned Maintenance (Suppress Alarms)
-                      </option>
-                      <option value="change_freeze">
-                        Emergency / Change Freeze
-                      </option>
-                    </select>
-                  </label>
-                  <label htmlFor={maintUriId} {...stylex.props(ui.label)}>
-                    <span>Affected SID URI</span>
-                    <input
-                      id={maintUriId}
-                      name="affectedSidUri"
-                      type="text"
-                      required
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={maintUri}
-                      onChange={(e) => {
-                        setMaintUri(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <div {...stylex.props(ui.metrics)}>
-                    <label
-                      htmlFor={maintStartsAtId}
-                      {...stylex.props(ui.label)}
-                    >
-                      <span>Starts At</span>
-                      <input
-                        id={maintStartsAtId}
-                        name="startsAt"
-                        type="datetime-local"
-                        required
-                        value={maintStartsAt}
-                        onChange={(e) => {
-                          setMaintStartsAt(e.target.value)
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </label>
-                    <label htmlFor={maintEndsAtId} {...stylex.props(ui.label)}>
-                      <span>Ends At</span>
-                      <input
-                        id={maintEndsAtId}
-                        name="endsAt"
-                        type="datetime-local"
-                        required
-                        value={maintEndsAt}
-                        onChange={(e) => {
-                          setMaintEndsAt(e.target.value)
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </label>
-                  </div>
-                  {maintenanceTimeError ? (
-                    <p {...stylex.props(ui.error)}>{maintenanceTimeError}</p>
-                  ) : null}
-                  <div>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={
-                        !activeTenantId ||
-                        !maintTitle.trim() ||
-                        !maintUri.trim() ||
-                        Boolean(maintenanceTimeError)
-                      }
-                    >
-                      Schedule Maintenance
-                    </Button>
-                  </div>
-                </CommandForm>
-              </section>
-            ) : null}
-          </div>
+          <MaintenanceSchedule
+            tenantId={activeTenantId}
+            tenantName={tenantNameById(activeTenantId)}
+            active={activeTab === "maintenance"}
+            draft={maintenanceDraft}
+            canManage={canManageTenantCatalog}
+            windows={maintWindows}
+            loading={maintQuery.isLoading}
+            error={maintQuery.error}
+            refresh={() => maintQuery.refetch()}
+          />
         </TabPanel>
       </main>
 

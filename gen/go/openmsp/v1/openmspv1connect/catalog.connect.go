@@ -84,9 +84,9 @@ const (
 	// CatalogServiceListMaintenanceWindowsProcedure is the fully-qualified name of the CatalogService's
 	// ListMaintenanceWindows RPC.
 	CatalogServiceListMaintenanceWindowsProcedure = "/openmsp.v1.CatalogService/ListMaintenanceWindows"
-	// CatalogServiceDeleteMaintenanceWindowProcedure is the fully-qualified name of the
-	// CatalogService's DeleteMaintenanceWindow RPC.
-	CatalogServiceDeleteMaintenanceWindowProcedure = "/openmsp.v1.CatalogService/DeleteMaintenanceWindow"
+	// CatalogServiceCancelMaintenanceWindowProcedure is the fully-qualified name of the
+	// CatalogService's CancelMaintenanceWindow RPC.
+	CatalogServiceCancelMaintenanceWindowProcedure = "/openmsp.v1.CatalogService/CancelMaintenanceWindow"
 	// CatalogServiceUpsertKnowledgeEntryProcedure is the fully-qualified name of the CatalogService's
 	// UpsertKnowledgeEntry RPC.
 	CatalogServiceUpsertKnowledgeEntryProcedure = "/openmsp.v1.CatalogService/UpsertKnowledgeEntry"
@@ -135,7 +135,7 @@ type CatalogServiceClient interface {
 	DeleteSlaPolicy(context.Context, *connect.Request[v1.DeleteSlaPolicyRequest]) (*connect.Response[v1.DeleteSlaPolicyResponse], error)
 	UpsertMaintenanceWindow(context.Context, *connect.Request[v1.UpsertMaintenanceWindowRequest]) (*connect.Response[v1.UpsertMaintenanceWindowResponse], error)
 	ListMaintenanceWindows(context.Context, *connect.Request[v1.ListMaintenanceWindowsRequest]) (*connect.Response[v1.ListMaintenanceWindowsResponse], error)
-	DeleteMaintenanceWindow(context.Context, *connect.Request[v1.DeleteMaintenanceWindowRequest]) (*connect.Response[v1.DeleteMaintenanceWindowResponse], error)
+	CancelMaintenanceWindow(context.Context, *connect.Request[v1.CancelMaintenanceWindowRequest]) (*connect.Response[v1.CancelMaintenanceWindowResponse], error)
 	UpsertKnowledgeEntry(context.Context, *connect.Request[v1.UpsertKnowledgeEntryRequest]) (*connect.Response[v1.UpsertKnowledgeEntryResponse], error)
 	GetKnowledgeEntry(context.Context, *connect.Request[v1.GetKnowledgeEntryRequest]) (*connect.Response[v1.GetKnowledgeEntryResponse], error)
 	PromoteKnowledgeEntry(context.Context, *connect.Request[v1.PromoteKnowledgeEntryRequest]) (*connect.Response[v1.PromoteKnowledgeEntryResponse], error)
@@ -260,10 +260,10 @@ func NewCatalogServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(catalogServiceMethods.ByName("ListMaintenanceWindows")),
 			connect.WithClientOptions(opts...),
 		),
-		deleteMaintenanceWindow: connect.NewClient[v1.DeleteMaintenanceWindowRequest, v1.DeleteMaintenanceWindowResponse](
+		cancelMaintenanceWindow: connect.NewClient[v1.CancelMaintenanceWindowRequest, v1.CancelMaintenanceWindowResponse](
 			httpClient,
-			baseURL+CatalogServiceDeleteMaintenanceWindowProcedure,
-			connect.WithSchema(catalogServiceMethods.ByName("DeleteMaintenanceWindow")),
+			baseURL+CatalogServiceCancelMaintenanceWindowProcedure,
+			connect.WithSchema(catalogServiceMethods.ByName("CancelMaintenanceWindow")),
 			connect.WithClientOptions(opts...),
 		),
 		upsertKnowledgeEntry: connect.NewClient[v1.UpsertKnowledgeEntryRequest, v1.UpsertKnowledgeEntryResponse](
@@ -342,7 +342,7 @@ type catalogServiceClient struct {
 	deleteSlaPolicy               *connect.Client[v1.DeleteSlaPolicyRequest, v1.DeleteSlaPolicyResponse]
 	upsertMaintenanceWindow       *connect.Client[v1.UpsertMaintenanceWindowRequest, v1.UpsertMaintenanceWindowResponse]
 	listMaintenanceWindows        *connect.Client[v1.ListMaintenanceWindowsRequest, v1.ListMaintenanceWindowsResponse]
-	deleteMaintenanceWindow       *connect.Client[v1.DeleteMaintenanceWindowRequest, v1.DeleteMaintenanceWindowResponse]
+	cancelMaintenanceWindow       *connect.Client[v1.CancelMaintenanceWindowRequest, v1.CancelMaintenanceWindowResponse]
 	upsertKnowledgeEntry          *connect.Client[v1.UpsertKnowledgeEntryRequest, v1.UpsertKnowledgeEntryResponse]
 	getKnowledgeEntry             *connect.Client[v1.GetKnowledgeEntryRequest, v1.GetKnowledgeEntryResponse]
 	promoteKnowledgeEntry         *connect.Client[v1.PromoteKnowledgeEntryRequest, v1.PromoteKnowledgeEntryResponse]
@@ -439,9 +439,9 @@ func (c *catalogServiceClient) ListMaintenanceWindows(ctx context.Context, req *
 	return c.listMaintenanceWindows.CallUnary(ctx, req)
 }
 
-// DeleteMaintenanceWindow calls openmsp.v1.CatalogService.DeleteMaintenanceWindow.
-func (c *catalogServiceClient) DeleteMaintenanceWindow(ctx context.Context, req *connect.Request[v1.DeleteMaintenanceWindowRequest]) (*connect.Response[v1.DeleteMaintenanceWindowResponse], error) {
-	return c.deleteMaintenanceWindow.CallUnary(ctx, req)
+// CancelMaintenanceWindow calls openmsp.v1.CatalogService.CancelMaintenanceWindow.
+func (c *catalogServiceClient) CancelMaintenanceWindow(ctx context.Context, req *connect.Request[v1.CancelMaintenanceWindowRequest]) (*connect.Response[v1.CancelMaintenanceWindowResponse], error) {
+	return c.cancelMaintenanceWindow.CallUnary(ctx, req)
 }
 
 // UpsertKnowledgeEntry calls openmsp.v1.CatalogService.UpsertKnowledgeEntry.
@@ -508,7 +508,7 @@ type CatalogServiceHandler interface {
 	DeleteSlaPolicy(context.Context, *connect.Request[v1.DeleteSlaPolicyRequest]) (*connect.Response[v1.DeleteSlaPolicyResponse], error)
 	UpsertMaintenanceWindow(context.Context, *connect.Request[v1.UpsertMaintenanceWindowRequest]) (*connect.Response[v1.UpsertMaintenanceWindowResponse], error)
 	ListMaintenanceWindows(context.Context, *connect.Request[v1.ListMaintenanceWindowsRequest]) (*connect.Response[v1.ListMaintenanceWindowsResponse], error)
-	DeleteMaintenanceWindow(context.Context, *connect.Request[v1.DeleteMaintenanceWindowRequest]) (*connect.Response[v1.DeleteMaintenanceWindowResponse], error)
+	CancelMaintenanceWindow(context.Context, *connect.Request[v1.CancelMaintenanceWindowRequest]) (*connect.Response[v1.CancelMaintenanceWindowResponse], error)
 	UpsertKnowledgeEntry(context.Context, *connect.Request[v1.UpsertKnowledgeEntryRequest]) (*connect.Response[v1.UpsertKnowledgeEntryResponse], error)
 	GetKnowledgeEntry(context.Context, *connect.Request[v1.GetKnowledgeEntryRequest]) (*connect.Response[v1.GetKnowledgeEntryResponse], error)
 	PromoteKnowledgeEntry(context.Context, *connect.Request[v1.PromoteKnowledgeEntryRequest]) (*connect.Response[v1.PromoteKnowledgeEntryResponse], error)
@@ -629,10 +629,10 @@ func NewCatalogServiceHandler(svc CatalogServiceHandler, opts ...connect.Handler
 		connect.WithSchema(catalogServiceMethods.ByName("ListMaintenanceWindows")),
 		connect.WithHandlerOptions(opts...),
 	)
-	catalogServiceDeleteMaintenanceWindowHandler := connect.NewUnaryHandler(
-		CatalogServiceDeleteMaintenanceWindowProcedure,
-		svc.DeleteMaintenanceWindow,
-		connect.WithSchema(catalogServiceMethods.ByName("DeleteMaintenanceWindow")),
+	catalogServiceCancelMaintenanceWindowHandler := connect.NewUnaryHandler(
+		CatalogServiceCancelMaintenanceWindowProcedure,
+		svc.CancelMaintenanceWindow,
+		connect.WithSchema(catalogServiceMethods.ByName("CancelMaintenanceWindow")),
 		connect.WithHandlerOptions(opts...),
 	)
 	catalogServiceUpsertKnowledgeEntryHandler := connect.NewUnaryHandler(
@@ -725,8 +725,8 @@ func NewCatalogServiceHandler(svc CatalogServiceHandler, opts ...connect.Handler
 			catalogServiceUpsertMaintenanceWindowHandler.ServeHTTP(w, r)
 		case CatalogServiceListMaintenanceWindowsProcedure:
 			catalogServiceListMaintenanceWindowsHandler.ServeHTTP(w, r)
-		case CatalogServiceDeleteMaintenanceWindowProcedure:
-			catalogServiceDeleteMaintenanceWindowHandler.ServeHTTP(w, r)
+		case CatalogServiceCancelMaintenanceWindowProcedure:
+			catalogServiceCancelMaintenanceWindowHandler.ServeHTTP(w, r)
 		case CatalogServiceUpsertKnowledgeEntryProcedure:
 			catalogServiceUpsertKnowledgeEntryHandler.ServeHTTP(w, r)
 		case CatalogServiceGetKnowledgeEntryProcedure:
@@ -822,8 +822,8 @@ func (UnimplementedCatalogServiceHandler) ListMaintenanceWindows(context.Context
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.ListMaintenanceWindows is not implemented"))
 }
 
-func (UnimplementedCatalogServiceHandler) DeleteMaintenanceWindow(context.Context, *connect.Request[v1.DeleteMaintenanceWindowRequest]) (*connect.Response[v1.DeleteMaintenanceWindowResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.DeleteMaintenanceWindow is not implemented"))
+func (UnimplementedCatalogServiceHandler) CancelMaintenanceWindow(context.Context, *connect.Request[v1.CancelMaintenanceWindowRequest]) (*connect.Response[v1.CancelMaintenanceWindowResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.CatalogService.CancelMaintenanceWindow is not implemented"))
 }
 
 func (UnimplementedCatalogServiceHandler) UpsertKnowledgeEntry(context.Context, *connect.Request[v1.UpsertKnowledgeEntryRequest]) (*connect.Response[v1.UpsertKnowledgeEntryResponse], error) {

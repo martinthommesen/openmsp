@@ -1,4 +1,4 @@
-import { useEffect, useReducer } from "react"
+import { useDeadlineClock } from "./useDeadlineClock"
 
 import type { ActivePersona, ApprovalRow } from "./openmsp_data"
 
@@ -80,26 +80,12 @@ export function deadline(apr: ApprovalRow) {
     : null
 }
 
-// Schedule the next expiry once. All mutations also check the clock on click.
 export function useApprovalClock(requests: readonly ApprovalRow[]) {
-  const [, tick] = useReducer((n) => n + 1, 0)
-  const now = Date.now()
-  const next = requests.reduce(
-    (earliest, apr) =>
-      apr.status === "PENDING" && apr.expiresAtMs && apr.expiresAtMs > now
-        ? Math.min(earliest, apr.expiresAtMs)
-        : earliest,
-    Infinity,
+  return useDeadlineClock(
+    requests.map((apr) =>
+      apr.status === "PENDING" ? (apr.expiresAtMs ?? 0) : 0,
+    ),
   )
-  useEffect(() => {
-    if (!Number.isFinite(next)) return
-    const timer = window.setTimeout(
-      tick,
-      Math.max(0, Math.min(next - Date.now(), 2_147_483_647)),
-    )
-    return () => window.clearTimeout(timer)
-  }, [next])
-  return now
 }
 
 export function approvalBlock(

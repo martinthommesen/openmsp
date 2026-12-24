@@ -41,6 +41,7 @@ import {
   JitGrantState,
   type KnowledgeEntry,
   type MaintenanceWindow,
+  MaintenanceWindowKind,
   makeClientsFromTransport,
   type MerkleAnchorView,
   newUuidV7,
@@ -194,6 +195,7 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
   {
     id: DEMO_IDS.alarm9001,
     tenantId: DEMO_IDS.tenantFjordBank,
+    version: 1n,
     alarmType: "QualityOfServiceAlarm",
     severity: SeverityLevel.CRITICAL,
     state: AlarmLifecycleState.RAISED,
@@ -208,6 +210,7 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
   {
     id: DEMO_IDS.alarm9002,
     tenantId: DEMO_IDS.tenantFjordBank,
+    version: 1n,
     alarmType: "ProcessingErrorAlarm",
     severity: SeverityLevel.MAJOR,
     state: AlarmLifecycleState.RAISED,
@@ -477,10 +480,12 @@ export const createDemoFallbackClients = (
       $typeName: "openmsp.v1.MaintenanceWindow",
       id: "23a9df4b-1b4c-5f0d-8e1a-300000000301",
       tenantId: DEMO_IDS.tenantFjordBank,
-      title: "Monthly CloudNativePG Minor Security Patch Window",
-      windowKind: "maintenance_suppress_alarms",
+      title: "Payments database patch",
+      windowKind: MaintenanceWindowKind.SUPPRESS_ALARMS,
       affectedSidUris: ["sid:resource:rds:payments-pg-primary"],
-      icalRrule: "FREQ=MONTHLY;BYDAY=1SU;BYHOUR=2",
+      version: 1n,
+      startsAt: timestampFromMs(Date.now() + 3600000),
+      endsAt: timestampFromMs(Date.now() + 7200000),
       createdByPseudonymId: DEMO_IDS.actorAstrid,
     },
   ]
@@ -2158,21 +2163,106 @@ export const createDemoFallbackClients = (
         ),
       }),
       upsertMaintenanceWindow: (req) => {
-        const persona = hooks.getCurrentPersona()
+        const prior = req.maintenanceWindowId
+          ? localMaintWindows.find(
+              (w) =>
+                w.tenantId === req.tenantId && w.id === req.maintenanceWindowId,
+            )
+          : undefined
+        if (req.maintenanceWindowId && !prior)
+          throw new ConnectError("Window not found", Code.NotFound)
+        if ((prior?.version ?? 0n) !== req.expectedVersion)
+          throw new ConnectError("This window has changed", Code.Aborted)
+        if (
+          prior?.cancelledAt ||
+          (prior?.startsAt && timestampMs(prior.startsAt) <= Date.now())
+        )
+          throw new ConnectError(
+            "This window cannot be edited",
+            Code.FailedPrecondition,
+          )
+        if (
+          !req.startsAt ||
+          !req.endsAt ||
+          timestampMs(req.endsAt) <=
+            Math.max(Date.now(), timestampMs(req.startsAt))
+        )
+          throw new ConnectError(
+            "Check the start and end times",
+            Code.InvalidArgument,
+          )
+        if (
+          localMaintWindows.some(
+            (w) =>
+              w.tenantId === req.tenantId &&
+              w.id !== prior?.id &&
+              !w.cancelledAt &&
+              w.title === req.title &&
+              w.startsAt &&
+              timestampMs(w.startsAt) === timestampMs(req.startsAt!),
+          )
+        )
+          throw new ConnectError(
+            "A window with this title and start is already scheduled",
+            Code.AlreadyExists,
+          )
+        if (
+          !req.title.trim() ||
+          ![
+            MaintenanceWindowKind.SUPPRESS_ALARMS,
+            MaintenanceWindowKind.CHANGE_FREEZE,
+          ].includes(req.windowKind) ||
+          (req.tenantWide
+            ? req.windowKind !== MaintenanceWindowKind.CHANGE_FREEZE ||
+              req.affectedSidUris.length > 0
+            : req.affectedSidUris.length === 0 ||
+              req.affectedSidUris.some((uri) => !/^sid:\S+$/.test(uri)))
+        )
+          throw new ConnectError(
+            "Check the title, effect and SID targets",
+            Code.InvalidArgument,
+          )
         const win: MaintenanceWindow = {
           $typeName: "openmsp.v1.MaintenanceWindow",
-          id: req.maintenanceWindowId ?? newUuidV7(),
+          id: prior?.id ?? newUuidV7(),
           tenantId: req.tenantId,
           title: req.title,
           windowKind: req.windowKind,
-          affectedSidUris: [...req.affectedSidUris],
-          icalRrule: req.icalRrule,
+          affectedSidUris: [...new Set(req.affectedSidUris)].sort(),
+          version: (prior?.version ?? 0n) + 1n,
           startsAt: req.startsAt,
           endsAt: req.endsAt,
-          createdByPseudonymId: persona.actorId,
+          createdByPseudonymId:
+            prior?.createdByPseudonymId ?? hooks.getCurrentPersona().actorId,
         }
-        localMaintWindows.push(win)
+        if (prior) localMaintWindows[localMaintWindows.indexOf(prior)] = win
+        else localMaintWindows.push(win)
         return { maintenanceWindow: win }
+      },
+      cancelMaintenanceWindow: (req) => {
+        const win = localMaintWindows.find(
+          (w) =>
+            w.id === req.maintenanceWindowId && w.tenantId === req.tenantId,
+        )
+        if (!win) throw new ConnectError("Window not found", Code.NotFound)
+        if (win.version !== req.expectedVersion)
+          throw new ConnectError("This window has changed", Code.Aborted)
+        if (
+          win.cancelledAt ||
+          !win.endsAt ||
+          timestampMs(win.endsAt) <= Date.now()
+        )
+          throw new ConnectError(
+            "This window has ended or was cancelled",
+            Code.FailedPrecondition,
+          )
+        const cancelled = {
+          ...win,
+          cancelledAt: timestampFromMs(Date.now()),
+          version: win.version + 1n,
+        }
+        localMaintWindows[localMaintWindows.indexOf(win)] = cancelled
+        return { maintenanceWindow: cancelled }
       },
       getKnowledgeEntry: (req) => {
         const found = localKnowledge.find(
@@ -2858,6 +2948,7 @@ export const createDemoFallbackClients = (
             create(AlarmSchema, {
               id: al.id,
               tenantId: al.tenantId,
+              version: al.version,
               alarmType: al.alarmType,
               perceivedSeverity: al.severity,
               alarmState: al.state,

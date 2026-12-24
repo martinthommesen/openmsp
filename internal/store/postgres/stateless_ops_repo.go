@@ -1690,7 +1690,7 @@ func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
 		&al.AlarmType, &sevStr, &stateStr, &ackStr, &al.AckActorPseudonymId, &ackAt,
 		&al.ProbableCause, &al.SpecificProblem, &al.IsRootCause, &al.CorrelatedAlarmIds,
 		&al.AffectedResourceUri, &al.ProposedRepair, &al.SuppressedByMaintId, &al.WorkItemId,
-		&raisedAt, &clearedAt, &updatedAt,
+		&raisedAt, &clearedAt, &updatedAt, &al.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -1714,7 +1714,7 @@ const alarmSelectCols = `
 	probable_cause, specific_problem, is_root_cause,
 	ARRAY(SELECT u::TEXT FROM unnest(correlated_alarm_ids) AS u),
 	affected_resource_uri, COALESCE(proposed_repair, ''), COALESCE(suppressed_by_maint::TEXT, ''), COALESCE(work_item_id::TEXT, ''),
-	raised_at, cleared_at, updated_at
+	raised_at, cleared_at, updated_at,version
 `
 
 func (s *Store) GetAlarm(ctx context.Context, sess SessionContext, tenantID, alarmID string) (*v1.Alarm, error) {
@@ -1750,7 +1750,7 @@ func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenan
 			}
 			if _, err := tx.Exec(ctx, `
 				UPDATE public.signals_alarms
-				   SET ack_state = $3, ack_actor_pseudonym = $4, ack_at = $5, updated_at = now()
+				   SET version=version+1, ack_state = $3, ack_actor_pseudonym = $4, ack_at = $5, updated_at = clock_timestamp()
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
 			`, tenantID, alarmID, ackStr, ackActor, ackTime); err != nil {
 				return err
@@ -1759,7 +1759,7 @@ func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenan
 		if clear {
 			if _, err := tx.Exec(ctx, `
 				UPDATE public.signals_alarms
-				   SET alarm_state = 'cleared', perceived_severity = 'cleared', cleared_at = now(), updated_at = now()
+				   SET version=version+1, alarm_state = 'cleared', perceived_severity = 'cleared', cleared_at = clock_timestamp(), updated_at = clock_timestamp()
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
 			`, tenantID, alarmID); err != nil {
 				return err
@@ -1777,7 +1777,7 @@ func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenan
 			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 			EntityType:    "alarm",
 			EntityID:      out.Id,
-			EntityVersion: 1,
+			EntityVersion: out.Version,
 			Operation:     "state_change",
 			PayloadJSON:   MarshalProtoWALPayload(out),
 			CEType:        "io.openmsp.v1.alarm.updated",
