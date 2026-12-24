@@ -14,6 +14,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -445,7 +446,7 @@ func insertTenantIfMissingTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant) error
 		statusSQL,
 		nullableString(t.ZitadelOrgId),
 		kekName,
-		ToSQLAutonomyTier(t.DefaultAutonomyTier),
+		execution.AutonomyTierName(t.DefaultAutonomyTier),
 		marshalJSONOrEmpty(t.LlmRoutingPolicy),
 		marshalJSONOrEmpty(t.AutonomyGovernance),
 		marshalJSONOrEmpty(t.WhiteLabelConfig),
@@ -516,7 +517,7 @@ func upsertTenantTx(ctx context.Context, tx pgx.Tx, t *v1.Tenant) error {
 		statusSQL,
 		nullableString(t.ZitadelOrgId),
 		kekName,
-		ToSQLAutonomyTier(t.DefaultAutonomyTier),
+		execution.AutonomyTierName(t.DefaultAutonomyTier),
 		marshalJSONOrEmpty(t.LlmRoutingPolicy),
 		marshalJSONOrEmpty(t.AutonomyGovernance),
 		marshalJSONOrEmpty(t.WhiteLabelConfig),
@@ -552,7 +553,7 @@ func scanTenantRow(scan func(dest ...any) error) (*v1.Tenant, error) {
 		return nil, err
 	}
 	t.Status = FromSQLTenantStatus(statusStr)
-	t.DefaultAutonomyTier = FromSQLAutonomyTier(tierStr)
+	t.DefaultAutonomyTier = execution.ParseAutonomyTier(tierStr)
 	t.LlmRoutingPolicy = &v1.LlmRoutingPolicy{}
 	_ = json.Unmarshal(llmRaw, t.LlmRoutingPolicy)
 	t.AutonomyGovernance = &v1.AutonomyGovernancePolicy{}
@@ -1410,7 +1411,7 @@ func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint, existin
 		bp.Id, bp.ProviderId, ownerUUID, bp.Key, major, minor,
 		ToSQLBlueprintKind(bp.Kind), bp.Title, bp.Description,
 		jsonOrEmptyObject(bp.JsonSchema), jsonOrEmptyObject(bp.UiFormLayoutJson), marshalJSONOrEmpty(bp.CelRules),
-		nullableString(bp.FulfillmentWorkflowName), ToSQLAutonomyTier(bp.MaxAutonomyTier),
+		nullableString(bp.FulfillmentWorkflowName), execution.AutonomyTierName(bp.MaxAutonomyTier),
 		nullableString(bp.GitopsSourceRef), status,
 		bp.GitopsManaged, nullableString(bp.GitopsManifestSha256), isLatest,
 	).Scan(&bp.Id, &createdAt)
@@ -1477,7 +1478,7 @@ func (s *Store) EnsureStarterBlueprintIfMissing(ctx context.Context, sess Sessio
 			bp.Id, bp.ProviderId, ownerUUID, bp.Key, major, minor,
 			ToSQLBlueprintKind(bp.Kind), bp.Title, bp.Description,
 			jsonOrEmptyObject(bp.JsonSchema), jsonOrEmptyObject(bp.UiFormLayoutJson), marshalJSONOrEmpty(bp.CelRules),
-			nullableString(bp.FulfillmentWorkflowName), ToSQLAutonomyTier(bp.MaxAutonomyTier),
+			nullableString(bp.FulfillmentWorkflowName), execution.AutonomyTierName(bp.MaxAutonomyTier),
 			nullableString(bp.GitopsSourceRef), blueprintSQLStatus(bp.Status),
 			bp.GitopsManaged, nullableString(bp.GitopsManifestSha256),
 		)
@@ -1615,7 +1616,7 @@ func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
 		return nil, err
 	}
 	bp.Kind = FromSQLBlueprintKind(kindStr)
-	bp.MaxAutonomyTier = FromSQLAutonomyTier(tierStr)
+	bp.MaxAutonomyTier = execution.ParseAutonomyTier(tierStr)
 	bp.Status = v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED
 	if statStr == "draft" {
 		bp.Status = v1.BlueprintStatus_BLUEPRINT_STATUS_DRAFT
@@ -1768,7 +1769,7 @@ func (s *Store) UpsertTenantBlueprintOverride(ctx context.Context, sess SessionC
 	}
 	var capVal any
 	if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		capVal = ToSQLAutonomyTier(ov.AutonomyCap)
+		capVal = execution.AutonomyTierName(ov.AutonomyCap)
 	}
 	var updatedAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -1829,7 +1830,7 @@ func (s *Store) ListTenantBlueprintOverrides(ctx context.Context, sess SessionCo
 				return err
 			}
 			if capStr != "" {
-				ov.AutonomyCap = FromSQLAutonomyTier(capStr)
+				ov.AutonomyCap = execution.ParseAutonomyTier(capStr)
 			}
 			if len(celRaw) > 0 {
 				ov.CelGuardExtensions = &v1.BlueprintCelRules{}

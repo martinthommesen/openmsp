@@ -4,29 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 )
 
-type GovernanceConfig struct {
-	DeniedMCPTools                 []string `json:"denied_mcp_tools"`
-	ProtectedResourceURIs          []string `json:"protected_resource_uris"`
-	Tier2MaxImpactedCFS            int      `json:"tier2_max_impacted_cfs"`
-	Tier3MaxImpactedCFSPerCall     int      `json:"tier3_max_impacted_cfs_per_call"`
-	Tier3HourlyCFSBlastBudget      int      `json:"tier3_hourly_cfs_blast_budget"`
-	MinAutoConfidence              float64  `json:"min_auto_confidence"`
-	MinTier3Confidence             float64  `json:"min_tier3_confidence"`
-	RequireClientProductionSignoff bool     `json:"require_client_production_signoff"`
-}
-
 type TenantInput struct {
-	ID                 string           `json:"id"`
-	Status             string           `json:"status"`
-	AutonomyTier       string           `json:"autonomy_tier"`
-	ChangeFreezeActive bool             `json:"change_freeze_active"`
-	AutonomyGovernance GovernanceConfig `json:"autonomy_governance"`
+	ID                 string                       `json:"id"`
+	Status             string                       `json:"status"`
+	AutonomyTier       string                       `json:"autonomy_tier"`
+	ChangeFreezeActive bool                         `json:"change_freeze_active"`
+	AutonomyGovernance *v1.AutonomyGovernancePolicy `json:"autonomy_governance"`
 }
 
 type AgentInput struct {
@@ -110,14 +99,6 @@ type Decision struct {
 
 type Engine struct {
 	prepared rego.PreparedEvalQuery
-}
-
-func NewEngineFromFile(ctx context.Context, regoPath string) (*Engine, error) {
-	raw, err := os.ReadFile(regoPath)
-	if err != nil {
-		return nil, fmt.Errorf("read rego policy %s: %w", regoPath, err)
-	}
-	return NewEngineFromSource(ctx, regoPath, string(raw))
 }
 
 func NewEngineFromSource(ctx context.Context, name, regoSource string) (*Engine, error) {

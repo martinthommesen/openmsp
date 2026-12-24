@@ -338,7 +338,7 @@ var registeredMCPToolClasses = map[string]string{
 }
 
 func ClassifyRegisteredMCPTool(toolName string) string {
-	if cls, ok := registeredMCPToolClasses[strings.TrimSpace(toolName)]; ok {
+	if cls, ok := registeredMCPToolClasses[toolName]; ok {
 		return cls
 	}
 	// Fail-closed: unknown or unregistered MCP tools are treated as destructive!

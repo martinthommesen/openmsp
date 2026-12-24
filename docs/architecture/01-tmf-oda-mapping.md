@@ -77,5 +77,7 @@ For existing clusters follow the [billing cutover](../operations/stateful-servic
 | **`disabled`** | **L0–L1** Manual / Assisted | Deterministic routing and SLA stopwatches only; zero AI agent execution. |
 | **`tier_0_observe`** | **L2** Partial Autonomous | Agent runs read-only diagnostics, Neo4j blast-radius & GitOps `TMF655` correlation, and `bge-m3` RAG enrichment—zero mutating tool proposals. |
 | **`tier_1_supervised`** | **L2.5** 100% Human-Supervised | Agent investigates and stages ready-to-run remediation cards; **100% of mutating tools pause on `REQUIRE_HUMAN_APPROVAL`** (zero unattended `ALLOW_AUTO`). |
-| **`tier_2_catalog_autopilot`** | **L3** Conditional Autonomous | Agent auto-executes untainted, pre-approved `low_risk_catalog` actions on non-elevated targets; pauses on `state_mutation` or elevated blast radius. |
-| **`tier_3_autonomous`** | **L4+** Bounded High Autonomous | Agent composes and auto-executes untainted multi-step remediations within the tenant's sliding 1-hour blast budget (`max(1, impacted_cfs)` units/call), pausing on VIP/Platinum SLAs, taint, stale hops, or change freezes, and hard-blocked by explicit OPA `deny` rules. |
+| **`tier_2_catalog_autopilot`** | **L3** Conditional Autonomous | The agent may run an untainted `low_risk_catalog` action on a nonproduction target within its impact, confidence and hourly limits. Other mutations require review. |
+| **`tier_3_autonomous`** | **L4+** Bounded Autonomous | Catalog and state changes use the Tier 3 confidence and impact limits. Production changes that require client sign-off always pause for review. |
+
+Both unattended tiers share a rolling one-hour budget and pause on stale topology, change freezes, VIP subscribers, high SLA tiers or untrusted input. See [evaluation and approval rules](02-extensibility-and-connectors.md) for the limits and defaults.

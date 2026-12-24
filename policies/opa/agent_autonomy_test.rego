@@ -88,7 +88,7 @@ test_client_production_signoff_routes_to_client_only_permission if {
     }])
     res := autonomy.decision with input as {
         "tenant": t,
-        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": true},
+        "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99, "tainted_untrusted_input": false},
         "blueprint": null,
         "tenant_override": null,
         "tool": {"name": "argocd.rollbackToRevision", "mutation_class": "state_mutation"},
@@ -128,7 +128,7 @@ test_shared_infra_redacted_clients_route_to_valid_provider_org_permission if {
     res.required_quorum.fallback_spicedb_relation == "provider_org#approve_shared_infra_escalation"
 }
 
-test_read_only_missing_targets_or_missing_governance_fails_closed if {
+test_read_only_missing_targets_fails_closed if {
     res_empty := autonomy.decision with input as {
         "tenant": base_tenant("tier_0_observe"),
         "agent": {"bound_tenant_id": "tenant-acme", "confidence": 0.99},
@@ -140,4 +140,16 @@ test_read_only_missing_targets_or_missing_governance_fails_closed if {
     }
     res_empty.outcome == "DENY"
     "tool_missing_resolved_targets" in res_empty.deny_reasons
+}
+
+test_missing_governance_fails_closed if {
+    res := autonomy.decision with input as {
+        "tenant": object.remove(base_tenant("tier_0_observe"), ["autonomy_governance"]),
+        "agent": {"bound_tenant_id": "tenant-acme"},
+        "tool": {"name": "prometheus.queryRange", "mutation_class": "read_only"},
+        "targets": [{"tenant_id": "tenant-acme", "sid_uri": "sid:resource:app"}],
+        "blast_radius": clean_blast([]),
+    }
+    res.outcome == "DENY"
+    "missing_tenant_autonomy_governance" in res.deny_reasons
 }

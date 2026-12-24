@@ -141,6 +141,12 @@ func TestConcurrentBlastReservationsRespectTenantLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			ok, err := st.ReserveBlastUnits(ctx, sess, tenant, ex.Id, "sid:resource:off", 1, 0, now)
+			if err != nil || ok {
+				t.Errorf("zero budget reservation: accepted=%v err=%v", ok, err)
+			}
+		}
 		go func() {
 			<-gate
 			ok, err := st.ReserveBlastUnits(ctx, sess, tenant, ex.Id, fmt.Sprintf("sid:resource:test-%d", i), 2, 5, now)

@@ -34,9 +34,9 @@ type actionPolicy struct {
 }
 
 func (a *actionPolicy) applyBlueprint(bp *v1.Blueprint, ov *v1.TenantBlueprintOverride) {
-	a.blueprint = &policy.BlueprintInput{MaxAutonomyTier: autonomyTierToRegoString(bp.MaxAutonomyTier)}
+	a.blueprint = &policy.BlueprintInput{MaxAutonomyTier: execution.AutonomyTierName(bp.MaxAutonomyTier)}
 	if ov != nil && ov.Enabled && ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		a.override = &policy.OverrideInput{AutonomyCap: autonomyTierToRegoString(ov.AutonomyCap)}
+		a.override = &policy.OverrideInput{AutonomyCap: execution.AutonomyTierName(ov.AutonomyCap)}
 	}
 }
 
@@ -181,23 +181,13 @@ func (s *ControlPlaneServer) loadActionContext(
 	if tenant.Status != v1.TenantStatus_TENANT_STATUS_ACTIVE {
 		tenantStatus = "suspended"
 	}
-	gov := tenant.GetAutonomyGovernance()
 	evalIn := policy.EvaluationInput{
 		Tenant: policy.TenantInput{
 			ID:                 tenant.Id,
 			Status:             tenantStatus,
-			AutonomyTier:       autonomyTierToRegoString(tenant.DefaultAutonomyTier),
+			AutonomyTier:       execution.AutonomyTierName(tenant.DefaultAutonomyTier),
 			ChangeFreezeActive: facts.frozen("", now),
-			AutonomyGovernance: policy.GovernanceConfig{
-				DeniedMCPTools:                 gov.GetDeniedMcpTools(),
-				ProtectedResourceURIs:          gov.GetProtectedResourceUris(),
-				Tier2MaxImpactedCFS:            int(gov.GetTier2MaxImpactedCfs()),
-				Tier3MaxImpactedCFSPerCall:     int(gov.GetTier3MaxImpactedCfsPerCall()),
-				Tier3HourlyCFSBlastBudget:      int(gov.GetTier3HourlyCfsBlastBudget()),
-				MinAutoConfidence:              gov.GetMinAutoConfidence(),
-				MinTier3Confidence:             gov.GetMinTier3Confidence(),
-				RequireClientProductionSignoff: gov.GetRequireClientProductionSignoff(),
-			},
+			AutonomyGovernance: tenant.AutonomyGovernance,
 		},
 		Agent: policy.AgentInput{
 			BoundTenantID:         ex.TenantId,
@@ -229,7 +219,7 @@ func (s *ControlPlaneServer) loadActionContext(
 
 func (a *actionContext) response(dec policy.Decision) *v1.EvaluateAgentActionResponse {
 	return &v1.EvaluateAgentActionResponse{
-		EffectiveTier:         regoStringToAutonomyTier(dec.EffectiveTier),
+		EffectiveTier:         execution.ParseAutonomyTier(dec.EffectiveTier),
 		AuthorizedBlastRadius: impactedServicesToProto(a.report.AuthorizedImpacted),
 		RedactedBlastSummary:  blastSummaryToProto(a.report.RedactedSummary),
 		RequiredQuorum: &v1.RequiredApprovalQuorum{
@@ -350,6 +340,9 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermAgentExecution, true); err != nil {
 		return nil, err
 	}
+	if msg.McpToolName == "" || strings.TrimSpace(msg.McpToolName) != msg.McpToolName {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("supply the registered tool name without surrounding spaces"))
+	}
 	if math.IsNaN(msg.ModelReportedConfidence) || msg.ModelReportedConfidence < 0 || msg.ModelReportedConfidence > 1 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("model_reported_confidence must be between 0 and 1"))
 	}
@@ -394,7 +387,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		}
 		subject := "openmsp://mcp/" + msg.McpToolName
 		if dec.Outcome == "ALLOW_AUTO" && dec.BlastUnitsToCharge > 0 {
-			limit := in.Tenant.AutonomyGovernance.Tier3HourlyCFSBlastBudget
+			limit := int(in.Tenant.AutonomyGovernance.GetTier3HourlyCfsBlastBudget())
 			var reserved bool
 			if db != nil {
 				target := subject
@@ -406,7 +399,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 					return nil, mapStoreErrorToConnect(err)
 				}
 			} else {
-				reserved = limit <= 0 || dec.BlastUnitsToCharge <= limit-s.State.hourlyBlastUnitsUsedLocked(tenantID, now)
+				reserved = limit > 0 && dec.BlastUnitsToCharge <= limit-s.State.hourlyBlastUnitsUsedLocked(tenantID, now)
 			}
 			if !reserved {
 				in.RequireHumanReview = true

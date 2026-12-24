@@ -29,7 +29,7 @@ func scanAgentExecution(row pgx.Row) (*v1.AgentExecution, error) {
 		&createdAt, &completedAt); err != nil {
 		return nil, err
 	}
-	ex.EffectiveTier = FromSQLAutonomyTier(tier)
+	ex.EffectiveTier = execution.ParseAutonomyTier(tier)
 	ex.Status = FromSQLAgentExecStatus(status)
 	ex.CreatedAt = timestamppb.New(createdAt)
 	if completedAt != nil {
@@ -54,7 +54,7 @@ func (s *Store) CreateOrGetAgentExecution(ctx context.Context, sess SessionConte
    )
    ON CONFLICT (tenant_id,temporal_workflow_id,temporal_run_id) DO NOTHING
    RETURNING `+agentExecutionColumns, ex.Id, ex.TenantId, ex.WorkItemId, ex.TemporalWorkflowId, ex.TemporalRunId,
-			ToSQLAutonomyTier(ex.EffectiveTier), ex.TaintedUntrustedInput, ex.LlmProviderModel,
+			execution.AutonomyTierName(ex.EffectiveTier), ex.TaintedUntrustedInput, ex.LlmProviderModel,
 			ToSQLAgentExecStatus(ex.Status), nullableString(ex.RootCauseTokenizedMd), jsonOrEmptyObject(ex.BlastRadiusSnapshotJson)))
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -151,21 +151,22 @@ func (s *Store) ReserveBlastUnits(ctx context.Context, sess SessionContext, tena
 	if units <= 0 {
 		return false, errors.New("a reservation requires positive blast units")
 	}
+	if limit <= 0 || units > limit {
+		return false, nil
+	}
 	var accepted bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "tier3_blast:"+tenant); err != nil {
 			return err
 		}
-		if limit > 0 {
-			used, err := slidingHourUnits(ctx, tx, tenant, now)
-			if err != nil {
-				return err
-			}
-			if units > limit-used {
-				return nil
-			}
+		used, err := slidingHourUnits(ctx, tx, tenant, now)
+		if err != nil {
+			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO public.tier3_blast_budget_ledger
+		if units > limit-used {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO public.tier3_blast_budget_ledger
             (tenant_id,agent_execution_id,target_or_cfs_uri,blast_units_charged,executed_at)
             VALUES ($1,$2,$3,$4,$5)`, tenant, run, target, units, now)
 		accepted = err == nil

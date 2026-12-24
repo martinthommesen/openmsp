@@ -1,25 +1,6 @@
-# =============================================================================
-# OpenMSP Hardened OPA Policy: Monotonic Tier 0-3 AI Agent Governance (v0.3)
-# Syntax: Rego v1
-#
-# Round-2 Zero-Trust Audit Fixes Applied:
-#   1. Strictly Monotonic 4-Tier Ladder:
-#        - `disabled` (0): Hard deny
-#        - `tier_0_observe` (1): Read-only enrichment; mutating tools hard-denied
-#        - `tier_1_supervised` (2): 100% Human-Supervised Proposals (ZERO ALLOW_AUTO)
-#        - `tier_2_catalog_autopilot` (3): Untainted low-risk catalog auto-exec
-#        - `tier_3_autonomous` (4): Bounded auto-remediation within sliding budget
-#   2. Complete Taint Cap: `tainted_untrusted_input == true` pauses ALL mutating
-#      tools (including `low_risk_catalog`!) on `REQUIRE_HUMAN_APPROVAL`.
-#   3. Nested `input.tenant.autonomy_governance` validation (fails closed if missing).
-#   4. Zero-CFS Infinite Budget Fix: charges `max(1, total_impacted_cfs_count)`
-#      blast units per mutation against `tier3_hourly_cfs_blast_budget`.
-#   5. Case-insensitive environment/SLA checks (`"prod"`, `"production"`, `"live"`,
-#      `"unmapped"` prod SLA fails conservative), tenant-wide & per-target
-#      `in_change_freeze_window` pause, empty-target `read_only` guard, and
-#      `require_client_prod_cosign` + `provider_org#approve_shared_infra_escalation`.
-# =============================================================================
-
+# Evaluate the least permissive tenant, blueprint and override tier.
+# Every unattended mutation must fit both the effective tier and the
+# tenant-wide hourly budget. The backend rechecks usage under lock.
 package openmsp.autonomy
 
 import rego.v1
@@ -85,7 +66,7 @@ is_mutating_tool if {
 # -----------------------------------------------------------------------------
 
 deny_reasons contains "missing_tenant_autonomy_governance" if {
-    gov == null
+    not is_object(gov)
 }
 
 deny_reasons contains "tenant_not_active" if {
@@ -93,17 +74,25 @@ deny_reasons contains "tenant_not_active" if {
 }
 
 deny_reasons contains "agent_tenant_mismatch" if {
-    input.agent.bound_tenant_id != input.tenant.id
+    object.get(input.agent, "bound_tenant_id", "") != input.tenant.id
 }
 
-# Both read_only and mutating connector tools MUST resolve >= 1 scoped target URI
+# A nil Go slice arrives as null. count(null) is undefined in Rego.
+resolved_targets if {
+    is_array(input.targets)
+    count(input.targets) > 0
+    every target in input.targets {
+        trim_space(target.sid_uri) != ""
+    }
+}
+
 deny_reasons contains "tool_missing_resolved_targets" if {
-    count(object.get(input, "targets", [])) == 0
+    not resolved_targets
 }
 
 deny_reasons contains "cross_tenant_target_forbidden" if {
     some target in input.targets
-    target.tenant_id != input.tenant.id
+    object.get(target, "tenant_id", "") != input.tenant.id
 }
 
 deny_reasons contains "tenant_agent_cannot_mutate_shared_provider_infra" if {
@@ -145,17 +134,17 @@ redacted := object.get(input.blast_radius, "redacted_summary", {})
 authorized_services := object.get(input.blast_radius, "authorized_impacted_services", [])
 
 is_prod_env(env) if {
-    lower(env) in {"production", "prod", "live"}
+    lower(trim_space(env)) in {"production", "prod", "live"}
 }
 
 is_high_sla(sla, env) if {
-    lower(sla) in {"platinum", "gold"}
+    lower(trim_space(sla)) in {"platinum", "gold"}
 }
 
 # Unmapped SLA on a production CFS fails conservative as high-SLA!
 is_high_sla(sla, env) if {
     is_prod_env(env)
-    lower(sla) in {"unmapped", ""}
+    lower(trim_space(sla)) in {"unmapped", ""}
 }
 
 unresolved_or_unprojected_targets if {
@@ -261,67 +250,62 @@ must_pause_for_human_approval if {
 # Complete Taint Cap: ANY mutating tool with untrusted external input taint pauses!
 must_pause_for_human_approval if {
     is_mutating_tool
-    object.get(input.agent, "tainted_untrusted_input", true) == true
+    not input.agent.tainted_untrusted_input == false
 }
 
-elevated_tier2_blast_radius if {
-    impacts_production_cfs
+must_pause_for_human_approval if {
+    require_client_cosign
 }
 
-elevated_tier2_blast_radius if {
+must_pause_for_human_approval if {
     impacts_vip_subscriber
 }
 
-elevated_tier2_blast_radius if {
+must_pause_for_human_approval if {
     impacts_platinum_or_gold_sla
 }
 
-elevated_tier2_blast_radius if {
-    gov != null
-    total_impacted_cfs_count > object.get(gov, "tier2_max_impacted_cfs", 1)
-}
-
-exceeds_tier3_safety_envelope if {
-    impacts_vip_subscriber
-}
-
-exceeds_tier3_safety_envelope if {
-    impacts_platinum_or_gold_sla
-}
-
-exceeds_tier3_safety_envelope if {
-    gov != null
-    total_impacted_cfs_count > object.get(gov, "tier3_max_impacted_cfs_per_call", 3)
-}
-
-exceeds_tier3_safety_envelope if {
-    gov != null
+# Governance is a protobuf message. Omitted scalar fields are zero.
+# A missing budget or confidence threshold cannot permit automation.
+fits_hourly_budget if {
     hourly_used := object.get(input.blast_radius, "tier3_hourly_units_used", 0)
-    hourly_budget := object.get(gov, "tier3_hourly_cfs_blast_budget", 5)
-    (hourly_used + call_blast_units) > hourly_budget
+    is_number(hourly_used)
+    is_number(gov.tier3_hourly_cfs_blast_budget)
+    hourly_used >= 0
+    hourly_used + call_blast_units <= gov.tier3_hourly_cfs_blast_budget
 }
 
-# -----------------------------------------------------------------------------
-# Unattended Auto-Execution Eligibility (Strictly Tier 2 Catalog & Tier 3 Auto;
-# Tier 1 `tier_1_supervised` NEVER qualifies for unattended `ALLOW_AUTO`!)
-# -----------------------------------------------------------------------------
+meets_confidence(minimum) if {
+    is_number(minimum)
+    is_number(input.agent.confidence)
+    minimum > 0
+    input.agent.confidence >= minimum
+    input.agent.confidence <= 1
+}
 
-auto_execution_eligible if {
-    gov != null
-    effective_tier_rank >= 3 # tier_2_catalog_autopilot or tier_3_autonomous
+within_effective_tier if {
+    effective_tier == "tier_2_catalog_autopilot"
     input.tool.mutation_class == "low_risk_catalog"
-    not must_pause_for_human_approval
-    not elevated_tier2_blast_radius
-    input.agent.confidence >= object.get(gov, "min_auto_confidence", 0.85)
+    not impacts_production_cfs
+    limit := object.get(gov, "tier2_max_impacted_cfs", 0)
+    is_number(limit)
+    total_impacted_cfs_count <= limit
+    meets_confidence(gov.min_auto_confidence)
 }
 
-auto_execution_eligible if {
-    gov != null
+within_effective_tier if {
     effective_tier == "tier_3_autonomous"
     input.tool.mutation_class in {"low_risk_catalog", "state_mutation"}
+    limit := object.get(gov, "tier3_max_impacted_cfs_per_call", 0)
+    is_number(limit)
+    total_impacted_cfs_count <= limit
+    meets_confidence(gov.min_tier3_confidence)
+}
+
+auto_execution_eligible if {
     not must_pause_for_human_approval
-    not exceeds_tier3_safety_envelope
-    input.agent.confidence >= object.get(gov, "min_tier3_confidence", 0.92)
+    fits_hourly_budget
+    within_effective_tier
 }
 
 # -----------------------------------------------------------------------------

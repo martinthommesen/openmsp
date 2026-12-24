@@ -17,6 +17,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/drivers"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
@@ -555,7 +556,7 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 					       updated_at = now()
 					 WHERE id = $1::UUID
 					   AND version = $8
-				`, t.Id, t.DisplayName, postgres.ToSQLTenantStatus(t.Status), postgres.ToSQLAutonomyTier(t.DefaultAutonomyTier),
+				`, t.Id, t.DisplayName, postgres.ToSQLTenantStatus(t.Status), execution.AutonomyTierName(t.DefaultAutonomyTier),
 					llmJSON, govJSON, wlJSON, expectedVer)
 				if uErr != nil {
 					return uErr
