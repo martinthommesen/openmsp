@@ -353,7 +353,8 @@ func EnforceReadConsistency(ctx context.Context, state *State, reqHeader http.He
 	}
 
 	if minSeq > 0 {
-		curSeq := state.currentReadWatermarkSeq(ctx)
+		// Admit reads against the same local progress reported in response metadata.
+		curSeq := state.jetstreamSeq.Load()
 		if curSeq < minSeq {
 			waitDur := maxReadConsistencyWaitDuration
 			if deadline, ok := ctx.Deadline(); ok {
@@ -372,7 +373,7 @@ func EnforceReadConsistency(ctx context.Context, state *State, reqHeader http.He
 			defer cancel()
 			for curSeq < minSeq {
 				waitCh := state.subscribeDeltaWait()
-				curSeq = state.currentReadWatermarkSeq(waitCtx)
+				curSeq = state.jetstreamSeq.Load()
 				if curSeq >= minSeq {
 					break
 				}
@@ -385,13 +386,13 @@ func EnforceReadConsistency(ctx context.Context, state *State, reqHeader http.He
 					}
 					return "", connect.NewError(
 						connect.CodeUnavailable,
-						fmt.Errorf("read consistency min_jetstream_seq %d not reached within bound (current watermark %d)", minSeq, state.currentReadWatermarkSeq(context.Background())),
+						fmt.Errorf("read consistency min_jetstream_seq %d not reached within bound (current watermark %d)", minSeq, state.jetstreamSeq.Load()),
 					)
 				case <-waitCh:
 					pollTicker.Stop()
-					curSeq = state.currentReadWatermarkSeq(waitCtx)
+					curSeq = state.jetstreamSeq.Load()
 				case <-pollTicker.C:
-					curSeq = state.currentReadWatermarkSeq(waitCtx)
+					curSeq = state.jetstreamSeq.Load()
 				}
 			}
 		}
@@ -400,16 +401,20 @@ func EnforceReadConsistency(ctx context.Context, state *State, reqHeader http.He
 	return minZed, nil
 }
 
-func (s *State) currentReadWatermarkSeq(ctx context.Context) uint64 {
-	seq := s.jetstreamSeq.Load()
-	if s.StreamBus != nil && s.StreamBus.JS != nil {
-		if st, err := s.StreamBus.JS.Stream(ctx, bootstrap.JetStreamWALStreamName); err == nil && st != nil {
-			if info, iErr := st.Info(ctx); iErr == nil && info != nil && info.State.LastSeq > seq {
-				seq = info.State.LastSeq
-			}
-		}
+// A subscription observes only events published after registration. A pod
+// may lag the broker, so its local read cursor cannot establish this cutoff.
+func (s *State) webhookStartSequence(ctx context.Context) (uint64, error) {
+	if s.StreamBus == nil {
+		return s.jetstreamSeq.Load(), nil
 	}
-	return seq
+	if s.StreamBus.JS == nil {
+		return 0, errors.New("webhook registration requires JetStream")
+	}
+	stream, err := s.StreamBus.JS.Stream(ctx, bootstrap.JetStreamWALStreamName)
+	if err != nil {
+		return 0, fmt.Errorf("read webhook stream boundary: %w", err)
+	}
+	return stream.CachedInfo().State.LastSeq, nil
 }
 
 func encodePageToken(offset int) string {

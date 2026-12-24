@@ -1106,12 +1106,6 @@ func (s *State) readDeltasSinceLocked(afterSeq uint64) []*v1.EntityDelta {
 }
 
 func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
-	for {
-		cur := s.jetstreamSeq.Load()
-		if seq <= cur || s.jetstreamSeq.CompareAndSwap(cur, seq) {
-			break
-		}
-	}
 	if ev.EntityType == "scope_tombstone" || strings.HasSuffix(ev.NATSSubject, ".control") || strings.HasSuffix(ev.NATSSubject, ".approvals") {
 		s.forceConsistentAuthzUntilNano.Store(time.Now().Add(6 * time.Second).UnixNano())
 	}
@@ -1144,6 +1138,12 @@ func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) 
 		s.relayedLog[s.relayedHead] = relayedRingItem{Seq: seq, Event: ev}
 		s.relayedHead = (s.relayedHead + 1) % MaxDeltaRingSize
 		s.minRelayedSeq = s.relayedLog[s.relayedHead].Seq
+	}
+	for {
+		cur := s.jetstreamSeq.Load()
+		if seq <= cur || s.jetstreamSeq.CompareAndSwap(cur, seq) {
+			break
+		}
 	}
 	s.notifyDeltaWaitersLocked()
 	s.mu.Unlock()

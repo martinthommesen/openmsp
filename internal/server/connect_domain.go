@@ -2020,13 +2020,8 @@ func (s *ControlPlaneServer) RevokeJitElevation(ctx context.Context, req *connec
 			s.State.RecordZedToken(zed)
 		}
 		if s.State.StreamBus != nil {
-			if seq, pErr := s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "jit_revoked"); pErr == nil && seq > 0 {
-				for {
-					cur := s.State.jetstreamSeq.Load()
-					if seq <= cur || s.State.jetstreamSeq.CompareAndSwap(cur, seq) {
-						break
-					}
-				}
+			if _, pErr := s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "jit_revoked"); pErr != nil {
+				return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("publish JIT revocation: %w", pErr))
 			}
 		}
 		provID, _ := s.State.ProviderIDs()

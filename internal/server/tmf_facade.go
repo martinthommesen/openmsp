@@ -849,13 +849,18 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			Active:      true,
 			CreatedAt:   timestamppb.Now(),
 		}
+		curSeq, seqErr := s.State.webhookStartSequence(ctx)
+		if seqErr != nil {
+			writeTMFError(w, http.StatusServiceUnavailable, "503", "unable to establish webhook registration boundary")
+			return
+		}
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tid, true)
 			if sErr != nil {
 				writeTMFConnectError(w, sErr)
 				return
 			}
-			stored, uErr := s.State.PGStore.UpsertHubSubscriptionWithSeq(ctx, sess, sub, "", s.State.currentReadWatermarkSeq(ctx))
+			stored, uErr := s.State.PGStore.UpsertHubSubscription(ctx, sess, sub, "", curSeq)
 			if uErr != nil {
 				writeTMFError(w, http.StatusInternalServerError, "500", uErr.Error())
 				return
@@ -866,7 +871,7 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			}
 			sub = stored
 		} else {
-			curSeq := s.State.currentReadWatermarkSeq(ctx)
+
 			s.State.mu.Lock()
 			s.State.hubSubscriptions[sub.Id] = sub
 			if s.State.hubSubCreatedSeq == nil {

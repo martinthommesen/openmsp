@@ -720,8 +720,8 @@ func TestWebhookLosslessQueueCursorBoundaryAndTMFMapping(t *testing.T) {
 		CallbackUrl: receiver.URL + "/events",
 		Active:      true,
 	}
-	// Subscription starts at seq 501 — historical seqs 1..500 MUST NOT be delivered to it!
-	state.hubSubCreatedSeq[subID] = 501
+	// The event at the registration watermark is already history.
+	state.hubSubCreatedSeq[subID] = 500
 	state.mu.Unlock()
 
 	for seq := uint64(1); seq <= 513; seq++ {

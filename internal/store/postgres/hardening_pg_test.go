@@ -728,3 +728,21 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		t.Fatalf("ListPendingDeliveries failed: len=%d err=%v", len(outbox), err)
 	}
 }
+
+func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
+	st, _, tid, _, sess := openHardeningTestStore(t)
+	ctx := t.Context()
+	_, err := st.UpsertHubSubscription(ctx, sess, &v1.HubSubscription{TenantId: tid, TmfApiCode: "TMF638", CallbackUrl: "https://example.test/events", Active: true}, "", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		seq  uint64
+		want int
+	}{{499, 0}, {500, 0}, {501, 1}, {501, 0}} {
+		got, err := st.EnqueueMatchingHubWebhooks(ctx, sess, tid, "TMF638", "test", tc.seq, []byte("{}"))
+		if err != nil || got != tc.want {
+			t.Fatalf("sequence %d: enqueued %d, want %d, error %v", tc.seq, got, tc.want, err)
+		}
+	}
+}

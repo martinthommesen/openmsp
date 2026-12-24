@@ -4165,7 +4165,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 
 	// Capture watermark BEFORE reading working-set rows so any concurrent write committed
 	// after snapshot start has `seq > watermarkSeq` and is delivered without gaps by StreamDeltas (`W03`).
-	watermarkSeq := s.State.currentReadWatermarkSeq(ctx)
+	watermarkSeq := s.State.jetstreamSeq.Load()
 
 	var (
 		workItems []*v1.WorkItem
@@ -4330,9 +4330,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 		}
 	}
 	cons := s.State.currentConsistency()
-	if watermarkSeq > cons.JetstreamSeq {
-		cons.JetstreamSeq = watermarkSeq
-	}
+	cons.JetstreamSeq = watermarkSeq
 
 	return connect.NewResponse(&v1.BootstrapSyncSnapshotResponse{
 		StoreEpochId: activeEpoch,
@@ -5314,7 +5312,10 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceRegisterHubSubscriptionProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.RegisterHubSubscriptionResponse, error) {
-		createdSeq := s.State.currentReadWatermarkSeq(ctx)
+		createdSeq, seqErr := s.State.webhookStartSequence(ctx)
+		if seqErr != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, seqErr)
+		}
 		sub := &v1.HubSubscription{
 			Id:          id.NewV7(),
 			TenantId:    tenantID,
@@ -5329,7 +5330,7 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 			if sErr != nil {
 				return nil, sErr
 			}
-			stored, uErr := s.State.PGStore.UpsertHubSubscriptionWithSeq(ctx, sess, sub, req.Msg.HmacSecretRefUri, createdSeq)
+			stored, uErr := s.State.PGStore.UpsertHubSubscription(ctx, sess, sub, req.Msg.HmacSecretRefUri, createdSeq)
 			if uErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, uErr)
 			}

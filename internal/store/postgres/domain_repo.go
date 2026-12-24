@@ -2320,23 +2320,9 @@ func (s *Store) DeleteConnectorBinding(ctx context.Context, sess SessionContext,
 	})
 }
 
-// HubSubscriptionCursor carries a subscription's durable start (`CreatedSeq`) and last
-// dispatched JetStream sequence (`LastDispatchedSeq`) so webhook replay never drops events
-// or retroactively delivers pre-subscription history (`B13`).
-type HubSubscriptionCursor struct {
-	Subscription      *v1.HubSubscription
-	HMACSecretRefURI  string
-	CreatedSeq        uint64
-	LastDispatchedSeq uint64
-}
-
-func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string) (*v1.HubSubscription, error) {
-	return s.UpsertHubSubscriptionWithSeq(ctx, sess, sub, hmacSecretRef, 0)
-}
-
-// UpsertHubSubscriptionWithSeq persists a TMF `/hub` subscription anchored to `createdSeq`
-// (and initializes `last_dispatched_seq = createdSeq` on insert without regressing existing cursors) (`B13`).
-func (s *Store) UpsertHubSubscriptionWithSeq(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string, createdSeq uint64) (*v1.HubSubscription, error) {
+// UpsertHubSubscription records the last sequence already published at
+// registration. Updating a callback leaves its original cutoff intact.
+func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string, createdSeq uint64) (*v1.HubSubscription, error) {
 	if sub.Id == "" || !id.IsUUID(sub.Id) {
 		sub.Id = id.NewV7()
 	}
@@ -2360,59 +2346,6 @@ func (s *Store) UpsertHubSubscriptionWithSeq(ctx context.Context, sess SessionCo
 	}
 	sub.CreatedAt = timestamppb.New(createdAt)
 	return sub, nil
-}
-
-// ListActiveHubSubscriptionsWithCursors reads active webhook subscriptions together with their
-// durable `created_seq` and `last_dispatched_seq` sequence watermarks (`B13`).
-func (s *Store) ListActiveHubSubscriptionsWithCursors(ctx context.Context, sess SessionContext, tenantID string) ([]HubSubscriptionCursor, error) {
-	var out []HubSubscriptionCursor
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, tmf_api_code, callback_url, query_filter,
-			       COALESCE(hmac_secret_ref_uri, ''), active, created_seq, last_dispatched_seq, created_at
-			  FROM public.tmf_hub_subscriptions
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			   AND active = true
-			 ORDER BY last_dispatched_seq ASC, created_at ASC
-		`, strings.TrimSpace(tenantID))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var sub v1.HubSubscription
-			var hmacRef string
-			var createdSeq, lastDispSeq int64
-			var createdAt time.Time
-			if sErr := rows.Scan(
-				&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter,
-				&hmacRef, &sub.Active, &createdSeq, &lastDispSeq, &createdAt,
-			); sErr != nil {
-				return sErr
-			}
-			sub.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, HubSubscriptionCursor{
-				Subscription:      &sub,
-				HMACSecretRefURI:  hmacRef,
-				CreatedSeq:        uint64(max(int64(0), createdSeq)),
-				LastDispatchedSeq: uint64(max(int64(0), lastDispSeq)),
-			})
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-// AdvanceHubSubscriptionCursor monotonically advances a subscription's `last_dispatched_seq` (`B13`).
-func (s *Store) AdvanceHubSubscriptionCursor(ctx context.Context, sess SessionContext, tenantID, subID string, dispatchedSeq uint64) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			UPDATE public.tmf_hub_subscriptions
-			   SET last_dispatched_seq = GREATEST(last_dispatched_seq, $3)
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, subID, int64(dispatchedSeq))
-		return err
-	})
 }
 
 func (s *Store) GetHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) (*v1.HubSubscription, error) {

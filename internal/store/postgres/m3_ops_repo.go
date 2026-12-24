@@ -1133,12 +1133,12 @@ func (s *Store) EnqueueMatchingHubWebhooks(
 	enqueued := 0
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, query_filter, created_seq
+			SELECT id::TEXT, query_filter
 			  FROM public.tmf_hub_subscriptions
 			 WHERE tenant_id = $1::UUID
 			   AND active = true
 			   AND (lower(tmf_api_code) = lower($2) OR tmf_api_code IN ('*', 'ALL', 'all'))
-			   AND ($3::BIGINT = 0 OR created_seq <= $3::BIGINT)
+			   AND ($3::BIGINT = 0 OR created_seq < $3::BIGINT)
 		`, tenantID, strings.TrimSpace(tmfAPICode), int64(jetstreamSeq))
 		if err != nil {
 			return err
@@ -1146,12 +1146,11 @@ func (s *Store) EnqueueMatchingHubWebhooks(
 		type subCandidate struct {
 			ID          string
 			QueryFilter string
-			CreatedSeq  int64
 		}
 		var subs []subCandidate
 		for rows.Next() {
 			var sc subCandidate
-			if err := rows.Scan(&sc.ID, &sc.QueryFilter, &sc.CreatedSeq); err != nil {
+			if err := rows.Scan(&sc.ID, &sc.QueryFilter); err != nil {
 				rows.Close()
 				return err
 			}

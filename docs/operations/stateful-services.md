@@ -31,3 +31,9 @@ A database with existing relay events requires a coordinated cutover for migrati
 3. Restart the relay and then the remaining services. Confirm a new write appears in JetStream, the pending queue drains, and projectors have adopted the new epoch. Use the same `postgresql.walReplicationSlot` value for bootstrap and every control-plane instance. Never replace a slot manually behind the relay. If a slot is missing, let bootstrap or the relay create it and resume the durable recovery.
 
 Each pending event holds a reference to its payload until JetStream acknowledges delivery. Monitor queue depth and disk usage during an outage. Keep prepared transactions disabled for application writers. A crash between publish and acknowledgement can result in redelivery, so every consumer must be idempotent by event ID.
+
+## Webhook registration boundary
+
+Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
+
+Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.

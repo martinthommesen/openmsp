@@ -802,11 +802,9 @@ func (s *State) enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType st
 		if !strings.EqualFold(sub.TmfApiCode, tmfCode) && sub.TmfApiCode != "*" && !strings.EqualFold(sub.TmfApiCode, "ALL") {
 			continue
 		}
-		// B13: Enforce subscription start boundary (`created_seq <= jetstream_seq`).
-		if seq > 0 && s.hubSubCreatedSeq != nil {
-			if createdSeq := s.hubSubCreatedSeq[sub.Id]; createdSeq > 0 && seq < createdSeq {
-				continue
-			}
+		// Sequence zero denotes a local delivery without a WAL position.
+		if seq > 0 && seq <= s.hubSubCreatedSeq[sub.Id] {
+			continue
 		}
 		if seq > 0 && seq > s.hubSubLastDispatchedSeq[sub.Id] {
 			s.hubSubLastDispatchedSeq[sub.Id] = seq
@@ -1070,44 +1068,7 @@ func (s *State) enqueueSingleWebhookTriggerToPostgres(ctx context.Context, provI
 		AuthorizedTenantIDs: []string{trig.TenantID},
 		WriteTenantID:       trig.TenantID,
 	}
-	subs, lErr := s.PGStore.ListActiveHubSubscriptionsWithCursors(ctx, sess, trig.TenantID)
-	if lErr != nil {
-		return 0, lErr
-	}
-	if len(subs) == 0 {
-		return 0, nil
-	}
-	var eligible []postgres.HubSubscriptionCursor
-	for _, sc := range subs {
-		if sc.Subscription == nil || !sc.Subscription.Active {
-			continue
-		}
-		if trig.JetStreamSeq > 0 && sc.CreatedSeq > 0 && trig.JetStreamSeq < sc.CreatedSeq {
-			continue
-		}
-		if strings.EqualFold(sc.Subscription.TmfApiCode, trig.TMFAPICode) ||
-			sc.Subscription.TmfApiCode == "*" ||
-			strings.EqualFold(sc.Subscription.TmfApiCode, "ALL") {
-			eligible = append(eligible, sc)
-		}
-	}
-	if len(eligible) == 0 {
-		return 0, nil
-	}
-	enq, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
-	if err != nil {
-		return 0, err
-	}
-	if trig.JetStreamSeq > 0 {
-		for _, sc := range eligible {
-			if trig.JetStreamSeq > sc.LastDispatchedSeq {
-				if cErr := s.PGStore.AdvanceHubSubscriptionCursor(ctx, sess, trig.TenantID, sc.Subscription.Id, trig.JetStreamSeq); cErr != nil {
-					return enq, cErr
-				}
-			}
-		}
-	}
-	return enq, nil
+	return s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
 }
 
 // drainWebhookTriggerChannelToPostgres drains BOTH `s.webhookPendingQueue` and `s.webhookEventCh`
