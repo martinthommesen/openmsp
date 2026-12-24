@@ -92,27 +92,97 @@ func EnsureDatabaseExists(ctx context.Context, adminDSN, dbName, ownerRole strin
 	return nil
 }
 
-func recordAppliedMigrations(ctx context.Context, conn *pgx.Conn, entries []schemas.SQLMigration) error {
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return err
+// Keep standalone SQL files usable by operators. Bootstrap owns the outer
+// transaction so its ledger insert and the DDL have one commit point.
+var migrationEnvelope = regexp.MustCompile(`(?s)\A(?:\s*--[^\n]*\n)*\s*BEGIN;\s*(.*?)\s*COMMIT;\s*\z`)
+var transactionBoundary = regexp.MustCompile(`(?im)(?:^|;)\s*(?:BEGIN|COMMIT|ROLLBACK)\s*;`)
+
+func migrationBody(mig schemas.SQLMigration) (string, error) {
+	parts := migrationEnvelope.FindStringSubmatch(mig.SQL)
+	if parts == nil || parts[1] == "" || transactionBoundary.MatchString(parts[1]) {
+		return "", fmt.Errorf("postgres migration %s must wrap its statements in a single BEGIN and COMMIT", mig.Version)
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-	if _, err := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); err != nil {
-		return err
+	return parts[1], nil
+}
+
+func applyMigrationBatch(ctx context.Context, conn *pgx.Conn, batch []schemas.SQLMigration) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		for _, mig := range batch {
+			body, err := migrationBody(mig)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, body); err != nil {
+				return fmt.Errorf("postgres execute migration %s: %w", mig.Version, err)
+			}
+		}
+		for _, mig := range batch {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES ($1, $2)
+			`, mig.Version, sha256Hex(mig.SQL)); err != nil {
+				return fmt.Errorf("record schema_migration %s: %w", mig.Version, err)
+			}
+		}
+		return nil
+	})
+}
+
+func migrateSchema(ctx context.Context, conn *pgx.Conn) error {
+	// This connection is dedicated to bootstrap. Serialize inspection through
+	// slot creation. Closing the session releases the lock on all exit paths.
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('openmsp.bootstrap', 0));
+		SET app.current_scope_mode = 'system_projector'`); err != nil {
+		return fmt.Errorf("postgres lock bootstrap: %w", err)
 	}
-	for _, mig := range entries {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.schema_migrations (version, checksum_sha256)
-			VALUES ($1, $2)
-			ON CONFLICT (version) DO NOTHING
-		`, mig.Version, sha256Hex(mig.SQL)); err != nil {
-			return fmt.Errorf("record schema_migration %s: %w", mig.Version, err)
+	var hasProviders, hasLedger bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass('public.providers') IS NOT NULL,
+		to_regclass('public.schema_migrations') IS NOT NULL`).Scan(&hasProviders, &hasLedger); err != nil {
+		return fmt.Errorf("postgres inspect existing schema: %w", err)
+	}
+	migrations := schemas.OrderedPostgresMigrations()
+	pending := migrations
+	if !hasLedger {
+		if hasProviders {
+			return errors.New("postgres: providers exist without schema_migrations, restore a consistent database before bootstrapping")
+		}
+		// The second migration creates the ledger for both initial files.
+		if err := applyMigrationBatch(ctx, conn, pending[:2]); err != nil {
+			return err
+		}
+		pending = pending[2:]
+	} else {
+		rows, err := conn.Query(ctx, `SELECT version, checksum_sha256 FROM public.schema_migrations ORDER BY version COLLATE "C"`)
+		if err != nil {
+			return fmt.Errorf("postgres read schema_migrations: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var version, sum string
+			if err := rows.Scan(&version, &sum); err != nil {
+				return err
+			}
+			if len(pending) == 0 || pending[0].Version != version {
+				return fmt.Errorf("postgres: unknown or out-of-order migration %s, check database and bootstrap versions", version)
+			}
+			mig := pending[0]
+			if sum != sha256Hex(mig.SQL) && !slices.Contains(mig.AcceptedLegacyChecksums, sum) {
+				return fmt.Errorf("postgres migration %s checksum mismatch: db=%s embedded=%s", version, sum, sha256Hex(mig.SQL))
+			}
+			pending = pending[1:]
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("postgres iterate schema_migrations: %w", err)
+		}
+		if len(pending) > len(migrations)-2 {
+			return errors.New("postgres: schema_migrations is missing its initial entries, restore a consistent database before bootstrapping")
 		}
 	}
-	return tx.Commit(ctx)
+	for i := range pending {
+		if err := applyMigrationBatch(ctx, conn, pending[i:i+1]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ApplyMigrations verifies the migration ledger, applies pending SQL and
@@ -130,81 +200,8 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 		_ = conn.Close(ctx)
 	}()
 
-	var hasProviders, hasMigrationsTable bool
-	if err := conn.QueryRow(ctx, `
-		SELECT
-			EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'providers'),
-			EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'schema_migrations')
-	`).Scan(&hasProviders, &hasMigrationsTable); err != nil {
-		return fmt.Errorf("postgres inspect existing schema: %w", err)
-	}
-
-	applied := make(map[string]string)
-	if hasMigrationsTable {
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT version, checksum_sha256 FROM public.schema_migrations`)
-		if err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("postgres read schema_migrations: %w", err)
-		}
-		for rows.Next() {
-			var ver, sum string
-			if err := rows.Scan(&ver, &sum); err != nil {
-				rows.Close()
-				_ = tx.Rollback(ctx)
-				return err
-			}
-			applied[ver] = sum
-		}
-		rowsErr := rows.Err()
-		rows.Close()
-		_ = tx.Commit(ctx)
-		if rowsErr != nil {
-			return fmt.Errorf("postgres iterate schema_migrations: %w", rowsErr)
-		}
-	}
-
-	var pendingRecord []schemas.SQLMigration
-	for _, mig := range schemas.OrderedPostgresMigrations() {
-		expectedSum := sha256Hex(mig.SQL)
-		if existingSum, ok := applied[mig.Version]; ok {
-			if existingSum != expectedSum && !slices.Contains(mig.AcceptedLegacyChecksums, existingSum) {
-				return fmt.Errorf("postgres migration %s checksum mismatch: db=%s embedded=%s", mig.Version, existingSum, expectedSum)
-			}
-			continue
-		}
-		if mig.Version == "001_core_tenancy_and_rls.sql" && hasProviders && !hasMigrationsTable {
-			applied[mig.Version] = expectedSum
-			pendingRecord = append(pendingRecord, mig)
-			continue
-		}
-		if _, err := conn.Exec(ctx, mig.SQL); err != nil {
-			return fmt.Errorf("postgres execute migration %s: %w", mig.Version, err)
-		}
-		applied[mig.Version] = expectedSum
-		pendingRecord = append(pendingRecord, mig)
-		if mig.Version == "002_milestone2_wal_and_quorum.sql" {
-			hasMigrationsTable = true
-		}
-		// Persist each migration immediately once `schema_migrations` exists so partial runs never replay!
-		if hasMigrationsTable && len(pendingRecord) > 0 {
-			if err := recordAppliedMigrations(ctx, conn, pendingRecord); err != nil {
-				return err
-			}
-			pendingRecord = nil
-		}
-	}
-	if hasMigrationsTable && len(pendingRecord) > 0 {
-		if err := recordAppliedMigrations(ctx, conn, pendingRecord); err != nil {
-			return err
-		}
+	if err := migrateSchema(ctx, conn); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(appPassword) != "" {
@@ -244,7 +241,7 @@ func ApplyMigrations(ctx context.Context, bootstrapDSN, appPassword, walPassword
 	}
 	// Persist intent before creation. A crash at any later point leaves a
 	// recoverable marker even if the new slot already exists on restart.
-	if _, err := conn.Exec(ctx, `SET app.current_scope_mode='system_projector'; UPDATE public.store_metadata SET wal_recovery_required=true WHERE singleton_key`); err != nil {
+	if _, err := conn.Exec(ctx, `UPDATE public.store_metadata SET wal_recovery_required=true WHERE singleton_key`); err != nil {
 		return err
 	}
 	createSlot := `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`

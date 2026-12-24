@@ -22,6 +22,12 @@ For external OpenBao, disable `openbao.deployInCluster`, configure `openbao.exte
 
 With Helm, Docker, Python 3, PyYAML and OpenSSL installed, run `python3 scripts/check-chart.py` and `python3 scripts/check-stateful-images.py` at the repository root. The image test uses one disposable Raft node with test-only shares and an isolated JetStream node. It checks listener startup, manual unsealing, Transit across restart and readiness without a leader. Multi-node failover and disruption budgets must be checked on the target Kubernetes version.
 
+## PostgreSQL bootstrap
+
+Back up the database and use a dedicated session for bootstrap. Point the bootstrap DSN directly at the primary or a session pooler. A session advisory lock serializes concurrent bootstraps until slot setup finishes. Each migration and its checksum commit atomically. The first two files share one transaction because the second creates the ledger. After an interruption, rerun bootstrap with the same image and cutover options.
+
+Bootstrap checks that the ledger is an ordered prefix of the [embedded migrations](../../schemas/embed.go). If the ledger is missing, incomplete or from a newer release, stop writes and verify the target database and image. Restore a consistent backup if necessary. Never fill in missing checksums based on table names alone. Run the documented drains for each pending migration before restarting writers.
+
 ## WAL relay cutover
 
 A database with existing relay events requires a coordinated cutover for migration 008. A fresh database needs no intervention.

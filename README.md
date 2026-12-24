@@ -57,7 +57,7 @@ For a production installation or upgrade, follow the [stateful service runbook](
 - [ADR 0012 — `v1.0.0` Production GA: Zitadel Auto-Bootstrap, SCIM 2.0, Kubernetes Live SID & Remediation, Durable On-Call, Signed `TMF635` Metering, GitOps Drift Lock & OpenTelemetry](docs/adr/0012-v1-ga-zitadel-scim-k8s-oncall-metering-and-otel.md)
 
 ### Formal Schemas, Policies & Wire Contracts
-- **PostgreSQL 17 + `pgvector` (1024d `bge-m3`) + Per-Command `FORCE RLS` (`001`..`006`: Tenancy, Logical WAL Relay, RAG/SLA/Webhooks, S3 WORM Merkle Anchors, SCIM 2.0, On-Call, `TMF635` Signed Metering & GitOps Drift Lock):** [`schemas/postgres/001_core_tenancy_and_rls.sql`](schemas/postgres/001_core_tenancy_and_rls.sql) · [`schemas/postgres/006_v1_ga_scim_oncall_metering_and_gitops.sql`](schemas/postgres/006_v1_ga_scim_oncall_metering_and_gitops.sql)
+- **PostgreSQL 17 + pgvector.** [Ordered SQL migrations](schemas/embed.go) cover tenancy, row-level security, logical replication, SLA timers, webhooks, audit, SCIM, on-call and metering. Follow the [bootstrap and upgrade instructions](docs/operations/stateful-services.md#postgresql-bootstrap) before updating a populated cluster.
 - **Neo4j openCypher SID Ontology, Out-of-Order Edge Stubbing & Anonymized Shared-Infra Traversals:** [`schemas/neo4j/001_sid_ontology_and_constraints.cypher`](schemas/neo4j/001_sid_ontology_and_constraints.cypher)
 - **SpiceDB Zanzibar ReBAC, Non-Vacuous `.any() & .all()` Quorums & Customer Lockbox Caveats:** [`schemas/spicedb/schema.zed`](schemas/spicedb/schema.zed)
 - **OPA Rego v1 Monotonic Tier 0–3 Gate & Unit Tests:** [`policies/opa/agent_autonomy.rego`](policies/opa/agent_autonomy.rego) · [`policies/opa/agent_autonomy_test.rego`](policies/opa/agent_autonomy_test.rego)
