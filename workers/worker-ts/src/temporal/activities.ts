@@ -3244,7 +3244,7 @@ export const createOpenMspTemporalActivities = (
                   "X-OpenMSP-Operation-Id": operationId,
                   ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}),
                 },
-                signal: AbortSignal.timeout(5_000),
+                signal: AbortSignal.timeout(15_000),
                 body: JSON.stringify({
                   tenant_id: input.tenantId,
                   page_id: input.pageId,
@@ -3287,7 +3287,11 @@ export const createOpenMspTemporalActivities = (
                   current_cycle?: number
                   already_terminal?: boolean
                 }
-                if (conflictJson.already_terminal === true) {
+                if (
+                  conflictJson.already_terminal === true &&
+                  (conflictJson.status === "ACKNOWLEDGED" ||
+                    conflictJson.status === "RESOLVED")
+                ) {
                   return {
                     tenantId: input.tenantId,
                     pageId: input.pageId,
@@ -3330,16 +3334,21 @@ export const createOpenMspTemporalActivities = (
           const deliveryStatus = (json.delivery_status ?? "").trim()
           const upperDelivery = deliveryStatus.toUpperCase()
 
-          // K25: NEVER silently advance if Go reports DELIVERY_FAILED (e.g. pager webhook returned 503)!
+          const status = json.status
+          const stopped =
+            alreadyTerminal &&
+            (status === "ACKNOWLEDGED" || status === "RESOLVED")
           if (
-            !alreadyTerminal &&
-            (upperDelivery === "DELIVERY_FAILED" ||
-              upperDelivery === "FAILED" ||
-              json.delivery_failed === true)
+            !stopped &&
+            ((upperDelivery !== "DELIVERED" && upperDelivery !== "SKIPPED") ||
+              json.delivery_failed === true ||
+              status !== (input.exhausted ? "EXHAUSTED" : "TRIGGERED") ||
+              json.current_step !== input.stepNumber ||
+              json.current_cycle !== input.cycleIndex)
           ) {
             return yield* Effect.fail(
               new Error(
-                `On-call pager delivery failed for operation "${operationId}" (delivery_status=${deliveryStatus || "DELIVERY_FAILED"})`,
+                `No matching on-call delivery receipt for ${operationId}`,
               ),
             )
           }

@@ -1184,160 +1184,103 @@ export async function onCallEscalationWorkflow(
     ackPayload = payload
   })
 
-  const effectiveSteps =
-    input.steps.length > 0
-      ? [...input.steps].sort((a, b) => a.stepNumber - b.stepNumber)
-      : [
-          {
-            stepNumber: 1,
-            delaySeconds: 0,
-            targetKind: "team_lead",
-            targetId: input.teamId,
-          },
-        ]
-  const totalCycles = Math.max(0, Math.min(5, input.repeatCycles)) + 1
-  const { finalStepTimeoutSeconds, pinnedPolicyVersion } = input
+  const { finalStepTimeoutSeconds, pinnedPolicyVersion, steps } = input
   if (
+    steps.length === 0 ||
     !Number.isSafeInteger(finalStepTimeoutSeconds) ||
     finalStepTimeoutSeconds <= 0 ||
     !Number.isSafeInteger(pinnedPolicyVersion) ||
     pinnedPolicyVersion <= 0
   ) {
     throw ApplicationFailure.nonRetryable(
-      "Missing on-call policy revision or timeout",
+      "Invalid on-call policy snapshot",
       "InvalidOnCallPolicy",
     )
   }
 
-  let lastStep = effectiveSteps[0]!
-  let lastStepNumber = lastStep.stepNumber > 0 ? lastStep.stepNumber : 1
-
-  const waitForAckOrDelay = async (
-    delaySecs: number,
-  ): Promise<OnCallAckSignalPayload | undefined> => {
-    if (ackPayload !== undefined) {
-      return ackPayload
+  const schedule = [...steps].sort((a, b) => a.stepNumber - b.stepNumber)
+  const end =
+    (Math.max(0, Math.min(5, input.repeatCycles)) + 1) * schedule.length
+  let lastStep = schedule[0]!.stepNumber
+  const finish = (
+    finalStatus: OnCallEscalationWorkflowOutput["finalStatus"],
+  ): OnCallEscalationWorkflowOutput => ({
+    tenantId: input.tenantId,
+    pageId: input.pageId,
+    finalStep: lastStep,
+    finalStatus,
+  })
+  const acknowledged = async (seconds: number) => {
+    if (!ackPayload && seconds > 0) {
+      await condition(() => ackPayload !== undefined, seconds * 1000)
     }
-    if (delaySecs <= 0) {
-      return undefined
-    }
-    const acked = await condition(() => ackPayload !== undefined, delaySecs * 1000)
-    if (acked && ackPayload !== undefined) {
-      return ackPayload
-    }
+    if (ackPayload)
+      return finish(ackPayload.resolved ? "RESOLVED" : "ACKNOWLEDGED")
     return undefined
   }
 
-  for (let cycle = 0; cycle < totalCycles; cycle += 1) {
-    for (let idx = 0; idx < effectiveSteps.length; idx += 1) {
-      if (ackPayload !== undefined) {
-        return {
+  // The trigger atomically queues operation zero. Confirm that same receipt
+  // before starting the next timer when a receiver was configured.
+  for (
+    let position = input.resumeAt ?? (input.awaitInitialDelivery ? 0 : 1);
+    position <= end;
+    position++
+  ) {
+    const exhausted = position === end
+    const index = exhausted ? end - 1 : position
+    const cycleIndex = Math.floor(index / schedule.length)
+    const step = schedule[index % schedule.length]!
+    const betweenCycles = position > 0 && position % schedule.length === 0
+    const delay =
+      (betweenCycles ? finalStepTimeoutSeconds : 0) +
+      (position === 0 || exhausted ? 0 : Math.max(0, step.delaySeconds))
+    const stopped = await acknowledged(position === input.resumeAt ? 0 : delay)
+    if (stopped) return stopped
+    lastStep = step.stepNumber
+    const operationId = `${input.pageId}:c${cycleIndex}:s${lastStep}${exhausted ? ":exhausted" : ""}`
+    for (;;) {
+      try {
+        const result = await activities.advanceOnCallEscalationStepActivity({
           tenantId: input.tenantId,
           pageId: input.pageId,
-          finalStatus: ackPayload.resolved ? "RESOLVED" : "ACKNOWLEDGED",
-          finalStep: lastStepNumber,
+          stepNumber: lastStep,
+          cycleIndex,
+          operationId,
+          exhausted,
+          pinnedPolicyVersion,
+          pinnedTarget: {
+            targetKind: step.targetKind,
+            targetId: step.targetId,
+          },
+        })
+        if (result.alreadyTerminal) {
+          lastStep = result.currentStep
+          if (result.status === "RESOLVED" || result.status === "ACKNOWLEDGED")
+            return finish(result.status)
+          return finish("EXHAUSTED")
         }
-      }
-
-      const step = effectiveSteps[idx]!
-      const stepNum = step.stepNumber > 0 ? step.stepNumber : idx + 1
-
-      // Step 1 of cycle 0 was already paged synchronously by TriggerIncidentPage at t = 0s
-      if (cycle === 0 && idx === 0) {
-        lastStep = step
-        lastStepNumber = stepNum
-        continue
-      }
-
-      // K28: `step[i].delaySeconds` strictly means wait BEFORE dispatching step `i`!
-      const preDispatchDelaySecs = Math.max(0, Math.trunc(step.delaySeconds))
-      const ackDuringWait = await waitForAckOrDelay(preDispatchDelaySecs)
-      if (ackDuringWait !== undefined) {
-        return {
-          tenantId: input.tenantId,
-          pageId: input.pageId,
-          finalStatus: ackDuringWait.resolved ? "RESOLVED" : "ACKNOWLEDGED",
-          finalStep: lastStepNumber,
-        }
-      }
-
-      lastStep = step
-      lastStepNumber = stepNum
-      const operationId = `${input.pageId}:c${cycle}:s${stepNum}`
-      const adv = await activities.advanceOnCallEscalationStepActivity({
-        tenantId: input.tenantId,
-        pageId: input.pageId,
-        stepNumber: stepNum,
-        cycleIndex: cycle,
-        operationId,
-        exhausted: false,
-        pinnedPolicyVersion,
-        pinnedTarget: {
-          targetKind: step.targetKind,
-          targetId: step.targetId,
-        },
-      })
-      if (adv.alreadyTerminal) {
-        const termStatus =
-          adv.status === "RESOLVED"
-            ? "RESOLVED"
-            : adv.status === "EXHAUSTED"
-              ? "EXHAUSTED"
-              : "ACKNOWLEDGED"
-        return {
-          tenantId: input.tenantId,
-          pageId: input.pageId,
-          finalStatus: termStatus,
-          finalStep: adv.currentStep || stepNum,
+        break
+      } catch (error) {
+        const cause = error instanceof Error ? error.cause : undefined
+        if (
+          isCancellation(error) ||
+          (cause instanceof ApplicationFailure && cause.nonRetryable) ||
+          (error instanceof ApplicationFailure && error.nonRetryable)
+        )
+          throw error
+        // Activity retries cover short outages. Preserve the same operation
+        // across longer ones and let an acknowledgement interrupt the wait.
+        log.warn("Waiting for on-call delivery confirmation", { operationId })
+        const stopped = await acknowledged(60)
+        if (stopped) return stopped
+        if (workflowInfo().continueAsNewSuggested) {
+          return continueAsNew<typeof onCallEscalationWorkflow>({
+            ...input,
+            resumeAt: position,
+          })
         }
       }
     }
-
-    // K28: After the final step of a cycle, wait `finalStepTimeoutSeconds` before either
-    // starting the next repeat cycle or marking the page EXHAUSTED!
-    const ackDuringFinalWait = await waitForAckOrDelay(finalStepTimeoutSeconds)
-    if (ackDuringFinalWait !== undefined) {
-      return {
-        tenantId: input.tenantId,
-        pageId: input.pageId,
-        finalStatus: ackDuringFinalWait.resolved ? "RESOLVED" : "ACKNOWLEDGED",
-        finalStep: lastStepNumber,
-      }
-    }
   }
-
-  const finalCycle = totalCycles - 1
-  const exhaustedRes = await activities.advanceOnCallEscalationStepActivity({
-    tenantId: input.tenantId,
-    pageId: input.pageId,
-    stepNumber: lastStepNumber,
-    cycleIndex: finalCycle,
-    operationId: `${input.pageId}:c${finalCycle}:s${lastStepNumber}:exhausted`,
-    exhausted: true,
-    pinnedPolicyVersion,
-    pinnedTarget: {
-      targetKind: lastStep.targetKind,
-      targetId: lastStep.targetId,
-    },
-  })
-  if (exhaustedRes.alreadyTerminal) {
-    const termStatus =
-      exhaustedRes.status === "RESOLVED"
-        ? "RESOLVED"
-        : exhaustedRes.status === "EXHAUSTED"
-          ? "EXHAUSTED"
-          : "ACKNOWLEDGED"
-    return {
-      tenantId: input.tenantId,
-      pageId: input.pageId,
-      finalStatus: termStatus,
-      finalStep: exhaustedRes.currentStep || lastStepNumber,
-    }
-  }
-  return {
-    tenantId: input.tenantId,
-    pageId: input.pageId,
-    finalStatus: "EXHAUSTED",
-    finalStep: lastStepNumber,
-  }
+  return finish("EXHAUSTED")
 }

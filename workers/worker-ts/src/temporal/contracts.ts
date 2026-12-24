@@ -484,6 +484,8 @@ export interface OnCallEscalationWorkflowInput {
   readonly repeatCycles: number
   readonly finalStepTimeoutSeconds: number
   readonly awaitInitialDelivery: boolean
+  /** Position whose delay already elapsed before continuing as new. */
+  readonly resumeAt?: number
   readonly steps: ReadonlyArray<OnCallStepSpec>
 }
 

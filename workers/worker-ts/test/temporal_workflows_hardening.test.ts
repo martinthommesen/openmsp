@@ -3,9 +3,21 @@ import { DEMO_IDS } from "@openmsp/rpc-contracts"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import type {
+  OnCallEscalationWorkflowInput,
   OpenMspTemporalActivities,
   ServiceOrderItemChildInput,
 } from "../src/temporal/contracts.js"
+
+const onCallFixture = (): OnCallEscalationWorkflowInput =>
+  JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../internal/server/testdata/oncall-dispatch.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  )
 
 const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   prepareAndEvaluateTriageActivity: vi.fn(),
@@ -811,15 +823,7 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       },
     )
 
-    const input = JSON.parse(
-      readFileSync(
-        new URL(
-          "../../../internal/server/testdata/oncall-dispatch.json",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    )
+    const input = onCallFixture()
     const exhaustedOut = await onCallEscalationWorkflow(input)
     for (const [call] of mockActivities["advanceOnCallEscalationStepActivity"]!
       .mock.calls) {
@@ -906,6 +910,71 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     expect(ackOut.finalStatus).toBe("ACKNOWLEDGED")
     expect(ackOut.finalStep).toBe(2)
     expect(simulatedElapsedMs).toBe(120_000)
-    expect(mockActivities["advanceOnCallEscalationStepActivity"]).toHaveBeenCalledTimes(1)
+    expect(
+      mockActivities["advanceOnCallEscalationStepActivity"],
+    ).toHaveBeenCalledTimes(1)
+  })
+  it("recovers after complete activity retry windows without skipping or restarting timers", async () => {
+    const { onCallEscalationWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const input = onCallFixture()
+    nextConditionResult = false
+    const calls: Array<[string, number]> = []
+    const remainingFailures = new Map([
+      ["s1", 1],
+      ["s2", 2],
+      ["exhausted", 1],
+    ])
+    mockActivities["advanceOnCallEscalationStepActivity"]!.mockImplementation(
+      async ({ operationId, stepNumber, exhausted }) => {
+        const key = operationId.split(":").pop()
+        calls.push([key, simulatedElapsedMs / 1000])
+        const failures = remainingFailures.get(key) ?? 0
+        if (failures > 0) {
+          remainingFailures.set(key, failures - 1)
+          throw new Error("Activity failed after four attempts")
+        }
+        return {
+          operationId,
+          currentStep: stepNumber,
+          status: exhausted ? "EXHAUSTED" : "TRIGGERED",
+          deliveryStatus: "DELIVERED",
+          alreadyTerminal: exhausted,
+        }
+      },
+    )
+    const out = await onCallEscalationWorkflow({
+      ...input,
+      awaitInitialDelivery: true,
+    })
+    expect(out.finalStatus).toBe("EXHAUSTED")
+    expect(calls).toEqual([
+      ["s1", 0],
+      ["s1", 60],
+      ["s2", 120],
+      ["s2", 180],
+      ["s2", 240],
+      ["s3", 840],
+      ["exhausted", 1020],
+      ["exhausted", 1080],
+    ])
+  })
+
+  it("stops retrying when the page resolves during an outage", async () => {
+    const { onCallEscalationWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_ONCALL_ACK } = await import("../src/temporal/contracts.js")
+    const input = onCallFixture()
+    const advance = mockActivities["advanceOnCallEscalationStepActivity"]!
+    advance.mockImplementationOnce(async () => {
+      signalHandlers.get(SIGNAL_ONCALL_ACK)?.({
+        tenantId: input.tenantId,
+        pageId: input.pageId,
+        resolved: true,
+      })
+      throw new Error("Pager unavailable")
+    })
+    expect((await onCallEscalationWorkflow(input)).finalStatus).toBe("RESOLVED")
+    expect(advance).toHaveBeenCalledTimes(1)
   })
 })

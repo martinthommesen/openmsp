@@ -1436,10 +1436,14 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(
             JSON.stringify({
-              status: "TRIGGERED",
+              status:
+                receivedBodies.at(-1)?.exhausted === true
+                  ? "EXHAUSTED"
+                  : "TRIGGERED",
               delivery_status: "DELIVERY_FAILED",
               current_step: 2,
-              already_terminal: false,
+              current_cycle: 0,
+              already_terminal: receivedBodies.at(-1)?.exhausted === true,
             }),
           )
           return
@@ -1520,6 +1524,15 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         pinned_policy_version: 4,
         pinned_target: { target_kind: "schedule", target_id: "sched-l2" },
       })
+
+      mode = "delivery_failed"
+      await expect(
+        acts.advanceOnCallEscalationStepActivity({
+          ...stepReq,
+          exhausted: true,
+          operationId: stepReq.operationId + ":exhausted",
+        }),
+      ).rejects.toThrow("delivery receipt")
 
       // 4. HTTP 400 -> non-retryable ApplicationFailure (unwrapped per K08!)
       mode = "400"
