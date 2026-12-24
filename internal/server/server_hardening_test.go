@@ -902,6 +902,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		TenantId:          id.DemoTenantBergenEnergyID,
 		ConnectorType:     "observability.prometheus-alertmanager",
 		Name:              "Bergen Prometheus",
+		SecretRefUri:      bergenPrefix + "prom",
 		ExecutionPlane:    "CONTROL_PLANE",
 		InboundHmacRef:    bergenPrefix + "prom-hmac",
 		ConfigPayloadJson: `{}`,

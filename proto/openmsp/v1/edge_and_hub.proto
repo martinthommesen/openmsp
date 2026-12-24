@@ -119,6 +119,8 @@ message ListConnectorBindingsResponse {
 message DeleteConnectorBindingRequest {
   string tenant_id = 1;
   string connector_binding_id = 2;
+  int64 expected_version = 3;
+  string idempotency_key = 4;
 }
 
 message DeleteConnectorBindingResponse {

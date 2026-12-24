@@ -49,7 +49,7 @@ func TestPostgresIngestAlarmCommitsLinkedEventOnce(t *testing.T) {
 	cp := NewControlPlaneServer(state)
 	source, target := id.NewV7(), id.NewV7()
 	for binding, kind := range map[string]string{source: "observability.prometheus-alertmanager", target: "gitops.argocd"} {
-		err := state.PGStore.UpsertConnectorBinding(ctx, sess, &v1.ConnectorBinding{TenantId: tenant, Id: binding, Name: kind, ConnectorType: kind, ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + tenant + "/test", Enabled: true})
+		err := state.PGStore.CreateConnectorBinding(ctx, sess, &v1.ConnectorBinding{TenantId: tenant, Id: binding, Name: kind, ConnectorType: kind, ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + tenant + "/test", Enabled: true})
 		if err != nil {
 			t.Fatal(err)
 		}

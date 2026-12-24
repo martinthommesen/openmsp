@@ -976,7 +976,12 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	for _, cb := range connectors {
 		sess := adminSess
 		sess.WriteTenantID = cb.TenantId
-		if err := store.UpsertConnectorBinding(ctx, sess, cb); err != nil {
+		if err := store.CreateConnectorBinding(ctx, sess, cb); err != nil {
+			if errors.Is(err, postgres.ErrBindingExists) {
+				if _, lookupErr := store.GetConnectorBinding(ctx, sess, cb.TenantId, cb.Id); lookupErr == nil {
+					continue
+				}
+			}
 			return Result{}, err
 		}
 	}

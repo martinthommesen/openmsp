@@ -2229,7 +2229,9 @@ func (s *Store) DeleteKnowledgeEntry(ctx context.Context, sess SessionContext, t
 // Connectors & TMF `/hub` Subscriptions + Webhook Deliveries
 // =============================================================================
 
-func (s *Store) UpsertConnectorBinding(ctx context.Context, sess SessionContext, cb *v1.ConnectorBinding) error {
+var ErrBindingExists = errors.New("a connector binding with this type and name already exists for this tenant")
+
+func (s *Store) CreateConnectorBinding(ctx context.Context, sess SessionContext, cb *v1.ConnectorBinding) error {
 	if cb.Id == "" || !id.IsUUID(cb.Id) {
 		cb.Id = id.NewV7()
 	}
@@ -2243,23 +2245,44 @@ func (s *Store) UpsertConnectorBinding(ctx context.Context, sess SessionContext,
 				$1::UUID, $2::UUID, $3, $4, $5, $6,
 				$7, $8, $9, $10::JSONB, $11, $12
 			)
-			ON CONFLICT (id) DO UPDATE
-			   SET secret_ref_uri = EXCLUDED.secret_ref_uri,
-			       inbound_hmac_ref = EXCLUDED.inbound_hmac_ref,
-			       config_payload = EXCLUDED.config_payload,
-			       enabled = EXCLUDED.enabled,
-			       version = EXCLUDED.version,
-			       updated_at = now()
+			ON CONFLICT DO NOTHING
 			RETURNING id::TEXT, created_at, updated_at
 		`,
 			cb.Id, cb.TenantId, cb.ConnectorType, cb.Name, max(int32(1), cb.MaxSourcePrio),
 			ToSQLExecutionPlane(cb.ExecutionPlane), nullableString(cb.EdgeZone),
 			cb.SecretRefUri, nullableString(cb.InboundHmacRef),
-			jsonOrEmptyObject(cb.ConfigPayloadJson), cb.Enabled, max(int64(1), cb.Version),
+			jsonOrEmptyObject(cb.ConfigPayloadJson), cb.Enabled, 1,
 		).Scan(&cb.Id, &createdAt, &updatedAt)
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrBindingExists
+	}
 	if err == nil {
+		cb.Version = 1
 		cb.CreatedAt = timestamppb.New(createdAt)
+		cb.UpdatedAt = timestamppb.New(updatedAt)
+	}
+	return err
+}
+
+func (s *Store) UpdateConnectorBinding(ctx context.Context, sess SessionContext, cb *v1.ConnectorBinding, expected int64) error {
+	var updatedAt time.Time
+	var version int64
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			UPDATE public.connector_bindings
+			   SET secret_ref_uri = $4, inbound_hmac_ref = $5, config_payload = $6::JSONB,
+			       enabled = $7, version = version + 1, updated_at = now()
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND version = $3
+			 RETURNING version, updated_at`,
+			cb.TenantId, cb.Id, expected, cb.SecretRefUri, nullableString(cb.InboundHmacRef),
+			jsonOrEmptyObject(cb.ConfigPayloadJson), cb.Enabled).Scan(&version, &updatedAt)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrVersionConflict
+	}
+	if err == nil {
+		cb.Version = version
 		cb.UpdatedAt = timestamppb.New(updatedAt)
 	}
 	return err
@@ -2331,9 +2354,13 @@ func (s *Store) ListConnectorBindings(ctx context.Context, sess SessionContext, 
 	return out, err
 }
 
-func (s *Store) DeleteConnectorBinding(ctx context.Context, sess SessionContext, tenantID, bindingID string) error {
+func (s *Store) DeleteConnectorBinding(ctx context.Context, sess SessionContext, tenantID, bindingID string, expected int64) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.connector_bindings WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, bindingID)
+		result, err := tx.Exec(ctx, `DELETE FROM public.connector_bindings
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID AND version = $3`, tenantID, bindingID, expected)
+		if err == nil && result.RowsAffected() != 1 {
+			return ErrVersionConflict
+		}
 		return err
 	})
 }

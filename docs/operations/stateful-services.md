@@ -114,6 +114,12 @@ A workflow history belongs to the worker generation that started it. The current
 
 Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay exercises an in-flight automatic remediation. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.
 
+## Connector bindings
+
+Deploy the client and control plane together. Register each binding under a unique name for its tenant and connector type. Control-plane credentials and inbound webhook keys must reference a secret at `openbao://tenants/<tenant-id>/<key>`. Use an edge credential on an edge binding, or select `in_cluster_service_account` for local Kubernetes and leave the credential and API URL empty.
+
+To update or delete a binding, send the `expected_version` shown by the last read and a fresh `idempotency_key`. Retry a lost response with the same request and key. If the server returns `ABORTED`, refresh the binding and review the new version before deciding whether to act. Pausing stops new work. Drain outstanding tasks and retire any obsolete topology sources before deletion. Deletion removes the binding and its authorization relationships. Secrets must be retired separately in their credential store.
+
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.
