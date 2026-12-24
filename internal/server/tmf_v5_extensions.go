@@ -492,8 +492,12 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				writeTMFConnectError(w, gErr)
 				return
 			}
-			calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, candidate)
-			fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, calTZ, calWin, calHolidays, pauseStates)
+			schedule, err := s.State.workItemSLA(ctx, sess, candidate)
+			if err != nil {
+				writeTMFConnectError(w, err)
+				return
+			}
+			fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, schedule)
 			tlEntry = &v1.TimelineEntry{
 				TenantId:           candidate.TenantId,
 				WorkItemId:         candidate.Id,
@@ -603,8 +607,13 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFConnectError(w, gErr)
 			return
 		}
-		calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(candidate)
-		fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, calTZ, calWin, calHolidays, pauseStates)
+		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, candidate)
+		if err != nil {
+			s.State.mu.Unlock()
+			writeTMFConnectError(w, err)
+			return
+		}
+		fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, schedule)
 		s.State.timelines[candidate.Id] = append(s.State.timelines[candidate.Id], &v1.TimelineEntry{
 			Id:                 s.State.nextID("tle"),
 			TenantId:           candidate.TenantId,

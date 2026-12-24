@@ -137,101 +137,6 @@ func CalculateActiveBusinessSeconds(ianaTZ, weeklyWindowsJSON string, holidays [
 	return postgres.CalculateActiveBusinessSecondsPG(ianaTZ, weeklyWindowsJSON, holidays, from, to)
 }
 
-// DeriveInitialSLATimers seeds `first_response` and `resolution` SLA timers from matching
-// `SlaPolicy.TargetRules` (falling back to a 3600s `resolution` timer when no policy/rules match).
-func DeriveInitialSLATimers(pol *v1.SlaPolicy, kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
-	return DeriveInitialSLATimersWithCalendar(pol, nil, kind, priority, now)
-}
-
-// DeriveInitialSLATimersWithCalendar seeds initial SLA timers projecting `ProjectedBreachAt`
-// strictly through the business calendar (`B18`) so weekends, holidays, and off-hours never
-// compress projected deadlines to raw wall time.
-func DeriveInitialSLATimersWithCalendar(pol *v1.SlaPolicy, cal *v1.BusinessCalendar, kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
-	baseNow := time.Now().UTC().Truncate(time.Second)
-	if now != nil {
-		baseNow = now.AsTime().UTC().Truncate(time.Second)
-	}
-	resumedProto := timestamppb.New(baseNow)
-
-	var calTZ, calWin string
-	var calHolidays []string
-	if cal != nil {
-		calTZ = cal.IanaTimezone
-		calWin = cal.WeeklyWindowsJson
-		calHolidays = cal.HolidayIsoDates
-	}
-
-	var bestRule *v1.SlaTargetRule
-	bestScore := -1
-	if pol != nil {
-		for _, r := range pol.GetTargetRules() {
-			if r == nil || (r.ResponseTargetSecs <= 0 && r.ResolutionTargetSecs <= 0) {
-				continue
-			}
-			kindMatches := r.Kind == kind
-			kindWildcard := r.Kind == v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED
-			if !kindMatches && !kindWildcard {
-				continue
-			}
-			prioMatches := r.Priority == priority
-			prioWildcard := r.Priority <= 0
-			if !prioMatches && !prioWildcard {
-				continue
-			}
-			score := 0
-			if kindMatches {
-				score += 2
-			}
-			if prioMatches {
-				score += 1
-			}
-			if score > bestScore {
-				bestScore = score
-				bestRule = r
-			}
-		}
-	}
-
-	projectBreach := func(targetSecs int32) *timestamppb.Timestamp {
-		return timestamppb.New(postgres.ProjectBusinessDeadline(calTZ, calWin, calHolidays, baseNow, targetSecs))
-	}
-
-	var out []*v1.SlaTimerSnapshot
-	if bestRule != nil {
-		if bestRule.ResponseTargetSecs > 0 {
-			out = append(out, &v1.SlaTimerSnapshot{
-				MetricKind:            "first_response",
-				TargetDurationSecs:    bestRule.ResponseTargetSecs,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     projectBreach(bestRule.ResponseTargetSecs),
-			})
-		}
-		if bestRule.ResolutionTargetSecs > 0 {
-			out = append(out, &v1.SlaTimerSnapshot{
-				MetricKind:            "resolution",
-				TargetDurationSecs:    bestRule.ResolutionTargetSecs,
-				AccumulatedActiveSecs: 0,
-				ClockRunning:          true,
-				LastResumedAt:         resumedProto,
-				ProjectedBreachAt:     projectBreach(bestRule.ResolutionTargetSecs),
-			})
-		}
-	}
-	if len(out) == 0 {
-		out = append(out, &v1.SlaTimerSnapshot{
-			MetricKind:            "resolution",
-			TargetDurationSecs:    3600,
-			AccumulatedActiveSecs: 0,
-			ClockRunning:          true,
-			LastResumedAt:         resumedProto,
-			ProjectedBreachAt:     projectBreach(3600),
-		})
-	}
-	return out
-}
-
 // =============================================================================
 // 2. Multi-Pod-Safe SLA Escalation Ticker (`75%` / `90%` / `breach`)
 // =============================================================================
@@ -299,7 +204,13 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 		if wi == nil || len(wi.SlaTimers) == 0 {
 			continue
 		}
-		calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarLocked(wi)
+		schedule, err := s.workItemSLA(ctx, postgres.SessionContext{}, wi)
+		if err != nil {
+			s.mu.Unlock()
+			s.autoTriggerOnCallForSLAEvents(ctx, all)
+			return all, err
+		}
+		calTZ, calWin, calHolidays, pauseStates := schedule.clockRules()
 
 		for _, timer := range wi.SlaTimers {
 			if timer == nil || timer.CompletedAt != nil {
@@ -418,40 +329,6 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]postgres.
 	s.mu.Unlock()
 	s.autoTriggerOnCallForSLAEvents(ctx, all)
 	return all, nil
-}
-
-func (s *State) resolveWorkItemSLACalendarLocked(wi *v1.WorkItem) (calTZ, calWin string, calHolidays, pauseStates []string) {
-	pauseStates = []string{"held", "pending"}
-	if wi == nil {
-		return "", "", nil, pauseStates
-	}
-	if wi.SlaPolicyId != "" {
-		for _, sp := range s.slaPolicies[wi.TenantId] {
-			if sp.Id == wi.SlaPolicyId {
-				if len(sp.PauseOnStates) > 0 {
-					pauseStates = sp.PauseOnStates
-				}
-				if sp.CalendarId != "" {
-					for _, bc := range s.calendars[wi.TenantId] {
-						if bc.Id == sp.CalendarId {
-							calTZ = bc.IanaTimezone
-							calWin = bc.WeeklyWindowsJson
-							calHolidays = bc.HolidayIsoDates
-							break
-						}
-					}
-				}
-				break
-			}
-		}
-	}
-	if calTZ == "" && len(s.calendars[wi.TenantId]) > 0 {
-		bc := s.calendars[wi.TenantId][0]
-		calTZ = bc.IanaTimezone
-		calWin = bc.WeeklyWindowsJson
-		calHolidays = bc.HolidayIsoDates
-	}
-	return calTZ, calWin, calHolidays, pauseStates
 }
 
 // =============================================================================

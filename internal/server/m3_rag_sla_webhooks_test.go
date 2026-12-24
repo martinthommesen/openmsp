@@ -582,9 +582,9 @@ func TestSLABusinessCalendarDeadlineProjectionPausedPrefixAndTypedDelta(t *testi
 	fri1631 := time.Date(2026, 5, 15, 16, 31, 0, 0, time.UTC)
 	wantMon0830 := time.Date(2026, 5, 18, 8, 30, 0, 0, time.UTC)
 
-	timers := DeriveInitialSLATimersWithCalendar(pol, cal, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
+	timers := (slaSchedule{policy: pol, calendar: cal}).initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
 	if len(timers) != 1 || !timers[0].ProjectedBreachAt.AsTime().Equal(wantMon0830) {
-		t.Fatalf("B18: expected DeriveInitialSLATimersWithCalendar projected breach %v, got %+v", wantMon0830, timers)
+		t.Fatalf("B18: expected initial projected breach %v, got %+v", wantMon0830, timers)
 	}
 
 	// Populate 1,024 paused work items plus 1 active work item to verify paused prefix never starves active SLA scanning.

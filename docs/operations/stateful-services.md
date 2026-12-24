@@ -56,3 +56,7 @@ A null `order_item_id` identifies the ticket itself. Unresolved ticket rules blo
 With writers stopped, restore the verified `pinned_effective_schema` in a transaction, following the JSON fields in `internal/blueprint/pin.go`. Include both guard strings, even when empty. Match the blueprint ID, major and minor version and tenant override version columns, and the ticket's pinned override ID and version. Check the view again and verify an edit and transition on a restored copy before reopening traffic. Keep a record of the recovery. Where evidence is missing, retain the original record for inspection and create a replacement under current rules if needed.
 
 To run the PostgreSQL tests locally, use `scripts/test-postgres.sh -v` with Docker, OpenSSL and Go installed. It uses a disposable pgvector database and separate owner and application credentials.
+
+## SLA calendars
+
+A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Deleting or changing a calendar affects future projections. Migration 012 converts empty SLA target objects to lists. Check any other non-list values in `sla_policies.target_matrix` against the intended targets before upgrading. The migration rejects malformed target sets.

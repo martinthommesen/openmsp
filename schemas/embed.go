@@ -35,6 +35,9 @@ var PostgresPortalServices string
 //go:embed postgres/011_blueprint_rules.sql
 var PostgresBlueprintRules string
 
+//go:embed postgres/012_sla_targets.sql
+var PostgresSLATargets string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -66,5 +69,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "009_webhook_cutover.sql", SQL: PostgresWebhookCutover},
 		{Version: "010_portal_services.sql", SQL: PostgresPortalServices},
 		{Version: "011_blueprint_rules.sql", SQL: PostgresBlueprintRules},
+		{Version: "012_sla_targets.sql", SQL: PostgresSLATargets},
 	}
 }

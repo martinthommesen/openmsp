@@ -3303,21 +3303,9 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 		orderItems = append(orderItems, cloned)
 	}
 
-	var matchedPol *v1.SlaPolicy
-	if pols, pErr := s.State.PGStore.ListSlaPolicies(ctx, sess, msg.TenantId); pErr == nil {
-		for _, sp := range pols {
-			if msg.SlaPolicyId != "" && sp.Id == msg.SlaPolicyId {
-				matchedPol = sp
-				break
-			}
-		}
-		if matchedPol == nil && msg.SlaPolicyId == "" && len(pols) > 0 {
-			matchedPol = pols[0]
-		}
-	}
-	effPolicyID := msg.SlaPolicyId
-	if effPolicyID == "" && matchedPol != nil {
-		effPolicyID = matchedPol.Id
+	schedule, err := s.State.resolveSLA(ctx, sess, msg.TenantId, msg.SlaPolicyId)
+	if err != nil {
+		return nil, nil, false, err
 	}
 
 	initialState := "OPEN"
@@ -3344,9 +3332,9 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 		BlueprintId:            msg.BlueprintId,
 
 		CustomFieldsJson: msg.CustomFieldsJson,
-		SlaPolicyId:      effPolicyID,
+		SlaPolicyId:      schedule.policy.GetId(),
 		OrderItems:       orderItems,
-		SlaTimers:        DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
+		SlaTimers:        schedule.initialTimers(msg.Kind, prio, now),
 		PlannedStartAt:   msg.PlannedStartAt,
 		PlannedEndAt:     msg.PlannedEndAt,
 		ChangeType:       msg.ChangeType,
@@ -3505,19 +3493,9 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		orderItems = append(orderItems, cloned)
 	}
 
-	var matchedPol *v1.SlaPolicy
-	for _, sp := range s.State.slaPolicies[msg.TenantId] {
-		if msg.SlaPolicyId != "" && sp.Id == msg.SlaPolicyId {
-			matchedPol = sp
-			break
-		}
-	}
-	if matchedPol == nil && msg.SlaPolicyId == "" && len(s.State.slaPolicies[msg.TenantId]) > 0 {
-		matchedPol = s.State.slaPolicies[msg.TenantId][0]
-	}
-	effPolicyID := msg.SlaPolicyId
-	if effPolicyID == "" && matchedPol != nil {
-		effPolicyID = matchedPol.Id
+	schedule, err := s.State.resolveSLA(ctx, postgres.SessionContext{}, msg.TenantId, msg.SlaPolicyId)
+	if err != nil {
+		return nil, err
 	}
 
 	wi := &v1.WorkItem{
@@ -3541,9 +3519,9 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		PinnedOverrideId:       root.OverrideID,
 		PinnedOverrideVersion:  root.OverrideVersion,
 		CustomFieldsJson:       msg.CustomFieldsJson,
-		SlaPolicyId:            effPolicyID,
+		SlaPolicyId:            schedule.policy.GetId(),
 		OrderItems:             orderItems,
-		SlaTimers:              DeriveInitialSLATimers(matchedPol, msg.Kind, prio, now),
+		SlaTimers:              schedule.initialTimers(msg.Kind, prio, now),
 		PlannedStartAt:         msg.PlannedStartAt,
 		PlannedEndAt:           msg.PlannedEndAt,
 		ChangeType:             msg.ChangeType,
@@ -3914,9 +3892,9 @@ func applyWorkItemStateTransitionTimers(
 	targetState, reason string,
 	assignee *string,
 	now *timestamppb.Timestamp,
-	calTZ, calWin string,
-	calHolidays, pauseStates []string,
+	schedule slaSchedule,
 ) string {
+	calTZ, calWin, calHolidays, pauseStates := schedule.clockRules()
 	fromState := wi.LifecycleState
 	wi.LifecycleState = targetState
 	wi.StatusChangeReason = reason
@@ -3991,42 +3969,6 @@ func applyWorkItemStateTransitionTimers(
 	return fromState
 }
 
-func (s *ControlPlaneServer) resolveWorkItemSLACalendarPostgres(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem) (calTZ, calWin string, calHolidays, pauseStates []string) {
-	pauseStates = []string{"held", "pending"}
-	if s.State.PGStore == nil || wi == nil {
-		return "", "", nil, pauseStates
-	}
-	var calID string
-	if wi.SlaPolicyId != "" {
-		if pols, err := s.State.PGStore.ListSlaPolicies(ctx, sess, wi.TenantId); err == nil {
-			for _, sp := range pols {
-				if sp.Id == wi.SlaPolicyId {
-					if len(sp.PauseOnStates) > 0 {
-						pauseStates = sp.PauseOnStates
-					}
-					calID = sp.CalendarId
-					break
-				}
-			}
-		}
-	}
-	if cals, err := s.State.PGStore.ListBusinessCalendars(ctx, sess, wi.TenantId); err == nil && len(cals) > 0 {
-		chosen := cals[0]
-		if calID != "" {
-			for _, bc := range cals {
-				if bc.Id == calID {
-					chosen = bc
-					break
-				}
-			}
-		}
-		calTZ = chosen.IanaTimezone
-		calWin = chosen.WeeklyWindowsJson
-		calHolidays = chosen.HolidayIsoDates
-	}
-	return calTZ, calWin, calHolidays, pauseStates
-}
-
 func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -4055,9 +3997,12 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, gErr
 			}
 			now := timestamppb.Now()
-			calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, sess, wi)
+			schedule, err := s.State.workItemSLA(ctx, sess, wi)
+			if err != nil {
+				return nil, err
+			}
 			wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
-			fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
+			fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, schedule)
 			wi.Version = expectedVer // UpdateWorkItemCAS checks expectedVer and sets version = expectedVer + 1
 			vis := req.Msg.CommentVisibility
 			if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
@@ -4136,8 +4081,12 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		}
 		wasTerminal := isTerminalWorkItemState(wi.LifecycleState)
 		now := timestamppb.Now()
-		calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(wi)
-		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, calTZ, calWin, calHolidays, pauseStates)
+		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
+		if err != nil {
+			s.State.mu.Unlock()
+			return nil, err
+		}
+		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, schedule)
 		vis := req.Msg.CommentVisibility
 		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -5530,8 +5479,12 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 						continue
 					}
 					prevVer := childWI.Version
-					calTZ, calWin, calHolidays, pauseStates := s.resolveWorkItemSLACalendarPostgres(ctx, childSess, childWI)
-					fromState := applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
+					schedule, err := s.State.workItemSLA(ctx, childSess, childWI)
+					if err != nil {
+						childErrs = append(childErrs, fmt.Sprintf("child %s: %v", childWI.Id, err))
+						continue
+					}
+					fromState := applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, schedule)
 					childWI.Version = prevVer
 					tle.FromLifecycleState = fromState
 					tle.ToLifecycleState = childWI.LifecycleState
@@ -5592,6 +5545,7 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				childErrs = append(childErrs, fmt.Sprintf("child %s: work item not found", c.ChildWorkItemId))
 				continue
 			}
+			var schedule slaSchedule
 			var targetState string
 			if req.Msg.ResolveAllChildren {
 				if childWI.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
@@ -5602,6 +5556,11 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				targetState, sErr = canonicalizeTargetLifecycleState(childWI.Kind, "RESOLVED")
 				if sErr != nil {
 					childErrs = append(childErrs, fmt.Sprintf("child %s: %v", c.ChildWorkItemId, sErr))
+					continue
+				}
+				schedule, sErr = s.State.workItemSLA(ctx, postgres.SessionContext{}, childWI)
+				if sErr != nil {
+					childErrs = append(childErrs, fmt.Sprintf("child %s: %v", childWI.Id, sErr))
 					continue
 				}
 			}
@@ -5617,8 +5576,8 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 				CreatedAt:         now,
 			})
 			if req.Msg.ResolveAllChildren {
-				calTZ, calWin, calHolidays, pauseStates := s.State.resolveWorkItemSLACalendarLocked(childWI)
-				applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, calTZ, calWin, calHolidays, pauseStates)
+
+				applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, schedule)
 				c.LifecycleState = childWI.LifecycleState
 				s.State.emitDeltaLocked(childWI.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, childWI.Id, childWI.Version, v1.DeltaKind_DELTA_KIND_UPSERT, childWI)
 				resolvedChildren = append(resolvedChildren, resolvedChildTarget{tenantID: childWI.TenantId, workItemID: childWI.Id})

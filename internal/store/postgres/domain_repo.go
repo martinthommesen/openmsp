@@ -1893,6 +1893,10 @@ func (s *Store) UpsertSlaPolicy(ctx context.Context, sess SessionContext, pol *v
 	if tier == "" {
 		tier = "silver"
 	}
+	targets := pol.TargetRules
+	if targets == nil {
+		targets = []*v1.SlaTargetRule{}
+	}
 	pauseStates := pol.PauseOnStates
 	if len(pauseStates) == 0 {
 		pauseStates = []string{"held", "pending"}
@@ -1924,10 +1928,44 @@ func (s *Store) UpsertSlaPolicy(ctx context.Context, sess SessionContext, pol *v
 			RETURNING id::TEXT, version
 		`,
 			pol.Id, pol.TenantId, nullableUUID(pol.CalendarId), pol.Name, tier, validFrom, validUntil,
-			marshalJSONOrEmpty(pol.TargetRules), pauseStates, jsonOrEmptyObject(pol.BreachRoutingSpecJson),
+			marshalJSONOrEmpty(targets), pauseStates, jsonOrEmptyObject(pol.BreachRoutingSpecJson),
 			max(int64(1), pol.Version),
 		).Scan(&pol.Id, &pol.Version)
 	})
+}
+
+// ResolveSLASchedule reads the selected targets and their exact business
+// calendar in the same snapshot. An omitted policy chooses the first by name.
+func (s *Store) ResolveSLASchedule(ctx context.Context, sess SessionContext, tenantID, policyID string) (*v1.SlaPolicy, *v1.BusinessCalendar, error) {
+	var pol v1.SlaPolicy
+	var cal v1.BusinessCalendar
+	var matrix []byte
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+            SELECT p.id::text, COALESCE(p.calendar_id::text,''), p.target_matrix, p.pause_on_states,
+                   COALESCE(c.id::text,''), COALESCE(c.iana_timezone,''), COALESCE(c.weekly_windows::text,''),
+                   ARRAY(SELECT to_char(d,'YYYY-MM-DD') FROM unnest(c.holiday_iso_dates) AS d)
+              FROM public.sla_policies p
+              LEFT JOIN public.business_calendars c ON c.tenant_id=p.tenant_id AND c.id=p.calendar_id
+             WHERE p.tenant_id=$1::uuid AND ($2::text='' OR p.id::text=$2)
+             ORDER BY p.name COLLATE "C", p.id LIMIT 1`, tenantID, policyID).Scan(
+			&pol.Id, &pol.CalendarId, &matrix, &pol.PauseOnStates, &cal.Id, &cal.IanaTimezone, &cal.WeeklyWindowsJson, &cal.HolidayIsoDates)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve SLA policy: %w", err)
+	}
+	if err := json.Unmarshal(matrix, &pol.TargetRules); err != nil {
+		return nil, nil, fmt.Errorf("decode SLA targets: %w", err)
+	}
+	pol.TenantId = tenantID
+	if cal.Id == "" {
+		return &pol, nil, nil
+	}
+	cal.TenantId = tenantID
+	return &pol, &cal, nil
 }
 
 func (s *Store) ListSlaPolicies(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.SlaPolicy, error) {
@@ -1938,7 +1976,7 @@ func (s *Store) ListSlaPolicies(ctx context.Context, sess SessionContext, tenant
 			       valid_from, valid_until, target_matrix, pause_on_states, breach_routing_spec::TEXT, version
 			  FROM public.sla_policies
 			 WHERE tenant_id = $1::UUID
-			 ORDER BY name ASC
+			 ORDER BY name COLLATE "C", id
 		`, tenantID)
 		if err != nil {
 			return err
@@ -1959,7 +1997,9 @@ func (s *Store) ListSlaPolicies(ctx context.Context, sess SessionContext, tenant
 			if validUntil != nil {
 				p.ValidUntil = timestamppb.New(*validUntil)
 			}
-			_ = json.Unmarshal(matrixRaw, &p.TargetRules)
+			if err := json.Unmarshal(matrixRaw, &p.TargetRules); err != nil {
+				return fmt.Errorf("decode SLA targets: %w", err)
+			}
 			out = append(out, &p)
 		}
 		return rows.Err()
