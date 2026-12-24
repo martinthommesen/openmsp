@@ -17,6 +17,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -230,12 +231,9 @@ func ExtractTenantIDFromWorkflowID(workflowID string) string {
 
 type ClaimCheckHydrator func(ctx context.Context, eventID string, createdAt time.Time) ([]byte, error)
 
-// EventDeduplicator provides durable cross-replica deduplication keyed by `(tenantID, eventID)`
-// so late WAL redeliveries (>60s or on peer replicas) never start duplicate triage runs (`K07`).
+// An event is acknowledged only after dispatch and its durable receipt succeed.
 type EventDeduplicator interface {
-	ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (alreadyDispatched bool, err error)
-	CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error
-	ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) error
+	DispatchEvent(ctx context.Context, tenantID, eventID, kind, workflowID string, send func(context.Context) (string, error)) (string, error)
 }
 
 type temporalDedupRecord struct {
@@ -305,114 +303,56 @@ func temporalDedupKVKey(tenantID, eventID string) string {
 	return sanitizeKVKeyToken(tenantID) + "." + sanitizeKVKeyToken(eventID)
 }
 
-func (d *JetStreamKVEventDeduplicator) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (bool, error) {
-	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
-		return false, nil
-	}
+func (d *JetStreamKVEventDeduplicator) DispatchEvent(ctx context.Context, tenantID, eventID, kind, workflowID string, send func(context.Context) (string, error)) (string, error) {
 	key := temporalDedupKVKey(tenantID, eventID)
-	now := time.Now().UTC()
-	recBytes, err := json.Marshal(temporalDedupRecord{
-		TenantID:     strings.TrimSpace(tenantID),
-		EventID:      strings.TrimSpace(eventID),
-		DispatchKind: strings.TrimSpace(dispatchKind),
-		WorkflowID:   strings.TrimSpace(workflowID),
-		Status:       "reserved",
-		UpdatedAt:    now.Format(time.RFC3339Nano),
-	})
+	marker := temporalDedupRecord{TenantID: tenantID, EventID: eventID, DispatchKind: kind, WorkflowID: workflowID, Status: "reserved", UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	raw, err := json.Marshal(marker)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-
-	if _, cErr := d.kv.Create(ctx, key, recBytes); cErr == nil {
-		return false, nil
-	} else if !errors.Is(cErr, jetstream.ErrKeyExists) {
-		return false, cErr
-	}
-
-	entry, gErr := d.kv.Get(ctx, key)
-	if errors.Is(gErr, jetstream.ErrKeyNotFound) {
-		if _, retryErr := d.kv.Create(ctx, key, recBytes); retryErr == nil {
-			return false, nil
-		} else if !errors.Is(retryErr, jetstream.ErrKeyExists) {
-			return false, retryErr
+	rev, err := d.kv.Create(ctx, key, raw)
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		entry, getErr := d.kv.Get(ctx, key)
+		if getErr != nil {
+			return "", getErr
 		}
-		return false, ErrEventDispatchInProgress
-	}
-	if gErr != nil {
-		return false, gErr
-	}
-
-	var existing temporalDedupRecord
-	if uErr := json.Unmarshal(entry.Value(), &existing); uErr != nil {
-		// Unparseable existing marker: fail safe as already dispatched so we never double-start.
-		return true, nil
-	}
-	if existing.Status == "completed" {
-		return true, nil
-	}
-
-	staleWindow := d.staleLockWindow
-	if staleWindow <= 0 {
-		staleWindow = DefaultTemporalDedupStaleLock
-	}
-	if existing.UpdatedAt != "" {
-		if ts, pErr := time.Parse(time.RFC3339Nano, existing.UpdatedAt); pErr == nil && now.Sub(ts) >= staleWindow {
-			if _, updErr := d.kv.Update(ctx, key, recBytes, entry.Revision()); updErr == nil {
-				return false, nil
-			} else if errors.Is(updErr, jetstream.ErrKeyRevisionMismatch) {
-				return false, ErrEventDispatchInProgress
-			} else {
-				return false, updErr
-			}
+		var prev temporalDedupRecord
+		if err := json.Unmarshal(entry.Value(), &prev); err != nil {
+			return "", err
 		}
-	}
-	return false, ErrEventDispatchInProgress
-}
-
-func (d *JetStreamKVEventDeduplicator) CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error {
-	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
-		return nil
-	}
-	key := temporalDedupKVKey(tenantID, eventID)
-	recBytes, err := json.Marshal(temporalDedupRecord{
-		TenantID:     strings.TrimSpace(tenantID),
-		EventID:      strings.TrimSpace(eventID),
-		DispatchKind: strings.TrimSpace(dispatchKind),
-		WorkflowID:   strings.TrimSpace(workflowID),
-		RunID:        strings.TrimSpace(runID),
-		Status:       "completed",
-		UpdatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		return err
-	}
-	_, err = d.kv.Put(ctx, key, recBytes)
-	return err
-}
-
-func (d *JetStreamKVEventDeduplicator) ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) error {
-	if d == nil || d.kv == nil || strings.TrimSpace(eventID) == "" {
-		return nil
-	}
-	key := temporalDedupKVKey(tenantID, eventID)
-	entry, err := d.kv.Get(ctx, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil
+		if prev.EventID != eventID || prev.TenantID != tenantID || prev.DispatchKind != kind || prev.WorkflowID != workflowID {
+			return "", errors.New("mismatched Temporal dispatch receipt")
+		}
+		if prev.Status == "completed" {
+			return prev.RunID, nil
+		}
+		ts, errTime := time.Parse(time.RFC3339Nano, prev.UpdatedAt)
+		if errTime != nil {
+			return "", errTime
+		}
+		if time.Since(ts) < d.staleLockWindow {
+			return "", ErrEventDispatchInProgress
+		}
+		rev, err = d.kv.Update(ctx, key, raw, entry.Revision())
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	var existing temporalDedupRecord
-	if json.Unmarshal(entry.Value(), &existing) == nil && existing.Status == "completed" {
-		// Never delete a completed deduplication record.
-		return nil
+	run, err := send(ctx)
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		// A delayed sender can release only its own reservation.
+		return "", errors.Join(err, d.kv.Delete(cleanup, key, jetstream.LastRevision(rev)))
 	}
-	if delErr := d.kv.Delete(ctx, key, jetstream.LastRevision(entry.Revision())); delErr != nil &&
-		!errors.Is(delErr, jetstream.ErrKeyNotFound) &&
-		!errors.Is(delErr, jetstream.ErrKeyRevisionMismatch) {
-		return delErr
+	marker.Status, marker.RunID = "completed", run
+	marker.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	raw, err = json.Marshal(marker)
+	if err != nil {
+		return "", err
 	}
-	return nil
+	_, err = d.kv.Update(ctx, key, raw, rev)
+	return run, err
 }
 
 type BridgeConfig struct {
@@ -443,7 +383,6 @@ type Bridge struct {
 
 	mu         sync.Mutex
 	dispatched []WALDispatchEnvelope // Bounded inspection ring for unit tests / diagnostics
-	recentKeys map[string]time.Time  // 60s local fast-path dedup cache
 }
 
 func NewBridge(cfg BridgeConfig) (*Bridge, error) {
@@ -463,8 +402,9 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		logger = slog.Default()
 	}
 	c, err := client.NewLazyClient(client.Options{
-		HostPort:  hp,
-		Namespace: ns,
+		HostPort:          hp,
+		Namespace:         ns,
+		ConnectionOptions: client.ConnectionOptions{DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(bindDispatchID)}},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("temporal bridge: init lazy client (%s): %w", hp, err)
@@ -484,7 +424,6 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		batchSize:    batchSize,
 		ackHeartbeat: DefaultDispatcherAckHeartbeat,
 		callTimeout:  DefaultDispatcherCallTimeout,
-		recentKeys:   make(map[string]time.Time),
 	}, nil
 }
 
@@ -498,7 +437,6 @@ func NewRecorderBridge(provider kms.Provider) *Bridge {
 		batchSize:    DefaultDispatcherBatchSize,
 		ackHeartbeat: DefaultDispatcherAckHeartbeat,
 		callTimeout:  DefaultDispatcherCallTimeout,
-		recentKeys:   make(map[string]time.Time),
 	}
 }
 
@@ -608,76 +546,6 @@ func resolveEnvelopeWorkflowID(env WALDispatchEnvelope) string {
 	return ""
 }
 
-func envelopeDedupeKey(env WALDispatchEnvelope) string {
-	switch env.DispatchKind {
-	case "incident_triage":
-		if env.IncidentInput != nil {
-			return fmt.Sprintf("triage:%s:%s:%s", env.TenantID, env.WorkflowID, env.IncidentInput.AlarmID)
-		}
-	case "service_order":
-		return fmt.Sprintf("order:%s:%s", env.TenantID, env.WorkflowID)
-	case "connector_discovery":
-		if env.DiscoveryInput != nil && env.WorkflowID != "" {
-			return fmt.Sprintf("disc:%s:%s", env.TenantID, env.WorkflowID)
-		}
-	case "signal_approval":
-		if env.ApprovalSignal != nil {
-			return fmt.Sprintf("sig_apr:%s:%s:%s:%v", env.TenantID, env.WorkflowID, env.ApprovalSignal.ApprovalRequestID, env.ApprovalSignal.Approved)
-		}
-	case "signal_edge":
-		if env.EdgeSignal != nil {
-			return fmt.Sprintf("sig_edge:%s:%s:%s:%s", env.TenantID, env.WorkflowID, env.EdgeSignal.RawTaskTokenID, env.EdgeSignal.Status)
-		}
-	case "oncall_escalation":
-		return fmt.Sprintf("oncall:%s:%s", env.TenantID, env.WorkflowID)
-	case "signal_oncall_ack":
-		if env.OnCallAckSignal != nil {
-			return fmt.Sprintf("sig_oncall:%s:%s:%v", env.TenantID, env.WorkflowID, env.OnCallAckSignal.Resolved)
-		}
-	case "cancel_workflow":
-		if rid := strings.TrimSpace(env.RunID); rid != "" {
-			return fmt.Sprintf("cancel:%s:%s:%s", env.TenantID, env.WorkflowID, rid)
-		}
-		return fmt.Sprintf("cancel:%s:%s", env.TenantID, env.WorkflowID)
-	}
-	return ""
-}
-
-func eventCacheKey(tenantID, eventID string) string {
-	evID := strings.TrimSpace(eventID)
-	if evID == "" {
-		return ""
-	}
-	return "event:" + strings.TrimSpace(tenantID) + ":" + evID
-}
-
-func (b *Bridge) wasRecentlyDispatched(key string, now time.Time) bool {
-	if key == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for k, exp := range b.recentKeys {
-		if now.After(exp) {
-			delete(b.recentKeys, k)
-		}
-	}
-	exp, ok := b.recentKeys[key]
-	return ok && now.Before(exp)
-}
-
-func (b *Bridge) markDispatched(key string, now time.Time) {
-	if key == "" {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.recentKeys == nil {
-		b.recentKeys = make(map[string]time.Time)
-	}
-	b.recentKeys[key] = now.Add(60 * time.Second)
-}
-
 func (b *Bridge) tenantClient(ctx context.Context, tenantID string) (client.Client, error) {
 	if b.clientFactory != nil {
 		return b.clientFactory(ctx, tenantID)
@@ -690,82 +558,25 @@ func (b *Bridge) tenantClient(ctx context.Context, tenantID string) (client.Clie
 	})
 }
 
-func (b *Bridge) dispatchWithDeduplication(
-	ctx context.Context,
-	env WALDispatchEnvelope,
-	eventCreatedAt time.Time,
-	checkLegacyDedupeKey bool,
-) (string, error) {
-	tid := strings.TrimSpace(env.TenantID)
-	evID := strings.TrimSpace(env.EventID)
-	wfID := resolveEnvelopeWorkflowID(env)
-	now := time.Now().UTC()
-
-	evKey := eventCacheKey(tid, evID)
-	if evKey != "" && b.wasRecentlyDispatched(evKey, now) {
-		return "", nil
+func (b *Bridge) dispatchWithDeduplication(ctx context.Context, env WALDispatchEnvelope, created time.Time) (string, error) {
+	if env.EventID == "" {
+		return b.executeEnvelope(ctx, env, created)
 	}
-	legacyKey := envelopeDedupeKey(env)
-	if checkLegacyDedupeKey && legacyKey != "" && b.wasRecentlyDispatched(legacyKey, now) {
-		return "", nil
+	send := func(ctx context.Context) (string, error) {
+		return b.executeEnvelope(context.WithValue(ctx, dispatchIDKey{}, env.EventID), env, created)
 	}
-
-	dedup := b.getEventDeduplicator()
-	reserved := false
-	if evID != "" && dedup != nil {
-		alreadyDispatched, rErr := dedup.ReserveEventDispatch(ctx, tid, evID, env.DispatchKind, wfID)
-		if rErr != nil {
-			return "", rErr
-		}
-		if alreadyDispatched {
-			b.markDispatched(evKey, now)
-			return "", nil
-		}
-		reserved = true
+	if d := b.getEventDeduplicator(); d != nil {
+		return d.DispatchEvent(ctx, env.TenantID, env.EventID, env.DispatchKind, resolveEnvelopeWorkflowID(env), send)
 	}
-
-	runID, err := b.executeEnvelope(ctx, env, eventCreatedAt)
-	if err != nil {
-		if reserved {
-			relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = dedup.ReleaseEventDispatch(relCtx, tid, evID, env.DispatchKind, wfID)
-			relCancel()
-		}
-		return "", err
-	}
-
-	if reserved {
-		compCtx, compCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if cErr := dedup.CompleteEventDispatch(compCtx, tid, evID, env.DispatchKind, wfID, runID); cErr != nil && b.logger != nil {
-			b.logger.Warn("temporal bridge failed to persist completed event dedup marker",
-				"tenant_id", tid,
-				"event_id", evID,
-				"workflow_id", wfID,
-				"run_id", runID,
-				"error", cErr,
-			)
-		}
-		compCancel()
-	}
-
-	if evKey != "" {
-		b.markDispatched(evKey, time.Now().UTC())
-	} else {
-		b.markDispatched(legacyKey, time.Now().UTC())
-	}
-	return runID, nil
+	return send(ctx)
 }
 
-// DispatchNow executes an immediate fast-path Temporal dispatch (bounded timeout)
-// alongside the durable transactional `wal_relay_events` -> NATS JetStream relay (`M3-Q2`).
+// DispatchNow serves the in-memory runtime. PostgreSQL uses committed WAL events.
 func (b *Bridge) DispatchNow(parentCtx context.Context, env WALDispatchEnvelope) error {
 	_, err := b.DispatchNowWithRunID(parentCtx, env)
 	return err
 }
 
-// DispatchNowWithRunID executes an immediate fast-path Temporal dispatch and returns
-// the started Temporal workflow run ID (when applicable), participating in durable
-// `EventDeduplicator` coordination whenever `env.EventID` is populated (`K07`).
 func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatchEnvelope) (string, error) {
 	if b == nil {
 		return "", nil
@@ -776,7 +587,7 @@ func (b *Bridge) DispatchNowWithRunID(parentCtx context.Context, env WALDispatch
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
 	defer cancel()
-	return b.dispatchWithDeduplication(ctx, env, time.Now().UTC(), false)
+	return b.dispatchWithDeduplication(ctx, env, time.Now().UTC())
 }
 
 func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, eventCreatedAt time.Time) (string, error) {
@@ -894,8 +705,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		// Never broadcast bearer capability tokens over WAL/NATS; workflows redeem via authenticated RPC.
 		sigName := firstNonEmpty(env.SignalName, SignalApprovalDecided)
-		// Pass runID="" so signals always target the active run of `WorkflowID` (`C-07`).
-		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.ApprovalSignal)
+		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), strings.TrimSpace(env.RunID), sigName, *env.ApprovalSignal)
 		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "signal_edge":
@@ -903,7 +713,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			return "", nil
 		}
 		sigName := firstNonEmpty(env.SignalName, SignalEdgeTaskCompleted)
-		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.EdgeSignal)
+		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), strings.TrimSpace(env.RunID), sigName, *env.EdgeSignal)
 		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "oncall_escalation":
@@ -942,7 +752,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 			return "", nil
 		}
 		sigName := firstNonEmpty(env.SignalName, SignalOnCallAck)
-		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), "", sigName, *env.OnCallAckSignal)
+		err := tc.SignalWorkflow(ctx, strings.TrimSpace(env.WorkflowID), strings.TrimSpace(env.RunID), sigName, *env.OnCallAckSignal)
 		return "", classifySignalOrCancelErr(err, eventCreatedAt)
 
 	case "cancel_workflow":
@@ -1038,7 +848,10 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 		if hydrator == nil {
 			return errors.New("temporal bridge: WAL claim_check payload requires ClaimCheckHydrator")
 		}
-		evID := firstNonEmpty(claimProbe.EventID, ev.EventID)
+		if claimProbe.EventID != "" && claimProbe.EventID != ev.EventID {
+			return errors.New("temporal bridge: decode WAL dispatch envelope: mismatched claim check")
+		}
+		evID := ev.EventID
 		if createdAt.IsZero() && claimProbe.CreatedAt != "" {
 			createdAt = parseWALCreatedAt(claimProbe.CreatedAt)
 		}
@@ -1053,12 +866,10 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
 		return fmt.Errorf("temporal bridge: decode WAL dispatch envelope: %w", err)
 	}
-	if env.TenantID == "" {
-		env.TenantID = ev.TenantID
+	if ev.EventID == "" || ev.TenantID == "" || (env.TenantID != "" && env.TenantID != ev.TenantID) || (env.EventID != "" && env.EventID != ev.EventID) {
+		return errors.New("temporal bridge: decode WAL dispatch envelope: missing or inconsistent event identity")
 	}
-	if strings.TrimSpace(env.EventID) == "" {
-		env.EventID = strings.TrimSpace(ev.EventID)
-	}
+	env.TenantID, env.EventID = ev.TenantID, ev.EventID
 	b.recordDispatch(env)
 	if !b.IsLive() {
 		return nil
@@ -1066,7 +877,7 @@ func (b *Bridge) DispatchWALEvent(ctx context.Context, ev streaming.RelayedWALEv
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	_, err := b.dispatchWithDeduplication(ctx, env, createdAt, true)
+	_, err := b.dispatchWithDeduplication(ctx, env, createdAt)
 	return err
 }
 

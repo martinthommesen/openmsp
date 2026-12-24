@@ -282,7 +282,7 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 	now := time.Now().UTC()
 
 	if g.State.PGStore != nil {
-		env, lapsedSignals, hasTask, pErr := g.State.PGStore.PollNextEdgeTaskWithEpochSealer(
+		env, hasTask, pErr := g.State.PGStore.PollNextEdgeTaskWithEpochSealer(
 			ctx,
 			g.edgeSystemSession(tenantID),
 			tenantID,
@@ -293,27 +293,6 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 				return g.State.EdgeSealer.SealWithEpochAt(tenantID, spiffeZone, []byte(rawTokenID), leaseEpoch, now)
 			},
 		)
-		if g.State.Temporal != nil {
-			for _, ls := range lapsedSignals {
-				_ = g.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-					DispatchKind: "signal_edge",
-					TenantID:     tenantID,
-					WorkflowID:   ls.WorkflowID,
-					RunID:        "",
-					SignalName:   temporal.SignalEdgeTaskCompleted,
-					EdgeSignal: &temporal.EdgeCompletionSignalPayload{
-						TenantID:         tenantID,
-						AgentExecutionID: ls.AgentExecutionID,
-						EdgeZone:         spiffeZone,
-						RawTaskTokenID:   ls.RawTaskTokenID,
-						MCPToolName:      ls.MCPToolName,
-						Succeeded:        false,
-						Status:           "LEASE_EXPIRED_UNKNOWN_OUTCOME",
-						ErrorMessage:     "mutating edge task heartbeat lease expired; halted without re-leasing to prevent duplicate execution",
-					},
-				})
-			}
-		}
 		if pErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, pErr)
 		}
@@ -486,7 +465,7 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 			"status":      statusLabel,
 			"lease_epoch": opened.LeaseEpoch,
 		})
-		wfID, _, agentExecID, toolName, cErr := g.State.PGStore.CompleteEdgeTaskWithEpoch(
+		cErr := g.State.PGStore.CompleteEdgeTaskWithEpoch(
 			ctx,
 			g.edgeSystemSession(tenantID),
 			tenantID,
@@ -513,26 +492,6 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 				}
 			}
 			return nil, connect.NewError(connect.CodeInternal, cErr)
-		}
-		if wfID != "" && g.State.Temporal != nil {
-			_ = g.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-				DispatchKind: "signal_edge",
-				TenantID:     tenantID,
-				WorkflowID:   wfID,
-				RunID:        "",
-				SignalName:   temporal.SignalEdgeTaskCompleted,
-				EdgeSignal: &temporal.EdgeCompletionSignalPayload{
-					TenantID:         tenantID,
-					AgentExecutionID: agentExecID,
-					EdgeZone:         spiffeZone,
-					RawTaskTokenID:   rawTok,
-					MCPToolName:      toolName,
-					Succeeded:        succeeded,
-					Status:           statusLabel,
-					OutputSummary:    string(req.Msg.OutputSummary),
-					ErrorMessage:     req.Msg.ErrorMessage,
-				},
-			})
 		}
 		return connect.NewResponse(&v1.CompleteEdgeTaskResponse{}), nil
 	}

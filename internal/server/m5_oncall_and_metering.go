@@ -1840,7 +1840,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		s.State.mu.Unlock()
 	}
 
-	if s.State.Temporal != nil {
+	if s.State.PGStore == nil && s.State.Temporal != nil {
 		_ = s.State.Temporal.DispatchNow(ctx, wfEnv)
 	}
 
@@ -2095,7 +2095,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			s.State.mu.Unlock()
 		}
 
-		if s.State.Temporal != nil && updated.TemporalWorkflowId != "" {
+		if s.State.PGStore == nil && s.State.Temporal != nil && updated.TemporalWorkflowId != "" {
 			_ = s.State.Temporal.DispatchNow(ctx, buildAckEnvelope(updated.TemporalWorkflowId))
 		}
 
@@ -2707,7 +2707,7 @@ func (s *ControlPlaneServer) autoResolveOnCallForTarget(
 	}
 
 	for _, pg := range resolvedPages {
-		if s.State.Temporal != nil && pg.TemporalWorkflowId != "" {
+		if s.State.PGStore == nil && s.State.Temporal != nil && pg.TemporalWorkflowId != "" {
 			_ = s.State.Temporal.DispatchNow(ctx, buildSigEnv(pg.Id, pg.TemporalWorkflowId))
 		}
 		s.deliverPagingCloudEvent(ctx, sess, "io.openmsp.oncall.page.resolved.v1", pg)

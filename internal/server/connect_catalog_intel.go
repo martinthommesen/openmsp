@@ -1897,15 +1897,6 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 			if uErr != nil {
 				return nil, connect.NewError(connect.CodeNotFound, uErr)
 			}
-			if strings.TrimSpace(ex.TemporalWorkflowId) != "" && s.State.Temporal != nil {
-				// K07: Always pass the execution's recorded `TemporalRunId` so cancellation targets ONLY this run!
-				_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-					DispatchKind: "cancel_workflow",
-					TenantID:     tenantID,
-					WorkflowID:   ex.TemporalWorkflowId,
-					RunID:        strings.TrimSpace(ex.TemporalRunId),
-				})
-			}
 			var seal *v1.AuditSeal
 			if sealed != nil {
 				seal = auditEntryToProto(*sealed)
@@ -3534,9 +3525,8 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 	wfID, runID := s.resolveExecutionWorkflowID(ctx, tenantID, apr.AgentExecutionId, apr.WorkItemId)
 
 	var (
-		mintedJTI        string
-		queuedEdgeID     string
-		dispatchedSignal *temporal.WALDispatchEnvelope
+		mintedJTI    string
+		queuedEdgeID string
 	)
 
 	auditIn := s.State.BuildAuditInput(tenantID, caller, "approval.decided", "openmsp://approval/"+apr.Id, map[string]any{
@@ -3714,7 +3704,6 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 				}); wErr != nil {
 					return wErr
 				}
-				dispatchedSignal = &sigEnv
 			}
 			return nil
 		},
@@ -3758,10 +3747,6 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 				}
 			}
 		}
-	}
-
-	if dispatchedSignal != nil && s.State.Temporal != nil {
-		_ = s.State.Temporal.DispatchNow(ctx, *dispatchedSignal)
 	}
 
 	var seal *v1.AuditSeal
@@ -4411,11 +4396,12 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 						ConfigPayloadJSON:  cb.ConfigPayloadJson,
 					},
 				}
-				if raw, mErr := json.Marshal(discEnv); mErr == nil {
-					_ = s.State.PGStore.EmitTemporalDispatchEvent(ctx, sess, tenantID, wfID, "start_workflow", "io.openmsp.v1.temporal.start_workflow", raw)
+				raw, err := json.Marshal(discEnv)
+				if err != nil {
+					return nil, err
 				}
-				if s.State.Temporal != nil {
-					_ = s.State.Temporal.DispatchNow(ctx, discEnv)
+				if err := s.State.PGStore.EmitTemporalDispatchEvent(ctx, sess, tenantID, wfID, "start_workflow", "io.openmsp.v1.temporal.start_workflow", raw); err != nil {
+					return nil, err
 				}
 			}
 			return &v1.RegisterConnectorBindingResponse{Binding: cb, AuditSeal: seal}, nil

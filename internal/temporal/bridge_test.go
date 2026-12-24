@@ -291,7 +291,7 @@ func TestBridgeDurableEventDeduplicationAcrossReplicasAndLateRedelivery(t *testi
 		t.Fatalf("expected run-1, got %q", runID)
 	}
 
-	// 2. Late WAL redelivery arrives on Replica B (empty local recentKeys cache, e.g. >60s later).
+	// 2. Late WAL redelivery arrives on Replica B.
 	rawEnv, _ := json.Marshal(env)
 	walEv := streaming.RelayedWALEvent{
 		EventID:          eventID,
@@ -336,7 +336,7 @@ func TestBridgeDurableEventDeduplicationAcrossReplicasAndLateRedelivery(t *testi
 	temporalState.mu.Unlock()
 
 	if err := replicaA.DispatchWALEvent(ctx, retryWALEv); err != nil {
-		t.Fatalf("expected redelivery after ReleaseEventDispatch to succeed, got: %v", err)
+		t.Fatalf("expected redelivery after a failed send to succeed, got: %v", err)
 	}
 
 	temporalState.mu.Lock()
@@ -346,30 +346,30 @@ func TestBridgeDurableEventDeduplicationAcrossReplicasAndLateRedelivery(t *testi
 		t.Fatalf("expected 2 total workflow starts after retry succeeded, got %d", startedCount)
 	}
 
-	// 4. Fresh in-flight reservation returns ErrEventDispatchInProgress (never falsely acks/drops);
-	// stale reservation (> staleLockWindow) is atomically taken over via CAS Update.
-	inFlightEventID := id.NewV7()
-	already, err := dedup.ReserveEventDispatch(ctx, tenantID, inFlightEventID, "incident_triage", wfID)
-	if err != nil || already {
-		t.Fatalf("initial reserve failed: already=%v err=%v", already, err)
+	// A redelivery while another dispatcher owns the marker must be retried.
+	inFlight := id.NewV7()
+	dispatch := func(send func(context.Context) (string, error)) (string, error) {
+		return dedup.DispatchEvent(ctx, tenantID, inFlight, "incident_triage", wfID, send)
 	}
-	already, err = dedup.ReserveEventDispatch(ctx, tenantID, inFlightEventID, "incident_triage", wfID)
-	if !errors.Is(err, ErrEventDispatchInProgress) || already {
-		t.Fatalf("expected ErrEventDispatchInProgress while fresh reservation active, got already=%v err=%v", already, err)
+	fail := func(context.Context) (string, error) { t.Fatal("dispatched twice"); return "", nil }
+	run, err := dispatch(func(context.Context) (string, error) {
+		if _, err := dispatch(fail); !errors.Is(err, ErrEventDispatchInProgress) {
+			t.Fatalf("in flight: %v", err)
+		}
+		return "first", nil
+	})
+	if err != nil || run != "first" {
+		t.Fatalf("original: %s %v", run, err)
+	}
+	if run, err := dispatch(fail); err != nil || run != "first" {
+		t.Fatalf("completed: %s %v", run, err)
 	}
 
-	// Backdate reservation timestamp to simulate crashed replica and verify atomic takeover.
-	dedup.staleLockWindow = 50 * time.Millisecond
-	staleRec, _ := json.Marshal(temporalDedupRecord{
-		TenantID:  tenantID,
-		EventID:   inFlightEventID,
-		Status:    "reserved",
-		UpdatedAt: time.Now().UTC().Add(-2 * time.Second).Format(time.RFC3339Nano),
-	})
-	_, _ = sharedKV.Put(ctx, temporalDedupKVKey(tenantID, inFlightEventID), staleRec)
-	already, err = dedup.ReserveEventDispatch(ctx, tenantID, inFlightEventID, "incident_triage", wfID)
-	if err != nil || already {
-		t.Fatalf("expected stale reservation takeover to succeed, got already=%v err=%v", already, err)
+	inFlight = id.NewV7()
+	staleRec, _ := json.Marshal(temporalDedupRecord{TenantID: tenantID, EventID: inFlight, WorkflowID: wfID, DispatchKind: "incident_triage", Status: "reserved", UpdatedAt: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)})
+	_, _ = sharedKV.Put(ctx, temporalDedupKVKey(tenantID, inFlight), staleRec)
+	if run, err := dispatch(func(context.Context) (string, error) { return "takeover", nil }); err != nil || run != "takeover" {
+		t.Fatalf("takeover: %s %v", run, err)
 	}
 }
 
@@ -397,10 +397,6 @@ func TestBridgeCancelWorkflowScopedToExplicitRunID(t *testing.T) {
 		WorkflowID:   wfID,
 		RunID:        "run-2-successor",
 	}
-	if envelopeDedupeKey(cancelRun1) == envelopeDedupeKey(cancelRun2) {
-		t.Fatalf("expected cancel_workflow dedupe keys to include RunID, both were %q", envelopeDedupeKey(cancelRun1))
-	}
-
 	rawCancel, _ := json.Marshal(cancelRun1)
 	walEv := streaming.RelayedWALEvent{
 		EventID:          cancelRun1.EventID,
@@ -415,13 +411,26 @@ func TestBridgeCancelWorkflowScopedToExplicitRunID(t *testing.T) {
 		t.Fatalf("expected superseded run-scoped cancel_workflow to settle cleanly, got: %v", err)
 	}
 
+	if err := b.DispatchWALEvent(ctx, walEv); err != nil {
+		t.Fatal(err)
+	}
+	walEv.TokenizedPayload, _ = json.Marshal(cancelRun2)
+	if err := b.DispatchWALEvent(ctx, walEv); err == nil {
+		t.Fatal("accepted a different event identity inside the payload")
+	}
+	walEv.EventID = cancelRun2.EventID
+	if err := b.DispatchWALEvent(ctx, walEv); err != nil {
+		t.Fatal(err)
+	}
 	temporalState.mu.Lock()
 	defer temporalState.mu.Unlock()
-	if len(temporalState.cancelCalls) != 1 {
-		t.Fatalf("expected 1 CancelWorkflow call, got %d", len(temporalState.cancelCalls))
+	if len(temporalState.cancelCalls) != 2 {
+		t.Fatalf("cancellations: %+v", temporalState.cancelCalls)
 	}
-	if temporalState.cancelCalls[0].WorkflowID != wfID || temporalState.cancelCalls[0].RunID != "run-1-old" {
-		t.Fatalf("expected CancelWorkflow(%q, %q), got %+v", wfID, "run-1-old", temporalState.cancelCalls[0])
+	for i, want := range []string{cancelRun1.RunID, cancelRun2.RunID} {
+		if got := temporalState.cancelCalls[i]; got.WorkflowID != wfID || got.RunID != want {
+			t.Fatalf("wrong target: %+v", got)
+		}
 	}
 }
 

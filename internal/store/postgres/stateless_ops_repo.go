@@ -2078,79 +2078,6 @@ func (s *Store) ChargeBlastBudgetUnits(ctx context.Context, sess SessionContext,
 }
 
 // =============================================================================
-// Durable Command Idempotency Ledger (`public.command_idempotency_ledger`, `B01`)
-// =============================================================================
-
-// ReserveEventDispatch implements `temporal.EventDeduplicator` backed durably by
-// `public.command_idempotency_ledger` across all control-plane replicas (`K07`).
-func (s *Store) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (bool, error) {
-	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
-		return false, nil
-	}
-	sess := SessionContext{
-		ScopeMode:           "system_projector",
-		AuthorizedTenantIDs: []string{tenantID},
-		WriteTenantID:       tenantID,
-	}
-	var alreadyDispatched bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, hit, _, rErr := ReserveOrReplayIdempotentCommandTx(
-			ctx, tx, tenantID, "system:temporal-bridge", "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID), strings.TrimSpace(workflowID),
-		)
-		if errors.Is(rErr, ErrIdempotencyInFlight) {
-			alreadyDispatched = true
-			return nil
-		}
-		if rErr != nil {
-			return rErr
-		}
-		alreadyDispatched = hit
-		return nil
-	})
-	return alreadyDispatched, err
-}
-
-// CompleteEventDispatch marks a durable Temporal dispatch event as `COMPLETED` (`K07`).
-func (s *Store) CompleteEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID, runID string) error {
-	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
-		return nil
-	}
-	sess := SessionContext{
-		ScopeMode:           "system_projector",
-		AuthorizedTenantIDs: []string{tenantID},
-		WriteTenantID:       tenantID,
-	}
-	meta, _ := json.Marshal(map[string]string{"workflow_id": workflowID, "run_id": runID})
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return CompleteIdempotentCommandTx(ctx, tx, tenantID, "system:temporal-bridge", "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID), "COMPLETED", meta)
-	})
-}
-
-// ReleaseEventDispatch deletes a `PENDING` reservation when a transient Temporal dispatch fails so
-// JetStream redelivery can cleanly retry (`K07`).
-func (s *Store) ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, _ string) error {
-	if strings.TrimSpace(eventID) == "" || !id.IsUUID(strings.TrimSpace(tenantID)) {
-		return nil
-	}
-	sess := SessionContext{
-		ScopeMode:           "system_projector",
-		AuthorizedTenantIDs: []string{tenantID},
-		WriteTenantID:       tenantID,
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			DELETE FROM public.command_idempotency_ledger
-			 WHERE tenant_id = $1::UUID
-			   AND actor_id = 'system:temporal-bridge'
-			   AND rpc_method = $2
-			   AND idempotency_key = $3
-			   AND status_code = 'PENDING'
-		`, tenantID, "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID))
-		return err
-	})
-}
-
-// =============================================================================
 // Four-Eyes Payload-Hash-Bound Approvals (`approval_requests` & `approval_decisions`)
 // =============================================================================
 
@@ -2969,13 +2896,6 @@ func (s *Store) EnqueueEdgeTask(ctx context.Context, sess SessionContext, tenant
 	return err
 }
 
-type LapsedEdgeSignalInfo struct {
-	WorkflowID       string
-	AgentExecutionID string
-	RawTaskTokenID   string
-	MCPToolName      string
-}
-
 // PollNextEdgeTaskWithEpochSealer implements monotonic `lease_epoch` fencing AND at-most-once
 // mutating lease safety (`M3H-Q9`):
 //   - Tasks past `expire_execution_at` transition to `'cancelled'`.
@@ -2991,9 +2911,8 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 	now time.Time,
 	leaseDur time.Duration,
 	sealFn func(rawTokenID string, leaseEpoch uint64) ([]byte, error),
-) (*v1.EdgeTaskEnvelope, []LapsedEdgeSignalInfo, bool, error) {
+) (*v1.EdgeTaskEnvelope, bool, error) {
 	var outEnv *v1.EdgeTaskEnvelope
-	var lapsedSignals []LapsedEdgeSignalInfo
 	var found bool
 
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -3042,12 +2961,12 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 			if lr.agentExecID == "" {
 				continue
 			}
-			var wfID string
+			var wfID, runID string
 			if err := tx.QueryRow(ctx, `
-				SELECT COALESCE(temporal_workflow_id, '')
+				SELECT COALESCE(temporal_workflow_id, ''),COALESCE(temporal_run_id,'')
 				  FROM public.agent_executions
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, lr.agentExecID).Scan(&wfID); err != nil {
+			`, tenantID, lr.agentExecID).Scan(&wfID, &runID); err != nil {
 				return err
 			}
 			if err := UpdateAgentExecutionStatusTx(ctx, tx, tenantID, lr.agentExecID, "FAILED", []*v1.AgentTraceFrame{
@@ -3064,7 +2983,7 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 					"dispatchKind": "signal_edge",
 					"tenantId":     tenantID,
 					"workflowId":   strings.TrimSpace(wfID),
-					"runId":        "",
+					"runId":        strings.TrimSpace(runID),
 					"signalName":   "openmsp.edge.completed",
 					"edgeSignal": map[string]any{
 						"tenantId":         tenantID,
@@ -3091,12 +3010,7 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 				}); wErr != nil {
 					return wErr
 				}
-				lapsedSignals = append(lapsedSignals, LapsedEdgeSignalInfo{
-					WorkflowID:       strings.TrimSpace(wfID),
-					AgentExecutionID: lr.agentExecID,
-					RawTaskTokenID:   lr.rawTok,
-					MCPToolName:      lr.toolName,
-				})
+
 			}
 		}
 
@@ -3153,14 +3067,9 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 		return nil
 	})
 	if err != nil || !found {
-		return nil, lapsedSignals, false, err
+		return nil, false, err
 	}
-	return outEnv, lapsedSignals, true, nil
-}
-
-func (s *Store) PollNextEdgeTask(ctx context.Context, sess SessionContext, tenantID, edgeZone string, now time.Time, leaseDur time.Duration) (*v1.EdgeTaskEnvelope, bool, error) {
-	env, _, found, err := s.PollNextEdgeTaskWithEpochSealer(ctx, sess, tenantID, edgeZone, now, leaseDur, nil)
-	return env, found, err
+	return outEnv, true, nil
 }
 
 func (s *Store) HeartbeatEdgeTaskWithEpoch(ctx context.Context, sess SessionContext, tenantID, rawTokenID string, tokenEpoch uint64, now time.Time, leaseDur time.Duration) (bool, bool, error) {
@@ -3235,35 +3144,6 @@ func (e *EdgeTaskStateError) Error() string {
 	}
 }
 
-func (s *Store) CompleteEdgeTask(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, edgeZone, rawTokenID string,
-	succeeded bool,
-	outputSummary, errMsg string,
-	now time.Time,
-	auditIn *AuditAppendInput,
-) error {
-	_, _, _, _, err := s.CompleteEdgeTaskWithSignalInfo(ctx, sess, tenantID, edgeZone, rawTokenID, succeeded, outputSummary, errMsg, now, auditIn)
-	return err
-}
-
-func (s *Store) CompleteEdgeTaskWithSignalInfo(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, edgeZone, rawTokenID string,
-	succeeded bool,
-	outputSummary, errMsg string,
-	now time.Time,
-	auditIn *AuditAppendInput,
-) (temporalWorkflowID, temporalRunID, agentExecIDOut, toolNameOut string, err error) {
-	statusLabel := "FAILED"
-	if succeeded {
-		statusLabel = "SUCCEEDED"
-	}
-	return s.CompleteEdgeTaskWithEpoch(ctx, sess, tenantID, edgeZone, rawTokenID, 0, succeeded, statusLabel, outputSummary, errMsg, now, auditIn)
-}
-
 func (s *Store) CompleteEdgeTaskWithEpoch(
 	ctx context.Context,
 	sess SessionContext,
@@ -3273,7 +3153,8 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 	statusLabel, outputSummary, errMsg string,
 	now time.Time,
 	auditIn *AuditAppendInput,
-) (temporalWorkflowID, temporalRunID, agentExecIDOut, toolNameOut string, err error) {
+) error {
+	var temporalWorkflowID, temporalRunID string
 	if strings.TrimSpace(statusLabel) == "" {
 		if succeeded {
 			statusLabel = "SUCCEEDED"
@@ -3283,13 +3164,13 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 	}
 	preAudit, pErr := s.preparePreSealedAudit(ctx, auditIn)
 	if pErr != nil {
-		return "", "", "", "", pErr
+		return pErr
 	}
 
 	var agentExecID, toolName, status string
 	var dbEpoch int64
 	var expireAt time.Time
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		qErr := tx.QueryRow(ctx, `
 			SELECT COALESCE(agent_execution_id::TEXT, ''), mcp_tool_name, status, lease_epoch, expire_execution_at
 			  FROM public.edge_tasks
@@ -3352,7 +3233,7 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 					"dispatchKind": "signal_edge",
 					"tenantId":     tenantID,
 					"workflowId":   strings.TrimSpace(temporalWorkflowID),
-					"runId":        "",
+					"runId":        strings.TrimSpace(temporalRunID),
 					"signalName":   "openmsp.edge.completed",
 					"edgeSignal": map[string]any{
 						"tenantId":         tenantID,
@@ -3391,10 +3272,6 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 		}
 		return nil
 	})
-	if err != nil {
-		return "", "", "", "", err
-	}
-	return temporalWorkflowID, temporalRunID, agentExecID, toolName, nil
 }
 
 func (s *Store) EmitTemporalDispatchEvent(

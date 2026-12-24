@@ -531,7 +531,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 		}
 
 		auditIn := s.State.BuildAuditInput(candidate.TenantId, caller, auditAction, "openmsp://work_item/"+candidate.DisplayKey, auditDetail)
-		savedWI, resolvedPages, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
+		savedWI, _, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
 			WorkItem:                candidate,
 			ExpectedVersion:         wi.Version,
 			TimelineEntry:           tlEntry,
@@ -544,13 +544,9 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFConnectError(w, mapStoreErrorToConnect(uErr))
 			return
 		}
-		s.State.SyncWorkItemAuthzTuples(ctx, savedWI)
-		if len(resolvedPages) > 0 && s.State.Temporal != nil {
-			for _, pg := range resolvedPages {
-				if pg != nil && strings.TrimSpace(pg.TemporalWorkflowId) != "" {
-					_ = s.State.Temporal.DispatchNow(ctx, buildPageAckEnv(savedWI.TenantId, pg.Id, pg.TemporalWorkflowId, autoResolveNote))
-				}
-			}
+		if err := s.State.SyncWorkItemAuthzTuples(ctx, savedWI); err != nil {
+			writeTMFConnectError(w, mapStoreErrorToConnect(err))
+			return
 		}
 		writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, savedWI))
 		return
