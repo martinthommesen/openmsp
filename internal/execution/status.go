@@ -3,10 +3,13 @@ package execution
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 )
+
+var ErrAlreadyFinished = errors.New("agent execution has already finished")
 
 func IsTerminal(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {

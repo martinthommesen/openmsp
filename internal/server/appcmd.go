@@ -18,6 +18,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -79,7 +80,7 @@ func mapStoreErrorToConnect(err error) error {
 		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, postgres.ErrInvalidLifecycleState):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, blueprint.ErrMissingPin):
+	case errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrPolicyReferencedByPages):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

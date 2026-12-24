@@ -2722,14 +2722,19 @@ func (s *Store) CancelAgentExecutionAtomic(
 	}
 	var sealed *audit.Entry
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var wfID, runID string
-		if qErr := tx.QueryRow(ctx, `
-			UPDATE public.agent_executions
-			   SET status = 'cancelled', completed_at = COALESCE(completed_at, now())
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			 RETURNING COALESCE(temporal_workflow_id, ''), COALESCE(temporal_run_id, '')
-		`, tenantID, execID).Scan(&wfID, &runID); qErr != nil {
-			return qErr
+		// Trace completion and cancellation must observe the same locked status.
+		var wfID, runID, status string
+		var completed bool
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(temporal_workflow_id,''),COALESCE(temporal_run_id,''),status,completed_at IS NOT NULL
+        FROM public.agent_executions WHERE tenant_id=$1::UUID AND id=$2::UUID FOR UPDATE`, tenantID, execID).Scan(&wfID, &runID, &status, &completed); err != nil {
+			return err
+		}
+		if completed || execution.IsTerminal(status) {
+			return execution.ErrAlreadyFinished
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.agent_executions SET status='cancelled',completed_at=now()
+      WHERE tenant_id=$1::UUID AND id=$2::UUID`, tenantID, execID); err != nil {
+			return err
 		}
 		if _, gErr := tx.Exec(ctx, `SELECT set_config('app.current_scope_mode', 'system_projector', true)`); gErr != nil {
 			return gErr

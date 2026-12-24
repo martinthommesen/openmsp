@@ -1896,7 +1896,7 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 			auditIn := s.State.BuildAuditInput(tenantID, caller, "agent.execution_cancelled", "openmsp://agent_exec/"+req.Msg.AgentExecutionId, map[string]any{"reason": req.Msg.Reason})
 			ex, sealed, uErr := s.State.PGStore.CancelAgentExecutionAtomic(ctx, sess, tenantID, req.Msg.AgentExecutionId, &auditIn)
 			if uErr != nil {
-				return nil, connect.NewError(connect.CodeNotFound, uErr)
+				return nil, uErr
 			}
 			var seal *v1.AuditSeal
 			if sealed != nil {
@@ -1910,7 +1910,11 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 		}
-		ex.Status = "CANCELLED_BY_OPERATOR"
+		if ex.CompletedAt != nil || execution.IsTerminal(ex.Status) {
+			s.State.mu.Unlock()
+			return nil, execution.ErrAlreadyFinished
+		}
+		ex.Status = "CANCELLED"
 		ex.CompletedAt = timestamppb.Now()
 		for _, et := range s.State.edgeTasks {
 			if et.TenantID == tenantID && et.AgentExecutionID == ex.Id && !et.Completed {

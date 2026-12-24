@@ -766,6 +766,13 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("B01 CancelAgentExecution expected CodeAlreadyExists on conflicting payload, got %v", cConflict)
 	}
 
+	if _, err := intelClient.CancelAgentExecution(ctx, authReq(&v1.CancelAgentExecutionRequest{
+		IdempotencyKey: "new-stop-after-terminal",
+		TenantId:       id.DemoTenantOsloLogisticsID, AgentExecutionId: ex1.Msg.Execution.Id, Reason: "operator stop",
+	}, leadJWT)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("fresh command must not overwrite a terminal execution: %v", err)
+	}
+
 	// 2. B01: ReplayDeadLetterDeliveries idempotency replay & conflicting payload -> CodeAlreadyExists
 	sub1, err := hubClient.RegisterHubSubscription(ctx, authReq(&v1.RegisterHubSubscriptionRequest{
 		TenantId:    id.DemoTenantOsloLogisticsID,

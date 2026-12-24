@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"errors"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"testing"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -43,5 +45,11 @@ func TestExecutionReplayPreservesCommittedOutcome(t *testing.T) {
 	}
 	if late := appendFrames(3, &v1.AgentTraceFrame{FrameId: "diagnostic", Phase: v1.TracePhase_TRACE_PHASE_ERROR}); !proto.Equal(done, late) {
 		t.Fatalf("terminal outcome changed: %v", late)
+	}
+	if _, _, err := st.CancelAgentExecutionAtomic(ctx, sess, tenant, ex.Id, nil); !errors.Is(err, execution.ErrAlreadyFinished) {
+		t.Fatalf("expected a terminal execution error: %v", err)
+	}
+	if stored, err := st.GetAgentExecution(ctx, sess, tenant, ex.Id); err != nil || !proto.Equal(stored, done) {
+		t.Fatalf("late cancellation changed completed execution: %v %v", stored, err)
 	}
 }
