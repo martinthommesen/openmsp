@@ -385,8 +385,6 @@ function SurfaceDisabledGateCard(props: { readonly surfaceLabel: string }) {
 }
 
 function GuardedWorkspaceOutlet(props: {
-  readonly scheme: ColorSchemePreference
-  readonly setScheme: (next: ColorSchemePreference) => void
   readonly sessionState: BrowserSessionState
   readonly retryBootstrap: () => Promise<void>
 }) {
@@ -487,8 +485,10 @@ function GuardedWorkspaceOutlet(props: {
   if (!isPortalRoute && authCfg.operator_console_enabled === false) {
     if (authCfg.client_portal_enabled !== false) {
       return (
-        <Suspense fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}>
-          <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+        <Suspense
+          fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}
+        >
+          <ClientPortal />
         </Suspense>
       )
     }
@@ -497,8 +497,10 @@ function GuardedWorkspaceOutlet(props: {
 
   if (isAuthenticated && isPortalOnlyRole(persona.role) && !isPortalRoute) {
     return (
-      <Suspense fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}>
-        <ClientPortal scheme={props.scheme} onChangeScheme={props.setScheme} />
+      <Suspense
+        fallback={<WorkspaceLoadingCard label="Loading Client Portal" />}
+      >
+        <ClientPortal />
       </Suspense>
     )
   }
@@ -731,8 +733,6 @@ function RootShell() {
     >
       <AppThemeRoot scheme={scheme}>
         <GuardedWorkspaceOutlet
-          scheme={scheme}
-          setScheme={setScheme}
           sessionState={sessionState}
           retryBootstrap={retryBootstrap}
         />
@@ -794,8 +794,7 @@ function GovernanceAuditRouteView() {
 }
 
 function PortalRouteView() {
-  const { scheme, setScheme } = useShellContext()
-  return <ClientPortal scheme={scheme} onChangeScheme={setScheme} />
+  return <ClientPortal />
 }
 
 function AuthCallbackRouteView() {

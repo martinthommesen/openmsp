@@ -9,7 +9,6 @@ import {
   resolvePortalBrandPalette,
   type RgbTuple,
 } from "./palette"
-import { darkTheme, lightTheme } from "./themes.stylex"
 import { tokens } from "./tokens.stylex"
 
 export {
@@ -30,9 +29,18 @@ const styles = stylex.create({
     backgroundColor: tokens.bgCanvas,
     color: tokens.textPrimary,
     fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    lineHeight: 1.45,
-    WebkitFontSmoothing: "antialiased",
+    fontSize: "0.875rem",
+    lineHeight: 1.5,
+    overflowWrap: "anywhere",
+    fontVariantNumeric: "tabular-nums",
+    accentColor: tokens.accent,
+    caretColor: tokens.accent,
+    textUnderlineOffset: "0.18em",
+    scrollbarColor: `${tokens.borderStrong} ${tokens.bgCanvas}`,
+    "::selection": {
+      color: tokens.accentFg,
+      backgroundColor: tokens.accent,
+    },
   },
   schemeSystem: {
     colorScheme: "light dark",
@@ -49,26 +57,26 @@ const styles = stylex.create({
     [tokens.accentSubtle]: accentSubtle,
   }),
   buttonBase: {
+    minInlineSize: 0,
+    maxInlineSize: "100%",
+    textWrap: "balance",
     boxSizing: "border-box",
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
     gap: "0.375rem",
-    minHeight: "2rem",
+    minHeight: { default: "2.25rem", "@media (pointer: coarse)": "2.75rem" },
     paddingBlock: "0.3125rem",
     paddingInline: "0.75rem",
     borderRadius: tokens.radiusSm,
     borderWidth: "1px",
     borderStyle: "solid",
     fontFamily: tokens.fontSans,
-    fontSize: "0.78125rem",
-    fontWeight: 550,
+    fontSize: "0.8125rem",
+    fontWeight: 600,
     lineHeight: 1.2,
     cursor: "pointer",
     textDecoration: "none",
-    whiteSpace: "nowrap",
-    transitionProperty: "background-color, border-color, color",
-    transitionDuration: "120ms",
     outlineOffset: "2px",
     ":focus-visible": {
       outlineWidth: "2px",
@@ -84,28 +92,37 @@ const styles = stylex.create({
     backgroundColor: tokens.accent,
     borderColor: tokens.accent,
     color: tokens.accentFg,
+    ":hover:not(:disabled)": {
+      textDecorationLine: "underline",
+    },
   },
   buttonSecondary: {
     backgroundColor: tokens.bgSurface,
-    borderColor: tokens.borderDefault,
+    borderColor: tokens.borderStrong,
     color: tokens.textPrimary,
-    ":hover": {
+    ":hover:not(:disabled)": {
       backgroundColor: tokens.bgSubtle,
       borderColor: tokens.borderStrong,
     },
   },
   buttonDanger: {
     backgroundColor: tokens.criticalBg,
-    borderColor: tokens.criticalBorder,
+    borderColor: tokens.criticalText,
     color: tokens.criticalText,
+    ":hover:not(:disabled)": {
+      textDecorationLine: "underline",
+    },
   },
   buttonCompact: {
-    minHeight: "1.75rem",
+    minHeight: { default: "2rem", "@media (pointer: coarse)": "2.75rem" },
     paddingBlock: "0.1875rem",
     paddingInline: "0.5rem",
-    fontSize: "0.75rem",
+    fontSize: "0.8125rem",
   },
   badgeBase: {
+    boxSizing: "border-box",
+    minInlineSize: 0,
+    maxInlineSize: "100%",
     display: "inline-flex",
     alignItems: "center",
     gap: "0.25rem",
@@ -114,11 +131,10 @@ const styles = stylex.create({
     borderRadius: tokens.radiusSm,
     borderWidth: "1px",
     borderStyle: "solid",
-    fontSize: "0.6875rem",
+    fontSize: "0.75rem",
     fontWeight: 600,
     fontVariantNumeric: "tabular-nums",
-    letterSpacing: "0.01em",
-    whiteSpace: "nowrap",
+    lineHeight: 1.35,
   },
   badgeNeutral: {
     backgroundColor: tokens.bgSubtle,
@@ -227,6 +243,11 @@ const styles = stylex.create({
     padding: "1rem",
   },
   tableRegion: {
+    boxSizing: "border-box",
+    maxInlineSize: "100%",
+    minInlineSize: 0,
+    overflowWrap: "normal",
+    overscrollBehaviorInline: "contain",
     overflowX: "auto",
     overflowY: "auto",
     borderWidth: "1px",
@@ -361,6 +382,9 @@ const styles = stylex.create({
     overflow: "hidden",
   },
   tabList: {
+    maxInlineSize: "100%",
+    minInlineSize: 0,
+    overscrollBehaviorInline: "contain",
     display: "flex",
     alignItems: "center",
     gap: "0.25rem",
@@ -376,21 +400,21 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     gap: "0.375rem",
-    minHeight: "2.25rem",
+    minHeight: { default: "2.5rem", "@media (pointer: coarse)": "2.75rem" },
     paddingBlock: "0.375rem",
     paddingInline: "0.75rem",
-    marginBottom: "-1px",
+    marginBottom: 0,
     borderTopWidth: 0,
     borderLeftWidth: 0,
     borderRightWidth: 0,
-    borderBottomWidth: "2px",
+    borderBottomWidth: "3px",
     borderBottomStyle: "solid",
     borderBottomColor: "transparent",
     backgroundColor: "transparent",
     color: tokens.textSecondary,
     fontFamily: tokens.fontSans,
     fontSize: "0.78125rem",
-    fontWeight: 550,
+    fontWeight: 600,
     cursor: "pointer",
     whiteSpace: "nowrap",
     ":hover": {
@@ -406,8 +430,10 @@ const styles = stylex.create({
   },
   tabButtonSelected: {
     color: tokens.textPrimary,
-    fontWeight: 650,
-    borderBottomColor: tokens.accent,
+    borderBottomColor: {
+      default: tokens.accent,
+      "@media (forced-colors: active)": "Highlight",
+    },
   },
   tabPanel: {
     display: "flex",
@@ -480,8 +506,8 @@ export function AppThemeRoot(props: {
       {...stylex.props(
         styles.rootShell,
         props.scheme === "system" && styles.schemeSystem,
-        props.scheme === "light" && [styles.schemeLight, lightTheme],
-        props.scheme === "dark" && [styles.schemeDark, darkTheme],
+        props.scheme === "light" && styles.schemeLight,
+        props.scheme === "dark" && styles.schemeDark,
       )}
     >
       {props.children}
@@ -741,12 +767,6 @@ export function SortableTh(props: {
       </th>
     )
   }
-  const indicator =
-    props.sortDirection === "ascending"
-      ? "▲"
-      : props.sortDirection === "descending"
-        ? "▼"
-        : "⇅"
   const ariaSort =
     props.sortDirection === "none" ? undefined : props.sortDirection
 
@@ -759,7 +779,29 @@ export function SortableTh(props: {
         {...stylex.props(styles.sortButton)}
       >
         <span>{props.label}</span>
-        <span aria-hidden="true">{indicator}</span>
+        <svg
+          aria-hidden="true"
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          {ariaSort ? (
+            <path
+              d={
+                ariaSort === "ascending"
+                  ? "M4 7l4-4 4 4M8 3v10"
+                  : "M4 9l4 4 4-4M8 3v10"
+              }
+            />
+          ) : (
+            <path d="M5 5.5l3-3 3 3M5 10.5l3 3 3-3" />
+          )}
+        </svg>
       </button>
     </th>
   )
@@ -991,15 +1033,36 @@ export function TabBar<Id extends string>(props: {
     ? props.activeTab
     : props.tabs[0]?.id
 
+  // Selection can change through a deep link or an action in another panel.
+  useEffect(() => {
+    const tab = effectiveActiveId && buttonRefs.current.get(effectiveActiveId)
+    if (!tab || !tab.parentElement) return
+    const list = tab.parentElement
+    const reveal = () => {
+      if (list.scrollWidth <= list.clientWidth) return
+      const bounds = list.getBoundingClientRect()
+      const item = tab.getBoundingClientRect()
+      if (item.left < bounds.left || item.right > bounds.right) {
+        const options = {
+          block: "nearest",
+          inline: "nearest",
+          container: "nearest",
+        } as const
+        tab.scrollIntoView?.(options)
+      }
+    }
+    reveal()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [effectiveActiveId])
+
   const moveFocusAndActivate = (nextIdx: number) => {
     const target = props.tabs[nextIdx]
     if (!target) return
     props.onSelectTab(target.id)
-    const btn = buttonRefs.current.get(target.id)
-    btn?.focus()
-    if (typeof btn?.scrollIntoView === "function") {
-      btn.scrollIntoView({ block: "nearest", inline: "nearest" })
-    }
+    buttonRefs.current.get(target.id)?.focus()
   }
 
   return (

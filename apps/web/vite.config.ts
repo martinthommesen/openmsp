@@ -40,10 +40,6 @@ export default defineConfig({
         replacement: path.join(uiSrcDir, "tokens.stylex.ts"),
       },
       {
-        find: "@openmsp/ui/themes.stylex",
-        replacement: path.join(uiSrcDir, "themes.stylex.ts"),
-      },
-      {
         find: "@openmsp/ui",
         replacement: path.join(uiSrcDir, "index.ts"),
       },
@@ -94,7 +90,6 @@ export default defineConfig({
       externalPackages: ["@openmsp/ui"],
       aliases: {
         "@openmsp/ui/tokens.stylex": [path.join(uiSrcDir, "tokens.stylex.ts")],
-        "@openmsp/ui/themes.stylex": [path.join(uiSrcDir, "themes.stylex.ts")],
         "@openmsp/ui/*": [path.join(uiSrcDir, "*")],
         "@openmsp/ui": [path.join(uiSrcDir, "index.ts")],
       },

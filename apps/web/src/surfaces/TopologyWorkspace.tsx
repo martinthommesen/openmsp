@@ -17,9 +17,11 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
 } from "../components/TenantWorkspace"
@@ -59,125 +61,6 @@ const isCompleteTargetUri = (raw: string): boolean => {
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
-  filterRow: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.625rem",
-    flexWrap: "wrap",
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    flex: "1 1 11rem",
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  table: {
-    width: "100%",
-    borderCollapse: "collapse",
-  },
-  tr: {
-    cursor: "pointer",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-    ":hover": {
-      backgroundColor: tokens.bgSubtle,
-    },
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineOffset: "-2px",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  trSelected: {
-    backgroundColor: tokens.bgSelected,
-  },
   td: {
     paddingBlock: "0.4375rem",
     paddingInline: "0.75rem",
@@ -189,7 +72,7 @@ const styles = stylex.create({
   },
   formGrid: {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(11rem, 1fr))",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 11rem), 1fr))",
     gap: "0.5rem",
     alignItems: "end",
   },
@@ -198,16 +81,6 @@ const styles = stylex.create({
     alignItems: "center",
     gap: "0.5rem",
     flexWrap: "wrap",
-  },
-  metaText: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textSecondary,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.criticalText,
   },
 })
 
@@ -226,11 +99,10 @@ function TopologyEditor(
     readonly initialTargetUri?: string
   },
 ) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
-  const { persona, authorizedTenants } = useShellContext()
+  const { persona } = useShellContext()
 
-  const targetTenantSelectId = useId()
   const targetUriId = useId()
   const targetUriHintId = useId()
   const layerSelectId = useId()
@@ -477,19 +349,15 @@ function TopologyEditor(
   const nodes = activeTenantId ? (nodesQuery.data?.nodes ?? []) : []
   const aliases = activeTenantId ? (aliasesQuery.data?.aliases ?? []) : []
 
-  const tenantNameById = (id: string) =>
-    authorizedTenants.find((t) => t.id === id)?.displayName ??
-    (id || "Aggregate Read-Only")
-
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -498,42 +366,11 @@ function TopologyEditor(
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="Topology"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -542,12 +379,10 @@ function TopologyEditor(
           />
         ) : null}
 
-        <div {...stylex.props(styles.twoCol)}>
-          <section {...stylex.props(styles.card)}>
-            <div {...stylex.props(styles.cardHeader)}>
-              <h2 {...stylex.props(styles.heading)}>
-                Blast Radius &amp; Changes
-              </h2>
+        <div {...stylex.props(ui.columns)}>
+          <section {...stylex.props(ui.panel)}>
+            <div {...stylex.props(ui.panelHeader)}>
+              <h2 {...stylex.props(ui.heading)}>Blast Radius &amp; Changes</h2>
               <StatusBadge
                 tone={
                   blastQuery.isError
@@ -570,14 +405,14 @@ function TopologyEditor(
             <search>
               <form
                 onSubmit={handleInspectUriSubmit}
-                {...stylex.props(styles.filterRow)}
+                {...stylex.props(ui.fieldRow)}
               >
                 <label
                   htmlFor={targetUriId}
-                  {...stylex.props(styles.fieldLabel)}
+                  {...stylex.props(ui.label, ui.grow)}
                 >
                   <span>Origin SID Resource URI</span>
-                  <span id={targetUriHintId} {...stylex.props(styles.metaText)}>
+                  <span id={targetUriHintId} {...stylex.props(ui.meta)}>
                     Press Enter or click Inspect Blast Radius to query the
                     graph, or select a node from SID Inventory.
                   </span>
@@ -594,7 +429,7 @@ function TopologyEditor(
                       setTargetUriInput(e.target.value)
                       if (uriInputError) setUriInputError(null)
                     }}
-                    {...stylex.props(styles.input)}
+                    {...stylex.props(ui.field, ui.full)}
                   />
                 </label>
                 <Button
@@ -608,7 +443,7 @@ function TopologyEditor(
             </search>
 
             {uriInputError ? (
-              <p {...stylex.props(styles.errorText)}>{uriInputError}</p>
+              <p {...stylex.props(ui.error)}>{uriInputError}</p>
             ) : null}
 
             {blastQuery.isError ? (
@@ -660,14 +495,14 @@ function TopologyEditor(
             />
           </section>
 
-          <section {...stylex.props(styles.card)}>
-            <div {...stylex.props(styles.cardHeader)}>
-              <h2 {...stylex.props(styles.heading)}>
+          <section {...stylex.props(ui.panel)}>
+            <div {...stylex.props(ui.panelHeader)}>
+              <h2 {...stylex.props(ui.heading)}>
                 SID Inventory ({nodes.length})
               </h2>
               <label
                 htmlFor={layerSelectId}
-                {...stylex.props(styles.fieldLabel)}
+                {...stylex.props(ui.label, ui.grow)}
               >
                 <span>Layer</span>
                 <select
@@ -676,7 +511,7 @@ function TopologyEditor(
                   onChange={(e) =>
                     setLayerFilter(Number(e.target.value) as SidEntityLayer)
                   }
-                  {...stylex.props(styles.input)}
+                  {...stylex.props(ui.field, ui.full)}
                 >
                   <option value={SidEntityLayer.UNSPECIFIED}>All Layers</option>
                   <option value={SidEntityLayer.CUSTOMER_FACING_SERVICE}>
@@ -705,7 +540,7 @@ function TopologyEditor(
               ariaLabelledBy={nodesCaptionId}
               maxHeight="14rem"
             >
-              <table {...stylex.props(styles.table)}>
+              <table {...stylex.props(ui.table)}>
                 <VisuallyHidden as="caption" id={nodesCaptionId}>
                   Tenant SID graph nodes
                 </VisuallyHidden>
@@ -732,8 +567,8 @@ function TopologyEditor(
                         }
                       }}
                       {...stylex.props(
-                        styles.tr,
-                        submittedTargetUri === n.sidUri && styles.trSelected,
+                        ui.selectableRow,
+                        submittedTargetUri === n.sidUri && ui.selectedRow,
                       )}
                     >
                       <td {...stylex.props(styles.td)}>{n.displayName}</td>
@@ -751,7 +586,7 @@ function TopologyEditor(
               onSubmit={handleIngestAssertion}
               {...stylex.props(styles.formGrid)}
             >
-              <label htmlFor={assertUriId} {...stylex.props(styles.fieldLabel)}>
+              <label htmlFor={assertUriId} {...stylex.props(ui.label, ui.grow)}>
                 <span>Attest Resource SID URI</span>
                 <input
                   id={assertUriId}
@@ -762,12 +597,12 @@ function TopologyEditor(
                   placeholder="sid:resource:k8s:deploy/ledger-worker"
                   value={assertUri}
                   onChange={(e) => setAssertUri(e.target.value)}
-                  {...stylex.props(styles.input)}
+                  {...stylex.props(ui.field, ui.full)}
                 />
               </label>
               <label
                 htmlFor={assertSubtypeId}
-                {...stylex.props(styles.fieldLabel)}
+                {...stylex.props(ui.label, ui.grow)}
               >
                 <span>Subtype</span>
                 <input
@@ -775,7 +610,7 @@ function TopologyEditor(
                   type="text"
                   value={assertSubtype}
                   onChange={(e) => setAssertSubtype(e.target.value)}
-                  {...stylex.props(styles.input)}
+                  {...stylex.props(ui.field, ui.full)}
                 />
               </label>
               <Button
@@ -789,9 +624,9 @@ function TopologyEditor(
           </section>
         </div>
 
-        <section {...stylex.props(styles.card)}>
-          <div {...stylex.props(styles.cardHeader)}>
-            <h2 {...stylex.props(styles.heading)}>
+        <section {...stylex.props(ui.panel)}>
+          <div {...stylex.props(ui.panelHeader)}>
+            <h2 {...stylex.props(ui.heading)}>
               Entity Alias Reconciliation ({aliases.length})
             </h2>
           </div>
@@ -811,7 +646,7 @@ function TopologyEditor(
             ariaLabelledBy={aliasCaptionId}
             maxHeight="11rem"
           >
-            <table {...stylex.props(styles.table)}>
+            <table {...stylex.props(ui.table)}>
               <VisuallyHidden as="caption" id={aliasCaptionId}>
                 External telemetry alias to canonical SID URI mappings
               </VisuallyHidden>
@@ -824,7 +659,7 @@ function TopologyEditor(
               </thead>
               <tbody>
                 {aliases.map((al) => (
-                  <tr key={al.aliasUri} {...stylex.props(styles.tr)}>
+                  <tr key={al.aliasUri} {...stylex.props(ui.selectableRow)}>
                     <td {...stylex.props(styles.td, styles.mono)}>
                       {al.aliasUri}
                     </td>
@@ -839,7 +674,7 @@ function TopologyEditor(
           </ResponsiveTableRegion>
 
           <form onSubmit={handleUpsertAlias} {...stylex.props(styles.formGrid)}>
-            <label htmlFor={aliasUriId} {...stylex.props(styles.fieldLabel)}>
+            <label htmlFor={aliasUriId} {...stylex.props(ui.label, ui.grow)}>
               <span>External Telemetry URI</span>
               <input
                 id={aliasUriId}
@@ -850,12 +685,12 @@ function TopologyEditor(
                 placeholder="prom://eu-north/prod/pod-1"
                 value={aliasUri}
                 onChange={(e) => setAliasUri(e.target.value)}
-                {...stylex.props(styles.input)}
+                {...stylex.props(ui.field, ui.full)}
               />
             </label>
             <label
               htmlFor={canonicalUriId}
-              {...stylex.props(styles.fieldLabel)}
+              {...stylex.props(ui.label, ui.grow)}
             >
               <span>Canonical SID URI</span>
               <input
@@ -866,10 +701,10 @@ function TopologyEditor(
                 spellCheck={false}
                 value={canonicalUri}
                 onChange={(e) => setCanonicalUri(e.target.value)}
-                {...stylex.props(styles.input)}
+                {...stylex.props(ui.field, ui.full)}
               />
             </label>
-            <label htmlFor={sourceConnId} {...stylex.props(styles.fieldLabel)}>
+            <label htmlFor={sourceConnId} {...stylex.props(ui.label, ui.grow)}>
               <span>Connector</span>
               <input
                 id={sourceConnId}
@@ -879,7 +714,7 @@ function TopologyEditor(
                 spellCheck={false}
                 value={sourceConnector}
                 onChange={(e) => setSourceConnector(e.target.value)}
-                {...stylex.props(styles.input)}
+                {...stylex.props(ui.field, ui.full)}
               />
             </label>
             <Button

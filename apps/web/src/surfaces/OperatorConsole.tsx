@@ -2,10 +2,8 @@ import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import {
   type AgentTraceFrame,
   newUuidV7,
-  SeverityLevel,
   TracePhase,
   VisibilityTier,
-  WorkItemKind,
 } from "@openmsp/rpc-contracts"
 import {
   Button,
@@ -13,27 +11,21 @@ import {
   KbdShortcut,
   LiveStatusRegion,
   ModalDialog,
-  ResponsiveTableRegion,
   SlideOverDrawer,
-  SortableTh,
   StatusBadge,
-  VisuallyHidden,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import {
-  createColumnHelper,
-  flexRender,
-  getCoreRowModel,
-  getSortedRowModel,
-  type SortingState,
-  useReactTable,
-} from "@tanstack/react-table"
-import { useVirtualizer } from "@tanstack/react-virtual"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import {
+  TriageQueue,
+  formatDuration,
+  severityTone,
+} from "../components/TriageQueue"
+import { ui } from "../components/workspace.styles"
 import { BlastRadiusGraph } from "../components/BlastRadiusGraph"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
@@ -43,7 +35,6 @@ import {
   approvalsCollection,
   computeLiveSlaRemainingSecs,
   getClients,
-  isTerminalWorkItemState,
   projectApprovalMutationResponse,
   projectWorkItemMutationResponse,
   refreshCollectionsFromStream,
@@ -51,8 +42,6 @@ import {
   type WorkItemRow,
   workItemsCollection,
 } from "../runtime/openmsp_data"
-
-const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 
 function renderInlineMarkdown(text: string): React.ReactNode {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
@@ -142,18 +131,6 @@ const validateAmendmentDraft = (
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  mainBody: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
   queueSection: {
     display: "flex",
     flexDirection: "column",
@@ -166,11 +143,6 @@ const styles = stylex.create({
     gap: "0.75rem",
     flexWrap: "wrap",
   },
-  sectionHeading: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    fontWeight: 650,
-  },
   shortcutBar: {
     display: "flex",
     alignItems: "center",
@@ -179,11 +151,8 @@ const styles = stylex.create({
     fontSize: "0.75rem",
     flexWrap: "wrap",
   },
-  filterBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.625rem",
-    flexWrap: "wrap",
+  shortcutKeys: {
+    display: { default: "contents", "@media (max-width: 38rem)": "none" },
   },
   filterField: {
     display: "flex",
@@ -192,109 +161,8 @@ const styles = stylex.create({
     fontSize: "0.75rem",
     fontWeight: 550,
     color: tokens.textSecondary,
+    minInlineSize: 0,
     flex: "1 1 13rem",
-  },
-  select: {
-    minHeight: "2rem",
-    paddingBlock: "0.25rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.78125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  textarea: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "5.25rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    resize: "vertical",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  table: {
-    width: "100%",
-    minWidth: "47.5rem",
-    borderCollapse: "collapse",
-    tableLayout: "fixed",
-  },
-  tr: {
-    cursor: "pointer",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-    ":hover": {
-      backgroundColor: tokens.bgSubtle,
-    },
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineOffset: "-2px",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  trSelected: {
-    backgroundColor: tokens.bgSelected,
-  },
-  td: {
-    paddingBlock: "0.5rem",
-    paddingInline: "0.75rem",
-    fontSize: "0.78125rem",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-    fontVariantNumeric: "tabular-nums",
-  },
-  emptyStateCell: {
-    padding: "1rem",
-    textAlign: "center",
-    fontSize: "0.8125rem",
-    color: tokens.textSecondary,
-  },
-  monoKey: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    fontWeight: 600,
   },
   inlineCode: {
     fontFamily: tokens.fontMono,
@@ -304,52 +172,11 @@ const styles = stylex.create({
     borderRadius: "0.1875rem",
     backgroundColor: tokens.bgSubtle,
   },
-  spacerTd: (heightPx: number) => ({
-    height: `${heightPx}px`,
-    padding: 0,
-    borderWidth: 0,
-  }),
   threePaneGrid: {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(20.625rem, 1fr))",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 20.625rem), 1fr))",
     gap: "0.75rem",
     alignItems: "start",
-  },
-  pane: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  paneHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  paneTitle: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    fontWeight: 650,
-  },
-  descriptionText: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    color: tokens.textPrimary,
-  },
-  mutedText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
   },
   validationError: {
     margin: 0,
@@ -388,23 +215,6 @@ const styles = stylex.create({
     flexDirection: "column",
     gap: "0.5rem",
   },
-  buttonRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  inlineControlGroup: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-  },
-  inlineControlLabel: {
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    whiteSpace: "nowrap",
-  },
   quorumBox: {
     display: "flex",
     flexDirection: "column",
@@ -431,38 +241,13 @@ const styles = stylex.create({
     whiteSpace: "pre-wrap",
     wordBreak: "break-all",
   },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-  },
 })
-
-const formatDuration = (secs: number) => {
-  const clamped = Math.max(0, Math.floor(secs))
-  const m = Math.floor(clamped / 60)
-  const s = clamped % 60
-  return `${m}m ${String(s).padStart(2, "0")}s`
-}
-
-const severityTone = (sev: SeverityLevel) => {
-  if (sev === SeverityLevel.CRITICAL || sev === SeverityLevel.MAJOR)
-    return "critical" as const
-  if (sev === SeverityLevel.MINOR || sev === SeverityLevel.WARNING)
-    return "warning" as const
-  return "healthy" as const
-}
 
 const visibilityLabel = (v: VisibilityTier) => {
   if (v === VisibilityTier.MSP_INTERNAL) return "MSP Internal"
   if (v === VisibilityTier.TENANT_INTERNAL) return "Tenant IT"
   return "Public Requester"
 }
-
-const columnHelper = createColumnHelper<WorkItemRow>()
 
 export function OperatorConsole(props?: {
   readonly initialSelectedItemId?: string
@@ -477,17 +262,14 @@ export function OperatorConsole(props?: {
     useShellContext()
 
   const headingId = useId()
-  const tableCaptionId = useId()
+
   const searchInputId = useId()
   const noteVisSelectId = useId()
   const noteTextareaId = useId()
   const modifyPayloadId = useId()
   const modifyPayloadErrId = useId()
 
-  const tableContainerRef = useRef<HTMLDivElement | null>(null)
   const quorumSectionRef = useRef<HTMLElement | null>(null)
-  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map())
-  const pendingFocusRowIdRef = useRef<string | null>(null)
 
   const [searchFilter, setSearchFilter] = useState<string>(
     props?.initialSearchQuery ?? "",
@@ -498,9 +280,6 @@ export function OperatorConsole(props?: {
   const [explicitRouteItemId, setExplicitRouteItemId] = useState<string | null>(
     props?.initialSelectedItemId ?? null,
   )
-  const [sorting, setSorting] = useState<SortingState>([
-    { id: "priority", desc: false },
-  ])
   const [liveStatus, setLiveStatus] = useState<string>("")
   const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now())
 
@@ -682,123 +461,6 @@ export function OperatorConsole(props?: {
     }
     return candidate
   })()
-
-  const columns = useMemo(
-    () => [
-      columnHelper.accessor("displayKey", {
-        header: "Key",
-        sortingFn: (a, b) =>
-          collator.compare(a.original.displayKey, b.original.displayKey),
-        cell: (info) => (
-          <span {...stylex.props(styles.monoKey)}>{info.getValue()}</span>
-        ),
-      }),
-      columnHelper.accessor("tenantId", {
-        header: "Tenant",
-        sortingFn: (a, b) =>
-          collator.compare(
-            tenantNameById.get(a.original.tenantId) ?? a.original.tenantId,
-            tenantNameById.get(b.original.tenantId) ?? b.original.tenantId,
-          ),
-        cell: (info) => tenantNameById.get(info.getValue()) ?? info.getValue(),
-      }),
-      columnHelper.accessor("priority", {
-        header: "Priority",
-        cell: (info) => (
-          <StatusBadge tone={severityTone(info.row.original.severity)}>
-            P{info.getValue()}
-          </StatusBadge>
-        ),
-      }),
-      columnHelper.accessor("kind", {
-        header: "Type",
-        cell: (info) =>
-          info.getValue() === WorkItemKind.SERVICE_ORDER
-            ? "Service Order"
-            : "Incident Ticket",
-      }),
-      columnHelper.accessor("title", {
-        header: "Summary",
-        sortingFn: (a, b) =>
-          collator.compare(a.original.title, b.original.title),
-        cell: (info) => info.getValue(),
-      }),
-      columnHelper.accessor("lifecycleState", {
-        header: "State",
-        sortingFn: (a, b) =>
-          collator.compare(
-            a.original.lifecycleState,
-            b.original.lifecycleState,
-          ),
-        cell: (info) => (
-          <StatusBadge
-            tone={isTerminalWorkItemState(info.getValue()) ? "healthy" : "neutral"}
-          >
-            {info.getValue()}
-          </StatusBadge>
-        ),
-      }),
-      columnHelper.accessor("slaRemainingSecs", {
-        header: "SLA Clock",
-        cell: (info) => {
-          const liveSecs = computeLiveSlaRemainingSecs(
-            info.row.original,
-            slaNowMs,
-          )
-          if (liveSecs === null) {
-            return "No SLA"
-          }
-          return `${formatDuration(liveSecs)} ${info.row.original.slaClockRunning ? "active" : "paused"}`
-        },
-      }),
-    ],
-    [tenantNameById, slaNowMs],
-  )
-
-  const table = useReactTable({
-    data: filteredItems,
-    columns,
-    state: { sorting },
-    onSortingChange: (updater) => {
-      const next = typeof updater === "function" ? updater(sorting) : updater
-      setSorting(next)
-      if (next[0]) {
-        setLiveStatus(
-          `Sorted triage queue by ${next[0].id}, ${next[0].desc ? "descending" : "ascending"}, ${filteredItems.length} rows`,
-        )
-      }
-    },
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-  })
-
-  const { rows } = table.getRowModel()
-  const rowVirtualizer = useVirtualizer({
-    count: rows.length,
-    getScrollElement: () => tableContainerRef.current,
-    estimateSize: () => 38,
-    overscan: 6,
-  })
-  const virtualRows = rowVirtualizer.getVirtualItems()
-  const totalSize = rowVirtualizer.getTotalSize()
-  const paddingTop = virtualRows.length > 0 ? (virtualRows[0]?.start ?? 0) : 0
-  const paddingBottom =
-    virtualRows.length > 0
-      ? totalSize - (virtualRows[virtualRows.length - 1]?.end ?? 0)
-      : 0
-
-  // W20: Move real DOM focus once virtualized row mounts after J/K traversal
-  useEffect(() => {
-    const targetId = pendingFocusRowIdRef.current
-    if (!targetId) return
-    const el = rowRefs.current.get(targetId)
-    if (el) {
-      el.focus()
-      pendingFocusRowIdRef.current = null
-    }
-  }, [virtualRows, activeWorkItem?.id])
-
-  const anyModalOpen = pinnedModifyApproval !== null || traceDrawerOpen
 
   const timelineQuery = useQuery({
     queryKey: [
@@ -1061,63 +723,6 @@ export function OperatorConsole(props?: {
     }
   }
 
-  // W20: Scope J/K/A/S shortcuts strictly to the focused triage queue region (NEVER global window!)
-  const handleQueueKeyDown = (e: React.KeyboardEvent<HTMLTableElement>) => {
-    if (anyModalOpen || e.metaKey || e.ctrlKey || e.altKey) {
-      return
-    }
-    const targetEl = e.target as HTMLElement | null
-    const tag = targetEl?.tagName
-    if (
-      tag === "INPUT" ||
-      tag === "TEXTAREA" ||
-      tag === "SELECT" ||
-      tag === "BUTTON" ||
-      targetEl?.isContentEditable
-    ) {
-      return
-    }
-    const keyLower = e.key.toLowerCase()
-    if (
-      keyLower === "j" ||
-      keyLower === "k" ||
-      e.key === "ArrowDown" ||
-      e.key === "ArrowUp"
-    ) {
-      if (rows.length === 0) return
-      e.preventDefault()
-      const idx = rows.findIndex((r) => r.original.id === activeWorkItem?.id)
-      const baseIdx = idx === -1 ? 0 : idx
-      const moveDown = keyLower === "j" || e.key === "ArrowDown"
-      const nextIdx = moveDown
-        ? Math.min(rows.length - 1, baseIdx + 1)
-        : Math.max(0, baseIdx - 1)
-      const target = rows[nextIdx]?.original
-      if (target) {
-        selectWorkItem(target.id)
-        pendingFocusRowIdRef.current = target.id
-        rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" })
-        const existingEl = rowRefs.current.get(target.id)
-        if (existingEl) {
-          existingEl.focus()
-          pendingFocusRowIdRef.current = null
-        }
-        setLiveStatus(`Selected ${target.displayKey}`)
-      }
-    } else if (keyLower === "s") {
-      e.preventDefault()
-      quorumSectionRef.current?.scrollIntoView({ behavior: "smooth" })
-      quorumSectionRef.current?.focus()
-    } else if (keyLower === "a" && activeWorkItem) {
-      e.preventDefault()
-      void handleTransitionState(
-        "IN_PROGRESS",
-        "Acknowledged via queue keyboard shortcut",
-        activeWorkItem,
-      )
-    }
-  }
-
   // W07: Pin work item & draft key before async submit so switching rows never cross-posts or clears the wrong draft
   const handleAppendNote = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -1302,11 +907,11 @@ export function OperatorConsole(props?: {
     : null
 
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={liveStatus} />
       <OperatorShellHeader onBannerMessage={setBannerState} />
 
-      <main {...stylex.props(styles.mainBody)}>
+      <main {...stylex.props(ui.main)}>
         {bannerState ? (
           <InlineAlert
             tone={bannerState.tone === "error" ? "error" : "healthy"}
@@ -1345,20 +950,22 @@ export function OperatorConsole(props?: {
           {...stylex.props(styles.queueSection)}
         >
           <div {...stylex.props(styles.sectionBar)}>
-            <h2 id={headingId} {...stylex.props(styles.sectionHeading)}>
-              Triage Queue ({rows.length})
-            </h2>
+            <h1 id={headingId} {...stylex.props(ui.title)}>
+              Triage Queue ({filteredItems.length})
+            </h1>
             <div {...stylex.props(styles.shortcutBar)}>
-              <span>Queue focused:</span>
-              <span>
-                <KbdShortcut keys="J" /> / <KbdShortcut keys="K" /> Select
-              </span>
-              <span>
-                <KbdShortcut keys="A" /> Acknowledge
-              </span>
-              <span>
-                <KbdShortcut keys="S" /> Quorum
-              </span>
+              <div {...stylex.props(styles.shortcutKeys)}>
+                <span>Queue shortcuts</span>
+                <span>
+                  <KbdShortcut keys="J" /> / <KbdShortcut keys="K" /> Select
+                </span>
+                <span>
+                  <KbdShortcut keys="A" /> Acknowledge
+                </span>
+                <span>
+                  <KbdShortcut keys="S" /> Quorum
+                </span>
+              </div>
               {syncStatus.status === "SYNC_ERROR" ||
               syncStatus.status === "STALE" ? (
                 <Button compact onClick={() => void retryBootstrap()}>
@@ -1369,7 +976,7 @@ export function OperatorConsole(props?: {
           </div>
 
           <search>
-            <div {...stylex.props(styles.filterBar)}>
+            <div {...stylex.props(ui.fieldRow)}>
               <label
                 htmlFor={searchInputId}
                 {...stylex.props(styles.filterField)}
@@ -1388,144 +995,40 @@ export function OperatorConsole(props?: {
                     })
                   }}
                   placeholder="Filter by display key, summary, or SID URI"
-                  {...stylex.props(styles.input)}
+                  {...stylex.props(ui.field, ui.full)}
                 />
               </label>
             </div>
           </search>
 
-          <ResponsiveTableRegion
-            ariaLabelledBy={tableCaptionId}
-            maxHeight="14rem"
-            containerRef={tableContainerRef}
-          >
-            <table
-              onKeyDown={handleQueueKeyDown}
-              {...stylex.props(styles.table)}
-            >
-              <VisuallyHidden as="caption" id={tableCaptionId}>
-                Cross-tenant incident and service order triage queue
-              </VisuallyHidden>
-              <thead>
-                {table.getHeaderGroups().map((hg) => (
-                  <tr key={hg.id}>
-                    {hg.headers.map((header) => {
-                      const sorted = header.column.getIsSorted()
-                      const dir =
-                        sorted === "asc"
-                          ? "ascending"
-                          : sorted === "desc"
-                            ? "descending"
-                            : "none"
-                      return (
-                        <SortableTh
-                          key={header.id}
-                          label={String(header.column.columnDef.header)}
-                          sortDirection={dir}
-                          onToggleSort={
-                            header.column.getCanSort()
-                              ? () => header.column.toggleSorting()
-                              : undefined
-                          }
-                        />
-                      )
-                    })}
-                  </tr>
-                ))}
-              </thead>
-              <tbody>
-                {rows.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={columns.length}
-                      {...stylex.props(styles.emptyStateCell)}
-                    >
-                      {syncStatus.status === "LOADING"
-                        ? "Loading triage queue from control plane..."
-                        : syncStatus.status === "SYNC_ERROR"
-                          ? "Unable to load work items while sync is offline."
-                          : "No matching work items in this scope."}
-                    </td>
-                  </tr>
-                ) : (
-                  <>
-                    {paddingTop > 0 ? (
-                      <tr aria-hidden="true">
-                        <td
-                          colSpan={columns.length}
-                          {...stylex.props(styles.spacerTd(paddingTop))}
-                        />
-                      </tr>
-                    ) : null}
-                    {(virtualRows.length > 0
-                      ? virtualRows.map((vr) => ({
-                          row: rows[vr.index]!,
-                          rowIndex: vr.index,
-                        }))
-                      : rows.map((row, rowIndex) => ({ row, rowIndex }))
-                    ).map(({ row, rowIndex }) => {
-                      const isSelected = row.original.id === activeWorkItem?.id
-                      const isFocusable =
-                        isSelected || (!activeWorkItem && rowIndex === 0)
-                      return (
-                        <tr
-                          key={row.id}
-                          ref={(el) => {
-                            if (el) {
-                              rowRefs.current.set(row.original.id, el)
-                            } else {
-                              rowRefs.current.delete(row.original.id)
-                            }
-                          }}
-                          tabIndex={isFocusable ? 0 : -1}
-                          aria-selected={isSelected ? "true" : "false"}
-                          data-selected={isSelected ? "true" : undefined}
-                          onClick={() => selectWorkItem(row.original.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault()
-                              selectWorkItem(row.original.id)
-                            }
-                          }}
-                          {...stylex.props(
-                            styles.tr,
-                            isSelected && styles.trSelected,
-                          )}
-                        >
-                          {row.getVisibleCells().map((cell) => (
-                            <td key={cell.id} {...stylex.props(styles.td)}>
-                              {flexRender(
-                                cell.column.columnDef.cell,
-                                cell.getContext(),
-                              )}
-                            </td>
-                          ))}
-                        </tr>
-                      )
-                    })}
-                    {paddingBottom > 0 ? (
-                      <tr aria-hidden="true">
-                        <td
-                          colSpan={columns.length}
-                          {...stylex.props(styles.spacerTd(paddingBottom))}
-                        />
-                      </tr>
-                    ) : null}
-                  </>
-                )}
-              </tbody>
-            </table>
-          </ResponsiveTableRegion>
+          <TriageQueue
+            filteredItems={filteredItems}
+            activeWorkItem={activeWorkItem}
+            tenantNameById={tenantNameById}
+            slaNowMs={slaNowMs}
+            syncState={syncStatus.status}
+            anyModalOpen={pinnedModifyApproval !== null || traceDrawerOpen}
+            selectWorkItem={selectWorkItem}
+            setLiveStatus={setLiveStatus}
+            onAcknowledge={(item) =>
+              void handleTransitionState(
+                "IN_PROGRESS",
+                "Acknowledged via queue keyboard shortcut",
+                item,
+              )
+            }
+            onFocusQuorum={() => quorumSectionRef.current?.focus()}
+          />
         </section>
 
         {activeWorkItem ? (
           <div {...stylex.props(styles.threePaneGrid)}>
             {/* Pane 1: 3-Tier Timeline, SLA Controls & Verified S3 Attachments */}
-            <section {...stylex.props(styles.pane)}>
-              <div {...stylex.props(styles.paneHeader)}>
-                <h3 {...stylex.props(styles.paneTitle)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   {activeWorkItem.displayKey} Timeline
-                </h3>
+                </h2>
                 <StatusBadge
                   tone={
                     activeWorkItemLiveSlaSecs === null
@@ -1541,12 +1044,14 @@ export function OperatorConsole(props?: {
                 </StatusBadge>
               </div>
 
-              <p {...stylex.props(styles.descriptionText)}>
-                {renderInlineMarkdown(activeWorkItem.descriptionMd)}
-              </p>
+              {activeWorkItem.descriptionMd.trim() && (
+                <p {...stylex.props(ui.description)}>
+                  {renderInlineMarkdown(activeWorkItem.descriptionMd)}
+                </p>
+              )}
 
               {persona.role !== "client_requester" ? (
-                <div {...stylex.props(styles.buttonRow)}>
+                <div {...stylex.props(ui.actions)}>
                   <Button
                     compact
                     onClick={() =>
@@ -1639,10 +1144,10 @@ export function OperatorConsole(props?: {
                 {...stylex.props(styles.formStack)}
               >
                 <div {...stylex.props(styles.sectionBar)}>
-                  <div {...stylex.props(styles.inlineControlGroup)}>
+                  <div {...stylex.props(ui.control)}>
                     <label
                       htmlFor={noteVisSelectId}
-                      {...stylex.props(styles.inlineControlLabel)}
+                      {...stylex.props(ui.controlLabel)}
                     >
                       Visibility
                     </label>
@@ -1660,7 +1165,7 @@ export function OperatorConsole(props?: {
                           }))
                         }
                       }}
-                      {...stylex.props(styles.select)}
+                      {...stylex.props(ui.field)}
                     >
                       {persona.role === "msp_operator" ? (
                         <option value={VisibilityTier.MSP_INTERNAL}>
@@ -1681,10 +1186,7 @@ export function OperatorConsole(props?: {
                     Post Note
                   </Button>
                 </div>
-                <label
-                  htmlFor={noteTextareaId}
-                  {...stylex.props(styles.fieldLabel)}
-                >
+                <label htmlFor={noteTextareaId} {...stylex.props(ui.label)}>
                   <span>Note</span>
                   <textarea
                     id={noteTextareaId}
@@ -1699,7 +1201,7 @@ export function OperatorConsole(props?: {
                         }))
                       }
                     }}
-                    {...stylex.props(styles.textarea)}
+                    {...stylex.props(ui.field, ui.textarea)}
                   />
                 </label>
               </form>
@@ -1714,11 +1216,9 @@ export function OperatorConsole(props?: {
             </section>
 
             {/* Pane 2: Interactive SID Blast-Radius & Change Correlation Graph */}
-            <section {...stylex.props(styles.pane)}>
-              <div {...stylex.props(styles.paneHeader)}>
-                <h3 {...stylex.props(styles.paneTitle)}>
-                  Topology Blast Radius
-                </h3>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>Topology Blast Radius</h2>
                 {!activeWorkItem.primaryResourceUri ? (
                   <StatusBadge tone="neutral">No Linked Resource</StatusBadge>
                 ) : blastQuery.isPending ? (
@@ -1756,7 +1256,16 @@ export function OperatorConsole(props?: {
                 />
               ) : null}
 
-              {!blastQuery.isError ? (
+              {!activeWorkItem.primaryResourceUri ? (
+                <p {...stylex.props(ui.meta)}>
+                  Link a resource to this work item to see affected services and
+                  recent changes.
+                </p>
+              ) : blastQuery.isLoading ? (
+                <p role="status" {...stylex.props(ui.meta)}>
+                  Loading affected services…
+                </p>
+              ) : !blastQuery.isError ? (
                 <BlastRadiusGraph
                   nodes={blastQuery.data?.subgraphNodes ?? []}
                   edges={blastQuery.data?.subgraphEdges ?? []}
@@ -1768,7 +1277,7 @@ export function OperatorConsole(props?: {
                   primaryResourceUri={activeWorkItem.primaryResourceUri}
                 />
               ) : (
-                <div {...stylex.props(styles.buttonRow)}>
+                <div {...stylex.props(ui.actions)}>
                   <Button compact onClick={() => void blastQuery.refetch()}>
                     Retry Impact Query
                   </Button>
@@ -1780,13 +1289,13 @@ export function OperatorConsole(props?: {
             <section
               ref={quorumSectionRef}
               tabIndex={-1}
-              {...stylex.props(styles.pane)}
+              {...stylex.props(ui.panel)}
             >
-              <div {...stylex.props(styles.paneHeader)}>
-                <h3 {...stylex.props(styles.paneTitle)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Flight Recorder &amp; Quorum
-                </h3>
-                <div {...stylex.props(styles.buttonRow)}>
+                </h2>
+                <div {...stylex.props(ui.actions)}>
                   {agentExecQuery.isPending ? (
                     <StatusBadge tone="neutral">Loading</StatusBadge>
                   ) : agentExecQuery.isError ? (
@@ -1794,8 +1303,8 @@ export function OperatorConsole(props?: {
                       Execution Query Failed
                     </StatusBadge>
                   ) : (
-                    <StatusBadge tone="accent">
-                      {currentExecution?.status ?? "NO_EXECUTIONS"}
+                    <StatusBadge tone={currentExecution ? "accent" : "neutral"}>
+                      {currentExecution?.status || "No executions"}
                     </StatusBadge>
                   )}
                   {currentExecution ? (
@@ -1820,7 +1329,9 @@ export function OperatorConsole(props?: {
               {activeApproval ? (
                 <div {...stylex.props(styles.quorumBox)}>
                   <div {...stylex.props(styles.sectionBar)}>
-                    <strong>Quorum: {activeApproval.mcpToolName}</strong>
+                    <strong>
+                      {activeApproval.mcpToolName || "Approval required"}
+                    </strong>
                     <StatusBadge
                       tone={
                         activeApproval.status === "APPROVED"
@@ -1861,7 +1372,7 @@ export function OperatorConsole(props?: {
 
                   {activeApproval.status === "PENDING" &&
                   persona.role !== "client_requester" ? (
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.actions)}>
                       <Button
                         compact
                         variant="primary"
@@ -1949,7 +1460,7 @@ export function OperatorConsole(props?: {
           {...stylex.props(styles.formStack)}
         >
           {pinnedModifyApproval ? (
-            <p {...stylex.props(styles.mutedText)}>
+            <p {...stylex.props(ui.meta)}>
               Pinned approval{" "}
               <code {...stylex.props(styles.inlineCode)}>
                 {pinnedModifyApproval.approvalRequestId}
@@ -1962,7 +1473,7 @@ export function OperatorConsole(props?: {
               approval vote.
             </p>
           ) : null}
-          <label htmlFor={modifyPayloadId} {...stylex.props(styles.fieldLabel)}>
+          <label htmlFor={modifyPayloadId} {...stylex.props(ui.label)}>
             <span>JSON Tool Input (re-hashed as RFC 8785 JCS)</span>
             <textarea
               id={modifyPayloadId}
@@ -1976,7 +1487,7 @@ export function OperatorConsole(props?: {
                 amendValidation.errorMessage ? modifyPayloadErrId : undefined
               }
               onChange={(e) => setModifiedPayloadDraft(e.target.value)}
-              {...stylex.props(styles.textarea)}
+              {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
             />
           </label>
           {amendValidation.errorMessage ? (
@@ -1987,7 +1498,7 @@ export function OperatorConsole(props?: {
               {amendValidation.errorMessage}
             </p>
           ) : null}
-          <div {...stylex.props(styles.buttonRow)}>
+          <div {...stylex.props(ui.actions)}>
             <Button
               type="submit"
               variant="primary"
@@ -2030,12 +1541,12 @@ export function OperatorConsole(props?: {
           <>
             <div {...stylex.props(styles.sectionBar)}>
               <StatusBadge tone="accent">{currentExecution.status}</StatusBadge>
-              <span {...stylex.props(styles.monoKey)}>
+              <span {...stylex.props(ui.mono)}>
                 {currentExecution.llmProviderModel}
               </span>
             </div>
             {currentExecution.rootCauseTokenizedMd ? (
-              <p {...stylex.props(styles.descriptionText)}>
+              <p {...stylex.props(ui.description)}>
                 {renderInlineMarkdown(currentExecution.rootCauseTokenizedMd)}
               </p>
             ) : null}

@@ -17,11 +17,13 @@ Furthermore, Blueprint extensions and tenant overrides render dynamic schema-dri
    - Every token, theme, reset property, and component style is authored in TypeScript via StyleX (`@layer` atomic CSS extracted statically at build time by `@stylexjs/unplugin/vite`).
    - No hand-written `.css` files exist in the repository. Native `<dialog>` modals use a StyleX-styled fixed backdrop overlay wrapper (`overscrollBehavior: "contain"`) rather than a global `dialog::backdrop` rule.
 2. **Shared `@openmsp/ui` Workspace Package (`packages/ui`):**
-   - Exports `tokens.stylex.ts` (`stylex.defineVars` with `@media (prefers-color-scheme: dark)` system defaults), `themes.stylex.ts` (`lightTheme` and `darkTheme` via `stylex.createTheme`), and `StyleXStyles<...>`-constrained zero-dependency Modern HTML5 primitives (`ModalDialog`, `SortableTh`, `Button`, `StatusBadge`, `LiveStatusRegion`).
+   - Defines each pair of light and dark values once with `light-dark()` in `tokens.stylex.ts`. The inherited `color-scheme` selects the system preference or the user's explicit choice for tokens and native controls together.
+   - The browser targets in `apps/web/package.json` require Chrome and Edge 123+, Firefox 120+ or Safari and iOS Safari 17.5+. Keep `light-dark()` intact in the compiled custom properties. Check actual foregrounds, backgrounds and control boundaries in both schemes after changing build targets.
+   - Shared controls and dialogs live in `packages/ui/src/primitives.tsx`. Workspace layout, form fields and typography share `apps/web/src/components/workspace.styles.ts`.
    - Vite excludes `@openmsp/ui` from pre-bundling (`optimizeDeps.exclude: ["@openmsp/ui"]`) so `@stylexjs/unplugin/vite` compiles cross-package `*.stylex.ts` imports deterministically.
 3. **Invariant Operator Console Theme vs. Scoped Dynamic Client Portal Branding:**
    - The **Operator Command Console** uses a fixed, calm light/dark operational SRE palette so switching across dozens of customer tenants never causes visual fatigue or contrast regressions.
-   - Because `stylex.createTheme` is compile-time static while `WhiteLabelConfig.primaryColorHex` is stored per tenant in PostgreSQL at runtime, tenant hex values are validated through an Effect `Schema` (`^#[0-9A-Fa-f]{6}$`), converted into accessible foreground/subtle accent pairs, and applied strictly to the **Client Self-Service Portal** container via a StyleX dynamic style function.
+   - Tenant values of `WhiteLabelConfig.primaryColorHex` are validated through an Effect `Schema` (`^#[0-9A-Fa-f]{6}$`), converted into accessible foreground/subtle accent pairs, and applied strictly to the **Client Self-Service Portal** container via a StyleX dynamic style function.
 4. **Zero-Dependency Modern HTML5 Behavioral Primitives:**
    - Interactive widgets rely directly on Modern HTML5 APIs (`<dialog closedby="any">` opened via `showModal()` with coordinate click-outside fallback, `popover="auto"`, and `<button type="button" aria-description="Sortable">` inside `<th scope="col" aria-sort="...">` sorted via `Intl.Collator`) without third-party headless UI runtime bloat.
 

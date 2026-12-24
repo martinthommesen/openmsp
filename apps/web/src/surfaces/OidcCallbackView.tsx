@@ -4,6 +4,7 @@ import * as stylex from "@stylexjs/stylex"
 import { Link, useNavigate } from "@tanstack/react-router"
 import React, { useEffect, useRef, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import { defaultHomeRouteForRole, useShellContext } from "../router"
 import {
   applyOidcCallbackSession,
@@ -22,19 +23,6 @@ const styles = stylex.create({
     padding: "1.5rem",
     backgroundColor: tokens.bgCanvas,
   },
-  card: {
-    width: "100%",
-    maxWidth: "28rem",
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "1.25rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
   header: {
     display: "flex",
     alignItems: "center",
@@ -45,12 +33,6 @@ const styles = stylex.create({
     margin: 0,
     fontSize: "1rem",
     fontWeight: 700,
-  },
-  actions: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
   },
   navLink: {
     display: "inline-flex",
@@ -128,7 +110,7 @@ export function OidcCallbackView(props: {
 
   return (
     <main {...stylex.props(styles.page)}>
-      <section {...stylex.props(styles.card)}>
+      <section {...stylex.props(ui.panel)}>
         <div {...stylex.props(styles.header)}>
           <h1 {...stylex.props(styles.title)}>OIDC Session Handshake</h1>
           <StatusBadge tone={errorMessage ? "critical" : "accent"}>
@@ -139,7 +121,7 @@ export function OidcCallbackView(props: {
         {errorMessage ? (
           <>
             <InlineAlert tone="error" message={errorMessage} />
-            <div {...stylex.props(styles.actions)}>
+            <div {...stylex.props(ui.actions)}>
               <Link to="/triage" {...stylex.props(styles.navLink)}>
                 Return to Sign In
               </Link>

@@ -16,8 +16,10 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
   useDraft,
@@ -203,129 +205,13 @@ const describeAckOrResolveOutcome = (
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
   subHeading: {
     margin: 0,
     fontSize: "0.8125rem",
     fontWeight: 600,
   },
-  table: {
-    width: "100%",
-    borderCollapse: "collapse",
-  },
-  tr: {
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  td: {
-    paddingBlock: "0.4375rem",
-    paddingInline: "0.75rem",
-    fontSize: "0.78125rem",
-    fontVariantNumeric: "tabular-nums",
-    verticalAlign: "middle",
-  },
-  itemRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  rowBetween: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  buttonRow: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-    flexWrap: "wrap",
-  },
-  inlineAddRow: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
   flexGrow: {
     flex: "1 1 12rem",
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
   },
   checkboxLabel: {
     display: "inline-flex",
@@ -334,53 +220,12 @@ const styles = stylex.create({
     fontSize: "0.78125rem",
     color: tokens.textPrimary,
   },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-  },
   orderedList: {
     margin: 0,
     paddingLeft: "1.125rem",
     display: "flex",
     flexDirection: "column",
     gap: "0.375rem",
-  },
-  mono: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.725rem",
-    color: tokens.textSecondary,
-    wordBreak: "break-all",
-  },
-  metaText: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textSecondary,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.criticalText,
   },
 })
 
@@ -395,16 +240,15 @@ export function OnCallWorkspace(props: { readonly initialTab?: OnCallTab }) {
 function OnCallEditor(
   props: { readonly scope: TenantScope } & { readonly initialTab?: OnCallTab },
 ) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
-  const { persona, authorizedTenants } = useShellContext()
+  const { persona } = useShellContext()
   const canManageOnCall =
     persona.role === "msp_operator" ||
     persona.role === "client_admin" ||
     persona.role === "client_it_staff"
 
   const tabPrefix = useId()
-  const targetTenantSelectId = useId()
   const pagesTableCaptionId = useId()
   const pageSummaryId = useId()
   const pagePolicySelectId = useId()
@@ -1257,10 +1101,6 @@ function OnCallEditor(
     [schedHandoffHour, schedIntervalHours],
   )
 
-  const tenantNameById = (id: string) =>
-    authorizedTenants.find((t) => t.id === id)?.displayName ??
-    (id || "Aggregate Read-Only")
-
   const primaryAddable = eligibleResponders.filter(
     (r) => !validPrimaryLayerIds.includes(r.id),
   )
@@ -1279,14 +1119,14 @@ function OnCallEditor(
       : (secondaryAddable[0]?.id ?? "")
 
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -1295,42 +1135,11 @@ function OnCallEditor(
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="On-Call"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -1364,10 +1173,10 @@ function OnCallEditor(
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="pages" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Incident Pages &amp; Durable Escalations ({pages.length})
                 </h2>
                 <StatusBadge tone={pagesQuery.isError ? "critical" : "accent"}>
@@ -1376,7 +1185,7 @@ function OnCallEditor(
               </div>
 
               {pagesQuery.isError ? (
-                <div {...stylex.props(styles.formStack)}>
+                <div {...stylex.props(ui.formStack)}>
                   <InlineAlert
                     tone="error"
                     message={
@@ -1394,15 +1203,13 @@ function OnCallEditor(
               ) : null}
 
               {!activeTenantId ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Select a Target Tenant to inspect active incident pages.
                 </p>
               ) : pagesQuery.isLoading ? (
-                <p {...stylex.props(styles.metaText)}>
-                  Loading incident pages...
-                </p>
+                <p {...stylex.props(ui.meta)}>Loading incident pages...</p>
               ) : pages.length === 0 && !pagesQuery.isError ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   No incident pages recorded for this tenant.
                 </p>
               ) : null}
@@ -1411,7 +1218,7 @@ function OnCallEditor(
                 ariaLabelledBy={pagesTableCaptionId}
                 maxHeight="18rem"
               >
-                <table {...stylex.props(styles.table)}>
+                <table {...stylex.props(ui.table)}>
                   <VisuallyHidden as="caption" id={pagesTableCaptionId}>
                     Incident pages and active escalation states
                   </VisuallyHidden>
@@ -1436,15 +1243,15 @@ function OnCallEditor(
                         p.deliveryStatus || ""
                       ).toUpperCase()
                       return (
-                        <tr key={p.id} {...stylex.props(styles.tr)}>
-                          <td {...stylex.props(styles.td)}>
+                        <tr key={p.id} {...stylex.props(ui.tableRow)}>
+                          <td {...stylex.props(ui.cell)}>
                             <strong>{p.summary}</strong>
-                            <div {...stylex.props(styles.mono)}>
+                            <div {...stylex.props(ui.mono)}>
                               {p.temporalWorkflowId}
                             </div>
                           </td>
-                          <td {...stylex.props(styles.td)}>
-                            <div {...stylex.props(styles.buttonRow)}>
+                          <td {...stylex.props(ui.cell)}>
+                            <div {...stylex.props(ui.buttonRow)}>
                               <StatusBadge
                                 tone={
                                   p.status === "RESOLVED"
@@ -1471,7 +1278,7 @@ function OnCallEditor(
                               ) : null}
                             </div>
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             L{p.currentStep}
                             {p.currentCycle > 0
                               ? ` (C${p.currentCycle})`
@@ -1480,9 +1287,9 @@ function OnCallEditor(
                               p.currentResponderPseudonymId,
                             )}
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             {canManageOnCall ? (
-                              <div {...stylex.props(styles.buttonRow)}>
+                              <div {...stylex.props(ui.buttonRow)}>
                                 {p.status === "TRIGGERED" ? (
                                   <Button
                                     compact
@@ -1522,11 +1329,11 @@ function OnCallEditor(
                 <form
                   onChange={pageDraft.edit}
                   onSubmit={handleTriggerPage}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
                   <label
                     htmlFor={pagePolicySelectId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Escalation Policy</span>
                     <select
@@ -1537,7 +1344,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setSelectedPolicyId(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="">
                         {activePolicies.length
@@ -1551,10 +1358,7 @@ function OnCallEditor(
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={pageSummaryId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={pageSummaryId} {...stylex.props(ui.label)}>
                     <span>Incident Page Summary</span>
                     <input
                       id={pageSummaryId}
@@ -1565,7 +1369,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setPageSummary(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <div>
@@ -1588,9 +1392,9 @@ function OnCallEditor(
               ) : null}
             </section>
 
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Who Is On Call ({responders.length})
                 </h2>
                 <StatusBadge
@@ -1601,7 +1405,7 @@ function OnCallEditor(
               </div>
 
               {rosterQuery.isError ? (
-                <div {...stylex.props(styles.formStack)}>
+                <div {...stylex.props(ui.formStack)}>
                   <InlineAlert
                     tone="error"
                     message={
@@ -1619,15 +1423,15 @@ function OnCallEditor(
               ) : null}
 
               {!activeTenantId ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Select a Target Tenant to view active responders.
                 </p>
               ) : rosterQuery.isLoading ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Resolving live on-call roster...
                 </p>
               ) : responders.length === 0 && !rosterQuery.isError ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   No active on-call schedules resolving for this tenant.
                 </p>
               ) : null}
@@ -1635,8 +1439,8 @@ function OnCallEditor(
               {responders.map((r) => {
                 const shiftEndMs = protoTimestampToMs(r.shiftEndsAt)
                 return (
-                  <div key={r.scheduleId} {...stylex.props(styles.itemRow)}>
-                    <div {...stylex.props(styles.rowBetween)}>
+                  <div key={r.scheduleId} {...stylex.props(ui.listItem)}>
+                    <div {...stylex.props(ui.rowBetween)}>
                       <strong>{r.scheduleName}</strong>
                       <StatusBadge
                         tone={r.activeOverride ? "warning" : "healthy"}
@@ -1652,12 +1456,12 @@ function OnCallEditor(
                         {formatResponderLabel(r.primaryResponderPseudonymId)}
                       </strong>
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       Backup:{" "}
                       {formatResponderLabel(r.secondaryResponderPseudonymId)}
                     </div>
                     {shiftEndMs ? (
-                      <div {...stylex.props(styles.mono)}>
+                      <div {...stylex.props(ui.mono)}>
                         Next Handoff: {formatTimestampInZone(shiftEndMs, "UTC")}
                       </div>
                     ) : null}
@@ -1669,17 +1473,17 @@ function OnCallEditor(
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="schedules" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Rotation Schedules ({schedules.length}) &amp; Overrides (
                   {overrides.length})
                 </h2>
               </div>
 
               {schedulesQuery.isError ? (
-                <div {...stylex.props(styles.formStack)}>
+                <div {...stylex.props(ui.formStack)}>
                   <InlineAlert
                     tone="error"
                     message={
@@ -1711,12 +1515,12 @@ function OnCallEditor(
               ) : null}
 
               {schedules.map((s) => (
-                <div key={s.id} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={s.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{s.name}</strong>
                     <StatusBadge tone="neutral">{s.ianaTimezone}</StatusBadge>
                   </div>
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     Team:{" "}
                     {teams.find((t) => t.id === s.teamId)?.displayName ??
                       s.teamId}{" "}
@@ -1732,8 +1536,8 @@ function OnCallEditor(
               ))}
 
               {overrides.map((ov) => (
-                <div key={ov.id} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={ov.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>
                       Override: {formatResponderLabel(ov.responderPseudonymId)}
                     </strong>
@@ -1749,16 +1553,14 @@ function OnCallEditor(
                       </Button>
                     ) : null}
                   </div>
-                  <div {...stylex.props(styles.mono)}>Reason: {ov.reason}</div>
+                  <div {...stylex.props(ui.mono)}>Reason: {ov.reason}</div>
                 </div>
               ))}
             </section>
 
             {canManageOnCall ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Create Rotation Schedule
-                </h2>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>Create Rotation Schedule</h2>
 
                 {teamsQuery.isError ? (
                   <InlineAlert
@@ -1784,11 +1586,11 @@ function OnCallEditor(
                 <form
                   onChange={scheduleDraft.edit}
                   onSubmit={handleCreateSchedule}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
                   <label
                     htmlFor={schedTeamSelectId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Assigned Team</span>
                     <select
@@ -1799,7 +1601,7 @@ function OnCallEditor(
                         setPrimaryLayerIds([])
                         setSecondaryLayerIds([])
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       {teams.length === 0 ? (
                         <option value="">No teams available</option>
@@ -1811,10 +1613,7 @@ function OnCallEditor(
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={schedNameId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={schedNameId} {...stylex.props(ui.label)}>
                     <span>Schedule Name</span>
                     <input
                       id={schedNameId}
@@ -1824,13 +1623,10 @@ function OnCallEditor(
                       onChange={(e) => {
                         setSchedName(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={schedTzId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={schedTzId} {...stylex.props(ui.label)}>
                     <span>IANA Timezone</span>
                     <input
                       id={schedTzId}
@@ -1842,13 +1638,10 @@ function OnCallEditor(
                       onChange={(e) => {
                         setSchedTz(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={schedIntervalId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={schedIntervalId} {...stylex.props(ui.label)}>
                     <span>Rotation Interval (Hours, 1 to 8760)</span>
                     <input
                       id={schedIntervalId}
@@ -1859,13 +1652,10 @@ function OnCallEditor(
                       onChange={(e) => {
                         setSchedIntervalHours(Number(e.target.value) || 168)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={schedHandoffId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={schedHandoffId} {...stylex.props(ui.label)}>
                     <span>Local Handoff Hour (0 to 23)</span>
                     <input
                       id={schedHandoffId}
@@ -1876,21 +1666,21 @@ function OnCallEditor(
                       onChange={(e) => {
                         setSchedHandoffHour(Number(e.target.value) || 0)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
                   {/* W24: Explicit L1 Primary Layer responder picker & ordering */}
-                  <div {...stylex.props(styles.itemRow)}>
+                  <div {...stylex.props(ui.listItem)}>
                     <h3 {...stylex.props(styles.subHeading)}>
                       Layer 1: Primary Rotation Responders (
                       {validPrimaryLayerIds.length})
                     </h3>
-                    <div {...stylex.props(styles.inlineAddRow)}>
+                    <div {...stylex.props(ui.fieldRow)}>
                       <div {...stylex.props(styles.flexGrow)}>
                         <label
                           htmlFor={primaryAddSelectId}
-                          {...stylex.props(styles.fieldLabel)}
+                          {...stylex.props(ui.label)}
                         >
                           <span>Eligible Primary Responder</span>
                           <select
@@ -1899,7 +1689,7 @@ function OnCallEditor(
                             onChange={(e) =>
                               setPrimaryCandidateId(e.target.value)
                             }
-                            {...stylex.props(styles.input)}
+                            {...stylex.props(ui.field, ui.full)}
                           >
                             {primaryAddable.length === 0 ? (
                               <option value="">
@@ -1931,9 +1721,9 @@ function OnCallEditor(
                       <ol {...stylex.props(styles.orderedList)}>
                         {validPrimaryLayerIds.map((id, idx) => (
                           <li key={id}>
-                            <div {...stylex.props(styles.rowBetween)}>
+                            <div {...stylex.props(ui.rowBetween)}>
                               <span>{formatResponderLabel(id)}</span>
-                              <div {...stylex.props(styles.buttonRow)}>
+                              <div {...stylex.props(ui.buttonRow)}>
                                 <Button
                                   compact
                                   disabled={idx === 0}
@@ -1972,7 +1762,7 @@ function OnCallEditor(
                         ))}
                       </ol>
                     ) : (
-                      <p {...stylex.props(styles.metaText)}>
+                      <p {...stylex.props(ui.meta)}>
                         Add at least one eligible responder (customer requesters
                         and other teams&apos; schedules are excluded).
                       </p>
@@ -1980,16 +1770,16 @@ function OnCallEditor(
                   </div>
 
                   {/* W24: Independent L2 Secondary / Backup Layer responder picker & ordering */}
-                  <div {...stylex.props(styles.itemRow)}>
+                  <div {...stylex.props(ui.listItem)}>
                     <h3 {...stylex.props(styles.subHeading)}>
                       Layer 2: Secondary Backup Responders (Optional,{" "}
                       {validSecondaryLayerIds.length})
                     </h3>
-                    <div {...stylex.props(styles.inlineAddRow)}>
+                    <div {...stylex.props(ui.fieldRow)}>
                       <div {...stylex.props(styles.flexGrow)}>
                         <label
                           htmlFor={secondaryAddSelectId}
-                          {...stylex.props(styles.fieldLabel)}
+                          {...stylex.props(ui.label)}
                         >
                           <span>Eligible Backup Responder</span>
                           <select
@@ -1998,7 +1788,7 @@ function OnCallEditor(
                             onChange={(e) =>
                               setSecondaryCandidateId(e.target.value)
                             }
-                            {...stylex.props(styles.input)}
+                            {...stylex.props(ui.field, ui.full)}
                           >
                             {secondaryAddable.length === 0 ? (
                               <option value="">
@@ -2030,9 +1820,9 @@ function OnCallEditor(
                       <ol {...stylex.props(styles.orderedList)}>
                         {validSecondaryLayerIds.map((id, idx) => (
                           <li key={id}>
-                            <div {...stylex.props(styles.rowBetween)}>
+                            <div {...stylex.props(ui.rowBetween)}>
                               <span>{formatResponderLabel(id)}</span>
-                              <div {...stylex.props(styles.buttonRow)}>
+                              <div {...stylex.props(ui.buttonRow)}>
                                 <Button
                                   compact
                                   disabled={idx === 0}
@@ -2071,7 +1861,7 @@ function OnCallEditor(
                         ))}
                       </ol>
                     ) : (
-                      <p {...stylex.props(styles.metaText)}>
+                      <p {...stylex.props(ui.meta)}>
                         Leave empty for a primary-only rotation, or add
                         independent backup responders.
                       </p>
@@ -2080,20 +1870,20 @@ function OnCallEditor(
 
                   {/* W24: First Scheduled Handoff Preview */}
                   {validPrimaryLayerIds.length > 0 ? (
-                    <div {...stylex.props(styles.itemRow)}>
+                    <div {...stylex.props(ui.listItem)}>
                       <strong>First Scheduled Handoff Preview</strong>
-                      <div {...stylex.props(styles.mono)}>
+                      <div {...stylex.props(ui.mono)}>
                         Initial Shift: Primary ={" "}
                         {formatResponderLabel(validPrimaryLayerIds[0]!)}
                         {validSecondaryLayerIds[0]
                           ? ` | Backup = ${formatResponderLabel(validSecondaryLayerIds[0])}`
                           : " | Backup = None"}
                       </div>
-                      <div {...stylex.props(styles.mono)}>
+                      <div {...stylex.props(ui.mono)}>
                         First Handoff At:{" "}
                         {formatTimestampInZone(nextHandoffPreviewMs, schedTz)}
                       </div>
-                      <div {...stylex.props(styles.mono)}>
+                      <div {...stylex.props(ui.mono)}>
                         After Handoff: Primary ={" "}
                         {formatResponderLabel(
                           validPrimaryLayerIds[1] ?? validPrimaryLayerIds[0]!,
@@ -2120,8 +1910,8 @@ function OnCallEditor(
                   </div>
                 </form>
 
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h3 {...stylex.props(styles.heading)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h3 {...stylex.props(ui.heading)}>
                     Add Time-Boxed Shift Override
                   </h3>
                 </div>
@@ -2129,11 +1919,11 @@ function OnCallEditor(
                 <form
                   onChange={overrideDraft.edit}
                   onSubmit={handleCreateOverride}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
                   <label
                     htmlFor={ovScheduleSelectId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Target Schedule</span>
                     <select
@@ -2142,7 +1932,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setOvScheduleId(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       {schedules.length === 0 ? (
                         <option value="">No schedules available</option>
@@ -2156,7 +1946,7 @@ function OnCallEditor(
                   </label>
                   <label
                     htmlFor={ovResponderSelectId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Replacement Responder</span>
                     <select
@@ -2165,7 +1955,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setOvResponderId(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       {eligibleResponders.length === 0 ? (
                         <option value="">No eligible responders</option>
@@ -2177,10 +1967,7 @@ function OnCallEditor(
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={ovHoursId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={ovHoursId} {...stylex.props(ui.label)}>
                     <span>Duration (Hours)</span>
                     <input
                       id={ovHoursId}
@@ -2191,13 +1978,10 @@ function OnCallEditor(
                       onChange={(e) => {
                         setOvDurationHours(Number(e.target.value) || 4)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={ovReasonId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={ovReasonId} {...stylex.props(ui.label)}>
                     <span>Override Reason</span>
                     <input
                       id={ovReasonId}
@@ -2207,7 +1991,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setOvReason(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <div>
@@ -2229,9 +2013,9 @@ function OnCallEditor(
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="policies" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <h2 {...stylex.props(ui.heading)}>
                 Escalation Policies ({policies.length})
               </h2>
               {policiesQuery.isError ? (
@@ -2245,10 +2029,10 @@ function OnCallEditor(
                 />
               ) : null}
               {policies.map((pol) => (
-                <div key={pol.id} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={pol.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{pol.name}</strong>
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.buttonRow)}>
                       {pol.archivedAt ? (
                         <StatusBadge tone="neutral">Archived</StatusBadge>
                       ) : null}
@@ -2257,7 +2041,7 @@ function OnCallEditor(
                       </StatusBadge>
                     </div>
                   </div>
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     Team:{" "}
                     {teams.find((t) => t.id === pol.teamId)?.displayName ??
                       pol.teamId}{" "}
@@ -2270,19 +2054,14 @@ function OnCallEditor(
             </section>
 
             {canManageOnCall ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Create Escalation Policy
-                </h2>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>Create Escalation Policy</h2>
                 <form
                   onChange={policyDraft.edit}
                   onSubmit={handleCreatePolicy}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={polTeamSelectId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polTeamSelectId} {...stylex.props(ui.label)}>
                     <span>Assigned Team</span>
                     <select
                       id={polTeamSelectId}
@@ -2292,7 +2071,7 @@ function OnCallEditor(
                         setPolStep1ScheduleId("")
                         setPolStep2ScheduleId("")
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       {teams.length === 0 ? (
                         <option value="">No teams available</option>
@@ -2304,10 +2083,7 @@ function OnCallEditor(
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={polNameId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polNameId} {...stylex.props(ui.label)}>
                     <span>Policy Name</span>
                     <input
                       id={polNameId}
@@ -2317,15 +2093,12 @@ function OnCallEditor(
                       onChange={(e) => {
                         setPolName(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
                   {/* W25: Explicit Step 1 target strictly scoped to activePolTeamId */}
-                  <label
-                    htmlFor={polStep1KindId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polStep1KindId} {...stylex.props(ui.label)}>
                     <span>Step 1 Target Kind</span>
                     <select
                       id={polStep1KindId}
@@ -2333,7 +2106,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setPolStep1Kind(e.target.value as StepTargetKind)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="schedule">
                         Team On-Call Schedule ({selectedTeamSchedules.length}{" "}
@@ -2349,7 +2122,7 @@ function OnCallEditor(
                   {polStep1Kind === "schedule" ? (
                     <label
                       htmlFor={polStep1TargetId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Step 1 Team Schedule</span>
                       <select
@@ -2358,7 +2131,7 @@ function OnCallEditor(
                         onChange={(e) => {
                           setPolStep1ScheduleId(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         {selectedTeamSchedules.length === 0 ? (
                           <option value="">
@@ -2375,7 +2148,7 @@ function OnCallEditor(
                   ) : polStep1Kind === "subject" ? (
                     <label
                       htmlFor={polStep1TargetId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Step 1 Responder</span>
                       <select
@@ -2384,7 +2157,7 @@ function OnCallEditor(
                         onChange={(e) => {
                           setPolStep1SubjectId(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         {eligibleResponders.map((resp) => (
                           <option key={resp.id} value={resp.id}>
@@ -2396,7 +2169,7 @@ function OnCallEditor(
                   ) : null}
 
                   {step1RequiresMissingTeamSchedule ? (
-                    <p {...stylex.props(styles.errorText)}>
+                    <p {...stylex.props(ui.error)}>
                       Selected team has no on-call rotation schedule yet. Create
                       a schedule for this team first, or explicitly select
                       Selected Team Lead or Specific Eligible Responder for Step
@@ -2404,10 +2177,7 @@ function OnCallEditor(
                     </p>
                   ) : null}
 
-                  <label
-                    htmlFor={polStep1DelayId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polStep1DelayId} {...stylex.props(ui.label)}>
                     <span>Wait before dispatching step 1 (Seconds)</span>
                     <input
                       id={polStep1DelayId}
@@ -2420,14 +2190,11 @@ function OnCallEditor(
                           Math.max(0, Number(e.target.value) || 0),
                         )
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
-                  <label
-                    htmlFor={polStep2KindId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polStep2KindId} {...stylex.props(ui.label)}>
                     <span>Step 2 Target Kind</span>
                     <select
                       id={polStep2KindId}
@@ -2435,7 +2202,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setPolStep2Kind(e.target.value as Step2TargetKind)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="team_lead">Selected Team Lead</option>
                       <option value="schedule">
@@ -2452,7 +2219,7 @@ function OnCallEditor(
                   {polStep2Kind === "schedule" ? (
                     <label
                       htmlFor={polStep2TargetId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Step 2 Team Schedule</span>
                       <select
@@ -2461,7 +2228,7 @@ function OnCallEditor(
                         onChange={(e) => {
                           setPolStep2ScheduleId(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         {selectedTeamSchedules.length === 0 ? (
                           <option value="">
@@ -2478,7 +2245,7 @@ function OnCallEditor(
                   ) : polStep2Kind === "subject" ? (
                     <label
                       htmlFor={polStep2TargetId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Step 2 Responder</span>
                       <select
@@ -2487,7 +2254,7 @@ function OnCallEditor(
                         onChange={(e) => {
                           setPolStep2SubjectId(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         {eligibleResponders.map((resp) => (
                           <option key={resp.id} value={resp.id}>
@@ -2499,10 +2266,7 @@ function OnCallEditor(
                   ) : null}
 
                   {polStep2Kind !== "none" ? (
-                    <label
-                      htmlFor={polDelayId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={polDelayId} {...stylex.props(ui.label)}>
                       <span>Wait before dispatching step 2 (Seconds)</span>
                       <input
                         id={polDelayId}
@@ -2515,14 +2279,14 @@ function OnCallEditor(
                             Math.max(1, Number(e.target.value) || 300),
                           )
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
                   ) : null}
 
                   <label
                     htmlFor={polFinalTimeoutId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>
                       Final Step Wait Before Repeat or Exhaustion (Seconds)
@@ -2538,13 +2302,13 @@ function OnCallEditor(
                           Math.max(1, Number(e.target.value) || 300),
                         )
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
                   <label
                     htmlFor={polRepeatCyclesId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Repeat Cycles</span>
                     <input
@@ -2558,14 +2322,11 @@ function OnCallEditor(
                           Math.max(0, Number(e.target.value) || 0),
                         )
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
-                  <label
-                    htmlFor={polMaxPrioId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={polMaxPrioId} {...stylex.props(ui.label)}>
                     <span>
                       Auto-Trigger Max Priority (1 = P1 only, 2 = P1/P2)
                     </span>
@@ -2578,7 +2339,7 @@ function OnCallEditor(
                       onChange={(e) => {
                         setPolAutoMaxPriority(Number(e.target.value) || 0)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <label

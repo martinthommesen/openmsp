@@ -20,9 +20,11 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useId, useMemo, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
   useDraft,
@@ -116,178 +118,12 @@ const isValidHHMM = (raw: string): boolean => {
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
-  listItem: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  rowBetween: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  buttonRow: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-    flexWrap: "wrap",
-  },
-  inlineGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(9rem, 1fr))",
-    gap: "0.5rem",
-  },
-  dayChipsRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
   checkboxLabel: {
     display: "inline-flex",
     alignItems: "center",
     gap: "0.3125rem",
     fontSize: "0.75rem",
     color: tokens.textPrimary,
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  codeArea: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "5.5rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    resize: "vertical",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-  },
-  mono: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
-    wordBreak: "break-all",
-  },
-  metaText: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textSecondary,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.criticalText,
   },
 })
 
@@ -324,14 +160,13 @@ export function BlueprintsSlaWorkspace() {
 }
 
 function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, authorizedTenants } = useShellContext()
   const isMsp = persona.role === "msp_operator"
   const canManageTenantCatalog = isMsp || persona.role === "client_admin"
 
   const tabPrefix = useId()
-  const targetTenantSelectId = useId()
   const bpRevisionSelectId = useId()
   const bpOwnerScopeId = useId()
   const bpKeyId = useId()
@@ -972,14 +807,14 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
     (id || "Aggregate Read-Only")
 
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -988,42 +823,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="Blueprints & SLA"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -1062,10 +866,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="blueprints" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Effective Tenant Catalog &amp; Form Preview
                 </h2>
               </div>
@@ -1093,10 +897,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
               ) : null}
 
               {specs.map((bp) => (
-                <div key={bp.id} {...stylex.props(styles.listItem)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={bp.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{bp.title}</strong>
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.buttonRow)}>
                       {bp.gitopsManaged ? (
                         <StatusBadge tone="accent">GitOps Managed</StatusBadge>
                       ) : null}
@@ -1116,7 +920,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       {isMsp ? (
                         <Button
                           compact
-                          aria-label={`Load Revision ${bp.key} v${bp.majorVersion}.${bp.minorVersion} Into Editor`}
+                          aria-label={`Edit Revision ${bp.key} v${bp.majorVersion}.${bp.minorVersion}`}
                           onClick={() => loadBlueprintRevisionIntoEditor(bp)}
                         >
                           Edit Revision
@@ -1124,7 +928,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       ) : null}
                     </div>
                   </div>
-                  <span {...stylex.props(styles.mono)}>
+                  <span {...stylex.props(ui.mono)}>
                     {bp.key}@v{bp.majorVersion}.{bp.minorVersion}
                     {bp.ownerTenantId
                       ? ` | tenant=${bp.ownerTenantId.slice(0, 8)}`
@@ -1138,8 +942,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
 
               {previewBp ? (
                 <>
-                  <div {...stylex.props(styles.cardHeader)}>
-                    <h3 {...stylex.props(styles.heading)}>
+                  <div {...stylex.props(ui.panelHeader)}>
+                    <h3 {...stylex.props(ui.heading)}>
                       Live Dynamic Form: {previewBp.title}
                     </h3>
                   </div>
@@ -1162,9 +966,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
             </section>
 
             {canManageTenantCatalog ? (
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     {isMsp
                       ? "Publish Layer-1 Blueprint & Layer-2 Override"
                       : "Layer-2 Tenant Blueprint Override"}
@@ -1175,11 +979,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                   <form
                     onChange={blueprintDraft.edit}
                     onSubmit={handleApplyBlueprintSubmit}
-                    {...stylex.props(styles.formStack)}
+                    {...stylex.props(ui.formStack)}
                   >
                     <label
                       htmlFor={bpRevisionSelectId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Load Existing Blueprint Revision</span>
                       <select
@@ -1193,7 +997,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                           )
                           loadBlueprintRevisionIntoEditor(found)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         <option value="">
                           New blueprint or select exact revision to edit/unlock
@@ -1213,10 +1017,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       </select>
                     </label>
 
-                    <div {...stylex.props(styles.inlineGrid)}>
+                    <div {...stylex.props(ui.metrics)}>
                       <label
                         htmlFor={bpOwnerScopeId}
-                        {...stylex.props(styles.fieldLabel)}
+                        {...stylex.props(ui.label)}
                       >
                         <span>Owner Scope</span>
                         <select
@@ -1233,7 +1037,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                             })
                             setBreakGitopsLock(false)
                           }}
-                          {...stylex.props(styles.input)}
+                          {...stylex.props(ui.field, ui.full)}
                         >
                           <option value="provider">Provider-Wide</option>
                           <option value="tenant" disabled={!activeTenantId}>
@@ -1246,10 +1050,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         </select>
                       </label>
 
-                      <label
-                        htmlFor={bpMajorId}
-                        {...stylex.props(styles.fieldLabel)}
-                      >
+                      <label htmlFor={bpMajorId} {...stylex.props(ui.label)}>
                         <span>Major Version</span>
                         <input
                           id={bpMajorId}
@@ -1266,14 +1067,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                               ),
                             })
                           }}
-                          {...stylex.props(styles.input)}
+                          {...stylex.props(ui.field, ui.full)}
                         />
                       </label>
 
-                      <label
-                        htmlFor={bpMinorId}
-                        {...stylex.props(styles.fieldLabel)}
-                      >
+                      <label htmlFor={bpMinorId} {...stylex.props(ui.label)}>
                         <span>Minor Version</span>
                         <input
                           id={bpMinorId}
@@ -1291,22 +1089,16 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                               ),
                             })
                           }}
-                          {...stylex.props(styles.input)}
+                          {...stylex.props(ui.field, ui.full)}
                         />
                       </label>
                     </div>
-                    <p
-                      id={bpMinorId + "-hint"}
-                      {...stylex.props(styles.metaText)}
-                    >
+                    <p id={bpMinorId + "-hint"} {...stylex.props(ui.meta)}>
                       Choose a new minor version to change published content.
                       Unlocking GitOps keeps published revisions intact.
                     </p>
 
-                    <label
-                      htmlFor={bpKeyId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpKeyId} {...stylex.props(ui.label)}>
                       <span>Blueprint Key</span>
                       <input
                         id={bpKeyId}
@@ -1330,14 +1122,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                             loadBlueprintRevisionIntoEditor(exactMatches[0])
                           }
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
 
-                    <label
-                      htmlFor={bpTitleId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpTitleId} {...stylex.props(ui.label)}>
                       <span>Blueprint Title</span>
                       <input
                         id={bpTitleId}
@@ -1348,14 +1137,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           changeEditor({ bpTitle: e.target.value })
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
 
-                    <label
-                      htmlFor={bpDescId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpDescId} {...stylex.props(ui.label)}>
                       <span>Description</span>
                       <input
                         id={bpDescId}
@@ -1364,14 +1150,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           changeEditor({ bpDescription: e.target.value })
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
 
-                    <label
-                      htmlFor={bpSchemaId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpSchemaId} {...stylex.props(ui.label)}>
                       <span>Deterministic JSON Schema</span>
                       <textarea
                         id={bpSchemaId}
@@ -1382,14 +1165,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           changeEditor({ bpSchema: e.target.value })
                         }}
-                        {...stylex.props(styles.codeArea)}
+                        {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
                       />
                     </label>
 
-                    <label
-                      htmlFor={bpLayoutId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpLayoutId} {...stylex.props(ui.label)}>
                       <span>UI Form Layout JSON</span>
                       <textarea
                         id={bpLayoutId}
@@ -1400,15 +1180,12 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           changeEditor({ bpFormLayoutJson: e.target.value })
                         }}
-                        {...stylex.props(styles.codeArea)}
+                        {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
                       />
                     </label>
 
-                    <div {...stylex.props(styles.inlineGrid)}>
-                      <label
-                        htmlFor={bpCelId}
-                        {...stylex.props(styles.fieldLabel)}
-                      >
+                    <div {...stylex.props(ui.metrics)}>
+                      <label htmlFor={bpCelId} {...stylex.props(ui.label)}>
                         <span>CEL Priority Expression</span>
                         <input
                           id={bpCelId}
@@ -1420,13 +1197,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                           onChange={(e) => {
                             changeEditor({ bpPriorityCel: e.target.value })
                           }}
-                          {...stylex.props(styles.input)}
+                          {...stylex.props(ui.field, ui.full)}
                         />
                       </label>
 
                       <label
                         htmlFor={bpTeamRoutingId}
-                        {...stylex.props(styles.fieldLabel)}
+                        {...stylex.props(ui.label)}
                       >
                         <span>CEL Team Routing Expression</span>
                         <input
@@ -1439,15 +1216,12 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                           onChange={(e) => {
                             changeEditor({ bpTeamRoutingCel: e.target.value })
                           }}
-                          {...stylex.props(styles.input)}
+                          {...stylex.props(ui.field, ui.full)}
                         />
                       </label>
                     </div>
 
-                    <label
-                      htmlFor={bpAutonomyId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={bpAutonomyId} {...stylex.props(ui.label)}>
                       <span>Max Autonomy Tier</span>
                       <select
                         id={bpAutonomyId}
@@ -1459,7 +1233,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                             ) as AutonomyTier,
                           })
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       >
                         <option value={AutonomyTier.AUTONOMY_TIER_DISABLED}>
                           Disabled
@@ -1482,8 +1256,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                     </label>
 
                     {isTargetGitopsLocked ? (
-                      <div {...stylex.props(styles.listItem)}>
-                        <p {...stylex.props(styles.metaText)}>
+                      <div {...stylex.props(ui.listItem)}>
+                        <p {...stylex.props(ui.meta)}>
                           GitOps drift lock active for{" "}
                           <strong>{bpKey.trim()}</strong> (owner:{" "}
                           {bpOwnerTenantId
@@ -1497,7 +1271,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         </p>
                         {!sameMajorManagedRevision &&
                         otherMajorManagedRevisions.length > 0 ? (
-                          <p {...stylex.props(styles.errorText)}>
+                          <p {...stylex.props(ui.error)}>
                             Warning: target major v{bpMajorVersion} differs from
                             managed major(s){" "}
                             {otherMajorManagedRevisions
@@ -1550,12 +1324,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 <form
                   onChange={overrideDraft.edit}
                   onSubmit={handleApplyOverride}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={ovPatchId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={ovPatchId} {...stylex.props(ui.label)}>
                     <span>
                       Layer-2 Subtype Narrowing Patch (
                       {previewBp?.key ?? "none"}, active overrides:{" "}
@@ -1570,7 +1341,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setOverridePatch(e.target.value)
                       }}
-                      {...stylex.props(styles.codeArea)}
+                      {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
                     />
                   </label>
                   <div>
@@ -1588,9 +1359,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="calendars" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>Business Calendars</h2>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <h2 {...stylex.props(ui.heading)}>Business Calendars</h2>
               {calendarsQuery.isError ? (
                 <InlineAlert
                   tone="error"
@@ -1602,40 +1373,35 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 />
               ) : null}
               {!activeTenantId ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Select a Target Tenant to inspect business calendars.
                 </p>
               ) : calendars.length === 0 && !calendarsQuery.isLoading ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   No business calendars configured for this tenant.
                 </p>
               ) : null}
               {calendars.map((cal) => (
-                <div key={cal.id} {...stylex.props(styles.listItem)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={cal.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{cal.name}</strong>
                     <StatusBadge tone="neutral">{cal.ianaTimezone}</StatusBadge>
                   </div>
-                  <span {...stylex.props(styles.mono)}>
+                  <span {...stylex.props(ui.mono)}>
                     {cal.weeklyWindowsJson}
                   </span>
                 </div>
               ))}
             </section>
             {canManageTenantCatalog ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
-                  Create Business Calendar
-                </h2>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>Create Business Calendar</h2>
                 <form
                   onChange={calendarDraft.edit}
                   onSubmit={handleCreateCalendar}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={calNameId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={calNameId} {...stylex.props(ui.label)}>
                     <span>Calendar Name</span>
                     <input
                       id={calNameId}
@@ -1645,10 +1411,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setCalName(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label htmlFor={calTzId} {...stylex.props(styles.fieldLabel)}>
+                  <label htmlFor={calTzId} {...stylex.props(ui.label)}>
                     <span>IANA Timezone</span>
                     <input
                       id={calTzId}
@@ -1661,13 +1427,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setCalTz(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
-                  <div {...stylex.props(styles.formStack)}>
-                    <div {...stylex.props(styles.rowBetween)}>
-                      <span {...stylex.props(styles.fieldLabel)}>
+                  <div {...stylex.props(ui.formStack)}>
+                    <div {...stylex.props(ui.rowBetween)}>
+                      <span {...stylex.props(ui.label)}>
                         Weekly Operating Windows (ISO Days 1-7, HH:MM)
                       </span>
                       <Button compact onClick={handleAddCalendarWindow}>
@@ -1675,8 +1441,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       </Button>
                     </div>
                     {calWindows.map((win, idx) => (
-                      <div key={win.id} {...stylex.props(styles.listItem)}>
-                        <div {...stylex.props(styles.rowBetween)}>
+                      <div key={win.id} {...stylex.props(ui.listItem)}>
+                        <div {...stylex.props(ui.rowBetween)}>
                           <strong>Window {idx + 1}</strong>
                           {calWindows.length > 1 ? (
                             <Button
@@ -1689,7 +1455,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                             </Button>
                           ) : null}
                         </div>
-                        <div {...stylex.props(styles.dayChipsRow)}>
+                        <div {...stylex.props(ui.actions)}>
                           {ISO_WEEKDAYS.map((day) => (
                             <label
                               key={day.iso}
@@ -1706,8 +1472,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                             </label>
                           ))}
                         </div>
-                        <div {...stylex.props(styles.inlineGrid)}>
-                          <label {...stylex.props(styles.fieldLabel)}>
+                        <div {...stylex.props(ui.metrics)}>
+                          <label {...stylex.props(ui.label)}>
                             <span>Start Time (HH:MM)</span>
                             <input
                               type="time"
@@ -1720,10 +1486,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                                   e.target.value,
                                 )
                               }
-                              {...stylex.props(styles.input)}
+                              {...stylex.props(ui.field, ui.full)}
                             />
                           </label>
-                          <label {...stylex.props(styles.fieldLabel)}>
+                          <label {...stylex.props(ui.label)}>
                             <span>End Time (HH:MM)</span>
                             <input
                               type="time"
@@ -1736,7 +1502,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                                   e.target.value,
                                 )
                               }
-                              {...stylex.props(styles.input)}
+                              {...stylex.props(ui.field, ui.full)}
                             />
                           </label>
                         </div>
@@ -1744,10 +1510,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                     ))}
                   </div>
 
-                  <label
-                    htmlFor={calHolidaysId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={calHolidaysId} {...stylex.props(ui.label)}>
                     <span>Holiday ISO Dates (comma-separated YYYY-MM-DD)</span>
                     <input
                       id={calHolidaysId}
@@ -1759,12 +1522,12 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setCalHolidaysText(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
 
                   {calendarWindowsValidationError ? (
-                    <p {...stylex.props(styles.errorText)}>
+                    <p {...stylex.props(ui.error)}>
                       {calendarWindowsValidationError}
                     </p>
                   ) : null}
@@ -1788,9 +1551,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="sla" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>TMF651 SLA Policies</h2>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <h2 {...stylex.props(ui.heading)}>TMF651 SLA Policies</h2>
               {slaQuery.isError ? (
                 <InlineAlert
                   tone="error"
@@ -1802,21 +1565,21 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 />
               ) : null}
               {!activeTenantId ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Select a Target Tenant to inspect SLA policies.
                 </p>
               ) : slaPolicies.length === 0 && !slaQuery.isLoading ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   No SLA policies configured for this tenant.
                 </p>
               ) : null}
               {slaPolicies.map((pol) => (
-                <div key={pol.id} {...stylex.props(styles.listItem)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={pol.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{pol.name}</strong>
                     <StatusBadge tone="accent">{pol.tierCode}</StatusBadge>
                   </div>
-                  <span {...stylex.props(styles.mono)}>
+                  <span {...stylex.props(ui.mono)}>
                     Calendar:{" "}
                     {pol.calendarId
                       ? (calendars.find((c) => c.id === pol.calendarId)?.name ??
@@ -1828,17 +1591,14 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
               ))}
             </section>
             {canManageTenantCatalog ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>Create SLA Policy</h2>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>Create SLA Policy</h2>
                 <form
                   onChange={slaDraft.edit}
                   onSubmit={handleCreateSla}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={slaNameId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={slaNameId} {...stylex.props(ui.label)}>
                     <span>Policy Name</span>
                     <input
                       id={slaNameId}
@@ -1848,13 +1608,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setSlaName(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={slaCalendarId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={slaCalendarId} {...stylex.props(ui.label)}>
                     <span>Business Calendar</span>
                     <select
                       id={slaCalendarId}
@@ -1862,7 +1619,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setSlaSelectedCalendarId(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="">None (24x7 continuous SLA clock)</option>
                       {calendars.map((cal) => (
@@ -1872,10 +1629,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={slaTierId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={slaTierId} {...stylex.props(ui.label)}>
                     <span>SLA Tier</span>
                     <select
                       id={slaTierId}
@@ -1883,7 +1637,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setSlaTier(e.target.value as SlaTierCode)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="platinum">Platinum (24x7)</option>
                       <option value="gold">Gold</option>
@@ -1911,9 +1665,9 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
           tabId="maintenance"
           activeTab={activeTab}
         >
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <h2 {...stylex.props(ui.heading)}>
                 Scheduled Maintenance Windows
               </h2>
               {maintQuery.isError ? (
@@ -1927,21 +1681,21 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 />
               ) : null}
               {!activeTenantId ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   Select a Target Tenant to inspect maintenance windows.
                 </p>
               ) : maintWindows.length === 0 && !maintQuery.isLoading ? (
-                <p {...stylex.props(styles.metaText)}>
+                <p {...stylex.props(ui.meta)}>
                   No maintenance windows scheduled for this tenant.
                 </p>
               ) : null}
               {maintWindows.map((win) => (
-                <div key={win.id} {...stylex.props(styles.listItem)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={win.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{win.title}</strong>
                     <StatusBadge tone="warning">{win.windowKind}</StatusBadge>
                   </div>
-                  <span {...stylex.props(styles.mono)}>
+                  <span {...stylex.props(ui.mono)}>
                     {win.affectedSidUris.join(", ")} |{" "}
                     {win.icalRrule || "One-off"}
                   </span>
@@ -1949,19 +1703,16 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
               ))}
             </section>
             {canManageTenantCatalog ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Schedule Maintenance Window
                 </h2>
                 <form
                   onChange={maintenanceDraft.edit}
                   onSubmit={handleCreateMaint}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={maintTitleId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={maintTitleId} {...stylex.props(ui.label)}>
                     <span>Window Title</span>
                     <input
                       id={maintTitleId}
@@ -1972,13 +1723,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setMaintTitle(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={maintKindId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={maintKindId} {...stylex.props(ui.label)}>
                     <span>Window Kind</span>
                     <select
                       id={maintKindId}
@@ -1989,7 +1737,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                           e.target.value as MaintenanceWindowKind,
                         )
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="maintenance_suppress_alarms">
                         Planned Maintenance (Suppress Alarms)
@@ -1999,10 +1747,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       </option>
                     </select>
                   </label>
-                  <label
-                    htmlFor={maintUriId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={maintUriId} {...stylex.props(ui.label)}>
                     <span>Affected SID URI</span>
                     <input
                       id={maintUriId}
@@ -2016,13 +1761,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setMaintUri(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <div {...stylex.props(styles.inlineGrid)}>
+                  <div {...stylex.props(ui.metrics)}>
                     <label
                       htmlFor={maintStartsAtId}
-                      {...stylex.props(styles.fieldLabel)}
+                      {...stylex.props(ui.label)}
                     >
                       <span>Starts At</span>
                       <input
@@ -2034,13 +1779,10 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           setMaintStartsAt(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
-                    <label
-                      htmlFor={maintEndsAtId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={maintEndsAtId} {...stylex.props(ui.label)}>
                       <span>Ends At</span>
                       <input
                         id={maintEndsAtId}
@@ -2051,14 +1793,12 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           setMaintEndsAt(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
                   </div>
                   {maintenanceTimeError ? (
-                    <p {...stylex.props(styles.errorText)}>
-                      {maintenanceTimeError}
-                    </p>
+                    <p {...stylex.props(ui.error)}>{maintenanceTimeError}</p>
                   ) : null}
                   <div>
                     <Button
@@ -2087,8 +1827,8 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         title="Confirm GitOps Drift Lock Override"
         allowBackdropDismiss={false}
       >
-        <div {...stylex.props(styles.formStack)}>
-          <p {...stylex.props(styles.metaText)}>
+        <div {...stylex.props(ui.formStack)}>
+          <p {...stylex.props(ui.meta)}>
             You are breaking the GitOps management lock on blueprint{" "}
             <strong>
               {bpKey.trim()}@v{bpMajorVersion}.{bpMinorVersion}
@@ -2101,13 +1841,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
             </strong>
             .
           </p>
-          <div {...stylex.props(styles.listItem)}>
+          <div {...stylex.props(ui.listItem)}>
             <strong>Affected Managed Revisions</strong>
-            <div {...stylex.props(styles.mono)}>
+            <div {...stylex.props(ui.mono)}>
               Target Major: v{bpMajorVersion} (publishing v{bpMajorVersion}.
               {bpMinorVersion})
             </div>
-            <div {...stylex.props(styles.mono)}>
+            <div {...stylex.props(ui.mono)}>
               Currently GitOps-managed:{" "}
               {managedRevisionsForKeyAndOwner
                 .map(
@@ -2117,7 +1857,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
                 .join(", ")}
             </div>
           </div>
-          <div {...stylex.props(styles.buttonRow)}>
+          <div {...stylex.props(ui.buttonRow)}>
             <Button
               data-autofocus="true"
               onClick={() => setPendingGitopsConfirm(false)}

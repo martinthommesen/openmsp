@@ -14,6 +14,7 @@ import * as stylex from "@stylexjs/stylex"
 import { useForm } from "@tanstack/react-form"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import { ui } from "./workspace.styles"
 export type BlueprintPropertySpec = NormalizedBlueprintPropertySpec
 export type ParsedBlueprintJsonSchema = NormalizedBlueprintSchema
 
@@ -331,7 +332,7 @@ const styles = stylex.create({
   },
   fieldGrid: {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(12rem, 1fr))",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 12rem), 1fr))",
     gap: "0.625rem",
     alignItems: "start",
   },
@@ -352,68 +353,8 @@ const styles = stylex.create({
     fontWeight: 550,
     color: tokens.textSecondary,
   },
-  hintText: {
-    margin: 0,
-    fontSize: "0.725rem",
-    color: tokens.textSecondary,
-  },
-  branchSelect: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "1.875rem",
-    paddingBlock: "0.25rem",
-    paddingInline: "0.5rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSubtle,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.75rem",
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.125rem",
-    paddingBlock: "0.375rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
   inputInvalid: {
     borderColor: tokens.criticalText,
-  },
-  textarea: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "4.25rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    resize: "vertical",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
   },
   checkboxRow: {
     display: "inline-flex",
@@ -443,13 +384,6 @@ const styles = stylex.create({
     fontSize: "0.75rem",
     fontWeight: 550,
     color: tokens.criticalText,
-  },
-  footerRow: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
   },
 })
 
@@ -768,7 +702,7 @@ export function DynamicBlueprintForm(props: {
                                 nextIdx,
                               )
                             }}
-                            {...stylex.props(styles.branchSelect)}
+                            {...stylex.props(ui.field, ui.full)}
                           >
                             {unionBranches.map((br, idx) => (
                               <option key={idx} value={String(idx)}>
@@ -813,7 +747,7 @@ export function DynamicBlueprintForm(props: {
                             <span>{labelText}</span>
                           </label>
                           {hasDesc ? (
-                            <p id={descId} {...stylex.props(styles.hintText)}>
+                            <p id={descId} {...stylex.props(ui.meta)}>
                               {spec.description}
                             </p>
                           ) : null}
@@ -829,7 +763,7 @@ export function DynamicBlueprintForm(props: {
                             {!isReq ? " (Optional)" : ""}
                           </legend>
                           {hasDesc ? (
-                            <p id={descId} {...stylex.props(styles.hintText)}>
+                            <p id={descId} {...stylex.props(ui.meta)}>
                               {spec.description}
                             </p>
                           ) : null}
@@ -901,7 +835,7 @@ export function DynamicBlueprintForm(props: {
                           </label>
 
                           {hasDesc ? (
-                            <p id={descId} {...stylex.props(styles.hintText)}>
+                            <p id={descId} {...stylex.props(ui.meta)}>
                               {spec.description}
                             </p>
                           ) : null}
@@ -941,7 +875,8 @@ export function DynamicBlueprintForm(props: {
                                 )
                               }
                               {...stylex.props(
-                                styles.input,
+                                ui.field,
+                                ui.full,
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             />
@@ -971,7 +906,8 @@ export function DynamicBlueprintForm(props: {
                                 )
                               }
                               {...stylex.props(
-                                styles.input,
+                                ui.field,
+                                ui.full,
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             >
@@ -1018,7 +954,8 @@ export function DynamicBlueprintForm(props: {
                                 )
                               }
                               {...stylex.props(
-                                styles.input,
+                                ui.field,
+                                ui.full,
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             />
@@ -1047,7 +984,8 @@ export function DynamicBlueprintForm(props: {
                                 )
                               }
                               {...stylex.props(
-                                styles.textarea,
+                                ui.field,
+                                ui.textarea,
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             />
@@ -1082,7 +1020,8 @@ export function DynamicBlueprintForm(props: {
                                 )
                               }
                               {...stylex.props(
-                                styles.input,
+                                ui.field,
+                                ui.full,
                                 Boolean(activeError) && styles.inputInvalid,
                               )}
                             />
@@ -1104,7 +1043,7 @@ export function DynamicBlueprintForm(props: {
         </fieldset>
       ))}
 
-      <div {...stylex.props(styles.footerRow)}>
+      <div {...stylex.props(ui.rowBetween)}>
         <StatusBadge tone="neutral">{props.blueprintKey}</StatusBadge>
         <Button type="submit" variant="primary" disabled={submitting}>
           {submitting ? "Submitting..." : props.submitLabel}

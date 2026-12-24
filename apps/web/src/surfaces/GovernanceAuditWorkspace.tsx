@@ -24,8 +24,10 @@ import {
 } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
   useDraft,
@@ -74,107 +76,14 @@ const statementVerificationKey = (
   `${tenantId}|${s.id}|${String(statementRevisionOf(s))}|${s.jcsStatementSha256}`
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
   buttonRow: {
     display: "inline-flex",
     alignItems: "center",
     gap: "0.5rem",
     flexWrap: "wrap",
   },
-  rangeControlsRow: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
   rangeInputWrap: {
     width: "7.5rem",
-  },
-  table: {
-    width: "100%",
-    borderCollapse: "collapse",
-  },
-  tr: {
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  trSelected: {
-    backgroundColor: tokens.bgSelected,
-  },
-  td: {
-    paddingBlock: "0.4375rem",
-    paddingInline: "0.75rem",
-    fontSize: "0.78125rem",
-    fontVariantNumeric: "tabular-nums",
-    verticalAlign: "middle",
-  },
-  mono: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.725rem",
-    color: tokens.textSecondary,
-    wordBreak: "break-all",
   },
   proofBox: {
     display: "flex",
@@ -186,62 +95,6 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: tokens.borderDefault,
     backgroundColor: tokens.bgCanvas,
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-  },
-  itemRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  rowBetween: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  metricGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(9rem, 1fr))",
-    gap: "0.5rem",
   },
   metricCell: {
     display: "flex",
@@ -263,16 +116,6 @@ const styles = stylex.create({
     fontSize: "0.9375rem",
     fontWeight: 650,
     color: tokens.textPrimary,
-  },
-  metaText: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textSecondary,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.criticalText,
   },
 })
 
@@ -360,13 +203,12 @@ function GovernanceAuditEditor(
     readonly initialTab?: GovernanceTab
   },
 ) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
     useShellContext()
 
   const tabPrefix = useId()
-  const targetTenantSelectId = useId()
   const ledgerCaptionId = useId()
   const auditFromSeqId = useId()
   const auditToSeqId = useId()
@@ -1334,14 +1176,14 @@ function GovernanceAuditEditor(
     (id || "Aggregate Read-Only")
 
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -1350,42 +1192,11 @@ function GovernanceAuditEditor(
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="Governance & Audit"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -1403,10 +1214,10 @@ function GovernanceAuditEditor(
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="audit" activeTab={safeActiveTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Hash-Chained Audit Ledger ({entries.length}
                   {highestObservedSeq > 0n
                     ? `, head #${String(highestObservedSeq)}`
@@ -1436,13 +1247,10 @@ function GovernanceAuditEditor(
 
               <form
                 onSubmit={handleApplyAuditRange}
-                {...stylex.props(styles.rangeControlsRow)}
+                {...stylex.props(ui.fieldRow)}
               >
                 <div {...stylex.props(styles.rangeInputWrap)}>
-                  <label
-                    htmlFor={auditFromSeqId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={auditFromSeqId} {...stylex.props(ui.label)}>
                     <span>From Seq</span>
                     <input
                       id={auditFromSeqId}
@@ -1452,15 +1260,12 @@ function GovernanceAuditEditor(
                       min={1}
                       value={fromSeqInput}
                       onChange={(e) => setFromSeqInput(e.target.value)}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                 </div>
                 <div {...stylex.props(styles.rangeInputWrap)}>
-                  <label
-                    htmlFor={auditToSeqId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={auditToSeqId} {...stylex.props(ui.label)}>
                     <span>To Seq</span>
                     <input
                       id={auditToSeqId}
@@ -1470,7 +1275,7 @@ function GovernanceAuditEditor(
                       placeholder="latest"
                       value={toSeqInput}
                       onChange={(e) => setToSeqInput(e.target.value)}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                 </div>
@@ -1529,7 +1334,7 @@ function GovernanceAuditEditor(
                 ariaLabelledBy={ledgerCaptionId}
                 maxHeight="16rem"
               >
-                <table {...stylex.props(styles.table)}>
+                <table {...stylex.props(ui.table)}>
                   <VisuallyHidden as="caption" id={ledgerCaptionId}>
                     Per-tenant OpenBao HMAC audit ledger entries
                   </VisuallyHidden>
@@ -1545,15 +1350,15 @@ function GovernanceAuditEditor(
                     {entries.map((entry) => {
                       const seq = entry.seal?.tenantSeq ?? 0n
                       return (
-                        <tr key={String(seq)} {...stylex.props(styles.tr)}>
-                          <td {...stylex.props(styles.td)}>#{String(seq)}</td>
-                          <td {...stylex.props(styles.td)}>
+                        <tr key={String(seq)} {...stylex.props(ui.tableRow)}>
+                          <td {...stylex.props(ui.cell)}>#{String(seq)}</td>
+                          <td {...stylex.props(ui.cell)}>
                             {entry.seal?.action}
                           </td>
-                          <td {...stylex.props(styles.td, styles.mono)}>
+                          <td {...stylex.props(ui.cell, ui.mono)}>
                             {(entry.seal?.entryHash ?? "").slice(0, 18)}...
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             <Button
                               compact
                               disabled={!activeTenantId}
@@ -1571,9 +1376,9 @@ function GovernanceAuditEditor(
               </ResponsiveTableRegion>
             </section>
 
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   S3 Object Lock WORM Merkle Anchors ({anchors.length})
                 </h2>
                 <StatusBadge tone="healthy">RFC-6962 COMPLIANCE</StatusBadge>
@@ -1591,24 +1396,24 @@ function GovernanceAuditEditor(
               ) : null}
 
               {anchors.map((a) => (
-                <div key={String(a.id)} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={String(a.id)} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>
                       Anchor #{String(a.id)} (seq {String(a.fromSeq)}..
                       {String(a.toSeq)})
                     </strong>
                     <StatusBadge tone="accent">WORM Locked</StatusBadge>
                   </div>
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     Root: {a.merkleRootSha256}
                   </div>
-                  <div {...stylex.props(styles.mono)}>{a.wormObjectUri}</div>
+                  <div {...stylex.props(ui.mono)}>{a.wormObjectUri}</div>
                 </div>
               ))}
 
               {visibleProof ? (
                 <div {...stylex.props(styles.proofBox)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>
                       RFC-6962 Inclusion Proof (Seq #
                       {String(visibleProof.tenantSeq)},{" "}
@@ -1628,17 +1433,17 @@ function GovernanceAuditEditor(
                         : "Verification Mismatch"}
                     </StatusBadge>
                   </div>
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     Leaf (0x00 || entry_hash): {visibleProof.leafHashSha256}
                   </div>
                   {visibleProof.proofPath.map((step, idx) => (
-                    <div key={idx} {...stylex.props(styles.mono)}>
+                    <div key={idx} {...stylex.props(ui.mono)}>
                       Level {idx + 1} (0x01,{" "}
                       {step.siblingIsLeft ? "left sibling" : "right sibling"}):{" "}
                       {step.siblingHashSha256}
                     </div>
                   ))}
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     Transit Sig:{" "}
                     {visibleProof.anchor?.openbaoTransitSig ?? "n/a"}
                   </div>
@@ -1653,10 +1458,10 @@ function GovernanceAuditEditor(
           tabId="metering"
           activeTab={safeActiveTab}
         >
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Signed TMF635 Usage &amp; SLA Statements ({statements.length}
                   {totalStatementsCount > statements.length
                     ? ` of ${totalStatementsCount}`
@@ -1681,7 +1486,7 @@ function GovernanceAuditEditor(
                 ariaLabelledBy={meteringCaptionId}
                 maxHeight="15rem"
               >
-                <table {...stylex.props(styles.table)}>
+                <table {...stylex.props(ui.table)}>
                   <VisuallyHidden as="caption" id={meteringCaptionId}>
                     Per-period OpenBao-HMAC-signed TMF635 tenant usage and SLA
                     statements
@@ -1715,21 +1520,21 @@ function GovernanceAuditEditor(
                           key={stmtKey}
                           onClick={() => setSelectedStatementKey(stmtKey)}
                           {...stylex.props(
-                            styles.tr,
-                            isSelected && styles.trSelected,
+                            ui.tableRow,
+                            isSelected && ui.selectedRow,
                           )}
                         >
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             <strong>{stmt.billingPeriod}</strong>
-                            <div {...stylex.props(styles.mono)}>
+                            <div {...stylex.props(ui.mono)}>
                               rev {String(statementRevisionOf(stmt))}
                             </div>
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             {String(stmt.activeSubjectSeats)} seats /{" "}
                             {String(stmt.workItemsTotal)} items
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             <StatusBadge
                               tone={
                                 stmt.slaBreachedCount > 0n
@@ -1742,7 +1547,7 @@ function GovernanceAuditEditor(
                               )}
                             </StatusBadge>
                           </td>
-                          <td {...stylex.props(styles.td)}>
+                          <td {...stylex.props(ui.cell)}>
                             <div {...stylex.props(styles.buttonRow)}>
                               <Button
                                 compact
@@ -1792,7 +1597,7 @@ function GovernanceAuditEditor(
 
               {inspectedStatement ? (
                 <>
-                  <div {...stylex.props(styles.metricGrid)}>
+                  <div {...stylex.props(ui.metrics)}>
                     <div {...stylex.props(styles.metricCell)}>
                       <span {...stylex.props(styles.metricLabel)}>
                         Active Subject Seats
@@ -1837,14 +1642,14 @@ function GovernanceAuditEditor(
                     </div>
                   </div>
                   <div {...stylex.props(styles.proofBox)}>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       Period: {inspectedStatement.billingPeriod} | Revision:{" "}
                       {String(statementRevisionOf(inspectedStatement))}
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       JCS SHA-256: {inspectedStatement.jcsStatementSha256}
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       OpenBao HMAC: {inspectedStatement.openbaoTransitHmac}
                     </div>
                   </div>
@@ -1854,24 +1659,24 @@ function GovernanceAuditEditor(
               {visibleCsvPreview ? (
                 <div {...stylex.props(styles.proofBox)}>
                   <strong>Signed RFC-4180 CSV Export</strong>
-                  <div {...stylex.props(styles.mono)}>{visibleCsvPreview}</div>
+                  <div {...stylex.props(ui.mono)}>{visibleCsvPreview}</div>
                 </div>
               ) : null}
             </section>
 
             {isMsp ? (
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Generate Billing Period Statement
                 </h2>
                 <form
                   onChange={statementDraft.edit}
                   onSubmit={handleGenerateStatementSubmit}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
                   <label
                     htmlFor={billingPeriodInputId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Billing Period (YYYY-MM UTC)</span>
                     <input
@@ -1887,7 +1692,7 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setBillingPeriodInput(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <div>
@@ -1909,10 +1714,10 @@ function GovernanceAuditEditor(
 
         {canManageScim ? (
           <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
-            <div {...stylex.props(styles.twoCol)}>
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+            <div {...stylex.props(ui.columns)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     SCIM 2.0 Bearer Tokens ({scimTokens.length})
                   </h2>
                   <StatusBadge tone="accent">/scim/v2/Users</StatusBadge>
@@ -1931,7 +1736,7 @@ function GovernanceAuditEditor(
 
                 {issuedPlaintextScimToken ? (
                   <div {...stylex.props(styles.proofBox)}>
-                    <div {...stylex.props(styles.rowBetween)}>
+                    <div {...stylex.props(ui.rowBetween)}>
                       <strong>One-Time SCIM 2.0 Bearer Secret</strong>
                       <Button
                         compact
@@ -1940,15 +1745,15 @@ function GovernanceAuditEditor(
                         Clear Secret
                       </Button>
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       {issuedPlaintextScimToken}
                     </div>
                   </div>
                 ) : null}
 
                 {scimTokens.map((tok) => (
-                  <div key={tok.id} {...stylex.props(styles.itemRow)}>
-                    <div {...stylex.props(styles.rowBetween)}>
+                  <div key={tok.id} {...stylex.props(ui.listItem)}>
+                    <div {...stylex.props(ui.rowBetween)}>
                       <strong>{tok.description}</strong>
                       <Button
                         compact
@@ -1960,7 +1765,7 @@ function GovernanceAuditEditor(
                         Revoke Token
                       </Button>
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       Prefix: {tok.tokenPrefix}... (SHA-256 stored)
                     </div>
                   </div>
@@ -1969,12 +1774,9 @@ function GovernanceAuditEditor(
                 <form
                   onChange={tokenDraft.edit}
                   onSubmit={handleCreateScimToken}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={scimDescInputId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={scimDescInputId} {...stylex.props(ui.label)}>
                     <span>IdP Directory Connector Label</span>
                     <input
                       id={scimDescInputId}
@@ -1984,7 +1786,7 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setScimTokenDesc(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <div>
@@ -1999,9 +1801,9 @@ function GovernanceAuditEditor(
                 </form>
               </section>
 
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     SCIM Group Role Mappings ({scimMappings.length})
                   </h2>
                   <StatusBadge tone="neutral">SpiceDB ReBAC</StatusBadge>
@@ -2019,8 +1821,8 @@ function GovernanceAuditEditor(
                 ) : null}
 
                 {scimMappings.map((m) => (
-                  <div key={m.id} {...stylex.props(styles.itemRow)}>
-                    <div {...stylex.props(styles.rowBetween)}>
+                  <div key={m.id} {...stylex.props(ui.listItem)}>
+                    <div {...stylex.props(ui.rowBetween)}>
                       <strong>{m.scimGroupKey}</strong>
                       <div {...stylex.props(styles.buttonRow)}>
                         <StatusBadge tone="healthy">
@@ -2043,11 +1845,11 @@ function GovernanceAuditEditor(
                 <form
                   onChange={mappingDraft.edit}
                   onSubmit={handleUpsertScimMapping}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
                   <label
                     htmlFor={scimGroupKeyInputId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>IdP SCIM Group Display Name or External ID</span>
                     <input
@@ -2061,12 +1863,12 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setScimGroupKey(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <label
                     htmlFor={scimRelationSelectId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Target Tenant SpiceDB Relation</span>
                     <select
@@ -2075,7 +1877,7 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setScimRelation(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="client_admin">
                         client_admin (Client Admin)
@@ -2111,20 +1913,17 @@ function GovernanceAuditEditor(
 
         {isMsp ? (
           <TabPanel idPrefix={tabPrefix} tabId="jit" activeTab={safeActiveTab}>
-            <div {...stylex.props(styles.twoCol)}>
-              <section {...stylex.props(styles.card)}>
-                <h2 {...stylex.props(styles.heading)}>
+            <div {...stylex.props(ui.columns)}>
+              <section {...stylex.props(ui.panel)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Request Ticket-Verified JIT / Customer Lockbox
                 </h2>
                 <form
                   onChange={jitDraft.edit}
                   onSubmit={handleRequestJit}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={jitTenantId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={jitTenantId} {...stylex.props(ui.label)}>
                     <span>Restricted Tenant</span>
                     <select
                       id={jitTenantId}
@@ -2132,7 +1931,7 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setJitTargetTenant(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="">
                         Select restricted tenant explicitly
@@ -2148,10 +1947,7 @@ function GovernanceAuditEditor(
                       ))}
                     </select>
                   </label>
-                  <label
-                    htmlFor={jitTicketId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={jitTicketId} {...stylex.props(ui.label)}>
                     <span>Active Incident Display Key</span>
                     <input
                       id={jitTicketId}
@@ -2165,13 +1961,10 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setJitTicket(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={jitReasonId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={jitReasonId} {...stylex.props(ui.label)}>
                     <span>Audit Justification</span>
                     <input
                       id={jitReasonId}
@@ -2182,7 +1975,7 @@ function GovernanceAuditEditor(
                       onChange={(e) => {
                         setJitJustification(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <div {...stylex.props(styles.buttonRow)}>
@@ -2213,10 +2006,10 @@ function GovernanceAuditEditor(
 
         {isMsp ? (
           <TabPanel idPrefix={tabPrefix} tabId="gdpr" activeTab={safeActiveTab}>
-            <div {...stylex.props(styles.twoCol)}>
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+            <div {...stylex.props(ui.columns)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     Subject Vault &amp; Crypto-Shredding ({subjects.length})
                   </h2>
                 </div>
@@ -2233,10 +2026,7 @@ function GovernanceAuditEditor(
                 ) : null}
 
                 <search>
-                  <label
-                    htmlFor={emailLookupId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={emailLookupId} {...stylex.props(ui.label)}>
                     <span>Blind-Index Exact Email Lookup</span>
                     <input
                       id={emailLookupId}
@@ -2247,14 +2037,14 @@ function GovernanceAuditEditor(
                       value={lookupEmail}
                       onChange={(e) => setLookupEmail(e.target.value)}
                       placeholder="henrik.solberg@fjordbank.no"
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                 </search>
 
-                <label htmlFor={gdprRefId} {...stylex.props(styles.fieldLabel)}>
+                <label htmlFor={gdprRefId} {...stylex.props(ui.label)}>
                   <span>GDPR Art. 17 Request Reference (Required)</span>
-                  <span id={gdprRefHintId} {...stylex.props(styles.metaText)}>
+                  <span id={gdprRefHintId} {...stylex.props(ui.meta)}>
                     Enter an authorized privacy ticket or legal request
                     reference before initiating irreversible subject erasure.
                   </span>
@@ -2272,16 +2062,16 @@ function GovernanceAuditEditor(
                       setGdprRef(e.target.value)
                       erasureDraft.edit()
                     }}
-                    {...stylex.props(styles.input)}
+                    {...stylex.props(ui.field, ui.full)}
                   />
                 </label>
 
                 {subjects.map((sub) => (
                   <div
                     key={sub.subjectPseudonymId}
-                    {...stylex.props(styles.itemRow)}
+                    {...stylex.props(ui.listItem)}
                   >
-                    <div {...stylex.props(styles.rowBetween)}>
+                    <div {...stylex.props(ui.rowBetween)}>
                       <strong>{sub.displayName}</strong>
                       <StatusBadge
                         tone={sub.isShredded ? "critical" : "healthy"}
@@ -2289,7 +2079,7 @@ function GovernanceAuditEditor(
                         {sub.isShredded ? "DEK Shredded" : "Encrypted Vault"}
                       </StatusBadge>
                     </div>
-                    <div {...stylex.props(styles.mono)}>
+                    <div {...stylex.props(ui.mono)}>
                       Pseudonym: {sub.subjectPseudonymId}
                       {sub.email ? ` | ${sub.email}` : ""}
                     </div>
@@ -2338,24 +2128,24 @@ function GovernanceAuditEditor(
         allowBackdropDismiss={false}
       >
         {pendingErasureSubject ? (
-          <div {...stylex.props(styles.formStack)}>
-            <p {...stylex.props(styles.metaText)}>
+          <div {...stylex.props(ui.formStack)}>
+            <p {...stylex.props(ui.meta)}>
               Crypto-shredding permanently destroys the per-subject DEK unless a
               NIS2 forensic hold defers execution. Verify the target pseudonym
               and request reference carefully.
             </p>
             <div {...stylex.props(styles.proofBox)}>
-              <div {...stylex.props(styles.mono)}>
+              <div {...stylex.props(ui.mono)}>
                 Tenant: {tenantNameById(pendingErasureSubject.tenantId)} (
                 {pendingErasureSubject.tenantId})
               </div>
-              <div {...stylex.props(styles.mono)}>
+              <div {...stylex.props(ui.mono)}>
                 Subject: {pendingErasureSubject.displayName}
               </div>
-              <div {...stylex.props(styles.mono)}>
+              <div {...stylex.props(ui.mono)}>
                 Target Pseudonym: {pendingErasureSubject.subjectPseudonymId}
               </div>
-              <div {...stylex.props(styles.mono)}>
+              <div {...stylex.props(ui.mono)}>
                 GDPR Reference: {gdprRef.trim()}
               </div>
             </div>
@@ -2390,8 +2180,8 @@ function GovernanceAuditEditor(
         allowBackdropDismiss={false}
       >
         {pendingNewRevisionPeriod ? (
-          <div {...stylex.props(styles.formStack)}>
-            <p {...stylex.props(styles.metaText)}>
+          <div {...stylex.props(ui.formStack)}>
+            <p {...stylex.props(ui.meta)}>
               A signed TMF635 statement already exists for{" "}
               <strong>{pendingNewRevisionPeriod.billingPeriod}</strong> (latest
               revision rev {String(pendingNewRevisionPeriod.existingRevision)}).

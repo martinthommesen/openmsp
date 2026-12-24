@@ -5,6 +5,7 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useRef, useState } from "react"
 
+import { ui } from "./workspace.styles"
 import {
   type ActivePersona,
   formatAttachmentByteSize,
@@ -24,49 +25,14 @@ const styles = stylex.create({
     borderTopStyle: "solid",
     borderTopColor: tokens.borderDefault,
   },
-  headerRow: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
   title: {
     margin: 0,
     fontSize: "0.78125rem",
     fontWeight: 650,
   },
-  uploadRow: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    flex: "1 1 11rem",
-  },
   fileInput: {
     fontSize: "0.75rem",
     color: tokens.textPrimary,
-  },
-  select: {
-    minHeight: "1.875rem",
-    paddingBlock: "0.1875rem",
-    paddingInline: "0.5rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.75rem",
   },
   downloadBanner: {
     display: "flex",
@@ -127,11 +93,6 @@ const styles = stylex.create({
     fontFamily: tokens.fontMono,
     fontSize: "0.6875rem",
     color: tokens.textSecondary,
-  },
-  actions: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
   },
 })
 
@@ -398,11 +359,11 @@ export function WorkItemAttachmentsPanel(props: {
 
   return (
     <div {...stylex.props(styles.box)}>
-      <div {...stylex.props(styles.headerRow)}>
-        <h4 {...stylex.props(styles.title)}>
+      <div {...stylex.props(ui.rowBetween)}>
+        <h3 {...stylex.props(styles.title)}>
           Verified Attachments (
           {attachmentsQuery.isPending ? "..." : attachments.length})
-        </h4>
+        </h3>
         <StatusBadge tone="neutral">SHA-256 + MIME Verified</StatusBadge>
       </div>
 
@@ -431,10 +392,8 @@ export function WorkItemAttachmentsPanel(props: {
 
       {downloadHref ? (
         <div role="status" {...stylex.props(styles.downloadBanner)}>
-          <span>
-            Signed attachment download ready: {downloadHref.filename}
-          </span>
-          <div {...stylex.props(styles.actions)}>
+          <span>Signed attachment download ready: {downloadHref.filename}</span>
+          <div {...stylex.props(ui.control)}>
             {safeHttpDownloadUrl ? (
               <a
                 href={safeHttpDownloadUrl}
@@ -461,8 +420,8 @@ export function WorkItemAttachmentsPanel(props: {
         </div>
       ) : null}
 
-      <div {...stylex.props(styles.uploadRow)}>
-        <label htmlFor={fileInputId} {...stylex.props(styles.fieldLabel)}>
+      <div {...stylex.props(ui.fieldRow)}>
+        <label htmlFor={fileInputId} {...stylex.props(ui.label, ui.grow)}>
           <span>Attach diagnostic log, PDF, or screenshot</span>
           <input
             id={fileInputId}
@@ -474,7 +433,7 @@ export function WorkItemAttachmentsPanel(props: {
         </label>
 
         {props.persona.role !== "client_requester" ? (
-          <label htmlFor={visSelectId} {...stylex.props(styles.fieldLabel)}>
+          <label htmlFor={visSelectId} {...stylex.props(ui.label, ui.grow)}>
             <span>Attachment Visibility</span>
             <select
               id={visSelectId}
@@ -482,7 +441,7 @@ export function WorkItemAttachmentsPanel(props: {
               onChange={(e) =>
                 setVisibility(Number(e.target.value) as VisibilityTier)
               }
-              {...stylex.props(styles.select)}
+              {...stylex.props(ui.field)}
             >
               {props.persona.role === "msp_operator" ? (
                 <option value={VisibilityTier.MSP_INTERNAL}>
@@ -511,7 +470,7 @@ export function WorkItemAttachmentsPanel(props: {
                   {att.sha256Digest.slice(0, 14)}...
                 </div>
               </div>
-              <div {...stylex.props(styles.actions)}>
+              <div {...stylex.props(ui.control)}>
                 <Button
                   compact
                   onClick={() => void handleDownload(att.id, att.filename)}

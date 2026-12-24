@@ -11,6 +11,7 @@ import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import React, { useEffect, useId, useMemo, useState } from "react"
 
+import { ui } from "./workspace.styles"
 const styles = stylex.create({
   wrapper: {
     display: "flex",
@@ -96,13 +97,6 @@ const styles = stylex.create({
     borderStyle: "solid",
     borderColor: tokens.borderDefault,
     backgroundColor: tokens.bgSubtle,
-  },
-  detailHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
   },
   monoUri: {
     fontFamily: tokens.fontMono,
@@ -362,7 +356,7 @@ export function BlastRadiusGraph(props: {
 
       {activeNode ? (
         <div {...stylex.props(styles.detailCard)}>
-          <div {...stylex.props(styles.detailHeader)}>
+          <div {...stylex.props(ui.rowBetween)}>
             <strong>{activeNode.displayName}</strong>
             <StatusBadge
               tone={activeNode.requireClientProdCosign ? "warning" : "neutral"}

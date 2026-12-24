@@ -32,5 +32,11 @@
 
 ## 3. `@openmsp/ui` 100% StyleX Design System & Scoped Portal Branding (ADR 0009)
 
-- **Zero Global `.css` Files**: All tokens (`tokens.stylex.ts`), light/dark themes (`themes.stylex.ts`), and zero-dependency Modern HTML5 primitives (`ModalDialog` `<dialog closedby="any">`, `SortableTh` `<th aria-sort>`, `ResponsiveTableRegion`, `Button`, `StatusBadge`) live in `@openmsp/ui` and compile at build time via `@stylexjs/unplugin/vite` (`@layer` atomic CSS).
+- **Zero Global `.css` Files**: Paired light and dark tokens (`tokens.stylex.ts`) and native HTML primitives (`ModalDialog` `<dialog closedby="any">`, `SortableTh` `<th aria-sort>`, `ResponsiveTableRegion`, `Button`, `StatusBadge`) live in `@openmsp/ui` and compile at build time via `@stylexjs/unplugin/vite` (`@layer` atomic CSS).
 - **Invariant SRE Console vs. Scoped White-Label Portal**: The Operator Command Console uses a fixed light/dark SRE palette, while runtime `WhiteLabelConfig.primaryColorHex` values are validated via Effect `Schema`, quantized to 8-bit `#RRGGBB` before WCAG `4.5:1` contrast verification, and scoped strictly to the Client Self-Service Portal container via StyleX dynamic style functions.
+
+## 4. Operator navigation and queue
+
+The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
+
+The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. Sorting by SLA uses the displayed countdown, including pauses.

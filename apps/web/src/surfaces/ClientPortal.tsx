@@ -11,7 +11,6 @@ import {
 import {
   Button,
   ClientPortalBrandScope,
-  type ColorSchemePreference,
   InlineAlert,
   LiveStatusRegion,
   StatusBadge,
@@ -31,12 +30,13 @@ import React, {
   useState,
 } from "react"
 
+import { AccountControls } from "../components/AccountControls"
+import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useShellContext } from "../router"
 import {
   approvalsCollection,
-  beginOidcPkceAuthorizeFlow,
   getControlPlaneAuthConfig,
   isTerminalWorkItemState,
   isWorkspaceEligibleRole,
@@ -66,21 +66,15 @@ const styles = stylex.create({
     gap: "0.75rem",
     flexWrap: "wrap",
     paddingBlock: "0.75rem",
-    paddingInline: "1.25rem",
+    paddingInline: "clamp(0.75rem, 2vw, 1.5rem)",
     backgroundColor: tokens.bgSurface,
     borderBottomWidth: "1px",
     borderBottomStyle: "solid",
     borderBottomColor: tokens.borderDefault,
   },
-  brandGroup: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.625rem",
-    flexWrap: "wrap",
-  },
   brandTitle: {
     margin: 0,
-    fontSize: "0.9375rem",
+    fontSize: "1.25rem",
     fontWeight: 700,
   },
   domainText: {
@@ -88,50 +82,15 @@ const styles = stylex.create({
     fontSize: "0.75rem",
     color: tokens.textSecondary,
   },
-  controls: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  inlineControlGroup: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-  },
-  inlineControlLabel: {
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    whiteSpace: "nowrap",
-  },
-  select: {
-    minHeight: "2rem",
-    paddingBlock: "0.25rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.78125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
   navLink: {
     display: "inline-flex",
     alignItems: "center",
-    minHeight: "2rem",
+    minHeight: { default: "2.125rem", "@media (pointer: coarse)": "2.625rem" },
     paddingInline: "0.625rem",
     borderRadius: tokens.radiusSm,
     borderWidth: "1px",
     borderStyle: "solid",
-    borderColor: tokens.borderDefault,
+    borderColor: tokens.borderStrong,
     color: tokens.textPrimary,
     textDecoration: "none",
     fontSize: "0.78125rem",
@@ -150,43 +109,10 @@ const styles = stylex.create({
     width: "100%",
     boxSizing: "border-box",
     marginInline: "auto",
-    padding: "1.25rem",
+    padding: "clamp(0.75rem, 2vw, 1.5rem)",
     display: "flex",
     flexDirection: "column",
     gap: "1rem",
-  },
-  gridTwo: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "1rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "1rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  cardTitle: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
   },
   cfsRow: {
     display: "flex",
@@ -234,45 +160,6 @@ const styles = stylex.create({
   intentInputWrap: {
     flex: "1 1 14rem",
   },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.125rem",
-    paddingBlock: "0.375rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  label: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-  },
-  mutedText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
-  },
-  buttonRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
 })
 
 interface PortalScopedDraft {
@@ -289,17 +176,11 @@ const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
   selectedServiceUri: "",
 }
 
-export function ClientPortal(props: {
-  readonly scheme: ColorSchemePreference
-  readonly onChangeScheme: (next: ColorSchemePreference) => void
-}) {
-  const { persona, devAuthEnabled, sessionVault, switchPersona, signOut } =
-    useShellContext()
+export function ClientPortal() {
+  const { persona, devAuthEnabled, switchPersona } = useShellContext()
   const authCfg = getControlPlaneAuthConfig()
-  const personaSelectId = useId()
 
   const orgSelectId = useId()
-  const schemeSelectId = useId()
   const intentInputId = useId()
   const blueprintSelectId = useId()
   const ticketTitleId = useId()
@@ -835,7 +716,7 @@ export function ClientPortal(props: {
         <LiveStatusRegion message={statusMsg} />
 
         <header {...stylex.props(styles.header)}>
-          <div {...stylex.props(styles.brandGroup)}>
+          <div {...stylex.props(ui.brand)}>
             <h1 {...stylex.props(styles.brandTitle)}>
               {activeTenant?.whiteLabelConfig?.brandName ??
                 activeTenant?.displayName ??
@@ -846,13 +727,10 @@ export function ClientPortal(props: {
             </span>
           </div>
 
-          <div {...stylex.props(styles.controls)}>
+          <div {...stylex.props(ui.actions)}>
             {portalTenants.length > 1 ? (
-              <div {...stylex.props(styles.inlineControlGroup)}>
-                <label
-                  htmlFor={orgSelectId}
-                  {...stylex.props(styles.inlineControlLabel)}
-                >
+              <div {...stylex.props(ui.control)}>
+                <label htmlFor={orgSelectId} {...stylex.props(ui.controlLabel)}>
                   Organization
                 </label>
                 <select
@@ -861,7 +739,7 @@ export function ClientPortal(props: {
                   onChange={(e) => {
                     setTenantId(e.target.value)
                   }}
-                  {...stylex.props(styles.select)}
+                  {...stylex.props(ui.field)}
                 >
                   {portalTenants.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -872,93 +750,13 @@ export function ClientPortal(props: {
               </div>
             ) : null}
 
-            {devAuthEnabled ? (
-              <div {...stylex.props(styles.inlineControlGroup)}>
-                <label
-                  htmlFor={personaSelectId}
-                  {...stylex.props(styles.inlineControlLabel)}
-                >
-                  Persona
-                </label>
-                <select
-                  id={personaSelectId}
-                  value={persona.actorId}
-                  onChange={(e) => {
-                    const next =
-                      PERSONA_PRESETS.find(
-                        (p) => p.actorId === e.target.value,
-                      ) ?? PERSONA_PRESETS[0]!
-                    void switchPersona(next)
-                  }}
-                  {...stylex.props(styles.select)}
-                >
-                  {PERSONA_PRESETS.map((p) => (
-                    <option key={p.actorId} value={p.actorId}>
-                      {p.displayName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : sessionVault?.oidcAuthenticated ? (
-              <div {...stylex.props(styles.inlineControlGroup)}>
-                <StatusBadge tone="healthy">{persona.displayName}</StatusBadge>
-                <Button compact onClick={() => void signOut()}>
-                  Sign Out
-                </Button>
-              </div>
-            ) : (
-              <Button
-                compact
-                variant="primary"
-                onClick={() => {
-                  void (async () => {
-                    try {
-                      const flow = await beginOidcPkceAuthorizeFlow({
-                        redirectUri: `${window.location.origin}/auth/callback`,
-                        returnToPath: "/portal",
-                      })
-                      window.location.assign(flow.authorizationUrl)
-                    } catch (err) {
-                      setFormError(
-                        err instanceof Error
-                          ? err.message
-                          : "OIDC sign-in failed to start",
-                      )
-                    }
-                  })()
-                }}
-              >
-                Sign in with OIDC
-              </Button>
-            )}
-
+            <AccountControls onError={setFormError} />
             {isWorkspaceEligibleRole(persona.role) &&
             authCfg.operator_console_enabled !== false ? (
               <Link to="/triage" {...stylex.props(styles.navLink)}>
                 Operator Console
               </Link>
             ) : null}
-
-            <div {...stylex.props(styles.inlineControlGroup)}>
-              <label
-                htmlFor={schemeSelectId}
-                {...stylex.props(styles.inlineControlLabel)}
-              >
-                Theme
-              </label>
-              <select
-                id={schemeSelectId}
-                value={props.scheme}
-                onChange={(e) =>
-                  props.onChangeScheme(e.target.value as ColorSchemePreference)
-                }
-                {...stylex.props(styles.select)}
-              >
-                <option value="system">System</option>
-                <option value="light">Light</option>
-                <option value="dark">Dark</option>
-              </select>
-            </div>
           </div>
         </header>
 
@@ -990,11 +788,11 @@ export function ClientPortal(props: {
             />
           ) : null}
 
-          <div {...stylex.props(styles.gridTwo)}>
+          <div {...stylex.props(ui.columns)}>
             {/* Left Column: Subscribed Services + Prod Co-Sign Queue + Active Requests & Attachments */}
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.cardTitle)}>Subscribed Services</h2>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>Subscribed Services</h2>
                 {cfsQuery.isPending ? (
                   <StatusBadge tone="neutral">Loading</StatusBadge>
                 ) : cfsQuery.isError ? (
@@ -1020,7 +818,7 @@ export function ClientPortal(props: {
               {!cfsQuery.isPending &&
               !cfsQuery.isError &&
               subscribedServices.length === 0 ? (
-                <p {...stylex.props(styles.mutedText)}>
+                <p {...stylex.props(ui.meta)}>
                   No subscribed customer-facing services are currently attached
                   to this organization.
                 </p>
@@ -1053,8 +851,8 @@ export function ClientPortal(props: {
 
               {pendingClientApprovals.length > 0 ? (
                 <>
-                  <div {...stylex.props(styles.cardHeader)}>
-                    <h3 {...stylex.props(styles.cardTitle)}>
+                  <div {...stylex.props(ui.panelHeader)}>
+                    <h3 {...stylex.props(ui.heading)}>
                       Production Changes Awaiting Co-Sign
                     </h3>
                     <StatusBadge tone="warning">
@@ -1096,8 +894,8 @@ export function ClientPortal(props: {
                 </>
               ) : null}
 
-              <div {...stylex.props(styles.cardHeader)}>
-                <h3 {...stylex.props(styles.cardTitle)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h3 {...stylex.props(ui.heading)}>
                   Tickets &amp; Service Orders ({clientVisibleItems.length})
                 </h3>
                 {persona.role === "client_requester" ? (
@@ -1139,7 +937,7 @@ export function ClientPortal(props: {
                           : "Support Ticket"}
                       </div>
                     </div>
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.actions)}>
                       <StatusBadge
                         tone={
                           isTerminalWorkItemState(wi.lifecycleState)
@@ -1174,8 +972,8 @@ export function ClientPortal(props: {
 
               {latestUsageStatement && persona.role !== "client_requester" ? (
                 <>
-                  <div {...stylex.props(styles.cardHeader)}>
-                    <h3 {...stylex.props(styles.cardTitle)}>
+                  <div {...stylex.props(ui.panelHeader)}>
+                    <h3 {...stylex.props(ui.heading)}>
                       Usage &amp; SLA Statement (
                       {latestUsageStatement.billingPeriod})
                     </h3>
@@ -1212,9 +1010,9 @@ export function ClientPortal(props: {
             </section>
 
             {/* Right Column: RAG Conversational Deflection + Dynamic Blueprint Catalog Ordering */}
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.cardTitle)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Conversational Intake &amp; Catalog
                 </h2>
                 <Button
@@ -1234,10 +1032,7 @@ export function ClientPortal(props: {
                   onSubmit={(e) => void handleRouteIntent(e)}
                   {...stylex.props(styles.intentStack)}
                 >
-                  <label
-                    htmlFor={intentInputId}
-                    {...stylex.props(styles.label)}
-                  >
+                  <label htmlFor={intentInputId} {...stylex.props(ui.label)}>
                     <span>
                       Describe your request or issue for instant knowledge
                       matching
@@ -1255,7 +1050,7 @@ export function ClientPortal(props: {
                         onChange={(e) =>
                           patchCurrentDraft({ intentInput: e.target.value })
                         }
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </div>
                     <Button type="submit" variant="secondary">
@@ -1272,7 +1067,7 @@ export function ClientPortal(props: {
                       key={cite.id}
                       {...stylex.props(styles.citationCard)}
                     >
-                      <div {...stylex.props(styles.buttonRow)}>
+                      <div {...stylex.props(ui.actions)}>
                         <strong>{cite.title}</strong>
                         <StatusBadge tone="accent">
                           Match {Math.round(cite.similarityScore * 100)}%
@@ -1281,7 +1076,7 @@ export function ClientPortal(props: {
                       <p {...stylex.props(styles.citationSnippet)}>
                         {cite.snippetMd}
                       </p>
-                      <div {...stylex.props(styles.buttonRow)}>
+                      <div {...stylex.props(ui.actions)}>
                         <Button
                           compact
                           variant="primary"
@@ -1324,10 +1119,7 @@ export function ClientPortal(props: {
                   onSubmit={(e) => void handleCreateSupportTicket(e)}
                   {...stylex.props(styles.intentStack)}
                 >
-                  <label
-                    htmlFor={ticketTitleId}
-                    {...stylex.props(styles.label)}
-                  >
+                  <label htmlFor={ticketTitleId} {...stylex.props(ui.label)}>
                     <span>Support Ticket Summary (required)</span>
                     <input
                       id={ticketTitleId}
@@ -1339,10 +1131,10 @@ export function ClientPortal(props: {
                         patchCurrentDraft({ supportTitle: e.target.value })
                       }
                       placeholder="API gateway timeout in staging"
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label htmlFor={ticketDescId} {...stylex.props(styles.label)}>
+                  <label htmlFor={ticketDescId} {...stylex.props(ui.label)}>
                     <span>Impact &amp; Reproduction Details</span>
                     <input
                       id={ticketDescId}
@@ -1355,12 +1147,12 @@ export function ClientPortal(props: {
                         })
                       }
                       placeholder="Include request IDs or affected endpoints"
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   <label
                     htmlFor={ticketServiceSelectId}
-                    {...stylex.props(styles.label)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Affected Subscribed Service (Optional)</span>
                     <select
@@ -1372,7 +1164,7 @@ export function ClientPortal(props: {
                           selectedServiceUri: e.target.value,
                         })
                       }
-                      {...stylex.props(styles.select)}
+                      {...stylex.props(ui.field)}
                     >
                       <option value="">No specific service</option>
                       {subscribedServices.map((cfs) => (
@@ -1409,7 +1201,7 @@ export function ClientPortal(props: {
 
                   <label
                     htmlFor={orderServiceSelectId}
-                    {...stylex.props(styles.label)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Target Subscribed Service (Optional)</span>
                     <select
@@ -1420,7 +1212,7 @@ export function ClientPortal(props: {
                           selectedServiceUri: e.target.value,
                         })
                       }
-                      {...stylex.props(styles.select)}
+                      {...stylex.props(ui.field)}
                     >
                       <option value="">No specific service</option>
                       {subscribedServices.map((cfs) => (
@@ -1433,7 +1225,7 @@ export function ClientPortal(props: {
 
                   <label
                     htmlFor={blueprintSelectId}
-                    {...stylex.props(styles.label)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>Catalog Blueprint</span>
                     <select
@@ -1447,7 +1239,7 @@ export function ClientPortal(props: {
                         setSuggestion(undefined)
                         setFormError(null)
                       }}
-                      {...stylex.props(styles.select)}
+                      {...stylex.props(ui.field)}
                     >
                       {catalogSpecs.map((bp) => (
                         <option key={bp.id} value={bp.id}>

@@ -11,8 +11,10 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useId, useMemo, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
   useDraft,
@@ -66,141 +68,6 @@ const isValidTenantOpenBaoRef = (tenantId: string, ref: string): boolean => {
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
-  itemRow: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  rowBetween: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  buttonRow: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.375rem",
-    flexWrap: "wrap",
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-  },
-  hintText: {
-    margin: 0,
-    fontSize: "0.725rem",
-    color: tokens.textSecondary,
-  },
-  errorText: {
-    margin: 0,
-    fontSize: "0.75rem",
-    color: tokens.criticalText,
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-  },
-  mono: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
-    wordBreak: "break-all",
-  },
   emptyText: {
     margin: 0,
     fontSize: "0.8125rem",
@@ -217,14 +84,13 @@ export function IntegrationsWorkspace() {
 }
 
 function IntegrationsEditor(props: { readonly scope: TenantScope }) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
-  const { persona, authorizedTenants } = useShellContext()
+  const { persona } = useShellContext()
   const canManageIntegrations =
     persona.role === "msp_operator" || persona.role === "client_admin"
 
   const tabPrefix = useId()
-  const targetTenantSelectId = useId()
   const connNameId = useId()
   const connTypeId = useId()
   const connPlaneId = useId()
@@ -599,19 +465,15 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
     }
   }
 
-  const tenantNameById = (id: string) =>
-    authorizedTenants.find((t) => t.id === id)?.displayName ??
-    (id || "Aggregate Read-Only")
-
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -620,42 +482,11 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="Integrations"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -684,16 +515,16 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="connectors" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Connector Bindings ({bindings.length})
                 </h2>
               </div>
 
               {connectorsQuery.isError ? (
-                <div {...stylex.props(styles.formStack)}>
+                <div {...stylex.props(ui.formStack)}>
                   <InlineAlert
                     tone="error"
                     message={
@@ -728,10 +559,10 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
               ) : null}
 
               {bindings.map((b) => (
-                <div key={b.id} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={b.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{b.name}</strong>
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.buttonRow)}>
                       <StatusBadge
                         tone={
                           b.executionPlane === "EDGE_MTLS"
@@ -746,14 +577,14 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       </StatusBadge>
                     </div>
                   </div>
-                  <div {...stylex.props(styles.mono)}>
+                  <div {...stylex.props(ui.mono)}>
                     {b.connectorType}
                     {b.edgeZone ? ` | spiffe-zone=${b.edgeZone}` : ""}
                     {b.secretRefUri ? ` | ${b.secretRefUri}` : ""}
                     {b.inboundHmacRef ? ` | hmac=${b.inboundHmacRef}` : ""}
                   </div>
                   {canManageIntegrations ? (
-                    <div {...stylex.props(styles.buttonRow)}>
+                    <div {...stylex.props(ui.buttonRow)}>
                       <Button
                         compact
                         disabled={!activeTenantId}
@@ -784,12 +615,12 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
             </section>
 
             {canManageIntegrations ? (
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     Register MCP / Telemetry Connector
                   </h2>
-                  <div {...stylex.props(styles.buttonRow)}>
+                  <div {...stylex.props(ui.buttonRow)}>
                     <Button compact onClick={applyKubernetesPreset}>
                       Kubernetes SID Preset
                     </Button>
@@ -802,12 +633,9 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                 <form
                   onChange={connectorDraft.edit}
                   onSubmit={handleRegisterConnector}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={connNameId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={connNameId} {...stylex.props(ui.label)}>
                     <span>Binding Name</span>
                     <input
                       id={connNameId}
@@ -817,13 +645,10 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnName(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={connTypeId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={connTypeId} {...stylex.props(ui.label)}>
                     <span>Connector Type</span>
                     <input
                       id={connTypeId}
@@ -836,13 +661,10 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnType(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={connPlaneId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={connPlaneId} {...stylex.props(ui.label)}>
                     <span>Execution Plane</span>
                     <select
                       id={connPlaneId}
@@ -850,7 +672,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnPlane(e.target.value as ExecutionPlane)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="EDGE_MTLS">
                         EDGE_MTLS (Outbound SPIFFE Edge Worker)
@@ -861,10 +683,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                     </select>
                   </label>
                   {connPlane === "EDGE_MTLS" ? (
-                    <label
-                      htmlFor={connZoneId}
-                      {...stylex.props(styles.fieldLabel)}
-                    >
+                    <label htmlFor={connZoneId} {...stylex.props(ui.label)}>
                       <span>SPIFFE Edge Zone</span>
                       <input
                         id={connZoneId}
@@ -877,14 +696,11 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                         onChange={(e) => {
                           setConnZone(e.target.value)
                         }}
-                        {...stylex.props(styles.input)}
+                        {...stylex.props(ui.field, ui.full)}
                       />
                     </label>
                   ) : null}
-                  <label
-                    htmlFor={connSecretId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={connSecretId} {...stylex.props(ui.label)}>
                     <span>
                       Secret Reference URI (leave blank for EDGE_MTLS in-cluster
                       SA)
@@ -905,11 +721,11 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnSecret(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   {!controlPlaneSecretValid ? (
-                    <p {...stylex.props(styles.errorText)}>
+                    <p {...stylex.props(ui.error)}>
                       CONTROL_PLANE secret reference must start with{" "}
                       {`openbao://tenants/${activeTenantId}/`} without path
                       traversal.
@@ -917,15 +733,12 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                   ) : null}
                   <label
                     htmlFor={connInboundHmacId}
-                    {...stylex.props(styles.fieldLabel)}
+                    {...stylex.props(ui.label)}
                   >
                     <span>
                       Inbound Webhook HMAC Secret Reference (Optional)
                     </span>
-                    <span
-                      id={connInboundHmacHintId}
-                      {...stylex.props(styles.hintText)}
-                    >
+                    <span id={connInboundHmacHintId} {...stylex.props(ui.meta)}>
                       Leave blank unless verifying inbound webhooks. When set,
                       must match{" "}
                       {`openbao://tenants/${activeTenantId || "<tenant-id>"}/<key>`}
@@ -944,20 +757,17 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnInboundHmacRef(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   {!inboundHmacValid ? (
-                    <p {...stylex.props(styles.errorText)}>
+                    <p {...stylex.props(ui.error)}>
                       Inbound HMAC reference must begin with{" "}
                       {`openbao://tenants/${activeTenantId}/`} and cannot
                       contain .., \, or %.
                     </p>
                   ) : null}
-                  <label
-                    htmlFor={connConfigId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={connConfigId} {...stylex.props(ui.label)}>
                     <span>Discovery &amp; Remediation Scope JSON</span>
                     <input
                       id={connConfigId}
@@ -969,13 +779,11 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setConnConfigJson(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   {k8sControlPlaneError ? (
-                    <p {...stylex.props(styles.errorText)}>
-                      {k8sControlPlaneError}
-                    </p>
+                    <p {...stylex.props(ui.error)}>{k8sControlPlaneError}</p>
                   ) : null}
                   <div>
                     <Button
@@ -1001,10 +809,10 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="webhooks" activeTab={activeTab}>
-          <div {...stylex.props(styles.twoCol)}>
-            <section {...stylex.props(styles.card)}>
-              <div {...stylex.props(styles.cardHeader)}>
-                <h2 {...stylex.props(styles.heading)}>
+          <div {...stylex.props(ui.columns)}>
+            <section {...stylex.props(ui.panel)}>
+              <div {...stylex.props(ui.panelHeader)}>
+                <h2 {...stylex.props(ui.heading)}>
                   Subscriptions &amp; Delivery Queue
                 </h2>
                 {canManageIntegrations ? (
@@ -1054,21 +862,21 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
               ) : null}
 
               {subscriptions.map((sub) => (
-                <div key={sub.id} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={sub.id} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <strong>{sub.tmfApiCode}</strong>
                     <StatusBadge tone={sub.active ? "healthy" : "neutral"}>
                       {sub.active ? "Active" : "Paused"}
                     </StatusBadge>
                   </div>
-                  <div {...stylex.props(styles.mono)}>{sub.callbackUrl}</div>
-                  <div {...stylex.props(styles.mono)}>{sub.queryFilter}</div>
+                  <div {...stylex.props(ui.mono)}>{sub.callbackUrl}</div>
+                  <div {...stylex.props(ui.mono)}>{sub.queryFilter}</div>
                 </div>
               ))}
 
               {deliveries.map((deliv) => (
-                <div key={String(deliv.id)} {...stylex.props(styles.itemRow)}>
-                  <div {...stylex.props(styles.rowBetween)}>
+                <div key={String(deliv.id)} {...stylex.props(ui.listItem)}>
+                  <div {...stylex.props(ui.rowBetween)}>
                     <span>
                       Delivery #{String(deliv.id)} (seq{" "}
                       {String(deliv.jetstreamSeq)})
@@ -1090,9 +898,9 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
             </section>
 
             {canManageIntegrations ? (
-              <section {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.cardHeader)}>
-                  <h2 {...stylex.props(styles.heading)}>
+              <section {...stylex.props(ui.panel)}>
+                <div {...stylex.props(ui.panelHeader)}>
+                  <h2 {...stylex.props(ui.heading)}>
                     Register TMF688 /hub Subscription
                   </h2>
                 </div>
@@ -1100,12 +908,9 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                 <form
                   onChange={webhookDraft.edit}
                   onSubmit={handleRegisterHubSub}
-                  {...stylex.props(styles.formStack)}
+                  {...stylex.props(ui.formStack)}
                 >
-                  <label
-                    htmlFor={hubApiId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={hubApiId} {...stylex.props(ui.label)}>
                     <span>TMF Open API v5 Code</span>
                     <select
                       id={hubApiId}
@@ -1113,7 +918,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setHubApiCode(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     >
                       <option value="TMF621">TMF621 Trouble Ticket</option>
                       <option value="TMF641">TMF641 Service Ordering</option>
@@ -1125,10 +930,7 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       <option value="TMF656">TMF656 Service Problem</option>
                     </select>
                   </label>
-                  <label
-                    htmlFor={hubUrlId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={hubUrlId} {...stylex.props(ui.label)}>
                     <span>HTTPS Callback URL</span>
                     <input
                       id={hubUrlId}
@@ -1141,13 +943,10 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setHubCallbackUrl(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={hubQueryId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={hubQueryId} {...stylex.props(ui.label)}>
                     <span>Event Filter Query</span>
                     <input
                       id={hubQueryId}
@@ -1159,18 +958,12 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setHubFilter(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
-                  <label
-                    htmlFor={hubSecretId}
-                    {...stylex.props(styles.fieldLabel)}
-                  >
+                  <label htmlFor={hubSecretId} {...stylex.props(ui.label)}>
                     <span>HMAC Signing Secret Reference (Optional)</span>
-                    <span
-                      id={hubSecretHintId}
-                      {...stylex.props(styles.hintText)}
-                    >
+                    <span id={hubSecretHintId} {...stylex.props(ui.meta)}>
                       Leave blank for unsigned callbacks, or specify a
                       tenant-scoped OpenBao URI:{" "}
                       {`openbao://tenants/${activeTenantId || "<tenant-id>"}/hub/signing-key`}
@@ -1188,11 +981,11 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
                       onChange={(e) => {
                         setHubHmacSecret(e.target.value)
                       }}
-                      {...stylex.props(styles.input)}
+                      {...stylex.props(ui.field, ui.full)}
                     />
                   </label>
                   {!hubHmacValid ? (
-                    <p {...stylex.props(styles.errorText)}>
+                    <p {...stylex.props(ui.error)}>
                       HMAC signing secret reference must begin with{" "}
                       {`openbao://tenants/${activeTenantId}/`} without path
                       traversal.

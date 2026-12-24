@@ -5,8 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./palette": "./src/palette.ts",
-    "./tokens.stylex": "./src/tokens.stylex.ts",
-    "./themes.stylex": "./src/themes.stylex.ts"
+    "./tokens.stylex": "./src/tokens.stylex.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit",

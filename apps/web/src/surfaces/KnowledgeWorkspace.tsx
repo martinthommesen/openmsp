@@ -11,8 +11,10 @@ import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useRef, useState } from "react"
 
+import { ui } from "../components/workspace.styles"
 import {
   TenantWorkspace,
+  WorkspaceHeading,
   type TenantScope,
   useTenantSwitch,
 } from "../components/TenantWorkspace"
@@ -40,170 +42,8 @@ const linkAbortSignals = (
 }
 
 const styles = stylex.create({
-  page: {
-    display: "flex",
-    flexDirection: "column",
-    minHeight: "100dvh",
-  },
-  main: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.875rem",
-    padding: "0.875rem 1rem",
-    flex: 1,
-  },
-  scopeBar: {
-    display: "flex",
-    alignItems: "flex-end",
-    justifyContent: "space-between",
-    gap: "0.75rem",
-    flexWrap: "wrap",
-    padding: "0.625rem 0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  scopeSelectWrap: {
-    minWidth: "16rem",
-    flex: "0 1 24rem",
-  },
-  twoCol: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(22rem, 1fr))",
-    gap: "0.875rem",
-    alignItems: "start",
-  },
-  card: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.75rem",
-    padding: "0.875rem",
-    backgroundColor: tokens.bgSurface,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    borderRadius: tokens.radiusMd,
-  },
-  cardHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-    paddingBottom: "0.5rem",
-    borderBottomWidth: "1px",
-    borderBottomStyle: "solid",
-    borderBottomColor: tokens.borderDefault,
-  },
-  heading: {
-    margin: 0,
-    fontSize: "0.875rem",
-    fontWeight: 650,
-  },
-  searchRow: {
-    display: "flex",
-    alignItems: "flex-end",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  fieldLabel: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    fontSize: "0.75rem",
-    fontWeight: 550,
-    color: tokens.textSecondary,
-    flex: "1 1 12rem",
-  },
-  input: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "2.0625rem",
-    paddingBlock: "0.3125rem",
-    paddingInline: "0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontSans,
-    fontSize: "0.8125rem",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
-  textarea: {
-    boxSizing: "border-box",
-    width: "100%",
-    minHeight: "7rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-    color: tokens.textPrimary,
-    fontFamily: tokens.fontMono,
-    fontSize: "0.78125rem",
-    resize: "vertical",
-    ":focus-visible": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.focusRing,
-    },
-  },
   promoTextarea: {
     minHeight: "12rem",
-  },
-  resultCard: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.375rem",
-    padding: "0.625rem 0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  resultHeader: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  snippet: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    color: tokens.textPrimary,
-  },
-  buttonRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  formStack: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.625rem",
-  },
-  metaText: {
-    margin: 0,
-    fontSize: "0.78125rem",
-    color: tokens.textSecondary,
-  },
-  mono: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
-    wordBreak: "break-all",
   },
 })
 
@@ -224,11 +64,10 @@ export function KnowledgeWorkspace(props: { readonly initialQuery?: string }) {
 function KnowledgeEditor(
   props: { readonly scope: TenantScope } & { readonly initialQuery?: string },
 ) {
-  const { activeTenantId, isAggregateScope } = props.scope
+  const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, authorizedTenants } = useShellContext()
 
-  const targetTenantSelectId = useId()
   const searchInputId = useId()
   const titleInputId = useId()
   const kindSelectId = useId()
@@ -500,14 +339,14 @@ function KnowledgeEditor(
     (id || "Aggregate Read-Only")
 
   return (
-    <div {...stylex.props(styles.page)}>
+    <div {...stylex.props(ui.page)}>
       <LiveStatusRegion message={statusMsg} />
       <OperatorShellHeader
         onTenantChange={requestHeaderTenantChange}
         onBannerMessage={(msg) => setBanner(msg)}
       />
 
-      <main {...stylex.props(styles.main)}>
+      <main {...stylex.props(ui.main)}>
         {banner ? (
           <InlineAlert
             tone={banner.tone}
@@ -516,42 +355,11 @@ function KnowledgeEditor(
           />
         ) : null}
 
-        <section
-          aria-label="Target tenant scope"
-          {...stylex.props(styles.scopeBar)}
-        >
-          <div {...stylex.props(styles.scopeSelectWrap)}>
-            <label
-              htmlFor={targetTenantSelectId}
-              {...stylex.props(styles.fieldLabel)}
-            >
-              <span>Target Tenant</span>
-              <select
-                id={targetTenantSelectId}
-                value={activeTenantId}
-                disabled={Boolean(persona.boundTenantId)}
-                onChange={(e) => requestTargetTenantChange(e.target.value)}
-                {...stylex.props(styles.input)}
-              >
-                {isAggregateScope ? (
-                  <option value="">
-                    Select target tenant (aggregate view is read-only)
-                  </option>
-                ) : null}
-                {authorizedTenants.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.displayName} ({t.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <StatusBadge tone={activeTenantId ? "healthy" : "warning"}>
-            {activeTenantId
-              ? `Scoped: ${tenantNameById(activeTenantId)}`
-              : "Aggregate Read-Only"}
-          </StatusBadge>
-        </section>
+        <WorkspaceHeading
+          title="Knowledge"
+          scope={props.scope}
+          onTargetChange={requestTargetTenantChange}
+        />
 
         {!activeTenantId ? (
           <InlineAlert
@@ -560,10 +368,10 @@ function KnowledgeEditor(
           />
         ) : null}
 
-        <div {...stylex.props(styles.twoCol)}>
-          <section {...stylex.props(styles.card)}>
-            <div {...stylex.props(styles.cardHeader)}>
-              <h2 {...stylex.props(styles.heading)}>
+        <div {...stylex.props(ui.columns)}>
+          <section {...stylex.props(ui.panel)}>
+            <div {...stylex.props(ui.panelHeader)}>
+              <h2 {...stylex.props(ui.heading)}>
                 Hybrid RRF Knowledge Search ({results.length})
               </h2>
               <StatusBadge tone="accent">bge-m3 1024d + FTS</StatusBadge>
@@ -572,11 +380,11 @@ function KnowledgeEditor(
             <search>
               <form
                 onSubmit={handleSearchSubmit}
-                {...stylex.props(styles.searchRow)}
+                {...stylex.props(ui.fieldRow)}
               >
                 <label
                   htmlFor={searchInputId}
-                  {...stylex.props(styles.fieldLabel)}
+                  {...stylex.props(ui.label, ui.grow)}
                 >
                   <span>Semantic &amp; Lexical Query</span>
                   <input
@@ -585,7 +393,7 @@ function KnowledgeEditor(
                     value={queryText}
                     onChange={(e) => setQueryText(e.target.value)}
                     placeholder="Search runbooks, postmortems, or error signatures"
-                    {...stylex.props(styles.input)}
+                    {...stylex.props(ui.field, ui.full)}
                   />
                 </label>
                 <Button type="submit" disabled={!activeTenantId}>
@@ -595,7 +403,7 @@ function KnowledgeEditor(
             </search>
 
             {searchQuery.isError ? (
-              <div {...stylex.props(styles.formStack)}>
+              <div {...stylex.props(ui.formStack)}>
                 <InlineAlert
                   tone="error"
                   message={
@@ -613,25 +421,25 @@ function KnowledgeEditor(
             ) : null}
 
             {!activeTenantId ? (
-              <p {...stylex.props(styles.metaText)}>
+              <p {...stylex.props(ui.meta)}>
                 Select a Target Tenant to search knowledge entries.
               </p>
             ) : searchQuery.isLoading ? (
-              <p {...stylex.props(styles.metaText)}>
-                Searching knowledge base...
-              </p>
+              <p {...stylex.props(ui.meta)}>Searching knowledge base...</p>
             ) : results.length === 0 && !searchQuery.isError ? (
-              <p {...stylex.props(styles.metaText)}>
+              <p {...stylex.props(ui.meta)}>
                 No matching knowledge entries found.
               </p>
             ) : null}
 
             {results.map((item) => (
-              <article key={item.id} {...stylex.props(styles.resultCard)}>
-                <div {...stylex.props(styles.resultHeader)}>
+              <article key={item.id} {...stylex.props(ui.listItem)}>
+                <div {...stylex.props(ui.rowBetween)}>
                   <strong>{item.title}</strong>
-                  <div {...stylex.props(styles.buttonRow)}>
-                    <StatusBadge tone="neutral">{item.entryKind}</StatusBadge>
+                  <div {...stylex.props(ui.actions)}>
+                    {item.entryKind ? (
+                      <StatusBadge tone="neutral">{item.entryKind}</StatusBadge>
+                    ) : null}
                     <StatusBadge tone="accent">
                       RRF {item.similarityScore.toFixed(2)}
                     </StatusBadge>
@@ -646,9 +454,9 @@ function KnowledgeEditor(
                     </StatusBadge>
                   </div>
                 </div>
-                <p {...stylex.props(styles.snippet)}>{item.snippetMd}</p>
+                <p {...stylex.props(ui.description)}>{item.snippetMd}</p>
                 {persona.role === "msp_operator" ? (
-                  <div {...stylex.props(styles.buttonRow)}>
+                  <div {...stylex.props(ui.actions)}>
                     <Button
                       compact
                       disabled={!activeTenantId || loadingPromotionId !== null}
@@ -672,18 +480,15 @@ function KnowledgeEditor(
             ))}
           </section>
 
-          <section {...stylex.props(styles.card)}>
-            <div {...stylex.props(styles.cardHeader)}>
-              <h2 {...stylex.props(styles.heading)}>Author Runbook or FAQ</h2>
+          <section {...stylex.props(ui.panel)}>
+            <div {...stylex.props(ui.panelHeader)}>
+              <h2 {...stylex.props(ui.heading)}>Author Runbook or FAQ</h2>
             </div>
 
-            <form
-              onSubmit={handleSaveRunbook}
-              {...stylex.props(styles.formStack)}
-            >
+            <form onSubmit={handleSaveRunbook} {...stylex.props(ui.formStack)}>
               <label
                 htmlFor={titleInputId}
-                {...stylex.props(styles.fieldLabel)}
+                {...stylex.props(ui.label, ui.grow)}
               >
                 <span>Title</span>
                 <input
@@ -693,21 +498,21 @@ function KnowledgeEditor(
                   value={entryTitle}
                   onChange={(e) => setEntryTitle(e.target.value)}
                   placeholder="ArgoCD Sync Quota Exhaustion Recovery"
-                  {...stylex.props(styles.input)}
+                  {...stylex.props(ui.field, ui.full)}
                 />
               </label>
 
-              <div {...stylex.props(styles.searchRow)}>
+              <div {...stylex.props(ui.fieldRow)}>
                 <label
                   htmlFor={kindSelectId}
-                  {...stylex.props(styles.fieldLabel)}
+                  {...stylex.props(ui.label, ui.grow)}
                 >
                   <span>Entry Kind</span>
                   <select
                     id={kindSelectId}
                     value={entryKind}
                     onChange={(e) => setEntryKind(e.target.value)}
-                    {...stylex.props(styles.input)}
+                    {...stylex.props(ui.field, ui.full)}
                   >
                     <option value="RUNBOOK">RUNBOOK</option>
                     <option value="POSTMORTEM">POSTMORTEM</option>
@@ -717,7 +522,7 @@ function KnowledgeEditor(
 
                 <label
                   htmlFor={visSelectId}
-                  {...stylex.props(styles.fieldLabel)}
+                  {...stylex.props(ui.label, ui.grow)}
                 >
                   <span>Visibility Tier</span>
                   <select
@@ -728,7 +533,7 @@ function KnowledgeEditor(
                         Number(e.target.value) as VisibilityTier,
                       )
                     }
-                    {...stylex.props(styles.input)}
+                    {...stylex.props(ui.field, ui.full)}
                   >
                     {persona.role === "msp_operator" ? (
                       <option value={VisibilityTier.MSP_INTERNAL}>
@@ -747,16 +552,17 @@ function KnowledgeEditor(
 
               <label
                 htmlFor={bodyTextareaId}
-                {...stylex.props(styles.fieldLabel)}
+                {...stylex.props(ui.label, ui.grow)}
               >
                 <span>Tokenized Markdown Body</span>
                 <textarea
                   id={bodyTextareaId}
+                  rows={6}
                   required
                   value={entryBody}
                   onChange={(e) => setEntryBody(e.target.value)}
                   placeholder="Step-by-step verification and rollback commands"
-                  {...stylex.props(styles.textarea)}
+                  {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
                 />
               </label>
 
@@ -788,8 +594,8 @@ function KnowledgeEditor(
         allowBackdropDismiss={false}
       >
         {promotionCandidate ? (
-          <div {...stylex.props(styles.formStack)}>
-            <p {...stylex.props(styles.metaText)}>
+          <div {...stylex.props(ui.formStack)}>
+            <p {...stylex.props(ui.meta)}>
               Promoting <strong>{promotionCandidate.entry.title}</strong> from{" "}
               {tenantNameById(promotionCandidate.sourceTenantId)} (pinned source
               version v{String(promotionCandidate.entry.version)},{" "}
@@ -797,11 +603,11 @@ function KnowledgeEditor(
               no tenant-confidential details remain before publishing to the
               MSP-wide library.
             </p>
-            <div {...stylex.props(styles.mono)}>
+            <div {...stylex.props(ui.mono)}>
               Entry ID: {promotionCandidate.entry.id} | Pinned Source Version: v
               {String(promotionCandidate.entry.version)}
             </div>
-            <label htmlFor={promoBodyId} {...stylex.props(styles.fieldLabel)}>
+            <label htmlFor={promoBodyId} {...stylex.props(ui.label, ui.grow)}>
               <span>Full Sanitized Candidate Markdown</span>
               <textarea
                 id={promoBodyId}
@@ -813,10 +619,15 @@ function KnowledgeEditor(
                       : prev,
                   )
                 }
-                {...stylex.props(styles.textarea, styles.promoTextarea)}
+                {...stylex.props(
+                  ui.field,
+                  ui.textarea,
+                  ui.codeInput,
+                  styles.promoTextarea,
+                )}
               />
             </label>
-            <div {...stylex.props(styles.buttonRow)}>
+            <div {...stylex.props(ui.actions)}>
               <Button
                 data-autofocus="true"
                 disabled={confirmingPromotion}

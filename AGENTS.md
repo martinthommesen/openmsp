@@ -10,6 +10,8 @@ When a change requires a one-time migration, reissue, or reset of development da
 
 Use the TanStack and Modern Web Guidance plugins when working on OpenMSP. Trace each change to the affected browser behavior, framework APIs and server contracts. Look up the relevant TanStack guides for the installed packages, including their version-specific implementation notes, and search Modern Web Guidance for each affected web pattern. Read the matching guides before choosing an approach. Check advice against the lockfile, generated types, browser support and tests. If a source is unavailable or disagrees with the installed version, say what you verified and where uncertainty remains.
 
+For interface work, use Impeccable and Modern Web Guidance. Start with the task and the people performing it. Check the production build at narrow and wide widths, in both color schemes, with the keyboard and with representative data. Exercise empty, loading, failed and pending states. Preserve the operator’s tenant context and make the consequences of sensitive actions clear before submission.
+
 ## Design for the next reader
 
 Apply these principles to every change, including tests, documentation, migrations, user interfaces and operational messages.

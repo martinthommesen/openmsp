@@ -628,7 +628,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     expect(field("Incident Page Summary").closest("form")?.querySelector<HTMLButtonElement>('[type="submit"]')?.disabled).toBe(true)
 
     await act(async () => { await mounted.router.navigate({ to: "/blueprints-sla" }) })
-    await selectTargetTenant(host, TENANT_A)
+    const globalTenant = () => findLabeledControl<HTMLSelectElement>(header(), "Tenant", "select")
+    await waitFor(() => expect(globalTenant().value).toBe(TENANT_A))
+    expect(host.querySelector('[aria-label="Target tenant scope"]')).toBeNull()
     const revision = await waitFor(() => {
       const option = Array.from(select("Load Existing Blueprint Revision").options)
         .find(o => o.textContent?.includes("scope.private"))
@@ -640,7 +642,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     expect(select("Owner Scope").value).toBe("tenant")
     await changeHeader(TENANT_B)
     await choose("Discard Drafts")
-    expect(select("Target Tenant").value).toBe(TENANT_B)
+    expect(globalTenant().value).toBe(TENANT_B)
     expect(field("Blueprint Key").value).toBe("")
     expect(field("Blueprint Title").value).toBe("")
     expect(field("Minor Version").value).toBe("0")

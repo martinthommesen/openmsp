@@ -1,13 +1,73 @@
-import { Button, ModalDialog } from "@openmsp/ui"
+import { Button, ModalDialog, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react"
+import React, {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react"
 
 import { useShellContext } from "../router"
+import { ui } from "./workspace.styles"
 
 export interface TenantScope {
   readonly activeTenantId: string
   readonly isAggregateScope: boolean
   readonly selectTarget: (tenantId: string) => void
+}
+
+export function WorkspaceHeading({
+  title,
+  scope,
+  onTargetChange,
+}: {
+  readonly title: string
+  readonly scope: TenantScope
+  readonly onTargetChange: (tenantId: string) => void
+}) {
+  const { authorizedTenants } = useShellContext()
+  const { activeTenantId, isAggregateScope } = scope
+  const tenant = authorizedTenants.find((entry) => entry.id === activeTenantId)
+  const targetId = useId()
+  return (
+    <div {...stylex.props(ui.rowBetween)}>
+      <h1 {...stylex.props(ui.title)}>{title}</h1>
+      {isAggregateScope ? (
+        <section aria-label="Target tenant scope" {...stylex.props(ui.actions)}>
+          <div {...stylex.props(ui.control)}>
+            <label htmlFor={targetId} {...stylex.props(ui.controlLabel)}>
+              Target Tenant
+            </label>
+            <select
+              id={targetId}
+              value={activeTenantId}
+              onChange={(event) => onTargetChange(event.target.value)}
+              {...stylex.props(ui.field)}
+            >
+              <option value="">Choose for this workspace</option>
+              {authorizedTenants.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.displayName} ({entry.id.slice(0, 8)})
+                </option>
+              ))}
+            </select>
+          </div>
+          {tenant ? (
+            <StatusBadge tone="healthy">
+              Scoped: {tenant.displayName}
+            </StatusBadge>
+          ) : (
+            <StatusBadge tone="warning">Aggregate Read-Only</StatusBadge>
+          )}
+        </section>
+      ) : tenant ? (
+        <span {...stylex.props(ui.meta)}>
+          {tenant.displayName} <code>{tenant.id.slice(0, 8)}</code>
+        </span>
+      ) : null}
+    </div>
+  )
 }
 
 type WorkspaceProps = {
