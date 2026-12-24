@@ -174,6 +174,42 @@ Stop new edge dispatches, drain queued and leased tasks and check outstanding pr
 - A disconnected zone needs no manual queue reset. The gateway checks for expired tasks on poll and the control plane sweeps every 15 seconds. Read-only attempts can be leased again before the absolute deadline. Unclaimed tasks and overdue reads report `EXPIRED`. An unconfirmed mutation reports `LEASE_EXPIRED_UNKNOWN_OUTCOME` and requires reconciliation, including when both deadlines have passed. Inspect the provider and execution trace before issuing another change. Stopping the worker cannot undo a request already sent.
 - Check `/readyz` for unacknowledged results. Workers retry transient completion failures and pause polling at the configured backlog limit. After 15 minutes the worker retires an unacknowledged receipt and logs a warning. Inspect the execution trace if this happens. A stale lease is final for that attempt and does not count as success. Preserve the workflow fields in a JSON object within 16,384 UTF-8 bytes and limit error text to 2,048 bytes. Oversized results carry `truncated: true`. The queue retains terminal tasks for 30 minutes. Use the execution trace and audit ledger for longer-lived evidence.
 
+## Subject profiles and SCIM
+
+Pause profile registration, SCIM writes, ticket intake and erasure before applying [migration 040](../../schemas/postgres/040_subject_profiles.sql). Back up the directory and subject key tables according to the tenant retention policy. With a role authorized to read all affected tenants, check for unsupported profiles and duplicate directory identifiers. These checks return identifiers and counts, never names or emails.
+
+```sql
+SELECT tenant_id, subject_pseudonym_id
+FROM public.subject_encryption_keys
+WHERE encrypted_profile_jwe IS NOT NULL
+  AND (key_state <> 'active' OR coalesce(wrapped_dek_ciphertext, '') = ''
+       OR encrypted_profile_jwe NOT LIKE 'subdek:v1:%');
+
+SELECT tenant_id, resource_kind, count(*) AS conflicting_rows
+FROM public.scim_external_identities
+GROUP BY tenant_id, resource_kind, lower(scim_external_id)
+HAVING count(*) > 1;
+```
+
+Resolve every result with the directory owner before rollout. The migration refuses both conditions. Reconcile case variants against the identity provider, including the affected team grants. Verify active profiles read successfully with their original subject keys. A matching prefix cannot establish that a key actually opens its profile. Restore a missing active key from an authorized backup or re-enrol the profile with the owner after assessing any other records encrypted under the missing key. Never reinstate a key for an erased subject. Escalate damaged or previously erased records to the data owner.
+
+Rebuild Go and TypeScript clients together. `UpsertSubject` returns the subject ID and profile version. A lookup accepts exact email, one or more UUIDs, or both. `BatchResolveSubjects` returns each match once. No criteria return no profiles. A directory error means the result is unknown. New registrations reuse the locked key, preserve a later NIS2 hold and reject conflicting identities. Updates cannot restore a shredded pseudonym.
+
+A SCIM User and its profile commit together. A SCIM Group and its team do the same. Duplicate creates return HTTP 409. Read the resource again before updating an existing record. New SCIM User writes keep the display name in the encrypted profile. Provisioning audit entries identify people by pseudonym. Existing sealed entries may still contain external IDs. Include those entries in retention reviews.
+
+Check for old directory copies attached to already erased subjects, including group memberships.
+
+```sql
+SELECT DISTINCT k.tenant_id, k.subject_pseudonym_id
+FROM public.subject_encryption_keys k
+JOIN public.scim_external_identities d ON d.tenant_id = k.tenant_id
+WHERE k.key_state = 'shredded'
+  AND ((d.resource_kind = 'User' AND d.internal_entity_id = k.subject_pseudonym_id)
+       OR (d.resource_kind = 'Group' AND d.raw_groups_json ? k.subject_pseudonym_id::text));
+```
+
+For each affected active tenant follow the erasure repair procedure below. Confirm no directory copies remain. Reconcile the original identity provider to prevent repeated provisioning attempts. Preserve historical seat facts and audit seals. An immutable case reference must contain no personal details.
+
 ## Private command receipts
 
 Stop old control-plane writers and drain outstanding retries before deploying [migration 039](../../schemas/postgres/039_private_command_receipts.sql). Review completed receipts with a database role that can see all command rows. Do not print the response bytes.
@@ -191,7 +227,7 @@ The migration removes the response bytes of old completed requests for those thr
 
 An unchanged request against a `REDACTED` receipt returns `FAILED_PRECONDITION` until expiry. Verify the existing subject or article before making a new change. Sending a fresh key without checking could create a duplicate. After migration, confirm that `SELECT count(*) FROM public.command_idempotency_ledger WHERE status_code = 'REDACTED' AND response_bytes IS NOT NULL` returns zero.
 
-Update generated clients together. `UpsertSubject` and `EraseSubjectPii` require an idempotency key. `UpsertSubject` returns `subject_pseudonym_id`. Read the profile through `BatchResolveSubjects`. Article writes return `knowledge_entry_id`, `version` and the audit seal. Read the current article through `GetKnowledgeEntry` with an authorized tenant. A retry returns the original receipt even if the current record has since changed.
+Update generated clients together. `UpsertSubject` and `EraseSubjectPii` require an idempotency key. `UpsertSubject` returns `subject_pseudonym_id` and `profile_version`. Read the profile through `BatchResolveSubjects`. Article writes return `knowledge_entry_id`, `version` and the audit seal. Read the current article through `GetKnowledgeEntry` with an authorized tenant. A retry returns the original receipt even if the current record has since changed.
 
 ## Knowledge upgrades and erasure
 
@@ -222,7 +258,7 @@ WHERE s.key_state = 'shredded'
       k.title, k.body_tokenized_markdown, k.referenced_subjects, s.subject_pseudonym_id);
 ```
 
-For each affected subject in an active tenant, have an authorized administrator call `EraseSubjectPii` with the original case reference and a **fresh request key**. Reusing the old key returns the previous receipt. Honor any forensic hold and escalate retired tenants to the data owner. Rerun the check until no eligible rows remain. A repair preserves the original shredding timestamp. A concurrent article change can abort the operation. Review the current version and retry the erasure.
+For each affected subject in an active tenant, have an authorized administrator call `BatchResolveSubjects` with the tenant and pseudonym UUID. Review the result, then pass its `profile_version` as `expected_profile_version` to `EraseSubjectPii` with the original case reference and a **fresh request key**. Reusing the old key returns the previous receipt. Honor any forensic hold and escalate retired tenants to the data owner. Rerun the check until no eligible rows remain. A repair preserves the original shredding timestamp. A concurrent article change can abort the operation. Review the current version and retry the erasure.
 
 Each affected article gets a new version. The transaction replaces the old vector or clears it if the embedding service fails or the two-second indexing budget expires. Full-text search continues to work. After restoring the service, an authorized editor can resubmit the reviewed tenant article with its current version to rebuild a missing vector.
 

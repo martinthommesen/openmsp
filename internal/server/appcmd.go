@@ -23,6 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/subject"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
@@ -75,14 +76,17 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
-	case errors.Is(err, postgres.ErrKnowledgeReference), errors.Is(err, postgres.ErrReceiptRedacted):
+	case errors.Is(err, subject.ErrIdentityConflict):
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, subject.ErrErased), errors.Is(err, postgres.ErrKnowledgeReference), errors.Is(err, postgres.ErrReceiptRedacted):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrVersionConflict), errors.Is(err, graph.ErrStaleAlias):
 		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, postgres.ErrTenantExists), errors.Is(err, execution.ErrOperationConflict), errors.Is(err, postgres.ErrBindingExists), errors.Is(err, postgres.ErrWindowExists), errors.Is(err, postgres.ErrIdempotencyConflict), errors.Is(err, blueprint.ErrRevisionConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, postgres.ErrIdempotencyInFlight):
-		return connect.NewError(connect.CodeAborted, err)
+		// Retry the original command. ABORTED would prompt a fresh review and key.
+		return connect.NewError(connect.CodeUnavailable, errors.New("request in progress, retry with the same key"))
 	case errors.Is(err, postgres.ErrInvalidLifecycleState), errors.Is(err, graph.ErrInvalidAlias), errors.Is(err, graph.ErrInvalidAssertion):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, serviceorder.ErrReconcile), errors.Is(err, execution.ErrStaleOperation), errors.Is(err, blueprint.ErrMissingPin), errors.Is(err, execution.ErrAlreadyFinished):
@@ -198,7 +202,7 @@ func runIdempotent[Req proto.Message, T any, P interface {
 			}
 			if existing.Status == "PENDING" {
 				state.idempotencyMu.Unlock()
-				return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("%w: key %q for %s", postgres.ErrIdempotencyInFlight, key, method))
+				return nil, mapStoreErrorToConnect(postgres.ErrIdempotencyInFlight)
 			}
 			cached := append([]byte(nil), existing.ResponseBytes...)
 			state.idempotencyMu.Unlock()

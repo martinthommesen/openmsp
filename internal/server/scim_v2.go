@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +25,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/scim"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -44,27 +44,6 @@ var allowedSCIMGroupRelations = map[string]bool{
 	"client_approver":         true,
 	"client_requester":        true,
 	"client_lockbox_approver": true,
-}
-
-var teamSlugSanitizeRe = regexp.MustCompile(`[^a-z0-9-]+`)
-
-func slugifySCIMGroupName(displayName, fallbackID string) string {
-	lower := strings.ToLower(strings.TrimSpace(displayName))
-	lower = strings.ReplaceAll(lower, "_", "-")
-	lower = strings.ReplaceAll(lower, " ", "-")
-	lower = teamSlugSanitizeRe.ReplaceAllString(lower, "-")
-	lower = strings.Trim(lower, "-")
-	if len(lower) < 3 {
-		short := strings.ReplaceAll(fallbackID, "-", "")
-		if len(short) > 12 {
-			short = short[:12]
-		}
-		lower = "scim-grp-" + strings.ToLower(short)
-	}
-	if len(lower) > 56 {
-		lower = strings.Trim(lower[:56], "-")
-	}
-	return lower
 }
 
 type memScimTokenRecord struct {
@@ -534,6 +513,7 @@ func (s *ControlPlaneServer) DeleteScimGroupRoleMapping(ctx context.Context, req
 
 func writeSCIMJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", scimMediaType)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
@@ -541,6 +521,9 @@ func writeSCIMJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeSCIMError(w http.ResponseWriter, status int, scimType, detail string) {
+	if status >= 500 {
+		detail = "The directory could not complete this request."
+	}
 	body := map[string]any{
 		"schemas": []string{"urn:ietf:params:scim:api:messages:2.0:Error"},
 		"status":  strconv.Itoa(status),
@@ -557,7 +540,7 @@ func isPostgresUniqueViolation(err error) bool {
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return true
 	}
-	return err != nil && strings.Contains(err.Error(), "23505")
+	return false
 }
 
 func (s *ControlPlaneServer) authenticateSCIMRequest(ctx context.Context, r *http.Request) (tenantID string, tokenID string, err error) {
@@ -624,126 +607,21 @@ func scimSystemCaller(tenantID, tokenID string) CallerPrincipal {
 // revokes active JIT grants, marks PartyRoles revoked, and rotates the NATS KV browser
 // cache session nonce—while preserving the NIS2 forensic pseudonym & Subject PII DEK.
 func (s *ControlPlaneServer) deprovisionSCIMSubject(ctx context.Context, tenantID, tokenID, subjectID string) error {
-	provID, _ := s.State.ProviderIDs()
-	sess := scimSystemSession(provID, tenantID, tokenID)
-	caller := scimSystemCaller(tenantID, tokenID)
-
-	var teamIDs []string
-	if s.State.PGStore != nil {
-		teams, tErr := s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
-		if tErr != nil {
-			return tErr
-		}
-		for _, tm := range teams {
-			teamIDs = append(teamIDs, tm.Id)
-		}
-		if err := s.State.PGStore.DeprovisionTenantSubjectAccess(ctx, sess, tenantID, subjectID); err != nil {
-			return err
-		}
-	} else {
+	prov, _ := s.State.ProviderIDs()
+	sess := scimSystemSession(prov, tenantID, tokenID)
+	if s.State.PGStore == nil {
 		s.State.mu.Lock()
-		for _, tm := range s.State.teams[tenantID] {
-			teamIDs = append(teamIDs, tm.Id)
-		}
-		for _, pr := range s.State.partyRoles[tenantID] {
-			if pr.EngagedSubjectId == subjectID {
-				pr.Status = "revoked"
-			}
-		}
-		delete(s.State.jitGrants, tenantID+"|"+subjectID)
-		for idx, rec := range s.State.scimExternalIds[tenantID] {
-			if rec.ResourceKind == "User" && rec.InternalEntityID == subjectID {
-				rec.Active = false
-				rec.UpdatedAt = time.Now().UTC()
-				if entry := s.State.subjects[tenantID][subjectID]; entry != nil {
-					entry.directoryHistory.record(rec.UpdatedAt, false)
-				}
-				s.State.scimExternalIds[tenantID][idx] = rec
-			}
-			if rec.ResourceKind == "Group" {
-				var filtered []string
-				for _, m := range rec.MemberIDs {
-					if m != subjectID {
-						filtered = append(filtered, m)
-					}
-				}
-				rec.MemberIDs = filtered
-				s.State.scimExternalIds[tenantID][idx] = rec
-			}
-		}
+	}
+	err := s.State.withdrawDirectoryAccess(ctx, sess, tenantID, subjectID, false)
+	if s.State.PGStore == nil {
 		s.State.mu.Unlock()
 	}
-
-	if s.State.Authz != nil {
-		var delTuples []authz.Relationship
-		for _, rel := range []string{
-			"client_admin",
-			"client_operator",
-			"client_approver",
-			"client_requester",
-			"client_lockbox_approver",
-			"eligible_jit_operator",
-			"msp_jit_peer_approver",
-		} {
-			delTuples = append(delTuples, authz.Relationship{
-				ResourceType: authz.TypeTenantOrg,
-				ResourceID:   tenantID,
-				Relation:     rel,
-				SubjectType:  authz.TypeUser,
-				SubjectID:    subjectID,
-			})
-		}
-		for _, tid := range teamIDs {
-			for _, trel := range []string{"member", "lead"} {
-				delTuples = append(delTuples, authz.Relationship{
-					ResourceType: authz.TypeTeam,
-					ResourceID:   tid,
-					Relation:     trel,
-					SubjectType:  authz.TypeUser,
-					SubjectID:    subjectID,
-				})
-			}
-		}
-		zed, err := s.State.Authz.DeleteRelationships(ctx, delTuples)
-		if err != nil {
-			return fmt.Errorf("revoke SpiceDB relationships on SCIM deprovision: %w", err)
-		}
-		if zed != "" {
-			s.State.RecordZedToken(zed)
-		}
-		jitZed, err := s.State.Authz.RevokeJITElevation(ctx, tenantID, subjectID)
-		if err != nil {
-			return fmt.Errorf("revoke SpiceDB JIT elevation on SCIM deprovision: %w", err)
-		}
-		if jitZed != "" {
-			s.State.RecordZedToken(jitZed)
-		}
+	if err != nil {
+		return err
 	}
-
-	if err := s.State.RotateBrowserCacheNonce(ctx, subjectID); err != nil {
-		return fmt.Errorf("rotate browser cache on SCIM deprovision: %w", err)
-	}
-
-	if s.State.PGStore != nil {
-		if _, err := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.user_deprovisioned", "openmsp://subject/"+subjectID, map[string]any{
-			"subject_pseudonym_id":        subjectID,
-			"spicedb_relations_revoked":   true,
-			"browser_cache_nonce_rotated": true,
-			"nis2_pseudonym_preserved":    true,
-		}); err != nil {
-			return err
-		}
-	} else {
-		s.State.mu.Lock()
-		s.State.appendAuditLocked(tenantID, caller, "scim.user_deprovisioned", "openmsp://subject/"+subjectID, map[string]any{
-			"subject_pseudonym_id":        subjectID,
-			"spicedb_relations_revoked":   true,
-			"browser_cache_nonce_rotated": true,
-			"nis2_pseudonym_preserved":    true,
-		})
-		s.State.mu.Unlock()
-	}
-	return nil
+	return s.appendSCIMAudit(ctx, sess, tenantID, scimSystemCaller(tenantID, tokenID), "scim.user_deprovisioned", "openmsp://subject/"+subjectID, map[string]any{
+		"subject_pseudonym_id": subjectID, "spicedb_relations_revoked": true, "browser_cache_nonce_rotated": true, "nis2_pseudonym_preserved": true,
+	})
 }
 
 type scimUserPayload struct {
@@ -829,7 +707,7 @@ type scimUserAttrs struct {
 	Active      bool
 }
 
-func resolveSCIMUserAttributes(rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) scimUserAttrs {
+func resolveSCIMUserAttributes(rec scim.Identity, resolved *v1.ResolvedSubject) scimUserAttrs {
 	displayName := rec.DisplayLabel
 	email := ""
 	userName := ""
@@ -855,7 +733,7 @@ func resolveSCIMUserAttributes(rec postgres.ScimExternalIdentityRecord, resolved
 	}
 }
 
-func formatSCIMUserResource(rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) map[string]any {
+func formatSCIMUserResource(rec scim.Identity, resolved *v1.ResolvedSubject) map[string]any {
 	attrs := resolveSCIMUserAttributes(rec, resolved)
 	out := map[string]any{
 		"schemas":     []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
@@ -879,7 +757,7 @@ func formatSCIMUserResource(rec postgres.ScimExternalIdentityRecord, resolved *v
 	return out
 }
 
-func formatSCIMGroupResource(rec postgres.ScimExternalIdentityRecord) map[string]any {
+func formatSCIMGroupResource(rec scim.Identity) map[string]any {
 	members := make([]map[string]any, 0, len(rec.MemberIDs))
 	for _, mid := range rec.MemberIDs {
 		members = append(members, map[string]any{
@@ -1000,7 +878,7 @@ func (s *ControlPlaneServer) reconcileTenantSCIMGroupRoleTuples(ctx context.Cont
 		effSess = scimSystemSession(provID, tenantID, "reconcile")
 	}
 
-	var allGroups []postgres.ScimExternalIdentityRecord
+	var allGroups []scim.Identity
 	var mappings []*v1.ScimGroupRoleMapping
 	if s.State.PGStore != nil {
 		var err error
@@ -1025,7 +903,7 @@ func (s *ControlPlaneServer) reconcileTenantSCIMGroupRoleTuples(ctx context.Cont
 		s.State.mu.RUnlock()
 	}
 
-	groupMatchesKey := func(g postgres.ScimExternalIdentityRecord, key string) bool {
+	groupMatchesKey := func(g scim.Identity, key string) bool {
 		k := strings.TrimSpace(key)
 		return strings.EqualFold(strings.TrimSpace(g.ScimExternalID), k) ||
 			strings.EqualFold(strings.TrimSpace(g.DisplayLabel), k)
@@ -1086,8 +964,8 @@ func (s *ControlPlaneServer) reconcileTenantSCIMGroupRoleTuples(ctx context.Cont
 func (s *ControlPlaneServer) reconcileSCIMGroupMembershipsAndRoles(
 	ctx context.Context,
 	tenantID, tokenID string,
-	prevRec *postgres.ScimExternalIdentityRecord,
-	newRec *postgres.ScimExternalIdentityRecord,
+	prevRec *scim.Identity,
+	newRec *scim.Identity,
 	userActivity map[string]bool,
 ) error {
 	provID, _ := s.State.ProviderIDs()
@@ -1176,13 +1054,13 @@ func (s *ControlPlaneServer) reconcileSCIMGroupMembershipsAndRoles(
 	return s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID)
 }
 
-func (s *ControlPlaneServer) listSCIMIdentities(ctx context.Context, sess postgres.SessionContext, tenantID, kind string) ([]postgres.ScimExternalIdentityRecord, error) {
+func (s *ControlPlaneServer) listSCIMIdentities(ctx context.Context, sess postgres.SessionContext, tenantID, kind string) ([]scim.Identity, error) {
 	if s.State.PGStore != nil {
 		return s.State.PGStore.ListScimExternalIdentities(ctx, sess, tenantID, kind)
 	}
 	s.State.mu.RLock()
 	defer s.State.mu.RUnlock()
-	var out []postgres.ScimExternalIdentityRecord
+	var out []scim.Identity
 	for _, rec := range s.State.scimExternalIds[tenantID] {
 		if rec.ResourceKind == kind {
 			cp := rec
@@ -1193,7 +1071,7 @@ func (s *ControlPlaneServer) listSCIMIdentities(ctx context.Context, sess postgr
 	return out, nil
 }
 
-func (s *ControlPlaneServer) lookupSCIMIdentityByIDOrEntity(ctx context.Context, sess postgres.SessionContext, tenantID, kind, targetID string) (*postgres.ScimExternalIdentityRecord, error) {
+func (s *ControlPlaneServer) lookupSCIMIdentityByIDOrEntity(ctx context.Context, sess postgres.SessionContext, tenantID, kind, targetID string) (*scim.Identity, error) {
 	if s.State.PGStore != nil {
 		rec, err := s.State.PGStore.GetScimExternalIdentityByIDOrEntity(ctx, sess, tenantID, kind, targetID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1211,133 +1089,6 @@ func (s *ControlPlaneServer) lookupSCIMIdentityByIDOrEntity(ctx context.Context,
 		}
 	}
 	return nil, nil
-}
-
-func (s *ControlPlaneServer) checkSCIMExternalIDConflict(ctx context.Context, sess postgres.SessionContext, tenantID, kind, extID, allowedInternalEntityID string) (bool, error) {
-	cleanExt := strings.TrimSpace(extID)
-	if cleanExt == "" {
-		return false, nil
-	}
-	if s.State.PGStore != nil {
-		rec, err := s.State.PGStore.GetScimExternalIdentityByExternalID(ctx, sess, tenantID, kind, cleanExt)
-		if errors.Is(err, pgx.ErrNoRows) || rec == nil {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return rec.InternalEntityID != allowedInternalEntityID, nil
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for _, rec := range s.State.scimExternalIds[tenantID] {
-		if rec.ResourceKind == kind && strings.EqualFold(rec.ScimExternalID, cleanExt) && rec.InternalEntityID != allowedInternalEntityID {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (s *ControlPlaneServer) saveSCIMIdentity(ctx context.Context, sess postgres.SessionContext, rec postgres.ScimExternalIdentityRecord) (postgres.ScimExternalIdentityRecord, error) {
-	if s.State.PGStore != nil {
-		return s.State.PGStore.UpsertScimExternalIdentity(ctx, sess, rec)
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	now := time.Now().UTC()
-	if rec.ID == "" {
-		rec.ID = id.NewV7()
-	}
-	if rec.CreatedAt.IsZero() {
-		rec.CreatedAt = now
-	}
-	rec.UpdatedAt = now
-	rec.MemberIDs = append([]string(nil), rec.MemberIDs...)
-	list := s.State.scimExternalIds[rec.TenantID]
-	for _, existing := range list {
-		if existing.ResourceKind == rec.ResourceKind && strings.EqualFold(existing.ScimExternalID, rec.ScimExternalID) && existing.InternalEntityID != rec.InternalEntityID {
-			return postgres.ScimExternalIdentityRecord{}, errors.New("SQLSTATE 23505: duplicate scim_external_id")
-		}
-	}
-	if rec.ResourceKind == "User" {
-		if entry := s.State.subjects[rec.TenantID][rec.InternalEntityID]; entry != nil {
-			entry.directoryHistory.record(now, rec.Active)
-		}
-	}
-	for idx, existing := range list {
-		if existing.ResourceKind == rec.ResourceKind && existing.InternalEntityID == rec.InternalEntityID {
-			rec.ID = existing.ID
-			rec.CreatedAt = existing.CreatedAt
-			list[idx] = rec
-			s.State.scimExternalIds[rec.TenantID] = list
-			return rec, nil
-		}
-	}
-	s.State.scimExternalIds[rec.TenantID] = append(list, rec)
-	return rec, nil
-}
-
-func (s *ControlPlaneServer) resolveSubjectForSCIM(ctx context.Context, sess postgres.SessionContext, tenantID, subjectID string) *v1.ResolvedSubject {
-	if s.State.PGStore != nil {
-		res, err := s.State.PGStore.ResolveSubject(ctx, sess, tenantID, subjectID)
-		if err == nil {
-			return res
-		}
-		return nil
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	if m := s.State.subjects[tenantID]; m != nil {
-		if entry := m[subjectID]; entry != nil && entry.Resolved != nil {
-			return proto.Clone(entry.Resolved).(*v1.ResolvedSubject)
-		}
-	}
-	return nil
-}
-
-func (s *ControlPlaneServer) upsertSubjectForSCIM(ctx context.Context, sess postgres.SessionContext, tenantID, subjectID, externalID, email, displayName string) (*v1.ResolvedSubject, error) {
-	emailHMAC := ""
-	if email != "" {
-		emailHMAC = crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, email)
-	}
-	if s.State.PGStore != nil {
-		return s.State.PGStore.RegisterSubject(ctx, sess, tenantID, subjectID, externalID, emailHMAC, displayName, email, nil)
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if s.State.subjects[tenantID] == nil {
-		s.State.subjects[tenantID] = make(map[string]*subjectVaultEntry)
-	}
-	// Reuse existing subject pseudonym if emailHMAC already exists in memory mode
-	if emailHMAC != "" {
-		for existingSubID, entry := range s.State.subjects[tenantID] {
-			if entry != nil && entry.EmailHMAC == emailHMAC {
-				subjectID = existingSubID
-				break
-			}
-		}
-	}
-	entry := s.State.subjects[tenantID][subjectID]
-	if entry == nil {
-		entry = &subjectVaultEntry{}
-	}
-	if len(entry.DEK) == 0 {
-		dek := make([]byte, 32)
-		if _, err := io.ReadFull(rand.Reader, dek); err != nil {
-			return nil, err
-		}
-		entry.DEK = dek
-		entry.keyHistory.record(time.Now().UTC(), true)
-	}
-	resolved := &v1.ResolvedSubject{
-		SubjectPseudonymId: subjectID,
-		DisplayName:        displayName,
-		Email:              email,
-	}
-	entry.Resolved = resolved
-	entry.EmailHMAC = emailHMAC
-	s.State.subjects[tenantID][subjectID] = entry
-	return proto.Clone(resolved).(*v1.ResolvedSubject), nil
 }
 
 // =============================================================================
@@ -1712,7 +1463,7 @@ func evalSCIMStringCompare(op, actual, target string) bool {
 	}
 }
 
-func evalSCIMUserFilter(expr scimFilterExpr, rec postgres.ScimExternalIdentityRecord, resolved *v1.ResolvedSubject) bool {
+func evalSCIMUserFilter(expr scimFilterExpr, rec scim.Identity, resolved *v1.ResolvedSubject) bool {
 	if expr == nil {
 		return true
 	}
@@ -1753,7 +1504,7 @@ func evalSCIMUserFilter(expr scimFilterExpr, rec postgres.ScimExternalIdentityRe
 	return false
 }
 
-func evalSCIMGroupFilter(expr scimFilterExpr, rec postgres.ScimExternalIdentityRecord) bool {
+func evalSCIMGroupFilter(expr scimFilterExpr, rec scim.Identity) bool {
 	if expr == nil {
 		return true
 	}
@@ -1840,7 +1591,7 @@ func isAllowedSCIMUserEmailValueFilterPath(pathLower string) bool {
 
 func validateAndStageSCIMUserPatch(
 	ops []scimPatchOperation,
-	matched postgres.ScimExternalIdentityRecord,
+	matched scim.Identity,
 	resolved *v1.ResolvedSubject,
 ) (newActive bool, newExtID, newDisplay, newEmail string, pErr *scimPatchErr) {
 	if len(ops) == 0 {
@@ -2130,7 +1881,7 @@ func parseStrictSCIMGroupMemberRemoveFilter(rawPath string) (string, bool) {
 
 func validateAndStageSCIMGroupPatch(
 	ops []scimPatchOperation,
-	matched postgres.ScimExternalIdentityRecord,
+	matched scim.Identity,
 ) (nextDisplay, nextExtID string, memberSet map[string]bool, pErr *scimPatchErr) {
 	if len(ops) == 0 {
 		return "", "", nil, &scimPatchErr{scimType: "invalidSyntax", detail: "SCIM PatchOp Operations array must not be empty"}
@@ -2393,7 +2144,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				startIndex, count := parseSCIMPagination(r)
 
 				resolvedCache := make(map[string]*v1.ResolvedSubject)
-				var matchedRecords []postgres.ScimExternalIdentityRecord
+				var matchedRecords []scim.Identity
 
 				if filterExpr == nil {
 					matchedRecords = records
@@ -2412,21 +2163,16 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 						strings.Contains(attrNode.strVal, "@") {
 						var hmacTargetSubj string
 						emailHMAC := crypto.BlindEmailHMAC(s.State.emailPepper, tenantID, strings.ToLower(strings.TrimSpace(attrNode.strVal)))
-						if s.State.PGStore != nil {
-							if sid, hErr := s.State.PGStore.FindSubjectPseudonymByEmailHMAC(ctx, sess, tenantID, emailHMAC); hErr == nil {
-								hmacTargetSubj = sid
-							}
-						} else {
-							s.State.mu.RLock()
-							for sid, entry := range s.State.subjects[tenantID] {
-								if entry != nil && entry.EmailHMAC == emailHMAC {
-									hmacTargetSubj = sid
-									break
-								}
-							}
-							s.State.mu.RUnlock()
+						found, err := s.State.resolveSubjects(ctx, sess, tenantID, nil, emailHMAC)
+						if err != nil {
+							writeSCIMSaveError(w, err)
+							return
 						}
-						var narrowed []postgres.ScimExternalIdentityRecord
+						if len(found) == 1 {
+							hmacTargetSubj = found[0].SubjectPseudonymId
+							resolvedCache[hmacTargetSubj] = found[0]
+						}
+						var narrowed []scim.Identity
 						for _, rec := range records {
 							if (hmacTargetSubj != "" && rec.InternalEntityID == hmacTargetSubj) ||
 								(attrNode.attr == "username" && strings.EqualFold(rec.ScimExternalID, attrNode.strVal)) {
@@ -2436,9 +2182,12 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 						candidates = narrowed
 					}
 
+					if err := s.State.resolveSCIMProfiles(ctx, sess, tenantID, candidates, resolvedCache); err != nil {
+						writeSCIMSaveError(w, err)
+						return
+					}
 					for _, rec := range candidates {
-						res := s.resolveSubjectForSCIM(ctx, sess, tenantID, rec.InternalEntityID)
-						resolvedCache[rec.InternalEntityID] = res
+						res := resolvedCache[rec.InternalEntityID]
 						if evalSCIMUserFilter(filterExpr, rec, res) {
 							matchedRecords = append(matchedRecords, rec)
 						}
@@ -2447,13 +2196,13 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 
 				totalResults := len(matchedRecords)
 				pageSlice := sliceSCIMWindow(matchedRecords, startIndex, count)
+				if err := s.State.resolveSCIMProfiles(ctx, sess, tenantID, pageSlice, resolvedCache); err != nil {
+					writeSCIMSaveError(w, err)
+					return
+				}
 				resources := make([]map[string]any, 0, len(pageSlice))
 				for _, rec := range pageSlice {
-					resolved, cached := resolvedCache[rec.InternalEntityID]
-					if !cached {
-						resolved = s.resolveSubjectForSCIM(ctx, sess, tenantID, rec.InternalEntityID)
-					}
-					resources = append(resources, formatSCIMUserResource(rec, resolved))
+					resources = append(resources, formatSCIMUserResource(rec, resolvedCache[rec.InternalEntityID]))
 				}
 				writeSCIMJSON(w, http.StatusOK, map[string]any{
 					"schemas":      []string{"urn:ietf:params:scim:api:messages:2.0:ListResponse"},
@@ -2476,38 +2225,12 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 					writeSCIMError(w, http.StatusBadRequest, "invalidValue", "userName, externalId, or primary email is required")
 					return
 				}
-				// Canonicalize SCIM subject pseudonym identically to OIDC JWT `sub` (`M5-P0-02`)!
-				subjID := id.CanonicalOrV5("actor", extID)
-				resolved, uErr := s.upsertSubjectForSCIM(ctx, sess, tenantID, subjID, extID, email, displayName)
-				if uErr != nil {
-					if isPostgresUniqueViolation(uErr) {
-						writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId or email already exists")
-						return
-					}
-					writeSCIMError(w, http.StatusInternalServerError, "", uErr.Error())
-					return
-				}
-				if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "User", extID, resolved.SubjectPseudonymId); cErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
-					return
-				} else if conflict {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId is already bound to another subject")
-					return
-				}
-				rec, sErr := s.saveSCIMIdentity(ctx, sess, postgres.ScimExternalIdentityRecord{
-					TenantID:         tenantID,
-					ResourceKind:     "User",
-					ScimExternalID:   extID,
-					InternalEntityID: resolved.SubjectPseudonymId,
-					DisplayLabel:     displayName,
-					Active:           active,
-				})
-				if sErr != nil {
-					if isPostgresUniqueViolation(sErr) {
-						writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
-						return
-					}
-					writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
+				rec, resolved, err := s.State.saveSCIMUser(ctx, sess, scim.Identity{
+					TenantID: tenantID, ResourceKind: "User", ScimExternalID: extID,
+					InternalEntityID: id.CanonicalOrV5("actor", extID), Active: active,
+				}, displayName, email, nil)
+				if err != nil {
+					writeSCIMSaveError(w, err)
 					return
 				}
 				if !active {
@@ -2516,7 +2239,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 						return
 					}
 				} else {
-					if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.user_provisioned", "openmsp://subject/"+resolved.SubjectPseudonymId, map[string]any{"scim_external_id": extID}); aErr != nil {
+					if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.user_provisioned", "openmsp://subject/"+resolved.SubjectPseudonymId, map[string]any{"subject_pseudonym_id": rec.InternalEntityID}); aErr != nil {
 						writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
 						return
 					}
@@ -2548,7 +2271,11 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 
 		switch r.Method {
 		case http.MethodGet:
-			resolved := s.resolveSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID)
+			resolved, err := s.State.readSCIMUser(ctx, sess, *matched)
+			if err != nil {
+				writeSCIMSaveError(w, err)
+				return
+			}
 			writeSCIMJSON(w, http.StatusOK, formatSCIMUserResource(*matched, resolved))
 			return
 
@@ -2559,54 +2286,23 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM User JSON")
 				return
 			}
-			// Preserve `matched.Active` when `active` is omitted on PUT (`M5-P2-01`)
-			extID, email, displayName, active := extractSCIMUserFields(in, matched.Active)
-			if extID == "" {
-				extID = matched.ScimExternalID
-			}
-			if displayName == "" {
-				displayName = matched.DisplayLabel
-			}
-			if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "User", extID, matched.InternalEntityID); cErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
+			current, err := s.State.readSCIMUser(ctx, sess, *matched)
+			if err != nil {
+				writeSCIMSaveError(w, err)
 				return
-			} else if conflict {
-				writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
-				return
+			}
+			ext, email, display, active := extractSCIMUserFields(in, matched.Active)
+			matched.Active = active
+			if ext != "" {
+				matched.ScimExternalID = ext
+			}
+			if display == "" {
+				display = current.DisplayName
 			}
 			if email == "" {
-				if curRes := s.resolveSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID); curRes != nil {
-					email = curRes.Email
-				}
+				email = current.Email
 			}
-			resolved, uErr := s.upsertSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID, extID, email, displayName)
-			if uErr != nil {
-				if isPostgresUniqueViolation(uErr) {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User email or externalId already exists")
-					return
-				}
-				writeSCIMError(w, http.StatusInternalServerError, "", uErr.Error())
-				return
-			}
-			matched.ScimExternalID = extID
-			matched.DisplayLabel = displayName
-			matched.Active = active
-			saved, sErr := s.saveSCIMIdentity(ctx, sess, *matched)
-			if sErr != nil {
-				if isPostgresUniqueViolation(sErr) {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
-					return
-				}
-				writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
-				return
-			}
-			if !active {
-				if dErr := s.deprovisionSCIMSubject(ctx, tenantID, tokenID, saved.InternalEntityID); dErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", dErr.Error())
-					return
-				}
-			}
-			writeSCIMJSON(w, http.StatusOK, formatSCIMUserResource(saved, resolved))
+			s.updateSCIMUser(ctx, w, sess, tokenID, *matched, display, email, current)
 			return
 
 		case http.MethodPatch:
@@ -2618,54 +2314,19 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM PatchOp JSON")
 				return
 			}
-			resolved := s.resolveSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID)
-			prevEmail := ""
-			if resolved != nil {
-				prevEmail = resolved.Email
+			resolved, err := s.State.readSCIMUser(ctx, sess, *matched)
+			if err != nil {
+				writeSCIMSaveError(w, err)
+				return
 			}
 			newActive, newExtID, newDisplay, newEmail, pErr := validateAndStageSCIMUserPatch(patchReq.Operations, *matched, resolved)
 			if pErr != nil {
 				writeSCIMError(w, http.StatusBadRequest, pErr.scimType, pErr.detail)
 				return
 			}
-			if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "User", newExtID, matched.InternalEntityID); cErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
-				return
-			} else if conflict {
-				writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
-				return
-			}
-			if newDisplay != matched.DisplayLabel || newExtID != matched.ScimExternalID || newEmail != prevEmail {
-				var uErr error
-				resolved, uErr = s.upsertSubjectForSCIM(ctx, sess, tenantID, matched.InternalEntityID, newExtID, newEmail, newDisplay)
-				if uErr != nil {
-					if isPostgresUniqueViolation(uErr) {
-						writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User email or externalId already exists")
-						return
-					}
-					writeSCIMError(w, http.StatusInternalServerError, "", uErr.Error())
-					return
-				}
-			}
 			matched.ScimExternalID = newExtID
-			matched.DisplayLabel = newDisplay
 			matched.Active = newActive
-			saved, sErr := s.saveSCIMIdentity(ctx, sess, *matched)
-			if sErr != nil {
-				if isPostgresUniqueViolation(sErr) {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM User externalId already exists")
-					return
-				}
-				writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
-				return
-			}
-			if !newActive {
-				if dErr := s.deprovisionSCIMSubject(ctx, tenantID, tokenID, saved.InternalEntityID); dErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", dErr.Error())
-					return
-				}
-			}
-			writeSCIMJSON(w, http.StatusOK, formatSCIMUserResource(saved, resolved))
+			s.updateSCIMUser(ctx, w, sess, tokenID, *matched, newDisplay, newEmail, resolved)
 			return
 
 		case http.MethodDelete:
@@ -2717,48 +2378,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			} `json:"members"`
 		}
 
-		upsertTeamForGroup := func(teamID, displayName string) error {
-			baseSlug := slugifySCIMGroupName(displayName, teamID)
-			tm := &v1.Team{
-				Id:          teamID,
-				TenantId:    tenantID,
-				Slug:        baseSlug,
-				DisplayName: displayName,
-			}
-			if s.State.PGStore != nil {
-				return s.State.PGStore.UpsertTeamForSCIMGroup(ctx, sess, tm)
-			}
-			s.State.mu.Lock()
-			defer s.State.mu.Unlock()
-			slugTakenByOther := false
-			for _, existing := range s.State.teams[tenantID] {
-				if existing != nil && existing.Slug == baseSlug && existing.Id != teamID {
-					slugTakenByOther = true
-					break
-				}
-			}
-			effSlug := baseSlug
-			if slugTakenByOther {
-				shortID := strings.ReplaceAll(strings.ToLower(teamID), "-", "")
-				if len(shortID) > 6 {
-					shortID = shortID[:6]
-				}
-				effSlug = baseSlug + "-" + shortID
-			}
-			for idx, existing := range s.State.teams[tenantID] {
-				if existing != nil && existing.Id == teamID {
-					existing.Slug = effSlug
-					existing.DisplayName = displayName
-					s.State.teams[tenantID][idx] = existing
-					return nil
-				}
-			}
-			tm.Slug = effSlug
-			tm.CreatedAt = timestamppb.Now()
-			s.State.teams[tenantID] = append(s.State.teams[tenantID], tm)
-			return nil
-		}
-
 		if subPath == "" {
 			switch r.Method {
 			case http.MethodGet:
@@ -2776,7 +2395,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 					return records[i].InternalEntityID < records[j].InternalEntityID
 				})
 				startIndex, count := parseSCIMPagination(r)
-				var matched []postgres.ScimExternalIdentityRecord
+				var matched []scim.Identity
 				for _, rec := range records {
 					if evalSCIMGroupFilter(filterExpr, rec) {
 						matched = append(matched, rec)
@@ -2823,12 +2442,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 					return
 				}
 				teamID := id.DeterministicV5(fmt.Sprintf("scim-group:%s:%s", tenantID, strings.ToLower(extID)))
-				prevExisting, _ := s.lookupSCIMIdentityByIDOrEntity(ctx, sess, tenantID, "Group", teamID)
-				if tErr := upsertTeamForGroup(teamID, disp); tErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", tErr.Error())
-					return
-				}
-				rec, sErr := s.saveSCIMIdentity(ctx, sess, postgres.ScimExternalIdentityRecord{
+				rec, sErr := s.State.saveSCIMGroup(ctx, sess, scim.Identity{
 					TenantID:         tenantID,
 					ResourceKind:     "Group",
 					ScimExternalID:   extID,
@@ -2838,14 +2452,10 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 					MemberIDs:        members,
 				})
 				if sErr != nil {
-					if isPostgresUniqueViolation(sErr) {
-						writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
-						return
-					}
-					writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
+					writeSCIMSaveError(w, sErr)
 					return
 				}
-				if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, prevExisting, &rec, userActivity); rErr != nil {
+				if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, nil, &rec, userActivity); rErr != nil {
 					writeSCIMError(w, http.StatusInternalServerError, "", rErr.Error())
 					return
 				}
@@ -2904,13 +2514,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			if strings.TrimSpace(in.ExternalID) != "" {
 				nextExtID = strings.TrimSpace(in.ExternalID)
 			}
-			if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "Group", nextExtID, matched.InternalEntityID); cErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
-				return
-			} else if conflict {
-				writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
-				return
-			}
 			var rawMembers []string
 			for _, m := range in.Members {
 				rawMembers = append(rawMembers, m.Value)
@@ -2920,20 +2523,12 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
 				return
 			}
-			if tErr := upsertTeamForGroup(matched.InternalEntityID, disp); tErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", tErr.Error())
-				return
-			}
 			matched.DisplayLabel = disp
 			matched.ScimExternalID = nextExtID
 			matched.MemberIDs = members
-			saved, sErr := s.saveSCIMIdentity(ctx, sess, *matched)
+			saved, sErr := s.State.saveSCIMGroup(ctx, sess, *matched)
 			if sErr != nil {
-				if isPostgresUniqueViolation(sErr) {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
-					return
-				}
-				writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
+				writeSCIMSaveError(w, sErr)
 				return
 			}
 			if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, &prevCopy, &saved, userActivity); rErr != nil {
@@ -2964,15 +2559,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, pErr.scimType, pErr.detail)
 				return
 			}
-			if nextExtID != matched.ScimExternalID {
-				if conflict, cErr := s.checkSCIMExternalIDConflict(ctx, sess, tenantID, "Group", nextExtID, matched.InternalEntityID); cErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", cErr.Error())
-					return
-				} else if conflict {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
-					return
-				}
-			}
 			var nextList []string
 			for mid := range memberSet {
 				nextList = append(nextList, mid)
@@ -2982,22 +2568,12 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
 				return
 			}
-			if nextDisplay != matched.DisplayLabel {
-				if tErr := upsertTeamForGroup(matched.InternalEntityID, nextDisplay); tErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", tErr.Error())
-					return
-				}
-			}
 			matched.DisplayLabel = nextDisplay
 			matched.ScimExternalID = nextExtID
 			matched.MemberIDs = members
-			saved, sErr := s.saveSCIMIdentity(ctx, sess, *matched)
+			saved, sErr := s.State.saveSCIMGroup(ctx, sess, *matched)
 			if sErr != nil {
-				if isPostgresUniqueViolation(sErr) {
-					writeSCIMError(w, http.StatusConflict, "uniqueness", "SCIM Group externalId already exists")
-					return
-				}
-				writeSCIMError(w, http.StatusInternalServerError, "", sErr.Error())
+				writeSCIMSaveError(w, sErr)
 				return
 			}
 			if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, &prevCopy, &saved, userActivity); rErr != nil {

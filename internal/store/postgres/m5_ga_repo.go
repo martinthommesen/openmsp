@@ -14,6 +14,8 @@ import (
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/scim"
+	"github.com/martinthommesen/openmsp/internal/subject"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -240,54 +242,109 @@ func (s *Store) DeleteScimGroupRoleMapping(ctx context.Context, sess SessionCont
 	})
 }
 
-type ScimExternalIdentityRecord struct {
-	ID               string
-	TenantID         string
-	ResourceKind     string // "User" | "Group"
-	ScimExternalID   string
-	InternalEntityID string
-	DisplayLabel     string
-	Active           bool
-	MemberIDs        []string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+func (s *Store) SaveSCIMUser(ctx context.Context, sess SessionContext, rec scim.Identity, r subject.Registration, expected int64) (scim.Identity, *v1.ResolvedSubject, error) {
+	var profile *v1.ResolvedSubject
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		profile, err = s.registerSubjectTx(ctx, tx, rec.TenantID, r, expected)
+		if err != nil {
+			return err
+		}
+		// Keep the display name solely in the encrypted profile.
+		rec.DisplayLabel = ""
+		if rec.ID == "" {
+			return tx.QueryRow(ctx, `INSERT INTO public.scim_external_identities
+                (tenant_id,resource_kind,scim_external_id,internal_entity_id,active)
+                VALUES ($1,'User',$2,$3,$4)
+                RETURNING id::text,created_at,updated_at`, rec.TenantID, rec.ScimExternalID, profile.SubjectPseudonymId, rec.Active).Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+		}
+		err = tx.QueryRow(ctx, `UPDATE public.scim_external_identities
+            SET scim_external_id=$4,display_label='',active=$5,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND id=$2 AND internal_entity_id=$3 AND resource_kind='User' AND updated_at=$6
+            RETURNING updated_at`, rec.TenantID, rec.ID, profile.SubjectPseudonymId, rec.ScimExternalID, rec.Active, rec.UpdatedAt).Scan(&rec.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrVersionConflict
+		}
+		return err
+	})
+	if err != nil {
+		return scim.Identity{}, nil, err
+	}
+	rec.InternalEntityID = profile.SubjectPseudonymId
+	return rec, profile, nil
 }
 
-func (s *Store) UpsertScimExternalIdentity(ctx context.Context, sess SessionContext, rec ScimExternalIdentityRecord) (ScimExternalIdentityRecord, error) {
-	if rec.ID == "" || !id.IsUUID(rec.ID) {
-		rec.ID = id.NewV7()
+func (s *Store) SaveSCIMGroup(ctx context.Context, sess SessionContext, rec scim.Identity) (scim.Identity, error) {
+	if rec.MemberIDs == nil {
+		rec.MemberIDs = []string{}
 	}
-	membersJSON, _ := json.Marshal(rec.MemberIDs)
-	if len(membersJSON) == 0 || string(membersJSON) == "null" {
-		membersJSON = []byte("[]")
+	members, err := json.Marshal(rec.MemberIDs)
+	if err != nil {
+		return rec, err
 	}
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.scim_external_identities (
-				id, tenant_id, resource_kind, scim_external_id, internal_entity_id,
-				display_label, active, raw_groups_json, updated_at
-			) VALUES ($1::UUID, $2::UUID, $3, $4, $5::UUID, $6, $7, $8::JSONB, now())
-			ON CONFLICT (tenant_id, resource_kind, internal_entity_id) DO UPDATE
-			   SET scim_external_id = EXCLUDED.scim_external_id,
-			       display_label = EXCLUDED.display_label,
-			       active = EXCLUDED.active,
-			       raw_groups_json = EXCLUDED.raw_groups_json,
-			       updated_at = now()
-			RETURNING id::TEXT, created_at, updated_at
-		`,
-			rec.ID, rec.TenantID, rec.ResourceKind, rec.ScimExternalID, rec.InternalEntityID,
-			rec.DisplayLabel, rec.Active, string(membersJSON),
-		).Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		base, fallback := rec.TeamSlugs()
+		_, err := tx.Exec(ctx, `INSERT INTO public.teams(id,tenant_id,slug,display_name)
+            VALUES ($1,$2,
+              CASE WHEN EXISTS (SELECT 1 FROM public.teams WHERE tenant_id=$2 AND slug=$3 AND id<>$1)
+                   THEN $4 ELSE $3 END, $5)
+            ON CONFLICT (tenant_id,id) DO UPDATE SET slug=excluded.slug,display_name=excluded.display_name`,
+			rec.InternalEntityID, rec.TenantID, base, fallback, rec.DisplayLabel)
+		if err != nil {
+			return err
+		}
+		if len(rec.MemberIDs) > 0 {
+			// Serialize membership additions with erasure, locking in ID order.
+			rows, err := tx.Query(ctx, `SELECT subject_pseudonym_id FROM public.subject_encryption_keys
+                WHERE tenant_id=$1 AND subject_pseudonym_id=ANY($2::uuid[]) AND key_state='active'
+                ORDER BY subject_pseudonym_id FOR SHARE`, rec.TenantID, rec.MemberIDs)
+			if err != nil {
+				return err
+			}
+			n := 0
+			for rows.Next() {
+				n++
+			}
+			if rows.Err() != nil {
+				return rows.Err()
+			}
+			if n != len(rec.MemberIDs) {
+				return ErrVersionConflict
+			}
+			var inactive bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.scim_external_identities
+                WHERE tenant_id=$1 AND internal_entity_id=ANY($2::uuid[]) AND resource_kind='User' AND NOT active)`, rec.TenantID, rec.MemberIDs).Scan(&inactive); err != nil {
+				return err
+			}
+			if inactive {
+				return ErrVersionConflict
+			}
+		}
+		if rec.ID == "" {
+			return tx.QueryRow(ctx, `INSERT INTO public.scim_external_identities
+                   (tenant_id, resource_kind, scim_external_id, internal_entity_id, display_label, active, raw_groups_json)
+                   VALUES ($1,'Group',$2,$3,$4,$5,$6)
+                   RETURNING id::text,created_at,updated_at`,
+				rec.TenantID, rec.ScimExternalID, rec.InternalEntityID, rec.DisplayLabel, rec.Active, members).Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+		}
+		err = tx.QueryRow(ctx, `UPDATE public.scim_external_identities SET scim_external_id=$4,
+                display_label=$5,active=$6,raw_groups_json=$7,updated_at=clock_timestamp()
+                WHERE tenant_id=$1 AND id=$2 AND internal_entity_id=$3 AND resource_kind='Group' AND updated_at=$8
+                RETURNING updated_at`, rec.TenantID, rec.ID, rec.InternalEntityID, rec.ScimExternalID, rec.DisplayLabel, rec.Active, members, rec.UpdatedAt).Scan(&rec.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrVersionConflict
+		}
+		return err
 	})
 	return rec, err
 }
 
-func (s *Store) GetScimExternalIdentityByIDOrEntity(ctx context.Context, sess SessionContext, tenantID, resourceKind, lookupID string) (*ScimExternalIdentityRecord, error) {
+func (s *Store) GetScimExternalIdentityByIDOrEntity(ctx context.Context, sess SessionContext, tenantID, resourceKind, lookupID string) (*scim.Identity, error) {
 	cleanID := strings.TrimSpace(lookupID)
 	if !id.IsUUID(cleanID) {
 		return nil, pgx.ErrNoRows
 	}
-	var r ScimExternalIdentityRecord
+	var r scim.Identity
 	var rawMembers []byte
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
@@ -312,57 +369,8 @@ func (s *Store) GetScimExternalIdentityByIDOrEntity(ctx context.Context, sess Se
 	return &r, nil
 }
 
-func (s *Store) GetScimExternalIdentityByExternalID(ctx context.Context, sess SessionContext, tenantID, resourceKind, externalID string) (*ScimExternalIdentityRecord, error) {
-	cleanExt := strings.TrimSpace(externalID)
-	if cleanExt == "" {
-		return nil, pgx.ErrNoRows
-	}
-	var r ScimExternalIdentityRecord
-	var rawMembers []byte
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, resource_kind, scim_external_id,
-			       internal_entity_id::TEXT, display_label, active, raw_groups_json,
-			       created_at, updated_at
-			  FROM public.scim_external_identities
-			 WHERE tenant_id = $1::UUID
-			   AND resource_kind = $2
-			   AND LOWER(scim_external_id) = LOWER($3)
-			 LIMIT 1
-		`, tenantID, resourceKind, cleanExt).Scan(
-			&r.ID, &r.TenantID, &r.ResourceKind, &r.ScimExternalID,
-			&r.InternalEntityID, &r.DisplayLabel, &r.Active, &rawMembers,
-			&r.CreatedAt, &r.UpdatedAt,
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	_ = json.Unmarshal(rawMembers, &r.MemberIDs)
-	return &r, nil
-}
-
-func (s *Store) FindSubjectPseudonymByEmailHMAC(ctx context.Context, sess SessionContext, tenantID, emailHMAC string) (string, error) {
-	cleanHMAC := strings.TrimSpace(emailHMAC)
-	if cleanHMAC == "" {
-		return "", pgx.ErrNoRows
-	}
-	var subjID string
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT subject_pseudonym_id::TEXT
-			  FROM public.subject_encryption_keys
-			 WHERE tenant_id = $1::UUID
-			   AND email_hmac_sha256 = $2
-			   AND key_state = 'active'
-			 LIMIT 1
-		`, tenantID, cleanHMAC).Scan(&subjID)
-	})
-	return subjID, err
-}
-
-func (s *Store) ListScimExternalIdentities(ctx context.Context, sess SessionContext, tenantID, resourceKind string) ([]ScimExternalIdentityRecord, error) {
-	var out []ScimExternalIdentityRecord
+func (s *Store) ListScimExternalIdentities(ctx context.Context, sess SessionContext, tenantID, resourceKind string) ([]scim.Identity, error) {
+	var out []scim.Identity
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, qErr := tx.Query(ctx, `
 			SELECT id::TEXT, tenant_id::TEXT, resource_kind, scim_external_id,
@@ -377,7 +385,7 @@ func (s *Store) ListScimExternalIdentities(ctx context.Context, sess SessionCont
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var r ScimExternalIdentityRecord
+			var r scim.Identity
 			var rawMembers []byte
 			if sErr := rows.Scan(
 				&r.ID, &r.TenantID, &r.ResourceKind, &r.ScimExternalID,
@@ -404,35 +412,42 @@ func (s *Store) DeleteScimExternalIdentity(ctx context.Context, sess SessionCont
 	})
 }
 
-func (s *Store) DeprovisionTenantSubjectAccess(ctx context.Context, sess SessionContext, tenantID, subjectPseudonymID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			UPDATE public.party_roles
-			   SET status = 'revoked'
-			 WHERE tenant_id = $1::UUID AND engaged_subject_id = $2::UUID
-		`, tenantID, subjectPseudonymID); err != nil {
+// WithdrawDirectoryAccess removes team memberships and user grants together.
+// Ordinary deprovisioning leaves the inactive User available to the IdP.
+// Erasure removes the link and does not offboard unrelated non-directory users.
+func (s *Store) WithdrawDirectoryAccess(ctx context.Context, sess SessionContext, tenantID, pid string, erase bool) (bool, error) {
+	var linked bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT subject_pseudonym_id::text FROM public.subject_encryption_keys
+            WHERE tenant_id=$1 AND subject_pseudonym_id=$2 FOR UPDATE`, tenantID, pid).Scan(&locked); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE public.scim_external_identities
-			   SET raw_groups_json = raw_groups_json - $2::TEXT,
-			       updated_at = now()
-			 WHERE tenant_id = $1::UUID
-			   AND resource_kind = 'Group'
-			   AND raw_groups_json ? $2::TEXT
-		`, tenantID, subjectPseudonymID); err != nil {
+		userQuery := `UPDATE public.scim_external_identities SET active=false,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND resource_kind='User' AND internal_entity_id=$2`
+		if erase {
+			userQuery = `DELETE FROM public.scim_external_identities
+                WHERE tenant_id=$1 AND resource_kind='User' AND internal_entity_id=$2`
+		}
+		users, err := tx.Exec(ctx, userQuery, tenantID, pid)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE public.scim_external_identities
-			   SET active = false,
-			       updated_at = now()
-			 WHERE tenant_id = $1::UUID AND resource_kind = 'User' AND internal_entity_id = $2::UUID
-		`, tenantID, subjectPseudonymID); err != nil {
+		groups, err := tx.Exec(ctx, `UPDATE public.scim_external_identities
+            SET raw_groups_json=raw_groups_json-$2::text,updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND resource_kind='Group' AND raw_groups_json ? $2::text`, tenantID, pid)
+		if err != nil {
 			return err
 		}
-		return nil
+		linked = users.RowsAffected() > 0 || groups.RowsAffected() > 0
+		if !linked {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `UPDATE public.party_roles SET status='revoked'
+            WHERE tenant_id=$1 AND engaged_subject_id=$2 AND spicedb_relation<>'active_agent'`, tenantID, pid)
+		return err
 	})
+	return linked, err
 }
 
 // =============================================================================

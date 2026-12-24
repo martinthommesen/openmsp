@@ -105,7 +105,8 @@ func TestKnowledgeErasure(t *testing.T) {
 				}
 			}
 			res, err := c.cp.EraseSubjectPii(t.Context(), v101AuthReq(&v1.EraseSubjectPiiRequest{
-				TenantId: c.tenant, IdempotencyKey: id.NewV7(), SubjectPseudonymId: subID, GdprRequestReference: "KB-ERASE",
+				ExpectedProfileVersion: sub.Msg.ProfileVersion,
+				TenantId:               c.tenant, IdempotencyKey: id.NewV7(), SubjectPseudonymId: subID, GdprRequestReference: "KB-ERASE",
 			}, c.token))
 			if err != nil || !res.Msg.DekShredded {
 				t.Fatalf("erase: %v %v", res, err)
@@ -142,7 +143,8 @@ func TestKnowledgeErasure(t *testing.T) {
 					t.Fatal(err)
 				}
 				if _, err := c.cp.EraseSubjectPii(t.Context(), v101AuthReq(&v1.EraseSubjectPiiRequest{
-					TenantId: c.tenant, IdempotencyKey: id.NewV7(), SubjectPseudonymId: subID, GdprRequestReference: "KB-REPAIR",
+					ExpectedProfileVersion: sub.Msg.ProfileVersion + 1,
+					TenantId:               c.tenant, IdempotencyKey: id.NewV7(), SubjectPseudonymId: subID, GdprRequestReference: "KB-REPAIR",
 				}, c.token)); err != nil {
 					t.Fatal(err)
 				}
@@ -362,7 +364,8 @@ func TestKnowledgeErasureKeepsNewerVector(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.cp.EraseSubjectPii(t.Context(), v101AuthReq(&v1.EraseSubjectPiiRequest{
-			TenantId: c.tenant, SubjectPseudonymId: sid, IdempotencyKey: id.NewV7(), GdprRequestReference: "KB-INDEX",
+			ExpectedProfileVersion: sub.Msg.ProfileVersion,
+			TenantId:               c.tenant, SubjectPseudonymId: sid, IdempotencyKey: id.NewV7(), GdprRequestReference: "KB-INDEX",
 		}, c.token))
 		done <- err
 	}()

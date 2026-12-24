@@ -378,10 +378,11 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 
 	// GDPR Art. 17 erasure #1 (healthy embedder): scrubs subject token and re-embeds!
 	_, err = partyClient.EraseSubjectPii(ctx, connect.NewRequest(&v1.EraseSubjectPiiRequest{
-		IdempotencyKey:       "m3-gdpr-erase-1",
-		TenantId:             id.DemoTenantOsloLogisticsID,
-		SubjectPseudonymId:   subjID,
-		GdprRequestReference: "GDPR-2026-991",
+		ExpectedProfileVersion: subjResp.Msg.ProfileVersion,
+		IdempotencyKey:         "m3-gdpr-erase-1",
+		TenantId:               id.DemoTenantOsloLogisticsID,
+		SubjectPseudonymId:     subjID,
+		GdprRequestReference:   "GDPR-2026-991",
 	}))
 	if err != nil {
 		t.Fatalf("EraseSubjectPii(1): %v", err)
@@ -403,10 +404,11 @@ func TestTMFHubSignedCloudEventsDeadLetterReplayAndHybridRAGGDPRReembed(t *testi
 	osloAdminOpt, _ := bearerOption(t, state, id.DemoActorHenrikID, "client_admin", id.DemoTenantOsloLogisticsID)
 	osloAdminParty := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, osloAdminOpt)
 	_, err = osloAdminParty.EraseSubjectPii(ctx, connect.NewRequest(&v1.EraseSubjectPiiRequest{
-		IdempotencyKey:       "m3-gdpr-erase-offline",
-		TenantId:             id.DemoTenantOsloLogisticsID,
-		SubjectPseudonymId:   subj2ID,
-		GdprRequestReference: "GDPR-2026-992",
+		ExpectedProfileVersion: subj2Resp.Msg.ProfileVersion,
+		IdempotencyKey:         "m3-gdpr-erase-offline",
+		TenantId:               id.DemoTenantOsloLogisticsID,
+		SubjectPseudonymId:     subj2ID,
+		GdprRequestReference:   "GDPR-2026-992",
 	}))
 	failEmbedder.Store(false)
 	if err != nil {

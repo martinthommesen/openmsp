@@ -854,10 +854,11 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	upstreamMu.Unlock()
 
 	if _, err := partyClient.EraseSubjectPii(ctx, connect.NewRequest(&v1.EraseSubjectPiiRequest{
-		IdempotencyKey:       "m3-e2e-gdpr-erase",
-		TenantId:             id.DemoTenantBergenEnergyID,
-		SubjectPseudonymId:   aliceSubjID,
-		GdprRequestReference: "GDPR-2026-E2E",
+		ExpectedProfileVersion: subjRes.Msg.ProfileVersion,
+		IdempotencyKey:         "m3-e2e-gdpr-erase",
+		TenantId:               id.DemoTenantBergenEnergyID,
+		SubjectPseudonymId:     aliceSubjID,
+		GdprRequestReference:   "GDPR-2026-E2E",
 	})); err != nil {
 		t.Fatalf("EraseSubjectPii: %v", err)
 	}

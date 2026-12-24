@@ -25,6 +25,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/subject"
 	opaPolicy "github.com/martinthommesen/openmsp/policies/opa"
 	"github.com/martinthommesen/openmsp/schemas"
 	"github.com/nats-io/nats.go"
@@ -870,13 +871,22 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}
 	fjordSess := adminSess
 	fjordSess.WriteTenantID = tFjord
-	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorHenrikID, "zitadel-henrik", crypto.BlindEmailHMAC(pepper, tFjord, "henrik.solberg@fjordbank.no"), "Henrik Solberg (FjordBank Prod Owner)", "henrik.solberg@fjordbank.no", nil); err != nil {
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, subject.Registration{
+		ID: id.DemoActorHenrikID, ExternalID: "zitadel-henrik", EmailHMAC: crypto.BlindEmailHMAC(pepper, tFjord, "henrik.solberg@fjordbank.no"),
+		DisplayName: "Henrik Solberg (FjordBank Prod Owner)", Email: "henrik.solberg@fjordbank.no",
+	}); err != nil {
 		return Result{}, err
 	}
-	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorAstridID, "zitadel-astrid", crypto.BlindEmailHMAC(pepper, tFjord, "astrid@nordiccloud.no"), "Astrid Lindqvist (MSP Lead SRE)", "astrid@nordiccloud.no", nil); err != nil {
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, subject.Registration{
+		ID: id.DemoActorAstridID, ExternalID: "zitadel-astrid", EmailHMAC: crypto.BlindEmailHMAC(pepper, tFjord, "astrid@nordiccloud.no"),
+		DisplayName: "Astrid Lindqvist (MSP Lead SRE)", Email: "astrid@nordiccloud.no",
+	}); err != nil {
 		return Result{}, err
 	}
-	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, id.DemoActorErikID, "zitadel-erik", crypto.BlindEmailHMAC(pepper, tFjord, "erik@nordiccloud.no"), "Erik Nygaard (MSP Peer SRE)", "erik@nordiccloud.no", nil); err != nil {
+	if _, err := store.RegisterSubject(ctx, fjordSess, tFjord, subject.Registration{
+		ID: id.DemoActorErikID, ExternalID: "zitadel-erik", EmailHMAC: crypto.BlindEmailHMAC(pepper, tFjord, "erik@nordiccloud.no"),
+		DisplayName: "Erik Nygaard (MSP Peer SRE)", Email: "erik@nordiccloud.no",
+	}); err != nil {
 		return Result{}, err
 	}
 	for _, pr := range []*v1.PartyRole{
@@ -891,7 +901,10 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 
 	osloSess := adminSess
 	osloSess.WriteTenantID = tOslo
-	if _, err := store.RegisterSubject(ctx, osloSess, tOslo, id.DemoActorMajaID, "zitadel-maja", crypto.BlindEmailHMAC(pepper, tOslo, "maja@oslologistics.no"), "Maja Nilsen (Oslo Logistics Requester)", "maja@oslologistics.no", nil); err != nil {
+	if _, err := store.RegisterSubject(ctx, osloSess, tOslo, subject.Registration{
+		ID: id.DemoActorMajaID, ExternalID: "zitadel-maja", EmailHMAC: crypto.BlindEmailHMAC(pepper, tOslo, "maja@oslologistics.no"),
+		DisplayName: "Maja Nilsen (Oslo Logistics Requester)", Email: "maja@oslologistics.no",
+	}); err != nil {
 		return Result{}, err
 	}
 	if _, err := store.UpsertPartyRole(ctx, osloSess, &v1.PartyRole{

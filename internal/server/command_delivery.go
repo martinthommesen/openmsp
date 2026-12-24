@@ -109,6 +109,27 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 	var zed string
 	var err error
 	switch d.Action {
+	case "withdraw_directory_access":
+		if !id.IsUUID(d.Actor) || d.EventID == "" {
+			return errors.New("invalid directory access revocation")
+		}
+		zed, err = s.Authz.DeleteRelationships(ctx, d.Relationships)
+		if err != nil {
+			return err
+		}
+		s.RecordZedToken(zed)
+		zed, err = s.Authz.RevokeJITElevation(ctx, tenant, d.Actor)
+		if err != nil {
+			return err
+		}
+		if err := s.RotateBrowserCacheNonce(ctx, d.Actor); err != nil {
+			return err
+		}
+		if s.StreamBus != nil {
+			if _, err := s.StreamBus.PublishScopeTombstone(ctx, d.EventID, tenant, "directory_access_revoked"); err != nil {
+				return err
+			}
+		}
 	case "upsert_relationships":
 		zed, err = s.Authz.UpsertRelationships(ctx, d.Relationships)
 	case "delete_relationships":

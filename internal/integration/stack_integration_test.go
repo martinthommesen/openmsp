@@ -30,6 +30,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
+	"github.com/martinthommesen/openmsp/internal/subject"
 	"github.com/martinthommesen/openmsp/schemas"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -1259,14 +1260,17 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		WriteTenantID:       id.DemoTenantOsloLogisticsID,
 	}
 	subID := id.NewV7()
-	if _, err := pgStore.RegisterSubject(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subID, "zitadel-temp", "hmac-temp", "Temp Contractor", "contractor@oslologistics.no", nil); err != nil {
+	if _, err := pgStore.RegisterSubject(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subject.Registration{
+		ID: subID, ExternalID: "zitadel-temp", EmailHMAC: "hmac-temp",
+		DisplayName: "Temp Contractor", Email: "contractor@oslologistics.no",
+	}); err != nil {
 		t.Fatalf("RegisterSubject via OpenBao failed: %v", err)
 	}
 	resolvedBefore, err := pgStore.ResolveSubject(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subID)
 	if err != nil || resolvedBefore.Email != "contractor@oslologistics.no" {
 		t.Fatalf("ResolveSubject before erasure failed: err=%v res=%+v", err, resolvedBefore)
 	}
-	if err := pgStore.EraseSubjectPersonalData(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subID, time.Now().UTC()); err != nil {
+	if err := pgStore.EraseSubjectPersonalData(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subID, resolvedBefore.ProfileVersion, time.Now().UTC()); err != nil {
 		t.Fatalf("EraseSubjectPersonalData failed: %v", err)
 	}
 	resolvedAfter, err := pgStore.ResolveSubject(ctx, osloAdminSess, id.DemoTenantOsloLogisticsID, subID)

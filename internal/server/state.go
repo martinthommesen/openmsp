@@ -34,6 +34,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/scim"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -266,6 +267,7 @@ func randomSecretOrEnv(existing []byte, isProd bool, name string) ([]byte, error
 }
 
 type subjectVaultEntry struct {
+	ExternalID       string
 	keyHistory       seatHistory
 	directoryHistory seatHistory
 	Resolved         *v1.ResolvedSubject
@@ -427,7 +429,7 @@ type State struct {
 
 	// v1.0.0 GA / v1.0.1 Hardening: SCIM 2.0, On-Call Rotations/Escalations & TMF635 Signed Usage Metering
 	scimTokens              map[string][]*memScimTokenRecord
-	scimExternalIds         map[string][]postgres.ScimExternalIdentityRecord
+	scimExternalIds         map[string][]scim.Identity
 	scimGroupMappings       map[string][]*v1.ScimGroupRoleMapping
 	oncallSchedules         map[string][]*v1.OnCallSchedule
 	oncallOverrides         map[string][]*v1.OnCallOverride
@@ -932,7 +934,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		provenanceLog:           make(map[string][]graph.AppliedAssertion),
 		slaScanCursors:          make(map[string]postgres.SLAScanCursor),
 		scimTokens:              make(map[string][]*memScimTokenRecord),
-		scimExternalIds:         make(map[string][]postgres.ScimExternalIdentityRecord),
+		scimExternalIds:         make(map[string][]scim.Identity),
 		scimGroupMappings:       make(map[string][]*v1.ScimGroupRoleMapping),
 		oncallSchedules:         make(map[string][]*v1.OnCallSchedule),
 		oncallOverrides:         make(map[string][]*v1.OnCallOverride),
@@ -2287,22 +2289,26 @@ func (s *State) seedReferenceEnvironment() error {
 
 	s.subjects[tFjord] = map[string]*subjectVaultEntry{
 		id.DemoActorAstridID: {
-			Resolved:  &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorAstridID, DisplayName: "Astrid Lindqvist (MSP Lead SRE)", Email: "astrid@nordiccloud.no"},
-			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "astrid@nordiccloud.no"),
-			DEK:       []byte("dek-astrid-fjordbank-01"),
+			ExternalID: "zitadel-astrid",
+			Resolved:   &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorAstridID, DisplayName: "Astrid Lindqvist (MSP Lead SRE)", Email: "astrid@nordiccloud.no"},
+			EmailHMAC:  crypto.BlindEmailHMAC(s.emailPepper, tFjord, "astrid@nordiccloud.no"),
+			DEK:        []byte("dek-astrid-fjordbank-01"),
 		},
 		id.DemoActorErikID: {
-			Resolved:  &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorErikID, DisplayName: "Erik Nygaard (MSP Peer SRE)", Email: "erik@nordiccloud.no"},
-			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "erik@nordiccloud.no"),
-			DEK:       []byte("dek-erik-fjordbank-03"),
+			ExternalID: "zitadel-erik",
+			Resolved:   &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorErikID, DisplayName: "Erik Nygaard (MSP Peer SRE)", Email: "erik@nordiccloud.no"},
+			EmailHMAC:  crypto.BlindEmailHMAC(s.emailPepper, tFjord, "erik@nordiccloud.no"),
+			DEK:        []byte("dek-erik-fjordbank-03"),
 		},
 		id.DemoActorHenrikID: {
-			Resolved:  &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorHenrikID, DisplayName: "Henrik Solberg (FjordBank Prod Owner)", Email: "henrik.solberg@fjordbank.no"},
-			EmailHMAC: crypto.BlindEmailHMAC(s.emailPepper, tFjord, "henrik.solberg@fjordbank.no"),
-			DEK:       []byte("dek-henrik-fjordbank-02"),
+			ExternalID: "zitadel-henrik",
+			Resolved:   &v1.ResolvedSubject{SubjectPseudonymId: id.DemoActorHenrikID, DisplayName: "Henrik Solberg (FjordBank Prod Owner)", Email: "henrik.solberg@fjordbank.no"},
+			EmailHMAC:  crypto.BlindEmailHMAC(s.emailPepper, tFjord, "henrik.solberg@fjordbank.no"),
+			DEK:        []byte("dek-henrik-fjordbank-02"),
 		},
 	}
 	for _, entry := range s.subjects[tFjord] {
+		entry.Resolved.ProfileVersion = 1
 		entry.keyHistory.record(now, true)
 	}
 	s.partyRoles[tFjord] = []*v1.PartyRole{
