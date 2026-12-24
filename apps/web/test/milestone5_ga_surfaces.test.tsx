@@ -1980,6 +1980,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
   })
 
   it("W11, W17, W28, W29 & W31: GDPR confirm + truthful DEFERRED/EXECUTED announcements, audit seq >100 + stale proof/CSV discard, revision-keyed HMAC invalidation, autonomous vs total runs, UTC default & >50 statement pagination", {timeout: 20_000}, async () => {
+    const erasureKeys: string[] = []
     let deferNextErasure = true
     let resolveDelayedProofA: ((value: unknown) => void) | null = null
     let failNextStatementVerify = false
@@ -2057,10 +2058,13 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             },
           ],
         }),
-        eraseSubjectPii: () => ({
-          dekShredded: !deferNextErasure,
-          deferredByNis2ForensicHold: deferNextErasure,
-        }),
+        eraseSubjectPii: (req) => {
+          erasureKeys.push(req.idempotencyKey)
+          return {
+            dekShredded: !deferNextErasure,
+            deferredByNis2ForensicHold: deferNextErasure,
+          }
+        },
       })
       service(AuditService, {
         listAuditEntries: (req) => {
@@ -2378,6 +2382,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
       expect(liveRegion?.textContent).toContain("EXECUTED")
     })
+
+    expect(erasureKeys).toHaveLength(2)
+    expect(erasureKeys.every(Boolean)).toBe(true)
+    expect(erasureKeys[1]).not.toBe(erasureKeys[0])
 
     await mounted.unmount()
   })

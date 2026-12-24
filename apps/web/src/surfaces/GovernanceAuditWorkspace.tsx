@@ -29,6 +29,7 @@ import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 
@@ -134,6 +135,7 @@ function GovernanceAuditEditor(
   const mappingDraft = useDraft()
   const [jitDirty, setJitDirty] = useState(false)
   const erasureDraft = useDraft()
+  const erasures = useCommandAttempts(activeTenantId)
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
@@ -635,18 +637,21 @@ function GovernanceAuditEditor(
     const target = pendingErasureSubject
     setErasurePendingSubjectId(target.subjectPseudonymId)
     try {
-      const res = await runWithResilientRpc(
-        "PartyService.EraseSubjectPii",
-        (c, signal) =>
-          c.party.eraseSubjectPii(
-            {
-              tenantId: target.tenantId,
-              subjectPseudonymId: target.subjectPseudonymId,
-              gdprRequestReference: trimmedRef,
-            },
+      const res = await erasures.run(
+        target.subjectPseudonymId,
+        {
+          tenantId: target.tenantId,
+          subjectPseudonymId: target.subjectPseudonymId,
+          gdprRequestReference: trimmedRef,
+        },
+        (body, signal) =>
+          runWithResilientRpc(
+            "PartyService.EraseSubjectPii",
+            (c, rpcSignal) => c.party.eraseSubjectPii(body, { signal: rpcSignal }),
             { signal },
           ),
       )
+      if (!res) return
       erasureDraft.saved()
       setPendingErasureSubject(null)
       const isDeferred =
