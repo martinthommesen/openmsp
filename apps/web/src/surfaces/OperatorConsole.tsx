@@ -1,8 +1,6 @@
 import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import {
-  type AgentTraceFrame,
   WorkItemKind,
-  TracePhase,
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import {
@@ -11,7 +9,6 @@ import {
   KbdShortcut,
   LiveStatusRegion,
   ModalDialog,
-  SlideOverDrawer,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -20,6 +17,7 @@ import { useLiveQuery } from "@tanstack/react-db"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
+import { AgentActivity } from "../components/AgentActivity"
 import { TriageQueue, severityTone } from "../components/TriageQueue"
 import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
@@ -32,7 +30,6 @@ import { useShellContext } from "../router"
 import {
   alarmsCollection,
   approvalsCollection,
-  getClients,
   isTerminalWorkItemState,
   projectWorkItemMutationResponse,
   runWithResilientRpc,
@@ -275,12 +272,6 @@ export function OperatorConsole(props?: {
   const [amendError, setAmendError] = useState("")
 
   const [traceId, setTraceId] = useState("")
-  const [traceError, setTraceError] = useState("")
-  const [cancelError, setCancelError] = useState("")
-  const [liveDrawerFrames, setLiveDrawerFrames] = useState<
-    ReadonlyArray<AgentTraceFrame>
-  >([])
-
   const [noteDraftsByKey, setNoteDraftsByKey] = useState<
     Record<string, string>
   >({})
@@ -524,126 +515,6 @@ export function OperatorConsole(props?: {
       ),
   })
 
-  const agentExecQuery = useQuery({
-    queryKey: [
-      "agent-executions",
-      persona.actorId,
-      persona.role,
-      activeWorkItem?.tenantId,
-      activeWorkItem?.id,
-    ],
-    enabled: Boolean(activeWorkItem) && persona.role === "msp_operator",
-    queryFn: async ({ signal }) => {
-      const list = await runWithResilientRpc(
-        "IntelligenceService.ListAgentExecutions",
-        (c, innerSignal) =>
-          c.intelligence.listAgentExecutions(
-            {
-              tenantId: activeWorkItem!.tenantId,
-              workItemId: activeWorkItem!.id,
-            },
-            { signal: innerSignal },
-          ),
-        { signal },
-      )
-      const first = list.executions[0]
-      if (!first) {
-        return { execution: null, frames: [] as Array<AgentTraceFrame> }
-      }
-      const frames: Array<AgentTraceFrame> = []
-      try {
-        for await (const msg of getClients().intelligence.streamAgentTrace(
-          {
-            tenantId: first.tenantId,
-            agentExecutionId: first.id,
-          },
-          {
-            signal,
-            headers: { "X-OpenMSP-Stream-Mode": "catchup_once" },
-          },
-        )) {
-          if (msg.frame) frames.push(msg.frame)
-        }
-      } catch (err) {
-        signal.throwIfAborted()
-        return {
-          execution: first,
-          frames,
-          traceError:
-            err instanceof Error
-              ? err.message
-              : "Trace history could not be loaded.",
-        }
-      }
-      return { execution: first, frames }
-    },
-  })
-
-  const currentExecution = agentExecQuery.data?.execution
-  const traceDrawerOpen = !!traceId && currentExecution?.id === traceId
-  const cancelling = commands.pending("cancel:" + traceId)
-  const canCancelExecution =
-    !!currentExecution &&
-    !currentExecution.completedAt &&
-    [
-      "RUNNING",
-      "AWAITING_HUMAN_QUORUM",
-      "AWAITING_HUMAN_APPROVAL",
-      "WAITING_CHANGE",
-      "APPROVED_READY_FOR_WORKER",
-      "DISPATCHED_TO_EDGE",
-    ].includes(currentExecution.status)
-
-  // Trace frames and cancellation must belong to the execution the operator opened.
-  useEffect(() => {
-    const exec = agentExecQuery.data?.execution
-    if (!traceDrawerOpen || !exec) {
-      setTraceId("")
-      setTraceError("")
-      setLiveDrawerFrames([])
-      return
-    }
-    const ctrl = new AbortController()
-    setLiveDrawerFrames(agentExecQuery.data?.frames ?? [])
-    void (async () => {
-      try {
-        const collected = new Map<string, AgentTraceFrame>()
-        for (const f of agentExecQuery.data?.frames ?? []) {
-          collected.set(f.frameId || String(f.stepIndex), f)
-        }
-        for await (const msg of getClients().intelligence.streamAgentTrace(
-          {
-            tenantId: exec.tenantId,
-            agentExecutionId: exec.id,
-          },
-          { signal: ctrl.signal },
-        )) {
-          if (ctrl.signal.aborted) return
-          if (msg.frame) {
-            collected.set(
-              msg.frame.frameId || String(msg.frame.stepIndex),
-              msg.frame,
-            )
-            setLiveDrawerFrames(
-              Array.from(collected.values()).sort(
-                (a, b) => Number(a.stepIndex) - Number(b.stepIndex),
-              ),
-            )
-          }
-        }
-        if (!ctrl.signal.aborted && canCancelExecution) {
-          void queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
-        }
-      } catch (err) {
-        if (!ctrl.signal.aborted)
-          setTraceError(
-            err instanceof Error ? err.message : "The live trace disconnected.",
-          )
-      }
-    })()
-    return () => ctrl.abort()
-  }, [traceDrawerOpen, traceId, canCancelExecution, queryClient])
-
   // W01: Prefer active PENDING approval for the work item (never letting an older closed approval shadow a newer pending one)
   const activeApproval = useMemo(() => {
     if (!activeWorkItem) return undefined
@@ -731,48 +602,6 @@ export function OperatorConsole(props?: {
         message:
           err instanceof Error ? err.message : "State transition rejected",
       })
-    }
-  }
-
-  const handleCancelAgentExecution = async () => {
-    const exec = currentExecution
-    if (!exec || !traceDrawerOpen || !canCancelExecution) return
-    setCancelError("")
-    try {
-      const cancelled = await commands.run(
-        "cancel:" + traceId,
-        {
-          tenantId: exec.tenantId,
-          agentExecutionId: exec.id,
-          reason: "Operator cancelled the execution from the flight recorder",
-        },
-        async (body, signal) => {
-          const res = await runWithResilientRpc(
-            "IntelligenceService.CancelAgentExecution",
-            (c, rpcSignal) =>
-              c.intelligence.cancelAgentExecution(body, { signal: rpcSignal }),
-            signal,
-          )
-          if (
-            !res.execution ||
-            res.execution.id !== exec.id ||
-            res.execution.tenantId !== exec.tenantId ||
-            res.execution.status !== "CANCELLED"
-          )
-            throw new Error("The server did not confirm cancellation.")
-          return res.execution
-        },
-      )
-      if (!cancelled) return
-      const message = "Recorded cancellation for execution " + exec.id + "."
-      setLiveStatus(message)
-      setBannerState({ tone: "info", message })
-    } catch (err) {
-      setCancelError(
-        err instanceof Error ? err.message : "Failed to cancel execution.",
-      )
-    } finally {
-      void queryClient.invalidateQueries({ queryKey: ["agent-executions"] })
     }
   }
 
@@ -1041,7 +870,7 @@ export function OperatorConsole(props?: {
             tenantNameById={tenantNameById}
             slaNowMs={slaNowMs}
             syncState={syncStatus.status}
-            anyModalOpen={pinnedModifyApproval !== null || traceDrawerOpen}
+            anyModalOpen={pinnedModifyApproval !== null || !!traceId}
             selectWorkItem={selectWorkItem}
             setLiveStatus={setLiveStatus}
             onAcknowledge={(item) =>
@@ -1331,7 +1160,6 @@ export function OperatorConsole(props?: {
               )}
             </section>
 
-            {/* Pane 3: AI Flight Recorder & Four-Eyes Approval Quorum */}
             <section
               ref={quorumSectionRef}
               tabIndex={-1}
@@ -1339,55 +1167,22 @@ export function OperatorConsole(props?: {
             >
               <div {...stylex.props(ui.panelHeader)}>
                 <h2 {...stylex.props(ui.heading)}>
-                  {persona.role === "msp_operator"
-                    ? "Flight Recorder & Quorum"
-                    : "Approvals"}
+                  {persona.role === "msp_operator" ? "Agent activity & approvals" : "Approvals"}
                 </h2>
-                <div {...stylex.props(ui.actions)}>
-                  {persona.role !==
-                  "msp_operator" ? null : agentExecQuery.isPending ? (
-                    <StatusBadge tone="neutral">Loading</StatusBadge>
-                  ) : agentExecQuery.isError ? (
-                    <StatusBadge tone="critical">
-                      Execution Query Failed
-                    </StatusBadge>
-                  ) : (
-                    <StatusBadge tone={currentExecution ? "accent" : "neutral"}>
-                      {currentExecution?.status || "No executions"}
-                    </StatusBadge>
-                  )}
-                  {currentExecution ? (
-                    <Button
-                      compact
-                      onClick={() => {
-                        setCancelError("")
-                        setTraceId(currentExecution.id)
-                      }}
-                    >
-                      Live Trace
-                    </Button>
-                  ) : null}
-                </div>
               </div>
-
-              {agentExecQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    agentExecQuery.error instanceof Error
-                      ? agentExecQuery.error.message
-                      : "Failed to load agent execution history."
-                  }
-                />
-              ) : null}
-
-              {agentExecQuery.data?.traceError && (
-                <InlineAlert
-                  tone="error"
-                  message={agentExecQuery.data.traceError}
+              {persona.role === "msp_operator" && (
+                <AgentActivity
+                  key={persona.actorId + ":" + activeWorkItem.tenantId + ":" + activeWorkItem.id}
+                  actorId={persona.actorId}
+                  tenantId={activeWorkItem.tenantId}
+                  workItemId={activeWorkItem.id}
+                  displayKey={activeWorkItem.displayKey}
+                  ticketClosed={terminal}
+                  traceId={traceId}
+                  setTraceId={setTraceId}
                 />
               )}
-              {!activeApproval && persona.role !== "msp_operator" && (
+              {!activeApproval && (
                 <p {...stylex.props(ui.meta)}>
                   No approval requests for this item.
                 </p>
@@ -1483,9 +1278,6 @@ export function OperatorConsole(props?: {
                 </div>
               ) : null}
 
-              <div {...stylex.props(styles.timelineList)}>
-                <TraceFrames frames={agentExecQuery.data?.frames ?? []} />
-              </div>
             </section>
           </div>
         ) : null}
@@ -1567,80 +1359,6 @@ export function OperatorConsole(props?: {
           </div>
         </form>
       </ModalDialog>
-
-      {/* On-Demand Live WAL-to-JetStream Agent Flight Recorder Drawer */}
-      <SlideOverDrawer
-        open={traceDrawerOpen}
-        onClose={() => setTraceId("")}
-        title={`Agent Flight Recorder (${currentExecution?.temporalWorkflowId ?? "none"})`}
-        headerActions={
-          canCancelExecution && persona.role === "msp_operator" ? (
-            <Button
-              compact
-              variant="danger"
-              disabled={cancelling}
-              onClick={() => void handleCancelAgentExecution()}
-            >
-              {cancelling ? "Cancelling…" : "Cancel execution"}
-            </Button>
-          ) : undefined
-        }
-      >
-        {currentExecution ? (
-          <>
-            <div {...stylex.props(styles.sectionBar)}>
-              <StatusBadge tone="accent">{currentExecution.status}</StatusBadge>
-              <span {...stylex.props(ui.mono)}>
-                {currentExecution.llmProviderModel}
-              </span>
-            </div>
-            {cancelError && <InlineAlert tone="error" message={cancelError} />}
-            {traceError && <InlineAlert tone="error" message={traceError} />}
-            {currentExecution.rootCauseTokenizedMd ? (
-              <p {...stylex.props(ui.description)}>
-                {renderInlineMarkdown(currentExecution.rootCauseTokenizedMd)}
-              </p>
-            ) : null}
-            <TraceFrames frames={liveDrawerFrames} details />
-          </>
-        ) : null}
-      </SlideOverDrawer>
     </div>
   )
-}
-
-function TraceFrames({
-  frames,
-  details = false,
-}: {
-  frames: ReadonlyArray<AgentTraceFrame>
-  details?: boolean
-}) {
-  return frames.map((frame) => (
-    <div
-      key={frame.frameId || String(frame.stepIndex)}
-      {...stylex.props(styles.timelineCard)}
-    >
-      <div {...stylex.props(styles.timelineMeta)}>
-        <span>Step {String(frame.stepIndex)}</span>
-        <StatusBadge
-          tone={
-            frame.phase === TracePhase.COMPLETE
-              ? "healthy"
-              : frame.phase === TracePhase.ERROR
-                ? "critical"
-                : frame.phase === TracePhase.AWAITING_APPROVAL
-                  ? "warning"
-                  : "neutral"
-          }
-        >
-          {TracePhase[frame.phase]}
-        </StatusBadge>
-      </div>
-      <div>{renderInlineMarkdown(frame.summary)}</div>
-      {details && frame.tokenizedDetailJson ? (
-        <pre {...stylex.props(ui.codeBlock)}>{frame.tokenizedDetailJson}</pre>
-      ) : null}
-    </div>
-  ))
 }

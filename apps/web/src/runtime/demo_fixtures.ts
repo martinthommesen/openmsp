@@ -948,7 +948,7 @@ export const createDemoFallbackClients = (
       statementRevision: 1n,
     },
   ]
-  let agentExecStatus = "AWAITING_HUMAN_QUORUM"
+  let agentExecStatus = "AWAITING_HUMAN_APPROVAL"
   const shreddedSubjects = new Set<string>()
 
   const toWorkItemProto = (row: WorkItemRow) =>
@@ -2461,22 +2461,38 @@ export const createDemoFallbackClients = (
     })
 
     service(IntelligenceService, {
-      listAgentExecutions: () => ({
-        executions: [
-          {
-            id: DEMO_IDS.agentExec701,
-            tenantId: DEMO_IDS.tenantFjordBank,
-            workItemId: DEMO_IDS.workItemFjordBank1042,
-            temporalWorkflowId: "wf-triage-fb-inc-1042",
-            effectiveTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-            llmProviderModel: "ollama-eu-north/qwen2.5-coder:32b",
-            status: agentExecStatus,
-            rootCauseTokenizedMd:
-              "ArgoCD commit a81f2c9 increased DB_POOL_MAX to 60 across 6 pods, exhausting cnpg/payments-pg-primary (max_connections=200).",
-          },
-        ],
+      listAgentExecutions: (req) => ({
+        executions:
+          req.tenantId === DEMO_IDS.tenantFjordBank &&
+          (!req.workItemId || req.workItemId === DEMO_IDS.workItemFjordBank1042)
+            ? [
+                {
+                  id: DEMO_IDS.agentExec701,
+                  tenantId: DEMO_IDS.tenantFjordBank,
+                  workItemId: DEMO_IDS.workItemFjordBank1042,
+                  temporalWorkflowId: "wf-triage-fb-inc-1042",
+                  effectiveTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
+                  llmProviderModel: "ollama-eu-north/qwen2.5-coder:32b",
+                  status: agentExecStatus,
+                  rootCauseTokenizedMd:
+                    "ArgoCD commit a81f2c9 increased DB_POOL_MAX to 60 across 6 pods, exhausting cnpg/payments-pg-primary (max_connections=200).",
+                },
+              ]
+            : [],
       }),
       cancelAgentExecution: (req) => {
+        if (
+          req.tenantId !== DEMO_IDS.tenantFjordBank ||
+          req.agentExecutionId !== DEMO_IDS.agentExec701
+        ) {
+          throw new ConnectError("Execution not found", Code.NotFound)
+        }
+        if (agentExecStatus !== "AWAITING_HUMAN_APPROVAL") {
+          throw new ConnectError(
+            "Execution already finished",
+            Code.FailedPrecondition,
+          )
+        }
         agentExecStatus = "CANCELLED"
         return {
           execution: {
@@ -2492,7 +2508,13 @@ export const createDemoFallbackClients = (
           auditSeal: { entryHash: "ca9ce11ed000112233445566778899aa" },
         }
       },
-      streamAgentTrace: async function* () {
+      streamAgentTrace: async function* (req) {
+        if (
+          req.tenantId !== DEMO_IDS.tenantFjordBank ||
+          req.agentExecutionId !== DEMO_IDS.agentExec701
+        ) {
+          throw new ConnectError("Execution not found", Code.NotFound)
+        }
         const frames = [
           {
             stepIndex: 1n,
@@ -2518,18 +2540,26 @@ export const createDemoFallbackClients = (
           {
             stepIndex: 4n,
             frameId: "frame-4",
-            phase:
-              agentExecStatus === "CANCELLED"
-                ? TracePhase.ERROR
-                : TracePhase.AWAITING_APPROVAL,
+            phase: TracePhase.AWAITING_APPROVAL,
             summary:
-              agentExecStatus === "CANCELLED"
-                ? "Operator invoked kill switch; Temporal workflow cancelled cleanly."
-                : `Temporal workflow paused on signal openmsp.approval.${DEMO_IDS.approvalApr501} awaiting MSP SRE + FjordBank Production Owner co-sign.`,
+              "Awaiting signatures from an MSP operator and the FjordBank production owner.",
           },
         ]
+        if (agentExecStatus !== "AWAITING_HUMAN_APPROVAL") {
+          const completed = agentExecStatus === "COMPLETED"
+          frames.push({
+            stepIndex: 5n,
+            frameId: "frame-5",
+            phase: completed ? TracePhase.COMPLETE : TracePhase.ERROR,
+            summary: completed
+              ? "Rollback verified after approval."
+              : agentExecStatus === "CANCELLED"
+                ? "Cancelled by the operator."
+                : "Approval rejected.",
+          })
+        }
         for (const frame of frames) {
-          yield { frame }
+          if (frame.stepIndex > req.sinceStepIndex) yield { frame }
         }
       },
       decideApprovalRequest: (req) => {
@@ -2643,6 +2673,8 @@ export const createDemoFallbackClients = (
         const satisfied = req.approved && hasMsp && hasClient
         if (satisfied) {
           agentExecStatus = "COMPLETED"
+        } else if (!req.approved) {
+          agentExecStatus = "APPROVAL_REJECTED"
         }
 
         return {

@@ -216,8 +216,6 @@ export function ClientPortal() {
 
   const [intentFeedback, setIntentFeedback] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
-  const [reconcilingTickets, setReconcilingTickets] = useState(false)
-  const [reconcileError, setReconcileError] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string>("")
 
   useEffect(() => {
@@ -313,37 +311,22 @@ export function ClientPortal() {
       : ""
   }, [currentDraft.selectedServiceUri, subscribedServices])
 
-  // W15: Reconcile complete requester work-item list on tenant change & window focus (removing vanished items)
-  const runRequesterReconcile = useCallback(async () => {
-    if (persona.role !== "client_requester" || !effectiveTenantId) {
-      return
-    }
-    setReconcilingTickets(true)
-    setReconcileError(null)
-    try {
-      await reconcileRequesterWorkItems(effectiveTenantId)
-    } catch (err) {
-      setReconcileError(
-        err instanceof Error
-          ? err.message
-          : "Failed to refresh support tickets.",
-      )
-    } finally {
-      setReconcilingTickets(false)
-    }
-  }, [persona.role, effectiveTenantId])
-
-  useEffect(() => {
-    if (persona.role !== "client_requester" || !effectiveTenantId) {
-      return
-    }
-    void runRequesterReconcile()
-    const onFocus = () => {
-      void runRequesterReconcile()
-    }
-    window.addEventListener("focus", onFocus)
-    return () => window.removeEventListener("focus", onFocus)
-  }, [persona.role, effectiveTenantId, runRequesterReconcile])
+  const ticketRefresh = useQuery({
+    queryKey: [
+      "requester-tickets",
+      persona.actorId,
+      persona.role,
+      effectiveTenantId,
+    ],
+    enabled: persona.role === "client_requester" && !!effectiveTenantId,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
+    queryFn: async ({ signal }) => {
+      await reconcileRequesterWorkItems(effectiveTenantId, signal)
+      // TanStack DB owns ticket data. Keep only the refresh state here.
+      return null
+    },
+  })
 
   const catalogQuery = useQuery({
     queryKey: [
@@ -860,19 +843,18 @@ export function ClientPortal() {
                 {persona.role === "client_requester" ? (
                   <Button
                     compact
-                    disabled={reconcilingTickets}
-                    onClick={() => void runRequesterReconcile()}
+                    disabled={ticketRefresh.isFetching}
+                    onClick={() => void ticketRefresh.refetch()}
                   >
-                    {reconcilingTickets ? "Refreshing..." : "Refresh"}
+                    {ticketRefresh.isFetching ? "Refreshing…" : "Refresh"}
                   </Button>
                 ) : null}
               </div>
 
-              {reconcileError ? (
+              {ticketRefresh.isError ? (
                 <InlineAlert
                   tone="error"
-                  message={reconcileError}
-                  onDismiss={() => setReconcileError(null)}
+                  message={ticketRefresh.error.message || "Could not refresh support tickets."}
                 />
               ) : null}
 

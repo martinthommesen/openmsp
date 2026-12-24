@@ -29,6 +29,7 @@ import React, { act } from "react"
 import { createRoot } from "react-dom/client"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { AgentActivity } from "../src/components/AgentActivity"
 import { BlastRadiusGraph } from "../src/components/BlastRadiusGraph"
 import { DynamicBlueprintForm } from "../src/components/DynamicBlueprintForm"
 import { WorkItemAttachmentsPanel } from "../src/components/WorkItemAttachmentsPanel"
@@ -122,6 +123,90 @@ afterEach(async () => {
 })
 
 describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, Blueprint Parity & Operator/Portal Hardening", () => {
+  it("loads only the selected ticket’s trace on demand and preserves exact provider identifiers", async () => {
+    const detail = '{"runId":9007199254740993}'
+    const stream = vi.fn(async function* () {
+      yield {
+        frame: {
+          stepIndex: 1n,
+          summary: "Checked the deployment",
+          tokenizedDetailJson: detail,
+        },
+      }
+    })
+    setCustomRpcClientsForTests({
+      intelligence: {
+        listAgentExecutions: async ({
+          workItemId,
+        }: {
+          workItemId: string
+        }) => ({
+          executions: [
+            {
+              id: "run-1",
+              workItemId: "ticket-1",
+              tenantId: workItemId === "ticket-1" ? "tenant" : "unrelated",
+              status: "RECONCILIATION_REQUIRED",
+            },
+          ],
+        }),
+        streamAgentTrace: stream,
+      },
+    } as never)
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    function Ticket({ id }: { id: string }) {
+      const [traceId, setTraceId] = React.useState("")
+      return (
+        <AgentActivity
+          key={id}
+          actorId="operator"
+          tenantId="tenant"
+          workItemId={id}
+          displayKey={id}
+          ticketClosed={false}
+          traceId={traceId}
+          setTraceId={setTraceId}
+        />
+      )
+    }
+    const select = (id: string) =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <Ticket id={id} />
+          </QueryClientProvider>,
+        )
+      })
+    try {
+      await select("ticket-1")
+      await waitForText(host, "Outcome unknown")
+      expect(stream).not.toHaveBeenCalled()
+      await act(async () =>
+        host.querySelector<HTMLButtonElement>("button")!.click(),
+      )
+      await waitForText(host, "Checked the deployment")
+      expect(host.querySelector("dialog pre")?.textContent).toBe(detail)
+      expect(host.textContent).not.toContain("Cancel execution")
+      await select("ticket-2")
+      await waitForText(
+        host,
+        "The returned execution belongs to another ticket.",
+      )
+      expect(host.textContent).not.toContain("View trace")
+      expect(host.textContent).not.toContain(detail)
+      expect(stream).toHaveBeenCalledTimes(1)
+    } finally {
+      await act(async () => root.unmount())
+      client.clear()
+      host.remove()
+    }
+  })
+
   it("executes OIDC + PKCE (S256) strictly in JS heap RAM with Discovery issuer validation, single-flight refresh dedup, and 401/logout wipe", async () => {
     window.localStorage.clear()
     window.sessionStorage.clear()
@@ -1667,7 +1752,13 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(cfsQueriedByRequester).toBe(true)
     expect(host.textContent).toContain("Operational")
     expect(host.textContent).not.toContain("Degraded")
-    expect(workItemsCollection.has("vanished-ticket-old")).toBe(false)
+    // Bootstrap already supplied OL-INC-500. Only the next list can remove
+    // the stale ticket inserted after bootstrap.
+    await act(async () => {
+      await vi.waitFor(() =>
+        expect(workItemsCollection.has("vanished-ticket-old")).toBe(false),
+      )
+    })
 
     // Open support ticket composer
     const openTicketBtn = Array.from(host.querySelectorAll("button")).find(

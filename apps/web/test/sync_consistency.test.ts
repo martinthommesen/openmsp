@@ -164,6 +164,55 @@ describe("authoritative sync checkpoints", () => {
     expect(add(23n)).toBe(true)
   })
 
+  it("restores a requester ticket when visibility returns at the same revision", async () => {
+    const { listWorkItems } = fixture()
+    await boot()
+    listWorkItems.mockResolvedValueOnce({ items: [] })
+    await reconcileRequesterWorkItems(tenantId)
+    expect(workItemsCollection.has("item")).toBe(false)
+    listWorkItems.mockResolvedValueOnce({ items: [work(3n, "visible again")] })
+    await reconcileRequesterWorkItems(tenantId)
+    expect(workItemsCollection.get("item")?.title).toBe("visible again")
+  })
+
+  it("rejects unscoped requester results and never publishes a partial list", async () => {
+    const { listWorkItems } = fixture()
+    await boot()
+    listWorkItems.mockResolvedValueOnce({
+      items: [
+        create(WorkItemSchema, {
+          tenantId: "other",
+          id: "unrelated",
+          version: 4n,
+        }),
+      ],
+    })
+    await expect(reconcileRequesterWorkItems(tenantId)).rejects.toThrow(/scope/)
+    expect(workItemsCollection.has("unrelated")).toBe(false)
+    expect(workItemsCollection.get("item")?.title).toBe("original")
+    const partial = {
+      items: [work(5n, "partial")],
+      page: { nextPageToken: "next" },
+    }
+    listWorkItems
+      .mockResolvedValueOnce(partial)
+      .mockRejectedValueOnce(new Error("incomplete list"))
+    await expect(reconcileRequesterWorkItems(tenantId)).rejects.toThrow(
+      /incomplete list/,
+    )
+    expect(workItemsCollection.get("item")?.title).toBe("original")
+    listWorkItems
+      .mockResolvedValueOnce(partial)
+      .mockResolvedValueOnce({
+        items: [
+          create(WorkItemSchema, { tenantId, id: "second", version: 3n }),
+        ],
+      })
+    await reconcileRequesterWorkItems(tenantId)
+    expect(workItemsCollection.get("item")?.title).toBe("partial")
+    expect(workItemsCollection.has("second")).toBe(true)
+  })
+
   it("keeps a ticket created while an older requester list is in flight", async () => {
     const { listWorkItems } = fixture()
     await boot()

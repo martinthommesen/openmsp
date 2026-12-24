@@ -18,6 +18,7 @@ import {
   DEMO_IDS,
   type EntityDelta,
   type EscalationStep,
+  type ListWorkItemsResponse,
   makeClientsFromTransport,
   newUuidV7,
   type OpenMspClients,
@@ -2690,61 +2691,78 @@ export const reconcileRequesterWorkItems = async (
   tenantId?: string,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<WorkItemRow>> => {
-  const targetTenants = tenantId
-    ? [tenantId]
-    : currentPersona.boundTenantId
-      ? [currentPersona.boundTenantId]
-      : []
-
-  // Missing IDs mean deletion. Serialize the read with mutation responses
-  // so a slow list cannot remove a ticket created while it was in flight.
-  const projected = await enqueueSync(async (session) => {
+  const tenant = tenantId ?? currentPersona.boundTenantId
+  // A requester does not subscribe to the operator stream. Read the complete
+  // visible set in the same queue as mutation replies before inferring absence.
+  return enqueueSync(async (session) => {
     const request = signal ? AbortSignal.any([session, signal]) : session
-    const listed = await runWithResilientRpc(
-      "OperationsService.ListWorkItems",
-      (c, rpcSignal) =>
-        c.operations.listWorkItems(
-          { tenantIds: targetTenants },
-          { signal: rpcSignal },
-        ),
-      request,
-    )
     request.throwIfAborted()
-    const batch = newBatch()
-    const returnedIds = new Set(listed.items.map((wi) => wi.id))
+    if (!tenant || !grantedTenants.has(tenant))
+      throw new Error("Missing ticket scope for this organization.")
+    const items = new Map<string, WorkItem>()
+    const seen = new Set<string>()
+    let pageToken = ""
+    do {
+      if (seen.has(pageToken))
+        throw new Error("Ticket list repeated a page. Refresh to try again.")
+      seen.add(pageToken)
+      const listed: ListWorkItemsResponse = await runWithResilientRpc(
+        "OperationsService.ListWorkItems",
+        (c, rpcSignal) =>
+          c.operations.listWorkItems(
+            {
+              tenantIds: [tenant],
+              ...(pageToken ? { page: { pageToken } } : {}),
+            },
+            { signal: rpcSignal },
+          ),
+        request,
+      )
+      request.throwIfAborted()
+      for (const item of listed.items) {
+        if (!item.id || item.tenantId !== tenant)
+          throw new Error(
+            "Ticket list contained an item outside the requested scope.",
+          )
+        if (items.has(item.id))
+          throw new Error("Ticket list changed during refresh. Try again.")
+        items.set(item.id, item)
+      }
+      pageToken = listed.page?.nextPageToken ?? ""
+    } while (pageToken)
+    // Losing visibility is different from deleting the underlying ticket.
+    // A fresh authorized list can restore the same version after a grant change.
+    const batch = new ProjectionBatch(readRow, new Map())
     const nowMs = Date.now()
-    const rows = listed.items.map((wi) =>
+    const rows = Array.from(items.values(), (wi) =>
       projectWorkItemFromProto(wi, { nowMs }),
     )
     for (const row of rows) batch.stage(upsert("work-items", row))
     for (const [id, existing] of workItemsCollection.entries()) {
-      if (
-        (!targetTenants.length || targetTenants.includes(existing.tenantId)) &&
-        !returnedIds.has(id)
-      ) {
+      if (existing.tenantId === tenant && !items.has(id)) {
         batch.stage({
           collection: "work-items",
-          tenantId: existing.tenantId,
+          tenantId: tenant,
           id,
           version: existing.version,
           seq: 0n,
         })
       }
     }
-    await commitProjection(session, batch, [])
+    await commitProjection(request, batch, [])
+    request.throwIfAborted()
+    updateSyncStatus({
+      status: isDemoModeEnabled()
+        ? "DEMO"
+        : rows.length > 0
+          ? "LIVE"
+          : "VERIFIED_EMPTY",
+      connectionMode: isDemoModeEnabled() ? "embedded-demo" : "live-connectrpc",
+      lastSyncedAtMs: Date.now(),
+      errorMessage: null,
+    })
     return rows
   })
-  updateSyncStatus({
-    status: isDemoModeEnabled()
-      ? "DEMO"
-      : projected.length > 0
-        ? "LIVE"
-        : "VERIFIED_EMPTY",
-    connectionMode: isDemoModeEnabled() ? "embedded-demo" : "live-connectrpc",
-    lastSyncedAtMs: Date.now(),
-    errorMessage: null,
-  })
-  return projected
 }
 
 /**
