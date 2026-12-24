@@ -313,11 +313,11 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 
 func (s *ControlPlaneServer) authorizeUsageStatementReadSession(ctx context.Context, caller CallerPrincipal, tenantID string) (postgres.SessionContext, error) {
 	if caller.Role == "compliance_auditor" {
-		_, exists, _, canMeta, err := s.canInspectAuditTenantContext(ctx, caller, tenantID, "")
+		tenant, exists, _, canMeta, err := s.canInspectAuditTenantContext(ctx, caller, tenantID, "")
 		if err != nil {
 			return postgres.SessionContext{}, err
 		}
-		if !exists || !canMeta {
+		if !exists || !canMeta || tenant.GetStatus() == v1.TenantStatus_TENANT_STATUS_SHREDDED {
 			return postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor is not authorized for tenant"))
 		}
 		provID, _ := s.State.ProviderIDs()

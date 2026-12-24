@@ -4112,7 +4112,10 @@ func (s *ControlPlaneServer) canInspectAuditTenantContext(ctx context.Context, c
 		return tenant, ex, full, full || metaOnly, nil
 	}
 
-	t, ex, _ := s.State.LookupTenantInternal(ctx, tenantID)
+	t, ex, readErr := s.State.LookupTenantInternal(ctx, tenantID)
+	if readErr != nil {
+		return nil, false, false, false, mapStoreErrorToConnect(readErr)
+	}
 	if !ex || t == nil {
 		return nil, false, false, false, nil
 	}
@@ -4121,7 +4124,30 @@ func (s *ControlPlaneServer) canInspectAuditTenantContext(ctx context.Context, c
 		return tenant, true, false, false, nil
 	}
 
-	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
+	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz == nil {
+		return tenant, true, false, false, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+	}
+	if t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED {
+		// Offboarding deletes all tenant relationships. Authorize retained
+		// metadata directly against the provider that owns this ledger.
+		if caller.Role != "compliance_auditor" || t.ProviderId == "" {
+			return tenant, true, false, false, nil
+		}
+		if s.State.Drivers.Authz != drivers.AuthzSpiceDB {
+			return tenant, true, false, true, nil
+		}
+		ok, zed, err := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
+			ResourceType: authz.TypeProviderOrg, ResourceID: t.ProviderId, Permission: "audit_hash_chain_metadata",
+			SubjectType: authz.TypeUser, SubjectID: caller.SubjectID, Consistency: authz.ConsistencyFullyConsistent, Now: time.Now().UTC(),
+		})
+		if err != nil {
+			return tenant, true, false, false, connect.NewError(connect.CodeUnavailable, err)
+		}
+		s.State.RecordZedToken(zed)
+		return tenant, true, false, ok, nil
+	}
+
+	if s.State.Drivers.Authz == drivers.AuthzSpiceDB {
 		mode := authz.ConsistencyAtLeastAsFresh
 		tok := strings.TrimSpace(minZed)
 		if tok == "" {
@@ -4216,11 +4242,7 @@ func (s *ControlPlaneServer) ListAuditEntries(ctx context.Context, req *connect.
 	if !canFull && !canMeta {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not authorized to inspect tenant audit ledger"))
 	}
-	jitRestricted := tenant.GetAutonomyGovernance().GetRequireJitForMsp()
 	includePayload := canFull
-	if !canFull && caller.Role == "compliance_auditor" && !jitRestricted {
-		includePayload = true
-	}
 
 	offset, size, _, pageErr := parsePageRequest(req.Msg.Page)
 	if pageErr != nil {

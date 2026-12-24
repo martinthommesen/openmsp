@@ -107,6 +107,10 @@ GROUP BY tenant_id ORDER BY oldest DESC;
 
 Check the first failed request for each affected tenant. Related authorization requests for that tenant wait for it to protect grant and revoke ordering. Page evaluations use independent ordering keys so a stalled provider operation cannot suppress a page. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
 
+### Audit verification after offboarding
+
+Record the tenant UUID before offboarding. After shredding, a compliance auditor can still verify the chain, check Merkle proofs and read audit metadata for that UUID. The check uses the owning provider’s current `audit_hash_chain_metadata` permission. Keep the provider’s audit keys and anchor objects available. Tenant memberships and forensic payloads are unavailable. Do not restore deleted relationships to run verification.
+
 ## Temporal worker cutover
 
 A workflow history belongs to the worker generation that started it. The current queues are the nonzero values of `TemporalTaskQueue` in `proto/openmsp/v1/common.proto`. Leave `workerTs.taskQueues` empty to poll all current queues. An explicit subset must contain only current queue names. The worker rejects incompatible values before connecting.

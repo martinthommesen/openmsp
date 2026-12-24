@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/authz"
@@ -1700,8 +1701,11 @@ func (s *State) LookupTenantInternal(ctx context.Context, idOrSlug string) (*v1.
 			ScopeMode:  "system_projector",
 			ProviderID: provID,
 		}, trimmed)
-		if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
 		}
 		return t, true, nil
 	}
@@ -1897,7 +1901,10 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 		return s.CheckPermissionLocked(caller, tenantID, perm)
 	}
 
-	t, exists, _ := s.LookupTenantInternal(ctx, tenantID)
+	t, exists, err := s.LookupTenantInternal(ctx, tenantID)
+	if err != nil {
+		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("load tenant: %w", err))
+	}
 	if !exists || t == nil {
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
 	}
