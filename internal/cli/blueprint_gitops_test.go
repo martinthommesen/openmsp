@@ -61,7 +61,7 @@ func TestLoadBlueprintManifestValidJSONYAMLAndSDKRoundTrip(t *testing.T) {
 	}
 
 	// 2. Export to YAML and reload (round-trip preserves SHA256 and every field)
-	reqMsg, err := ToApplyBlueprintRequest(spec, true, false, "")
+	reqMsg, err := ToApplyBlueprintRequest(spec, true, "")
 	if err != nil {
 		t.Fatalf("ToApplyBlueprintRequest: %v", err)
 	}

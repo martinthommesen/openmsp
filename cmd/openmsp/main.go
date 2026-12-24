@@ -96,7 +96,7 @@ func resolveBearerToken(ctx context.Context, hc *http.Client, serverURL, explici
 	return parsed.AccessToken, nil
 }
 
-func findRemoteBlueprint(ctx context.Context, c openmspv1connect.CatalogServiceClient, ownerTenantID, key string, major int32) (*v1.Blueprint, error) {
+func remoteEditions(ctx context.Context, c openmspv1connect.CatalogServiceClient, ownerTenantID, key string, major int32) ([]*v1.Blueprint, error) {
 	if major <= 0 {
 		major = 1
 	}
@@ -107,12 +107,21 @@ func findRemoteBlueprint(ctx context.Context, c openmspv1connect.CatalogServiceC
 	if err != nil {
 		return nil, err
 	}
+	var editions []*v1.Blueprint
 	for _, bp := range res.Msg.Blueprints {
 		if bp != nil && bp.Key == key && bp.MajorVersion == major && strings.TrimSpace(bp.OwnerTenantId) == cleanOwner {
-			return bp, nil
+			editions = append(editions, bp)
 		}
 	}
-	return nil, nil
+	return editions, nil
+}
+
+func findRemoteBlueprint(ctx context.Context, c openmspv1connect.CatalogServiceClient, ownerTenantID, key string, major int32) (*v1.Blueprint, error) {
+	editions, err := remoteEditions(ctx, c, ownerTenantID, key, major)
+	if err != nil || len(editions) == 0 {
+		return nil, err
+	}
+	return editions[0], nil
 }
 
 func isInteractiveStdin() bool {
@@ -377,7 +386,7 @@ func main() {
 		if err := cli.LintBlueprintManifest(spec); err != nil {
 			return err
 		}
-		reqMsg, err := cli.ToApplyBlueprintRequest(spec, gitopsManaged, breakLock, sourceRef)
+		reqMsg, err := cli.ToApplyBlueprintRequest(spec, gitopsManaged && !breakLock, sourceRef)
 		if err != nil {
 			return err
 		}
@@ -386,6 +395,22 @@ func main() {
 			return err
 		}
 		c := openmspv1connect.NewCatalogServiceClient(hc, serverURL, opt)
+		if breakLock {
+			editions, err := remoteEditions(ctx, c, reqMsg.OwnerTenantId, reqMsg.Key, reqMsg.MajorVersion)
+			if err != nil {
+				return err
+			}
+			reqMsg.ReleaseGitopsLocks = make(map[string]string)
+			for _, bp := range editions {
+				if bp.GitopsManaged {
+					reqMsg.ReleaseGitopsLocks[bp.Id] = bp.GitopsManifestSha256
+				}
+			}
+			if len(reqMsg.ReleaseGitopsLocks) == 0 {
+				return fmt.Errorf("no GitOps lock for %s v%d", reqMsg.Key, reqMsg.MajorVersion)
+			}
+		}
+		reqMsg.IdempotencyKey = id.NewV7()
 		res, err := c.ApplyBlueprint(ctx, connect.NewRequest(reqMsg))
 		if err != nil {
 			return err
@@ -406,7 +431,7 @@ func main() {
 	bpApplyCmd.Flags().StringVarP(&bpApplyFile, "file", "f", "", "Path to Blueprint (.ts, .yaml, .json)")
 	bpApplyCmd.Flags().StringVar(&bpApplySourceRef, "source-ref", "", "Git repository/commit source ref recorded on the Blueprint")
 	bpApplyCmd.Flags().BoolVar(&bpApplyUnmanaged, "unmanaged", false, "Apply without enabling the server-side GitOps drift lock")
-	bpApplyCmd.Flags().BoolVar(&bpApplyBreakLock, "break-gitops-lock", false, "Explicitly break an existing GitOps drift lock (records blueprint.gitops_lock_broken audit seal)")
+	bpApplyCmd.Flags().BoolVar(&bpApplyBreakLock, "break-gitops-lock", false, "Release all GitOps locks for this owner, key and major and apply the manifest as unmanaged (MSP lead only)")
 	_ = bpApplyCmd.MarkFlagRequired("file")
 
 	var bpExportKey, bpExportTenant, bpExportFormat, bpExportOut string

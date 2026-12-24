@@ -970,7 +970,7 @@ cel_rules:
 	if err != nil {
 		t.Fatalf("cli.LoadBlueprintManifest: %v", err)
 	}
-	applyReq, _ := cli.ToApplyBlueprintRequest(spec, true, false, "")
+	applyReq, _ := cli.ToApplyBlueprintRequest(spec, true, "")
 	bpV10, err := catClient.ApplyBlueprint(ctx, connect.NewRequest(applyReq))
 	if err != nil {
 		t.Fatalf("ApplyBlueprint(gitops v1.0): %v", err)
@@ -998,7 +998,7 @@ cel_rules:
 	if err != nil {
 		t.Fatalf("cli.LoadBlueprintManifest(v1.1): %v", err)
 	}
-	applyReqV11, _ := cli.ToApplyBlueprintRequest(specV11, true, false, "")
+	applyReqV11, _ := cli.ToApplyBlueprintRequest(specV11, true, "")
 	bpV11, err := catClient.ApplyBlueprint(ctx, connect.NewRequest(applyReqV11))
 	if err != nil {
 		t.Fatalf("ApplyBlueprint(gitops v1.1 immutable minor publish in Postgres): %v", err)

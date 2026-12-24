@@ -4,7 +4,7 @@ An order can make real changes in a tenant’s account. Test new offerings with 
 
 ## Publish and connect an offering
 
-1. In **Blueprints & SLA**, choose the owner and publish a new catalog revision. Set **Order fulfillment** explicitly. Existing published revisions are immutable. Apply a tenant override to narrow the schema when needed.
+1. In **Blueprints & SLA**, use the [blueprint editor](../architecture/03-surfaces-and-sync.md#blueprint-editor) to choose the owner and publish a new catalog revision. Set **Order fulfillment** explicitly. Existing published revisions are immutable. Apply a tenant override to narrow the schema when needed.
 2. In **Integrations**, select the receiving tenant. Register one enabled control-plane connector for each provider-backed offering. Add the exact blueprint key to `catalog_keys`. Ordinary discovery bindings do not accept orders. An empty or ambiguous configuration leaves the offering unavailable.
 3. Store a bearer `token` in the tenant’s OpenBao KV entry. Configure its reference as `openbao://tenants/<tenant-uuid>/<path>`. Keep credentials out of connector JSON, order characteristics, URLs and provider receipts. Each submission and rollback requires a successful lease tied to its execution.
 4. Open the tenant’s **Service catalog** and check availability. Place a test order. In **Tickets and orders**, open the order to see the individual outcomes. Verify the result at the destination. Related services provide context only.
@@ -17,7 +17,7 @@ An order can make real changes in a tenant’s account. Test new offerings with 
 | `provisionK8sNamespaceWorkflow` | `cloud.kubernetes` | Creates a namespace and four associated resources. |
 | `provisionArgoApplicationWorkflow` | `cloud.kubernetes` | Creates one Argo CD Application for an existing destination namespace. |
 
-The control plane accepts a published blueprint ID or key, validates each line against the tenant’s effective schema and pins the exact revision, override, provisioner and binding version. It rejects unknown dependencies, cycles, duplicate item codes and repeated explicit targets. A missing target for an add gets a unique service URI. Other actions require a target. Only operators can request modifications or deletions. A managed change must match the existing service’s owner, offering and binding version. Changing a binding can prevent later changes and rollback. Drain orders and plan the transfer of existing resources before replacing credentials or editing the binding.
+The control plane accepts a current [effective offering](../architecture/02-extensibility-and-connectors.md#1-blueprint-revisions-and-tenant-overrides) ID or key, validates each line against the tenant’s effective schema and pins the exact revision, override, provisioner and binding version. It rejects unknown dependencies, cycles, duplicate item codes and repeated explicit targets. A missing target for an add gets a unique service URI. Other actions require a target. Only operators can request modifications or deletions. A managed change must match the existing service’s owner, offering and binding version. Changing a binding can prevent later changes and rollback. Drain orders and plan the transfer of existing resources before replacing credentials or editing the binding.
 
 ## Namespace orders
 

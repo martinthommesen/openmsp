@@ -193,7 +193,10 @@ message ApplyBlueprintRequest {
   string gitops_source_ref = 16;
   bool gitops_managed = 17;
   string gitops_manifest_sha256 = 18;
-  bool break_gitops_lock = 19;
+  // To release GitOps protection, supply every managed revision ID and its
+  // manifest SHA-256 for this owner, key and major. Requires a provider lead.
+  // A concurrent change to that set aborts the command.
+  map<string, string> release_gitops_locks = 19;
 }
 
 message ApplyBlueprintResponse {
@@ -226,11 +229,14 @@ message ApplyTenantBlueprintOverrideRequest {
   string tenant_id = 2;
   string blueprint_key = 3;
   int32 compatible_major_version = 4;
+  // Create by omitting both expectations. Updates require the ID and
+  // version from the same read so delete/recreate cannot revive a stale edit.
   optional int32 expected_override_version = 5;
   string schema_subtype_patch_json = 6;
   BlueprintCelRules cel_guard_extensions = 7;
   optional AutonomyTier autonomy_cap = 8;
   bool enabled = 9;
+  string expected_override_id = 10;
 }
 
 message ApplyTenantBlueprintOverrideResponse {
@@ -262,6 +268,9 @@ message DeleteTenantBlueprintOverrideRequest {
   string tenant_id = 1;
   string blueprint_key = 2;
   int32 compatible_major_version = 3;
+  string expected_override_id = 4;
+  int32 expected_override_version = 5;
+  string idempotency_key = 6;
 }
 
 message DeleteTenantBlueprintOverrideResponse {

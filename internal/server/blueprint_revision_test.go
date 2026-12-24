@@ -25,6 +25,18 @@ func TestBlueprintPublicationSeparatesContentFromDriftLock(t *testing.T) {
 		return res.Msg.Blueprint
 	}
 	r := &v1.ApplyBlueprintRequest{Key: "catalog.revision", MajorVersion: 1, Title: "Standard", JsonSchema: `{"type":"object","properties":{}}`, CelRules: &v1.BlueprintCelRules{TransitionGuardExpr: "true"}}
+	r.MinorVersion = -1
+	apply(r, connect.CodeInvalidArgument)
+	r.MinorVersion = 0
+	r.Kind = v1.BlueprintKind(999)
+	apply(r, connect.CodeInvalidArgument)
+	r.Kind = 0
+	r.Status = v1.BlueprintStatus(999)
+	apply(r, connect.CodeInvalidArgument)
+	r.Status = 0
+	r.MaxAutonomyTier = v1.AutonomyTier(999)
+	apply(r, connect.CodeInvalidArgument)
+	r.MaxAutonomyTier = 0
 	original := apply(r, 0)
 	r.JsonSchema = `{ "properties": {}, "type": "object" }`
 	r.UiFormLayoutJson = "{}"
@@ -48,17 +60,23 @@ func TestBlueprintPublicationSeparatesContentFromDriftLock(t *testing.T) {
 		t.Fatal("could not acquire lock")
 	}
 	r.GitopsManaged = false
-	r.BreakGitopsLock = true
+	r.ReleaseGitopsLocks = map[string]string{original.Id: r.GitopsManifestSha256}
 	r.Title = "Changed while unlocking"
 	apply(r, connect.CodeAlreadyExists)
-	r.BreakGitopsLock = false
+	r.ReleaseGitopsLocks = nil
 	r.Title = original.Title
 	apply(r, connect.CodeFailedPrecondition)
-	r.BreakGitopsLock = true
+	r.ReleaseGitopsLocks = map[string]string{original.Id: r.GitopsManifestSha256}
+	r.MajorVersion = 2
+	apply(r, connect.CodeFailedPrecondition)
+	r.MajorVersion = 1
+	r.ReleaseGitopsLocks[original.Id] = "stale"
+	apply(r, connect.CodeAborted)
+	r.ReleaseGitopsLocks[original.Id] = r.GitopsManifestSha256
 	if apply(r, 0).GitopsManaged {
 		t.Fatal("lock persisted after release")
 	}
-	r.BreakGitopsLock = false
+	r.ReleaseGitopsLocks = nil
 	r.MinorVersion++
 	r.Title = "New edition"
 	if newer := apply(r, 0); newer.Id == original.Id {

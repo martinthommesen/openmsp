@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,8 +22,6 @@ import (
 )
 
 const nodeBlueprintEvalTimeout = 45 * time.Second
-
-var blueprintKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,63}$`)
 
 var allowedTopLevelManifestKeys = map[string]bool{
 	"key":                       true,
@@ -1080,7 +1077,7 @@ func ComputeManifestSHA256(spec BlueprintManifestSpec) (string, error) {
 // LintBlueprintManifest validates Blueprint key naming, enums, UI form layout JSON,
 // JSON Schema Draft 2020-12 specification, and all 4 CEL expressions offline.
 func LintBlueprintManifest(spec BlueprintManifestSpec) error {
-	if !blueprintKeyPattern.MatchString(spec.Key) {
+	if !blueprint.ValidKey(spec.Key) {
 		return fmt.Errorf("blueprint key %q must match ^[a-z][a-z0-9_.-]{2,63}$", spec.Key)
 	}
 	if spec.MajorVersion < 1 {
@@ -1132,7 +1129,7 @@ func LintBlueprintManifest(spec BlueprintManifestSpec) error {
 	return nil
 }
 
-func ToApplyBlueprintRequest(spec BlueprintManifestSpec, gitopsManaged, breakLock bool, overrideSourceRef string) (*v1.ApplyBlueprintRequest, error) {
+func ToApplyBlueprintRequest(spec BlueprintManifestSpec, gitopsManaged bool, overrideSourceRef string) (*v1.ApplyBlueprintRequest, error) {
 	kindEnum, err := parseBlueprintKindStrict(spec.Kind)
 	if err != nil {
 		return nil, err
@@ -1175,7 +1172,6 @@ func ToApplyBlueprintRequest(spec BlueprintManifestSpec, gitopsManaged, breakLoc
 		GitopsSourceRef:         srcRef,
 		GitopsManaged:           gitopsManaged,
 		GitopsManifestSha256:    shaHex,
-		BreakGitopsLock:         breakLock,
 	}, nil
 }
 

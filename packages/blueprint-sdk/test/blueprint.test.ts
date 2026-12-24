@@ -22,7 +22,6 @@ import {
   toUpsertTenantBlueprintOverrideInput,
   typedUniqueItemKey,
   validateBlueprintPayload,
-  validateLayer2SubtypeOverride,
 } from "../src/index.js"
 
 describe("@openmsp/blueprint-sdk", () => {
@@ -235,14 +234,24 @@ describe("@openmsp/blueprint-sdk", () => {
       expect(patchObj["properties"]).toBeDefined()
     }
 
-    // Legacy validateLayer2SubtypeOverride also produces Go-compatible schemaSubtypePatchJson
-    const legacyRes = Effect.runSync(
-      Effect.either(validateLayer2SubtypeOverride(manifest, overrideManifest)),
-    )
-    expect(Either.isRight(legacyRes)).toBe(true)
-    if (Either.isRight(legacyRes) && Either.isRight(patchResult)) {
-      expect(legacyRes.right).toBe(patchResult.right)
+    const edit = {
+      ...overrideManifest,
+      expectedOverrideId: DEMO_IDS.tenantFjordBank,
+      expectedOverrideVersion: 2,
     }
+    const command = Effect.runSync(toUpsertTenantBlueprintOverrideInput(manifest, edit))
+    expect(command).toMatchObject({
+      expectedOverrideId: edit.expectedOverrideId,
+      expectedOverrideVersion: 2,
+    })
+    const next = Effect.runSync(toUpsertTenantBlueprintOverrideInput(manifest, edit))
+    expect(command.idempotencyKey).not.toBe(next.idempotencyKey)
+    expect(Effect.runSync(toUpsertTenantBlueprintOverrideInput(manifest, {
+      ...edit, idempotencyKey: command.idempotencyKey,
+    }))).toEqual(command)
+    expect(() => Effect.runSync(toUpsertTenantBlueprintOverrideInput(manifest, {
+      ...overrideManifest, expectedOverrideVersion: 1,
+    }))).toThrow(/same read/)
 
     // Reject unknown property name (fail-closed, no silent skip)
     const unknownProp = Effect.runSync(

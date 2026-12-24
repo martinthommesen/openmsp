@@ -21,7 +21,9 @@ export function WorkspaceHeading({
   title,
   scope,
   onTargetChange,
+  aggregateLabel,
 }: {
+  readonly aggregateLabel?: string
   readonly title: string
   readonly scope: TenantScope
   readonly onTargetChange: (tenantId: string) => void
@@ -58,7 +60,9 @@ export function WorkspaceHeading({
               Scoped: {tenant.displayName}
             </StatusBadge>
           ) : (
-            <StatusBadge tone="warning">Aggregate Read-Only</StatusBadge>
+            <StatusBadge tone={aggregateLabel ? "neutral" : "warning"}>
+              {aggregateLabel ?? "Aggregate Read-Only"}
+            </StatusBadge>
           )}
         </section>
       ) : tenant ? (

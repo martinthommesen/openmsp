@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -51,8 +52,8 @@ func (s *ControlPlaneServer) validateBlueprintCEL(rules *v1.BlueprintCelRules) e
 }
 
 func (s *ControlPlaneServer) checkPublishProviderBlueprints(ctx context.Context, caller CallerPrincipal, provID string) error {
-	if !caller.IsMSP() {
-		return connect.NewError(connect.CodePermissionDenied, errors.New("MSP role required"))
+	if caller.Role != "msp_lead" {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("msp_lead role required to publish provider blueprints or release a GitOps lock"))
 	}
 	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
 		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
@@ -73,9 +74,6 @@ func (s *ControlPlaneServer) checkPublishProviderBlueprints(ctx context.Context,
 		}
 		return nil
 	}
-	if caller.Role != "msp_lead" {
-		return connect.NewError(connect.CodePermissionDenied, errors.New("msp_lead role (provider_org#publish_provider_blueprints) required"))
-	}
 	return nil
 }
 
@@ -92,8 +90,23 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 		ownerTenant = s.State.ResolveTenantIDContext(ctx, req.Msg.OwnerTenantId)
 	}
 	key := strings.TrimSpace(req.Msg.Key)
-	if key == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("blueprint key is required"))
+	if !blueprint.ValidKey(key) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("blueprint key must start with a lowercase letter and use 3 to 64 lowercase letters, numbers, periods, underscores or hyphens"))
+	}
+	if req.Msg.MajorVersion < 0 || req.Msg.MinorVersion < 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("negative blueprint version"))
+	}
+	if _, ok := v1.BlueprintKind_name[int32(req.Msg.Kind)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid blueprint kind"))
+	}
+	if _, ok := v1.BlueprintStatus_name[int32(req.Msg.Status)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid blueprint status"))
+	}
+	if _, ok := v1.AutonomyTier_name[int32(req.Msg.MaxAutonomyTier)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid blueprint autonomy tier"))
+	}
+	if req.Msg.GitopsManaged && len(req.Msg.ReleaseGitopsLocks) > 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot set and release a GitOps lock together"))
 	}
 	if _, sErr := blueprint.ParseAndValidateSchemaSpec(req.Msg.JsonSchema); sErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
@@ -105,24 +118,20 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	provID, rootInfraID := s.State.ProviderIDs()
-	verifiedPlatformLead := false
+	if req.Msg.ProviderId != "" && req.Msg.ProviderId != provID {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("provider not found"))
+	}
 	if ownerTenant != "" {
 		if err := s.State.CheckPermissionContext(ctx, caller, ownerTenant, PermAgentExecution, true); err != nil {
 			return nil, err
 		}
-		if req.Msg.BreakGitopsLock {
-			if err := s.checkPublishProviderBlueprints(ctx, caller, provID); err != nil {
-				return nil, err
-			}
-			verifiedPlatformLead = true
-		}
-	} else {
+	}
+	requiresLead := ownerTenant == "" || len(req.Msg.ReleaseGitopsLocks) > 0
+	if requiresLead {
 		if err := s.checkPublishProviderBlueprints(ctx, caller, provID); err != nil {
 			return nil, err
 		}
-		verifiedPlatformLead = true
 	}
-
 	auditTenant := ownerTenant
 	if auditTenant == "" {
 		auditTenant = rootInfraID
@@ -131,8 +140,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	return runIdempotent(ctx, s.State, caller, auditTenant, openmspv1connect.CatalogServiceApplyBlueprintProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ApplyBlueprintResponse, error) {
 		gitopsManaged := req.Msg.GitopsManaged
 		gitopsSHA256 := strings.ToLower(strings.TrimSpace(req.Msg.GitopsManifestSha256))
-		if !req.Msg.GitopsManaged || req.Msg.BreakGitopsLock {
-			gitopsManaged = false
+		if !gitopsManaged {
 			gitopsSHA256 = ""
 		}
 
@@ -159,7 +167,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 
 		blueprint.ApplyDefaults(bp)
 		major, minor := bp.MajorVersion, bp.MinorVersion
-		bp.Id = blueprint.RevisionID(ownerTenant, key, major, minor)
+		bp.Id = blueprint.RevisionID(provID, ownerTenant, key, major, minor)
 		computedManifestSHA, hErr := blueprint.ComputeBlueprintProtoManifestSHA256(bp)
 		if hErr != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("canonicalize blueprint manifest: %w", hErr))
@@ -176,7 +184,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 
 		evaluateDriftLock := func(existingVersions []*v1.Blueprint) (bool, error) {
 			anyLocked := false
-			sameMajorLocked := false
+			locks := make(map[string]string)
 			var maxLockedMajor int32
 			for _, ex := range existingVersions {
 				if ex == nil {
@@ -190,110 +198,94 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 					maxLockedMajor = ex.MajorVersion
 				}
 				if ex.MajorVersion == major {
-					sameMajorLocked = true
+					locks[ex.Id] = ex.GitopsManifestSha256
 				}
+			}
+			if len(req.Msg.ReleaseGitopsLocks) > 0 {
+				if len(locks) == 0 {
+					return false, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q v%d has no GitOps lock to release, refresh its revisions", key, major))
+				}
+				if !maps.Equal(req.Msg.ReleaseGitopsLocks, locks) {
+					return false, connect.NewError(connect.CodeAborted, errors.New("GitOps protection changed, review the current revisions and try again"))
+				}
+				return true, nil
 			}
 			if !anyLocked {
 				return false, nil
 			}
-			if !req.Msg.GitopsManaged && !req.Msg.BreakGitopsLock {
-				return false, connect.NewError(
-					connect.CodeFailedPrecondition,
-					fmt.Errorf("blueprint %q has an active GitOps drift lock (v%d); apply via 'openmsp blueprint apply' or pass break_gitops_lock = true as msp_lead", key, maxLockedMajor),
-				)
+			if !req.Msg.GitopsManaged {
+				return false, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q has a GitOps lock on v%d, apply through GitOps or ask an MSP lead to release the lock", key, maxLockedMajor))
 			}
-			if req.Msg.BreakGitopsLock {
-				if !verifiedPlatformLead {
-					if pErr := s.checkPublishProviderBlueprints(ctx, caller, provID); pErr != nil {
-						return false, pErr
-					}
-					verifiedPlatformLead = true
-				}
-				// W30: Only report lock broken for the requested target major_version!
-				return sameMajorLocked, nil
-			}
-			if !sameMajorLocked && major > maxLockedMajor && !verifiedPlatformLead {
+			if len(locks) == 0 && major > maxLockedMajor && !requiresLead {
 				if pErr := s.checkPublishProviderBlueprints(ctx, caller, provID); pErr != nil {
 					return false, pErr
 				}
-				verifiedPlatformLead = true
 			}
 			return false, nil
 		}
 
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, auditTenant, true)
+		var existing []*v1.Blueprint
+		var sess postgres.SessionContext
+		var brokeLock bool
+		var writeErr error
+		db := s.State.PGStore
+		if db != nil {
+			var sErr error
+			sess, sErr = s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, auditTenant, true)
 			if sErr != nil {
 				return nil, sErr
 			}
-			if ownerTenant == "" && verifiedPlatformLead {
+			if ownerTenant == "" {
 				sess.ScopeMode = "platform_admin"
 				sess.AuthorizedTenantIDs = append(sess.AuthorizedTenantIDs, rootInfraID)
 			}
-			auditAction := "blueprint.applied"
-			if req.Msg.BreakGitopsLock {
-				auditAction = "blueprint.gitops_lock_broken"
-			}
-			auditIn := s.State.BuildAuditInput(auditTenant, caller, auditAction, "openmsp://blueprint/"+bp.Key, map[string]any{
-				"id":                     bp.Id,
-				"key":                    bp.Key,
-				"major":                  bp.MajorVersion,
-				"minor":                  bp.MinorVersion,
-				"gitops_managed":         bp.GitopsManaged,
-				"gitops_manifest_sha256": bp.GitopsManifestSha256,
-			})
-			_, sealed, uErr := s.State.PGStore.ApplyBlueprintAtomicWithAudit(ctx, sess, bp, evaluateDriftLock, &auditIn)
-			if uErr != nil {
-				if connect.CodeOf(uErr) != connect.CodeUnknown {
-					return nil, uErr
-				}
-				return nil, mapStoreErrorToConnect(uErr)
-			}
-			var seal *v1.AuditSeal
-			if sealed != nil {
-				seal = auditEntryToProto(*sealed)
-			}
-			return &v1.ApplyBlueprintResponse{Blueprint: bp, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		var existingVersions []*v1.Blueprint
-		for _, ex := range s.State.blueprints {
-			if ex != nil && ex.ProviderId == provID && ex.OwnerTenantId == ownerTenant && ex.Key == key {
-				existingVersions = append(existingVersions, ex)
-			}
-		}
-		brokeLock, lErr := evaluateDriftLock(existingVersions)
-		if lErr != nil {
-			return nil, lErr
-		}
-		if err := blueprint.PreparePublication(existingVersions, bp); err != nil {
-			return nil, mapStoreErrorToConnect(err)
-		}
-		if brokeLock {
-			// Scope break_gitops_lock strictly to matching target major_version!
-			for _, ex := range existingVersions {
-				if ex.MajorVersion == major {
-					ex.GitopsManaged = false
-					ex.GitopsManifestSha256 = ""
+			brokeLock, writeErr = db.ApplyBlueprintAtomic(ctx, sess, bp, evaluateDriftLock)
+		} else {
+			s.State.mu.Lock()
+			defer s.State.mu.Unlock()
+			for _, ex := range s.State.blueprints {
+				if ex != nil && ex.ProviderId == provID && ex.OwnerTenantId == ownerTenant && ex.Key == key {
+					existing = append(existing, ex)
 				}
 			}
+			brokeLock, writeErr = evaluateDriftLock(existing)
+			if writeErr == nil {
+				writeErr = blueprint.PreparePublication(existing, bp)
+			}
 		}
-		s.State.blueprints[bp.Id] = bp
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		// Seal the stored revision ID. PostgreSQL joins the command transaction
+		// and the memory projection becomes visible only after a successful seal.
 		auditAction := "blueprint.applied"
 		if brokeLock {
 			auditAction = "blueprint.gitops_lock_broken"
 		}
-		seal := s.State.appendAuditLocked(auditTenant, caller, auditAction, "openmsp://blueprint/"+bp.Key, map[string]any{
+		seal, err := s.State.AppendAuditContext(ctx, sess, auditTenant, caller, auditAction, "openmsp://blueprint/"+bp.Key, map[string]any{
 			"id":                     bp.Id,
 			"key":                    bp.Key,
 			"major":                  bp.MajorVersion,
 			"minor":                  bp.MinorVersion,
 			"gitops_managed":         bp.GitopsManaged,
+			"released_gitops_locks":  req.Msg.ReleaseGitopsLocks,
 			"gitops_manifest_sha256": bp.GitopsManifestSha256,
 		})
-		return &v1.ApplyBlueprintResponse{Blueprint: proto.Clone(bp).(*v1.Blueprint), AuditSeal: seal}, nil
+		if err != nil {
+			return nil, err
+		}
+		if db == nil {
+			if brokeLock {
+				for _, ex := range existing {
+					if ex.MajorVersion == major {
+						ex.GitopsManaged = false
+						ex.GitopsManifestSha256 = ""
+					}
+				}
+			}
+			s.State.blueprints[bp.Id] = proto.Clone(bp).(*v1.Blueprint)
+		}
+		return &v1.ApplyBlueprintResponse{Blueprint: bp, AuditSeal: seal}, nil
 	})
 }
 
@@ -306,17 +298,20 @@ func (s *ControlPlaneServer) GetBlueprint(ctx context.Context, req *connect.Requ
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor cannot access service catalog"))
 	}
 	minZed := ExtractMinZedToken(req.Header())
-
+	provider, _ := s.State.ProviderIDs()
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
 		if sErr != nil {
 			return nil, sErr
 		}
 		bp, gErr := s.State.PGStore.GetBlueprint(ctx, sess, req.Msg.BlueprintId)
-		if gErr != nil || bp == nil {
+		if gErr != nil && !errors.Is(gErr, pgx.ErrNoRows) {
+			return nil, mapStoreErrorToConnect(gErr)
+		}
+		if bp == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("blueprint not found"))
 		}
-		if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED && !caller.IsMSP() && !(caller.Role == "client_admin" && bp.OwnerTenantId == caller.BoundTenantID) {
+		if !canReadRevision(bp, caller, provider) {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("blueprint not found"))
 		}
 		return connect.NewResponse(&v1.GetBlueprintResponse{Blueprint: bp}), nil
@@ -331,7 +326,7 @@ func (s *ControlPlaneServer) GetBlueprint(ctx context.Context, req *connect.Requ
 	if bp.OwnerTenantId != "" && !s.State.CanAccessTenantLocked(caller, bp.OwnerTenantId) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("blueprint not found"))
 	}
-	if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED && !caller.IsMSP() && !(caller.Role == "client_admin" && bp.OwnerTenantId == caller.BoundTenantID) {
+	if !canReadRevision(bp, caller, provider) {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("blueprint not found"))
 	}
 	return connect.NewResponse(&v1.GetBlueprintResponse{Blueprint: proto.Clone(bp).(*v1.Blueprint)}), nil
@@ -354,195 +349,42 @@ func (s *ControlPlaneServer) ListBlueprints(ctx context.Context, req *connect.Re
 		}
 	}
 
-	var out []*v1.Blueprint
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
-		}
-		bps, lErr := s.State.PGStore.ListBlueprints(ctx, sess)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		for _, bp := range bps {
-			if req.Msg.Kind != v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED && bp.Kind != req.Msg.Kind {
-				continue
-			}
-			if bp.OwnerTenantId != "" && filterTenant != "" && bp.OwnerTenantId != filterTenant {
-				continue
-			}
-			if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED && !caller.IsMSP() && !(caller.Role == "client_admin" && bp.OwnerTenantId == caller.BoundTenantID) {
-				continue
-			}
-			out = append(out, bp)
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, bp := range s.State.blueprints {
-			if req.Msg.Kind != v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED && bp.Kind != req.Msg.Kind {
-				continue
-			}
-			if bp.OwnerTenantId != "" {
-				if filterTenant != "" && bp.OwnerTenantId != filterTenant {
-					continue
-				}
-				if !s.State.CanAccessTenantLocked(caller, bp.OwnerTenantId) {
-					continue
-				}
-			}
-			if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED && !caller.IsMSP() && !(caller.Role == "client_admin" && bp.OwnerTenantId == caller.BoundTenantID) {
-				continue
-			}
-			out = append(out, proto.Clone(bp).(*v1.Blueprint))
-		}
-		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	provider, _ := s.State.ProviderIDs()
+	if req.Msg.ProviderId != "" && req.Msg.ProviderId != provider {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("provider not found"))
 	}
-
+	revisions, err := s.rawRevisions(ctx, caller, filterTenant, minZed)
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
+	}
+	out := make([]*v1.Blueprint, 0, len(revisions))
+	for _, bp := range revisions {
+		if !canReadRevision(bp, caller, provider) {
+			continue
+		}
+		if req.Msg.Kind != v1.BlueprintKind_BLUEPRINT_KIND_UNSPECIFIED && bp.Kind != req.Msg.Kind {
+			continue
+		}
+		if bp.OwnerTenantId != "" && filterTenant != "" && bp.OwnerTenantId != filterTenant {
+			continue
+		}
+		out = append(out, bp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Key != b.Key {
+			return a.Key < b.Key
+		}
+		if a.OwnerTenantId != b.OwnerTenantId {
+			return a.OwnerTenantId < b.OwnerTenantId
+		}
+		return preferredEdition(a, b)
+	})
 	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
 	if pErr != nil {
 		return nil, pErr
 	}
 	return connect.NewResponse(&v1.ListBlueprintsResponse{Blueprints: paged, Page: pageResp}), nil
-}
-
-func overrideKey(tenantID, bpKey string, major int32) string {
-	return fmt.Sprintf("%s|%s|%d", tenantID, bpKey, major)
-}
-
-func (s *ControlPlaneServer) findBaseBlueprintLocked(tenantID, bpKey string, major int32) *v1.Blueprint {
-	for _, bp := range s.State.blueprints {
-		if bp.Key == bpKey && bp.MajorVersion == major && (bp.OwnerTenantId == "" || bp.OwnerTenantId == tenantID) {
-			return bp
-		}
-	}
-	return nil
-}
-
-func overlayEffectiveBlueprintCEL(base *v1.BlueprintCelRules, ext *v1.BlueprintCelRules) *v1.BlueprintCelRules {
-	if ext == nil {
-		return base
-	}
-	var out *v1.BlueprintCelRules
-	if base != nil {
-		out = proto.Clone(base).(*v1.BlueprintCelRules)
-	} else {
-		out = &v1.BlueprintCelRules{}
-	}
-	if p := strings.TrimSpace(ext.PriorityCalcExpr); p != "" {
-		out.PriorityCalcExpr = p
-	}
-	if r := strings.TrimSpace(ext.TeamRoutingExpr); r != "" {
-		out.TeamRoutingExpr = r
-	}
-	if g := strings.TrimSpace(ext.TransitionGuardExpr); g != "" {
-		out.TransitionGuardExpr = g
-	}
-	return out
-}
-
-func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.ApplyTenantBlueprintOverrideRequest]) (*connect.Response[v1.ApplyTenantBlueprintOverrideResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if err := s.validateBlueprintCEL(req.Msg.CelGuardExtensions); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
-	}
-	if _, sErr := blueprint.MergeLayer2Schema("", req.Msg.SchemaSubtypePatchJson); sErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
-	}
-	provID, _ := s.State.ProviderIDs()
-
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceApplyTenantBlueprintOverrideProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ApplyTenantBlueprintOverrideResponse, error) {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if bps, lErr := s.State.PGStore.ListBlueprints(ctx, sess); lErr == nil {
-				var matchedBase *v1.Blueprint
-				for _, bp := range bps {
-					if bp.Key == req.Msg.BlueprintKey && bp.MajorVersion == req.Msg.CompatibleMajorVersion && (bp.OwnerTenantId == "" || bp.OwnerTenantId == tenantID) {
-						if isBetterBlueprintVersion(bp, matchedBase) {
-							matchedBase = bp
-						}
-					}
-				}
-				if matchedBase != nil {
-					if req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && *req.Msg.AutonomyCap > matchedBase.MaxAutonomyTier {
-						return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Layer-2 autonomy_cap cannot exceed Layer-1 max_autonomy_tier"))
-					}
-					if _, mErr := blueprint.MergeLayer2Schema(matchedBase.JsonSchema, req.Msg.SchemaSubtypePatchJson); mErr != nil {
-						return nil, connect.NewError(connect.CodeInvalidArgument, mErr)
-					}
-				}
-			}
-			capTier := v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED
-			if req.Msg.AutonomyCap != nil {
-				capTier = *req.Msg.AutonomyCap
-			}
-			ov, uErr := s.State.PGStore.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{
-				TenantId:               tenantID,
-				ProviderId:             provID,
-				BlueprintKey:           req.Msg.BlueprintKey,
-				CompatibleMajorVersion: req.Msg.CompatibleMajorVersion,
-				SchemaSubtypePatchJson: req.Msg.SchemaSubtypePatchJson,
-				CelGuardExtensions:     proto.Clone(req.Msg.CelGuardExtensions).(*v1.BlueprintCelRules),
-				AutonomyCap:            capTier,
-				Enabled:                req.Msg.Enabled,
-			})
-			if uErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, uErr)
-			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "blueprint.override_applied", "openmsp://blueprint_override/"+ov.Id, map[string]any{"blueprint_key": ov.BlueprintKey, "version": ov.OverrideVersion})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.ApplyTenantBlueprintOverrideResponse{Override: ov, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		baseBP := s.findBaseBlueprintLocked(tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion)
-		if baseBP != nil {
-			if req.Msg.AutonomyCap != nil && *req.Msg.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && *req.Msg.AutonomyCap > baseBP.MaxAutonomyTier {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Layer-2 autonomy_cap cannot exceed Layer-1 max_autonomy_tier"))
-			}
-			if _, mErr := blueprint.MergeLayer2Schema(baseBP.JsonSchema, req.Msg.SchemaSubtypePatchJson); mErr != nil {
-				return nil, connect.NewError(connect.CodeInvalidArgument, mErr)
-			}
-		}
-		k := overrideKey(tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion)
-		ver := int32(1)
-		if existing, ok := s.State.overrides[k]; ok {
-			ver = existing.OverrideVersion + 1
-		}
-		capTier := v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED
-		if req.Msg.AutonomyCap != nil {
-			capTier = *req.Msg.AutonomyCap
-		}
-		ov := &v1.TenantBlueprintOverride{
-			Id:                     s.State.nextID("bpo"),
-			TenantId:               tenantID,
-			ProviderId:             provID,
-			BlueprintKey:           req.Msg.BlueprintKey,
-			CompatibleMajorVersion: req.Msg.CompatibleMajorVersion,
-			OverrideVersion:        ver,
-			SchemaSubtypePatchJson: req.Msg.SchemaSubtypePatchJson,
-			CelGuardExtensions:     proto.Clone(req.Msg.CelGuardExtensions).(*v1.BlueprintCelRules),
-			AutonomyCap:            capTier,
-			Enabled:                req.Msg.Enabled,
-			UpdatedAt:              timestamppb.Now(),
-		}
-		s.State.overrides[k] = ov
-		seal := s.State.appendAuditLocked(tenantID, caller, "blueprint.override_applied", "openmsp://blueprint_override/"+ov.Id, map[string]any{"blueprint_key": ov.BlueprintKey, "version": ov.OverrideVersion})
-		return &v1.ApplyTenantBlueprintOverrideResponse{Override: proto.Clone(ov).(*v1.TenantBlueprintOverride), AuditSeal: seal}, nil
-	})
 }
 
 func (s *ControlPlaneServer) GetTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.GetTenantBlueprintOverrideRequest]) (*connect.Response[v1.GetTenantBlueprintOverrideResponse], error) {
@@ -616,36 +458,6 @@ func (s *ControlPlaneServer) ListTenantBlueprintOverrides(ctx context.Context, r
 	return connect.NewResponse(&v1.ListTenantBlueprintOverridesResponse{Overrides: paged, Page: pageResp}), nil
 }
 
-func (s *ControlPlaneServer) DeleteTenantBlueprintOverride(ctx context.Context, req *connect.Request[v1.DeleteTenantBlueprintOverrideRequest]) (*connect.Response[v1.DeleteTenantBlueprintOverrideResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if dErr := s.State.PGStore.DeleteTenantBlueprintOverride(ctx, sess, tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion); dErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "blueprint.override_deleted", "openmsp://blueprint_override/"+req.Msg.BlueprintKey, map[string]any{"key": req.Msg.BlueprintKey})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteTenantBlueprintOverrideResponse{AuditSeal: seal}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	delete(s.State.overrides, overrideKey(tenantID, req.Msg.BlueprintKey, req.Msg.CompatibleMajorVersion))
-	seal := s.State.appendAuditLocked(tenantID, caller, "blueprint.override_deleted", "openmsp://blueprint_override/"+req.Msg.BlueprintKey, map[string]any{"key": req.Msg.BlueprintKey})
-	return connect.NewResponse(&v1.DeleteTenantBlueprintOverrideResponse{AuditSeal: seal}), nil
-}
-
 func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *connect.Request[v1.ResolveEffectiveCatalogRequest]) (*connect.Response[v1.ResolveEffectiveCatalogResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -678,22 +490,19 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 	if err != nil {
 		return nil, mapStoreErrorToConnect(err)
 	}
-	out := make([]*v1.Blueprint, 0, len(catalog.byID))
-	for _, bp := range catalog.byID {
-		if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
+	out := make([]*v1.Blueprint, 0, len(catalog.byMajor))
+	for _, bp := range catalog.byMajor {
+		eff, err := catalog.effective(bp)
+		if err != nil {
+			// Keep the edition addressable so the tenant administrator can
+			// repair the patch. Never serve a wider replacement schema.
+			out = append(out, &v1.Blueprint{
+				Id: bp.Id, ProviderId: bp.ProviderId, OwnerTenantId: bp.OwnerTenantId, Key: bp.Key,
+				MajorVersion: bp.MajorVersion, MinorVersion: bp.MinorVersion,
+				Kind: bp.Kind, Status: bp.Status, Title: bp.Title, Description: bp.Description,
+				OrderUnavailableReason: "The tenant override no longer fits this revision. Update or remove the override.",
+			})
 			continue
-		}
-		eff := proto.Clone(bp).(*v1.Blueprint)
-		if ov := catalog.overrides[overrideKey(tenantID, bp.Key, bp.MajorVersion)]; ov != nil {
-			if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
-				eff.MaxAutonomyTier = ov.AutonomyCap
-			}
-			merged, err := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson)
-			if err != nil {
-				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("invalid catalog override for %s: %w", bp.Key, err))
-			}
-			eff.JsonSchema = merged
-			eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
 		}
 		if bp.Kind == v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC {
 			if _, planErr := planOrder(tenantID, bp, bindings, s.State.Drivers.K8sConnectorEnabled); planErr != nil {
@@ -704,7 +513,7 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Key == out[j].Key {
-			return isBetterBlueprintVersion(out[i], out[j])
+			return out[i].MajorVersion > out[j].MajorVersion
 		}
 		return out[i].Key < out[j].Key
 	})
@@ -1363,63 +1172,26 @@ func (s *ControlPlaneServer) SearchKnowledgeEntries(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) resolvePublishedTenantBlueprints(ctx context.Context, caller CallerPrincipal, tenantID, minZed string) ([]*v1.Blueprint, error) {
-	var all []*v1.Blueprint
-	disabledKeys := make(map[string]bool)
+	var sess postgres.SessionContext
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
+		var err error
+		sess, err = s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
+		if err != nil {
+			return nil, err
 		}
-		bps, lErr := s.State.PGStore.ListBlueprints(ctx, sess)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		if ovs, oErr := s.State.PGStore.ListTenantBlueprintOverrides(ctx, sess, tenantID); oErr == nil {
-			for _, ov := range ovs {
-				if ov != nil && !ov.Enabled {
-					disabledKeys[fmt.Sprintf("%s|%d", ov.BlueprintKey, ov.CompatibleMajorVersion)] = true
-				}
-			}
-		}
-		all = bps
 	} else {
 		s.State.mu.RLock()
-		for _, bp := range s.State.blueprints {
-			if bp != nil {
-				all = append(all, proto.Clone(bp).(*v1.Blueprint))
-			}
-		}
-		for _, ov := range s.State.overrides {
-			if ov != nil && ov.TenantId == tenantID && !ov.Enabled {
-				disabledKeys[fmt.Sprintf("%s|%d", ov.BlueprintKey, ov.CompatibleMajorVersion)] = true
-			}
-		}
-		s.State.mu.RUnlock()
+		defer s.State.mu.RUnlock()
 	}
-
-	// Keep strictly PUBLISHED blueprints scoped to this tenant (or provider-global), preferring
-	// tenant-owned specs and highest (MajorVersion, MinorVersion) per key, excluding disabled overrides.
-	bestByKey := make(map[string]*v1.Blueprint)
-	for _, bp := range all {
-		if bp == nil || bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
-			continue
-		}
-		if bp.OwnerTenantId != "" && bp.OwnerTenantId != tenantID {
-			continue
-		}
-		if disabledKeys[fmt.Sprintf("%s|%d", bp.Key, bp.MajorVersion)] {
-			continue
-		}
-		cur := bestByKey[bp.Key]
-		if cur == nil ||
-			(bp.OwnerTenantId == tenantID && cur.OwnerTenantId != tenantID) ||
-			(bp.OwnerTenantId == cur.OwnerTenantId && isBetterBlueprintVersion(bp, cur)) {
-			bestByKey[bp.Key] = bp
-		}
+	catalog, err := s.creationCatalog(ctx, sess, tenantID)
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
 	}
-	out := make([]*v1.Blueprint, 0, len(bestByKey))
-	for _, bp := range bestByKey {
-		out = append(out, bp)
+	out := make([]*v1.Blueprint, 0, len(catalog.byKey))
+	for _, bp := range catalog.byKey {
+		if eff, err := catalog.effective(bp); err == nil {
+			out = append(out, eff)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil

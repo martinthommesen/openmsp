@@ -366,7 +366,7 @@ cel_rules:
 	}
 
 	// Apply as GitOps-managed
-	applyReq, err := cli.ToApplyBlueprintRequest(spec, true, false, "")
+	applyReq, err := cli.ToApplyBlueprintRequest(spec, true, "")
 	if err != nil {
 		t.Fatalf("ToApplyBlueprintRequest: %v", err)
 	}
@@ -409,14 +409,14 @@ cel_rules:
 		t.Fatalf("expected Layer-2 tenant override to succeed on GitOps-managed blueprint, got %v", ovErr)
 	}
 
-	// Explicit break_gitops_lock = true unlocks Layer-1 and seals blueprint.gitops_lock_broken
-	unmanagedEdit.BreakGitopsLock = true
+	// Explicit release_gitops_locks unlocks Layer-1 and seals blueprint.gitops_lock_broken
+	unmanagedEdit.ReleaseGitopsLocks = map[string]string{applied.Msg.Blueprint.Id: applied.Msg.Blueprint.GitopsManifestSha256}
 	unlocked, unlockErr := mspCat.ApplyBlueprint(ctx, connect.NewRequest(unmanagedEdit))
 	if unlockErr != nil {
-		t.Fatalf("ApplyBlueprint(break_gitops_lock=true): %v", unlockErr)
+		t.Fatalf("ApplyBlueprint(release_gitops_locks): %v", unlockErr)
 	}
 	if unlocked.Msg.Blueprint.GitopsManaged {
-		t.Fatalf("expected gitops_managed=false after break_gitops_lock")
+		t.Fatalf("expected gitops_managed=false after release_gitops_locks")
 	}
 	if unlocked.Msg.GetAuditSeal().GetAction() != "blueprint.gitops_lock_broken" {
 		t.Fatalf("expected audit action blueprint.gitops_lock_broken, got %q", unlocked.Msg.GetAuditSeal().GetAction())
@@ -555,7 +555,7 @@ cel_rules:
 	}
 
 	specV10 := writeManifest(0, "Istio Strict mTLS v1.0")
-	spoofReq, _ := cli.ToApplyBlueprintRequest(specV10, true, false, "")
+	spoofReq, _ := cli.ToApplyBlueprintRequest(specV10, true, "")
 	spoofReq.GitopsManifestSha256 = strings.Repeat("a", 64)
 	_, spoofErr := leadCat.ApplyBlueprint(ctx, connect.NewRequest(spoofReq))
 	if connect.CodeOf(spoofErr) != connect.CodeInvalidArgument {
@@ -563,13 +563,13 @@ cel_rules:
 	}
 
 	// Valid GitOps apply v1.0 -> immutable minor_version bump v1.1 gets a distinct deterministic revision ID so v1.0 remains intact (`B07`, `B23`)
-	validV10Req, _ := cli.ToApplyBlueprintRequest(specV10, true, false, "")
+	validV10Req, _ := cli.ToApplyBlueprintRequest(specV10, true, "")
 	resV10, err := leadCat.ApplyBlueprint(ctx, connect.NewRequest(validV10Req))
 	if err != nil {
 		t.Fatalf("ApplyBlueprint v1.0: %v", err)
 	}
 	specV11 := writeManifest(1, "Istio Strict mTLS v1.1")
-	validV11Req, _ := cli.ToApplyBlueprintRequest(specV11, true, false, "")
+	validV11Req, _ := cli.ToApplyBlueprintRequest(specV11, true, "")
 	resV11, err := leadCat.ApplyBlueprint(ctx, connect.NewRequest(validV11Req))
 	if err != nil {
 		t.Fatalf("ApplyBlueprint v1.1 immutable minor revision: %v", err)
@@ -592,15 +592,15 @@ cel_rules:
 	}
 
 	_, opBreakErr := opCat.ApplyBlueprint(ctx, connect.NewRequest(&v1.ApplyBlueprintRequest{
-		Key:             "k8s.istio_peer_auth",
-		MajorVersion:    1,
-		MinorVersion:    2,
-		Title:           "Non-Lead Break Attempt",
-		JsonSchema:      `{"type":"object"}`,
-		BreakGitopsLock: true,
+		Key:                "k8s.istio_peer_auth",
+		MajorVersion:       1,
+		MinorVersion:       2,
+		Title:              "Non-Lead Break Attempt",
+		JsonSchema:         `{"type":"object"}`,
+		ReleaseGitopsLocks: map[string]string{resV10.Msg.Blueprint.Id: resV10.Msg.Blueprint.GitopsManifestSha256, resV11.Msg.Blueprint.Id: resV11.Msg.Blueprint.GitopsManifestSha256},
 	}))
 	if connect.CodeOf(opBreakErr) != connect.CodePermissionDenied {
-		t.Fatalf("expected CodePermissionDenied when non-lead msp_operator attempts break_gitops_lock, got %v", opBreakErr)
+		t.Fatalf("expected CodePermissionDenied when non-lead msp_operator attempts release_gitops_locks, got %v", opBreakErr)
 	}
 
 	// 4. Node 22 `--permission` CLI Sandbox: `.ts` blueprint attempting host `/etc/passwd` read MUST fail closed (`M5-P1-11`)

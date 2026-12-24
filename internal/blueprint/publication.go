@@ -3,6 +3,7 @@ package blueprint
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -10,17 +11,14 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var keyPattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,63}$`)
+
+func ValidKey(key string) bool { return keyPattern.MatchString(key) }
+
 var ErrRevisionConflict = errors.New("published blueprint content is immutable")
 
-func RevisionID(owner, key string, major, minor int32) string {
-	if owner != "" {
-		key = owner + ":" + key
-	}
-	revision := fmt.Sprintf("blueprint:%s@v%d", key, major)
-	if minor > 0 {
-		revision += fmt.Sprintf(".%d", minor)
-	}
-	return id.DeterministicV5(revision)
+func RevisionID(provider, owner, key string, major, minor int32) string {
+	return id.DeterministicV5(fmt.Sprintf("blueprint:%s:%s:%s@v%d.%d", provider, owner, key, major, minor))
 }
 
 // ApplyDefaults gives the CLI manifest, RPC handler and persisted revision
@@ -79,7 +77,7 @@ func PreparePublication(versions []*v1.Blueprint, next *v1.Blueprint) error {
 		return nil
 	}
 	if next.Id == "" || !id.IsUUID(next.Id) {
-		next.Id = RevisionID(strings.TrimSpace(next.OwnerTenantId), next.Key, next.MajorVersion, next.MinorVersion)
+		next.Id = RevisionID(next.ProviderId, strings.TrimSpace(next.OwnerTenantId), next.Key, next.MajorVersion, next.MinorVersion)
 	}
 	return nil
 }

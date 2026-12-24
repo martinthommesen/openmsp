@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -14,65 +12,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
-
-// Creation resolves each reference against one catalog and validates the
-// very same rule snapshots that are handed to storage. In memory the caller
-// holds the state lock throughout creation.
-type creationCatalog struct {
-	byID, byKey map[string]*v1.Blueprint
-	overrides   map[string]*v1.TenantBlueprintOverride
-}
-
-// A requester can order an offering without permission to list connector
-// configurations or overrides. Resolve these server-side for the one tenant
-// already authorized for the order, without granting a write scope.
-func catalogReader(sess postgres.SessionContext, tenant string) (postgres.SessionContext, error) {
-	if tenant == "" || !slices.Contains(sess.AuthorizedTenantIDs, tenant) {
-		return postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("catalog tenant is not authorized"))
-	}
-	return postgres.SessionContext{ProviderID: sess.ProviderID, AuthorizedTenantIDs: []string{tenant}, ScopeMode: "client_it", ActorRole: sess.ActorRole, ActorPseudonymID: sess.ActorPseudonymID}, nil
-}
-
-func (s *ControlPlaneServer) creationCatalog(ctx context.Context, sess postgres.SessionContext, tenantID string) (*creationCatalog, error) {
-	var versions []*v1.Blueprint
-	var overrides []*v1.TenantBlueprintOverride
-	if db := s.State.PGStore; db != nil {
-		reader, err := catalogReader(sess, tenantID)
-		if err != nil {
-			return nil, err
-		}
-		versions, err = db.ListBlueprints(ctx, reader)
-		if err != nil {
-			return nil, fmt.Errorf("list blueprint revisions: %w", err)
-		}
-		overrides, err = db.ListTenantBlueprintOverrides(ctx, reader, tenantID)
-		if err != nil {
-			return nil, fmt.Errorf("load tenant blueprint overrides: %w", err)
-		}
-	} else {
-		versions = slices.Collect(maps.Values(s.State.blueprints))
-		overrides = slices.Collect(maps.Values(s.State.overrides))
-	}
-	catalog := &creationCatalog{
-		byID: make(map[string]*v1.Blueprint), byKey: make(map[string]*v1.Blueprint),
-		overrides: make(map[string]*v1.TenantBlueprintOverride),
-	}
-	for _, bp := range versions {
-		if bp == nil || (bp.OwnerTenantId != "" && bp.OwnerTenantId != tenantID) {
-			continue
-		}
-		catalog.byID[bp.Id] = bp
-		if isBetterBlueprintVersion(bp, catalog.byKey[bp.Key]) {
-			catalog.byKey[bp.Key] = bp
-		}
-	}
-	for _, ov := range overrides {
-		if ov.GetEnabled() && ov.TenantId == tenantID {
-			catalog.overrides[overrideKey(tenantID, ov.BlueprintKey, ov.CompatibleMajorVersion)] = ov
-		}
-	}
-	return catalog, nil
-}
 
 type creationRules struct {
 	pins       blueprint.Pins
@@ -106,9 +45,12 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 		if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
 			return nil, blueprint.Pin{}, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q is not published", bp.Key))
 		}
+		if active := catalog.byMajor[edition{bp.Key, bp.MajorVersion}]; active == nil || active.Id != bp.Id {
+			return nil, blueprint.Pin{}, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q has been superseded, refresh the catalog and review the current version", bp.Key))
+		}
 		pin, ok := result.pins[bp.Id]
 		if !ok {
-			pin = blueprint.Capture(bp, catalog.overrides[overrideKey(msg.TenantId, bp.Key, bp.MajorVersion)])
+			pin = blueprint.Capture(bp, catalog.overrides[edition{bp.Key, bp.MajorVersion}])
 			if !pin.Matches(bp.Id) {
 				return nil, blueprint.Pin{}, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("incomplete blueprint revision %q", bp.Key))
 			}
@@ -196,7 +138,7 @@ func (s *ControlPlaneServer) workItemPin(ctx context.Context, sess postgres.Sess
 	} else {
 		pin = s.State.workItemPins[wi.Id][wi.BlueprintId]
 	}
-	if !pin.Matches(wi.BlueprintId) || wi.PinnedOverrideVersion != pin.OverrideVersion || (wi.PinnedOverrideId != "" && wi.PinnedOverrideId != pin.OverrideID) {
+	if !pin.Matches(wi.BlueprintId) || wi.PinnedOverrideVersion != pin.OverrideVersion || wi.PinnedOverrideId != pin.OverrideID {
 		return blueprint.Pin{}, connect.NewError(connect.CodeFailedPrecondition, blueprint.ErrMissingPin)
 	}
 	return pin, nil
@@ -221,24 +163,6 @@ func (s *ControlPlaneServer) validateUpdatedWorkItemCustomFields(ctx context.Con
 		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("pinned blueprint %s: %w", pin.BlueprintKey, err))
 	}
 	return payload, nil
-}
-
-func isBetterBlueprintVersion(cand, best *v1.Blueprint) bool {
-	if best == nil {
-		return true
-	}
-	candPub := cand.Status == v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED
-	bestPub := best.Status == v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED
-	if candPub != bestPub {
-		return candPub
-	}
-	if cand.MajorVersion != best.MajorVersion {
-		return cand.MajorVersion > best.MajorVersion
-	}
-	if cand.MinorVersion != best.MinorVersion {
-		return cand.MinorVersion > best.MinorVersion
-	}
-	return cand.Id > best.Id
 }
 
 func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, targetState string) error {

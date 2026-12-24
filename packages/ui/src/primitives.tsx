@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex"
 import type { StyleXStyles } from "@stylexjs/stylex"
-import React, { useEffect, useId, useRef } from "react"
+import React, { useEffect, useId, useLayoutEffect, useRef } from "react"
 
 import {
   computeRelativeLuminance,
@@ -609,7 +609,7 @@ export function KbdShortcut(props: { readonly keys: string }) {
  *   - `closedby="any"` (or `"closerequest"` for form modals) + drag-safe pointerdown/up
  *     backdrop light-dismiss fallback so selecting text inside inputs never dismisses early
  *   - Post-`showModal()` focus handoff to `[autofocus], [data-autofocus]` descendants
- *   - Single-fire close notification guard so programmatic `close()` never double-invokes `onClose`
+ *   - Native focus return for both controlled and conditionally rendered dialogs
  */
 export function ModalDialog(props: {
   readonly open: boolean
@@ -623,39 +623,30 @@ export function ModalDialog(props: {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const pointerStartedOutsideRef = useRef(false)
-  const closingProgrammaticallyRef = useRef(false)
   const titleId = useId()
 
-  useEffect(() => {
+  // Close before React removes the dialog. Removing an open dialog leaves
+  // focus on the document body instead of letting the browser restore it.
+  useLayoutEffect(() => {
     const dialog = dialogRef.current
-    if (!dialog) return
-    if (props.open && !dialog.open) {
-      closingProgrammaticallyRef.current = false
-      if (typeof dialog.showModal === "function") {
-        dialog.showModal()
-      } else {
-        dialog.setAttribute("open", "")
-      }
-      queueMicrotask(() => {
-        const autoTarget = dialog.querySelector<HTMLElement>(
-          "[autofocus], [data-autofocus]",
-        )
-        if (autoTarget) {
-          autoTarget.focus()
-        } else {
-          closeBtnRef.current?.focus()
-        }
-      })
-    } else if (!props.open && dialog.open) {
-      closingProgrammaticallyRef.current = true
+    if (!dialog || !props.open) return
+    if (typeof dialog.showModal === "function") {
+      dialog.showModal()
+    } else {
+      dialog.setAttribute("open", "")
+    }
+    const autoTarget = dialog.querySelector<HTMLElement>(
+      "[autofocus], [data-autofocus]",
+    )
+    ;(autoTarget ?? closeBtnRef.current)?.focus()
+    return () => {
+      pointerStartedOutsideRef.current = false
+      if (!dialog.open) return
       if (typeof dialog.close === "function") {
         dialog.close()
       } else {
         dialog.removeAttribute("open")
       }
-      queueMicrotask(() => {
-        closingProgrammaticallyRef.current = false
-      })
     }
   }, [props.open])
 
@@ -682,14 +673,9 @@ export function ModalDialog(props: {
         e.preventDefault()
         props.onClose()
       }}
-      onClose={() => {
-        if (closingProgrammaticallyRef.current) {
-          closingProgrammaticallyRef.current = false
-          return
-        }
-        if (props.open) {
-          props.onClose()
-        }
+      onClose={(event) => {
+        // A queued close from a previous opening can arrive after a reopen.
+        if (props.open && !event.currentTarget.open) props.onClose()
       }}
       {...stylex.props(styles.dialogReset)}
     >

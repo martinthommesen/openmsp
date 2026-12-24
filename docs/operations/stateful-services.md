@@ -56,6 +56,10 @@ Expect at-least-once delivery. Deduplicate on CloudEvents `source` and `id`. The
 
 Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.
 
+Before migration 035, stop catalog and ticket writers and back up the database. Deploy updated CLI, SDK and web clients together with the control plane. [Override writes](../architecture/02-extensibility-and-connectors.md#override-writes) now check the original ID and version. GitOps release commands identify the exact set of protected revisions.
+
+Migration 035 retains removed override identities for ticket references, clears their rules and allows a fresh override for the same tenant, key and major. It restores missing references only where a creation-time snapshot can identify the removed override. Review the unresolved pins below before resuming writes. Bootstrap leaves existing starter publications untouched. To adopt revised starter forms on an existing installation, review the generated definitions and publish a new minor under the existing owner and key.
+
 Back up the database before bootstrap. Migration 011 preserves stored rules and copies them to lines for the same offering. Run the following check as the migration owner with visibility across tenants.
 
 ```sql

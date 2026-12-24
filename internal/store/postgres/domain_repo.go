@@ -1008,6 +1008,14 @@ func (s *Store) EraseSubjectPersonalData(ctx context.Context, sess SessionContex
 // Blueprints, Layer-2 Overrides, Calendars, SLAs, Maintenance Windows & Knowledge
 // =============================================================================
 
+const selectBlueprint = `SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
+			       major_version, minor_version, kind::TEXT, title, description,
+			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
+			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
+			       COALESCE(gitops_source_ref, ''), status,
+			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
+			  FROM public.blueprints`
+
 func lockBlueprintKeyTx(ctx context.Context, tx pgx.Tx, providerID, ownerTenantID, key string) error {
 	ownerScope := strings.TrimSpace(ownerTenantID)
 	if ownerScope == "" {
@@ -1048,7 +1056,7 @@ func upsertBlueprintTx(ctx context.Context, tx pgx.Tx, bp *v1.Blueprint, existin
 			break
 		}
 		if prev.Id == bp.Id {
-			bp.Id = blueprint.RevisionID(bp.OwnerTenantId, bp.Key, major, minor)
+			bp.Id = blueprint.RevisionID(bp.ProviderId, bp.OwnerTenantId, bp.Key, major, minor)
 		}
 	}
 	isLatest := true
@@ -1127,11 +1135,7 @@ func (s *Store) EnsureStarterBlueprintIfMissing(ctx context.Context, sess Sessio
 	major := max(int32(1), bp.MajorVersion)
 	minor := max(int32(0), bp.MinorVersion)
 	if bp.Id == "" || !id.IsUUID(bp.Id) {
-		seedKey := fmt.Sprintf("blueprint:%s@v%d", bp.Key, major)
-		if strings.TrimSpace(bp.OwnerTenantId) != "" {
-			seedKey = fmt.Sprintf("blueprint:%s:%s@v%d", strings.TrimSpace(bp.OwnerTenantId), bp.Key, major)
-		}
-		bp.Id = id.DeterministicV5(seedKey)
+		bp.Id = blueprint.RevisionID(bp.ProviderId, bp.OwnerTenantId, bp.Key, major, minor)
 	}
 	ownerUUID := nullableUUID(bp.OwnerTenantId)
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -1189,7 +1193,7 @@ func (s *Store) UpsertBlueprint(ctx context.Context, sess SessionContext, bp *v1
 
 // ApplyBlueprintAtomic acquires `pg_advisory_xact_lock` on `(provider_id, owner_tenant_id, key)`
 // BEFORE reading existing rows so concurrent first-time GitOps publishes serialize cleanly (`B28`),
-// runs `checkLock` atomically to enforce GitOps drift locks, scopes `break_gitops_lock` strictly
+// runs `checkLock` atomically to enforce GitOps drift locks, scopes `release_gitops_locks` strictly
 // to `(provider_id, owner_tenant_id, key, major_version)` (`W30`), and inserts/updates the immutable
 // minor revision in the same transaction.
 func (s *Store) ApplyBlueprintAtomic(
@@ -1198,41 +1202,14 @@ func (s *Store) ApplyBlueprintAtomic(
 	bp *v1.Blueprint,
 	checkLock func(existingVersions []*v1.Blueprint) (bool, error),
 ) (bool, error) {
-	brokeLock, _, err := s.ApplyBlueprintAtomicWithAudit(ctx, sess, bp, checkLock, nil)
-	return brokeLock, err
-}
-
-// ApplyBlueprintAtomicWithAudit executes `ApplyBlueprintAtomic` and seals `auditIn` inside
-// the SAME ACID PostgreSQL transaction so publication and audit logging never diverge (`B04`, `B28`, `W30`).
-func (s *Store) ApplyBlueprintAtomicWithAudit(
-	ctx context.Context,
-	sess SessionContext,
-	bp *v1.Blueprint,
-	checkLock func(existingVersions []*v1.Blueprint) (bool, error),
-	auditIn *AuditAppendInput,
-) (bool, *audit.Entry, error) {
-	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
-	if err != nil {
-		return false, nil, err
-	}
-	var (
-		brokeLock bool
-		sealed    *audit.Entry
-	)
+	var brokeLock bool
 	major := max(int32(1), bp.MajorVersion)
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		// Serialize even when 0 rows exist for `(provider_id, owner_tenant_id, key)` (`B28`).
 		if lErr := lockBlueprintKeyTx(ctx, tx, bp.ProviderId, bp.OwnerTenantId, bp.Key); lErr != nil {
 			return lErr
 		}
-		rows, qErr := tx.Query(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
+		rows, qErr := tx.Query(ctx, selectBlueprint+`
 			 WHERE provider_id = $1::UUID
 			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
 			   AND key = $3
@@ -1266,7 +1243,7 @@ func (s *Store) ApplyBlueprintAtomicWithAudit(
 			return err
 		}
 		if brokeLock {
-			// Strictly scope `break_gitops_lock` to `(provider_id, owner_tenant_id, key, major_version)` (`W30`)!
+			// Strictly scope `release_gitops_locks` to `(provider_id, owner_tenant_id, key, major_version)` (`W30`)!
 			if _, cErr := tx.Exec(ctx, `
 				UPDATE public.blueprints
 				   SET gitops_managed = false,
@@ -1280,19 +1257,9 @@ func (s *Store) ApplyBlueprintAtomicWithAudit(
 				return cErr
 			}
 		}
-		if uErr := upsertBlueprintTx(ctx, tx, bp, existing); uErr != nil {
-			return uErr
-		}
-		if preAudit != nil {
-			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
-			if aErr != nil {
-				return aErr
-			}
-			sealed = &e
-		}
-		return nil
+		return upsertBlueprintTx(ctx, tx, bp, existing)
 	})
-	return brokeLock, sealed, err
+	return brokeLock, err
 }
 
 func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
@@ -1332,16 +1299,9 @@ func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
 func (s *Store) GetBlueprint(ctx context.Context, sess SessionContext, blueprintID string) (*v1.Blueprint, error) {
 	var out *v1.Blueprint
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
-			 WHERE id = $1::UUID
-		`, blueprintID)
+		row := tx.QueryRow(ctx, selectBlueprint+`
+			 WHERE id = $1::UUID AND provider_id=$2::uuid
+		`, blueprintID, sess.ProviderID)
 		var sErr error
 		out, sErr = scanBlueprintRow(row.Scan)
 		return sErr
@@ -1353,14 +1313,7 @@ func (s *Store) GetBlueprint(ctx context.Context, sess SessionContext, blueprint
 func (s *Store) GetBlueprintByVersion(ctx context.Context, sess SessionContext, providerID, ownerTenantID, key string, major, minor int32) (*v1.Blueprint, error) {
 	var out *v1.Blueprint
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
+		row := tx.QueryRow(ctx, selectBlueprint+`
 			 WHERE provider_id = $1::UUID
 			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
 			   AND key = $3
@@ -1378,14 +1331,7 @@ func (s *Store) GetBlueprintByVersion(ctx context.Context, sess SessionContext, 
 func (s *Store) GetLatestBlueprintByKeyMajor(ctx context.Context, sess SessionContext, providerID, ownerTenantID, key string, major int32) (*v1.Blueprint, error) {
 	var out *v1.Blueprint
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
+		row := tx.QueryRow(ctx, selectBlueprint+`
 			 WHERE provider_id = $1::UUID
 			   AND owner_tenant_id IS NOT DISTINCT FROM $2::UUID
 			   AND key = $3
@@ -1402,16 +1348,8 @@ func (s *Store) GetLatestBlueprintByKeyMajor(ctx context.Context, sess SessionCo
 func (s *Store) ListBlueprints(ctx context.Context, sess SessionContext) ([]*v1.Blueprint, error) {
 	var out []*v1.Blueprint
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
-			 ORDER BY key ASC, major_version DESC, minor_version DESC
-		`)
+		rows, err := tx.Query(ctx, selectBlueprint+` WHERE provider_id=$1::uuid
+            ORDER BY key,owner_tenant_id,major_version DESC,minor_version DESC,id`, sess.ProviderID)
 		if err != nil {
 			return err
 		}
@@ -1426,130 +1364,6 @@ func (s *Store) ListBlueprints(ctx context.Context, sess SessionContext) ([]*v1.
 		return rows.Err()
 	})
 	return out, err
-}
-
-// ListLatestBlueprints returns only the `is_latest_in_major = true` head revision per `(provider, owner, key, major)`.
-func (s *Store) ListLatestBlueprints(ctx context.Context, sess SessionContext) ([]*v1.Blueprint, error) {
-	var out []*v1.Blueprint
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, provider_id::TEXT, COALESCE(owner_tenant_id::TEXT, ''), key,
-			       major_version, minor_version, kind::TEXT, title, description,
-			       json_schema::TEXT, ui_form_layout::TEXT, cel_expressions,
-			       COALESCE(fulfillment_workflow_name, ''), max_autonomy_tier::TEXT,
-			       COALESCE(gitops_source_ref, ''), status,
-			       gitops_managed, COALESCE(gitops_manifest_sha256, ''), created_at
-			  FROM public.blueprints
-			 WHERE is_latest_in_major = true
-			 ORDER BY key ASC, major_version DESC, minor_version DESC
-		`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			bp, sErr := scanBlueprintRow(rows.Scan)
-			if sErr != nil {
-				return sErr
-			}
-			out = append(out, bp)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) UpsertTenantBlueprintOverride(ctx context.Context, sess SessionContext, ov *v1.TenantBlueprintOverride) (*v1.TenantBlueprintOverride, error) {
-	if ov.Id == "" || !id.IsUUID(ov.Id) {
-		ov.Id = id.NewV7()
-	}
-	var capVal any
-	if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED {
-		capVal = execution.AutonomyTierName(ov.AutonomyCap)
-	}
-	var updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.tenant_blueprint_overrides (
-				id, tenant_id, provider_id, blueprint_key, compatible_major_version,
-				override_version, schema_subtype_patch, cel_guard_extensions, autonomy_cap, enabled
-			) VALUES (
-				$1::UUID, $2::UUID, $3::UUID, $4, $5,
-				$6, $7::JSONB, $8::JSONB, $9::autonomy_tier, $10
-			)
-			ON CONFLICT (tenant_id, blueprint_key, compatible_major_version) DO UPDATE
-			   SET override_version = public.tenant_blueprint_overrides.override_version + 1,
-			       schema_subtype_patch = EXCLUDED.schema_subtype_patch,
-			       cel_guard_extensions = EXCLUDED.cel_guard_extensions,
-			       autonomy_cap = EXCLUDED.autonomy_cap,
-			       enabled = EXCLUDED.enabled,
-			       updated_at = now()
-			RETURNING id::TEXT, override_version, updated_at
-		`,
-			ov.Id, ov.TenantId, ov.ProviderId, ov.BlueprintKey, max(int32(1), ov.CompatibleMajorVersion),
-			max(int32(1), ov.OverrideVersion), jsonOrEmptyObject(ov.SchemaSubtypePatchJson),
-			marshalJSONOrEmpty(ov.CelGuardExtensions), capVal, ov.Enabled,
-		).Scan(&ov.Id, &ov.OverrideVersion, &updatedAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	ov.UpdatedAt = timestamppb.New(updatedAt)
-	return ov, nil
-}
-
-func (s *Store) ListTenantBlueprintOverrides(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.TenantBlueprintOverride, error) {
-	var out []*v1.TenantBlueprintOverride
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, provider_id::TEXT, blueprint_key, compatible_major_version,
-			       override_version, schema_subtype_patch::TEXT, cel_guard_extensions,
-			       COALESCE(autonomy_cap::TEXT, ''), enabled, updated_at
-			  FROM public.tenant_blueprint_overrides
-			 WHERE tenant_id = $1::UUID
-			 ORDER BY blueprint_key ASC, compatible_major_version DESC
-		`, tenantID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var ov v1.TenantBlueprintOverride
-			var celRaw []byte
-			var capStr string
-			var updatedAt time.Time
-			if err := rows.Scan(
-				&ov.Id, &ov.TenantId, &ov.ProviderId, &ov.BlueprintKey, &ov.CompatibleMajorVersion,
-				&ov.OverrideVersion, &ov.SchemaSubtypePatchJson, &celRaw,
-				&capStr, &ov.Enabled, &updatedAt,
-			); err != nil {
-				return err
-			}
-			if capStr != "" {
-				ov.AutonomyCap = execution.ParseAutonomyTier(capStr)
-			}
-			if len(celRaw) > 0 {
-				ov.CelGuardExtensions = &v1.BlueprintCelRules{}
-				if err := json.Unmarshal(celRaw, ov.CelGuardExtensions); err != nil {
-					return fmt.Errorf("decode override rules: %w", err)
-				}
-			}
-			ov.UpdatedAt = timestamppb.New(updatedAt)
-			out = append(out, &ov)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) DeleteTenantBlueprintOverride(ctx context.Context, sess SessionContext, tenantID, key string, major int32) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			DELETE FROM public.tenant_blueprint_overrides
-			 WHERE tenant_id = $1::UUID AND blueprint_key = $2 AND compatible_major_version = $3
-		`, tenantID, key, major)
-		return err
-	})
 }
 
 func (s *Store) UpsertBusinessCalendar(ctx context.Context, sess SessionContext, cal *v1.BusinessCalendar) (*v1.BusinessCalendar, error) {

@@ -1,9 +1,8 @@
 import { isMspRole } from "./persona"
-import { starterBlueprints } from "@openmsp/blueprint-sdk"
+import { demoCatalog } from "./demo_catalog"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { validateAmendmentDraft } from "./approval_payload"
 import { computeBytesSha256Hex } from "./digest"
-import { canonicalizeJsonForCompare } from "./json_compare"
 import { clone, create } from "@bufbuild/protobuf"
 import {
   timestampFromDate,
@@ -21,10 +20,6 @@ import {
   type Attachment,
   AuditService,
   AutonomyTier,
-  type Blueprint,
-  BlueprintSchema,
-  BlueprintKind,
-  BlueprintStatus,
   type BusinessCalendar,
   CatalogService,
   CfsHealthSummarySchema,
@@ -63,7 +58,6 @@ import {
   SlaTimerSnapshotSchema,
   SyncService,
   type Team,
-  type TenantBlueprintOverride,
   TenantStatus,
   type TenantUsageStatement,
   TopologyService,
@@ -309,22 +303,6 @@ const demoCollectionsForPersona = (
   return { workItems, alarms, approvals }
 }
 
-function blueprintContent(bp: Blueprint) {
-  return canonicalizeJsonForCompare({
-    title: bp.title,
-    description: bp.description,
-    kind: bp.kind,
-    schema: JSON.parse(bp.jsonSchema.trim() || "{}"),
-    layout: JSON.parse(bp.uiFormLayoutJson.trim() || "{}"),
-    visibility: bp.celRules?.uiVisibilityExpr.trim() ?? "",
-    priority: bp.celRules?.priorityCalcExpr.trim() ?? "",
-    routing: bp.celRules?.teamRoutingExpr.trim() ?? "",
-    transition: bp.celRules?.transitionGuardExpr.trim() ?? "",
-    workflow: bp.fulfillmentWorkflowName.trim(),
-    tier: bp.maxAutonomyTier,
-  })
-}
-
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
 }
@@ -400,36 +378,6 @@ export const createDemoFallbackClients = (
       },
     ],
   ])
-  const localBlueprints: Array<Blueprint> = starterBlueprints().map((entry) =>
-    create(BlueprintSchema, {
-      ...entry,
-      providerId: DEMO_IDS.providerNordicCloud,
-      gitopsManaged: entry.id === DEMO_IDS.blueprintK8sNamespace,
-      gitopsManifestSha256:
-        entry.id === DEMO_IDS.blueprintK8sNamespace
-          ? "a81f2c94d701e3b5c9f1023489ab67cd0123456789abcdef0123456789abcdef"
-          : "",
-    }),
-  )
-  const localOverrides: Array<TenantBlueprintOverride> = [
-    {
-      $typeName: "openmsp.v1.TenantBlueprintOverride",
-      id: "23a9df4b-1b4c-5f0d-8e1a-200000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      providerId: DEMO_IDS.providerNordicCloud,
-      blueprintKey: "k8s.namespace.provision",
-      compatibleMajorVersion: 1,
-      overrideVersion: 1,
-      schemaSubtypePatchJson: JSON.stringify({
-        type: "object",
-        properties: {
-          cpu_quota_cores: { type: "integer", minimum: 2, maximum: 32 },
-        },
-      }),
-      autonomyCap: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-      enabled: true,
-    },
-  ]
   const localCalendars: Array<BusinessCalendar> = [
     {
       $typeName: "openmsp.v1.BusinessCalendar",
@@ -1968,178 +1916,7 @@ export const createDemoFallbackClients = (
     })
 
     service(CatalogService, {
-      listBlueprints: () => ({
-        blueprints: localBlueprints,
-      }),
-      applyBlueprint: (req) => {
-        const major = req.majorVersion || 1
-        const minor = req.minorVersion || 0
-        const existingMajorLocked = localBlueprints.find(
-          (b) =>
-            b.ownerTenantId === req.ownerTenantId &&
-            b.key === req.key &&
-            b.majorVersion === major &&
-            b.gitopsManaged,
-        )
-        if (existingMajorLocked && !req.gitopsManaged && !req.breakGitopsLock) {
-          throw new ConnectError(
-            `Blueprint ${req.key}@v${major} is GitOps-managed; unlock GitOps drift lock or apply via openmsp blueprint apply`,
-            Code.FailedPrecondition,
-          )
-        }
-        const exactIdx = localBlueprints.findIndex(
-          (b) =>
-            b.ownerTenantId === req.ownerTenantId &&
-            b.key === req.key &&
-            b.majorVersion === major &&
-            b.minorVersion === minor,
-        )
-        const created: Blueprint = {
-          $typeName: "openmsp.v1.Blueprint",
-          orderUnavailableReason: "",
-          id: exactIdx >= 0 ? localBlueprints[exactIdx]!.id : newUuidV7(),
-          providerId: DEMO_IDS.providerNordicCloud,
-          ownerTenantId: req.ownerTenantId,
-          key: req.key,
-          majorVersion: major,
-          minorVersion: minor,
-          kind: req.kind || BlueprintKind.CATALOG_SPEC,
-          status: req.status || BlueprintStatus.PUBLISHED,
-          title: req.title,
-          description: req.description,
-          jsonSchema: req.jsonSchema,
-          uiFormLayoutJson: req.uiFormLayoutJson,
-          celRules: req.celRules,
-          fulfillmentWorkflowName: req.fulfillmentWorkflowName,
-          maxAutonomyTier:
-            req.maxAutonomyTier ||
-            AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-          gitopsSourceRef: req.gitopsSourceRef,
-          gitopsManaged: req.gitopsManaged && !req.breakGitopsLock,
-          gitopsManifestSha256: req.breakGitopsLock
-            ? ""
-            : req.gitopsManifestSha256,
-        }
-        const existing = localBlueprints[exactIdx]
-        if (
-          existing &&
-          existing.status !== BlueprintStatus.DRAFT &&
-          (created.status === BlueprintStatus.DRAFT ||
-            (existing.status === BlueprintStatus.DEPRECATED &&
-              created.status !== existing.status) ||
-            blueprintContent(existing) !== blueprintContent(created))
-        ) {
-          throw new ConnectError(
-            "Published content is immutable. Publish changes under a new minor version.",
-            Code.AlreadyExists,
-          )
-        }
-        if (req.breakGitopsLock) {
-          for (let i = 0; i < localBlueprints.length; i++) {
-            const b = localBlueprints[i]!
-            if (
-              b.ownerTenantId === req.ownerTenantId &&
-              b.key === req.key &&
-              b.majorVersion === major
-            ) {
-              localBlueprints[i] = {
-                ...b,
-                gitopsManaged: false,
-                gitopsManifestSha256: "",
-              }
-            }
-          }
-        }
-        if (exactIdx >= 0) {
-          localBlueprints[exactIdx] = created
-        } else {
-          localBlueprints.push(created)
-        }
-        return {
-          blueprint: created,
-          auditSeal: {
-            action: req.breakGitopsLock
-              ? "blueprint.gitops_lock_broken"
-              : "blueprint.applied",
-            entryHash: "b10e98197a9911002233445566778899",
-          },
-        }
-      },
-      listTenantBlueprintOverrides: (req) => ({
-        overrides: localOverrides.filter((o) => o.tenantId === req.tenantId),
-      }),
-      applyTenantBlueprintOverride: (req) => {
-        const next: TenantBlueprintOverride = {
-          $typeName: "openmsp.v1.TenantBlueprintOverride",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          providerId: DEMO_IDS.providerNordicCloud,
-          blueprintKey: req.blueprintKey,
-          compatibleMajorVersion: req.compatibleMajorVersion || 1,
-          overrideVersion: (req.expectedOverrideVersion ?? 0) + 1,
-          schemaSubtypePatchJson: req.schemaSubtypePatchJson,
-          celGuardExtensions: req.celGuardExtensions,
-          autonomyCap:
-            req.autonomyCap ?? AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-          enabled: req.enabled,
-        }
-        const idx = localOverrides.findIndex(
-          (o) =>
-            o.tenantId === req.tenantId &&
-            o.blueprintKey === req.blueprintKey &&
-            o.compatibleMajorVersion === next.compatibleMajorVersion,
-        )
-        if (idx >= 0) localOverrides[idx] = next
-        else localOverrides.push(next)
-        return { override: next }
-      },
-      resolveEffectiveCatalog: (req) => ({
-        effectiveCatalogSpecs: localBlueprints
-          .filter((b) => b.kind === BlueprintKind.CATALOG_SPEC)
-          .map((bp) => {
-            const ov = localOverrides.find(
-              (o) =>
-                o.enabled &&
-                o.tenantId === req.tenantId &&
-                o.blueprintKey === bp.key &&
-                o.compatibleMajorVersion === bp.majorVersion,
-            )
-            if (!ov || !ov.schemaSubtypePatchJson) {
-              return bp
-            }
-            try {
-              const baseObj = JSON.parse(bp.jsonSchema) as {
-                properties?: Record<string, Record<string, unknown>>
-                required?: Array<string>
-              }
-              const patchObj = JSON.parse(ov.schemaSubtypePatchJson) as {
-                properties?: Record<string, Record<string, unknown>>
-                required?: Array<string>
-              }
-              const mergedProps = { ...(baseObj.properties ?? {}) }
-              for (const [k, v] of Object.entries(patchObj.properties ?? {})) {
-                mergedProps[k] = { ...(mergedProps[k] ?? {}), ...v }
-              }
-              const mergedReq = Array.from(
-                new Set([
-                  ...(baseObj.required ?? []),
-                  ...(patchObj.required ?? []),
-                ]),
-              )
-              return {
-                ...bp,
-                jsonSchema: JSON.stringify({
-                  ...baseObj,
-                  properties: mergedProps,
-                  required: mergedReq,
-                }),
-                maxAutonomyTier: ov.autonomyCap || bp.maxAutonomyTier,
-              }
-            } catch {
-              return bp
-            }
-          }),
-      }),
+      ...demoCatalog(hooks.getCurrentPersona, hasGrant),
       listBusinessCalendars: (req) => ({
         calendars: localCalendars.filter(
           (c) => !req.tenantId || c.tenantId === req.tenantId,

@@ -816,7 +816,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("B01 ReplayDeadLetterDeliveries expected CodeAlreadyExists on conflicting payload, got %v", dlqConflict)
 	}
 
-	// 3. W30: break_gitops_lock on major v1 MUST NOT clear GitOps lock on major v2!
+	// 3. W30: release_gitops_locks on major v1 MUST NOT clear GitOps lock on major v2!
 	makeGitOpsMajor := func(major int32, title string) *v1.ApplyBlueprintRequest {
 		r := &v1.ApplyBlueprintRequest{
 			Key:           "w30.scoped.lock",
@@ -841,7 +841,8 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		r.GitopsManifestSha256 = sha
 		return r
 	}
-	if _, err := catClient.ApplyBlueprint(ctx, authReq(makeGitOpsMajor(1, "Locked v1"), leadJWT)); err != nil {
+	v1Res, err := catClient.ApplyBlueprint(ctx, authReq(makeGitOpsMajor(1, "Locked v1"), leadJWT))
+	if err != nil {
 		t.Fatalf("ApplyBlueprint locked v1: %v", err)
 	}
 	v2Res, err := catClient.ApplyBlueprint(ctx, authReq(makeGitOpsMajor(2, "Locked v2"), leadJWT))
@@ -849,16 +850,16 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("ApplyBlueprint locked v2: %v", err)
 	}
 	if _, err := catClient.ApplyBlueprint(ctx, authReq(&v1.ApplyBlueprintRequest{
-		Key:             "w30.scoped.lock",
-		MajorVersion:    1,
-		MinorVersion:    0,
-		Kind:            v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-		Status:          v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-		Title:           "Locked v1",
-		JsonSchema:      `{"type":"object"}`,
-		BreakGitopsLock: true,
+		Key:                "w30.scoped.lock",
+		MajorVersion:       1,
+		MinorVersion:       0,
+		Kind:               v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
+		Status:             v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+		Title:              "Locked v1",
+		JsonSchema:         `{"type":"object"}`,
+		ReleaseGitopsLocks: map[string]string{v1Res.Msg.Blueprint.Id: v1Res.Msg.Blueprint.GitopsManifestSha256},
 	}, leadJWT)); err != nil {
-		t.Fatalf("ApplyBlueprint break_gitops_lock v1: %v", err)
+		t.Fatalf("ApplyBlueprint release_gitops_locks v1: %v", err)
 	}
 	gotV2, err := catClient.GetBlueprint(ctx, authReq(&v1.GetBlueprintRequest{BlueprintId: v2Res.Msg.Blueprint.Id}, leadJWT))
 	if err != nil {

@@ -79,6 +79,14 @@ Unavailable services stay visible. **Check availability** refreshes the catalog 
 
 Expand a service order in the portal or open it in triage to see each item’s action and progress. Fulfillment controls the order state. If rollback fails, check which changes are still in place before requesting the service again.
 
+### Blueprint editor
+
+In **Blueprints & SLA**, choose a tenant to preview its current catalog. **Check sample** validates the form locally. It places no order. The selector keeps the chosen key and major when the published minor changes.
+
+**Load stored revision** copies the original definition, including its layout, workflow and CEL rules. A published source proposes the next unused minor. A stored draft can publish under its own version. Check **Owner scope** before publishing. Provider-wide changes affect all tenants using that default. For a protected source, an MSP lead can review and release the locks for that major. Releasing a lock leaves unsaved edits in place. Publish them separately after reviewing the new version.
+
+**Tenant override** starts from the saved rules and cap. A draft stays attached to its original revision when switching previews. Return to that revision to save. If another administrator changed the override, copy any edits you need, discard the stale draft and reconcile those edits with the current rules. Disabling keeps the override available to edit. Removing it clears the rules for future requests. Existing tickets retain their creation-time rules.
+
 ### Maintenance windows
 
 In **Blueprints & SLA**, select the target tenant and open **Maintenance Windows**. Set the time zone before entering the local times. Changing the zone keeps the clock values and changes the UTC interval. Check the preview. During a clock change, enter a skipped or ambiguous time in UTC using the intended offset. Each window runs once and applies from its start up to, but excluding, its end.

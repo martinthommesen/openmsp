@@ -28,17 +28,17 @@
       "minorVersion": 0,
       "kind": 5,
       "status": 2,
-      "title": "ArgoCD Revision Rollback & Health Verification",
-      "description": "Reverts an ArgoCD Application to a known-good Git commit SHA and verifies Prometheus 5xx SLO recovery.",
-      "jsonSchema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"],\"properties\":{\"target_sid_uri\":{\"type\":\"string\",\"description\":\"a string at least 5 character(s) long\",\"title\":\"minLength(5)\",\"minLength\":5},\"target_revision\":{\"type\":\"string\",\"description\":\"a string matching the pattern ^[a-f0-9]{7,40}$\",\"pattern\":\"^[a-f0-9]{7,40}$\"},\"verify_prometheus_query\":{\"type\":\"string\",\"description\":\"a string at least 3 character(s) long\",\"title\":\"minLength(3)\",\"minLength\":3}},\"additionalProperties\":false}",
-      "uiFormLayoutJson": "{\"sections\":[{\"title\":\"Rollback Target\",\"fields\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"]}]}",
+      "title": "Argo CD rollback and health check",
+      "description": "Identify a known-good revision and the metric to check after rollback.",
+      "jsonSchema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"],\"properties\":{\"target_sid_uri\":{\"type\":\"string\",\"description\":\"Copy the resource URI from Topology.\",\"title\":\"Target resource SID\",\"minLength\":5},\"target_revision\":{\"type\":\"string\",\"description\":\"Use 7 to 40 lowercase hexadecimal characters.\",\"title\":\"Git commit\",\"pattern\":\"^[a-f0-9]{7,40}$\"},\"verify_prometheus_query\":{\"type\":\"string\",\"description\":\"Enter the PromQL expression used to check recovery.\",\"title\":\"Prometheus query\",\"minLength\":3}},\"additionalProperties\":false}",
+      "uiFormLayoutJson": "{\"sections\":[{\"title\":\"Rollback target\",\"fields\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"]}]}",
       "celRules": {
         "uiVisibilityExpr": "true",
         "transitionGuardExpr": "to_state != \"CLOSED\" || from_state == \"RESOLVED\"",
         "teamRoutingExpr": "\"sre-payments\"",
         "priorityCalcExpr": ""
       },
-      "fulfillmentWorkflowName": "argoCdRollbackRemediationWorkflow",
+      "fulfillmentWorkflowName": "",
       "maxAutonomyTier": 5,
       "gitopsSourceRef": "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0"
     },

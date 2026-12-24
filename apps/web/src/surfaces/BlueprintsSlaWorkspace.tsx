@@ -1,16 +1,13 @@
 import { isMspRole } from "../runtime/persona"
+import { WorkItemKind } from "@openmsp/rpc-contracts"
 import {
-  AutonomyTier,
-  type Blueprint,
-  BlueprintKind,
-  BlueprintStatus,
-  WorkItemKind,
-} from "@openmsp/rpc-contracts"
+  BlueprintStudio,
+  useStudioCatalog,
+} from "../components/BlueprintStudio"
 import {
   Button,
   InlineAlert,
   LiveStatusRegion,
-  ModalDialog,
   StatusBadge,
   TabBar,
   TabPanel,
@@ -23,7 +20,6 @@ import React, { useId, useMemo, useState } from "react"
 import { ui } from "../components/workspace.styles"
 import { MaintenanceSchedule } from "../components/MaintenanceSchedule"
 import { CommandForm } from "../components/CommandForm"
-import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import {
   TenantWorkspace,
   WorkspaceHeading,
@@ -34,10 +30,6 @@ import {
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
-import {
-  fulfillmentOptions,
-  invalidateEffectiveCatalog,
-} from "../runtime/catalog"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 
 type StudioTab = "blueprints" | "calendars" | "sla" | "maintenance"
@@ -72,9 +64,6 @@ const DEFAULT_WEEKLY_WINDOWS: ReadonlyArray<WeeklyWindowDraft> = [
   },
 ]
 
-const blueprintRevisionId = (bp: Blueprint): string =>
-  `${bp.ownerTenantId || "provider"}::${bp.key}::${bp.majorVersion}::${bp.minorVersion}`
-
 const isValidHHMM = (raw: string): boolean => {
   const m = /^([0-2]\d):([0-5]\d)$/.exec(raw.trim())
   if (!m) return false
@@ -85,7 +74,6 @@ const isValidHHMM = (raw: string): boolean => {
 }
 
 const styles = stylex.create({
-  select: { ":user-invalid": { borderColor: tokens.criticalText } },
   checkboxLabel: {
     display: "inline-flex",
     alignItems: "center",
@@ -94,30 +82,6 @@ const styles = stylex.create({
     color: tokens.textPrimary,
   },
 })
-
-function editorValues(revision?: Blueprint) {
-  return {
-    selectedRevisionId: revision ? blueprintRevisionId(revision) : "",
-    bpOwnerTenantId: revision?.ownerTenantId ?? "",
-    bpKey: revision?.key ?? "",
-    bpMajorVersion: revision?.majorVersion ?? 1,
-    bpMinorVersion: revision?.minorVersion ?? 0,
-    bpKind: revision?.kind ?? BlueprintKind.CATALOG_SPEC,
-    bpStatus: revision?.status ?? BlueprintStatus.PUBLISHED,
-    bpTitle: revision?.title ?? "",
-    bpDescription: revision?.description ?? "",
-    bpSchema: revision?.jsonSchema ?? '{"type":"object","properties":{}}',
-    bpFormLayoutJson: revision?.uiFormLayoutJson ?? "",
-    bpUiVisibilityCel: revision?.celRules?.uiVisibilityExpr ?? "",
-    bpPriorityCel: revision?.celRules?.priorityCalcExpr ?? "",
-    bpTeamRoutingCel: revision?.celRules?.teamRoutingExpr ?? "",
-    bpTransitionGuardCel: revision?.celRules?.transitionGuardExpr ?? "",
-    bpFulfillmentWorkflow: revision?.fulfillmentWorkflowName ?? "",
-    bpMaxAutonomyTier:
-      revision?.maxAutonomyTier ??
-      AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-  }
-}
 
 export function BlueprintsSlaWorkspace() {
   return (
@@ -135,21 +99,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const canManageTenantCatalog = isMsp || persona.role === "client_admin"
 
   const tabPrefix = useId()
-  const bpRevisionSelectId = useId()
-  const bpOwnerScopeId = useId()
-  const bpKeyId = useId()
-  const bpMajorId = useId()
-  const bpMinorId = useId()
-  const bpTitleId = useId()
-  const bpDescId = useId()
-  const workflowId = useId()
-  const bpSchemaId = useId()
-  const bpLayoutId = useId()
-  const bpCelId = useId()
-  const bpTeamRoutingId = useId()
-  const bpAutonomyId = useId()
-  const bpUnlockGitopsId = useId()
-  const ovPatchId = useId()
   const calNameId = useId()
   const calTzId = useId()
   const calHolidaysId = useId()
@@ -157,44 +106,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const slaCalendarId = useId()
   const slaTierId = useId()
   const [activeTab, setActiveTab] = useState<StudioTab>("blueprints")
-  const [selectedPreviewKey, setSelectedPreviewKey] = useState(
-    "k8s.namespace.provision",
-  )
-
-  const [editor, setEditor] = useState(() => editorValues())
-  const {
-    selectedRevisionId,
-    bpOwnerTenantId,
-    bpKey,
-    bpMajorVersion,
-    bpMinorVersion,
-    bpKind,
-    bpStatus,
-    bpTitle,
-    bpDescription,
-    bpSchema,
-    bpFormLayoutJson,
-    bpUiVisibilityCel,
-    bpPriorityCel,
-    bpTeamRoutingCel,
-    bpTransitionGuardCel,
-    bpFulfillmentWorkflow,
-    bpMaxAutonomyTier,
-  } = editor
-  const fulfillment = fulfillmentOptions.find(
-    (option) => option.name === bpFulfillmentWorkflow,
-  )
   const commands = useCommandAttempts(activeTenantId)
-  const publishing = commands.pending("blueprint")
-  const changeEditor = (patch: Partial<typeof editor>) => {
-    setEditor((current) => ({ ...current, ...patch }))
-  }
-  const [breakGitopsLock, setBreakGitopsLock] = useState(false)
-  const [pendingGitopsConfirm, setPendingGitopsConfirm] = useState(false)
-
-  const [overridePatch, setOverridePatch] = useState("")
-  const [overrideTarget, setOverrideTarget] = useState("")
-
   // W09: Business Calendar typed weekly windows state
   const [calName, setCalName] = useState("Nordic Weekday Operations")
   const [calTz, setCalTz] = useState("Europe/Oslo")
@@ -230,61 +142,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
       "Studio",
     )
 
-  const allBlueprintsQuery = useQuery({
-    queryKey: [
-      "studio-all-blueprints",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: persona.role !== "compliance_auditor",
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "CatalogService.ListBlueprints",
-        (c, rpcSignal) =>
-          c.catalog.listBlueprints(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
-  const effectiveCatalogQuery = useQuery({
-    queryKey: ["studio-catalog", persona.actorId, persona.role, activeTenantId],
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "CatalogService.ResolveEffectiveCatalog",
-        (c, rpcSignal) =>
-          c.catalog.resolveEffectiveCatalog(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
-  const overridesQuery = useQuery({
-    queryKey: [
-      "studio-overrides",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "CatalogService.ListTenantBlueprintOverrides",
-        (c, rpcSignal) =>
-          c.catalog.listTenantBlueprintOverrides(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
+  const catalog = useStudioCatalog(activeTenantId, canManageTenantCatalog)
   const calendarsQuery = useQuery({
     queryKey: [
       "studio-calendars",
@@ -334,235 +192,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         querySignal,
       ),
   })
-
-  const inScope = (bp: Blueprint) =>
-    !bp.ownerTenantId || bp.ownerTenantId === activeTenantId
-  const allRevisions = useMemo(() => {
-    const map = new Map<string, Blueprint>()
-    for (const bp of allBlueprintsQuery.data?.blueprints ?? []) {
-      map.set(blueprintRevisionId(bp), bp)
-    }
-    for (const bp of effectiveCatalogQuery.data?.effectiveCatalogSpecs ?? []) {
-      if (!map.has(blueprintRevisionId(bp))) {
-        map.set(blueprintRevisionId(bp), bp)
-      }
-    }
-    return Array.from(map.values())
-      .filter(inScope)
-      .sort((a, b) => {
-        if (a.key !== b.key) return a.key.localeCompare(b.key)
-        if (a.ownerTenantId !== b.ownerTenantId) {
-          return a.ownerTenantId.localeCompare(b.ownerTenantId)
-        }
-        if (a.majorVersion !== b.majorVersion) {
-          return b.majorVersion - a.majorVersion
-        }
-        return b.minorVersion - a.minorVersion
-      })
-  }, [
-    activeTenantId,
-    allBlueprintsQuery.data?.blueprints,
-    effectiveCatalogQuery.data?.effectiveCatalogSpecs,
-  ])
-
-  const specs = activeTenantId
-    ? (effectiveCatalogQuery.data?.effectiveCatalogSpecs ?? []).filter(inScope)
-    : (allBlueprintsQuery.data?.blueprints ?? []).filter(
-        (b) => !b.ownerTenantId,
-      )
-  const previewBp = specs.find((s) => s.key === selectedPreviewKey) ?? specs[0]
-
-  const overrideMismatch = Boolean(
-    overrideTarget &&
-    (!previewBp || overrideTarget !== blueprintRevisionId(previewBp)),
-  )
-
-  const matchingRevisionsForKeyAndOwner = useMemo(() => {
-    const trimmedKey = bpKey.trim()
-    if (!trimmedKey) return []
-    return allRevisions.filter(
-      (bp) => bp.key === trimmedKey && bp.ownerTenantId === bpOwnerTenantId,
-    )
-  }, [allRevisions, bpKey, bpOwnerTenantId])
-
-  const managedRevisionsForKeyAndOwner = useMemo(
-    () => matchingRevisionsForKeyAndOwner.filter((bp) => bp.gitopsManaged),
-    [matchingRevisionsForKeyAndOwner],
-  )
-
-  const sameMajorManagedRevision = useMemo(
-    () =>
-      managedRevisionsForKeyAndOwner.find(
-        (bp) => bp.majorVersion === bpMajorVersion,
-      ),
-    [managedRevisionsForKeyAndOwner, bpMajorVersion],
-  )
-
-  const otherMajorManagedRevisions = useMemo(
-    () =>
-      managedRevisionsForKeyAndOwner.filter(
-        (bp) => bp.majorVersion !== bpMajorVersion,
-      ),
-    [managedRevisionsForKeyAndOwner, bpMajorVersion],
-  )
-
-  const isTargetGitopsLocked = managedRevisionsForKeyAndOwner.length > 0
-
-  const loadBlueprintRevisionIntoEditor = (bp?: Blueprint) => {
-    if (bp?.ownerTenantId && bp.ownerTenantId !== activeTenantId) return
-    setEditor(editorValues(bp))
-    setBreakGitopsLock(false)
-    setPendingGitopsConfirm(false)
-    blueprintDraft.edit()
-    setStatusMsg(
-      bp
-        ? `Loaded ${bp.key}@v${bp.majorVersion}.${bp.minorVersion} (${bp.ownerTenantId ? "tenant-owned" : "provider-wide"}) into editor`
-        : "Started a new blueprint",
-    )
-  }
-
-  const executeApplyBlueprint = async () => {
-    if (publishing || !bpKey.trim() || !bpTitle.trim()) return
-    if (bpKind === BlueprintKind.CATALOG_SPEC && !fulfillment) {
-      setBanner({
-        tone: "error",
-        message: "Choose how to fulfill catalog orders.",
-      })
-      return
-    }
-    if (bpOwnerTenantId && bpOwnerTenantId !== activeTenantId) {
-      setBanner({
-        tone: "error",
-        message: "The blueprint owner must match the target tenant.",
-      })
-      return
-    }
-    const safeMajor = Math.max(1, Math.trunc(bpMajorVersion || 1))
-    const safeMinor = Math.max(0, Math.trunc(bpMinorVersion || 0))
-    try {
-      const res = await commands.run(
-        "blueprint",
-        {
-          ownerTenantId: bpOwnerTenantId,
-          key: bpKey.trim(),
-          majorVersion: safeMajor,
-          minorVersion: safeMinor,
-          kind: bpKind,
-          status: bpStatus,
-          title: bpTitle,
-          description: bpDescription,
-          jsonSchema: bpSchema,
-          uiFormLayoutJson: bpFormLayoutJson,
-          celRules: {
-            uiVisibilityExpr: bpUiVisibilityCel,
-            priorityCalcExpr: bpPriorityCel,
-            teamRoutingExpr: bpTeamRoutingCel,
-            transitionGuardExpr: bpTransitionGuardCel,
-          },
-          fulfillmentWorkflowName: bpFulfillmentWorkflow,
-          maxAutonomyTier: bpMaxAutonomyTier,
-          breakGitopsLock: isTargetGitopsLocked && breakGitopsLock,
-        },
-        (body, signal) =>
-          runWithResilientRpc(
-            "CatalogService.ApplyBlueprint",
-            (client, rpcSignal) =>
-              client.catalog.applyBlueprint(body, { signal: rpcSignal }),
-            signal,
-          ),
-      )
-      if (!res) return
-      setBreakGitopsLock(false)
-      setPendingGitopsConfirm(false)
-      blueprintDraft.saved()
-      const pubMajor = res.blueprint?.majorVersion ?? safeMajor
-      const pubMinor = res.blueprint?.minorVersion ?? safeMinor
-      setSelectedPreviewKey(res.blueprint?.key ?? bpKey.trim())
-      const msg = `Published ${bpKey.trim()}@v${pubMajor}.${pubMinor} (${bpOwnerTenantId ? tenantNameById(bpOwnerTenantId) : "Provider-Wide"}).`
-      setStatusMsg(msg)
-      setBanner({ tone: "healthy", message: msg })
-      await Promise.all([
-        invalidateEffectiveCatalog(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["studio-all-blueprints"] }),
-      ])
-    } catch (err) {
-      setPendingGitopsConfirm(false)
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Blueprint validation rejected",
-      })
-    }
-  }
-
-  const handleApplyBlueprintSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (isTargetGitopsLocked && !breakGitopsLock) {
-      setBanner({
-        tone: "error",
-        message:
-          "Blueprint is GitOps-managed. Load the exact revision and check Unlock GitOps drift lock before publishing.",
-      })
-      return
-    }
-    if (isTargetGitopsLocked && breakGitopsLock) {
-      setPendingGitopsConfirm(true)
-      return
-    }
-    await executeApplyBlueprint()
-  }
-
-  const handleApplyOverride = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (
-      !activeTenantId ||
-      !previewBp ||
-      overrideMismatch ||
-      !overridePatch.trim()
-    )
-      return
-    try {
-      const res = await commands.run(
-        "override",
-        {
-          tenantId: activeTenantId,
-          blueprintKey: previewBp.key,
-          compatibleMajorVersion: previewBp.majorVersion,
-          schemaSubtypePatchJson: overridePatch,
-          autonomyCap: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-          enabled: true,
-        },
-        (body, signal) =>
-          runWithResilientRpc(
-            "CatalogService.ApplyTenantBlueprintOverride",
-            (client, rpcSignal) =>
-              client.catalog.applyTenantBlueprintOverride(body, {
-                signal: rpcSignal,
-              }),
-            signal,
-          ),
-      )
-      if (!res) return
-      overrideDraft.saved()
-      setOverrideTarget("")
-      setOverridePatch("")
-      setStatusMsg(`Applied Layer-2 tenant override for ${previewBp.key}`)
-      setBanner({
-        tone: "healthy",
-        message: `Applied Layer-2 subtype narrowing override on ${previewBp.key}@v${previewBp.majorVersion} for ${tenantNameById(activeTenantId)}.`,
-      })
-      await Promise.all([
-        invalidateEffectiveCatalog(queryClient),
-        queryClient.invalidateQueries({ queryKey: ["studio-overrides"] }),
-      ])
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Layer-2 override rejected",
-      })
-    }
-  }
 
   const calendarWindowsValidationError = useMemo(() => {
     if (calWindows.length === 0) {
@@ -763,6 +392,11 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
 
         <WorkspaceHeading
           title="Blueprints & SLA"
+          aggregateLabel={
+            activeTab === "blueprints" && persona.role === "msp_lead"
+              ? "Provider catalog"
+              : undefined
+          }
           scope={props.scope}
           onTargetChange={requestTargetTenantChange}
         />
@@ -770,7 +404,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         {!activeTenantId ? (
           <InlineAlert
             tone="info"
-            message="Header scope is All Authorized Tenants. Select an explicit Target Tenant above to manage tenant overrides, calendars, SLA policies, or maintenance windows."
+            message="Select a target tenant to manage overrides, calendars, SLA policies and maintenance."
           />
         ) : null}
 
@@ -783,7 +417,7 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
             {
               id: "blueprints",
               label: "Blueprints & Overrides",
-              count: specs.length,
+              count: catalog.specs.length,
             },
             {
               id: "calendars",
@@ -804,576 +438,13 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="blueprints" activeTab={activeTab}>
-          <div {...stylex.props(ui.columns)}>
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Effective Tenant Catalog &amp; Form Preview
-                </h2>
-              </div>
-
-              {allBlueprintsQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    allBlueprintsQuery.error instanceof Error
-                      ? allBlueprintsQuery.error.message
-                      : "Failed to load blueprint catalog."
-                  }
-                />
-              ) : null}
-
-              {effectiveCatalogQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    effectiveCatalogQuery.error instanceof Error
-                      ? effectiveCatalogQuery.error.message
-                      : "Failed to resolve effective tenant catalog."
-                  }
-                />
-              ) : null}
-
-              {specs.map((bp) => (
-                <div key={bp.id} {...stylex.props(ui.listItem)}>
-                  <div {...stylex.props(ui.rowBetween)}>
-                    <strong>{bp.title}</strong>
-                    <div {...stylex.props(ui.buttonRow)}>
-                      {bp.gitopsManaged ? (
-                        <StatusBadge tone="accent">GitOps Managed</StatusBadge>
-                      ) : null}
-                      <Button
-                        compact
-                        variant={
-                          previewBp?.key === bp.key &&
-                          previewBp?.majorVersion === bp.majorVersion
-                            ? "primary"
-                            : "secondary"
-                        }
-                        aria-label={`Preview Form for ${bp.title}`}
-                        onClick={() => setSelectedPreviewKey(bp.key)}
-                      >
-                        Preview Form
-                      </Button>
-                      {isMsp ? (
-                        <Button
-                          compact
-                          aria-label={`Edit Revision ${bp.key} v${bp.majorVersion}.${bp.minorVersion}`}
-                          disabled={publishing}
-                          onClick={() => loadBlueprintRevisionIntoEditor(bp)}
-                        >
-                          Edit Revision
-                        </Button>
-                      ) : null}
-                    </div>
-                  </div>
-                  {bp.orderUnavailableReason && (
-                    <div {...stylex.props(ui.meta)}>
-                      Ordering unavailable. {bp.orderUnavailableReason}
-                    </div>
-                  )}
-                  <span {...stylex.props(ui.mono)}>
-                    {bp.key}@v{bp.majorVersion}.{bp.minorVersion}
-                    {bp.ownerTenantId
-                      ? ` | tenant=${bp.ownerTenantId.slice(0, 8)}`
-                      : " | provider-wide"}
-                    {bp.gitopsManaged && bp.gitopsManifestSha256
-                      ? ` | sha256:${bp.gitopsManifestSha256.slice(0, 12)}`
-                      : ""}
-                  </span>
-                </div>
-              ))}
-
-              {previewBp ? (
-                <>
-                  <div {...stylex.props(ui.panelHeader)}>
-                    <h3 {...stylex.props(ui.heading)}>
-                      Live Dynamic Form: {previewBp.title}
-                    </h3>
-                  </div>
-                  <DynamicBlueprintForm
-                    blueprintKey={previewBp.key}
-                    key={JSON.stringify([
-                      previewBp.id,
-                      previewBp.jsonSchema,
-                      previewBp.uiFormLayoutJson,
-                    ])}
-                    jsonSchema={previewBp.jsonSchema}
-                    uiFormLayoutJson={previewBp.uiFormLayoutJson}
-                    submitLabel="Validate Sample Payload"
-                    onSubmitValidated={(payload) => {
-                      setBanner({
-                        tone: "healthy",
-                        message: `Validated ${previewBp.key} payload: ${JSON.stringify(payload)}`,
-                      })
-                    }}
-                  />
-                </>
-              ) : null}
-            </section>
-
-            {canManageTenantCatalog ? (
-              <section {...stylex.props(ui.panel)}>
-                <div {...stylex.props(ui.panelHeader)}>
-                  <h2 {...stylex.props(ui.heading)}>
-                    {isMsp
-                      ? "Publish Layer-1 Blueprint & Layer-2 Override"
-                      : "Layer-2 Tenant Blueprint Override"}
-                  </h2>
-                </div>
-
-                {isMsp ? (
-                  <CommandForm
-                    pending={commands.pending("blueprint")}
-                    onChange={blueprintDraft.edit}
-                    onSubmit={handleApplyBlueprintSubmit}
-                  >
-                    <label
-                      htmlFor={bpRevisionSelectId}
-                      {...stylex.props(ui.label)}
-                    >
-                      <span>Load Existing Blueprint Revision</span>
-                      <select
-                        id={bpRevisionSelectId}
-                        name="revision"
-                        value={selectedRevisionId}
-                        onChange={(e) => {
-                          const nextId = e.target.value
-                          const found = allRevisions.find(
-                            (b) => blueprintRevisionId(b) === nextId,
-                          )
-                          loadBlueprintRevisionIntoEditor(found)
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      >
-                        <option value="">
-                          New blueprint or select exact revision to edit/unlock
-                        </option>
-                        {allRevisions.map((rev) => (
-                          <option
-                            key={blueprintRevisionId(rev)}
-                            value={blueprintRevisionId(rev)}
-                          >
-                            {rev.key}@v{rev.majorVersion}.{rev.minorVersion} (
-                            {rev.ownerTenantId
-                              ? `Tenant ${tenantNameById(rev.ownerTenantId)}`
-                              : "Provider-Wide"}
-                            {rev.gitopsManaged ? ", GitOps Managed" : ""})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <div {...stylex.props(ui.metrics)}>
-                      <label
-                        htmlFor={bpOwnerScopeId}
-                        {...stylex.props(ui.label)}
-                      >
-                        <span>Owner Scope</span>
-                        <select
-                          id={bpOwnerScopeId}
-                          name="ownerScope"
-                          disabled={Boolean(selectedRevisionId)}
-                          value={bpOwnerTenantId ? "tenant" : "provider"}
-                          onChange={(e) => {
-                            changeEditor({
-                              bpOwnerTenantId:
-                                e.target.value === "tenant"
-                                  ? activeTenantId
-                                  : "",
-                            })
-                            setBreakGitopsLock(false)
-                          }}
-                          {...stylex.props(ui.field, ui.full)}
-                        >
-                          <option value="provider">Provider-Wide</option>
-                          <option value="tenant" disabled={!activeTenantId}>
-                            Target Tenant (
-                            {activeTenantId
-                              ? tenantNameById(activeTenantId)
-                              : "select tenant first"}
-                            )
-                          </option>
-                        </select>
-                      </label>
-
-                      <label htmlFor={bpMajorId} {...stylex.props(ui.label)}>
-                        <span>Major Version</span>
-                        <input
-                          id={bpMajorId}
-                          name="majorVersion"
-                          type="number"
-                          min={1}
-                          required
-                          value={bpMajorVersion}
-                          onChange={(e) => {
-                            changeEditor({
-                              bpMajorVersion: Math.max(
-                                1,
-                                Number(e.target.value) || 1,
-                              ),
-                            })
-                          }}
-                          {...stylex.props(ui.field, ui.full)}
-                        />
-                      </label>
-
-                      <label htmlFor={bpMinorId} {...stylex.props(ui.label)}>
-                        <span>Minor Version</span>
-                        <input
-                          id={bpMinorId}
-                          name="minorVersion"
-                          aria-describedby={bpMinorId + "-hint"}
-                          type="number"
-                          min={0}
-                          required
-                          value={bpMinorVersion}
-                          onChange={(e) => {
-                            changeEditor({
-                              bpMinorVersion: Math.max(
-                                0,
-                                Number(e.target.value) || 0,
-                              ),
-                            })
-                          }}
-                          {...stylex.props(ui.field, ui.full)}
-                        />
-                      </label>
-                    </div>
-                    <p id={bpMinorId + "-hint"} {...stylex.props(ui.meta)}>
-                      Choose a new minor version to change published content.
-                      Unlocking GitOps keeps published revisions intact.
-                    </p>
-
-                    <label htmlFor={bpKeyId} {...stylex.props(ui.label)}>
-                      <span>Blueprint Key</span>
-                      <input
-                        id={bpKeyId}
-                        name="key"
-                        type="text"
-                        required
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        value={bpKey}
-                        onChange={(e) => {
-                          const nextKey = e.target.value
-                          changeEditor({ bpKey: nextKey })
-                          setBreakGitopsLock(false)
-                          const exactMatches = allRevisions.filter(
-                            (b) =>
-                              b.key === nextKey.trim() &&
-                              b.ownerTenantId === bpOwnerTenantId,
-                          )
-                          if (exactMatches.length === 1 && exactMatches[0]) {
-                            loadBlueprintRevisionIntoEditor(exactMatches[0])
-                          }
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </label>
-
-                    <label htmlFor={bpTitleId} {...stylex.props(ui.label)}>
-                      <span>Blueprint Title</span>
-                      <input
-                        id={bpTitleId}
-                        name="title"
-                        type="text"
-                        required
-                        value={bpTitle}
-                        onChange={(e) => {
-                          changeEditor({ bpTitle: e.target.value })
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </label>
-
-                    <label htmlFor={bpDescId} {...stylex.props(ui.label)}>
-                      <span>Description</span>
-                      <input
-                        id={bpDescId}
-                        type="text"
-                        value={bpDescription}
-                        onChange={(e) => {
-                          changeEditor({ bpDescription: e.target.value })
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      />
-                    </label>
-
-                    {bpKind === BlueprintKind.CATALOG_SPEC && (
-                      <div>
-                        <label htmlFor={workflowId} {...stylex.props(ui.label)}>
-                          Order fulfillment
-                          <select
-                            required
-                            name="fulfillmentWorkflowName"
-                            id={workflowId}
-                            aria-describedby={workflowId + "-hint"}
-                            value={fulfillment?.name ?? ""}
-                            onChange={(e) =>
-                              changeEditor({
-                                bpFulfillmentWorkflow: e.target.value,
-                              })
-                            }
-                            {...stylex.props(ui.field, ui.full, styles.select)}
-                          >
-                            <option value="" disabled>
-                              Choose how to fulfill orders
-                            </option>
-                            {fulfillmentOptions.map(({ name, label }) => (
-                              <option key={name} value={name}>
-                                {label}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <div
-                          id={workflowId + "-hint"}
-                          {...stylex.props(ui.meta)}
-                        >
-                          {fulfillment?.hint ??
-                            (bpFulfillmentWorkflow
-                              ? "This workflow is unavailable. Choose a supported workflow before publishing."
-                              : "Choose inventory only for services that need no provider changes.")}
-                          {fulfillment &&
-                            fulfillment.name !== "recordInventoryWorkflow" &&
-                            " Assign this blueprint key to one control-plane connector per tenant in Integrations."}
-                        </div>
-                      </div>
-                    )}
-
-                    <label htmlFor={bpSchemaId} {...stylex.props(ui.label)}>
-                      <span>Deterministic JSON Schema</span>
-                      <textarea
-                        id={bpSchemaId}
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        value={bpSchema}
-                        onChange={(e) => {
-                          changeEditor({ bpSchema: e.target.value })
-                        }}
-                        {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
-                      />
-                    </label>
-
-                    <label htmlFor={bpLayoutId} {...stylex.props(ui.label)}>
-                      <span>UI Form Layout JSON</span>
-                      <textarea
-                        id={bpLayoutId}
-                        autoCorrect="off"
-                        autoCapitalize="none"
-                        spellCheck={false}
-                        value={bpFormLayoutJson}
-                        onChange={(e) => {
-                          changeEditor({ bpFormLayoutJson: e.target.value })
-                        }}
-                        {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
-                      />
-                    </label>
-
-                    <div {...stylex.props(ui.metrics)}>
-                      <label htmlFor={bpCelId} {...stylex.props(ui.label)}>
-                        <span>CEL Priority Expression</span>
-                        <input
-                          id={bpCelId}
-                          type="text"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={bpPriorityCel}
-                          onChange={(e) => {
-                            changeEditor({ bpPriorityCel: e.target.value })
-                          }}
-                          {...stylex.props(ui.field, ui.full)}
-                        />
-                      </label>
-
-                      <label
-                        htmlFor={bpTeamRoutingId}
-                        {...stylex.props(ui.label)}
-                      >
-                        <span>CEL Team Routing Expression</span>
-                        <input
-                          id={bpTeamRoutingId}
-                          type="text"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={bpTeamRoutingCel}
-                          onChange={(e) => {
-                            changeEditor({ bpTeamRoutingCel: e.target.value })
-                          }}
-                          {...stylex.props(ui.field, ui.full)}
-                        />
-                      </label>
-                    </div>
-
-                    <label htmlFor={bpAutonomyId} {...stylex.props(ui.label)}>
-                      <span>Max Autonomy Tier</span>
-                      <select
-                        id={bpAutonomyId}
-                        value={bpMaxAutonomyTier}
-                        onChange={(e) => {
-                          changeEditor({
-                            bpMaxAutonomyTier: Number(
-                              e.target.value,
-                            ) as AutonomyTier,
-                          })
-                        }}
-                        {...stylex.props(ui.field, ui.full)}
-                      >
-                        <option value={AutonomyTier.AUTONOMY_TIER_DISABLED}>
-                          Disabled
-                        </option>
-                        <option value={AutonomyTier.AUTONOMY_TIER_0_OBSERVE}>
-                          Tier 0 Observe Only
-                        </option>
-                        <option value={AutonomyTier.AUTONOMY_TIER_1_SUPERVISED}>
-                          Tier 1 Supervised
-                        </option>
-                        <option
-                          value={AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT}
-                        >
-                          Tier 2 Catalog Autopilot
-                        </option>
-                        <option value={AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS}>
-                          Tier 3 Autonomous
-                        </option>
-                      </select>
-                    </label>
-
-                    {isTargetGitopsLocked ? (
-                      <div {...stylex.props(ui.listItem)}>
-                        <p {...stylex.props(ui.meta)}>
-                          GitOps drift lock active for{" "}
-                          <strong>{bpKey.trim()}</strong> (owner:{" "}
-                          {bpOwnerTenantId
-                            ? tenantNameById(bpOwnerTenantId)
-                            : "Provider-Wide"}
-                          ). Managed versions:{" "}
-                          {managedRevisionsForKeyAndOwner
-                            .map((m) => `v${m.majorVersion}.${m.minorVersion}`)
-                            .join(", ")}
-                          .
-                        </p>
-                        {!sameMajorManagedRevision &&
-                        otherMajorManagedRevisions.length > 0 ? (
-                          <p {...stylex.props(ui.error)}>
-                            Warning: target major v{bpMajorVersion} differs from
-                            managed major(s){" "}
-                            {otherMajorManagedRevisions
-                              .map(
-                                (m) => `v${m.majorVersion}.${m.minorVersion}`,
-                              )
-                              .join(", ")}
-                            . Load an existing revision above before unlocking.
-                          </p>
-                        ) : null}
-                        <label
-                          htmlFor={bpUnlockGitopsId}
-                          {...stylex.props(styles.checkboxLabel)}
-                        >
-                          <input
-                            id={bpUnlockGitopsId}
-                            type="checkbox"
-                            checked={breakGitopsLock}
-                            onChange={(e) =>
-                              setBreakGitopsLock(e.target.checked)
-                            }
-                          />
-                          <span>
-                            Unlock GitOps Layer-1 drift lock on v
-                            {bpMajorVersion} (requires confirmation &amp; audit
-                            seal)
-                          </span>
-                        </label>
-                      </div>
-                    ) : null}
-
-                    <div>
-                      <Button
-                        type="submit"
-                        variant="primary"
-                        disabled={
-                          (isTargetGitopsLocked && !breakGitopsLock) ||
-                          (Boolean(bpOwnerTenantId) &&
-                            bpOwnerTenantId !== activeTenantId)
-                        }
-                      >
-                        {publishing
-                          ? "Publishing…"
-                          : "Publish Layer-1 Blueprint"}
-                      </Button>
-                    </div>
-                  </CommandForm>
-                ) : null}
-
-                <CommandForm
-                  pending={commands.pending("override")}
-                  onChange={overrideDraft.edit}
-                  onSubmit={handleApplyOverride}
-                >
-                  {overrideMismatch && (
-                    <div {...stylex.props(ui.formStack)}>
-                      <span {...stylex.props(ui.meta)}>
-                        This draft belongs to another revision. Return to that
-                        preview or discard the draft before editing.
-                      </span>
-                      <div>
-                        <Button
-                          type="button"
-                          onClick={() => {
-                            setOverrideTarget("")
-                            setOverridePatch("")
-                            overrideDraft.saved()
-                          }}
-                        >
-                          Discard override draft
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                  <label htmlFor={ovPatchId} {...stylex.props(ui.label)}>
-                    <span>
-                      Layer-2 Subtype Narrowing Patch (
-                      {previewBp?.key ?? "none"}, active overrides:{" "}
-                      {(overridesQuery.data?.overrides ?? []).length})
-                    </span>
-                    <textarea
-                      id={ovPatchId}
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      required
-                      disabled={overrideMismatch}
-                      value={overridePatch}
-                      onChange={(e) => {
-                        setOverridePatch(e.target.value)
-                        setOverrideTarget(
-                          e.target.value && previewBp
-                            ? blueprintRevisionId(previewBp)
-                            : "",
-                        )
-                      }}
-                      {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
-                    />
-                  </label>
-                  <div>
-                    <Button
-                      type="submit"
-                      disabled={
-                        !activeTenantId || !previewBp || overrideMismatch
-                      }
-                    >
-                      Apply Tenant Override
-                    </Button>
-                  </div>
-                </CommandForm>
-              </section>
-            ) : null}
-          </div>
+          <BlueprintStudio
+            tenantId={activeTenantId}
+            tenantName={tenantNameById(activeTenantId)}
+            draft={blueprintDraft}
+            overrideDraft={overrideDraft}
+            catalog={catalog}
+          />
         </TabPanel>
 
         <TabPanel idPrefix={tabPrefix} tabId="calendars" activeTab={activeTab}>
@@ -1696,64 +767,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
           />
         </TabPanel>
       </main>
-
-      <ModalDialog
-        open={pendingGitopsConfirm}
-        onClose={() => {
-          if (!publishing) setPendingGitopsConfirm(false)
-        }}
-        title="Confirm GitOps Drift Lock Override"
-        allowBackdropDismiss={false}
-      >
-        <div {...stylex.props(ui.formStack)}>
-          <p {...stylex.props(ui.meta)}>
-            You are breaking the GitOps management lock on blueprint{" "}
-            <strong>
-              {bpKey.trim()}@v{bpMajorVersion}.{bpMinorVersion}
-            </strong>{" "}
-            owned by{" "}
-            <strong>
-              {bpOwnerTenantId
-                ? tenantNameById(bpOwnerTenantId)
-                : "Provider-Wide"}
-            </strong>
-            .
-          </p>
-          <div {...stylex.props(ui.listItem)}>
-            <strong>Affected Managed Revisions</strong>
-            <div {...stylex.props(ui.mono)}>
-              Target Major: v{bpMajorVersion} (publishing v{bpMajorVersion}.
-              {bpMinorVersion})
-            </div>
-            <div {...stylex.props(ui.mono)}>
-              Currently GitOps-managed:{" "}
-              {managedRevisionsForKeyAndOwner
-                .map(
-                  (m) =>
-                    `v${m.majorVersion}.${m.minorVersion} (${m.ownerTenantId ? m.ownerTenantId.slice(0, 8) : "provider"})`,
-                )
-                .join(", ")}
-            </div>
-          </div>
-          <div {...stylex.props(ui.buttonRow)}>
-            <Button
-              data-autofocus="true"
-              disabled={publishing}
-              onClick={() => setPendingGitopsConfirm(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              disabled={publishing}
-              onClick={() => void executeApplyBlueprint()}
-            >
-              Confirm Break GitOps Lock &amp; Publish v{bpMajorVersion}.
-              {bpMinorVersion}
-            </Button>
-          </div>
-        </div>
-      </ModalDialog>
 
       {switchDialog}
     </div>

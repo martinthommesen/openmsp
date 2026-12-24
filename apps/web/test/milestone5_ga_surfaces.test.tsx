@@ -4,6 +4,8 @@ import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AuditService,
   AutonomyTier,
+  type ApplyTenantBlueprintOverrideRequest,
+  type DeleteTenantBlueprintOverrideRequest,
   type Blueprint,
   BlueprintKind,
   BlueprintStatus,
@@ -325,12 +327,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(host.textContent).not.toContain("One-Time SCIM 2.0 Bearer Secret")
     })
 
-    // Navigate to /blueprints-sla and verify GitOps Managed badge renders
+    // Navigate to /blueprints-sla and verify GitOps label renders
     await act(async () => {
       await router.navigate({ to: "/blueprints-sla" })
     })
     await waitFor(() => {
-      expect(host.textContent).toContain("GitOps Managed")
+      expect(host.textContent).toContain("GitOps managed")
     })
 
     // Switch to compliance_auditor: verify Tenant switcher exists & MSP-only Generate form is hidden
@@ -1218,27 +1220,183 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await waitFor(() => expect(globalTenant().value).toBe(TENANT_A))
     expect(host.querySelector('[aria-label="Target tenant scope"]')).toBeNull()
     const revision = await waitFor(() => {
-      const option = Array.from(select("Load Existing Blueprint Revision").options)
+      const option = Array.from(select("Load stored revision").options)
         .find(o => o.textContent?.includes("scope.private"))
       expect(option).toBeDefined()
       return option!.value
     })
-    await act(async () => { setControlValue(select("Load Existing Blueprint Revision"), revision) })
-    expect(field("Blueprint Title").value).toBe("A confidential service")
-    expect(select("Owner Scope").value).toBe("tenant")
+    await act(async () => { setControlValue(select("Load stored revision"), revision) })
+    expect(field("Blueprint title").value).toBe("A confidential service")
+    expect(select("Owner scope").value).toBe("tenant")
     await changeHeader(TENANT_B)
     await choose("Discard Drafts")
     expect(globalTenant().value).toBe(TENANT_B)
-    expect(field("Blueprint Key").value).toBe("")
-    expect(field("Blueprint Title").value).toBe("")
-    expect(field("Minor Version").value).toBe("0")
-    expect(select("Load Existing Blueprint Revision").value).toBe("")
+    expect(field("Blueprint key").value).toBe("")
+    expect(field("Blueprint title").value).toBe("")
+    expect(field("Minor version").value).toBe("0")
+    expect(select("Load stored revision").value).toBe("")
     expect(host.textContent).not.toContain("scope.private")
     await act(async () => {
-      field("Blueprint Key").closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      field("Blueprint key").closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
     expect(writes).toEqual([])
     await mounted.unmount()
+  })
+
+  it("keeps raw revisions, previews and versioned override drafts separate", async () => {
+    const raw = {
+      id: "rev-1",
+      ownerTenantId: "",
+      key: "portal.report",
+      title: "Report",
+      majorVersion: 1,
+      minorVersion: 2,
+      kind: BlueprintKind.CATALOG_SPEC,
+      status: BlueprintStatus.PUBLISHED,
+      fulfillmentWorkflowName: "recordInventoryWorkflow",
+      jsonSchema:
+        '{"type":"object","properties":{"size":{"type":"integer","maximum":9}}}',
+      maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
+    }
+    const second = { ...raw, id: "rev-2", majorVersion: 2, minorVersion: 0 }
+    const override = {
+      id: "override-a",
+      tenantId: TENANT_A,
+      blueprintKey: raw.key,
+      compatibleMajorVersion: 1,
+      overrideVersion: 4,
+      enabled: true,
+      schemaSubtypePatchJson: '{"properties":{"size":{"maximum":4}}}',
+      celGuardExtensions: {
+        teamRoutingExpr: '"reporting"',
+        uiVisibilityExpr: "false",
+        transitionGuardExpr: "true",
+        priorityCalcExpr: "2",
+      },
+      autonomyCap: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
+    }
+    const writes: ApplyTenantBlueprintOverrideRequest[] = []
+    const deletes: DeleteTenantBlueprintOverrideRequest[] = []
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(CatalogService, {
+        listBlueprints: () => ({ blueprints: [raw, second] }),
+        resolveEffectiveCatalog: () => ({
+          effectiveCatalogSpecs: [
+            {
+              ...raw,
+              jsonSchema: raw.jsonSchema.replace("9", "4"),
+              maxAutonomyTier: override.autonomyCap,
+            },
+            second,
+          ],
+        }),
+        listTenantBlueprintOverrides: () => ({
+          overrides: deletes.length ? [] : [override],
+        }),
+        applyTenantBlueprintOverride: (req) => {
+          writes.push(req)
+          override.overrideVersion++
+          override.enabled = req.enabled
+          return { override }
+        },
+        deleteTenantBlueprintOverride: (req) => {
+          deletes.push(req)
+          return {}
+        },
+        listBusinessCalendars: () => ({}),
+        listSlaPolicies: () => ({}),
+        listMaintenanceWindows: () => ({}),
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const { host, queryClient, unmount } = await mountAppAt("/blueprints-sla")
+    const select = (label: string) =>
+      findLabeledControl<HTMLSelectElement>(host, label, "select")
+    const field = (label: string) =>
+      findLabeledControl<HTMLInputElement>(host, label, "input")
+    const area = (label: string) =>
+      findLabeledControl<HTMLTextAreaElement>(host, label, "textarea")
+    const button = (label: string, root: Element = host) =>
+      Array.from(root.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === label,
+      )!
+    const change = (
+      el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement,
+      value: string,
+    ) =>
+      act(async () => {
+        setControlValue(el, value)
+      })
+    const click = (el: HTMLButtonElement) =>
+      act(async () => {
+        el.click()
+      })
+    await selectTargetTenant(host, TENANT_A)
+    await waitFor(() =>
+      expect(area("Schema patch").value).toBe(override.schemaSubtypePatchJson),
+    )
+    await change(field("Blueprint title"), "An unsaved local title")
+    await change(field("Blueprint key"), raw.key)
+    expect(field("Blueprint title").value).toBe("An unsaved local title")
+    await click(button("Use stored portal.report v1.2"))
+    expect(host.textContent).toContain("Discard blueprint draft?")
+    await click(button("Discard draft"))
+    expect(area("JSON schema").value).toBe(raw.jsonSchema)
+    expect(select("Maximum autonomy").value).toBe(String(raw.maxAutonomyTier))
+    expect(select("Autonomy cap").value).toBe(String(override.autonomyCap))
+    await change(select("Override status"), "off")
+    await change(select("Published blueprint"), second.id)
+    expect(button("Save override").disabled).toBe(true)
+    await change(select("Published blueprint"), raw.id)
+    override.overrideVersion++
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["studio-overrides"] })
+    })
+    await waitFor(() =>
+      expect(host.textContent).toContain("This override changed"),
+    )
+    expect(button("Save override").disabled).toBe(true)
+    expect(select("Override status").value).toBe("off")
+    expect(writes).toEqual([])
+    await click(button("Discard changes"))
+    await click(button("Discard draft"))
+    expect(select("Override status").value).toBe("on")
+    await change(select("Override status"), "off")
+    await click(button("Save override"))
+    await waitFor(() =>
+      expect(host.textContent).toContain("Saved the portal.report v1 override"),
+    )
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({
+      tenantId: TENANT_A,
+      blueprintKey: raw.key,
+      compatibleMajorVersion: 1,
+      enabled: false,
+      expectedOverrideVersion: 5,
+      expectedOverrideId: override.id,
+      autonomyCap: override.autonomyCap,
+      celGuardExtensions: override.celGuardExtensions,
+      schemaSubtypePatchJson: override.schemaSubtypePatchJson,
+    })
+    expect(writes[0]?.idempotencyKey).toBeTruthy()
+    await click(button("Remove override"))
+    expect(deletes).toEqual([])
+    await click(button("Remove override", host.querySelector("dialog[open]")!))
+    await waitFor(() =>
+      expect(host.textContent).toContain("Removed the portal.report v1 override"),
+    )
+    expect(deletes[0]).toMatchObject({
+      expectedOverrideId: override.id,
+      expectedOverrideVersion: 6,
+      tenantId: TENANT_A,
+      blueprintKey: raw.key,
+    })
+    expect(deletes[0]?.idempotencyKey).toBeTruthy()
+    expect(area("Schema patch").value).toBe("{}")
+    await unmount()
   })
 
   it("W09 & W30: submits typed weekly calendar windows, explicit SLA calendar + 4 SQL tiers, SQL maintenance kinds + timestamps, and loads exact v2.4 blueprint revision on GitOps unlock", async () => {
@@ -1249,7 +1407,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       minorVersion: number
       uiFormLayoutJson: string
       teamRoutingExpr: string
-      breakGitopsLock: boolean
+      releaseGitopsLocks: Record<string,string>
     }> = []
     const savedCalendars: Array<{ weeklyWindowsJson: string }> = []
     const savedSlas: Array<{ calendarId: string; tierCode: string }> = []
@@ -1301,7 +1459,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listTenantBlueprintOverrides: () => ({ overrides: [] }),
         applyBlueprint: (req) => {
           expect(req.description).toBe("")
-          expect(req.fulfillmentWorkflowName).toBe("recordInventoryWorkflow")
+          expect(req.fulfillmentWorkflowName).toBe("provisionWebhookWorkflow")
+          expect(req.gitopsSourceRef).toBe(v24Blueprint.gitopsSourceRef)
+          expect(req.jsonSchema).toBe(v24Blueprint.jsonSchema)
+          expect(req.celRules?.uiVisibilityExpr).toBe("true")
           expect(req.idempotencyKey).toBeTruthy()
           expect(req.celRules?.transitionGuardExpr).toBe("")
           appliedBlueprints.push({
@@ -1311,14 +1472,14 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             minorVersion: req.minorVersion,
             uiFormLayoutJson: req.uiFormLayoutJson,
             teamRoutingExpr: req.celRules?.teamRoutingExpr ?? "",
-            breakGitopsLock: req.breakGitopsLock,
+            releaseGitopsLocks: req.releaseGitopsLocks,
           })
           return {
             blueprint: {
               ...v24Blueprint,
               majorVersion: req.majorVersion,
               minorVersion: req.minorVersion,
-              gitopsManaged: !req.breakGitopsLock,
+              gitopsManaged: Object.keys(req.releaseGitopsLocks).length===0,
             },
           }
         },
@@ -1412,61 +1573,44 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
     const majorInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Major Version",
+      "Major version",
       "input",
     )
     const minorInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Minor Version",
+      "Minor version",
       "input",
     )
     const teamRoutingInput = findLabeledControl<HTMLInputElement>(
       host,
-      "CEL Team Routing Expression",
+      "Team routing expression",
       "input",
     )
     expect(majorInput.value).toBe("2")
-    expect(minorInput.value).toBe("4")
+    expect(minorInput.value).toBe("5")
     expect(teamRoutingInput.value).toBe('"payments-sre"')
 
     const workflow = findLabeledControl<HTMLSelectElement>(host, "Order fulfillment", "select")
     expect(workflow.value).toBe("provisionWebhookWorkflow")
     await act(async () => { setControlValue(workflow, "recordInventoryWorkflow") })
     expect(host.textContent).toContain("No infrastructure will be provisioned.")
-    const unlockCheckbox = findLabeledControl<HTMLInputElement>(
-      host,
-      "Unlock GitOps Layer-1 drift lock on v2",
-      'input[type="checkbox"]',
-    )
-    await act(async () => {
-      unlockCheckbox.click()
-    })
-    const publishBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Publish Layer-1 Blueprint",
-    )
-    await act(async () => {
-      publishBtn
-        ?.closest("form")
-        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-
-    // Must show confirmation dialog detailing exact v2.4 & owner before publishing
+    const findAction = (label: string) =>
+      Array.from(host.querySelectorAll("button")).find(b=>b.textContent?.trim()===label)!
+    expect(findAction("Publish blueprint").disabled).toBe(true)
+    const release = findAction("Release GitOps lock on v2")
+    await act(async () => { release.click() })
     await waitFor(() => {
-      expect(host.textContent).toContain("Confirm GitOps Drift Lock Override")
-      expect(host.textContent).toContain("payments.ledger.provision@v2.4")
-      expect(host.textContent).toContain("Provider-Wide")
+      const dialog = Array.from(host.querySelectorAll("dialog")).find(d => d.textContent?.includes("Release GitOps lock?"))
+      expect(dialog?.textContent).toContain("Release GitOps lock?")
+      expect(dialog?.textContent).toContain("payments.ledger.provision")
+      expect(dialog?.textContent).toContain("Provider-wide")
+      expect(dialog?.textContent).toContain("v2.4")
     })
-    expect(appliedBlueprints.length).toBe(0)
-
-    const confirmBreakBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Confirm Break GitOps Lock & Publish v2.4"),
-    )
-    await act(async () => {
-      confirmBreakBtn?.click()
-    })
-    await waitFor(() => {
-      expect(appliedBlueprints.length).toBe(1)
-    })
+    expect(appliedBlueprints).toHaveLength(0)
+    await act(async () => { findAction("Release v2 lock").click() })
+    await waitFor(() => expect(appliedBlueprints).toHaveLength(1))
+    expect(workflow.value).toBe("recordInventoryWorkflow")
+    expect(minorInput.value).toBe("5")
     expect(appliedBlueprints[0]).toEqual({
       ownerTenantId: "",
       key: "payments.ledger.provision",
@@ -1475,7 +1619,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       uiFormLayoutJson:
         '{"sections":[{"title":"Ledger Shards","fields":["shard_count"]}]}',
       teamRoutingExpr: '"payments-sre"',
-      breakGitopsLock: true,
+      releaseGitopsLocks: {[v24Blueprint.id]:v24Blueprint.gitopsManifestSha256},
     })
 
     // W09: Business Calendar submits array of typed weekly windows

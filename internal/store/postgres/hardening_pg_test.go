@@ -171,7 +171,7 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 		t.Fatalf("EnsureStarterBlueprintIfMissing clobbered existing blueprint: %+v", got10After)
 	}
 
-	// W30: break_gitops_lock on major v1 must NOT unlock major v2!
+	// W30: release_gitops_locks on major v1 must NOT unlock major v2!
 	bp20 := &v1.Blueprint{
 		ProviderId:    provID,
 		Key:           bpKey,
@@ -204,9 +204,15 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	}
 
 	// 3. B01/B07: CreateWorkItemAtomic with idempotency replay, conflict rejection, and pinned schema.
-	ov, err := st.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{TenantId: tid, ProviderId: provID, BlueprintKey: bpKey, CompatibleMajorVersion: 1, OverrideVersion: 3, Enabled: true})
+	ov, err := st.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{TenantId: tid, ProviderId: provID, BlueprintKey: bpKey, CompatibleMajorVersion: 1, Enabled: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for version := int32(2); version <= 3; version++ {
+		ov, err = st.UpsertTenantBlueprintOverride(ctx, sess, ov)
+		if err != nil || ov.OverrideVersion != version {
+			t.Fatalf("write override version %d: %v, %v", version, ov, err)
+		}
 	}
 	wiIn := &v1.WorkItem{
 		TenantId:             tid,
@@ -252,6 +258,17 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 	pinned, err := st.GetWorkItemPin(ctx, sess, tid, created.Id)
 	if err != nil || pinned.OverrideID != ov.Id || created.PinnedOverrideId != ov.Id || created.PinnedOverrideVersion != 3 || pinned.Major != 1 || pinned.Minor != 0 || pinned.OverrideVersion != 3 {
 		t.Fatalf("GetWorkItemPin mismatch: %+v err=%v", pinned, err)
+	}
+
+	if err := st.DeleteTenantBlueprintOverride(ctx, sess, ov); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertTenantBlueprintOverride(ctx, sess, ov); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("edit revived removed override: %v", err)
+	}
+	savedPin, err := st.GetWorkItemPin(ctx, sess, tid, created.Id)
+	if err != nil || savedPin != pinned {
+		t.Fatalf("deleting override changed historical rules: %+v, %v", savedPin, err)
 	}
 
 	// 4. B02: Two stale writers from v1 -> second fails with ErrVersionConflict!

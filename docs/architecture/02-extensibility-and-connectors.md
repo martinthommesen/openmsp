@@ -2,16 +2,23 @@
 
 ---
 
-## 1. Typed CEL Blueprints & Upgrade-Safe Layer-2 Overrides
+## 1. Blueprint revisions and tenant overrides
 
-1. **Canonical Typed CEL Rule Slots & Immutable Revisions**:
-   - Every Blueprint embeds typed `BlueprintCelRules` (`ui_visibility_expr`, `transition_guard_expr`, `team_routing_expr`, `priority_calc_expr`) alongside JSON Schema Draft 2020-12 compiled from `effect/Schema` (with strict logical conjunction for `$ref` + sibling keywords).
-   - `(provider_id, owner_tenant_id, key, major_version, minor_version)` revisions remain immutable with a serialized `is_latest_in_major` head pointer; existing tickets and orders pin `(blueprint_id, major_version, minor_version)` and `tenant_override_version` so newer minor releases never retroactively alter validation rules on in-flight work.
-2. **Strict Layer-1 vs. Layer-2 Authority**:
-   - Only MSP / Provider roles (`platform_admin` / `triage_operator`) may author Layer-1 `blueprints` (which bind `fulfillment_workflow_name` and `max_autonomy_tier`).
-   - `client_admin`s are strictly limited by both SpiceDB and PostgreSQL RLS to Layer-2 `tenant_blueprint_overrides` keyed by `(tenant_id, blueprint_key, compatible_major_version)`—narrowing enums, adding CEL guards, or lowering `autonomy_cap` without ever injecting custom Temporal workflow names.
+A stored revision belongs to one provider, optional owner tenant, key, major and minor version. Only a draft can change its content. Deprecation is permanent. The database serializes publication for each owner and key. The highest stored minor in a major has `is_latest_in_major`, even when it is a draft.
 
----
+`ListBlueprints` returns stored definitions visible to the caller. `ResolveEffectiveCatalog` selects the highest **published** minor per key and major for the requested tenant. A tenant-owned publication takes precedence over the provider default. For a key without a major, the system chooses the tenant's latest published major first, then the provider's latest published major if the tenant has none. Pass the revision ID from the effective catalog to request a specific offering. New requests reject superseded IDs.
+
+MSP operators with the required tenant permission can publish tenant-owned definitions. Publishing a provider-wide definition or releasing a GitOps lock also requires an MSP lead. [GitOps publication](../adr/0012-v1-ga-zitadel-scim-k8s-oncall-metering-and-otel.md#5-gitops-blueprint-as-code-cli--server-side-layer-1-drift-lock) and tenant customization are independent.
+
+A tenant administrator can apply a schema patch, typed CEL expressions and an autonomy cap for one key and major. The base sets the fulfillment workflow and maximum autonomy. The schema uses the supported Draft 2020-12 subset with conjunctive local `$ref` siblings. A patch can narrow existing fields or add fields. Both visibility expressions and both transition guards must pass. Nonempty tenant priority and routing expressions replace the corresponding defaults. Disabling the override restores the base behavior. An incompatible patch makes only that edition unavailable until corrected or removed.
+
+### Override writes
+
+- Call `ApplyTenantBlueprintOverride` without either expectation to create a record. A duplicate create fails with `Aborted`.
+- For updates and `DeleteTenantBlueprintOverride`, send `expected_override_id` and `expected_override_version` from the same read. Each save increments the version. Recreating a removed override allocates a different ID.
+- Use a fresh idempotency key for each intended change. Retry an unchanged request with its original key. After a conflict, retrieve the current override and reconcile the draft before submitting a new change.
+
+The control plane checks the published base while holding the publication locks. PostgreSQL commits the conditional write, audit entry and command receipt together. Tickets and order lines retain their original rule snapshots through later revisions, overrides and removals. See [stateful service upgrades](../operations/stateful-services.md) for recovery.
 
 ### Order execution
 

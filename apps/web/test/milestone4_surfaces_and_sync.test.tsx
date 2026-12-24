@@ -2028,7 +2028,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       { path: "/knowledge", expectedText: "Hybrid RRF Knowledge Search" },
       {
         path: "/blueprints-sla",
-        expectedText: "Effective Tenant Catalog & Form Preview",
+        expectedText: "Published blueprint",
       },
       { path: "/integrations", expectedText: "Connector Bindings" },
       {
@@ -2044,6 +2044,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         await router.navigate({ to: check.path })
       })
       await waitForText(host, check.expectedText)
+      if (check.path === "/blueprints-sla") await waitForText(host, "Publish blueprint")
     }
 
     // Switch to client_requester and attempt to navigate to /triage -> role guard redirects/renders Client Portal!

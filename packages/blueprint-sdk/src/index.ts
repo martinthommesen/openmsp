@@ -1,10 +1,11 @@
-import { AutonomyTier, BlueprintKind, BlueprintStatus, DEMO_IDS } from "@openmsp/rpc-contracts"
+import { AutonomyTier, BlueprintKind, BlueprintStatus, DEMO_IDS, newUuidV7 } from "@openmsp/rpc-contracts"
 import { Data, Effect, JSONSchema, Schema } from "effect"
 
 import {
   type JsonSchemaPropertySpec,
   type NormalizedBlueprintPropertySpec,
   parseAndNormalizeBlueprintSchema,
+  isValidUuid,
 } from "./validation.js"
 
 export {
@@ -38,13 +39,17 @@ export {
 export class BlueprintCompileError extends Data.TaggedError("BlueprintCompileError")<{
   readonly blueprintKey: string
   readonly reason: string
-}> {}
+}> {
+  override get message() { return this.reason }
+}
 
 export class BlueprintSubtypeViolationError extends Data.TaggedError("BlueprintSubtypeViolationError")<{
   readonly blueprintKey: string
   readonly field?: string
   readonly reason: string
-}> {}
+}> {
+  override get message() { return this.reason }
+}
 
 export interface BlueprintCelSpec {
   readonly uiVisibilityExpr?: string
@@ -109,7 +114,7 @@ export interface TenantPropertyConstraint {
   readonly description?: string
 }
 
-export interface TenantSubtypePatch {
+export interface TenantBlueprintOverrideManifest {
   readonly tenantId: string
   readonly blueprintKey: string
   readonly compatibleMajorVersion: number
@@ -117,10 +122,8 @@ export interface TenantSubtypePatch {
   readonly propertyConstraints?: Record<string, TenantPropertyConstraint>
   readonly dropRequiredFields?: ReadonlyArray<string>
   readonly extraTransitionGuardExpr?: string
-}
-
-export interface TenantBlueprintOverrideManifest extends TenantSubtypePatch {
   readonly idempotencyKey?: string
+  readonly expectedOverrideId?: string
   readonly expectedOverrideVersion?: number
   readonly enabled?: boolean
   readonly additionalRequiredFields?: ReadonlyArray<string>
@@ -136,6 +139,7 @@ export interface UpsertTenantBlueprintOverrideInput {
   readonly tenantId: string
   readonly blueprintKey: string
   readonly compatibleMajorVersion: number
+  readonly expectedOverrideId?: string
   readonly expectedOverrideVersion?: number
   readonly schemaSubtypePatchJson: string
   readonly celGuardExtensions?: {
@@ -585,10 +589,9 @@ export const compileBlueprintManifest = <A, I>(
  */
 export const compileTenantOverridePatchJson = (
   base: CompiledBlueprintManifest,
-  patch: TenantSubtypePatch | TenantBlueprintOverrideManifest,
+  manifest: TenantBlueprintOverrideManifest,
 ): Effect.Effect<string, BlueprintSubtypeViolationError> =>
   Effect.gen(function* () {
-    const manifest: TenantBlueprintOverrideManifest = patch
     if (manifest.blueprintKey !== base.key || manifest.compatibleMajorVersion !== base.majorVersion) {
       return yield* Effect.fail(
         new BlueprintSubtypeViolationError({
@@ -1092,10 +1095,18 @@ export const compileTenantOverridePatchJson = (
  */
 export const toUpsertTenantBlueprintOverrideInput = (
   base: CompiledBlueprintManifest,
-  override: TenantSubtypePatch | TenantBlueprintOverrideManifest,
+  manifest: TenantBlueprintOverrideManifest,
 ): Effect.Effect<UpsertTenantBlueprintOverrideInput, BlueprintSubtypeViolationError> =>
   Effect.gen(function* () {
-    const manifest: TenantBlueprintOverrideManifest = override
+    const { expectedOverrideVersion: version, expectedOverrideId: id } = manifest
+    if ((id !== undefined || version !== undefined) &&
+        (!id || !isValidUuid(id) || version === undefined ||
+          !Number.isInteger(version) || version < 1 || version > MAX_PROTO_INT32)) {
+      return yield* Effect.fail(new BlueprintSubtypeViolationError({
+        blueprintKey: base.key,
+        reason: "To update an override, supply the ID and positive version from the same read.",
+      }))
+    }
     const schemaSubtypePatchJson = yield* compileTenantOverridePatchJson(base, manifest)
 
     const hasCel =
@@ -1105,9 +1116,9 @@ export const toUpsertTenantBlueprintOverrideInput = (
       manifest.extraPriorityCalcExpr !== undefined
 
     return {
-      idempotencyKey:
-        manifest.idempotencyKey ??
-        `override:${manifest.tenantId}:${manifest.blueprintKey}:v${manifest.compatibleMajorVersion}`,
+      // Keep this input for retries. A fresh edit is a separate command.
+      idempotencyKey: manifest.idempotencyKey?.trim() || newUuidV7(),
+      expectedOverrideId: id,
       tenantId: manifest.tenantId,
       blueprintKey: manifest.blueprintKey,
       compatibleMajorVersion: manifest.compatibleMajorVersion,
@@ -1125,16 +1136,6 @@ export const toUpsertTenantBlueprintOverrideInput = (
       enabled: manifest.enabled ?? true,
     }
   })
-
-/**
- * Validates Layer-2 Tenant Override Subtype Discipline (ADR 0004 & ADR 0008)
- * and returns the Go-compatible Layer-2 `schemaSubtypePatchJson` string.
- */
-export const validateLayer2SubtypeOverride = (
-  base: CompiledBlueprintManifest,
-  patch: TenantSubtypePatch | TenantBlueprintOverrideManifest,
-): Effect.Effect<string, BlueprintSubtypeViolationError> =>
-  compileTenantOverridePatchJson(base, patch)
 
 // =============================================================================
 // Canonical Day-1 Reference Blueprints (Effect Schema Powered)
@@ -1199,9 +1200,18 @@ export const k8sNamespaceBlueprint = defineBlueprint({
 })
 
 export const ArgoCdRollbackCharacteristics = Schema.Struct({
-  target_sid_uri: Schema.String.pipe(Schema.minLength(5)),
-  target_revision: Schema.String.pipe(Schema.pattern(/^[a-f0-9]{7,40}$/)),
-  verify_prometheus_query: Schema.String.pipe(Schema.minLength(3)),
+  target_sid_uri: Schema.String.pipe(Schema.minLength(5)).annotations({
+    title: "Target resource SID",
+    description: "Copy the resource URI from Topology.",
+  }),
+  target_revision: Schema.String.pipe(Schema.pattern(/^[a-f0-9]{7,40}$/)).annotations({
+    title: "Git commit",
+    description: "Use 7 to 40 lowercase hexadecimal characters.",
+  }),
+  verify_prometheus_query: Schema.String.pipe(Schema.minLength(3)).annotations({
+    title: "Prometheus query",
+    description: "Enter the PromQL expression used to check recovery.",
+  }),
 })
 
 export const argoCdRollbackBlueprint = defineBlueprint({
@@ -1209,13 +1219,13 @@ export const argoCdRollbackBlueprint = defineBlueprint({
   majorVersion: 1,
   minorVersion: 0,
   kind: BlueprintKind.RUNBOOK_WORKFLOW,
-  title: "ArgoCD Revision Rollback & Health Verification",
+  title: "Argo CD rollback and health check",
   description:
-    "Reverts an ArgoCD Application to a known-good Git commit SHA and verifies Prometheus 5xx SLO recovery.",
+    "Identify a known-good revision and the metric to check after rollback.",
   characteristicsSchema: ArgoCdRollbackCharacteristics,
   uiSections: [
     {
-      title: "Rollback Target",
+      title: "Rollback target",
       fields: ["target_sid_uri", "target_revision", "verify_prometheus_query"],
     },
   ],
@@ -1223,7 +1233,7 @@ export const argoCdRollbackBlueprint = defineBlueprint({
     transitionGuardExpr: `to_state != "CLOSED" || from_state == "RESOLVED"`,
     teamRoutingExpr: `"sre-payments"`,
   },
-  fulfillmentWorkflowName: "argoCdRollbackRemediationWorkflow",
+  fulfillmentWorkflowName: "",
   maxAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
   gitopsSourceRef:
     "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0",
