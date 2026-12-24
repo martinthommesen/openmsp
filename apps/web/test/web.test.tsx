@@ -1,3 +1,4 @@
+import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { nextDeadlineSeconds } from "../src/runtime/sla"
 import { create } from "@bufbuild/protobuf"
 import {
@@ -183,6 +184,7 @@ describe("@openmsp/web StyleX WCAG 2.2, Fail-Closed Sync Cache, Atomic IDB & Mon
     setCustomRpcClientsForTests({
       sync: {
         issueBrowserCacheSessionKey: async () => ({
+          leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
           aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
           storeEpochId: "epoch-snap-v1",
           tenantScopes: [

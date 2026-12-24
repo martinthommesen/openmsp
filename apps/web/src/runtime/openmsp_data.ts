@@ -1,3 +1,8 @@
+import {
+  importCacheLease,
+  watchCacheLease,
+  type CacheLease,
+} from "./cache_lease"
 import { projectSlaTimers, type SlaTimer } from "./sla"
 import { protoTimestampToMs } from "./time"
 import { requireSignedStatement } from "./usage_statement"
@@ -310,7 +315,13 @@ export interface BrowserRamSessionVault {
 }
 
 export type BrowserSessionLifecycle =
-  "PENDING" | "AUTHENTICATED" | "EXPIRED" | "ERROR" | "SIGNED_OUT"
+  | "PENDING"
+  | "AUTHENTICATED"
+  | "PAUSED"
+  | "EXPIRED"
+  | "ERROR"
+  | "SIGNING_OUT"
+  | "SIGNED_OUT"
 
 export interface BrowserSessionState {
   readonly status: BrowserSessionLifecycle
@@ -351,8 +362,8 @@ export type UiQueryCachePurgeScope =
   | { readonly type: "all"; readonly cause: "session" | "sync" }
   | { readonly type: "tenant"; readonly tenantId: string }
 
-let activeRamCryptoKey: CryptoKey | null = null
-let activeStoreEpochId = ""
+let activeLease: CacheLease | null = null
+let stopWatchingLease: (() => void) | null = null
 const ephemeralTenantIds = new Set<string>()
 const inMemoryEncryptedEnvelopeMirror = new Map<
   string,
@@ -381,8 +392,9 @@ const notifyUiQueryCachePurge = (scope: UiQueryCachePurgeScope) => {
   }
 }
 
-export const getActiveRamCryptoKey = () => activeRamCryptoKey
-export const getActiveStoreEpochId = () => activeStoreEpochId
+export const getActiveRamCryptoKey = () =>
+  activeLease && activeLease.remaining() > 0 ? activeLease.key : null
+export const getActiveStoreEpochId = () => activeLease?.epoch ?? ""
 export const getEncryptedEnvelopeSnapshotCount = () =>
   inMemoryEncryptedEnvelopeMirror.size
 export const inspectEncryptedEnvelopeMirror =
@@ -490,9 +502,9 @@ const openEncryptedIdb = (): Promise<IDBDatabase | null> => {
   return sharedIdbPromise
 }
 
-const readAllIdbEnvelopes = async (signal: AbortSignal): Promise<
-  ReadonlyArray<EncryptedEnvelopeRecord>
-> => {
+const readAllIdbEnvelopes = async (
+  signal: AbortSignal,
+): Promise<ReadonlyArray<EncryptedEnvelopeRecord>> => {
   const db = await openEncryptedIdb()
   if (db) {
     const records = await new Promise<ReadonlyArray<EncryptedEnvelopeRecord>>(
@@ -630,11 +642,12 @@ const encryptEnvelopeRecord = async (params: {
   readonly entityId: string
   readonly payload: unknown
 }): Promise<EncryptedEnvelopeRecord | null> => {
-  if (!activeRamCryptoKey || typeof globalThis.crypto?.subtle === "undefined") {
+  const key = getActiveRamCryptoKey()
+  if (!key || typeof globalThis.crypto?.subtle === "undefined") {
     return null
   }
   const actorId = currentPersona.actorId
-  const epochId = activeStoreEpochId
+  const epochId = getActiveStoreEpochId()
   const cacheKey = buildIdbCacheKey(
     actorId,
     epochId,
@@ -659,9 +672,10 @@ const encryptEnvelopeRecord = async (params: {
       iv: iv as BufferSource,
       additionalData: aad as BufferSource,
     },
-    activeRamCryptoKey,
+    key,
     plaintext as BufferSource,
   )
+  if (key !== getActiveRamCryptoKey()) return null
   return {
     cacheKey,
     tenantId: params.tenantId,
@@ -677,7 +691,8 @@ const encryptEnvelopeRecord = async (params: {
 export const unsealEncryptedEnvelope = async <T>(
   env: EncryptedEnvelopeRecord,
 ): Promise<T | null> => {
-  if (!activeRamCryptoKey || typeof globalThis.crypto?.subtle === "undefined") {
+  const key = getActiveRamCryptoKey()
+  if (!key || typeof globalThis.crypto?.subtle === "undefined") {
     return null
   }
   try {
@@ -696,9 +711,10 @@ export const unsealEncryptedEnvelope = async <T>(
         iv: iv as BufferSource,
         additionalData: aad as BufferSource,
       },
-      activeRamCryptoKey,
+      key,
       ct as BufferSource,
     )
+    if (key !== getActiveRamCryptoKey()) return null
     return deserializeRowWithBigInt<T>(new TextDecoder().decode(ptBuf))
   } catch {
     return null
@@ -823,8 +839,8 @@ const updateSyncStatus = (patch: Partial<SyncRuntimeStatus>) => {
   currentSyncStatus = {
     ...currentSyncStatus,
     ...patch,
-    storeEpochId: activeStoreEpochId,
-    cryptoKeyPresent: activeRamCryptoKey !== null,
+    storeEpochId: getActiveStoreEpochId(),
+    cryptoKeyPresent: getActiveRamCryptoKey() !== null,
   }
   notifySyncStatusListeners()
 }
@@ -871,19 +887,17 @@ const emitCrossTabSessionPurgeSignal = (reason: OidcSessionPurgeReason) => {
   } catch {
     // BroadcastChannel closed or unavailable
   }
-  if (typeof globalThis.localStorage !== "undefined") {
-    try {
-      const payload = JSON.stringify({
-        type: "SESSION_PURGED",
-        sourceTabId: localRuntimeTabId,
-        reason,
-        ts: Date.now(),
-      })
-      globalThis.localStorage.setItem(SESSION_STORAGE_EVENT_KEY, payload)
-      globalThis.localStorage.removeItem(SESSION_STORAGE_EVENT_KEY)
-    } catch {
-      // Storage restricted
-    }
+  try {
+    const payload = JSON.stringify({
+      type: "SESSION_PURGED",
+      sourceTabId: localRuntimeTabId,
+      reason,
+      ts: Date.now(),
+    })
+    globalThis.localStorage.setItem(SESSION_STORAGE_EVENT_KEY, payload)
+    globalThis.localStorage.removeItem(SESSION_STORAGE_EVENT_KEY)
+  } catch {
+    // Storage may be blocked even when accessing the property itself.
   }
 }
 
@@ -1483,6 +1497,9 @@ let syncSession = new AbortController()
 let syncTail = Promise.resolve()
 
 function endSyncSession() {
+  stopWatchingLease?.()
+  stopWatchingLease = null
+  activeLease = null
   syncSession.abort()
   syncSession = new AbortController()
   syncTail = Promise.resolve()
@@ -1490,8 +1507,6 @@ function endSyncSession() {
   activeStreamAbort = null
   activeTabSyncCoordinator?.stop()
   activeTabSyncCoordinator = null
-  activeRamCryptoKey = null
-  activeStoreEpochId = ""
   ephemeralTenantIds.clear()
   grantedTenants.clear()
   syncCursors.clear()
@@ -1507,6 +1522,7 @@ function enqueueSync<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const { signal } = syncSession
   const next = syncTail.then(() => {
     signal.throwIfAborted()
+    checkSessionDeadline()
     return job(signal)
   })
   syncTail = next.then(
@@ -1521,7 +1537,8 @@ async function projectMutation<T extends WorkItemRow | ApprovalRow>(
   row: T,
 ): Promise<T | null> {
   return enqueueSync(async (signal) => {
-    if (!activeRamCryptoKey || !grantedTenants.has(row.tenantId)) return null
+    if (!getActiveRamCryptoKey() || !grantedTenants.has(row.tenantId))
+      return null
     if (row.ephemeralRamOnly) await markRamOnly(row.tenantId, signal)
     const batch = newBatch()
     if (!batch.stage(upsert(name, row))) return null
@@ -1588,11 +1605,9 @@ const wipeAllLocalCollections = () => {
 }
 
 function retireBrowserSession() {
-  endSyncSession()
+  clearBrowserCacheSession()
   clearOidcRamSession()
   devTokenCache.clear()
-  notifyUiQueryCachePurge({ type: "all", cause: "session" })
-  inMemoryEncryptedEnvelopeMirror.clear()
   const { signal } = syncSession
   return {
     signal,
@@ -1604,26 +1619,27 @@ function retireBrowserSession() {
   }
 }
 
-export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
-  readonly broadcast?: boolean
-  readonly reason?: OidcSessionPurgeReason
-  readonly notice?: string
-}): Promise<void> => {
-  const reason = opts?.reason ?? "signed_out"
-  if (opts?.broadcast) {
-    activeTabSyncCoordinator?.broadcastSessionPurged(reason)
+function startSessionPurge(
+  reason: OidcSessionPurgeReason,
+  broadcast: boolean,
+  status: "EXPIRED" | "SIGNED_OUT" | "SIGNING_OUT",
+) {
+  if (broadcast) {
     emitCrossTabSessionPurgeSignal(reason)
+    try {
+      activeTabSyncCoordinator?.broadcastSessionPurged(reason)
+    } catch {
+      // A closing channel must never prevent local retirement.
+    }
   }
-  const { cleared } = retireBrowserSession()
-  const nextStatus: BrowserSessionLifecycle =
-    reason === "expired" || reason === "unauthorized" ? "EXPIRED" : "SIGNED_OUT"
+  const retired = retireBrowserSession()
   updateSessionState({
-    status: nextStatus,
+    status,
     oidcAuthenticated: false,
     errorMessage:
-      nextStatus === "EXPIRED"
+      status === "EXPIRED"
         ? "Sign in again to continue where you left off."
-        : (opts?.notice ?? null),
+        : null,
     vault: null,
   })
   updateSyncStatus({
@@ -1632,14 +1648,21 @@ export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
     lastSyncedAtMs: null,
     errorMessage: null,
   })
-  await cleared
+  return retired
 }
 
-/**
- * Rotates/deletes the caller's volatile per-subject cache-key nonce on the Control Plane
- * (`POST /auth/logout`) across all pods before shredding local RAM keys, IndexedDB
- * ciphertexts, and follower tabs.
- */
+export const purgeAllSessionStateOnUnauthorizedOrLogout = async (opts?: {
+  readonly broadcast?: boolean
+  readonly reason?: OidcSessionPurgeReason
+}): Promise<void> => {
+  const reason = opts?.reason ?? "signed_out"
+  await startSessionPurge(
+    reason,
+    !!opts?.broadcast,
+    reason === "signed_out" ? "SIGNED_OUT" : "EXPIRED",
+  ).cleared
+}
+
 export const logoutAndShredBrowserSession = async (
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<void> => {
@@ -1647,7 +1670,13 @@ export const logoutAndShredBrowserSession = async (
     getOidcRamSession()?.accessToken ??
     devTokenCache.get(personaCacheKey(currentPersona))?.token
   let confirmed = !bearer || isDemoModeEnabled()
-  const { signal } = syncSession
+  // Keep only the bearer needed for this one request. Remove local access
+  // immediately, even if shared invalidation is slow or the network is down.
+  const { signal, cleared } = startSessionPurge(
+    "signed_out",
+    true,
+    "SIGNING_OUT",
+  )
   if (!confirmed) {
     try {
       const response = await fetchImpl(`${API_BASE_URL}/auth/logout`, {
@@ -1661,13 +1690,13 @@ export const logoutAndShredBrowserSession = async (
     }
   }
   if (!signal.aborted)
-    await purgeAllSessionStateOnUnauthorizedOrLogout({
-      broadcast: true,
-      reason: "signed_out",
-      notice: confirmed
-        ? undefined
+    updateSessionState({
+      status: "SIGNED_OUT",
+      errorMessage: confirmed
+        ? null
         : "Signed out on this device. The server could not confirm clearing the shared cache. Close any other OpenMSP tabs.",
     })
+  await cleared
 }
 
 registerOidcSessionPurgeHook((reason) =>
@@ -1724,7 +1753,7 @@ function coversAllScopes(
 // Verify the complete snapshot before exposing any cached row. A partial
 // checkpoint cannot recover an older row outside the retained stream window.
 async function restoreCheckpoint(signal: AbortSignal) {
-  if (!activeRamCryptoKey) return null
+  if (!getActiveRamCryptoKey()) return null
   let envelopes: ReadonlyArray<EncryptedEnvelopeRecord>
   try {
     envelopes = await readAllIdbEnvelopes(signal)
@@ -1741,7 +1770,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
     signal.throwIfAborted()
     if (env.actorId !== currentPersona.actorId) continue
     if (
-      env.storeEpochId !== activeStoreEpochId ||
+      env.storeEpochId !== getActiveStoreEpochId() ||
       !grantedTenants.has(env.tenantId) ||
       isTenantEphemeralInRam(env.tenantId)
     ) {
@@ -1814,7 +1843,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
     },
   )
   return {
-    storeEpochId: activeStoreEpochId,
+    storeEpochId: getActiveStoreEpochId(),
     rows: committed.projectedRows,
     cursors: committed.committedCursors,
   }
@@ -1929,7 +1958,9 @@ function portableChange(change: Change): PortableRowSnapshot {
 
 function hasProjectionFields(collection: string, row: SyncRow) {
   if (collection === "alarms")
-    return "ackState" in row && typeof row.version === "bigint" && row.version > 0n
+    return (
+      "ackState" in row && typeof row.version === "bigint" && row.version > 0n
+    )
   if (collection === "approvals")
     return (
       "subjectKind" in row &&
@@ -2142,7 +2173,7 @@ async function commitProjection(
         deletes.push(
           buildIdbCacheKey(
             currentPersona.actorId,
-            activeStoreEpochId,
+            getActiveStoreEpochId(),
             tenantId,
             collection,
             id,
@@ -2165,6 +2196,7 @@ async function commitProjection(
       signal.throwIfAborted()
       if (env) puts.push(env)
     }
+    checkSessionDeadline()
     await commitEncryptedBatchAtomically({
       puts,
       deletes,
@@ -2173,6 +2205,7 @@ async function commitProjection(
     })
     signal.throwIfAborted()
   }
+  checkSessionDeadline()
   if (options.replace) {
     wipeAllLocalCollections()
     syncCursors.clear()
@@ -2297,14 +2330,14 @@ function applyFollowerBatch(
   replace = false,
 ) {
   return enqueueSync(async (signal) => {
-    if (!replace && epoch !== activeStoreEpochId) return
+    if (!replace && epoch !== getActiveStoreEpochId()) return
     if (replace) {
       wipeAllLocalCollections()
       syncCursors.clear()
       revokedTenants.clear()
       notifyUiQueryCachePurge({ type: "all", cause: "sync" })
       await fetchAndImportBrowserSessionKey(signal)
-      if (epoch !== activeStoreEpochId)
+      if (epoch !== getActiveStoreEpochId())
         throw new Error("Follower received a different session epoch")
       if (
         (grantedTenants.size || cursors.length) &&
@@ -2346,7 +2379,8 @@ function applyFollowerBatch(
           row.tenantId !== tenantId ||
           row.id !== id ||
           !hasProjectionFields(collection, row) ||
-          ((collection === "approvals" || collection === "alarms") && version !== row.version)
+          ((collection === "approvals" || collection === "alarms") &&
+            version !== row.version)
         )
           throw new Error("Invalid broadcast row")
         batch.stage({
@@ -2372,9 +2406,11 @@ async function installSnapshot(
   resp: BootstrapSyncSnapshotResponse,
   signal: AbortSignal,
 ) {
-  if (resp.storeEpochId !== activeStoreEpochId)
+  if (resp.storeEpochId !== getActiveStoreEpochId())
     throw new Error("Snapshot and session key belong to different epochs")
   const tenants = new Set(resp.cursors.map((c) => c.tenantId))
+  if (Array.from(tenants).some((id) => !grantedTenants.has(id)))
+    throw new Error("Snapshot outside current grants")
   if (tenants.size && !coversAllScopes(resp.cursors, tenants))
     throw new Error("Incomplete sync snapshot")
   const positions = new Map<string, bigint>()
@@ -2390,7 +2426,8 @@ async function installSnapshot(
   const stage = (name: CollectionName, row: SyncRow) => {
     const seq = positions.get(cursorMapKey(row.tenantId, collections[name]))
     if (seq === undefined) throw new Error("Snapshot row has no storage policy")
-    if (!hasProjectionFields(name, row)) throw new Error("Invalid snapshot record")
+    if (!hasProjectionFields(name, row))
+      throw new Error("Invalid snapshot record")
     batch.stage(upsert(name, { ...row, lastSeq: seq }))
   }
   for (const wi of resp.workItems)
@@ -2414,48 +2451,108 @@ async function installSnapshot(
   }
 }
 
-async function fetchAndImportBrowserSessionKey(signal: AbortSignal) {
+function clearBrowserCacheSession() {
+  endSyncSession()
+  notifyUiQueryCachePurge({ type: "all", cause: "session" })
+  inMemoryEncryptedEnvelopeMirror.clear()
+}
+
+function expireBrowserCache() {
+  clearBrowserCacheSession()
+  const errorMessage =
+    "We couldn’t refresh your access in time. Reconnect to load the latest records. Unsaved edits may be lost."
+  updateSyncStatus({
+    status: "SYNC_ERROR",
+    connectionMode: "disconnected",
+    lastSyncedAtMs: null,
+    errorMessage,
+  })
+  updateSessionState({ status: "PAUSED", vault: null, errorMessage })
+}
+
+function checkSessionDeadline() {
+  if (activeLease && activeLease.remaining() <= 0) {
+    expireBrowserCache()
+    throw new Error("The browser cache lease expired.")
+  }
+}
+
+async function requestCacheLease(signal: AbortSignal) {
   const authCfg = getControlPlaneAuthConfig()
-  const keyRes = await runWithResilientRpc(
+  const boundTenant = currentPersona.boundTenantId
+  const lease = await runWithResilientRpc(
     "SyncService.IssueBrowserCacheSessionKey",
-    (c, rpcSignal) =>
-      c.sync.issueBrowserCacheSessionKey(
-        {
-          browserDeviceFingerprint: `openmsp-web-v101-${authCfg.profile}`,
-        },
-        { signal: rpcSignal },
+    async (c, rpcSignal) =>
+      importCacheLease(
+        await c.sync.issueBrowserCacheSessionKey(
+          {
+            browserDeviceFingerprint: `openmsp-web-v101-${authCfg.profile}`,
+          },
+          { signal: rpcSignal },
+        ),
+        boundTenant,
+        rpcSignal,
       ),
-    { signal },
+    { signal, timeoutMs: 15_000 },
   )
   signal.throwIfAborted()
-  const keyBytes = keyRes.aes256GcmKeyMaterial
-  let key: CryptoKey
-  try {
-    key = await globalThis.crypto.subtle.importKey(
-      "raw",
-      new Uint8Array(keyBytes),
-      { name: "AES-GCM" },
-      false,
-      ["encrypt", "decrypt"],
-    )
-  } finally {
-    keyBytes.fill(0)
+  checkSessionDeadline()
+  // Logout rotates the actor's cache key across pods without a store reset.
+  if (activeLease?.epoch === lease.epoch && activeLease.keyId !== lease.keyId) {
+    await purgeAllSessionStateOnUnauthorizedOrLogout({ reason: "expired" })
+    throw new Error("The browser session was retired.")
   }
-  signal.throwIfAborted()
-  activeRamCryptoKey = key
-  activeStoreEpochId = keyRes.storeEpochId
-  grantedTenants = new Set()
+  return lease
+}
+
+function installCacheLease(lease: CacheLease) {
+  stopWatchingLease?.()
+  activeLease = lease
+  checkSessionDeadline()
+  grantedTenants = new Set(lease.scopes.keys())
   ephemeralTenantIds.clear()
-  for (const scope of keyRes.tenantScopes) {
-    if (
-      currentPersona.boundTenantId &&
-      currentPersona.boundTenantId !== scope.tenantId
+  for (const [tenant, ramOnly] of lease.scopes)
+    if (ramOnly) markTenantEphemeralInRam(tenant)
+  stopWatchingLease = watchCacheLease(
+    lease,
+    renewCacheLease,
+    expireBrowserCache,
+  )
+}
+
+async function renewCacheLease(signal: AbortSignal) {
+  const lease = await requestCacheLease(signal)
+  signal.throwIfAborted()
+  const unchanged = () =>
+    lease.epoch === getActiveStoreEpochId() &&
+    lease.scopes.size === grantedTenants.size &&
+    Array.from(lease.scopes).every(
+      ([id, ramOnly]) =>
+        grantedTenants.has(id) && isTenantEphemeralInRam(id) === ramOnly,
     )
-      continue
-    grantedTenants.add(scope.tenantId)
-    if (scope.ephemeralRamOnly) markTenantEphemeralInRam(scope.tenantId)
+  // Immediately cancel a pending read from a scope we no longer have.
+  if (!unchanged()) {
+    await restartSync(lease)
+    return
   }
-  return { storeEpochId: activeStoreEpochId }
+  await enqueueSync(async () => {
+    signal.throwIfAborted()
+    if (lease.remaining() <= 0) throw new Error("The renewed lease expired.")
+    if (unchanged()) {
+      installCacheLease(lease)
+      return
+    }
+    await restartSync(lease)
+  })
+}
+
+async function fetchAndImportBrowserSessionKey(
+  signal: AbortSignal,
+  renewed?: CacheLease,
+) {
+  const lease = renewed ?? (await requestCacheLease(signal))
+  signal.throwIfAborted()
+  installCacheLease(lease)
 }
 
 async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {
@@ -2468,7 +2565,7 @@ async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {
             ? [currentPersona.boundTenantId]
             : [],
           subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
-          expectedStoreEpochId: activeStoreEpochId,
+          expectedStoreEpochId: getActiveStoreEpochId(),
         },
         { signal: rpcSignal },
       ),
@@ -2482,12 +2579,13 @@ async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {
 export async function activateJitScope(tenantId: string, signal: AbortSignal) {
   await enqueueSync(async (session) => {
     const request = AbortSignal.any([session, signal])
+    await fetchAndImportBrowserSessionKey(request)
     const snap = await fetchAuthoritativeBootstrapSnapshot(request)
     request.throwIfAborted()
     if (!grantedTenants.has(tenantId))
       throw new Error("Access is not active in the current session.")
     activeTabSyncCoordinator?.broadcastReset({
-      storeEpochId: activeStoreEpochId,
+      storeEpochId: getActiveStoreEpochId(),
       rows: snap.projectedRows,
       cursors: snap.cursors,
     })
@@ -2515,7 +2613,10 @@ export const handleSyncResetAndRebootstrap = async (
     if (!activeTabSyncCoordinator || activeTabSyncCoordinator.isLeader)
       await commitEncryptedBatchAtomically({ clearAll: true, signal })
     await fetchAndImportBrowserSessionKey(signal)
-    if (observedStoreEpochId && observedStoreEpochId !== activeStoreEpochId)
+    if (
+      observedStoreEpochId &&
+      observedStoreEpochId !== getActiveStoreEpochId()
+    )
       throw new Error("Waiting for the current session epoch")
     const snap = await fetchAuthoritativeBootstrapSnapshot(signal)
     const totalCount =
@@ -2536,15 +2637,15 @@ export const handleSyncResetAndRebootstrap = async (
       updateSessionState({
         vault: {
           ...currentSessionState.vault,
-          storeEpochId: activeStoreEpochId,
-          cryptoKeyPresent: activeRamCryptoKey !== null,
+          storeEpochId: getActiveStoreEpochId(),
+          cryptoKeyPresent: getActiveRamCryptoKey() !== null,
           encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
         },
       })
     }
 
     return {
-      storeEpochId: activeStoreEpochId,
+      storeEpochId: getActiveStoreEpochId(),
       rows: snap.projectedRows,
       cursors: snap.cursors,
     }
@@ -2577,14 +2678,14 @@ export const createSingletonTabSyncCoordinator = (opts?: {
     acquireLock: opts?.acquireLock,
     adapter: {
       getActorId: () => currentPersona.actorId,
-      getStoreEpochId: () => activeStoreEpochId,
+      getStoreEpochId: getActiveStoreEpochId,
       applyFollowerBatch,
       commitStreamBatch: commitStreamBatchAtomically,
       restoreOnTakeover: () =>
         enqueueSync(async (signal) => {
-          const epoch = activeStoreEpochId
+          const epoch = getActiveStoreEpochId()
           await fetchAndImportBrowserSessionKey(signal)
-          if (epoch !== activeStoreEpochId) return null
+          if (epoch !== getActiveStoreEpochId()) return null
           // The previous lock holder may have committed durable data just
           // before closing, without getting a chance to broadcast the batch.
           return restoreCheckpoint(signal)
@@ -2627,7 +2728,7 @@ export const createSingletonTabSyncCoordinator = (opts?: {
       openDeltaStream: (cursors, signal) =>
         getClients().sync.streamDeltas(
           {
-            expectedStoreEpochId: activeStoreEpochId,
+            expectedStoreEpochId: getActiveStoreEpochId(),
             resumeSnapshot: true,
             cursors: [...cursors],
             subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
@@ -2751,7 +2852,7 @@ export const setActiveRpcPersona = (persona: ActivePersona) => {
 }
 
 const runBootstrapSyncEngineOnce =
-  async (): Promise<BrowserRamSessionVault> => {
+  async (renewed?: CacheLease): Promise<BrowserRamSessionVault> => {
     const { signal } = syncSession
     updateSyncStatus({
       status: "LOADING",
@@ -2766,13 +2867,13 @@ const runBootstrapSyncEngineOnce =
       devAuthEnabled = true
       await ensureDemoClientsLoaded()
       signal.throwIfAborted()
-      await fetchAndImportBrowserSessionKey(signal)
+      await fetchAndImportBrowserSessionKey(signal, renewed)
       signal.throwIfAborted()
       await enqueueSync(fetchAuthoritativeBootstrapSnapshot)
       signal.throwIfAborted()
       const vault: BrowserRamSessionVault = {
-        storeEpochId: activeStoreEpochId,
-        cryptoKeyPresent: activeRamCryptoKey !== null,
+        storeEpochId: getActiveStoreEpochId(),
+        cryptoKeyPresent: getActiveRamCryptoKey() !== null,
         connectionMode: "embedded-fallback",
         devAuthEnabled: true,
         encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
@@ -2809,7 +2910,7 @@ const runBootstrapSyncEngineOnce =
         })
         updateSessionState({
           status: "ERROR",
-          oidcAuthenticated: false,
+          oidcAuthenticated: Boolean(getOidcRamSession()),
           errorMessage: msg,
           vault: null,
         })
@@ -2871,7 +2972,7 @@ const runBootstrapSyncEngineOnce =
 
     try {
       if (currentPersona.role === "client_requester") {
-        await fetchAndImportBrowserSessionKey(signal)
+        await fetchAndImportBrowserSessionKey(signal, renewed)
         // Requester lists are always read from the server and never resume
         // operational checkpoints from another role or a prior grant.
         await commitEncryptedBatchAtomically({ clearAll: true, signal })
@@ -2881,10 +2982,10 @@ const runBootstrapSyncEngineOnce =
         const coordinator = createSingletonTabSyncCoordinator()
         activeTabSyncCoordinator = coordinator
         await coordinator.start(async () => {
-          await fetchAndImportBrowserSessionKey(signal)
+          await fetchAndImportBrowserSessionKey(signal, renewed)
           signal.throwIfAborted()
           await enqueueSync(async (current) => {
-            if (!(await restoreCheckpoint(current)))
+            if (renewed || !(await restoreCheckpoint(current)))
               await fetchAuthoritativeBootstrapSnapshot(current)
           })
         })
@@ -2903,8 +3004,8 @@ const runBootstrapSyncEngineOnce =
       }
 
       const vault: BrowserRamSessionVault = {
-        storeEpochId: activeStoreEpochId,
-        cryptoKeyPresent: activeRamCryptoKey !== null,
+        storeEpochId: getActiveStoreEpochId(),
+        cryptoKeyPresent: getActiveRamCryptoKey() !== null,
         connectionMode: "live-connectrpc",
         devAuthEnabled,
         encryptedSnapshotsCount: inMemoryEncryptedEnvelopeMirror.size,
@@ -2949,12 +3050,26 @@ export const bootstrapSyncEngine = async (opts?: {
   if (!opts?.force && inFlightBootstrapPromise !== null) {
     return inFlightBootstrapPromise
   }
-  endSyncSession()
-  const p = runBootstrapSyncEngineOnce().finally(() => {
-    if (inFlightBootstrapPromise === p) {
-      inFlightBootstrapPromise = null
-    }
-  })
+  return restartSync()
+}
+
+function restartSync(renewed?: CacheLease) {
+  if (renewed) clearBrowserCacheSession()
+  else endSyncSession()
+  const { signal } = syncSession
+  const p = runBootstrapSyncEngineOnce(renewed)
+    .catch((err) => {
+      if (!signal.aborted && activeLease) {
+        clearBrowserCacheSession()
+        updateSyncStatus({ lastSyncedAtMs: null })
+      }
+      throw err
+    })
+    .finally(() => {
+      if (inFlightBootstrapPromise === p) {
+        inFlightBootstrapPromise = null
+      }
+    })
   inFlightBootstrapPromise = p
   return p
 }
@@ -2998,7 +3113,7 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
 
     const stream = getClients().sync.streamDeltas(
       {
-        expectedStoreEpochId: activeStoreEpochId,
+        expectedStoreEpochId: getActiveStoreEpochId(),
         resumeSnapshot: true,
         cursors: Array.from(syncCursors.values()),
         subscribedCollections: [...SUBSCRIBED_OPERATOR_COLLECTIONS],
@@ -3015,8 +3130,8 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
       const observedEpoch = chunk.consistency?.storeEpochId?.trim() ?? ""
       const epochMismatch =
         observedEpoch !== "" &&
-        activeStoreEpochId !== "" &&
-        observedEpoch !== activeStoreEpochId
+        getActiveStoreEpochId() !== "" &&
+        observedEpoch !== getActiveStoreEpochId()
       const hasReset = chunk.deltas.some(
         (d) => d.kind === DeltaKind.RESET_REQUIRED,
       )

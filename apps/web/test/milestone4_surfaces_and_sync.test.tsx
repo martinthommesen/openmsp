@@ -1,3 +1,4 @@
+import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 // @vitest-environment jsdom
 import { create } from "@bufbuild/protobuf"
 import { starterBlueprints } from "@openmsp/blueprint-sdk"
@@ -1372,6 +1373,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       },
       sync: {
         issueBrowserCacheSessionKey: async () => ({
+          leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
           aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
           storeEpochId: "epoch-ui-1",
           tenantScopes: [
@@ -1684,6 +1686,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     setCustomRpcClientsForTests({
       sync: {
         issueBrowserCacheSessionKey: async () => ({
+          leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
           aes256GcmKeyMaterial: new Uint8Array(32).fill(5),
           storeEpochId: "epoch-portal-req-1",
           tenantScopes: [

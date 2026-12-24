@@ -197,33 +197,33 @@ function WorkspaceLoadingCard(props: { readonly label?: string }) {
   )
 }
 
-function SessionBootstrapErrorCard(props: {
-  readonly errorMessage: string
-  readonly onRetry: () => Promise<void>
-}) {
-  const [retrying, setRetrying] = useState(false)
-  const handleRetry = async () => {
-    setRetrying(true)
-    try {
-      await props.onRetry()
-    } finally {
-      setRetrying(false)
-    }
-  }
-
+function SessionRecoveryCard() {
+  const { sessionState, retryBootstrap, signOut } = useShellContext()
+  const paused = sessionState.status === "PAUSED"
   return (
     <SessionPage
-      title="Could not connect to OpenMSP"
-      description="Check your connection and try again. If the problem continues, share the error below with your administrator."
+      title={paused ? "Workspace paused" : "Could not connect to OpenMSP"}
+      description={
+        paused
+          ? undefined
+          : "Check your connection and try again. If the problem continues, share the error below with your administrator."
+      }
     >
-      <InlineAlert tone="error" message={props.errorMessage} />
-      <Button
-        variant="primary"
-        disabled={retrying}
-        onClick={() => void handleRetry()}
-      >
-        {retrying ? "Reconnecting…" : "Retry connection"}
+      <InlineAlert
+        tone={paused ? "warning" : "error"}
+        message={
+          sessionState.errorMessage ??
+          "Failed to connect to the OpenMSP control plane."
+        }
+      />
+      <Button variant="primary" onClick={() => void retryBootstrap()}>
+        Retry connection
       </Button>
+      {sessionState.oidcAuthenticated && !sessionState.devAuthEnabled && (
+        <Button variant="secondary" onClick={() => void signOut()}>
+          Sign out
+        </Button>
+      )}
     </SessionPage>
   )
 }
@@ -306,10 +306,8 @@ function SurfaceDisabledGateCard(props: { readonly surfaceLabel: string }) {
   )
 }
 
-function GuardedWorkspaceOutlet(props: {
-  readonly sessionState: BrowserSessionState
-  readonly retryBootstrap: () => Promise<void>
-}) {
+function GuardedWorkspaceOutlet() {
+  const { sessionState, retryBootstrap } = useShellContext()
   const location = useLocation()
   const navigate = useNavigate()
   const pathname = location.pathname
@@ -321,8 +319,8 @@ function GuardedWorkspaceOutlet(props: {
   const isPortalRoute = pathname === "/portal"
   const isGovernanceRoute = pathname === "/governance-audit"
 
-  const isAuthenticated = props.sessionState.status === "AUTHENTICATED"
-  const persona = props.sessionState.persona
+  const isAuthenticated = sessionState.status === "AUTHENTICATED"
+  const persona = sessionState.persona
 
   useEffect(() => {
     if (isCallbackRoute || !isAuthenticated) {
@@ -371,33 +369,28 @@ function GuardedWorkspaceOutlet(props: {
     )
   }
 
-  if (props.sessionState.status === "PENDING") {
+  if (sessionState.status === "PENDING") {
     return <WorkspaceLoadingCard label="Connecting to OpenMSP session" />
   }
 
-  if (props.sessionState.status === "ERROR") {
-    return (
-      <SessionBootstrapErrorCard
-        errorMessage={
-          props.sessionState.errorMessage ??
-          "Failed to connect to the OpenMSP control plane."
-        }
-        onRetry={props.retryBootstrap}
-      />
-    )
+  if (sessionState.status === "SIGNING_OUT") {
+    return <WorkspaceLoadingCard label="Signing out" />
+  }
+  if (sessionState.status === "ERROR" || sessionState.status === "PAUSED") {
+    return <SessionRecoveryCard />
   }
 
   if (
-    props.sessionState.status === "EXPIRED" ||
-    props.sessionState.status === "SIGNED_OUT"
+    sessionState.status === "EXPIRED" ||
+    sessionState.status === "SIGNED_OUT"
   ) {
     return (
       <OidcSignInGateCard
         returnToPath={`${pathname}${searchSuffix}`}
-        expired={props.sessionState.status === "EXPIRED"}
-        notice={props.sessionState.errorMessage}
+        expired={sessionState.status === "EXPIRED"}
+        notice={sessionState.errorMessage}
         resumeDevelopmentSession={
-          props.sessionState.devAuthEnabled ? props.retryBootstrap : undefined
+          sessionState.devAuthEnabled ? retryBootstrap : undefined
         }
       />
     )
@@ -456,7 +449,6 @@ function RootShell() {
   const [scheme, setSchemeState] =
     useState<ColorSchemePreference>(readStoredScheme)
 
-  // W16: Single reactive session observable shared across tabs, expiry, and bootstrap errors
   const sessionState = useSyncExternalStore(
     subscribeSessionState,
     getSessionState,
@@ -563,7 +555,7 @@ function RootShell() {
   const retryBootstrap = useCallback(async () => {
     bootstrapInitiatedRef.current = true
     await bootstrapSyncEngine({ force: true }).catch(() => {
-      // Error remains surfaced on the SessionBootstrapErrorCard.
+      // Error remains surfaced on the SessionRecoveryCard.
     })
   }, [])
 
@@ -611,8 +603,6 @@ function RootShell() {
                   persona.boundTenantId,
                 ])
           }
-          sessionState={sessionState}
-          retryBootstrap={retryBootstrap}
         />
       </AppThemeRoot>
     </ShellContext.Provider>

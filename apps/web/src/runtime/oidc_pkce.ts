@@ -969,9 +969,10 @@ export const clearOidcRamSessionAndNotifyPurge = async (
 export const inspectPersistedTokenLeakage = (): ReadonlyArray<string> => {
   const leaks: Array<string> = []
   const jwtPattern = /^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\./
-  const scanStorage = (label: string, storage: Storage | undefined) => {
-    if (!storage) return
+  const scanStorage = (label: "localStorage" | "sessionStorage") => {
     try {
+      const storage = globalThis[label]
+      if (!storage) return
       for (let i = 0; i < storage.length; i++) {
         const key = storage.key(i)
         if (!key) continue
@@ -989,7 +990,7 @@ export const inspectPersistedTokenLeakage = (): ReadonlyArray<string> => {
       // Storage restricted
     }
   }
-  scanStorage("localStorage", globalThis.localStorage)
-  scanStorage("sessionStorage", globalThis.sessionStorage)
+  scanStorage("localStorage")
+  scanStorage("sessionStorage")
   return leaks
 }

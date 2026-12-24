@@ -1,6 +1,6 @@
 import { Button, StatusBadge, type ColorSchemePreference } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
-import React, { useId, useState } from "react"
+import React, { useId } from "react"
 
 import { useShellContext } from "../router"
 import { PERSONA_PRESETS } from "../runtime/openmsp_data"
@@ -11,16 +11,6 @@ export function AccountControls() {
     useShellContext()
   const personaId = useId()
   const themeId = useId()
-  const [signingOut, setSigningOut] = useState(false)
-
-  async function handleSignOut() {
-    setSigningOut(true)
-    try {
-      await signOut()
-    } finally {
-      setSigningOut(false)
-    }
-  }
 
   return (
     <>
@@ -50,12 +40,8 @@ export function AccountControls() {
       ) : (
         <div {...stylex.props(ui.actions)}>
           <StatusBadge tone="neutral">{persona.displayName}</StatusBadge>
-          <Button
-            compact
-            disabled={signingOut}
-            onClick={() => void handleSignOut()}
-          >
-            {signingOut ? "Signing out…" : "Sign out"}
+          <Button compact onClick={() => void signOut()}>
+            Sign out
           </Button>
         </div>
       )}

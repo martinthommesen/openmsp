@@ -2729,6 +2729,7 @@ export const createDemoFallbackClients = (
             ephemeralRamOnly: tenantId === DEMO_IDS.tenantNordicDefense,
           }),
         ),
+        leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
         aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
         storeEpochId: DEMO_STORE_EPOCH_ID,
       }),

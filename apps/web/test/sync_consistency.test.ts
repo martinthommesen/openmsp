@@ -1,3 +1,4 @@
+import { timestampFromMs, type Timestamp } from "@bufbuild/protobuf/wkt"
 import { ProjectionBatch, upsert } from "../src/runtime/sync_batch"
 import { create } from "@bufbuild/protobuf"
 import { Code, ConnectError } from "@connectrpc/connect"
@@ -23,6 +24,8 @@ import type {
 } from "../src/runtime/leader_sync"
 import {
   activateJitScope,
+  getActiveRamCryptoKey,
+  getSessionState,
   purgeTenantScopeFromClient,
   alarmsCollection,
   approvalsCollection,
@@ -105,15 +108,18 @@ function fixture() {
       ),
     }),
   )
+  const issue = vi.fn(async () => ({
+    aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
+    leaseExpiresAt: timestampFromMs(Date.now() + 900_000) as
+      Timestamp | undefined,
+    storeEpochId: "test",
+    tenantScopes,
+  }))
   const open = vi.fn()
   setCustomRpcClientsForTests({
     operations: { getWorkItem, listWorkItems },
     sync: {
-      issueBrowserCacheSessionKey: async () => ({
-        aes256GcmKeyMaterial: new Uint8Array(32).fill(9),
-        storeEpochId: "test",
-        tenantScopes,
-      }),
+      issueBrowserCacheSessionKey: issue,
       bootstrapSyncSnapshot: snapshot,
       streamDeltas: async function* (
         req: { cursors: ScopeCollectionCursor[]; resumeSnapshot: boolean },
@@ -127,7 +133,7 @@ function fixture() {
       },
     },
   } as never)
-  return { tenantScopes, snapshot, getWorkItem, listWorkItems, open }
+  return { issue, tenantScopes, snapshot, getWorkItem, listWorkItems, open }
 }
 
 beforeEach(async () => {
@@ -689,5 +695,161 @@ describe("authoritative sync checkpoints", () => {
     expect(approvalsCollection.has("p")).toBe(true)
     expect(cfsHealthCollection.has(tenantId + "|s")).toBe(true)
     follower.stop()
+  })
+})
+
+describe("browser cache lease", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+  })
+
+  afterEach(async () => {
+    await purgeAllSessionStateOnUnauthorizedOrLogout()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it.each([undefined, timestampFromMs(1)])(
+    "rejects an absent or expired deadline before reading a checkpoint",
+    async (leaseExpiresAt) => {
+      const { issue, snapshot } = fixture()
+      const aes256GcmKeyMaterial = new Uint8Array(32).fill(8)
+      issue.mockResolvedValueOnce({
+        tenantScopes: [],
+        storeEpochId: "test",
+        aes256GcmKeyMaterial,
+        leaseExpiresAt,
+      })
+      await expect(boot()).rejects.toThrow(/lease/i)
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(getActiveRamCryptoKey()).toBeNull()
+      expect(aes256GcmKeyMaterial.every((b) => b === 0)).toBe(true)
+    },
+  )
+
+  it("renews without a new snapshot and stops on logout", async () => {
+    const { issue, snapshot } = fixture()
+    await boot()
+    const key = getActiveRamCryptoKey()
+    await commit([delta(11n, 4n, "updated")], 11n)
+    await vi.advanceTimersByTimeAsync(14 * 60_000)
+    await vi.waitFor(() => expect(issue).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(getActiveRamCryptoKey()).not.toBe(key))
+    await vi.advanceTimersByTimeAsync(61_000)
+    expect(getActiveRamCryptoKey()).not.toBeNull()
+    expect(getSessionState().status).toBe("AUTHENTICATED")
+    expect(workItemsCollection.get("item")?.title).toBe("updated")
+    expect(snapshot).toHaveBeenCalledTimes(1)
+    await purgeAllSessionStateOnUnauthorizedOrLogout()
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(issue).toHaveBeenCalledTimes(2)
+  })
+
+  it("honors the original deadline during a stalled renewal and ignores late material", async () => {
+    const { issue } = fixture()
+    await boot()
+    const cached = stored()[0]!
+    let release!: () => void
+    const late = new Uint8Array(32).fill(9)
+    issue.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return {
+        tenantScopes: [{ tenantId, ephemeralRamOnly: false }],
+        storeEpochId: "test",
+        aes256GcmKeyMaterial: late,
+        leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
+      }
+    })
+    await vi.advanceTimersByTimeAsync(840_000)
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(getActiveRamCryptoKey()).toBeNull()
+    expect(getSessionState().status).toBe("PAUSED")
+    expect(workItemsCollection.size).toBe(0)
+    await expect(unsealEncryptedEnvelope(cached)).resolves.toBeNull()
+    release()
+    await vi.waitFor(() => expect(late[0]).toBe(0))
+    expect(getActiveRamCryptoKey()).toBeNull()
+  })
+
+  it("retires a session if the key changed within its epoch", async () => {
+    const { issue } = fixture()
+    await boot()
+    issue.mockImplementationOnce(async () => ({
+      tenantScopes: [{ tenantId, ephemeralRamOnly: false }],
+      storeEpochId: "test",
+      aes256GcmKeyMaterial: new Uint8Array(32).fill(8),
+      leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
+    }))
+    await vi.advanceTimersByTimeAsync(840_000)
+    await vi.waitFor(() => expect(getSessionState().status).toBe("EXPIRED"))
+    expect(workItemsCollection.size).toBe(0)
+    expect(getActiveRamCryptoKey()).toBeNull()
+  })
+
+  it("checks the wall-clock deadline when a suspended page resumes", async () => {
+    const { issue } = fixture()
+    vi.stubGlobal("window", new EventTarget())
+    vi.stubGlobal("document", new EventTarget())
+    await boot()
+    vi.setSystemTime(Date.now() + 901_000)
+    expect(getActiveRamCryptoKey()).toBeNull()
+    window.dispatchEvent(new Event("pageshow"))
+    expect(getSessionState().status).toBe("PAUSED")
+    expect(workItemsCollection.size).toBe(0)
+    await boot()
+    expect(getSessionState().status).toBe("AUTHENTICATED")
+    expect(workItemsCollection.size).toBe(1)
+    expect(issue).toHaveBeenCalledTimes(2)
+  })
+  it("recovers from an interrupted renewal before the old lease expires", async () => {
+    const { issue, snapshot } = fixture()
+    await boot()
+    const key = getActiveRamCryptoKey()
+    issue.mockRejectedValueOnce(new ConnectError("Retry", Code.Unavailable))
+    await vi.advanceTimersByTimeAsync(840_000)
+    await vi.waitFor(() => expect(issue).toHaveBeenCalledTimes(2))
+    expect(getActiveRamCryptoKey()).toBe(key)
+    expect(workItemsCollection.size).toBe(1)
+    await vi.advanceTimersByTimeAsync(5_001)
+    await vi.waitFor(() => expect(getActiveRamCryptoKey()).not.toBe(key))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(issue).toHaveBeenCalledTimes(3)
+    expect(snapshot).toHaveBeenCalledTimes(1)
+    expect(getSessionState().status).toBe("AUTHENTICATED")
+    expect(workItemsCollection.size).toBe(1)
+  })
+  it("retires the key and renewal when the initial snapshot contains an unleased tenant", async () => {
+    const { issue, snapshot } = fixture()
+    snapshot.mockResolvedValueOnce(
+      create(BootstrapSyncSnapshotResponseSchema, {
+        storeEpochId: "test",
+        cursors: [{ ...cursor(5n), tenantId: "missing-grant" }],
+      }),
+    )
+    await expect(boot()).rejects.toThrow(/outside current grants/i)
+    expect(workItemsCollection.size).toBe(0)
+    expect(getActiveRamCryptoKey()).toBeNull()
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(issue).toHaveBeenCalledTimes(1)
+  })
+
+  it("evicts revoked grants and enforces new RAM-only policy at renewal", async () => {
+    const { tenantScopes } = fixture()
+    tenantScopes.push({ tenantId: "tenant-b", ephemeralRamOnly: false })
+    await boot()
+    expect(workItemsCollection.size).toBe(2)
+    expect(stored().length).toBeGreaterThan(0)
+    tenantScopes.pop()
+    tenantScopes[0]!.ephemeralRamOnly = true
+    await vi.advanceTimersByTimeAsync(840_000)
+    await vi.waitFor(() => expect(workItemsCollection.size).toBe(1))
+    expect(workItemsCollection.get("item")?.tenantId).toBe(tenantId)
+    await vi.waitFor(() =>
+      expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0),
+    )
+    expect(getSessionState().status).toBe("AUTHENTICATED")
   })
 })

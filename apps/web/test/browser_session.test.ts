@@ -230,3 +230,49 @@ it("detects disabled session storage before leaving the workspace", async () => 
   await purgeAllSessionStateOnUnauthorizedOrLogout()
   expect(getSessionState().status).toBe("SIGNED_OUT")
 })
+
+it("clears local access before the server acknowledges logout, even with blocked storage", async () => {
+  const { session } = await signIn()
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!
+  let resolve!: (r: Response) => void
+  const pending = new Promise<Response>((ok) => {
+    resolve = ok
+  })
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("Disabled", "SecurityError")
+    },
+  })
+  try {
+    const signOut = logoutAndShredBrowserSession(async (_, request) => {
+      expect((request?.headers as Record<string, string>).Authorization).toBe(
+        "Bearer " + session.accessToken,
+      )
+      return pending
+    })
+    expect(getOidcRamSession()).toBeNull()
+    expect(getSessionState().status).toBe("SIGNING_OUT")
+    resolve(Response.json({ revoked: true }))
+    await signOut
+    expect(getSessionState()).toMatchObject({
+      status: "SIGNED_OUT",
+      errorMessage: null,
+      vault: null,
+    })
+  } finally {
+    Object.defineProperty(globalThis, "localStorage", previous)
+  }
+})
+
+it("does not close a new session when an earlier sign-out response arrives", async () => {
+  await signIn()
+  const logout = logoutAndShredBrowserSession(async () => {
+    await purgeAllSessionStateOnUnauthorizedOrLogout()
+    await signIn()
+    return new Response(null, { status: 503 })
+  })
+  await logout
+  expect(getOidcRamSession()).not.toBeNull()
+  expect(getSessionState().errorMessage).toBeNull()
+})

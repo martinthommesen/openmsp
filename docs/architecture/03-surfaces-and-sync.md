@@ -49,7 +49,13 @@ Sign in with your organization's account. OpenMSP uses OIDC authorization code f
 
 The browser reads the name from the identity token when available. The control plane authenticates the access token and resolves the subject, role and tenant through `/auth/config`. A renewal keeps that resolved actor. A changed subject, role or tenant ends the session. The lead and operator roles have separate permissions, query caches and sync channels. Development persona changes cancel in-flight requests before loading the next workspace.
 
-The control plane uses a shared JetStream KV nonce per subject with a 12-hour TTL. Each store epoch, actor, role and tenant binding has a distinct key. Pods confirm the shared nonce before issuing a key. **Sign out** removes the nonce for every role of that subject and asks other tabs on the same origin to clear their session. The browser drops the RAM key, clears in-memory projections and requests deletion of IndexedDB records even if the server is unreachable. If OpenMSP cannot confirm shared invalidation, close your other OpenMSP tabs. Sign-out does not end your organization's identity-provider session or revoke issued access tokens.
+The control plane uses a shared JetStream KV nonce per subject with a 12-hour TTL. Each store epoch, actor, role and tenant binding has a distinct key. Pods confirm the shared nonce before issuing a key. **Sign out** removes the nonce for every role of that subject and asks other tabs on the same origin to clear their session. The browser drops the RAM key, clears in-memory projections and requests deletion of IndexedDB records before waiting for the server. If OpenMSP cannot confirm shared invalidation, close your other OpenMSP tabs. Sign-out does not end your organization's identity-provider session or revoke issued access tokens.
+
+### Browser cache renewal
+
+Each tab imports a non-extractable key with a 15-minute lease. Renewal starts one minute before a full lease expires. Routine renewal preserves drafts and stream positions. If the store epoch, tenant grants or RAM-only policy change, the tab discards its local projection and reloads the authorized workspace. Requesters reload only their ticket list. A different key in the same epoch ends the session.
+
+When renewal fails, the tab retries until the original deadline. A suspended page checks the deadline when it resumes. The **Workspace paused** screen replaces the workspace on expiry. The browser clears the in-memory key, rows and query results. Select **Retry connection** to obtain a new lease. You can continue if your sign-in is still valid. Save work promptly because a workspace reset can discard unsent drafts.
 
 ### Temporary access
 
