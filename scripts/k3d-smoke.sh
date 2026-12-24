@@ -432,7 +432,7 @@ if [[ "${USE_REAL_K3D}" -eq 1 ]]; then
   # blobs for other architectures. Stream only the node's platform and let
   # pipefail propagate import failures before Helm starts waiting for pods.
   docker image save --platform "linux/${ARCH}" "${APP_IMAGES[@]}" "${BACKING_IMAGES[@]}" |
-    docker exec -i "k3d-${CLUSTER_NAME}-server-0" k3s ctr -n k8s.io images import --platform "linux/${ARCH}" -
+    docker exec -i "k3d-${CLUSTER_NAME}-server-0" ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images import --local --platform "linux/${ARCH}" -
 
   echo "=== 5. ${SMOKE_BACKEND_LABEL} Installing OpenMSP Helm chart v${IMAGE_TAG} into namespace ${NAMESPACE} ==="
   helm install openmsp "${REPO_ROOT}/deploy/helm/openmsp" \
