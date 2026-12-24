@@ -13,7 +13,6 @@ import {
   mintDualHmacEd25519CapabilityToken,
 } from "@openmsp/connector-sdk"
 import {
-  AssertionKind,
   CatalogService,
   DEMO_IDS,
   makeClientsFromTransport,
@@ -713,38 +712,38 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
     }
   })
 
-  it("plans diamond DAG service order waves, detects dependency cycles, and executes reverse-order Saga topology retirement", async () => {
+  it("plans diamond DAG service order waves and detects dependency cycles", () => {
     const waves = planServiceOrderTopologicalWaves([
       {
         itemCode: "checkout-cfs",
-        orderAction: "ADD",
+        orderAction: "add",
         blueprintId: "bp-cfs",
         targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:checkout`,
-        serviceCharacteristicsJson: "{}",
+        plan: { provisioner: "inventory_ledger" },
         reliesOnItemCodes: ["pg-primary", "redis-cache"],
       },
       {
         itemCode: "redis-cache",
-        orderAction: "ADD",
+        orderAction: "add",
         blueprintId: "bp-redis",
         targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:redis`,
-        serviceCharacteristicsJson: "{}",
+        plan: { provisioner: "inventory_ledger" },
         reliesOnItemCodes: ["vpc-net"],
       },
       {
         itemCode: "vpc-net",
-        orderAction: "ADD",
+        orderAction: "add",
         blueprintId: "bp-vpc",
         targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:vpc`,
-        serviceCharacteristicsJson: "{}",
+        plan: { provisioner: "inventory_ledger" },
         reliesOnItemCodes: [],
       },
       {
         itemCode: "pg-primary",
-        orderAction: "ADD",
+        orderAction: "add",
         blueprintId: "bp-pg",
         targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:pg`,
-        serviceCharacteristicsJson: "{}",
+        plan: { provisioner: "inventory_ledger" },
         reliesOnItemCodes: ["vpc-net"],
       },
     ])
@@ -760,73 +759,22 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
       planServiceOrderTopologicalWaves([
         {
           itemCode: "item-a",
-          orderAction: "ADD",
+          orderAction: "add",
           blueprintId: "bp",
           targetCfsUri: "sid:cfs:a",
-          serviceCharacteristicsJson: "{}",
+          plan: { provisioner: "inventory_ledger" },
           reliesOnItemCodes: ["item-b"],
         },
         {
           itemCode: "item-b",
-          orderAction: "ADD",
+          orderAction: "add",
           blueprintId: "bp",
           targetCfsUri: "sid:cfs:b",
-          serviceCharacteristicsJson: "{}",
+          plan: { provisioner: "inventory_ledger" },
           reliesOnItemCodes: ["item-a"],
         },
       ]),
     ).toThrow(/Cycle detected/)
-
-    // Verify fulfill + Saga compensate activities assert NODE_UPSERT then NODE_RETIRE
-    const recordedAssertions: Array<{ kind: AssertionKind; uri: string }> = []
-    const transport = createRouterTransport(({ service }) => {
-      service(TopologyService, {
-        ingestAssertions: (req) => {
-          for (const a of req.assertions) {
-            recordedAssertions.push({
-              kind: a.assertionKind,
-              uri: a.subjectUri,
-            })
-          }
-          return {}
-        },
-      })
-    })
-    const activities = createOpenMspTemporalActivities({
-      runtimeLayer: Layer.mergeAll(
-        Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
-        DeterministicSreReasoningLayer,
-        makeScopedMemorySecretVaultLayer({}, { allowDevFallback: true }),
-      ),
-      controlPlaneUrl: "http://127.0.0.1:8080",
-      getBearerToken: () => "test-jwt",
-    })
-
-    const vpcItem = waves[0]![0]!
-    await activities.fulfillServiceOrderItemActivity({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      workItemId: DEMO_IDS.workItemFjordBank1042,
-      parentWorkflowId: "wf-order-1",
-      childWorkflowId: "wf-order-1-item-vpc-net",
-      item: vpcItem,
-    })
-    await activities.compensateServiceOrderItemActivity({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      workItemId: DEMO_IDS.workItemFjordBank1042,
-      item: vpcItem,
-      reason: "Downstream item pg-primary failed",
-    })
-
-    expect(recordedAssertions).toEqual([
-      {
-        kind: AssertionKind.NODE_UPSERT,
-        uri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:vpc`,
-      },
-      {
-        kind: AssertionKind.NODE_RETIRE,
-        uri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:vpc`,
-      },
-    ])
   })
 
   it("hardens SerializationContext primitive/Failure encryption, fail-closed LlmRoutingPolicy, pre-truncation JWT-hyphen scrubbing, origin locking, read_only downgrade, and zero-token capability redemption", async () => {

@@ -35,6 +35,8 @@ func defaultConnectorMaxSourcePriority(connectorType string) int32 {
 	}
 }
 
+var connectorKeyPattern = regexp.MustCompile(`^[a-z0-9_]+$`)
+
 var singleSegmentEdgeSecretPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 func validateScopedEdgeSecretURI(tenantID, secretURI, scheme string) error {
@@ -83,10 +85,31 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 		return errors.New("edge_zone is mandatory for EDGE_MTLS connector bindings")
 	}
 
+	if cb.ConnectorType == "catalog.webhook" && strings.TrimSpace(cb.ConfigPayloadJson) == "" {
+		return errors.New("catalog.webhook requires catalog_keys and endpoint_url")
+	}
 	var parsedCfg map[string]any
 	if cfgRaw := strings.TrimSpace(cb.ConfigPayloadJson); cfgRaw != "" {
 		if err := json.Unmarshal([]byte(cfgRaw), &parsedCfg); err != nil || parsedCfg == nil {
 			return errors.New("config_payload_json must be a single JSON object")
+		}
+		// Go struct decoding folds case. The TypeScript worker reads literal
+		// keys, so accepting a shadow key would validate a different value.
+		if cb.ConnectorType == "cloud.kubernetes" || cb.ConnectorType == "catalog.webhook" {
+			for key := range parsedCfg {
+				if !connectorKeyPattern.MatchString(key) {
+					return errors.New("use lowercase configuration keys with underscores")
+				}
+			}
+		}
+		if _, declared := parsedCfg["catalog_keys"]; declared || cb.ConnectorType == "catalog.webhook" {
+			var config orderConfig
+			if err := json.Unmarshal([]byte(cfgRaw), &config); err != nil || config.CatalogKeys == nil {
+				return errors.New("catalog_keys must be an array of blueprint keys")
+			}
+			if err := config.validate(cb); err != nil {
+				return err
+			}
 		}
 		if _, hasTokFile := parsedCfg["service_account_token_file"]; hasTokFile {
 			return errors.New("service_account_token_file is forbidden in ConnectorBinding config_payload_json")

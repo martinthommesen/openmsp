@@ -82,7 +82,7 @@ const FORBIDDEN_K8S_PATH_SEGMENTS = [
   "/proxy",
 ] as const
 
-const isProtectedMutationNamespace = (ns: string): boolean => {
+export const isProtectedMutationNamespace = (ns: string): boolean => {
   const clean = ns.trim().toLowerCase()
   if (SYSTEM_NAMESPACES.has(clean) || clean === "openmsp") {
     return true

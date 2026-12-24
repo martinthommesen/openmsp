@@ -6,7 +6,7 @@ Instead of static web forms, mutable database JavaScript (`Business Rules`), hea
 
 ---
 
-For a production installation or upgrade, follow the [stateful service runbook](docs/operations/stateful-services.md) before enabling bootstrap.
+For a production installation or upgrade, follow the [stateful service runbook](docs/operations/stateful-services.md) before enabling bootstrap. To make catalog services orderable, [configure fulfillment and test rollback](docs/operations/service-orders.md).
 
 ## Why OpenMSP? (First-Principles Contrast)
 
@@ -69,6 +69,8 @@ For a production installation or upgrade, follow the [stateful service runbook](
 ## Running checks
 
 Use the Node.js and Go versions in the [CI workflow](.github/workflows/ci.yml) and the pnpm version in `package.json`. Run `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck` and `pnpm test` from the repository root. Run `go test -short -race ./...` for the short Go suite and `scripts/test-postgres.sh` with Docker for PostgreSQL coverage.
+
+Edit the starter catalog in `packages/blueprint-sdk/src/index.ts` and run `pnpm catalog:gen` to update the catalog embedded by Go. The web demo uses the same SDK definitions. Run `pnpm --filter @openmsp/worker-ts test:order-heap` after building the worker to check for retained order snapshots.
 
 For additional sync coverage, install Bun on your PATH and run `pnpm test:models` after building the packages. Tear generates sequences of stream updates, RPC responses and delayed deletions against the browser's projection code. Reproduce a failure by running the printed `tear test` command with `pnpm exec` in front of it and the same replay token.
 

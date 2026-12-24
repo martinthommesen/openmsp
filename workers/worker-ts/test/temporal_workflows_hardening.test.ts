@@ -6,6 +6,8 @@ import type {
   OnCallEscalationWorkflowInput,
   OpenMspTemporalActivities,
   ServiceOrderItemChildInput,
+  ServiceOrderItemSpec,
+  OrderRun,
 } from "../src/temporal/contracts.js"
 
 const onCallFixture = (): OnCallEscalationWorkflowInput =>
@@ -29,8 +31,9 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   cleanupCancelledExecutionActivity: vi.fn(),
   transitionServiceOrderStateActivity: vi.fn(),
   transitionServiceOrderItemStateActivity: vi.fn(),
-  fulfillServiceOrderItemActivity: vi.fn(),
-  compensateServiceOrderItemActivity: vi.fn(),
+  startOrderRunActivity: vi.fn(),
+  applyOrderStepActivity: vi.fn(),
+  finishOrderRunActivity: vi.fn(),
   loadDiscoveryBindingActivity: vi.fn(),
   runConnectorTopologyDiscoveryActivity: vi.fn(),
   enqueueEdgeTopologyDiscoveryActivity: vi.fn(),
@@ -82,6 +85,7 @@ vi.mock("@temporalio/workflow", () => {
     ApplicationFailure: MockApplicationFailure,
     log: { warn: vi.fn() },
     CancellationScope: MockCancellationScope,
+    ActivityCancellationType: { WAIT_CANCELLATION_COMPLETED: 1 },
     proxyActivities: () => mockActivities as unknown as OpenMspTemporalActivities,
     defineSignal: (name: string) => name,
     setHandler: (sigName: string, handler: (payload: unknown) => void) => {
@@ -119,7 +123,7 @@ vi.mock("@temporalio/workflow", () => {
       const saved = currentWorkflowId
       currentWorkflowId = opts.workflowId
       try {
-        return await childFn(opts.args[0])
+        return childFn(opts.args[0])
       } finally {
         currentWorkflowId = saved
       }
@@ -139,212 +143,183 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     }
   })
 
-  it("rolls back completed same-wave siblings in reverse order and skips noChange items (C-06, K03)", async () => {
-    const { serviceOrderFulfillmentWorkflow } = await import(
-      "../src/temporal/workflows.js"
+  const item = (
+    itemCode: string,
+    reliesOnItemCodes: string[] = [],
+    orderAction: ServiceOrderItemSpec["orderAction"] = "add",
+  ): ServiceOrderItemSpec => ({
+    itemCode,
+    orderAction,
+    reliesOnItemCodes,
+    blueprintId: "bp-" + itemCode,
+    targetCfsUri: "sid:cfs:" + DEMO_IDS.tenantFjordBank + ":" + itemCode,
+    plan: { provisioner: "inventory_ledger" },
+  })
+  async function fulfill(...items: ServiceOrderItemSpec[]) {
+    const { serviceOrderFulfillmentWorkflow } =
+      await import("../src/temporal/workflows.js")
+    mockActivities["startOrderRunActivity"]!.mockImplementation(
+      async ({ workflowId }) => "execution-" + workflowId,
     )
-
-    mockActivities["transitionServiceOrderStateActivity"]!.mockResolvedValue({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      state: "OK",
-    })
-    // Wave 1: vpc-net (add) & audit-check (noChange) succeed
-    // Wave 2: pg-primary (modify) succeeds, while sibling redis-cache fails in the SAME parallel wave!
-    mockActivities["fulfillServiceOrderItemActivity"]!.mockImplementation(
-      async (input: ServiceOrderItemChildInput & { childWorkflowId: string }) => {
-        if (input.item.itemCode === "redis-cache") {
-          throw new Error("Redis cluster quota exceeded in wave 2")
-        }
-        const isNoChange = input.item.orderAction === "noChange"
-        return {
-          tenantId: input.tenantId,
-          itemCode: input.item.itemCode,
-          childWorkflowId: input.childWorkflowId,
-          provisionedResourceUri: input.item.targetCfsUri,
-          normalizedAction: isNoChange ? "noChange" : input.item.orderAction.toLowerCase(),
-          provisionerKind: "inventory_ledger",
-          mutated: !isNoChange,
-          priorSnapshot: {
-            existed: input.item.orderAction !== "ADD",
-            sidUri: input.item.targetCfsUri,
-            sidLayer: 1,
-            subtype: "ProvisionedServiceOrderItem",
-            displayName: input.item.itemCode,
-            propertiesJson: JSON.stringify({ tier: "gold" }),
-          },
-        }
-      },
-    )
-
-    const compensatedOrder: Array<string> = []
-    mockActivities["compensateServiceOrderItemActivity"]!.mockImplementation(
-      async (input: { item: { itemCode: string } }) => {
-        compensatedOrder.push(input.item.itemCode)
-        return {
-          tenantId: DEMO_IDS.tenantFjordBank,
-          compensatedItemCode: input.item.itemCode,
-        }
-      },
-    )
-
-    const out = await serviceOrderFulfillmentWorkflow({
+    return serviceOrderFulfillmentWorkflow({
       tenantId: DEMO_IDS.tenantFjordBank,
       workItemId: DEMO_IDS.workItemFjordBank1042,
-      title: "Provision Checkout Stack",
-      items: [
-        {
-          itemCode: "vpc-net",
-          orderAction: "ADD",
-          blueprintId: "bp-vpc",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:vpc`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: [],
-        },
-        {
-          itemCode: "audit-check",
-          orderAction: "noChange",
-          blueprintId: "bp-audit",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:audit`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: [],
-        },
-        {
-          itemCode: "pg-primary",
-          orderAction: "modify",
-          blueprintId: "bp-pg",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:pg`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: ["vpc-net"],
-        },
-        {
-          itemCode: "redis-cache",
-          orderAction: "ADD",
-          blueprintId: "bp-redis",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:redis`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: ["vpc-net"],
-        },
-      ],
+      title: "Checkout stack",
+      items,
     })
+  }
 
+  it("checks failed children and reverses the completed wave before its dependencies", async () => {
+    const attempts: string[] = []
+    mockActivities["applyOrderStepActivity"]!.mockImplementation(
+      async (run: OrderRun) => {
+        const { itemCode, orderAction } = run.item
+        expect(run.agentExecutionId).toBe(
+          "execution-wf-order-" +
+            DEMO_IDS.tenantFjordBank +
+            "-wi-1-item-" +
+            itemCode +
+            (run.compensate ? ":compensate" : ""),
+        )
+        if (run.compensate) attempts.push(itemCode)
+        else if (itemCode === "redis-cache")
+          throw Error("quota exceeded before submission")
+        return {
+          itemCode,
+          mutated: orderAction !== "noChange" && itemCode !== "redis-cache",
+        }
+      },
+    )
+    const out = await fulfill(
+      item("vpc-net"),
+      item("audit-check", [], "noChange"),
+      item("pg-primary", ["vpc-net"], "modify"),
+      item("redis-cache", ["vpc-net"]),
+      item("ui", ["redis-cache"]),
+    )
     expect(out.status).toBe("ROLLED_BACK")
-    expect(out.completedItemCodes).toEqual(["audit-check", "vpc-net", "pg-primary"])
-    // `noChange` item `audit-check` MUST NOT be compensated; mutated items roll back in reverse order!
-    expect(compensatedOrder).toEqual(["pg-primary", "vpc-net"])
+    expect(out.completedItemCodes).toEqual([
+      "audit-check",
+      "vpc-net",
+      "pg-primary",
+    ])
+    expect(attempts).toEqual(["redis-cache", "pg-primary", "vpc-net"])
     expect(out.compensatedItemCodes).toEqual(["pg-primary", "vpc-net"])
+    expect(
+      mockActivities["transitionServiceOrderItemStateActivity"],
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ itemCode: "ui", targetItemState: "CANCELLED" }),
+    )
   })
 
-  it("transitions item & parent order to COMPENSATION_FAILED (never CANCELLED / ROLLED_BACK) on compensation error and reconciles cancelled in-flight siblings (K11)", async () => {
-    const { serviceOrderFulfillmentWorkflow } = await import(
-      "../src/temporal/workflows.js"
-    )
-
-    const stateTransitions: Array<string> = []
-    mockActivities["transitionServiceOrderStateActivity"]!.mockImplementation(
-      async (input: { targetState: string }) => {
-        stateTransitions.push(input.targetState)
-        return { tenantId: DEMO_IDS.tenantFjordBank, state: input.targetState }
+  it("reverses even a single failed child that has a durable provider receipt", async () => {
+    mockActivities["applyOrderStepActivity"]!.mockImplementation(
+      async (run: OrderRun) => {
+        if (!run.compensate) throw Error("could not publish to inventory")
+        return { itemCode: run.item.itemCode, mutated: true }
       },
     )
-    const itemStateTransitions: Array<{ itemCode: string; state: string }> = []
-    mockActivities["transitionServiceOrderItemStateActivity"]!.mockImplementation(
-      async (input: { itemCode: string; targetItemState: string }) => {
-        itemStateTransitions.push({
-          itemCode: input.itemCode,
-          state: input.targetItemState,
-        })
-        return {
-          tenantId: DEMO_IDS.tenantFjordBank,
-          itemCode: input.itemCode,
-          state: input.targetItemState,
+    const out = await fulfill(item("webhook"))
+    expect(out.status).toBe("ROLLED_BACK")
+    expect(out.compensatedItemCodes).toEqual(["webhook"])
+    expect(mockActivities["finishOrderRunActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({ compensate: false, failed: true }),
+    )
+    expect(mockActivities["finishOrderRunActivity"]).toHaveBeenCalledWith(
+      expect.objectContaining({ compensate: true, failed: false }),
+    )
+  })
+
+  it("reports incomplete compensation and reconciles cancelled siblings", async () => {
+    const attempts: string[] = []
+    mockActivities["applyOrderStepActivity"]!.mockImplementation(
+      async (run: OrderRun) => {
+        const { itemCode } = run.item
+        if (run.compensate) {
+          attempts.push(itemCode)
+          if (itemCode === "first") throw Error("compensation failed")
+        } else {
+          if (itemCode === "in-flight")
+            throw new MockCancellationError("Cancelled after commit")
+          if (itemCode === "second") throw Error("fixture failure")
         }
+        return { itemCode, mutated: itemCode !== "second" }
       },
     )
-
-    // Wave 1: `first` succeeds
-    // Wave 2: `in-flight-sibling` is cancelled mid-flight while `second-fails` fails!
-    mockActivities["fulfillServiceOrderItemActivity"]!.mockImplementation(
-      async (input: ServiceOrderItemChildInput & { childWorkflowId: string }) => {
-        if (input.item.itemCode === "in-flight-sibling") {
-          throw new MockCancellationError("Cancelled mid-flight after provider commit")
-        }
-        if (input.item.itemCode === "second-fails") {
-          throw new Error("fixture child failure")
-        }
-        return {
-          tenantId: input.tenantId,
-          itemCode: input.item.itemCode,
-          childWorkflowId: input.childWorkflowId,
-          provisionedResourceUri: input.item.targetCfsUri,
-          normalizedAction: "add",
-          provisionerKind: "inventory_ledger",
-          mutated: true,
-        }
-      },
+    const out = await fulfill(
+      item("first"),
+      item("in-flight", ["first"]),
+      item("second", ["first"]),
     )
-
-    const compCalls: Array<{ itemCode: string; reconcileInFlight?: boolean }> = []
-    mockActivities["compensateServiceOrderItemActivity"]!.mockImplementation(
-      async (input: { item: { itemCode: string }; reconcileInFlight?: boolean }) => {
-        compCalls.push({
-          itemCode: input.item.itemCode,
-          reconcileInFlight: input.reconcileInFlight,
-        })
-        if (input.item.itemCode === "first") {
-          throw new Error("fixture failed compensation")
-        }
-        return {
-          tenantId: DEMO_IDS.tenantFjordBank,
-          compensatedItemCode: input.item.itemCode,
-        }
-      },
-    )
-
-    const out = await serviceOrderFulfillmentWorkflow({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      workItemId: DEMO_IDS.workItemFjordBank1042,
-      title: "K11 Incomplete Compensation & Cancellation Race",
-      items: [
-        {
-          itemCode: "first",
-          orderAction: "add",
-          blueprintId: "bp-1",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:first`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: [],
-        },
-        {
-          itemCode: "in-flight-sibling",
-          orderAction: "add",
-          blueprintId: "bp-2",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:inflight`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: ["first"],
-        },
-        {
-          itemCode: "second-fails",
-          orderAction: "add",
-          blueprintId: "bp-3",
-          targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:second`,
-          serviceCharacteristicsJson: "{}",
-          reliesOnItemCodes: ["first"],
-        },
-      ],
-    })
-
-    // Cancelled mid-flight sibling MUST be reconciled with `reconcileInFlight: true`!
-    expect(compCalls).toEqual([
-      { itemCode: "in-flight-sibling", reconcileInFlight: true },
-      { itemCode: "first", reconcileInFlight: false },
-    ])
-    // Failed compensation MUST set item state AND parent order state to COMPENSATION_FAILED (NOT CANCELLED / ROLLED_BACK)!
-    expect(itemStateTransitions).toEqual([
-      { itemCode: "first", state: "COMPENSATION_FAILED" },
-    ])
-    expect(stateTransitions).toEqual(["IN_PROGRESS", "COMPENSATION_FAILED"])
+    expect(attempts).toEqual(["second", "in-flight", "first"])
     expect(out.status).toBe("COMPENSATION_FAILED")
     expect(out.failedCompensationItemCodes).toEqual(["first"])
-    expect(out.compensatedItemCodes).toEqual(["in-flight-sibling"])
+    expect(out.compensatedItemCodes).toEqual(["in-flight"])
+    expect(
+      mockActivities["transitionServiceOrderItemStateActivity"],
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        itemCode: "first",
+        targetItemState: "COMPENSATION_FAILED",
+      }),
+    )
+    expect(
+      mockActivities["transitionServiceOrderStateActivity"]!.mock.calls.map(
+        ([input]) => input.targetState,
+      ),
+    ).toEqual(["IN_PROGRESS", "COMPENSATION_FAILED"])
+  })
+
+  it("keeps ancestors of an uncertain child and still reverses independent work", async () => {
+    const reversed: string[] = []
+    mockActivities["applyOrderStepActivity"]!.mockImplementation(
+      async (run: OrderRun) => {
+        const { itemCode } = run.item
+        if (run.compensate) reversed.push(itemCode)
+        if (itemCode === "app") throw Error("provider status unknown")
+        return { itemCode, mutated: true }
+      },
+    )
+    const result = await fulfill(
+      item("network"),
+      item("namespace", ["network"]),
+      item("app", ["namespace"]),
+      item("sibling"),
+    )
+    expect(result.status).toBe("COMPENSATION_FAILED")
+    expect(result.failedCompensationItemCodes).toEqual([
+      "app",
+      "namespace",
+      "network",
+    ])
+    expect(reversed).toEqual(["app", "sibling"])
+  })
+
+  it("never compensates a fulfilled order after a lost completion reply", async () => {
+    mockActivities["applyOrderStepActivity"]!.mockResolvedValue({
+      itemCode: "provision",
+      mutated: true,
+    })
+    mockActivities["transitionServiceOrderStateActivity"]!.mockImplementation(
+      async ({ targetState }) => {
+        if (targetState === "COMPLETED") throw Error("completion reply lost")
+      },
+    )
+    await expect(fulfill(item("provision"))).rejects.toThrow(
+      "completion reply lost",
+    )
+    expect(mockActivities["applyOrderStepActivity"]).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports an unconfirmed rollback state instead of returning success", async () => {
+    mockActivities["applyOrderStepActivity"]!.mockRejectedValueOnce(
+      Error("cannot fulfill"),
+    ).mockResolvedValue({ itemCode: "provision", mutated: true })
+    mockActivities[
+      "transitionServiceOrderItemStateActivity"
+    ]!.mockRejectedValue(Error("status unavailable"))
+    const out = await fulfill(item("provision"))
+    expect(out.status).toBe("COMPENSATION_FAILED")
   })
 
   it("enforces distinct APPROVAL_EXPIRED, APPROVAL_REJECTED, OBSERVED_NO_ACTION, OBSERVE_ONLY_UNCONFIGURED, and CANCELLED states without self-cancelling on rejection (K09, H-09)", async () => {

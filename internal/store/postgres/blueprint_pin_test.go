@@ -22,8 +22,8 @@ func TestServiceOrderPinsEachOffering(t *testing.T) {
 		}
 	}
 	wi := &v1.WorkItem{TenantId: tid, RequesterPseudonymId: actor, Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, Title: "Test order", BlueprintId: root.Id, LifecycleState: "OPEN", OrderItems: []*v1.ServiceOrderItem{
-		{ItemCode: "primary", BlueprintId: root.Id, ItemState: "ACKNOWLEDGED"},
-		{ItemCode: "service", BlueprintId: line.Id, ItemState: "ACKNOWLEDGED", ServiceCharacteristicsJson: `{"name":"example"}`},
+		{ItemCode: "primary", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, BlueprintId: root.Id, ItemState: "ACKNOWLEDGED"},
+		{ItemCode: "service", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, BlueprintId: line.Id, ItemState: "ACKNOWLEDGED", ServiceCharacteristicsJson: `{"name":"example"}`},
 	}}
 	pins := blueprint.Pins{root.Id: blueprint.Capture(root, nil)}
 	in := CreateWorkItemAtomicInput{WorkItem: wi, Pins: pins}

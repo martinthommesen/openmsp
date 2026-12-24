@@ -60,6 +60,9 @@ const (
 	// OperationsServiceTransitionWorkItemProcedure is the fully-qualified name of the
 	// OperationsService's TransitionWorkItem RPC.
 	OperationsServiceTransitionWorkItemProcedure = "/openmsp.v1.OperationsService/TransitionWorkItem"
+	// OperationsServiceAdvanceServiceOrderOperationProcedure is the fully-qualified name of the
+	// OperationsService's AdvanceServiceOrderOperation RPC.
+	OperationsServiceAdvanceServiceOrderOperationProcedure = "/openmsp.v1.OperationsService/AdvanceServiceOrderOperation"
 	// OperationsServiceTransitionServiceOrderItemProcedure is the fully-qualified name of the
 	// OperationsService's TransitionServiceOrderItem RPC.
 	OperationsServiceTransitionServiceOrderItemProcedure = "/openmsp.v1.OperationsService/TransitionServiceOrderItem"
@@ -160,6 +163,7 @@ type OperationsServiceClient interface {
 	GetWorkItem(context.Context, *connect.Request[v1.GetWorkItemRequest]) (*connect.Response[v1.GetWorkItemResponse], error)
 	UpdateWorkItem(context.Context, *connect.Request[v1.UpdateWorkItemRequest]) (*connect.Response[v1.UpdateWorkItemResponse], error)
 	TransitionWorkItem(context.Context, *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error)
+	AdvanceServiceOrderOperation(context.Context, *connect.Request[v1.AdvanceServiceOrderOperationRequest]) (*connect.Response[v1.AdvanceServiceOrderOperationResponse], error)
 	TransitionServiceOrderItem(context.Context, *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error)
 	ListWorkItems(context.Context, *connect.Request[v1.ListWorkItemsRequest]) (*connect.Response[v1.ListWorkItemsResponse], error)
 	AppendTimelineEntry(context.Context, *connect.Request[v1.AppendTimelineEntryRequest]) (*connect.Response[v1.AppendTimelineEntryResponse], error)
@@ -254,6 +258,12 @@ func NewOperationsServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			httpClient,
 			baseURL+OperationsServiceTransitionWorkItemProcedure,
 			connect.WithSchema(operationsServiceMethods.ByName("TransitionWorkItem")),
+			connect.WithClientOptions(opts...),
+		),
+		advanceServiceOrderOperation: connect.NewClient[v1.AdvanceServiceOrderOperationRequest, v1.AdvanceServiceOrderOperationResponse](
+			httpClient,
+			baseURL+OperationsServiceAdvanceServiceOrderOperationProcedure,
+			connect.WithSchema(operationsServiceMethods.ByName("AdvanceServiceOrderOperation")),
 			connect.WithClientOptions(opts...),
 		),
 		transitionServiceOrderItem: connect.NewClient[v1.TransitionServiceOrderItemRequest, v1.TransitionServiceOrderItemResponse](
@@ -444,6 +454,7 @@ type operationsServiceClient struct {
 	getWorkItem                  *connect.Client[v1.GetWorkItemRequest, v1.GetWorkItemResponse]
 	updateWorkItem               *connect.Client[v1.UpdateWorkItemRequest, v1.UpdateWorkItemResponse]
 	transitionWorkItem           *connect.Client[v1.TransitionWorkItemRequest, v1.TransitionWorkItemResponse]
+	advanceServiceOrderOperation *connect.Client[v1.AdvanceServiceOrderOperationRequest, v1.AdvanceServiceOrderOperationResponse]
 	transitionServiceOrderItem   *connect.Client[v1.TransitionServiceOrderItemRequest, v1.TransitionServiceOrderItemResponse]
 	listWorkItems                *connect.Client[v1.ListWorkItemsRequest, v1.ListWorkItemsResponse]
 	appendTimelineEntry          *connect.Client[v1.AppendTimelineEntryRequest, v1.AppendTimelineEntryResponse]
@@ -518,6 +529,11 @@ func (c *operationsServiceClient) UpdateWorkItem(ctx context.Context, req *conne
 // TransitionWorkItem calls openmsp.v1.OperationsService.TransitionWorkItem.
 func (c *operationsServiceClient) TransitionWorkItem(ctx context.Context, req *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error) {
 	return c.transitionWorkItem.CallUnary(ctx, req)
+}
+
+// AdvanceServiceOrderOperation calls openmsp.v1.OperationsService.AdvanceServiceOrderOperation.
+func (c *operationsServiceClient) AdvanceServiceOrderOperation(ctx context.Context, req *connect.Request[v1.AdvanceServiceOrderOperationRequest]) (*connect.Response[v1.AdvanceServiceOrderOperationResponse], error) {
+	return c.advanceServiceOrderOperation.CallUnary(ctx, req)
 }
 
 // TransitionServiceOrderItem calls openmsp.v1.OperationsService.TransitionServiceOrderItem.
@@ -676,6 +692,7 @@ type OperationsServiceHandler interface {
 	GetWorkItem(context.Context, *connect.Request[v1.GetWorkItemRequest]) (*connect.Response[v1.GetWorkItemResponse], error)
 	UpdateWorkItem(context.Context, *connect.Request[v1.UpdateWorkItemRequest]) (*connect.Response[v1.UpdateWorkItemResponse], error)
 	TransitionWorkItem(context.Context, *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error)
+	AdvanceServiceOrderOperation(context.Context, *connect.Request[v1.AdvanceServiceOrderOperationRequest]) (*connect.Response[v1.AdvanceServiceOrderOperationResponse], error)
 	TransitionServiceOrderItem(context.Context, *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error)
 	ListWorkItems(context.Context, *connect.Request[v1.ListWorkItemsRequest]) (*connect.Response[v1.ListWorkItemsResponse], error)
 	AppendTimelineEntry(context.Context, *connect.Request[v1.AppendTimelineEntryRequest]) (*connect.Response[v1.AppendTimelineEntryResponse], error)
@@ -766,6 +783,12 @@ func NewOperationsServiceHandler(svc OperationsServiceHandler, opts ...connect.H
 		OperationsServiceTransitionWorkItemProcedure,
 		svc.TransitionWorkItem,
 		connect.WithSchema(operationsServiceMethods.ByName("TransitionWorkItem")),
+		connect.WithHandlerOptions(opts...),
+	)
+	operationsServiceAdvanceServiceOrderOperationHandler := connect.NewUnaryHandler(
+		OperationsServiceAdvanceServiceOrderOperationProcedure,
+		svc.AdvanceServiceOrderOperation,
+		connect.WithSchema(operationsServiceMethods.ByName("AdvanceServiceOrderOperation")),
 		connect.WithHandlerOptions(opts...),
 	)
 	operationsServiceTransitionServiceOrderItemHandler := connect.NewUnaryHandler(
@@ -962,6 +985,8 @@ func NewOperationsServiceHandler(svc OperationsServiceHandler, opts ...connect.H
 			operationsServiceUpdateWorkItemHandler.ServeHTTP(w, r)
 		case OperationsServiceTransitionWorkItemProcedure:
 			operationsServiceTransitionWorkItemHandler.ServeHTTP(w, r)
+		case OperationsServiceAdvanceServiceOrderOperationProcedure:
+			operationsServiceAdvanceServiceOrderOperationHandler.ServeHTTP(w, r)
 		case OperationsServiceTransitionServiceOrderItemProcedure:
 			operationsServiceTransitionServiceOrderItemHandler.ServeHTTP(w, r)
 		case OperationsServiceListWorkItemsProcedure:
@@ -1063,6 +1088,10 @@ func (UnimplementedOperationsServiceHandler) UpdateWorkItem(context.Context, *co
 
 func (UnimplementedOperationsServiceHandler) TransitionWorkItem(context.Context, *connect.Request[v1.TransitionWorkItemRequest]) (*connect.Response[v1.TransitionWorkItemResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.TransitionWorkItem is not implemented"))
+}
+
+func (UnimplementedOperationsServiceHandler) AdvanceServiceOrderOperation(context.Context, *connect.Request[v1.AdvanceServiceOrderOperationRequest]) (*connect.Response[v1.AdvanceServiceOrderOperationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("openmsp.v1.OperationsService.AdvanceServiceOrderOperation is not implemented"))
 }
 
 func (UnimplementedOperationsServiceHandler) TransitionServiceOrderItem(context.Context, *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {

@@ -8,7 +8,6 @@ import {
   makeScopedMemorySecretVaultLayer,
 } from "@openmsp/connector-sdk"
 import {
-  AssertionKind,
   ConnectorService,
   DEMO_IDS,
   IntelligenceService,
@@ -17,7 +16,6 @@ import {
   AlarmLifecycleState,
   OperationsService,
   PolicyOutcome,
-  SidEntityLayer,
   TopologyService,
   TracePhase,
 } from "@openmsp/rpc-contracts"
@@ -61,8 +59,10 @@ const startLoopbackServer = async (
 describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)", () => {
   it("K08: unwraps Effect Exit so nonRetryable ApplicationFailure is NEVER hidden inside FiberFailure", async () => {
     const transport = createRouterTransport(({ service }) => {
-      service(TopologyService, {
-        ingestAssertions: () => ({ acceptedCount: 1 }),
+      service(OperationsService, {
+        advanceServiceOrderOperation: () => ({
+          operationId: "wrong-operation",
+        }),
       })
     })
     const acts = createOpenMspTemporalActivities({
@@ -77,17 +77,18 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
 
     let caught: unknown
     try {
-      await acts.fulfillServiceOrderItemActivity({
+      await acts.applyOrderStepActivity({
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
-        parentWorkflowId: "wf-order-k08",
-        childWorkflowId: "wf-order-k08-item-1",
+        agentExecutionId: "run-k08",
+        compensate: false,
         item: {
           itemCode: "bad-item",
-          orderAction: "FAIL_PROVISION",
+          orderAction: "add",
           blueprintId: "bp-1",
           targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:bad`,
-          serviceCharacteristicsJson: "{}",
+          reliesOnItemCodes: [],
+          plan: { provisioner: "inventory_ledger" },
         },
       })
     } catch (err) {
@@ -97,9 +98,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     expect(caught).toBeInstanceOf(ApplicationFailure)
     expect((caught as ApplicationFailure).nonRetryable).toBe(true)
     expect(ensureApplicationFailure(caught).nonRetryable).toBe(true)
-    expect((caught as ApplicationFailure).type).toBe(
-      "ServiceOrderProvisioningFailed",
-    )
+    expect((caught as ApplicationFailure).type).toBe("OrderOperationConflict")
   })
 
   it("K02 & K09: unconfigured LLM fails closed to OBSERVE_ONLY_UNCONFIGURED and emits terminal trace frame with frameId", async () => {
@@ -1349,255 +1348,6 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       ).toBe("exec-disc-4")
     } finally {
       await mockCpAndProviders.close()
-    }
-  })
-
-  it("K03: executes distinct add/modify/delete/noChange behaviors with prior-state rollback restoration and registered webhook provisioner", async () => {
-    const graphNodes = new Map<
-      string,
-      {
-        sidUri: string
-        sidLayer: SidEntityLayer
-        subtype: string
-        displayName: string
-        propertiesJson: string
-      }
-    >([
-      [
-        `sid:cfs:${DEMO_IDS.tenantFjordBank}:existing-svc`,
-        {
-          sidUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:existing-svc`,
-          sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-          subtype: "CoreBankingService",
-          displayName: "Existing Core Service",
-          propertiesJson: JSON.stringify({
-            tier: "platinum",
-            replicas: 4,
-            environment: "production",
-          }),
-        },
-      ],
-    ])
-
-    const assertionLog: Array<{
-      kind: AssertionKind
-      uri: string
-      attrs: Record<string, unknown>
-    }> = []
-
-    const webhookCalls: Array<{ method: string; body: Record<string, unknown> }> = []
-    const webhookSrv = await startLoopbackServer((req, res) => {
-      const chunks: Array<Buffer> = []
-      req.on("data", (c: Buffer) => chunks.push(c))
-      req.on("end", () => {
-        webhookCalls.push({
-          method: req.method ?? "",
-          body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<
-            string,
-            unknown
-          >,
-        })
-        res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ ok: true }))
-      })
-    })
-
-    const transport = createRouterTransport(({ service }) => {
-      service(TopologyService, {
-        getNode: (req) => {
-          const found = graphNodes.get(req.sidUri)
-          if (!found) {
-            throw new ConnectError("node not found", Code.NotFound)
-          }
-          return { node: found }
-        },
-        ingestAssertions: (req) => {
-          for (const a of req.assertions) {
-            const attrs = JSON.parse(a.attributesJson || "{}") as Record<
-              string,
-              unknown
-            >
-            assertionLog.push({
-              kind: a.assertionKind,
-              uri: a.subjectUri,
-              attrs,
-            })
-            if (a.assertionKind === AssertionKind.NODE_UPSERT) {
-              graphNodes.set(a.subjectUri, {
-                sidUri: a.subjectUri,
-                sidLayer: a.subjectLayer,
-                subtype: a.subjectSubtype,
-                displayName: String(attrs["display_name"] ?? ""),
-                propertiesJson: a.attributesJson,
-              })
-            } else if (a.assertionKind === AssertionKind.NODE_RETIRE) {
-              graphNodes.delete(a.subjectUri)
-            }
-          }
-          return { acceptedCount: req.assertions.length }
-        },
-      })
-    })
-
-    const acts = createOpenMspTemporalActivities({
-      runtimeLayer: Layer.mergeAll(
-        Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
-        makeUnconfiguredObserveOnlyReasoningLayer(),
-        makeScopedMemorySecretVaultLayer({}, { allowDevFallback: true }),
-      ),
-      controlPlaneUrl: "http://127.0.0.1:8080",
-      getBearerToken: () => "tok",
-      allowLoopbackForLocalTest: true,
-    })
-
-    try {
-      const existingUri = `sid:cfs:${DEMO_IDS.tenantFjordBank}:existing-svc`
-      const newUri = `sid:cfs:${DEMO_IDS.tenantFjordBank}:new-svc`
-
-      // 1. `add` -> NODE_UPSERT; compensate -> NODE_RETIRE
-      assertionLog.length = 0
-      const addItem = {
-        itemCode: "item-add",
-        orderAction: "add",
-        blueprintId: "bp-svc",
-        targetCfsUri: newUri,
-        serviceCharacteristicsJson: JSON.stringify({
-          provisioner: "webhook",
-          webhook_url: webhookSrv.url,
-          environment: "staging",
-        }),
-      }
-      const addOut = await acts.fulfillServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        parentWorkflowId: "wf-order-k03",
-        childWorkflowId: "wf-order-k03-add",
-        item: addItem,
-      })
-      expect(addOut.provisionerKind).toBe("webhook")
-      await acts.compensateServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        item: addItem,
-        priorSnapshot: addOut.priorSnapshot,
-        reason: "rollback add",
-      })
-      expect(assertionLog.map((a) => a.kind)).toEqual([
-        AssertionKind.NODE_UPSERT,
-        AssertionKind.NODE_RETIRE,
-      ])
-      expect(webhookCalls.map((c) => c.method)).toEqual(["POST", "DELETE"])
-
-      // 2. `modify` -> NODE_UPSERT (merged); compensate -> NODE_UPSERT restoring EXACT prior properties (NEVER NODE_RETIRE!)
-      assertionLog.length = 0
-      const modItem = {
-        itemCode: "item-modify",
-        orderAction: "modify",
-        blueprintId: "bp-svc",
-        targetCfsUri: existingUri,
-        serviceCharacteristicsJson: JSON.stringify({ replicas: 8 }),
-      }
-      const modOut = await acts.fulfillServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        parentWorkflowId: "wf-order-k03",
-        childWorkflowId: "wf-order-k03-mod",
-        item: modItem,
-      })
-      await acts.compensateServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        item: modItem,
-        priorSnapshot: modOut.priorSnapshot,
-        reason: "rollback modify",
-      })
-      expect(assertionLog.map((a) => a.kind)).toEqual([
-        AssertionKind.NODE_UPSERT,
-        AssertionKind.NODE_UPSERT,
-      ])
-      expect(assertionLog[0]?.attrs["replicas"]).toBe(8)
-      expect(assertionLog[0]?.attrs["tier"]).toBe("platinum")
-      expect(assertionLog[1]?.attrs["replicas"]).toBe(4) // Exact prior state restored!
-      expect(graphNodes.has(existingUri)).toBe(true)
-
-      // 3. `delete` -> NODE_RETIRE; compensate -> NODE_UPSERT restoring prior node!
-      assertionLog.length = 0
-      const delItem = {
-        itemCode: "item-delete",
-        orderAction: "delete",
-        blueprintId: "bp-svc",
-        targetCfsUri: existingUri,
-        serviceCharacteristicsJson: "{}",
-      }
-      const delOut = await acts.fulfillServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        parentWorkflowId: "wf-order-k03",
-        childWorkflowId: "wf-order-k03-del",
-        item: delItem,
-      })
-      expect(graphNodes.has(existingUri)).toBe(false)
-      await acts.compensateServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        item: delItem,
-        priorSnapshot: delOut.priorSnapshot,
-        reason: "rollback delete",
-      })
-      expect(assertionLog.map((a) => a.kind)).toEqual([
-        AssertionKind.NODE_RETIRE,
-        AssertionKind.NODE_UPSERT,
-      ])
-      expect(graphNodes.has(existingUri)).toBe(true)
-
-      // 4. `noChange` -> ZERO mutations on fulfill AND ZERO mutations on compensate!
-      assertionLog.length = 0
-      const noopItem = {
-        itemCode: "item-nochange",
-        orderAction: "noChange",
-        blueprintId: "bp-svc",
-        targetCfsUri: existingUri,
-        serviceCharacteristicsJson: "{}",
-      }
-      const noopOut = await acts.fulfillServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        parentWorkflowId: "wf-order-k03",
-        childWorkflowId: "wf-order-k03-noop",
-        item: noopItem,
-      })
-      expect(noopOut.mutated).toBe(false)
-      await acts.compensateServiceOrderItemActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: "wi-k03",
-        item: noopItem,
-        reason: "rollback noop",
-      })
-      expect(assertionLog).toEqual([])
-
-      // 5. `modify` on missing node MUST fail closed non-retryably!
-      let missingErr: unknown
-      try {
-        await acts.fulfillServiceOrderItemActivity({
-          tenantId: DEMO_IDS.tenantFjordBank,
-          workItemId: "wi-k03",
-          parentWorkflowId: "wf-order-k03",
-          childWorkflowId: "wf-order-k03-missing",
-          item: {
-            itemCode: "item-missing",
-            orderAction: "modify",
-            blueprintId: "bp-svc",
-            targetCfsUri: `sid:cfs:${DEMO_IDS.tenantFjordBank}:does-not-exist`,
-            serviceCharacteristicsJson: "{}",
-          },
-        })
-      } catch (e) {
-        missingErr = e
-      }
-      expect(missingErr).toBeInstanceOf(ApplicationFailure)
-      expect(ensureApplicationFailure(missingErr).nonRetryable).toBe(true)
-    } finally {
-      await webhookSrv.close()
     }
   })
 

@@ -81,6 +81,8 @@ message Blueprint {
   google.protobuf.Timestamp created_at = 17;
   bool gitops_managed = 18;
   string gitops_manifest_sha256 = 19;
+  // Only populated on the effective tenant catalog.
+  string order_unavailable_reason = 20;
 }
 
 message TenantBlueprintOverride {

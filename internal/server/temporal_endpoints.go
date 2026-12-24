@@ -436,26 +436,17 @@ func (s *ControlPlaneServer) mountInternalWorkerEndpoints(mux *http.ServeMux) {
 			return
 		}
 
-		// Record forensic audit seal for every OpenBao KV v2 connector secret lease (`M3H-Q1`)
-		if s.State.PGStore != nil {
-			provID, _ := s.State.ProviderIDs()
-			_, _ = s.State.AppendAuditContext(r.Context(), postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				ActorPseudonymID:    caller.SubjectID,
-				AuthorizedTenantIDs: []string{tenantID},
-				WriteTenantID:       tenantID,
-			}, tenantID, caller, "kms.openbao_secret_leased", "openmsp://connector/"+cb.Id, map[string]any{
-				"connector_binding_id": cb.Id,
-				"agent_execution_id":   strings.TrimSpace(req.AgentExecutionID),
-			})
-		} else {
-			s.State.mu.Lock()
-			s.State.appendAuditLocked(tenantID, caller, "kms.openbao_secret_leased", "openmsp://connector/"+cb.Id, map[string]any{
-				"connector_binding_id": cb.Id,
-				"agent_execution_id":   strings.TrimSpace(req.AgentExecutionID),
-			})
-			s.State.mu.Unlock()
+		// A secret may leave the control plane only after the lease is sealed.
+		provID, _ := s.State.ProviderIDs()
+		_, auditErr := s.State.AppendAuditContext(r.Context(), postgres.SessionContext{
+			ScopeMode: "system_projector", ProviderID: provID, ActorRole: caller.Role,
+			ActorPseudonymID: caller.SubjectID, AuthorizedTenantIDs: []string{tenantID}, WriteTenantID: tenantID,
+		}, tenantID, caller, "kms.openbao_secret_leased", "openmsp://connector/"+cb.Id, map[string]any{
+			"connector_binding_id": cb.Id, "agent_execution_id": strings.TrimSpace(req.AgentExecutionID),
+		})
+		if auditErr != nil {
+			writeTMFError(w, http.StatusServiceUnavailable, "503", "could not record the connector lease")
+			return
 		}
 
 		writeTMFJSON(w, http.StatusOK, map[string]any{

@@ -86,57 +86,41 @@ export interface IncidentTriageWorkflowOutput {
 export type NormalizedOrderItemAction = "add" | "modify" | "delete" | "noChange"
 
 export type ServiceOrderProvisionerKind =
-  | "kubernetes"
-  | "gitops"
-  | "webhook"
-  | "inventory_ledger"
-
-export interface ServiceOrderPriorSnapshot {
-  readonly existed: boolean
-  readonly sidUri: string
-  readonly sidLayer: number
-  readonly subtype: string
-  readonly displayName: string
-  readonly propertiesJson: string
-  readonly providerStateJson?: string
-}
+  "kubernetes" | "gitops" | "webhook" | "role_grant" | "inventory_ledger"
 
 export interface ServiceOrderItemSpec {
   readonly itemCode: string
-  readonly orderAction: string
+  readonly orderAction: NormalizedOrderItemAction
   readonly blueprintId: string
   readonly targetCfsUri: string
-  readonly serviceCharacteristicsJson: string
-  readonly reliesOnItemCodes?: ReadonlyArray<string>
+  readonly reliesOnItemCodes: ReadonlyArray<string>
+  readonly plan: {
+    readonly provisioner: ServiceOrderProvisionerKind
+    readonly connectorBindingId?: string
+    readonly connectorBindingVersion?: string
+  }
 }
 
 export interface ServiceOrderWorkflowInput {
   readonly tenantId: string
   readonly workItemId: string
   readonly title: string
-  readonly blueprintId?: string
-  readonly targetResourceUri?: string
-  readonly connectorBindingId?: string
   readonly items: ReadonlyArray<ServiceOrderItemSpec>
 }
 
 export interface ServiceOrderItemChildInput {
   readonly tenantId: string
   readonly workItemId: string
-  readonly parentWorkflowId: string
-  readonly connectorBindingId?: string
+  readonly compensate: boolean
   readonly item: ServiceOrderItemSpec
 }
 
+export interface OrderRun extends ServiceOrderItemChildInput {
+  readonly agentExecutionId: string
+}
+
 export interface ServiceOrderItemChildOutput {
-  readonly tenantId: string
   readonly itemCode: string
-  readonly childWorkflowId: string
-  readonly provisionedResourceUri: string
-  readonly normalizedAction: NormalizedOrderItemAction
-  readonly provisionerKind: ServiceOrderProvisionerKind
-  readonly priorSnapshot?: ServiceOrderPriorSnapshot
-  readonly providerReference?: string
   readonly mutated: boolean
 }
 
@@ -381,7 +365,7 @@ export interface OpenMspTemporalActivities {
     readonly targetState: string
     readonly reason: string
     readonly commentMd: string
-    readonly idempotencyKey?: string
+    readonly idempotencyKey: string
   }): Promise<{ readonly tenantId: string; readonly state: string }>
 
   transitionServiceOrderItemStateActivity(input: {
@@ -389,31 +373,22 @@ export interface OpenMspTemporalActivities {
     readonly workItemId: string
     readonly itemCode: string
     readonly targetItemState: string
-    readonly provisionedTargetCfsUri?: string
-    readonly idempotencyKey?: string
+    readonly idempotencyKey: string
   }): Promise<{
     readonly tenantId: string
     readonly itemCode: string
     readonly state: string
   }>
 
-  fulfillServiceOrderItemActivity(
-    input: ServiceOrderItemChildInput & { readonly childWorkflowId: string },
-  ): Promise<ServiceOrderItemChildOutput>
+  startOrderRunActivity(
+    input: ServiceOrderItemChildInput & { readonly workflowId: string; readonly runId: string }
+  ): Promise<string>
 
-  compensateServiceOrderItemActivity(input: {
-    readonly tenantId: string
-    readonly workItemId: string
-    readonly connectorBindingId?: string
-    readonly item: ServiceOrderItemSpec
-    readonly priorSnapshot?: ServiceOrderPriorSnapshot
-    readonly reconcileInFlight?: boolean
-    readonly reason: string
-  }): Promise<{
-    readonly tenantId: string
-    readonly compensatedItemCode: string
-    readonly skippedNoChange?: boolean
-  }>
+  applyOrderStepActivity(input: OrderRun): Promise<ServiceOrderItemChildOutput>
+
+  finishOrderRunActivity(
+    input: OrderRun & { readonly failed: boolean }
+  ): Promise<void>
 
   loadDiscoveryBindingActivity(
     input: TopologyDiscoveryRefreshInput,

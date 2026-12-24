@@ -30,6 +30,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
@@ -613,7 +614,7 @@ func TestV101Regression_D21_D24_ZitadelPreflightAndOTLPPartialSuccess(t *testing
 // =============================================================================
 
 func TestV101Regression_B01_B02_B06_B07_B08_B15_B22_WorkItemsAndCatalog(t *testing.T) {
-	_, _, srv, leadJWT, _ := v101StartMemServer(t)
+	st, _, srv, leadJWT, _ := v101StartMemServer(t)
 	ctx := context.Background()
 	ops := openmspv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
 	cat := openmspv1connect.NewCatalogServiceClient(srv.Client(), srv.URL)
@@ -679,23 +680,33 @@ func TestV101Regression_B01_B02_B06_B07_B08_B15_B22_WorkItemsAndCatalog(t *testi
 		}
 		curVer = tr.Msg.WorkItem.Version
 	}
+	inventory := testutil.PublishInventory(t, srv, leadJWT)
 	ord, err := ops.CreateWorkItem(ctx, v101AuthReq(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantOsloLogisticsID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 		Title:    "B06/K11 Compensation Failed Order",
 		OrderItems: []*v1.ServiceOrderItem{
-			{ItemCode: "step-a", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
+			{BlueprintId: inventory, ItemCode: "step-a", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
 		},
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("create order: %v", err)
+	}
+	workerJWT, err := st.TokenAuth.MintDevToken(id.NewV7(), "agent_worker", id.DemoTenantOsloLogisticsID, time.Hour, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.TransitionWorkItem(ctx, v101AuthReq(&v1.TransitionWorkItemRequest{
+		TenantId: id.DemoTenantOsloLogisticsID, WorkItemId: ord.Msg.WorkItem.Id, TargetLifecycleState: "IN_PROGRESS",
+	}, workerJWT)); err != nil {
+		t.Fatal(err)
 	}
 	trOrd, err := ops.TransitionServiceOrderItem(ctx, v101AuthReq(&v1.TransitionServiceOrderItemRequest{
 		TenantId:        id.DemoTenantOsloLogisticsID,
 		OrderWorkItemId: ord.Msg.WorkItem.Id,
 		ItemCode:        "step-a",
 		TargetItemState: "COMPENSATION_FAILED",
-	}, leadJWT))
+	}, workerJWT))
 	if err != nil || trOrd.Msg.ParentOrderLifecycleState != "COMPENSATION_FAILED" {
 		t.Fatalf("K11: expected parent COMPENSATION_FAILED, got err=%v state=%q", err, trOrd.Msg.GetParentOrderLifecycleState())
 	}

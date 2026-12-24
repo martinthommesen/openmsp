@@ -663,64 +663,54 @@ func (s *ControlPlaneServer) ResolveEffectiveCatalog(ctx context.Context, req *c
 		return nil, err
 	}
 
-	var out []*v1.Blueprint
+	var sess postgres.SessionContext
 	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
-		}
-		bps, lErr := s.State.PGStore.ListBlueprints(ctx, sess)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		ovs, _ := s.State.PGStore.ListTenantBlueprintOverrides(ctx, sess, tenantID)
-		ovMap := make(map[string]*v1.TenantBlueprintOverride, len(ovs))
-		for _, ov := range ovs {
-			ovMap[overrideKey(tenantID, ov.BlueprintKey, ov.CompatibleMajorVersion)] = ov
-		}
-		for _, bp := range bps {
-			if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
-				continue
-			}
-			if bp.OwnerTenantId != "" && bp.OwnerTenantId != tenantID {
-				continue
-			}
-			eff := proto.Clone(bp).(*v1.Blueprint)
-			if ov, ok := ovMap[overrideKey(tenantID, bp.Key, bp.MajorVersion)]; ok && ov.Enabled {
-				if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
-					eff.MaxAutonomyTier = ov.AutonomyCap
-				}
-				if mergedJSON, mErr := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson); mErr == nil && mergedJSON != "" {
-					eff.JsonSchema = mergedJSON
-				}
-				eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
-			}
-			out = append(out, eff)
+		sess, err = s.State.SessionForCallerContext(ctx, caller, PermReadPortal, "", false, minZed)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		s.State.mu.RLock()
-		for _, bp := range s.State.blueprints {
-			if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
-				continue
-			}
-			if bp.OwnerTenantId != "" && bp.OwnerTenantId != tenantID {
-				continue
-			}
-			eff := proto.Clone(bp).(*v1.Blueprint)
-			if ov, ok := s.State.overrides[overrideKey(tenantID, bp.Key, bp.MajorVersion)]; ok && ov.Enabled {
-				if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
-					eff.MaxAutonomyTier = ov.AutonomyCap
-				}
-				if mergedJSON, mErr := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson); mErr == nil && mergedJSON != "" {
-					eff.JsonSchema = mergedJSON
-				}
-				eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
-			}
-			out = append(out, eff)
-		}
-		s.State.mu.RUnlock()
+		defer s.State.mu.RUnlock()
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	catalog, err := s.creationCatalog(ctx, sess, tenantID)
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
+	}
+	bindings, err := s.orderBindings(ctx, sess, tenantID)
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
+	}
+	out := make([]*v1.Blueprint, 0, len(catalog.byID))
+	for _, bp := range catalog.byID {
+		if bp.Status != v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED {
+			continue
+		}
+		eff := proto.Clone(bp).(*v1.Blueprint)
+		if ov := catalog.overrides[overrideKey(tenantID, bp.Key, bp.MajorVersion)]; ov != nil {
+			if ov.AutonomyCap != v1.AutonomyTier_AUTONOMY_TIER_UNSPECIFIED && ov.AutonomyCap < eff.MaxAutonomyTier {
+				eff.MaxAutonomyTier = ov.AutonomyCap
+			}
+			merged, err := blueprint.MergeLayer2SchemaJSON(eff.JsonSchema, ov.SchemaSubtypePatchJson)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("invalid catalog override for %s: %w", bp.Key, err))
+			}
+			eff.JsonSchema = merged
+			eff.CelRules = overlayEffectiveBlueprintCEL(eff.CelRules, ov.CelGuardExtensions)
+		}
+		if bp.Kind == v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC {
+			if _, planErr := planOrder(tenantID, bp, bindings, s.State.Drivers.K8sConnectorEnabled); planErr != nil {
+				eff.OrderUnavailableReason = planErr.Error()
+			}
+		}
+		out = append(out, eff)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key == out[j].Key {
+			return isBetterBlueprintVersion(out[i], out[j])
+		}
+		return out[i].Key < out[j].Key
+	})
 	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
 	if pErr != nil {
 		return nil, pErr

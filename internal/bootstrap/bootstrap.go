@@ -18,6 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/demo"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
@@ -587,62 +588,6 @@ func applyNeo4jConstraints(ctx context.Context, uris []string, user, pass, caFil
 	return nil
 }
 
-func day1Layer1Blueprints(providerID string) []*v1.Blueprint {
-	return []*v1.Blueprint{
-		{
-			Id:                      id.DemoBlueprintK8sNamespaceID,
-			ProviderId:              providerID,
-			Key:                     "k8s.namespace.provision",
-			MajorVersion:            1,
-			MinorVersion:            2,
-			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-			Title:                   "Provision Isolated Kubernetes Namespace",
-			Description:             "Creates a NetworkPolicy-isolated namespace, OpenBao ExternalSecret binding, and ArgoCD ApplicationSet target.",
-			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["namespace_slug","environment","cpu_quota_cores","cost_center"],"properties":{"namespace_slug":{"type":"string","pattern":"^[a-z0-9-]{3,32}$"},"environment":{"type":"string","enum":["dev","staging","production"]},"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":64},"cost_center":{"type":"string"}}}`,
-			UiFormLayoutJson:        `{"sections":[{"title":"Namespace Quota & Isolation","fields":["namespace_slug","environment","cpu_quota_cores","cost_center"]}]}`,
-			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "RESOLVED" || fields["namespace_slug"] != ""`, TeamRoutingExpr: `environment == "production" ? "platform-k8s" : "sre-payments"`},
-			FulfillmentWorkflowName: "provisionK8sNamespaceWorkflow",
-			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/k8s-namespace@v1.2.0",
-		},
-		{
-			Id:                      id.DemoBlueprintArgoCdRollbackID,
-			ProviderId:              providerID,
-			Key:                     "gitops.argocd.rollback",
-			MajorVersion:            1,
-			MinorVersion:            0,
-			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW,
-			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-			Title:                   "ArgoCD Revision Rollback & Health Verification",
-			Description:             "Pins or reverts an ArgoCD Application to the last healthy Git commit SHA and verifies Prometheus 5xx recovery.",
-			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["target_sid_uri","target_revision","verify_prometheus_query"],"properties":{"target_sid_uri":{"type":"string"},"target_revision":{"type":"string"},"verify_prometheus_query":{"type":"string"}}}`,
-			UiFormLayoutJson:        `{"sections":[{"title":"Rollback Target","fields":["target_sid_uri","target_revision","verify_prometheus_query"]}]}`,
-			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "CLOSED" || from_state == "RESOLVED"`, TeamRoutingExpr: `"sre-payments"`},
-			FulfillmentWorkflowName: "argoCdRollbackRemediationWorkflow",
-			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS,
-			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0",
-		},
-		{
-			Id:                      id.DemoBlueprintJitRoleAccessID,
-			ProviderId:              providerID,
-			Key:                     "iam.zitadel.jit-group",
-			MajorVersion:            1,
-			MinorVersion:            1,
-			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-			Title:                   "Time-Boxed Zitadel OIDC Role Grant",
-			Description:             "Grants temporary group membership with automatic SpiceDB tuple expiry.",
-			JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["role_slug","duration_hours","business_reason"],"properties":{"role_slug":{"type":"string","enum":["db-readonly","logs-investigator","release-approver"]},"duration_hours":{"type":"integer","minimum":1,"maximum":24},"business_reason":{"type":"string"}}}`,
-			UiFormLayoutJson:        `{"sections":[{"title":"Access Scope","fields":["role_slug","duration_hours","business_reason"]}]}`,
-			CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `true`, TeamRoutingExpr: `"platform-k8s"`},
-			FulfillmentWorkflowName: "grantTimeBoxedRoleWorkflow",
-			MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-			GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/jit-role@v1.1.0",
-		},
-	}
-}
-
 // Only the first installation appoints an administrator. Later reconciliations
 // follow the persisted root policy, including suspension and JIT requirements.
 func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admin string, initial, allowGlobal, demo bool) (string, error) {
@@ -762,7 +707,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}); err != nil {
 		return Result{}, err
 	}
-	for _, bp := range day1Layer1Blueprints(provID) {
+	for _, bp := range blueprint.Starters(provID) {
 		if err := store.EnsureStarterBlueprintIfMissing(ctx, adminSess, bp); err != nil {
 			return Result{}, err
 		}
@@ -1023,13 +968,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			PrimaryResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api", ImpactedCfsUris: []string{"sid:cfs:fjordbank:instant-payments"},
 			BlueprintId: id.DemoBlueprintArgoCdRollbackID, SlaPolicyId: id.DemoSlaPolicyPlatinumID, Version: 2,
 		},
-		{
-			Id: id.DemoWorkItemOsloOrder2018ID, TenantId: tOslo, Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-			DisplayKey: "OL-ORD-2018", Title: "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
-			LifecycleState: "IN_PROGRESS", Severity: v1.SeverityLevel_SEVERITY_LEVEL_MINOR, Priority: 3,
-			Visibility: v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, RequesterPseudonymId: id.DemoActorMajaID,
-			AssignedTeamId: id.DemoTeamPlatformK8sID, BlueprintId: id.DemoBlueprintK8sNamespaceID, Version: 1,
-		},
+		demo.CompletedOrder(now),
 		{
 			Id: id.DemoWorkItemBergen3009ID, TenantId: tBergen, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 			DisplayKey: "BE-INC-3009", Title: "Staging SCADA Telemetry Buffer Consumer Lag > 15s",
@@ -1048,8 +987,18 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		sess := adminSess
 		sess.WriteTenantID = wi.TenantId
 		pins := make(blueprint.Pins)
-		if wi.BlueprintId != "" {
-			bp, err := store.GetBlueprint(ctx, sess, wi.BlueprintId)
+		ids := []string{wi.BlueprintId}
+		for _, line := range wi.OrderItems {
+			ids = append(ids, line.BlueprintId)
+		}
+		for _, bpID := range ids {
+			if bpID == "" {
+				continue
+			}
+			if _, ok := pins[bpID]; ok {
+				continue
+			}
+			bp, err := store.GetBlueprint(ctx, sess, bpID)
 			if err != nil {
 				return Result{}, fmt.Errorf("load seed blueprint: %w", err)
 			}

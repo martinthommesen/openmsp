@@ -1,3 +1,4 @@
+import {appendTraceFrame} from "./trace.js"
 import { Code } from "@connectrpc/connect"
 import {
   chunkGraphAssertions,
@@ -9,7 +10,6 @@ import {
   DAY1_CONNECTOR_REGISTRY,
   DAY1_MCP_TOOLS_BY_NAME,
   type ExecutionPlane,
-  isValidSidUri,
   KubernetesDiscoveryError,
   type McpToolDefinition,
   MissingCapabilityTokenError,
@@ -21,15 +21,12 @@ import {
   verifyKubernetesWorkloadReady,
 } from "@openmsp/connector-sdk"
 import {
-  AssertionKind,
   callRpc,
   type ConnectorBinding,
-  FreshnessPolicy,
   newUuidV7,
   OpenMspRpc,
   PolicyOutcome,
   RpcCallError,
-  SidEntityLayer,
   TracePhase,
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
@@ -49,18 +46,8 @@ import {
 } from "./bindings.js"
 import { UNCONFIGURED_REASONING_MODEL_ID } from "../ai/reasoning.js"
 import { TriageReasoningModel } from "../ai/reasoning.js"
-import type {
-  NormalizedOrderItemAction,
-  OpenMspTemporalActivities,
-  ServiceOrderPriorSnapshot,
-  ServiceOrderProvisionerKind,
-} from "./contracts.js"
-import {
-  createDefaultServiceOrderProvisioners,
-  normalizeOrderItemAction,
-  resolveProvisionerKind,
-  type ServiceOrderProvisioner,
-} from "./provisioners.js"
+import type { OpenMspTemporalActivities } from "./contracts.js"
+import {applyOrderStep, startOrderRun, finishOrderRun} from "./order_operations.js"
 
 export interface TemporalActivityRuntimeOptions {
   readonly runtimeLayer: Layer.Layer<
@@ -72,10 +59,6 @@ export interface TemporalActivityRuntimeOptions {
   readonly getBearerToken: () => string | Promise<string>
   readonly toolRegistry?: ReadonlyMap<string, McpToolDefinition<any, any, any, any>>
   readonly connectorRegistry?: ReadonlyArray<ConnectorDefinition<any, any>>
-  readonly serviceOrderProvisioners?: Partial<
-    Record<ServiceOrderProvisionerKind, ServiceOrderProvisioner>
-  >
-  readonly priorSnapshotStore?: Map<string, ServiceOrderPriorSnapshot>
   readonly allowLoopbackForLocalTest?: boolean
   readonly k8sConnectorEnabled?: boolean
   readonly fetchFn?: typeof globalThis.fetch
@@ -179,12 +162,6 @@ export const createOpenMspTemporalActivities = (
   const k8sEnabled = isKubernetesConnectorEnabledFromEnv(options.k8sConnectorEnabled)
   const connectorRegistry = options.connectorRegistry ?? DAY1_CONNECTOR_REGISTRY
   const registry = options.toolRegistry ?? DAY1_MCP_TOOLS_BY_NAME
-  const provisioners = createDefaultServiceOrderProvisioners(
-    options.serviceOrderProvisioners,
-  )
-  const priorSnapshotStore =
-    options.priorSnapshotStore ?? new Map<string, ServiceOrderPriorSnapshot>()
-
   const transportLayer = options.allowLoopbackForLocalTest
     ? Layer.succeed(ConnectorHttpTransportConfig, {
         allowLoopbackForLocalTest: true,
@@ -196,67 +173,6 @@ export const createOpenMspTemporalActivities = (
   const runActivityEffect = <A, E>(
     eff: Effect.Effect<A, E, OpenMspRpc | TriageReasoningModel | SecretVault>,
   ): Promise<A> => runEffectActivity(eff, fullLayer)
-
-  const appendTraceFrame = (
-    rpc: OpenMspRpc["Type"],
-    params: {
-      readonly tenantId: string
-      readonly agentExecutionId: string
-      readonly stepIndex: bigint
-      readonly phase: TracePhase
-      readonly summary: string
-      readonly tokenizedDetailJson: string
-      readonly frameId: string
-    },
-  ) =>
-    callRpc("IntelligenceService.AppendAgentTraceFrames", (signal) =>
-      rpc.intelligence.appendAgentTraceFrames(
-        {
-          tenantId: params.tenantId,
-          agentExecutionId: params.agentExecutionId,
-          frames: [
-            {
-              stepIndex: params.stepIndex,
-              phase: params.phase,
-              summary: params.summary,
-              tokenizedDetailJson: params.tokenizedDetailJson,
-              frameId: params.frameId,
-            },
-          ],
-        },
-        { signal },
-      ),
-    )
-
-  const bestEffortTransitionOrderItem = (
-    rpc: OpenMspRpc["Type"],
-    req: {
-      readonly idempotencyKey: string
-      readonly tenantId: string
-      readonly orderWorkItemId: string
-      readonly itemCode: string
-      readonly targetItemState: string
-      readonly provisionedTargetCfsUri?: string
-    },
-  ) => {
-    if (
-      !req.orderWorkItemId ||
-      !rpc.operations ||
-      typeof rpc.operations.transitionServiceOrderItem !== "function"
-    ) {
-      return Effect.void
-    }
-    return callRpc("OperationsService.TransitionServiceOrderItem", (signal) =>
-      rpc.operations.transitionServiceOrderItem(req, { signal }),
-    ).pipe(
-      Effect.asVoid,
-      Effect.catchIf(
-        (err): err is RpcCallError =>
-          err instanceof RpcCallError && (err.code === 5 || err.code === 12),
-        () => Effect.void,
-      ),
-    )
-  }
 
   return {
     prepareAndEvaluateTriageActivity: (input) =>
@@ -305,49 +221,52 @@ export const createOpenMspTemporalActivities = (
             frameId: `${agentExecutionId}:observe`,
           })
 
-          const [blastRadius, recentChanges, initialBindingOpt] = yield* Effect.all(
-            [
-              callRpc("TopologyService.GetBlastRadius", (signal) =>
-                rpc.topology.getBlastRadius(
-                  {
-                    targetTenantId: input.tenantId,
-                    targetSidUris: [input.affectedResourceUri],
-                  },
-                  { signal },
+          const [blastRadius, recentChanges, initialBindingOpt] =
+            yield* Effect.all(
+              [
+                callRpc("TopologyService.GetBlastRadius", (signal) =>
+                  rpc.topology.getBlastRadius(
+                    {
+                      targetTenantId: input.tenantId,
+                      targetSidUris: [input.affectedResourceUri],
+                    },
+                    { signal },
+                  ),
                 ),
-              ),
-              callRpc("TopologyService.CorrelateRecentChanges", (signal) =>
-                rpc.topology.correlateRecentChanges(
-                  {
-                    tenantId: input.tenantId,
-                    originSidUri: input.affectedResourceUri,
-                    lookbackSeconds: 7200,
-                    maxHops: 4,
-                  },
-                  { signal },
+                callRpc("TopologyService.CorrelateRecentChanges", (signal) =>
+                  rpc.topology.correlateRecentChanges(
+                    {
+                      tenantId: input.tenantId,
+                      originSidUri: input.affectedResourceUri,
+                      lookbackSeconds: 7200,
+                      maxHops: 4,
+                    },
+                    { signal },
+                  ),
                 ),
-              ),
-              input.connectorBindingId &&
-              rpc.connector &&
-              typeof rpc.connector.getConnectorBinding === "function"
-                ? callRpc("ConnectorService.GetConnectorBinding", (signal) =>
-                    rpc.connector.getConnectorBinding(
-                      {
-                        tenantId: input.tenantId,
-                        connectorBindingId: input.connectorBindingId,
-                      },
-                      { signal },
-                    ),
-                  ).pipe(Effect.option)
-                : Effect.succeed(Option.none()),
-            ],
-            { concurrency: 3 },
-          )
+                input.connectorBindingId &&
+                rpc.connector &&
+                typeof rpc.connector.getConnectorBinding === "function"
+                  ? callRpc("ConnectorService.GetConnectorBinding", (signal) =>
+                      rpc.connector.getConnectorBinding(
+                        {
+                          tenantId: input.tenantId,
+                          connectorBindingId: input.connectorBindingId,
+                        },
+                        { signal },
+                      ),
+                    ).pipe(Effect.option)
+                  : Effect.succeed(Option.none()),
+              ],
+              { concurrency: 3 },
+            )
 
           const hypothesis = yield* model.synthesizeRemediation({
             tenantId: input.tenantId,
             alarmProblem:
-              input.specificProblem || input.probableCause || "Service degradation",
+              input.specificProblem ||
+              input.probableCause ||
+              "Service degradation",
             affectedResourceUri: input.affectedResourceUri,
             impactedServices: blastRadius.authorizedImpactedServices,
             recentChanges: recentChanges.changes,
@@ -359,8 +278,10 @@ export const createOpenMspTemporalActivities = (
 
           // C-02: Strip any untrusted `endpoint_url` proposed by the LLM; base origin is strictly
           // locked to PostgreSQL `ConnectorBinding.configPayloadJson`!
-          const { endpoint_url: _strippedUntrustedEndpoint, ...sanitizedModelInput } =
-            hypothesis.proposedToolInput
+          const {
+            endpoint_url: _strippedUntrustedEndpoint,
+            ...sanitizedModelInput
+          } = hypothesis.proposedToolInput
 
           const proposedTargetUri =
             typeof sanitizedModelInput["target_sid_uri"] === "string"
@@ -408,20 +329,27 @@ export const createOpenMspTemporalActivities = (
                   outcome: params.gateOutcome,
                   denyReasons: params.reasons,
                   ...(params.sourceConnectorBindingId
-                    ? { sourceConnectorBindingId: params.sourceConnectorBindingId }
+                    ? {
+                        sourceConnectorBindingId:
+                          params.sourceConnectorBindingId,
+                      }
                     : {}),
                 }),
                 frameId: `${agentExecutionId}:${params.frameSuffix}`,
               })
               const b = params.remediationBinding
               const plane: ExecutionPlane =
-                b?.executionPlane === "EDGE_MTLS" ? "EDGE_MTLS" : "CONTROL_PLANE"
+                b?.executionPlane === "EDGE_MTLS"
+                  ? "EDGE_MTLS"
+                  : "CONTROL_PLANE"
               return {
                 tenantId: input.tenantId,
                 agentExecutionId,
                 connectorBindingId: b?.id || "",
                 ...(params.sourceConnectorBindingId
-                  ? { sourceConnectorBindingId: params.sourceConnectorBindingId }
+                  ? {
+                      sourceConnectorBindingId: params.sourceConnectorBindingId,
+                    }
                   : {}),
                 executionPlane: plane,
                 edgeZone: b?.edgeZone || "",
@@ -506,7 +434,9 @@ export const createOpenMspTemporalActivities = (
             return yield* returnTerminalObserve({
               gateOutcome: "OBSERVE_ONLY_OR_DENIED",
               executionStatus: "DENIED_BY_POLICY",
-              reasons: [`read_only_tool_not_valid_remediation:${proposedToolName}`],
+              reasons: [
+                `read_only_tool_not_valid_remediation:${proposedToolName}`,
+              ],
               sourceConnectorBindingId: fallbackSourceId,
               summary: `Remediation proposal downgraded: read_only tool "${proposedToolName}" cannot mutate`,
               frameSuffix: "denied-readonly-tool",
@@ -530,7 +460,10 @@ export const createOpenMspTemporalActivities = (
             tenantId: input.tenantId,
             initialConnectorBindingId: input.connectorBindingId,
             ...(input.sourceConnectorBindingId
-              ? { initialSourceConnectorBindingId: input.sourceConnectorBindingId }
+              ? {
+                  initialSourceConnectorBindingId:
+                    input.sourceConnectorBindingId,
+                }
               : {}),
             ...(initialBinding ? { initialBinding } : {}),
             targetResourceUri: expectedResourceUri,
@@ -545,16 +478,20 @@ export const createOpenMspTemporalActivities = (
               gateOutcome: "OBSERVE_ONLY_OR_DENIED",
               executionStatus: "DENIED_BY_POLICY",
               reasons: [bindingResolution.reason],
-              sourceConnectorBindingId: bindingResolution.sourceConnectorBindingId,
+              sourceConnectorBindingId:
+                bindingResolution.sourceConnectorBindingId,
               summary: `Remediation proposal downgraded: ${bindingResolution.reason}`,
               frameSuffix: "denied-binding-resolution",
             })
           }
 
           const binding = bindingResolution.binding
-          const sourceConnectorBindingId = bindingResolution.sourceConnectorBindingId
+          const sourceConnectorBindingId =
+            bindingResolution.sourceConnectorBindingId
           const executionPlane: ExecutionPlane =
-            binding?.executionPlane === "EDGE_MTLS" ? "EDGE_MTLS" : "CONTROL_PLANE"
+            binding?.executionPlane === "EDGE_MTLS"
+              ? "EDGE_MTLS"
+              : "CONTROL_PLANE"
           const edgeZone = binding?.edgeZone || ""
           const secretRefUri = binding?.secretRefUri || ""
           const configuredEndpoint = extractEndpointFromBindingConfig(
@@ -571,10 +508,12 @@ export const createOpenMspTemporalActivities = (
           }
           const proposedToolInputJson = JSON.stringify(enrichedToolInput)
           const expectedPreconditionRevision =
-            typeof enrichedToolInput["expected_current_revision"] === "string" &&
+            typeof enrichedToolInput["expected_current_revision"] ===
+              "string" &&
             enrichedToolInput["expected_current_revision"].trim() !== ""
               ? enrichedToolInput["expected_current_revision"].trim()
-              : typeof enrichedToolInput["expected_resource_version"] === "string" &&
+              : typeof enrichedToolInput["expected_resource_version"] ===
+                    "string" &&
                   enrichedToolInput["expected_resource_version"].trim() !== ""
                 ? enrichedToolInput["expected_resource_version"].trim()
                 : ""
@@ -598,7 +537,8 @@ export const createOpenMspTemporalActivities = (
                   proposedToolInputJson,
                   modelReportedConfidence: hypothesis.confidence,
                   connectorBindingId: effectiveBindingId,
-                  expectedTargetPreconditionRevision: expectedPreconditionRevision,
+                  expectedTargetPreconditionRevision:
+                    expectedPreconditionRevision,
                 },
                 { signal },
               ),
@@ -636,7 +576,9 @@ export const createOpenMspTemporalActivities = (
                 approvalRequestId: decision.approvalRequestId,
                 executionPlane,
                 remediationConnectorBindingId: effectiveBindingId,
-                ...(sourceConnectorBindingId ? { sourceConnectorBindingId } : {}),
+                ...(sourceConnectorBindingId
+                  ? { sourceConnectorBindingId }
+                  : {}),
               }),
               frameId: `${agentExecutionId}:awaiting-approval:${decision.approvalRequestId}`,
             })
@@ -661,7 +603,9 @@ export const createOpenMspTemporalActivities = (
           }
 
           const reasons =
-            decision.denyReasons.length > 0 ? decision.denyReasons : ["policy_denied"]
+            decision.denyReasons.length > 0
+              ? decision.denyReasons
+              : ["policy_denied"]
           return yield* returnTerminalObserve({
             gateOutcome: "OBSERVE_ONLY_OR_DENIED",
             executionStatus: "DENIED_BY_POLICY",
@@ -1098,7 +1042,8 @@ export const createOpenMspTemporalActivities = (
           if (outcome !== "FAILED" && outcome !== "RECONCILIATION_REQUIRED") {
             return yield* commitIncident(rpc, input)
           }
-          const executionStatus = outcome === "FAILED" ? "REMEDIATION_FAILED" : outcome
+          const executionStatus =
+            outcome === "FAILED" ? "REMEDIATION_FAILED" : outcome
           yield* appendTraceFrame(rpc, {
             tenantId,
             agentExecutionId,
@@ -1276,7 +1221,8 @@ export const createOpenMspTemporalActivities = (
           ).pipe(
             Effect.catchIf(
               (err): err is RpcCallError =>
-                err instanceof RpcCallError && (err.code === 5 || err.code === 9),
+                err instanceof RpcCallError &&
+                (err.code === 5 || err.code === 9),
               () => Effect.void,
             ),
           )
@@ -1288,15 +1234,12 @@ export const createOpenMspTemporalActivities = (
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          if (input.workItemId) {
-            const idemKey =
-              input.idempotencyKey && input.idempotencyKey.trim() !== ""
-                ? input.idempotencyKey.trim()
-                : `so-state-${input.workItemId}-${input.targetState}`
-            yield* callRpc("OperationsService.TransitionWorkItem", (signal) =>
+          const { workItem } = yield* callRpc(
+            "OperationsService.TransitionWorkItem",
+            (signal) =>
               rpc.operations.transitionWorkItem(
                 {
-                  idempotencyKey: idemKey,
+                  idempotencyKey: input.idempotencyKey,
                   tenantId: input.tenantId,
                   workItemId: input.workItemId,
                   targetLifecycleState: input.targetState,
@@ -1306,8 +1249,15 @@ export const createOpenMspTemporalActivities = (
                 },
                 { signal },
               ),
+          )
+          if (
+            workItem?.id !== input.workItemId ||
+            workItem.tenantId !== input.tenantId ||
+            workItem.lifecycleState !== input.targetState
+          )
+            return yield* Effect.fail(
+              new Error("Service order transition was not confirmed"),
             )
-          }
           return { tenantId: input.tenantId, state: input.targetState }
         }),
       ),
@@ -1316,20 +1266,28 @@ export const createOpenMspTemporalActivities = (
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          const idemKey =
-            input.idempotencyKey && input.idempotencyKey.trim() !== ""
-              ? input.idempotencyKey.trim()
-              : `so-item-state-${input.workItemId}-${input.itemCode}-${input.targetItemState}`
-          yield* bestEffortTransitionOrderItem(rpc, {
-            idempotencyKey: idemKey,
-            tenantId: input.tenantId,
-            orderWorkItemId: input.workItemId,
-            itemCode: input.itemCode,
-            targetItemState: input.targetItemState,
-            ...(input.provisionedTargetCfsUri
-              ? { provisionedTargetCfsUri: input.provisionedTargetCfsUri }
-              : {}),
-          })
+          const result = yield* callRpc(
+            "OperationsService.TransitionServiceOrderItem",
+            (signal) =>
+              rpc.operations.transitionServiceOrderItem(
+                {
+                  idempotencyKey: input.idempotencyKey,
+                  tenantId: input.tenantId,
+                  orderWorkItemId: input.workItemId,
+                  itemCode: input.itemCode,
+                  targetItemState: input.targetItemState,
+                },
+                { signal },
+              ),
+          )
+          if (
+            result.orderItem?.itemCode !== input.itemCode ||
+            result.orderItem.itemState !== input.targetItemState
+          ) {
+            return yield* Effect.fail(
+              new Error("Service order item transition was not confirmed"),
+            )
+          }
           return {
             tenantId: input.tenantId,
             itemCode: input.itemCode,
@@ -1338,435 +1296,12 @@ export const createOpenMspTemporalActivities = (
         }),
       ),
 
-    fulfillServiceOrderItemActivity: (input) =>
-      runActivityEffect(
-        Effect.gen(function* () {
-          const rpc = yield* OpenMspRpc
-          let characteristics: Record<string, unknown> = {}
-          try {
-            const parsed = JSON.parse(
-              input.item.serviceCharacteristicsJson || "{}",
-            ) as unknown
-            if (isRecord(parsed)) {
-              characteristics = parsed
-            }
-          } catch {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `Invalid serviceCharacteristicsJson on item "${input.item.itemCode}"`,
-                "InvalidServiceCharacteristics",
-              ),
-            )
-          }
+    startOrderRunActivity: (input) => runActivityEffect(startOrderRun(input)),
 
-          const normalizedOrFail = yield* Effect.try({
-            try: () => normalizeOrderItemAction(input.item.orderAction),
-            catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-          })
+    applyOrderStepActivity: (input) =>
+      runActivityEffect(applyOrderStep(input, k8sEnabled)),
 
-          if (
-            characteristics["simulateFailure"] === true ||
-            normalizedOrFail === "FAIL_PROVISION"
-          ) {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `Provisioning failed for service order item "${input.item.itemCode}"`,
-                "ServiceOrderProvisioningFailed",
-              ),
-            )
-          }
-
-          const normalizedAction: NormalizedOrderItemAction = normalizedOrFail
-          const provisionerKind = yield* Effect.try({
-            try: () => resolveProvisionerKind(input.item, characteristics),
-            catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-          })
-          const provisioner = provisioners.get(provisionerKind)
-          if (!provisioner) {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `No registered provisioner found for "${provisionerKind}"`,
-                "UnregisteredServiceOrderProvisioner",
-              ),
-            )
-          }
-
-          const targetUri = isValidSidUri(input.item.targetCfsUri)
-            ? input.item.targetCfsUri
-            : `sid:cfs:${input.tenantId}:order-${input.workItemId}-${input.item.itemCode}`
-          const snapshotKey = `${input.tenantId}|${input.workItemId}|${input.item.itemCode}`
-
-          let priorSnapshot: ServiceOrderPriorSnapshot = {
-            existed: false,
-            sidUri: targetUri,
-            sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-            subtype: "ProvisionedServiceOrderItem",
-            displayName: "",
-            propertiesJson: "{}",
-          }
-
-          // K03: Verify target existence & snapshot exact prior graph state BEFORE modify/delete/noChange!
-          if (
-            normalizedAction === "modify" ||
-            normalizedAction === "delete" ||
-            normalizedAction === "noChange"
-          ) {
-            if (!rpc.topology || typeof rpc.topology.getNode !== "function") {
-              return yield* Effect.fail(
-                ApplicationFailure.nonRetryable(
-                  `TopologyService.GetNode is required to verify existing target "${targetUri}" for "${normalizedAction}"`,
-                  "ServiceOrderTargetVerificationUnavailable",
-                ),
-              )
-            }
-            const nodeRes = yield* callRpc("TopologyService.GetNode", (signal) =>
-              rpc.topology.getNode(
-                {
-                  tenantId: input.tenantId,
-                  sidUri: targetUri,
-                },
-                { signal },
-              ),
-            ).pipe(
-              Effect.catchIf(
-                (err): err is RpcCallError =>
-                  err instanceof RpcCallError && err.code === 5,
-                () => Effect.succeed({ node: undefined }),
-              ),
-            )
-            const existing = nodeRes.node
-            if (!existing || !existing.sidUri) {
-              return yield* Effect.fail(
-                ApplicationFailure.nonRetryable(
-                  `Cannot execute "${normalizedAction}" on missing target resource "${targetUri}"`,
-                  "ServiceOrderTargetNotFound",
-                ),
-              )
-            }
-            priorSnapshot = {
-              existed: true,
-              sidUri: existing.sidUri,
-              sidLayer: existing.sidLayer || SidEntityLayer.CUSTOMER_FACING_SERVICE,
-              subtype: existing.subtype || "ProvisionedServiceOrderItem",
-              displayName: existing.displayName || "",
-              propertiesJson: existing.propertiesJson || "{}",
-            }
-            priorSnapshotStore.set(snapshotKey, priorSnapshot)
-          }
-
-          const provResult = yield* provisioner.execute({
-            tenantId: input.tenantId,
-            workItemId: input.workItemId,
-            childWorkflowId: input.childWorkflowId,
-            item: input.item,
-            normalizedAction,
-            targetUri,
-            characteristics,
-            ...(input.connectorBindingId
-              ? { connectorBindingId: input.connectorBindingId }
-              : {}),
-            priorSnapshot,
-            allowLoopbackForLocalTest: options.allowLoopbackForLocalTest === true,
-            k8sConnectorEnabled: k8sEnabled,
-          })
-
-          if (provResult.providerStateJson) {
-            priorSnapshot = {
-              ...priorSnapshot,
-              providerStateJson: provResult.providerStateJson,
-            }
-            if (priorSnapshot.existed) {
-              priorSnapshotStore.set(snapshotKey, priorSnapshot)
-            }
-          }
-
-          // K03: Action-distinct graph mutations:
-          //   - `add`: NODE_UPSERT
-          //   - `modify`: NODE_UPSERT preserving prior sidLayer & subtype with merged attributes
-          //   - `delete`: NODE_RETIRE
-          //   - `noChange`: ZERO mutations!
-          if (normalizedAction === "add" || normalizedAction === "modify") {
-            yield* callRpc("TopologyService.IngestAssertions", (signal) =>
-              rpc.topology.ingestAssertions(
-                {
-                  idempotencyKey: `so-fulfill-${input.childWorkflowId}`,
-                  tenantId: input.tenantId,
-                  connectorBindingId: input.connectorBindingId ?? "",
-                  assertions: [
-                    {
-                      assertionKind: AssertionKind.NODE_UPSERT,
-                      subjectLayer:
-                        normalizedAction === "modify"
-                          ? (priorSnapshot.sidLayer as SidEntityLayer)
-                          : SidEntityLayer.CUSTOMER_FACING_SERVICE,
-                      subjectUri: targetUri,
-                      subjectSubtype:
-                        normalizedAction === "modify"
-                          ? priorSnapshot.subtype
-                          : "ProvisionedServiceOrderItem",
-                      attributesJson: JSON.stringify(provResult.mergedAttributes),
-                      freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                      confidence: 1.0,
-                    },
-                  ],
-                },
-                { signal },
-              ),
-            )
-          } else if (normalizedAction === "delete") {
-            yield* callRpc("TopologyService.IngestAssertions", (signal) =>
-              rpc.topology.ingestAssertions(
-                {
-                  idempotencyKey: `so-fulfill-${input.childWorkflowId}`,
-                  tenantId: input.tenantId,
-                  connectorBindingId: input.connectorBindingId ?? "",
-                  assertions: [
-                    {
-                      assertionKind: AssertionKind.NODE_RETIRE,
-                      subjectLayer: priorSnapshot.sidLayer as SidEntityLayer,
-                      subjectUri: targetUri,
-                      subjectSubtype: priorSnapshot.subtype,
-                      attributesJson: JSON.stringify({
-                        order_action: "delete",
-                        item_code: input.item.itemCode,
-                        temporal_child_wf_id: input.childWorkflowId,
-                      }),
-                      freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                      confidence: 1.0,
-                    },
-                  ],
-                },
-                { signal },
-              ),
-            )
-          }
-
-          yield* bestEffortTransitionOrderItem(rpc, {
-            idempotencyKey: `so-item-completed-${input.childWorkflowId}`,
-            tenantId: input.tenantId,
-            orderWorkItemId: input.workItemId,
-            itemCode: input.item.itemCode,
-            targetItemState: "COMPLETED",
-            provisionedTargetCfsUri: targetUri,
-          })
-
-          return {
-            tenantId: input.tenantId,
-            itemCode: input.item.itemCode,
-            childWorkflowId: input.childWorkflowId,
-            provisionedResourceUri: targetUri,
-            normalizedAction,
-            provisionerKind,
-            priorSnapshot,
-            ...(provResult.providerReference
-              ? { providerReference: provResult.providerReference }
-              : {}),
-            mutated: normalizedAction !== "noChange",
-          }
-        }),
-      ),
-
-    compensateServiceOrderItemActivity: (input) =>
-      runActivityEffect(
-        Effect.gen(function* () {
-          const rpc = yield* OpenMspRpc
-          const characteristics = parsePropertiesRecord(
-            input.item.serviceCharacteristicsJson,
-          )
-          const normalizedOrFail = yield* Effect.try({
-            try: () => normalizeOrderItemAction(input.item.orderAction),
-            catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-          })
-          if (normalizedOrFail === "FAIL_PROVISION") {
-            return {
-              tenantId: input.tenantId,
-              compensatedItemCode: input.item.itemCode,
-              skippedNoChange: true,
-            }
-          }
-          const normalizedAction: NormalizedOrderItemAction = normalizedOrFail
-
-          // K03: `noChange` has ZERO mutations and ZERO compensation!
-          if (normalizedAction === "noChange") {
-            return {
-              tenantId: input.tenantId,
-              compensatedItemCode: input.item.itemCode,
-              skippedNoChange: true,
-            }
-          }
-
-          const provisionerKind = yield* Effect.try({
-            try: () => resolveProvisionerKind(input.item, characteristics),
-            catch: (err) => (err instanceof Error ? err : new Error(String(err))),
-          })
-          const provisioner = provisioners.get(provisionerKind)
-          if (!provisioner) {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `No registered provisioner found for compensation "${provisionerKind}"`,
-                "UnregisteredServiceOrderProvisioner",
-              ),
-            )
-          }
-
-          const targetUri = isValidSidUri(input.item.targetCfsUri)
-            ? input.item.targetCfsUri
-            : `sid:cfs:${input.tenantId}:order-${input.workItemId}-${input.item.itemCode}`
-          const snapshotKey = `${input.tenantId}|${input.workItemId}|${input.item.itemCode}`
-          const effectivePriorSnapshot =
-            input.priorSnapshot ?? priorSnapshotStore.get(snapshotKey)
-
-          // K11: For cancelled in-flight items, reconcile whether the forward write actually landed
-          if (input.reconcileInFlight) {
-            if (normalizedAction === "add") {
-              if (rpc.topology && typeof rpc.topology.getNode === "function") {
-                const probe = yield* callRpc("TopologyService.GetNode", (signal) =>
-                  rpc.topology.getNode(
-                    { tenantId: input.tenantId, sidUri: targetUri },
-                    { signal },
-                  ),
-                ).pipe(
-                  Effect.catchIf(
-                    (err): err is RpcCallError =>
-                      err instanceof RpcCallError && err.code === 5,
-                    () => Effect.succeed({ node: undefined }),
-                  ),
-                )
-                if (!probe.node || !probe.node.sidUri) {
-                  return {
-                    tenantId: input.tenantId,
-                    compensatedItemCode: input.item.itemCode,
-                    skippedNoChange: true,
-                  }
-                }
-              }
-            } else if (!effectivePriorSnapshot) {
-              // Forward `modify`/`delete` never even passed snapshot capture before cancellation -> safe no-op!
-              return {
-                tenantId: input.tenantId,
-                compensatedItemCode: input.item.itemCode,
-                skippedNoChange: true,
-              }
-            }
-          }
-
-          if (
-            (normalizedAction === "modify" || normalizedAction === "delete") &&
-            (!effectivePriorSnapshot || !effectivePriorSnapshot.existed)
-          ) {
-            return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(
-                `Cannot safely compensate "${normalizedAction}" for "${input.item.itemCode}" without captured prior state snapshot`,
-                "MissingPriorSnapshotForRollback",
-              ),
-            )
-          }
-
-          const doCompensate = Effect.gen(function* () {
-            yield* provisioner.compensate({
-              tenantId: input.tenantId,
-              workItemId: input.workItemId,
-              item: input.item,
-              normalizedAction,
-              targetUri,
-              characteristics,
-              ...(input.connectorBindingId
-                ? { connectorBindingId: input.connectorBindingId }
-                : {}),
-              ...(effectivePriorSnapshot
-                ? { priorSnapshot: effectivePriorSnapshot }
-                : {}),
-              reason: input.reason,
-              allowLoopbackForLocalTest: options.allowLoopbackForLocalTest === true,
-              k8sConnectorEnabled: k8sEnabled,
-            })
-
-            // Inverse graph assertions (`K03`):
-            //   - `add` -> NODE_RETIRE newly created node
-            //   - `modify` -> NODE_UPSERT restoring EXACT prior properties (NEVER NODE_RETIRE!)
-            //   - `delete` -> NODE_UPSERT restoring EXACT prior node!
-            if (normalizedAction === "add") {
-              yield* callRpc("TopologyService.IngestAssertions", (signal) =>
-                rpc.topology.ingestAssertions(
-                  {
-                    idempotencyKey: `so-compensate-${input.workItemId}-${input.item.itemCode}`,
-                    tenantId: input.tenantId,
-                    connectorBindingId: input.connectorBindingId ?? "",
-                    assertions: [
-                      {
-                        assertionKind: AssertionKind.NODE_RETIRE,
-                        subjectLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-                        subjectUri: targetUri,
-                        subjectSubtype: "ProvisionedServiceOrderItem",
-                        attributesJson: JSON.stringify({
-                          rollback_reason: input.reason,
-                        }),
-                        freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                        confidence: 1.0,
-                      },
-                    ],
-                  },
-                  { signal },
-                ),
-              )
-            } else {
-              const snap = effectivePriorSnapshot!
-              const restoredProps = parsePropertiesRecord(snap.propertiesJson)
-              if (snap.displayName && restoredProps["display_name"] === undefined) {
-                restoredProps["display_name"] = snap.displayName
-              }
-              yield* callRpc("TopologyService.IngestAssertions", (signal) =>
-                rpc.topology.ingestAssertions(
-                  {
-                    idempotencyKey: `so-compensate-${input.workItemId}-${input.item.itemCode}`,
-                    tenantId: input.tenantId,
-                    connectorBindingId: input.connectorBindingId ?? "",
-                    assertions: [
-                      {
-                        assertionKind: AssertionKind.NODE_UPSERT,
-                        subjectLayer: snap.sidLayer as SidEntityLayer,
-                        subjectUri: snap.sidUri,
-                        subjectSubtype: snap.subtype,
-                        attributesJson: JSON.stringify(restoredProps),
-                        freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
-                        confidence: 1.0,
-                      },
-                    ],
-                  },
-                  { signal },
-                ),
-              )
-            }
-          })
-
-          yield* doCompensate.pipe(
-            Effect.tapError(() =>
-              bestEffortTransitionOrderItem(rpc, {
-                idempotencyKey: `so-item-comp-failed-${input.workItemId}-${input.item.itemCode}`,
-                tenantId: input.tenantId,
-                orderWorkItemId: input.workItemId,
-                itemCode: input.item.itemCode,
-                targetItemState: "COMPENSATION_FAILED",
-              }).pipe(Effect.ignore),
-            ),
-          )
-
-          yield* bestEffortTransitionOrderItem(rpc, {
-            idempotencyKey: `so-item-cancelled-${input.workItemId}-${input.item.itemCode}`,
-            tenantId: input.tenantId,
-            orderWorkItemId: input.workItemId,
-            itemCode: input.item.itemCode,
-            targetItemState: "CANCELLED",
-          })
-
-          priorSnapshotStore.delete(snapshotKey)
-
-          return {
-            tenantId: input.tenantId,
-            compensatedItemCode: input.item.itemCode,
-          }
-        }),
-      ),
+    finishOrderRunActivity: (input) => runActivityEffect(finishOrderRun(input)),
 
     loadDiscoveryBindingActivity: ({ tenantId, connectorBindingId }) =>
       runActivityEffect(
@@ -1847,7 +1382,10 @@ export const createOpenMspTemporalActivities = (
           }
 
           let parsedConfig: Record<string, unknown> = {}
-          if (input.configPayloadJson && input.configPayloadJson.trim() !== "") {
+          if (
+            input.configPayloadJson &&
+            input.configPayloadJson.trim() !== ""
+          ) {
             try {
               const obj = JSON.parse(input.configPayloadJson) as unknown
               if (isRecord(obj)) {
@@ -1857,7 +1395,8 @@ export const createOpenMspTemporalActivities = (
                   new ConnectorToolError({
                     connectorId: input.connectorBindingId,
                     toolName: "openmsp.discoverTopology",
-                    message: "ConnectorBinding configPayloadJson must be a JSON object",
+                    message:
+                      "ConnectorBinding configPayloadJson must be a JSON object",
                     retryable: false,
                   }),
                 )
@@ -1891,10 +1430,9 @@ export const createOpenMspTemporalActivities = (
             )
           }
 
-          const validatedCfg = yield* Schema.decodeUnknown(connector.configSchema)(
-            parsedConfig,
-            { onExcessProperty: "error" },
-          ).pipe(
+          const validatedCfg = yield* Schema.decodeUnknown(
+            connector.configSchema,
+          )(parsedConfig, { onExcessProperty: "error" }).pipe(
             Effect.mapError(
               (err) =>
                 new ConnectorToolError({
@@ -1906,8 +1444,10 @@ export const createOpenMspTemporalActivities = (
             ),
           )
           const rawJsonStr = JSON.stringify(parsedConfig)
-          const configuredEndpoint = extractEndpointFromBindingConfig(rawJsonStr)
-          const configuredAuthMode = extractAuthModeFromBindingConfig(rawJsonStr)
+          const configuredEndpoint =
+            extractEndpointFromBindingConfig(rawJsonStr)
+          const configuredAuthMode =
+            extractAuthModeFromBindingConfig(rawJsonStr)
 
           // K20: Create a tracked DISCOVERY AgentExecution BEFORE invoking discovery / OpenBao lease!
           const effectiveWorkflowId =
@@ -1952,7 +1492,9 @@ export const createOpenMspTemporalActivities = (
                   ...(configuredEndpoint
                     ? { configuredEndpointUrl: configuredEndpoint }
                     : {}),
-                  ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
+                  ...(configuredAuthMode
+                    ? { authMode: configuredAuthMode }
+                    : {}),
                 },
                 validatedCfg,
               ),
@@ -1960,7 +1502,10 @@ export const createOpenMspTemporalActivities = (
 
             // K06: Count actual `acceptedCount` reported by Go's IngestAssertions (NOT submittedCount!)
             let acceptedTotal = 0
-            for (const [idx, chunk] of chunkGraphAssertions(assertions, 250).entries()) {
+            for (const [idx, chunk] of chunkGraphAssertions(
+              assertions,
+              250,
+            ).entries()) {
               const ingestRes = yield* callRpc(
                 "TopologyService.IngestAssertions",
                 (signal) =>
@@ -2129,7 +1674,10 @@ export const createOpenMspTemporalActivities = (
             const msg = `Control plane /internal/v1/edge/enqueue (discoverTopology) failed (HTTP ${res.status}): ${text.slice(0, 200)}`
             if (res.status >= 400 && res.status < 500) {
               return yield* Effect.fail(
-                ApplicationFailure.nonRetryable(msg, "EdgeDiscoveryEnqueueDenied"),
+                ApplicationFailure.nonRetryable(
+                  msg,
+                  "EdgeDiscoveryEnqueueDenied",
+                ),
               )
             }
             return yield* Effect.fail(new Error(msg))
@@ -2243,11 +1791,17 @@ export const createOpenMspTemporalActivities = (
                 // Fall through to non-retryable conflict error
               }
               return yield* Effect.fail(
-                ApplicationFailure.nonRetryable(msg, "OnCallEscalationStaleTransition"),
+                ApplicationFailure.nonRetryable(
+                  msg,
+                  "OnCallEscalationStaleTransition",
+                ),
               )
             }
             return yield* Effect.fail(
-              ApplicationFailure.nonRetryable(msg, "OnCallEscalationStepDenied"),
+              ApplicationFailure.nonRetryable(
+                msg,
+                "OnCallEscalationStepDenied",
+              ),
             )
           }
 

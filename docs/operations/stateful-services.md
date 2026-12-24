@@ -183,6 +183,14 @@ A live edge success report is intermediate evidence for an incident. Standalone 
 
 If completion is unavailable, let Temporal retry the finalization activity with the same receipt key. It retries transient failures for up to 24 hours without resubmitting the provider request. If those retries are exhausted, check the ticket, execution trace and command receipt before resetting the workflow to the finalization task. For a control-plane write with no receipt in the trace, an operator with the appropriate tenant access can look up `operation_id` in `public.provider_operations` by `tenant_id` and `agent_execution_id`.
 
+## Service order cutover
+
+Before migration 028, stop accepting orders and drain the old catalog queue, including retries, compensation and pending workflow dispatches. Check every outstanding provider change while the old workers can still report their local state. Back up PostgreSQL and stop writers. The migration builds a target index on `service_order_items` and creates the tenant-scoped operation journal. Allow for the index build to block writes.
+
+Historical rows remain readable. There is no reliable way to infer their provisioner, credential version, prior service state or resource UIDs, so they receive no operation journal. Do not replay old order histories on new workers. Reconcile existing managed resources separately.
+
+Deploy the control plane, dispatcher, `TEMPORAL_TASK_QUEUE_CATALOG_V3` workers and web client together. [Configure and test fulfillment](service-orders.md) before reopening intake. An offering without an eligible connector cannot be ordered. Use `recordInventoryWorkflow` only for intentionally inventory-only offerings.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.

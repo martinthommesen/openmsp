@@ -20,6 +20,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -2385,14 +2386,7 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 			var cfsRels []authz.Relationship
 			for _, ga := range batch {
 				if ga.Kind == "node_upsert" && ga.SubjectLayer == "customer_facing_service" {
-					cfsObj := authz.SafeObjectID("cfs:"+tenantID, ga.SubjectURI)
-					cfsRels = append(cfsRels, authz.Relationship{
-						ResourceType: authz.TypeCustomerFacingService,
-						ResourceID:   cfsObj,
-						Relation:     "tenant",
-						SubjectType:  authz.TypeTenantOrg,
-						SubjectID:    tenantID,
-					})
+					cfsRels = append(cfsRels, cfsAnchor(tenantID, ga.SubjectURI))
 				}
 			}
 			if len(cfsRels) > 0 {
@@ -2410,31 +2404,38 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 	defer s.State.mu.Unlock()
 	for idx, ga := range batch {
 		in := inputs[idx]
-		if err := s.State.Graph.ApplyAssertion(ga); err != nil {
+		if err := s.applyMemoryAssertionLocked(ga, in); err != nil {
 			return idx, err
 		}
-		if ga.Kind == "node_upsert" {
-			s.State.recordMemoryResourcePresenceLocked(tenantID, ga.SubjectURI, ga.SubjectLayer, now, false)
-		} else if ga.Kind == "node_retire" {
-			s.State.recordMemoryResourcePresenceLocked(tenantID, ga.SubjectURI, ga.SubjectLayer, now, true)
-		}
-		pk := tenantID + "|" + ga.SubjectURI
-		existing := s.State.provenanceLog[pk]
-		if len(existing) >= 256 {
-			existing = append([]*v1.AssertionProvenanceRecord(nil), existing[len(existing)-255:]...)
-		}
-		s.State.provenanceLog[pk] = append(existing, &v1.AssertionProvenanceRecord{
-			AssertionId:     int64(len(existing) + 1),
-			AssertionKind:   in.AssertionKind,
-			SourceConnector: sourceConn,
-			SourcePriority:  int32(sourcePrio),
-			FreshnessPolicy: in.FreshnessPolicy,
-			TtlSeconds:      in.TtlSeconds,
-			AttributesJson:  in.AttributesJson,
-			RecordedAt:      timestamppb.New(now),
-		})
 	}
 	return len(batch), nil
+}
+
+func (s *ControlPlaneServer) applyMemoryAssertionLocked(ga graph.Assertion, in *v1.GraphAssertionInput) error {
+	if err := s.State.Graph.ApplyAssertion(ga); err != nil {
+		return err
+	}
+	if ga.Kind == "node_upsert" {
+		s.State.recordMemoryResourcePresenceLocked(ga.TenantID, ga.SubjectURI, ga.SubjectLayer, ga.Now, false)
+	} else if ga.Kind == "node_retire" {
+		s.State.recordMemoryResourcePresenceLocked(ga.TenantID, ga.SubjectURI, ga.SubjectLayer, ga.Now, true)
+	}
+	pk := ga.TenantID + "|" + ga.SubjectURI
+	existing := s.State.provenanceLog[pk]
+	if len(existing) >= 256 {
+		existing = append([]*v1.AssertionProvenanceRecord(nil), existing[len(existing)-255:]...)
+	}
+	s.State.provenanceLog[pk] = append(existing, &v1.AssertionProvenanceRecord{
+		AssertionId:     int64(len(existing) + 1),
+		AssertionKind:   in.AssertionKind,
+		SourceConnector: ga.SourceConnector,
+		SourcePriority:  int32(ga.SourcePriority),
+		FreshnessPolicy: in.FreshnessPolicy,
+		TtlSeconds:      in.TtlSeconds,
+		AttributesJson:  in.AttributesJson,
+		RecordedAt:      timestamppb.New(ga.Now),
+	})
+	return nil
 }
 
 func (s *ControlPlaneServer) ListNodeAssertions(ctx context.Context, req *connect.Request[v1.ListNodeAssertionsRequest]) (*connect.Response[v1.ListNodeAssertionsResponse], error) {
@@ -2908,22 +2909,7 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		}
 	}
 
-	var orderItems []*v1.ServiceOrderItem
-	for idx, item := range msg.OrderItems {
-		cloned := proto.Clone(item).(*v1.ServiceOrderItem)
-		if cloned.Id == "" || !id.IsUUID(cloned.Id) {
-			cloned.Id = id.NewV7()
-		}
-		if cloned.ItemCode == "" {
-			cloned.ItemCode = fmt.Sprintf("item-%d", idx+1)
-		}
-		if cloned.ItemState == "" || caller.Role == "client_requester" || caller.Role == "client_approver" {
-			cloned.ItemState = "ACKNOWLEDGED"
-		}
-		cloned.CreatedAt = now
-		cloned.UpdatedAt = now
-		orderItems = append(orderItems, cloned)
-	}
+	orderItems := prepareOrderItems(msg, wiID, now)
 
 	schedule, err := s.State.resolveSLA(ctx, sess, msg.TenantId, msg.SlaPolicyId)
 	if err != nil {
@@ -2975,7 +2961,7 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 		auditPtr = &ai
 	}
 	storedWI, sealed, dbErr := s.State.PGStore.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{
-		WorkItem: wi, Pins: rules.pins, EmitWAL: true, AuditIn: auditPtr,
+		WorkItem: wi, Pins: rules.pins, Plans: rules.plans, EmitWAL: true, AuditIn: auditPtr,
 	})
 	if dbErr != nil {
 		return nil, nil, mapStoreErrorToConnect(dbErr)
@@ -2991,48 +2977,13 @@ func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller C
 }
 
 func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Context, wi *v1.WorkItem) {
-	if wi == nil || wi.Kind != v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || s.State.Temporal == nil {
+	input := s.State.serviceOrders[wi.Id]
+	if input == nil || s.State.Temporal == nil {
 		return
 	}
-	wfID := wi.TemporalWorkflowId
-	if strings.TrimSpace(wfID) == "" {
-		wfID = temporal.ServiceOrderWorkflowID(wi.TenantId, wi.Id)
-		wi.TemporalWorkflowId = wfID
-	}
-	items := make([]temporal.ServiceOrderItemSpec, 0, len(wi.OrderItems))
-	for _, item := range wi.OrderItems {
-		act := "add"
-		switch item.OrderAction {
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-			act = "modify"
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-			act = "delete"
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-			act = "noChange"
-		}
-		items = append(items, temporal.ServiceOrderItemSpec{
-			ItemCode:                 item.ItemCode,
-			OrderAction:              act,
-			BlueprintID:              item.BlueprintId,
-			TargetCFSURI:             item.TargetCfsUri,
-			ServiceCharacteristicsJS: item.ServiceCharacteristicsJson,
-			ReliesOnItemCodes:        item.ReliesOnItemCodes,
-		})
-	}
 	_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-		DispatchKind: "service_order",
-		TenantID:     wi.TenantId,
-		WorkflowID:   wfID,
-		TaskQueue:    temporal.TaskQueueCatalog,
-		WorkflowName: temporal.WorkflowServiceOrderFulfillment,
-		ServiceOrderInput: &temporal.ServiceOrderWorkflowInput{
-			TenantID:    wi.TenantId,
-			WorkItemID:  wi.Id,
-			Title:       wi.Title,
-			BlueprintID: wi.BlueprintId,
-			TargetURI:   wi.PrimaryResourceUri,
-			Items:       items,
-		},
+		DispatchKind: "service_order", TenantID: wi.TenantId, WorkflowID: wi.TemporalWorkflowId,
+		TaskQueue: serviceorder.Queue, WorkflowName: serviceorder.Workflow, ServiceOrderInput: input,
 	})
 }
 
@@ -3084,22 +3035,7 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		}
 	}
 
-	var orderItems []*v1.ServiceOrderItem
-	for idx, item := range msg.OrderItems {
-		cloned := proto.Clone(item).(*v1.ServiceOrderItem)
-		if cloned.Id == "" || !id.IsUUID(cloned.Id) {
-			cloned.Id = id.NewV7()
-		}
-		if cloned.ItemCode == "" {
-			cloned.ItemCode = fmt.Sprintf("item-%d", idx+1)
-		}
-		if cloned.ItemState == "" {
-			cloned.ItemState = "ACKNOWLEDGED"
-		}
-		cloned.CreatedAt = now
-		cloned.UpdatedAt = now
-		orderItems = append(orderItems, cloned)
-	}
+	orderItems := prepareOrderItems(msg, wiID, now)
 
 	schedule, err := s.State.resolveSLA(ctx, postgres.SessionContext{}, msg.TenantId, msg.SlaPolicyId)
 	if err != nil {
@@ -3138,6 +3074,14 @@ func (s *ControlPlaneServer) createWorkItemLockedWithValidation(ctx context.Cont
 		CreatedAt:              now,
 		UpdatedAt:              now,
 	}
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+		input, err := serviceorder.Accepted(wi, rules.plans)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+		wi.TemporalWorkflowId = serviceorder.WorkflowID(wi.TenantId, wi.Id)
+		s.State.serviceOrders[wi.Id] = input
+	}
 	s.State.addWorkItemLocked(wi)
 	if len(rules.pins) > 0 {
 		s.State.workItemPins[wi.Id] = rules.pins
@@ -3161,6 +3105,14 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermCreateTicketOrOrder, true); err != nil {
 		return nil, err
+	}
+	for _, item := range req.Msg.OrderItems {
+		switch item.GetOrderAction() {
+		case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY, v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
+			if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
+				return nil, err
+			}
+		}
 	}
 	msgCopy := proto.Clone(req.Msg).(*v1.CreateWorkItemRequest)
 	msgCopy.TenantId = tenantID
@@ -3709,51 +3661,13 @@ func isAutoResolveOnCallLifecycleState(state string) bool {
 	}
 }
 
-func reconcileServiceOrderParentState(items []*v1.ServiceOrderItem) (string, string) {
-	if len(items) == 0 {
-		return "IN_PROGRESS", ""
-	}
-	allDone := true
-	allCancelled := true
-	anyFailed := false
-	anyCompFailed := false
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-		st := strings.ToUpper(strings.TrimSpace(item.ItemState))
-		if st != "COMPLETED" {
-			allDone = false
-		}
-		if st != "CANCELLED" {
-			allCancelled = false
-		}
-		if st == "COMPENSATION_FAILED" {
-			anyCompFailed = true
-		}
-		if st == "FAILED" {
-			anyFailed = true
-		}
-	}
-	if anyCompFailed {
-		return "COMPENSATION_FAILED", "One or more service order items failed rollback compensation"
-	}
-	if allDone {
-		return "COMPLETED", ""
-	}
-	if allCancelled {
-		return "CANCELLED", ""
-	}
-	if anyFailed {
-		return "FAILED", "One or more service order items failed"
-	}
-	return "IN_PROGRESS", ""
-}
-
 func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
+	}
+	if !caller.IsWorker() {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("the fulfillment workflow manages order item status"))
 	}
 	canonicalItemState, cErr := canonicalizeTargetLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, req.Msg.TargetItemState)
 	if cErr != nil {
@@ -3767,16 +3681,9 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 			if lErr != nil {
 				return nil, lErr
 			}
-			targetCFS := ""
-			if req.Msg.ProvisionedTargetCfsUri != nil {
-				targetCFS = strings.TrimSpace(*req.Msg.ProvisionedTargetCfsUri)
-			}
 			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": req.Msg.ItemCode, "state": canonicalItemState})
 			updatedWI, sealed, uErr := s.State.PGStore.TransitionServiceOrderItemCAS(
-				ctx, sess, wi.TenantId, wi.Id, req.Msg.ItemCode, canonicalItemState, targetCFS, "", 0,
-				func(parent *v1.WorkItem) (string, string) {
-					return reconcileServiceOrderParentState(parent.OrderItems)
-				},
+				ctx, sess, wi.TenantId, wi.Id, req.Msg.ItemCode, canonicalItemState,
 				&auditIn,
 			)
 			if uErr != nil {
@@ -3820,21 +3727,19 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		var target *v1.ServiceOrderItem
 		for _, item := range wi.OrderItems {
 			if item.ItemCode == req.Msg.ItemCode {
-				item.ItemState = canonicalItemState
-				if req.Msg.ProvisionedTargetCfsUri != nil {
-					item.TargetCfsUri = *req.Msg.ProvisionedTargetCfsUri
-				}
-				item.UpdatedAt = timestamppb.Now()
 				target = item
+				break
 			}
 		}
 		if target == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
 		}
-		parentState, parentReason := reconcileServiceOrderParentState(wi.OrderItems)
-		if parentReason == "" {
-			parentReason = wi.StatusChangeReason
+		parentState, parentReason, err := serviceorder.ItemTransition(wi.LifecycleState, wi.StatusChangeReason, canonicalItemState, s.State.orderJournals[target.Id])
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
+		target.ItemState = canonicalItemState
+		target.UpdatedAt = timestamppb.Now()
 		applyWorkItemStateTransitionTimers(wi, parentState, parentReason, nil, target.UpdatedAt, schedule)
 		if sla.IsTerminal(parentState) && wi.ResolvedAt == nil {
 			wi.ResolvedAt = target.UpdatedAt

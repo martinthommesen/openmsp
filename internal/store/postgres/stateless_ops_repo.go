@@ -14,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -99,8 +100,8 @@ func upsertWorkItemCoreTx(
 	}
 	wi.LifecycleState = FromSQLLifecycleState(sqlState)
 	wi.Version = max(int64(1), wi.Version)
-	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && strings.TrimSpace(wi.TemporalWorkflowId) == "" {
-		wi.TemporalWorkflowId = "wf-order-" + strings.TrimSpace(wi.TenantId) + "-" + wiID
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && wi.LifecycleState == "OPEN" && strings.TrimSpace(wi.TemporalWorkflowId) == "" {
+		wi.TemporalWorkflowId = serviceorder.WorkflowID(wi.TenantId, wiID)
 	}
 
 	var plannedStart, plannedEnd, actualStart, actualEnd, resolvedAt, closedAt any
@@ -212,20 +213,15 @@ func upsertWorkItemCoreTx(
 			code = fmt.Sprintf("item-%d", idx+1)
 			item.ItemCode = code
 		}
-		actionStr := "add"
-		switch item.OrderAction {
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-			actionStr = "modify"
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-			actionStr = "delete"
-		case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-			actionStr = "noChange"
+		actionStr := serviceorder.Action(item.OrderAction)
+		if actionStr == "" {
+			return fmt.Errorf("service order item %q requires a valid action", code)
 		}
 		itemState, iStErr := ValidateSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, item.ItemState)
 		if iStErr != nil {
 			return fmt.Errorf("service_order_item %s: %w", code, iStErr)
 		}
-		item.ItemState = FromSQLLifecycleState(itemState)
+		item.ItemState = orderItemState(itemState)
 		relies := item.ReliesOnItemCodes
 		if relies == nil {
 			relies = []string{}
@@ -295,7 +291,7 @@ func upsertWorkItemCoreTx(
 	return nil
 }
 
-func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis *v1.VisibilityTier, isInitialCreate bool) error {
+func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis *v1.VisibilityTier) error {
 	if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
 		TenantID:           wi.TenantId,
 		NATSSubject:        fmt.Sprintf("openmsp.%s.work_items", wi.TenantId),
@@ -311,60 +307,48 @@ func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis 
 		return fmt.Errorf("emit wal_relay_event: %w", err)
 	}
 
-	if isInitialCreate && prevVis == nil && wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && wi.Version == 1 {
-		itemsPayload := make([]map[string]any, 0, len(wi.OrderItems))
-		for _, item := range wi.OrderItems {
-			act := "add"
-			switch item.OrderAction {
-			case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-				act = "modify"
-			case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-				act = "delete"
-			case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-				act = "noChange"
-			}
-			itemsPayload = append(itemsPayload, map[string]any{
-				"itemCode":                   item.ItemCode,
-				"orderAction":                act,
-				"blueprintId":                item.BlueprintId,
-				"targetCfsUri":               item.TargetCfsUri,
-				"serviceCharacteristicsJson": item.ServiceCharacteristicsJson,
-				"reliesOnItemCodes":          item.ReliesOnItemCodes,
-			})
+	return nil
+}
+
+func dispatchServiceOrderTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, plans serviceorder.Plans) error {
+	input, err := serviceorder.Accepted(wi, plans)
+	if err != nil {
+		return err
+	}
+	for _, item := range input.Items {
+		plan, err := json.Marshal(item.Plan)
+		if err != nil {
+			return err
 		}
-		wfPayload, _ := json.Marshal(map[string]any{
-			"dispatchKind": "service_order",
-			"tenantId":     wi.TenantId,
-			"workflowId":   wi.TemporalWorkflowId,
-			"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_CATALOG_V2.String(),
-			"workflowName": "serviceOrderFulfillmentWorkflow",
-			"serviceOrderInput": map[string]any{
-				"tenantId":          wi.TenantId,
-				"workItemId":        wi.Id,
-				"title":             wi.Title,
-				"blueprintId":       wi.BlueprintId,
-				"targetResourceUri": wi.PrimaryResourceUri,
-				"items":             itemsPayload,
-			},
-		})
-		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-			TenantID:      wi.TenantId,
-			NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", wi.TenantId),
-			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
-			EntityType:    "temporal_dispatch",
-			EntityID:      wi.TemporalWorkflowId,
-			EntityVersion: 1,
-			Operation:     "start_workflow",
-			PayloadJSON:   wfPayload,
-			CEType:        "io.openmsp.v1.temporal.start_workflow",
-		}); err != nil {
-			return fmt.Errorf("emit temporal service_order start_workflow: %w", err)
+		if _, err := tx.Exec(ctx, "INSERT INTO public.service_order_operations (tenant_id,order_work_item_id,item_code,plan) VALUES ($1,$2,$3,$4::jsonb)", wi.TenantId, wi.Id, item.ItemCode, plan); err != nil {
+			return fmt.Errorf("pin fulfillment plan: %w", err)
 		}
+	}
+	wfPayload, err := json.Marshal(map[string]any{
+		"dispatchKind": "service_order", "tenantId": wi.TenantId, "workflowId": wi.TemporalWorkflowId,
+		"taskQueue": serviceorder.Queue, "workflowName": serviceorder.Workflow, "serviceOrderInput": input,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+		TenantID:      wi.TenantId,
+		NATSSubject:   fmt.Sprintf("openmsp.%s.temporal", wi.TenantId),
+		Visibility:    v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+		EntityType:    "temporal_dispatch",
+		EntityID:      wi.TemporalWorkflowId,
+		EntityVersion: 1,
+		Operation:     "start_workflow",
+		PayloadJSON:   wfPayload,
+		CEType:        "io.openmsp.v1.temporal.start_workflow",
+	}); err != nil {
+		return fmt.Errorf("emit temporal service_order start_workflow: %w", err)
 	}
 	return nil
 }
 
 type CreateWorkItemAtomicInput struct {
+	Plans    serviceorder.Plans
 	WorkItem *v1.WorkItem
 	Pins     blueprint.Pins
 	EmitWAL  bool
@@ -390,8 +374,14 @@ func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, i
 			return err
 		}
 		if in.EmitWAL {
-			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, nil, true); err != nil {
+			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, nil); err != nil {
 				return err
+			}
+			// Only an open order starts fulfillment. Historical imports emit a projection only.
+			if in.WorkItem.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER && in.WorkItem.LifecycleState == "OPEN" {
+				if err := dispatchServiceOrderTx(ctx, tx, in.WorkItem, in.Plans); err != nil {
+					return err
+				}
 			}
 		}
 		if preAudit != nil {
@@ -482,7 +472,7 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 			}
 		}
 		if in.EmitWAL {
-			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, in.PrevVisibility, false); err != nil {
+			if err := emitWorkItemWALTx(ctx, tx, in.WorkItem, in.PrevVisibility); err != nil {
 				return err
 			}
 		}
@@ -507,9 +497,7 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 func (s *Store) TransitionServiceOrderItemCAS(
 	ctx context.Context,
 	sess SessionContext,
-	tenantID, orderWorkItemID, itemCode, newItemState, targetCFSURI, childWorkflowID string,
-	expectedParentVersion int64,
-	reconcileParent func(parent *v1.WorkItem) (newParentState string, reason string),
+	tenantID, orderWorkItemID, itemCode, newItemState string,
 	auditIn *AuditAppendInput,
 ) (*v1.WorkItem, *audit.Entry, error) {
 	sqlItemState, stErr := ValidateSQLLifecycleState(v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, newItemState)
@@ -535,20 +523,22 @@ func (s *Store) TransitionServiceOrderItemCAS(
 		if qErr != nil {
 			return qErr
 		}
-		if expectedParentVersion > 0 && wi.Version != expectedParentVersion {
-			return fmt.Errorf("%w: service_order %s has version %d, expected %d", ErrVersionConflict, orderWorkItemID, wi.Version, expectedParentVersion)
+		var journal serviceorder.Journal
+		if err := tx.QueryRow(ctx, "SELECT journal FROM public.service_order_operations WHERE tenant_id=$1 AND order_work_item_id=$2 AND item_code=$3 FOR UPDATE", tenantID, orderWorkItemID, itemCode).Scan(&journal); err != nil {
+			return err
 		}
-
+		newParentState, newReason, err := serviceorder.ItemTransition(wi.LifecycleState, wi.StatusChangeReason, newItemState, journal)
+		if err != nil {
+			return err
+		}
 		tag, uErr := tx.Exec(ctx, `
 			UPDATE public.service_order_items
 			   SET item_state = $4,
-			       target_cfs_uri = COALESCE(NULLIF($5, ''), target_cfs_uri),
-			       temporal_child_wf_id = COALESCE(NULLIF($6, ''), temporal_child_wf_id),
 			       updated_at = now()
 			 WHERE tenant_id = $1::UUID
 			   AND order_work_item_id = $2::UUID
 			   AND item_code = $3
-		`, tenantID, orderWorkItemID, strings.TrimSpace(itemCode), sqlItemState, strings.TrimSpace(targetCFSURI), strings.TrimSpace(childWorkflowID))
+		`, tenantID, orderWorkItemID, strings.TrimSpace(itemCode), sqlItemState)
 		if uErr != nil {
 			return uErr
 		}
@@ -560,17 +550,6 @@ func (s *Store) TransitionServiceOrderItemCAS(
 			return hErr
 		}
 
-		newParentState := wi.LifecycleState
-		newReason := wi.StatusChangeReason
-		if reconcileParent != nil {
-			st, rsn := reconcileParent(wi)
-			if strings.TrimSpace(st) != "" {
-				newParentState = st
-			}
-			if strings.TrimSpace(rsn) != "" {
-				newReason = rsn
-			}
-		}
 		sqlParentState, pStErr := ValidateSQLLifecycleState(wi.Kind, newParentState)
 		if pStErr != nil {
 			return pStErr
@@ -603,7 +582,7 @@ func (s *Store) TransitionServiceOrderItemCAS(
 			return err
 		}
 
-		if err := emitWorkItemWALTx(ctx, tx, wi, nil, false); err != nil {
+		if err := emitWorkItemWALTx(ctx, tx, wi, nil); err != nil {
 			return err
 		}
 		if preAudit != nil {
@@ -712,6 +691,47 @@ const workItemSelectCols = `
 	created_at, updated_at, resolved_at, closed_at
 `
 
+func orderItemState(state string) string {
+	if state == "acknowledged" {
+		return "ACKNOWLEDGED"
+	}
+	return FromSQLLifecycleState(state)
+}
+
+const orderItemColumns = `id::TEXT, order_work_item_id::TEXT, item_code, order_action, item_state,
+		       COALESCE(blueprint_id::TEXT, ''), COALESCE(target_cfs_uri, ''),
+		       service_characteristics::TEXT, relies_on_item_codes, COALESCE(temporal_child_wf_id, ''),
+		       created_at, updated_at`
+
+func scanOrderItem(row pgx.Row) (*v1.ServiceOrderItem, string, error) {
+	var oi v1.ServiceOrderItem
+	var parentID, actionStr, stateStr string
+	var createdAt, updatedAt time.Time
+	if sErr := row.Scan(
+		&oi.Id, &parentID, &oi.ItemCode, &actionStr, &stateStr,
+		&oi.BlueprintId, &oi.TargetCfsUri, &oi.ServiceCharacteristicsJson,
+		&oi.ReliesOnItemCodes, &oi.TemporalChildWfId, &createdAt, &updatedAt,
+	); sErr != nil {
+		return nil, "", sErr
+	}
+	switch actionStr {
+	case "modify":
+		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY
+	case "delete":
+		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE
+	case "noChange":
+		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE
+	case "add":
+		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_ADD
+	default:
+		return nil, "", fmt.Errorf("invalid stored action %q", actionStr)
+	}
+	oi.ItemState = orderItemState(stateStr)
+	oi.CreatedAt = timestamppb.New(createdAt)
+	oi.UpdatedAt = timestamppb.New(updatedAt)
+	return &oi, parentID, nil
+}
+
 func hydrateWorkItemChildrenTx(ctx context.Context, tx pgx.Tx, items []*v1.WorkItem) error {
 	if len(items) == 0 {
 		return nil
@@ -724,10 +744,7 @@ func hydrateWorkItemChildrenTx(ctx context.Context, tx pgx.Tx, items []*v1.WorkI
 	}
 
 	oRows, err := tx.Query(ctx, `
-		SELECT id::TEXT, order_work_item_id::TEXT, item_code, order_action, item_state,
-		       COALESCE(blueprint_id::TEXT, ''), COALESCE(target_cfs_uri, ''),
-		       service_characteristics::TEXT, relies_on_item_codes, COALESCE(temporal_child_wf_id, ''),
-		       created_at, updated_at
+		SELECT `+orderItemColumns+`
 		  FROM public.service_order_items
 		 WHERE order_work_item_id = ANY($1::UUID[])
 		 ORDER BY created_at ASC, item_code ASC
@@ -736,32 +753,13 @@ func hydrateWorkItemChildrenTx(ctx context.Context, tx pgx.Tx, items []*v1.WorkI
 		return err
 	}
 	for oRows.Next() {
-		var oi v1.ServiceOrderItem
-		var parentID, actionStr, stateStr string
-		var createdAt, updatedAt time.Time
-		if sErr := oRows.Scan(
-			&oi.Id, &parentID, &oi.ItemCode, &actionStr, &stateStr,
-			&oi.BlueprintId, &oi.TargetCfsUri, &oi.ServiceCharacteristicsJson,
-			&oi.ReliesOnItemCodes, &oi.TemporalChildWfId, &createdAt, &updatedAt,
-		); sErr != nil {
+		oi, parentID, sErr := scanOrderItem(oRows)
+		if sErr != nil {
 			oRows.Close()
 			return sErr
 		}
-		switch actionStr {
-		case "modify":
-			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY
-		case "delete":
-			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE
-		case "noChange":
-			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE
-		default:
-			oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_ADD
-		}
-		oi.ItemState = FromSQLLifecycleState(stateStr)
-		oi.CreatedAt = timestamppb.New(createdAt)
-		oi.UpdatedAt = timestamppb.New(updatedAt)
 		if parent, ok := byID[parentID]; ok {
-			parent.OrderItems = append(parent.OrderItems, &oi)
+			parent.OrderItems = append(parent.OrderItems, oi)
 		}
 	}
 	if err := oRows.Err(); err != nil {

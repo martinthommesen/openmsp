@@ -25,6 +25,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 )
 
 func TestTMFv5CTKConformanceOTelMetricsAndSignedTMF635(t *testing.T) {
@@ -820,6 +821,7 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 		return resp, raw
 	}
 
+	inventory := testutil.PublishInventory(t, srv, mspJWT)
 	orderBody := `{
 		"externalId": "erp-order-901",
 		"category": "Managed Kubernetes",
@@ -832,13 +834,14 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 				"action": "add",
 				"service": {
 					"id": "sid:cfs:fjordbank:k8s-staging",
+                    "serviceSpecification": {"id":"` + inventory + `"},
 					"serviceCharacteristic": [{"name": "namespace", "value": "staging-payments"}]
 				}
 			},
 			{
 				"id": "item-b",
 				"action": "modify",
-				"service": {"id": "sid:cfs:fjordbank:ingress-staging"},
+				"service": {"id": "sid:cfs:fjordbank:ingress-staging", "serviceSpecification": {"id":"` + inventory + `"}},
 				"serviceOrderItemRelationship": [{"relationshipType": "reliesOn", "id": "item-a"}]
 			}
 		]

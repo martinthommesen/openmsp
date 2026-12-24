@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/martinthommesen/openmsp/internal/kms"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"go.temporal.io/sdk/converter"
 )
 
@@ -30,7 +31,7 @@ func TestTenantPayloadCodecEnvelopeIsolationFailureEncryptionAndShredding(t *tes
 	if got := ExtractTenantIDFromWorkflowID(wfID); got != tenantA {
 		t.Fatalf("expected ExtractTenantIDFromWorkflowID(%q)=%q, got %q", wfID, tenantA, got)
 	}
-	childOrderWf := ServiceOrderWorkflowID(tenantB, "ord-99") + ":item:pg-db"
+	childOrderWf := serviceorder.WorkflowID(tenantB, "ord-99") + ":item:pg-db"
 	if got := ExtractTenantIDFromWorkflowID(childOrderWf); got != tenantB {
 		t.Fatalf("expected child workflow tenant %q, got %q", tenantB, got)
 	}

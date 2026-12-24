@@ -12,6 +12,7 @@ import (
 
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.temporal.io/api/serviceerror"
@@ -444,7 +445,7 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 	b := newMockBridge(temporalState, nil)
 
 	tenantID := id.DemoTenantFjordBankID
-	wfID := ServiceOrderWorkflowID(tenantID, id.NewV7())
+	wfID := serviceorder.WorkflowID(tenantID, id.NewV7())
 
 	// Dispatch 1: succeeds
 	if err := b.DispatchNow(ctx, WALDispatchEnvelope{
@@ -452,7 +453,7 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 		DispatchKind: "service_order",
 		TenantID:     tenantID,
 		WorkflowID:   wfID,
-		ServiceOrderInput: &ServiceOrderWorkflowInput{
+		ServiceOrderInput: &serviceorder.Input{
 			TenantID:   tenantID,
 			WorkItemID: id.NewV7(),
 			Title:      "Order 1",

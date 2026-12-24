@@ -28,6 +28,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/demo"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
@@ -35,6 +36,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
 	"github.com/martinthommesen/openmsp/internal/rag"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/streaming"
@@ -414,6 +416,8 @@ type State struct {
 	workItems               map[string]*v1.WorkItem
 	openingPriorities       map[string]int32
 	workItemPins            map[string]blueprint.Pins
+	serviceOrders           map[string]*serviceorder.Input
+	orderJournals           map[string]serviceorder.Journal
 	timelines               map[string][]*v1.TimelineEntry // workItemID -> entries
 	attachments             map[string]*v1.Attachment
 	attachmentKeys          map[string]string                  // attachmentID -> objectStoreKey
@@ -920,6 +924,8 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		alarmDedup:              make(map[string]string),
 		workItems:               make(map[string]*v1.WorkItem),
 		workItemPins:            make(map[string]blueprint.Pins),
+		serviceOrders:           make(map[string]*serviceorder.Input),
+		orderJournals:           make(map[string]serviceorder.Journal),
 		timelines:               make(map[string][]*v1.TimelineEntry),
 		attachments:             make(map[string]*v1.Attachment),
 		attachmentKeys:          make(map[string]string),
@@ -3039,63 +3045,9 @@ func (s *State) seedReferenceEnvironment() {
 	}
 	s.Graph.UpsertAlias(tFjord, "prom://prod-payments/deployment/checkout-api", "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api")
 
-	bpK8sID := id.DemoBlueprintK8sNamespaceID
-	bpArgoID := id.DemoBlueprintArgoCdRollbackID
-	bpJitID := id.DemoBlueprintJitRoleAccessID
-
-	s.blueprints[bpK8sID] = &v1.Blueprint{
-		Id:                      bpK8sID,
-		ProviderId:              s.provider.Id,
-		Key:                     "k8s.namespace.provision",
-		MajorVersion:            1,
-		MinorVersion:            2,
-		Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-		Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-		Title:                   "Provision Isolated Kubernetes Namespace",
-		Description:             "Creates a NetworkPolicy-isolated namespace, OpenBao ExternalSecret binding, and ArgoCD ApplicationSet target.",
-		JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["namespace_slug","environment","cpu_quota_cores","cost_center"],"properties":{"namespace_slug":{"type":"string","pattern":"^[a-z0-9-]{3,32}$"},"environment":{"type":"string","enum":["dev","staging","production"]},"cpu_quota_cores":{"type":"integer","minimum":2,"maximum":64},"cost_center":{"type":"string"}}}`,
-		UiFormLayoutJson:        `{"sections":[{"title":"Namespace Quota & Isolation","fields":["namespace_slug","environment","cpu_quota_cores","cost_center"]}]}`,
-		CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "RESOLVED" || fields["namespace_slug"] != ""`, TeamRoutingExpr: `environment == "production" ? "platform-k8s" : "sre-payments"`},
-		FulfillmentWorkflowName: "provisionK8sNamespaceWorkflow",
-		MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-		GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/k8s-namespace@v1.2.0",
-		CreatedAt:               tsNow,
-	}
-	s.blueprints[bpArgoID] = &v1.Blueprint{
-		Id:                      bpArgoID,
-		ProviderId:              s.provider.Id,
-		Key:                     "gitops.argocd.rollback",
-		MajorVersion:            1,
-		MinorVersion:            0,
-		Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW,
-		Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-		Title:                   "ArgoCD Revision Rollback & Health Verification",
-		Description:             "Pins or reverts an ArgoCD Application to the last healthy Git commit SHA and verifies Prometheus 5xx recovery.",
-		JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["target_sid_uri","target_revision","verify_prometheus_query"],"properties":{"target_sid_uri":{"type":"string"},"target_revision":{"type":"string"},"verify_prometheus_query":{"type":"string"}}}`,
-		UiFormLayoutJson:        `{"sections":[{"title":"Rollback Target","fields":["target_sid_uri","target_revision","verify_prometheus_query"]}]}`,
-		CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `to_state != "CLOSED" || from_state == "RESOLVED"`, TeamRoutingExpr: `"sre-payments"`},
-		FulfillmentWorkflowName: "argoCdRollbackRemediationWorkflow",
-		MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_3_AUTONOMOUS,
-		GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0",
-		CreatedAt:               tsNow,
-	}
-	s.blueprints[bpJitID] = &v1.Blueprint{
-		Id:                      bpJitID,
-		ProviderId:              s.provider.Id,
-		Key:                     "iam.zitadel.jit-group",
-		MajorVersion:            1,
-		MinorVersion:            1,
-		Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-		Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-		Title:                   "Time-Boxed Zitadel OIDC Role Grant",
-		Description:             "Grants temporary group membership with automatic SpiceDB tuple expiry.",
-		JsonSchema:              `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["role_slug","duration_hours","business_reason"],"properties":{"role_slug":{"type":"string","enum":["db-readonly","logs-investigator","release-approver"]},"duration_hours":{"type":"integer","minimum":1,"maximum":24},"business_reason":{"type":"string"}}}`,
-		UiFormLayoutJson:        `{"sections":[{"title":"Access Scope","fields":["role_slug","duration_hours","business_reason"]}]}`,
-		CelRules:                &v1.BlueprintCelRules{TransitionGuardExpr: `true`, TeamRoutingExpr: `"platform-k8s"`},
-		FulfillmentWorkflowName: "grantTimeBoxedRoleWorkflow",
-		MaxAutonomyTier:         v1.AutonomyTier_AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-		GitopsSourceRef:         "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/jit-role@v1.1.0",
-		CreatedAt:               tsNow,
+	for _, bp := range blueprint.Starters(s.provider.Id) {
+		bp.CreatedAt = tsNow
+		s.blueprints[bp.Id] = bp
 	}
 
 	slaPlatinumID := id.DeterministicV5("sla:fjordbank-platinum")
@@ -3144,7 +3096,7 @@ func (s *State) seedReferenceEnvironment() {
 		AssigneePseudonymId:    id.DemoActorAstridID,
 		PrimaryResourceUri:     "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		ImpactedCfsUris:        []string{"sid:cfs:fjordbank:instant-payments"},
-		BlueprintId:            bpArgoID,
+		BlueprintId:            id.DemoBlueprintArgoCdRollbackID,
 		SlaPolicyId:            slaPlatinumID,
 		TemporalWorkflowId:     temporal.IncidentWorkflowID(tFjord, id.DemoWorkItemFjordBank1042ID),
 		SlaTimers: []*v1.SlaTimerSnapshot{
@@ -3170,55 +3122,7 @@ func (s *State) seedReferenceEnvironment() {
 	}
 	s.addWorkItemLocked(wi1)
 
-	wi2 := &v1.WorkItem{
-		Id:                     id.DemoWorkItemOsloOrder2018ID,
-		TenantId:               tOslo,
-		Kind:                   v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		DisplayKey:             "OL-ORD-2018",
-		Title:                  "Provision Staging Namespace & Telemetry Role for Route-Optimizer v3",
-		DescriptionTokenizedMd: "Multi-item TMF641 Service Order submitted from Oslo Logistics Portal; eligible for Tier-2 Catalog Autopilot.",
-		LifecycleState:         "IN_PROGRESS",
-		Severity:               v1.SeverityLevel_SEVERITY_LEVEL_MINOR,
-		Priority:               3,
-		Visibility:             v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-		RequesterPseudonymId:   id.DemoActorMajaID,
-		AssignedTeamId:         id.DemoTeamPlatformK8sID,
-		PrimaryResourceUri:     "sid:resource:k8s:ns/staging-dispatch",
-		ImpactedCfsUris:        []string{"sid:cfs:oslologistics:fleet-routing"},
-		BlueprintId:            bpK8sID,
-		CustomFieldsJson:       `{"namespace_slug":"route-opt-stg","environment":"staging","cpu_quota_cores":16,"cost_center":"CC-4410"}`,
-		OrderItems: []*v1.ServiceOrderItem{
-			{
-				Id:                         id.DeterministicV5("order_item:OL-ORD-2018:1"),
-				ItemCode:                   "ns-route-opt-stg",
-				OrderAction:                v1.OrderItemAction_ORDER_ITEM_ACTION_ADD,
-				ItemState:                  "COMPLETED",
-				BlueprintId:                bpK8sID,
-				TargetCfsUri:               "sid:cfs:oslologistics:fleet-routing",
-				ServiceCharacteristicsJson: `{"namespace_slug":"route-opt-stg","environment":"staging","cpu_quota_cores":16,"cost_center":"CC-4410"}`,
-				CreatedAt:                  timestamppb.New(now.Add(-18 * time.Minute)),
-				UpdatedAt:                  timestamppb.New(now.Add(-12 * time.Minute)),
-			},
-			{
-				Id:                         id.DeterministicV5("order_item:OL-ORD-2018:2"),
-				ItemCode:                   "iam-route-opt-logs",
-				OrderAction:                v1.OrderItemAction_ORDER_ITEM_ACTION_ADD,
-				ItemState:                  "IN_PROGRESS",
-				BlueprintId:                bpJitID,
-				TargetCfsUri:               "sid:cfs:oslologistics:fleet-routing",
-				ServiceCharacteristicsJson: `{"role_slug":"logs-investigator","duration_hours":12,"business_reason":"Staging rollout validation"}`,
-				ReliesOnItemCodes:          []string{"ns-route-opt-stg"},
-				CreatedAt:                  timestamppb.New(now.Add(-18 * time.Minute)),
-				UpdatedAt:                  tsNow,
-			},
-		},
-		SlaTimers: []*v1.SlaTimerSnapshot{
-			{MetricKind: "RESOLUTION", TargetDurationSecs: 7200, AccumulatedActiveSecs: 1080, ClockRunning: true, ProjectedBreachAt: timestamppb.New(now.Add(102 * time.Minute))},
-		},
-		Version:   1,
-		CreatedAt: timestamppb.New(now.Add(-18 * time.Minute)),
-		UpdatedAt: tsNow,
-	}
+	wi2 := demo.CompletedOrder(now)
 	s.addWorkItemLocked(wi2)
 	for _, wi := range []*v1.WorkItem{wi1, wi2} {
 		pins := blueprint.Pins{wi.BlueprintId: blueprint.Capture(s.blueprints[wi.BlueprintId], nil)}

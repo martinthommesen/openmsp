@@ -13,6 +13,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/nats-io/nats.go/jetstream"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -23,17 +24,15 @@ import (
 
 var (
 	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V3.String()
-	TaskQueueCatalog   = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_CATALOG_V2.String()
 	TaskQueueDiscovery = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_DISCOVERY_V2.String()
 )
 
 const (
 	DefaultTemporalNamespace = "default"
 
-	WorkflowIncidentTriage          = "incidentTriageWorkflow"
-	WorkflowServiceOrderFulfillment = "serviceOrderFulfillmentWorkflow"
-	WorkflowTopologyRefresh         = "topologyDiscoveryRefreshWorkflow"
-	WorkflowOnCallEscalation        = "onCallEscalationWorkflow"
+	WorkflowIncidentTriage   = "incidentTriageWorkflow"
+	WorkflowTopologyRefresh  = "topologyDiscoveryRefreshWorkflow"
+	WorkflowOnCallEscalation = "onCallEscalationWorkflow"
 
 	SignalApprovalDecided   = "openmsp.approval.decided"
 	SignalEdgeTaskCompleted = "openmsp.edge.completed"
@@ -54,15 +53,6 @@ const (
 // ErrEventDispatchInProgress indicates another replica currently holds an active
 // reservation for the same WAL event and JetStream should retry shortly (`K07`).
 var ErrEventDispatchInProgress = errors.New("temporal bridge: event dispatch already in progress on another replica")
-
-type ServiceOrderItemSpec struct {
-	ItemCode                 string   `json:"itemCode"`
-	OrderAction              string   `json:"orderAction"`
-	BlueprintID              string   `json:"blueprintId"`
-	TargetCFSURI             string   `json:"targetCfsUri"`
-	ServiceCharacteristicsJS string   `json:"serviceCharacteristicsJson"`
-	ReliesOnItemCodes        []string `json:"reliesOnItemCodes"`
-}
 
 type OnCallStepSpec struct {
 	StepNumber   int32  `json:"stepNumber"`
@@ -109,7 +99,7 @@ type WALDispatchEnvelope struct {
 
 	// Start payloads
 	IncidentInput     *IncidentTriageWorkflowInput   `json:"incidentInput,omitempty"`
-	ServiceOrderInput *ServiceOrderWorkflowInput     `json:"serviceOrderInput,omitempty"`
+	ServiceOrderInput *serviceorder.Input            `json:"serviceOrderInput,omitempty"`
 	DiscoveryInput    *TopologyRefreshInput          `json:"discoveryInput,omitempty"`
 	OnCallInput       *OnCallEscalationWorkflowInput `json:"onCallInput,omitempty"`
 
@@ -130,15 +120,6 @@ type IncidentTriageWorkflowInput struct {
 	SpecificProblem          string `json:"specificProblem"`
 	Severity                 string `json:"severity"`
 	TaintedUntrusted         bool   `json:"taintedUntrustedInput"`
-}
-
-type ServiceOrderWorkflowInput struct {
-	TenantID    string                 `json:"tenantId"`
-	WorkItemID  string                 `json:"workItemId"`
-	Title       string                 `json:"title"`
-	BlueprintID string                 `json:"blueprintId,omitempty"`
-	TargetURI   string                 `json:"targetResourceUri,omitempty"`
-	Items       []ServiceOrderItemSpec `json:"items"`
 }
 
 type TopologyRefreshInput struct {
@@ -182,16 +163,6 @@ func IncidentWorkflowID(tenantID, workItemID string) string {
 	return "wf-triage-" + tid + "-" + wid
 }
 
-// ServiceOrderWorkflowID embeds canonical `<tenant_uuid>` (`wf-order-<tenant_uuid>-<work_item_id>`).
-func ServiceOrderWorkflowID(tenantID, workItemID string) string {
-	tid := strings.TrimSpace(tenantID)
-	wid := strings.TrimSpace(workItemID)
-	if tid == "" {
-		return "wf-order-" + wid
-	}
-	return "wf-order-" + tid + "-" + wid
-}
-
 // ConnectorDiscoveryWorkflowID embeds canonical `<tenant_uuid>` (`wf-disc-<tenant_uuid>-<connector_id>`).
 func ConnectorDiscoveryWorkflowID(tenantID, connectorID string) string {
 	tid := strings.TrimSpace(tenantID)
@@ -213,7 +184,7 @@ func OnCallEscalationWorkflowID(tenantID, pageID string) string {
 }
 
 // ExtractTenantIDFromWorkflowID parses canonical `wf-<kind>-<36_char_tenant_uuid>-<entity_id>`
-// (including child workflow IDs such as `wf-order-<tenant_uuid>-<work_item_id>:item:<code>`).
+// (including child workflow IDs such as `wf-order-<tenant_uuid>-<work_item_id>-item-<code>`).
 func ExtractTenantIDFromWorkflowID(workflowID string) string {
 	trimmed := strings.TrimSpace(workflowID)
 	for _, prefix := range []string{"wf-triage-", "wf-order-", "wf-disc-", "wf-discovery-", "wf-oncall-"} {
@@ -533,7 +504,7 @@ func resolveEnvelopeWorkflowID(env WALDispatchEnvelope) string {
 		}
 	case "service_order":
 		if env.ServiceOrderInput != nil {
-			return ServiceOrderWorkflowID(tid, env.ServiceOrderInput.WorkItemID)
+			return serviceorder.WorkflowID(tid, env.ServiceOrderInput.WorkItemID)
 		}
 	case "connector_discovery":
 		if env.DiscoveryInput != nil {
@@ -598,7 +569,7 @@ func workflowRoute(env WALDispatchEnvelope) (queue, workflow string, err error) 
 	case "incident_triage":
 		queue, workflow = TaskQueueTriage, WorkflowIncidentTriage
 	case "service_order":
-		queue, workflow = TaskQueueCatalog, WorkflowServiceOrderFulfillment
+		queue, workflow = serviceorder.Queue, serviceorder.Workflow
 	case "connector_discovery":
 		queue, workflow = TaskQueueDiscovery, WorkflowTopologyRefresh
 	case "oncall_escalation":
@@ -667,7 +638,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		}
 		wfID := strings.TrimSpace(env.WorkflowID)
 		if wfID == "" {
-			wfID = ServiceOrderWorkflowID(tid, env.ServiceOrderInput.WorkItemID)
+			wfID = serviceorder.WorkflowID(tid, env.ServiceOrderInput.WorkItemID)
 		}
 		wr, err := tc.ExecuteWorkflow(
 			ctx,

@@ -21,13 +21,13 @@ export function bindingKubernetesContext(binding: ConnectorBinding) {
   return scope ? { kubernetesScope: scope } : {}
 }
 
-export function loadControlPlaneBinding(
+export function requireControlPlaneBinding(
   input: {
     readonly tenantId: string
     readonly connectorBindingId: string
     readonly mcpToolName: string
   },
-  registry: ReadonlyArray<ConnectorDefinition<any, any>>,
+  accepts: (binding: ConnectorBinding) => boolean,
 ) {
   return Effect.gen(function* () {
     const rpc = yield* OpenMspRpc
@@ -48,11 +48,7 @@ export function loadControlPlaneBinding(
       binding.id !== input.connectorBindingId ||
       binding.tenantId !== input.tenantId ||
       binding.executionPlane !== "CONTROL_PLANE" ||
-      !registry.some(
-        (c) =>
-          c.id === binding.connectorType &&
-          c.mcpTools.some((t) => t.name === input.mcpToolName),
-      )
+      !accepts(binding)
     ) {
       return yield* Effect.fail(
         new ConnectorToolError({
@@ -66,6 +62,23 @@ export function loadControlPlaneBinding(
     }
     return binding
   })
+}
+
+export function loadControlPlaneBinding(
+  input: {
+    readonly tenantId: string
+    readonly connectorBindingId: string
+    readonly mcpToolName: string
+  },
+  registry: ReadonlyArray<ConnectorDefinition<any, any>>,
+) {
+  return requireControlPlaneBinding(input, (binding) =>
+    registry.some(
+      (c) =>
+        c.id === binding.connectorType &&
+        c.mcpTools.some((t) => t.name === input.mcpToolName),
+    ),
+  )
 }
 
 export const isKubernetesConnectorEnabledFromEnv = (

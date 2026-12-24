@@ -720,29 +720,35 @@ func (s *Store) GetGraphNode(ctx context.Context, sess SessionContext, _ string,
 	var out graph.NodeSnapshot
 	var found bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		resolved := resolveAliasURITx(ctx, tx, tenantID, sidURI)
-		var (
-			layerStr, subtype     string
-			reqCosign             bool
-			mergedRaw, sourcesRaw []byte
-			updatedAt             time.Time
-		)
-		err := tx.QueryRow(ctx, `
+		var err error
+		out, found, err = getGraphNodeTx(ctx, tx, tenantID, sidURI, now)
+		return err
+	})
+	return out, found, err
+}
+
+func getGraphNodeTx(ctx context.Context, tx pgx.Tx, tenantID, sidURI string, now time.Time) (graph.NodeSnapshot, bool, error) {
+	var out graph.NodeSnapshot
+	resolved := resolveAliasURITx(ctx, tx, tenantID, sidURI)
+	var (
+		layerStr, subtype     string
+		reqCosign             bool
+		mergedRaw, sourcesRaw []byte
+		updatedAt             time.Time
+	)
+	err := tx.QueryRow(ctx, `
 			SELECT sid_layer::TEXT, subtype, require_client_prod_cosign, merged_state, active_sources, updated_at
 			  FROM public.graph_snapshots
 			 WHERE tenant_id = $1::UUID AND is_edge = false AND sid_uri = $2
 		`, tenantID, resolved).Scan(&layerStr, &subtype, &reqCosign, &mergedRaw, &sourcesRaw, &updatedAt)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
-			return err
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return out, false, nil
 		}
-		out = rowToNodeSnapshot(tenantID, resolved, layerStr, subtype, reqCosign, mergedRaw, sourcesRaw, updatedAt, now)
-		found = true
-		return nil
-	})
-	return out, found, err
+		return out, false, err
+	}
+	out = rowToNodeSnapshot(tenantID, resolved, layerStr, subtype, reqCosign, mergedRaw, sourcesRaw, updatedAt, now)
+	return out, true, nil
 }
 
 // ListGraphNodes pushes `tenant_id`, `sid_layer`, and `subtype` predicates directly down into PostgreSQL.

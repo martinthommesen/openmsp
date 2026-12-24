@@ -1,3 +1,4 @@
+import generated from "../../../internal/blueprint/starters.json"
 import { AutonomyTier, BlueprintKind, DEMO_IDS } from "@openmsp/rpc-contracts"
 import { Effect, Either, Schema } from "effect"
 import { describe, expect, it } from "vitest"
@@ -16,6 +17,7 @@ import {
   isValidRfc3986Uri,
   K8sNamespaceCharacteristics,
   k8sNamespaceBlueprint,
+  starterBlueprints,
   parseAndNormalizeBlueprintSchema,
   toUpsertTenantBlueprintOverrideInput,
   typedUniqueItemKey,
@@ -24,6 +26,10 @@ import {
 } from "../src/index.js"
 
 describe("@openmsp/blueprint-sdk", () => {
+  it("matches the Go bootstrap catalog (regenerate with pnpm catalog:gen)", () => {
+    expect(generated.blueprints).toEqual(starterBlueprints())
+  })
+
   it("compiles unnamed Effect Schema blueprints into flat Draft 2020-12 JSON Schema and validates payloads", () => {
     const manifest = Effect.runSync(compileBlueprintManifest(k8sNamespaceBlueprint))
     expect(manifest.key).toBe("k8s.namespace.provision")

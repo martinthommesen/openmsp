@@ -21,6 +21,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 )
 
 func mintTestBearerHeader(t *testing.T, st *State, actorID, role, boundTenant string) http.Header {
@@ -250,24 +251,15 @@ func TestMilestone4VerifiedAttachmentsXSSBlockOrphanReaperAndWORMMerkleProofs(t 
 		t.Fatalf("ApplyTenantBlueprintOverride: %v", err)
 	}
 
+	testutil.ConfigureNamespace(t, openmspv1connect.NewConnectorServiceClient(httpSrv.Client(), httpSrv.URL, withHdr(astridHdr)), id.DemoTenantOsloLogisticsID)
 	// Missing Layer-2 required field `data_residency` MUST fail CreateWorkItem!
-	if _, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId:         id.DemoTenantOsloLogisticsID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:            "Invalid Oslo Namespace Order",
-		BlueprintId:      id.DemoBlueprintK8sNamespaceID,
-		CustomFieldsJson: `{"namespace_slug":"fleet-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-9001"}`,
-	})); err == nil {
-		t.Fatal("expected CreateWorkItem missing Layer-2 required field data_residency to fail schema validation")
+	if _, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(testutil.NamespaceOrder(id.DemoTenantOsloLogisticsID, "Invalid Oslo Namespace Order", id.DemoBlueprintK8sNamespaceID,
+		`{"namespace_slug":"fleet-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-9001"}`))); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected invalid argument, got %v: CreateWorkItem missing Layer-2 required field data_residency to fail schema validation", err)
 	}
 
-	validOrder, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId:         id.DemoTenantOsloLogisticsID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:            "Valid Oslo Production Namespace Order",
-		BlueprintId:      id.DemoBlueprintK8sNamespaceID,
-		CustomFieldsJson: `{"namespace_slug":"fleet-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-9001","data_residency":"no-oslo"}`,
-	}))
+	validOrder, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(testutil.NamespaceOrder(id.DemoTenantOsloLogisticsID, "Valid Oslo Production Namespace Order", id.DemoBlueprintK8sNamespaceID,
+		`{"namespace_slug":"fleet-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-9001","data_residency":"no-oslo"}`)))
 	if err != nil {
 		t.Fatalf("expected valid Layer-2 Blueprint payload to succeed, got %v", err)
 	}
@@ -596,13 +588,9 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 		t.Fatalf("expected UpdateWorkItem violating Layer-2 cpu_quota_cores<=16 to return CodeInvalidArgument, got %v", err)
 	}
 
-	svcOrder, err := opsAstrid.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId:         id.DemoTenantFjordBankID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:            "Immutable Dispatched Order",
-		BlueprintId:      "k8s.namespace.provision",
-		CustomFieldsJson: `{"namespace_slug":"fb-order","environment":"staging","cpu_quota_cores":4,"cost_center":"CC-101"}`,
-	}))
+	testutil.ConfigureNamespace(t, openmspv1connect.NewConnectorServiceClient(httpSrv.Client(), httpSrv.URL, withHdr(astridHdr)), id.DemoTenantFjordBankID)
+	svcOrder, err := opsAstrid.CreateWorkItem(ctx, connect.NewRequest(testutil.NamespaceOrder(id.DemoTenantFjordBankID, "Immutable Dispatched Order", "k8s.namespace.provision",
+		`{"namespace_slug":"fb-order","environment":"staging","cpu_quota_cores":4,"cost_center":"CC-101"}`)))
 	if err != nil {
 		t.Fatalf("CreateWorkItem(SERVICE_ORDER): %v", err)
 	}

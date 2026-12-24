@@ -14,23 +14,24 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
-func (s *ControlPlaneServer) providerWorker(ctx context.Context, header http.Header, tenant string) (postgres.SessionContext, error) {
+func (s *ControlPlaneServer) providerWorker(ctx context.Context, header http.Header, tenant string) (CallerPrincipal, postgres.SessionContext, error) {
 	caller, err := s.State.AuthenticateRequest(ctx, header)
 	if err != nil {
-		return postgres.SessionContext{}, err
+		return caller, postgres.SessionContext{}, err
 	}
 	if !caller.IsWorker() {
-		return postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("provider operations require a worker identity"))
+		return caller, postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("provider operations require a worker identity"))
 	}
 	if err := s.State.CheckPermissionContext(ctx, caller, tenant, PermAgentExecution, true); err != nil {
-		return postgres.SessionContext{}, err
+		return caller, postgres.SessionContext{}, err
 	}
-	return s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenant, true)
+	sess, err := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenant, true)
+	return caller, sess, err
 }
 
 func (s *ControlPlaneServer) ReserveProviderOperation(ctx context.Context, req *connect.Request[v1.ReserveProviderOperationRequest]) (*connect.Response[v1.ReserveProviderOperationResponse], error) {
 	m := req.Msg
-	sess, err := s.providerWorker(ctx, req.Header(), m.TenantId)
+	_, sess, err := s.providerWorker(ctx, req.Header(), m.TenantId)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,7 @@ func (s *ControlPlaneServer) ReserveProviderOperation(ctx context.Context, req *
 
 func (s *ControlPlaneServer) RecordProviderOutcome(ctx context.Context, req *connect.Request[v1.RecordProviderOutcomeRequest]) (*connect.Response[v1.RecordProviderOutcomeResponse], error) {
 	m := req.Msg
-	sess, err := s.providerWorker(ctx, req.Header(), m.TenantId)
+	_, sess, err := s.providerWorker(ctx, req.Header(), m.TenantId)
 	if err != nil {
 		return nil, err
 	}

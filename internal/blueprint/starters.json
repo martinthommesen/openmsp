@@ -1,0 +1,67 @@
+{
+  "blueprints": [
+    {
+      "id": "821fe71a-a0f2-507e-a72c-6334406ecf72",
+      "key": "k8s.namespace.provision",
+      "majorVersion": 1,
+      "minorVersion": 2,
+      "kind": 1,
+      "status": 2,
+      "title": "Provision Isolated Kubernetes Namespace",
+      "description": "Creates a Kubernetes namespace with a CPU quota, default-deny network policy, ExternalSecret and Argo CD ApplicationSet.",
+      "jsonSchema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"namespace_slug\",\"environment\",\"cpu_quota_cores\",\"cost_center\"],\"properties\":{\"namespace_slug\":{\"type\":\"string\",\"description\":\"Use 3–32 lowercase letters, numbers or hyphens. Start and end with a letter or number.\",\"title\":\"Namespace name\",\"pattern\":\"^[a-z0-9][-a-z0-9]{1,30}[a-z0-9]$\"},\"environment\":{\"type\":\"string\",\"enum\":[\"dev\",\"staging\",\"production\"],\"title\":\"Environment\"},\"cpu_quota_cores\":{\"type\":\"integer\",\"description\":\"Choose a whole number from 2 to 64.\",\"title\":\"CPU quota (cores)\",\"minimum\":2,\"maximum\":64},\"cost_center\":{\"type\":\"string\",\"description\":\"Use the 3–24 character code for your team.\",\"title\":\"Cost center\",\"minLength\":3,\"maxLength\":24}},\"additionalProperties\":false}",
+      "uiFormLayoutJson": "{\"sections\":[{\"title\":\"Namespace quota and isolation\",\"fields\":[\"namespace_slug\",\"environment\",\"cpu_quota_cores\",\"cost_center\"]}]}",
+      "celRules": {
+        "uiVisibilityExpr": "true",
+        "transitionGuardExpr": "to_state != \"RESOLVED\" || fields[\"namespace_slug\"] != \"\"",
+        "teamRoutingExpr": "environment == \"production\" ? \"platform-k8s\" : \"sre-payments\"",
+        "priorityCalcExpr": ""
+      },
+      "fulfillmentWorkflowName": "provisionK8sNamespaceWorkflow",
+      "maxAutonomyTier": 4,
+      "gitopsSourceRef": "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/k8s-namespace@v1.2.0"
+    },
+    {
+      "id": "c55a4de2-9a57-52e3-af04-c161d61a6135",
+      "key": "gitops.argocd.rollback",
+      "majorVersion": 1,
+      "minorVersion": 0,
+      "kind": 5,
+      "status": 2,
+      "title": "ArgoCD Revision Rollback & Health Verification",
+      "description": "Reverts an ArgoCD Application to a known-good Git commit SHA and verifies Prometheus 5xx SLO recovery.",
+      "jsonSchema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"],\"properties\":{\"target_sid_uri\":{\"type\":\"string\",\"description\":\"a string at least 5 character(s) long\",\"title\":\"minLength(5)\",\"minLength\":5},\"target_revision\":{\"type\":\"string\",\"description\":\"a string matching the pattern ^[a-f0-9]{7,40}$\",\"pattern\":\"^[a-f0-9]{7,40}$\"},\"verify_prometheus_query\":{\"type\":\"string\",\"description\":\"a string at least 3 character(s) long\",\"title\":\"minLength(3)\",\"minLength\":3}},\"additionalProperties\":false}",
+      "uiFormLayoutJson": "{\"sections\":[{\"title\":\"Rollback Target\",\"fields\":[\"target_sid_uri\",\"target_revision\",\"verify_prometheus_query\"]}]}",
+      "celRules": {
+        "uiVisibilityExpr": "true",
+        "transitionGuardExpr": "to_state != \"CLOSED\" || from_state == \"RESOLVED\"",
+        "teamRoutingExpr": "\"sre-payments\"",
+        "priorityCalcExpr": ""
+      },
+      "fulfillmentWorkflowName": "argoCdRollbackRemediationWorkflow",
+      "maxAutonomyTier": 5,
+      "gitopsSourceRef": "git::https://github.com/nordiccloud/openmsp-blueprints//runbooks/argocd-rollback@v1.0.0"
+    },
+    {
+      "id": "357f5dc2-2a30-58a3-b9a9-04bae55c504d",
+      "key": "iam.zitadel.jit-group",
+      "majorVersion": 1,
+      "minorVersion": 1,
+      "kind": 1,
+      "status": 2,
+      "title": "Time-Boxed Zitadel OIDC Role Grant",
+      "description": "Requests temporary group membership from your organization’s access provider. The provider checks eligibility and removes access at expiry.",
+      "jsonSchema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"role_slug\",\"duration_hours\",\"business_reason\"],\"properties\":{\"role_slug\":{\"type\":\"string\",\"enum\":[\"db-readonly\",\"logs-investigator\",\"release-approver\"],\"title\":\"Zitadel role\"},\"duration_hours\":{\"type\":\"integer\",\"description\":\"Choose a whole number from 1 to 24.\",\"title\":\"Duration (hours)\",\"minimum\":1,\"maximum\":24},\"business_reason\":{\"type\":\"string\",\"description\":\"Explain the task and why you need this role.\",\"title\":\"Reason for access\",\"minLength\":8,\"maxLength\":240}},\"additionalProperties\":false}",
+      "uiFormLayoutJson": "{\"sections\":[{\"title\":\"Temporary access\",\"fields\":[\"role_slug\",\"duration_hours\",\"business_reason\"]}]}",
+      "celRules": {
+        "uiVisibilityExpr": "true",
+        "transitionGuardExpr": "true",
+        "teamRoutingExpr": "\"platform-k8s\"",
+        "priorityCalcExpr": ""
+      },
+      "fulfillmentWorkflowName": "grantTimeBoxedRoleWorkflow",
+      "maxAutonomyTier": 4,
+      "gitopsSourceRef": "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/jit-role@v1.1.0"
+    }
+  ]
+}

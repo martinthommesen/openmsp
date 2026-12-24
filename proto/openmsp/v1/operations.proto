@@ -16,6 +16,7 @@ service OperationsService {
   rpc GetWorkItem(GetWorkItemRequest) returns (GetWorkItemResponse);
   rpc UpdateWorkItem(UpdateWorkItemRequest) returns (UpdateWorkItemResponse);
   rpc TransitionWorkItem(TransitionWorkItemRequest) returns (TransitionWorkItemResponse);
+  rpc AdvanceServiceOrderOperation(AdvanceServiceOrderOperationRequest) returns (AdvanceServiceOrderOperationResponse);
   rpc TransitionServiceOrderItem(TransitionServiceOrderItemRequest) returns (TransitionServiceOrderItemResponse);
   rpc ListWorkItems(ListWorkItemsRequest) returns (ListWorkItemsResponse);
 
@@ -393,13 +394,93 @@ message TransitionWorkItemResponse {
   repeated string cleared_alarm_ids = 4;
 }
 
+// One admitted attempt may mutate the provider in each direction. Recording
+// its receipt and publishing inventory are separate retry boundaries.
+enum OrderOperationCommand {
+  ORDER_OPERATION_COMMAND_UNSPECIFIED = 0;
+  ORDER_OPERATION_COMMAND_INSPECT = 1;
+  ORDER_OPERATION_COMMAND_RESERVE = 2;
+  ORDER_OPERATION_COMMAND_RECORD = 3;
+  ORDER_OPERATION_COMMAND_PUBLISH = 4;
+  ORDER_OPERATION_COMMAND_CHECKPOINT = 5;
+}
+
+enum OrderOperationPhase {
+  ORDER_OPERATION_PHASE_UNSPECIFIED = 0;
+  ORDER_OPERATION_PHASE_READY = 1;
+  ORDER_OPERATION_PHASE_SUBMITTING = 2;
+  ORDER_OPERATION_PHASE_APPLIED = 3;
+  ORDER_OPERATION_PHASE_FULFILLED = 4;
+  ORDER_OPERATION_PHASE_REVERSING = 5;
+  ORDER_OPERATION_PHASE_REVERSED = 6;
+  ORDER_OPERATION_PHASE_COMPENSATED = 7;
+  ORDER_OPERATION_PHASE_REJECTED = 8;
+  ORDER_OPERATION_PHASE_PARTIAL = 9;
+}
+
+message ManagedOrderResource {
+  string api_version = 1;
+  string kind = 2;
+  string namespace = 3;
+  string name = 4;
+  string uid = 5;
+  string resource_version = 6;
+}
+
+// Never retain a complete provider response or a leased secret.
+message ServiceOrderReceipt {
+  string reference = 1;
+  repeated ManagedOrderResource resources = 2;
+  bool rejected = 3;
+  bool partial = 4;
+}
+
+// Only the worker can read the previous effective inputs and provider identity.
+// The topology contains a public display name and an operation pointer.
+message ServiceOrderSnapshot {
+  string operation_id = 1;
+  string characteristics_json = 2;
+  ServiceOrderReceipt receipt = 3;
+}
+
+message AdvanceServiceOrderOperationRequest {
+  string tenant_id = 1;
+  string order_work_item_id = 2;
+  string item_code = 3;
+  string agent_execution_id = 4;
+  string attempt_id = 5;
+  OrderOperationCommand command = 6;
+  bool compensate = 7;
+  ServiceOrderReceipt receipt = 8;
+}
+
+// Only a temporary role order supplies a recipient and a fixed UTC end time.
+message OrderRoleGrant {
+  string requester_pseudonym_id = 1;
+  string expires_at = 2;
+}
+
+message AdvanceServiceOrderOperationResponse {
+  string operation_id = 1;
+  OrderOperationPhase phase = 2;
+  bool admitted = 3;
+  ServiceOrderItem item = 4;
+  string provisioner = 5;
+  string connector_binding_id = 6;
+  int64 connector_binding_version = 7;
+  ServiceOrderSnapshot prior = 8;
+  ServiceOrderReceipt receipt = 9;
+  bool inventory_published = 10;
+  OrderRoleGrant grant = 11;
+}
+
 message TransitionServiceOrderItemRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string order_work_item_id = 3;
   string item_code = 4;
   string target_item_state = 5;
-  optional string provisioned_target_cfs_uri = 6;
+  reserved 6;
 }
 
 message TransitionServiceOrderItemResponse {

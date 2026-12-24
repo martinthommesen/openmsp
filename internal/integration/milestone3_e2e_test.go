@@ -1373,13 +1373,14 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// =========================================================================
 	for _, bpKey := range []string{"bp-vpc", "bp-pg", "bp-redis"} {
 		if _, bErr := catClient.ApplyBlueprint(ctx, connect.NewRequest(&v1.ApplyBlueprintRequest{
-			Key:          bpKey,
-			MajorVersion: 1,
-			MinorVersion: 0,
-			Kind:         v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
-			Status:       v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
-			Title:        "Saga Test Blueprint " + bpKey,
-			JsonSchema:   `{"type":"object","properties":{"environment":{"type":"string"},"simulateFailure":{"type":"boolean"}}}`,
+			Key:                     bpKey,
+			MajorVersion:            1,
+			MinorVersion:            0,
+			Kind:                    v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC,
+			Status:                  v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED,
+			Title:                   "Saga Test Blueprint " + bpKey,
+			FulfillmentWorkflowName: "recordInventoryWorkflow",
+			JsonSchema:              `{"type":"object","properties":{"environment":{"type":"string"}}}`,
 		})); bErr != nil {
 			t.Fatalf("ApplyBlueprint(%s): %v", bpKey, bErr)
 		}
@@ -1387,7 +1388,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	soRollbackRes, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantOsloLogisticsID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:    "Provision Multi-Tier Warehouse Stack (Simulated Parallel Wave Sibling Failure)",
+		Title:    "Provision Multi-Tier Warehouse Stack (Missing Redis Service)",
 		OrderItems: []*v1.ServiceOrderItem{
 			{
 				ItemCode:                   "vpc-base",
@@ -1405,11 +1406,12 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				ReliesOnItemCodes:          []string{"vpc-base"},
 			},
 			{
+				// A modify must fail when the target has never been provisioned.
 				ItemCode:                   "redis-sibling-fail",
-				OrderAction:                v1.OrderItemAction_ORDER_ITEM_ACTION_ADD,
+				OrderAction:                v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY,
 				BlueprintId:                "bp-redis",
 				TargetCfsUri:               "sid:cfs:oslo:saga-redis",
-				ServiceCharacteristicsJson: `{"simulateFailure":true}`,
+				ServiceCharacteristicsJson: `{"environment":"staging"}`,
 				ReliesOnItemCodes:          []string{"vpc-base"},
 			},
 		},
@@ -1434,8 +1436,27 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		cancelledSagaWI = wi.Msg.WorkItem
 		return nil
 	})
-	if !strings.Contains(cancelledSagaWI.GetStatusChangeReason(), "2/2 item(s) rolled back") {
-		t.Fatalf("C-06 VIOLATION! Expected both wave-1 vpc-base and wave-2 sibling pg-db (2/2 items) to be rolled back, got StatusChangeReason=%q", cancelledSagaWI.GetStatusChangeReason())
+	if len(cancelledSagaWI.OrderItems) != 3 {
+		t.Fatalf("missing cancelled items: %v", cancelledSagaWI.OrderItems)
+	}
+	for _, item := range cancelledSagaWI.OrderItems {
+		if item.ItemState != "CANCELLED" {
+			t.Fatalf("%s was left %s", item.ItemCode, item.ItemState)
+		}
+	}
+	orderDB, err := pgx.Connect(ctx, pgSuperDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orderDB.Close(ctx)
+	for _, target := range []string{"sid:cfs:oslo:saga-pg", "sid:cfs:oslo:saga-vpc"} {
+		var added, retired int
+		err := orderDB.QueryRow(ctx, `SELECT count(*) FILTER(WHERE assertion_kind='node_upsert'),
+			count(*) FILTER(WHERE assertion_kind='node_retire')
+			FROM public.graph_assertions WHERE tenant_id=$1 AND subject_uri=$2 AND source_connector='service-order'`, id.DemoTenantOsloLogisticsID, target).Scan(&added, &retired)
+		if err != nil || added != 1 || retired != 1 {
+			t.Fatalf("%s: got %d additions and %d retirements: %v", target, added, retired, err)
+		}
 	}
 
 	// H-03 Proof: Verify failed child workflow's `Failure` message & stack_trace are encrypted (`Encoded failure`) in raw Temporal history!

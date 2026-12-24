@@ -13,6 +13,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -87,7 +88,7 @@ func TestServerHardening_CommandIdempotencyAndConflict(t *testing.T) {
 }
 
 func TestServerHardening_WorkItemCASStateMachinePinnedSchemaAndCompFailed(t *testing.T) {
-	_, srv, leadJWT, _ := startHardeningTestServer(t)
+	st, srv, leadJWT, _ := startHardeningTestServer(t)
 	ctx := context.Background()
 	opsClient := openmspv1connect.NewOperationsServiceClient(srv.Client(), srv.URL)
 	catClient := openmspv1connect.NewCatalogServiceClient(srv.Client(), srv.URL)
@@ -212,24 +213,34 @@ func TestServerHardening_WorkItemCASStateMachinePinnedSchemaAndCompFailed(t *tes
 	}
 
 	// K11: ServiceOrder item transitioning to COMPENSATION_FAILED MUST roll up parent to COMPENSATION_FAILED!
+	inventory := testutil.PublishInventory(t, srv, leadJWT)
 	ord, err := opsClient.CreateWorkItem(ctx, authReq(&v1.CreateWorkItemRequest{
 		TenantId: id.DemoTenantOsloLogisticsID,
 		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 		Title:    "Order with failed compensation",
 		OrderItems: []*v1.ServiceOrderItem{
-			{ItemCode: "ns-1", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
-			{ItemCode: "db-2", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
+			{BlueprintId: inventory, ItemCode: "ns-1", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
+			{BlueprintId: inventory, ItemCode: "db-2", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
 		},
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("CreateWorkItem(service order): %v", err)
+	}
+	workerJWT, err := st.TokenAuth.MintDevToken(id.NewV7(), "agent_worker", id.DemoTenantOsloLogisticsID, time.Hour, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opsClient.TransitionWorkItem(ctx, authReq(&v1.TransitionWorkItemRequest{
+		TenantId: id.DemoTenantOsloLogisticsID, WorkItemId: ord.Msg.WorkItem.Id, TargetLifecycleState: "IN_PROGRESS",
+	}, workerJWT)); err != nil {
+		t.Fatal(err)
 	}
 	trItem, err := opsClient.TransitionServiceOrderItem(ctx, authReq(&v1.TransitionServiceOrderItemRequest{
 		TenantId:        id.DemoTenantOsloLogisticsID,
 		OrderWorkItemId: ord.Msg.WorkItem.Id,
 		ItemCode:        "db-2",
 		TargetItemState: "COMPENSATION_FAILED",
-	}, leadJWT))
+	}, workerJWT))
 	if err != nil {
 		t.Fatalf("TransitionServiceOrderItem(COMPENSATION_FAILED): %v", err)
 	}
@@ -868,10 +879,11 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("CreateWorkItem master: %v", err)
 	}
 	orderChild, err := opsClient.CreateWorkItem(ctx, authReq(&v1.CreateWorkItemRequest{
-		TenantId: id.DemoTenantOsloLogisticsID,
-		Kind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:    "B33 Order Child",
-		Priority: 2,
+		TenantId:   id.DemoTenantOsloLogisticsID,
+		Kind:       v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
+		Title:      "B33 Order Child",
+		OrderItems: []*v1.ServiceOrderItem{{ItemCode: "service", BlueprintId: testutil.PublishInventory(t, srv, leadJWT), OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD}},
+		Priority:   2,
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("CreateWorkItem order child: %v", err)

@@ -9,6 +9,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "catalog:gen": "pnpm --filter @openmsp/blueprint-sdk... build && node packages/blueprint-sdk/scripts/generate-starters.mjs",
     "test:models": "tear test apps/web/test/projection.tear.ts --runs 200"
   },
   "devDependencies": {

@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
@@ -22,16 +23,29 @@ type creationCatalog struct {
 	overrides   map[string]*v1.TenantBlueprintOverride
 }
 
+// A requester can order an offering without permission to list connector
+// configurations or overrides. Resolve these server-side for the one tenant
+// already authorized for the order, without granting a write scope.
+func catalogReader(sess postgres.SessionContext, tenant string) (postgres.SessionContext, error) {
+	if tenant == "" || !slices.Contains(sess.AuthorizedTenantIDs, tenant) {
+		return postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("catalog tenant is not authorized"))
+	}
+	return postgres.SessionContext{ProviderID: sess.ProviderID, AuthorizedTenantIDs: []string{tenant}, ScopeMode: "client_it", ActorRole: sess.ActorRole, ActorPseudonymID: sess.ActorPseudonymID}, nil
+}
+
 func (s *ControlPlaneServer) creationCatalog(ctx context.Context, sess postgres.SessionContext, tenantID string) (*creationCatalog, error) {
 	var versions []*v1.Blueprint
 	var overrides []*v1.TenantBlueprintOverride
 	if db := s.State.PGStore; db != nil {
-		var err error
-		versions, err = db.ListBlueprints(ctx, sess)
+		reader, err := catalogReader(sess, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		versions, err = db.ListBlueprints(ctx, reader)
 		if err != nil {
 			return nil, fmt.Errorf("list blueprint revisions: %w", err)
 		}
-		overrides, err = db.ListTenantBlueprintOverrides(ctx, sess, tenantID)
+		overrides, err = db.ListTenantBlueprintOverrides(ctx, reader, tenantID)
 		if err != nil {
 			return nil, fmt.Errorf("load tenant blueprint overrides: %w", err)
 		}
@@ -62,6 +76,7 @@ func (s *ControlPlaneServer) creationCatalog(ctx context.Context, sess postgres.
 
 type creationRules struct {
 	pins       blueprint.Pins
+	plans      serviceorder.Plans
 	priority   int32
 	routedTeam string
 }
@@ -102,14 +117,19 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 		return bp, pin, nil
 	}
 	var fields map[string]any
+	if err := serviceorder.Normalize(msg); err != nil {
+		return result, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	var bindings []*v1.ConnectorBinding
+	if len(msg.OrderItems) > 0 {
+		var err error
+		bindings, err = s.orderBindings(ctx, sess, msg.TenantId)
+		if err != nil {
+			return result, mapStoreErrorToConnect(err)
+		}
+		result.plans = make(serviceorder.Plans, len(msg.OrderItems))
+	}
 	for i, item := range msg.OrderItems {
-		if item == nil {
-			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order item %d is empty", i+1))
-		}
-		item.BlueprintId = strings.TrimSpace(item.BlueprintId)
-		if item.BlueprintId == "" {
-			continue
-		}
 		bp, pin, err := resolve(item.BlueprintId)
 		if err != nil {
 			return result, err
@@ -119,6 +139,14 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 		if err != nil {
 			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", i, bp.Key, err))
 		}
+		plan, err := planOrder(msg.TenantId, bp, bindings, s.State.Drivers.K8sConnectorEnabled)
+		if err != nil {
+			return result, orderPlanError(bp, err)
+		}
+		if err := validateOrderFields(plan, item, values, bindings); err != nil {
+			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", i, bp.Key, err))
+		}
+		result.plans[item.ItemCode] = plan
 		if i == 0 {
 			fields = values
 		}

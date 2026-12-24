@@ -17,14 +17,7 @@ func (s *Store) ReserveProviderOperation(ctx context.Context, sess SessionContex
 		if err := lockActiveExecution(ctx, tx, req.TenantId, req.WorkItemId, req.AgentExecutionId); err != nil {
 			return err
 		}
-		var version int64
-		err := tx.QueryRow(ctx, `SELECT version FROM public.connector_bindings
-    WHERE tenant_id=$1 AND id=$2 AND enabled AND execution_plane='cloud_shared' FOR SHARE`,
-			req.TenantId, req.ConnectorBindingId).Scan(&version)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && version != req.ConnectorBindingVersion {
-			return execution.ErrStaleOperation
-		}
-		if err != nil {
+		if err := lockBindingVersion(ctx, tx, req.TenantId, req.ConnectorBindingId, req.ConnectorBindingVersion); err != nil {
 			return err
 		}
 		op, err := lockProviderOperation(ctx, tx, req.TenantId, req.AgentExecutionId)
@@ -70,4 +63,18 @@ func (s *Store) RecordProviderOutcome(ctx context.Context, sess SessionContext, 
     WHERE tenant_id=$1 AND agent_execution_id=$2`, tenantID, execID, op.Output)
 		return err
 	})
+}
+
+func lockBindingVersion(ctx context.Context, tx pgx.Tx, tenant, binding string, expected int64) error {
+	var version int64
+	err := tx.QueryRow(ctx, `SELECT version FROM public.connector_bindings
+    WHERE tenant_id=$1 AND id=$2 AND enabled AND execution_plane='cloud_shared' FOR SHARE`,
+		tenant, binding).Scan(&version)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && version != expected {
+		return execution.ErrStaleOperation
+	}
+	if err != nil {
+		return err
+	}
+	return nil
 }

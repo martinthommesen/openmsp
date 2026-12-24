@@ -12,6 +12,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
@@ -25,6 +26,14 @@ func (s *ControlPlaneServer) guardTransition(ctx context.Context, sess postgres.
 	target, err := canonicalizeTargetLifecycleState(wi.Kind, msg.TargetLifecycleState)
 	if err != nil {
 		return "", err
+	}
+	if wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
+		if !caller.IsWorker() {
+			return "", connect.NewError(connect.CodePermissionDenied, errors.New("the fulfillment workflow manages order status"))
+		}
+		if err := serviceorder.ValidateTransition(wi, target); err != nil {
+			return "", mapStoreErrorToConnect(err)
+		}
 	}
 	incident := wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET
 	r := msg.Remediation

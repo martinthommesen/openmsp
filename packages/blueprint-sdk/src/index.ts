@@ -1,4 +1,4 @@
-import { AutonomyTier, BlueprintKind, BlueprintStatus } from "@openmsp/rpc-contracts"
+import { AutonomyTier, BlueprintKind, BlueprintStatus, DEMO_IDS } from "@openmsp/rpc-contracts"
 import { Data, Effect, JSONSchema, Schema } from "effect"
 
 import {
@@ -1141,14 +1141,31 @@ export const validateLayer2SubtypeOverride = (
 // =============================================================================
 
 export const K8sNamespaceCharacteristics = Schema.Struct({
-  namespace_slug: Schema.String.pipe(Schema.pattern(/^[a-z0-9-]{3,32}$/)),
-  environment: Schema.Literal("dev", "staging", "production"),
+  namespace_slug: Schema.String.pipe(
+    Schema.pattern(/^[a-z0-9][-a-z0-9]{1,30}[a-z0-9]$/),
+  ).annotations({
+    title: "Namespace name",
+    description:
+      "Use 3–32 lowercase letters, numbers or hyphens. Start and end with a letter or number.",
+  }),
+  environment: Schema.Literal("dev", "staging", "production").annotations({
+    title: "Environment",
+  }),
   cpu_quota_cores: Schema.Number.pipe(
     Schema.int(),
     Schema.greaterThanOrEqualTo(2),
     Schema.lessThanOrEqualTo(64),
-  ),
-  cost_center: Schema.String.pipe(Schema.minLength(3)),
+  ).annotations({
+    title: "CPU quota (cores)",
+    description: "Choose a whole number from 2 to 64.",
+  }),
+  cost_center: Schema.String.pipe(
+    Schema.minLength(3),
+    Schema.maxLength(24),
+  ).annotations({
+    title: "Cost center",
+    description: "Use the 3–24 character code for your team.",
+  }),
 })
 
 export const k8sNamespaceBlueprint = defineBlueprint({
@@ -1158,12 +1175,17 @@ export const k8sNamespaceBlueprint = defineBlueprint({
   kind: BlueprintKind.CATALOG_SPEC,
   title: "Provision Isolated Kubernetes Namespace",
   description:
-    "Creates a NetworkPolicy-isolated namespace, OpenBao ExternalSecret binding, and ArgoCD ApplicationSet target.",
+    "Creates a Kubernetes namespace with a CPU quota, default-deny network policy, ExternalSecret and Argo CD ApplicationSet.",
   characteristicsSchema: K8sNamespaceCharacteristics,
   uiSections: [
     {
-      title: "Namespace Quota & Isolation",
-      fields: ["namespace_slug", "environment", "cpu_quota_cores", "cost_center"],
+      title: "Namespace quota and isolation",
+      fields: [
+        "namespace_slug",
+        "environment",
+        "cpu_quota_cores",
+        "cost_center",
+      ],
     },
   ],
   celRules: {
@@ -1208,13 +1230,26 @@ export const argoCdRollbackBlueprint = defineBlueprint({
 })
 
 export const JitRoleAccessCharacteristics = Schema.Struct({
-  role_slug: Schema.Literal("db-readonly", "logs-investigator", "release-approver"),
+  role_slug: Schema.Literal(
+    "db-readonly",
+    "logs-investigator",
+    "release-approver",
+  ).annotations({ title: "Zitadel role" }),
   duration_hours: Schema.Number.pipe(
     Schema.int(),
     Schema.greaterThanOrEqualTo(1),
     Schema.lessThanOrEqualTo(24),
-  ),
-  business_reason: Schema.String.pipe(Schema.minLength(8)),
+  ).annotations({
+    title: "Duration (hours)",
+    description: "Choose a whole number from 1 to 24.",
+  }),
+  business_reason: Schema.String.pipe(
+    Schema.minLength(8),
+    Schema.maxLength(240),
+  ).annotations({
+    title: "Reason for access",
+    description: "Explain the task and why you need this role.",
+  }),
 })
 
 export const jitRoleAccessBlueprint = defineBlueprint({
@@ -1223,11 +1258,12 @@ export const jitRoleAccessBlueprint = defineBlueprint({
   minorVersion: 1,
   kind: BlueprintKind.CATALOG_SPEC,
   title: "Time-Boxed Zitadel OIDC Role Grant",
-  description: "Grants temporary OIDC group membership with automatic SpiceDB tuple expiry.",
+  description:
+    "Requests temporary group membership from your organization’s access provider. The provider checks eligibility and removes access at expiry.",
   characteristicsSchema: JitRoleAccessCharacteristics,
   uiSections: [
     {
-      title: "Access Scope",
+      title: "Temporary access",
       fields: ["role_slug", "duration_hours", "business_reason"],
     },
   ],
@@ -1240,3 +1276,19 @@ export const jitRoleAccessBlueprint = defineBlueprint({
   gitopsSourceRef:
     "git::https://github.com/nordiccloud/openmsp-blueprints//catalog/jit-role@v1.1.0",
 })
+
+// Keep the Go bootstrap and the in-browser demo on the same specifications.
+// The generated Go input uses ListBlueprintsResponse's protobuf JSON format.
+export function starterBlueprints() {
+  const compile = <A, I>(id: string, definition: BlueprintDefinition<A, I>) => {
+    const { jsonSchemaObj, ...spec } = Effect.runSync(
+      compileBlueprintManifest(definition),
+    )
+    return { id, ...spec }
+  }
+  return [
+    compile(DEMO_IDS.blueprintK8sNamespace, k8sNamespaceBlueprint),
+    compile(DEMO_IDS.blueprintArgoCdRollback, argoCdRollbackBlueprint),
+    compile(DEMO_IDS.blueprintJitRoleAccess, jitRoleAccessBlueprint),
+  ]
+}

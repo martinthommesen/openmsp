@@ -18,6 +18,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/temporal"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 )
 
 func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *testing.T) {
@@ -478,14 +479,15 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 	if err != nil {
 		t.Fatalf("IngestAlarm: %v", err)
 	}
+	inventory := testutil.PublishInventory(t, cpSrv, leadJWT)
 	_, err = opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		IdempotencyKey: "m3-test-ord-1",
 		TenantId:       id.DemoTenantOsloLogisticsID,
 		Kind:           v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 		Title:          "Provision staging namespace",
 		OrderItems: []*v1.ServiceOrderItem{
-			{ItemCode: "ns", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
-			{ItemCode: "rbac", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, ReliesOnItemCodes: []string{"ns"}},
+			{BlueprintId: inventory, ItemCode: "ns", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD},
+			{BlueprintId: inventory, ItemCode: "rbac", OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, ReliesOnItemCodes: []string{"ns"}},
 		},
 	}))
 	if err != nil {

@@ -32,6 +32,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/storage"
+	"github.com/martinthommesen/openmsp/internal/testutil"
 	"github.com/nats-io/nats.go"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"google.golang.org/grpc"
@@ -358,6 +359,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 
 	makeDriverCfg := func() drivers.Config {
 		return drivers.Config{
+			K8sConnectorEnabled:    true,
 			Profile:                "k3d-dev",
 			Storage:                drivers.StoragePostgres,
 			Stream:                 drivers.StreamNATS,
@@ -805,26 +807,17 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 		t.Fatalf("ApplyTenantBlueprintOverride: %v", err)
 	}
 
+	testutil.ConfigureNamespace(t, openmspv1connect.NewConnectorServiceClient(pod1Srv.Client(), pod1Srv.URL, authOpt), id.DemoTenantFjordBankID)
 	// Violates Layer-2 max 16 cores (even though Layer-1 allows 64) -> MUST fail closed!
-	_, err = opsPod1.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId:         id.DemoTenantFjordBankID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:            "Oversized Namespace Order",
-		BlueprintId:      id.DemoBlueprintK8sNamespaceID,
-		CustomFieldsJson: `{"namespace_slug":"oversized-ns","environment":"staging","cpu_quota_cores":32,"cost_center":"CC-900"}`,
-	}))
-	if err == nil {
-		t.Fatalf("expected CreateWorkItem to reject cpu_quota_cores=32 exceeding Layer-2 override max 16")
+	_, err = opsPod1.CreateWorkItem(ctx, connect.NewRequest(testutil.NamespaceOrder(id.DemoTenantFjordBankID, "Oversized Namespace Order", id.DemoBlueprintK8sNamespaceID,
+		`{"namespace_slug":"oversized-ns","environment":"staging","cpu_quota_cores":32,"cost_center":"CC-900"}`)))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected invalid argument for cpu_quota_cores=32 exceeding Layer-2 max 16, got %v", err)
 	}
 
 	// Complies with Layer-1 + Layer-2 schema (passing Blueprint Key to verify Key -> UUID canonicalization!)
-	validOrder, err := opsPod1.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
-		TenantId:         id.DemoTenantFjordBankID,
-		Kind:             v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
-		Title:            "Compliant Production Namespace Order",
-		BlueprintId:      "k8s.namespace.provision",
-		CustomFieldsJson: `{"namespace_slug":"compliant-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-901"}`,
-	}))
+	validOrder, err := opsPod1.CreateWorkItem(ctx, connect.NewRequest(testutil.NamespaceOrder(id.DemoTenantFjordBankID, "Compliant Production Namespace Order", "k8s.namespace.provision",
+		`{"namespace_slug":"compliant-prod","environment":"production","cpu_quota_cores":8,"cost_center":"CC-901"}`)))
 	if err != nil {
 		t.Fatalf("CreateWorkItem compliant blueprint order: %v", err)
 	}

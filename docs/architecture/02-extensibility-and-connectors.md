@@ -13,6 +13,10 @@
 
 ---
 
+### Order execution
+
+Acceptance pins a plan for each service order item and commits it with the order, audit entry and Temporal outbox event. Workflow input contains the plan and dependencies. Activities obtain validated characteristics, prior state and provider receipts from the authenticated control plane. The public graph records a display name and operation identity. Rollback restores only the order’s own contribution. See [fulfillment and recovery](../operations/service-orders.md).
+
 ## 2. Taint-Hardened Effect-TS + MCP Connector SDK & Single-Use JTI Tokens
 
 Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. It must be a boolean. The control plane and workers all receive the same setting. Configure individual GitOps providers and observability sources through their tenant bindings and ingestion configuration. Remove any other keys under `workerTs.connectors` before installing the chart. Helm rejects unsupported keys.
