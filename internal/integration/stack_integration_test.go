@@ -426,7 +426,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		AssignedTeamId:       b05Team.Id,
 		Version:              1,
 	}
-	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, b05Sess, postgres.CreateWorkItemAtomicInput{WorkItem: b05WI, EmitWAL: false}); err != nil {
+	if _, _, err := pgStore.CreateWorkItemAtomic(ctx, b05Sess, postgres.CreateWorkItemAtomicInput{WorkItem: b05WI, EmitWAL: false}); err != nil {
 		t.Fatalf("B05 insert assigned work item: %v", err)
 	}
 	if err := pgStore.DeleteTeam(ctx, b05Sess, id.DemoTenantFjordBankID, b05Team.Id); err != nil {
@@ -467,7 +467,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.DemoActorAstridID,
 		Version:                1,
 	}
-	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: mspOnlyWI, EmitWAL: true}); err != nil {
+	if _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: mspOnlyWI, EmitWAL: true}); err != nil {
 		t.Fatalf("insert MSP_INTERNAL work item failed: %v", err)
 	}
 
@@ -501,7 +501,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.NewV7(),
 		Version:                1,
 	}
-	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: otherEmployeeWI, EmitWAL: true}); err != nil {
+	if _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: otherEmployeeWI, EmitWAL: true}); err != nil {
 		t.Fatalf("insert peer employee PUBLIC_REQUESTER work item failed: %v", err)
 	}
 
@@ -694,7 +694,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		RequesterPseudonymId:   id.DemoActorHenrikID,
 		Version:                1,
 	}
-	if _, _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: postFailoverWI, EmitWAL: true}); err != nil {
+	if _, _, err := pgStore.CreateWorkItemAtomic(ctx, adminFjordSess, postgres.CreateWorkItemAtomicInput{WorkItem: postFailoverWI, EmitWAL: true}); err != nil {
 		t.Fatalf("CreateWorkItemAtomic post-failover: %v", err)
 	}
 

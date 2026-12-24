@@ -218,40 +218,33 @@ func TestPG17HardeningWorkItemCASIdempotencyFilteringAndBlueprints(t *testing.T)
 		BlueprintId:          bp10ID,
 		Version:              1,
 	}
-	created, _, replayed, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{
-		WorkItem:       wiIn,
-		Pins:           blueprint.Pins{bp10ID: blueprint.Capture(bp10, ov)},
-		IdempotencyKey: "create-wi-key-1",
-		ActorID:        actorID,
-		RPCMethod:      "/openmsp.v1.OperationsService/CreateWorkItem",
-		RequestSHA256:  "sha-aaa",
-		EmitWAL:        true,
-	})
-	if err != nil || replayed {
-		t.Fatalf("CreateWorkItemAtomic 1st: replayed=%v err=%v", replayed, err)
+	cmd := Command{TenantID: tid, ActorID: actorID, Method: "/openmsp.v1.OperationsService/CreateWorkItem", Key: "create-wi-key-1", RequestSHA256: "sha-aaa"}
+	create := func(ctx context.Context) (proto.Message, error) {
+		wi, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{
+			WorkItem: wiIn, Pins: blueprint.Pins{bp10ID: blueprint.Capture(bp10, ov)}, EmitWAL: true,
+		})
+		return &v1.CreateWorkItemResponse{WorkItem: wi}, err
 	}
+	var out v1.CreateWorkItemResponse
+	first, err := st.ExecuteCommand(ctx, sess, cmd, create, &out)
+	if err != nil || first.Replayed {
+		t.Fatalf("create: %+v %v", first, err)
+	}
+	created := out.WorkItem
 	if created.LifecycleState != "WAITING_CUSTOMER" {
 		t.Fatalf("expected WAITING_CUSTOMER round-trip, got %q", created.LifecycleState)
 	}
-	// Replay with identical SHA returns same work item ID.
-	replayOut, _, replayed2, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{
-		WorkItem:       &v1.WorkItem{TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Title: "Original", RequesterPseudonymId: actorID},
-		IdempotencyKey: "create-wi-key-1",
-		ActorID:        actorID,
-		RPCMethod:      "/openmsp.v1.OperationsService/CreateWorkItem",
-		RequestSHA256:  "sha-aaa",
-	})
-	if err != nil || !replayed2 || replayOut.Id != created.Id {
-		t.Fatalf("CreateWorkItemAtomic replay: replayed=%v id=%q want=%q err=%v", replayed2, replayOut.Id, created.Id, err)
+	fail := func(context.Context) (proto.Message, error) {
+		t.Fatal("repeated a committed ticket write")
+		return nil, nil
 	}
-	// Reuse same key with different SHA must return ErrIdempotencyConflict!
-	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{
-		WorkItem:       &v1.WorkItem{TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Title: "Different", RequesterPseudonymId: actorID},
-		IdempotencyKey: "create-wi-key-1",
-		ActorID:        actorID,
-		RPCMethod:      "/openmsp.v1.OperationsService/CreateWorkItem",
-		RequestSHA256:  "sha-bbb",
-	}); !errors.Is(err, ErrIdempotencyConflict) {
+	second, err := st.ExecuteCommand(ctx, sess, cmd, fail, &out)
+	replayOut := out.WorkItem
+	if err != nil || !second.Replayed || !proto.Equal(created, replayOut) {
+		t.Fatalf("replay: %+v %v %v", second, replayOut, err)
+	}
+	cmd.RequestSHA256 = "sha-bbb"
+	if _, err := st.ExecuteCommand(ctx, sess, cmd, fail, &out); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
 	}
 	pinned, err := st.GetWorkItemPin(ctx, sess, tid, created.Id)
@@ -613,7 +606,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 				PausedAt: timestamppb.New(oldTime),
 			}},
 		}
-		if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: pwi, EmitWAL: false}); err != nil {
+		if _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: pwi, EmitWAL: false}); err != nil {
 			t.Fatalf("seed paused timer %d: %v", i, err)
 		}
 	}
@@ -627,7 +620,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 			ClockRunning: true, LastResumedAt: timestamppb.New(fri),
 		}},
 	}
-	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: activeWI, EmitWAL: true}); err != nil {
+	if _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: activeWI, EmitWAL: true}); err != nil {
 		t.Fatalf("seed active timer: %v", err)
 	}
 	sysSess := sess
@@ -656,7 +649,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 		PrimaryResourceUri: resURI, Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 		RequesterPseudonymId: actorID, Version: 1,
 	}
-	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: completedOrder, EmitWAL: false}); err != nil {
+	if _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: completedOrder, EmitWAL: false}); err != nil {
 		t.Fatalf("seed completed order: %v", err)
 	}
 	if _, err := st.FindEligibleActiveIncidentForAlarm(ctx, sess, tid, resURI); !errors.Is(err, pgx.ErrNoRows) {

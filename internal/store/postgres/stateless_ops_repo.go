@@ -14,7 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"google.golang.org/protobuf/proto"
+
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -382,51 +382,21 @@ func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis 
 }
 
 type CreateWorkItemAtomicInput struct {
-	WorkItem       *v1.WorkItem
-	Pins           blueprint.Pins
-	IdempotencyKey string
-	ActorID        string
-	RPCMethod      string
-	RequestSHA256  string
-	EmitWAL        bool
-	AuditIn        *AuditAppendInput
+	WorkItem *v1.WorkItem
+	Pins     blueprint.Pins
+	EmitWAL  bool
+	AuditIn  *AuditAppendInput
 }
 
-// CreateWorkItemAtomic executes `command_idempotency_ledger` reservation/replay, work item +
-// order items + SLA timers insertion with pinned blueprint/override schema, WAL emission, and
-// audit sealing in ONE ACID PostgreSQL transaction (`B01`, `B04`, `B07`).
-func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, in CreateWorkItemAtomicInput) (*v1.WorkItem, *audit.Entry, bool, error) {
+// CreateWorkItemAtomic inserts the item, pins, timers, audit and workflow event.
+// The command owns replay of the full RPC response.
+func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, in CreateWorkItemAtomicInput) (*v1.WorkItem, *audit.Entry, error) {
 	preAudit, err := s.preparePreSealedAudit(ctx, in.AuditIn)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
-	var (
-		out      *v1.WorkItem
-		sealed   *audit.Entry
-		replayed bool
-	)
+	var sealed *audit.Entry
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		idemKey := strings.TrimSpace(in.IdempotencyKey)
-		rpcMethod := strings.TrimSpace(in.RPCMethod)
-		if rpcMethod == "" {
-			rpcMethod = "/openmsp.v1.OperationsService/CreateWorkItem"
-		}
-		if idemKey != "" {
-			cached, hit, rErr := ReserveOrReplayIdempotentCommandTx(ctx, tx, in.WorkItem.TenantId, in.ActorID, rpcMethod, idemKey, in.RequestSHA256)
-			if rErr != nil {
-				return rErr
-			}
-			if hit {
-				var replayWI v1.WorkItem
-				if uErr := proto.Unmarshal(cached, &replayWI); uErr != nil {
-					return fmt.Errorf("unmarshal cached idempotent work_item: %w", uErr)
-				}
-				out = &replayWI
-				replayed = true
-				return nil
-			}
-		}
-
 		if in.Pins == nil {
 			in.Pins = blueprint.Pins{}
 		}
@@ -448,19 +418,12 @@ func (s *Store) CreateWorkItemAtomic(ctx context.Context, sess SessionContext, i
 			}
 			sealed = &e
 		}
-		if idemKey != "" {
-			respBytes, mErr := proto.Marshal(in.WorkItem)
-			if mErr != nil {
-				return mErr
-			}
-			if cErr := CompleteIdempotentCommandTx(ctx, tx, in.WorkItem.TenantId, in.ActorID, rpcMethod, idemKey, "COMPLETED", respBytes); cErr != nil {
-				return cErr
-			}
-		}
-		out = in.WorkItem
 		return nil
 	})
-	return out, sealed, replayed, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return in.WorkItem, sealed, nil
 }
 
 // UpdateWorkItemCASInput drives atomic, SQL-CAS-guarded work item updates/transitions paired with
@@ -2318,167 +2281,6 @@ func (s *Store) ChargeBlastBudgetUnits(ctx context.Context, sess SessionContext,
 // Durable Command Idempotency Ledger (`public.command_idempotency_ledger`, `B01`)
 // =============================================================================
 
-func normalizeIdempotencyActor(actorID string) string {
-	trimmed := strings.TrimSpace(actorID)
-	if trimmed == "" {
-		return "anonymous"
-	}
-	return trimmed
-}
-
-// ReserveOrReplayIdempotentCommandTx atomically claims `(tenant_id, actor_id, rpc_method, idempotency_key)`
-// inside the caller's ACID transaction (`B01`).
-//   - Returns `(nil, false, nil)` when freshly reserved (caller should execute the mutation and call
-//     `CompleteIdempotentCommandTx` before committing).
-//   - Returns `(cachedBytes, true, nil)` when a prior identical request already committed.
-//   - Returns `ErrIdempotencyConflict` when the same key is reused with a different `requestSHA256`.
-//   - Returns `ErrIdempotencyInFlight` when an identical key is currently `PENDING`.
-func ReserveOrReplayIdempotentCommandTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, actorID, rpcMethod, idempotencyKey, requestSHA256 string,
-) (cachedResponse []byte, replayed bool, err error) {
-	key := strings.TrimSpace(idempotencyKey)
-	if key == "" {
-		return nil, false, nil
-	}
-	normActor := normalizeIdempotencyActor(actorID)
-	normMethod := strings.TrimSpace(rpcMethod)
-	normSHA := strings.TrimSpace(requestSHA256)
-
-	// Evict any expired row for this exact key first.
-	if _, dErr := tx.Exec(ctx, `
-		DELETE FROM public.command_idempotency_ledger
-		 WHERE tenant_id = $1::UUID
-		   AND actor_id = $2
-		   AND rpc_method = $3
-		   AND idempotency_key = $4
-		   AND expires_at <= now()
-	`, tenantID, normActor, normMethod, key); dErr != nil {
-		return nil, false, dErr
-	}
-
-	var insertedStatus string
-	insErr := tx.QueryRow(ctx, `
-		INSERT INTO public.command_idempotency_ledger (
-			tenant_id, actor_id, rpc_method, idempotency_key, request_sha256, status_code
-		) VALUES ($1::UUID, $2, $3, $4, $5, 'PENDING')
-		ON CONFLICT (tenant_id, actor_id, rpc_method, idempotency_key) DO NOTHING
-		RETURNING status_code
-	`, tenantID, normActor, normMethod, key, normSHA).Scan(&insertedStatus)
-	if insErr == nil {
-		return nil, false, nil
-	}
-	if !errors.Is(insErr, pgx.ErrNoRows) {
-		return nil, false, insErr
-	}
-
-	var storedSHA, storedStatus string
-	var storedResp []byte
-	if qErr := tx.QueryRow(ctx, `
-		SELECT request_sha256, status_code, response_bytes
-		  FROM public.command_idempotency_ledger
-		 WHERE tenant_id = $1::UUID
-		   AND actor_id = $2
-		   AND rpc_method = $3
-		   AND idempotency_key = $4
-		 FOR UPDATE
-	`, tenantID, normActor, normMethod, key).Scan(&storedSHA, &storedStatus, &storedResp); qErr != nil {
-		return nil, false, qErr
-	}
-	if normSHA != "" && storedSHA != "" && storedSHA != normSHA {
-		return nil, false, fmt.Errorf("%w: key %q for %s", ErrIdempotencyConflict, key, normMethod)
-	}
-	if strings.EqualFold(storedStatus, "COMPLETED") {
-		return storedResp, true, nil
-	}
-	return nil, false, fmt.Errorf("%w: key %q for %s", ErrIdempotencyInFlight, key, normMethod)
-}
-
-// CompleteIdempotentCommandTx finalizes a reserved `command_idempotency_ledger` row with the
-// exact serialized response inside the same ACID transaction as the mutation (`B01`).
-func CompleteIdempotentCommandTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, actorID, rpcMethod, idempotencyKey, statusCode string,
-	responseBytes []byte,
-) error {
-	key := strings.TrimSpace(idempotencyKey)
-	if key == "" {
-		return nil
-	}
-	if strings.TrimSpace(statusCode) == "" {
-		statusCode = "COMPLETED"
-	}
-	_, err := tx.Exec(ctx, `
-		UPDATE public.command_idempotency_ledger
-		   SET status_code = $5,
-		       response_bytes = $6,
-		       updated_at = now()
-		 WHERE tenant_id = $1::UUID
-		   AND actor_id = $2
-		   AND rpc_method = $3
-		   AND idempotency_key = $4
-	`, tenantID, normalizeIdempotencyActor(actorID), strings.TrimSpace(rpcMethod), key, statusCode, responseBytes)
-	return err
-}
-
-// ExecuteIdempotentTx runs `mutateFn` atomically guarded by `command_idempotency_ledger` (`B01`),
-// returning `replayed == true` with the cached protobuf response on retries and `ErrIdempotencyConflict`
-// when an idempotency key is reused with a different request hash.
-func (s *Store) ExecuteIdempotentTx(
-	ctx context.Context,
-	sess SessionContext,
-	tenantID, actorID, rpcMethod, idempotencyKey, requestSHA256 string,
-	mutateFn func(tx pgx.Tx) (proto.Message, error),
-	out proto.Message,
-) (bool, error) {
-	var replayed bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		key := strings.TrimSpace(idempotencyKey)
-		if key != "" {
-			cached, hit, rErr := ReserveOrReplayIdempotentCommandTx(ctx, tx, tenantID, actorID, rpcMethod, key, requestSHA256)
-			if rErr != nil {
-				return rErr
-			}
-			if hit {
-				if out != nil && len(cached) > 0 {
-					if uErr := proto.Unmarshal(cached, out); uErr != nil {
-						return fmt.Errorf("unmarshal cached idempotent response: %w", uErr)
-					}
-				}
-				replayed = true
-				return nil
-			}
-		}
-
-		msg, mErr := mutateFn(tx)
-		if mErr != nil {
-			return mErr
-		}
-		var raw []byte
-		if msg != nil {
-			var pErr error
-			raw, pErr = proto.Marshal(msg)
-			if pErr != nil {
-				return pErr
-			}
-			if out != nil && out != msg {
-				if uErr := proto.Unmarshal(raw, out); uErr != nil {
-					return uErr
-				}
-			}
-		}
-		if key != "" {
-			if cErr := CompleteIdempotentCommandTx(ctx, tx, tenantID, actorID, rpcMethod, key, "COMPLETED", raw); cErr != nil {
-				return cErr
-			}
-		}
-		return nil
-	})
-	return replayed, err
-}
-
 // ReserveEventDispatch implements `temporal.EventDeduplicator` backed durably by
 // `public.command_idempotency_ledger` across all control-plane replicas (`K07`).
 func (s *Store) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dispatchKind, workflowID string) (bool, error) {
@@ -2492,7 +2294,7 @@ func (s *Store) ReserveEventDispatch(ctx context.Context, tenantID, eventID, dis
 	}
 	var alreadyDispatched bool
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, hit, rErr := ReserveOrReplayIdempotentCommandTx(
+		_, hit, _, rErr := ReserveOrReplayIdempotentCommandTx(
 			ctx, tx, tenantID, "system:temporal-bridge", "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID), strings.TrimSpace(workflowID),
 		)
 		if errors.Is(rErr, ErrIdempotencyInFlight) {
@@ -2544,79 +2346,6 @@ func (s *Store) ReleaseEventDispatch(ctx context.Context, tenantID, eventID, dis
 			   AND idempotency_key = $3
 			   AND status_code = 'PENDING'
 		`, tenantID, "temporal:"+strings.TrimSpace(dispatchKind), strings.TrimSpace(eventID))
-		return err
-	})
-}
-
-func (s *Store) LookupIdempotencyResponse(ctx context.Context, sess SessionContext, tenantID, actorID, procedure, idemKey string, out proto.Message) (bool, error) {
-	if strings.TrimSpace(idemKey) == "" {
-		return false, nil
-	}
-	if !id.IsUUID(actorID) {
-		actorID = id.CanonicalOrV5("actor", actorID)
-	}
-	var raw []byte
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		qErr := tx.QueryRow(ctx, `
-			SELECT response_bytes
-			  FROM public.command_idempotency_ledger
-			 WHERE tenant_id = $1::UUID
-			   AND actor_id = $2
-			   AND rpc_method = $3
-			   AND idempotency_key = $4
-			   AND status_code = 'COMPLETED'
-			   AND expires_at > now()
-		`, tenantID, actorID, procedure, idemKey).Scan(&raw)
-		if qErr == nil && len(raw) > 0 {
-			return nil
-		}
-		return tx.QueryRow(ctx, `
-			SELECT response_protobuf
-			  FROM public.idempotency_records
-			 WHERE tenant_id = $1::UUID
-			   AND actor_pseudonym_id = $2::UUID
-			   AND rpc_procedure = $3
-			   AND idempotency_key = $4
-			   AND expires_at > now()
-		`, tenantID, actorID, procedure, idemKey).Scan(&raw)
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	if err := proto.Unmarshal(raw, out); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (s *Store) SaveIdempotencyResponse(ctx context.Context, sess SessionContext, tenantID, actorID, procedure, idemKey, reqSHA string, resp proto.Message) error {
-	if strings.TrimSpace(idemKey) == "" || resp == nil {
-		return nil
-	}
-	if !id.IsUUID(actorID) {
-		actorID = id.CanonicalOrV5("actor", actorID)
-	}
-	raw, err := proto.Marshal(resp)
-	if err != nil {
-		return err
-	}
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.command_idempotency_ledger (
-				tenant_id, actor_id, rpc_method, idempotency_key, request_sha256, response_bytes, status_code
-			) VALUES ($1::UUID, $2, $3, $4, $5, $6, 'COMPLETED')
-			ON CONFLICT (tenant_id, actor_id, rpc_method, idempotency_key) DO NOTHING
-		`, tenantID, actorID, procedure, idemKey, reqSHA, raw); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO public.idempotency_records (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key, request_sha256, response_protobuf)
-			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6)
-			ON CONFLICT (tenant_id, actor_pseudonym_id, rpc_procedure, idempotency_key) DO NOTHING
-		`, tenantID, actorID, procedure, idemKey, reqSHA, raw)
 		return err
 	})
 }

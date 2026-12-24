@@ -653,7 +653,7 @@ func (g *EdgeGatewayServer) StreamEdgeAssertions(ctx context.Context, stream *co
 		if strings.TrimSpace(cb.ConnectorType) == "cloud.kubernetes" && !g.State.Drivers.K8sConnectorEnabled {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 		}
-		resp, idErr := runIdempotent(ctx, g.State, edgeCaller, tenantID, "/openmsp.v1.EdgeGatewayService/StreamEdgeAssertions", chunk.IdempotencyKey, chunk, func() (*v1.StreamEdgeAssertionsResponse, error) {
+		resp, idErr := runIdempotent(ctx, g.State, edgeCaller, tenantID, "/openmsp.v1.EdgeGatewayService/StreamEdgeAssertions", chunk.IdempotencyKey, chunk, func(ctx context.Context) (*v1.StreamEdgeAssertionsResponse, error) {
 			accepted, applyErr := g.cp.applyProtoAssertionsContext(ctx, tenantID, cb.ConnectorType, int(cb.MaxSourcePrio), false, chunk.Assertions)
 			if applyErr != nil {
 				return nil, connect.NewError(connect.CodeInvalidArgument, applyErr)

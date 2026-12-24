@@ -25,3 +25,4 @@ until docker exec "$container" pg_isready -q -h 127.0.0.1 -U postgres -d openmsp
   sleep 1
 done
 go test -count=1 -race -timeout 5m "$@" ./internal/store/postgres
+go test -count=1 -race -timeout 5m "$@" -run '^TestPostgres' ./internal/server

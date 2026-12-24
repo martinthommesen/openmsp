@@ -151,14 +151,35 @@ func (s *Store) WithTx(ctx context.Context, sess SessionContext, fn func(tx pgx.
 // `pgx.TxOptions{IsoLevel: pgx.RepeatableRead}`) so PostgreSQL 17 sets transaction isolation
 // on `BEGIN` BEFORE any `SELECT set_config(...)` RLS GUC query executes.
 func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx.TxOptions, fn func(tx pgx.Tx) error) error {
+	if cmd, ok := ctx.Value(commandKey{}).(*commandTx); ok {
+		if cmd.store != s {
+			return errors.New("database operation uses a different store from its command")
+		}
+		if opts.IsoLevel == "" || opts.IsoLevel == pgx.ReadCommitted {
+			return cmd.scoped(ctx, sess, fn)
+		}
+		// An independent repeatable-read snapshot is read-only. It cannot
+		// observe uncommitted writes belonging to this command.
+		if opts.AccessMode != pgx.ReadOnly {
+			return errors.New("nested command cannot change transaction isolation")
+		}
+	}
 	tx, err := s.Pool.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
+	defer tx.Rollback(context.WithoutCancel(ctx))
 
+	if err := applySession(ctx, tx, sess); err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func applySession(ctx context.Context, tx pgx.Tx, sess SessionContext) error {
 	scope := strings.TrimSpace(sess.ScopeMode)
 	if scope == "" {
 		scope = "deny"
@@ -177,7 +198,7 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 		writeTenantID = ""
 	}
 
-	_, err = tx.Exec(ctx, `
+	_, err := tx.Exec(ctx, `
 		SELECT
 			set_config('app.current_provider_id', $1, true),
 			set_config('app.current_scope_mode', $2, true),
@@ -199,10 +220,7 @@ func (s *Store) WithTxOptions(ctx context.Context, sess SessionContext, opts pgx
 		return fmt.Errorf("postgres: set transaction-local RLS GUCs: %w", err)
 	}
 
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // =============================================================================

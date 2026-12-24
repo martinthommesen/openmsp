@@ -27,11 +27,11 @@ func TestServiceOrderPinsEachOffering(t *testing.T) {
 	}}
 	pins := blueprint.Pins{root.Id: blueprint.Capture(root, nil)}
 	in := CreateWorkItemAtomicInput{WorkItem: wi, Pins: pins}
-	if _, _, _, err := st.CreateWorkItemAtomic(ctx, sess, in); !errors.Is(err, blueprint.ErrMissingPin) {
+	if _, _, err := st.CreateWorkItemAtomic(ctx, sess, in); !errors.Is(err, blueprint.ErrMissingPin) {
 		t.Fatalf("missing line rules: %v", err)
 	}
 	pins[line.Id] = blueprint.Capture(line, &v1.TenantBlueprintOverride{Id: id.NewV7(), OverrideVersion: 4, Enabled: true, CelGuardExtensions: &v1.BlueprintCelRules{TransitionGuardExpr: "false"}})
-	first, _, _, err := st.CreateWorkItemAtomic(ctx, sess, in)
+	first, _, err := st.CreateWorkItemAtomic(ctx, sess, in)
 	if err != nil {
 		t.Fatal(err)
 	}

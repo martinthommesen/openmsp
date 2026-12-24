@@ -108,13 +108,8 @@ func resolveIdempotencyLedgerTenant(state *State, tenantID string) string {
 	return clean
 }
 
-// runIdempotent enforces durable command idempotency (`B01`) identically across both
-// PostgreSQL (`public.command_idempotency_ledger`) and in-memory state (`State.idempotencyLedger`).
-// Keyed by `(tenant_id, actor_id, rpc_method, idempotency_key)` with canonical `request_sha256`:
-//   - identical retry -> replays exact stored protobuf response
-//   - modified payload with same key -> `connect.CodeAlreadyExists`
-//   - concurrent in-flight duplicate -> `connect.CodeAborted`
-//   - failed execution -> deletes the PENDING reservation so retries succeed cleanly
+// Pass the callback context to all operations so PostgreSQL can commit the
+// command, its audit and the replayable response together.
 func runIdempotent[Req proto.Message, T any, P interface {
 	*T
 	proto.Message
@@ -124,11 +119,11 @@ func runIdempotent[Req proto.Message, T any, P interface {
 	caller CallerPrincipal,
 	tenantID, rpcMethod, idempotencyKey string,
 	req Req,
-	fn func() (P, error),
+	fn func(context.Context) (P, error),
 ) (*connect.Response[T], error) {
 	key := strings.TrimSpace(idempotencyKey)
-	if key == "" || state == nil {
-		res, err := fn()
+	if state == nil || (key == "" && state.PGStore == nil) {
+		res, err := fn(ctx)
 		if err != nil {
 			return nil, mapStoreErrorToConnect(err)
 		}
@@ -143,75 +138,38 @@ func runIdempotent[Req proto.Message, T any, P interface {
 	method := strings.TrimSpace(rpcMethod)
 	reqSHA := canonicalRequestSHA256(req)
 
-	// PostgreSQL path: durable cross-replica reservation on `public.command_idempotency_ledger`
-	if state.PGStore != nil && id.IsUUID(ledgerTID) {
+	if state.PGStore != nil {
+		if !id.IsUUID(ledgerTID) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid command tenant"))
+		}
 		provID, _ := state.ProviderIDs()
-		sysSess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			ActorPseudonymID:    actorID,
-			AuthorizedTenantIDs: []string{ledgerTID},
-			WriteTenantID:       ledgerTID,
-		}
-		var (
-			cachedBytes []byte
-			hit         bool
-		)
-		resErr := state.PGStore.WithTx(ctx, sysSess, func(tx pgx.Tx) error {
-			var rErr error
-			cachedBytes, hit, rErr = postgres.ReserveOrReplayIdempotentCommandTx(ctx, tx, ledgerTID, actorID, method, key, reqSHA)
-			return rErr
-		})
-		if resErr != nil {
-			return nil, mapStoreErrorToConnect(resErr)
-		}
-		if hit {
-			var zero T
-			out := P(&zero)
-			if len(cachedBytes) > 0 {
-				if uErr := proto.Unmarshal(cachedBytes, out); uErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("unmarshal idempotent response for %s: %w", method, uErr))
-				}
-			}
-			return connect.NewResponse(&zero), nil
-		}
-
-		completed := false
-		cleanupPending := func() {
-			if completed {
-				return
-			}
-			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			_ = state.PGStore.WithTx(cleanCtx, sysSess, func(tx pgx.Tx) error {
-				_, dErr := tx.Exec(cleanCtx, `
-					DELETE FROM public.command_idempotency_ledger
-					 WHERE tenant_id = $1::UUID
-					   AND actor_id = $2
-					   AND rpc_method = $3
-					   AND idempotency_key = $4
-					   AND status_code = 'PENDING'
-				`, ledgerTID, actorID, method, key)
-				return dErr
-			})
-		}
-		defer cleanupPending()
-
-		res, err := fn()
+		sess := postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provID, ActorPseudonymID: actorID, AuthorizedTenantIDs: []string{ledgerTID}, WriteTenantID: ledgerTID}
+		command := postgres.Command{TenantID: ledgerTID, ActorID: actorID, Method: method, Key: key, RequestSHA256: reqSHA}
+		out := new(T)
+		result, err := state.PGStore.ExecuteCommand(ctx, sess, command, func(ctx context.Context) (proto.Message, error) { return fn(ctx) }, P(out))
 		if err != nil {
 			return nil, mapStoreErrorToConnect(err)
 		}
-		rawResp, mErr := proto.Marshal(res)
-		if mErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, mErr)
+		if err := state.completeCommand(ctx, result.DeliveryID); err != nil {
+			return nil, err
 		}
-		if cErr := state.PGStore.WithTx(ctx, sysSess, func(tx pgx.Tx) error {
-			return postgres.CompleteIdempotentCommandTx(ctx, tx, ledgerTID, actorID, method, key, "COMPLETED", rawResp)
-		}); cErr != nil {
-			return nil, mapStoreErrorToConnect(cErr)
+		if result.DeliveryID != "" {
+			if m, ok := any(out).(interface {
+				GetConsistency() *v1.ConsistencyMetadata
+			}); ok && m.GetConsistency() != nil {
+				tok := state.CurrentZedToken()
+				if key != "" {
+					tok, err = state.PGStore.CommandDeliveryToken(ctx, result.DeliveryID)
+					if err != nil {
+						return nil, connect.NewError(connect.CodeUnavailable, err)
+					}
+				}
+				if tok != "" {
+					m.GetConsistency().SpicedbZedToken = tok
+				}
+			}
 		}
-		completed = true
-		return connect.NewResponse((*T)(res)), nil
+		return connect.NewResponse(out), nil
 	}
 
 	// In-memory path: identical composite key, SHA-256 conflict check, and in-flight fencing
@@ -267,7 +225,7 @@ func runIdempotent[Req proto.Message, T any, P interface {
 		}
 	}()
 
-	res, err := fn()
+	res, err := fn(ctx)
 	if err != nil {
 		return nil, mapStoreErrorToConnect(err)
 	}

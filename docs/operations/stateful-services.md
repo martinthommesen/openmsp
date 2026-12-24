@@ -66,3 +66,19 @@ A new ticket uses the selected policy's business hours and holidays immediately.
 Drain existing execution writers before applying migration 013. It reconciles the last step of each execution with its stored frames. Send a stable, unique `frame_id` for each logical step and reuse it on retries. The server assigns the step number and uses `executionStatus` in the frame details for explicit outcomes. A duplicate leaves the execution unchanged. Later diagnostics can extend a completed trace without changing the outcome.
 
 For existing runs, check for rows with a non-null `completed_at` and an active status such as `running` or `awaiting_approval`. Compare those rows to the original trace and workflow result before correcting their status. The migration preserves the recorded outcome and cannot infer missing history.
+
+## Command retries and external delivery
+
+Drain writers before migration 014. Verify that each previously committed command with `status_code = 'PENDING'` in `public.command_idempotency_ledger` has a known outcome. Reconcile the domain record, audit and provider receipt before retrying an operation. Keep unresolved reservations in place. A timeout alone is insufficient evidence that a write failed. Finish any outstanding capability consumption requests before cutover. The migration wraps saved ticket responses once. Fields that were never recorded, such as the original trace ID, remain absent.
+
+Use a fresh idempotency key for each new command. After a timeout or a response saying delivery is pending, retry the identical request with the same actor, tenant and key. Completed receipts are valid for 72 hours. A receipt with outstanding delivery stays reserved. Commands without a key still commit their database writes together but cannot replay a lost response.
+
+The control plane retries committed authorization changes, object deletions and tenant offboarding. Inspect backlog age under the database operator role without dumping payloads.
+
+```sql
+SELECT tenant_id, count(*) AS pending, now() - min(created_at) AS oldest
+FROM public.command_deliveries
+GROUP BY tenant_id ORDER BY oldest DESC;
+```
+
+Check the first failed request for each affected tenant. Later requests for that tenant wait for it to protect grant and revoke ordering. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.

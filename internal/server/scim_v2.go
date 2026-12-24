@@ -233,7 +233,7 @@ func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.R
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("ttl_seconds cannot be negative"))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceCreateScimTokenProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateScimTokenResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceCreateScimTokenProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateScimTokenResponse, error) {
 		plaintext, prefix, shaHex, mErr := mintSCIMPlaintextToken(tenantID)
 		if mErr != nil {
 			return nil, connect.NewError(connect.CodeInternal, mErr)
@@ -385,7 +385,7 @@ func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("scim_group_key is required and spicedb_relation must be one of client_admin, client_operator, client_approver, client_requester, client_lockbox_approver"))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertScimGroupRoleMappingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertScimGroupRoleMappingResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertScimGroupRoleMappingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertScimGroupRoleMappingResponse, error) {
 		now := timestamppb.Now()
 		m := &v1.ScimGroupRoleMapping{
 			Id:              id.NewV7(),

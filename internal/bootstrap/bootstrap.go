@@ -1050,7 +1050,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			}
 			pins[bp.Id] = blueprint.Capture(bp, nil)
 		}
-		if _, _, _, err := store.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{WorkItem: wi, Pins: pins, EmitWAL: true, AuditIn: &postgres.AuditAppendInput{
+		if _, _, err := store.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{WorkItem: wi, Pins: pins, EmitWAL: true, AuditIn: &postgres.AuditAppendInput{
 			TenantID:         wi.TenantId,
 			ActorPseudonymID: adminID,
 			ActorKind:        "human",

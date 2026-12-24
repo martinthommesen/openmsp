@@ -419,7 +419,6 @@ type State struct {
 	agentExecs              map[string]*v1.AgentExecution
 	execByIdemKey           map[string]string // "tenantID|idemKey" -> execID
 	evalByIdemKey           map[string]*v1.EvaluateAgentActionResponse
-	capConsumeByIdem        map[string]*v1.ConsumeActionCapabilityResponse
 	agentTraces             map[string][]*v1.AgentTraceFrame // agentExecutionID -> frames
 	traceFrameSeen          map[string]map[string]struct{}
 	approvals               map[string]*v1.ApprovalRequestSummary
@@ -1159,6 +1158,9 @@ func (s *State) StartBackgroundLoops(ctx context.Context, logger *slog.Logger) f
 	loopCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 
+	if s.PGStore != nil {
+		wg.Go(func() { s.runCommandRecovery(loopCtx, logger) })
+	}
 	if s.WALRelay != nil {
 		wg.Add(1)
 		go func() {
@@ -1586,7 +1588,7 @@ func (s *State) DeriveBrowserCacheKey(ctx context.Context, subjectID string) ([]
 // (plus any DB-tracked keys) fail-closed before marking a tenant `shredded` (`M4-P0-02`).
 func (s *State) PurgeTenantS3Attachments(ctx context.Context, sess postgres.SessionContext, tenantID string) error {
 	if s == nil || s.ObjectStore == nil {
-		return nil
+		return errors.New("attachment storage unavailable")
 	}
 	keySet := make(map[string]bool)
 	prefix := fmt.Sprintf("tenants/%s/attachments/", tenantID)
@@ -1611,6 +1613,9 @@ func (s *State) PurgeTenantS3Attachments(ctx context.Context, sess postgres.Sess
 		}
 	}
 	for k := range keySet {
+		if !strings.HasPrefix(k, prefix) {
+			return errors.New("attachment outside tenant prefix")
+		}
 		if dErr := s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), k); dErr != nil {
 			return fmt.Errorf("delete S3 attachment %s during tenant shred: %w", k, dErr)
 		}
@@ -2041,9 +2046,9 @@ func (s *State) SessionForCallerContext(ctx context.Context, caller CallerPrinci
 }
 
 // SyncWorkItemAuthzTuples keeps SpiceDB `work_item` relationships synchronized with PostgreSQL / memory mutations.
-func (s *State) SyncWorkItemAuthzTuples(ctx context.Context, wi *v1.WorkItem) {
+func (s *State) SyncWorkItemAuthzTuples(ctx context.Context, wi *v1.WorkItem) error {
 	if s.Authz == nil || wi == nil || wi.Id == "" || wi.TenantId == "" {
-		return
+		return nil
 	}
 	rels := []authz.Relationship{
 		{ResourceType: authz.TypeWorkItem, ResourceID: wi.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: wi.TenantId},
@@ -2085,9 +2090,7 @@ func (s *State) SyncWorkItemAuthzTuples(ctx context.Context, wi *v1.WorkItem) {
 			SubjectID:    id.CanonicalOrV5("actor", assigneeID),
 		})
 	}
-	if zed, err := s.Authz.UpsertRelationships(ctx, rels); err == nil {
-		s.RecordZedToken(zed)
-	}
+	return s.updateRelationships(ctx, wi.TenantId, rels, false)
 }
 
 // CanCallerViewWorkItem enforces both vertical `VisibilityTier` boundaries AND `Hardening-Q6`

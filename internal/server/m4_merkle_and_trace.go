@@ -124,16 +124,26 @@ func (s *State) verifySingleAuditEntry(ctx context.Context, e audit.Entry) (bool
 //
 // Returns `(nil, true, nil)` when there are zero unanchored entries.
 func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID string, maxBatch int) (*v1.MerkleAnchorView, bool, error) {
-	if s == nil || s.ObjectStore == nil {
-		return nil, true, errors.New("object storage is not initialized")
-	}
-	if maxBatch <= 0 {
-		maxBatch = DefaultMerkleBatchSize
-	}
-	if maxBatch > 2048 {
-		maxBatch = 2048
-	}
+	return s.sealTenantRange(ctx, tenantID, maxBatch, 0)
+}
 
+func sealBatchSize(maxBatch int) int {
+	if maxBatch <= 0 {
+		return DefaultMerkleBatchSize
+	}
+	return min(maxBatch, 2048)
+}
+
+func (s *State) sealSession(tenantID string) postgres.SessionContext {
+	provID, _ := s.ProviderIDs()
+	return postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provID, AuthorizedTenantIDs: []string{tenantID}, WriteTenantID: tenantID}
+}
+
+func (s *State) sealTenantRange(ctx context.Context, tenantID string, maxBatch int, reservedID int64) (*v1.MerkleAnchorView, bool, error) {
+	if s == nil || s.ObjectStore == nil {
+		return nil, false, ErrWORMStorageUnavailable
+	}
+	maxBatch = sealBatchSize(maxBatch)
 	s.merkleSealMu.Lock()
 	defer s.merkleSealMu.Unlock()
 
@@ -236,41 +246,16 @@ func (s *State) SealTenantMerkleAnchorContext(ctx context.Context, tenantID stri
 		}, nil
 	}
 
-	if s.PGStore != nil {
-		provID, _ := s.ProviderIDs()
-		sysSess := postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
+	if db := s.PGStore; db != nil {
+		sess := s.sealSession(tenantID)
+		if reservedID == 0 {
+			return db.SealMerkleAnchorWithUpload(ctx, sess, tenantID, maxBatch, buildAndUploadWORMBundle)
 		}
-		// Phase 1 (`B19`): Reserve (or deterministically resume) `PENDING_SEAL` intent in SQL.
-		intent, nonePending, rErr := s.PGStore.ReservePendingMerkleSeal(ctx, sysSess, tenantID, maxBatch)
-		if rErr != nil {
-			return nil, false, rErr
+		intent, sealed, err := db.LoadMerkleSeal(ctx, sess, tenantID, reservedID)
+		if err != nil || sealed != nil {
+			return sealed, false, err
 		}
-		if nonePending || intent == nil {
-			return nil, true, nil
-		}
-		// Phase 2: Upload or idempotently reuse the WORM bundle in S3 outside any SQL transaction.
-		prepared, uErr := buildAndUploadWORMBundle(intent.FromSeq, intent.ToSeq, intent.EntryHashes, intent.TerminalEpochUS)
-		if uErr != nil {
-			return nil, false, uErr
-		}
-		if prepared.MerkleRootSha256 != "" && prepared.MerkleRootSha256 != intent.MerkleRootSHA {
-			return nil, false, fmt.Errorf("merkle root mismatch for pending seal [%d..%d]: expected=%s got=%s",
-				intent.FromSeq, intent.ToSeq, intent.MerkleRootSHA, prepared.MerkleRootSha256)
-		}
-		// Phase 3: Atomically finalize `PENDING_SEAL` -> `SEALED` in SQL.
-		saved, fErr := s.PGStore.FinalizePendingMerkleSeal(
-			ctx, sysSess, tenantID,
-			intent.FromSeq, intent.ToSeq,
-			prepared.OpenbaoTransitSig, prepared.WormObjectUri, prepared.WormBundleSha256,
-		)
-		if fErr != nil {
-			return nil, false, fErr
-		}
-		return saved, false, nil
+		return db.UploadPendingMerkleSeal(ctx, sess, intent, buildAndUploadWORMBundle)
 	}
 
 	// In-Memory Mode
@@ -584,19 +569,42 @@ func (s *ControlPlaneServer) SealMerkleAnchor(ctx context.Context, req *connect.
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("active full audit or JIT elevation required to seal Merkle anchors on tenant"))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenant.Id, "SealMerkleAnchor", req.Msg.IdempotencyKey, req.Msg, func() (*v1.SealMerkleAnchorResponse, error) {
-		anchor, nonePending, sErr := s.State.SealTenantMerkleAnchorContext(ctx, tenant.Id, int(req.Msg.MaxBatchEntries))
-		if sErr != nil {
-			if errors.Is(sErr, ErrWORMStorageUnavailable) {
-				return nil, connect.NewError(connect.CodeUnavailable, sErr)
+	return s.State.sealRequestedRange(ctx, caller, tenant.Id, req.Msg)
+}
+
+func (s *State) sealRequestedRange(ctx context.Context, caller CallerPrincipal, tenantID string, req *v1.SealMerkleAnchorRequest) (*connect.Response[v1.SealMerkleAnchorResponse], error) {
+	// The receipt fixes the range in the same commit as the upload intent.
+	// Object storage and finalization run after commit and may safely resume.
+	limit := sealBatchSize(int(req.MaxBatchEntries))
+	receipt, err := runIdempotent(ctx, s, caller, tenantID, "SealMerkleAnchor", req.IdempotencyKey, req, func(ctx context.Context) (*v1.SealMerkleAnchorResponse, error) {
+		if s.PGStore != nil {
+			intent, empty, err := s.PGStore.ReservePendingMerkleSeal(ctx, s.sealSession(tenantID), tenantID, limit)
+			if err != nil {
+				return nil, err
 			}
-			return nil, connect.NewError(connect.CodeInternal, sErr)
+			if empty {
+				return &v1.SealMerkleAnchorResponse{NoUnanchoredEntries: true}, nil
+			}
+			return &v1.SealMerkleAnchorResponse{Anchor: &v1.MerkleAnchorView{Id: intent.ID, TenantId: tenantID}}, nil
 		}
-		return &v1.SealMerkleAnchorResponse{
-			Anchor:              anchor,
-			NoUnanchoredEntries: nonePending,
-		}, nil
+		anchor, none, err := s.SealTenantMerkleAnchorContext(ctx, tenantID, limit)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeUnavailable, err)
+		}
+		return &v1.SealMerkleAnchorResponse{Anchor: anchor, NoUnanchoredEntries: none}, nil
 	})
+	if err != nil || s.PGStore == nil || receipt.Msg.NoUnanchoredEntries {
+		return receipt, err
+	}
+	anchorID := receipt.Msg.GetAnchor().GetId()
+	if anchorID <= 0 {
+		return nil, connect.NewError(connect.CodeDataLoss, errors.New("missing reserved audit range"))
+	}
+	anchor, _, err := s.sealTenantRange(ctx, tenantID, limit, anchorID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	return connect.NewResponse(&v1.SealMerkleAnchorResponse{Anchor: anchor}), nil
 }
 
 func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Request[v1.GetMerkleProofRequest]) (*connect.Response[v1.GetMerkleProofResponse], error) {

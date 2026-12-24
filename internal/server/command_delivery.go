@@ -1,0 +1,148 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
+)
+
+// These requests describe repeatable changes. Never persist credentials,
+// bearer tokens, or relative grant durations in a delivery.
+type commandDelivery struct {
+	Action        string               `json:"action"`
+	Relationships []authz.Relationship `json:"relationships,omitempty"`
+	Actor         string               `json:"actor,omitempty"`
+	Ticket        string               `json:"ticket,omitempty"`
+	ExpiresAt     *time.Time           `json:"expires_at,omitempty"`
+	MaxAllowedAt  *time.Time           `json:"max_allowed_at,omitempty"`
+	Team          string               `json:"team,omitempty"`
+	ObjectKey     string               `json:"object_key,omitempty"`
+}
+
+func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDelivery) error {
+	if s.PGStore == nil {
+		return s.applyDelivery(ctx, tenant, d)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	ready, err := s.PGStore.QueueDelivery(ctx, tenant, raw)
+	if err != nil {
+		return err
+	}
+	return s.PGStore.DeliverCommand(ctx, ready, s.deliverCommand)
+}
+
+func (s *State) updateRelationships(ctx context.Context, tenant string, rels []authz.Relationship, remove bool) error {
+	action := "upsert_relationships"
+	if remove {
+		action = "delete_relationships"
+	}
+	return s.submitDelivery(ctx, tenant, commandDelivery{Action: action, Relationships: rels})
+}
+
+func (s *State) grantJIT(ctx context.Context, tenant, actor, ticket string, expires, ceiling time.Time) error {
+	return s.submitDelivery(ctx, tenant, commandDelivery{Action: "grant_jit", Actor: actor, Ticket: ticket, ExpiresAt: &expires, MaxAllowedAt: &ceiling})
+}
+
+func (s *State) deliverCommand(ctx context.Context, tenant string, raw []byte) error {
+	var d commandDelivery
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return s.applyDelivery(ctx, tenant, d)
+}
+
+func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDelivery) error {
+	switch d.Action {
+	case "delete_attachment":
+		if s.ObjectStore == nil {
+			return errors.New("attachment storage unavailable")
+		}
+		if !strings.HasPrefix(d.ObjectKey, "tenants/"+tenant+"/attachments/") {
+			return errors.New("attachment outside tenant prefix")
+		}
+		return s.ObjectStore.DeleteObject(ctx, s.ObjectStore.AttachmentsBucket(), d.ObjectKey)
+	case "shred_tenant":
+		prov, _ := s.ProviderIDs()
+		sess := postgres.SessionContext{ScopeMode: "platform_admin", ActorRole: "msp_lead", ProviderID: prov, AuthorizedTenantIDs: []string{tenant}, WriteTenantID: tenant}
+		if err := s.PGStore.CompleteTenantShred(ctx, sess, tenant, s.PurgeTenantS3Attachments); err != nil {
+			return err
+		}
+		if s.StreamBus != nil {
+			return s.StreamBus.PurgeTenantSubjects(ctx, tenant)
+		}
+		return nil
+	}
+	if s.Authz == nil {
+		return errors.New("authorization service unavailable")
+	}
+	var zed string
+	var err error
+	switch d.Action {
+	case "upsert_relationships":
+		zed, err = s.Authz.UpsertRelationships(ctx, d.Relationships)
+	case "delete_relationships":
+		zed, err = s.Authz.DeleteRelationships(ctx, d.Relationships)
+	case "grant_jit":
+		if d.ExpiresAt == nil || d.MaxAllowedAt == nil || !id.IsUUID(d.Actor) {
+			return errors.New("invalid JIT delivery")
+		}
+		if !time.Now().Before(*d.ExpiresAt) {
+			return nil
+		}
+		zed, err = s.Authz.GrantJITElevation(ctx, tenant, d.Actor, d.Ticket, *d.ExpiresAt, *d.MaxAllowedAt)
+	case "revoke_jit":
+		zed, err = s.Authz.RevokeJITElevation(ctx, tenant, d.Actor)
+	case "revoke_tenant_jit":
+		zed, err = s.Authz.RevokeAllTenantJITElevations(ctx, tenant)
+	case "purge_team":
+		zed, err = s.Authz.PurgeTeamRelationships(ctx, d.Team)
+	case "purge_tenant":
+		zed, err = s.Authz.PurgeTenantRelationships(ctx, tenant)
+	default:
+		return fmt.Errorf("unknown command delivery %q", d.Action)
+	}
+	if err != nil {
+		return err
+	}
+	s.RecordZedToken(zed)
+	if s.PGStore != nil && zed != "" {
+		return s.PGStore.RecordDeliveryToken(ctx, zed)
+	}
+	return nil
+}
+
+func (s *State) completeCommand(ctx context.Context, operationID string) error {
+	if err := s.PGStore.DeliverCommand(ctx, operationID, s.deliverCommand); err != nil {
+		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("command saved, retry with the same key to confirm delivery: %w", err))
+	}
+	return nil
+}
+
+func (s *State) runCommandRecovery(ctx context.Context, logger *slog.Logger) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if err := s.PGStore.RecoverDeliveries(ctx, s.deliverCommand); err != nil && ctx.Err() == nil {
+			logger.Warn("pending command delivery", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}

@@ -132,7 +132,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 		auditTenant = rootInfraID
 	}
 
-	return runIdempotent(ctx, s.State, caller, auditTenant, openmspv1connect.CatalogServiceApplyBlueprintProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ApplyBlueprintResponse, error) {
+	return runIdempotent(ctx, s.State, caller, auditTenant, openmspv1connect.CatalogServiceApplyBlueprintProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ApplyBlueprintResponse, error) {
 		gitopsManaged := req.Msg.GitopsManaged
 		gitopsSHA256 := strings.ToLower(strings.TrimSpace(req.Msg.GitopsManifestSha256))
 		if !req.Msg.GitopsManaged || req.Msg.BreakGitopsLock {
@@ -462,7 +462,7 @@ func (s *ControlPlaneServer) ApplyTenantBlueprintOverride(ctx context.Context, r
 	}
 	provID, _ := s.State.ProviderIDs()
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceApplyTenantBlueprintOverrideProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ApplyTenantBlueprintOverrideResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceApplyTenantBlueprintOverrideProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ApplyTenantBlueprintOverrideResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -745,7 +745,7 @@ func (s *ControlPlaneServer) UpsertBusinessCalendar(ctx context.Context, req *co
 	if vErr := ValidateBusinessCalendarSpec(req.Msg.IanaTimezone, req.Msg.WeeklyWindowsJson, req.Msg.HolidayIsoDates); vErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertBusinessCalendarProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertBusinessCalendarResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertBusinessCalendarProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertBusinessCalendarResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -860,7 +860,7 @@ func (s *ControlPlaneServer) UpsertSlaPolicy(ctx context.Context, req *connect.R
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertSlaPolicyProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertSlaPolicyResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertSlaPolicyProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertSlaPolicyResponse, error) {
 		pol := &v1.SlaPolicy{
 			Id:                    id.NewV7(),
 			TenantId:              tenantID,
@@ -1008,7 +1008,7 @@ func (s *ControlPlaneServer) UpsertMaintenanceWindow(ctx context.Context, req *c
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertMaintenanceWindowProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertMaintenanceWindowResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertMaintenanceWindowProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertMaintenanceWindowResponse, error) {
 		mwID := id.NewV7()
 		if req.Msg.MaintenanceWindowId != nil && *req.Msg.MaintenanceWindowId != "" {
 			mwID = *req.Msg.MaintenanceWindowId
@@ -1145,7 +1145,7 @@ func (s *ControlPlaneServer) UpsertKnowledgeEntry(ctx context.Context, req *conn
 	}
 	provID, _ := s.State.ProviderIDs()
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertKnowledgeEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertKnowledgeEntryResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.CatalogServiceUpsertKnowledgeEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertKnowledgeEntryResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -1295,7 +1295,7 @@ func (s *ControlPlaneServer) PromoteKnowledgeEntry(ctx context.Context, req *con
 		idemTenant = s.State.ResolveTenantIDContext(ctx, req.Msg.SourceTenantId)
 	}
 
-	return runIdempotent(ctx, s.State, caller, idemTenant, openmspv1connect.CatalogServicePromoteKnowledgeEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.PromoteKnowledgeEntryResponse, error) {
+	return runIdempotent(ctx, s.State, caller, idemTenant, openmspv1connect.CatalogServicePromoteKnowledgeEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.PromoteKnowledgeEntryResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", true)
 			if sErr != nil {
@@ -1748,7 +1748,7 @@ func (s *ControlPlaneServer) CreateAgentExecution(ctx context.Context, req *conn
 		return nil, err
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceCreateAgentExecutionProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateAgentExecutionResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceCreateAgentExecutionProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateAgentExecutionResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
 			if sErr != nil {
@@ -1886,7 +1886,7 @@ func (s *ControlPlaneServer) CancelAgentExecution(ctx context.Context, req *conn
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceCancelAgentExecutionProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CancelAgentExecutionResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceCancelAgentExecutionProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CancelAgentExecutionResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -2164,7 +2164,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes remediation tools are disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceEvaluateAgentActionProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.EvaluateAgentActionResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceEvaluateAgentActionProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.EvaluateAgentActionResponse, error) {
 		now := time.Now().UTC()
 
 		if s.State.PGStore != nil {
@@ -2590,75 +2590,25 @@ func (s *ControlPlaneServer) ConsumeActionCapability(ctx context.Context, req *c
 		scopedIdemKey = preClaims.JTI + "|" + strings.TrimSpace(req.Msg.AgentExecutionId) + "|" + idemKey
 	}
 
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceConsumeActionCapabilityProcedure, scopedIdemKey, req.Msg, func(ctx context.Context) (*v1.ConsumeActionCapabilityResponse, error) {
+		sess, err := s.State.SessionForCallerContext(ctx, caller, PermAgentExecution, tenantID, true)
+		if err != nil {
+			return nil, err
 		}
-		if scopedIdemKey != "" {
-			var cached v1.ConsumeActionCapabilityResponse
-			if hit, _ := s.State.PGStore.LookupIdempotencyResponse(ctx, sess, tenantID, caller.SubjectID, "ConsumeActionCapability", scopedIdemKey, &cached); hit {
-				return connect.NewResponse(&cached), nil
-			}
+		claims, err := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
+		if err != nil {
+			return nil, connect.NewError(connect.CodePermissionDenied, err)
 		}
-		claims, cErr := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
-		if cErr != nil {
-			return nil, connect.NewError(connect.CodePermissionDenied, cErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
-			"jti":              claims.JTI,
-			"agent_exec_id":    claims.AgentExecutionID,
-			"input_jcs_sha256": jcsSHA,
+		seal, err := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
+			"jti": claims.JTI, "agent_exec_id": claims.AgentExecutionID, "input_jcs_sha256": jcsSHA,
 		})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
+		if err != nil {
+			return nil, err
 		}
-		resp := &v1.ConsumeActionCapabilityResponse{
-			Consumed:               true,
-			CapabilityTokenJti:     claims.JTI,
-			VerifiedInputJcsSha256: jcsSHA,
-			AuditSeal:              seal,
-		}
-		if scopedIdemKey != "" {
-			_ = s.State.PGStore.SaveIdempotencyResponse(ctx, sess, tenantID, caller.SubjectID, "ConsumeActionCapability", scopedIdemKey, claims.JTI, resp)
-		}
-		return connect.NewResponse(resp), nil
-	}
-
-	if scopedIdemKey != "" {
-		s.State.mu.RLock()
-		if cachedResp := s.State.capConsumeByIdem[tenantID+"|"+scopedIdemKey]; cachedResp != nil {
-			cloned := proto.Clone(cachedResp).(*v1.ConsumeActionCapabilityResponse)
-			s.State.mu.RUnlock()
-			return connect.NewResponse(cloned), nil
-		}
-		s.State.mu.RUnlock()
-	}
-
-	claims, cErr := s.State.consumeCapabilityContextInternal(ctx, tenantID, req.Msg.AgentExecutionId, "", req.Msg.ActionCapabilityToken, req.Msg.McpToolName, jcsSHA, now, false)
-	if cErr != nil {
-		return nil, connect.NewError(connect.CodePermissionDenied, cErr)
-	}
-	s.State.mu.Lock()
-	seal := s.State.appendAuditLocked(tenantID, caller, "capability.consumed", "openmsp://mcp/"+req.Msg.McpToolName, map[string]any{
-		"jti":              claims.JTI,
-		"agent_exec_id":    claims.AgentExecutionID,
-		"input_jcs_sha256": jcsSHA,
+		return &v1.ConsumeActionCapabilityResponse{
+			Consumed: true, CapabilityTokenJti: claims.JTI, VerifiedInputJcsSha256: jcsSHA, AuditSeal: seal,
+		}, nil
 	})
-	resp := &v1.ConsumeActionCapabilityResponse{
-		Consumed:               true,
-		CapabilityTokenJti:     claims.JTI,
-		VerifiedInputJcsSha256: jcsSHA,
-		AuditSeal:              seal,
-	}
-	if scopedIdemKey != "" {
-		if s.State.capConsumeByIdem == nil {
-			s.State.capConsumeByIdem = make(map[string]*v1.ConsumeActionCapabilityResponse)
-		}
-		s.State.capConsumeByIdem[tenantID+"|"+scopedIdemKey] = proto.Clone(resp).(*v1.ConsumeActionCapabilityResponse)
-	}
-	s.State.mu.Unlock()
-	return connect.NewResponse(resp), nil
 }
 
 func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *connect.Request[v1.ListApprovalRequestsRequest]) (*connect.Response[v1.ListApprovalRequestsResponse], error) {
@@ -3063,7 +3013,7 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceDecideApprovalRequestProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.DecideApprovalRequestResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.IntelligenceServiceDecideApprovalRequestProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.DecideApprovalRequestResponse, error) {
 		nowTime := time.Now().UTC()
 		if s.State.PGStore != nil {
 			res, pErr := s.decideApprovalRequestPostgres(ctx, caller, tenantID, req.Msg, nowTime)
@@ -3803,18 +3753,9 @@ func (s *ControlPlaneServer) decideApprovalRequestPostgres(
 				maxCeiling = max(dur, 3600)
 			}
 			if s.State.Authz != nil {
-				zed, zErr := s.State.Authz.GrantJITElevation(
-					ctx,
-					tenantID,
-					reqSub,
-					verifiedWI,
-					nowTime.Add(time.Duration(dur)*time.Second),
-					nowTime.Add(time.Duration(maxCeiling)*time.Second),
-				)
-				if zErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("grant SpiceDB JIT elevation after lockbox approval: %w", zErr))
+				if err := s.State.grantJIT(ctx, tenantID, reqSub, verifiedWI, nowTime.Add(time.Duration(dur)*time.Second), nowTime.Add(time.Duration(maxCeiling)*time.Second)); err != nil {
+					return nil, err
 				}
-				s.State.RecordZedToken(zed)
 			}
 		}
 	}
@@ -4411,7 +4352,7 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 	if strings.EqualFold(strings.TrimSpace(req.Msg.ConnectorType), "cloud.kubernetes") && !s.State.Drivers.K8sConnectorEnabled {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector binding is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceRegisterConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.RegisterConnectorBindingResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceRegisterConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.RegisterConnectorBindingResponse, error) {
 		now := timestamppb.Now()
 		cb := &v1.ConnectorBinding{
 			Id:                id.NewV7(),
@@ -4441,11 +4382,11 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 				return nil, connect.NewError(connect.CodeInternal, uErr)
 			}
 			if s.State.Authz != nil {
-				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
 					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
-				}); rErr == nil {
-					s.State.RecordZedToken(zed)
+				}, false); err != nil {
+					return nil, err
 				}
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.registered", "openmsp://connector/"+cb.Id, map[string]any{"type": cb.ConnectorType, "plane": cb.ExecutionPlane})
@@ -4515,7 +4456,7 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageConnectors, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceUpdateConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpdateConnectorBindingResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceUpdateConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateConnectorBindingResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageConnectors, tenantID, true)
 			if sErr != nil {
@@ -4551,13 +4492,9 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 				agentRel := []authz.Relationship{
 					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
 				}
-				var zed string
-				if cb.Enabled {
-					zed, _ = s.State.Authz.UpsertRelationships(ctx, agentRel)
-				} else {
-					zed, _ = s.State.Authz.DeleteRelationships(ctx, agentRel)
+				if err := s.State.updateRelationships(ctx, tenantID, agentRel, !cb.Enabled); err != nil {
+					return nil, err
 				}
-				s.State.RecordZedToken(zed)
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.updated", "openmsp://connector/"+cb.Id, map[string]any{"version": cb.Version, "enabled": cb.Enabled})
 			if aErr != nil {
@@ -4689,11 +4626,11 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 			return nil, connect.NewError(connect.CodeInternal, dErr)
 		}
 		if s.State.Authz != nil {
-			if zed, rErr := s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{
+			if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 				{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
 				{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
-			}); rErr == nil {
-				s.State.RecordZedToken(zed)
+			}, true); err != nil {
+				return nil, err
 			}
 		}
 		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId})
@@ -4730,7 +4667,7 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 	if vErr := ValidateHubCallbackURLAtRegistration(req.Msg.CallbackUrl, isProd && !s.State.AllowLoopbackWebhooksForTest, !s.State.AllowLoopbackWebhooksForTest); vErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceRegisterHubSubscriptionProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.RegisterHubSubscriptionResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceRegisterHubSubscriptionProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.RegisterHubSubscriptionResponse, error) {
 		createdSeq, seqErr := s.State.webhookStartSequence(ctx)
 		if seqErr != nil {
 			return nil, connect.NewError(connect.CodeUnavailable, seqErr)
@@ -4941,7 +4878,7 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceReplayDeadLetterDeliveriesProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ReplayDeadLetterDeliveriesResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceReplayDeadLetterDeliveriesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ReplayDeadLetterDeliveriesResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {

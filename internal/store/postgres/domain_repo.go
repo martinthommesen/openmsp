@@ -635,9 +635,9 @@ func (s *Store) ListTenants(ctx context.Context, sess SessionContext) ([]*v1.Ten
 // ShredTenant enforces DB authorization & `NOT is_provider_root_infra` FIRST (`status = 'offboarding'`)
 // BEFORE destroying `tenant-kek-<tenantID>` in OpenBao Transit, then finalizes `'shredded'`,
 // disables connectors/webhooks, cancels pending edge tasks/approvals, and emits a WAL tombstone!
-func (s *Store) ShredTenant(ctx context.Context, sess SessionContext, tenantID string) error {
-	// Phase 1: DB authorization & non-root-infra fence BEFORE touching OpenBao Transit!
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+func (s *Store) BeginTenantShred(ctx context.Context, sess SessionContext, tenantID string) error {
+	// Authorize and fence the tenant before submitting any external deletion.
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var isRoot bool
 		var status string
 		if err := tx.QueryRow(ctx, `
@@ -668,17 +668,26 @@ func (s *Store) ShredTenant(ctx context.Context, sess SessionContext, tenantID s
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
+}
 
-	// Phase 2: Permanently destroy `tenant-kek-<tenantID>` in OpenBao Transit
-	if err := s.KMS.ShredTenantKEK(ctx, tenantID); err != nil {
-		return fmt.Errorf("shred OpenBao tenant KEK: %w", err)
-	}
-
-	// Phase 3: Wipe subject wrappers, disable connectors/webhooks, cancel tasks, and mark terminal `'shredded'`
+func (s *Store) CompleteTenantShred(ctx context.Context, sess SessionContext, tenantID string, purgeAttachments func(context.Context, SessionContext, string) error) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM public.tenants WHERE id=$1 AND NOT is_provider_root_infra FOR UPDATE`, tenantID).Scan(&status); err != nil {
+			return err
+		}
+		if status == "shredded" {
+			return nil
+		}
+		if status != "offboarding" {
+			return errors.New("tenant is not awaiting offboarding")
+		}
+		if err := purgeAttachments(ctx, sess, tenantID); err != nil {
+			return err
+		}
+		if err := s.KMS.ShredTenantKEK(ctx, tenantID); err != nil {
+			return fmt.Errorf("shred tenant key: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE public.subject_encryption_keys
 			   SET external_idp_subject = NULL,
@@ -691,10 +700,18 @@ func (s *Store) ShredTenant(ctx context.Context, sess SessionContext, tenantID s
 		`, tenantID); err != nil {
 			return err
 		}
-		_, _ = tx.Exec(ctx, `UPDATE public.connector_bindings SET enabled = false, updated_at = now() WHERE tenant_id = $1::UUID`, tenantID)
-		_, _ = tx.Exec(ctx, `UPDATE public.tmf_hub_subscriptions SET active = false WHERE tenant_id = $1::UUID`, tenantID)
-		_, _ = tx.Exec(ctx, `UPDATE public.edge_tasks SET status = 'cancelled', completed_at = now() WHERE tenant_id = $1::UUID AND status IN ('queued', 'leased')`, tenantID)
-		_, _ = tx.Exec(ctx, `UPDATE public.approval_requests SET status = 'expired', resolved_at = now() WHERE tenant_id = $1::UUID AND status = 'pending'`, tenantID)
+		if _, err := tx.Exec(ctx, `UPDATE public.connector_bindings SET enabled = false, updated_at = now() WHERE tenant_id = $1::UUID`, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.tmf_hub_subscriptions SET active = false WHERE tenant_id = $1::UUID`, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.edge_tasks SET status = 'cancelled', completed_at = now() WHERE tenant_id = $1::UUID AND status IN ('queued', 'leased')`, tenantID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.approval_requests SET status = 'expired', resolved_at = now() WHERE tenant_id = $1::UUID AND status = 'pending'`, tenantID); err != nil {
+			return err
+		}
 
 		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
 			TenantID:      tenantID,
@@ -2800,50 +2817,8 @@ func (s *Store) ReservePendingMerkleSeal(ctx context.Context, sess SessionContex
 			return pErr
 		}
 		if pErr == nil {
-			rows, qErr := tx.Query(ctx, `
-				SELECT tenant_seq, entry_hash, occurred_epoch_us
-				  FROM public.audit_ledger
-				 WHERE tenant_id = $1::UUID
-				   AND tenant_seq >= $2
-				   AND tenant_seq <= $3
-				 ORDER BY tenant_seq ASC
-			`, tenantID, pendingFrom, pendingTo)
-			if qErr != nil {
-				return qErr
-			}
-			var hashes []string
-			var termUS int64
-			expected := pendingFrom
-			for rows.Next() {
-				var seq, occUS int64
-				var eh string
-				if sErr := rows.Scan(&seq, &eh, &occUS); sErr != nil {
-					rows.Close()
-					return sErr
-				}
-				if seq != expected {
-					rows.Close()
-					return fmt.Errorf("audit_ledger sequence gap in pending seal [%d..%d] at %d", pendingFrom, pendingTo, expected)
-				}
-				hashes = append(hashes, eh)
-				termUS = occUS
-				expected++
-			}
-			if rErr := rows.Err(); rErr != nil {
-				rows.Close()
-				return rErr
-			}
-			rows.Close()
-			intent = &PendingMerkleSealIntent{
-				ID:              pendingID,
-				TenantID:        tenantID,
-				FromSeq:         pendingFrom,
-				ToSeq:           pendingTo,
-				MerkleRootSHA:   pendingRootSHA,
-				EntryHashes:     hashes,
-				TerminalEpochUS: termUS,
-			}
-			return nil
+			intent = &PendingMerkleSealIntent{ID: pendingID, TenantID: tenantID, FromSeq: pendingFrom, ToSeq: pendingTo, MerkleRootSHA: pendingRootSHA}
+			return loadPendingSealEntries(ctx, tx, intent)
 		}
 
 		// 2. No pending seal exists; compute next contiguous unanchored range after latest SEALED row.
@@ -2935,6 +2910,82 @@ func (s *Store) ReservePendingMerkleSeal(ctx context.Context, sess SessionContex
 		return nil
 	})
 	return intent, nonePending, err
+}
+
+func loadPendingSealEntries(ctx context.Context, tx pgx.Tx, intent *PendingMerkleSealIntent) error {
+	rows, qErr := tx.Query(ctx, `
+				SELECT tenant_seq, entry_hash, occurred_epoch_us
+				  FROM public.audit_ledger
+				 WHERE tenant_id = $1::UUID
+				   AND tenant_seq >= $2
+				   AND tenant_seq <= $3
+				 ORDER BY tenant_seq ASC
+			`, intent.TenantID, intent.FromSeq, intent.ToSeq)
+	if qErr != nil {
+		return qErr
+	}
+	var hashes []string
+	var termUS int64
+	expected := intent.FromSeq
+	for rows.Next() {
+		var seq, occUS int64
+		var eh string
+		if sErr := rows.Scan(&seq, &eh, &occUS); sErr != nil {
+			rows.Close()
+			return sErr
+		}
+		if seq != expected {
+			rows.Close()
+			return fmt.Errorf("audit_ledger sequence gap in pending seal [%d..%d] at %d", intent.FromSeq, intent.ToSeq, expected)
+		}
+		hashes = append(hashes, eh)
+		termUS = occUS
+		expected++
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return rErr
+	}
+	rows.Close()
+
+	if expected != intent.ToSeq+1 {
+		return errors.New("pending seal contains missing ledger entries")
+	}
+	intent.EntryHashes = hashes
+	intent.TerminalEpochUS = termUS
+	return nil
+}
+
+// LoadMerkleSeal resumes exactly the anchor reserved by this command, even
+// when a background worker has since sealed it and advanced to a new range.
+func (s *Store) LoadMerkleSeal(ctx context.Context, sess SessionContext, tenantID string, anchorID int64) (*PendingMerkleSealIntent, *v1.MerkleAnchorView, error) {
+	var m v1.MerkleAnchorView
+	var intent *PendingMerkleSealIntent
+	var status string
+	var anchoredAt time.Time
+	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+   SELECT id,tenant_id::text,from_seq,to_seq,merkle_root_sha256,openbao_transit_sig,
+          worm_object_uri,COALESCE(worm_bundle_sha256,''),anchored_at,upper(seal_status)
+     FROM public.audit_merkle_anchors WHERE tenant_id=$1::uuid AND id=$2`, tenantID, anchorID).Scan(
+			&m.Id, &m.TenantId, &m.FromSeq, &m.ToSeq, &m.MerkleRootSha256, &m.OpenbaoTransitSig,
+			&m.WormObjectUri, &m.WormBundleSha256, &anchoredAt, &status); err != nil {
+			return err
+		}
+		if status == "SEALED" {
+			return nil
+		}
+		intent = &PendingMerkleSealIntent{ID: m.Id, TenantID: m.TenantId, FromSeq: m.FromSeq, ToSeq: m.ToSeq, MerkleRootSHA: m.MerkleRootSha256}
+		return loadPendingSealEntries(ctx, tx, intent)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if intent != nil {
+		return intent, nil, nil
+	}
+	m.AnchoredAt = timestamppb.New(anchoredAt)
+	return nil, &m, nil
 }
 
 // FinalizePendingMerkleSeal atomically transitions a `PENDING_SEAL` anchor row to `SEALED`
@@ -3035,6 +3086,11 @@ func (s *Store) SealMerkleAnchorWithUpload(
 	if nonePending || intent == nil {
 		return nil, true, nil
 	}
+	return s.UploadPendingMerkleSeal(ctx, sess, intent, uploadFn)
+}
+
+func (s *Store) UploadPendingMerkleSeal(ctx context.Context, sess SessionContext, intent *PendingMerkleSealIntent, uploadFn func(fromSeq, toSeq int64, hashes []string, terminalEpochUS int64) (*v1.MerkleAnchorView, error)) (*v1.MerkleAnchorView, bool, error) {
+	tenantID := intent.TenantID
 	prepared, uErr := uploadFn(intent.FromSeq, intent.ToSeq, intent.EntryHashes, intent.TerminalEpochUS)
 	if uErr != nil {
 		return nil, false, uErr

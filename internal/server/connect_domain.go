@@ -473,7 +473,7 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 		}
 	}
 
-	return runIdempotent(ctx, s.State, caller, rootInfraID, openmspv1connect.PartyServiceCreateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateTenantResponse, error) {
+	return runIdempotent(ctx, s.State, caller, rootInfraID, openmspv1connect.PartyServiceCreateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateTenantResponse, error) {
 		tenantID := id.NewV7()
 		now := timestamppb.Now()
 		gov := proto.Clone(req.Msg.AutonomyGovernance).(*v1.AutonomyGovernancePolicy)
@@ -552,11 +552,9 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 						SubjectID:    caller.SubjectID,
 					})
 				}
-				zed, rErr := s.State.Authz.UpsertRelationships(ctx, rels)
-				if rErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("sync SpiceDB tenant relationships: %w", rErr))
+				if err := s.State.updateRelationships(ctx, tenantID, rels, false); err != nil {
+					return nil, err
 				}
-				s.State.RecordZedToken(zed)
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, adminSess, tenantID, caller, "tenant.created", "openmsp://tenant/"+tenantID, map[string]any{"slug": t.Slug, "tier": t.DefaultAutonomyTier.String()})
 			if aErr != nil {
@@ -599,7 +597,7 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may change tenant lifecycle status"))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpdateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpdateTenantResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpdateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateTenantResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -714,13 +712,9 @@ func (s *ControlPlaneServer) UpdateTenant(ctx context.Context, req *connect.Requ
 						SubjectID:    id.DemoActorAgentID,
 					},
 				}
-				var zed string
-				if nowReqJIT {
-					zed, _ = s.State.Authz.DeleteRelationships(ctx, toggleRels)
-				} else {
-					zed, _ = s.State.Authz.UpsertRelationships(ctx, toggleRels)
+				if err := s.State.updateRelationships(ctx, t.Id, toggleRels, nowReqJIT); err != nil {
+					return nil, err
 				}
-				s.State.RecordZedToken(zed)
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, t.Id, caller, "tenant.updated", "openmsp://tenant/"+t.Id, map[string]any{"version": t.Version, "tier": t.DefaultAutonomyTier.String()})
 			if aErr != nil {
@@ -784,7 +778,7 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 		return nil, err
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceInitiateTenantOffboardingProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.InitiateTenantOffboardingResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceInitiateTenantOffboardingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.InitiateTenantOffboardingResponse, error) {
 		if s.State.PGStore != nil {
 			t, exists, _ := s.State.LookupTenantInternal(ctx, tenantID)
 			if !exists || t == nil {
@@ -804,32 +798,28 @@ func (s *ControlPlaneServer) InitiateTenantOffboarding(ctx context.Context, req 
 			}
 			finalStatus := v1.TenantStatus_TENANT_STATUS_OFFBOARDING
 			if req.Msg.ShredOpenbaoTransitKek {
-				var tenantTeams []*v1.Team
-				if s.State.Authz != nil {
-					tenantTeams, _ = s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
-				}
-				if err := s.State.PurgeTenantS3Attachments(ctx, sess, t.Id); err != nil {
-					return nil, connect.NewError(connect.CodeInternal, err)
-				}
-				if err := s.State.PGStore.ShredTenant(ctx, sess, t.Id); err != nil {
-					return nil, connect.NewError(connect.CodeInternal, err)
+				if err := s.State.PGStore.BeginTenantShred(ctx, sess, t.Id); err != nil {
+					return nil, err
 				}
 				if s.State.Authz != nil {
-					if zed, rErr := s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id); rErr == nil {
-						s.State.RecordZedToken(zed)
+					teams, err := s.State.PGStore.ListTeamsByTenant(ctx, sess, t.Id)
+					if err != nil {
+						return nil, err
 					}
-					for _, tm := range tenantTeams {
-						if zed, tErr := s.State.Authz.PurgeTeamRelationships(ctx, tm.Id); tErr == nil {
-							s.State.RecordZedToken(zed)
+					if err := s.State.submitDelivery(ctx, t.Id, commandDelivery{Action: "revoke_tenant_jit"}); err != nil {
+						return nil, err
+					}
+					for _, team := range teams {
+						if err := s.State.submitDelivery(ctx, t.Id, commandDelivery{Action: "purge_team", Team: team.Id}); err != nil {
+							return nil, err
 						}
 					}
-					if zed, pErr := s.State.Authz.PurgeTenantRelationships(ctx, t.Id); pErr == nil {
-						s.State.RecordZedToken(zed)
+					if err := s.State.submitDelivery(ctx, t.Id, commandDelivery{Action: "purge_tenant"}); err != nil {
+						return nil, err
 					}
 				}
-				if s.State.StreamBus != nil {
-					_, _ = s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "tenant_shredded")
-					_ = s.State.StreamBus.PurgeTenantSubjects(ctx, t.Id)
+				if err := s.State.submitDelivery(ctx, t.Id, commandDelivery{Action: "shred_tenant"}); err != nil {
+					return nil, err
 				}
 				finalStatus = v1.TenantStatus_TENANT_STATUS_SHREDDED
 			} else {
@@ -931,7 +921,7 @@ func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubUnitProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertSubUnitResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubUnitProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertSubUnitResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -947,10 +937,10 @@ func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Req
 				return nil, connect.NewError(connect.CodeInternal, uErr)
 			}
 			if s.State.Authz != nil {
-				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 					{ResourceType: authz.TypeSubUnit, ResourceID: su.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-				}); rErr == nil {
-					s.State.RecordZedToken(zed)
+				}, false); err != nil {
+					return nil, err
 				}
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "subunit.upserted", "openmsp://subunit/"+su.Id, map[string]any{"slug": su.Slug})
@@ -1075,7 +1065,7 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("paging_webhook_secret_ref_uri must begin with %q without path traversal", expectedPrefix))
 		}
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertTeamProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertTeamResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertTeamProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertTeamResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -1170,19 +1160,18 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 		if sErr != nil {
 			return nil, sErr
 		}
-		if dErr := s.State.PGStore.DeleteTeam(ctx, sess, tenantID, req.Msg.TeamId); dErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		if s.State.Authz != nil {
-			if zed, pErr := s.State.Authz.PurgeTeamRelationships(ctx, req.Msg.TeamId); pErr == nil {
-				s.State.RecordZedToken(zed)
+		return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceDeleteTeamProcedure, "", req.Msg, func(ctx context.Context) (*v1.DeleteTeamResponse, error) {
+			if err := s.State.PGStore.DeleteTeam(ctx, sess, tenantID, req.Msg.TeamId); err != nil {
+				return nil, err
 			}
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.deleted", "openmsp://team/"+req.Msg.TeamId, map[string]any{"team_id": req.Msg.TeamId})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteTeamResponse{AuditSeal: seal}), nil
+			if s.State.Authz != nil {
+				if err := s.State.submitDelivery(ctx, tenantID, commandDelivery{Action: "purge_team", Team: req.Msg.TeamId}); err != nil {
+					return nil, err
+				}
+			}
+			seal, err := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.deleted", "openmsp://team/"+req.Msg.TeamId, map[string]any{"team_id": req.Msg.TeamId})
+			return &v1.DeleteTeamResponse{AuditSeal: seal}, err
+		})
 	}
 	if s.State.Authz != nil {
 		if zed, pErr := s.State.Authz.PurgeTeamRelationships(ctx, req.Msg.TeamId); pErr == nil {
@@ -1216,7 +1205,7 @@ func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Req
 	if req.Msg.IsLead {
 		relName = "lead"
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceSetTeamMemberProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.SetTeamMemberResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceSetTeamMemberProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.SetTeamMemberResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -1234,17 +1223,9 @@ func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Req
 					SubjectType:  authz.TypeUser,
 					SubjectID:    memberID,
 				}
-				var zed string
-				var rErr error
-				if req.Msg.Remove {
-					zed, rErr = s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{tuple})
-				} else {
-					zed, rErr = s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{tuple})
+				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{tuple}, req.Msg.Remove); err != nil {
+					return nil, err
 				}
-				if rErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, rErr)
-				}
-				s.State.RecordZedToken(zed)
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "team.member_updated", "openmsp://team/"+teamID, map[string]any{"subject": memberID, "relation": relName, "remove": req.Msg.Remove})
 			if aErr != nil {
@@ -1301,7 +1282,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 		subType = authz.TypeAgentPrincipal
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertPartyRoleProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertPartyRoleResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertPartyRoleProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertPartyRoleResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
 			if sErr != nil {
@@ -1317,13 +1298,11 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 				return nil, connect.NewError(connect.CodeInternal, uErr)
 			}
 			if s.State.Authz != nil {
-				zed, rErr := s.State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 					{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: rel, SubjectType: subType, SubjectID: subID},
-				})
-				if rErr != nil {
-					return nil, connect.NewError(connect.CodeInternal, rErr)
+				}, false); err != nil {
+					return nil, err
 				}
-				s.State.RecordZedToken(zed)
 			}
 			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "party_role.upserted", "openmsp://party_role/"+pr.Id, map[string]any{"role_name": pr.RoleName, "relation": pr.SpicedbRelation, "subject": subID})
 			if aErr != nil {
@@ -1409,10 +1388,10 @@ func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.R
 			if pr.SpicedbRelation == "active_agent" {
 				subType = authz.TypeAgentPrincipal
 			}
-			if zed, dErr := s.State.Authz.DeleteRelationships(ctx, []authz.Relationship{
+			if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 				{ResourceType: authz.TypeTenantOrg, ResourceID: tenantID, Relation: pr.SpicedbRelation, SubjectType: subType, SubjectID: pr.EngagedSubjectId},
-			}); dErr == nil {
-				s.State.RecordZedToken(zed)
+			}, true); err != nil {
+				return nil, err
 			}
 		}
 		if s.State.StreamBus != nil {
@@ -1459,7 +1438,7 @@ func (s *ControlPlaneServer) UpsertSubject(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubjectProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertSubjectResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertSubjectProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertSubjectResponse, error) {
 		var hold *time.Time
 		if req.Msg.IsPrivilegedNis2Role {
 			exp := time.Now().UTC().Add(180 * 24 * time.Hour)
@@ -1578,7 +1557,7 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceEraseSubjectPiiProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.EraseSubjectPiiResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceEraseSubjectPiiProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.EraseSubjectPiiResponse, error) {
 		now := time.Now().UTC()
 
 		if s.State.PGStore != nil {
@@ -1619,9 +1598,9 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr list subject attachments failed: %w", lErr))
 			}
 			for _, item := range subjAtts {
-				if s.State.ObjectStore != nil && strings.TrimSpace(item.ObjectStoreKey) != "" {
-					if dErr := s.State.ObjectStore.DeleteObject(ctx, s.State.ObjectStore.AttachmentsBucket(), item.ObjectStoreKey); dErr != nil {
-						return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("gdpr delete subject S3 attachment %s failed: %w", item.ID, dErr))
+				if strings.TrimSpace(item.ObjectStoreKey) != "" {
+					if err := s.State.submitDelivery(ctx, tenantID, commandDelivery{Action: "delete_attachment", ObjectKey: item.ObjectStoreKey}); err != nil {
+						return nil, err
 					}
 				}
 				if dErr := s.State.PGStore.DeleteAttachment(ctx, purgeSess, tenantID, item.ID); dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
@@ -1769,7 +1748,7 @@ func (s *ControlPlaneServer) RequestJitElevation(ctx context.Context, req *conne
 		}
 	}
 
-	return runIdempotent(ctx, s.State, caller, t.Id, openmspv1connect.PartyServiceRequestJitElevationProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.RequestJitElevationResponse, error) {
+	return runIdempotent(ctx, s.State, caller, t.Id, openmspv1connect.PartyServiceRequestJitElevationProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.RequestJitElevationResponse, error) {
 		dur := int(req.Msg.DurationSeconds)
 		if dur <= 0 {
 			dur = 1800
@@ -1818,11 +1797,9 @@ func (s *ControlPlaneServer) RequestJitElevation(ctx context.Context, req *conne
 			var seal *v1.AuditSeal
 			if state == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE {
 				if s.State.Authz != nil {
-					zed, gErr := s.State.Authz.GrantJITElevation(ctx, t.Id, caller.SubjectID, matchedWIID, exp, maxAllowedAt)
-					if gErr != nil {
-						return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("SpiceDB JIT grant failed: %w", gErr))
+					if err := s.State.grantJIT(ctx, t.Id, caller.SubjectID, matchedWIID, exp, maxAllowedAt); err != nil {
+						return nil, err
 					}
-					s.State.RecordZedToken(zed)
 				}
 				var aErr error
 				seal, aErr = s.State.AppendAuditContext(ctx, jitReqSess, t.Id, caller, "jit.elevation_requested", "openmsp://tenant/"+t.Id, map[string]any{
@@ -2006,17 +1983,13 @@ func (s *ControlPlaneServer) RevokeJitElevation(ctx context.Context, req *connec
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 		}
 		if s.State.Authz != nil {
-			var zed string
-			var rErr error
+			request := commandDelivery{Action: "revoke_jit", Actor: caller.SubjectID}
 			if isOwnClientAdmin {
-				zed, rErr = s.State.Authz.RevokeAllTenantJITElevations(ctx, t.Id)
-			} else {
-				zed, rErr = s.State.Authz.RevokeJITElevation(ctx, t.Id, caller.SubjectID)
+				request = commandDelivery{Action: "revoke_tenant_jit"}
 			}
-			if rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("SpiceDB JIT revocation failed: %w", rErr))
+			if err := s.State.submitDelivery(ctx, t.Id, request); err != nil {
+				return nil, mapStoreErrorToConnect(err)
 			}
-			s.State.RecordZedToken(zed)
 		}
 		if s.State.StreamBus != nil {
 			if _, pErr := s.State.StreamBus.PublishScopeTombstone(ctx, "", t.Id, "jit_revoked"); pErr != nil {
@@ -2163,7 +2136,7 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceUpsertEntityAliasesProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertEntityAliasesResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceUpsertEntityAliasesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertEntityAliasesResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -2255,7 +2228,7 @@ func (s *ControlPlaneServer) IngestAssertions(ctx context.Context, req *connect.
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceIngestAssertionsProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.IngestAssertionsResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.TopologyServiceIngestAssertionsProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.IngestAssertionsResponse, error) {
 		sourceConn := "api-direct"
 		maxPrio := 80
 		if caller.IsMSP() && req.Msg.ConnectorBindingId == "" {
@@ -2417,8 +2390,8 @@ func (s *ControlPlaneServer) applyProtoAssertionsContext(ctx context.Context, te
 				}
 			}
 			if len(cfsRels) > 0 {
-				if zed, rErr := s.State.Authz.UpsertRelationships(ctx, cfsRels); rErr == nil {
-					s.State.RecordZedToken(zed)
+				if err := s.State.updateRelationships(ctx, tenantID, cfsRels, false); err != nil {
+					return 0, err
 				}
 			}
 		}
@@ -2733,7 +2706,7 @@ func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Reque
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceIngestAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.IngestAlarmResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceIngestAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.IngestAlarmResponse, error) {
 		msgCopy := proto.Clone(req.Msg).(*v1.IngestAlarmRequest)
 		msgCopy.TenantId = tenantID
 		resp, ingErr := s.ingestAlarmContext(ctx, caller, msgCopy)
@@ -3136,7 +3109,7 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAcknowledgeAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AcknowledgeAlarmResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAcknowledgeAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AcknowledgeAlarmResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -3183,7 +3156,7 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceClearAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.ClearAlarmResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceClearAlarmProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ClearAlarmResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -3222,17 +3195,12 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 }
 
 func (s *ControlPlaneServer) createWorkItemContext(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest, recordAudit bool) (*v1.WorkItem, *v1.AuditSeal, error) {
-	wi, seal, _, err := s.createWorkItemContextEx(ctx, caller, msg, recordAudit)
-	return wi, seal, err
-}
-
-func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller CallerPrincipal, msg *v1.CreateWorkItemRequest, recordAudit bool) (*v1.WorkItem, *v1.AuditSeal, bool, error) {
 	if s.State.PGStore == nil {
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
 		wi, lErr := s.createWorkItemLockedWithValidation(ctx, caller, msg)
 		if lErr != nil {
-			return nil, nil, false, lErr
+			return nil, nil, lErr
 		}
 		var seal *v1.AuditSeal
 		if recordAudit {
@@ -3244,18 +3212,18 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 		}
 		s.State.SyncWorkItemAuthzTuples(ctx, wi)
 		s.dispatchServiceOrderIfApplicable(ctx, wi)
-		return proto.Clone(wi).(*v1.WorkItem), seal, false, nil
+		return proto.Clone(wi).(*v1.WorkItem), seal, nil
 	}
 
 	sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermCreateTicketOrOrder, msg.TenantId, true)
 	if sErr != nil {
-		return nil, nil, false, sErr
+		return nil, nil, sErr
 	}
 	now := timestamppb.Now()
 	wiID := id.NewV7()
 	rules, bpErr := s.validateWorkItemCreation(ctx, sess, msg)
 	if bpErr != nil {
-		return nil, nil, false, bpErr
+		return nil, nil, bpErr
 	}
 	prio, routedTeamRef := rules.priority, rules.routedTeam
 
@@ -3305,7 +3273,7 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 
 	schedule, err := s.State.resolveSLA(ctx, sess, msg.TenantId, msg.SlaPolicyId)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 
 	initialState := "OPEN"
@@ -3352,29 +3320,20 @@ func (s *ControlPlaneServer) createWorkItemContextEx(ctx context.Context, caller
 		})
 		auditPtr = &ai
 	}
-	storedWI, sealed, replayed, dbErr := s.State.PGStore.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{
-		WorkItem:       wi,
-		Pins:           rules.pins,
-		IdempotencyKey: msg.IdempotencyKey,
-		ActorID:        caller.SubjectID,
-		RPCMethod:      openmspv1connect.OperationsServiceCreateWorkItemProcedure,
-		RequestSHA256:  canonicalRequestSHA256(msg),
-		EmitWAL:        true,
-		AuditIn:        auditPtr,
+	storedWI, sealed, dbErr := s.State.PGStore.CreateWorkItemAtomic(ctx, sess, postgres.CreateWorkItemAtomicInput{
+		WorkItem: wi, Pins: rules.pins, EmitWAL: true, AuditIn: auditPtr,
 	})
 	if dbErr != nil {
-		return nil, nil, false, mapStoreErrorToConnect(dbErr)
+		return nil, nil, mapStoreErrorToConnect(dbErr)
 	}
-	if !replayed {
-		s.State.SyncWorkItemAuthzTuples(ctx, storedWI)
-		s.dispatchServiceOrderIfApplicable(ctx, storedWI)
+	if err := s.State.SyncWorkItemAuthzTuples(ctx, storedWI); err != nil {
+		return nil, nil, err
 	}
-
 	var seal *v1.AuditSeal
 	if sealed != nil {
 		seal = auditEntryToProto(*sealed)
 	}
-	return storedWI, seal, replayed, nil
+	return storedWI, seal, nil
 }
 
 func (s *ControlPlaneServer) dispatchServiceOrderIfApplicable(ctx context.Context, wi *v1.WorkItem) {
@@ -3560,28 +3519,8 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 		msgCopy.Kind = v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET
 	}
 
-	// PostgreSQL executes idempotency reservation + insert + pinned schema + WAL + audit in ONE ACID transaction (`CreateWorkItemAtomic`).
-	if s.State.PGStore != nil {
-		wi, seal, replayed, cErr := s.createWorkItemContextEx(ctx, caller, msgCopy, true)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if !replayed {
-			s.autoTriggerOnCallForWorkItem(ctx, caller, wi)
-		}
-		cons := s.State.nextConsistency()
-		if replayed {
-			cons = s.State.currentConsistency()
-		}
-		return connect.NewResponse(&v1.CreateWorkItemResponse{
-			WorkItem:    wi,
-			Consistency: cons,
-			AuditSeal:   seal,
-		}), nil
-	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateWorkItemProcedure, msgCopy.IdempotencyKey, msgCopy, func() (*v1.CreateWorkItemResponse, error) {
-		wi, seal, _, cErr := s.createWorkItemContextEx(ctx, caller, msgCopy, true)
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateWorkItemProcedure, msgCopy.IdempotencyKey, msgCopy, func(ctx context.Context) (*v1.CreateWorkItemResponse, error) {
+		wi, seal, cErr := s.createWorkItemContext(ctx, caller, msgCopy, true)
 		if cErr != nil {
 			return nil, cErr
 		}
@@ -3676,7 +3615,7 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpdateWorkItemResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateWorkItemResponse, error) {
 		shouldCheckAutoPage := req.Msg.Priority != nil || req.Msg.AssignedTeamId != nil || req.Msg.Severity != nil
 
 		if s.State.PGStore != nil {
@@ -3767,7 +3706,9 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 			if uErr != nil {
 				return nil, mapStoreErrorToConnect(uErr)
 			}
-			s.State.SyncWorkItemAuthzTuples(ctx, updatedWI)
+			if err := s.State.SyncWorkItemAuthzTuples(ctx, updatedWI); err != nil {
+				return nil, err
+			}
 			if shouldCheckAutoPage && !isTerminalWorkItemState(updatedWI.LifecycleState) {
 				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
 			}
@@ -3976,7 +3917,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.TransitionWorkItemResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionWorkItemResponse, error) {
 		if s.State.PGStore != nil {
 			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
 			if lErr != nil {
@@ -4040,7 +3981,9 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			if uErr != nil {
 				return nil, mapStoreErrorToConnect(uErr)
 			}
-			s.State.SyncWorkItemAuthzTuples(ctx, updatedWI)
+			if err := s.State.SyncWorkItemAuthzTuples(ctx, updatedWI); err != nil {
+				return nil, err
+			}
 			if wasTerminal && !isTerminalWorkItemState(updatedWI.LifecycleState) {
 				s.autoTriggerOnCallForWorkItem(ctx, caller, updatedWI)
 			}
@@ -4189,7 +4132,7 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionServiceOrderItemProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.TransitionServiceOrderItemResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionServiceOrderItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionServiceOrderItemResponse, error) {
 		if s.State.PGStore != nil {
 			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.OrderWorkItemId, PermManageWorkItemOps, true, "")
 			if lErr != nil {
@@ -4512,7 +4455,7 @@ func (s *ControlPlaneServer) AppendTimelineEntry(ctx context.Context, req *conne
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAppendTimelineEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AppendTimelineEntryResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAppendTimelineEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AppendTimelineEntryResponse, error) {
 		if s.State.PGStore != nil {
 			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
 			if lErr != nil {
@@ -4675,7 +4618,7 @@ func (s *ControlPlaneServer) CreateAttachmentUploadUrl(ctx context.Context, req 
 		maxPendingUploadsPerTenant = 128
 	)
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateAttachmentUploadUrlProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateAttachmentUploadUrlResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateAttachmentUploadUrlProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateAttachmentUploadUrlResponse, error) {
 		if s.State.PGStore != nil {
 			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
 			if lErr != nil {
@@ -5146,7 +5089,7 @@ func (s *ControlPlaneServer) LinkWorkItems(ctx context.Context, req *connect.Req
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceLinkWorkItemsProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.LinkWorkItemsResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceLinkWorkItemsProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.LinkWorkItemsResponse, error) {
 		if s.State.PGStore != nil {
 			src, sess, sErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.SourceWorkItemId, PermManageWorkItemOps, true, "")
 			if sErr != nil {
@@ -5281,7 +5224,7 @@ func (s *ControlPlaneServer) AttachToMajorIncidentSwarm(ctx context.Context, req
 	if err := s.State.CheckPermissionContext(ctx, caller, childTenant, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceAttachToMajorIncidentSwarmProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.AttachToMajorIncidentSwarmResponse, error) {
+	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceAttachToMajorIncidentSwarmProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AttachToMajorIncidentSwarmResponse, error) {
 		if s.State.PGStore != nil {
 			master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
 			if mErr != nil {
@@ -5432,7 +5375,7 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 	if err := s.State.CheckPermissionContext(ctx, caller, masterTenant, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceBroadcastSwarmUpdateProcedure, req.Msg.IdempotencyKey, req.Msg, func() (*v1.BroadcastSwarmUpdateResponse, error) {
+	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceBroadcastSwarmUpdateProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.BroadcastSwarmUpdateResponse, error) {
 		if s.State.PGStore != nil {
 			master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
 			if mErr != nil {

@@ -275,7 +275,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 		schedID = id.DeterministicV5("oncall-schedule:" + tenantID + ":" + strings.ToLower(name))
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertOnCallSchedule", req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertOnCallScheduleResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertOnCallSchedule", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertOnCallScheduleResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -469,7 +469,7 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	}
 	responderID := id.CanonicalOrV5("actor", strings.TrimSpace(req.Msg.ResponderPseudonymId))
 
-	return runIdempotent(ctx, s.State, caller, tenantID, "CreateOnCallOverride", req.Msg.IdempotencyKey, req.Msg, func() (*v1.CreateOnCallOverrideResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "CreateOnCallOverride", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateOnCallOverrideResponse, error) {
 		ov := &v1.OnCallOverride{
 			Id:                   id.NewV7(),
 			TenantId:             tenantID,
@@ -871,7 +871,7 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 		explicitPolicyID = false
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertEscalationPolicy", req.Msg.IdempotencyKey, req.Msg, func() (*v1.UpsertEscalationPolicyResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertEscalationPolicy", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertEscalationPolicyResponse, error) {
 		if s.State.PGStore != nil {
 			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
 			if sErr != nil {
@@ -1938,7 +1938,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 	}
 
 	// B01 + W27: Enforce durable command idempotency even when `work_item_id == ""` (manual page double-click!).
-	return runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func() (*v1.TriggerIncidentPageResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TriggerIncidentPageResponse, error) {
 		page, seal, tErr := s.triggerIncidentPageInternal(
 			ctx,
 			caller,
@@ -1971,7 +1971,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 		return nil, err
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, "AcknowledgeIncidentPage", req.Msg.IdempotencyKey, req.Msg, func() (*v1.AcknowledgeIncidentPageResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "AcknowledgeIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AcknowledgeIncidentPageResponse, error) {
 		note := strings.TrimSpace(req.Msg.Note)
 		action := "oncall.page_acknowledged"
 		targetStatus := "ACKNOWLEDGED"
@@ -3170,7 +3170,7 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 		return nil, connect.NewError(connect.CodeInvalidArgument, wErr)
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, "GenerateTenantUsageStatement", req.Msg.IdempotencyKey, req.Msg, func() (*v1.GenerateTenantUsageStatementResponse, error) {
+	return runIdempotent(ctx, s.State, caller, tenantID, "GenerateTenantUsageStatement", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.GenerateTenantUsageStatementResponse, error) {
 		genAt := timestamppb.New(time.Now().UTC().Truncate(time.Second))
 
 		if s.State.PGStore != nil {
