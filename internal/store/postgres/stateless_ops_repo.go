@@ -1030,52 +1030,13 @@ func (s *Store) ListWorkItemsFiltered(ctx context.Context, sess SessionContext, 
 }
 
 func (s *Store) AppendTimelineEntry(ctx context.Context, sess SessionContext, entry *v1.TimelineEntry, auditIn *AuditAppendInput) (*v1.TimelineEntry, *audit.Entry, error) {
-	if entry.Id == "" || !id.IsUUID(entry.Id) {
-		entry.Id = id.NewV7()
-	}
-	if !id.IsUUID(entry.AuthorPseudonymId) {
-		entry.AuthorPseudonymId = id.CanonicalOrV5("actor", entry.AuthorPseudonymId)
-	}
-	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
-	switch entryType {
-	case "state_transition", "agent_diagnostic", "swarm_broadcast", "approval_event":
-	default:
-		entryType = "comment"
-	}
-	authorKind := strings.ToLower(strings.TrimSpace(entry.AuthorKind))
-	switch authorKind {
-	case "ai_agent", "agent", "agent_worker":
-		authorKind = "ai_agent"
-	case "system":
-		authorKind = "system"
-	default:
-		authorKind = "human"
-	}
 	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
 	if err != nil {
 		return nil, nil, err
 	}
 	var sealed *audit.Entry
-	var createdAt time.Time
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO public.work_item_timeline_entries (
-				id, tenant_id, work_item_id, entry_type, visibility, author_pseudonym_id, author_kind,
-				from_lifecycle_state, to_lifecycle_state, status_change_reason, body_tokenized_md,
-				email_message_id, email_in_reply_to, external_chat_thread_id
-			) VALUES (
-				$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier, $6::UUID, $7,
-				$8, $9, $10, $11,
-				$12, $13, $14
-			)
-			RETURNING created_at
-		`,
-			entry.Id, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility),
-			entry.AuthorPseudonymId, authorKind,
-			nullableString(entry.FromLifecycleState), nullableString(entry.ToLifecycleState),
-			nullableString(entry.StatusChangeReason), entry.BodyTokenizedMd,
-			nullableString(entry.EmailMessageId), nullableString(entry.EmailInReplyTo), nullableString(entry.ExternalChatThreadId),
-		).Scan(&createdAt); err != nil {
+		if err := AppendTimelineEntryTx(ctx, tx, entry); err != nil {
 			return err
 		}
 		if preAudit != nil {
@@ -1090,10 +1051,63 @@ func (s *Store) AppendTimelineEntry(ctx context.Context, sess SessionContext, en
 	if err != nil {
 		return nil, nil, err
 	}
+	return entry, sealed, nil
+}
+
+func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEntry) error {
+	if entry == nil || strings.TrimSpace(entry.WorkItemId) == "" {
+		return errors.New("timeline entry must reference a work item")
+	}
+	if entry.Id == "" || !id.IsUUID(entry.Id) {
+		entry.Id = id.NewV7()
+	}
+	if !id.IsUUID(entry.AuthorPseudonymId) {
+		entry.AuthorPseudonymId = id.CanonicalOrV5("actor", entry.AuthorPseudonymId)
+	}
+	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
+	switch entryType {
+	case "comment", "state_transition", "agent_diagnostic", "swarm_broadcast", "approval_event":
+	case "state_change", "sla_event", "alarm_event":
+		entryType = "state_transition"
+	case "agent_action":
+		entryType = "agent_diagnostic"
+	default:
+		entryType = "comment"
+	}
+	authorKind := strings.ToLower(strings.TrimSpace(entry.AuthorKind))
+	switch authorKind {
+	case "ai_agent", "agent", "agent_worker", "system_temporal_worker":
+		authorKind = "ai_agent"
+	case "system", "system_projector", "connector":
+		authorKind = "system"
+	default:
+		authorKind = "human"
+	}
+	var createdAt time.Time
+	if err := tx.QueryRow(ctx, `
+			INSERT INTO public.work_item_timeline_entries (
+				id, tenant_id, work_item_id, entry_type, visibility, author_pseudonym_id, author_kind,
+				from_lifecycle_state, to_lifecycle_state, status_change_reason, body_tokenized_md,
+				email_message_id, email_in_reply_to, external_chat_thread_id
+			) VALUES (
+				$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier, $6::UUID, $7,
+				$8, $9, $10, $11,
+				$12, $13, $14
+			)
+			RETURNING created_at
+		`,
+		entry.Id, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility),
+		entry.AuthorPseudonymId, authorKind,
+		nullableString(entry.FromLifecycleState), nullableString(entry.ToLifecycleState),
+		nullableString(entry.StatusChangeReason), entry.BodyTokenizedMd,
+		nullableString(entry.EmailMessageId), nullableString(entry.EmailInReplyTo), nullableString(entry.ExternalChatThreadId),
+	).Scan(&createdAt); err != nil {
+		return err
+	}
 	entry.EntryType = strings.ToUpper(entryType)
 	entry.AuthorKind = authorKind
 	entry.CreatedAt = timestamppb.New(createdAt)
-	return entry, sealed, nil
+	return nil
 }
 
 func (s *Store) ListTimelineEntries(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.TimelineEntry, error) {
@@ -1621,6 +1635,23 @@ func (s *Store) DetachFromIncidentSwarm(ctx context.Context, sess SessionContext
 	})
 }
 
+// SwarmChildEnabled holds the membership through the child command so a
+// concurrent detach or opt-out cannot commit between the check and write.
+func (s *Store) SwarmChildEnabled(ctx context.Context, sess SessionContext, masterTenant, masterID, tenant, ticket string) (bool, error) {
+	var enabled bool
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+            SELECT propagate_sanitized_updates FROM public.cross_tenant_incident_swarms
+             WHERE provider_id=$1 AND master_tenant_id=$2 AND master_work_item_id=$3
+               AND child_tenant_id=$4 AND child_work_item_id=$5 FOR SHARE
+        `, sess.ProviderID, masterTenant, masterID, tenant, ticket).Scan(&enabled)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return enabled, err
+}
+
 func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionContext, providerID, masterTenantID, masterWorkItemID string) ([]*v1.SwarmChildSummary, error) {
 	var out []*v1.SwarmChildSummary
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
@@ -1631,7 +1662,7 @@ func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionConte
 			 WHERE s.provider_id = $1::UUID
 			   AND s.master_tenant_id = $2::UUID
 			   AND s.master_work_item_id = $3::UUID
-			 ORDER BY s.created_at ASC
+			 ORDER BY s.created_at ASC, s.child_work_item_id
 		`, providerID, masterTenantID, masterWorkItemID)
 		if err != nil {
 			return err
@@ -2643,49 +2674,6 @@ func (s *Store) GetSealedApprovalCapability(ctx context.Context, sess SessionCon
 		`, tenantID, approvalID).Scan(&agentExecID, &sealedToken, &status)
 	})
 	return agentExecID, sealedToken, status, err
-}
-
-func AppendTimelineEntryTx(ctx context.Context, tx pgx.Tx, entry *v1.TimelineEntry) error {
-	if entry == nil || strings.TrimSpace(entry.WorkItemId) == "" {
-		return nil
-	}
-	entryID := entry.Id
-	if entryID == "" || !id.IsUUID(entryID) {
-		entryID = id.NewV7()
-	}
-	authorID := entry.AuthorPseudonymId
-	if !id.IsUUID(authorID) {
-		authorID = id.CanonicalOrV5("actor", authorID)
-	}
-	entryType := strings.ToLower(strings.TrimSpace(entry.EntryType))
-	switch entryType {
-	case "comment", "state_transition", "agent_diagnostic", "swarm_broadcast", "approval_event":
-	case "state_change", "sla_event", "alarm_event":
-		entryType = "state_transition"
-	case "agent_action":
-		entryType = "agent_diagnostic"
-	default:
-		entryType = "comment"
-	}
-	authorKind := strings.ToLower(strings.TrimSpace(entry.AuthorKind))
-	switch authorKind {
-	case "ai_agent", "agent", "agent_worker", "system_temporal_worker":
-		authorKind = "ai_agent"
-	case "system", "system_projector", "connector":
-		authorKind = "system"
-	default:
-		authorKind = "human"
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO public.work_item_timeline_entries (
-			id, tenant_id, work_item_id, entry_type, visibility,
-			author_pseudonym_id, author_kind, body_tokenized_md
-		) VALUES (
-			$1::UUID, $2::UUID, $3::UUID, $4, $5::visibility_tier,
-			$6::UUID, $7, $8
-		)
-	`, entryID, entry.TenantId, entry.WorkItemId, entryType, ToSQLVisibility(entry.Visibility), authorID, authorKind, entry.BodyTokenizedMd)
-	return err
 }
 
 func ConsumeCapabilityJTIIdempotentTx(ctx context.Context, tx pgx.Tx, tenantID, jti, agentExecID string, expiresAt time.Time, allowSameExecRetry bool) (bool, error) {

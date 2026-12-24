@@ -1364,6 +1364,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	delete(st.workItems, orphanChildID)
 	st.mu.Unlock()
 	if _, swarmErr := ops.BroadcastSwarmUpdate(ctx, v101AuthReq(&v1.BroadcastSwarmUpdateRequest{
+		IdempotencyKey:           "resolve-swarm-children",
 		MasterTenantId:           id.DemoTenantFjordBankID,
 		MasterWorkItemId:         masterWI.Msg.WorkItem.Id,
 		SanitizedPublicMessageMd: "Attempting swarm resolution",

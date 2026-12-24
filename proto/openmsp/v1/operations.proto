@@ -582,6 +582,7 @@ message ListSwarmChildrenResponse {
 }
 
 message BroadcastSwarmUpdateRequest {
+  // Required. Reuse the same key and body to resume a partial broadcast.
   string idempotency_key = 1;
   string provider_id = 2;
   string master_tenant_id = 3;
@@ -590,9 +591,26 @@ message BroadcastSwarmUpdateRequest {
   bool resolve_all_children = 6;
 }
 
+enum SwarmChildStatus {
+  SWARM_CHILD_STATUS_UNSPECIFIED = 0;
+  SWARM_CHILD_STATUS_UPDATED = 1;
+  SWARM_CHILD_STATUS_SKIPPED = 2;
+  SWARM_CHILD_STATUS_FAILED = 3;
+}
+
+message SwarmChildOutcome {
+  string child_tenant_id = 1;
+  string child_work_item_id = 2;
+  SwarmChildStatus status = 3;
+  string error_code = 4;
+}
+
+// Also included as an error detail on ABORTED when one or more children failed.
 message BroadcastSwarmUpdateResponse {
   int32 updated_child_ticket_count = 1;
   AuditSeal audit_seal = 2;
+  string operation_id = 3;
+  repeated SwarmChildOutcome outcomes = 4;
 }
 
 message OnCallRotationLayer {

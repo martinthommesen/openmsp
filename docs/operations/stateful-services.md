@@ -73,6 +73,8 @@ Drain writers before migration 014. Verify that each previously committed comman
 
 Use a fresh idempotency key for each new command. After a timeout or a response saying delivery is pending, retry the identical request with the same actor, tenant and key. Completed receipts are valid for 72 hours. A receipt with outstanding delivery stays reserved. Commands without a key still commit their database writes together but cannot replay a lost response.
 
+`BroadcastSwarmUpdate` requires an `idempotency_key`. The first call fixes the list of recipients. Each child ticket commits independently. A partial result returns `ABORTED` with a `BroadcastSwarmUpdateResponse` error detail containing the operation ID and each child's outcome. Retry the same request within 72 hours of the first attempt to resume unfinished children. Completed comments and resolutions count once. Detached or opted-out children are marked skipped and excluded from the updated count. Children that join later require a new broadcast.
+
 The control plane retries committed authorization changes, object deletions and tenant offboarding. Inspect backlog age under the database operator role without dumping payloads.
 
 ```sql

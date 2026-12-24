@@ -879,6 +879,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("AttachToMajorIncidentSwarm: %v", err)
 	}
 	_, swarmErr := opsClient.BroadcastSwarmUpdate(ctx, authReq(&v1.BroadcastSwarmUpdateRequest{
+		IdempotencyKey:           "resolve-swarm-children",
 		MasterTenantId:           id.DemoTenantOsloLogisticsID,
 		MasterWorkItemId:         masterWI.Msg.WorkItem.Id,
 		SanitizedPublicMessageMd: "Resolving children",

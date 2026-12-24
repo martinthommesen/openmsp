@@ -4978,13 +4978,22 @@ func (s *ControlPlaneServer) AttachToMajorIncidentSwarm(ctx context.Context, req
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("child work item not found in child_tenant_id"))
 		}
 		s.State.swarmMasters[master.Id] = master.TenantId
-		s.State.swarmChildren[master.Id] = append(s.State.swarmChildren[master.Id], &v1.SwarmChildSummary{
-			ChildTenantId:             child.TenantId,
-			ChildWorkItemId:           child.Id,
-			ChildDisplayKey:           child.DisplayKey,
-			LifecycleState:            child.LifecycleState,
-			PropagateSanitizedUpdates: req.Msg.PropagateSanitizedUpdates,
-		})
+		link := &v1.SwarmChildSummary{
+			ChildTenantId: child.TenantId, ChildWorkItemId: child.Id, ChildDisplayKey: child.DisplayKey,
+			LifecycleState: child.LifecycleState, PropagateSanitizedUpdates: req.Msg.PropagateSanitizedUpdates,
+		}
+		children := s.State.swarmChildren[master.Id]
+		replaced := false
+		for i, prev := range children {
+			if prev.ChildWorkItemId == child.Id && prev.ChildTenantId == child.TenantId {
+				children[i] = link
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.State.swarmChildren[master.Id] = append(children, link)
+		}
 		seal := s.State.appendAuditLocked(master.TenantId, caller, "swarm.child_attached", "openmsp://swarm/"+master.Id, map[string]any{"child_work_item_id": child.Id, "child_tenant_id": child.TenantId})
 		return &v1.AttachToMajorIncidentSwarmResponse{AuditSeal: seal}, nil
 	})
@@ -5049,221 +5058,19 @@ func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect
 	}
 	minZed := ExtractMinZedToken(req.Header())
 	masterTenant := s.State.ResolveTenantIDContext(ctx, req.Msg.MasterTenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, masterTenant, PermReadOperational, false, minZed); err != nil {
+	master, sess, err := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermReadOperational, false, minZed)
+	if err != nil {
 		return nil, err
 	}
-	var out []*v1.SwarmChildSummary
-	if s.State.PGStore != nil {
-		master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermReadOperational, false, minZed)
-		if mErr != nil {
-			return nil, mErr
-		}
-		provID, _ := s.State.ProviderIDs()
-		sess.ScopeMode = "platform_admin"
-		var lErr error
-		out, lErr = s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-	} else {
-		s.State.mu.RLock()
-		if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
-			s.State.mu.RUnlock()
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
-		}
-		for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
-			if s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
-				out = append(out, proto.Clone(c).(*v1.SwarmChildSummary))
-			}
-		}
-		s.State.mu.RUnlock()
+	out, err := s.swarmChildren(ctx, caller, sess, master.TenantId, master.Id)
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
 	}
 	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
 	if pErr != nil {
 		return nil, pErr
 	}
 	return connect.NewResponse(&v1.ListSwarmChildrenResponse{Children: paged, Page: pageResp}), nil
-}
-
-func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *connect.Request[v1.BroadcastSwarmUpdateRequest]) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if !caller.IsMSP() {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("MSP role required"))
-	}
-	masterTenant := s.State.ResolveTenantIDContext(ctx, req.Msg.MasterTenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, masterTenant, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	return runIdempotent(ctx, s.State, caller, masterTenant, openmspv1connect.OperationsServiceBroadcastSwarmUpdateProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.BroadcastSwarmUpdateResponse, error) {
-		if s.State.PGStore != nil {
-			master, sess, mErr := s.loadAuthorizedWorkItemContext(ctx, caller, masterTenant, req.Msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
-			if mErr != nil {
-				return nil, mErr
-			}
-			provID, _ := s.State.ProviderIDs()
-			sess.ScopeMode = "platform_admin"
-			children, lErr := s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, provID, master.TenantId, master.Id)
-			if lErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, lErr)
-			}
-			count := int32(0)
-			now := timestamppb.Now()
-			var childErrs []string
-			for _, c := range children {
-				if !c.PropagateSanitizedUpdates {
-					continue
-				}
-				childSess := sess
-				childSess.AuthorizedTenantIDs = []string{c.ChildTenantId}
-				childSess.WriteTenantID = c.ChildTenantId
-				tle := &v1.TimelineEntry{
-					TenantId:          c.ChildTenantId,
-					WorkItemId:        c.ChildWorkItemId,
-					EntryType:         "swarm_broadcast",
-					Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-					AuthorPseudonymId: caller.SubjectID,
-					AuthorKind:        caller.Role,
-					BodyTokenizedMd:   s.State.TokenizeTextContext(ctx, childSess, c.ChildTenantId, req.Msg.SanitizedPublicMessageMd),
-				}
-				if req.Msg.ResolveAllChildren {
-					childWI, gErr := s.State.PGStore.GetWorkItem(ctx, childSess, c.ChildTenantId, c.ChildWorkItemId)
-					if gErr != nil || childWI == nil {
-						childErrs = append(childErrs, fmt.Sprintf("%s: load failed (%v)", c.ChildWorkItemId, gErr))
-						continue
-					}
-					if childWI.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
-						childErrs = append(childErrs, fmt.Sprintf("%s: cannot resolve SERVICE_ORDER via incident swarm broadcast", childWI.Id))
-						continue
-					}
-					targetState, sErr := canonicalizeTargetLifecycleState(childWI.Kind, "RESOLVED")
-					if sErr != nil {
-						childErrs = append(childErrs, fmt.Sprintf("%s: invalid resolve state (%v)", childWI.Id, sErr))
-						continue
-					}
-					prevVer := childWI.Version
-					schedule, err := s.State.workItemSLA(ctx, childSess, childWI)
-					if err != nil {
-						childErrs = append(childErrs, fmt.Sprintf("child %s: %v", childWI.Id, err))
-						continue
-					}
-					fromState := applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, schedule)
-					childWI.Version = prevVer
-					tle.FromLifecycleState = fromState
-					tle.ToLifecycleState = childWI.LifecycleState
-					tle.StatusChangeReason = "Resolved via Major Incident Swarm broadcast"
-					// B04 & B33: Atomically commit child transition + comment + incident page auto-resolve in ONE CAS tx!
-					// Never auto-resolve pages or increment count if the child write fails!
-					if _, _, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, childSess, postgres.UpdateWorkItemCASInput{
-						WorkItem:                childWI,
-						ExpectedVersion:         prevVer,
-						TimelineEntry:           tle,
-						EmitWAL:                 true,
-						AutoResolvePagesActorID: caller.SubjectID,
-						BuildPageSignalJSON:     buildOnCallResolveSignalJSON(childWI.TenantId, caller.SubjectID, "swarm_resolved"),
-					}); uErr != nil {
-						childErrs = append(childErrs, fmt.Sprintf("%s: %v", childWI.Id, uErr))
-						continue
-					}
-					count++
-				} else {
-					if _, _, tErr := s.State.PGStore.AppendTimelineEntry(ctx, childSess, tle, nil); tErr != nil {
-						childErrs = append(childErrs, fmt.Sprintf("%s: %v", c.ChildWorkItemId, tErr))
-						continue
-					}
-					count++
-				}
-			}
-			if len(childErrs) > 0 {
-				return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("swarm broadcast failed on %d child ticket(s) (updated %d): %s", len(childErrs), count, strings.Join(childErrs, "; ")))
-			}
-			sess.WriteTenantID = master.TenantId
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, master.TenantId, caller, "swarm.broadcast", "openmsp://swarm/"+master.Id, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}, nil
-		}
-
-		type resolvedChildTarget struct {
-			tenantID   string
-			workItemID string
-		}
-		var resolvedChildren []resolvedChildTarget
-
-		s.State.mu.Lock()
-		if owner, has := s.State.swarmMasters[req.Msg.MasterWorkItemId]; has && owner != masterTenant {
-			s.State.mu.Unlock()
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
-		}
-		count := int32(0)
-		var childErrs []string
-		now := timestamppb.Now()
-		for _, c := range s.State.swarmChildren[req.Msg.MasterWorkItemId] {
-			if !c.PropagateSanitizedUpdates || !s.State.CanAccessTenantLocked(caller, c.ChildTenantId) {
-				continue
-			}
-			childWI, ok := s.State.workItems[c.ChildWorkItemId]
-			if !ok || childWI == nil || childWI.TenantId != c.ChildTenantId {
-				childErrs = append(childErrs, fmt.Sprintf("child %s: work item not found", c.ChildWorkItemId))
-				continue
-			}
-			var schedule slaSchedule
-			var targetState string
-			if req.Msg.ResolveAllChildren {
-				if childWI.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
-					childErrs = append(childErrs, fmt.Sprintf("child %s: cannot resolve SERVICE_ORDER via incident swarm broadcast", c.ChildWorkItemId))
-					continue
-				}
-				var sErr error
-				targetState, sErr = canonicalizeTargetLifecycleState(childWI.Kind, "RESOLVED")
-				if sErr != nil {
-					childErrs = append(childErrs, fmt.Sprintf("child %s: %v", c.ChildWorkItemId, sErr))
-					continue
-				}
-				schedule, sErr = s.State.workItemSLA(ctx, postgres.SessionContext{}, childWI)
-				if sErr != nil {
-					childErrs = append(childErrs, fmt.Sprintf("child %s: %v", childWI.Id, sErr))
-					continue
-				}
-			}
-			s.State.timelines[childWI.Id] = append(s.State.timelines[childWI.Id], &v1.TimelineEntry{
-				Id:                s.State.nextID("tle"),
-				TenantId:          childWI.TenantId,
-				WorkItemId:        childWI.Id,
-				EntryType:         "SWARM_PUBLIC_ADVISORY",
-				Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-				AuthorPseudonymId: caller.SubjectID,
-				AuthorKind:        caller.Role,
-				BodyTokenizedMd:   s.State.tokenizeTextLocked(childWI.TenantId, req.Msg.SanitizedPublicMessageMd),
-				CreatedAt:         now,
-			})
-			if req.Msg.ResolveAllChildren {
-
-				applyWorkItemStateTransitionTimers(childWI, targetState, "Resolved via Major Incident Swarm broadcast", nil, now, schedule)
-				c.LifecycleState = childWI.LifecycleState
-				s.State.emitDeltaLocked(childWI.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, childWI.Id, childWI.Version, v1.DeltaKind_DELTA_KIND_UPSERT, childWI)
-				resolvedChildren = append(resolvedChildren, resolvedChildTarget{tenantID: childWI.TenantId, workItemID: childWI.Id})
-			}
-			count++
-		}
-		var seal *v1.AuditSeal
-		if len(childErrs) == 0 {
-			seal = s.State.appendAuditLocked(masterTenant, caller, "swarm.broadcast", "openmsp://swarm/"+req.Msg.MasterWorkItemId, map[string]any{"updated_count": count, "resolve_all": req.Msg.ResolveAllChildren})
-		}
-		s.State.mu.Unlock()
-		for _, rc := range resolvedChildren {
-			if err := s.autoResolveOnCallForTarget(ctx, caller, rc.tenantID, rc.workItemID, "", "swarm_resolved"); err != nil {
-				return nil, err
-			}
-		}
-		if len(childErrs) > 0 {
-			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("swarm broadcast failed on %d child ticket(s) (updated %d): %s", len(childErrs), count, strings.Join(childErrs, "; ")))
-		}
-		return &v1.BroadcastSwarmUpdateResponse{UpdatedChildTicketCount: count, AuditSeal: seal}, nil
-	})
 }
 
 func (s *ControlPlaneServer) ListPortalServices(ctx context.Context, req *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error) {
