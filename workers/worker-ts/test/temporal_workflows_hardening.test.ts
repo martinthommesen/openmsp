@@ -19,6 +19,7 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   transitionServiceOrderItemStateActivity: vi.fn(),
   fulfillServiceOrderItemActivity: vi.fn(),
   compensateServiceOrderItemActivity: vi.fn(),
+  loadDiscoveryBindingActivity: vi.fn(),
   runConnectorTopologyDiscoveryActivity: vi.fn(),
   enqueueEdgeTopologyDiscoveryActivity: vi.fn(),
   advanceOnCallEscalationStepActivity: vi.fn(),
@@ -28,7 +29,6 @@ let signalHandlers = new Map<string, (payload: unknown) => void>()
 let nextConditionResult = true
 let currentWorkflowId = `wf-order-${DEMO_IDS.tenantFjordBank}-wi-1`
 let simulatedElapsedMs = 0
-let sleepCallsMs: Array<number> = []
 let continueAsNewCalls: Array<unknown> = []
 
 class MockCancellationError extends Error {
@@ -68,6 +68,7 @@ vi.mock("@temporalio/workflow", () => {
 
   return {
     ApplicationFailure: MockApplicationFailure,
+    log: { warn: vi.fn() },
     CancellationScope: MockCancellationScope,
     proxyActivities: () => mockActivities as unknown as OpenMspTemporalActivities,
     defineSignal: (name: string) => name,
@@ -85,11 +86,6 @@ vi.mock("@temporalio/workflow", () => {
         return false
       }
       return pred()
-    },
-    sleep: async (ms: number | string) => {
-      const numericMs = typeof ms === "number" ? ms : 0
-      sleepCallsMs.push(numericMs)
-      simulatedElapsedMs += numericMs
     },
     continueAsNew: async (...args: Array<unknown>) => {
       continueAsNewCalls.push(args[0])
@@ -125,7 +121,6 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     nextConditionResult = true
     currentWorkflowId = `wf-order-${DEMO_IDS.tenantFjordBank}-wi-1`
     simulatedElapsedMs = 0
-    sleepCallsMs = []
     continueAsNewCalls = []
     for (const fn of Object.values(mockActivities)) {
       fn.mockReset()
@@ -661,12 +656,11 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
     )
   })
 
-  it("routes EDGE_MTLS discovery via openmsp.discoverTopology and runs recurring topologyDiscoveryRefreshWorkflow < 900s via sleep + continueAsNew (C-03, K13)", async () => {
-    const {
-      connectorDiscoverySyncWorkflow,
-      topologyDiscoveryRefreshWorkflow,
-    } = await import("../src/temporal/workflows.js")
-    const { SIGNAL_EDGE_COMPLETED } = await import("../src/temporal/contracts.js")
+  it("refreshes edge topology using the active run for completion signals", async () => {
+    const { topologyDiscoveryRefreshWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_EDGE_COMPLETED } =
+      await import("../src/temporal/contracts.js")
 
     currentWorkflowId = `wf-disc-${DEMO_IDS.tenantBergenEnergy}-${DEMO_IDS.connectorBergenEdgeArgo}`
     nextConditionResult = true
@@ -694,43 +688,84 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
       },
     )
 
-    const discOut = await connectorDiscoverySyncWorkflow({
+    const identity = {
       tenantId: DEMO_IDS.tenantBergenEnergy,
       connectorBindingId: DEMO_IDS.connectorBergenEdgeArgo,
+    }
+    mockActivities["loadDiscoveryBindingActivity"]!.mockResolvedValueOnce({
+      ...identity,
       connectorType: "gitops.argocd",
       executionPlane: "EDGE_MTLS",
       edgeZone: "bergen-grid-edge",
     })
-    expect(mockActivities["runConnectorTopologyDiscoveryActivity"]).not.toHaveBeenCalled()
-    expect(mockActivities["enqueueEdgeTopologyDiscoveryActivity"]).toHaveBeenCalledTimes(1)
-    expect(discOut.assertionsIngested).toBe(7)
-
-    // K13: Recurring refresh clamps >900s interval down to 840s (<900s TTL), sleeps, and calls continueAsNew!
-    mockActivities["runConnectorTopologyDiscoveryActivity"]!.mockResolvedValueOnce({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-      assertionsIngested: 5,
-    })
-    await topologyDiscoveryRefreshWorkflow({
-      tenantId: DEMO_IDS.tenantFjordBank,
-      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-      connectorType: "gitops.argocd",
-      executionPlane: "CONTROL_PLANE",
-      refreshIntervalSeconds: 1200, // exceeds 900s TTL -> must clamp to 840s!
-    })
-    expect(mockActivities["runConnectorTopologyDiscoveryActivity"]).toHaveBeenCalledWith(
+    await topologyDiscoveryRefreshWorkflow(identity)
+    expect(
+      mockActivities["runConnectorTopologyDiscoveryActivity"],
+    ).not.toHaveBeenCalled()
+    expect(
+      mockActivities["enqueueEdgeTopologyDiscoveryActivity"],
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
-        workflowId: currentWorkflowId,
-        runId: "run-unit-1-iter-0",
+        runId: "run-unit-1",
+        edgeZone: "bergen-grid-edge",
       }),
     )
-    expect(sleepCallsMs).toEqual([840_000])
+    expect(
+      mockActivities["cleanupCancelledExecutionActivity"],
+    ).not.toHaveBeenCalled()
     expect(continueAsNewCalls).toEqual([
-      expect.objectContaining({
-        refreshIntervalSeconds: 840,
-        iteration: 1,
-      }),
+      { ...identity, refreshIntervalSeconds: 600 },
     ])
+  })
+
+  it("reloads discovery settings across two heartbeat lifetimes and stops on disable", async () => {
+    const { topologyDiscoveryRefreshWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const identity = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+    }
+    nextConditionResult = false
+    const load = mockActivities["loadDiscoveryBindingActivity"]!
+    const discover = mockActivities["runConnectorTopologyDiscoveryActivity"]!
+    discover.mockResolvedValue({ ...identity, assertionsIngested: 5 })
+    const now = vi
+      .spyOn(Date, "now")
+      .mockImplementation(() => simulatedElapsedMs)
+    try {
+      for (let i = 0; i < 4; i++) {
+        load.mockResolvedValueOnce({
+          ...identity,
+          connectorType: "gitops.argocd",
+          executionPlane: "CONTROL_PLANE",
+          secretRefUri: "new-" + i,
+        })
+        await topologyDiscoveryRefreshWorkflow({
+          ...identity,
+          refreshIntervalSeconds: 1200,
+        })
+        expect(discover).toHaveBeenNthCalledWith(
+          i + 1,
+          expect.objectContaining({
+            secretRefUri: "new-" + i,
+            runId: "run-unit-1",
+          }),
+        )
+        expect(simulatedElapsedMs).toBe(840_000 * (i + 1))
+        expect(continueAsNewCalls[i]).toEqual({
+          ...identity,
+          refreshIntervalSeconds: 840,
+        })
+      }
+      load.mockResolvedValueOnce(null)
+      expect(await topologyDiscoveryRefreshWorkflow(identity)).toMatchObject({
+        stoppedReason: "DISABLED_OR_REMOVED",
+      })
+      expect(continueAsNewCalls).toHaveLength(4)
+      expect(discover).toHaveBeenCalledTimes(4)
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it("enforces exact K28 escalation timing [60, 660, 960] for 0/60/600 delays + 300s finalStepTimeoutSeconds with deterministic operationId and pinnedTarget (K25-K28)", async () => {

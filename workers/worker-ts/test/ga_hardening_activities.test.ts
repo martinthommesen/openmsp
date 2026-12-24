@@ -1536,3 +1536,49 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     }
   })
 })
+
+it("reads active discovery settings and distinguishes removal from a failed read", async () => {
+  const tenantId = DEMO_IDS.tenantFjordBank
+  const connectorBindingId = DEMO_IDS.connectorFjordBankArgo
+  let enabled = true
+  let failure: Code | undefined
+  const transport = createRouterTransport(({ service }) => {
+    service(ConnectorService, {
+      getConnectorBinding: () => {
+        if (failure) throw new ConnectError("binding lookup", failure)
+        return {
+          binding: {
+            id: connectorBindingId,
+            tenantId,
+            enabled,
+            connectorType: "gitops.argocd",
+            executionPlane: "CONTROL_PLANE",
+            configPayloadJson: '{"generation":2}',
+          },
+        }
+      },
+    })
+  })
+  const activities = createOpenMspTemporalActivities({
+    runtimeLayer: Layer.mergeAll(
+      Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport)),
+      makeUnconfiguredObserveOnlyReasoningLayer(),
+      makeScopedMemorySecretVaultLayer({}, { allowDevFallback: true }),
+    ),
+    controlPlaneUrl: "http://127.0.0.1:1",
+    getBearerToken: () => "tok",
+  })
+  const load = () =>
+    activities.loadDiscoveryBindingActivity({ tenantId, connectorBindingId })
+  await expect(load()).resolves.toMatchObject({
+    tenantId,
+    connectorBindingId,
+    configPayloadJson: '{"generation":2}',
+  })
+  enabled = false
+  await expect(load()).resolves.toBeNull()
+  failure = Code.NotFound
+  await expect(load()).resolves.toBeNull()
+  failure = Code.Unavailable
+  await expect(load()).rejects.toThrow()
+})

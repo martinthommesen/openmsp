@@ -1,3 +1,4 @@
+import { Code } from "@connectrpc/connect"
 import {
   CapabilityVerifier,
   chunkGraphAssertions,
@@ -2832,6 +2833,47 @@ export const createOpenMspTemporalActivities = (
         }),
       ),
 
+    loadDiscoveryBindingActivity: ({ tenantId, connectorBindingId }) =>
+      runActivityEffect(
+        Effect.gen(function* () {
+          const rpc = yield* OpenMspRpc
+          const result = yield* callRpc(
+            "ConnectorService.GetConnectorBinding",
+            (signal) =>
+              rpc.connector.getConnectorBinding(
+                { tenantId, connectorBindingId },
+                { signal },
+              ),
+          ).pipe(
+            Effect.catchIf(
+              (err) => err.code === Code.NotFound,
+              () => Effect.succeed(null),
+            ),
+          )
+          if (result === null) return null
+          const binding = result.binding
+          if (
+            !binding ||
+            binding.id !== connectorBindingId ||
+            binding.tenantId !== tenantId
+          ) {
+            return yield* Effect.fail(
+              new Error("Unexpected connector binding in discovery response"),
+            )
+          }
+          if (!binding.enabled) return null
+          return {
+            tenantId,
+            connectorBindingId,
+            connectorType: binding.connectorType,
+            executionPlane: binding.executionPlane,
+            edgeZone: binding.edgeZone,
+            secretRefUri: binding.secretRefUri,
+            configPayloadJson: binding.configPayloadJson,
+          }
+        }),
+      ),
+
     runConnectorTopologyDiscoveryActivity: (input) =>
       runActivityEffect(
         Effect.gen(function* () {
@@ -3054,36 +3096,19 @@ export const createOpenMspTemporalActivities = (
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          const bindingOpt =
-            input.connectorBindingId &&
-            rpc.connector &&
-            typeof rpc.connector.getConnectorBinding === "function"
-              ? yield* callRpc("ConnectorService.GetConnectorBinding", (signal) =>
-                  rpc.connector.getConnectorBinding(
-                    {
-                      tenantId: input.tenantId,
-                      connectorBindingId: input.connectorBindingId,
-                    },
-                    { signal },
-                  ),
-                ).pipe(Effect.option)
-              : Option.none()
-          const binding = Option.isSome(bindingOpt) ? bindingOpt.value.binding : undefined
-          const effectiveEdgeZone = (
-            binding?.edgeZone ||
-            input.edgeZone ||
-            "default-edge"
-          ).trim()
-          const effectiveConnectorType = (
-            binding?.connectorType || input.connectorType
-          ).trim()
-          const effectiveSecretRef = (
-            binding?.secretRefUri ||
-            input.secretRefUri ||
-            ""
-          ).trim()
-          const effectiveConfigJson =
-            binding?.configPayloadJson || input.configPayloadJson || "{}"
+          const effectiveEdgeZone = input.edgeZone?.trim()
+          const effectiveConnectorType = input.connectorType.trim()
+          const effectiveSecretRef = input.secretRefUri?.trim()
+          const effectiveConfigJson = input.configPayloadJson
+          if (
+            !effectiveEdgeZone ||
+            !effectiveSecretRef ||
+            input.executionPlane !== "EDGE_MTLS"
+          ) {
+            return yield* Effect.fail(
+              new Error("Edge discovery requires a current edge binding"),
+            )
+          }
 
           if (effectiveConnectorType === "cloud.kubernetes" && !k8sEnabled) {
             return yield* Effect.fail(

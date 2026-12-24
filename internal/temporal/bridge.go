@@ -32,7 +32,7 @@ const (
 
 	WorkflowIncidentTriage          = "incidentTriageWorkflow"
 	WorkflowServiceOrderFulfillment = "serviceOrderFulfillmentWorkflow"
-	WorkflowConnectorDiscoverySync  = "connectorDiscoverySyncWorkflow"
+	WorkflowTopologyRefresh         = "topologyDiscoveryRefreshWorkflow"
 	WorkflowOnCallEscalation        = "onCallEscalationWorkflow"
 
 	SignalApprovalDecided   = "openmsp.approval.decided"
@@ -107,7 +107,7 @@ type WALDispatchEnvelope struct {
 	// Start payloads
 	IncidentInput     *IncidentTriageWorkflowInput   `json:"incidentInput,omitempty"`
 	ServiceOrderInput *ServiceOrderWorkflowInput     `json:"serviceOrderInput,omitempty"`
-	DiscoveryInput    *ConnectorDiscoverySyncInput   `json:"discoveryInput,omitempty"`
+	DiscoveryInput    *TopologyRefreshInput          `json:"discoveryInput,omitempty"`
 	OnCallInput       *OnCallEscalationWorkflowInput `json:"onCallInput,omitempty"`
 
 	// Signal payloads
@@ -138,14 +138,9 @@ type ServiceOrderWorkflowInput struct {
 	Items       []ServiceOrderItemSpec `json:"items"`
 }
 
-type ConnectorDiscoverySyncInput struct {
+type TopologyRefreshInput struct {
 	TenantID           string `json:"tenantId"`
 	ConnectorBindingID string `json:"connectorBindingId"`
-	ConnectorType      string `json:"connectorType"`
-	ExecutionPlane     string `json:"executionPlane"`
-	EdgeZone           string `json:"edgeZone,omitempty"`
-	SecretRefURI       string `json:"secretRefUri,omitempty"`
-	ConfigPayloadJSON  string `json:"configPayloadJson,omitempty"`
 }
 
 type ApprovalDecisionSignalPayload struct {
@@ -602,7 +597,7 @@ func workflowRoute(env WALDispatchEnvelope) (queue, workflow string, err error) 
 	case "service_order":
 		queue, workflow = TaskQueueCatalog, WorkflowServiceOrderFulfillment
 	case "connector_discovery":
-		queue, workflow = TaskQueueDiscovery, WorkflowConnectorDiscoverySync
+		queue, workflow = TaskQueueDiscovery, WorkflowTopologyRefresh
 	case "oncall_escalation":
 		queue, workflow = TaskQueueTriage, WorkflowOnCallEscalation
 	default:
@@ -700,8 +695,7 @@ func (b *Bridge) executeEnvelope(ctx context.Context, env WALDispatchEnvelope, e
 		if wfID == "" {
 			wfID = ConnectorDiscoveryWorkflowID(tid, env.DiscoveryInput.ConnectorBindingID)
 		}
-		wr, err := tc.ExecuteWorkflow(
-			ctx,
+		wr, err := tc.SignalWithStartWorkflow(ctx, wfID, "openmsp.discovery.changed", *env.DiscoveryInput,
 			client.StartWorkflowOptions{
 				ID:                    wfID,
 				TaskQueue:             tq,

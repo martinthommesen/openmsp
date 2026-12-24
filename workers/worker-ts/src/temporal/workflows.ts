@@ -8,7 +8,7 @@ import {
   isCancellation,
   proxyActivities,
   setHandler,
-  sleep,
+  log,
   workflowInfo,
 } from "@temporalio/workflow"
 
@@ -35,6 +35,7 @@ import {
   type ServiceOrderWorkflowOutput,
   SIGNAL_ALARM_CORRELATED,
   SIGNAL_APPROVAL_DECIDED,
+  SIGNAL_DISCOVERY_CHANGED,
   SIGNAL_EDGE_COMPLETED,
   SIGNAL_ONCALL_ACK,
   type TopologyDiscoveryRefreshInput,
@@ -1054,77 +1055,12 @@ const executeSingleDiscoveryPass = async (params: {
   }
 }
 
-/**
- * Single-Run Connector Topology Discovery Workflow (`M3-Q4` + `C-03` + `K20`):
- * Routes `EDGE_MTLS` discovery via a `read_only` `openmsp.discoverTopology` Edge task streaming
- * assertions over `:8444` `StreamEdgeAssertions`, while executing `CONTROL_PLANE` discovery with
- * a tracked `DISCOVERY` `AgentExecution` for OpenBao secret leasing.
- */
-export async function connectorDiscoverySyncWorkflow(
-  input: ConnectorDiscoverySyncInput,
-): Promise<ConnectorDiscoverySyncOutput> {
-  const info = workflowInfo()
-  const edgeBuffer: Array<EdgeCompletionSignalPayload> = []
-  let activeAgentExecutionId = ""
+export const discoveryChangedSignal = defineSignal<
+  [TopologyDiscoveryRefreshInput]
+>(SIGNAL_DISCOVERY_CHANGED)
 
-  setHandler(edgeCompletedSignal, (payload) => {
-    if (!payload || payload.tenantId !== input.tenantId) {
-      return
-    }
-    if (edgeBuffer.length >= MAX_BUFFERED_SIGNALS) {
-      edgeBuffer.shift()
-    }
-    edgeBuffer.push(payload)
-  })
-
-  const findEdgeCompletion = (
-    agentExecutionId: string,
-    edgeTaskId: string,
-  ): EdgeCompletionSignalPayload | undefined => {
-    for (let i = edgeBuffer.length - 1; i >= 0; i -= 1) {
-      const c = edgeBuffer[i]!
-      if (c.agentExecutionId !== agentExecutionId) {
-        continue
-      }
-      if (edgeTaskId && c.rawTaskTokenId && c.rawTaskTokenId !== edgeTaskId) {
-        continue
-      }
-      return c
-    }
-    return undefined
-  }
-
-  try {
-    return await executeSingleDiscoveryPass({
-      input,
-      workflowId: info.workflowId,
-      runId: info.runId,
-      findEdgeCompletion,
-      onActiveExecutionId: (id) => {
-        activeAgentExecutionId = id
-      },
-    })
-  } catch (err) {
-    if (isCancellation(err) && activeAgentExecutionId) {
-      await CancellationScope.nonCancellable(async () => {
-        await activities.cleanupCancelledExecutionActivity({
-          tenantId: input.tenantId,
-          workItemId: "",
-          agentExecutionId: activeAgentExecutionId,
-          reason: "Edge topology discovery workflow cancelled",
-        })
-      })
-    }
-    throw err
-  }
-}
-
-/**
- * Recurring Connector Topology Discovery Refresh Workflow (`K13`):
- * Periodically refreshes active connector bindings strictly within the `900s` heartbeat TTL
- * (default `600s`, clamped to `[30s, 840s]`) using `sleep` + `continueAsNew` so Temporal history
- * stays bounded and transient upstream outages retain last-known-good topology without killing the schedule.
- */
+// One pass per run keeps history bounded and edge signals addressed to the
+// actual Temporal run. Only the binding identity crosses the run boundary.
 export async function topologyDiscoveryRefreshWorkflow(
   input: TopologyDiscoveryRefreshInput,
 ): Promise<TopologyDiscoveryRefreshOutput> {
@@ -1159,94 +1095,78 @@ export async function topologyDiscoveryRefreshWorkflow(
     return undefined
   }
 
-  const rawInterval =
-    input.refreshIntervalSeconds ?? DEFAULT_TOPOLOGY_REFRESH_INTERVAL_SECONDS
-  const intervalSeconds = Math.max(
-    MIN_TOPOLOGY_REFRESH_INTERVAL_SECONDS,
-    Math.min(MAX_TOPOLOGY_REFRESH_INTERVAL_SECONDS, Math.trunc(rawInterval)),
-  )
-  const batchLimit = Math.max(
-    1,
-    Math.trunc(input.continueAsNewEveryIterations ?? 1),
-  )
-  let iteration = Math.max(0, Math.trunc(input.iteration ?? 0))
-  let lastAssertionsIngested = 0
-
+  const { tenantId, connectorBindingId } = input
+  const interval = input.refreshIntervalSeconds
+  const refreshIntervalSeconds =
+    typeof interval === "number" && Number.isFinite(interval)
+      ? Math.max(
+          MIN_TOPOLOGY_REFRESH_INTERVAL_SECONDS,
+          Math.min(MAX_TOPOLOGY_REFRESH_INTERVAL_SECONDS, Math.trunc(interval)),
+        )
+      : DEFAULT_TOPOLOGY_REFRESH_INTERVAL_SECONDS
+  let changed = false
+  setHandler(discoveryChangedSignal, (event) => {
+    if (
+      event.tenantId === tenantId &&
+      event.connectorBindingId === connectorBindingId
+    )
+      changed = true
+  })
+  // Consume signals already buffered by SignalWithStart. Any signal that
+  // arrives during the read or pass schedules a fresh read immediately.
+  changed = false
+  const start = Date.now()
   try {
-    for (let step = 0; step < batchLimit; step += 1) {
-      activeAgentExecutionId = ""
-      try {
-        const res = await executeSingleDiscoveryPass({
-          input,
+    try {
+      const binding = await activities.loadDiscoveryBindingActivity({
+        tenantId,
+        connectorBindingId,
+      })
+      if (binding) {
+        await executeSingleDiscoveryPass({
+          input: binding,
           workflowId: info.workflowId,
-          runId: `${info.runId}-iter-${iteration}`,
+          runId: info.runId,
           findEdgeCompletion,
           onActiveExecutionId: (id) => {
             activeAgentExecutionId = id
           },
         })
-        lastAssertionsIngested = res.assertionsIngested
-      } catch (passErr) {
-        if (isCancellation(passErr)) {
-          throw passErr
-        }
-        // Retain last-known-good topology on transient discovery failure and wait for next refresh cycle
-      }
-
-      iteration += 1
-      if (
-        input.maxIterations !== undefined &&
-        input.maxIterations > 0 &&
-        iteration >= input.maxIterations
-      ) {
+      } else if (!changed) {
         return {
-          tenantId: input.tenantId,
-          connectorBindingId: input.connectorBindingId,
-          completedIterations: iteration,
-          lastAssertionsIngested,
-          stoppedReason: "MAX_ITERATIONS_REACHED",
+          tenantId,
+          connectorBindingId,
+          stoppedReason: "DISABLED_OR_REMOVED",
         }
       }
-
-      await sleep(intervalSeconds * 1000)
+    } catch (err) {
+      if (isCancellation(err)) throw err
+      log.warn("Topology refresh failed. Retrying on the next pass.", {
+        tenantId,
+        connectorBindingId,
+      })
     }
-
-    await continueAsNew<typeof topologyDiscoveryRefreshWorkflow>({
-      ...input,
-      refreshIntervalSeconds: intervalSeconds,
-      iteration,
-    })
-
-    // Unreachable under real Temporal `continueAsNew`, returned cleanly in unit tests that mock `continueAsNew`
-    return {
-      tenantId: input.tenantId,
-      connectorBindingId: input.connectorBindingId,
-      completedIterations: iteration,
-      lastAssertionsIngested,
-      stoppedReason: "MAX_ITERATIONS_REACHED",
-    }
+    const remaining = refreshIntervalSeconds * 1000 - (Date.now() - start)
+    if (remaining > 0 && !changed) await condition(() => changed, remaining)
   } catch (err) {
-    if (isCancellation(err)) {
-      if (activeAgentExecutionId) {
-        await CancellationScope.nonCancellable(async () => {
-          await activities.cleanupCancelledExecutionActivity({
-            tenantId: input.tenantId,
-            workItemId: "",
-            agentExecutionId: activeAgentExecutionId,
-            reason: "Recurring topology discovery refresh workflow cancelled",
-          })
+    if (!isCancellation(err)) throw err
+    if (activeAgentExecutionId) {
+      await CancellationScope.nonCancellable(async () => {
+        await activities.cleanupCancelledExecutionActivity({
+          tenantId,
+          workItemId: "",
+          agentExecutionId: activeAgentExecutionId,
+          reason: "Topology discovery cancelled",
         })
-      }
-      return {
-        tenantId: input.tenantId,
-        connectorBindingId: input.connectorBindingId,
-        completedIterations: iteration,
-        lastAssertionsIngested,
-        stoppedReason: "CANCELLED",
-      }
+      })
     }
-    throw err
+    return { tenantId, connectorBindingId, stoppedReason: "CANCELLED" }
   }
+  return continueAsNew<typeof topologyDiscoveryRefreshWorkflow>({
+    tenantId,
+    connectorBindingId,
+    refreshIntervalSeconds,
+  })
 }
 
 export const onCallAckSignal = defineSignal<[OnCallAckSignalPayload]>(SIGNAL_ONCALL_ACK)

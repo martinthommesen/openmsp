@@ -1270,35 +1270,21 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatalf("C-07 VIOLATION! Found %d wal_relay_events rows containing bearer capability token fields", leakedWalTokenCount)
 	}
 
-	// M3H-Q4 / C-03 Proof: Live `EDGE_MTLS` `connectorDiscoverySyncWorkflow` executes `openmsp.discoverTopology`
-	// on `@openmsp/edge-worker` using local VPC secret and streams topology over `:8444` `StreamEdgeAssertions`!
-	fjordDiscWfID := fmt.Sprintf("wf-disc-%s-%s", id.DemoTenantFjordBankID, fjordEdgeArgoID)
-	if err := cpState.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-		DispatchKind: "connector_discovery",
-		TenantID:     id.DemoTenantFjordBankID,
-		WorkflowID:   fjordDiscWfID,
-		TaskQueue:    temporal.TaskQueueDiscovery,
-		WorkflowName: temporal.WorkflowConnectorDiscoverySync,
-		DiscoveryInput: &temporal.ConnectorDiscoverySyncInput{
-			TenantID:           id.DemoTenantFjordBankID,
-			ConnectorBindingID: fjordEdgeArgoID,
-			ConnectorType:      "gitops.argocd",
-			ExecutionPlane:     "EDGE_MTLS",
-			EdgeZone:           "no-oslo-dc1",
-			SecretRefURI:       "edge-secret://argocd-fjord-edge",
-			ConfigPayloadJSON:  fmt.Sprintf(`{"server":%q,"live_discovery":true}`, mockArgoSrv.URL),
-		},
-	}); err != nil {
-		t.Fatalf("DispatchNow(FjordBank EDGE_MTLS discovery): %v", err)
-	}
-
-	waitReady("EDGE_MTLS openmsp.discoverTopology -> StreamEdgeAssertions completion", 35*time.Second, func() error {
-		desc, dErr := rawTemporalClient.DescribeWorkflowExecution(ctx, fjordDiscWfID, "")
-		if dErr != nil {
-			return dErr
+	// Registration starts recurring edge discovery without a separate start request.
+	fjordDiscWfID := temporal.ConnectorDiscoveryWorkflowID(id.DemoTenantFjordBankID, fjordEdgeArgoID)
+	waitReady("registered EDGE_MTLS discovery", 35*time.Second, func() error {
+		desc, err := rawTemporalClient.DescribeWorkflowExecution(ctx, fjordDiscWfID, "")
+		if err != nil {
+			return err
 		}
-		if desc.WorkflowExecutionInfo == nil || desc.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
-			return fmt.Errorf("discovery workflow status=%v (edge logs: %s)", desc.GetWorkflowExecutionInfo().GetStatus(), edgeLogs.String())
+		info := desc.GetWorkflowExecutionInfo()
+		if info.GetType().GetName() != temporal.WorkflowTopologyRefresh || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			return fmt.Errorf("discovery status %v", info.GetStatus())
+		}
+		upstreamMu.Lock()
+		defer upstreamMu.Unlock()
+		if argoAuthHeaders["__list__"] != "Bearer fjord-vpc-projected-argo-secret" {
+			return fmt.Errorf("edge discovery has not listed applications")
 		}
 		return nil
 	})

@@ -4378,31 +4378,8 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 			if aErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
-			if cb.Enabled && strings.TrimSpace(cb.ConfigPayloadJson) != "" && (strings.HasPrefix(cb.ConnectorType, "gitops.") || strings.HasPrefix(cb.ConnectorType, "cloud.")) {
-				wfID := temporal.ConnectorDiscoveryWorkflowID(tenantID, cb.Id)
-				discEnv := temporal.WALDispatchEnvelope{
-					DispatchKind: "connector_discovery",
-					TenantID:     tenantID,
-					WorkflowID:   wfID,
-					TaskQueue:    temporal.TaskQueueDiscovery,
-					WorkflowName: temporal.WorkflowConnectorDiscoverySync,
-					DiscoveryInput: &temporal.ConnectorDiscoverySyncInput{
-						TenantID:           tenantID,
-						ConnectorBindingID: cb.Id,
-						ConnectorType:      cb.ConnectorType,
-						ExecutionPlane:     cb.ExecutionPlane,
-						EdgeZone:           cb.EdgeZone,
-						SecretRefURI:       cb.SecretRefUri,
-						ConfigPayloadJSON:  cb.ConfigPayloadJson,
-					},
-				}
-				raw, err := json.Marshal(discEnv)
-				if err != nil {
-					return nil, err
-				}
-				if err := s.State.PGStore.EmitTemporalDispatchEvent(ctx, sess, tenantID, wfID, "start_workflow", "io.openmsp.v1.temporal.start_workflow", raw); err != nil {
-					return nil, err
-				}
+			if err := s.scheduleDiscovery(ctx, sess, cb); err != nil {
+				return nil, err
 			}
 			return &v1.RegisterConnectorBindingResponse{Binding: cb, AuditSeal: seal}, nil
 		}
@@ -4411,23 +4388,8 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 		seal := s.State.appendAuditLocked(cb.TenantId, caller, "connector.registered", "openmsp://connector/"+cb.Id, map[string]any{"type": cb.ConnectorType, "plane": cb.ExecutionPlane})
 		clonedCB := proto.Clone(cb).(*v1.ConnectorBinding)
 		s.State.mu.Unlock()
-		if clonedCB.Enabled && strings.TrimSpace(clonedCB.ConfigPayloadJson) != "" && (strings.HasPrefix(clonedCB.ConnectorType, "gitops.") || strings.HasPrefix(clonedCB.ConnectorType, "cloud.")) && s.State.Temporal != nil {
-			_ = s.State.Temporal.DispatchNow(ctx, temporal.WALDispatchEnvelope{
-				DispatchKind: "connector_discovery",
-				TenantID:     tenantID,
-				WorkflowID:   temporal.ConnectorDiscoveryWorkflowID(tenantID, clonedCB.Id),
-				TaskQueue:    temporal.TaskQueueDiscovery,
-				WorkflowName: temporal.WorkflowConnectorDiscoverySync,
-				DiscoveryInput: &temporal.ConnectorDiscoverySyncInput{
-					TenantID:           tenantID,
-					ConnectorBindingID: clonedCB.Id,
-					ConnectorType:      clonedCB.ConnectorType,
-					ExecutionPlane:     clonedCB.ExecutionPlane,
-					EdgeZone:           clonedCB.EdgeZone,
-					SecretRefURI:       clonedCB.SecretRefUri,
-					ConfigPayloadJSON:  clonedCB.ConfigPayloadJson,
-				},
-			})
+		if err := s.scheduleDiscovery(ctx, postgres.SessionContext{}, clonedCB); err != nil {
+			return nil, err
 		}
 		return &v1.RegisterConnectorBindingResponse{Binding: clonedCB, AuditSeal: seal}, nil
 	})
@@ -4486,12 +4448,15 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 			if aErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
+			if err := s.scheduleDiscovery(ctx, sess, cb); err != nil {
+				return nil, err
+			}
 			return &v1.UpdateConnectorBindingResponse{Binding: cb, AuditSeal: seal}, nil
 		}
 		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
 		cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]
 		if !ok || cb.TenantId != tenantID {
+			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
 		}
 		candidate := proto.Clone(cb).(*v1.ConnectorBinding)
@@ -4508,16 +4473,23 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 			candidate.Enabled = *req.Msg.Enabled
 		}
 		if strings.EqualFold(strings.TrimSpace(candidate.ConnectorType), "cloud.kubernetes") && candidate.Enabled && !s.State.Drivers.K8sConnectorEnabled {
+			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector binding is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 		}
 		if vErr := validateConnectorBindingConfig(tenantID, candidate); vErr != nil {
+			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 		}
 		candidate.Version++
 		candidate.UpdatedAt = timestamppb.Now()
 		s.State.connectors[candidate.Id] = candidate
 		seal := s.State.appendAuditLocked(candidate.TenantId, caller, "connector.updated", "openmsp://connector/"+candidate.Id, map[string]any{"version": candidate.Version, "enabled": candidate.Enabled})
-		return &v1.UpdateConnectorBindingResponse{Binding: proto.Clone(candidate).(*v1.ConnectorBinding), AuditSeal: seal}, nil
+		saved := proto.Clone(candidate).(*v1.ConnectorBinding)
+		s.State.mu.Unlock()
+		if err := s.scheduleDiscovery(ctx, postgres.SessionContext{}, saved); err != nil {
+			return nil, err
+		}
+		return &v1.UpdateConnectorBindingResponse{Binding: saved, AuditSeal: seal}, nil
 	})
 }
 
@@ -4536,7 +4508,10 @@ func (s *ControlPlaneServer) GetConnectorBinding(ctx context.Context, req *conne
 			return nil, sErr
 		}
 		cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId)
-		if gErr != nil || cb == nil {
+		if gErr != nil {
+			return nil, mapStoreErrorToConnect(gErr)
+		}
+		if cb == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
 		}
 		return connect.NewResponse(&v1.GetConnectorBindingResponse{Binding: cb}), nil

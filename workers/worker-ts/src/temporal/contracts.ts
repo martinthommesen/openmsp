@@ -5,6 +5,7 @@
  */
 
 export const SIGNAL_APPROVAL_DECIDED = "openmsp.approval.decided"
+export const SIGNAL_DISCOVERY_CHANGED = "openmsp.discovery.changed"
 export const SIGNAL_EDGE_COMPLETED = "openmsp.edge.completed"
 export const SIGNAL_ALARM_CORRELATED = "openmsp.alarm.correlated"
 export const SIGNAL_ONCALL_ACK = "openmsp.oncall.ack"
@@ -169,32 +170,16 @@ export interface ConnectorDiscoverySyncOutput {
   readonly agentExecutionId?: string
 }
 
-export interface TopologyDiscoveryRefreshInput extends ConnectorDiscoverySyncInput {
-  /**
-   * Recurring refresh interval in seconds; strictly clamped to `[30, 840]` (`< 900s` heartbeat TTL, `K13`).
-   * Defaults to `600` seconds.
-   */
+export interface TopologyDiscoveryRefreshInput {
+  readonly tenantId: string
+  readonly connectorBindingId: string
   readonly refreshIntervalSeconds?: number
-  /**
-   * Optional maximum iteration count (used in bounded tests; omit or `0` for continuous refresh).
-   */
-  readonly maxIterations?: number
-  /**
-   * Cumulative iteration counter propagated across `continueAsNew`.
-   */
-  readonly iteration?: number
-  /**
-   * How many iterations to execute before calling `continueAsNew` (default `1` to keep history bounded).
-   */
-  readonly continueAsNewEveryIterations?: number
 }
 
 export interface TopologyDiscoveryRefreshOutput {
   readonly tenantId: string
   readonly connectorBindingId: string
-  readonly completedIterations: number
-  readonly lastAssertionsIngested: number
-  readonly stoppedReason: "MAX_ITERATIONS_REACHED" | "CANCELLED"
+  readonly stoppedReason: "DISABLED_OR_REMOVED" | "CANCELLED"
 }
 
 export interface TriageEvaluationActivityResult {
@@ -455,6 +440,10 @@ export interface OpenMspTemporalActivities {
     readonly compensatedItemCode: string
     readonly skippedNoChange?: boolean
   }>
+
+  loadDiscoveryBindingActivity(
+    input: TopologyDiscoveryRefreshInput,
+  ): Promise<ConnectorDiscoverySyncInput | null>
 
   runConnectorTopologyDiscoveryActivity(
     input: ConnectorDiscoverySyncInput,

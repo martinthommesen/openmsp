@@ -480,7 +480,7 @@ func TestBridgeClosesDerivedTenantClientEveryDispatch(t *testing.T) {
 		DispatchKind: "connector_discovery",
 		TenantID:     tenantID,
 		WorkflowID:   ConnectorDiscoveryWorkflowID(tenantID, id.NewV7()),
-		DiscoveryInput: &ConnectorDiscoverySyncInput{
+		DiscoveryInput: &TopologyRefreshInput{
 			TenantID:           tenantID,
 			ConnectorBindingID: id.NewV7(),
 		},

@@ -93,3 +93,7 @@ A workflow history belongs to the worker generation that started it. The current
 4. A delayed start for a different queue requires the matching deployment. Keep the event pending while reconciling it. Never change a queued event's target to replay it on a new worker.
 
 Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay exercises an in-flight automatic remediation. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.
+
+## Connector refresh
+
+Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.
