@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -15,23 +14,11 @@ import (
 func (s *Store) ReserveProviderOperation(ctx context.Context, sess SessionContext, req *v1.ReserveProviderOperationRequest, proposed execution.ProviderOperation) (*v1.ReserveProviderOperationResponse, error) {
 	var response *v1.ReserveProviderOperationResponse
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var status, workItem string
-		var finished bool
-		err := tx.QueryRow(ctx, `
-     SELECT status,completed_at IS NOT NULL,COALESCE(work_item_id::text,'')
-       FROM public.agent_executions WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
-			req.TenantId, req.AgentExecutionId).Scan(&status, &finished, &workItem)
-		if err != nil {
+		if err := lockActiveExecution(ctx, tx, req.TenantId, req.WorkItemId, req.AgentExecutionId); err != nil {
 			return err
 		}
-		if finished || execution.IsTerminal(FromSQLAgentExecStatus(status)) {
-			return execution.ErrAlreadyFinished
-		}
-		if !strings.EqualFold(workItem, req.WorkItemId) {
-			return execution.ErrStaleOperation
-		}
 		var version int64
-		err = tx.QueryRow(ctx, `SELECT version FROM public.connector_bindings
+		err := tx.QueryRow(ctx, `SELECT version FROM public.connector_bindings
     WHERE tenant_id=$1 AND id=$2 AND enabled AND execution_plane='cloud_shared' FOR SHARE`,
 			req.TenantId, req.ConnectorBindingId).Scan(&version)
 		if errors.Is(err, pgx.ErrNoRows) || err == nil && version != req.ConnectorBindingVersion {

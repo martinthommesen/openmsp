@@ -25,7 +25,6 @@ const mockActivities: Record<string, ReturnType<typeof vi.fn>> = {
   verifyRemediationConvergenceActivity: vi.fn(),
   finalizeRemediationOutcomeActivity: vi.fn(),
   enqueueAutoEdgeRemediationActivity: vi.fn(),
-  finalizeEdgeRemediationActivity: vi.fn(),
   recordApprovalRejectionActivity: vi.fn(),
   cleanupCancelledExecutionActivity: vi.fn(),
   transitionServiceOrderStateActivity: vi.fn(),
@@ -668,6 +667,193 @@ describe("v1.0.1 Hardened Temporal Workflows: 3-Phase Remediation, Saga K03/K11,
         pullRequestUrl: "https://github.com/fjordbank/gitops/pull/904",
       }),
     )
+  })
+
+  function incident(plane = "CONTROL_PLANE") {
+    const tenantId = DEMO_IDS.tenantFjordBank
+    const workItemId = DEMO_IDS.workItemFjordBank1042
+    const connectorBindingId = DEMO_IDS.connectorFjordBankArgo
+    const input = {
+      tenantId,
+      workItemId,
+      connectorBindingId,
+      alarmId: "first",
+      affectedResourceUri: "sid:resource:k8s:prod:payments/deploy/checkout",
+      probableCause: "5xx",
+      specificProblem: "down",
+      severity: "CRITICAL",
+      taintedUntrustedInput: false,
+    }
+    const evaluation = {
+      tenantId,
+      agentExecutionId: "execution",
+      connectorBindingId,
+      executionPlane: plane,
+      edgeZone: "zone",
+      gateOutcome: "ALLOW_AUTO",
+      proposedMcpTool: "argocd.rollbackToRevision",
+      proposedToolInputJson: "{}",
+      rootCauseMarkdown: "Problem",
+      actionCapabilityToken: "token",
+      capabilityTokenJti: "jti",
+      secretRefUri: "secret",
+      expectedPreconditionRevision: "abc1234",
+    }
+    mockActivities["prepareAndEvaluateTriageActivity"]!.mockResolvedValue(
+      evaluation,
+    )
+    const submit = mockActivities[
+      "submitProviderRemediationActivity"
+    ]!.mockResolvedValue({ outcome: "SUBMITTED", operationId: "op" })
+    const verify = mockActivities[
+      "verifyRemediationConvergenceActivity"
+    ]!.mockResolvedValue({
+      converged: true,
+      outcome: "CONVERGED",
+      verifiedRevision: "7f3d901",
+      summary: "ready",
+      recoverableAlarmIds: ["second"],
+    })
+    const finish = mockActivities[
+      "finalizeRemediationOutcomeActivity"
+    ]!.mockImplementation(async ({ outcome, correlatedAlarmIds }) => ({
+      tenantId,
+      outcome: outcome === "CONVERGED" ? "RESOLVED" : outcome,
+      resolved: outcome === "CONVERGED",
+      clearedAlarmIds: outcome === "CONVERGED" ? correlatedAlarmIds : [],
+    }))
+    return { input, submit, verify, finish, evaluation }
+  }
+
+  it("reconciles signals delivered during finalization without another provider call", async () => {
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_ALARM_CORRELATED } =
+      await import("../src/temporal/contracts.js")
+    const { input, submit, verify, finish } = incident()
+    finish.mockImplementationOnce(async () => {
+      signalHandlers.get(SIGNAL_ALARM_CORRELATED)?.({
+        ...input,
+        alarmId: "third",
+      })
+      signalHandlers.get(SIGNAL_ALARM_CORRELATED)?.({
+        ...input,
+        tenantId: "other",
+        alarmId: "unrelated",
+      })
+      return {
+        tenantId: input.tenantId,
+        resolved: true,
+        outcome: "RESOLVED",
+        clearedAlarmIds: ["first", "second"],
+      }
+    })
+    expect((await incidentTriageWorkflow(input)).status).toBe("AUTO_REMEDIATED")
+    expect(finish).toHaveBeenCalledTimes(2)
+    expect(finish).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        correlatedAlarmIds: ["first", "second", "third"],
+      }),
+    )
+    expect(submit).toHaveBeenCalledOnce()
+    expect(verify).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["ConnectorToolNonRetryable", "FAILED", "REMEDIATION_FAILED"],
+    [
+      "AmbiguousProviderSubmission",
+      "RECONCILIATION_REQUIRED",
+      "RECONCILIATION_REQUIRED",
+    ],
+    ["timeout", "RECONCILIATION_REQUIRED", "RECONCILIATION_REQUIRED"],
+  ])(
+    "records a terminal outcome on submission error %s",
+    async (type, outcome, status) => {
+      const { incidentTriageWorkflow } =
+        await import("../src/temporal/workflows.js")
+      const { ApplicationFailure } = await import("@temporalio/workflow")
+      const { input, submit, verify, finish } = incident()
+      submit.mockRejectedValueOnce(
+        new Error("Activity failed", {
+          cause: ApplicationFailure.nonRetryable("provider detail", type),
+        }),
+      )
+      expect((await incidentTriageWorkflow(input)).status).toBe(status)
+      expect(verify).not.toHaveBeenCalled()
+      expect(finish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ outcome, correlatedAlarmIds: ["first"] }),
+      )
+    },
+  )
+
+  it("keeps alarms open after verification reads exhaust retries", async () => {
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { input, verify, finish } = incident()
+    verify.mockRejectedValueOnce(new Error("alarm lookup failed"))
+    expect((await incidentTriageWorkflow(input)).status).toBe(
+      "RECONCILIATION_REQUIRED",
+    )
+    expect(finish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: "RECONCILIATION_REQUIRED" }),
+    )
+  })
+
+  it("propagates a failed completion without a contradictory provider decision", async () => {
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { input, finish } = incident()
+    finish.mockRejectedValueOnce(new Error("trace unavailable"))
+    await expect(incidentTriageWorkflow(input)).rejects.toThrow(
+      /trace unavailable/,
+    )
+    expect(finish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: "CONVERGED" }),
+    )
+    finish.mockResolvedValueOnce({
+      tenantId: input.tenantId,
+      resolved: false,
+      outcome: "FAILED",
+      clearedAlarmIds: [],
+    })
+    await expect(incidentTriageWorkflow(input)).rejects.toThrow(
+      /Inconsistent incident/,
+    )
+  })
+
+  it.each([
+    [
+      { outcome: "CONVERGED", converged: true, observedRevision: "7654321" },
+      "EDGE_REMEDIATED",
+    ],
+    [
+      { outcome: "CHANGE_SUBMITTED", webUrl: "https://example.test/pull/1" },
+      "WAITING_CHANGE",
+    ],
+    [{}, "RECONCILIATION_REQUIRED"],
+  ])("requires edge convergence evidence for %j", async (meta, status) => {
+    const { incidentTriageWorkflow } =
+      await import("../src/temporal/workflows.js")
+    const { SIGNAL_EDGE_COMPLETED } =
+      await import("../src/temporal/contracts.js")
+    const { input, finish, evaluation, submit } = incident("EDGE_MTLS")
+    mockActivities[
+      "enqueueAutoEdgeRemediationActivity"
+    ]!.mockImplementationOnce(async () => {
+      signalHandlers.get(SIGNAL_EDGE_COMPLETED)?.({
+        ...evaluation,
+        rawTaskTokenId: "edge",
+        mcpToolName: evaluation.proposedMcpTool,
+        status: "SUCCEEDED",
+        succeeded: true,
+        outputSummary: JSON.stringify(meta),
+      })
+      return { tenantId: input.tenantId, edgeTaskId: "edge" }
+    })
+    expect((await incidentTriageWorkflow(input)).status).toBe(status)
+    expect(submit).not.toHaveBeenCalled()
+    expect(finish).toHaveBeenCalledOnce()
   })
 
   it("refreshes edge topology using the active run for completion signals", async () => {

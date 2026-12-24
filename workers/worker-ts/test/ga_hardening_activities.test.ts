@@ -14,6 +14,7 @@ import {
   IntelligenceService,
   makeClientsFromTransport,
   OpenMspRpc,
+  AlarmLifecycleState,
   OperationsService,
   PolicyOutcome,
   SidEntityLayer,
@@ -436,7 +437,10 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     })
 
     let failNextTraceAppend = true
-    let failAlarmClearOnce = true
+    let failResolutionOnce = true
+    let failSecondPage = true
+    let repeatPage = false
+    const transitions: string[] = []
     const clearedAlarms: Array<string> = []
     const workItemStates: Array<string> = []
     const traceEvents: Array<{ phase: TracePhase; frameId: string }> = []
@@ -491,20 +495,54 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         },
       })
       service(OperationsService, {
-        clearAlarm: (req) => {
-          if (failAlarmClearOnce) {
-            failAlarmClearOnce = false
+        listAlarms: (req) => {
+          expect(req.states).toEqual([
+            AlarmLifecycleState.RAISED,
+            AlarmLifecycleState.UPDATED,
+          ])
+          expect(req.workItemId).toBe(DEMO_IDS.workItemFjordBank1042)
+          const second = req.page?.pageToken === "later"
+          if (second && failSecondPage) {
+            failSecondPage = false
+            throw new ConnectError("alarm read unavailable", Code.Unavailable)
+          }
+          return {
+            alarms: [
+              {
+                id: second ? "alarm-3" : "alarm-1",
+                tenantId: req.tenantIds[0]!,
+                workItemId: req.workItemId,
+                alarmState: AlarmLifecycleState.RAISED,
+              },
+            ],
+            page: { nextPageToken: second && !repeatPage ? "" : "later" },
+          }
+        },
+        transitionWorkItem: (req) => {
+          transitions.push(req.idempotencyKey)
+          if (failResolutionOnce) {
+            failResolutionOnce = false
             throw new ConnectError(
-              "transient clearAlarm outage",
+              "transient resolution outage",
               Code.Unavailable,
             )
           }
-          clearedAlarms.push(req.alarmId)
-          return {}
-        },
-        transitionWorkItem: (req) => {
           workItemStates.push(req.targetLifecycleState)
-          return {}
+          if (req.targetLifecycleState === "RESOLVED") {
+            expect(req.remediation?.verifiedRevision).toBe("7f3d901")
+            expect(req.remediation?.agentExecutionId).toBe("exec-k04-1")
+            clearedAlarms.push("alarm-1", "alarm-2", "alarm-3")
+          } else {
+            expect(req.remediation?.pullRequestUrl).toBeTruthy()
+          }
+          return {
+            workItem: {
+              id: req.workItemId,
+              tenantId: req.tenantId,
+              lifecycleState: req.targetLifecycleState,
+            },
+            clearedAlarmIds: clearedAlarms,
+          }
         },
       })
     })
@@ -585,6 +623,14 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         acts.verifyRemediationConvergenceActivity(verifyRequest),
       ).rejects.toThrow(/Connector changed/)
       bindingVersion = 1n
+      await expect(
+        acts.verifyRemediationConvergenceActivity(verifyRequest),
+      ).rejects.toThrow(/alarm read unavailable/)
+      repeatPage = true
+      await expect(
+        acts.verifyRemediationConvergenceActivity(verifyRequest),
+      ).rejects.toThrow(/Repeated alarm page/)
+      repeatPage = false
       // K01: Progressing -> verifyRemediationConvergenceActivity throws retryable error!
       let progErr: unknown
       try {
@@ -621,7 +667,10 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       expect(verOut.converged).toBe(true)
       expect(verOut.outcome).toBe("CONVERGED")
 
-      // K10: First finalize fails on ClearAlarm -> MUST propagate error, NOT resolve WorkItem, NOT emit COMPLETE!
+      expect(new Set(verOut.recoverableAlarmIds)).toEqual(
+        new Set(["alarm-1", "alarm-2", "alarm-3"]),
+      )
+      // The incident transition owns every write, including the final trace.
       await expect(
         acts.finalizeRemediationOutcomeActivity({
           tenantId: DEMO_IDS.tenantFjordBank,
@@ -634,17 +683,17 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           verifiedRevision: "7f3d901",
           summary: verOut.summary,
         }),
-      ).rejects.toThrow(/transient clearAlarm outage/)
+      ).rejects.toThrow(/transient resolution outage/)
       expect(workItemStates).toEqual([])
       expect(traceEvents.some((t) => t.phase === TracePhase.COMPLETE)).toBe(
         false,
       )
 
-      // Retry finalize -> clears BOTH correlated alarms, resolves WorkItem, then emits COMPLETE!
+      // A retry with another correlated alarm reuses the same transaction receipt.
       const finOut = await acts.finalizeRemediationOutcomeActivity({
         tenantId: DEMO_IDS.tenantFjordBank,
         workItemId: DEMO_IDS.workItemFjordBank1042,
-        correlatedAlarmIds: ["alarm-1", "alarm-2"],
+        correlatedAlarmIds: verOut.recoverableAlarmIds,
         agentExecutionId: "exec-k04-1",
         mcpToolName: argoCdRollbackTool.name,
         rootCauseMarkdown: "RC",
@@ -653,10 +702,12 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         summary: verOut.summary,
       })
       expect(finOut.resolved).toBe(true)
-      expect(clearedAlarms).toEqual(["alarm-1", "alarm-2"])
+      expect(finOut.clearedAlarmIds).toEqual(["alarm-1", "alarm-2", "alarm-3"])
+      expect(transitions[0]).toBeTruthy()
+      expect(transitions[0]).toBe(transitions[1])
       expect(workItemStates).toEqual(["RESOLVED"])
-      expect(traceEvents.some((t) => t.frameId === "exec-k04-1:complete")).toBe(
-        true,
+      expect(traceEvents.some((t) => t.phase === TracePhase.COMPLETE)).toBe(
+        false,
       )
       expect(argoPostCount).toBe(1) // Still strictly 1 external POST!
 
@@ -901,6 +952,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     })
 
     const transport = createRouterTransport(({ service }) => {
+      service(OperationsService, { listAlarms: () => ({ alarms: [] }) })
       service(ConnectorService, {
         getConnectorBinding: (req) => ({
           binding: {

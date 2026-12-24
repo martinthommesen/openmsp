@@ -2530,7 +2530,7 @@ func (s *ControlPlaneServer) EvaluateAgentAction(ctx context.Context, req *conne
 			}
 			s.State.approvals[aprID] = apr
 			if ex, ok := s.State.agentExecs[req.Msg.AgentExecutionId]; ok {
-				ex.Status = "AWAITING_HUMAN_QUORUM"
+				ex.Status = "AWAITING_HUMAN_APPROVAL"
 			}
 			resp.ApprovalRequestId = aprID
 			resp.TemporalApprovalSignalName = temporal.SignalApprovalDecided
@@ -3723,8 +3723,13 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 	if !ok || ex.TenantId != tenantID {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
 	}
-	existing := s.State.agentTraces[ex.Id]
-	seen := s.State.traceFrameSeen[ex.Id]
+	last := s.State.appendAgentFramesLocked(ex, req.Msg.Frames...)
+	return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: last}), nil
+}
+
+func (s *State) appendAgentFramesLocked(ex *v1.AgentExecution, frames ...*v1.AgentTraceFrame) int64 {
+	existing := s.agentTraces[ex.Id]
+	seen := s.traceFrameSeen[ex.Id]
 	if seen == nil {
 		seen = make(map[string]struct{})
 		for _, prior := range existing {
@@ -3732,14 +3737,14 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 				seen[fid] = struct{}{}
 			}
 		}
-		s.State.traceFrameSeen[ex.Id] = seen
+		s.traceFrameSeen[ex.Id] = seen
 	}
 	var last int64
 	if len(existing) > 0 {
 		last = existing[len(existing)-1].StepIndex
 	}
 	start := last
-	for _, f := range req.Msg.Frames {
+	for _, f := range frames {
 		if f == nil {
 			continue
 		}
@@ -3765,10 +3770,10 @@ func (s *ControlPlaneServer) AppendAgentTraceFrames(ctx context.Context, req *co
 		}
 	}
 	if last > start {
-		s.State.agentTraces[ex.Id] = existing
-		s.State.notifyTraceUpdatedLocked()
+		s.agentTraces[ex.Id] = existing
+		s.notifyTraceUpdatedLocked()
 	}
-	return connect.NewResponse(&v1.AppendAgentTraceFramesResponse{LatestStepIndex: last}), nil
+	return last
 }
 
 func (s *ControlPlaneServer) StreamAgentTrace(ctx context.Context, req *connect.Request[v1.StreamAgentTraceRequest], stream *connect.ServerStream[v1.StreamAgentTraceResponse]) error {

@@ -1741,26 +1741,6 @@ func (s *Store) GetAlarm(ctx context.Context, sess SessionContext, tenantID, ala
 	return out, err
 }
 
-func (s *Store) ListAlarms(ctx context.Context, sess SessionContext) ([]*v1.Alarm, error) {
-	var out []*v1.Alarm
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms ORDER BY raised_at DESC`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			al, sErr := scanAlarmRow(rows.Scan)
-			if sErr != nil {
-				return sErr
-			}
-			out = append(out, al)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
 func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenantID, alarmID string, ack *bool, actorID string, clear bool, auditIn *AuditAppendInput) (*v1.Alarm, *audit.Entry, error) {
 	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
 	if err != nil {
@@ -2067,7 +2047,7 @@ func (s *Store) CreateApprovalRequestWithAudit(ctx context.Context, sess Session
 			return err
 		}
 		if apr.AgentExecutionId != "" && apr.Id == requestedID {
-			if err := UpdateAgentExecutionStatusTx(ctx, tx, apr.TenantId, apr.AgentExecutionId, "AWAITING_HUMAN_QUORUM", nil); err != nil {
+			if err := UpdateAgentExecutionStatusTx(ctx, tx, apr.TenantId, apr.AgentExecutionId, "AWAITING_HUMAN_APPROVAL", nil); err != nil {
 				return err
 			}
 		}
@@ -2577,7 +2557,7 @@ func (s *Store) CancelAgentExecutionAtomic(
         FROM public.agent_executions WHERE tenant_id=$1::UUID AND id=$2::UUID FOR UPDATE`, tenantID, execID).Scan(&wfID, &runID, &status, &completed); err != nil {
 			return err
 		}
-		if completed || execution.IsTerminal(status) {
+		if completed || execution.IsTerminal(FromSQLAgentExecStatus(status)) {
 			return execution.ErrAlreadyFinished
 		}
 		if _, err := tx.Exec(ctx, `UPDATE public.agent_executions SET status='cancelled',completed_at=now()
@@ -2810,13 +2790,8 @@ func (s *Store) PollNextEdgeTaskWithEpochSealer(
 			`, tenantID, lr.agentExecID).Scan(&wfID, &runID); err != nil {
 				return err
 			}
-			if err := UpdateAgentExecutionStatusTx(ctx, tx, tenantID, lr.agentExecID, "FAILED", []*v1.AgentTraceFrame{
-				{
-					Phase:               v1.TracePhase_TRACE_PHASE_ERROR,
-					Summary:             fmt.Sprintf("Edge Worker (`%s`) heartbeat lease expired during mutating `%s`; halted at-most-once without re-dispatch (`LEASE_EXPIRED_UNKNOWN_OUTCOME`).", edgeZone, lr.toolName),
-					TokenizedDetailJson: `{"plane":"EDGE_MTLS","status":"LEASE_EXPIRED_UNKNOWN_OUTCOME"}`,
-				},
-			}); err != nil {
+			frame := execution.EdgeReport(edgeZone, lr.toolName, "LEASE_EXPIRED_UNKNOWN_OUTCOME", false, true)
+			if _, err := appendAgentTraceFramesTx(ctx, tx, tenantID, lr.agentExecID, []*v1.AgentTraceFrame{frame}, ""); err != nil {
 				return err
 			}
 			if strings.TrimSpace(wfID) != "" {
@@ -3033,40 +3008,28 @@ func (s *Store) CompleteEdgeTaskWithEpoch(
 		if status == "cancelled" || status == "failed" || now.After(expireAt) {
 			return &EdgeTaskStateError{CancelledExpired: true}
 		}
-		nextTaskSQLStatus := "completed"
-		if !succeeded {
-			nextTaskSQLStatus = "failed"
-		}
-		// Note: keep successful tasks 'completed' and explicit reported failures 'completed' (so AlreadyCompleted
-		// deduplicates retries cleanly!), while reserving 'failed' for server-fenced LEASE_EXPIRED_UNKNOWN_OUTCOME.
-		nextTaskSQLStatus = "completed"
+		// An acknowledged report completes the task even on provider failure.
+		// The failed task state is reserved for a lapsed mutation lease.
 		if _, uErr := tx.Exec(ctx, `
 			UPDATE public.edge_tasks
 			   SET status = $3, last_heartbeat_at = $4, completed_at = $4
 			 WHERE tenant_id = $1::UUID AND raw_token_id = $2
-		`, tenantID, rawTokenID, nextTaskSQLStatus, now); uErr != nil {
+		`, tenantID, rawTokenID, "completed", now); uErr != nil {
 			return uErr
 		}
 
 		if agentExecID != "" {
+			var linked bool
 			if err := tx.QueryRow(ctx, `
-				SELECT COALESCE(temporal_workflow_id, ''), COALESCE(temporal_run_id, '')
+				SELECT temporal_workflow_id, temporal_run_id, work_item_id IS NOT NULL
 				  FROM public.agent_executions
 				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, agentExecID).Scan(&temporalWorkflowID, &temporalRunID); err != nil {
+			`, tenantID, agentExecID).Scan(&temporalWorkflowID, &temporalRunID, &linked); err != nil {
 				return err
 			}
 
-			nextStatus := "failed"
-			phase := v1.TracePhase_TRACE_PHASE_ERROR
-			summary := fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure (%s): %s", edgeZone, toolName, statusLabel, errMsg)
-			detailBytes, _ := json.Marshal(map[string]string{"plane": "EDGE_MTLS", "status": statusLabel})
-			if succeeded {
-				nextStatus = "completed"
-				phase = v1.TracePhase_TRACE_PHASE_COMPLETE
-				summary = fmt.Sprintf("Edge Worker (`%s`) completed `%s`: %s", edgeZone, toolName, outputSummary)
-			}
-			if err := UpdateAgentExecutionStatusTx(ctx, tx, tenantID, agentExecID, nextStatus, []*v1.AgentTraceFrame{{Phase: phase, Summary: summary, TokenizedDetailJson: string(detailBytes)}}); err != nil {
+			frame := execution.EdgeReport(edgeZone, toolName, statusLabel, succeeded, linked)
+			if _, err := appendAgentTraceFramesTx(ctx, tx, tenantID, agentExecID, []*v1.AgentTraceFrame{frame}, ""); err != nil {
 				return err
 			}
 			if strings.TrimSpace(temporalWorkflowID) != "" {

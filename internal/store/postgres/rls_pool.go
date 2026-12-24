@@ -611,52 +611,26 @@ func FromSQLLifecycleState(sqlState string) string {
 }
 
 func ToSQLAgentExecStatus(status string) string {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "WAITING_CHANGE", "DISPATCHED_TO_EDGE", "APPROVED_READY_FOR_WORKER", "REMEDIATION_FAILED":
-		return strings.ToLower(strings.TrimSpace(status))
-	case "AWAITING_HUMAN_APPROVAL", "AWAITING_APPROVAL", "AWAITING_HUMAN_QUORUM":
-		return "awaiting_approval"
-	case "OBSERVED_NO_ACTION", "COMPLETED_OBSERVED":
-		return "observed_no_action"
-	case "APPROVAL_REJECTED", "REJECTED_BY_QUORUM":
-		return "approval_rejected"
-	case "APPROVAL_EXPIRED":
-		return "approval_expired"
-	case "COMPLETED", "COMPLETED_REMEDIATED":
-		return "completed"
-	case "DENIED", "DENIED_BY_POLICY":
-		return "denied"
-	case "FAILED":
-		return "failed"
-	case "CANCELLED", "CANCELED", "CANCELLED_BY_OPERATOR":
-		return "cancelled"
-	default:
+	switch status = strings.ToLower(strings.TrimSpace(status)); status {
+	case "":
 		return "running"
+	case "awaiting_human_approval":
+		return "awaiting_approval"
+	case "denied_by_policy":
+		return "denied"
+	default:
+		return status
 	}
 }
 
-func FromSQLAgentExecStatus(sqlStatus string) string {
-	switch strings.ToLower(strings.TrimSpace(sqlStatus)) {
-	case "waiting_change", "dispatched_to_edge", "approved_ready_for_worker", "remediation_failed":
-		return strings.ToUpper(strings.TrimSpace(sqlStatus))
+func FromSQLAgentExecStatus(status string) string {
+	switch status {
 	case "awaiting_approval":
 		return "AWAITING_HUMAN_APPROVAL"
-	case "observed_no_action":
-		return "OBSERVED_NO_ACTION"
-	case "approval_rejected":
-		return "APPROVAL_REJECTED"
-	case "approval_expired":
-		return "APPROVAL_EXPIRED"
-	case "completed":
-		return "COMPLETED_REMEDIATED"
 	case "denied":
 		return "DENIED_BY_POLICY"
-	case "failed":
-		return "FAILED"
-	case "cancelled":
-		return "CANCELLED"
 	default:
-		return "RUNNING"
+		return strings.ToUpper(status)
 	}
 }
 

@@ -3401,7 +3401,7 @@ func (s *State) seedReferenceEnvironment() {
 		EffectiveTier:           v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED,
 		TaintedUntrustedInput:   false,
 		LlmProviderModel:        "ollama-eu-north/qwen2.5-coder:32b",
-		Status:                  "AWAITING_HUMAN_QUORUM",
+		Status:                  "AWAITING_HUMAN_APPROVAL",
 		RootCauseTokenizedMd:    "ArgoCD commit `a81f2c9` increased `DB_POOL_MAX` to 60 across 6 pods, exhausting `cnpg/payments-pg-primary` (`max_connections=200`).",
 		BlastRadiusSnapshotJson: `{"impacted_cfs":["sid:cfs:fjordbank:instant-payments"],"sla_tier":"platinum","vip_subscriber":true}`,
 		CreatedAt:               timestamppb.New(now.Add(-5 * time.Minute)),

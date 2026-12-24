@@ -66,6 +66,7 @@ export type IncidentTriageWorkflowStatus =
   | "EDGE_REMEDIATED"
   | "WAITING_CHANGE"
   | "REMEDIATION_FAILED"
+  | "RECONCILIATION_REQUIRED"
   | "EDGE_FAILED"
   | "OBSERVED_NO_ACTION"
   | "OBSERVE_ONLY_UNCONFIGURED"
@@ -274,7 +275,7 @@ export interface FinalizeRemediationOutcomeInput {
   readonly mcpToolName: string
   readonly capabilityTokenJti?: string
   readonly rootCauseMarkdown: string
-  readonly outcome: "CONVERGED" | "WAITING_CHANGE" | "FAILED"
+  readonly outcome: "CONVERGED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
   readonly verifiedRevision?: string
   readonly pullRequestUrl?: string
   readonly summary: string
@@ -285,7 +286,7 @@ export interface FinalizeRemediationOutcomeInput {
 
 export interface FinalizeRemediationOutcomeResult {
   readonly tenantId: string
-  readonly outcome: "RESOLVED" | "WAITING_CHANGE" | "FAILED"
+  readonly outcome: "RESOLVED" | "WAITING_CHANGE" | "FAILED" | "RECONCILIATION_REQUIRED"
   readonly resolved: boolean
   readonly clearedAlarmIds: ReadonlyArray<string>
 }
@@ -326,26 +327,17 @@ export interface OpenMspTemporalActivities {
     },
   ): Promise<TriageEvaluationActivityResult>
 
-  /**
-   * Phase 1 (`K04`, `K23`): Checks/persists provider submission receipt, redeems capability token,
-   * executes the external mutation exactly once, and returns explicit submission receipt metadata.
-   */
+  // Only the winning reservation can submit. A retry reads or reconciles the receipt.
   submitProviderRemediationActivity(
     input: SubmitProviderRemediationInput,
   ): Promise<SubmitProviderRemediationResult>
 
-  /**
-   * Phase 2 (`K01`, `K22`, `K23`, `K10`): Strictly read-only retryable convergence check verifying
-   * ArgoCD Synced+Healthy at target revision or Kubernetes rollout/replacement readiness.
-   */
+  // Poll the provider and read all active alarms without mutating either system.
   verifyRemediationConvergenceActivity(
     input: VerifyRemediationConvergenceInput,
   ): Promise<VerifyRemediationConvergenceResult>
 
-  /**
-   * Phase 3 (`K01`, `K10`, `K15`): Transitions WorkItem to `WAITING_CHANGE` (for PR/MR) or clears
-   * ALL correlated alarms + resolves WorkItem (`RESOLVED`) before emitting terminal `COMPLETE` trace.
-   */
+  // Record a failure or commit the incident transition with the execution trace.
   finalizeRemediationOutcomeActivity(
     input: FinalizeRemediationOutcomeInput,
   ): Promise<FinalizeRemediationOutcomeResult>
@@ -362,16 +354,6 @@ export interface OpenMspTemporalActivities {
     readonly capabilityTokenJti: string
     readonly expectedPreconditionRevision: string
   }): Promise<{ readonly tenantId: string; readonly edgeTaskId: string }>
-
-  finalizeEdgeRemediationActivity(input: {
-    readonly tenantId: string
-    readonly workItemId: string
-    readonly alarmId?: string
-    readonly correlatedAlarmIds?: ReadonlyArray<string>
-    readonly agentExecutionId: string
-    readonly rootCauseMarkdown: string
-    readonly edgeSignal: EdgeCompletionSignalPayload
-  }): Promise<FinalizeRemediationOutcomeResult>
 
   recordApprovalRejectionActivity(input: {
     readonly tenantId: string

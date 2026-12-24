@@ -33,7 +33,7 @@ func TestExecutionReplayPreservesCommittedOutcome(t *testing.T) {
 		t.Fatalf("duplicate changed pending execution: %v", pending)
 	}
 	done := appendFrames(2, complete, wait)
-	if done.Status != "COMPLETED_REMEDIATED" || done.CompletedAt == nil {
+	if done.Status != "COMPLETED" || done.CompletedAt == nil {
 		t.Fatalf("completion missing: %v", done)
 	}
 	if replay := appendFrames(2, wait); !proto.Equal(replay, done) {
@@ -76,7 +76,7 @@ func TestExecutionIdentityFollowsTemporalRun(t *testing.T) {
 	if first.Id == second.Id || second.Status != "RUNNING" || second.CompletedAt != nil {
 		t.Fatalf("second execution inherited first: %v", second)
 	}
-	if old := create("attempt-a"); old.Id != first.Id || old.Status != "COMPLETED_REMEDIATED" || old.CompletedAt == nil {
+	if old := create("attempt-a"); old.Id != first.Id || old.Status != "COMPLETED" || old.CompletedAt == nil {
 		t.Fatalf("old execution changed: %v", old)
 	}
 	if n, err := st.AppendAgentTraceFramesAtomic(ctx, sess, tenant, second.Id, []*v1.AgentTraceFrame{{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, FrameId: "done"}}); err != nil || n != 1 {

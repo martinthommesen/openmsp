@@ -1,3 +1,4 @@
+import { DeterministicSreReasoningLayer } from "./deterministic_reasoning.js"
 import { providerJournal } from "./provider_journal.js"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import * as http from "node:http"
@@ -29,7 +30,6 @@ import {
   argoCdRollbackTool,
   createHttpTemporalDekKmsClient,
   createOpenMspTemporalActivities,
-  DeterministicSreReasoningLayer,
   githubCreateRollbackPrTool,
   gitlabCreateRevertMrTool,
   makeOpenAiCompatibleTriageReasoningLayer,
@@ -1078,8 +1078,15 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
           }),
         })
         service(OperationsService, {
-          clearAlarm: () => ({}),
-          transitionWorkItem: () => ({}),
+          listAlarms: () => ({ alarms: [] }),
+          transitionWorkItem: (req) => ({
+            workItem: {
+              id: req.workItemId,
+              tenantId: req.tenantId,
+              lifecycleState: req.targetLifecycleState,
+            },
+            clearedAlarmIds: [DEMO_IDS.alarm9001],
+          }),
         })
       })
 

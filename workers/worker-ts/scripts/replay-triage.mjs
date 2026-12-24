@@ -8,7 +8,7 @@ import { workerTaskQueues } from "../dist/temporal/queues.js"
 // Keep the recorded queue and activity names independent of the current bundle.
 // A workflow task that is still open forces replay of the submission command.
 const taskQueue = {
-  name: "TEMPORAL_TASK_QUEUE_TRIAGE_V2",
+  name: "TEMPORAL_TASK_QUEUE_TRIAGE_V3",
   kind: "TASK_QUEUE_KIND_NORMAL",
 }
 const runId = "1099fb19-4da2-453e-aa0a-43f5fec3f907"
@@ -99,9 +99,15 @@ activity(1, "prepareAndEvaluateTriageActivity", {
 })
 activity(2, "submitProviderRemediationActivity", {
   outcome: "SUBMITTED",
-  providerReceipt: "revision",
+  operationId: "operation-1",
 })
-activity(3, "verifyRemediationConvergenceActivity", { outcome: "CONVERGED" })
+activity(3, "verifyRemediationConvergenceActivity", {
+  outcome: "CONVERGED",
+  converged: true,
+  verifiedRevision: "7654321",
+  recoverableAlarmIds: ["alarm-1"],
+  summary: "Application synced and healthy",
+})
 task(false)
 assert.deepEqual(workerTaskQueues([taskQueue.name]), [taskQueue.name])
 const codePath = fileURLToPath(

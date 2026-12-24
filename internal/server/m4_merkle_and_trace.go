@@ -914,7 +914,7 @@ func (s *ControlPlaneServer) streamLiveAgentTrace(
 							Status   string `json:"status"`
 							Terminal bool   `json:"terminal"`
 						}
-						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || execution.IsTerminal(payload.Status)) {
+						if json.Unmarshal(ev.TokenizedPayload, &payload) == nil && (payload.Terminal || execution.IsTerminal(postgres.FromSQLAgentExecStatus(payload.Status))) {
 							select {
 							case jsTerminalCh <- struct{}{}:
 							default:

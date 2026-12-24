@@ -5,7 +5,7 @@ import { workerTaskQueues } from "../src/temporal/queues.js"
 it("rejects incompatible task queues before polling any history", () => {
   const current = workerTaskQueues()
   expect(current).toEqual([
-    "TEMPORAL_TASK_QUEUE_TRIAGE_V2",
+    "TEMPORAL_TASK_QUEUE_TRIAGE_V3",
     "TEMPORAL_TASK_QUEUE_CATALOG_V2",
     "TEMPORAL_TASK_QUEUE_DISCOVERY_V2",
   ])

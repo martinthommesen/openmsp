@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V2.String()
+	TaskQueueTriage    = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V3.String()
 	TaskQueueCatalog   = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_CATALOG_V2.String()
 	TaskQueueDiscovery = v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_DISCOVERY_V2.String()
 )

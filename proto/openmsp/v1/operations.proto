@@ -363,6 +363,16 @@ message UpdateWorkItemResponse {
   AuditSeal audit_seal = 3;
 }
 
+// A worker reports a verified remediation or a change waiting for merge.
+// The server derives alarm membership from the locked incident.
+message IncidentRemediation {
+  string agent_execution_id = 1;
+  string mcp_tool_name = 2;
+  string verified_revision = 3;
+  string edge_zone = 4;
+  string pull_request_url = 5;
+}
+
 message TransitionWorkItemRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
@@ -373,12 +383,14 @@ message TransitionWorkItemRequest {
   optional string assignee_pseudonym_id = 7;
   string comment_md = 8;
   VisibilityTier comment_visibility = 9;
+  IncidentRemediation remediation = 10;
 }
 
 message TransitionWorkItemResponse {
   WorkItem work_item = 1;
   ConsistencyMetadata consistency = 2;
   AuditSeal audit_seal = 3;
+  repeated string cleared_alarm_ids = 4;
 }
 
 message TransitionServiceOrderItemRequest {

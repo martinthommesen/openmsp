@@ -14,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/crypto"
+	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
@@ -327,15 +328,13 @@ func (g *EdgeGatewayServer) PollEdgeTask(ctx context.Context, _ *connect.Request
 			task.LastBeat = now
 			if task.AgentExecutionID != "" {
 				if ex, ok := g.State.agentExecs[task.AgentExecutionID]; ok && ex.TenantId == tenantID {
-					ex.Status = "FAILED"
-					ex.CompletedAt = timestamppb.New(now)
-					g.State.notifyTraceUpdatedLocked()
+					g.State.appendAgentFramesLocked(ex, execution.EdgeReport(spiffeZone, task.Envelope.McpToolName, "LEASE_EXPIRED_UNKNOWN_OUTCOME", false, ex.WorkItemId != ""))
 					if wfID := strings.TrimSpace(ex.TemporalWorkflowId); wfID != "" {
 						lapsedDispatches = append(lapsedDispatches, temporal.WALDispatchEnvelope{
 							DispatchKind: "signal_edge",
 							TenantID:     tenantID,
 							WorkflowID:   wfID,
-							RunID:        "",
+							RunID:        ex.TemporalRunId,
 							SignalName:   temporal.SignalEdgeTaskCompleted,
 							EdgeSignal: &temporal.EdgeCompletionSignalPayload{
 								TenantID:         tenantID,
@@ -516,38 +515,12 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 	task.Completed = true
 	task.LastBeat = now
 
-	var memWfID string
-	if task.AgentExecutionID != "" {
-		if ex, ok := g.State.agentExecs[task.AgentExecutionID]; ok && ex.TenantId == tenantID {
-			memWfID = strings.TrimSpace(ex.TemporalWorkflowId)
-			tsNow := timestamppb.New(now)
-			nextIdx := int64(len(g.State.agentTraces[ex.Id]) + 1)
-			detailBytes, _ := json.Marshal(map[string]string{"plane": "EDGE_MTLS", "status": statusLabel})
-			if succeeded {
-				ex.Status = "COMPLETED_REMEDIATED"
-				ex.CompletedAt = tsNow
-				g.State.agentTraces[ex.Id] = append(g.State.agentTraces[ex.Id], &v1.AgentTraceFrame{
-					StepIndex:           nextIdx,
-					Phase:               v1.TracePhase_TRACE_PHASE_COMPLETE,
-					Summary:             fmt.Sprintf("Edge Worker (`%s`) completed `%s`: %s", spiffeZone, task.Envelope.McpToolName, string(req.Msg.OutputSummary)),
-					TokenizedDetailJson: string(detailBytes),
-					Timestamp:           tsNow,
-				})
-			} else {
-				ex.Status = "FAILED"
-				ex.CompletedAt = tsNow
-				g.State.agentTraces[ex.Id] = append(g.State.agentTraces[ex.Id], &v1.AgentTraceFrame{
-					StepIndex:           nextIdx,
-					Phase:               v1.TracePhase_TRACE_PHASE_ERROR,
-					Summary:             fmt.Sprintf("Edge Worker (`%s`) reported `%s` failure (%s): %s", spiffeZone, task.Envelope.McpToolName, statusLabel, req.Msg.ErrorMessage),
-					TokenizedDetailJson: string(detailBytes),
-					Timestamp:           tsNow,
-				})
-			}
-			g.State.notifyTraceUpdatedLocked()
-		}
+	var memWfID, memRunID string
+	if ex := g.State.agentExecs[task.AgentExecutionID]; ex != nil && ex.TenantId == tenantID {
+		memWfID = strings.TrimSpace(ex.TemporalWorkflowId)
+		memRunID = ex.TemporalRunId
+		g.State.appendAgentFramesLocked(ex, execution.EdgeReport(spiffeZone, task.Envelope.McpToolName, statusLabel, succeeded, ex.WorkItemId != ""))
 	}
-
 	g.State.appendAuditLocked(tenantID, CallerPrincipal{SubjectID: id.CanonicalOrV5("actor", "edge-"+spiffeZone), Role: "agent_worker", BoundTenantID: tenantID}, "edge_task.completed", "openmsp://edge_task/"+task.RawTokenID, map[string]any{
 		"status":      task.Envelope.McpToolName + ":" + statusLabel,
 		"lease_epoch": opened.LeaseEpoch,
@@ -562,7 +535,7 @@ func (g *EdgeGatewayServer) CompleteEdgeTask(ctx context.Context, req *connect.R
 			DispatchKind: "signal_edge",
 			TenantID:     tenantID,
 			WorkflowID:   memWfID,
-			RunID:        "",
+			RunID:        memRunID,
 			SignalName:   temporal.SignalEdgeTaskCompleted,
 			EdgeSignal: &temporal.EdgeCompletionSignalPayload{
 				TenantID:         tenantID,

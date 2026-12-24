@@ -1,3 +1,5 @@
+import { providerJournal } from "./provider_journal.js"
+import { DeterministicSreReasoningLayer } from "./deterministic_reasoning.js"
 import { execFileSync } from "node:child_process"
 import { X509Certificate } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -38,11 +40,10 @@ import {
   cloudEventsConnector,
   datadogConnector,
   DAY1_CONNECTOR_REGISTRY,
-  DeterministicSreReasoningLayer,
   grafanaOtelConnector,
   HotReloadingInternalTlsTransportManager,
   prometheusAlertmanagerConnector,
-  runClosedLoopIncidentTriageWorkflow,
+  createOpenMspTemporalActivities,
 } from "../src/index.js"
 
 const startLoopbackServer = async (
@@ -386,7 +387,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
     }
   })
 
-  it("enforces tainted-by-default webhook safety, Four-Eyes Quorum pause, verified CONTROL_PLANE remediation, and K18 real edgeTaskId receipt on EDGE_MTLS", async () => {
+  it("preserves alarm taint, gates approval, verifies a bound Argo operation and requires a real edge receipt", async () => {
     let observedTaintedFlag: boolean | undefined
     const consumedTokens = new Set<string>()
     const mockAprId = DEMO_IDS.approvalApr501
@@ -459,6 +460,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
               tenantId: req.tenantId,
               connectorType: "gitops.argocd",
               name: "ArgoCD",
+              version: 1n,
               enabled: true,
               executionPlane: plane,
               edgeZone: plane === "EDGE_MTLS" ? "no-oslo-edge-1" : "",
@@ -471,20 +473,9 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           }),
         })
         service(OperationsService, {
-          ingestAlarm: (req) => ({
-            alarm: {
-              id: DEMO_IDS.alarm9001,
-              tenantId: req.tenantId,
-              affectedResourceUri: req.affectedResourceUri,
-            },
-            correlatedWorkItemId: DEMO_IDS.workItemFjordBank1042,
-            deduplicated: false,
-            suppressedByMaintenance: false,
-          }),
-          clearAlarm: (req) => ({
-            alarm: { id: req.alarmId, tenantId: req.tenantId },
-          }),
+          listAlarms: () => ({ alarms: [] }),
           transitionWorkItem: (req) => ({
+            clearedAlarmIds: [DEMO_IDS.alarm9001],
             workItem: {
               id: req.workItemId,
               tenantId: req.tenantId,
@@ -520,6 +511,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           }),
         })
         service(IntelligenceService, {
+          ...providerJournal(),
           createAgentExecution: (req) => {
             observedTaintedFlag = req.taintedUntrustedInput
             return {
@@ -566,6 +558,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
             const actualSha = computeJcsSha256Hex(req.toolInputJson)
             const consumed =
               req.actionCapabilityToken === `cap-token.${mockJti}` &&
+              req.connectorBindingId === DEMO_IDS.connectorFjordBankArgo &&
               actualSha === lastMintedInputSha &&
               !consumedTokens.has(req.actionCapabilityToken)
             if (consumed) {
@@ -581,10 +574,6 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
       })
       return Layer.succeed(OpenMspRpc, makeClientsFromTransport(transport))
     }
-
-    const loopbackLayer = Layer.succeed(ConnectorHttpTransportConfig, {
-      allowLoopbackForLocalTest: true,
-    })
 
     try {
       const alarmReq = await Effect.runPromise(
@@ -608,111 +597,100 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
         ),
       )
 
-      // Case A: Tier 1 Supervised -> Pauses on Four-Eyes Quorum; tainted defaults to true
-      const tier1Result = await Effect.runPromise(
-        runClosedLoopIncidentTriageWorkflow({
-          alarmRequest: alarmReq,
-          connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`,
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              makeMockRpcLayer(PolicyOutcome.REQUIRE_HUMAN_APPROVAL, "CONTROL_PLANE"),
-              DeterministicSreReasoningLayer,
-              makeScopedMemorySecretVaultLayer({
-                [`openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd`]: {
-                  token: "fb-tok",
-                },
-              }),
-              loopbackLayer,
-            ),
+      const input = {
+        tenantId: DEMO_IDS.tenantFjordBank,
+        connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+        sourceConnectorBindingId: DEMO_IDS.connectorFjordBankProm,
+        alarmId: DEMO_IDS.alarm9001,
+        workItemId: DEMO_IDS.workItemFjordBank1042,
+        affectedResourceUri: alarmReq.affectedResourceUri!,
+        specificProblem: alarmReq.specificProblem ?? "High error rate",
+        probableCause: alarmReq.probableCause ?? "Unavailable",
+        severity: "CRITICAL",
+        taintedUntrustedInput: true,
+        workflowId: "wf",
+        runId: "run",
+      }
+      const activities = (
+        outcome: PolicyOutcome,
+        plane: "CONTROL_PLANE" | "EDGE_MTLS" = "CONTROL_PLANE",
+        url = mockUpstream.url,
+      ) =>
+        createOpenMspTemporalActivities({
+          runtimeLayer: Layer.mergeAll(
+            makeMockRpcLayer(outcome, plane),
+            DeterministicSreReasoningLayer,
+            makeScopedMemorySecretVaultLayer({
+              ["openbao://tenants/" + input.tenantId + "/argocd"]: {
+                token: "fb-tok",
+              },
+            }),
           ),
-        ),
-      )
+          controlPlaneUrl: url,
+          getBearerToken: () => "worker-jwt",
+          allowLoopbackForLocalTest: true,
+        })
+      const supervised = await activities(
+        PolicyOutcome.REQUIRE_HUMAN_APPROVAL,
+      ).prepareAndEvaluateTriageActivity(input)
       expect(observedTaintedFlag).toBe(true)
-      expect(tier1Result.status).toBe("PAUSED_FOR_HUMAN_QUORUM")
+      expect(supervised.gateOutcome).toBe("REQUIRE_HUMAN_APPROVAL")
+      expect(supervised.approvalRequestId).toBe(mockAprId)
 
-      // Case B: Tier 3 Autonomous CONTROL_PLANE -> Consumes single-use JTI, verifies convergence, auto-remediates
-      const tier3Result = await Effect.runPromise(
-        runClosedLoopIncidentTriageWorkflow({
-          alarmRequest: { ...alarmReq, tenantId: DEMO_IDS.tenantBergenEnergy },
-          connectorBindingId: DEMO_IDS.connectorBergenEdgeArgo,
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantBergenEnergy}/argocd`,
-          taintedUntrustedInput: false,
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              makeMockRpcLayer(PolicyOutcome.ALLOW_AUTO, "CONTROL_PLANE"),
-              DeterministicSreReasoningLayer,
-              makeScopedMemorySecretVaultLayer({
-                [`openbao://tenants/${DEMO_IDS.tenantBergenEnergy}/argocd`]: {
-                  token: "be-tok",
-                },
-              }),
-              loopbackLayer,
-            ),
-          ),
-        ),
-      )
-      expect(tier3Result.status).toBe("AUTO_REMEDIATED")
-      expect(consumedTokens.has(`cap-token.${mockJti}`)).toBe(true)
-      if (tier3Result.status === "AUTO_REMEDIATED") {
-        expect(tier3Result.syncedRevision).toBe("7f3d901")
-        expect(tier3Result.capabilityTokenJti).toBe(mockJti)
+      const auto = activities(PolicyOutcome.ALLOW_AUTO)
+      const evaluation = await auto.prepareAndEvaluateTriageActivity({
+        ...input,
+        taintedUntrustedInput: false,
+      })
+      expect(evaluation.gateOutcome).toBe("ALLOW_AUTO")
+      const intent = {
+        ...evaluation,
+        workItemId: input.workItemId,
+        mcpToolName: evaluation.proposedMcpTool,
+        toolInputJson: evaluation.proposedToolInputJson,
       }
+      const submission = await auto.submitProviderRemediationActivity(intent)
+      expect(consumedTokens.has("cap-token." + mockJti)).toBe(true)
+      const verified = await auto.verifyRemediationConvergenceActivity({
+        ...intent,
+        submission,
+        correlatedAlarmIds: [input.alarmId],
+      })
+      expect(verified.verifiedRevision).toBe("7f3d901")
+      expect(verified.converged).toBe(true)
+      const result = await auto.finalizeRemediationOutcomeActivity({
+        ...intent,
+        outcome: "CONVERGED",
+        verifiedRevision: verified.verifiedRevision,
+        summary: verified.summary,
+        correlatedAlarmIds: verified.recoverableAlarmIds,
+      })
+      expect(result.resolved).toBe(true)
+      expect(result.clearedAlarmIds).toEqual([input.alarmId])
 
-      // Case C (`K18`): EDGE_MTLS binding -> Actually enqueues via `/internal/v1/edge/enqueue` and returns real edgeTaskId!
-      const edgeResult = await Effect.runPromise(
-        runClosedLoopIncidentTriageWorkflow({
-          alarmRequest: { ...alarmReq, tenantId: DEMO_IDS.tenantBergenEnergy },
-          connectorBindingId: DEMO_IDS.connectorBergenEdgeArgo,
-          secretRefUri: "edge-secret://argocd-edge-local",
-          taintedUntrustedInput: false,
-          controlPlaneUrl: mockUpstream.url,
-          getBearerToken: () => "worker-jwt-k18",
-        }).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              makeMockRpcLayer(PolicyOutcome.ALLOW_AUTO, "EDGE_MTLS"),
-              DeterministicSreReasoningLayer,
-              makeScopedMemorySecretVaultLayer({
-                "edge-secret://argocd-edge-local": { token: "be-tok" },
-              }),
-              loopbackLayer,
-            ),
-          ),
-        ),
-      )
-      expect(edgeResult.status).toBe("DISPATCHED_TO_EDGE")
+      const edge = activities(PolicyOutcome.ALLOW_AUTO, "EDGE_MTLS")
+      const edgeEval = await edge.prepareAndEvaluateTriageActivity({
+        ...input,
+        taintedUntrustedInput: false,
+      })
+      expect(edgeEval.executionPlane).toBe("EDGE_MTLS")
+      expect(edgeEval.edgeZone).toBe("no-oslo-edge-1")
+      const dispatch = {
+        ...edgeEval,
+        mcpToolName: edgeEval.proposedMcpTool,
+        toolInputJson: edgeEval.proposedToolInputJson,
+      }
+      const receipt = await edge.enqueueAutoEdgeRemediationActivity(dispatch)
       expect(edgeEnqueueCount).toBe(1)
-      if (edgeResult.status === "DISPATCHED_TO_EDGE") {
-        expect(edgeResult.edgeZone).toBe("no-oslo-edge-1")
-        expect(edgeResult.edgeTaskId).toBe("edge-task-receipt-1")
-      }
-
-      // Case D (`K18` fail-closed): EDGE_MTLS WITHOUT controlPlaneUrl or enqueueEdgeTask MUST fail closed (never fabricate receipt!)
-      const unbackedEdge = await Effect.runPromise(
-        Effect.either(
-          runClosedLoopIncidentTriageWorkflow({
-            alarmRequest: { ...alarmReq, tenantId: DEMO_IDS.tenantBergenEnergy },
-            connectorBindingId: DEMO_IDS.connectorBergenEdgeArgo,
-            secretRefUri: "edge-secret://argocd-edge-local",
-            taintedUntrustedInput: false,
-          }).pipe(
-            Effect.provide(
-              Layer.mergeAll(
-                makeMockRpcLayer(PolicyOutcome.ALLOW_AUTO, "EDGE_MTLS"),
-                DeterministicSreReasoningLayer,
-                makeScopedMemorySecretVaultLayer({
-                  "edge-secret://argocd-edge-local": { token: "be-tok" },
-                }),
-                loopbackLayer,
-              ),
-            ),
-          ),
-        ),
-      )
-      expect(Either.isLeft(unbackedEdge)).toBe(true)
+      expect(receipt.edgeTaskId).toBe("edge-task-receipt-1")
+      await expect(
+        activities(
+          PolicyOutcome.ALLOW_AUTO,
+          "EDGE_MTLS",
+          "",
+        ).enqueueAutoEdgeRemediationActivity(dispatch),
+      ).rejects.toThrow()
+      expect(edgeEnqueueCount).toBe(1)
     } finally {
       await mockUpstream.close()
     }

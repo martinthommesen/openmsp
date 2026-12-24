@@ -9,13 +9,40 @@ import {
   type LlmRoutingPolicy,
   OpenMspRpc,
 } from "@openmsp/rpc-contracts"
-import { Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Context, Effect, Layer, Option, Redacted, Schema } from "effect"
 
 import { argoCdRollbackTool } from "../connectors/gitops.js"
-import {
-  type TriageHypothesis,
+
+export interface TriageHypothesis {
+  readonly rootCauseMarkdown: string
+  readonly confidence: number
+  readonly proposedMcpTool: string
+  readonly proposedToolInput: Record<string, unknown>
+  readonly observeOnlyReason?: string
+}
+
+/**
+ * Effect AI Reasoning Service Abstraction (`@effect/ai` compatible layer):
+ * Supports local sovereign Ollama / vLLM in production & deterministic CI providers.
+ */
+export class TriageReasoningModel extends Context.Tag("@openmsp/TriageReasoningModel")<
   TriageReasoningModel,
-} from "../workflows/triage_and_fulfill.js"
+  {
+    readonly modelId: string
+    readonly synthesizeRemediation: (ctx: {
+      readonly tenantId?: string
+      readonly alarmProblem: string
+      readonly affectedResourceUri: string
+      readonly impactedServices: ReadonlyArray<ImpactedCustomerService>
+      readonly recentChanges: ReadonlyArray<CorrelatedChangeEvent>
+      readonly ragSnippets?: ReadonlyArray<{
+        readonly id: string
+        readonly title: string
+        readonly summaryMarkdown: string
+      }>
+    }) => Effect.Effect<TriageHypothesis>
+  }
+>() {}
 
 /**
  * Strict JSON-Schema-safe Structured Output Schema (`M3-Q7`):

@@ -36,6 +36,7 @@ import {
 import { ApplicationFailure } from "@temporalio/common"
 import { Cause, Effect, Exit, Layer, Option, Schema } from "effect"
 
+import { commitIncident, readActiveAlarms } from "./incident.js"
 import { submitRemediation, verifySubmission } from "./provider_operations.js"
 import { isRecord, parsePropertiesRecord } from "./properties.js"
 import {
@@ -47,7 +48,7 @@ import {
   loadControlPlaneBinding,
 } from "./bindings.js"
 import { UNCONFIGURED_REASONING_MODEL_ID } from "../ai/reasoning.js"
-import { TriageReasoningModel } from "../workflows/triage_and_fulfill.js"
+import { TriageReasoningModel } from "../ai/reasoning.js"
 import type {
   NormalizedOrderItemAction,
   OpenMspTemporalActivities,
@@ -168,41 +169,6 @@ export const runEffectActivity = async <A, E, R>(
     throw squashed
   }
   throw new Error(String(squashed))
-}
-
-const parseEdgeOutputMeta = (
-  outputSummary: string | undefined,
-): {
-  readonly awaitingExternalMerge: boolean
-  readonly pullRequestUrl?: string
-  readonly outcome?: string
-} => {
-  if (!outputSummary || !outputSummary.trim()) {
-    return { awaitingExternalMerge: false }
-  }
-  try {
-    const parsed = JSON.parse(outputSummary) as unknown
-    if (!isRecord(parsed)) {
-      return { awaitingExternalMerge: false }
-    }
-    const outcome =
-      typeof parsed["outcome"] === "string" ? parsed["outcome"].trim() : undefined
-    const awaitingExternalMerge =
-      parsed["awaitingExternalMerge"] === true || outcome === "CHANGE_SUBMITTED"
-    const pullRequestUrl =
-      typeof parsed["pullRequestUrl"] === "string"
-        ? parsed["pullRequestUrl"].trim()
-        : typeof parsed["webUrl"] === "string"
-          ? parsed["webUrl"].trim()
-          : undefined
-    return {
-      awaitingExternalMerge,
-      ...(pullRequestUrl ? { pullRequestUrl } : {}),
-      ...(outcome ? { outcome } : {}),
-    }
-  } catch {
-    return { awaitingExternalMerge: false }
-  }
 }
 
 export const createOpenMspTemporalActivities = (
@@ -924,43 +890,13 @@ export const createOpenMspTemporalActivities = (
             ...(configuredAuthMode ? { authMode: configuredAuthMode } : {}),
           }
 
-          // Collect all correlated alarms passed from workflow + best-effort active alarms on same resource (`K10`)
-          const alarmSet = new Set<string>(
-            input.correlatedAlarmIds.map((id) => id.trim()).filter(Boolean),
-          )
           const targetSidUri =
             typeof parsedInput["target_sid_uri"] === "string"
               ? parsedInput["target_sid_uri"].trim()
               : ""
-          if (
-            input.workItemId &&
-            rpc.operations &&
-            typeof rpc.operations.listAlarms === "function"
-          ) {
-            const alarmsOpt = yield* callRpc(
-              "OperationsService.ListAlarms",
-              (signal) =>
-                rpc.operations.listAlarms(
-                  {
-                    tenantIds: [input.tenantId],
-                    workItemId: input.workItemId,
-                    ...(targetSidUri
-                      ? { affectedResourceUri: targetSidUri }
-                      : {}),
-                  },
-                  { signal },
-                ),
-            ).pipe(Effect.option)
-            if (Option.isSome(alarmsOpt)) {
-              for (const al of alarmsOpt.value.alarms) {
-                if (
-                  al.id &&
-                  (!targetSidUri || al.affectedResourceUri === targetSidUri)
-                ) {
-                  alarmSet.add(al.id)
-                }
-              }
-            }
+          const alarmSet = yield* readActiveAlarms(rpc, input)
+          for (const id of input.correlatedAlarmIds) {
+            if (id.trim()) alarmSet.add(id.trim())
           }
           const recoverableAlarmIds = Array.from(alarmSet)
 
@@ -1158,135 +1094,28 @@ export const createOpenMspTemporalActivities = (
       runActivityEffect(
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
-          const alarmIds = Array.from(
-            new Set(input.correlatedAlarmIds.map((id) => id.trim()).filter(Boolean)),
-          )
-
-          // 1. PR/MR Change Submitted (`K15`): Transition WorkItem to WAITING_CHANGE; NEVER clear alarms or resolve!
-          if (input.outcome === "WAITING_CHANGE") {
-            if (input.workItemId) {
-              yield* callRpc("OperationsService.TransitionWorkItem", (signal) =>
-                rpc.operations.transitionWorkItem(
-                  {
-                    idempotencyKey: `temporal-waiting-change-${input.agentExecutionId}`,
-                    tenantId: input.tenantId,
-                    workItemId: input.workItemId,
-                    targetLifecycleState: "WAITING_CHANGE",
-                    statusChangeReason: `Opened revert change request via ${input.mcpToolName} (${input.pullRequestUrl ?? input.verifiedRevision ?? "pending merge"}); awaiting external merge and deployment verification`,
-                    commentMd: `${input.rootCauseMarkdown}\n\nSubmitted \`${input.mcpToolName}\` change request: ${input.pullRequestUrl ?? input.summary}. Alarms remain active until merge and rollout health converge.`,
-                    commentVisibility: VisibilityTier.TENANT_INTERNAL,
-                  },
-                  { signal },
-                ),
-              )
-            }
-            yield* appendTraceFrame(rpc, {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              stepIndex: 5n,
-              phase: TracePhase.COMPLETE,
-              summary: `WorkItem moved to WAITING_CHANGE (${input.pullRequestUrl ?? input.summary}); alarms retained until external merge`,
-              tokenizedDetailJson: JSON.stringify({
-                executionStatus: "OBSERVED_NO_ACTION",
-                outcome: "WAITING_CHANGE",
-                workItemLifecycleState: "WAITING_CHANGE",
-                awaitingExternalMerge: true,
-                ...(input.pullRequestUrl ? { pullRequestUrl: input.pullRequestUrl } : {}),
-                retainedAlarmIds: alarmIds,
-              }),
-              frameId: `${input.agentExecutionId}:waiting-change`,
-            })
-            return {
-              tenantId: input.tenantId,
-              outcome: "WAITING_CHANGE" as const,
-              resolved: false,
-              clearedAlarmIds: [],
-            }
+          const { outcome, tenantId, agentExecutionId } = input
+          if (outcome !== "FAILED" && outcome !== "RECONCILIATION_REQUIRED") {
+            return yield* commitIncident(rpc, input)
           }
-
-          // 2. Remediation Failed (`K01`, `K22`, `K23`): Record TracePhase.ERROR; NEVER clear alarms or resolve!
-          if (input.outcome === "FAILED") {
-            yield* appendTraceFrame(rpc, {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              stepIndex: 5n,
-              phase: TracePhase.ERROR,
-              summary: `Remediation did not converge: ${input.summary}`,
-              tokenizedDetailJson: JSON.stringify({
-                executionStatus: "FAILED",
-                outcome: "FAILED",
-                mcpToolName: input.mcpToolName,
-                reason: input.summary,
-                retainedAlarmIds: alarmIds,
-              }),
-              frameId: `${input.agentExecutionId}:error:remediation-failed`,
-            })
-            return {
-              tenantId: input.tenantId,
-              outcome: "FAILED" as const,
-              resolved: false,
-              clearedAlarmIds: [],
-            }
-          }
-
-          // 3. Verified CONVERGED (`K01`, `K10`):
-          //    Step A: Clear ALL correlated active alarms (propagating ANY failure — NEVER Effect.ignore!)
-          const revLabel = input.verifiedRevision || "verified"
-          for (const alarmId of alarmIds) {
-            yield* callRpc("OperationsService.ClearAlarm", (signal) =>
-              rpc.operations.clearAlarm(
-                {
-                  tenantId: input.tenantId,
-                  alarmId,
-                  clearReason: `Verified remediation convergence via ${input.mcpToolName} (${revLabel})`,
-                },
-                { signal },
-              ),
-            )
-          }
-
-          //    Step B: Resolve WorkItem (`RESOLVED`)
-          if (input.workItemId) {
-            yield* callRpc("OperationsService.TransitionWorkItem", (signal) =>
-              rpc.operations.transitionWorkItem(
-                {
-                  idempotencyKey: `temporal-resolve-${input.agentExecutionId}`,
-                  tenantId: input.tenantId,
-                  workItemId: input.workItemId,
-                  targetLifecycleState: "RESOLVED",
-                  statusChangeReason: `Verified convergence via ${input.mcpToolName} (${revLabel})`,
-                  commentMd: `${input.rootCauseMarkdown}\n\nExecuted \`${input.mcpToolName}\`${input.capabilityTokenJti ? ` (JTI \`${input.capabilityTokenJti}\`)` : ""}: ${input.summary}`,
-                  commentVisibility: VisibilityTier.TENANT_INTERNAL,
-                },
-                { signal },
-              ),
-            )
-          }
-
-          //    Step C: ONLY AFTER all alarm clears and WorkItem resolution succeed, emit terminal COMPLETE trace frame!
+          const executionStatus = outcome === "FAILED" ? "REMEDIATION_FAILED" : outcome
           yield* appendTraceFrame(rpc, {
-            tenantId: input.tenantId,
-            agentExecutionId: input.agentExecutionId,
+            tenantId,
+            agentExecutionId,
             stepIndex: 5n,
-            phase: TracePhase.COMPLETE,
-            summary: `Post-remediation convergence verified (${revLabel}); cleared ${alarmIds.length} alarm(s) and resolved WorkItem`,
+            phase: TracePhase.ERROR,
+            summary: input.summary,
             tokenizedDetailJson: JSON.stringify({
-              executionStatus: "COMPLETED",
-              outcome: "CONVERGED",
-              verifiedRevision: revLabel,
-              clearedAlarmIds: alarmIds,
-              ...(input.executionPlane ? { executionPlane: input.executionPlane } : {}),
-              ...(input.edgeZone ? { edgeZone: input.edgeZone } : {}),
+              executionStatus,
+              outcome,
+              mcpToolName: input.mcpToolName,
+              executionPlane: input.executionPlane,
+              edgeZone: input.edgeZone,
+              retainedAlarmIds: input.correlatedAlarmIds,
             }),
-            frameId: `${input.agentExecutionId}:complete`,
+            frameId: agentExecutionId + ":remediation-outcome",
           })
-
-          return {
-            tenantId: input.tenantId,
-            outcome: "RESOLVED" as const,
-            resolved: true,
-            clearedAlarmIds: alarmIds,
-          }
+          return { tenantId, outcome, resolved: false, clearedAlarmIds: [] }
         }),
       ),
 
@@ -1375,149 +1204,6 @@ export const createOpenMspTemporalActivities = (
           return {
             tenantId: input.tenantId,
             edgeTaskId,
-          }
-        }),
-      ),
-
-    finalizeEdgeRemediationActivity: (input) =>
-      runActivityEffect(
-        Effect.gen(function* () {
-          const rpc = yield* OpenMspRpc
-          const alarmIds = Array.from(
-            new Set(
-              [...(input.correlatedAlarmIds ?? []), input.alarmId ?? ""]
-                .map((id) => id.trim())
-                .filter(Boolean),
-            ),
-          )
-
-          const edgeMeta = parseEdgeOutputMeta(input.edgeSignal.outputSummary)
-          const isWaitingChange =
-            edgeMeta.awaitingExternalMerge ||
-            input.edgeSignal.status === "CHANGE_SUBMITTED" ||
-            input.edgeSignal.mcpToolName === "catalog.createRollbackPullRequest" ||
-            input.edgeSignal.mcpToolName === "catalog.createRevertMergeRequest"
-
-          if (!input.edgeSignal.succeeded) {
-            yield* appendTraceFrame(rpc, {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              stepIndex: 5n,
-              phase: TracePhase.ERROR,
-              summary: `Edge Worker (${input.edgeSignal.edgeZone}) failed ${input.edgeSignal.mcpToolName}: ${input.edgeSignal.errorMessage ?? input.edgeSignal.status}`,
-              tokenizedDetailJson: JSON.stringify({
-                executionStatus: "FAILED",
-                outcome: "FAILED",
-                edgeSignal: input.edgeSignal,
-                retainedAlarmIds: alarmIds,
-              }),
-              frameId: `${input.agentExecutionId}:edge-error`,
-            })
-            return {
-              tenantId: input.tenantId,
-              outcome: "FAILED" as const,
-              resolved: false,
-              clearedAlarmIds: [],
-            }
-          }
-
-          // K15: Edge-executed PR/MR rollback awaits external merge -> WAITING_CHANGE, keep alarms active!
-          if (isWaitingChange) {
-            if (input.workItemId) {
-              yield* callRpc("OperationsService.TransitionWorkItem", (signal) =>
-                rpc.operations.transitionWorkItem(
-                  {
-                    idempotencyKey: `temporal-edge-waiting-change-${input.agentExecutionId}`,
-                    tenantId: input.tenantId,
-                    workItemId: input.workItemId,
-                    targetLifecycleState: "WAITING_CHANGE",
-                    statusChangeReason: `Edge Worker opened revert change request via ${input.edgeSignal.mcpToolName} (${edgeMeta.pullRequestUrl ?? input.edgeSignal.edgeZone})`,
-                    commentMd: `${input.rootCauseMarkdown}\n\nEdge Worker (\`${input.edgeSignal.edgeZone}\`) submitted \`${input.edgeSignal.mcpToolName}\`: ${edgeMeta.pullRequestUrl ?? input.edgeSignal.outputSummary ?? "awaiting merge"}. Alarms remain active until merge and deployment converge.`,
-                    commentVisibility: VisibilityTier.TENANT_INTERNAL,
-                  },
-                  { signal },
-                ),
-              )
-            }
-            yield* appendTraceFrame(rpc, {
-              tenantId: input.tenantId,
-              agentExecutionId: input.agentExecutionId,
-              stepIndex: 5n,
-              phase: TracePhase.COMPLETE,
-              summary: `Edge Worker (${input.edgeSignal.edgeZone}) opened change request via ${input.edgeSignal.mcpToolName}; WorkItem moved to WAITING_CHANGE`,
-              tokenizedDetailJson: JSON.stringify({
-                executionStatus: "OBSERVED_NO_ACTION",
-                outcome: "WAITING_CHANGE",
-                workItemLifecycleState: "WAITING_CHANGE",
-                awaitingExternalMerge: true,
-                ...(edgeMeta.pullRequestUrl
-                  ? { pullRequestUrl: edgeMeta.pullRequestUrl }
-                  : {}),
-                edgeSignal: input.edgeSignal,
-                retainedAlarmIds: alarmIds,
-              }),
-              frameId: `${input.agentExecutionId}:edge-waiting-change`,
-            })
-            return {
-              tenantId: input.tenantId,
-              outcome: "WAITING_CHANGE" as const,
-              resolved: false,
-              clearedAlarmIds: [],
-            }
-          }
-
-          // K10: Clear ALL correlated active alarms BEFORE resolving WorkItem & emitting COMPLETE; propagate errors!
-          for (const alarmId of alarmIds) {
-            yield* callRpc("OperationsService.ClearAlarm", (signal) =>
-              rpc.operations.clearAlarm(
-                {
-                  tenantId: input.tenantId,
-                  alarmId,
-                  clearReason: `Edge Worker remediated via ${input.edgeSignal.mcpToolName} in zone ${input.edgeSignal.edgeZone}`,
-                },
-                { signal },
-              ),
-            )
-          }
-
-          if (input.workItemId) {
-            yield* callRpc("OperationsService.TransitionWorkItem", (signal) =>
-              rpc.operations.transitionWorkItem(
-                {
-                  idempotencyKey: `temporal-edge-resolve-${input.agentExecutionId}`,
-                  tenantId: input.tenantId,
-                  workItemId: input.workItemId,
-                  targetLifecycleState: "RESOLVED",
-                  statusChangeReason: `SPIFFE Edge Worker remediation succeeded (${input.edgeSignal.edgeZone})`,
-                  commentMd: `${input.rootCauseMarkdown}\n\nExecuted \`${input.edgeSignal.mcpToolName}\` on customer-VPC Edge Worker (\`${input.edgeSignal.edgeZone}\`): ${input.edgeSignal.outputSummary ?? "OK"}`,
-                  commentVisibility: VisibilityTier.TENANT_INTERNAL,
-                },
-                { signal },
-              ),
-            )
-          }
-
-          // Emit terminal COMPLETE frame ONLY AFTER alarms cleared and WorkItem resolved!
-          yield* appendTraceFrame(rpc, {
-            tenantId: input.tenantId,
-            agentExecutionId: input.agentExecutionId,
-            stepIndex: 5n,
-            phase: TracePhase.COMPLETE,
-            summary: `Edge Worker (${input.edgeSignal.edgeZone}) completed ${input.edgeSignal.mcpToolName}: ${input.edgeSignal.outputSummary ?? "OK"}`,
-            tokenizedDetailJson: JSON.stringify({
-              executionStatus: "COMPLETED",
-              outcome: "CONVERGED",
-              clearedAlarmIds: alarmIds,
-              edgeSignal: input.edgeSignal,
-            }),
-            frameId: `${input.agentExecutionId}:edge-complete`,
-          })
-
-          return {
-            tenantId: input.tenantId,
-            outcome: "RESOLVED" as const,
-            resolved: true,
-            clearedAlarmIds: alarmIds,
           }
         }),
       ),

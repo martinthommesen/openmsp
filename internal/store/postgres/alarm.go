@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -143,7 +144,7 @@ func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {
 		"dispatchKind": "incident_triage",
 		"tenantId":     al.TenantId,
 		"workflowId":   wfID,
-		"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V2.String(),
+		"taskQueue":    v1.TemporalTaskQueue_TEMPORAL_TASK_QUEUE_TRIAGE_V3.String(),
 		"workflowName": "incidentTriageWorkflow",
 		"incidentInput": map[string]any{
 			"tenantId":                 al.TenantId,
@@ -173,4 +174,54 @@ func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {
 		CEType:        "io.openmsp.v1.temporal.start_workflow",
 	})
 	return err
+}
+
+type AlarmQuery struct {
+	Tenants                 []string
+	States                  []string
+	WorkItemID, ResourceURI string
+	Before                  *time.Time
+	BeforeID                string
+	Offset, Limit           int
+	IncludeTotal            bool
+}
+
+func (s *Store) ListAlarms(ctx context.Context, sess SessionContext) ([]*v1.Alarm, error) {
+	alarms, _, err := s.QueryAlarms(ctx, sess, AlarmQuery{})
+	return alarms, err
+}
+
+func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQuery) ([]*v1.Alarm, int64, error) {
+	var out []*v1.Alarm
+	var total int64
+	const where = ` FROM public.signals_alarms
+      WHERE ($1::uuid[] IS NULL OR tenant_id=ANY($1))
+        AND ($2::text[] IS NULL OR alarm_state=ANY($2))
+        AND ($3::uuid IS NULL OR work_item_id=$3)
+        AND ($4::text='' OR affected_resource_uri=$4)`
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		args := []any{q.Tenants, q.States, nullableString(q.WorkItemID), q.ResourceURI}
+		if q.IncludeTotal {
+			if err := tx.QueryRow(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {
+				return err
+			}
+		}
+		args = append(args, q.Before, nullableString(q.BeforeID), q.Offset, q.Limit)
+		rows, err := tx.Query(ctx, "SELECT "+alarmSelectCols+where+`
+         AND ($5::timestamptz IS NULL OR (raised_at,signals_alarms.id)<($5,$6::uuid))
+         ORDER BY raised_at DESC,signals_alarms.id DESC OFFSET $7 LIMIT NULLIF($8::int,0)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			al, err := scanAlarmRow(rows.Scan)
+			if err != nil {
+				return err
+			}
+			out = append(out, al)
+		}
+		return rows.Err()
+	})
+	return out, total, err
 }

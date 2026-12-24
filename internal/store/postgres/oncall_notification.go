@@ -189,6 +189,15 @@ func (s *Store) LockPagingTargets(ctx context.Context, sess SessionContext, tena
 		return nil, nil, errors.New("paging target lock requires a delivery transaction")
 	}
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// Match the resolution lock order when paging a linked alarm.
+		if ticketID != "" {
+			row := tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, ticketID)
+			var err error
+			ticket, err = scanWorkItemBaseRow(row.Scan)
+			if err != nil {
+				return err
+			}
+		}
 		if alarmID != "" {
 			row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, alarmID)
 			var err error
@@ -199,12 +208,6 @@ func (s *Store) LockPagingTargets(ctx context.Context, sess SessionContext, tena
 			if alarm.WorkItemId != ticketID {
 				return pgx.ErrNoRows
 			}
-		}
-		if ticketID != "" {
-			row := tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, ticketID)
-			var err error
-			ticket, err = scanWorkItemBaseRow(row.Scan)
-			return err
 		}
 		return nil
 	})

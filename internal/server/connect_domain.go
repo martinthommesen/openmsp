@@ -2742,81 +2742,6 @@ func (s *ControlPlaneServer) GetAlarm(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Request[v1.ListAlarmsRequest]) (*connect.Response[v1.ListAlarmsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("role cannot access operational TMF642 alarms"))
-	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	filterT := make(map[string]bool, len(req.Msg.TenantIds))
-	for _, tid := range req.Msg.TenantIds {
-		if resolved := s.State.ResolveTenantIDContext(ctx, tid); resolved != "" {
-			filterT[resolved] = true
-		}
-	}
-
-	var out []*v1.Alarm
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if len(sess.AuthorizedTenantIDs) > 0 {
-			alarms, lErr := s.State.PGStore.ListAlarms(ctx, sess)
-			if lErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, lErr)
-			}
-			for _, al := range alarms {
-				if len(filterT) > 0 && !filterT[al.TenantId] {
-					continue
-				}
-				if req.Msg.WorkItemId != "" && al.WorkItemId != req.Msg.WorkItemId {
-					continue
-				}
-				if req.Msg.AffectedResourceUri != "" && al.AffectedResourceUri != req.Msg.AffectedResourceUri {
-					continue
-				}
-				out = append(out, al)
-			}
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, al := range s.State.alarms {
-			if len(filterT) > 0 && !filterT[al.TenantId] {
-				continue
-			}
-			if !s.State.CanAccessTenantLocked(caller, al.TenantId) {
-				continue
-			}
-			if req.Msg.WorkItemId != "" && al.WorkItemId != req.Msg.WorkItemId {
-				continue
-			}
-			if req.Msg.AffectedResourceUri != "" && al.AffectedResourceUri != req.Msg.AffectedResourceUri {
-				continue
-			}
-			out = append(out, proto.Clone(al).(*v1.Alarm))
-		}
-		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
-	}
-
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListAlarmsResponse{
-		Alarms:      paged,
-		Page:        pageResp,
-		Consistency: s.State.currentConsistency(),
-	}), nil
-}
-
 func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.Request[v1.AcknowledgeAlarmRequest]) (*connect.Response[v1.AcknowledgeAlarmResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -2864,6 +2789,33 @@ func (s *ControlPlaneServer) AcknowledgeAlarm(ctx context.Context, req *connect.
 	})
 }
 
+func (s *ControlPlaneServer) clearAlarmPostgres(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, tenantID, alarmID, reason string) (*v1.ClearAlarmResponse, error) {
+	auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.cleared", "openmsp://alarm/"+alarmID, map[string]any{"reason": reason})
+	al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, alarmID, nil, caller.SubjectID, true, &auditIn)
+	if uErr != nil {
+		return nil, mapStoreErrorToConnect(uErr)
+	}
+	var seal *v1.AuditSeal
+	if sealed != nil {
+		seal = auditEntryToProto(*sealed)
+	}
+	if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared"); err != nil {
+		return nil, err
+	}
+	return &v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}, nil
+}
+
+func (s *State) clearAlarmLocked(caller CallerPrincipal, al *v1.Alarm, reason string) *v1.ClearAlarmResponse {
+	now := timestamppb.Now()
+	al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+	al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
+	al.ClearedAt = now
+	al.UpdatedAt = now
+	s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+	seal := s.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": reason})
+	return &v1.ClearAlarmResponse{Alarm: proto.Clone(al).(*v1.Alarm), AuditSeal: seal}
+}
+
 func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Request[v1.ClearAlarmRequest]) (*connect.Response[v1.ClearAlarmResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -2879,19 +2831,7 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 			if sErr != nil {
 				return nil, sErr
 			}
-			auditIn := s.State.BuildAuditInput(tenantID, caller, "alarm.cleared", "openmsp://alarm/"+req.Msg.AlarmId, map[string]any{"reason": req.Msg.ClearReason})
-			al, sealed, uErr := s.State.PGStore.UpdateAlarmState(ctx, sess, tenantID, req.Msg.AlarmId, nil, caller.SubjectID, true, &auditIn)
-			if uErr != nil {
-				return nil, connect.NewError(connect.CodeNotFound, uErr)
-			}
-			var seal *v1.AuditSeal
-			if sealed != nil {
-				seal = auditEntryToProto(*sealed)
-			}
-			if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", al.Id, "alarm_cleared"); err != nil {
-				return nil, err
-			}
-			return &v1.ClearAlarmResponse{Alarm: al, AuditSeal: seal}, nil
+			return s.clearAlarmPostgres(ctx, caller, sess, tenantID, req.Msg.AlarmId, req.Msg.ClearReason)
 		}
 		s.State.mu.Lock()
 		al, ok := s.State.alarms[req.Msg.AlarmId]
@@ -2899,19 +2839,12 @@ func (s *ControlPlaneServer) ClearAlarm(ctx context.Context, req *connect.Reques
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found"))
 		}
-		now := timestamppb.Now()
-		al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-		al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
-		al.ClearedAt = now
-		al.UpdatedAt = now
-		s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, 3, v1.DeltaKind_DELTA_KIND_UPSERT, al)
-		seal := s.State.appendAuditLocked(al.TenantId, caller, "alarm.cleared", "openmsp://alarm/"+al.Id, map[string]any{"reason": req.Msg.ClearReason})
-		clonedAlarm := proto.Clone(al).(*v1.Alarm)
+		resp := s.State.clearAlarmLocked(caller, al, req.Msg.ClearReason)
 		s.State.mu.Unlock()
-		if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", clonedAlarm.Id, "alarm_cleared"); err != nil {
+		if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", resp.Alarm.Id, "alarm_cleared"); err != nil {
 			return nil, err
 		}
-		return &v1.ClearAlarmResponse{Alarm: clonedAlarm, AuditSeal: seal}, nil
+		return resp, nil
 	})
 }
 
@@ -3601,18 +3534,21 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, lErr
 			}
 			expectedVer := wi.Version
-			if req.Msg.ExpectedVersion > 0 {
-				if req.Msg.ExpectedVersion != wi.Version {
-					return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
+			canonicalTarget, err := s.guardTransition(ctx, sess, caller, wi, req.Msg)
+			if err != nil {
+				return nil, err
+			}
+			var cleared []string
+			if r := req.Msg.Remediation; r != nil {
+				cleared, err = s.State.PGStore.LockIncidentForRemediation(ctx, sess, wi, r.AgentExecutionId, canonicalTarget == "RESOLVED")
+				if err != nil {
+					return nil, err
 				}
-				expectedVer = req.Msg.ExpectedVersion
-			}
-			canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
-			if cErr != nil {
-				return nil, cErr
-			}
-			if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, wi, canonicalTarget); gErr != nil {
-				return nil, gErr
+				for _, alarmID := range cleared {
+					if _, err := s.clearAlarmPostgres(ctx, caller, sess, tenantID, alarmID, req.Msg.StatusChangeReason); err != nil {
+						return nil, err
+					}
+				}
 			}
 			now := timestamppb.Now()
 			wasTerminal := sla.IsTerminal(wi.LifecycleState)
@@ -3654,6 +3590,12 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			if uErr != nil {
 				return nil, mapStoreErrorToConnect(uErr)
 			}
+			if r := req.Msg.Remediation; r != nil {
+				frame := incidentFrame(updatedWI, r, cleared)
+				if _, err := s.State.PGStore.AppendAgentTraceFramesAtomic(ctx, sess, tenantID, r.AgentExecutionId, []*v1.AgentTraceFrame{frame}); err != nil {
+					return nil, err
+				}
+			}
 			if err := s.State.SyncWorkItemAuthzTuples(ctx, updatedWI); err != nil {
 				return nil, err
 			}
@@ -3667,7 +3609,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			if sealed != nil {
 				seal = auditEntryToProto(*sealed)
 			}
-			return &v1.TransitionWorkItemResponse{
+			return &v1.TransitionWorkItemResponse{ClearedAlarmIds: cleared,
 				WorkItem:    updatedWI,
 				Consistency: s.State.nextConsistency(),
 				AuditSeal:   seal,
@@ -3684,18 +3626,10 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 		}
-		if req.Msg.ExpectedVersion > 0 && req.Msg.ExpectedVersion != wi.Version {
+		canonicalTarget, err := s.guardTransition(ctx, postgres.SessionContext{}, caller, wi, req.Msg)
+		if err != nil {
 			s.State.mu.Unlock()
-			return nil, connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
-		}
-		canonicalTarget, cErr := canonicalizeTargetLifecycleState(wi.Kind, req.Msg.TargetLifecycleState)
-		if cErr != nil {
-			s.State.mu.Unlock()
-			return nil, cErr
-		}
-		if gErr := s.evaluateWorkItemTransitionGuard(ctx, postgres.SessionContext{}, wi, canonicalTarget); gErr != nil {
-			s.State.mu.Unlock()
-			return nil, gErr
+			return nil, err
 		}
 		wasTerminal := sla.IsTerminal(wi.LifecycleState)
 		now := timestamppb.Now()
@@ -3704,7 +3638,18 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			s.State.mu.Unlock()
 			return nil, err
 		}
+		var cleared []string
+		if r := req.Msg.Remediation; r != nil {
+			cleared, err = s.State.remediateLocked(caller, wi, canonicalTarget, req.Msg.StatusChangeReason, r)
+			if err != nil {
+				s.State.mu.Unlock()
+				return nil, err
+			}
+		}
 		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, schedule)
+		if r := req.Msg.Remediation; r != nil {
+			s.State.appendAgentFramesLocked(s.State.agentExecs[r.AgentExecutionId], incidentFrame(wi, r, cleared))
+		}
 		vis := req.Msg.CommentVisibility
 		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
 			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
@@ -3733,6 +3678,11 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		clonedWI := proto.Clone(wi).(*v1.WorkItem)
 		cons := s.State.nextConsistency()
 		s.State.mu.Unlock()
+		for _, alarmID := range cleared {
+			if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, "", alarmID, "alarm_cleared"); err != nil {
+				return nil, err
+			}
+		}
 		if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
 			if err := s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState)); err != nil {
 				return nil, err
@@ -3742,7 +3692,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, err
 			}
 		}
-		return &v1.TransitionWorkItemResponse{
+		return &v1.TransitionWorkItemResponse{ClearedAlarmIds: cleared,
 			WorkItem:    clonedWI,
 			Consistency: cons,
 			AuditSeal:   seal,
