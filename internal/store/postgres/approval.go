@@ -285,12 +285,39 @@ func emitApprovalTx(ctx context.Context, tx pgx.Tx, apr *v1.ApprovalRequestSumma
 
 func expireExecutionApprovalsTx(ctx context.Context, tx pgx.Tx, tenant, execution string) error {
 	rows, err := tx.Query(ctx, `UPDATE public.approval_requests
-		SET status='expired',resolved_at=now(),version=version+1
+		SET status='expired',resolved_at=LEAST(now(),expires_at),version=version+1
 		WHERE tenant_id=$1 AND agent_execution_id=$2 AND status='pending'
 		RETURNING `+approvalSelectCols, tenant, execution)
 	if err != nil {
 		return err
 	}
+	return publishExpiredApprovals(ctx, tx, rows)
+}
+
+// The database clock also gates votes. Lock only the due proposals in this
+// provider so another replica can process a disjoint batch without waiting.
+func (s *Store) ExpireDueApprovals(ctx context.Context, providerID string) error {
+	sess := SessionContext{ScopeMode: "system_projector", ProviderID: providerID}
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `WITH due AS (
+            SELECT a.id FROM public.approval_requests a
+            JOIN public.tenants t ON t.id=a.tenant_id
+            WHERE a.status='pending' AND a.expires_at<=statement_timestamp()
+              AND t.provider_id=$1::uuid AND t.status<>'shredded'
+            ORDER BY a.expires_at,a.id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
+        )
+        UPDATE public.approval_requests
+           SET status='expired',resolved_at=expires_at,version=version+1
+         WHERE id IN (SELECT id FROM due) AND status='pending'
+         RETURNING `+approvalSelectCols, providerID)
+		if err != nil {
+			return err
+		}
+		return publishExpiredApprovals(ctx, tx, rows)
+	})
+}
+
+func publishExpiredApprovals(ctx context.Context, tx pgx.Tx, rows pgx.Rows) error {
 	items, err := readApprovals(rows)
 	if err != nil {
 		return err

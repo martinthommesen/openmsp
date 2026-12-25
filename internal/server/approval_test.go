@@ -3,11 +3,13 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestTerminalFrameExpiresPendingApprovals(t *testing.T) {
@@ -324,5 +326,33 @@ func TestApprovalChecksLivePolicyAndBindingBeforeVoting(t *testing.T) {
 				t.Fatalf("failed vote changed request: %v", got)
 			}
 		})
+	}
+}
+
+func TestApprovalDeadlineSweep(t *testing.T) {
+	st, cp, _, lead, _ := v101StartMemServer(t)
+	ctx := t.Context()
+	st.mu.Lock()
+	apr := st.approvals[id.DemoApprovalApr501ID]
+	deadline := time.Now().UTC().Add(-time.Minute)
+	apr.ExpiresAt = timestamppb.New(deadline)
+	vote := &v1.DecideApprovalRequestRequest{
+		TenantId: apr.TenantId, ApprovalRequestId: apr.Id, IdempotencyKey: id.NewV7(),
+		ExpectedPayloadJcsSha256: apr.CurrentPayloadJcsSha256, Approved: true,
+	}
+	st.mu.Unlock()
+	if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(vote, lead)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("late vote before sweep: %v", err)
+	}
+	for range 2 {
+		if err := st.expireDueApprovals(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.expireExecutionApprovalsLocked(st.agentExecs[apr.AgentExecutionId])
+	if apr.Status != "EXPIRED" || apr.Version != 2 || !deadline.Equal(apr.ResolvedAt.AsTime()) || len(apr.Decisions) != 0 {
+		t.Fatalf("late approval: %v", apr)
 	}
 }

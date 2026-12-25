@@ -12,6 +12,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func (s *State) emitApprovalLocked(apr *v1.ApprovalRequestSummary) {
@@ -22,11 +23,34 @@ func (s *State) emitApprovalLocked(apr *v1.ApprovalRequestSummary) {
 func (s *State) expireExecutionApprovalsLocked(ex *v1.AgentExecution) {
 	for _, apr := range s.approvals {
 		if apr.TenantId == ex.TenantId && apr.AgentExecutionId == ex.Id && apr.Status == "PENDING" {
-			apr.Status = "EXPIRED"
-			apr.ResolvedAt = ex.CompletedAt
-			s.emitApprovalLocked(apr)
+			s.expireApprovalLocked(apr, ex.CompletedAt)
 		}
 	}
+}
+
+func (s *State) expireApprovalLocked(apr *v1.ApprovalRequestSummary, when *timestamppb.Timestamp) {
+	if apr.ExpiresAt != nil && apr.ExpiresAt.AsTime().Before(when.AsTime()) {
+		when = apr.ExpiresAt
+	}
+	apr.Status = "EXPIRED"
+	apr.ResolvedAt = when
+	s.emitApprovalLocked(apr)
+}
+
+func (s *State) expireDueApprovals(ctx context.Context) error {
+	if s.PGStore != nil {
+		provider, _ := s.ProviderIDs()
+		return s.PGStore.ExpireDueApprovals(ctx, provider)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	for _, apr := range s.approvals {
+		if apr.Status == "PENDING" && apr.ExpiresAt != nil && !apr.ExpiresAt.AsTime().After(now) {
+			s.expireApprovalLocked(apr, apr.ExpiresAt)
+		}
+	}
+	return nil
 }
 
 func peerJIT(apr *v1.ApprovalRequestSummary) bool {

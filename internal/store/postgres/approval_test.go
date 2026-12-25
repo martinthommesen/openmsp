@@ -14,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestApprovalVersionsSurviveAmendmentAndCancellation(t *testing.T) {
@@ -69,17 +70,27 @@ func TestApprovalVersionsSurviveAmendmentAndCancellation(t *testing.T) {
 		t.Fatal("stale edit replaced current proposal")
 	}
 	read(3, "PENDING", 0)
-	if _, _, err := st.CancelAgentExecutionAtomic(ctx, sess, tenant, ex.Id, nil); err != nil {
+	cancelled, _, err := st.CancelAgentExecutionAtomic(ctx, sess, tenant, ex.Id, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	read(4, "EXPIRED", 0)
+	expired := read(4, "EXPIRED", 0)
+	if expired.ResolvedAt == nil || !expired.ResolvedAt.AsTime().Equal(cancelled.CompletedAt.AsTime()) {
+		t.Fatalf("approval closed at %v on cancellation at %v", expired.ResolvedAt, cancelled.CompletedAt)
+	}
+	checkApprovalStreamVersions(t, st, tenant, apr.Id, 1, 2, 3, 4)
+}
+
+func checkApprovalStreamVersions(t *testing.T, st *Store, tenant, approval string, want ...int64) {
+	t.Helper()
+	ctx := t.Context()
 	if err := st.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
 		var versions []int64
 		if err := tx.QueryRow(ctx, `SELECT array_agg(entity_version ORDER BY entity_version) FROM public.wal_relay_events
-		       WHERE tenant_id=$1 AND entity_type='approval_request' AND entity_id=$2`, tenant, apr.Id).Scan(&versions); err != nil {
+		       WHERE tenant_id=$1 AND entity_type='approval_request' AND entity_id=$2`, tenant, approval).Scan(&versions); err != nil {
 			return err
 		}
-		if !slices.Equal(versions, []int64{1, 2, 3, 4}) {
+		if !slices.Equal(versions, want) {
 			t.Fatalf("approval versions on the stream: %v", versions)
 		}
 		return nil
@@ -224,4 +235,71 @@ func TestWorkerDecisionWaitsForUncommittedVote(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+}
+
+func TestApprovalDeadlineSweep(t *testing.T) {
+	st, provider, tenant, _, sess := openHardeningTestStore(t)
+	ctx := t.Context()
+	body, digest, err := audit.CanonicalizeJCS(map[string]any{"durationSeconds": 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(in time.Duration) *v1.ApprovalRequestSummary {
+		t.Helper()
+		apr := &v1.ApprovalRequestSummary{
+			TenantId: tenant, SubjectKind: "JIT_BREAK_GLASS", RequesterPseudonymId: id.NewV7(),
+			CurrentPayloadJson: string(body), CurrentPayloadJcsSha256: digest,
+			ExpiresAt: timestamppb.New(time.Now().UTC().Add(in).Truncate(time.Microsecond)),
+			Quorum:    &v1.RequiredApprovalQuorum{EnforceFourEyes: true},
+		}
+		if _, err := st.CreateApprovalRequest(ctx, sess, apr, nil); err != nil {
+			t.Fatal(err)
+		}
+		return apr
+	}
+	locked, due, later := create(-2*time.Minute), create(-time.Minute), create(time.Hour)
+	check := func(apr *v1.ApprovalRequestSummary, status string) {
+		t.Helper()
+		got, err := st.GetApprovalRequest(ctx, sess, tenant, apr.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != status || len(got.Decisions) != 0 {
+			t.Fatalf("want %s: %v", status, got)
+		}
+		if status == "PENDING" {
+			if got.Version != 1 || got.ResolvedAt != nil {
+				t.Fatalf("changed pending proposal: %v", got)
+			}
+		} else if got.Version != 2 || !apr.ExpiresAt.AsTime().Equal(got.ResolvedAt.AsTime()) {
+			t.Fatalf("wrong resolution: %v", got)
+		}
+	}
+	if err := st.ExpireDueApprovals(ctx, id.NewV7()); err != nil {
+		t.Fatal(err)
+	}
+	check(due, "PENDING")
+	// A concurrent decision holds one row. The other proposal must still close.
+	if err := st.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM public.approval_requests WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, locked.Id); err != nil {
+			return err
+		}
+		tick, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return st.ExpireDueApprovals(tick, provider)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(locked, "PENDING")
+	check(due, "EXPIRED")
+	for range 2 {
+		if err := st.ExpireDueApprovals(ctx, provider); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(locked, "EXPIRED")
+	check(later, "PENDING")
+	checkApprovalStreamVersions(t, st, tenant, due.Id, 1, 2)
+	checkApprovalStreamVersions(t, st, tenant, locked.Id, 1, 2)
+	checkApprovalStreamVersions(t, st, tenant, later.Id, 1)
 }
