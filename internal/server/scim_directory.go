@@ -20,6 +20,8 @@ import (
 
 func writeSCIMSaveError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, scim.ErrUnknownMember):
+		writeSCIMError(w, http.StatusBadRequest, "invalidValue", scim.ErrUnknownMember.Error())
 	case errors.Is(err, postgres.ErrVersionConflict):
 		writeSCIMError(w, http.StatusConflict, "", "The resource changed. Read it again before retrying.")
 	case errors.Is(err, subject.ErrIdentityConflict), errors.Is(err, subject.ErrErased), isPostgresUniqueViolation(err):
@@ -63,17 +65,11 @@ func (s *State) readSCIMUser(ctx context.Context, sess postgres.SessionContext, 
 	return cache[rec.InternalEntityID], nil
 }
 
-func (s *ControlPlaneServer) updateSCIMUser(ctx context.Context, w http.ResponseWriter, sess postgres.SessionContext, tokenID string, rec scim.Identity, display, email string, current *v1.ResolvedSubject) {
+func (s *ControlPlaneServer) updateSCIMUser(ctx context.Context, w http.ResponseWriter, sess postgres.SessionContext, rec scim.Identity, display, email string, current *v1.ResolvedSubject) {
 	saved, resolved, err := s.State.saveSCIMUser(ctx, sess, rec, display, email, current)
 	if err != nil {
 		writeSCIMSaveError(w, err)
 		return
-	}
-	if !saved.Active {
-		if err = s.deprovisionSCIMSubject(ctx, saved.TenantID, tokenID, saved.InternalEntityID); err != nil {
-			writeSCIMSaveError(w, err)
-			return
-		}
 	}
 	writeSCIMJSON(w, http.StatusOK, formatSCIMUserResource(saved, resolved))
 }
@@ -105,6 +101,9 @@ func (s *State) stageIdentityLocked(rec *scim.Identity) (int, error) {
 	} else if index < 0 {
 		return -1, postgres.ErrVersionConflict
 	}
+	if !rec.UpdatedAt.Before(now) {
+		now = rec.UpdatedAt.Add(time.Nanosecond)
+	}
 	rec.UpdatedAt = now
 	return index, nil
 }
@@ -120,6 +119,30 @@ func (s *State) commitIdentityLocked(rec scim.Identity, index int) {
 	s.scimExternalIds[rec.TenantID] = list
 }
 
+// SCIM identities, access changes and the audit entry have one commit point.
+// The memory implementation serializes those steps under the same directory lock.
+func (s *State) writeSCIM(ctx context.Context, sess postgres.SessionContext, fn func(context.Context) error) error {
+	if s.PGStore == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.checkDirectoryLocked(sess.WriteTenantID); err != nil {
+			return err
+		}
+		return fn(ctx)
+	}
+	op, err := s.PGStore.WithDeliveries(ctx, sess, fn)
+	if err != nil {
+		return err
+	}
+	return s.completeCommand(ctx, op)
+}
+
+func (s *State) auditSCIM(ctx context.Context, sess postgres.SessionContext, action, target string, fields map[string]any) error {
+	caller := CallerPrincipal{SubjectID: sess.ActorPseudonymID, Role: sess.ActorRole, BoundTenantID: sess.WriteTenantID}
+	_, err := s.AppendAuditContext(ctx, sess, sess.WriteTenantID, caller, action, target, fields)
+	return err
+}
+
 func (s *State) saveSCIMUser(ctx context.Context, sess postgres.SessionContext, rec scim.Identity, display, email string, current *v1.ResolvedSubject) (scim.Identity, *v1.ResolvedSubject, error) {
 	r := subject.Registration{ID: rec.InternalEntityID, ExternalID: rec.ScimExternalID, DisplayName: display, Email: email, Guest: current.GetIsExternalGuest()}
 	if email != "" {
@@ -127,44 +150,132 @@ func (s *State) saveSCIMUser(ctx context.Context, sess postgres.SessionContext, 
 	}
 	expected := current.GetProfileVersion()
 	rec.DisplayLabel = ""
-	if s.PGStore != nil {
-		return s.PGStore.SaveSCIMUser(ctx, sess, rec, r, expected)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx, err := s.stageIdentityLocked(&rec)
-	if err != nil {
-		return scim.Identity{}, nil, err
-	}
-	res, err := s.registerSubjectLocked(rec.TenantID, r, expected)
-	if err != nil {
-		return scim.Identity{}, nil, err
-	}
-	s.subjects[rec.TenantID][res.SubjectPseudonymId].directoryHistory.record(rec.UpdatedAt, rec.Active)
-	s.commitIdentityLocked(rec, idx)
-	return rec, res, nil
+	var profile *v1.ResolvedSubject
+	err := s.writeSCIM(ctx, sess, func(ctx context.Context) error {
+		var err error
+		var entry *subjectVaultEntry
+		var idx int
+		if db := s.PGStore; db != nil {
+			rec, profile, err = db.SaveSCIMUser(ctx, sess, rec, r, expected)
+		} else {
+			idx, err = s.stageIdentityLocked(&rec)
+			if err != nil {
+				return err
+			}
+			entry, err = s.stageSubjectLocked(rec.TenantID, r, expected)
+			if err == nil {
+				profile = entry.Resolved
+				rec.InternalEntityID = profile.SubjectPseudonymId
+			}
+		}
+		if err != nil {
+			return err
+		}
+		action := "scim.user_provisioned"
+		if expected > 0 {
+			action = "scim.user_updated"
+		}
+		if !rec.Active {
+			action = "scim.user_deprovisioned"
+			if err := s.withdrawDirectoryAccess(ctx, sess, rec.TenantID, rec.InternalEntityID, scim.Withdrawal{}); err != nil {
+				return err
+			}
+		}
+		if err := s.auditSCIM(ctx, sess, action, "openmsp://subject/"+rec.InternalEntityID, map[string]any{"subject_pseudonym_id": rec.InternalEntityID, "active": rec.Active}); err != nil {
+			return err
+		}
+		if entry != nil {
+			entry.directoryHistory.record(rec.UpdatedAt, rec.Active)
+			entry.directoryDisabled = !rec.Active
+			s.subjects[rec.TenantID][rec.InternalEntityID] = entry
+			s.commitIdentityLocked(rec, idx)
+		}
+		return nil
+	})
+	return rec, profile, err
 }
 
-func (s *State) saveSCIMGroup(ctx context.Context, sess postgres.SessionContext, rec scim.Identity) (scim.Identity, error) {
-	if s.PGStore != nil {
-		return s.PGStore.SaveSCIMGroup(ctx, sess, rec)
+func (s *State) deleteSCIMUser(ctx context.Context, sess postgres.SessionContext, rec scim.Identity) error {
+	return s.writeSCIM(ctx, sess, func(ctx context.Context) error {
+		if err := s.withdrawDirectoryAccess(ctx, sess, rec.TenantID, rec.InternalEntityID, scim.Withdrawal{RemoveUser: true, Reviewed: &rec}); err != nil {
+			return err
+		}
+		return s.auditSCIM(ctx, sess, "scim.user_deleted", "openmsp://subject/"+rec.InternalEntityID, map[string]any{"subject_pseudonym_id": rec.InternalEntityID})
+	})
+}
+
+func (s *State) saveSCIMGroup(ctx context.Context, sess postgres.SessionContext, rec scim.Identity, previous []string) (scim.Identity, error) {
+	members, err := scim.MemberIDs(rec.MemberIDs)
+	if err != nil {
+		return rec, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	rec.MemberIDs = members
+	action := "scim.group_updated"
+	if rec.ID == "" {
+		action = "scim.group_provisioned"
+	}
+	err = s.writeSCIM(ctx, sess, func(ctx context.Context) error {
+		if db := s.PGStore; db != nil {
+			saved, err := db.SaveSCIMGroup(ctx, sess, rec)
+			if err != nil {
+				return err
+			}
+			rec = saved
+			if err := s.syncTeamMembers(ctx, rec, previous); err != nil {
+				return err
+			}
+		} else {
+			saved, err := s.saveSCIMGroupLocked(ctx, rec, previous)
+			if err != nil {
+				return err
+			}
+			rec = saved
+		}
+		return s.auditSCIM(ctx, sess, action, "openmsp://team/"+rec.InternalEntityID, map[string]any{"member_count": len(rec.MemberIDs)})
+	})
+	return rec, err
+}
+
+func (s *State) syncTeamMembers(ctx context.Context, group scim.Identity, previous []string) error {
+	// Apply only the changes to this team, with removals ahead of additions.
+	rel := func(user string) authz.Relationship {
+		return authz.Relationship{ResourceType: authz.TypeTeam, ResourceID: group.InternalEntityID, Relation: "member", SubjectType: authz.TypeUser, SubjectID: user}
+	}
+	before := make(map[string]bool, len(previous))
+	for _, mid := range previous {
+		before[mid] = true
+	}
+	var remove, add []authz.Relationship
+	for _, mid := range group.MemberIDs {
+		if !before[mid] {
+			add = append(add, rel(mid))
+		}
+		delete(before, mid)
+	}
+	for mid := range before {
+		remove = append(remove, rel(mid))
+	}
+	return s.writeRelationships(ctx, group.TenantID, authz.Changes{Delete: remove, Touch: add})
+}
+
+func (s *State) saveSCIMGroupLocked(ctx context.Context, rec scim.Identity, previous []string) (scim.Identity, error) {
 	idx, err := s.stageIdentityLocked(&rec)
 	if err != nil {
-		return scim.Identity{}, err
+		return rec, err
 	}
 	tenant := rec.TenantID
-	for _, mid := range rec.MemberIDs {
-		if entry := s.subjects[tenant][mid]; entry != nil && entry.Resolved.GetIsShredded() {
-			return scim.Identity{}, postgres.ErrVersionConflict
+	active := map[string]bool{}
+	for _, user := range s.scimExternalIds[tenant] {
+		if user.ResourceKind == "User" {
+			entry := s.subjects[tenant][user.InternalEntityID]
+			if entry != nil && !entry.Resolved.GetIsShredded() {
+				active[user.InternalEntityID] = user.Active
+			}
 		}
 	}
-	for _, user := range s.scimExternalIds[tenant] {
-		if user.ResourceKind == "User" && !user.Active && slices.Contains(rec.MemberIDs, user.InternalEntityID) {
-			return scim.Identity{}, postgres.ErrVersionConflict
-		}
+	rec.MemberIDs, err = scim.ActiveMembers(rec.MemberIDs, active)
+	if err != nil {
+		return rec, err
 	}
 	slug, alternative := rec.TeamSlugs()
 	var team *v1.Team
@@ -185,6 +296,9 @@ func (s *State) saveSCIMGroup(ctx context.Context, sess postgres.SessionContext,
 	if taken && conflict {
 		return scim.Identity{}, subject.ErrIdentityConflict
 	}
+	if err := s.syncTeamMembers(ctx, rec, previous); err != nil {
+		return rec, err
+	}
 	if team == nil {
 		team = &v1.Team{Id: rec.InternalEntityID, TenantId: tenant, CreatedAt: timestamppb.Now()}
 		s.teams[tenant] = append(s.teams[tenant], team)
@@ -194,41 +308,86 @@ func (s *State) saveSCIMGroup(ctx context.Context, sess postgres.SessionContext,
 	return rec, nil
 }
 
-// In memory the caller holds mu across the subject check and directory change.
-// In PostgreSQL, erasure queues permission and cache revocation in its command.
-func (s *State) withdrawDirectoryAccess(ctx context.Context, sess postgres.SessionContext, tenant, pid string, erase bool) error {
-	var teams []*v1.Team
-	if s.PGStore != nil {
-		linked, err := s.PGStore.WithdrawDirectoryAccess(ctx, sess, tenant, pid, erase)
-		if err != nil || !linked {
+func (s *State) deleteSCIMGroup(ctx context.Context, sess postgres.SessionContext, rec scim.Identity) error {
+	tenant, team := rec.TenantID, rec.InternalEntityID
+	return s.writeSCIM(ctx, sess, func(ctx context.Context) error {
+		var retained bool
+		if db := s.PGStore; db != nil {
+			var err error
+			retained, err = db.DeleteSCIMGroup(ctx, sess, rec)
+			if err != nil {
+				return err
+			}
+		} else {
+			if _, err := s.stageIdentityLocked(&rec); err != nil {
+				return err
+			}
+			retained = s.teamInUseLocked(tenant, team)
+		}
+		if err := s.submitDelivery(ctx, tenant, commandDelivery{Action: "purge_team", Team: team}); err != nil {
 			return err
 		}
+		if s.PGStore == nil {
+			s.scimExternalIds[tenant] = slices.DeleteFunc(s.scimExternalIds[tenant], func(r scim.Identity) bool { return r.ID == rec.ID })
+			s.scimGroupMappings[tenant] = slices.DeleteFunc(s.scimGroupMappings[tenant], func(m *v1.ScimGroupRoleMapping) bool { return m.GroupId == team })
+			if !retained {
+				s.teams[tenant] = slices.DeleteFunc(s.teams[tenant], func(t *v1.Team) bool { return t.Id == team })
+			}
+		}
+		return s.auditSCIM(ctx, sess, "scim.group_deleted", "openmsp://team/"+team, map[string]any{"team_retained": retained})
+	})
+}
+
+func (s *State) teamInUseLocked(tenant, team string) bool {
+	for _, item := range s.workItems {
+		if item.TenantId == tenant && item.AssignedTeamId == team {
+			return true
+		}
+	}
+	return s.teamHasPagingLocked(tenant, team)
+}
+
+func (s *State) teamHasPagingLocked(tenant, team string) bool {
+	return slices.ContainsFunc(s.oncallSchedules[tenant], func(row *v1.OnCallSchedule) bool { return row.TeamId == team }) ||
+		slices.ContainsFunc(s.escalationPolicies[tenant], func(row *v1.EscalationPolicy) bool { return row.TeamId == team }) ||
+		slices.ContainsFunc(s.incidentPages[tenant], func(row *v1.IncidentPage) bool { return row.TeamId == team })
+}
+
+// In memory the caller holds mu across the subject check and directory change.
+// In PostgreSQL, erasure queues permission and cache revocation in its command.
+func (s *State) withdrawDirectoryAccess(ctx context.Context, sess postgres.SessionContext, tenant, pid string, change scim.Withdrawal) error {
+	var teams []*v1.Team
+	if s.PGStore != nil {
+		if err := s.PGStore.WithdrawDirectoryAccess(ctx, sess, tenant, pid, change); err != nil {
+			return err
+		}
+		var err error
 		teams, err = s.PGStore.ListTeamsByTenant(ctx, sess, tenant)
 		if err != nil {
 			return err
 		}
 	} else {
-		linked := slices.ContainsFunc(s.scimExternalIds[tenant], func(rec scim.Identity) bool {
-			return rec.ResourceKind == "User" && rec.InternalEntityID == pid || rec.ResourceKind == "Group" && slices.Contains(rec.MemberIDs, pid)
-		})
-		if !linked {
-			return nil
+		if change.Reviewed != nil {
+			checked := *change.Reviewed
+			if _, err := s.stageIdentityLocked(&checked); err != nil {
+				return err
+			}
 		}
 		teams = s.teams[tenant]
 	}
-	d := commandDelivery{Action: "withdraw_directory_access", Actor: pid, EventID: id.NewV7()}
-	for rel := range allowedPartyRoleRelations {
-		if rel == "active_agent" {
-			continue
-		}
-		d.Relationships = append(d.Relationships, authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: rel, SubjectType: authz.TypeUser, SubjectID: pid})
+	var remove []authz.Relationship
+	for _, rel := range userPartyRelations {
+		remove = append(remove, authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: rel, SubjectType: authz.TypeUser, SubjectID: pid})
 	}
 	for _, team := range teams {
 		for _, rel := range []string{"member", "lead"} {
-			d.Relationships = append(d.Relationships, authz.Relationship{ResourceType: authz.TypeTeam, ResourceID: team.Id, Relation: rel, SubjectType: authz.TypeUser, SubjectID: pid})
+			remove = append(remove, authz.Relationship{ResourceType: authz.TypeTeam, ResourceID: team.Id, Relation: rel, SubjectType: authz.TypeUser, SubjectID: pid})
 		}
 	}
-	if err := s.submitDelivery(ctx, tenant, d); err != nil {
+	if err := s.updateRelationships(ctx, tenant, remove, true); err != nil {
+		return err
+	}
+	if err := s.submitDelivery(ctx, tenant, commandDelivery{Action: "withdraw_directory_access", Actor: pid, EventID: id.NewV7()}); err != nil {
 		return err
 	}
 	if s.PGStore != nil {
@@ -243,20 +402,17 @@ func (s *State) withdrawDirectoryAccess(ctx context.Context, sess postgres.Sessi
 	}
 	delete(s.jitGrants, tenant+"|"+pid)
 	s.scimExternalIds[tenant] = slices.DeleteFunc(s.scimExternalIds[tenant], func(rec scim.Identity) bool {
-		return erase && rec.ResourceKind == "User" && rec.InternalEntityID == pid
+		return change.RemoveUser && rec.ResourceKind == "User" && rec.InternalEntityID == pid
 	})
 	for i := range s.scimExternalIds[tenant] {
 		rec := &s.scimExternalIds[tenant][i]
-		if rec.ResourceKind == "User" && rec.InternalEntityID == pid {
-			rec.Active = false
-			rec.UpdatedAt = now
-		}
 		if rec.ResourceKind == "Group" && slices.Contains(rec.MemberIDs, pid) {
 			rec.MemberIDs = slices.DeleteFunc(rec.MemberIDs, func(mid string) bool { return mid == pid })
 			rec.UpdatedAt = now
 		}
 	}
-	if entry := s.subjects[tenant][pid]; entry != nil {
+	if entry := s.subjects[tenant][pid]; change.RemoveUser && entry != nil {
+		entry.directoryDisabled = true
 		entry.directoryHistory.record(now, false)
 	}
 	s.emitDeltaLocked(tenant, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, "*", 0, v1.DeltaKind_DELTA_KIND_TOMBSTONE_SCOPE, nil)

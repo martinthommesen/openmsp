@@ -48,10 +48,10 @@ func TestPostgresJITGrantBoundToApprovedRequest(t *testing.T) {
 	if err := st.PGStore.UpdateTenant(ctx, sess, org, org.Version); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Authz.UpsertRelationships(ctx, []authz.Relationship{
+	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "msp_jit_peer_approver", SubjectType: authz.TypeUser, SubjectID: actor.SubjectID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "msp_jit_peer_approver", SubjectType: authz.TypeUser, SubjectID: user},
-	}); err != nil {
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	exerciseJIT(t, cp, tenant, response.Msg.WorkItem.DisplayKey, operator, lead, user)

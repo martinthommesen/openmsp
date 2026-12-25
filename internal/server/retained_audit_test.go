@@ -22,7 +22,7 @@ func TestPostgresRetainedAuditAfterTenantPurge(t *testing.T) {
 	_, token := bearerOption(t, st, auditor.SubjectID, auditor.Role, "")
 	relation := []authz.Relationship{{ResourceType: authz.TypeProviderOrg, ResourceID: sess.ProviderID,
 		Relation: "compliance_auditor", SubjectType: authz.TypeUser, SubjectID: auditor.SubjectID}}
-	if _, err := st.Authz.UpsertRelationships(ctx, relation); err != nil {
+	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: relation}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AppendAuditContext(ctx, sess, tenant, actor, "tenant.offboarding_initiated", "openmsp://tenant/"+tenant, map[string]any{"case": "test"}); err != nil {
@@ -57,11 +57,11 @@ func TestPostgresRetainedAuditAfterTenantPurge(t *testing.T) {
 	if _, err := cp.authorizeUsageStatementReadSession(ctx, auditor, tenant); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("retained audit scope leaked into billing: %v", err)
 	}
-	if _, err := st.Authz.DeleteRelationships(ctx, relation); err != nil {
+	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Delete: relation}); err != nil {
 		t.Fatal(err)
 	}
 	relation[0].ResourceID = id.NewV7()
-	if _, err := st.Authz.UpsertRelationships(ctx, relation); err != nil {
+	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: relation}); err != nil {
 		t.Fatal(err)
 	}
 	if err := verify(); connect.CodeOf(err) != connect.CodePermissionDenied {

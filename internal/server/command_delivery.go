@@ -19,18 +19,18 @@ import (
 // These requests describe repeatable changes. Never persist credentials,
 // bearer tokens, or relative grant durations in a delivery.
 type commandDelivery struct {
-	EventID       string               `json:"event_id,omitempty"`
-	Role          string               `json:"role,omitempty"`
-	Alarm         string               `json:"alarm,omitempty"`
-	SLA           *sla.Escalation      `json:"sla,omitempty"`
-	Action        string               `json:"action"`
-	Relationships []authz.Relationship `json:"relationships,omitempty"`
-	Actor         string               `json:"actor,omitempty"`
-	Ticket        string               `json:"ticket,omitempty"`
-	ExpiresAt     *time.Time           `json:"expires_at,omitempty"`
-	MaxAllowedAt  *time.Time           `json:"max_allowed_at,omitempty"`
-	Team          string               `json:"team,omitempty"`
-	ObjectKey     string               `json:"object_key,omitempty"`
+	EventID string          `json:"event_id,omitempty"`
+	Role    string          `json:"role,omitempty"`
+	Alarm   string          `json:"alarm,omitempty"`
+	SLA     *sla.Escalation `json:"sla,omitempty"`
+	Action  string          `json:"action"`
+	authz.Changes
+	Actor        string     `json:"actor,omitempty"`
+	Ticket       string     `json:"ticket,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	MaxAllowedAt *time.Time `json:"max_allowed_at,omitempty"`
+	Team         string     `json:"team,omitempty"`
+	ObjectKey    string     `json:"object_key,omitempty"`
 }
 
 func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDelivery) error {
@@ -53,11 +53,35 @@ func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDeli
 }
 
 func (s *State) updateRelationships(ctx context.Context, tenant string, rels []authz.Relationship, remove bool) error {
-	action := "upsert_relationships"
+	changes := authz.Changes{Touch: rels}
 	if remove {
-		action = "delete_relationships"
+		changes = authz.Changes{Delete: rels}
 	}
-	return s.submitDelivery(ctx, tenant, commandDelivery{Action: action, Relationships: rels})
+	return s.writeRelationships(ctx, tenant, changes)
+}
+
+// Keep mixed updates atomic up to SpiceDB's default limit. Larger imports
+// use ordered, individually retryable batches. Finish removals first.
+func (s *State) writeRelationships(ctx context.Context, tenant string, changes authz.Changes) error {
+	if s.PGStore == nil {
+		// Without durable recovery, the whole change must succeed or fail.
+		if len(changes.Touch)+len(changes.Delete) == 0 {
+			return nil
+		}
+		return s.submitDelivery(ctx, tenant, commandDelivery{Action: "write_relationships", Changes: changes})
+	}
+	const batchSize = 1000
+	for len(changes.Delete)+len(changes.Touch) > 0 {
+		deletes := min(len(changes.Delete), batchSize)
+		touches := min(len(changes.Touch), batchSize-deletes)
+		batch := authz.Changes{Delete: changes.Delete[:deletes], Touch: changes.Touch[:touches]}
+		if err := s.submitDelivery(ctx, tenant, commandDelivery{Action: "write_relationships", Changes: batch}); err != nil {
+			return err
+		}
+		changes.Delete = changes.Delete[deletes:]
+		changes.Touch = changes.Touch[touches:]
+	}
+	return nil
 }
 
 func (s *State) grantJIT(ctx context.Context, tenant, actor, ticket string, expires, ceiling time.Time) error {
@@ -113,11 +137,6 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 		if !id.IsUUID(d.Actor) || d.EventID == "" {
 			return errors.New("invalid directory access revocation")
 		}
-		zed, err = s.Authz.DeleteRelationships(ctx, d.Relationships)
-		if err != nil {
-			return err
-		}
-		s.RecordZedToken(zed)
 		zed, err = s.Authz.RevokeJITElevation(ctx, tenant, d.Actor)
 		if err != nil {
 			return err
@@ -130,10 +149,8 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 				return err
 			}
 		}
-	case "upsert_relationships":
-		zed, err = s.Authz.UpsertRelationships(ctx, d.Relationships)
-	case "delete_relationships":
-		zed, err = s.Authz.DeleteRelationships(ctx, d.Relationships)
+	case "write_relationships":
+		zed, err = s.Authz.WriteRelationships(ctx, d.Changes)
 	case "grant_jit":
 		if d.ExpiresAt == nil || d.MaxAllowedAt == nil || !id.IsUUID(d.Actor) {
 			return errors.New("invalid JIT delivery")

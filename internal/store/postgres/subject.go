@@ -36,6 +36,9 @@ func lockSubject(ctx context.Context, tx pgx.Tx, tenant string, r subject.Regist
 		return subjectKey{}, false, err
 	}
 	candidate := r.CandidateID()
+	if err := lockEnrollment(ctx, tx, tenant, candidate); err != nil {
+		return subjectKey{}, false, err
+	}
 	args := []any{tenant, candidate, nullableString(r.ExternalID), nullableString(r.EmailHMAC)}
 	tag, err := tx.Exec(ctx, `INSERT INTO public.subject_encryption_keys
         (tenant_id,subject_pseudonym_id,external_idp_subject,email_hmac_sha256)

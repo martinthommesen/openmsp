@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/scim"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 )
@@ -102,16 +104,78 @@ func embeddedTenantRequirement(caller CallerPrincipal, t *v1.Tenant) tenantRequi
 	return allowTenant
 }
 
+// A token can outlive deprovisioning or a removed grant. Intersect it with
+// the client's current assignments, including while delivery is pending.
+func (s *State) clientGrantLocked(caller CallerPrincipal, tenant, permission string) bool {
+	if !caller.IsClientRole() {
+		return true
+	}
+	user := id.CanonicalOrV5("actor", caller.SubjectID)
+	if s.checkGrantLocked(tenant, user) != nil {
+		return false
+	}
+	var roles []string
+	managed := false
+	for _, row := range s.partyRoles[tenant] {
+		if row.EngagedSubjectId == user {
+			managed = true
+			if row.Status == "approved" {
+				roles = append(roles, row.SpicedbRelation)
+			}
+		}
+	}
+	directory := s.scimExternalIds[tenant]
+	if slices.ContainsFunc(directory, func(r scim.Identity) bool { return r.ResourceKind == "User" && r.InternalEntityID == user }) {
+		managed = true
+		for _, g := range directory {
+			if g.ResourceKind == "Group" && g.Active && slices.Contains(g.MemberIDs, user) {
+				for _, m := range s.scimGroupMappings[tenant] {
+					if m.GroupId == g.InternalEntityID {
+						roles = append(roles, m.SpicedbRelation)
+					}
+				}
+			}
+		}
+	}
+	return !managed || authz.ClientAllows(permission, func(r string) bool { return slices.Contains(roles, r) })
+}
+
+func (s *State) clientGrant(ctx context.Context, caller CallerPrincipal, permission string) (bool, error) {
+	if !caller.IsClientRole() {
+		return true, nil
+	}
+	tenant := caller.BoundTenantID
+	if !id.IsUUID(tenant) {
+		return false, nil
+	}
+	if s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.clientGrantLocked(caller, tenant, permission), nil
+	}
+	provider, _ := s.ProviderIDs()
+	sess := postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider, AuthorizedTenantIDs: []string{tenant}}
+	roles, managed, err := s.PGStore.ClientGrants(ctx, sess, tenant, id.CanonicalOrV5("actor", caller.SubjectID))
+	if err != nil {
+		return false, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read current directory access: %w", err))
+	}
+	return !managed || authz.ClientAllows(permission, func(r string) bool { return slices.Contains(roles, r) }), nil
+}
+
 func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) bool {
+	return s.tenantPermissionLocked(caller, tenantID, "access_client_portal")
+}
+
+func (s *State) tenantPermissionLocked(caller CallerPrincipal, tenantID, permission string) bool {
 	switch embeddedTenantRequirement(caller, s.tenants[tenantID]) {
 	case allowTenant:
-		return true
+		return s.clientGrantLocked(caller, tenantID, permission)
 	case requireJIT:
 		g := s.jitGrants[tenantID+"|"+caller.SubjectID]
 		return g != nil && g.State == v1.JitGrantState_JIT_GRANT_STATE_ACTIVE && time.Now().Before(g.ExpiresAt)
 	case requireActiveAgent:
 		for _, pr := range s.partyRoles[tenantID] {
-			if pr != nil && pr.Status == "ACTIVE" && pr.SpicedbRelation == "active_agent" && id.CanonicalOrV5("actor", pr.EngagedSubjectId) == id.CanonicalOrV5("actor", caller.SubjectID) {
+			if pr != nil && pr.Status == "approved" && pr.SpicedbRelation == "active_agent" && id.CanonicalOrV5("actor", pr.EngagedSubjectId) == id.CanonicalOrV5("actor", caller.SubjectID) {
 				return true
 			}
 		}
@@ -123,13 +187,14 @@ func (s *State) CheckPermissionLocked(caller CallerPrincipal, tenantID string, p
 	if strings.TrimSpace(tenantID) == "" {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
 	}
-	if _, err := caller.permissionName(perm); err != nil {
+	permission, err := caller.permissionName(perm)
+	if err != nil {
 		return err
 	}
 	if _, ok := s.tenants[tenantID]; !ok {
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("tenant %q not found", tenantID))
 	}
-	if !s.CanAccessTenantLocked(caller, tenantID) {
+	if !s.tenantPermissionLocked(caller, tenantID, permission) {
 		return tenantAccessDenied(tenantID)
 	}
 	return nil
@@ -265,6 +330,11 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("tenant %q has been cryptographically shredded", tenantID))
 	}
 
+	if ok, err := s.clientGrant(ctx, caller, spicePerm); err != nil {
+		return err
+	} else if !ok {
+		return tenantAccessDenied(t.Id)
+	}
 	if !useSpice {
 		allowed, err := s.embeddedPostgresAccess(ctx, caller, []*v1.Tenant{t})
 		if err != nil {
@@ -308,7 +378,7 @@ func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPri
 	if s.PGStore == nil && s.Drivers.Authz != drivers.AuthzSpiceDB {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return s.authorizedTenantMapLocked(caller), nil
+		return s.authorizedTenantMapLocked(caller, name), nil
 	}
 	tenants, err := s.tenantDirectory(ctx)
 	if err != nil {
@@ -318,13 +388,19 @@ func (s *State) AuthorizedTenantMapContext(ctx context.Context, caller CallerPri
 }
 
 func (s *State) authorizedTenantSet(ctx context.Context, caller CallerPrincipal, permission string, fullyConsistent bool, minZed string, tenants []*v1.Tenant) (map[string]bool, error) {
+	if ok, err := s.clientGrant(ctx, caller, permission); err != nil {
+		return nil, err
+	} else if !ok {
+		return map[string]bool{}, nil
+	}
+
 	if s.Drivers.Authz != drivers.AuthzSpiceDB {
 		if s.PGStore != nil {
 			return s.embeddedPostgresAccess(ctx, caller, tenants)
 		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return s.authorizedTenantMapLocked(caller), nil
+		return s.authorizedTenantMapLocked(caller, permission), nil
 	}
 	granted, err := s.lookupTenantPermission(ctx, caller, permission, fullyConsistent, minZed)
 	if err != nil {
@@ -339,10 +415,10 @@ func (s *State) authorizedTenantSet(ctx context.Context, caller CallerPrincipal,
 	return allowed, nil
 }
 
-func (s *State) authorizedTenantMapLocked(caller CallerPrincipal) map[string]bool {
+func (s *State) authorizedTenantMapLocked(caller CallerPrincipal, permission string) map[string]bool {
 	m := make(map[string]bool)
 	for id := range s.tenants {
-		if s.CanAccessTenantLocked(caller, id) {
+		if s.tenantPermissionLocked(caller, id, permission) {
 			m[id] = true
 		}
 	}
@@ -380,7 +456,7 @@ func (s *State) workItemAccess(ctx context.Context, caller CallerPrincipal, tena
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		for tid, t := range s.tenants {
-			if s.CanAccessTenantLocked(caller, tid) {
+			if s.tenantPermissionLocked(caller, tid, name) {
 				include(t)
 			}
 		}

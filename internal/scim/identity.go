@@ -2,9 +2,13 @@
 package scim
 
 import (
+	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 type Identity struct {
@@ -31,16 +35,48 @@ func (i Identity) TeamSlugs() (string, string) {
 	lower = strings.ReplaceAll(lower, " ", "-")
 	lower = teamSlugSanitizeRe.ReplaceAllString(lower, "-")
 	lower = strings.Trim(lower, "-")
+	// UUIDv7 identifiers issued together share a timestamp prefix.
+	suffix := strings.ReplaceAll(strings.ToLower(fallbackID), "-", "")
+	suffix = suffix[max(0, len(suffix)-12):]
 	if len(lower) < 3 {
-		short := strings.ReplaceAll(fallbackID, "-", "")
-		if len(short) > 12 {
-			short = short[:12]
+		lower = "scim-grp-" + suffix
+	}
+	lower = strings.TrimRight(lower[:min(len(lower), 56)], "-")
+	return lower, strings.TrimRight(lower[:min(len(lower), 50)], "-") + "-" + suffix
+}
+
+// A user DELETE removes only the directory link. Erasure also works for
+// profiles with no User link, and must still clean up group membership.
+type Withdrawal struct {
+	RemoveUser bool
+	Reviewed   *Identity
+}
+
+var ErrUnknownMember = errors.New("each member must be a provisioned SCIM user in this tenant")
+
+func MemberIDs(raw []string) ([]string, error) {
+	ids := make([]string, 0, len(raw))
+	for _, v := range raw {
+		userID := strings.ToLower(strings.TrimSpace(v))
+		if !id.IsUUID(userID) {
+			return nil, ErrUnknownMember
 		}
-		lower = "scim-grp-" + strings.ToLower(short)
+		ids = append(ids, userID)
 	}
-	if len(lower) > 56 {
-		lower = strings.Trim(lower[:56], "-")
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
+}
+
+func ActiveMembers(ids []string, active map[string]bool) ([]string, error) {
+	kept := make([]string, 0, len(ids))
+	for _, member := range ids {
+		current, exists := active[member]
+		if !exists {
+			return nil, ErrUnknownMember
+		}
+		if current {
+			kept = append(kept, member)
+		}
 	}
-	shortID := strings.ReplaceAll(strings.ToLower(fallbackID), "-", "")
-	return lower, lower + "-" + shortID[:min(len(shortID), 6)]
+	return kept, nil
 }

@@ -28,6 +28,7 @@ import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { ScimRoles } from "../components/ScimRoles"
 import { ScimTokens } from "../components/ScimTokens"
 import { SubjectPrivacy } from "../components/SubjectPrivacy"
 import { useShellContext } from "../router"
@@ -82,8 +83,6 @@ function GovernanceAuditEditor(
   const ledgerCaptionId = useId()
   const auditFromSeqId = useId()
   const auditToSeqId = useId()
-  const scimGroupKeyInputId = useId()
-  const scimRelationSelectId = useId()
   const [activeTab, setActiveTab] = useState<GovernanceTab>(
     props.initialTab ?? "audit",
   )
@@ -103,12 +102,9 @@ function GovernanceAuditEditor(
     readonly proof: GetMerkleProofResponse
   } | null>(null)
 
-  const [scimGroupKey, setScimGroupKey] = useState("SecOps-Tenant-Admins")
-  const [scimRelation, setScimRelation] = useState("client_admin")
-
   const statementDraft = useDraft()
   const [tokenDirty, setTokenDirty] = useState(false)
-  const mappingDraft = useDraft()
+  const [roleDirty, setRoleDirty] = useState(false)
   const [jitDirty, setJitDirty] = useState(false)
   const [privacyDirty, setPrivacyDirty] = useState(false)
   const [statusMsg, setStatusMsg] = useState("")
@@ -146,7 +142,7 @@ function GovernanceAuditEditor(
       props.scope,
       statementDraft.dirty ||
         tokenDirty ||
-        mappingDraft.dirty ||
+        roleDirty ||
         jitDirty ||
         privacyDirty,
       "Governance",
@@ -198,26 +194,6 @@ function GovernanceAuditEditor(
 
   const usage = useUsageHistory(activeTenantId)
 
-  const scimMappingsQuery = useQuery({
-    queryKey: [
-      "gov-scim-mappings",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: canManageScim && Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "PartyService.ListScimGroupRoleMappings",
-        (c, rpcSignal) =>
-          c.party.listScimGroupRoleMappings(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
   const entries = useMemo(() => {
     const page = auditEntriesQuery.data?.entries ?? []
     return latest ? page.toReversed() : page
@@ -227,10 +203,6 @@ function GovernanceAuditEditor(
   const lastVisible = entries.at(-1)?.seal?.tenantSeq ?? 0n
 
   const anchors = activeTenantId ? (anchorsQuery.data?.anchors ?? []) : []
-  const scimMappings = activeTenantId
-    ? (scimMappingsQuery.data?.mappings ?? [])
-    : []
-
   const availableTabs: ReadonlyArray<{
     readonly id: GovernanceTab
     readonly label: string
@@ -435,59 +407,6 @@ function GovernanceAuditEditor(
           err instanceof Error
             ? err.message
             : "Sequence is not yet sealed in a WORM Merkle anchor; seal an anchor first.",
-      })
-    }
-  }
-
-  const handleUpsertScimMapping = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeTenantId) return
-    try {
-      await runWithResilientRpc(
-        "PartyService.UpsertScimGroupRoleMapping",
-        (c, signal) =>
-          c.party.upsertScimGroupRoleMapping(
-            {
-              tenantId: activeTenantId,
-              scimGroupKey: scimGroupKey.trim(),
-              spicedbRelation: scimRelation,
-            },
-            { signal },
-          ),
-      )
-      mappingDraft.saved()
-      setStatusMsg(`Saved SCIM group mapping for ${scimGroupKey.trim()}`)
-      await queryClient.invalidateQueries({ queryKey: ["gov-scim-mappings"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "SCIM group mapping rejected",
-      })
-    }
-  }
-
-  const handleDeleteScimMapping = async (mappingId: string) => {
-    if (!activeTenantId) return
-    try {
-      await runWithResilientRpc(
-        "PartyService.DeleteScimGroupRoleMapping",
-        (c, signal) =>
-          c.party.deleteScimGroupRoleMapping(
-            {
-              tenantId: activeTenantId,
-              mappingId,
-            },
-            { signal },
-          ),
-      )
-      setStatusMsg("Deleted SCIM group role mapping")
-      await queryClient.invalidateQueries({ queryKey: ["gov-scim-mappings"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to delete SCIM mapping",
       })
     }
   }
@@ -802,119 +721,19 @@ function GovernanceAuditEditor(
           <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
             <div {...stylex.props(ui.columns)}>
               {safeActiveTab === "scim" && activeTenantId && (
-                <ScimTokens
-                  tenantId={activeTenantId}
-                  tenantName={tenantNameById(activeTenantId)}
-                  onDirty={setTokenDirty}
-                />
-              )}
-
-              <section {...stylex.props(ui.panel)}>
-                <div {...stylex.props(ui.panelHeader)}>
-                  <h2 {...stylex.props(ui.heading)}>
-                    SCIM Group Role Mappings ({scimMappings.length})
-                  </h2>
-                  <StatusBadge tone="neutral">SpiceDB ReBAC</StatusBadge>
-                </div>
-
-                {scimMappingsQuery.isError ? (
-                  <InlineAlert
-                    tone="error"
-                    message={
-                      scimMappingsQuery.error instanceof Error
-                        ? scimMappingsQuery.error.message
-                        : "Failed to load SCIM mappings."
-                    }
+                <>
+                  <ScimTokens
+                    tenantId={activeTenantId}
+                    tenantName={tenantNameById(activeTenantId)}
+                    onDirty={setTokenDirty}
                   />
-                ) : null}
-
-                {scimMappings.map((m) => (
-                  <div key={m.id} {...stylex.props(ui.listItem)}>
-                    <div {...stylex.props(ui.rowBetween)}>
-                      <strong>{m.scimGroupKey}</strong>
-                      <div {...stylex.props(styles.buttonRow)}>
-                        <StatusBadge tone="healthy">
-                          {m.spicedbRelation}
-                        </StatusBadge>
-                        <Button
-                          compact
-                          variant="danger"
-                          disabled={!activeTenantId}
-                          aria-label={`Remove ${m.scimGroupKey} mapping`}
-                          onClick={() => void handleDeleteScimMapping(m.id)}
-                        >
-                          Remove
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                <form
-                  onChange={mappingDraft.edit}
-                  onSubmit={handleUpsertScimMapping}
-                  {...stylex.props(ui.formStack)}
-                >
-                  <label
-                    htmlFor={scimGroupKeyInputId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>IdP SCIM Group Display Name or External ID</span>
-                    <input
-                      id={scimGroupKeyInputId}
-                      type="text"
-                      required
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={scimGroupKey}
-                      onChange={(e) => {
-                        setScimGroupKey(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <label
-                    htmlFor={scimRelationSelectId}
-                    {...stylex.props(ui.label)}
-                  >
-                    <span>Target Tenant SpiceDB Relation</span>
-                    <select
-                      id={scimRelationSelectId}
-                      value={scimRelation}
-                      onChange={(e) => {
-                        setScimRelation(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    >
-                      <option value="client_admin">
-                        client_admin (Client Admin)
-                      </option>
-                      <option value="client_operator">
-                        client_operator (Client IT Operator)
-                      </option>
-                      <option value="client_approver">
-                        client_approver (Production Co-Sign Approver)
-                      </option>
-                      <option value="client_requester">
-                        client_requester (Portal Requester)
-                      </option>
-                      <option value="client_lockbox_approver">
-                        client_lockbox_approver (Customer Lockbox Approver)
-                      </option>
-                    </select>
-                  </label>
-                  <div>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={!activeTenantId}
-                    >
-                      Save Group Role Mapping
-                    </Button>
-                  </div>
-                </form>
-              </section>
+                  <ScimRoles
+                    tenantId={activeTenantId}
+                    tenantName={tenantNameById(activeTenantId)}
+                    onDirty={setRoleDirty}
+                  />
+                </>
+              )}
             </div>
           </TabPanel>
         ) : null}

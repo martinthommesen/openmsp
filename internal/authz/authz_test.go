@@ -24,7 +24,7 @@ func TestEmbeddedEngineZanzibarSemanticsJITCaveatAndAuditorIsolation(t *testing.
 	henrik := id.DemoActorHenrikID
 	auditor := id.DemoActorAuditorID
 
-	_, err := eng.UpsertRelationships(ctx, []Relationship{
+	_, err := eng.WriteRelationships(ctx, Changes{Touch: []Relationship{
 		{ResourceType: TypeProviderOrg, ResourceID: prov, Relation: "global_triage_operator", SubjectType: TypeUser, SubjectID: astrid},
 		{ResourceType: TypeProviderOrg, ResourceID: prov, Relation: "compliance_auditor", SubjectType: TypeUser, SubjectID: auditor},
 
@@ -36,7 +36,7 @@ func TestEmbeddedEngineZanzibarSemanticsJITCaveatAndAuditorIsolation(t *testing.
 		// Nordic Defense is Customer Lockbox / JIT-only (NO provider_global_access_enabled!)
 		{ResourceType: TypeTenantOrg, ResourceID: tDefense, Relation: "provider", SubjectType: TypeProviderOrg, SubjectID: prov},
 		{ResourceType: TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: TypeUser, SubjectID: astrid},
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

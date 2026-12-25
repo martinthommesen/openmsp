@@ -226,6 +226,66 @@ In Governance, select the tenant and open SCIM provisioning. Use a recognizable 
 
 Before [migration 041](../../schemas/postgres/041_scim_token_receipts.sql), stop old writers and reconcile outstanding token requests. Earlier installations may have retained usable bearer values in command receipts, backups and database logs. Review access to those copies, follow retention policy and rotate pre-upgrade credentials. The migration removes completed creation response bodies without changing the tokens themselves. Old requests keep their original keys and expiry and return `FAILED_PRECONDITION` until expiry. Use `ListScimTokens` to reconcile those requests.
 
+### Directory groups and grants
+
+Use the returned SCIM User `id` for every member and the returned Group `id` for role assignment. A group owns the team with that ID. Membership and naming changes go through `/scim/v2/Groups`. Provision users first. Unknown users produce HTTP 400. Inactive users do not join a group. Group names can repeat. An external ID identifies a resource at the provider and can be reused after deletion.
+
+`ListScimGroupRoleMappings` returns group choices and assignments from the same snapshot. Use `group_id` and one explicit `spicedb_relation` to assign a role. The available relations are `client_requester`, `client_operator`, `client_approver`, `client_lockbox_approver` and `client_admin`. Several roles can coexist on one group. Remove only the reviewed `mapping_id`. The corresponding team membership grant ends, and direct grants and other groups remain in effect. A group deletion also removes its assignments. An existing ticket, schedule, escalation policy or incident page retains the team without its former membership. Review staffing before the next shift. A recreated group starts with a fresh ID and no roles.
+
+Team, party role and SCIM administration commands require an idempotency key. Send canonical UUIDs for subjects, teams, roles and mappings. Retry the same payload with the same key if the response is lost. A direct tenant grant has one approved row for each subject and relation. Revocation ends that grant. A later approval creates a fresh ID.
+
+The SCIM HTTP endpoints use the provider resource identity and check the current snapshot when committing an update. After a conflict or an uncertain response, read the current resource and reconcile with the provider. A delivery outage can produce HTTP 503 after a successful database commit. Check `command_deliveries` and service logs. Restore connectivity and let ordered recovery finish before issuing a conflicting change. PostgreSQL commits the directory, audit and pending changes together. The control plane sends up to 1,000 relationship changes per SpiceDB write. Larger batches finish removals before adding members. Keep the SpiceDB write limit at least 1,000.
+
+Disabling a user withdraws tenant user grants and memberships and queues temporary access revocation, cache rotation and stream notification. A SCIM user deletion also drops the directory link. Both leave the encrypted profile in place. A subject remains disabled for client access until the directory reprovisions or reactivates it. Restore required memberships and direct roles explicitly. An erased profile cannot be reactivated. Platform identities and machine assignments have separate lifecycles.
+
+#### Upgrade existing directories
+
+1. Back up the database and the authorization store. Pause provisioning, membership edits and role assignment. Drain relationship deliveries with the previous control plane, then stop old writers. Run the checks below as the migration administrator with visibility across tenants. Migrations [042](../../schemas/postgres/042_directory_groups.sql) and [043](../../schemas/postgres/043_directory_access.sql) refuse partial visibility.
+2. Resolve missing teams and unverified group members with the directory owner. Provision the missing users or remove stale memberships. Review groups that predate the seat history in migration 022 against the provider.
+3. Review each old mapping that has no unique target. Match it to the intended provisioned group before cutover. Remove duplicate assignments only after confirming ownership and the current SpiceDB relationship. Keep the approved direct role ID that the owner confirmed and revoke redundant rows. Check that the intended direct relationship is still present after cleanup.
+
+```sql
+SELECT tenant_id, count(*) AS pending
+FROM public.command_deliveries
+WHERE payload->>'action' IN ('upsert_relationships', 'delete_relationships', 'withdraw_directory_access')
+GROUP BY tenant_id;
+
+SELECT g.tenant_id, g.internal_entity_id AS group_id
+FROM public.scim_external_identities g
+LEFT JOIN public.teams t ON t.tenant_id = g.tenant_id AND t.id = g.internal_entity_id
+WHERE g.resource_kind = 'Group' AND (
+  t.id IS NULL OR NOT g.active OR EXISTS (
+    SELECT FROM jsonb_array_elements_text(g.raw_groups_json) member(user_id)
+    WHERE NOT EXISTS (
+      SELECT FROM public.scim_external_identities u
+      WHERE u.tenant_id = g.tenant_id AND u.resource_kind = 'User' AND u.active
+        AND u.internal_entity_id::text = member.user_id
+    )
+  )
+);
+
+WITH candidates AS (
+  SELECT m.tenant_id, m.id, m.spicedb_relation, g.internal_entity_id AS group_id
+  FROM public.scim_group_role_mappings m
+  LEFT JOIN public.scim_external_identities g ON g.tenant_id = m.tenant_id
+    AND g.resource_kind = 'Group' AND g.active
+    AND lower(btrim(m.scim_group_key)) IN
+        (lower(btrim(g.scim_external_id)), lower(btrim(g.display_label)))
+), checks AS (
+  SELECT *, count(group_id) OVER (PARTITION BY tenant_id, id) AS targets,
+         count(*) OVER (PARTITION BY tenant_id, group_id, spicedb_relation) AS assignments
+  FROM candidates
+)
+SELECT * FROM checks WHERE targets <> 1 OR assignments > 1;
+
+SELECT tenant_id, engaged_subject_id, spicedb_relation, array_agg(id ORDER BY created_at) AS grants
+FROM public.party_roles WHERE status = 'approved'
+GROUP BY tenant_id, engaged_subject_id, spicedb_relation HAVING count(*) > 1;
+```
+
+4. Apply both migrations and deploy the control plane and rebuilt clients together. Earlier mapping receipts keep the key reservation and discard the response. The last directory event seeds the disabled flag. A user deleted before event collection may have left no record. Reconcile those accounts with the identity provider.
+5. Compare the returned groups, role pairs and team memberships with the provider and SpiceDB before resuming traffic. Migration does not rewrite SpiceDB. Remove obsolete name-based grants and restore only confirmed relationships. Verify an allowed and a denied action for each affected tenant.
+
 ## Private command receipts
 
 Stop old control-plane writers and drain outstanding retries before deploying [migration 039](../../schemas/postgres/039_private_command_receipts.sql). Review completed receipts with a database role that can see all command rows. Do not print the response bytes.

@@ -47,10 +47,8 @@ import {
   type OpenMspClients,
   OperationsService,
   OrderItemAction,
-  type PartyRole,
   PartyService,
   PolicyOutcome,
-  type ScimGroupRoleMapping,
   ScopeCollectionCursorSchema,
   SeverityLevel,
   type SlaPolicy,
@@ -629,60 +627,6 @@ export const createDemoFallbackClients = (
       pagingWebhookSecretRefUri: "",
     },
   ]
-  const localPartyRoles: Array<PartyRole> = [
-    {
-      $typeName: "openmsp.v1.PartyRole",
-      id: "23a9df4b-1b4c-5f0d-8e1a-610000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Astrid Lindqvist (Lead SRE)",
-      engagedSubjectId: DEMO_IDS.actorAstrid,
-      spicedbRelation: "eligible_jit_operator",
-      status: "approved",
-    },
-    {
-      $typeName: "openmsp.v1.PartyRole",
-      id: "23a9df4b-1b4c-5f0d-8e1a-610000000102",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Erik Nygaard (Peer SRE)",
-      engagedSubjectId: DEMO_IDS.actorErik,
-      spicedbRelation: "eligible_jit_operator",
-      status: "approved",
-    },
-    {
-      $typeName: "openmsp.v1.PartyRole",
-      id: "23a9df4b-1b4c-5f0d-8e1a-610000000103",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Henrik Solberg (Client Prod Approver)",
-      engagedSubjectId: DEMO_IDS.actorHenrik,
-      spicedbRelation: "client_approver",
-      status: "approved",
-    },
-    {
-      $typeName: "openmsp.v1.PartyRole",
-      id: "23a9df4b-1b4c-5f0d-8e1a-610000000201",
-      tenantId: DEMO_IDS.tenantOsloLogistics,
-      roleName: "Astrid Lindqvist (Lead SRE)",
-      engagedSubjectId: DEMO_IDS.actorAstrid,
-      spicedbRelation: "eligible_jit_operator",
-      status: "approved",
-    },
-  ]
-  const localScimMappings: Array<ScimGroupRoleMapping> = [
-    {
-      $typeName: "openmsp.v1.ScimGroupRoleMapping",
-      id: "23a9df4b-1b4c-5f0d-8e1a-700000000201",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      scimGroupKey: "FjordBank-Prod-Approvers",
-      spicedbRelation: "client_approver",
-    },
-    {
-      $typeName: "openmsp.v1.ScimGroupRoleMapping",
-      id: "23a9df4b-1b4c-5f0d-8e1a-700000000202",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      scimGroupKey: "FjordBank-IT-Platform",
-      spicedbRelation: "client_operator",
-    },
-  ]
   const defaultScheduleId = "23a9df4b-1b4c-5f0d-8e1a-800000000101"
   const defaultPolicyId = "23a9df4b-1b4c-5f0d-8e1a-800000000201"
   const localOnCallSchedules: Array<OnCallSchedule> = [
@@ -963,82 +907,6 @@ export const createDemoFallbackClients = (
           (t) => !req.tenantId || t.tenantId === req.tenantId,
         ),
       }),
-      listPartyRoles: (req) => ({
-        partyRoles: localPartyRoles.filter(
-          (r) => !req.tenantId || r.tenantId === req.tenantId,
-        ),
-      }),
-      upsertPartyRole: (req) => {
-        const pr: PartyRole = {
-          $typeName: "openmsp.v1.PartyRole",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          roleName: req.roleName,
-          engagedSubjectId: req.engagedSubjectId,
-          spicedbRelation: req.spicedbRelation,
-          status: "approved",
-        }
-        localPartyRoles.push(pr)
-        return {
-          partyRole: pr,
-          auditSeal: { entryHash: "9a877801e5c1a1234567890abcdef123" },
-        }
-      },
-      revokePartyRole: (req) => {
-        const found = localPartyRoles.find(
-          (r) => r.id === req.partyRoleId && r.tenantId === req.tenantId,
-        )
-        if (found) {
-          found.status = "revoked"
-        }
-        return {
-          auditSeal: { entryHash: "8e704e9a877801234567890abcdef123" },
-        }
-      },
-      upsertScimGroupRoleMapping: (req) => {
-        const allowed = new Set([
-          "client_admin",
-          "client_operator",
-          "client_approver",
-          "client_requester",
-          "client_lockbox_approver",
-        ])
-        if (!allowed.has(req.spicedbRelation)) {
-          throw new ConnectError(
-            `spicedb_relation "${req.spicedbRelation}" is not an assignable tenant SCIM group relation`,
-            Code.InvalidArgument,
-          )
-        }
-        const idx = localScimMappings.findIndex(
-          (m) =>
-            m.tenantId === req.tenantId && m.scimGroupKey === req.scimGroupKey,
-        )
-        const next: ScimGroupRoleMapping = {
-          $typeName: "openmsp.v1.ScimGroupRoleMapping",
-          id: idx >= 0 ? localScimMappings[idx]!.id : newUuidV7(),
-          tenantId: req.tenantId,
-          scimGroupKey: req.scimGroupKey,
-          spicedbRelation: req.spicedbRelation,
-        }
-        if (idx >= 0) localScimMappings[idx] = next
-        else localScimMappings.push(next)
-        return {
-          mapping: next,
-          auditSeal: { entryHash: "68009801e5c1a1234567890abcdef123" },
-        }
-      },
-      listScimGroupRoleMappings: (req) => ({
-        mappings: localScimMappings.filter(
-          (m) => !req.tenantId || m.tenantId === req.tenantId,
-        ),
-      }),
-      deleteScimGroupRoleMapping: (req) => {
-        const idx = localScimMappings.findIndex((m) => m.id === req.mappingId)
-        if (idx >= 0) localScimMappings.splice(idx, 1)
-        return {
-          auditSeal: { entryHash: "de168009801e5c1a1234567890abcdef" },
-        }
-      },
     })
 
     service(TopologyService, demoTopology(

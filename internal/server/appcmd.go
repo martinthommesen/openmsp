@@ -81,6 +81,8 @@ func mapStoreErrorToConnect(err error) error {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, subject.ErrIdentityConflict):
 		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, postgres.ErrManagedTeam), errors.Is(err, postgres.ErrTeamReferenced), errors.Is(err, postgres.ErrInactiveSubject):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, subject.ErrErased), errors.Is(err, postgres.ErrKnowledgeReference), errors.Is(err, postgres.ErrReceiptRedacted):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, postgres.ErrVersionConflict), errors.Is(err, graph.ErrStaleAlias):

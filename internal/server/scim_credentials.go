@@ -22,24 +22,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func (s *State) scimAdminScope(ctx context.Context, h http.Header, tenant string, write bool) (tenantScope, error) {
-	scope, err := s.tenantScope(ctx, h, tenant, PermManageTenantAdmin, write)
-	if err != nil {
-		return tenantScope{}, err
-	}
-	if !scope.caller.IsMSP() && scope.caller.Role != "client_admin" {
-		return tenantScope{}, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or tenant administrators may manage SCIM"))
-	}
-	return scope, nil
-}
-
-func (s *State) scimCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
-	if strings.TrimSpace(key) == "" {
-		return tenantScope{}, connect.NewError(connect.CodeInvalidArgument, errors.New("SCIM commands require an idempotency key"))
-	}
-	return s.scimAdminScope(ctx, h, tenant, true)
-}
-
 func mintSCIMPlaintextToken(tenantID string) (plaintext string, prefix string, shaHex string, err error) {
 	secretBytes := make([]byte, 24)
 	if _, err := io.ReadFull(rand.Reader, secretBytes); err != nil {
@@ -74,7 +56,7 @@ func parseSCIMPlaintextToken(rawBearer string) (tenantID string, shaHex string, 
 
 func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error) {
 	m := req.Msg
-	scope, err := s.State.scimCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +115,7 @@ func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.R
 }
 
 func (s *ControlPlaneServer) ListScimTokens(ctx context.Context, req *connect.Request[v1.ListScimTokensRequest]) (*connect.Response[v1.ListScimTokensResponse], error) {
-	scope, err := s.State.scimAdminScope(ctx, req.Header(), req.Msg.TenantId, false)
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermManageTenantAdmin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +137,7 @@ func (s *ControlPlaneServer) ListScimTokens(ctx context.Context, req *connect.Re
 
 func (s *ControlPlaneServer) RevokeScimToken(ctx context.Context, req *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error) {
 	m := req.Msg
-	scope, err := s.State.scimCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

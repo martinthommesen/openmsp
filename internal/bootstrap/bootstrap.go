@@ -603,6 +603,7 @@ func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admi
 	global.Relation = "provider_global_access_enabled"
 	agent := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: root, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID}
 	rels := []authz.Relationship{parent}
+	var remove []authz.Relationship
 	if initial {
 		rels = append(rels, authz.Relationship{ResourceType: authz.TypeProviderOrg, ResourceID: provider, Relation: "platform_admin", SubjectType: authz.TypeUser, SubjectID: admin})
 	}
@@ -611,10 +612,10 @@ func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admi
 		if initial && demo {
 			rels = append(rels, agent)
 		}
-	} else if _, err := spice.DeleteRelationships(ctx, []authz.Relationship{global, agent}); err != nil {
-		return "", fmt.Errorf("remove standing root access: %w", err)
+	} else {
+		remove = []authz.Relationship{global, agent}
 	}
-	return spice.UpsertRelationships(ctx, rels)
+	return spice.WriteRelationships(ctx, authz.Changes{Delete: remove, Touch: rels})
 }
 
 func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, spice authz.Engine) (Result, error) {
@@ -891,7 +892,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved"},
 		{Id: id.DeterministicV5("party-role:" + tFjord + ":henrik-approver"), TenantId: tFjord, RoleName: "Henrik Solberg (Client Prod Approver)", EngagedSubjectId: id.DemoActorHenrikID, SpicedbRelation: "client_approver", Status: "approved"},
 	} {
-		if _, err := store.UpsertPartyRole(ctx, fjordSess, pr); err != nil {
+		if err := store.UpsertPartyRole(ctx, fjordSess, pr); err != nil {
 			return Result{}, err
 		}
 	}
@@ -904,7 +905,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}); err != nil {
 		return Result{}, err
 	}
-	if _, err := store.UpsertPartyRole(ctx, osloSess, &v1.PartyRole{
+	if err := store.UpsertPartyRole(ctx, osloSess, &v1.PartyRole{
 		Id:               id.DeterministicV5("party-role:" + tOslo + ":astrid-sre"),
 		TenantId:         tOslo,
 		RoleName:         "Astrid Lindqvist (Lead SRE)",
@@ -1109,7 +1110,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 			})
 		}
 	}
-	zed, err := spice.UpsertRelationships(ctx, seedRels)
+	zed, err := spice.WriteRelationships(ctx, authz.Changes{Touch: seedRels})
 	if err != nil {
 		return Result{}, err
 	}

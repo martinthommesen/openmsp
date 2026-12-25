@@ -493,16 +493,6 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 	scimSecret := scimTokRes.Msg.PlaintextBearerToken
 
-	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
-		IdempotencyKey:  id.NewV7(),
-		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "Fjord-SecOps-Admins",
-		SpicedbRelation: "client_admin",
-	}))
-	if err != nil {
-		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
-	}
-
 	scimReq := func(method, path, body string) (int, []byte) {
 		var rdr io.Reader
 		if body != "" {
@@ -534,6 +524,22 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	gCode, gRaw := scimReq(http.MethodPost, "/scim/v2/Groups", `{"schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"],"externalId":"okta-grp-admins","displayName":"Fjord-SecOps-Admins","members":[{"value":"`+createdUser.ID+`"}]}`)
 	if gCode != http.StatusCreated {
 		t.Fatalf("live SCIM POST /Groups expected 201, got %d: %s", gCode, string(gRaw))
+	}
+
+	var createdGroup struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(gRaw, &createdGroup); err != nil {
+		t.Fatal(err)
+	}
+	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
+		TenantId:        id.DemoTenantFjordBankID,
+		GroupId:         createdGroup.ID,
+		SpicedbRelation: "client_admin",
+	}))
+	if err != nil {
+		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
 	}
 
 	allowedBeforeDelete, _, cErr := cpState.Authz.CheckPermission(ctx, authz.CheckRequest{
@@ -610,21 +616,25 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	defer pagerSrv.Close()
 
 	teamRes, err := partyClient.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "live-temporal-oncall",
-		DisplayName:   "Live Temporal On-Call SRE",
-		PagingWebhook: pagerSrv.URL,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "live-temporal-oncall",
+		DisplayName:    "Live Temporal On-Call SRE",
+		PagingWebhook:  pagerSrv.URL,
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam: %v", err)
 	}
 	teamID := teamRes.Msg.Team.Id
-	_, _ = partyClient.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+	if _, err := partyClient.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		TeamId:             teamID,
 		SubjectPseudonymId: id.DemoActorErikID,
 		IsLead:             true,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	schedRes, err := opsClient.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
 		TenantId:     id.DemoTenantFjordBankID,

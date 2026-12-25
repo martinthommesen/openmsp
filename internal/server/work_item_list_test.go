@@ -58,10 +58,10 @@ func TestWorkItemListing(t *testing.T) {
 			shared := add("Queue_delay", other, 1, problem, public, service)
 			hidden := add("Other ticket", other, 2, ticket, public)
 			private := add("Staff notes", viewer, 4, ticket, v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, service)
-			if _, err := st.Authz.UpsertRelationships(ctx, []authz.Relationship{
+			if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{
 				{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "client_requester", SubjectType: authz.TypeUser, SubjectID: viewer},
 				{ResourceType: authz.TypeWorkItem, ResourceID: shared, Relation: "watcher", SubjectType: authz.TypeUser, SubjectID: viewer},
-			}); err != nil {
+			}}); err != nil {
 				t.Fatal(err)
 			}
 			check := func(token string, req *v1.ListWorkItemsRequest, count int64, want ...string) *v1.PageResponse {

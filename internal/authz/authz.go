@@ -47,6 +47,12 @@ type Relationship struct {
 	JITVerifiedWorkItem string
 }
 
+// Changes contains disjoint sets of relationships to apply in one write.
+type Changes struct {
+	Delete []Relationship `json:"delete,omitempty"`
+	Touch  []Relationship `json:"touch,omitempty"`
+}
+
 type CheckRequest struct {
 	ResourceType string
 	ResourceID   string
@@ -64,11 +70,8 @@ type Engine interface {
 	// WriteSchema applies `schemas/spicedb/schema.zed` idempotently.
 	WriteSchema(ctx context.Context, schemaZed string) error
 
-	// UpsertRelationships writes or touches relationships atomically and returns the resulting ZedToken.
-	UpsertRelationships(ctx context.Context, rels []Relationship) (zedToken string, err error)
-
-	// DeleteRelationships removes relationships atomically and returns the resulting ZedToken.
-	DeleteRelationships(ctx context.Context, rels []Relationship) (zedToken string, err error)
+	// WriteRelationships commits a batch atomically and returns its ZedToken.
+	WriteRelationships(ctx context.Context, changes Changes) (string, error)
 
 	// GrantJITElevation writes a `tenant_org:<tenantID>#jit_operator@user:<actorID>` tuple
 	// guarded by the `jit_window_active` caveat and returns the resulting ZedToken.
@@ -162,26 +165,20 @@ func (e *EmbeddedEngine) WriteSchema(_ context.Context, schemaZed string) error 
 	return nil
 }
 
-func (e *EmbeddedEngine) UpsertRelationships(_ context.Context, rels []Relationship) (string, error) {
+func (e *EmbeddedEngine) WriteRelationships(_ context.Context, changes Changes) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, r := range rels {
+	for _, r := range changes.Delete {
+		delete(e.tuples, tupleKey(r))
+	}
+	for _, r := range changes.Touch {
 		e.tuples[tupleKey(r)] = r
 	}
 	return e.nextZed(), nil
 }
 
-func (e *EmbeddedEngine) DeleteRelationships(_ context.Context, rels []Relationship) (string, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, r := range rels {
-		delete(e.tuples, tupleKey(r))
-	}
-	return e.nextZed(), nil
-}
-
 func (e *EmbeddedEngine) GrantJITElevation(ctx context.Context, tenantID, actorID, verifiedWorkItemID string, expiresAt, maxAllowedAt time.Time) (string, error) {
-	return e.UpsertRelationships(ctx, []Relationship{
+	return e.WriteRelationships(ctx, Changes{Touch: []Relationship{
 		{
 			ResourceType:        TypeTenantOrg,
 			ResourceID:          tenantID,
@@ -193,11 +190,11 @@ func (e *EmbeddedEngine) GrantJITElevation(ctx context.Context, tenantID, actorI
 			JITMaxAllowedAt:     maxAllowedAt.UTC(),
 			JITVerifiedWorkItem: strings.TrimSpace(verifiedWorkItemID),
 		},
-	})
+	}})
 }
 
 func (e *EmbeddedEngine) RevokeJITElevation(ctx context.Context, tenantID, actorID string) (string, error) {
-	return e.DeleteRelationships(ctx, []Relationship{
+	return e.WriteRelationships(ctx, Changes{Delete: []Relationship{
 		{
 			ResourceType: TypeTenantOrg,
 			ResourceID:   tenantID,
@@ -205,7 +202,7 @@ func (e *EmbeddedEngine) RevokeJITElevation(ctx context.Context, tenantID, actor
 			SubjectType:  TypeUser,
 			SubjectID:    actorID,
 		},
-	})
+	}})
 }
 
 func (e *EmbeddedEngine) RevokeAllTenantJITElevations(_ context.Context, tenantID string) (string, error) {
@@ -312,6 +309,26 @@ func (e *EmbeddedEngine) checkProviderPermLocked(provID, perm, subType, subID st
 	}
 }
 
+// ClientAllows covers the client terms of the tenant permissions in the
+// SpiceDB schema. The embedded engine and stored directory grants share it.
+func ClientAllows(permission string, has func(string) bool) bool {
+	switch permission {
+	case "client_it_staff", "triage_operations":
+		return has("client_admin") || has("client_operator")
+	case "read_operational", "read_audit_chain_metadata":
+		return ClientAllows("client_it_staff", has) || has("client_approver")
+	case "access_client_portal", "view_tenant_directory_entry":
+		return has("client_requester") || ClientAllows("read_operational", has)
+	case "approve_tier2_remediation", "approve_client_only_remediation":
+		return has("client_admin") || has("client_approver")
+	case "manage_layer2_blueprint_overrides", "manage_connectors", "read_audit_ledger_full":
+		return has("client_admin")
+	case "approve_jit_msp_peer", "approve_jit_customer_lockbox":
+		return has("client_admin") || has("client_lockbox_approver")
+	}
+	return false
+}
+
 func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID string, now time.Time) bool {
 	activeAgent := func() bool {
 		return subType == TypeAgentPrincipal && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "active_agent", subType, subID, now)
@@ -333,20 +350,10 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 		}
 		return false
 	}
-	clientAdmin := func() bool {
-		return subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_admin", subType, subID, now)
-	}
-	clientIT := func() bool {
-		return clientAdmin() || (subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_operator", subType, subID, now))
-	}
-	clientApprover := func() bool {
-		return subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_approver", subType, subID, now)
-	}
-	clientRequester := func() bool {
-		return subType == TypeUser && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_requester", subType, subID, now)
-	}
-	readOp := func() bool {
-		return mspOp() || clientIT() || clientApprover() || activeAgent()
+	if subType == TypeUser && ClientAllows(perm, func(rel string) bool {
+		return e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, rel, subType, subID, now)
+	}) {
+		return true
 	}
 
 	switch perm {
@@ -356,14 +363,10 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 		return activeAgent()
 	case "msp_operator":
 		return mspOp()
-	case "client_it_staff":
-		return clientIT()
-	case "read_operational":
-		return readOp()
-	case "access_client_portal":
-		return clientRequester() || readOp()
+	case "read_operational", "access_client_portal", "triage_operations":
+		return mspOp() || activeAgent()
 	case "view_tenant_directory_entry":
-		if clientRequester() || readOp() || e.checkTenantPermLocked(tenantID, "request_jit_elevation", subType, subID, now) {
+		if mspOp() || activeAgent() || e.checkTenantPermLocked(tenantID, "request_jit_elevation", subType, subID, now) {
 			return true
 		}
 		for _, provID := range e.linkedObjectsLocked(TypeTenantOrg, tenantID, "provider", TypeProviderOrg) {
@@ -373,16 +376,10 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 			}
 		}
 		return false
-	case "triage_operations":
-		return mspOp() || clientIT() || activeAgent()
-	case "approve_tier2_remediation":
-		return mspOp() || clientAdmin() || clientApprover()
-	case "approve_client_only_remediation":
-		return clientAdmin() || clientApprover()
-	case "manage_layer2_blueprint_overrides", "manage_connectors", "read_audit_ledger_full":
-		return mspOp() || clientAdmin()
+	case "approve_tier2_remediation", "manage_layer2_blueprint_overrides", "manage_connectors", "read_audit_ledger_full":
+		return mspOp()
 	case "read_audit_chain_metadata":
-		if mspOp() || clientAdmin() {
+		if mspOp() {
 			return true
 		}
 		for _, provID := range e.linkedObjectsLocked(TypeTenantOrg, tenantID, "provider", TypeProviderOrg) {
@@ -403,11 +400,7 @@ func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID st
 		}
 		return false
 	case "approve_jit_msp_peer":
-		return e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "msp_jit_peer_approver", subType, subID, now) ||
-			clientAdmin() ||
-			e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_lockbox_approver", subType, subID, now)
-	case "approve_jit_customer_lockbox":
-		return clientAdmin() || e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "client_lockbox_approver", subType, subID, now)
+		return e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "msp_jit_peer_approver", subType, subID, now)
 	default:
 		return false
 	}

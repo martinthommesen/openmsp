@@ -397,14 +397,27 @@ cel_rules:
 		t.Fatalf("expected CodeFailedPrecondition on ad-hoc mutation of GitOps-managed blueprint, got %v", driftErr)
 	}
 
-	// Meanwhile, tenant client_admin Layer-2 subtype override MUST still compose freely!
-	_, ovErr := tenantAdminCat.ApplyTenantBlueprintOverride(ctx, connect.NewRequest(&v1.ApplyTenantBlueprintOverrideRequest{
-		TenantId:               id.DemoTenantFjordBankID,
-		BlueprintKey:           spec.Key,
-		CompatibleMajorVersion: 1,
-		SchemaSubtypePatchJson: `{"properties":{"memory_gb":{"maximum":32}}}`,
-		Enabled:                true,
-	}))
+	// The seeded subject starts as an approver. The token alone cannot
+	// confer administration. An explicit role grant unlocks the override.
+	override := func() error {
+		_, err := tenantAdminCat.ApplyTenantBlueprintOverride(ctx, connect.NewRequest(&v1.ApplyTenantBlueprintOverrideRequest{
+			TenantId:               id.DemoTenantFjordBankID,
+			BlueprintKey:           spec.Key,
+			CompatibleMajorVersion: 1,
+			SchemaSubtypePatchJson: `{"properties":{"memory_gb":{"maximum":32}}}`,
+			Enabled:                true,
+		}))
+		return err
+	}
+	if err := override(); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("approver override: %v", err)
+	}
+	assignment := connect.NewRequest(&v1.UpsertPartyRoleRequest{TenantId: id.DemoTenantFjordBankID, IdempotencyKey: id.NewV7(), EngagedSubjectId: id.DemoActorHenrikID, RoleName: "Blueprint administrator", SpicedbRelation: "client_admin"})
+	assignment.Header().Set("Authorization", "Bearer "+mspJWT)
+	if _, err := cp.UpsertPartyRole(ctx, assignment); err != nil {
+		t.Fatal(err)
+	}
+	ovErr := override()
 	if ovErr != nil {
 		t.Fatalf("expected Layer-2 tenant override to succeed on GitOps-managed blueprint, got %v", ovErr)
 	}
@@ -1251,25 +1264,6 @@ func TestSCIMv2FilterASTAtomicPatchAndCommandIdempotency(t *testing.T) {
 		t.Fatalf("B01: expected CodeAlreadyExists on modified CreateScimToken replay, got %v", conflictErr)
 	}
 
-	map1, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
-		IdempotencyKey:  "scim-map-idem-1",
-		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "Fjord-Review-Ops",
-		SpicedbRelation: "client_operator",
-	}))
-	if err != nil {
-		t.Fatalf("UpsertScimGroupRoleMapping #1: %v", err)
-	}
-	map2, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
-		IdempotencyKey:  "scim-map-idem-1",
-		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "Fjord-Review-Ops",
-		SpicedbRelation: "client_operator",
-	}))
-	if err != nil || map1.Msg.Mapping.Id != map2.Msg.Mapping.Id {
-		t.Fatalf("B01: expected idempotent UpsertScimGroupRoleMapping replay, err=%v", err)
-	}
-
 	scimBearer := tok1.Msg.PlaintextBearerToken
 	doSCIM := func(method, path, body string) (int, []byte) {
 		t.Helper()
@@ -1376,6 +1370,25 @@ func TestSCIMv2FilterASTAtomicPatchAndCommandIdempotency(t *testing.T) {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(gRaw, &grpDoc)
+
+	map1, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  "scim-map-idem-1",
+		TenantId:        id.DemoTenantFjordBankID,
+		GroupId:         grpDoc.ID,
+		SpicedbRelation: "client_operator",
+	}))
+	if err != nil {
+		t.Fatalf("UpsertScimGroupRoleMapping #1: %v", err)
+	}
+	map2, err := partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  "scim-map-idem-1",
+		TenantId:        id.DemoTenantFjordBankID,
+		GroupId:         grpDoc.ID,
+		SpicedbRelation: "client_operator",
+	}))
+	if err != nil || map1.Msg.Mapping.Id != map2.Msg.Mapping.Id {
+		t.Fatalf("B01: expected idempotent UpsertScimGroupRoleMapping replay, err=%v", err)
+	}
 
 	assertFilterTotal("/scim/v2/Groups", `displayName sw "Fjord" and externalId eq "grp-review-ops"`, 1)
 	assertFilterTotal("/scim/v2/Groups", `displayName eq "nonexistent"`, 0)

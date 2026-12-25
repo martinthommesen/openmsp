@@ -10,28 +10,10 @@ import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useDeadlineClock } from "../runtime/useDeadlineClock"
+import { directory } from "./directory.styles"
 import { ui } from "./workspace.styles"
 
 const styles = stylex.create({
-  inventory: { listStyleType: "none", padding: 0, margin: 0, minInlineSize: 0 },
-  item: {
-    borderTopWidth: "1px",
-    borderTopStyle: "solid",
-    borderTopColor: tokens.borderDefault,
-    paddingBlock: "0.875rem",
-    minInlineSize: 0,
-    display: "grid",
-    gap: "0.375rem",
-    overflowWrap: "anywhere",
-  },
-  title: {
-    fontSize: "0.9375rem",
-    fontWeight: "600",
-    overflowWrap: "anywhere",
-    margin: 0,
-    minInlineSize: 0,
-  },
-  wrap: { minInlineSize: 0, overflowWrap: "anywhere" },
   feedback: { minBlockSize: "1.5em" },
   controls: { alignItems: "end" },
   summary: {
@@ -112,8 +94,8 @@ function TokenHandoff({
       allowBackdropDismiss={false}
       onClose={onClose}
     >
-      <div {...stylex.props(ui.formStack, styles.wrap)}>
-        <p {...stylex.props(styles.title)}>
+      <div {...stylex.props(ui.formStack, directory.wrap)}>
+        <p {...stylex.props(directory.title)}>
           {handoff.name} · {tenantName}
         </p>
         <p {...stylex.props(ui.description)}>
@@ -282,8 +264,8 @@ export function ScimTokens({
     refresh()
   }
   return (
-    <section {...stylex.props(ui.panel, styles.wrap)}>
-      <div {...stylex.props(ui.panelHeader)}>
+    <section {...stylex.props(ui.panel, directory.wrap)}>
+      <div {...stylex.props(ui.panelHeader,directory.header)}>
         <h2 {...stylex.props(ui.heading)}>SCIM tokens</h2>
         <code {...stylex.props(ui.mono)}>/scim/v2</code>
       </div>
@@ -356,15 +338,15 @@ export function ScimTokens({
       ) : entries.length === 0 ? (
         <p {...stylex.props(ui.meta)}>No tokens issued for this tenant.</p>
       ) : (
-        <ul aria-label="SCIM tokens" {...stylex.props(styles.inventory)}>
+        <ul aria-label="SCIM tokens" {...stylex.props(directory.inventory)}>
           {entries.map((token) => {
             const expired =
               token.expiresAt && timestampMs(token.expiresAt) <= now
             return (
-              <li key={token.id} {...stylex.props(styles.item)}>
+              <li key={token.id} {...stylex.props(directory.item)}>
                 <div {...stylex.props(ui.rowBetween)}>
                   <div {...stylex.props(ui.actions)}>
-                    <h3 {...stylex.props(styles.title)}>{token.description}</h3>
+                    <h3 {...stylex.props(directory.title)}>{token.description}</h3>
                     {token.revokedAt ? (
                       <StatusBadge>Revoked</StatusBadge>
                     ) : expired ? (
@@ -432,7 +414,7 @@ export function ScimTokens({
         onClose={() => review(null)}
       >
         {target && (
-          <div {...stylex.props(ui.formStack, styles.wrap)}>
+          <div {...stylex.props(ui.formStack, directory.wrap)}>
             <strong>
               {target.description} · {tenantName}
             </strong>

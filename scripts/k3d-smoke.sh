@@ -787,6 +787,25 @@ echo "${SCIM_ROOT_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:schemas:c
 SCIM_404_BODY="$(curl -s "http://127.0.0.1:${WEB_PORT}/scim/v2/UnknownResource" -H "Authorization: Bearer ${SCIM_TOKEN}")"
 echo "${SCIM_404_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:api:messages:2.0:Error" and .status == "404"' >/dev/null
 
+SCIM_GROUP_ID="$(curl -fsS "http://127.0.0.1:${WEB_PORT}/scim/v2/Groups" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" -H "Content-Type: application/scim+json" \
+  -d "{\"externalId\":\"${SCIM_RUN}-team\",\"displayName\":\"Smoke Requesters\"}" | jq -er '.id')"
+SCIM_MAPPING_ID="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertScimGroupRoleMapping" \
+  -H "Authorization: Bearer ${DEV_JWT}" -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"idempotencyKey\":\"${SCIM_RUN}-map\",\"groupId\":\"${SCIM_GROUP_ID}\",\"spicedbRelation\":\"client_requester\"}" \
+  | jq -er --arg group "${SCIM_GROUP_ID}" '.mapping | select(.groupId == $group and .spicedbRelation == "client_requester") | .id')"
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/ListScimGroupRoleMappings" \
+  -H "Authorization: Bearer ${DEV_JWT}" -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\"}" \
+  | jq -e --arg group "${SCIM_GROUP_ID}" --arg mapping "${SCIM_MAPPING_ID}" \
+     'any(.groups[]; .id == $group) and any(.mappings[]; .id == $mapping and .groupId == $group)' >/dev/null
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/DeleteScimGroupRoleMapping" \
+  -H "Authorization: Bearer ${DEV_JWT}" -H "Content-Type: application/json" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"idempotencyKey\":\"${SCIM_RUN}-unmap\",\"mappingId\":\"${SCIM_MAPPING_ID}\"}" \
+  | jq -e '.auditSeal != null' >/dev/null
+curl -fsS -X DELETE "http://127.0.0.1:${WEB_PORT}/scim/v2/Groups/${SCIM_GROUP_ID}" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" >/dev/null
+
 curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/RevokeScimToken" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
@@ -800,22 +819,16 @@ if [[ "${REVOKED_CODE}" != "401" ]]; then
   exit 1
 fi
 
-curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertScimGroupRoleMapping" \
-  -H "Authorization: Bearer ${DEV_JWT}" \
-  -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"idempotencyKey\":\"${SCIM_RUN}-map\",\"scimGroupKey\":\"Entra-Tenant-Admins\",\"spicedbRelation\":\"client_admin\"}" \
-  | jq -e '.mapping.spicedbRelation == "client_admin"' >/dev/null
-
 # Live On-Call Team resolution + UpsertOnCallSchedule
 curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertTeam" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"slug\":\"smoke-oncall-sre\",\"displayName\":\"Smoke On-Call SRE\"}" >/dev/null
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"idempotencyKey\":\"${SCIM_RUN}-oncall\",\"slug\":\"smoke-oncall-sre\",\"displayName\":\"Smoke On-Call SRE\"}" >/dev/null
 TEAMS_JSON="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/ListTeams" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
   -d "{\"tenantId\":\"${FJORD_ID}\"}")"
-SMOKE_TEAM_ID="$(echo "${TEAMS_JSON}" | jq -r '.teams[0].id')"
+SMOKE_TEAM_ID="$(echo "${TEAMS_JSON}" | jq -er '.teams[] | select(.slug == "smoke-oncall-sre") | .id')"
 if [[ -z "${SMOKE_TEAM_ID}" || "${SMOKE_TEAM_ID}" == "null" ]]; then
   echo "Expected at least one team for tenant ${FJORD_ID}, got: ${TEAMS_JSON}" >&2
   exit 1

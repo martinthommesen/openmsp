@@ -89,13 +89,15 @@ Unchanged order, note and decision retries in the same editor reuse their comman
 
 Select a tenant in **Governance & Audit** and open **SCIM 2.0 Provisioning**. MSP operators and tenant administrators can issue and revoke [SCIM tokens](../operations/stateful-services.md#scim-credentials). Choose a name and expiry. Copy the secret before leaving the dialog. Leaving the tab clears the one-time value and cancels any local wait. The server may still have completed issuance. Check **Token details** and revoke any credential you could not save. The browser caches metadata separately for each tenant, role and operator.
 
+In **Group roles**, select a provisioned group and tenant role. Check the external ID when two groups share a name. **Review assignment** shows the tenant, Group ID and effect on current and future members. The confirmation checks for changes to that assignment. **Remove** ends one assignment and keeps other grants. After a provider sync, use **Refresh groups** to check the new entries. See [directory groups and grants](../operations/stateful-services.md#directory-groups-and-grants) for the API and upgrade checks.
+
 ### Personal data and erasure
 
 In **Governance & Audit**, MSP operators can choose a tenant and open **GDPR Subject Privacy**. Enter an exact email address or subject UUID and choose **Find person**. Nothing is searched while typing. A lookup stays local to the tab. Changing the search, tenant or persona or leaving the tab clears the profile and case reference. Enter a non-personal case number, choose **Review erasure** and check the tenant, subject ID and reference before confirming. Cancel is focused first.
 
 The server checks the reviewed profile version under lock. A changed profile requires another lookup. If the reply is lost, **Retry same request** reuses the key and payload. If you leave the tab, check audit history and resolve the subject by UUID before submitting again. A forensic hold leaves the data in place. Review the case after expiry. No automatic erasure is scheduled.
 
-Erasure destroys the profile key, retires the person's tenant uploads and redacts references in tenant knowledge articles. For a linked directory user it also removes the SCIM link and group memberships, revokes tenant user grants and temporary access, and rotates the browser cache nonce. The pseudonym, historical seat counts and sealed audit records remain. [Operations](../operations/stateful-services.md#subject-profiles-and-scim) covers migration, older records and repair.
+Erasure destroys the profile key, retires the person's tenant uploads and redacts references in tenant knowledge articles. It also withdraws tenant user grants and temporary access, removes any SCIM link and team memberships, and rotates the browser cache nonce. The pseudonym, historical seat counts and sealed audit records remain. [Operations](../operations/stateful-services.md#subject-profiles-and-scim) covers migration, older records and repair.
 
 ### Knowledge articles
 

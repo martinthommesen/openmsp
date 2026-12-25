@@ -63,8 +63,8 @@ func TestPostgresEmbeddedTenantAccess(t *testing.T) {
 	check(lead, PermReadOperational, false)
 	worker := CallerPrincipal{SubjectID: id.NewV7(), Role: "system_temporal_worker"}
 	check(worker, PermAgentExecution, false)
-	role, err := st.PGStore.UpsertPartyRole(ctx, sess, &v1.PartyRole{TenantId: tenant, RoleName: "Autonomous triage", SpicedbRelation: "active_agent", EngagedSubjectId: worker.SubjectID})
-	if err != nil {
+	role := &v1.PartyRole{TenantId: tenant, RoleName: "Autonomous triage", SpicedbRelation: "active_agent", EngagedSubjectId: worker.SubjectID}
+	if err := st.PGStore.UpsertPartyRole(ctx, sess, role); err != nil {
 		t.Fatal(err)
 	}
 	check(worker, PermAgentExecution, true)

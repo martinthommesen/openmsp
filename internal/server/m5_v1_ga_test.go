@@ -198,7 +198,7 @@ func TestSCIMv2ProvisioningGroupRoleMappingAndInstantDeprovisioning(t *testing.T
 	}
 	partyClient := openmspv1connect.NewPartyServiceClient(http.DefaultClient, srv.URL, newAuthInterceptor(mspJWT))
 
-	// 1. Issue per-tenant SCIM 2.0 bearer token + group-to-role mapping rule
+	// 1. Issue a per-tenant SCIM token before provisioning the group
 	tokRes, err := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
 		IdempotencyKey: id.NewV7(),
 		TenantId:       id.DemoTenantFjordBankID,
@@ -210,16 +210,6 @@ func TestSCIMv2ProvisioningGroupRoleMappingAndInstantDeprovisioning(t *testing.T
 	scimBearer := tokRes.Msg.PlaintextBearerToken
 	if !strings.HasPrefix(scimBearer, "omsp_scim_") {
 		t.Fatal("unexpected SCIM token prefix")
-	}
-
-	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
-		IdempotencyKey:  id.NewV7(),
-		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "FjordBank-Prod-Approvers",
-		SpicedbRelation: "client_approver",
-	}))
-	if err != nil {
-		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
 	}
 
 	doSCIM := func(method, path, bearer, body string) (*http.Response, []byte) {
@@ -277,6 +267,22 @@ func TestSCIMv2ProvisioningGroupRoleMappingAndInstantDeprovisioning(t *testing.T
 	)
 	if gResp.StatusCode != http.StatusCreated {
 		t.Fatalf("SCIM POST /Groups expected 201, got %d: %s", gResp.StatusCode, string(gRaw))
+	}
+
+	var createdGroup struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(gRaw, &createdGroup); err != nil {
+		t.Fatal(err)
+	}
+	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
+		TenantId:        id.DemoTenantFjordBankID,
+		GroupId:         createdGroup.ID,
+		SpicedbRelation: "client_approver",
+	}))
+	if err != nil {
+		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
 	}
 
 	// Ingrid now has SpiceDB `approve_client_only_remediation` permission on FjordBank AND a browser cache key!
@@ -396,21 +402,25 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 
 	// Configure Team paging_webhook to our local receiver + set Erik as team lead
 	teamRes, err := partyClient.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "sre-oncall-v1",
-		DisplayName:   "FjordBank On-Call SRE",
-		PagingWebhook: pagerSrv.URL,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "sre-oncall-v1",
+		DisplayName:    "FjordBank On-Call SRE",
+		PagingWebhook:  pagerSrv.URL,
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam: %v", err)
 	}
 	teamID := teamRes.Msg.Team.Id
-	_, _ = partyClient.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+	if _, err := partyClient.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		TeamId:             teamID,
 		SubjectPseudonymId: id.DemoActorErikID,
 		IsLead:             true,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. Create timezone-aware On-Call Schedule
 	schedRes, err := opsClient.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
@@ -719,21 +729,13 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// Grant Maren a direct PartyRole (`client_lockbox_approver`) AND map SCIM group `Fjord-Platform-Ops` -> `client_operator`
 	if _, err := partyLead.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
+		IdempotencyKey:   id.NewV7(),
 		TenantId:         id.DemoTenantFjordBankID,
 		EngagedSubjectId: marenSCIM.ID,
 		RoleName:         "Lockbox Security Approver",
 		SpicedbRelation:  "client_lockbox_approver",
 	})); err != nil {
 		t.Fatalf("UpsertPartyRole(client_lockbox_approver): %v", err)
-	}
-	mapRes, err := partyLead.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
-		IdempotencyKey:  id.NewV7(),
-		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "Fjord-Platform-Ops",
-		SpicedbRelation: "client_operator",
-	}))
-	if err != nil {
-		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
 	}
 	gCode, gRaw := doSCIM(http.MethodPost, "/scim/v2/Groups", `{"schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"],"externalId":"grp-fjord-ops","displayName":"Fjord-Platform-Ops","members":[{"value":"`+marenSCIM.ID+`"}]}`)
 	if gCode != http.StatusCreated {
@@ -743,6 +745,16 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(gRaw, &scimGrp)
+
+	mapRes, err := partyLead.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
+		TenantId:        id.DemoTenantFjordBankID,
+		GroupId:         scimGrp.ID,
+		SpicedbRelation: "client_operator",
+	}))
+	if err != nil {
+		t.Fatalf("UpsertScimGroupRoleMapping: %v", err)
+	}
 
 	// Real Zitadel PKCE JWT with array `aud` and ZERO flat `role` or `tenant_id` claims MUST resolve Maren's SpiceDB role & tenant dynamically!
 	marenUnboundOIDC := signZitadelJWT(map[string]any{
@@ -774,8 +786,9 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// Deleting the SCIM group-to-role mapping MUST revoke `client_operator` (`triage`) WITHOUT clobbering Maren's direct `client_lockbox_approver` role!
 	if _, err := partyLead.DeleteScimGroupRoleMapping(ctx, connect.NewRequest(&v1.DeleteScimGroupRoleMappingRequest{
-		TenantId:  id.DemoTenantFjordBankID,
-		MappingId: mapRes.Msg.Mapping.Id,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		MappingId:      mapRes.Msg.Mapping.Id,
 	})); err != nil {
 		t.Fatalf("DeleteScimGroupRoleMapping: %v", err)
 	}
@@ -802,7 +815,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 	if _, err := partyLead.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
 		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
-		ScimGroupKey:    "Fjord-Platform-Ops",
+		GroupId:         scimGrp.ID,
 		SpicedbRelation: "client_operator",
 	})); err != nil {
 		t.Fatalf("re-create UpsertScimGroupRoleMapping: %v", err)
@@ -847,19 +860,21 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 	defer whSrv.Close()
 
 	teamA, err := partyLead.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "fjord-hkdf-a",
-		DisplayName:   "Fjord HKDF Team A",
-		PagingWebhook: whSrv.URL + "?team=a",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "fjord-hkdf-a",
+		DisplayName:    "Fjord HKDF Team A",
+		PagingWebhook:  whSrv.URL + "?team=a",
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam A: %v", err)
 	}
 	teamB, err := partyLead.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "fjord-hkdf-b",
-		DisplayName:   "Fjord HKDF Team B",
-		PagingWebhook: whSrv.URL + "?team=b",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "fjord-hkdf-b",
+		DisplayName:    "Fjord HKDF Team B",
+		PagingWebhook:  whSrv.URL + "?team=b",
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam B: %v", err)
@@ -893,18 +908,24 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 	}
 
 	// Create valid policies on Team A & Team B to verify per-team distinct HKDF signatures + MSP_INTERNAL isolation
-	_, _ = partyLead.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+	if _, err := partyLead.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		TeamId:             teamA.Msg.Team.Id,
 		SubjectPseudonymId: id.DemoActorAstridID,
 		IsLead:             true,
-	}))
-	_, _ = partyLead.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := partyLead.SetTeamMember(ctx, connect.NewRequest(&v1.SetTeamMemberRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		TeamId:             teamB.Msg.Team.Id,
 		SubjectPseudonymId: id.DemoActorErikID,
 		IsLead:             true,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	polA, err := opsLead.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
 		TenantId:               id.DemoTenantFjordBankID,
 		TeamId:                 teamA.Msg.Team.Id,
@@ -948,12 +969,15 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 	}
 
 	requesterID := id.CanonicalOrV5("actor", "fjord-requester-sofie")
-	_, _ = partyLead.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
+	if _, err := partyLead.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
+		IdempotencyKey:   id.NewV7(),
 		TenantId:         id.DemoTenantFjordBankID,
 		EngagedSubjectId: requesterID,
 		RoleName:         "Portal Requester",
 		SpicedbRelation:  "client_requester",
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	clientAdminJWT := signZitadelJWT(map[string]any{
 		"iss":       "https://auth.openmsp.local",
@@ -1103,18 +1127,20 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	opsClient := openmspv1connect.NewOperationsServiceClient(http.DefaultClient, apiSrv.URL, authOpt)
 
 	teamA, err := partyClient.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "oncall-hardening-team-a",
-		DisplayName:   "On-Call Hardening Team A",
-		PagingWebhook: pagerSrv.URL,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "oncall-hardening-team-a",
+		DisplayName:    "On-Call Hardening Team A",
+		PagingWebhook:  pagerSrv.URL,
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam A: %v", err)
 	}
 	teamB, err := partyClient.UpsertTeam(ctx, connect.NewRequest(&v1.UpsertTeamRequest{
-		TenantId:    id.DemoTenantFjordBankID,
-		Slug:        "oncall-hardening-team-b",
-		DisplayName: "On-Call Hardening Team B",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "oncall-hardening-team-b",
+		DisplayName:    "On-Call Hardening Team B",
 	}))
 	if err != nil {
 		t.Fatalf("UpsertTeam B: %v", err)

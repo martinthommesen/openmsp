@@ -6,24 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
-	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
-	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/scim"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -32,14 +28,6 @@ const (
 	maxSCIMPageResults = 200
 	oidcClientCacheTTL = 30 * time.Second
 )
-
-var allowedSCIMGroupRelations = map[string]bool{
-	"client_admin":            true,
-	"client_operator":         true,
-	"client_approver":         true,
-	"client_requester":        true,
-	"client_lockbox_approver": true,
-}
 
 type memScimTokenRecord struct {
 	Meta        *v1.ScimToken
@@ -151,174 +139,17 @@ func (s *State) SetProviderOIDCMetadata(oidcWebClientID, zitadelProjectID string
 	s.oidcClientCacheMu.Unlock()
 }
 
-func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+func decodeSCIM(w http.ResponseWriter, r *http.Request, out any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSCIMBodyLen))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if !caller.IsMSP() && caller.Role != "client_admin" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or tenant client_admin may configure SCIM group role mappings"))
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return errors.New("expected a SCIM object")
 	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
-	}
-	grpKey := strings.TrimSpace(req.Msg.ScimGroupKey)
-	rel := strings.TrimSpace(req.Msg.SpicedbRelation)
-	if grpKey == "" || !allowedSCIMGroupRelations[rel] {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("scim_group_key is required and spicedb_relation must be one of client_admin, client_operator, client_approver, client_requester, client_lockbox_approver"))
-	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.PartyServiceUpsertScimGroupRoleMappingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertScimGroupRoleMappingResponse, error) {
-		now := timestamppb.Now()
-		m := &v1.ScimGroupRoleMapping{
-			Id:              id.NewV7(),
-			TenantId:        tenantID,
-			ScimGroupKey:    grpKey,
-			SpicedbRelation: rel,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		}
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			saved, uErr := s.State.PGStore.UpsertScimGroupRoleMapping(ctx, sess, m)
-			if uErr != nil {
-				return nil, uErr
-			}
-			if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID); rErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, rErr)
-			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+saved.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.UpsertScimGroupRoleMappingResponse{Mapping: saved, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		if err := s.State.checkDirectoryLocked(tenantID); err != nil {
-			s.State.mu.Unlock()
-			return nil, err
-		}
-		var savedMapping *v1.ScimGroupRoleMapping
-		for idx, existing := range s.State.scimGroupMappings[tenantID] {
-			if existing.ScimGroupKey == grpKey && existing.SpicedbRelation == rel {
-				existing.UpdatedAt = now
-				s.State.scimGroupMappings[tenantID][idx] = existing
-				savedMapping = proto.Clone(existing).(*v1.ScimGroupRoleMapping)
-				break
-			}
-		}
-		if savedMapping == nil {
-			s.State.scimGroupMappings[tenantID] = append(s.State.scimGroupMappings[tenantID], proto.Clone(m).(*v1.ScimGroupRoleMapping))
-			savedMapping = proto.Clone(m).(*v1.ScimGroupRoleMapping)
-		}
-		s.State.mu.Unlock()
-
-		if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, postgres.SessionContext{}, tenantID); rErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, rErr)
-		}
-		s.State.mu.Lock()
-		seal := s.State.appendAuditLocked(tenantID, caller, "scim.group_mapping_upserted", "openmsp://scim_mapping/"+savedMapping.Id, map[string]any{"scim_group_key": grpKey, "spicedb_relation": rel})
-		s.State.mu.Unlock()
-		return &v1.UpsertScimGroupRoleMappingResponse{Mapping: savedMapping, AuditSeal: seal}, nil
-	})
+	return json.Unmarshal(body, out)
 }
-
-func (s *ControlPlaneServer) ListScimGroupRoleMappings(ctx context.Context, req *connect.Request[v1.ListScimGroupRoleMappingsRequest]) (*connect.Response[v1.ListScimGroupRoleMappingsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if !caller.IsMSP() && caller.Role != "client_admin" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or tenant client_admin may list SCIM group role mappings"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, false, ExtractMinZedToken(req.Header())); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		list, lErr := s.State.PGStore.ListScimGroupRoleMappings(ctx, sess, tenantID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		return connect.NewResponse(&v1.ListScimGroupRoleMappingsResponse{Mappings: list}), nil
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	var out []*v1.ScimGroupRoleMapping
-	for _, m := range s.State.scimGroupMappings[tenantID] {
-		out = append(out, proto.Clone(m).(*v1.ScimGroupRoleMapping))
-	}
-	return connect.NewResponse(&v1.ListScimGroupRoleMappingsResponse{Mappings: out}), nil
-}
-
-func (s *ControlPlaneServer) DeleteScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if !caller.IsMSP() && caller.Role != "client_admin" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or tenant client_admin may delete SCIM group role mappings"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if dErr := s.State.PGStore.DeleteScimGroupRoleMapping(ctx, sess, tenantID, req.Msg.MappingId); dErr != nil {
-			if errors.Is(dErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("SCIM group role mapping not found"))
-			}
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID); rErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, rErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "scim.group_mapping_deleted", "openmsp://scim_mapping/"+req.Msg.MappingId, map[string]any{"mapping_id": req.Msg.MappingId})
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteScimGroupRoleMappingResponse{AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	list := s.State.scimGroupMappings[tenantID]
-	found := false
-	for i, m := range list {
-		if m.Id == req.Msg.MappingId {
-			found = true
-			s.State.scimGroupMappings[tenantID] = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	s.State.mu.Unlock()
-	if !found {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("SCIM group role mapping not found"))
-	}
-	if rErr := s.reconcileTenantSCIMGroupRoleTuples(ctx, postgres.SessionContext{}, tenantID); rErr != nil {
-		return nil, connect.NewError(connect.CodeInternal, rErr)
-	}
-	s.State.mu.Lock()
-	seal := s.State.appendAuditLocked(tenantID, caller, "scim.group_mapping_deleted", "openmsp://scim_mapping/"+req.Msg.MappingId, map[string]any{"mapping_id": req.Msg.MappingId})
-	s.State.mu.Unlock()
-	return connect.NewResponse(&v1.DeleteScimGroupRoleMappingResponse{AuditSeal: seal}), nil
-}
-
-// =============================================================================
-// 2. RFC 7643 / 7644 SCIM 2.0 HTTP Provisioning Server (`/scim/v2/*`)
-// =============================================================================
 
 func writeSCIMJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", scimMediaType)
@@ -361,35 +192,6 @@ func scimSystemSession(providerID, tenantID, tokenID string) postgres.SessionCon
 		AuthorizedTenantIDs: []string{tenantID},
 		WriteTenantID:       tenantID,
 	}
-}
-
-func scimSystemCaller(tenantID, tokenID string) CallerPrincipal {
-	return CallerPrincipal{
-		SubjectID:     id.CanonicalOrV5("actor", "scim-token-"+tokenID),
-		Role:          "client_admin",
-		BoundTenantID: tenantID,
-	}
-}
-
-// deprovisionSCIMSubject immediately revokes all SpiceDB tenant_org & team tuples,
-// revokes active JIT grants, marks PartyRoles revoked, and rotates the NATS KV browser
-// cache session nonce—while preserving the NIS2 forensic pseudonym & Subject PII DEK.
-func (s *ControlPlaneServer) deprovisionSCIMSubject(ctx context.Context, tenantID, tokenID, subjectID string) error {
-	prov, _ := s.State.ProviderIDs()
-	sess := scimSystemSession(prov, tenantID, tokenID)
-	if s.State.PGStore == nil {
-		s.State.mu.Lock()
-	}
-	err := s.State.withdrawDirectoryAccess(ctx, sess, tenantID, subjectID, false)
-	if s.State.PGStore == nil {
-		s.State.mu.Unlock()
-	}
-	if err != nil {
-		return err
-	}
-	return s.appendSCIMAudit(ctx, sess, tenantID, scimSystemCaller(tenantID, tokenID), "scim.user_deprovisioned", "openmsp://subject/"+subjectID, map[string]any{
-		"subject_pseudonym_id": subjectID, "spicedb_relations_revoked": true, "browser_cache_nonce_rotated": true, "nis2_pseudonym_preserved": true,
-	})
 }
 
 type scimUserPayload struct {
@@ -548,280 +350,6 @@ func formatSCIMGroupResource(rec scim.Identity) map[string]any {
 	}
 }
 
-// loadTenantUserActivityMap returns `subjectID -> isActive` across all SCIM User records
-// (recording BOTH `active == true` AND `active == false`!) plus any direct tenant subjects,
-// so deactivated or cross-tenant UUIDs NEVER receive SpiceDB permissions (`M5-P0-01`).
-func (s *ControlPlaneServer) loadTenantUserActivityMap(ctx context.Context, sess postgres.SessionContext, tenantID string) (map[string]bool, error) {
-	statusBySubject := make(map[string]bool)
-	if s.State.PGStore != nil {
-		users, err := s.State.PGStore.ListScimExternalIdentities(ctx, sess, tenantID, "User")
-		if err != nil {
-			return nil, err
-		}
-		for _, u := range users {
-			statusBySubject[u.InternalEntityID] = u.Active
-		}
-		if pRoles, pErr := s.State.PGStore.ListPartyRoles(ctx, sess, tenantID); pErr == nil {
-			for _, pr := range pRoles {
-				st := strings.ToLower(strings.TrimSpace(pr.GetStatus()))
-				if _, seen := statusBySubject[pr.EngagedSubjectId]; !seen && (st == "approved" || st == "active") {
-					statusBySubject[pr.EngagedSubjectId] = true
-				}
-			}
-		}
-		return statusBySubject, nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	for subjID, entry := range s.State.subjects[tenantID] {
-		if entry != nil && (entry.Resolved == nil || !entry.Resolved.IsShredded) {
-			statusBySubject[subjID] = true
-		}
-	}
-	for _, pr := range s.State.partyRoles[tenantID] {
-		st := strings.ToLower(strings.TrimSpace(pr.GetStatus()))
-		if pr != nil && (st == "approved" || st == "active") {
-			statusBySubject[pr.EngagedSubjectId] = true
-		}
-	}
-	for _, u := range s.State.scimExternalIds[tenantID] {
-		if u.ResourceKind == "User" {
-			statusBySubject[u.InternalEntityID] = u.Active
-		}
-	}
-	return statusBySubject, nil
-}
-
-// validateAndCanonicalizeSCIMGroupMembers rejects non-UUID or cross-tenant/unknown member IDs
-// (`400 invalidValue`) and strips deactivated (`active == false`) SCIM users from active membership (`M5-P0-01`).
-func (s *ControlPlaneServer) validateAndCanonicalizeSCIMGroupMembers(ctx context.Context, sess postgres.SessionContext, tenantID string, rawMembers []string) ([]string, map[string]bool, error) {
-	userActivity, err := s.loadTenantUserActivityMap(ctx, sess, tenantID)
-	if err != nil {
-		return nil, nil, err
-	}
-	seen := make(map[string]bool, len(rawMembers))
-	var activeMembers []string
-	for _, raw := range rawMembers {
-		clean := strings.ToLower(strings.TrimSpace(raw))
-		if clean == "" {
-			continue
-		}
-		if !id.IsUUID(clean) {
-			return nil, nil, fmt.Errorf("invalid SCIM member UUID %q", raw)
-		}
-		isActive, knownInTenant := userActivity[clean]
-		if !knownInTenant && s.State.PGStore != nil {
-			if resolved, rErr := s.State.PGStore.ResolveSubject(ctx, sess, tenantID, clean); rErr == nil && resolved != nil && !resolved.IsShredded {
-				knownInTenant = true
-				isActive = true
-				userActivity[clean] = true
-			}
-		}
-		if !knownInTenant {
-			return nil, nil, fmt.Errorf("SCIM member %q is not a provisioned subject in tenant", clean)
-		}
-		if !isActive || seen[clean] {
-			continue
-		}
-		seen[clean] = true
-		activeMembers = append(activeMembers, clean)
-	}
-	sort.Strings(activeMembers)
-	return activeMembers, userActivity, nil
-}
-
-// reconcileTenantSCIMGroupRoleTuples synchronizes indirect SpiceDB group-role tuples
-// (`tenant_org:<tenantID>#<spicedb_relation>@team:<teamID>#membership`) across all SCIM groups
-// and `ScimGroupRoleMapping` rows in `tenantID`. Because mappings target `team#membership` (`Round 1 A1`),
-// direct `user:<subjectID>` grants (`UpsertPartyRole` / bootstrap CISO) are NEVER clobbered, and
-// deleting the last mapping revokes all `team#membership` tuples cleanly (`M5-P0-03`, `M5-P1-04`).
-func (s *ControlPlaneServer) reconcileTenantSCIMGroupRoleTuples(ctx context.Context, sess postgres.SessionContext, tenantID string) error {
-	if s.State.Authz == nil {
-		return nil
-	}
-	provID, _ := s.State.ProviderIDs()
-	effSess := sess
-	if effSess.ScopeMode == "" {
-		effSess = scimSystemSession(provID, tenantID, "reconcile")
-	}
-
-	var allGroups []scim.Identity
-	var mappings []*v1.ScimGroupRoleMapping
-	if s.State.PGStore != nil {
-		var err error
-		allGroups, err = s.State.PGStore.ListScimExternalIdentities(ctx, effSess, tenantID, "Group")
-		if err != nil {
-			return err
-		}
-		mappings, err = s.State.PGStore.ListScimGroupRoleMappings(ctx, effSess, tenantID)
-		if err != nil {
-			return err
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, rec := range s.State.scimExternalIds[tenantID] {
-			if rec.ResourceKind == "Group" {
-				allGroups = append(allGroups, rec)
-			}
-		}
-		for _, m := range s.State.scimGroupMappings[tenantID] {
-			mappings = append(mappings, proto.Clone(m).(*v1.ScimGroupRoleMapping))
-		}
-		s.State.mu.RUnlock()
-	}
-
-	groupMatchesKey := func(g scim.Identity, key string) bool {
-		k := strings.TrimSpace(key)
-		return strings.EqualFold(strings.TrimSpace(g.ScimExternalID), k) ||
-			strings.EqualFold(strings.TrimSpace(g.DisplayLabel), k)
-	}
-
-	var grantTuples, revokeTuples []authz.Relationship
-	for _, g := range allGroups {
-		teamID := strings.TrimSpace(g.InternalEntityID)
-		if teamID == "" {
-			continue
-		}
-		desiredRels := make(map[string]bool)
-		if g.Active {
-			for _, m := range mappings {
-				if m != nil && allowedSCIMGroupRelations[m.SpicedbRelation] && groupMatchesKey(g, m.ScimGroupKey) {
-					desiredRels[m.SpicedbRelation] = true
-				}
-			}
-		}
-		for rel := range allowedSCIMGroupRelations {
-			tuple := authz.Relationship{
-				ResourceType:    authz.TypeTenantOrg,
-				ResourceID:      tenantID,
-				Relation:        rel,
-				SubjectType:     authz.TypeTeam,
-				SubjectID:       teamID,
-				SubjectRelation: "membership",
-			}
-			if desiredRels[rel] {
-				grantTuples = append(grantTuples, tuple)
-			} else {
-				revokeTuples = append(revokeTuples, tuple)
-			}
-		}
-	}
-
-	if len(revokeTuples) > 0 {
-		zed, err := s.State.Authz.DeleteRelationships(ctx, revokeTuples)
-		if err != nil {
-			return fmt.Errorf("revoke stale SCIM group-role SpiceDB tuples: %w", err)
-		}
-		if zed != "" {
-			s.State.RecordZedToken(zed)
-		}
-	}
-	if len(grantTuples) > 0 {
-		zed, err := s.State.Authz.UpsertRelationships(ctx, grantTuples)
-		if err != nil {
-			return fmt.Errorf("grant SCIM group-role SpiceDB tuples: %w", err)
-		}
-		if zed != "" {
-			s.State.RecordZedToken(zed)
-		}
-	}
-	return nil
-}
-
-func (s *ControlPlaneServer) reconcileSCIMGroupMembershipsAndRoles(
-	ctx context.Context,
-	tenantID, tokenID string,
-	prevRec *scim.Identity,
-	newRec *scim.Identity,
-	userActivity map[string]bool,
-) error {
-	provID, _ := s.State.ProviderIDs()
-	sess := scimSystemSession(provID, tenantID, tokenID)
-	if userActivity == nil {
-		var err error
-		userActivity, err = s.loadTenantUserActivityMap(ctx, sess, tenantID)
-		if err != nil {
-			return err
-		}
-	}
-
-	prevSet := make(map[string]bool)
-	if prevRec != nil {
-		for _, mid := range prevRec.MemberIDs {
-			prevSet[mid] = true
-		}
-	}
-	newSet := make(map[string]bool)
-	var teamID string
-	if newRec != nil {
-		teamID = newRec.InternalEntityID
-		for _, mid := range newRec.MemberIDs {
-			if isActive, exists := userActivity[mid]; exists && isActive {
-				newSet[mid] = true
-			}
-		}
-	} else if prevRec != nil {
-		teamID = prevRec.InternalEntityID
-	}
-
-	if s.State.Authz != nil && teamID != "" {
-		if newRec == nil {
-			// Group deleted: purge all SpiceDB relationships referencing or targeting `team:<teamID>`!
-			zed, err := s.State.Authz.PurgeTeamRelationships(ctx, teamID)
-			if err != nil {
-				return err
-			}
-			if zed != "" {
-				s.State.RecordZedToken(zed)
-			}
-			return nil
-		}
-
-		var addTuples, delTuples []authz.Relationship
-		for mid := range newSet {
-			addTuples = append(addTuples, authz.Relationship{
-				ResourceType: authz.TypeTeam,
-				ResourceID:   teamID,
-				Relation:     "member",
-				SubjectType:  authz.TypeUser,
-				SubjectID:    mid,
-			})
-		}
-		for mid := range prevSet {
-			if !newSet[mid] {
-				delTuples = append(delTuples, authz.Relationship{
-					ResourceType: authz.TypeTeam,
-					ResourceID:   teamID,
-					Relation:     "member",
-					SubjectType:  authz.TypeUser,
-					SubjectID:    mid,
-				})
-			}
-		}
-		if len(delTuples) > 0 {
-			zed, err := s.State.Authz.DeleteRelationships(ctx, delTuples)
-			if err != nil {
-				return fmt.Errorf("delete SCIM team#member SpiceDB tuples: %w", err)
-			}
-			if zed != "" {
-				s.State.RecordZedToken(zed)
-			}
-		}
-		if len(addTuples) > 0 {
-			zed, err := s.State.Authz.UpsertRelationships(ctx, addTuples)
-			if err != nil {
-				return fmt.Errorf("upsert SCIM team#member SpiceDB tuples: %w", err)
-			}
-			if zed != "" {
-				s.State.RecordZedToken(zed)
-			}
-		}
-	}
-
-	return s.reconcileTenantSCIMGroupRoleTuples(ctx, sess, tenantID)
-}
-
 func (s *ControlPlaneServer) listSCIMIdentities(ctx context.Context, sess postgres.SessionContext, tenantID, kind string) ([]scim.Identity, error) {
 	if s.State.PGStore != nil {
 		return s.State.PGStore.ListScimExternalIdentities(ctx, sess, tenantID, kind)
@@ -839,9 +367,10 @@ func (s *ControlPlaneServer) listSCIMIdentities(ctx context.Context, sess postgr
 	return out, nil
 }
 
-func (s *ControlPlaneServer) lookupSCIMIdentityByIDOrEntity(ctx context.Context, sess postgres.SessionContext, tenantID, kind, targetID string) (*scim.Identity, error) {
+func (s *ControlPlaneServer) lookupSCIMIdentity(ctx context.Context, sess postgres.SessionContext, tenantID, kind, targetID string) (*scim.Identity, error) {
+	targetID = strings.ToLower(targetID)
 	if s.State.PGStore != nil {
-		rec, err := s.State.PGStore.GetScimExternalIdentityByIDOrEntity(ctx, sess, tenantID, kind, targetID)
+		rec, err := s.State.PGStore.GetScimExternalIdentity(ctx, sess, tenantID, kind, targetID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -850,7 +379,7 @@ func (s *ControlPlaneServer) lookupSCIMIdentityByIDOrEntity(ctx context.Context,
 	s.State.mu.RLock()
 	defer s.State.mu.RUnlock()
 	for _, rec := range s.State.scimExternalIds[tenantID] {
-		if rec.ResourceKind == kind && (rec.InternalEntityID == targetID || rec.ID == targetID) {
+		if rec.ResourceKind == kind && rec.InternalEntityID == targetID {
 			cp := rec
 			cp.MemberIDs = append([]string(nil), rec.MemberIDs...)
 			return &cp, nil
@@ -1804,17 +1333,6 @@ func sliceSCIMWindow[T any](items []T, startIndex, count int) []T {
 	return items[startIdx0:endIdx0]
 }
 
-func (s *ControlPlaneServer) appendSCIMAudit(ctx context.Context, sess postgres.SessionContext, tenantID string, caller CallerPrincipal, action, targetURI string, detail map[string]any) error {
-	if s.State.PGStore != nil {
-		_, err := s.State.AppendAuditContext(ctx, sess, tenantID, caller, action, targetURI, detail)
-		return err
-	}
-	s.State.mu.Lock()
-	s.State.appendAuditLocked(tenantID, caller, action, targetURI, detail)
-	s.State.mu.Unlock()
-	return nil
-}
-
 func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 	serveServiceProviderConfig := func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -1891,7 +1409,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		}
 		provID, _ := s.State.ProviderIDs()
 		sess := scimSystemSession(provID, tenantID, tokenID)
-		caller := scimSystemCaller(tenantID, tokenID)
 
 		if subPath == "" {
 			switch r.Method {
@@ -1982,9 +1499,8 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				return
 
 			case http.MethodPost:
-				r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 				var in scimUserPayload
-				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				if err := decodeSCIM(w, r, &in); err != nil {
 					writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM User JSON")
 					return
 				}
@@ -2001,17 +1517,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 					writeSCIMSaveError(w, err)
 					return
 				}
-				if !active {
-					if dErr := s.deprovisionSCIMSubject(ctx, tenantID, tokenID, resolved.SubjectPseudonymId); dErr != nil {
-						writeSCIMError(w, http.StatusInternalServerError, "", dErr.Error())
-						return
-					}
-				} else {
-					if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.user_provisioned", "openmsp://subject/"+resolved.SubjectPseudonymId, map[string]any{"subject_pseudonym_id": rec.InternalEntityID}); aErr != nil {
-						writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
-						return
-					}
-				}
 				w.Header().Set("Location", "/scim/v2/Users/"+rec.InternalEntityID)
 				writeSCIMJSON(w, http.StatusCreated, formatSCIMUserResource(rec, resolved))
 				return
@@ -2027,7 +1532,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			writeSCIMError(w, http.StatusNotFound, "", "SCIM User resource not found")
 			return
 		}
-		matched, err := s.lookupSCIMIdentityByIDOrEntity(ctx, sess, tenantID, "User", subPath)
+		matched, err := s.lookupSCIMIdentity(ctx, sess, tenantID, "User", subPath)
 		if err != nil {
 			writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
 			return
@@ -2048,9 +1553,8 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			return
 
 		case http.MethodPut:
-			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var in scimUserPayload
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			if err := decodeSCIM(w, r, &in); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM User JSON")
 				return
 			}
@@ -2070,15 +1574,14 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			if email == "" {
 				email = current.Email
 			}
-			s.updateSCIMUser(ctx, w, sess, tokenID, *matched, display, email, current)
+			s.updateSCIMUser(ctx, w, sess, *matched, display, email, current)
 			return
 
 		case http.MethodPatch:
-			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var patchReq struct {
 				Operations []scimPatchOperation `json:"Operations"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&patchReq); err != nil {
+			if err := decodeSCIM(w, r, &patchReq); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM PatchOp JSON")
 				return
 			}
@@ -2094,30 +1597,15 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			}
 			matched.ScimExternalID = newExtID
 			matched.Active = newActive
-			s.updateSCIMUser(ctx, w, sess, tokenID, *matched, newDisplay, newEmail, resolved)
+			s.updateSCIMUser(ctx, w, sess, *matched, newDisplay, newEmail, resolved)
 			return
 
 		case http.MethodDelete:
-			if dErr := s.deprovisionSCIMSubject(ctx, tenantID, tokenID, matched.InternalEntityID); dErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", dErr.Error())
+			if err := s.State.deleteSCIMUser(ctx, sess, *matched); err != nil {
+				writeSCIMSaveError(w, err)
 				return
 			}
-			if s.State.PGStore != nil {
-				if err := s.State.PGStore.DeleteScimExternalIdentity(ctx, sess, tenantID, "User", matched.InternalEntityID); err != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
-					return
-				}
-			} else {
-				s.State.mu.Lock()
-				list := s.State.scimExternalIds[tenantID]
-				for idx, rec := range list {
-					if rec.ResourceKind == "User" && rec.InternalEntityID == matched.InternalEntityID {
-						s.State.scimExternalIds[tenantID] = append(list[:idx], list[idx+1:]...)
-						break
-					}
-				}
-				s.State.mu.Unlock()
-			}
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNoContent)
 			return
 
@@ -2136,7 +1624,6 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 		}
 		provID, _ := s.State.ProviderIDs()
 		sess := scimSystemSession(provID, tenantID, tokenID)
-		caller := scimSystemCaller(tenantID, tokenID)
 
 		type scimGroupPayload struct {
 			ExternalID  string `json:"externalId"`
@@ -2185,9 +1672,8 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				return
 
 			case http.MethodPost:
-				r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 				var in scimGroupPayload
-				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				if err := decodeSCIM(w, r, &in); err != nil {
 					writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM Group JSON")
 					return
 				}
@@ -2204,35 +1690,17 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 				for _, m := range in.Members {
 					rawMembers = append(rawMembers, m.Value)
 				}
-				members, userActivity, vErr := s.validateAndCanonicalizeSCIMGroupMembers(ctx, sess, tenantID, rawMembers)
-				if vErr != nil {
-					writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
-					return
-				}
-				teamID := id.DeterministicV5(fmt.Sprintf("scim-group:%s:%s", tenantID, strings.ToLower(extID)))
 				rec, sErr := s.State.saveSCIMGroup(ctx, sess, scim.Identity{
 					TenantID:         tenantID,
 					ResourceKind:     "Group",
 					ScimExternalID:   extID,
-					InternalEntityID: teamID,
+					InternalEntityID: id.NewV7(),
 					DisplayLabel:     disp,
 					Active:           true,
-					MemberIDs:        members,
-				})
+					MemberIDs:        rawMembers,
+				}, nil)
 				if sErr != nil {
 					writeSCIMSaveError(w, sErr)
-					return
-				}
-				if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, nil, &rec, userActivity); rErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", rErr.Error())
-					return
-				}
-				if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.group_provisioned", "openmsp://team/"+rec.InternalEntityID, map[string]any{
-					"scim_external_id": extID,
-					"display_name":     disp,
-					"member_count":     len(members),
-				}); aErr != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
 					return
 				}
 				w.Header().Set("Location", "/scim/v2/Groups/"+rec.InternalEntityID)
@@ -2250,7 +1718,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			writeSCIMError(w, http.StatusNotFound, "", "SCIM Group resource not found")
 			return
 		}
-		matched, err := s.lookupSCIMIdentityByIDOrEntity(ctx, sess, tenantID, "Group", subPath)
+		matched, err := s.lookupSCIMIdentity(ctx, sess, tenantID, "Group", subPath)
 		if err != nil {
 			writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
 			return
@@ -2259,8 +1727,7 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			writeSCIMError(w, http.StatusNotFound, "", "SCIM Group not found")
 			return
 		}
-		prevCopy := *matched
-		prevCopy.MemberIDs = append([]string(nil), matched.MemberIDs...)
+		previous := matched.MemberIDs
 
 		switch r.Method {
 		case http.MethodGet:
@@ -2268,9 +1735,8 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			return
 
 		case http.MethodPut:
-			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var in scimGroupPayload
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			if err := decodeSCIM(w, r, &in); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM Group JSON")
 				return
 			}
@@ -2286,39 +1752,15 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			for _, m := range in.Members {
 				rawMembers = append(rawMembers, m.Value)
 			}
-			members, userActivity, vErr := s.validateAndCanonicalizeSCIMGroupMembers(ctx, sess, tenantID, rawMembers)
-			if vErr != nil {
-				writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
-				return
-			}
 			matched.DisplayLabel = disp
 			matched.ScimExternalID = nextExtID
-			matched.MemberIDs = members
-			saved, sErr := s.State.saveSCIMGroup(ctx, sess, *matched)
-			if sErr != nil {
-				writeSCIMSaveError(w, sErr)
-				return
-			}
-			if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, &prevCopy, &saved, userActivity); rErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", rErr.Error())
-				return
-			}
-			if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.group_updated", "openmsp://team/"+saved.InternalEntityID, map[string]any{
-				"display_name": saved.DisplayLabel,
-				"member_count": len(saved.MemberIDs),
-			}); aErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
-				return
-			}
-			writeSCIMJSON(w, http.StatusOK, formatSCIMGroupResource(saved))
-			return
+			matched.MemberIDs = rawMembers
 
 		case http.MethodPatch:
-			r.Body = http.MaxBytesReader(w, r.Body, maxSCIMBodyLen)
 			var patchReq struct {
 				Operations []scimPatchOperation `json:"Operations"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&patchReq); err != nil {
+			if err := decodeSCIM(w, r, &patchReq); err != nil {
 				writeSCIMError(w, http.StatusBadRequest, "invalidSyntax", "invalid SCIM PatchOp JSON")
 				return
 			}
@@ -2331,71 +1773,15 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			for mid := range memberSet {
 				nextList = append(nextList, mid)
 			}
-			members, userActivity, vErr := s.validateAndCanonicalizeSCIMGroupMembers(ctx, sess, tenantID, nextList)
-			if vErr != nil {
-				writeSCIMError(w, http.StatusBadRequest, "invalidValue", vErr.Error())
-				return
-			}
 			matched.DisplayLabel = nextDisplay
 			matched.ScimExternalID = nextExtID
-			matched.MemberIDs = members
-			saved, sErr := s.State.saveSCIMGroup(ctx, sess, *matched)
-			if sErr != nil {
-				writeSCIMSaveError(w, sErr)
-				return
-			}
-			if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, &prevCopy, &saved, userActivity); rErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", rErr.Error())
-				return
-			}
-			if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.group_patched", "openmsp://team/"+saved.InternalEntityID, map[string]any{
-				"display_name": saved.DisplayLabel,
-				"member_count": len(saved.MemberIDs),
-			}); aErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
-				return
-			}
-			writeSCIMJSON(w, http.StatusOK, formatSCIMGroupResource(saved))
-			return
-
+			matched.MemberIDs = nextList
 		case http.MethodDelete:
-			if rErr := s.reconcileSCIMGroupMembershipsAndRoles(ctx, tenantID, tokenID, &prevCopy, nil, map[string]bool{}); rErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", rErr.Error())
+			if err := s.State.deleteSCIMGroup(ctx, sess, *matched); err != nil {
+				writeSCIMSaveError(w, err)
 				return
 			}
-			if s.State.PGStore != nil {
-				if err := s.State.PGStore.DeleteScimExternalIdentity(ctx, sess, tenantID, "Group", matched.InternalEntityID); err != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
-					return
-				}
-				if err := s.State.PGStore.DeleteTeam(ctx, sess, tenantID, matched.InternalEntityID); err != nil {
-					writeSCIMError(w, http.StatusInternalServerError, "", err.Error())
-					return
-				}
-			} else {
-				s.State.mu.Lock()
-				list := s.State.scimExternalIds[tenantID]
-				for idx, rec := range list {
-					if rec.ResourceKind == "Group" && rec.InternalEntityID == matched.InternalEntityID {
-						s.State.scimExternalIds[tenantID] = append(list[:idx], list[idx+1:]...)
-						break
-					}
-				}
-				tList := s.State.teams[tenantID]
-				for idx, tm := range tList {
-					if tm.Id == matched.InternalEntityID {
-						s.State.teams[tenantID] = append(tList[:idx], tList[idx+1:]...)
-						break
-					}
-				}
-				s.State.mu.Unlock()
-			}
-			if aErr := s.appendSCIMAudit(ctx, sess, tenantID, caller, "scim.group_deleted", "openmsp://team/"+matched.InternalEntityID, map[string]any{
-				"display_name": matched.DisplayLabel,
-			}); aErr != nil {
-				writeSCIMError(w, http.StatusInternalServerError, "", aErr.Error())
-				return
-			}
+			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNoContent)
 			return
 
@@ -2403,6 +1789,13 @@ func (s *ControlPlaneServer) mountSCIMv2Endpoints(mux *http.ServeMux) {
 			writeSCIMError(w, http.StatusMethodNotAllowed, "", "method not allowed")
 			return
 		}
+		saved, err := s.State.saveSCIMGroup(ctx, sess, *matched, previous)
+		if err != nil {
+			writeSCIMSaveError(w, err)
+			return
+		}
+		writeSCIMJSON(w, http.StatusOK, formatSCIMGroupResource(saved))
+
 	}
 
 	// Unified case-insensitive RFC 7644 `/scim/v2` & `/scim/v2/*` dispatcher returning `application/scim+json` errors (`M5-P1-15`)

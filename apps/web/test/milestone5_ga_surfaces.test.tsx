@@ -290,18 +290,68 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(host.textContent).toContain("FjordBank-Prod-Approvers")
     })
 
+    const groupSelect = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Directory group",
+      "select",
+    )
     const relationSelect = findLabeledControl<HTMLSelectElement>(
       host,
-      "Target Tenant SpiceDB Relation",
+      "Tenant role",
       "select",
     )
     expect(Array.from(relationSelect.options).map((o) => o.value)).toEqual([
-      "client_admin",
+      "",
+      "client_requester",
       "client_operator",
       "client_approver",
-      "client_requester",
       "client_lockbox_approver",
+      "client_admin",
     ])
+    const roleButton = (label: string) =>
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent === label,
+      )!
+    const review = roleButton("Review assignment")
+    expect(groupSelect.value).toBe("")
+    expect(relationSelect.value).toBe("")
+    expect(review.disabled).toBe(true)
+    const platform = Array.from(groupSelect.options).find((o) =>
+      o.textContent?.includes("FjordBank-IT-Platform"),
+    )!
+    await act(async () => {
+      setControlValue(groupSelect, platform.value)
+      setControlValue(relationSelect, "client_operator")
+    })
+    expect(review.disabled).toBe(true)
+    expect(host.textContent).toContain("This group already has this role")
+    await act(async () => setControlValue(relationSelect, "client_requester"))
+    await waitFor(() => expect(review.disabled).toBe(false))
+    await act(async () => review.click())
+    const prompt = () => host.querySelector("dialog[open]")
+    expect(prompt()?.textContent).toContain("Assign group role?")
+    expect(prompt()?.textContent).toContain(platform.value)
+    expect(prompt()?.textContent).toContain("Current and future members")
+    await act(async () => roleButton("Cancel").click())
+    expect(prompt()).toBeNull()
+    expect(groupSelect.value).toBe(platform.value)
+    await waitFor(() => expect(review.disabled).toBe(false))
+    await act(async () => review.click())
+    await waitFor(() => expect(roleButton("Assign role").disabled).toBe(false))
+    await act(async () => roleButton("Assign role").click())
+    const removeRequester = () =>
+      host.querySelector<HTMLButtonElement>(
+        'button[aria-label^="Remove Requester from FjordBank-IT-Platform"]',
+      )
+    await waitFor(() => expect(removeRequester()?.disabled).toBe(false))
+    expect(groupSelect.value).toBe("")
+    expect(relationSelect.value).toBe("")
+    await act(async () => removeRequester()!.click())
+    expect(prompt()?.textContent).toContain("Remove group role?")
+    await waitFor(() => expect(roleButton("Remove role").disabled).toBe(false))
+    await act(async () => roleButton("Remove role").click())
+    await waitFor(() => expect(removeRequester()).toBeNull())
+    expect(host.textContent).toContain("Removed Requester from FjordBank-IT-Platform")
 
     const issueBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "Issue token",
@@ -314,7 +364,6 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     )
     await act(async () => setControlValue(tokenName, "Managed directory"))
     await act(async () => issueBtn.click())
-    const prompt = () => host.querySelector("dialog[open]")
     await waitFor(() => {
       expect(prompt()?.textContent).toContain("Save your SCIM token")
       expect(prompt()?.textContent).toContain("Managed directory")

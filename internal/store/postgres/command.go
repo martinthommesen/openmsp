@@ -58,6 +58,29 @@ func (c *commandTx) scoped(ctx context.Context, sess SessionContext, fn func(pgx
 	return child.Commit(ctx)
 }
 
+// WithDeliveries commits protocol writes that have no client idempotency key
+// with their audit and delivery requests. Never persist a directory response.
+func (s *Store) WithDeliveries(ctx context.Context, sess SessionContext, fn func(context.Context) error) (string, error) {
+	if _, nested := ctx.Value(commandKey{}).(*commandTx); nested {
+		return "", errors.New("cannot start a second delivery scope within a command")
+	}
+	var ready string
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		c := &commandTx{store: s, tx: tx, session: sess, operationID: id.NewV7()}
+		if err := fn(context.WithValue(ctx, commandKey{}, c)); err != nil {
+			return err
+		}
+		if c.queued {
+			ready = c.operationID
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return ready, nil
+}
+
 // ExecuteCommand makes the replay bytes visible at the same commit as the
 // domain writes. An interrupted commit can be retried with the same key.
 func (s *Store) ExecuteCommand(ctx context.Context, sess SessionContext, command Command, mutate func(context.Context) (proto.Message, error), out proto.Message) (CommandResult, error) {

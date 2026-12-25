@@ -68,7 +68,7 @@ func postgresCommandState(t *testing.T) (*State, postgres.SessionContext, Caller
 
 type unavailableAuthz struct{ authz.Engine }
 
-func (unavailableAuthz) UpsertRelationships(context.Context, []authz.Relationship) (string, error) {
+func (unavailableAuthz) WriteRelationships(context.Context, authz.Changes) (string, error) {
 	return "", errors.New("authorization service offline")
 }
 

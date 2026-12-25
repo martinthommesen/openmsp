@@ -15,6 +15,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/attachment"
 	"github.com/martinthommesen/openmsp/internal/crypto"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/scim"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/subject"
 	"google.golang.org/protobuf/proto"
@@ -54,10 +55,15 @@ func (s *State) registerSubject(ctx context.Context, sess postgres.SessionContex
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.registerSubjectLocked(tenant, r, 0)
+	entry, err := s.stageSubjectLocked(tenant, r, 0)
+	if err != nil {
+		return nil, err
+	}
+	s.subjects[tenant][entry.Resolved.SubjectPseudonymId] = entry
+	return proto.Clone(entry.Resolved).(*v1.ResolvedSubject), nil
 }
 
-func (s *State) registerSubjectLocked(tenant string, r subject.Registration, expected int64) (*v1.ResolvedSubject, error) {
+func (s *State) stageSubjectLocked(tenant string, r subject.Registration, expected int64) (*subjectVaultEntry, error) {
 	if err := s.checkDirectoryLocked(tenant); err != nil {
 		return nil, err
 	}
@@ -72,7 +78,8 @@ func (s *State) registerSubjectLocked(tenant string, r subject.Registration, exp
 			if entry != nil {
 				return nil, subject.ErrIdentityConflict
 			}
-			entry = existing
+			next := *existing
+			entry = &next
 		}
 	}
 	if expected > 0 && (entry == nil || expected != entry.Resolved.GetProfileVersion()) {
@@ -89,7 +96,6 @@ func (s *State) registerSubjectLocked(tenant string, r subject.Registration, exp
 			return nil, err
 		}
 		entry.keyHistory.record(time.Now().UTC(), true)
-		vault[pid] = entry
 	}
 	if r.HoldUntil != nil && (entry.NIS2HoldAt == nil || r.HoldUntil.After(*entry.NIS2HoldAt)) {
 		entry.NIS2HoldAt = r.HoldUntil
@@ -102,7 +108,7 @@ func (s *State) registerSubjectLocked(tenant string, r subject.Registration, exp
 		SubjectPseudonymId: pid, DisplayName: r.DisplayName, Email: r.Email, IsExternalGuest: r.Guest,
 		ProfileVersion: entry.Resolved.GetProfileVersion() + 1,
 	}
-	return proto.Clone(entry.Resolved).(*v1.ResolvedSubject), nil
+	return entry, nil
 }
 
 func (s *ControlPlaneServer) BatchResolveSubjects(ctx context.Context, req *connect.Request[v1.BatchResolveSubjectsRequest]) (*connect.Response[v1.BatchResolveSubjectsResponse], error) {
@@ -204,7 +210,7 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				AuthorizedTenantIDs: []string{tenantID},
 				WriteTenantID:       tenantID,
 			}
-			if err := s.State.withdrawDirectoryAccess(ctx, purgeSess, tenantID, subID, true); err != nil {
+			if err := s.State.withdrawDirectoryAccess(ctx, purgeSess, tenantID, subID, scim.Withdrawal{RemoveUser: true}); err != nil {
 				return nil, err
 			}
 			if rErr := s.State.eraseKnowledgeReferences(ctx, purgeSess, tenantID, subID); rErr != nil {
@@ -253,7 +259,7 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				AuditSeal:                  seal,
 			}, nil
 		}
-		if err := s.State.withdrawDirectoryAccess(ctx, sess, tenantID, subID, true); err != nil {
+		if err := s.State.withdrawDirectoryAccess(ctx, sess, tenantID, subID, scim.Withdrawal{RemoveUser: true}); err != nil {
 			return nil, err
 		}
 		for attID, att := range s.State.attachments {

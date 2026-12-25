@@ -5,8 +5,11 @@ import {
   isUuid,
   newUuidV7,
   type ScimToken,
+  type ScimGroupRoleMapping,
+  type PartyRole,
   type PartyService,
 } from "@openmsp/rpc-contracts"
+import { clientRole } from "./client_roles"
 import type { DemoCommand } from "./demo_commands"
 import type { ActivePersona } from "./openmsp_data"
 import { isMspRole } from "./persona"
@@ -63,7 +66,184 @@ export function demoDirectory(
       createdByPseudonymId: DEMO_IDS.actorAstrid,
     },
   ]
+  const localPartyRoles: Array<PartyRole> = [
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000101",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Astrid Lindqvist (Lead SRE)",
+      engagedSubjectId: DEMO_IDS.actorAstrid,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000102",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Erik Nygaard (Peer SRE)",
+      engagedSubjectId: DEMO_IDS.actorErik,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000103",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      roleName: "Henrik Solberg (Client Prod Approver)",
+      engagedSubjectId: DEMO_IDS.actorHenrik,
+      spicedbRelation: "client_approver",
+      status: "approved",
+    },
+    {
+      $typeName: "openmsp.v1.PartyRole",
+      id: "23a9df4b-1b4c-5f0d-8e1a-610000000201",
+      tenantId: DEMO_IDS.tenantOsloLogistics,
+      roleName: "Astrid Lindqvist (Lead SRE)",
+      engagedSubjectId: DEMO_IDS.actorAstrid,
+      spicedbRelation: "eligible_jit_operator",
+      status: "approved",
+    },
+  ]
+
+  const fjord = DEMO_IDS.tenantFjordBank
+  const groups = [
+    {
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000301",
+      displayName: "FjordBank-Prod-Approvers",
+      externalId: "entra-prod-approvers",
+    },
+    {
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000302",
+      displayName: "FjordBank-IT-Platform",
+      externalId: "entra-it-platform",
+    },
+  ] as const
+  const mappings: ScimGroupRoleMapping[] = groups.map((group, idx) => ({
+    $typeName: "openmsp.v1.ScimGroupRoleMapping",
+    id: newUuidV7(),
+    groupId: group.id,
+    tenantId: fjord,
+    spicedbRelation: idx === 0 ? "client_approver" : "client_operator",
+  }))
   const party = {
+    listPartyRoles: (req) => {
+      if (!hasTenant(req.tenantId))
+        throw new ConnectError("Tenant unavailable", Code.PermissionDenied)
+      return {
+        partyRoles: localPartyRoles.filter((r) => r.tenantId === req.tenantId),
+      }
+    },
+    upsertPartyRole: (req) => {
+      authorized(req.tenantId, true)
+      const user = req.engagedSubjectId.trim().toLowerCase()
+      const relation = req.spicedbRelation.trim()
+      if (
+        !isUuid(user) ||
+        (!clientRole(relation) &&
+          relation !== "active_agent" &&
+          !["eligible_jit_operator", "msp_jit_peer_approver"].includes(
+            relation,
+          ))
+      )
+        throw new ConnectError(
+          "Select a valid subject and role",
+          Code.InvalidArgument,
+        )
+      if (
+        !isMspRole(persona().role) &&
+        !clientRole(relation) &&
+        relation !== "active_agent"
+      )
+        throw new ConnectError("MSP access required", Code.PermissionDenied)
+      return command(req, () => {
+        if (erased(req.tenantId, user))
+          throw new ConnectError(
+            "Subject has been erased",
+            Code.FailedPrecondition,
+          )
+        const index = localPartyRoles.findIndex(
+          (r) =>
+            r.tenantId === req.tenantId &&
+            r.engagedSubjectId === user &&
+            r.spicedbRelation === relation &&
+            r.status === "approved",
+        )
+        const pr: PartyRole = {
+          $typeName: "openmsp.v1.PartyRole",
+          id: localPartyRoles[index]?.id ?? newUuidV7(),
+          tenantId: req.tenantId,
+          roleName: req.roleName.trim(),
+          engagedSubjectId: user,
+          spicedbRelation: relation,
+          status: "approved",
+        }
+        if (index >= 0) localPartyRoles[index] = pr
+        else localPartyRoles.push(pr)
+        return { partyRole: pr, auditSeal: { entryHash: newUuidV7() } }
+      })
+    },
+    revokePartyRole: (req) => {
+      authorized(req.tenantId, true)
+      return command(req, () => {
+        const index = localPartyRoles.findIndex(
+          (r) =>
+            r.tenantId === req.tenantId &&
+            r.id === req.partyRoleId &&
+            r.status === "approved",
+        )
+        if (index < 0) throw new ConnectError("Role unavailable", Code.NotFound)
+        localPartyRoles[index] = {
+          ...localPartyRoles[index]!,
+          status: "revoked",
+        }
+        return { auditSeal: { entryHash: newUuidV7() } }
+      })
+    },
+    listScimGroupRoleMappings: (req) => {
+      authorized(req.tenantId, true)
+      return {
+        groups: req.tenantId === fjord ? [...groups] : [],
+        mappings: mappings.filter((m) => m.tenantId === req.tenantId),
+      }
+    },
+    upsertScimGroupRoleMapping: (req) => {
+      authorized(req.tenantId, true)
+      return command(req, () => {
+        if (!clientRole(req.spicedbRelation))
+          throw new ConnectError("Choose a tenant role", Code.InvalidArgument)
+        if (req.tenantId !== fjord || !groups.some((g) => g.id === req.groupId))
+          throw new ConnectError("Group unavailable", Code.NotFound)
+        const index = mappings.findIndex(
+          (m) =>
+            m.tenantId === req.tenantId &&
+            m.groupId === req.groupId &&
+            m.spicedbRelation === req.spicedbRelation,
+        )
+        const mapping: ScimGroupRoleMapping = {
+          $typeName: "openmsp.v1.ScimGroupRoleMapping",
+          id: mappings[index]?.id ?? newUuidV7(),
+          tenantId: req.tenantId,
+          groupId: req.groupId,
+          spicedbRelation: req.spicedbRelation,
+        }
+        if (index >= 0) mappings[index] = mapping
+        else mappings.push(mapping)
+        return { mapping, auditSeal: { entryHash: newUuidV7() } }
+      })
+    },
+    deleteScimGroupRoleMapping: (req) => {
+      authorized(req.tenantId, true)
+      return command(req, () => {
+        const index = mappings.findIndex(
+          (m) => m.id === req.mappingId && m.tenantId === req.tenantId,
+        )
+        if (index < 0)
+          throw new ConnectError("Assignment unavailable", Code.NotFound)
+        mappings.splice(index, 1)
+        return { auditSeal: { entryHash: newUuidV7() } }
+      })
+    },
+
     createScimToken: (req) => {
       authorized(req.tenantId, true)
       if (req.ttlSeconds < 0n || req.ttlSeconds > 9223372036n)
@@ -149,6 +329,15 @@ export function demoDirectory(
         if (req.expectedProfileVersion !== person.profileVersion)
           throw new ConnectError("The profile changed", Code.Aborted)
         if (!person.isShredded) {
+          for (let i = 0; i < localPartyRoles.length; i++) {
+            const row = localPartyRoles[i]!
+            if (
+              row.tenantId === req.tenantId &&
+              row.engagedSubjectId === person.subjectPseudonymId &&
+              row.spicedbRelation !== "active_agent"
+            )
+              localPartyRoles[i] = { ...row, status: "revoked" }
+          }
           person.isShredded = true
           person.displayName = "[GDPR-ERASED-SUBJECT]"
           person.email = ""

@@ -165,56 +165,33 @@ func toProtoRelationship(r Relationship) (*pb.Relationship, error) {
 	}, nil
 }
 
-func (s *SpiceDBEngine) UpsertRelationships(ctx context.Context, rels []Relationship) (string, error) {
-	if len(rels) == 0 {
+func (s *SpiceDBEngine) WriteRelationships(ctx context.Context, changes Changes) (string, error) {
+	count := len(changes.Touch) + len(changes.Delete)
+	if count == 0 {
 		return s.LatestZedToken(), nil
 	}
-	updates := make([]*pb.RelationshipUpdate, 0, len(rels))
-	for _, r := range rels {
-		pr, err := toProtoRelationship(r)
-		if err != nil {
-			return "", err
+	updates := make([]*pb.RelationshipUpdate, 0, count)
+	for _, set := range []struct {
+		op   pb.RelationshipUpdate_Operation
+		rows []Relationship
+	}{{pb.RelationshipUpdate_OPERATION_DELETE, changes.Delete}, {pb.RelationshipUpdate_OPERATION_TOUCH, changes.Touch}} {
+		for _, r := range set.rows {
+			relationship, err := toProtoRelationship(r)
+			if err != nil {
+				return "", err
+			}
+			updates = append(updates, &pb.RelationshipUpdate{Operation: set.op, Relationship: relationship})
 		}
-		updates = append(updates, &pb.RelationshipUpdate{
-			Operation:    pb.RelationshipUpdate_OPERATION_TOUCH,
-			Relationship: pr,
-		})
 	}
-	resp, err := s.client.WriteRelationships(ctx, &pb.WriteRelationshipsRequest{
-		Updates: updates,
-	})
+	resp, err := s.client.WriteRelationships(ctx, &pb.WriteRelationshipsRequest{Updates: updates})
 	if err != nil {
-		return "", fmt.Errorf("spicedb UpsertRelationships: %w", err)
-	}
-	return s.recordZed(resp.GetWrittenAt().GetToken()), nil
-}
-
-func (s *SpiceDBEngine) DeleteRelationships(ctx context.Context, rels []Relationship) (string, error) {
-	if len(rels) == 0 {
-		return s.LatestZedToken(), nil
-	}
-	updates := make([]*pb.RelationshipUpdate, 0, len(rels))
-	for _, r := range rels {
-		pr, err := toProtoRelationship(r)
-		if err != nil {
-			return "", err
-		}
-		updates = append(updates, &pb.RelationshipUpdate{
-			Operation:    pb.RelationshipUpdate_OPERATION_DELETE,
-			Relationship: pr,
-		})
-	}
-	resp, err := s.client.WriteRelationships(ctx, &pb.WriteRelationshipsRequest{
-		Updates: updates,
-	})
-	if err != nil {
-		return "", fmt.Errorf("spicedb DeleteRelationships: %w", err)
+		return "", fmt.Errorf("spicedb WriteRelationships: %w", err)
 	}
 	return s.recordZed(resp.GetWrittenAt().GetToken()), nil
 }
 
 func (s *SpiceDBEngine) GrantJITElevation(ctx context.Context, tenantID, actorID, verifiedWorkItemID string, expiresAt, maxAllowedAt time.Time) (string, error) {
-	return s.UpsertRelationships(ctx, []Relationship{
+	return s.WriteRelationships(ctx, Changes{Touch: []Relationship{
 		{
 			ResourceType:        TypeTenantOrg,
 			ResourceID:          tenantID,
@@ -226,7 +203,7 @@ func (s *SpiceDBEngine) GrantJITElevation(ctx context.Context, tenantID, actorID
 			JITMaxAllowedAt:     maxAllowedAt.UTC(),
 			JITVerifiedWorkItem: strings.TrimSpace(verifiedWorkItemID),
 		},
-	})
+	}})
 }
 
 func (s *SpiceDBEngine) RevokeJITElevation(ctx context.Context, tenantID, actorID string) (string, error) {

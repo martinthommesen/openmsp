@@ -1143,10 +1143,11 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	defer pagerSrv.Close()
 
 	teamRes, err := party.UpsertTeam(ctx, v101AuthReq(&v1.UpsertTeamRequest{
-		TenantId:      id.DemoTenantFjordBankID,
-		Slug:          "v101-oncall-sre",
-		DisplayName:   "V101 On-Call SRE",
-		PagingWebhook: pagerSrv.URL,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Slug:           "v101-oncall-sre",
+		DisplayName:    "V101 On-Call SRE",
+		PagingWebhook:  pagerSrv.URL,
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("UpsertTeam: %v", err)

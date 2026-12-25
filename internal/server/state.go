@@ -267,13 +267,14 @@ func randomSecretOrEnv(existing []byte, isProd bool, name string) ([]byte, error
 }
 
 type subjectVaultEntry struct {
-	ExternalID       string
-	keyHistory       seatHistory
-	directoryHistory seatHistory
-	Resolved         *v1.ResolvedSubject
-	EmailHMAC        string
-	DEK              []byte
-	NIS2HoldAt       *time.Time
+	ExternalID        string
+	keyHistory        seatHistory
+	directoryHistory  seatHistory
+	directoryDisabled bool
+	Resolved          *v1.ResolvedSubject
+	EmailHMAC         string
+	DEK               []byte
+	NIS2HoldAt        *time.Time
 }
 
 type jitElevationGrant struct {
@@ -1666,7 +1667,7 @@ func (s *State) SessionForCallerLocked(caller CallerPrincipal, writeTenantID str
 	if s.provider != nil && s.provider.Id != "" {
 		provID = s.provider.Id
 	}
-	return sessionFromAuthMap(caller, s.authorizedTenantMapLocked(caller), provID, writeTenantID)
+	return sessionFromAuthMap(caller, s.authorizedTenantMapLocked(caller, "access_client_portal"), provID, writeTenantID)
 }
 
 // SessionForCallerContext derives RLS scope from current tenant and work item permissions.

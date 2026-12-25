@@ -331,7 +331,7 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 
 	// Grant a FjordBank client_it_staff relationship in SpiceDB for attachment & trace boundary tests
 	clientITActorID := id.CanonicalOrV5("actor", "fjordbank-it-staff-1")
-	if _, err := st.Authz.UpsertRelationships(ctx, []authz.Relationship{
+	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{
 		{
 			ResourceType: authz.TypeTenantOrg,
 			ResourceID:   id.DemoTenantFjordBankID,
@@ -339,8 +339,8 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 			SubjectType:  authz.TypeUser,
 			SubjectID:    clientITActorID,
 		},
-	}); err != nil {
-		t.Fatalf("UpsertRelationships(client_it_staff): %v", err)
+	}}); err != nil {
+		t.Fatalf("WriteRelationships(client_it_staff): %v", err)
 	}
 
 	cp := NewControlPlaneServer(st)

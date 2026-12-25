@@ -263,6 +263,7 @@ message ListTeamsResponse {
 message DeleteTeamRequest {
   string tenant_id = 1;
   string team_id = 2;
+  string idempotency_key = 3;
 }
 
 message DeleteTeamResponse {
@@ -310,6 +311,7 @@ message ListPartyRolesResponse {
 message RevokePartyRoleRequest {
   string tenant_id = 1;
   string party_role_id = 2;
+  string idempotency_key = 3;
 }
 
 message RevokePartyRoleResponse {
@@ -456,17 +458,19 @@ message RevokeScimTokenResponse {
 message ScimGroupRoleMapping {
   string id = 1;
   string tenant_id = 2;
-  string scim_group_key = 3;
+  reserved 3;
   string spicedb_relation = 4;
   google.protobuf.Timestamp created_at = 5;
   google.protobuf.Timestamp updated_at = 6;
+  string group_id = 7;
 }
 
 message UpsertScimGroupRoleMappingRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
-  string scim_group_key = 3;
+  reserved 3;
   string spicedb_relation = 4;
+  string group_id = 5;
 }
 
 message UpsertScimGroupRoleMappingResponse {
@@ -478,13 +482,22 @@ message ListScimGroupRoleMappingsRequest {
   string tenant_id = 1;
 }
 
+// The SCIM Group resource ID is stable across display name changes.
+message ScimGroupOption {
+  string id = 1;
+  string display_name = 2;
+  string external_id = 3;
+}
+
 message ListScimGroupRoleMappingsResponse {
   repeated ScimGroupRoleMapping mappings = 1;
+  repeated ScimGroupOption groups = 2;
 }
 
 message DeleteScimGroupRoleMappingRequest {
   string tenant_id = 1;
   string mapping_id = 2;
+  string idempotency_key = 3;
 }
 
 message DeleteScimGroupRoleMappingResponse {

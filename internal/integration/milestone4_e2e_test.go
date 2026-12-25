@@ -571,7 +571,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 
 	// Verify active SpiceDB `client_it_staff` can delete `tenant_internal` attachment under PostgreSQL 17 FORCE RLS (`005` attachments_delete policy)
 	fbClientITActor := id.CanonicalOrV5("actor", "fb-e2e-it-staff")
-	if _, err := pod1State.Authz.UpsertRelationships(ctx, []authz.Relationship{
+	if _, err := pod1State.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{
 		{
 			ResourceType: authz.TypeTenantOrg,
 			ResourceID:   id.DemoTenantFjordBankID,
@@ -579,8 +579,8 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 			SubjectType:  authz.TypeUser,
 			SubjectID:    fbClientITActor,
 		},
-	}); err != nil {
-		t.Fatalf("UpsertRelationships(fbClientITActor): %v", err)
+	}}); err != nil {
+		t.Fatalf("WriteRelationships(fbClientITActor): %v", err)
 	}
 	clientITToken, err := pod2State.TokenAuth.MintDevToken(fbClientITActor, "client_it_staff", id.DemoTenantFjordBankID, time.Hour, time.Now().UTC())
 	if err != nil {

@@ -1068,6 +1068,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	leadPartyA := openmspv1connect.NewPartyServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
 	larsID := id.NewV7()
 	if _, err := leadPartyA.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
+		IdempotencyKey:   id.NewV7(),
 		TenantId:         id.DemoTenantOsloLogisticsID,
 		RoleName:         "Warehouse Shift Requester",
 		EngagedSubjectId: larsID,
