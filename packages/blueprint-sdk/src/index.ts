@@ -1,10 +1,21 @@
-import { AutonomyTier, BlueprintKind, BlueprintStatus, DEMO_IDS, newUuidV7 } from "@openmsp/rpc-contracts"
+import {
+  AutonomyTier,
+  BlueprintKind,
+  BlueprintStatus,
+  DEMO_IDS,
+  newUuidV7,
+} from "@openmsp/rpc-contracts"
 import { Data, Effect, JSONSchema, Schema } from "effect"
+
+import { parseBlueprintLayout, type BlueprintFormSection } from "./layout.js"
+export { parseBlueprintLayout, BlueprintLayoutError, type BlueprintFormSection } from "./layout.js"
 
 import { applyOverride } from "./override.js"
 import {
   type JsonSchemaPropertySpec,
   hasLiteralChoices,
+  isRecord,
+  utf8Encoder,
   parseAndNormalizeBlueprintSchema,
   isValidUuid,
 } from "./validation.js"
@@ -59,11 +70,6 @@ export interface BlueprintCelSpec {
   readonly transitionGuardExpr?: string
   readonly teamRoutingExpr?: string
   readonly priorityCalcExpr?: string
-}
-
-export interface BlueprintFormSection {
-  readonly title: string
-  readonly fields: ReadonlyArray<string>
 }
 
 export interface BlueprintDefinition<A, I = A> {
@@ -161,7 +167,6 @@ export interface UpsertTenantBlueprintOverrideInput {
 const KEY_PATTERN = /^[a-z][a-z0-9_.-]{2,63}$/
 const MAX_PROTO_INT32 = 2_147_483_647
 const MAX_CEL_UTF8_BYTES = 2048
-const utf8Encoder = new TextEncoder()
 
 const VALID_AUTONOMY_TIERS = new Set<AutonomyTier>([
   AutonomyTier.AUTONOMY_TIER_DISABLED,
@@ -178,9 +183,6 @@ const VALID_BLUEPRINT_KINDS = new Set<BlueprintKind>([
   BlueprintKind.GRAPH_NODE_CLASS,
   BlueprintKind.RUNBOOK_WORKFLOW,
 ])
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v)
 
 /**
  * Normalizes Draft-07 keywords emitted by `effect/JSONSchema` into clean
@@ -424,6 +426,9 @@ export const compileBlueprintSchema = <A, I>(
   characteristicsSchema: Schema.Schema<A, I>,
   blueprintKey = "blueprint",
 ): Effect.Effect<Record<string, unknown>, BlueprintCompileError> =>
+  prepareSchema(characteristicsSchema, blueprintKey).pipe(Effect.map(({ json }) => json))
+
+const prepareSchema = <A, I>(characteristicsSchema: Schema.Schema<A, I>, blueprintKey: string) =>
   Effect.gen(function* () {
     const generatedRaw = JSONSchema.make(characteristicsSchema) as unknown
     const normalized = normalizeDraft202012Node(generatedRaw)
@@ -450,7 +455,8 @@ export const compileBlueprintSchema = <A, I>(
     }
 
     try {
-      parseAndNormalizeBlueprintSchema(flattenedResult.schema)
+      const json = flattenedResult.schema
+      return { json, normalized: parseAndNormalizeBlueprintSchema(json) }
     } catch (err) {
       return yield* Effect.fail(
         new BlueprintCompileError({
@@ -459,8 +465,6 @@ export const compileBlueprintSchema = <A, I>(
         }),
       )
     }
-
-    return flattenedResult.schema
   })
 
 /**
@@ -512,23 +516,20 @@ export const compileBlueprintManifest = <A, I>(
       )
     }
 
-    const jsonSchemaObj = yield* compileBlueprintSchema(def.characteristicsSchema, def.key)
-
-    const rootProps = isRecord(jsonSchemaObj["properties"])
-      ? (jsonSchemaObj["properties"] as Record<string, unknown>)
-      : {}
-
-    for (const section of def.uiSections) {
-      for (const fieldName of section.fields) {
-        if (!Object.hasOwn(rootProps, fieldName)) {
-          return yield* Effect.fail(
-            new BlueprintCompileError({
-              blueprintKey: def.key,
-              reason: `UI section "${section.title}" references unknown schema field "${fieldName}"`,
-            }),
-          )
-        }
-      }
+    const { json: jsonSchemaObj, normalized } = yield* prepareSchema(
+      def.characteristicsSchema,
+      def.key,
+    )
+    const uiFormLayoutJson = JSON.stringify({ sections: def.uiSections })
+    try {
+      parseBlueprintLayout(uiFormLayoutJson, normalized)
+    } catch (err) {
+      return yield* Effect.fail(
+        new BlueprintCompileError({
+          blueprintKey: def.key,
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      )
     }
 
     const celRules: Required<BlueprintCelSpec> = {
@@ -559,7 +560,7 @@ export const compileBlueprintManifest = <A, I>(
       description: def.description,
       jsonSchemaObj,
       jsonSchema: JSON.stringify(jsonSchemaObj),
-      uiFormLayoutJson: JSON.stringify({ sections: def.uiSections }),
+      uiFormLayoutJson,
       celRules,
       fulfillmentWorkflowName: def.fulfillmentWorkflowName,
       maxAutonomyTier: def.maxAutonomyTier,

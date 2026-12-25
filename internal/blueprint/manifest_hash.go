@@ -31,31 +31,6 @@ func CanonicalSchemaJCS(rawSchema string) (string, error) {
 	return string(jcsBytes), nil
 }
 
-// CanonicalUIFormLayoutJCS validates and canonicalizes an optional UI form layout JSON object
-// into RFC-8785 JCS, normalizing empty or `{}` layouts to `""` so Postgres JSONB `{}` round-trips
-// identically to omitted manifest fields.
-func CanonicalUIFormLayoutJCS(rawLayout string) (string, error) {
-	trimmed := strings.TrimSpace(rawLayout)
-	if trimmed == "" || trimmed == "{}" {
-		return "", nil
-	}
-	if len(trimmed) > MaxBlueprintSchemaBytes {
-		return "", fmt.Errorf("ui_form_layout_json exceeds %d bytes", MaxBlueprintSchemaBytes)
-	}
-	var parsed map[string]any
-	if err := decodeJSONWithNumbers(trimmed, &parsed); err != nil {
-		return "", fmt.Errorf("invalid ui_form_layout_json: %w", err)
-	}
-	if len(parsed) == 0 {
-		return "", nil
-	}
-	jcsBytes, _, err := audit.CanonicalizeJCS(parsed)
-	if err != nil {
-		return "", err
-	}
-	return string(jcsBytes), nil
-}
-
 type canonicalCelEnvelope struct {
 	UIVisibilityExpr    string `json:"ui_visibility_expr,omitempty"`
 	TransitionGuardExpr string `json:"transition_guard_expr,omitempty"`
@@ -70,11 +45,11 @@ func ComputeBlueprintProtoManifestSHA256(bp *v1.Blueprint) (string, error) {
 	if bp == nil {
 		return "", errors.New("blueprint is nil")
 	}
-	normSchema, err := CanonicalSchemaJCS(bp.JsonSchema)
+	normLayout, err := CanonicalUIFormLayoutJCS(bp.JsonSchema, bp.UiFormLayoutJson)
 	if err != nil {
 		return "", err
 	}
-	normLayout, err := CanonicalUIFormLayoutJCS(bp.UiFormLayoutJson)
+	normSchema, err := CanonicalSchemaJCS(bp.JsonSchema)
 	if err != nil {
 		return "", err
 	}

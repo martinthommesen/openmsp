@@ -39,7 +39,7 @@ import {
   purgeTenantScopeFromClient,
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
-import { findLabeledControl, setControlValue, waitFor } from "./dom"
+import { findLabeledControl, linkedDescriptions, setControlValue, waitFor } from "./dom"
 import {
   cleanupTestSession,
   mountAppAt,
@@ -1351,7 +1351,31 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await click(button("Use stored portal.report v1.2"))
     expect(host.textContent).toContain("Discard blueprint draft?")
     await click(button("Discard draft"))
-    expect(area("JSON schema").value).toBe(raw.jsonSchema)
+    const schema = area("JSON schema")
+    expect(schema.value).toBe(raw.jsonSchema)
+    const layout = area("Form layout JSON")
+    const disclosure = layout.closest("details")!
+    await change(layout, '{"sections":[{"title":"Report","fields":["unknown"]}]}')
+    expect(disclosure.open).toBe(false)
+    expect(layout.getAttribute("aria-invalid")).toBe("false")
+    await click(button("Publish blueprint"))
+    expect(disclosure.open).toBe(true)
+    expect(layout.getAttribute("aria-invalid")).toBe("true")
+    expect(linkedDescriptions(layout).at(-1)).toContain('unknown field "unknown"')
+    await change(layout, '{"sections":[{"title":"Report","fields":["size"]}]}')
+    expect(layout.getAttribute("aria-invalid")).toBe("false")
+    await change(schema, '{"required":["count"]}')
+    await click(button("Publish blueprint"))
+    expect(linkedDescriptions(schema).at(-1)).toContain('required field "count"')
+    await change(schema, raw.jsonSchema)
+    expect(schema.getAttribute("aria-invalid")).toBe("false")
+    const patch = area("Schema patch")
+    await change(patch, '{"properties":{"size":{"maximum":20}}}')
+    await click(button("Save override"))
+    expect(linkedDescriptions(patch).at(-1)).toContain("cannot widen")
+    expect(writes).toEqual([])
+    await change(patch, override.schemaSubtypePatchJson)
+    expect(patch.getAttribute("aria-invalid")).toBe("false")
     expect(select("Maximum autonomy").value).toBe(String(raw.maxAutonomyTier))
     expect(select("Autonomy cap").value).toBe(String(override.autonomyCap))
     await change(select("Override status"), "off")

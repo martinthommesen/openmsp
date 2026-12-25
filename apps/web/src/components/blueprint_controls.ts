@@ -1,79 +1,27 @@
 import {
   blueprintValueType,
+  parseBlueprintLayout,
+  type BlueprintFormSection,
   coerceBlueprintFieldValue,
   validateBlueprintPropertyValue,
   type NormalizedBlueprintPropertySpec as BlueprintPropertySpec,
   type NormalizedBlueprintSchema as ParsedBlueprintJsonSchema,
 } from "@openmsp/blueprint-sdk"
 
-interface ParsedBlueprintFormSection {
-  readonly title: string
-  readonly fields: ReadonlyArray<string>
-}
-
-const decodeRawLayoutSections = (
-  raw: unknown,
-): ReadonlyArray<ParsedBlueprintFormSection> | null => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return null
-  }
-  const sectionsRaw = (raw as Record<string, unknown>)["sections"]
-  if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
-    return null
-  }
-  const out: Array<ParsedBlueprintFormSection> = []
-  for (const item of sectionsRaw) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) {
-      return null
-    }
-    const sec = item as Record<string, unknown>
-    if (typeof sec["title"] !== "string" || !Array.isArray(sec["fields"])) {
-      return null
-    }
-    if (!sec["fields"].every((f) => typeof f === "string")) {
-      return null
-    }
-    out.push({
-      title: sec["title"],
-      fields: sec["fields"] as Array<string>,
-    })
-  }
-  return out
-}
-
-export const parseBlueprintLayoutSections = (
-  rawLayoutJson: string,
+export function formSections(
+  raw: string,
   schema: ParsedBlueprintJsonSchema,
-): ReadonlyArray<ParsedBlueprintFormSection> => {
-  const allKeys = Array.from(schema.properties.keys())
-  if (rawLayoutJson && rawLayoutJson.trim() !== "") {
-    try {
-      const parsed: unknown = JSON.parse(rawLayoutJson)
-      const decodedSections = decodeRawLayoutSections(parsed)
-      if (decodedSections && decodedSections.length > 0) {
-        const covered = new Set<string>()
-        const sections: Array<ParsedBlueprintFormSection> = []
-        for (const sec of decodedSections) {
-          const validFields = sec.fields.filter((f) => {
-            if (covered.has(f) || !schema.properties.has(f)) return false
-            covered.add(f)
-            return true
-          })
-          if (validFields.length > 0) {
-            sections.push({ title: sec.title, fields: validFields })
-          }
-        }
-        const leftover = allKeys.filter((k) => !covered.has(k))
-        if (leftover.length > 0) {
-          sections.push({ title: "Additional Parameters", fields: leftover })
-        }
-        if (sections.length > 0) return sections
-      }
-    } catch {
-      // Fall back to default flat section
-    }
-  }
-  return allKeys.length > 0 ? [{ title: "Parameters", fields: allKeys }] : []
+): readonly BlueprintFormSection[] {
+  const sections = parseBlueprintLayout(raw, schema)
+  const covered = new Set(sections.flatMap((section) => section.fields))
+  const fields = [...schema.properties.keys()].filter(
+    (key) => !covered.has(key),
+  )
+  if (!fields.length) return sections
+  return [
+    ...sections,
+    { title: sections.length ? "Additional parameters" : "Parameters", fields },
+  ]
 }
 
 export const humanizeFieldKey = (key: string): string =>

@@ -24,9 +24,25 @@ Publish one object schema. A schema and each characteristics document have a sep
 
 Parse received characteristics with `parseBlueprintPayload` and send them with `stringifyBlueprintPayload`. The SDK uses `bigint` outside the safe JavaScript integer range. Give it the original JSON or a `bigint`. Converting an ID to `Number` first can permanently lose digits. The runtime needs JSON parse source text and `JSON.rawJSON` to round-trip large integers. The SDK fails when it cannot read or emit those integers exactly.
 
-### Override writes
-
 Keep numeric limits in the schema. The web form displays the effective bounds after applying tenant rules. In the TypeScript SDK, give a field a description that explains what the value controls. Otherwise Effect may generate a description from a provider limit that no longer applies to a tenant.
+
+### Order form layout
+
+Declare each required field in the resolved `properties` of a published blueprint. Use the field name exactly, including punctuation. For example, `service.name[0]` identifies a single field. The payload validator also accepts undeclared extension values on an open schema, but the order form needs an explicit definition to render a control.
+
+Omit `ui_form_layout` or use `{}` to show the fields as one group. To set the order, supply `sections` as an array. For example, this manifest fragment puts the CPU quota first.
+
+```yaml
+ui_form_layout:
+  sections:
+    - title: Resources
+      description: All workloads in the namespace share this quota.
+      fields: [cpu_quota_cores]
+```
+
+Each section needs a nonempty title and at least one field. A description is optional. A name may appear only once in the whole layout. Unlisted fields, including tenant additions, appear under **Additional parameters**. The layout has a separate 65,536-byte UTF-8 limit. In TypeScript pass this array as `uiSections`. The API accepts the layout object encoded in `ui_form_layout_json`. Use `openmsp blueprint lint --file <manifest>` to check the schema, layout and CEL rules offline. The SDK and kernel share [layout examples](../../internal/blueprint/testdata/layout.json).
+
+### Override writes
 
 Write a schema object even when changing just one field. A patch has its own local `$defs`. It can require a field from the base or introduce and require a new one. Explicitly looser bounds, an incompatible type or format and choices outside the base field’s range are errors. Independent groups of choices stay independent, including on array items. The standalone effective schema must still fit in 64 KiB after resolving references.
 

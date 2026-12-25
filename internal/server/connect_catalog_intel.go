@@ -75,12 +75,6 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	if req.Msg.GitopsManaged && len(req.Msg.ReleaseGitopsLocks) > 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot set and release a GitOps lock together"))
 	}
-	if _, sErr := blueprint.ParseAndValidateSchemaSpec(req.Msg.JsonSchema); sErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, sErr)
-	}
-	if _, uErr := blueprint.CanonicalUIFormLayoutJCS(req.Msg.UiFormLayoutJson); uErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, uErr)
-	}
 	if err := s.validateBlueprintCEL(req.Msg.CelRules); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}

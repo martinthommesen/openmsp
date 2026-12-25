@@ -29,7 +29,7 @@ import {
   readField,
   buildInitialValues,
   describeBranchOption,
-  parseBlueprintLayoutSections,
+  formSections,
 } from "./blueprint_controls"
 
 const styles = stylex.create({
@@ -397,10 +397,7 @@ export function DynamicBlueprintForm(props: {
   const parsedSchemaResult = useMemo(() => {
     try {
       const schema = parseAndNormalizeBlueprintSchema(props.jsonSchema)
-      const sections = parseBlueprintLayoutSections(
-        props.uiFormLayoutJson ?? "",
-        schema,
-      )
+      const sections = formSections(props.uiFormLayoutJson ?? "", schema)
       return { ok: true as const, schema, sections }
     } catch (err) {
       const unsupportedKeywords =
@@ -578,14 +575,26 @@ export function DynamicBlueprintForm(props: {
       {sections.map((section, sectionIndex) => (
         <fieldset
           key={sectionIndex}
+          aria-describedby={
+            section.description?.trim()
+              ? `${baseId}-section${sectionIndex}`
+              : undefined
+          }
           disabled={submitting || props.disabled}
           {...stylex.props(styles.fieldset)}
         >
           <legend {...stylex.props(styles.legend)}>{section.title}</legend>
+          {section.description?.trim() && (
+            <p
+              id={`${baseId}-section${sectionIndex}`}
+              {...stylex.props(ui.description)}
+            >
+              {section.description}
+            </p>
+          )}
           <div {...stylex.props(styles.fieldGrid)}>
             {section.fields.map((fieldKey) => {
-              const spec = schema.properties.get(fieldKey)
-              if (!spec) return null
+              const spec = schema.properties.get(fieldKey)!
               const isReq = schema.required.has(fieldKey)
               const name = initialBundle.names.get(fieldKey)!
               const controlId = `${baseId}-${name}`

@@ -65,16 +65,6 @@ var allowedCelRuleKeys = map[string]bool{
 	"priorityCalcExpr":      true,
 }
 
-var allowedUILayoutKeys = map[string]bool{
-	"sections": true,
-}
-
-var allowedUILayoutSectionKeys = map[string]bool{
-	"title":       true,
-	"fields":      true,
-	"description": true,
-}
-
 type BlueprintCelManifest struct {
 	UIVisibilityExpr    string `json:"ui_visibility_expr,omitempty" yaml:"ui_visibility_expr,omitempty"`
 	TransitionGuardExpr string `json:"transition_guard_expr,omitempty" yaml:"transition_guard_expr,omitempty"`
@@ -401,90 +391,7 @@ func decodeStrictYAMLObject(raw []byte) (map[string]any, error) {
 	return obj, nil
 }
 
-func validateUILayoutObject(layout map[string]any) error {
-	if err := validateAllowedKeys(layout, allowedUILayoutKeys, "ui_form_layout"); err != nil {
-		return err
-	}
-	rawSections, ok := layout["sections"]
-	if !ok || rawSections == nil {
-		return nil
-	}
-	sections, ok := rawSections.([]any)
-	if !ok {
-		return fmt.Errorf("ui_form_layout.sections must be an array (got %T)", rawSections)
-	}
-	for i, elem := range sections {
-		secMap, ok := elem.(map[string]any)
-		if !ok {
-			return fmt.Errorf("ui_form_layout.sections[%d] must be an object (got %T)", i, elem)
-		}
-		if err := validateAllowedKeys(secMap, allowedUILayoutSectionKeys, fmt.Sprintf("ui_form_layout.sections[%d]", i)); err != nil {
-			return err
-		}
-		if rawTitle, exists := secMap["title"]; exists && rawTitle != nil {
-			if _, ok := rawTitle.(string); !ok {
-				return fmt.Errorf("ui_form_layout.sections[%d].title must be a string", i)
-			}
-		}
-		if rawDesc, exists := secMap["description"]; exists && rawDesc != nil {
-			if _, ok := rawDesc.(string); !ok {
-				return fmt.Errorf("ui_form_layout.sections[%d].description must be a string", i)
-			}
-		}
-		if rawFields, exists := secMap["fields"]; exists && rawFields != nil {
-			fields, ok := rawFields.([]any)
-			if !ok {
-				return fmt.Errorf("ui_form_layout.sections[%d].fields must be an array of strings", i)
-			}
-			for j, f := range fields {
-				if _, ok := f.(string); !ok {
-					return fmt.Errorf("ui_form_layout.sections[%d].fields[%d] must be a string", i, j)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func validateAndMarshalUILayout(raw any, fieldName string) (string, error) {
-	if raw == nil {
-		return "", nil
-	}
-	switch t := raw.(type) {
-	case string:
-		trimmed := strings.TrimSpace(t)
-		if trimmed == "" || trimmed == "{}" {
-			return "", nil
-		}
-		parsed, err := decodeStrictJSONObject([]byte(trimmed))
-		if err != nil {
-			return "", fmt.Errorf("invalid %s: %w", fieldName, err)
-		}
-		if len(parsed) == 0 {
-			return "", nil
-		}
-		if err := validateUILayoutObject(parsed); err != nil {
-			return "", err
-		}
-		return trimmed, nil
-	case map[string]any:
-		if len(t) == 0 {
-			return "", nil
-		}
-		if err := validateUILayoutObject(t); err != nil {
-			return "", err
-		}
-		b, err := json.Marshal(t)
-		if err != nil {
-			return "", fmt.Errorf("marshal %s: %w", fieldName, err)
-		}
-		return string(b), nil
-	default:
-		return "", fmt.Errorf("%s must be a JSON object or JSON object string (got %T)", fieldName, raw)
-	}
-}
-
-func extractSchemaString(fieldName string, raw any) (string, error) {
+func manifestObjectJSON(fieldName string, raw any) (string, error) {
 	if raw == nil {
 		return "", nil
 	}
@@ -504,7 +411,7 @@ func extractSchemaString(fieldName string, raw any) (string, error) {
 		}
 		return string(b), nil
 	default:
-		return "", fmt.Errorf("%s must be a JSON object or JSON schema string (got %T)", fieldName, raw)
+		return "", fmt.Errorf("%s must be a JSON object or JSON object string (got %T)", fieldName, raw)
 	}
 }
 
@@ -577,20 +484,20 @@ func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) 
 	var schemaStr string
 	switch {
 	case hasSnakeSchema:
-		s, err := extractSchemaString("json_schema", m["json_schema"])
+		s, err := manifestObjectJSON("json_schema", m["json_schema"])
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
 		schemaStr = s
 	case hasCamelSchema && hasCamelSchemaObj:
-		s1, err := extractSchemaString("jsonSchema", m["jsonSchema"])
+		s1, err := manifestObjectJSON("jsonSchema", m["jsonSchema"])
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
 		if _, ok := m["jsonSchemaObj"].(map[string]any); !ok && m["jsonSchemaObj"] != nil {
 			return BlueprintManifestSpec{}, fmt.Errorf("jsonSchemaObj must be a JSON object (got %T)", m["jsonSchemaObj"])
 		}
-		s2, err := extractSchemaString("jsonSchemaObj", m["jsonSchemaObj"])
+		s2, err := manifestObjectJSON("jsonSchemaObj", m["jsonSchemaObj"])
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
@@ -607,7 +514,7 @@ func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) 
 		}
 		schemaStr = s1
 	case hasCamelSchema:
-		s, err := extractSchemaString("jsonSchema", m["jsonSchema"])
+		s, err := manifestObjectJSON("jsonSchema", m["jsonSchema"])
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
@@ -616,7 +523,7 @@ func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) 
 		if _, ok := m["jsonSchemaObj"].(map[string]any); !ok && m["jsonSchemaObj"] != nil {
 			return BlueprintManifestSpec{}, fmt.Errorf("jsonSchemaObj must be a JSON object (got %T)", m["jsonSchemaObj"])
 		}
-		s, err := extractSchemaString("jsonSchemaObj", m["jsonSchemaObj"])
+		s, err := manifestObjectJSON("jsonSchemaObj", m["jsonSchemaObj"])
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
@@ -629,7 +536,10 @@ func decodeFlexibleManifestMap(m map[string]any) (BlueprintManifestSpec, error) 
 	}
 	var uiLayoutStr string
 	if uiPresent {
-		uiLayoutStr, err = validateAndMarshalUILayout(rawUI, uiKey)
+		if rawUI == nil {
+			return BlueprintManifestSpec{}, fmt.Errorf("%s must be an object", uiKey)
+		}
+		uiLayoutStr, err = manifestObjectJSON(uiKey, rawUI)
 		if err != nil {
 			return BlueprintManifestSpec{}, err
 		}
@@ -1101,13 +1011,7 @@ func LintBlueprintManifest(spec BlueprintManifestSpec) error {
 	if strings.TrimSpace(spec.JSONSchema) == "" {
 		return errors.New("blueprint json_schema is required")
 	}
-	if _, err := blueprint.ParseAndValidateSchemaSpec(spec.JSONSchema); err != nil {
-		return fmt.Errorf("json_schema validation failed: %w", err)
-	}
-	if _, err := validateAndMarshalUILayout(spec.UIFormLayoutJSON, "ui_form_layout_json"); err != nil {
-		return err
-	}
-	if _, err := blueprint.CanonicalUIFormLayoutJCS(spec.UIFormLayoutJSON); err != nil {
+	if _, err := blueprint.CanonicalUIFormLayoutJCS(spec.JSONSchema, spec.UIFormLayoutJSON); err != nil {
 		return err
 	}
 	celEval, err := blueprint.NewEvaluator()
@@ -1179,7 +1083,7 @@ func BlueprintProtoToManifest(bp *v1.Blueprint) BlueprintManifestSpec {
 	if bp == nil {
 		return BlueprintManifestSpec{}
 	}
-	normUI, err := blueprint.CanonicalUIFormLayoutJCS(bp.UiFormLayoutJson)
+	normUI, err := blueprint.CanonicalUIFormLayoutJCS(bp.JsonSchema, bp.UiFormLayoutJson)
 	if err != nil {
 		normUI = strings.TrimSpace(bp.UiFormLayoutJson)
 	}
@@ -1241,7 +1145,10 @@ func DiffBlueprintManifest(local BlueprintManifestSpec, remote *v1.Blueprint) (i
 		}, nil
 	}
 	remoteSpec := BlueprintProtoToManifest(remote)
-	remoteSHA, _ := ComputeManifestSHA256(remoteSpec)
+	remoteSHA, err := ComputeManifestSHA256(remoteSpec)
+	if err != nil {
+		return false, nil, fmt.Errorf("invalid published blueprint: %w", err)
+	}
 
 	locKind, err := parseBlueprintKindStrict(local.Kind)
 	if err != nil {
@@ -1277,8 +1184,11 @@ func DiffBlueprintManifest(local BlueprintManifestSpec, remote *v1.Blueprint) (i
 	if remSchemaNorm != locSchemaNorm {
 		diffs = append(diffs, fmt.Sprintf("~ json_schema:\n  - live:  %s\n  + local: %s", remSchemaNorm, locSchemaNorm))
 	}
-	remLayoutNorm, _ := blueprint.CanonicalUIFormLayoutJCS(remoteSpec.UIFormLayoutJSON)
-	locLayoutNorm, _ := blueprint.CanonicalUIFormLayoutJCS(local.UIFormLayoutJSON)
+	remLayoutNorm := remoteSpec.UIFormLayoutJSON
+	locLayoutNorm, err := blueprint.CanonicalUIFormLayoutJCS(local.JSONSchema, local.UIFormLayoutJSON)
+	if err != nil {
+		return false, nil, err
+	}
 	if remLayoutNorm != locLayoutNorm {
 		diffs = append(diffs, fmt.Sprintf("~ ui_form_layout_json:\n  - live:  %s\n  + local: %s", remLayoutNorm, locLayoutNorm))
 	}

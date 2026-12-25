@@ -3,6 +3,7 @@ import {
   starterBlueprints,
   mergeBlueprintOverride,
   parseAndNormalizeBlueprintSchema,
+  parseBlueprintLayout,
 } from "@openmsp/blueprint-sdk"
 import {
   type Blueprint,
@@ -173,8 +174,11 @@ export function demoCatalog(
             "Invalid blueprint key or version",
             Code.InvalidArgument,
           )
-        parseAndNormalizeBlueprintSchema(req.jsonSchema)
-        if (req.uiFormLayoutJson) JSON.parse(req.uiFormLayoutJson)
+        try {
+          parseBlueprintLayout(req.uiFormLayoutJson, parseAndNormalizeBlueprintSchema(req.jsonSchema))
+        } catch(error) {
+          throw new ConnectError(error instanceof Error ? error.message : "Invalid form definition", Code.InvalidArgument)
+        }
         const managed = localBlueprints.filter(
           (b) =>
             b.ownerTenantId === req.ownerTenantId &&

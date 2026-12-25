@@ -329,7 +329,7 @@ func main() {
 	var bpLintFile string
 	bpLintCmd := &cobra.Command{
 		Use:   "lint",
-		Short: "Validate Blueprint JSON Schema Draft 2020-12 and CEL guards/routing/priority offline",
+		Short: "Validate blueprint fields, form layout and CEL rules offline",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			spec, err := cli.LoadBlueprintManifest(cmd.Context(), bpLintFile)
 			if err != nil {
@@ -338,7 +338,7 @@ func main() {
 			if err := cli.LintBlueprintManifest(spec); err != nil {
 				return err
 			}
-			fmt.Printf("OK: %s@v%d.%d passed JSON Schema Draft 2020-12 + CEL validation (sha256=%s)\n",
+			fmt.Printf("OK: %s@v%d.%d passed schema, form layout and CEL validation (sha256=%s)\n",
 				spec.Key, spec.MajorVersion, spec.MinorVersion, spec.ManifestSHA256)
 			return nil
 		},

@@ -13,10 +13,10 @@ const MAILBOX_LOCAL = /^[A-Za-z0-9!#$%&'*+\/=?^_{|}~.\x60-]+$/
 const DOMAIN_LABEL = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 const MAX_SCHEMA_REF_DEPTH = 16
 const MAX_REGEX_PATTERN_BYTES = 512
-const MAX_SCHEMA_BYTES = 64 * 1024
+export const MAX_SCHEMA_BYTES = 64 * 1024
 const MAX_PAYLOAD_BYTES = 64 * 1024
 
-const utf8Encoder = new TextEncoder()
+export const utf8Encoder = new TextEncoder()
 
 export type BlueprintScalarType = "string" | "integer" | "number" | "boolean" | "array"
 
@@ -90,7 +90,7 @@ export class BlueprintSchemaUnsupportedError extends Error {
   }
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v)
 
 /**
@@ -953,6 +953,8 @@ const resolveRootObjectSchema = (
       throw new BlueprintSchemaUnsupportedError("Root schema properties must be an object")
     }
     for (const [key, rawProp] of Object.entries(rawObj["properties"])) {
+      if (!key.trim())
+        throw new BlueprintSchemaUnsupportedError("Properties cannot have blank names")
       if (!isRecord(rawProp)) {
         throw new BlueprintSchemaUnsupportedError(`Property "${key}" must be a JSON Schema object`)
       }

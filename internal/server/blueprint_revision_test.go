@@ -37,6 +37,9 @@ func TestBlueprintPublicationSeparatesContentFromDriftLock(t *testing.T) {
 	r.MaxAutonomyTier = v1.AutonomyTier(999)
 	apply(r, connect.CodeInvalidArgument)
 	r.MaxAutonomyTier = 0
+	r.UiFormLayoutJson = `{"sections":[{"title":"Billing","fields":["absent"]}]}`
+	apply(r, connect.CodeInvalidArgument)
+	r.UiFormLayoutJson = ""
 	original := apply(r, 0)
 	r.JsonSchema = `{ "properties": {}, "type": "object" }`
 	r.UiFormLayoutJson = "{}"

@@ -31,32 +31,6 @@ const codeProps = {
   autoCapitalize: "none",
 } as const
 
-export function JsonField({
-  label,
-  value,
-  onChange,
-  required,
-}: {
-  label: string
-  value: string
-  onChange: (value: string) => void
-  required?: boolean
-}) {
-  return (
-    <label {...stylex.props(ui.label)}>
-      {label}
-      <textarea
-        {...codeProps}
-        value={value}
-        required={required}
-        rows={4}
-        onChange={(event) => onChange(event.target.value)}
-        {...stylex.props(ui.field, ui.textarea, ui.codeInput)}
-      />
-    </label>
-  )
-}
-
 const expressions = {
   uiVisibilityExpr: "Visibility",
   priorityCalcExpr: "Priority",

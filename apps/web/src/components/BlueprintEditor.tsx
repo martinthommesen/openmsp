@@ -1,4 +1,9 @@
 import {
+  BlueprintLayoutError,
+  parseAndNormalizeBlueprintSchema,
+  parseBlueprintLayout,
+} from "@openmsp/blueprint-sdk"
+import {
   type Blueprint,
   BlueprintKind,
   BlueprintStatus,
@@ -6,7 +11,7 @@ import {
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useQueryClient } from "@tanstack/react-query"
-import { useState } from "react"
+import { useMemo, useState } from "react"
 
 import {
   definition,
@@ -22,8 +27,8 @@ import {
   BlueprintRules,
   ConfirmChange,
   type DraftTracker,
-  JsonField,
 } from "./BlueprintFields"
+import { ValidatedField } from "./ValidatedField"
 import { CommandForm } from "./CommandForm"
 import { ui } from "./workspace.styles"
 
@@ -60,7 +65,9 @@ export function BlueprintEditor({
   revisions,
   base,
   ready,
+  announce,
 }: {
+  announce: (message: string) => void
   tenantId: string
   tenantName: string
   lead: boolean
@@ -98,6 +105,23 @@ export function BlueprintEditor({
   )
   const occupied =
     taken && (taken.status !== BlueprintStatus.DRAFT || taken.id !== sourceId)
+  const problems = useMemo(() => {
+    try {
+      parseBlueprintLayout(
+        form.uiFormLayoutJson,
+        parseAndNormalizeBlueprintSchema(form.jsonSchema),
+      )
+      return {}
+    } catch (error) {
+      if (error instanceof BlueprintLayoutError)
+        return { layout: error.message }
+      return {
+        schema:
+          error instanceof Error ? error.message : "Enter a valid schema.",
+      }
+    }
+  }, [form.jsonSchema, form.uiFormLayoutJson])
+
   const canPublish =
     ready &&
     !pending &&
@@ -106,7 +130,6 @@ export function BlueprintEditor({
     (!sourceId || source) &&
     (ownerTenantId ? ownerTenantId === tenantId : lead) &&
     form.title.trim() &&
-    form.jsonSchema.trim() &&
     /^[a-z][a-z0-9_.-]{2,63}$/.test(form.key) &&
     validVersion(majorVersion, 1) &&
     validVersion(minorVersion, 0) &&
@@ -149,7 +172,13 @@ export function BlueprintEditor({
         )
         return
       }
-    } else if (!canPublish) return
+    } else if (
+      !canPublish ||
+      problems.schema ||
+      problems.layout ||
+      !form.jsonSchema.trim()
+    )
+      return
     const request = unlocking
       ? {
           ...definition(unlocking),
@@ -430,9 +459,12 @@ export function BlueprintEditor({
         {catalog && workflow ? (
           <p {...stylex.props(ui.meta)}>{workflow.hint}</p>
         ) : null}
-        <JsonField
+        <ValidatedField
           label="JSON schema"
-          required
+          kind="json"
+          announce={announce}
+          hint="Define the fields under properties. List mandatory field names in required."
+          problem={problems.schema}
           value={form.jsonSchema}
           onChange={(jsonSchema) => change({ jsonSchema })}
         />
@@ -440,8 +472,14 @@ export function BlueprintEditor({
           value={form.celRules}
           onChange={(celRules) => change({ celRules })}
         >
-          <JsonField
-            label="Form layout JSON (optional)"
+          <ValidatedField
+            label="Form layout JSON"
+            optional
+            kind="json"
+            announce={announce}
+            problem={problems.layout}
+            hint="Group fields into sections. Give each section a title and a list of fields. Unlisted fields appear last."
+            placeholder='{"sections":[{"title":"Resources","fields":["size"]}]}'
             value={form.uiFormLayoutJson}
             onChange={(uiFormLayoutJson) => change({ uiFormLayoutJson })}
           />

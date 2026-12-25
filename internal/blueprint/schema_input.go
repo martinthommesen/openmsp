@@ -49,6 +49,9 @@ func checkSchemaNode(path string, node any, depth int) error {
 				return fmt.Errorf("%s must be an object", name)
 			}
 			for k, item := range members {
+				if key == "properties" && strings.TrimSpace(k) == "" {
+					return fmt.Errorf("%s contains a blank field name", name)
+				}
 				if err := checkSchemaNode(name+"."+k, item, depth+1); err != nil {
 					return err
 				}

@@ -8,6 +8,7 @@ const styles = stylex.create({
     ":has(:user-invalid)": { color: tokens.criticalText },
   },
   detail: { fontWeight: 400, overflowWrap: "anywhere" },
+  problem: { overflowWrap: "anywhere" },
   input: {
     ":user-invalid": { borderColor: tokens.criticalText },
   },
@@ -124,6 +125,9 @@ export function ValidatedField({
       [hint && hintId, invalid && errorId].filter(Boolean).join(" ") ||
       undefined,
     onInvalid: () => {
+      // Native validation must be able to focus a collapsed control.
+      const details = field.current?.closest("details")
+      if (details) details.open = true
       cancel()
       setShown(true)
     },
@@ -148,6 +152,11 @@ export function ValidatedField({
           {hint}
         </span>
       )}
+      {invalid && (
+        <span id={errorId} {...stylex.props(ui.error, styles.problem)}>
+          {error}
+        </span>
+      )}
       {kind === "json" ? (
         <textarea
           {...control}
@@ -160,11 +169,6 @@ export function ValidatedField({
           type={kind === "identifier" ? "text" : kind}
           {...stylex.props(ui.field, ui.full, styles.input)}
         />
-      )}
-      {invalid && (
-        <span id={errorId} {...stylex.props(ui.error)}>
-          {error}
-        </span>
       )}
     </div>
   )

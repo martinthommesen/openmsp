@@ -1,0 +1,346 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": {
+      "cpu": {
+        "type": "integer"
+      },
+      "service.name[0]": {
+        "type": "string"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "no layout",
+      "layout": {},
+      "valid": true
+    },
+    {
+      "name": "no groups",
+      "layout": {
+        "sections": []
+      },
+      "valid": true
+    },
+    {
+      "name": "partial with guidance",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu"
+            ],
+            "description": "Reserve cores for the whole team."
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "name": "literal names via reference",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "service.name[0]",
+              "cpu"
+            ]
+          }
+        ]
+      },
+      "valid": true,
+      "schema": {
+        "$defs": {
+          "Fields": {
+            "type": "object",
+            "properties": {
+              "cpu": {
+                "type": "integer"
+              },
+              "service.name[0]": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "$ref": "#/$defs/Fields"
+      }
+    },
+    {
+      "name": "groups can share a title",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "service.name[0]"
+            ]
+          },
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu"
+            ]
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "name": "null layout",
+      "layout": null,
+      "valid": false
+    },
+    {
+      "name": "array root",
+      "layout": [],
+      "valid": false
+    },
+    {
+      "name": "typo at the root",
+      "layout": {
+        "sectons": []
+      },
+      "valid": false
+    },
+    {
+      "name": "wrong case",
+      "layout": {
+        "Sections": []
+      },
+      "valid": false
+    },
+    {
+      "name": "null sections",
+      "layout": {
+        "sections": null
+      },
+      "valid": false
+    },
+    {
+      "name": "sections object",
+      "layout": {
+        "sections": {}
+      },
+      "valid": false
+    },
+    {
+      "name": "null section",
+      "layout": {
+        "sections": [
+          null
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "missing title",
+      "layout": {
+        "sections": [
+          {
+            "fields": [
+              "cpu"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "blank title",
+      "layout": {
+        "sections": [
+          {
+            "title": " \n",
+            "fields": [
+              "cpu"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "missing fields",
+      "layout": {
+        "sections": [
+          {
+            "title": "Fields"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "empty fields",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": []
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "null description",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu"
+            ],
+            "description": null
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "wrong description type",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu"
+            ],
+            "description": 3
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "unknown section key",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu"
+            ],
+            "tooltip": "ignored"
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "field object",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              {
+                "name": "cpu"
+              }
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "duplicate within a group",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cpu",
+              "cpu"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "duplicate across groups",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "service.name[0]",
+              "cpu"
+            ]
+          },
+          {
+            "title": "Resources",
+            "fields": [
+              "service.name[0]"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "unresolvable field",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "cost"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "wrong field case",
+      "layout": {
+        "sections": [
+          {
+            "title": "Resources",
+            "fields": [
+              "CPU"
+            ]
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "required field missing",
+      "layout": {},
+      "valid": false,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "cpu": {
+            "type": "integer"
+          },
+          "service.name[0]": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "missing"
+        ]
+      }
+    },
+    {
+      "name": "blank field name",
+      "layout": {},
+      "valid": false,
+      "schema": {
+        "properties": {
+          " ": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

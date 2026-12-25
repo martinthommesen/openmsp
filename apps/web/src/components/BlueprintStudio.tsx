@@ -1,5 +1,5 @@
 import type { Blueprint } from "@openmsp/rpc-contracts"
-import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
+import { Button, InlineAlert, LiveStatusRegion, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
@@ -120,6 +120,7 @@ export function BlueprintStudio({
   overrideDraft: DraftTracker
 }) {
   const { persona } = useShellContext()
+  const [notice, announce] = useState("")
   const { specs, revisions, overrides, problems } = catalog
   const [selection, setSelection] =
     useState<Pick<Blueprint, "key" | "majorVersion">>()
@@ -206,6 +207,7 @@ export function BlueprintStudio({
   )
   const override = customize ? (
     <BlueprintOverride
+      announce={announce}
       tenantId={tenantId}
       tenantName={tenantName}
       draft={overrideDraft}
@@ -216,6 +218,7 @@ export function BlueprintStudio({
   ) : null
   return (
     <div {...stylex.props(ui.formStack)}>
+      <LiveStatusRegion message={notice} />
       {problems.length ? (
         <div {...stylex.props(ui.rowBetween)}>
           <InlineAlert
@@ -232,6 +235,7 @@ export function BlueprintStudio({
         </div>
         {publish ? (
           <BlueprintEditor
+            announce={announce}
             tenantId={tenantId}
             tenantName={tenantName}
             draft={draft}

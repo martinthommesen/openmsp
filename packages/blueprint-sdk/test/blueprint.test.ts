@@ -1,3 +1,4 @@
+import forms from "../../../internal/blueprint/testdata/layout.json"
 import cases from "../../../internal/blueprint/testdata/schema.json"
 import generated from "../../../internal/blueprint/starters.json"
 import { AutonomyTier, BlueprintKind, DEMO_IDS } from "@openmsp/rpc-contracts"
@@ -20,6 +21,7 @@ import {
   starterBlueprints,
   mergeBlueprintOverride,
   parseAndNormalizeBlueprintSchema,
+  parseBlueprintLayout,
   parseBlueprintPayload,
   stringifyBlueprintPayload,
   toUpsertTenantBlueprintOverrideInput,
@@ -559,4 +561,36 @@ describe("Effective catalog entries", () => {
     expect(() => compile([1, true])).toThrow()
     expect(JSON.parse(compile([1, "1"])).properties.ids.items.enum).toEqual([1, "1"])
   })
+})
+
+it("rejects an authored field repeated across sections", () => {
+  const result = Effect.runSync(
+    Effect.either(
+      compileBlueprintManifest({
+        ...k8sNamespaceBlueprint,
+        uiSections: [
+          { title: "Resources", fields: ["cpu_quota_cores"] },
+          { title: "Cost allocation", fields: ["cost_center", "cpu_quota_cores"] },
+        ],
+      }),
+    ),
+  )
+  expect(Either.isLeft(result) && result.left.reason).toMatch(/cpu_quota_cores.*more than once/)
+})
+
+it.each(forms.cases)("checks form layouts for $name", (example) => {
+  const parse = () =>
+    parseBlueprintLayout(
+      JSON.stringify(example.layout),
+      parseAndNormalizeBlueprintSchema(example.schema ?? forms.schema),
+    )
+  if (example.valid)
+    expect(parse()).toEqual((example.layout as { sections?: unknown[] }).sections ?? [])
+  else expect(parse).toThrow()
+})
+
+it("checks layout size in bytes before publication", () => {
+  const schema = parseAndNormalizeBlueprintSchema(forms.schema)
+  const raw = JSON.stringify({ sections: [{ title: "ë".repeat(33000), fields: ["cpu"] }] })
+  expect(() => parseBlueprintLayout(raw, schema)).toThrow(/bytes/)
 })

@@ -1,8 +1,9 @@
+import { mergeBlueprintOverride } from "@openmsp/blueprint-sdk"
 import type { Blueprint, TenantBlueprintOverride } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useQueryClient } from "@tanstack/react-query"
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { refreshStudio, ruleValues, version } from "../runtime/catalog"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
@@ -11,8 +12,8 @@ import {
   BlueprintRules,
   ConfirmChange,
   type DraftTracker,
-  JsonField,
 } from "./BlueprintFields"
+import { ValidatedField } from "./ValidatedField"
 import { CommandForm } from "./CommandForm"
 import { ui } from "./workspace.styles"
 
@@ -36,7 +37,9 @@ export function BlueprintOverride({
   base,
   overrides,
   ready,
+  announce,
 }: {
+  announce: (message: string) => void
   tenantId: string
   tenantName: string
   draft: DraftTracker
@@ -61,6 +64,18 @@ export function BlueprintOverride({
     )
   // Freeze the original write precondition on first edit, even across refetches.
   const form = edit ?? (base && fields(base, active))
+  const schema = form?.base.jsonSchema
+  const patch = form?.schemaSubtypePatchJson
+  const problem = useMemo(() => {
+    if (schema === undefined || !patch) return
+    try {
+      mergeBlueprintOverride(schema, patch)
+    } catch (error) {
+      return error instanceof Error
+        ? error.message
+        : "Enter a valid schema patch."
+    }
+  }, [schema, patch])
   if (!form || (!edit && !ready)) return null
   const other = form.base.id !== base?.id
   const stale =
@@ -85,7 +100,11 @@ export function BlueprintOverride({
   }
   async function submit(snapshot: Edit, remove = false) {
     setConfirm(undefined)
-    if (!canWrite) return
+    if (
+      !canWrite ||
+      (!remove && (problem || !snapshot.schemaSubtypePatchJson.trim()))
+    )
+      return
     setError("")
     setSuccess("")
     const {
@@ -210,9 +229,12 @@ export function BlueprintOverride({
             onChange={(autonomyCap) => change({ autonomyCap })}
           />
         </div>
-        <JsonField
-          required
+        <ValidatedField
           label="Schema patch (JSON)"
+          kind="json"
+          announce={announce}
+          problem={problem}
+          hint="Use properties to add fields or narrow the published limits. Use {} to keep the base schema."
           value={form.schemaSubtypePatchJson}
           onChange={(schemaSubtypePatchJson) =>
             change({ schemaSubtypePatchJson })
@@ -228,10 +250,7 @@ export function BlueprintOverride({
             type="submit"
             variant="primary"
             disabled={
-              !edit ||
-              !canWrite ||
-              !form.schemaSubtypePatchJson.trim() ||
-              form.autonomyCap > form.base.maxAutonomyTier
+              !edit || !canWrite || form.autonomyCap > form.base.maxAutonomyTier
             }
           >
             {pending ? "Saving…" : "Save override"}

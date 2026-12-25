@@ -54,6 +54,12 @@ func TestLoadBlueprintManifestValidJSONYAMLAndSDKRoundTrip(t *testing.T) {
 	if err := LintBlueprintManifest(spec); err != nil {
 		t.Fatalf("LintBlueprintManifest(valid.json): %v", err)
 	}
+	typo := spec
+	typo.UIFormLayoutJSON = `{"sections":[{"title":"Sizing","fields":["missing"]}]}`
+	if err := LintBlueprintManifest(typo); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("lint should identify missing field, got %v", err)
+	}
+
 	if spec.MajorVersion != 2 || spec.MinorVersion != 3 || spec.Status != "BLUEPRINT_STATUS_DRAFT" ||
 		spec.Kind != "BLUEPRINT_KIND_WORK_ITEM_EXTENSION" || spec.MaxAutonomyTier != "AUTONOMY_TIER_1_SUPERVISED" ||
 		spec.CelRules.TransitionGuardExpr != "true" || spec.OwnerTenantID != "11111111-1111-4111-8111-111111111111" {

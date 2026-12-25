@@ -986,6 +986,23 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(capturedPutHeaders["X-Amz-Content-Sha256"]).toMatch(/^[0-9a-f]{64}$/)
   })
 
+  it("reports duplicate layout fields instead of dropping part of a form", async () => {
+    const { host, root } = createTestRoot()
+    await act(async () => {
+      root.render(
+        <DynamicBlueprintForm
+          blueprintKey="inventory"
+          jsonSchema='{"properties":{"name":{"type":"string"}}}'
+          uiFormLayoutJson='{"sections":[{"title":"Options","fields":["name","name"]}]}'
+          submitLabel="Save order"
+          onSubmitValidated={() => { throw new Error("invalid layout was submitted") }}
+        />,
+      )
+    })
+    expect(host.textContent).toContain('Field "name" appears more than once')
+    expect(host.querySelector("form")).toBeNull()
+  })
+
   it("keeps literal property names through editing and renders each field once", async () => {
     const { host, root } = createTestRoot()
     let submitted: Record<string, unknown> | undefined
@@ -1001,8 +1018,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
           })}
           uiFormLayoutJson={JSON.stringify({
             sections: [
-              { title: "Options", fields: [field, field] },
-              { title: "Options", fields: [field, "enabled"] },
+              { title: "Options", fields: [field], description: "Use the registered name." },
             ],
           })}
           prefilledValues={{ [field]: "Original", enabled: false }}
@@ -1014,6 +1030,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
     expect(inputs).toHaveLength(1)
     expect(inputs[0]?.value).toBe("Original")
+    expect(host.textContent).toContain("Use the registered name.")
+    expect(host.textContent).toContain("Additional parameters")
     await act(async () => { setControlValue(inputs[0]!, "Updated") })
     await act(async () => {
       host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
