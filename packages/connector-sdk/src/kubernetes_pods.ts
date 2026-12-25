@@ -43,6 +43,7 @@ export interface K8sWorkloadObject {
     readonly updatedNumberScheduled?: number
     readonly numberReady?: number
     readonly numberAvailable?: number
+    readonly numberMisscheduled?: number
     readonly currentRevision?: string
     readonly updateRevision?: string
     readonly conditions?: ReadonlyArray<{
@@ -72,7 +73,7 @@ interface K8sContainerStatus {
   readonly lastState?: K8sContainerState
 }
 
-interface K8sPodOwnerReference {
+export interface K8sPodOwnerReference {
   readonly kind?: string
   readonly name?: string
   readonly uid?: string
@@ -255,11 +256,12 @@ type Workload = {
 export const isUid = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9._-]{1,128}$/.test(value)
 
-function controllingOwner(metadata?: K8sMetadata) {
-  const refs = metadata?.ownerReferences?.filter(
-    (owner) => owner.controller === true,
+export function controllingOwner(metadata?: K8sMetadata): K8sPodOwnerReference | undefined {
+  if (!Array.isArray(metadata?.ownerReferences)) return
+  const refs = metadata.ownerReferences.filter(
+    (owner) => owner?.controller === true,
   )
-  return refs?.length === 1 ? refs[0] : undefined
+  return refs.length === 1 ? refs[0] : undefined
 }
 
 export function podController(pod: K8sPodObject): PodController | undefined {

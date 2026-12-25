@@ -790,7 +790,7 @@ export const createOpenMspTemporalActivities = (
         Effect.gen(function* () {
           const rpc = yield* OpenMspRpc
           const sub = input.submission
-          const parsedInput = yield* verifySubmission(input)
+          const { request: parsedInput, workload } = yield* verifySubmission(input)
 
           if (
             sub.outcome === "CHANGE_SUBMITTED" ||
@@ -911,50 +911,13 @@ export const createOpenMspTemporalActivities = (
           }
 
           // 2. Kubernetes Rollout Restart / Undo / Scale Convergence (`K22`)
-          if (
-            input.mcpToolName === "k8s.rolloutRestart" ||
-            input.mcpToolName === "k8s.rolloutUndo" ||
-            input.mcpToolName === "k8s.scaleWorkload"
-          ) {
-            const namespace = String(parsedInput["namespace"])
-            const undo = input.mcpToolName === "k8s.rolloutUndo"
-            const kind = undo ? "Deployment" : parsedInput["kind"]
-            const name = String(
-              undo ? parsedInput["deployment_name"] : parsedInput["name"],
-            )
-            const targetGeneration = sub.targetGeneration
-            const expectedReplicas =
-              input.mcpToolName === "k8s.scaleWorkload" &&
-              typeof parsedInput["target_replicas"] === "number"
-                ? parsedInput["target_replicas"]
-                : undefined
-            if (
-              !targetGeneration ||
-              (kind !== "Deployment" &&
-                kind !== "StatefulSet" &&
-                kind !== "DaemonSet")
-            ) {
-              return yield* Effect.fail(
-                ApplicationFailure.nonRetryable(
-                  "Invalid Kubernetes workload receipt",
-                  "InvalidProviderReceipt",
-                ),
-              )
-            }
-            const requirePositiveReplicas =
-              input.mcpToolName !== "k8s.scaleWorkload" ||
-              (expectedReplicas ?? 1) > 0
-
+          if (workload) {
+            const { namespace, kind, name } = workload
             const ver = yield* Effect.scoped(
               verifyKubernetesWorkloadReady(toolCtx, {
-                namespace,
-                kind,
-                name,
-                targetGeneration,
+                ...workload,
                 targetSidUri,
                 ...(explicitEndpoint ? { endpointUrl: explicitEndpoint } : {}),
-                requirePositiveReplicas,
-                ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
               }),
             )
 

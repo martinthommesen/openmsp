@@ -1048,7 +1048,10 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           )
           return
         }
-        // Kubernetes endpoints
+        const deploymentSpec = {
+          replicas: 2,
+          template: { spec: { containers: [{ name: "api", image: "payments:v1" }] } },
+        }
         if (
           req.method === "GET" &&
           url.pathname ===
@@ -1058,12 +1061,15 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           if (k8sRestartPatches === 0) {
             res.end(
               JSON.stringify({
+                kind: "Deployment",
+                spec: deploymentSpec,
                 metadata: {
                   name: "checkout-api",
+                  namespace: "payments",
+                  uid: "app",
                   generation: 2,
                   resourceVersion: "100",
                 },
-                spec: { replicas: 2 },
                 status: {
                   observedGeneration: 2,
                   replicas: 2,
@@ -1077,12 +1083,15 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           }
           res.end(
             JSON.stringify({
+              kind: "Deployment",
+              spec: deploymentSpec,
               metadata: {
                 name: "checkout-api",
+                namespace: "payments",
+                uid: "app",
                 generation: 3,
                 resourceVersion: "101",
               },
-              spec: { replicas: 2 },
               status: k8sRolloutReady
                 ? {
                     observedGeneration: 3,
@@ -1111,8 +1120,12 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           res.writeHead(200)
           res.end(
             JSON.stringify({
+              kind: "Deployment",
+              spec: deploymentSpec,
               metadata: {
                 name: "checkout-api",
+                namespace: "payments",
+                uid: "app",
                 generation: 3,
                 resourceVersion: "101",
               },

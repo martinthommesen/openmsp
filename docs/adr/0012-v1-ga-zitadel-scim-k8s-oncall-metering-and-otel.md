@@ -25,10 +25,11 @@ Following Milestone 4 (`v0.5.0`), OpenMSP delivered its full multi-tenant kernel
 - Deactivation and deletion commit the directory change, audit and ordered authorization work together in PostgreSQL. A disabled client cannot regain access from an old role claim. Recovery delivers pending relationship changes, temporary access revocation and browser cache invalidation. Re-enabling an account requires a fresh role or membership grant.
 
 ### 2. Kubernetes Live SID Discovery & Capability-Gated Remediation (`cloud.kubernetes`)
-- Implemented in `packages/connector-sdk/src/day2_kubernetes.ts` and `packages/connector-sdk/src/kubernetes_pods.ts`:
+- Implemented in `packages/connector-sdk/src/day2_kubernetes.ts`, `kubernetes_workloads.ts` and `kubernetes_pods.ts`.
   - **`in_cluster_service_account`** is permitted exclusively on `EDGE_MTLS` workers (`CONTROL_PLANE` attempts fail closed so customer connectors can never inspect the OpenMSP host cluster). Multi-cluster `CONTROL_PLANE` or `EDGE_MTLS` bindings use **`kubeconfig_bearer_secret`** via OpenBao or projected edge secrets through DNS-pinned SSRF transport guards.
   - **Hard-Coded API Path Allowlist:** Discovery enumerates `Namespace`, `Deployment`, `StatefulSet`, `DaemonSet`, `Service`, `Ingress`, and warning `Event`s into SID `RFS`/`Resource` nodes and `REALIZED_BY`/`DEPENDS_ON` edges. Any path matching `/secrets`, `/exec`, `/attach`, `/portforward`, `/proxy`, or RBAC APIs is structurally blocked.
   - **Typed Capability-Gated Tools:** `k8s.describeWorkload`, `k8s.getPodLogs` (bounded tail, marked `taintedUntrustedOutput: true`), `k8s.deletePod` (requires a live unhealthy member and verifies a new ready pod against the original controller and membership), `k8s.rolloutRestart`, `k8s.rolloutUndo`, and `k8s.scaleWorkload` (verifying `expected_resource_version` and enforcing `[0..max_allowed_replicas]` <= `64`).
+  - Both worker types [verify the original workload](../operations/stateful-services.md#kubernetes-remediation-scope) and its submitted template or scale target before declaring convergence. Rollout history stores a template digest so environment values stay out of receipts.
 
 ### 3. Temporal-Orchestrated On-Call Rotations, Escalation Policies & `/on-call` Surface
 - [Rotation timing, responder eligibility and paging recovery](../operations/stateful-services.md#on-call-rotation-timing) apply to both the live roster and escalation steps.

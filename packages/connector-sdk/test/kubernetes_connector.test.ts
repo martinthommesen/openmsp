@@ -61,6 +61,17 @@ function member(name: string, uid: string, owner: string) {
   }
 }
 
+function deploymentMetadata(uid: string, resourceVersion: string, generation: number) {
+  return {
+    name: "checkout-api",
+    namespace: "payments",
+    uid,
+    resourceVersion,
+    generation,
+    annotations: { "deployment.kubernetes.io/revision": "2" },
+  }
+}
+
 describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernetes)", () => {
   it("is registered in DAY1_CONNECTOR_REGISTRY and hard-blocks /secrets, /exec, /attach, /portforward, and RBAC paths", () => {
     expect(DAY1_CONNECTOR_REGISTRY.some((c) => c.id === "cloud.kubernetes")).toBe(true)
@@ -443,50 +454,105 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            metadata: {
-              name: "checkout-api",
-              namespace: "payments",
-              uid: "uid-deploy-checkout",
-              resourceVersion: liveResourceVersion,
-            },
+            kind: "Deployment",
+            metadata: deploymentMetadata(
+              "uid-deploy-checkout",
+              liveResourceVersion,
+              Number(liveResourceVersion) - 9000,
+            ),
             spec: { replicas: liveReplicas },
             status: { replicas: liveReplicas, readyReplicas: liveReplicas },
           }),
         )
         return
       }
-      if (req.method === "GET" && urlPath === "/apis/apps/v1/namespaces/payments/replicasets") {
+      if (
+        req.method === "GET" &&
+        urlPath === "/apis/apps/v1/namespaces/payments/replicasets"
+      ) {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
             items: [
               {
                 metadata: {
-                  name: "checkout-api-rev2",
-                  annotations: { "deployment.kubernetes.io/revision": "2" },
+                  name: "external",
+                  namespace: "payments",
+                  annotations: { "deployment.kubernetes.io/revision": "3" },
                   ownerReferences: [
-                    { kind: "Deployment", name: "checkout-api", uid: "uid-deploy-checkout" },
+                    {
+                      kind: "Deployment",
+                      name: "checkout-api",
+                      uid: "uid-deploy-checkout",
+                      controller: false,
+                    },
                   ],
                 },
                 spec: {
                   template: {
-                    metadata: { labels: { app: "checkout-api", "pod-template-hash": "rev2" } },
-                    spec: { containers: [{ name: "api", image: "checkout:broken-2.0" }] },
+                    spec: {
+                      containers: [{ name: "api", image: "another-workload" }],
+                    },
+                  },
+                },
+              },
+              {
+                metadata: {
+                  name: "checkout-api-rev2",
+                  namespace: "payments",
+                  annotations: { "deployment.kubernetes.io/revision": "2" },
+                  ownerReferences: [
+                    {
+                      kind: "Deployment",
+                      name: "checkout-api",
+                      uid: "uid-deploy-checkout",
+                      controller: true,
+                    },
+                  ],
+                },
+                spec: {
+                  template: {
+                    metadata: {
+                      labels: {
+                        app: "checkout-api",
+                        "pod-template-hash": "rev2",
+                      },
+                    },
+                    spec: {
+                      containers: [
+                        { name: "api", image: "checkout:broken-2.0" },
+                      ],
+                    },
                   },
                 },
               },
               {
                 metadata: {
                   name: "checkout-api-rev1",
+                  namespace: "payments",
                   annotations: { "deployment.kubernetes.io/revision": "1" },
                   ownerReferences: [
-                    { kind: "Deployment", name: "checkout-api", uid: "uid-deploy-checkout" },
+                    {
+                      kind: "Deployment",
+                      name: "checkout-api",
+                      uid: "uid-deploy-checkout",
+                      controller: true,
+                    },
                   ],
                 },
                 spec: {
                   template: {
-                    metadata: { labels: { app: "checkout-api", "pod-template-hash": "rev1" } },
-                    spec: { containers: [{ name: "api", image: "checkout:stable-1.9" }] },
+                    metadata: {
+                      labels: {
+                        app: "checkout-api",
+                        "pod-template-hash": "rev1",
+                      },
+                    },
+                    spec: {
+                      containers: [
+                        { name: "api", image: "checkout:stable-1.9" },
+                      ],
+                    },
                   },
                 },
               },
@@ -503,27 +569,47 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            metadata: { name: "checkout-api", resourceVersion: liveResourceVersion },
+            kind: "Deployment",
+            metadata: deploymentMetadata(
+              "uid-deploy-checkout",
+              liveResourceVersion,
+              Number(liveResourceVersion) - 9000,
+            ),
+            spec: {
+              template: {
+                spec: {
+                  containers: [{ name: "api", image: "checkout:patched" }],
+                },
+              },
+            },
           }),
         )
         return
       }
       if (
         req.method === "PUT" &&
-        urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api/scale"
+        urlPath ===
+          "/apis/apps/v1/namespaces/payments/deployments/checkout-api/scale"
       ) {
         let raw = ""
         req.on("data", (chunk) => {
           raw += chunk
         })
         req.on("end", () => {
-          const body = JSON.parse(raw || "{}") as { spec?: { replicas?: number } }
+          const body = JSON.parse(raw || "{}") as {
+            spec?: { replicas?: number }
+          }
           liveReplicas = body.spec?.replicas ?? liveReplicas
           liveResourceVersion = String(Number(liveResourceVersion) + 1)
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(
             JSON.stringify({
-              metadata: { name: "checkout-api", resourceVersion: liveResourceVersion },
+              metadata: {
+                name: "checkout-api",
+                namespace: "payments",
+                uid: "uid-deploy-checkout",
+                resourceVersion: liveResourceVersion,
+              },
               spec: { replicas: liveReplicas },
             }),
           )
@@ -652,7 +738,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           validRestartInput,
         ).pipe(Effect.provide(testLayer)),
       )
-      expect(restartOut.newResourceVersion).toBe("9002")
+      expect(restartOut.resourceVersion).toBe("9002")
 
       // 4. rolloutUndo restores revision 1 template
       const undoInput = {
@@ -674,7 +760,7 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         ).pipe(Effect.provide(testLayer)),
       )
       expect(undoOut.restoredRevision).toBe(1)
-      expect(undoOut.newResourceVersion).toBe("9003")
+      expect(undoOut.resourceVersion).toBe("9003")
 
       // 5. scaleWorkload rejects target_replicas > max_allowed_replicas and scales within bounds
       const overCapInput = {
@@ -706,21 +792,33 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         ...overCapInput,
         target_replicas: 6,
       }
-      const scaleCapToken = mintLocalHmacCapabilityToken(signingSecret, {
-        tenantId: DEMO_IDS.tenantFjordBank,
-        mcpToolName: "k8s.scaleWorkload",
-        canonicalInputJson: canonicalizeJcs(validScaleInput),
+      const scale = (input: typeof validScaleInput) => {
+        const capability = mintLocalHmacCapabilityToken(signingSecret, {
+          tenantId: DEMO_IDS.tenantFjordBank,
+          mcpToolName: "k8s.scaleWorkload",
+          canonicalInputJson: canonicalizeJcs(input),
+        })
+        return Effect.runPromise(
+          executeGatedMcpTool(
+            k8sScaleWorkloadTool,
+            { ...baseCtx, actionCapabilityToken: capability.token },
+            input,
+          ).pipe(Effect.provide(testLayer)),
+        )
+      }
+      expect(await scale(validScaleInput)).toMatchObject({
+        previousReplicas: 3,
+        newReplicas: 6,
+        resourceVersion: "9004",
+        targetGeneration: 4,
       })
-      const scaleOut = await Effect.runPromise(
-        executeGatedMcpTool(
-          k8sScaleWorkloadTool,
-          { ...baseCtx, actionCapabilityToken: scaleCapToken.token },
-          validScaleInput,
-        ).pipe(Effect.provide(testLayer)),
-      )
-      expect(scaleOut.previousReplicas).toBe(3)
-      expect(scaleOut.newReplicas).toBe(6)
-      expect(scaleOut.newResourceVersion).toBe("9004")
+      expect(
+        await scale({ ...validScaleInput, expected_resource_version: "9004" }),
+      ).toMatchObject({
+        previousReplicas: 6,
+        newReplicas: 6,
+        targetGeneration: 4,
+      })
     } finally {
       await mockApi.close()
     }
@@ -788,17 +886,14 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       }
       if (
         req.method === "GET" &&
-        parsed.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+        parsed.pathname ===
+          "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
       ) {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            metadata: {
-              name: "checkout-api",
-              namespace: "payments",
-              uid: "uid-checkout-1",
-              resourceVersion: "5001",
-            },
+            kind: "Deployment",
+            metadata: deploymentMetadata("uid-checkout-1", "5001", 2),
             spec: {
               replicas: 2,
               selector: { matchLabels: { app: "checkout-api" } },
@@ -808,7 +903,10 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         )
         return
       }
-      if (req.method === "GET" && parsed.pathname === "/apis/apps/v1/namespaces/payments/replicasets") {
+      if (
+        req.method === "GET" &&
+        parsed.pathname === "/apis/apps/v1/namespaces/payments/replicasets"
+      ) {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
@@ -816,20 +914,45 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
               {
                 metadata: {
                   name: "checkout-api-r2",
+                  namespace: "payments",
                   annotations: { "deployment.kubernetes.io/revision": "2" },
-                  ownerReferences: [{ kind: "Deployment", name: "checkout-api", uid: "uid-checkout-1" }],
+                  ownerReferences: [
+                    {
+                      kind: "Deployment",
+                      name: "checkout-api",
+                      uid: "uid-checkout-1",
+                      controller: true,
+                    },
+                  ],
                 },
-                spec: { template: { spec: { containers: [{ name: "api", image: "bad:2" }] } } },
+                spec: {
+                  template: {
+                    spec: { containers: [{ name: "api", image: "bad:2" }] },
+                  },
+                },
               },
               {
                 metadata: {
                   name: "checkout-api-r1",
+                  namespace: "payments",
                   annotations: { "deployment.kubernetes.io/revision": "1" },
-                  ownerReferences: [{ kind: "Deployment", name: "checkout-api", uid: "uid-checkout-1" }],
+                  ownerReferences: [
+                    {
+                      kind: "Deployment",
+                      name: "checkout-api",
+                      uid: "uid-checkout-1",
+                      controller: true,
+                    },
+                  ],
                 },
                 spec: {
                   template: {
-                    metadata: { labels: { app: "checkout-api", "pod-template-hash": "deadbeef" } },
+                    metadata: {
+                      labels: {
+                        app: "checkout-api",
+                        "pod-template-hash": "deadbeef",
+                      },
+                    },
                     spec: { containers: [{ name: "api", image: "good:1" }] },
                   },
                 },
@@ -841,7 +964,8 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       }
       if (
         req.method === "PATCH" &&
-        parsed.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+        parsed.pathname ===
+          "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
       ) {
         observedPatchContentType = String(req.headers["content-type"] ?? "")
         let raw = ""
@@ -851,24 +975,43 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         req.on("end", () => {
           observedPatchOps = JSON.parse(raw || "[]")
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(JSON.stringify({ metadata: { name: "checkout-api", resourceVersion: "5002" } }))
+          res.end(
+            JSON.stringify({
+              kind: "Deployment",
+              metadata: deploymentMetadata("uid-checkout-1", "5002", 3),
+              spec: {
+                template: Array.isArray(observedPatchOps)
+                  ? observedPatchOps[1]?.value
+                  : undefined,
+              },
+            }),
+          )
         })
         return
       }
       if (
         req.method === "PUT" &&
-        parsed.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api/scale"
+        parsed.pathname ===
+          "/apis/apps/v1/namespaces/payments/deployments/checkout-api/scale"
       ) {
         let raw = ""
         req.on("data", (c) => {
           raw += c
         })
         req.on("end", () => {
-          observedScalePutBody = JSON.parse(raw || "{}") as Record<string, unknown>
+          observedScalePutBody = JSON.parse(raw || "{}") as Record<
+            string,
+            unknown
+          >
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(
             JSON.stringify({
-              metadata: { name: "checkout-api", resourceVersion: "5003" },
+              metadata: {
+                name: "checkout-api",
+                namespace: "payments",
+                uid: "uid-checkout-1",
+                resourceVersion: "5003",
+              },
               spec: { replicas: 4 },
             }),
           )
@@ -1291,6 +1434,11 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
 
     const signingSecret = "k8s-k22-k23-capability-secret-32bytes!!"
     let deletePodCalls = 0
+    let deploymentUid = "uid-deploy-1"
+    let templateImage = "checkout:replacement"
+    const template = () => ({
+      spec: { containers: [{ name: "api", image: templateImage }] },
+    })
     let deployState: {
       generation: number
       observedGeneration: number
@@ -1317,18 +1465,22 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       const urlPath = (req.url ?? "/").split("?")[0] ?? "/"
       res.setHeader("Content-Type", "application/json")
 
-      if (req.method === "GET" && urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api") {
+      if (
+        req.method === "GET" &&
+        urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+      ) {
         res.writeHead(200)
         res.end(
           JSON.stringify({
+            kind: "Deployment",
             metadata: {
               name: "checkout-api",
               namespace: "payments",
-              uid: "uid-deploy-1",
+              uid: deploymentUid,
               generation: deployState.generation,
               resourceVersion: "7001",
             },
-            spec: { replicas: deployState.replicas },
+            spec: { replicas: deployState.replicas, template: template() },
             status: {
               observedGeneration: deployState.observedGeneration,
               replicas: deployState.replicas,
@@ -1352,7 +1504,10 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         )
         return
       }
-      if (req.method === "PATCH" && urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api") {
+      if (
+        req.method === "PATCH" &&
+        urlPath === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+      ) {
         deployState.generation += 1
         deployState.readyReplicas = 0
         deployState.updatedReplicas = 0
@@ -1360,8 +1515,12 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         res.writeHead(200)
         res.end(
           JSON.stringify({
+            kind: "Deployment",
+            spec: { template: template() },
             metadata: {
               name: "checkout-api",
+              namespace: "payments",
+              uid: deploymentUid,
               generation: deployState.generation,
               resourceVersion: "7002",
             },
@@ -1394,13 +1553,18 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
             status: {
               phase: "Running",
               conditions: [{ type: "Ready", status: "True" }],
-              containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+              containerStatuses: [
+                { name: "api", ready: true, state: { running: {} } },
+              ],
             },
           }),
         )
         return
       }
-      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods/crashloop-pod-0") {
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods/crashloop-pod-0"
+      ) {
         res.writeHead(200)
         res.end(
           JSON.stringify({
@@ -1426,13 +1590,19 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         )
         return
       }
-      if (req.method === "DELETE" && urlPath.startsWith("/api/v1/namespaces/payments/pods/")) {
+      if (
+        req.method === "DELETE" &&
+        urlPath.startsWith("/api/v1/namespaces/payments/pods/")
+      ) {
         deletePodCalls += 1
         res.writeHead(200)
         res.end(JSON.stringify({ status: "Success" }))
         return
       }
-      if (req.method === "GET" && urlPath === "/api/v1/namespaces/payments/pods") {
+      if (
+        req.method === "GET" &&
+        urlPath === "/api/v1/namespaces/payments/pods"
+      ) {
         res.writeHead(200)
         res.end(JSON.stringify({ items: podListItems }))
         return
@@ -1444,7 +1614,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
     const testLayer = Layer.mergeAll(
       makeScopedMemorySecretVaultLayer({ [secretUri]: { token: "k8s-tok" } }),
       makeLocalHmacCapabilityVerifierLayer(signingSecret),
-      Layer.succeed(ConnectorHttpTransportConfig, { allowLoopbackForLocalTest: true }),
+      Layer.succeed(ConnectorHttpTransportConfig, {
+        allowLoopbackForLocalTest: true,
+      }),
     )
     const baseCtx = {
       kubernetesScope: { clusterName: "prod", namespaces: ["payments"] },
@@ -1484,39 +1656,30 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
       expect(restartOut.targetGeneration).toBe(5)
       expect(restartOut.resourceVersion).toBe("7002")
 
-      // K22: verifyKubernetesWorkloadReady reports PROGRESSING while observedGeneration (4) < targetGeneration (5) and readyReplicas === 0
-      const notReady = await Effect.runPromise(
-        Effect.scoped(
-          verifyKubernetesWorkloadReady(baseCtx, {
-            namespace: "payments",
-            kind: "Deployment",
-            name: "checkout-api",
-            targetGeneration: restartOut.targetGeneration,
-            targetSidUri: restartInput.target_sid_uri,
-          }),
-        ).pipe(Effect.provide(testLayer)),
-      )
-      expect(notReady.ready).toBe(false)
-      expect(notReady.converged).toBe(false)
-      expect(notReady.outcome).toBe("PROGRESSING")
-
-      // K22: ProgressDeadlineExceeded -> FAILED!
+      const verify = () =>
+        Effect.runPromise(
+          Effect.scoped(
+            verifyKubernetesWorkloadReady(baseCtx, {
+              ...restartOut,
+              targetSidUri: restartInput.target_sid_uri,
+            }),
+          ).pipe(Effect.provide(testLayer)),
+        )
+      // The previous generation's status cannot confirm or fail this rollout.
+      expect(await verify()).toMatchObject({
+        ready: false,
+        converged: false,
+        outcome: "PROGRESSING",
+      })
       deployState.deadlineExceeded = true
-      const failedRollout = await Effect.runPromise(
-        Effect.scoped(
-          verifyKubernetesWorkloadReady(baseCtx, {
-            namespace: "payments",
-            kind: "Deployment",
-            name: "checkout-api",
-            targetGeneration: restartOut.targetGeneration,
-            targetSidUri: restartInput.target_sid_uri,
-          }),
-        ).pipe(Effect.provide(testLayer)),
-      )
-      expect(failedRollout.ready).toBe(false)
-      expect(failedRollout.outcome).toBe("FAILED")
+      expect.soft((await verify()).outcome).toBe("PROGRESSING")
+      deployState.observedGeneration = 5
+      expect(await verify()).toMatchObject({
+        ready: false,
+        converged: false,
+        outcome: "FAILED",
+      })
 
-      // K22: Replicas updated, ready, available, and observedGeneration >= targetGeneration -> CONVERGED!
       deployState = {
         generation: 5,
         observedGeneration: 5,
@@ -1525,20 +1688,19 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
         readyReplicas: 2,
         availableReplicas: 2,
       }
-      const readyOut = await Effect.runPromise(
-        Effect.scoped(
-          verifyKubernetesWorkloadReady(baseCtx, {
-            namespace: "payments",
-            kind: "Deployment",
-            name: "checkout-api",
-            targetGeneration: restartOut.targetGeneration,
-            targetSidUri: restartInput.target_sid_uri,
-          }),
-        ).pipe(Effect.provide(testLayer)),
-      )
-      expect(readyOut.ready).toBe(true)
-      expect(readyOut.converged).toBe(true)
-      expect(readyOut.outcome).toBe("CONVERGED")
+      expect(await verify()).toMatchObject({
+        ready: true,
+        converged: true,
+        outcome: "CONVERGED",
+      })
+      // A controller metadata update may advance generation without replacing the pod template.
+      deployState.generation = deployState.observedGeneration = 6
+      expect((await verify()).converged).toBe(true)
+      deploymentUid = "other-deployment"
+      expect.soft((await verify()).outcome).toBe("FAILED")
+      deploymentUid = "uid-deploy-1"
+      templateImage = "checkout:other"
+      expect.soft((await verify()).outcome).toBe("FAILED")
 
       // K23: deletePod FAILS CLOSED on a healthy Running+Ready pod with ZERO DELETE calls!
       const healthyDelInput = {
@@ -1630,7 +1792,9 @@ describe("Kubernetes SID Discovery & Typed Remediation Connector (cloud.kubernet
           status: {
             phase: "Running",
             conditions: [{ type: "Ready", status: "True" }],
-            containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+            containerStatuses: [
+              { name: "api", ready: true, state: { running: {} } },
+            ],
           },
         },
       ]

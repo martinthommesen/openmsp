@@ -3,7 +3,9 @@ import {
   computeJcsSha256Hex,
   executeGatedMcpTool,
   makeRpcCapabilityVerifierLayer,
+  isWorkloadMutation,
   verifyArgoApplicationConvergence,
+  workloadExpectation,
   type ConnectorDefinition,
   type McpToolDefinition,
   type ToolExecutionContext,
@@ -39,6 +41,9 @@ export function verifySubmission(input: VerifyRemediationConvergenceInput) {
     try: () => {
       const { submission } = input
       if (
+        (submission.outcome !== "SUBMITTED" &&
+          submission.outcome !== "CHANGE_SUBMITTED" &&
+          submission.outcome !== "FAILED") ||
         submission.tenantId !== input.tenantId ||
         submission.agentExecutionId !== input.agentExecutionId ||
         submission.connectorBindingId !== input.connectorBindingId ||
@@ -55,7 +60,21 @@ export function verifySubmission(input: VerifyRemediationConvergenceInput) {
           submission.targetRevision !== request["target_revision"])
       )
         throw invalidReceipt()
-      return request
+      if (
+        submission.outcome === "SUBMITTED" &&
+        isWorkloadMutation(input.mcpToolName)
+      ) {
+        const output: unknown = JSON.parse(submission.providerOutputJson)
+        if (!isRecord(output)) throw invalidReceipt()
+        const workload = workloadExpectation(input.mcpToolName, request, output)
+        if (
+          !workload ||
+          workload.targetGeneration !== submission.targetGeneration
+        )
+          throw invalidReceipt()
+        return { request, workload }
+      }
+      return { request, workload: undefined }
     },
     catch: invalidReceipt,
   })
@@ -117,27 +136,10 @@ function describeSubmission(
       throw invalidReceipt()
     return { ...submitted, targetRevision: revision }
   }
-  if (
-    mcpToolName === "k8s.rolloutRestart" ||
-    mcpToolName === "k8s.rolloutUndo" ||
-    mcpToolName === "k8s.scaleWorkload"
-  ) {
-    const targetGeneration = output["targetGeneration"]
-    const undo = mcpToolName === "k8s.rolloutUndo"
-    if (
-      typeof targetGeneration !== "number" ||
-      !Number.isSafeInteger(targetGeneration) ||
-      targetGeneration < 1 ||
-      output["namespace"] !== request["namespace"] ||
-      (undo
-        ? output["deploymentName"] !== request["deployment_name"]
-        : output["name"] !== request["name"] ||
-          output["kind"] !== request["kind"]) ||
-      (mcpToolName === "k8s.scaleWorkload" &&
-        output["newReplicas"] !== request["target_replicas"])
-    )
-      throw invalidReceipt()
-    return { ...submitted, targetGeneration }
+  if (isWorkloadMutation(mcpToolName)) {
+    const workload = workloadExpectation(mcpToolName, request, output)
+    if (!workload) throw invalidReceipt()
+    return { ...submitted, targetGeneration: workload.targetGeneration }
   }
   return submitted
 }

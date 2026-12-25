@@ -29,7 +29,9 @@ import {
   type ToolExecutionContext,
   verifyArgoApplicationConvergence,
   verifyControllerPodReplacementReady,
+  isWorkloadMutation,
   verifyKubernetesWorkloadReady,
+  workloadExpectation,
 } from "@openmsp/connector-sdk"
 import {
   callRpc,
@@ -832,47 +834,26 @@ const verifyEdgeRemediationConvergence = (params: {
       )
     }
 
-    // 3. Kubernetes workload rollouts (`K22`): verify observedGeneration & replica readiness!
-    if (
-      params.toolName === "k8s.rolloutRestart" ||
-      params.toolName === "k8s.rolloutUndo" ||
-      params.toolName === "k8s.scaleWorkload"
-    ) {
-      const namespace = String(submitObj["namespace"] ?? inputObj["namespace"] ?? "")
-      const kind = (
-        params.toolName === "k8s.rolloutUndo"
-          ? "Deployment"
-          : String(submitObj["kind"] ?? inputObj["kind"] ?? "Deployment")
-      ) as "Deployment" | "StatefulSet" | "DaemonSet"
-      const name = String(
-        params.toolName === "k8s.rolloutUndo"
-          ? (submitObj["deploymentName"] ?? inputObj["deployment_name"] ?? "")
-          : (submitObj["name"] ?? inputObj["name"] ?? ""),
-      )
-      const targetGeneration =
-        typeof submitObj["targetGeneration"] === "number"
-          ? submitObj["targetGeneration"]
-          : 1
-      const expectedReplicas =
-        params.toolName === "k8s.scaleWorkload" &&
-        typeof inputObj["target_replicas"] === "number"
-          ? inputObj["target_replicas"]
-          : undefined
-      const requirePositiveReplicas =
-        params.toolName !== "k8s.scaleWorkload" || (expectedReplicas ?? 1) > 0
-
+    if (isWorkloadMutation(params.toolName)) {
+      const workload = workloadExpectation(params.toolName, inputObj, submitObj)
+      if (!workload) {
+        return yield* Effect.fail(
+          new ConnectorToolError({
+            connectorId: params.toolCtx.connectorBindingId,
+            toolName: params.toolName,
+            message: "The Kubernetes receipt does not match the requested workload",
+            retryable: false,
+          }),
+        )
+      }
+      const { kind, name } = workload
       let lastReason = "workload rollout still progressing"
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const ver = yield* Effect.scoped(
           verifyKubernetesWorkloadReady(params.toolCtx, {
-            namespace,
-            kind,
-            name,
-            targetGeneration,
+            ...workload,
             targetSidUri,
             ...(inputEndpoint ? { endpointUrl: inputEndpoint } : {}),
-            requirePositiveReplicas,
-            ...(expectedReplicas !== undefined ? { expectedReplicas } : {}),
           }),
         )
         if (ver.converged && ver.outcome === "CONVERGED") {

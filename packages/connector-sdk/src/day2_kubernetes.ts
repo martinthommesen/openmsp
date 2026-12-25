@@ -56,6 +56,22 @@ import {
   type WorkloadKind,
 } from "./sid.js"
 
+import {
+  type KubernetesWorkloadReadinessResult,
+  type WorkloadExpectation,
+  assessWorkload,
+  rollbackTarget,
+  rolloutReceipt,
+  workloadIdentity,
+} from "./kubernetes_workloads.js"
+export {
+  isWorkloadMutation,
+  workloadExpectation,
+  type WorkloadExpectation,
+  type KubernetesWorkloadReadinessResult,
+  type KubernetesRolloutConvergenceOutcome,
+} from "./kubernetes_workloads.js"
+
 const RESOURCE_VERSION_PATTERN = /^[0-9A-Za-z._:-]{1,64}$/
 
 const DEFAULT_SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -867,14 +883,14 @@ export const k8sDescribeWorkloadTool = defineMcpTool({
   mutationClass: "read_only",
   inputSchema: Schema.Struct({
     namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
-    kind: Schema.Literal("Deployment", "StatefulSet", "DaemonSet"),
+    kind: Schema.Literal(...workloadKinds),
     name: Schema.String.pipe(Schema.pattern(K8S_NAME_PATTERN)),
     target_sid_uri: Schema.String,
     endpoint_url: Schema.optional(Schema.String),
   }),
   outputSchema: Schema.Struct({
     namespace: Schema.String,
-    kind: Schema.Literal("Deployment", "StatefulSet", "DaemonSet"),
+    kind: Schema.Literal(...workloadKinds),
     name: Schema.String,
     resourceVersion: Schema.String,
     desiredReplicas: Schema.Number,
@@ -1079,7 +1095,7 @@ const verifyWorkloadResourceVersionPrecondition = (params: {
   readonly kind: WorkloadKind
   readonly name: string
   readonly expectedResourceVersion: string
-}): Effect.Effect<K8sWorkloadObject, ConnectorToolError> =>
+}) =>
   Effect.gen(function* () {
     if (
       params.ctx.expectedPreconditionRevision !== undefined &&
@@ -1104,60 +1120,28 @@ const verifyWorkloadResourceVersionPrecondition = (params: {
       method: "GET",
       apiPath: `/apis/apps/v1/namespaces/${params.namespace}/${plural}/${params.name}`,
     })
-    const liveRv = (live.metadata?.resourceVersion ?? "").trim()
-    if (!liveRv || liveRv !== params.expectedResourceVersion) {
+    const current = workloadIdentity(live, params)
+    if (
+      !current ||
+      current.resourceVersion !== params.expectedResourceVersion
+    ) {
       return yield* Effect.fail(
         new ConnectorToolError({
           connectorId: params.ctx.connectorBindingId,
           toolName: params.toolName,
-          message: `Optimistic concurrency precondition failed on ${params.kind}/${params.name}: expected resourceVersion "${params.expectedResourceVersion}", live is "${liveRv || "empty"}"`,
+          message: `Optimistic concurrency precondition failed on ${params.kind}/${params.name}: check workload identity, generation and resourceVersion`,
           retryable: false,
         }),
       )
     }
-    return live
+    return { live, current }
   })
 
-export type KubernetesRolloutConvergenceOutcome =
-  | "CONVERGED"
-  | "PROGRESSING"
-  | "DEGRADED"
-  | "FAILED"
-
-export interface KubernetesWorkloadReadinessResult {
-  readonly namespace: string
-  readonly kind: WorkloadKind
-  readonly name: string
-  readonly targetGeneration: number
-  readonly observedGeneration: number
-  readonly resourceVersion: string
-  readonly desiredReplicas: number
-  readonly updatedReplicas: number
-  readonly readyReplicas: number
-  readonly availableReplicas: number
-  readonly ready: boolean
-  readonly converged: boolean
-  readonly outcome: KubernetesRolloutConvergenceOutcome
-  readonly reason?: string
-}
-
-/**
- * Read-only Kubernetes rollout convergence check (`K22`):
- * Verifies `status.observedGeneration >= targetGeneration`, `spec.replicas`,
- * `updatedReplicas === replicas`, `readyReplicas === replicas`, and `availableReplicas === replicas`
- * (`replicas > 0` by default for restart/undo). Never reports ready on stale generation or 0 ready replicas.
- */
 export const verifyKubernetesWorkloadReady = (
   ctx: ToolExecutionContext,
-  input: {
-    readonly namespace: string
-    readonly kind: WorkloadKind
-    readonly name: string
-    readonly targetGeneration: number
+  input: WorkloadExpectation & {
     readonly targetSidUri: string
     readonly endpointUrl?: string
-    readonly requirePositiveReplicas?: boolean
-    readonly expectedReplicas?: number
   },
 ): Effect.Effect<
   KubernetesWorkloadReadinessResult,
@@ -1188,171 +1172,7 @@ export const verifyKubernetesWorkloadReady = (
       apiPath: `/apis/apps/v1/namespaces/${input.namespace}/${plural}/${input.name}`,
     })
 
-    const resourceVersion = (wl.metadata?.resourceVersion ?? "").trim()
-    const liveMetadataGen =
-      typeof wl.metadata?.generation === "number" ? wl.metadata.generation : 0
-    const requiredGeneration = Math.max(input.targetGeneration, liveMetadataGen)
-    const observedGeneration =
-      typeof wl.status?.observedGeneration === "number"
-        ? wl.status.observedGeneration
-        : 0
-
-    const conditions = wl.status?.conditions ?? []
-    const deadlineExceeded = conditions.find(
-      (c) =>
-        c.type === "Progressing" &&
-        (c.status === "False" || c.reason === "ProgressDeadlineExceeded"),
-    )
-    const replicaFailure = conditions.find(
-      (c) => c.type === "ReplicaFailure" && c.status === "True",
-    )
-
-    const requirePositive =
-      input.requirePositiveReplicas ??
-      (input.expectedReplicas === undefined || input.expectedReplicas > 0)
-
-    let desiredReplicas = 0
-    let updatedReplicas = 0
-    let readyReplicas = 0
-    let availableReplicas = 0
-    let extraCheckOk = true
-    let extraReason = ""
-
-    if (input.kind === "DaemonSet") {
-      desiredReplicas = wl.status?.desiredNumberScheduled ?? 0
-      updatedReplicas = wl.status?.updatedNumberScheduled ?? 0
-      readyReplicas = wl.status?.numberReady ?? 0
-      availableReplicas = wl.status?.numberAvailable ?? wl.status?.numberReady ?? 0
-    } else if (input.kind === "StatefulSet") {
-      desiredReplicas = wl.spec?.replicas ?? wl.status?.replicas ?? 0
-      updatedReplicas = wl.status?.updatedReplicas ?? 0
-      readyReplicas = wl.status?.readyReplicas ?? 0
-      availableReplicas = wl.status?.availableReplicas ?? wl.status?.readyReplicas ?? 0
-      if (
-        wl.status?.currentRevision &&
-        wl.status?.updateRevision &&
-        wl.status.currentRevision !== wl.status.updateRevision
-      ) {
-        extraCheckOk = false
-        extraReason = `StatefulSet currentRevision "${wl.status.currentRevision}" != updateRevision "${wl.status.updateRevision}"`
-      }
-    } else {
-      desiredReplicas = wl.spec?.replicas ?? wl.status?.replicas ?? 0
-      updatedReplicas = wl.status?.updatedReplicas ?? 0
-      readyReplicas = wl.status?.readyReplicas ?? 0
-      availableReplicas = wl.status?.availableReplicas ?? 0
-      if (
-        typeof wl.status?.replicas === "number" &&
-        wl.status.replicas !== desiredReplicas
-      ) {
-        extraCheckOk = false
-        extraReason = `status.replicas (${wl.status.replicas}) != spec.replicas (${desiredReplicas})`
-      }
-    }
-
-    if (deadlineExceeded || replicaFailure) {
-      const failReason =
-        deadlineExceeded?.message ||
-        deadlineExceeded?.reason ||
-        replicaFailure?.message ||
-        replicaFailure?.reason ||
-        "Kubernetes rollout failed"
-      return {
-        namespace: input.namespace,
-        kind: input.kind,
-        name: input.name,
-        targetGeneration: requiredGeneration,
-        observedGeneration,
-        resourceVersion,
-        desiredReplicas,
-        updatedReplicas,
-        readyReplicas,
-        availableReplicas,
-        ready: false,
-        converged: false,
-        outcome: "FAILED",
-        reason: failReason,
-      }
-    }
-
-    const generationOk = observedGeneration >= requiredGeneration
-    const expectedReplicasOk =
-      input.expectedReplicas === undefined || desiredReplicas === input.expectedReplicas
-    const positiveOk = !requirePositive || desiredReplicas > 0
-    const updatedOk = updatedReplicas === desiredReplicas
-    const readyOk = readyReplicas === desiredReplicas
-    const availableOk = availableReplicas === desiredReplicas
-
-    const converged =
-      generationOk &&
-      expectedReplicasOk &&
-      positiveOk &&
-      updatedOk &&
-      readyOk &&
-      availableOk &&
-      extraCheckOk
-
-    if (converged) {
-      return {
-        namespace: input.namespace,
-        kind: input.kind,
-        name: input.name,
-        targetGeneration: requiredGeneration,
-        observedGeneration,
-        resourceVersion,
-        desiredReplicas,
-        updatedReplicas,
-        readyReplicas,
-        availableReplicas,
-        ready: true,
-        converged: true,
-        outcome: "CONVERGED",
-      }
-    }
-
-    const reasons: Array<string> = []
-    if (!generationOk) {
-      reasons.push(
-        `observedGeneration (${observedGeneration}) < targetGeneration (${requiredGeneration})`,
-      )
-    }
-    if (!expectedReplicasOk) {
-      reasons.push(
-        `desiredReplicas (${desiredReplicas}) != expectedReplicas (${input.expectedReplicas})`,
-      )
-    }
-    if (!positiveOk) {
-      reasons.push(`desiredReplicas (${desiredReplicas}) must be > 0`)
-    }
-    if (!updatedOk) {
-      reasons.push(`updatedReplicas (${updatedReplicas}) != desired (${desiredReplicas})`)
-    }
-    if (!readyOk) {
-      reasons.push(`readyReplicas (${readyReplicas}) != desired (${desiredReplicas})`)
-    }
-    if (!availableOk) {
-      reasons.push(`availableReplicas (${availableReplicas}) != desired (${desiredReplicas})`)
-    }
-    if (!extraCheckOk && extraReason) {
-      reasons.push(extraReason)
-    }
-
-    return {
-      namespace: input.namespace,
-      kind: input.kind,
-      name: input.name,
-      targetGeneration: requiredGeneration,
-      observedGeneration,
-      resourceVersion,
-      desiredReplicas,
-      updatedReplicas,
-      readyReplicas,
-      availableReplicas,
-      ready: false,
-      converged: false,
-      outcome: "PROGRESSING",
-      reason: reasons.join("; "),
-    }
+    return assessWorkload(input, wl)
   })
 
 type PodReader = {
@@ -1706,29 +1526,50 @@ export const k8sDeletePodTool = defineMcpTool({
     }),
 })
 
+const workloadMutation = {
+  namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
+  expected_resource_version: Schema.String.pipe(Schema.pattern(RESOURCE_VERSION_PATTERN)),
+  target_sid_uri: Schema.String,
+  endpoint_url: Schema.optional(Schema.String),
+}
+
+const workloadSubmission = {
+  namespace: Schema.String,
+  name: Schema.String,
+  workloadUid: Schema.NonEmptyString,
+  resourceVersion: Schema.NonEmptyString,
+  targetGeneration: Schema.Number.pipe(Schema.int(), Schema.positive()),
+  outcome: Schema.Literal("SUBMITTED"),
+  converged: Schema.Literal(false),
+}
+
+function invalidWorkloadReceipt(ctx: ToolExecutionContext, toolName: string) {
+  return Effect.fail(
+    new ConnectorToolError({
+      connectorId: ctx.connectorBindingId,
+      toolName,
+      message:
+        "The API response did not confirm the requested workload change. Check the live workload before taking further action.",
+      retryable: false,
+    }),
+  )
+}
+
 export const k8sRolloutRestartTool = defineMcpTool({
   name: "k8s.rolloutRestart",
   description:
-    "Submits a zero-downtime rolling restart on a Deployment, StatefulSet, or DaemonSet after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
+    "Restart the selected workload at its current resource version. Wait for verification before closing the incident.",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
-    namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
-    kind: Schema.Literal("Deployment", "StatefulSet", "DaemonSet"),
+    ...workloadMutation,
+    kind: Schema.Literal(...workloadKinds),
     name: Schema.String.pipe(Schema.pattern(K8S_NAME_PATTERN)),
-    expected_resource_version: Schema.String.pipe(Schema.pattern(RESOURCE_VERSION_PATTERN)),
-    target_sid_uri: Schema.String,
-    endpoint_url: Schema.optional(Schema.String),
   }),
   outputSchema: Schema.Struct({
-    namespace: Schema.String,
-    kind: Schema.Literal("Deployment", "StatefulSet", "DaemonSet"),
-    name: Schema.String,
-    newResourceVersion: Schema.String,
-    resourceVersion: Schema.String,
-    targetGeneration: Schema.Number,
+    ...workloadSubmission,
+    kind: Schema.Literal(...workloadKinds),
+    templateSha256: Schema.String,
     restartedAt: Schema.String,
-    outcome: Schema.Literal("SUBMITTED"),
-    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1746,7 +1587,7 @@ export const k8sRolloutRestartTool = defineMcpTool({
         toolName: "k8s.rolloutRestart",
         explicitEndpointUrl: input.endpoint_url,
       })
-      const live = yield* verifyWorkloadResourceVersionPrecondition({
+      const { current } = yield* verifyWorkloadResourceVersionPrecondition({
         ctx,
         access,
         toolName: "k8s.rolloutRestart",
@@ -1755,7 +1596,6 @@ export const k8sRolloutRestartTool = defineMcpTool({
         name: input.name,
         expectedResourceVersion: input.expected_resource_version,
       })
-      const previousGeneration = live.metadata?.generation ?? 0
       const restartedAt = new Date().toISOString()
       const plural = workloadPlural(input.kind)
       const patched = yield* k8sRequestJson<K8sWorkloadObject>({
@@ -1779,21 +1619,14 @@ export const k8sRolloutRestartTool = defineMcpTool({
           },
         }),
       })
-      const newResourceVersion =
-        (patched.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
-      const targetGeneration =
-        typeof patched.metadata?.generation === "number" && patched.metadata.generation > 0
-          ? patched.metadata.generation
-          : previousGeneration > 0
-            ? previousGeneration + 1
-            : 1
+      const receipt = rolloutReceipt(patched, input, current)
+      if (!receipt)
+        return yield* invalidWorkloadReceipt(ctx, "k8s.rolloutRestart")
       return {
         namespace: input.namespace,
         kind: input.kind,
         name: input.name,
-        newResourceVersion,
-        resourceVersion: newResourceVersion,
-        targetGeneration,
+        ...receipt,
         restartedAt,
         outcome: "SUBMITTED" as const,
         converged: false as const,
@@ -1804,25 +1637,20 @@ export const k8sRolloutRestartTool = defineMcpTool({
 export const k8sRolloutUndoTool = defineMcpTool({
   name: "k8s.rolloutUndo",
   description:
-    "Submits a Deployment rollback to the previous (or explicitly specified) ReplicaSet revision after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
+    "Restore an earlier revision of the selected Deployment. Omit to_revision to use the previous eligible revision. Wait for verification before closing the incident.",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
-    namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
+    ...workloadMutation,
     deployment_name: Schema.String.pipe(Schema.pattern(K8S_NAME_PATTERN)),
-    expected_resource_version: Schema.String.pipe(Schema.pattern(RESOURCE_VERSION_PATTERN)),
-    to_revision: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.greaterThanOrEqualTo(1))),
-    target_sid_uri: Schema.String,
-    endpoint_url: Schema.optional(Schema.String),
+    to_revision: Schema.optional(
+      Schema.Number.pipe(Schema.int(), Schema.greaterThanOrEqualTo(1)),
+    ),
   }),
   outputSchema: Schema.Struct({
-    namespace: Schema.String,
-    deploymentName: Schema.String,
+    ...workloadSubmission,
+    kind: Schema.Literal("Deployment"),
+    templateSha256: Schema.String,
     restoredRevision: Schema.Number,
-    newResourceVersion: Schema.String,
-    resourceVersion: Schema.String,
-    targetGeneration: Schema.Number,
-    outcome: Schema.Literal("SUBMITTED"),
-    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -1840,51 +1668,31 @@ export const k8sRolloutUndoTool = defineMcpTool({
         toolName: "k8s.rolloutUndo",
         explicitEndpointUrl: input.endpoint_url,
       })
-      const liveDeploy = yield* verifyWorkloadResourceVersionPrecondition({
-        ctx,
-        access,
-        toolName: "k8s.rolloutUndo",
-        namespace: input.namespace,
-        kind: "Deployment",
-        name: input.deployment_name,
-        expectedResourceVersion: input.expected_resource_version,
-      })
-      const previousGeneration = liveDeploy.metadata?.generation ?? 0
-      const deployUid = (liveDeploy.metadata?.uid ?? "").trim()
-      if (!deployUid) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName: "k8s.rolloutUndo",
-            message: `Deployment "${input.namespace}/${input.deployment_name}" response omitted metadata.uid required for strict ReplicaSet ownership verification`,
-            retryable: false,
-          }),
-        )
-      }
+      const { live: liveDeploy, current } =
+        yield* verifyWorkloadResourceVersionPrecondition({
+          ctx,
+          access,
+          toolName: "k8s.rolloutUndo",
+          namespace: input.namespace,
+          kind: "Deployment",
+          name: input.deployment_name,
+          expectedResourceVersion: input.expected_resource_version,
+        })
       const matchLabels = liveDeploy.spec?.selector?.matchLabels ?? {}
       const labelEntries = Object.entries(matchLabels).filter(
-        ([k, v]) =>
-          /^[a-zA-Z0-9._/-]+$/.test(k) && /^[a-zA-Z0-9._-]+$/.test(v),
+        ([k, v]) => /^[a-zA-Z0-9._/-]+$/.test(k) && /^[a-zA-Z0-9._-]+$/.test(v),
       )
       const rsQuery =
         labelEntries.length > 0
           ? `?${new URLSearchParams({
-              labelSelector: labelEntries.map(([k, v]) => `${k}=${v}`).join(","),
+              labelSelector: labelEntries
+                .map(([k, v]) => `${k}=${v}`)
+                .join(","),
             }).toString()}`
           : ""
       const rsList = yield* k8sRequestJson<{
-        readonly items?: ReadonlyArray<{
-          readonly metadata?: K8sMetadata & {
-            readonly ownerReferences?: ReadonlyArray<{
-              readonly kind?: string
-              readonly name?: string
-              readonly uid?: string
-            }>
-          }
-          readonly spec?: {
-            readonly template?: Record<string, unknown>
-          }
-        }>
+        readonly items?: readonly K8sWorkloadObject[]
+        readonly metadata?: { readonly continue?: string }
       }>({
         access,
         plane: ctx.executionPlane,
@@ -1893,32 +1701,11 @@ export const k8sRolloutUndoTool = defineMcpTool({
         method: "GET",
         apiPath: `/apis/apps/v1/namespaces/${input.namespace}/replicasets${rsQuery}`,
       })
-      const owned = (rsList.items ?? [])
-        .filter((rs) =>
-          (rs.metadata?.ownerReferences ?? []).some(
-            (o) =>
-              o.kind === "Deployment" &&
-              o.name === input.deployment_name &&
-              o.uid === deployUid,
-          ),
-        )
-        .map((rs) => {
-          const revRaw = rs.metadata?.annotations?.["deployment.kubernetes.io/revision"] ?? "0"
-          const rev = Number.parseInt(revRaw, 10)
-          return {
-            revision: Number.isFinite(rev) ? rev : 0,
-            template: rs.spec?.template,
-          }
-        })
-        .filter((entry) => entry.revision > 0 && entry.template !== undefined)
-        .sort((a, b) => b.revision - a.revision)
-
       const targetEntry =
-        input.to_revision !== undefined
-          ? owned.find((e) => e.revision === input.to_revision)
-          : owned[1]
+        !rsList.metadata?.continue &&
+        rollbackTarget(liveDeploy, rsList.items ?? [], input.to_revision)
 
-      if (!targetEntry || !targetEntry.template) {
+      if (!targetEntry) {
         return yield* Effect.fail(
           new ConnectorToolError({
             connectorId: ctx.connectorBindingId,
@@ -1929,19 +1716,8 @@ export const k8sRolloutUndoTool = defineMcpTool({
         )
       }
 
-      const templateCopy = { ...targetEntry.template } as Record<string, unknown>
-      if (typeof templateCopy["metadata"] === "object" && templateCopy["metadata"] !== null) {
-        const metaCopy = { ...(templateCopy["metadata"] as Record<string, unknown>) }
-        if (typeof metaCopy["labels"] === "object" && metaCopy["labels"] !== null) {
-          const lbls = { ...(metaCopy["labels"] as Record<string, unknown>) }
-          delete lbls["pod-template-hash"]
-          metaCopy["labels"] = lbls
-        }
-        templateCopy["metadata"] = metaCopy
-      }
-
-      // Atomic RFC 6902 JSON-Patch: tests `metadata.resourceVersion` and replaces `/spec/template`
-      // completely so bad env vars/volumes/annotations introduced in the faulty revision are cleanly removed!
+      // Replace the entire template. Merge patches can leave fields from
+      // the faulty revision in place, including environment variables.
       const patched = yield* k8sRequestJson<K8sWorkloadObject>({
         access,
         plane: ctx.executionPlane,
@@ -1959,25 +1735,21 @@ export const k8sRolloutUndoTool = defineMcpTool({
           {
             op: "replace",
             path: "/spec/template",
-            value: templateCopy,
+            value: targetEntry.template,
           },
         ]),
       })
-      const newResourceVersion =
-        (patched.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
-      const targetGeneration =
-        typeof patched.metadata?.generation === "number" && patched.metadata.generation > 0
-          ? patched.metadata.generation
-          : previousGeneration > 0
-            ? previousGeneration + 1
-            : 1
-      return {
+      const target = {
         namespace: input.namespace,
-        deploymentName: input.deployment_name,
+        kind: "Deployment" as const,
+        name: input.deployment_name,
+      }
+      const receipt = rolloutReceipt(patched, target, current)
+      if (!receipt) return yield* invalidWorkloadReceipt(ctx, "k8s.rolloutUndo")
+      return {
+        ...target,
+        ...receipt,
         restoredRevision: targetEntry.revision,
-        newResourceVersion,
-        resourceVersion: newResourceVersion,
-        targetGeneration,
         outcome: "SUBMITTED" as const,
         converged: false as const,
       }
@@ -1987,31 +1759,22 @@ export const k8sRolloutUndoTool = defineMcpTool({
 export const k8sScaleWorkloadTool = defineMcpTool({
   name: "k8s.scaleWorkload",
   description:
-    "Submits a bounded [0..64] replica scale request on a Deployment or StatefulSet after verifying live metadata.resourceVersion (returns SUBMITTED; verify readiness via verifyKubernetesWorkloadReady)",
+    "Scale a Deployment or StatefulSet to between 0 and 64 replicas within its configured limit. Wait for verification before closing the incident.",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
-    namespace: Schema.String.pipe(Schema.pattern(K8S_NAMESPACE_PATTERN)),
+    ...workloadMutation,
     kind: Schema.Literal("Deployment", "StatefulSet"),
     name: Schema.String.pipe(Schema.pattern(K8S_NAME_PATTERN)),
     target_replicas: Schema.Number.pipe(Schema.int(), Schema.between(0, 64)),
     max_allowed_replicas: Schema.optional(
       Schema.Number.pipe(Schema.int(), Schema.between(1, 64)),
     ),
-    expected_resource_version: Schema.String.pipe(Schema.pattern(RESOURCE_VERSION_PATTERN)),
-    target_sid_uri: Schema.String,
-    endpoint_url: Schema.optional(Schema.String),
   }),
   outputSchema: Schema.Struct({
-    namespace: Schema.String,
+    ...workloadSubmission,
     kind: Schema.Literal("Deployment", "StatefulSet"),
-    name: Schema.String,
     previousReplicas: Schema.Number,
     newReplicas: Schema.Number,
-    newResourceVersion: Schema.String,
-    resourceVersion: Schema.String,
-    targetGeneration: Schema.Number,
-    outcome: Schema.Literal("SUBMITTED"),
-    converged: Schema.Literal(false),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
@@ -2040,18 +1803,30 @@ export const k8sScaleWorkloadTool = defineMcpTool({
         toolName: "k8s.scaleWorkload",
         explicitEndpointUrl: input.endpoint_url,
       })
-      const live = yield* verifyWorkloadResourceVersionPrecondition({
-        ctx,
-        access,
-        toolName: "k8s.scaleWorkload",
-        namespace: input.namespace,
-        kind: input.kind,
-        name: input.name,
-        expectedResourceVersion: input.expected_resource_version,
-      })
-      const previousReplicas = live.spec?.replicas ?? live.status?.replicas ?? 0
-      const previousGeneration = live.metadata?.generation ?? 0
-      const liveUid = (live.metadata?.uid ?? "").trim()
+      const { live, current } =
+        yield* verifyWorkloadResourceVersionPrecondition({
+          ctx,
+          access,
+          toolName: "k8s.scaleWorkload",
+          namespace: input.namespace,
+          kind: input.kind,
+          name: input.name,
+          expectedResourceVersion: input.expected_resource_version,
+        })
+      const previousReplicas = live.spec?.replicas
+      if (
+        previousReplicas === undefined ||
+        !Number.isSafeInteger(previousReplicas) ||
+        previousReplicas < 0
+      )
+        return yield* Effect.fail(
+          new ConnectorToolError({
+            connectorId: ctx.connectorBindingId,
+            toolName: "k8s.scaleWorkload",
+            message: "The workload has no valid replica target",
+            retryable: false,
+          }),
+        )
       const plural = workloadPlural(input.kind)
       const scaled = yield* k8sRequestJson<{
         readonly metadata?: K8sMetadata
@@ -2071,30 +1846,40 @@ export const k8sScaleWorkloadTool = defineMcpTool({
             name: input.name,
             namespace: input.namespace,
             resourceVersion: input.expected_resource_version,
-            ...(liveUid ? { uid: liveUid } : {}),
+            uid: current.workloadUid,
           },
           spec: {
             replicas: input.target_replicas,
           },
         }),
       })
-      const newResourceVersion =
-        (scaled.metadata?.resourceVersion ?? "").trim() || input.expected_resource_version
-      const targetGeneration =
-        typeof scaled.metadata?.generation === "number" && scaled.metadata.generation > 0
-          ? scaled.metadata.generation
-          : previousGeneration > 0
-            ? previousGeneration + 1
-            : 1
+      // The Scale subresource has no workload generation. A no-op
+      // preserves it. A changed replica target advances it at least once.
+      const meta = scaled.metadata
+      const newReplicas = scaled.spec?.replicas ?? 0
+      if (
+        !scaled.spec ||
+        newReplicas !== input.target_replicas ||
+        !meta ||
+        meta.name !== input.name ||
+        meta.namespace !== input.namespace ||
+        meta.uid !== current.workloadUid ||
+        typeof meta.resourceVersion !== "string" ||
+        !meta.resourceVersion.trim() ||
+        (newReplicas !== previousReplicas &&
+          meta.resourceVersion === current.resourceVersion)
+      )
+        return yield* invalidWorkloadReceipt(ctx, "k8s.scaleWorkload")
       return {
         namespace: input.namespace,
         kind: input.kind,
         name: input.name,
         previousReplicas,
-        newReplicas: scaled.spec?.replicas ?? input.target_replicas,
-        newResourceVersion,
-        resourceVersion: newResourceVersion,
-        targetGeneration,
+        newReplicas,
+        workloadUid: current.workloadUid,
+        resourceVersion: meta.resourceVersion,
+        targetGeneration:
+          current.targetGeneration + Number(newReplicas !== previousReplicas),
         outcome: "SUBMITTED" as const,
         converged: false as const,
       }

@@ -875,6 +875,11 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
     let requests = 0
     let deployReadyReplicas = 0
     let deployObservedGen = 3
+    let patched = false
+    const deploymentSpec = {
+      replicas: 2,
+      template: { spec: { containers: [{ name: "api", image: "payments:v1" }] } },
+    }
     let podDeleteCalls = 0
     let podPhase: "healthy" | "crashloop" = "healthy"
     let replacementReady = false
@@ -888,13 +893,15 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
+            kind: "Deployment",
+            spec: deploymentSpec,
             metadata: {
               name: "api",
+              uid: "deploy-api",
               namespace: "payments",
-              resourceVersion: deployObservedGen >= 4 ? "43" : "42",
-              generation: 4,
+              resourceVersion: patched ? "43" : "42",
+              generation: patched ? 4 : 3,
             },
-            spec: { replicas: 2 },
             status: {
               observedGeneration: deployObservedGen,
               replicas: 2,
@@ -910,11 +917,15 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         req.method === "PATCH" &&
         req.url === "/apis/apps/v1/namespaces/payments/deployments/api"
       ) {
+        patched = true
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
+            kind: "Deployment",
+            spec: deploymentSpec,
             metadata: {
               name: "api",
+              uid: "deploy-api",
               namespace: "payments",
               resourceVersion: "43",
               generation: 4,
@@ -1116,38 +1127,28 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
       expect(subRestart.outcome).toBe("SUBMITTED")
       expect(subRestart.targetGeneration).toBe(4)
 
-      let notReadyErr: unknown
-      try {
-        await acts.verifyRemediationConvergenceActivity({
-          tenantId: DEMO_IDS.tenantFjordBank,
-          workItemId: DEMO_IDS.workItemFjordBank1042,
-          agentExecutionId: "exec-k22",
-          connectorBindingId: "k8s-bind-1",
-          secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s`,
-          mcpToolName: k8sRolloutRestartTool.name,
-          toolInputJson: restartInputJson,
-          submission: subRestart,
-          correlatedAlarmIds: [],
-        })
-      } catch (e) {
-        notReadyErr = e
-      }
-      expect(ensureApplicationFailure(notReadyErr).nonRetryable).toBe(false)
-
-      // Once observedGeneration=4 and 2/2 ready -> CONVERGED!
-      deployObservedGen = 4
-      deployReadyReplicas = 2
-      const readyOut = await acts.verifyRemediationConvergenceActivity({
-        tenantId: DEMO_IDS.tenantFjordBank,
-        workItemId: DEMO_IDS.workItemFjordBank1042,
-        agentExecutionId: "exec-k22",
-        connectorBindingId: "k8s-bind-1",
-        secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/k8s`,
-        mcpToolName: k8sRolloutRestartTool.name,
-        toolInputJson: restartInputJson,
+      const verifyRestart = {
+        ...attempt,
         submission: subRestart,
         correlatedAlarmIds: [],
-      })
+      }
+      const requestsBeforeVerification = requests
+      for (const submission of [
+        { ...subRestart, targetGeneration: 3 },
+        { ...subRestart, providerOutputJson: "{}" },
+      ]) {
+        await expect(
+          acts.verifyRemediationConvergenceActivity({ ...verifyRestart, submission }),
+        ).rejects.toMatchObject({ type: "InvalidProviderReceipt", nonRetryable: true })
+      }
+      expect(requests).toBe(requestsBeforeVerification)
+      await expect(
+        acts.verifyRemediationConvergenceActivity(verifyRestart),
+      ).rejects.toMatchObject({ _tag: "ConnectorToolError", retryable: true })
+
+      deployObservedGen = 4
+      deployReadyReplicas = 2
+      const readyOut = await acts.verifyRemediationConvergenceActivity(verifyRestart)
       expect(readyOut.converged).toBe(true)
 
       // K23: Healthy Running+Ready pod -> MUST fail closed non-retryably with 0 DELETEs!
