@@ -25,6 +25,7 @@ import { afterEach, expect, it } from "vitest"
 import {
   actions,
   findLabeledControl,
+  linkedDescriptions,
   setControlValue,
   waitFor,
   waitForText,
@@ -367,12 +368,7 @@ it("keeps integer digits and selected types when sending a catalog order", async
   )
   const id = input("Allocation ID")
   expect(id.hasAttribute("inputmode")).toBe(false)
-  const hint = () =>
-    id
-      .getAttribute("aria-describedby")
-      ?.split(" ")
-      .map((name) => document.getElementById(name)?.textContent)
-  expect(hint()).toEqual(["Use the whole number on your reservation."])
+  expect(linkedDescriptions(id)).toEqual(["Use the whole number on your reservation."])
   expect(input("Duration").getAttribute("inputmode")).toEqual("numeric")
   await act(async () => {
     setControlValue(id, "9223372036854775808")
@@ -381,7 +377,7 @@ it("keeps integer digits and selected types when sending a catalog order", async
   await waitFor(() => expect(id.getAttribute("aria-invalid")).toBe("true"))
   expect(document.activeElement).toBe(id)
   expect(requests).toEqual([])
-  expect(hint()?.[1]).toContain("64-bit")
+  expect(linkedDescriptions(id)[1]).toContain("64-bit")
   await act(async () => {
     setControlValue(id, "9007199254740993")
     setControlValue(select("Billing mode"), "1")
@@ -391,7 +387,7 @@ it("keeps integer digits and selected types when sending a catalog order", async
   await waitFor(() => expect(id.getAttribute("aria-invalid")).toBe("false"))
   await press("Place order")
   await waitForText(host, "Reply lost")
-  expect(hint()).toEqual(["Use the whole number on your reservation."])
+  expect(linkedDescriptions(id)).toEqual(["Use the whole number on your reservation."])
   expect(requests).toHaveLength(1)
   const payload = requests[0]!.orderItems[0]!.serviceCharacteristicsJson
   expect(payload).toBe(requests[0]!.customFieldsJson)

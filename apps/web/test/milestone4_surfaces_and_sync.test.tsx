@@ -64,7 +64,12 @@ import {
   type WorkItemRow,
   workItemsCollection,
 } from "../src/runtime/openmsp_data"
-import { setControlValue, waitForText } from "./dom"
+import {
+  findLabeledControl,
+  linkedDescriptions,
+  setControlValue,
+  waitForText,
+} from "./dom"
 import {
   cleanupTestSession,
   createTestRoot,
@@ -1188,10 +1193,16 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(w18Payload).toBeNull()
     expect(host.textContent).toContain("duplicate")
 
-    // Fix boolean array to "true, false" -> emits real boolean[] AND accepts 3-emoji Unicode code points + sid: URI + integer oneOf!
-    const flagInput = host.querySelector<HTMLInputElement>(
-      'input[placeholder*="true/false"]',
-    )!
+    const flagInput = findLabeledControl<HTMLInputElement>(
+      host,
+      "Feature Flags",
+      "input",
+    )
+    expect(flagInput).toBe(document.activeElement)
+    expect(linkedDescriptions(flagInput)).toEqual([
+      "Separate true and false values with commas.",
+      expect.stringContaining("duplicate"),
+    ])
     await act(async () => {
       setControlValue(flagInput, "true, false")
     })
@@ -1200,6 +1211,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         .querySelector("form")!
         .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
+    expect(linkedDescriptions(flagInput)).toEqual([
+      "Separate true and false values with commas.",
+    ])
     expect(w18Payload).toEqual({
       feature_flags: [true, false],
       short_tag: "🚀🔥✨",

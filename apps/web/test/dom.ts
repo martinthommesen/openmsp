@@ -52,6 +52,16 @@ export function waitForText(
   return waitFor(() => expect(host.textContent).toContain(expected), timeout)
 }
 
+export function linkedDescriptions(control: HTMLElement) {
+  const ids = control.getAttribute("aria-describedby")?.trim()
+  if (!ids) return []
+  return ids.split(/\s+/).map((id) => {
+    const description = control.ownerDocument.getElementById(id)
+    if (!description) throw new Error(`Missing description "${id}"`)
+    return description.textContent
+  })
+}
+
 export function findLabeledControl<T extends HTMLElement>(
   host: HTMLElement,
   labelText: string,
