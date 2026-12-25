@@ -172,12 +172,13 @@ Use a fresh idempotency key for each new command. After a timeout or a response 
 
 `BroadcastSwarmUpdate` requires an `idempotency_key`. The first call fixes the list of recipients. Each child ticket commits independently. A partial result returns `ABORTED` with a `BroadcastSwarmUpdateResponse` error detail containing the operation ID and each child's outcome. Retry the same request within 72 hours of the first attempt to resume unfinished children. Completed comments and resolutions count once. Detached or opted-out children are marked skipped and excluded from the updated count. Children that join later require a new broadcast.
 
-The control plane retries committed authorization changes, object deletions and tenant offboarding. Inspect backlog age under the database operator role without dumping payloads.
+The control plane retries committed authorization changes, object deletions and tenant offboarding for the tenants of its configured provider. Recovery covers inactive tenants so offboarding can finish. Other providers’ deliveries stay queued for their own workers. Inspect backlog age under the database operator role without dumping payloads.
 
 ```sql
-SELECT tenant_id, count(*) AS pending, now() - min(created_at) AS oldest
-FROM public.command_deliveries
-GROUP BY tenant_id ORDER BY oldest DESC;
+SELECT t.provider_id, d.tenant_id, count(*) AS pending, now() - min(d.created_at) AS oldest
+FROM public.command_deliveries AS d
+JOIN public.tenants AS t ON t.id = d.tenant_id
+GROUP BY t.provider_id, d.tenant_id ORDER BY oldest DESC;
 ```
 
 Check the first failed request for each affected tenant. Related authorization requests for that tenant wait for it to protect grant and revoke ordering. Page evaluations use independent ordering keys so a stalled provider operation cannot suppress a page. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.

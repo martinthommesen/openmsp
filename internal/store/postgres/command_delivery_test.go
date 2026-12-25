@@ -8,11 +8,12 @@ import (
 	"testing"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
-	db, _, tenant, actor, sess := openHardeningTestStore(t)
+	db, provider, tenant, actor, sess := openHardeningTestStore(t)
 	ctx := t.Context()
 	cmd := Command{TenantID: tenant, ActorID: actor, Method: "membership", Key: "one", RequestSHA256: "first"}
 	failure := errors.New("temporarily unavailable")
@@ -33,7 +34,7 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 	if _, err := execute(failure); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if err := db.RecoverDeliveries(ctx, func(_ context.Context, tid string, raw []byte) error {
+	if err := db.RecoverDeliveries(ctx, provider, func(_ context.Context, tid string, raw []byte) error {
 		if tid == tenant {
 			t.Errorf("delivered rolled back request: %s", raw)
 		}
@@ -44,6 +45,19 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 	first, err := execute(nil)
 	if err != nil || first.Replayed || first.DeliveryID == "" {
 		t.Fatalf("first command: %+v %v", first, err)
+	}
+	foreign := id.NewV7()
+	reject := func(_ context.Context, tid string, raw []byte) error {
+		return errors.New("another provider claimed this delivery")
+	}
+	if err := db.RecoverDeliveries(ctx, foreign, reject); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeliverCommand(ctx, foreign, first.DeliveryID, reject); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecoverDeliveries(ctx, "", reject); err == nil {
+		t.Fatal("missing provider accepted")
 	}
 	var mu sync.Mutex
 	var calls []string
@@ -63,7 +77,7 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 		}
 		return nil
 	}
-	if err := db.DeliverCommand(ctx, first.DeliveryID, handler); !errors.Is(err, failure) {
+	if err := db.DeliverCommand(ctx, provider, first.DeliveryID, handler); !errors.Is(err, failure) {
 		t.Fatalf("expected provider interruption: %v", err)
 	}
 	page, err := db.QueueDelivery(ctx, tenant, Independent, []byte(`{"action":"page"}`))
@@ -71,7 +85,7 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	pages := 0
-	if err := db.DeliverCommand(ctx, page, func(_ context.Context, tid string, raw []byte) error {
+	if err := db.DeliverCommand(ctx, provider, page, func(_ context.Context, tid string, raw []byte) error {
 		pages++
 		var queued struct{ Action string }
 		if err := json.Unmarshal(raw, &queued); err != nil {
@@ -95,13 +109,13 @@ func TestDeliveryRecoveryPreservesOrderAndCompletedRequests(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, op := range []string{later, replay.DeliveryID} {
 		wg.Go(func() {
-			if err := db.DeliverCommand(ctx, op, handler); err != nil {
+			if err := db.DeliverCommand(ctx, provider, op, handler); err != nil {
 				t.Error(err)
 			}
 		})
 	}
 	wg.Wait()
-	if err := db.RecoverDeliveries(ctx, handler); err != nil {
+	if err := db.RecoverDeliveries(ctx, provider, handler); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"first", "second", "second", "third"}

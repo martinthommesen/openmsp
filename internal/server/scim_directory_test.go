@@ -435,7 +435,8 @@ func TestSCIMRelationshipOutage(t *testing.T) {
 					t.Fatal("committed change lost")
 				}
 				st.Authz = online
-				if err := st.PGStore.RecoverDeliveries(ctx, st.deliverCommand); err != nil {
+				providerID, _ := st.ProviderIDs()
+				if err := st.PGStore.RecoverDeliveries(ctx, providerID, st.deliverCommand); err != nil {
 					t.Fatal(err)
 				}
 			} else {

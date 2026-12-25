@@ -50,7 +50,8 @@ func (s *State) submitDelivery(ctx context.Context, tenant string, d commandDeli
 	if err != nil {
 		return err
 	}
-	return s.PGStore.DeliverCommand(ctx, ready, s.deliverCommand)
+	providerID, _ := s.ProviderIDs()
+	return s.PGStore.DeliverCommand(ctx, providerID, ready, s.deliverCommand)
 }
 
 func (s *State) updateRelationships(ctx context.Context, tenant string, rels []authz.Relationship, remove bool) error {
@@ -184,7 +185,8 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 }
 
 func (s *State) completeCommand(ctx context.Context, operationID string) error {
-	if err := s.PGStore.DeliverCommand(ctx, operationID, s.deliverCommand); err != nil {
+	providerID, _ := s.ProviderIDs()
+	if err := s.PGStore.DeliverCommand(ctx, providerID, operationID, s.deliverCommand); err != nil {
 		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("command saved, retry with the same key to confirm delivery: %w", err))
 	}
 	return nil
@@ -194,7 +196,8 @@ func (s *State) runCommandRecovery(ctx context.Context, logger *slog.Logger) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
-		if err := s.PGStore.RecoverDeliveries(ctx, s.deliverCommand); err != nil && ctx.Err() == nil {
+		providerID, _ := s.ProviderIDs()
+		if err := s.PGStore.RecoverDeliveries(ctx, providerID, s.deliverCommand); err != nil && ctx.Err() == nil {
 			logger.Warn("pending command delivery", "error", err)
 		}
 		select {

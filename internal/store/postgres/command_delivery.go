@@ -111,33 +111,38 @@ func (s *Store) PendingAssignmentChanges(ctx context.Context, tenant, actor stri
 
 // DeliverCommand completes the requested operation in each required order. A caller
 // that loses its response can retry without reissuing the database mutation.
-func (s *Store) DeliverCommand(ctx context.Context, operationID string, deliver DeliveryHandler) error {
+func (s *Store) DeliverCommand(ctx context.Context, providerID, operationID string, deliver DeliveryHandler) error {
 	if operationID == "" {
 		return nil
 	}
 	if !id.IsUUID(operationID) {
 		return errors.New("invalid command operation ID")
 	}
-	return s.deliverPending(ctx, operationID, deliver)
+	return s.deliverPending(ctx, providerID, operationID, deliver)
 }
 
-// RecoverDeliveries retries committed requests left by interrupted callers.
-func (s *Store) RecoverDeliveries(ctx context.Context, deliver DeliveryHandler) error {
-	return s.deliverPending(ctx, "", deliver)
+// RecoverDeliveries retries interrupted commands with this provider’s handlers.
+func (s *Store) RecoverDeliveries(ctx context.Context, providerID string, deliver DeliveryHandler) error {
+	return s.deliverPending(ctx, providerID, "", deliver)
 }
 
-func (s *Store) deliverPending(ctx context.Context, operationID string, deliver DeliveryHandler) error {
+func (s *Store) deliverPending(ctx context.Context, providerID, operationID string, deliver DeliveryHandler) error {
 	type boundary struct {
 		tenantID, key string
 		last          int64
 	}
+	if !id.IsUUID(providerID) {
+		return errors.New("invalid delivery provider ID")
+	}
 	var groups []boundary
-	sess := SessionContext{ScopeMode: "system_projector"}
+	sess := SessionContext{ScopeMode: "system_projector", ProviderID: providerID}
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-    SELECT tenant_id::text,ordering_key::text,max(id) FROM public.command_deliveries
-     WHERE ($1::uuid IS NULL OR operation_id=$1)
-     GROUP BY tenant_id,ordering_key ORDER BY min(id)`, nullableUUID(operationID))
+    SELECT d.tenant_id::text, d.ordering_key::text, max(d.id)
+      FROM public.command_deliveries d
+      JOIN public.tenants t ON t.id = d.tenant_id
+     WHERE t.provider_id = $1 AND ($2::uuid IS NULL OR d.operation_id = $2)
+     GROUP BY d.tenant_id, d.ordering_key ORDER BY min(d.id)`, providerID, nullableUUID(operationID))
 		if err != nil {
 			return err
 		}
