@@ -1,3 +1,4 @@
+import { bankingPolicyID, demoSla } from "./demo_sla"
 import { demoOnCall } from "./demo_oncall"
 import { demoDirectory } from "./demo_directory"
 import { demoKnowledge } from "./demo_knowledge"
@@ -25,7 +26,6 @@ import {
   ApprovalDecisionRecordSchema,
   AuditService,
   AutonomyTier,
-  type BusinessCalendar,
   CatalogService,
   CfsHealthSummarySchema,
   type ConnectorBinding,
@@ -48,7 +48,6 @@ import {
   PolicyOutcome,
   ScopeCollectionCursorSchema,
   SeverityLevel,
-  type SlaPolicy,
   SlaTimerSnapshotSchema,
   SyncService,
   type Team,
@@ -95,11 +94,13 @@ function resolutionTimer(
 type DemoWorkItem = WorkItemRow & {
   readonly requesterPseudonymId: string
   readonly assigneePseudonymId?: string
+  readonly slaPolicyId?: string
 }
 
 export const SEEDED_WORK_ITEMS: ReadonlyArray<DemoWorkItem> = [
   {
     id: DEMO_IDS.workItemFjordBank1042,
+    slaPolicyId: bankingPolicyID,
     requesterPseudonymId: DEMO_IDS.actorSystem,
     displayKey: "FB-INC-1042",
     tenantId: DEMO_IDS.tenantFjordBank,
@@ -424,52 +425,6 @@ export const createDemoFallbackClients = (
   )
   const visibleApprovals = () =>
     visibleCollections().approvals.map((apr) => localApprovals.get(apr.id)!)
-  const localCalendars: Array<BusinessCalendar> = [
-    {
-      $typeName: "openmsp.v1.BusinessCalendar",
-      id: "23a9df4b-1b4c-5f0d-8e1a-300000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      name: "Nordic Banking 24x7 Platinum",
-      ianaTimezone: "Europe/Oslo",
-      weeklyWindowsJson: JSON.stringify([
-        { days: [1, 2, 3, 4, 5, 6, 7], start: "00:00", end: "23:59" },
-      ]),
-      holidayIsoDates: [],
-    },
-    {
-      $typeName: "openmsp.v1.BusinessCalendar",
-      id: "23a9df4b-1b4c-5f0d-8e1a-300000000102",
-      tenantId: DEMO_IDS.tenantOsloLogistics,
-      name: "Oslo Business Hours (08:00-17:00 CET)",
-      ianaTimezone: "Europe/Oslo",
-      weeklyWindowsJson: JSON.stringify([
-        { days: [1, 2, 3, 4, 5], start: "08:00", end: "17:00" },
-      ]),
-      holidayIsoDates: ["2026-05-17", "2026-12-25"],
-    },
-  ]
-  const localSlaPolicies: Array<SlaPolicy> = [
-    {
-      $typeName: "openmsp.v1.SlaPolicy",
-      id: "23a9df4b-1b4c-5f0d-8e1a-300000000201",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      calendarId: "23a9df4b-1b4c-5f0d-8e1a-300000000101",
-      name: "Platinum Instant Payments SLA",
-      tierCode: "platinum",
-      targetRules: [
-        {
-          $typeName: "openmsp.v1.SlaTargetRule",
-          kind: WorkItemKind.TROUBLE_TICKET,
-          priority: 1,
-          responseTargetSecs: 300,
-          resolutionTargetSecs: 1800,
-        },
-      ],
-      pauseOnStates: ["AWAITING_CLIENT_SIGN_OFF"],
-      breachRoutingSpecJson: '{"escalate_team":"sre-payments-lead"}',
-      version: 1n,
-    },
-  ]
   const localMaintWindows: Array<MaintenanceWindow> = [
     {
       $typeName: "openmsp.v1.MaintenanceWindow",
@@ -485,6 +440,10 @@ export const createDemoFallbackClients = (
     },
   ]
   const demoCommand = createDemoCommand(hooks.getCurrentPersona)
+  const roleFor = (tenantId: string) =>
+    activeOrganizations().some((tenant) => tenant.id === tenantId)
+      ? hooks.getCurrentPersona().role : undefined
+  const sla = demoSla(roleFor, id => [...localWorkItems.values()].some(w=>w.slaPolicyId===id), demoCommand)
   function bindingIndex(req: {
     tenantId: string
     connectorBindingId: string
@@ -726,6 +685,7 @@ export const createDemoFallbackClients = (
       impactedCfsUris: [...row.impactedCfsUris],
       orderItems: [...row.orderItems],
       version: row.version,
+      slaPolicyId: row.slaPolicyId ?? "",
       slaTimers: row.slaTimers.map((t) =>
         create(SlaTimerSnapshotSchema, {
           metricKind: t.metric,
@@ -825,8 +785,7 @@ export const createDemoFallbackClients = (
 
     service(TopologyService, demoTopology(
       [...SEEDED_WORK_ITEMS, SEEDED_ND_SOVEREIGN_WORK_ITEM],
-      (tenantId) => activeOrganizations().some(tenant => tenant.id === tenantId)
-        ? hooks.getCurrentPersona().role : undefined,
+      roleFor,
       demoCommand,
     ))
 
@@ -970,8 +929,9 @@ export const createDemoFallbackClients = (
           )
         const id = newUuidV7()
         const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${nextTicket++}`
-        const targetSeconds =
-          req.kind === WorkItemKind.SERVICE_ORDER ? 7200 : 3600
+        const { slaPolicyId, targets } = sla.assign(
+          req.tenantId, req.slaPolicyId, req.kind, req.priority || 3,
+        )
         const created: DemoWorkItem = {
           id,
           displayKey,
@@ -992,7 +952,11 @@ export const createDemoFallbackClients = (
           primaryResourceUri:
             req.primaryResourceUri || req.impactedCfsUris[0] || "",
           impactedCfsUris: [...req.impactedCfsUris],
-          slaTimers: [resolutionTimer(targetSeconds, targetSeconds, true)],
+          slaPolicyId,
+          slaTimers: targets.map(({ metric, seconds }) => ({
+            ...resolutionTimer(seconds, seconds, true),
+            metric,
+          })),
           orderItems: req.orderItems.map(({ itemCode, orderAction }) => ({
             itemCode,
             orderAction,
@@ -1014,50 +978,11 @@ export const createDemoFallbackClients = (
 
     service(CatalogService, {
       ...demoCatalog(hooks.getCurrentPersona, hasGrant, demoCommand),
-      listBusinessCalendars: (req) => ({
-        calendars: localCalendars.filter(
-          (c) => !req.tenantId || c.tenantId === req.tenantId,
-        ),
-      }),
-      upsertBusinessCalendar: (req) => {
-        const cal: BusinessCalendar = {
-          $typeName: "openmsp.v1.BusinessCalendar",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          name: req.name,
-          ianaTimezone: req.ianaTimezone,
-          weeklyWindowsJson: req.weeklyWindowsJson,
-          holidayIsoDates: [...req.holidayIsoDates],
-        }
-        localCalendars.push(cal)
-        return { calendar: cal }
+      ...sla.catalog,
+      listMaintenanceWindows: (req) => {
+        const {rows, page} = demoPage(localMaintWindows.filter(w=>w.tenantId===req.tenantId), req.page)
+        return {windows:rows, page}
       },
-      listSlaPolicies: (req) => ({
-        slaPolicies: localSlaPolicies.filter(
-          (p) => !req.tenantId || p.tenantId === req.tenantId,
-        ),
-      }),
-      upsertSlaPolicy: (req) => {
-        const pol: SlaPolicy = {
-          $typeName: "openmsp.v1.SlaPolicy",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          calendarId: req.calendarId,
-          name: req.name,
-          tierCode: req.tierCode,
-          targetRules: [...req.targetRules],
-          pauseOnStates: [...req.pauseOnStates],
-          breachRoutingSpecJson: req.breachRoutingSpecJson,
-          version: 1n,
-        }
-        localSlaPolicies.push(pol)
-        return { slaPolicy: pol }
-      },
-      listMaintenanceWindows: (req) => ({
-        windows: localMaintWindows.filter(
-          (w) => !req.tenantId || w.tenantId === req.tenantId,
-        ),
-      }),
       upsertMaintenanceWindow: (req) => {
         const prior = req.maintenanceWindowId
           ? localMaintWindows.find(

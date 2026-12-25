@@ -129,6 +129,14 @@ In **Blueprints & SLA**, choose a tenant to preview its current catalog. **Check
 
 **Tenant override** starts from the saved rules and cap. A draft stays attached to its original revision when switching previews. Return to that revision to save. If another administrator changed the override, copy any edits you need, discard the stale draft and reconcile those edits with the current rules. Disabling keeps the override available to edit. Removing it clears the rules for future requests. Existing tickets retain their creation-time rules.
 
+### Business calendars and SLA policies
+
+Select a tenant in **Blueprints & SLA**. Under **Business Calendars**, choose a time zone and enter weekly windows. A closing time earlier than the opening time ends the shift the next day. **All day** covers the selected weekdays. **Open all day, every day except holidays** replaces the windows with continuous coverage. Enter holidays as dates in the calendar’s time zone.
+
+Under **SLA Policies**, select a calendar or continuous coverage, then review the work type, priority and time units of each target. Leave a metric blank to omit it. An empty target list gives every item one hour for resolution. Policy dates are UTC. The start defaults to the save time and a blank end keeps the policy active. Existing tickets keep their target durations.
+
+**Edit** loads the displayed version. **Refresh** preserves the draft, even if another operator changed the record. Cancel a stale edit and review the saved record before starting again. **Delete** asks for confirmation and rejects policies or calendars still in use. See [calendar and policy cutover](../operations/stateful-services.md#calendar-and-policy-cutover) for the API and migration.
+
 ### Maintenance windows
 
 In **Blueprints & SLA**, select the target tenant and open **Maintenance Windows**. Set the time zone before entering the local times. Changing the zone keeps the clock values and changes the UTC interval. Check the preview. During a clock change, enter a skipped or ambiguous time in UTC using the intended offset. Each window runs once and applies from its start up to, but excluding, its end.

@@ -1,3 +1,4 @@
+import { TimeZoneField } from "./TimeZoneField"
 import { timestampMs } from "@bufbuild/protobuf/wkt"
 import { Code } from "@connectrpc/connect"
 import {
@@ -12,7 +13,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useId, useMemo, useState } from "react"
 
 import { describeWindow, windowEffect, windowStatus } from "../runtime/maintenance"
-import {loadZonedClock,resolveWindow,upcomingRange,zones,type ZonedClock} from "../runtime/zoned_time"
+import {loadZonedClock,resolveWindow,upcomingRange,type ZonedClock} from "../runtime/zoned_time"
 import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useDeadlineClock } from "../runtime/useDeadlineClock"
@@ -301,12 +302,11 @@ function WindowEditor({
 }: EditorProps & { clock: ZonedClock }) {
   const prefix = useId()
   const commands = useCommandAttempts(tenantId)
-  const zoneChoices = useMemo(zones, [])
   const [title, setTitle] = useState("")
   const [kind, setKind] = useState(Kind.SUPPRESS_ALARMS)
   const [target, setTarget] = useState("")
   const [tenantWide, setTenantWide] = useState(false)
-  const [zone, setZone] = useState(zoneChoices[0] ?? "UTC")
+  const [zone, setZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [range, setRange] = useState(() => upcomingRange(clock, zone))
   const [touched, setTouched] = useState({ start: false, end: false })
   const [notice, setNotice] = useState<{
@@ -458,25 +458,13 @@ function WindowEditor({
           />
         </label>
       )}
-      <label htmlFor={prefix + "zone"} {...stylex.props(ui.label)}>
-        Time zone
-        <select
-          id={prefix + "zone"}
-          name="zone"
-          value={zone}
-          onChange={(e) => {
-            setZone(e.target.value)
-            setTouched({ start: true, end: true })
-          }}
-          {...stylex.props(ui.field, ui.full)}
-        >
-          {zoneChoices.map((z) => (
-            <option key={z} value={z}>
-              {z}
-            </option>
-          ))}
-        </select>
-      </label>
+      <TimeZoneField
+        value={zone}
+        onChange={(next) => {
+          setZone(next)
+          setTouched({ start: true, end: true })
+        }}
+      />
       <div {...stylex.props(styles.dates)}>
         {(["start", "end"] as const).map((field) => {
           const invalid = shownProblem?.field === field

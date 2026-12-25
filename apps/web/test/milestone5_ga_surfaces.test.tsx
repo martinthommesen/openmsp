@@ -1483,6 +1483,98 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await unmount()
   })
 
+  it("keeps a stale policy draft visible and reloads the latest version only after cancellation", async () => {
+    let version = 3n
+    const writes: bigint[] = []
+    const transport = createRouterTransport(({ service }) => {
+      service(PartyService, {
+        listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
+      })
+      service(CatalogService, {
+        listBlueprints: () => ({ blueprints: [] }),
+        resolveEffectiveCatalog: () => ({ effectiveCatalogSpecs: [] }),
+        listTenantBlueprintOverrides: () => ({ overrides: [] }),
+        listBusinessCalendars: () => ({ calendars: [] }),
+        listMaintenanceWindows: () => ({ windows: [] }),
+        listSlaPolicies: () => ({
+          slaPolicies: [
+            {
+              id: "policy",
+              tenantId: TENANT_A,
+              version,
+              tierCode: "silver",
+              name: "Coverage " + version,
+              targetRules: [{ priority: 1, responseTargetSecs: 61 }],
+              pauseOnStates: ["awaiting_review"],
+              breachRoutingSpecJson: '{"team":"support"}',
+            },
+          ],
+        }),
+        upsertSlaPolicy: (req) => {
+          expect(req.idempotencyKey).toBeTruthy()
+          expect(req.slaPolicyId).toBe("policy")
+          expect(req.targetRules[0]?.responseTargetSecs).toBe(61)
+          expect(req.pauseOnStates).toEqual(["awaiting_review"])
+          expect(req.breachRoutingSpecJson).toBe('{"team":"support"}')
+          writes.push(req.expectedVersion!)
+          version++
+          return { slaPolicy: { id: "policy", tenantId: TENANT_A, version } }
+        },
+      })
+    })
+    await setupTestSessionWithClients(makeClientsFromTransport(transport))
+    const { host } = await mountAppAt("/blueprints-sla")
+    await selectTargetTenant(host, TENANT_A)
+    const tab = Array.from(
+      host.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    ).find((el) => el.textContent?.includes("SLA Policies"))!
+    await act(async () => {
+      tab.click()
+    })
+    const action = (name: string) => {
+      const button = Array.from(host.querySelectorAll("button")).find(
+        (el) =>
+          !el.closest("[hidden]") &&
+          (el.getAttribute("aria-label") ?? el.textContent?.trim()) === name,
+      )
+      expect(button, name).toBeDefined()
+      return button!
+    }
+    const name = () =>
+      findLabeledControl<HTMLInputElement>(host, "Policy Name", "input")
+    const edit = await waitFor(() => action("Edit Coverage 3"))
+    await act(async () => {
+      edit.click()
+    })
+    await act(async () => {
+      setControlValue(name(), "My draft")
+    })
+    version++
+    await act(async () => {
+      action("Refresh").click()
+    })
+    await waitFor(() =>
+      expect(host.textContent).toContain("This record changed"),
+    )
+    expect(name().value).toBe("My draft")
+    expect(action("Save SLA Policy").disabled).toBe(true)
+    expect(writes).toEqual([])
+    await act(async () => {
+      action("Cancel edit").click()
+    })
+    const next = action("Edit Coverage 4")
+    expect(document.activeElement).toBe(next)
+    await act(async () => {
+      next.click()
+    })
+    expect(name().value).toBe("Coverage 4")
+    await act(async () => {
+      action("Save SLA Policy").click()
+    })
+    await waitFor(() => expect(writes).toEqual([4n]))
+    await waitFor(() => action("Edit Coverage 5"))
+  })
+
   it("W09 & W30: submits typed weekly calendar windows, explicit SLA calendar + 4 SQL tiers, SQL maintenance kinds + timestamps, and loads exact v2.4 blueprint revision on GitOps unlock", async () => {
     const appliedBlueprints: Array<{
       ownerTenantId: string
@@ -1571,6 +1663,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           calendars: [
             {
               id: "cal-oslo-1",
+              version: 1n,
               tenantId: TENANT_A,
               name: "Oslo Standard",
               ianaTimezone: "Europe/Oslo",
@@ -1713,6 +1806,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       calTab.click()
     })
+    await act(async () => {
+      setControlValue(
+        findLabeledControl<HTMLInputElement>(host, "Calendar Name", "input"),
+        "Support hours",
+      )
+    })
     const saveCalBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Save Business Calendar"),
     )
@@ -1759,6 +1858,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       "bronze",
     ])
     await act(async () => {
+      setControlValue(
+        findLabeledControl<HTMLInputElement>(host, "Policy Name", "input"),
+        "Support agreement",
+      )
       setControlValue(slaCalSelect, "cal-oslo-1")
       setControlValue(slaTierSelect, "platinum")
     })
@@ -2519,6 +2622,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           ],
         }),
         listPartyRoles: (req) => req.page?.pageToken === "operators" ? ({
+          page: { totalCount: 5n },
           partyRoles: [
             {
               id: "pr-1",
@@ -2546,7 +2650,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             },
           ],
         }) : ({
-          page: { nextPageToken: "operators" },
+          page: { nextPageToken: "operators", totalCount: 5n },
           partyRoles: [
             { id: "revoked", tenantId: TENANT_A, engagedSubjectId: SUB_SALES, spicedbRelation: "client_operator", status: "revoked" },
             { id: "foreign", tenantId: TENANT_B, engagedSubjectId: SUB_REQUESTER, spicedbRelation: "client_operator", status: "approved" },

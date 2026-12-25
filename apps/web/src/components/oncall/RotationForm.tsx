@@ -1,3 +1,4 @@
+import { TimeZoneField } from "../TimeZoneField"
 import {
   timestampFromMs,
   timestampMs,
@@ -13,7 +14,7 @@ import * as stylex from "@stylexjs/stylex"
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { runWithResilientRpc } from "../../runtime/openmsp_data"
 import { formatShift, shiftAt } from "../../runtime/rotation"
-import { resolveLocal, zones, type ZonedClock } from "../../runtime/zoned_time"
+import { resolveLocal, type ZonedClock } from "../../runtime/zoned_time"
 import { CommandForm } from "../CommandForm"
 import { ui } from "../workspace.styles"
 import {
@@ -377,13 +378,7 @@ export function RotationForm({ data, draft, close, schedule, clock }: Props) {
           />
         </label>
       </div>
-      <Choice label="Time zone" value={zone} onChange={setZone}>
-        {[...new Set([zone, ...zones()])].map((z) => (
-          <option key={z} value={z}>
-            {z}
-          </option>
-        ))}
-      </Choice>
+      <TimeZoneField value={zone} onChange={setZone} />
       {layers.map((row, i) => {
         const update = (patch: Partial<Layer>) =>
           change(

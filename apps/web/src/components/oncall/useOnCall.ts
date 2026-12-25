@@ -11,6 +11,7 @@ import { useShellContext } from "../../router"
 import { isWorkspaceEligibleRole } from "../../runtime/persona"
 import { runWithResilientRpc } from "../../runtime/openmsp_data"
 import { useCommandAttempts } from "../../runtime/useCommandAttempts"
+import { tenantRows } from "../../runtime/tenant_rows"
 import { loadZonedClock } from "../../runtime/zoned_time"
 
 const poll = 10000
@@ -30,27 +31,6 @@ function useRead<T>(
     refetchOnWindowFocus: "always",
     queryFn: ({ signal }) => runWithResilientRpc(method, call, signal),
   })
-}
-
-async function directory<T extends { id: string; tenantId: string }>(
-  tenant: string,
-  fetch: (page: {
-    pageToken: string
-    pageSize: number
-  }) => Promise<{ rows: readonly T[]; next: string | undefined }>,
-) {
-  const result = new Map<string, T>()
-  const seen = new Set<string>()
-  let pageToken = ""
-  do {
-    if (seen.has(pageToken))
-      throw new Error("Directory repeated a page. Refresh to try again.")
-    seen.add(pageToken)
-    const { rows, next } = await fetch({ pageToken, pageSize: 250 })
-    for (const row of rows) if (row.tenantId === tenant) result.set(row.id, row)
-    pageToken = next ?? ""
-  } while (pageToken)
-  return [...result.values()]
 }
 
 const operatorRoles = new Set([
@@ -107,12 +87,12 @@ export function useOnCall(tenant: string) {
     tenant,
     "PartyService.ListTeams",
     (c, signal) =>
-      directory(tenant, async (page) => {
+      tenantRows(tenant, async (page) => {
         const res = await c.party.listTeams(
           { tenantId: tenant, page },
           { signal },
         )
-        return { rows: res.teams, next: res.page?.nextPageToken }
+        return { rows: res.teams, page: res.page }
       }),
   )
   const roleList = useRead(
@@ -120,12 +100,12 @@ export function useOnCall(tenant: string) {
     tenant,
     "PartyService.ListPartyRoles",
     (c, signal) =>
-      directory(tenant, async (page) => {
+      tenantRows(tenant, async (page) => {
         const res = await c.party.listPartyRoles(
           { tenantId: tenant, page },
           { signal },
         )
-        return { rows: res.partyRoles, next: res.page?.nextPageToken }
+        return { rows: res.partyRoles, page: res.page }
       }),
   )
   const scheduleList = useRead(
