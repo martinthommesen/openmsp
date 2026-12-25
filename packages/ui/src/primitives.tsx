@@ -616,9 +616,11 @@ export function ModalDialog(props: {
   readonly onClose: () => void
   readonly title: string
   readonly allowBackdropDismiss?: boolean
+  readonly dismissDisabled?: boolean
   readonly children: React.ReactNode
 }) {
-  const allowBackdrop = props.allowBackdropDismiss ?? true
+  const allowBackdrop =
+    !props.dismissDisabled && (props.allowBackdropDismiss ?? true)
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -667,11 +669,15 @@ export function ModalDialog(props: {
       ref={dialogRef}
       aria-labelledby={titleId}
       {...({
-        closedby: allowBackdrop ? "any" : "closerequest",
+        closedby: props.dismissDisabled
+          ? "none"
+          : allowBackdrop
+            ? "any"
+            : "closerequest",
       } as React.DialogHTMLAttributes<HTMLDialogElement>)}
       onCancel={(e) => {
         e.preventDefault()
-        props.onClose()
+        if (!props.dismissDisabled) props.onClose()
       }}
       onClose={(event) => {
         // A queued close from a previous opening can arrive after a reopen.
@@ -708,6 +714,7 @@ export function ModalDialog(props: {
               </h1>
               <button
                 ref={closeBtnRef}
+                disabled={props.dismissDisabled}
                 type="button"
                 onClick={props.onClose}
                 {...stylex.props(

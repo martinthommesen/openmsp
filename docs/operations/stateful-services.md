@@ -216,6 +216,16 @@ WHERE k.key_state = 'shredded'
 
 For each affected active tenant follow the erasure repair procedure below. Confirm no directory copies remain. Reconcile the original identity provider to prevent repeated provisioning attempts. Preserve historical seat facts and audit seals. An immutable case reference must contain no personal details.
 
+### SCIM credentials
+
+In Governance, select the tenant and open SCIM provisioning. Use a recognizable connection name without personal data or secrets. The default lifetime is 90 days. Select **No expiry** only if you can manage rotation and revocation independently. Save the token in the identity provider over a trusted connection. Confirm that the provider can read `/scim/v2/ServiceProviderConfig` before retiring a working credential. Copying places the secret on the system clipboard. Clear it after transfer, including any clipboard history. If the browser blocks clipboard access, use **Show token** to select and copy the value manually.
+
+- `CreateScimToken` and `RevokeScimToken` each require their own unique `idempotency_key`. A lifetime of zero seconds means no expiry. The creation response contains `token_id`, `audit_seal` and a one-time `plaintext_bearer_token`. Only the original response includes the secret. The list contains metadata, a shortened prefix and last use, which PostgreSQL records at most once per minute.
+- If creation times out, repeat the identical request with the original key. An empty bearer on success means issuance already committed. Use the returned ID to find the token under **Token details**. If the secret was lost, revoke that credential before issuing a replacement. If a different session must recover it, verify the list and audit entries first.
+- Revocation blocks new SCIM requests using that token. It leaves synced users, memberships and other credentials intact. To verify revocation, check for HTTP 401 using the previous credential. Never log the header or token.
+
+Before [migration 041](../../schemas/postgres/041_scim_token_receipts.sql), stop old writers and reconcile outstanding token requests. Earlier installations may have retained usable bearer values in command receipts, backups and database logs. Review access to those copies, follow retention policy and rotate pre-upgrade credentials. The migration removes completed creation response bodies without changing the tokens themselves. Old requests keep their original keys and expiry and return `FAILED_PRECONDITION` until expiry. Use `ListScimTokens` to reconcile those requests.
+
 ## Private command receipts
 
 Stop old control-plane writers and drain outstanding retries before deploying [migration 039](../../schemas/postgres/039_private_command_receipts.sql). Review completed receipts with a database role that can see all command rows. Do not print the response bytes.

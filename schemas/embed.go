@@ -122,6 +122,9 @@ var PostgresPrivateCommandReceipts string
 //go:embed postgres/040_subject_profiles.sql
 var PostgresSubjectProfiles string
 
+//go:embed postgres/041_scim_token_receipts.sql
+var PostgresScimTokenReceipts string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -182,5 +185,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "038_knowledge_erasure.sql", SQL: PostgresKnowledgeErasure},
 		{Version: "039_private_command_receipts.sql", SQL: PostgresPrivateCommandReceipts},
 		{Version: "040_subject_profiles.sql", SQL: PostgresSubjectProfiles},
+		{Version: "041_scim_token_receipts.sql", SQL: PostgresScimTokenReceipts},
 	}
 }

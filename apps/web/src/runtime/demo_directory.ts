@@ -1,5 +1,12 @@
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
-import { DEMO_IDS, isUuid, type PartyService } from "@openmsp/rpc-contracts"
+import { timestampFromMs } from "@bufbuild/protobuf/wkt"
+import {
+  DEMO_IDS,
+  isUuid,
+  newUuidV7,
+  type ScimToken,
+  type PartyService,
+} from "@openmsp/rpc-contracts"
 import type { DemoCommand } from "./demo_commands"
 import type { ActivePersona } from "./openmsp_data"
 import { isMspRole } from "./persona"
@@ -43,7 +50,70 @@ export function demoDirectory(
       throw new ConnectError("Directory access required", Code.PermissionDenied)
     return profiles.filter((p) => p.tenantId === tenant)
   }
+  const tokens: ScimToken[] = [
+    {
+      $typeName: "openmsp.v1.ScimToken",
+      id: "23a9df4b-1b4c-5f0d-8e1a-700000000101",
+      tenantId: DEMO_IDS.tenantFjordBank,
+      description: "FjordBank Entra ID SCIM 2.0 Directory Sync",
+      tokenPrefix: "omsp_scim_fb01_9a4c...",
+      createdAt: timestampFromMs(Date.now() - 86400_000 * 30),
+      expiresAt: timestampFromMs(Date.now() + 86400_000 * 60),
+      lastUsedAt: timestampFromMs(Date.now() - 120000),
+      createdByPseudonymId: DEMO_IDS.actorAstrid,
+    },
+  ]
   const party = {
+    createScimToken: (req) => {
+      authorized(req.tenantId, true)
+      if (req.ttlSeconds < 0n || req.ttlSeconds > 9223372036n)
+        throw new ConnectError("Invalid token lifetime", Code.InvalidArgument)
+      let plaintextBearerToken = ""
+      const receipt = command(req, () => {
+        const now = Date.now()
+        const id = newUuidV7()
+        const key = Array.from(
+          crypto.getRandomValues(new Uint8Array(24)),
+          (b) => b.toString(16).padStart(2, "0"),
+        ).join("")
+        plaintextBearerToken = `omsp_scim_${req.tenantId}_${key}`
+        tokens.unshift({
+          $typeName: "openmsp.v1.ScimToken",
+          id,
+          tenantId: req.tenantId,
+          description: req.description.trim() || "SCIM provisioning token",
+          tokenPrefix: `omsp_scim_${req.tenantId.slice(0, 8)}_${key.slice(0, 6)}...`,
+          createdByPseudonymId: persona().actorId,
+          createdAt: timestampFromMs(now),
+          ...(req.ttlSeconds > 0n
+            ? {
+                expiresAt: timestampFromMs(now + Number(req.ttlSeconds) * 1000),
+              }
+            : {}),
+        })
+        return {
+          tokenId: id,
+          auditSeal: { entryHash: "5c1a704e901234567890abcdef123456" },
+        }
+      })
+      return { ...receipt, plaintextBearerToken }
+    },
+    listScimTokens: (req) => {
+      authorized(req.tenantId, true)
+      return { tokens: tokens.filter((t) => t.tenantId === req.tenantId) }
+    },
+    revokeScimToken: (req) => {
+      authorized(req.tenantId, true)
+      return command(req, () => {
+        const token = tokens.find(
+          (t) => t.tenantId === req.tenantId && t.id === req.tokenId,
+        )
+        if (!token)
+          throw new ConnectError("SCIM token not found", Code.NotFound)
+        token.revokedAt ??= timestampFromMs(Date.now())
+        return { auditSeal: { entryHash: "8e704e5c1a1234567890abcdef123456" } }
+      })
+    },
     batchResolveSubjects: (req) => {
       const visible = authorized(req.tenantId, false)
       const ids = req.subjectPseudonymIds.map((id) => id.toLowerCase())

@@ -286,7 +286,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       scimTab?.click()
     })
     await waitFor(() => {
-      expect(host.textContent).toContain("SCIM 2.0 Bearer Tokens")
+      expect(host.textContent).toContain("SCIM tokens")
       expect(host.textContent).toContain("FjordBank-Prod-Approvers")
     })
 
@@ -303,28 +303,49 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       "client_lockbox_approver",
     ])
 
-    const issueBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Issue SCIM 2.0 Token"),
+    const issueBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent === "Issue token",
+    )!
+    expect(issueBtn.disabled).toBe(true)
+    const tokenName = findLabeledControl<HTMLInputElement>(
+      host,
+      "Token name",
+      "input",
     )
-    expect(issueBtn).toBeDefined()
-    await act(async () => {
-      issueBtn
-        ?.closest("form")
-        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
+    await act(async () => setControlValue(tokenName, "Managed directory"))
+    await act(async () => issueBtn.click())
+    const prompt = () => host.querySelector("dialog[open]")
     await waitFor(() => {
-      expect(host.textContent).toContain("One-Time SCIM 2.0 Bearer Secret")
-      expect(host.textContent).toContain("omsp_scim_")
+      expect(prompt()?.textContent).toContain("Save your SCIM token")
+      expect(prompt()?.textContent).toContain("Managed directory")
+      expect(prompt()?.querySelector("textarea")).toBeNull()
     })
-
-    const clearSecretBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Clear Secret",
+    const action = (label: string) =>
+      Array.from(prompt()!.querySelectorAll("button")).find(
+        (b) => b.textContent === label,
+      )!
+    await act(async () => action("Show token").click())
+    const secret = prompt()!.querySelector("textarea")!.value
+    expect(secret).toMatch(/^omsp_scim_/)
+    await act(async () => action("Done").click())
+    await waitFor(() => {
+      expect(prompt()).toBeNull()
+      expect(host.innerHTML).not.toContain(secret)
+      expect(tokenName.value).toBe("")
+    })
+    const revoke = () => host.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Revoke Managed directory"]',
     )
-    await act(async () => {
-      clearSecretBtn?.click()
-    })
+    await waitFor(() => expect(revoke()).toBeTruthy())
+    await act(async () => revoke()!.click())
+    expect(prompt()?.textContent).toContain("Revoke SCIM token?")
+    await act(async () => action("Cancel").click())
+    expect(revoke()).toBeTruthy()
+    await act(async () => revoke()!.click())
+    await act(async () => action("Revoke token").click())
     await waitFor(() => {
-      expect(host.textContent).not.toContain("One-Time SCIM 2.0 Bearer Secret")
+      expect(revoke()).toBeNull()
+      expect(host.textContent).toContain("Revoked Managed directory.")
     })
 
     // Navigate to /blueprints-sla and verify GitOps label renders

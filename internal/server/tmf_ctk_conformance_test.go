@@ -1240,8 +1240,8 @@ func TestSCIMv2FilterASTAtomicPatchAndCommandIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateScimToken replay: %v", err)
 	}
-	if tok1.Msg.Token.Id != tok2.Msg.Token.Id || tok1.Msg.PlaintextBearerToken != tok2.Msg.PlaintextBearerToken {
-		t.Fatalf("B01: expected identical CreateScimToken replay, got %s vs %s", tok1.Msg.Token.Id, tok2.Msg.Token.Id)
+	if !id.IsUUID(tok1.Msg.TokenId) || tok1.Msg.TokenId != tok2.Msg.TokenId || tok1.Msg.PlaintextBearerToken == "" || tok2.Msg.PlaintextBearerToken != "" {
+		t.Fatal("expected a stable SCIM token ID and a one-time bearer")
 	}
 	if _, conflictErr := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
 		IdempotencyKey: "scim-tok-idem-1",

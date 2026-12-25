@@ -51,7 +51,6 @@ import {
   PartyService,
   PolicyOutcome,
   type ScimGroupRoleMapping,
-  type ScimToken,
   ScopeCollectionCursorSchema,
   SeverityLevel,
   type SlaPolicy,
@@ -668,16 +667,6 @@ export const createDemoFallbackClients = (
       status: "approved",
     },
   ]
-  const localScimTokens: Array<ScimToken> = [
-    {
-      $typeName: "openmsp.v1.ScimToken",
-      id: "23a9df4b-1b4c-5f0d-8e1a-700000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      description: "FjordBank Entra ID SCIM 2.0 Directory Sync",
-      tokenPrefix: "omsp_scim_fb01_9a4c",
-      createdByPseudonymId: DEMO_IDS.actorAstrid,
-    },
-  ]
   const localScimMappings: Array<ScimGroupRoleMapping> = [
     {
       $typeName: "openmsp.v1.ScimGroupRoleMapping",
@@ -1004,40 +993,6 @@ export const createDemoFallbackClients = (
         }
         return {
           auditSeal: { entryHash: "8e704e9a877801234567890abcdef123" },
-        }
-      },
-      createScimToken: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const id = newUuidV7()
-        const secretHex = `${id.replace(/-/g, "")}9a8b7c6d5e4f3a2b`
-        const plaintext = `omsp_scim_${req.tenantId}_${secretHex}`
-        const created: ScimToken = {
-          $typeName: "openmsp.v1.ScimToken",
-          id,
-          tenantId: req.tenantId,
-          description: req.description,
-          tokenPrefix: plaintext.slice(0, 20),
-          createdByPseudonymId: persona.actorId,
-        }
-        localScimTokens.unshift(created)
-        return {
-          token: created,
-          plaintextBearerToken: plaintext,
-          auditSeal: { entryHash: "5c1a704e901234567890abcdef123456" },
-        }
-      },
-      listScimTokens: (req) => ({
-        tokens: localScimTokens.filter(
-          (t) => !req.tenantId || t.tenantId === req.tenantId,
-        ),
-      }),
-      revokeScimToken: (req) => {
-        const idx = localScimTokens.findIndex((t) => t.id === req.tokenId)
-        if (idx >= 0) {
-          localScimTokens.splice(idx, 1)
-        }
-        return {
-          auditSeal: { entryHash: "8e704e5c1a1234567890abcdef123456" },
         }
       },
       upsertScimGroupRoleMapping: (req) => {

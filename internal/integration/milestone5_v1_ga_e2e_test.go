@@ -484,8 +484,9 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	// 4. Live SCIM 2.0 Provisioning & Instant SpiceDB + NATS KV Nonce Revocation
 	// =========================================================================
 	scimTokRes, err := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
-		TenantId:    id.DemoTenantFjordBankID,
-		Description: "Live E2E Okta SCIM",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "Live E2E Okta SCIM",
 	}))
 	if err != nil {
 		t.Fatalf("CreateScimToken: %v", err)
@@ -493,6 +494,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	scimSecret := scimTokRes.Msg.PlaintextBearerToken
 
 	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		ScimGroupKey:    "Fjord-SecOps-Admins",
 		SpicedbRelation: "client_admin",

@@ -85,6 +85,10 @@ Use **Edit proposal** to change the desired result. Keep the listed target resou
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 
+### Directory provisioning
+
+Select a tenant in **Governance & Audit** and open **SCIM 2.0 Provisioning**. MSP operators and tenant administrators can issue and revoke [SCIM tokens](../operations/stateful-services.md#scim-credentials). Choose a name and expiry. Copy the secret before leaving the dialog. Leaving the tab clears the one-time value and cancels any local wait. The server may still have completed issuance. Check **Token details** and revoke any credential you could not save. The browser caches metadata separately for each tenant, role and operator.
+
 ### Personal data and erasure
 
 In **Governance & Audit**, MSP operators can choose a tenant and open **GDPR Subject Privacy**. Enter an exact email address or subject UUID and choose **Find person**. Nothing is searched while typing. A lookup stays local to the tab. Changing the search, tenant or persona or leaving the tab clears the profile and case reference. Enter a non-personal case number, choose **Review erasure** and check the tenant, subject ID and reference before confirming. Cancel is focused first.

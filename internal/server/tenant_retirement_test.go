@@ -17,7 +17,7 @@ func TestTenantRetirementChecks(t *testing.T) {
 		for _, cause := range []string{"missing version", "missing key", "stale", "hold", "retired directory"} {
 			kind := map[bool]string{true: "postgres", false: "memory"}[pg]
 			t.Run(kind+"/"+cause, func(t *testing.T) {
-				c := knowledgeClient(t, pg)
+				c := commandClient(t, pg)
 				ctx := t.Context()
 				state := c.cp.State
 				read := func() *v1.Tenant {
@@ -102,7 +102,7 @@ func TestTenantRetirementPreservesHoldBeforeExternalDeletes(t *testing.T) {
 
 func TestTenantRetirementRemovesDirectoryCopies(t *testing.T) {
 	for _, pg := range []bool{false, true} {
-		c := knowledgeClient(t, pg)
+		c := commandClient(t, pg)
 		ctx := t.Context()
 		st := c.cp.State
 		provider, _ := st.ProviderIDs()

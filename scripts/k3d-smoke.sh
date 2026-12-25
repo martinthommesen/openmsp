@@ -766,11 +766,15 @@ if [[ "${UNAUTH_SCIM_CODE}" != "401" ]]; then
   echo "Expected 401 on unauthenticated /scim/v2/ServiceProviderConfig, got ${UNAUTH_SCIM_CODE}" >&2
   exit 1
 fi
-SCIM_TOKEN="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/CreateScimToken" \
+SCIM_RUN="scim-$(date +%s)-$$-${RANDOM}"
+SCIM_REPLY="$(curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/CreateScimToken" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"description\":\"k3d smoke SCIM token\"}" | jq -r '.plaintextBearerToken')"
-if [[ -z "${SCIM_TOKEN}" || "${SCIM_TOKEN}" == "null" ]]; then
+  -d "{\"idempotencyKey\":\"${SCIM_RUN}-issue\",\"tenantId\":\"${FJORD_ID}\",\"description\":\"k3d smoke SCIM token\",\"ttlSeconds\":\"600\"}")"
+SCIM_TOKEN="$(jq -r '.plaintextBearerToken // empty' <<<"${SCIM_REPLY}")"
+SCIM_TOKEN_ID="$(jq -r '.tokenId // empty' <<<"${SCIM_REPLY}")"
+unset SCIM_REPLY
+if [[ -z "${SCIM_TOKEN}" || -z "${SCIM_TOKEN_ID}" ]]; then
   echo "Failed to mint SCIM 2.0 bearer token via PartyService/CreateScimToken" >&2
   exit 1
 fi
@@ -783,10 +787,23 @@ echo "${SCIM_ROOT_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:schemas:c
 SCIM_404_BODY="$(curl -s "http://127.0.0.1:${WEB_PORT}/scim/v2/UnknownResource" -H "Authorization: Bearer ${SCIM_TOKEN}")"
 echo "${SCIM_404_BODY}" | jq -e '.schemas[0] == "urn:ietf:params:scim:api:messages:2.0:Error" and .status == "404"' >/dev/null
 
+curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/RevokeScimToken" \
+  -H "Authorization: Bearer ${DEV_JWT}" \
+  -H "Content-Type: application/json" \
+  -d "{\"idempotencyKey\":\"${SCIM_RUN}-revoke\",\"tenantId\":\"${FJORD_ID}\",\"tokenId\":\"${SCIM_TOKEN_ID}\"}" \
+  | jq -e '.auditSeal != null' >/dev/null
+REVOKED_CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${WEB_PORT}/scim/v2/ServiceProviderConfig" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}")"
+unset SCIM_TOKEN
+if [[ "${REVOKED_CODE}" != "401" ]]; then
+  echo "Expected 401 after revoking the SCIM token, got ${REVOKED_CODE}" >&2
+  exit 1
+fi
+
 curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.PartyService/UpsertScimGroupRoleMapping" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"scimGroupKey\":\"Entra-Tenant-Admins\",\"spicedbRelation\":\"client_admin\"}" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"idempotencyKey\":\"${SCIM_RUN}-map\",\"scimGroupKey\":\"Entra-Tenant-Admins\",\"spicedbRelation\":\"client_admin\"}" \
   | jq -e '.mapping.spicedbRelation == "client_admin"' >/dev/null
 
 # Live On-Call Team resolution + UpsertOnCallSchedule

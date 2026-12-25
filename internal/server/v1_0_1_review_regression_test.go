@@ -1431,8 +1431,9 @@ func TestV101Regression_B29_B30_B31_W01_K12_K29_SCIM_TMFPatch_Approvals_Schemas(
 
 	// B29 & B30: SCIM 2.0 RFC 7644 Filter AST + Atomic PATCH unknown-path 400!
 	tokRes, err := party.CreateScimToken(ctx, v101AuthReq(&v1.CreateScimTokenRequest{
-		TenantId:    id.DemoTenantFjordBankID,
-		Description: "V101 SCIM Token",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "V101 SCIM Token",
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("CreateScimToken: %v", err)

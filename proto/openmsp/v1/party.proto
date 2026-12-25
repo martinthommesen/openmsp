@@ -428,9 +428,11 @@ message CreateScimTokenRequest {
 }
 
 message CreateScimTokenResponse {
-  ScimToken token = 1;
+  reserved 1;
+  // Only the issuing call returns the bearer. Replays return the same ID and seal.
   string plaintext_bearer_token = 2;
   AuditSeal audit_seal = 3;
+  string token_id = 4;
 }
 
 message ListScimTokensRequest {
@@ -444,6 +446,7 @@ message ListScimTokensResponse {
 message RevokeScimTokenRequest {
   string tenant_id = 1;
   string token_id = 2;
+  string idempotency_key = 3;
 }
 
 message RevokeScimTokenResponse {

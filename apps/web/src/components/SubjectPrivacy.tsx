@@ -454,9 +454,8 @@ function ErasureReview({
         open={open}
         title="Erase personal data?"
         allowBackdropDismiss={false}
-        onClose={() => {
-          if (!pending) setOpen(false)
-        }}
+        dismissDisabled={pending}
+        onClose={() => setOpen(false)}
       >
         {open && (
           <div {...stylex.props(ui.formStack, styles.details)}>

@@ -17,7 +17,7 @@ import (
 func TestSubjectProfileReview(t *testing.T) {
 	for _, pg := range []bool{false, true} {
 		t.Run(map[bool]string{false: "memory", true: "postgres"}[pg], func(t *testing.T) {
-			c := knowledgeClient(t, pg)
+			c := commandClient(t, pg)
 			ctx := t.Context()
 			email := "alex@example.test"
 			reg := &v1.UpsertSubjectRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), ExternalIdpSubject: "sub-A", Email: email, DisplayName: "Alex", IsExternalGuest: true}
@@ -99,7 +99,7 @@ func TestSubjectProfileReview(t *testing.T) {
 
 func TestSubjectHoldSurvivesProfileUpdate(t *testing.T) {
 	for _, pg := range []bool{false, true} {
-		c := knowledgeClient(t, pg)
+		c := commandClient(t, pg)
 		ctx := t.Context()
 		m := &v1.UpsertSubjectRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Email: "hold@example.test", IsPrivilegedNis2Role: true}
 		first, err := c.cp.UpsertSubject(ctx, v101AuthReq(m, c.token))
@@ -127,7 +127,7 @@ func (unavailableSubjectVault) UnwrapSubjectDEK(context.Context, string, string,
 }
 
 func TestSubjectDirectoryFailureIsNotAnEmptyResult(t *testing.T) {
-	c := knowledgeClient(t, true)
+	c := commandClient(t, true)
 	email := "outage@example.test"
 	_, err := c.cp.UpsertSubject(t.Context(), v101AuthReq(&v1.UpsertSubjectRequest{TenantId: c.tenant, Email: email, IdempotencyKey: id.NewV7()}, c.token))
 	if err != nil {

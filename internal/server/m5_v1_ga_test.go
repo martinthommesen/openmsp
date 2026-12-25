@@ -200,18 +200,20 @@ func TestSCIMv2ProvisioningGroupRoleMappingAndInstantDeprovisioning(t *testing.T
 
 	// 1. Issue per-tenant SCIM 2.0 bearer token + group-to-role mapping rule
 	tokRes, err := partyClient.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
-		TenantId:    id.DemoTenantFjordBankID,
-		Description: "FjordBank Entra ID SCIM",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "FjordBank Entra ID SCIM",
 	}))
 	if err != nil {
 		t.Fatalf("CreateScimToken: %v", err)
 	}
 	scimBearer := tokRes.Msg.PlaintextBearerToken
 	if !strings.HasPrefix(scimBearer, "omsp_scim_") {
-		t.Fatalf("unexpected SCIM token prefix: %q", scimBearer)
+		t.Fatal("unexpected SCIM token prefix")
 	}
 
 	_, err = partyClient.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		ScimGroupKey:    "FjordBank-Prod-Approvers",
 		SpicedbRelation: "client_approver",
@@ -658,8 +660,9 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// 1. SCIM + OIDC Identity Unification (`id.CanonicalOrV5("actor", extID)`), Non-Clobbering `team#membership`, & Deactivated User Sync Rejection (`M5-P0-01`..`03`, `M5-P1-02`, `M5-P1-04`, `M5-P1-15`)
 	tokRes, err := partyLead.CreateScimToken(ctx, connect.NewRequest(&v1.CreateScimTokenRequest{
-		TenantId:    id.DemoTenantFjordBankID,
-		Description: "Red-Team SCIM Token",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		Description:    "Red-Team SCIM Token",
 	}))
 	if err != nil {
 		t.Fatalf("CreateScimToken: %v", err)
@@ -724,6 +727,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 		t.Fatalf("UpsertPartyRole(client_lockbox_approver): %v", err)
 	}
 	mapRes, err := partyLead.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		ScimGroupKey:    "Fjord-Platform-Ops",
 		SpicedbRelation: "client_operator",
@@ -796,6 +800,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// Deactivate Maren via SCIM PATCH `active: false` -> subsequent SCIM group sync MUST strip deactivated Maren from active members & grant ZERO SpiceDB permissions (`M5-P0-01`), while unknown/cross-tenant member UUIDs fail closed with HTTP 400!
 	if _, err := partyLead.UpsertScimGroupRoleMapping(ctx, connect.NewRequest(&v1.UpsertScimGroupRoleMappingRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		ScimGroupKey:    "Fjord-Platform-Ops",
 		SpicedbRelation: "client_operator",

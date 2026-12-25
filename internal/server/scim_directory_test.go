@@ -15,7 +15,7 @@ import (
 func TestSCIMDirectoryErasure(t *testing.T) {
 	for _, pg := range []bool{false, true} {
 		t.Run(map[bool]string{false: "memory", true: "postgres"}[pg], func(t *testing.T) {
-			c := knowledgeClient(t, pg)
+			c := commandClient(t, pg)
 			ctx := t.Context()
 			token, err := c.cp.CreateScimToken(ctx, v101AuthReq(&v1.CreateScimTokenRequest{IdempotencyKey: id.NewV7(), TenantId: c.tenant, Description: "Tenant directory"}, c.token))
 			if err != nil {

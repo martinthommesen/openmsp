@@ -28,6 +28,7 @@ import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { ScimTokens } from "../components/ScimTokens"
 import { SubjectPrivacy } from "../components/SubjectPrivacy"
 import { useShellContext } from "../router"
 import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
@@ -81,7 +82,6 @@ function GovernanceAuditEditor(
   const ledgerCaptionId = useId()
   const auditFromSeqId = useId()
   const auditToSeqId = useId()
-  const scimDescInputId = useId()
   const scimGroupKeyInputId = useId()
   const scimRelationSelectId = useId()
   const [activeTab, setActiveTab] = useState<GovernanceTab>(
@@ -103,17 +103,11 @@ function GovernanceAuditEditor(
     readonly proof: GetMerkleProofResponse
   } | null>(null)
 
-  const [scimTokenDesc, setScimTokenDesc] = useState(
-    "Okta Workforce SCIM 2.0 Directory Sync",
-  )
-  const [issuedPlaintextScimToken, setIssuedPlaintextScimToken] = useState<
-    string | null
-  >(null)
   const [scimGroupKey, setScimGroupKey] = useState("SecOps-Tenant-Admins")
   const [scimRelation, setScimRelation] = useState("client_admin")
 
   const statementDraft = useDraft()
-  const tokenDraft = useDraft()
+  const [tokenDirty, setTokenDirty] = useState(false)
   const mappingDraft = useDraft()
   const [jitDirty, setJitDirty] = useState(false)
   const [privacyDirty, setPrivacyDirty] = useState(false)
@@ -147,15 +141,11 @@ function GovernanceAuditEditor(
     proofReqSeqRef.current += 1
   }, [auditRangeKey, persona.actorId])
 
-  useEffect(() => {
-    setIssuedPlaintextScimToken(null)
-  }, [activeTenantId, activeTab, persona.actorId])
-
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(
       props.scope,
       statementDraft.dirty ||
-        tokenDraft.dirty ||
+        tokenDirty ||
         mappingDraft.dirty ||
         jitDirty ||
         privacyDirty,
@@ -208,26 +198,6 @@ function GovernanceAuditEditor(
 
   const usage = useUsageHistory(activeTenantId)
 
-  const scimTokensQuery = useQuery({
-    queryKey: [
-      "gov-scim-tokens",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: canManageScim && Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "PartyService.ListScimTokens",
-        (c, rpcSignal) =>
-          c.party.listScimTokens(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
   const scimMappingsQuery = useQuery({
     queryKey: [
       "gov-scim-mappings",
@@ -257,7 +227,6 @@ function GovernanceAuditEditor(
   const lastVisible = entries.at(-1)?.seal?.tenantSeq ?? 0n
 
   const anchors = activeTenantId ? (anchorsQuery.data?.anchors ?? []) : []
-  const scimTokens = activeTenantId ? (scimTokensQuery.data?.tokens ?? []) : []
   const scimMappings = activeTenantId
     ? (scimMappingsQuery.data?.mappings ?? [])
     : []
@@ -282,7 +251,6 @@ function GovernanceAuditEditor(
           {
             id: "scim" as const,
             label: "SCIM 2.0 Provisioning",
-            count: scimTokens.length,
           },
         ]
       : []),
@@ -467,64 +435,6 @@ function GovernanceAuditEditor(
           err instanceof Error
             ? err.message
             : "Sequence is not yet sealed in a WORM Merkle anchor; seal an anchor first.",
-      })
-    }
-  }
-
-  const handleCreateScimToken = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeTenantId) return
-    try {
-      const res = await runWithResilientRpc(
-        "PartyService.CreateScimToken",
-        (c, signal) =>
-          c.party.createScimToken(
-            {
-              tenantId: activeTenantId,
-              description: scimTokenDesc.trim(),
-              ttlSeconds: 0n,
-            },
-            { signal },
-          ),
-      )
-      setIssuedPlaintextScimToken(res.plaintextBearerToken)
-      tokenDraft.saved()
-      setStatusMsg("Issued SHA-256-hashed SCIM 2.0 bearer token")
-      setBanner({
-        tone: "healthy",
-        message:
-          "Issued new SCIM 2.0 bearer token. Copy the one-time secret below; only its SHA-256 digest is stored on the Control Plane.",
-      })
-      await queryClient.invalidateQueries({ queryKey: ["gov-scim-tokens"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "SCIM token creation rejected",
-      })
-    }
-  }
-
-  const handleRevokeScimToken = async (tokenId: string) => {
-    if (!activeTenantId) return
-    try {
-      await runWithResilientRpc("PartyService.RevokeScimToken", (c, signal) =>
-        c.party.revokeScimToken(
-          {
-            tenantId: activeTenantId,
-            tokenId,
-          },
-          { signal },
-        ),
-      )
-      setIssuedPlaintextScimToken(null)
-      setStatusMsg(`Revoked SCIM 2.0 token ${tokenId}`)
-      await queryClient.invalidateQueries({ queryKey: ["gov-scim-tokens"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to revoke SCIM token",
       })
     }
   }
@@ -891,91 +801,13 @@ function GovernanceAuditEditor(
         {canManageScim ? (
           <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
             <div {...stylex.props(ui.columns)}>
-              <section {...stylex.props(ui.panel)}>
-                <div {...stylex.props(ui.panelHeader)}>
-                  <h2 {...stylex.props(ui.heading)}>
-                    SCIM 2.0 Bearer Tokens ({scimTokens.length})
-                  </h2>
-                  <StatusBadge tone="accent">/scim/v2/Users</StatusBadge>
-                </div>
-
-                {scimTokensQuery.isError ? (
-                  <InlineAlert
-                    tone="error"
-                    message={
-                      scimTokensQuery.error instanceof Error
-                        ? scimTokensQuery.error.message
-                        : "Failed to load SCIM tokens."
-                    }
-                  />
-                ) : null}
-
-                {issuedPlaintextScimToken ? (
-                  <div {...stylex.props(styles.proofBox)}>
-                    <div {...stylex.props(ui.rowBetween)}>
-                      <strong>One-Time SCIM 2.0 Bearer Secret</strong>
-                      <Button
-                        compact
-                        onClick={() => setIssuedPlaintextScimToken(null)}
-                      >
-                        Clear Secret
-                      </Button>
-                    </div>
-                    <div {...stylex.props(ui.mono)}>
-                      {issuedPlaintextScimToken}
-                    </div>
-                  </div>
-                ) : null}
-
-                {scimTokens.map((tok) => (
-                  <div key={tok.id} {...stylex.props(ui.listItem)}>
-                    <div {...stylex.props(ui.rowBetween)}>
-                      <strong>{tok.description}</strong>
-                      <Button
-                        compact
-                        variant="danger"
-                        disabled={!activeTenantId}
-                        aria-label={`Revoke Token ${tok.description}`}
-                        onClick={() => void handleRevokeScimToken(tok.id)}
-                      >
-                        Revoke Token
-                      </Button>
-                    </div>
-                    <div {...stylex.props(ui.mono)}>
-                      Prefix: {tok.tokenPrefix}... (SHA-256 stored)
-                    </div>
-                  </div>
-                ))}
-
-                <form
-                  onChange={tokenDraft.edit}
-                  onSubmit={handleCreateScimToken}
-                  {...stylex.props(ui.formStack)}
-                >
-                  <label htmlFor={scimDescInputId} {...stylex.props(ui.label)}>
-                    <span>IdP Directory Connector Label</span>
-                    <input
-                      id={scimDescInputId}
-                      type="text"
-                      required
-                      value={scimTokenDesc}
-                      onChange={(e) => {
-                        setScimTokenDesc(e.target.value)
-                      }}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                  <div>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      disabled={!activeTenantId}
-                    >
-                      Issue SCIM 2.0 Token
-                    </Button>
-                  </div>
-                </form>
-              </section>
+              {safeActiveTab === "scim" && activeTenantId && (
+                <ScimTokens
+                  tenantId={activeTenantId}
+                  tenantName={tenantNameById(activeTenantId)}
+                  onDirty={setTokenDirty}
+                />
+              )}
 
               <section {...stylex.props(ui.panel)}>
                 <div {...stylex.props(ui.panelHeader)}>
