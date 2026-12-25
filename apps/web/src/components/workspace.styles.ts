@@ -72,6 +72,7 @@ export const ui = stylex.create({
     textWrap: "balance",
     fontWeight: 650,
   },
+  wrap: { minInlineSize: 0, overflowWrap: "anywhere" },
   formStack: {
     display: "flex",
     flexDirection: "column",

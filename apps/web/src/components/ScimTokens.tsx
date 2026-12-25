@@ -94,7 +94,7 @@ function TokenHandoff({
       allowBackdropDismiss={false}
       onClose={onClose}
     >
-      <div {...stylex.props(ui.formStack, directory.wrap)}>
+      <div {...stylex.props(ui.formStack, ui.wrap)}>
         <p {...stylex.props(directory.title)}>
           {handoff.name} · {tenantName}
         </p>
@@ -264,7 +264,7 @@ export function ScimTokens({
     refresh()
   }
   return (
-    <section {...stylex.props(ui.panel, directory.wrap)}>
+    <section {...stylex.props(ui.panel, ui.wrap)}>
       <div {...stylex.props(ui.panelHeader,directory.header)}>
         <h2 {...stylex.props(ui.heading)}>SCIM tokens</h2>
         <code {...stylex.props(ui.mono)}>/scim/v2</code>
@@ -414,7 +414,7 @@ export function ScimTokens({
         onClose={() => review(null)}
       >
         {target && (
-          <div {...stylex.props(ui.formStack, directory.wrap)}>
+          <div {...stylex.props(ui.formStack, ui.wrap)}>
             <strong>
               {target.description} · {tenantName}
             </strong>

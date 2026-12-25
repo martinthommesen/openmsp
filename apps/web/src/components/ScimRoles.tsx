@@ -188,7 +188,7 @@ export function ScimRoles({
   }
 
   return (
-    <section {...stylex.props(ui.panel, directory.wrap)}>
+    <section {...stylex.props(ui.panel, ui.wrap)}>
       <div {...stylex.props(ui.panelHeader, directory.header)}>
         <h2 tabIndex={-1} ref={title} {...stylex.props(ui.heading)}>
           Group roles

@@ -255,7 +255,7 @@ export function DirectRoles({
         />
       )}
       <div {...stylex.props(ui.columns)}>
-        <section {...stylex.props(ui.panel, directory.wrap)}>
+        <section {...stylex.props(ui.panel, ui.wrap)}>
           <div {...stylex.props(ui.panelHeader, directory.header)}>
             <h2 {...stylex.props(ui.heading)}>Assign a direct role</h2>
           </div>
@@ -357,7 +357,7 @@ export function DirectRoles({
             </div>
           </form>
         </section>
-        <section {...stylex.props(ui.panel, directory.wrap)}>
+        <section {...stylex.props(ui.panel, ui.wrap)}>
           <div {...stylex.props(ui.panelHeader, directory.header)}>
             <h2 tabIndex={-1} ref={inventory} {...stylex.props(ui.heading)}>
               Current assignments

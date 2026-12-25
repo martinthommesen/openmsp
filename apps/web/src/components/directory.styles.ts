@@ -23,5 +23,4 @@ export const directory = stylex.create({
     margin: 0,
     minInlineSize: 0,
   },
-  wrap: { minInlineSize: 0, overflowWrap: "anywhere" },
 })

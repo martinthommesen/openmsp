@@ -1,4 +1,5 @@
-import { Button, InlineAlert, ModalDialog } from "@openmsp/ui"
+import { CommandReview } from "../CommandReview"
+import { Button, InlineAlert } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useState, useRef, useLayoutEffect, type ReactNode } from "react"
 import { isStaleReview } from "../../runtime/openmsp_data"
@@ -40,12 +41,19 @@ export function Outcome({ value }: { value: Feedback | null }) {
 }
 
 type Read = {
+  fetchStatus?: "idle" | "paused" | "fetching"
   isError: boolean
   isPending: boolean
   error: unknown
   refetch: () => Promise<unknown>
 }
 export function ReadState({ read, name }: { read: Read; name: string }) {
+  if (read.fetchStatus === "paused")
+    return (
+      <p role="status" {...stylex.props(layout.warning)}>
+        Offline. {name} will refresh when you reconnect.
+      </p>
+    )
   if (read.isError)
     return (
       <div {...stylex.props(ui.formStack)}>
@@ -240,34 +248,20 @@ export function useReview(data: OnCall, notify: Notify) {
   }
   return {
     show,
-    dialog: (
-      <ModalDialog
-        open={!!review}
-        title={review?.title ?? ""}
+    dialog: review && (
+      <CommandReview
+        title={review.title}
+        danger
+        action={review.submit}
+        busy={busy}
+        blocked={stale}
         onClose={() => show(null)}
-        allowBackdropDismiss={false}
-        dismissDisabled={busy}
+        onConfirm={() => void confirm()}
       >
-        {review && (
-          <div {...stylex.props(ui.formStack)}>
-            <strong {...stylex.props(layout.name)}>{data.tenantName}</strong>
-            <p {...stylex.props(ui.description, layout.value)}>{review.text}</p>
-            {failure && <InlineAlert tone="error" message={failure} />}
-            <div {...stylex.props(ui.actions)}>
-              <Button disabled={busy} data-autofocus onClick={() => show(null)}>
-                Cancel
-              </Button>
-              <Button
-                variant="danger"
-                disabled={busy || stale}
-                onClick={() => void confirm()}
-              >
-                {busy ? "Saving…" : review.submit}
-              </Button>
-            </div>
-          </div>
-        )}
-      </ModalDialog>
+        <strong {...stylex.props(layout.name)}>{data.tenantName}</strong>
+        <p {...stylex.props(ui.description, layout.value)}>{review.text}</p>
+        {failure && <InlineAlert tone="error" message={failure} />}
+      </CommandReview>
     ),
   }
 }
