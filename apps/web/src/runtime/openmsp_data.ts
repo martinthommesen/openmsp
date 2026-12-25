@@ -1677,6 +1677,14 @@ function coversAllScopes(
   )
 }
 
+function mayKeepEnvelope(env: EncryptedEnvelopeRecord) {
+  return (
+    env.storeEpochId === getActiveStoreEpochId() &&
+    grantedTenants.has(env.tenantId) &&
+    !isTenantEphemeralInRam(env.tenantId)
+  )
+}
+
 // Verify the complete snapshot before exposing any cached row. A partial
 // checkpoint cannot recover an older row outside the retained stream window.
 async function restoreCheckpoint(signal: AbortSignal) {
@@ -1696,11 +1704,7 @@ async function restoreCheckpoint(signal: AbortSignal) {
   for (const env of envelopes) {
     signal.throwIfAborted()
     if (env.actorId !== currentPersona.actorId) continue
-    if (
-      env.storeEpochId !== getActiveStoreEpochId() ||
-      !grantedTenants.has(env.tenantId) ||
-      isTenantEphemeralInRam(env.tenantId)
-    ) {
+    if (!mayKeepEnvelope(env)) {
       remove.push(env.cacheKey)
       continue
     }
@@ -1776,17 +1780,20 @@ async function restoreCheckpoint(signal: AbortSignal) {
   }
 }
 
-async function deleteTenantEnvelopes(tenantId: string, signal: AbortSignal) {
+async function deleteEnvelopes(
+  signal: AbortSignal,
+  matches: (env: EncryptedEnvelopeRecord) => boolean,
+) {
   const actorId = currentPersona.actorId
   const records = await readAllIdbEnvelopes(signal)
   signal.throwIfAborted()
   const deletes = records
-    .filter((e) => e.actorId === actorId && e.tenantId === tenantId)
+    .filter((e) => e.actorId === actorId && matches(e))
     .map((e) => e.cacheKey)
   if (deletes.length) await commitEncryptedBatchAtomically({ deletes, signal })
 }
 
-async function evictTenant(tenantId: string, signal: AbortSignal) {
+function withdrawTenant(tenantId: string) {
   revokedTenants.add(tenantId)
   grantedTenants.delete(tenantId)
   for (const col of Object.values(rowCollections)) {
@@ -1802,7 +1809,24 @@ async function evictTenant(tenantId: string, signal: AbortSignal) {
   }
   activeTabSyncCoordinator?.clearCursorsForTenant(tenantId)
   notifyUiQueryCachePurge({ type: "tenant", tenantId })
-  await deleteTenantEnvelopes(tenantId, signal)
+}
+
+// A new access decision stands even if the snapshot fails or the form
+// closes. Only ending the entire session can cancel the storage cleanup.
+async function enforceCachePolicy(withdrawn: string[], signal: AbortSignal) {
+  const session = syncSession.signal
+  for (const id of withdrawn) withdrawTenant(id)
+  activeTabSyncCoordinator?.broadcastProjectedRows(
+    withdrawn.map(scopeTombstone),
+    [],
+  )
+  await deleteEnvelopes(session, (env) => !mayKeepEnvelope(env))
+  signal.throwIfAborted()
+}
+
+async function evictTenant(tenantId: string, signal: AbortSignal) {
+  withdrawTenant(tenantId)
+  await deleteEnvelopes(signal, (env) => env.tenantId === tenantId)
 }
 
 function scopeTombstone(tenantId: string): PortableRowSnapshot {
@@ -2154,7 +2178,7 @@ const isBlankWorkItemStub = (wi: WorkItem): boolean =>
 async function markRamOnly(tenantId: string, signal: AbortSignal) {
   if (isTenantEphemeralInRam(tenantId)) return
   markTenantEphemeralInRam(tenantId)
-  await deleteTenantEnvelopes(tenantId, signal)
+  await deleteEnvelopes(signal, (env) => env.tenantId === tenantId)
 }
 
 export const commitStreamBatchAtomically = (
@@ -2340,14 +2364,22 @@ async function installSnapshot(
     throw new Error("Snapshot outside current grants")
   if (tenants.size && !coversAllScopes(resp.cursors, tenants))
     throw new Error("Incomplete sync snapshot")
+  // Scope can narrow again between the lease and the snapshot.
+  const withdrawn = Array.from(grantedTenants).filter((id) => !tenants.has(id))
+  let newlyEphemeral = false
   const positions = new Map<string, bigint>()
   for (const cur of resp.cursors) {
-    if (cur.ephemeralRamOnly) markTenantEphemeralInRam(cur.tenantId)
+    if (cur.ephemeralRamOnly && !isTenantEphemeralInRam(cur.tenantId)) {
+      newlyEphemeral = true
+      markTenantEphemeralInRam(cur.tenantId)
+    }
     positions.set(
       cursorMapKey(cur.tenantId, cur.collection),
       cur.lastJetstreamSeq,
     )
   }
+  if (withdrawn.length || newlyEphemeral)
+    await enforceCachePolicy(withdrawn, signal)
   const batch = newBatch(true)
   const nowMs = Date.now()
   const stage = (name: CollectionName, row: SyncRow) => {
@@ -2479,7 +2511,20 @@ async function fetchAndImportBrowserSessionKey(
 ) {
   const lease = renewed ?? (await requestCacheLease(signal))
   signal.throwIfAborted()
+  const previous = activeLease
+  const withdrawn = Array.from(grantedTenants).filter(
+    (id) => !lease.scopes.has(id),
+  )
   installCacheLease(lease)
+  if (!previous && !renewed) return
+
+  if (previous && previous.epoch !== lease.epoch) {
+    wipeAllLocalCollections()
+    syncCursors.clear()
+    activeTabSyncCoordinator?.clearAllCursors()
+    notifyUiQueryCachePurge({ type: "all", cause: "sync" })
+  }
+  await enforceCachePolicy(withdrawn, signal)
 }
 
 async function fetchAuthoritativeBootstrapSnapshot(signal: AbortSignal) {

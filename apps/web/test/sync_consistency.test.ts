@@ -25,6 +25,7 @@ import type {
 import {
   activateJitScope,
   getActiveRamCryptoKey,
+  registerUiQueryCachePurgeListener,
   getSessionState,
   purgeTenantScopeFromClient,
   alarmsCollection,
@@ -294,6 +295,58 @@ describe("authoritative sync checkpoints", () => {
     expect(workItemsCollection.has("item")).toBe(true)
     await activateJitScope("new", signal)
     expect(workItemsCollection.has("other")).toBe(true)
+  })
+
+  it("enforces withdrawals and RAM-only storage when the JIT snapshot fails", async () => {
+    const { tenantScopes, snapshot } = fixture()
+    tenantScopes.push({ tenantId: "departing", ephemeralRamOnly: false })
+    await boot()
+    expect(workItemsCollection.size).toBe(2)
+    expect(inspectEncryptedEnvelopeMirror().length).toBeGreaterThan(0)
+    tenantScopes.pop()
+    tenantScopes[0]!.ephemeralRamOnly = true
+    tenantScopes.push({ tenantId: "new", ephemeralRamOnly: true })
+    snapshot.mockRejectedValueOnce(
+      new ConnectError("snapshot unavailable", Code.Internal),
+    )
+    const { signal } = new AbortController()
+    await expect(activateJitScope("new", signal)).rejects.toThrow()
+    expect.soft(workItemsCollection.has("other")).toBe(false)
+    expect.soft(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
+    await activateJitScope("new", signal)
+    expect(workItemsCollection.get("other")?.tenantId).toBe("new")
+    expect(workItemsCollection.get("item")?.ephemeralRamOnly).toBe(true)
+    expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
+  })
+
+  it("withdraws a tenant removed between the lease and its snapshot", async () => {
+    const { tenantScopes, snapshot } = fixture()
+    const remaining = await snapshot()
+    tenantScopes.push({ tenantId: "departing", ephemeralRamOnly: false })
+    await boot()
+    expect(workItemsCollection.has("other")).toBe(true)
+    const purge = vi.fn()
+    const stop = registerUiQueryCachePurgeListener(purge)
+    try {
+      tenantScopes.push({ tenantId: "new", ephemeralRamOnly: true })
+      snapshot.mockResolvedValueOnce(remaining)
+      await expect(
+        activateJitScope("new", new AbortController().signal),
+      ).rejects.toThrow(/not active/)
+      expect(workItemsCollection.has("item")).toBe(true)
+      expect(workItemsCollection.has("other")).toBe(false)
+      expect(purge).toHaveBeenCalledWith({
+        type: "tenant",
+        tenantId: "departing",
+      })
+      expect(
+        inspectEncryptedEnvelopeMirror().every(
+          (env) => env.tenantId === tenantId,
+        ),
+      ).toBe(true)
+    } finally {
+      stop()
+    }
   })
 
   it("uses a separate checkpoint for every grant and excludes RAM-only scopes before the first seal and on reset", async () => {
