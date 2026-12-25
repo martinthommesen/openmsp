@@ -855,7 +855,7 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 				"id": "item-b",
 				"action": "modify",
 				"service": {"id": "sid:cfs:fjordbank:ingress-staging", "serviceSpecification": {"id":"` + inventory + `"}},
-				"serviceOrderItemRelationship": [{"relationshipType": "reliesOn", "id": "item-a"}]
+				"serviceOrderItemRelationship": [{"relationshipType": "dependency", "orderItem": {"itemId":"item-a"}}]
 			}
 		]
 	}`

@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/hub"
+	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/schemas/webhooks"
 	"go.yaml.in/yaml/v3"
 )
@@ -156,6 +157,42 @@ func tmfOperation(summary string, codes ...int) map[string]any {
 	return map[string]any{"summary": summary, "responses": responses}
 }
 
+func tmfServiceOrderRequestSchema() map[string]any {
+	type schema = map[string]any
+	object := func(properties schema, required ...string) schema {
+		return schema{"type": "object", "properties": properties, "required": required}
+	}
+	array := func(items schema) schema { return schema{"type": "array", "items": items} }
+	ref := schema{"type": "string", "minLength": 1}
+	characteristic := object(schema{"name": ref, "value": schema{}}, "name", "value")
+	service := object(schema{
+		"id":                    schema{"type": "string", "description": "Target CFS URI. Required for modify, delete and noChange."},
+		"serviceSpecification":  object(schema{"id": ref}, "id"),
+		"serviceCharacteristic": array(characteristic),
+	}, "serviceSpecification")
+	link := object(schema{
+		"relationshipType": schema{"type": "string", "enum": []string{tmfDependency}},
+		"orderItem":        object(schema{"itemId": schema{"type": "string", "minLength": 1, "description": "ID of a prerequisite line in this order."}}, "itemId"),
+	}, "relationshipType", "orderItem")
+	line := object(schema{
+		"id":                           ref,
+		"action":                       schema{"type": "string", "enum": serviceorder.Actions()},
+		"quantity":                     schema{"type": "integer", "enum": []int{1}},
+		"service":                      service,
+		"serviceOrderItemRelationship": array(link),
+	}, "id", "action", "service")
+	order := object(schema{
+		"tenantId": ref, "name": ref, "description": ref, "category": ref, "externalId": ref,
+		"blueprintId":      schema{"type": "string", "description": "Order rules default to the first submitted line. Supply a blueprint ID or key to choose another."},
+		"priority":         schema{"oneOf": []schema{{"type": "integer", "minimum": 1, "maximum": 5}, {"type": "string", "pattern": "^[pP]?[1-5]$"}}},
+		"relatedParty":     array(object(schema{"id": ref, "role": ref}, "id")),
+		"serviceOrderItem": schema{"type": "array", "minItems": 1, "items": line},
+	}, "serviceOrderItem")
+	order["description"] = "Submit one service per line. Use dependencies within the order. Nested lines and modifyPath are unsupported."
+	order["anyOf"] = []schema{{"required": []string{"description"}}, {"required": []string{"name"}}, {"required": []string{"category"}}, {"required": []string{"externalId"}}}
+	return order
+}
+
 func (m tmfOpenAPISpecMeta) document(base string) map[string]any {
 	listPath, hubPath := base+m.ListPath, m.hubPath(base)
 	idParam := map[string]any{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string"}}
@@ -163,8 +200,12 @@ func (m tmfOpenAPISpecMeta) document(base string) map[string]any {
 	collection := map[string]any{"get": tmfOperation("List resources", 200, 206, 400)}
 	if m.SupportsPost {
 		create := tmfOperation("Create resource", 201, 400, 409)
+		schema := map[string]any{"type": "object"}
+		if m.Code == hub.ServiceOrder {
+			schema = tmfServiceOrderRequestSchema()
+		}
 		create["requestBody"] = map[string]any{"required": true, "content": map[string]any{
-			"application/json": map[string]any{"schema": map[string]any{"type": "object"}},
+			"application/json": map[string]any{"schema": schema},
 		}}
 		collection["post"] = create
 	}

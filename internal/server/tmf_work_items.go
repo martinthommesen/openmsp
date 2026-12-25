@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -192,29 +191,7 @@ type tmfWorkCreate struct {
 		ID   string `json:"id"`
 		Role string `json:"role"`
 	} `json:"relatedParty"`
-	ServiceOrderItem []struct {
-		ID      string `json:"id"`
-		Action  string `json:"action"`
-		Service struct {
-			ID                   string `json:"id"`
-			Name                 string `json:"name"`
-			ServiceSpecification struct {
-				ID string `json:"id"`
-			} `json:"serviceSpecification"`
-			ServiceCharacteristic []struct {
-				Name  string `json:"name"`
-				Value any    `json:"value"`
-			} `json:"serviceCharacteristic"`
-		} `json:"service"`
-		ServiceOrderItemRelationship []struct {
-			RelationshipType string `json:"relationshipType"`
-			ID               string `json:"id"`
-			OrderItem        *struct {
-				ItemID string `json:"itemId"`
-			} `json:"orderItem"`
-		} `json:"serviceOrderItemRelationship"`
-		ReliesOn []string `json:"reliesOn"`
-	} `json:"serviceOrderItem"`
+	ServiceOrderItem []tmfOrderLine `json:"serviceOrderItem"`
 }
 
 func (body *tmfWorkCreate) organization() string {
@@ -280,6 +257,9 @@ func (body *tmfWorkCreate) request(kind v1.WorkItemKind) (*v1.CreateWorkItemRequ
 	if order {
 		return body.orderRequest(msg)
 	}
+	if len(body.ServiceOrderItem) != 0 || strings.TrimSpace(body.BlueprintID) != "" {
+		return nil, errors.New("serviceOrderItem and blueprintId apply only to service orders")
+	}
 	if msg.Title == "" {
 		return nil, errors.New("name is required")
 	}
@@ -293,121 +273,5 @@ func (body *tmfWorkCreate) request(kind v1.WorkItemKind) (*v1.CreateWorkItemRequ
 			return nil, err
 		}
 	}
-	return msg, nil
-}
-
-func parseTMFOrderAction(raw string) (v1.OrderItemAction, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "add":
-		return v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, nil
-	case "modify":
-		return v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY, nil
-	case "delete":
-		return v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE, nil
-	case "nochange", "no_change", "no-change":
-		return v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE, nil
-	default:
-		return v1.OrderItemAction_ORDER_ITEM_ACTION_UNSPECIFIED, fmt.Errorf("unsupported serviceOrderItem action %q", raw)
-	}
-}
-
-func tmfOrderItems(wi *v1.WorkItem) []map[string]any {
-	items := make([]map[string]any, 0, len(wi.OrderItems))
-	for _, oi := range wi.OrderItems {
-		items = append(items, map[string]any{
-			"id":     oi.ItemCode,
-			"action": strings.ToLower(strings.TrimPrefix(oi.OrderAction.String(), "ORDER_ITEM_ACTION_")),
-			"state":  tmfOrderState(oi.ItemState),
-			"service": map[string]any{
-				"id":                   oi.TargetCfsUri,
-				"serviceSpecification": map[string]any{"id": oi.BlueprintId, "@type": "ServiceSpecificationRef"},
-				"@type":                "Service",
-			},
-			"@type": "ServiceOrderItem",
-		})
-	}
-
-	return items
-}
-
-func (body *tmfWorkCreate) orderRequest(msg *v1.CreateWorkItemRequest) (*v1.CreateWorkItemRequest, error) {
-	msg.Title = firstNonEmptyString(body.Description, msg.Title)
-	if msg.Title == "" {
-		msg.Title = firstNonEmptyString(body.Category, body.ExternalID)
-	}
-	if msg.Title == "" {
-		return nil, errors.New("service order description or name is required")
-	}
-	orderItems := make([]*v1.ServiceOrderItem, 0, len(body.ServiceOrderItem))
-	for idx, rawItem := range body.ServiceOrderItem {
-		act, aErr := parseTMFOrderAction(rawItem.Action)
-		if aErr != nil {
-			return nil, fmt.Errorf("serviceOrderItem[%d]: %w", idx, aErr)
-		}
-		itemCode := strings.TrimSpace(rawItem.ID)
-		if itemCode == "" {
-			itemCode = fmt.Sprintf("item-%d", idx+1)
-		}
-		charsJSON := ""
-		if len(rawItem.Service.ServiceCharacteristic) > 0 {
-			charMap := make(map[string]any, len(rawItem.Service.ServiceCharacteristic))
-			for _, ch := range rawItem.Service.ServiceCharacteristic {
-				name := strings.TrimSpace(ch.Name)
-				if _, seen := charMap[name]; name == "" || seen {
-					return nil, fmt.Errorf("serviceOrderItem[%d] requires a distinct name for each characteristic", idx)
-				}
-				charMap[name] = ch.Value
-			}
-			encoded, err := json.Marshal(charMap)
-			if err != nil {
-				return nil, err
-			}
-			charsJSON = string(encoded)
-		}
-		reliesOn := make([]string, 0, len(rawItem.ReliesOn)+len(rawItem.ServiceOrderItemRelationship))
-		seenRel := make(map[string]bool)
-		for _, code := range rawItem.ReliesOn {
-			if c := strings.TrimSpace(code); c != "" && !seenRel[c] {
-				seenRel[c] = true
-				reliesOn = append(reliesOn, c)
-			}
-		}
-		for _, rel := range rawItem.ServiceOrderItemRelationship {
-			relType := strings.ToLower(strings.TrimSpace(rel.RelationshipType))
-			if relType != "" && relType != "relieson" && relType != "relies_on" && relType != "dependency" {
-				continue
-			}
-			targetCode := strings.TrimSpace(rel.ID)
-			if targetCode == "" && rel.OrderItem != nil {
-				targetCode = strings.TrimSpace(rel.OrderItem.ItemID)
-			}
-			if targetCode != "" && !seenRel[targetCode] {
-				seenRel[targetCode] = true
-				reliesOn = append(reliesOn, targetCode)
-			}
-		}
-		orderItems = append(orderItems, &v1.ServiceOrderItem{
-			ItemCode:                   itemCode,
-			OrderAction:                act,
-			BlueprintId:                strings.TrimSpace(rawItem.Service.ServiceSpecification.ID),
-			TargetCfsUri:               strings.TrimSpace(rawItem.Service.ID),
-			ServiceCharacteristicsJson: charsJSON,
-			ReliesOnItemCodes:          reliesOn,
-		})
-	}
-
-	var descParts []string
-	if d := strings.TrimSpace(body.Description); d != "" {
-		descParts = append(descParts, d)
-	}
-	if ext := strings.TrimSpace(body.ExternalID); ext != "" {
-		descParts = append(descParts, "externalId: "+ext)
-	}
-	if cat := strings.TrimSpace(body.Category); cat != "" {
-		descParts = append(descParts, "category: "+cat)
-	}
-	msg.DescriptionMd = strings.Join(descParts, "\n")
-	msg.BlueprintId = strings.TrimSpace(body.BlueprintID)
-	msg.OrderItems = orderItems
 	return msg, nil
 }

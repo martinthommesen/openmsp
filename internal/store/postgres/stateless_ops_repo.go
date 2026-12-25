@@ -703,16 +703,8 @@ func scanOrderItem(row pgx.Row) (*v1.ServiceOrderItem, string, error) {
 	); sErr != nil {
 		return nil, "", sErr
 	}
-	switch actionStr {
-	case "modify":
-		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY
-	case "delete":
-		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE
-	case "noChange":
-		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE
-	case "add":
-		oi.OrderAction = v1.OrderItemAction_ORDER_ITEM_ACTION_ADD
-	default:
+	oi.OrderAction = serviceorder.ParseAction(actionStr)
+	if oi.OrderAction == v1.OrderItemAction_ORDER_ITEM_ACTION_UNSPECIFIED {
 		return nil, "", fmt.Errorf("invalid stored action %q", actionStr)
 	}
 	oi.ItemState = orderItemState(stateStr)

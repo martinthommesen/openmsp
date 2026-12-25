@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,18 +48,25 @@ type Input struct {
 	Items      []Item `json:"items"`
 }
 
-func Action(action v1.OrderItemAction) string {
-	switch action {
-	case v1.OrderItemAction_ORDER_ITEM_ACTION_ADD:
-		return "add"
-	case v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:
-		return "modify"
-	case v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:
-		return "delete"
-	case v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE:
-		return "noChange"
+// The database, workflow payload and TMF641 facade use the same action names.
+var actionNames = map[v1.OrderItemAction]string{
+	v1.OrderItemAction_ORDER_ITEM_ACTION_ADD:       "add",
+	v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY:    "modify",
+	v1.OrderItemAction_ORDER_ITEM_ACTION_DELETE:    "delete",
+	v1.OrderItemAction_ORDER_ITEM_ACTION_NO_CHANGE: "noChange",
+}
+
+func Action(action v1.OrderItemAction) string { return actionNames[action] }
+
+func Actions() []string { return slices.Sorted(maps.Values(actionNames)) }
+
+func ParseAction(name string) v1.OrderItemAction {
+	for action, label := range actionNames {
+		if label == name {
+			return action
+		}
 	}
-	return ""
+	return v1.OrderItemAction_ORDER_ITEM_ACTION_UNSPECIFIED
 }
 
 var codePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)

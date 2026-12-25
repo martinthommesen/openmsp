@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -45,6 +46,18 @@ func TestTMFDiscoveryFormatsMatch(t *testing.T) {
 			want := spec.Code != "TMF632" && spec.Code != "TMF633" && spec.Code != "TMF669"
 			if registers != want || paths[base+spec.ListPath] == nil || paths[base+spec.ListPath+"/{id}"] == nil || paths[spec.hubPath(base)+"/{id}"] == nil {
 				t.Fatalf("missing routes for %s", spec.Code)
+			}
+			if spec.Code == "TMF641" {
+				post := paths[base+spec.ListPath].(map[string]any)["post"].(map[string]any)
+				content := post["requestBody"].(map[string]any)["content"].(map[string]any)
+				schema := content["application/json"].(map[string]any)["schema"].(map[string]any)
+				items := schema["properties"].(map[string]any)["serviceOrderItem"].(map[string]any)
+				line := items["items"].(map[string]any)
+				props := line["properties"].(map[string]any)
+				actions := props["action"].(map[string]any)["enum"].([]any)
+				if !slices.Equal(actions, []any{"add", "delete", "modify", "noChange"}) || props["serviceOrderItemRelationship"] == nil || items["minItems"] != float64(1) {
+					t.Fatalf("incomplete order schema: %v", items)
+				}
 			}
 			if spec.WorkKind != 0 {
 				endpoint := paths[base+spec.ListPath+"/{id}"].(map[string]any)

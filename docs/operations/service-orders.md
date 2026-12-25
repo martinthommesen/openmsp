@@ -25,6 +25,36 @@ The first line in the submitted order supplies the default blueprint for ticket 
 
 On Connect you can supply `custom_fields_json` for the order itself. Those fields must satisfy the order blueprint, including when you choose a separate blueprint with no matching line. Explicit priority and team selections take precedence over their respective rules. Confirm that every possible team slug exists in the ordering tenant before enabling an offering.
 
+### Submitting related services over TMF641
+
+Use `POST /tmf-api/serviceOrdering/v5/serviceOrder` with an `Idempotency-Key`. Give each line a distinct `id`, an `action` and a `service.serviceSpecification.id` containing the current offering ID or key. The actions are `add`, `modify`, `delete` and `noChange`. Supply a target `service.id` for all actions except `add`. Provide each characteristic once with a nonempty name and a non-null value.
+
+This example assumes the tenant has two published inventory offerings. The database waits for the network. Either line may appear first in the array. Use the [order blueprint](#order-priority-and-routing) to select the intended routing rules when changing their order.
+
+```json
+{
+  "tenantId": "acme",
+  "name": "Provision a database on the new network",
+  "serviceOrderItem": [
+    {
+      "id": "network",
+      "action": "add",
+      "service": { "serviceSpecification": { "id": "network.private" } }
+    },
+    {
+      "id": "database",
+      "action": "add",
+      "service": { "serviceSpecification": { "id": "database.managed" } },
+      "serviceOrderItemRelationship": [
+        { "relationshipType": "dependency", "orderItem": { "itemId": "network" } }
+      ]
+    }
+  ]
+}
+```
+
+Use a flat list with one service per line. Omit `quantity` or set it to `1`. Dependencies must reference another line in this order. Unknown, repeated or circular references, nested lines, `modifyPath` instructions and cross-order links return HTTP 400. Responses include line actions, targets, specifications, states and dependencies. Use `GetWorkItem` on Connect to inspect the original characteristics.
+
 ## Enter and verify order parameters
 
 Use the values from the reservation or provider. For a list of IDs, separate the numbers with commas. In mixed choices `1` sends a number and `"1"` sends text. **No** sends `false`. **Not specified** omits an optional choice. Correct any highlighted field before submitting.
@@ -32,6 +62,8 @@ Use the values from the reservation or provider. For a list of IDs, separate the
 The [blueprint field contract](../architecture/02-extensibility-and-connectors.md#blueprint-field-contract) allows signed 64-bit IDs. Make sure the receiving provider can read those JSON numbers without rounding. Each characteristics object must fit in 64 KiB. If the portal loses the response, check **Tickets and orders** first. To retry the same request, leave the fields unchanged.
 
 ### Upgrading an existing installation
+
+Update TMF641 producers before resuming orders. Supply explicit line IDs and actions. Replace `reliesOn` arrays and direct relationship IDs with `serviceOrderItemRelationship` entries in the format above. Review previously accepted orders against the original dependency graph at the provider. If a dependency was omitted, verify the resulting services before retrying.
 
 Check open orders against the original submission and finish outstanding fulfillment on the previous version. Existing orders keep their recorded rules and fields. A missing order blueprint or field set cannot be reconstructed reliably from the current catalog or the order in which the database returns lines.
 
