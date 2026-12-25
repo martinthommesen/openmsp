@@ -9,19 +9,10 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	rpc "github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/execution"
-	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-func requiredUUID(raw, field string) (string, error) {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if !id.IsUUID(key) {
-		return "", connect.NewError(connect.CodeInvalidArgument, errors.New(field+" must be a UUID"))
-	}
-	return key, nil
-}
 
 func executionTicket(raw string) (string, error) {
 	if raw == "" {

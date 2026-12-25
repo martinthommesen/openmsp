@@ -497,6 +497,7 @@ func TestServerHardening_ApprovalAmendOnlyTraceDedupK8sGateAndGitOpsConflict(t *
 	// D18: Disabling K8sConnectorEnabled blocks cloud.kubernetes registration AND k8s.* EvaluateAgentAction fail-closed!
 	st.Drivers.K8sConnectorEnabled = false
 	_, k8sBindErr := connClient.RegisterConnectorBinding(ctx, authReq(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey:    id.NewV7(),
 		TenantId:          id.DemoTenantOsloLogisticsID,
 		ConnectorType:     "cloud.kubernetes",
 		Name:              "Blocked K8s",
@@ -633,9 +634,10 @@ func TestServerHardening_OnCallPriorityPromotionAndHubValidation(t *testing.T) {
 
 	// B21/D08: Reject unimplemented TMF634 / TMF651 hub registrations!
 	_, badHubErr := hubClient.RegisterHubSubscription(ctx, authReq(&v1.RegisterHubSubscriptionRequest{
-		TenantId:    id.DemoTenantOsloLogisticsID,
-		TmfApiCode:  "TMF651",
-		CallbackUrl: "http://127.0.0.1:19999/hook",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		TmfApiCode:     "TMF651",
+		CallbackUrl:    "http://127.0.0.1:19999/hook",
 	}, leadJWT))
 	if connect.CodeOf(badHubErr) != connect.CodeInvalidArgument {
 		t.Fatalf("B21: expected CodeInvalidArgument for unimplemented TMF651 hub, got %v", badHubErr)
@@ -794,17 +796,19 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 
 	// 2. B01: ReplayDeadLetterDeliveries idempotency replay & conflicting payload -> CodeAlreadyExists
 	sub1, err := hubClient.RegisterHubSubscription(ctx, authReq(&v1.RegisterHubSubscriptionRequest{
-		TenantId:    id.DemoTenantOsloLogisticsID,
-		TmfApiCode:  "TMF621",
-		CallbackUrl: "http://127.0.0.1:19991/sub1",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		TmfApiCode:     "TMF621",
+		CallbackUrl:    "http://127.0.0.1:19991/sub1",
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("RegisterHubSubscription #1: %v", err)
 	}
 	sub2, err := hubClient.RegisterHubSubscription(ctx, authReq(&v1.RegisterHubSubscriptionRequest{
-		TenantId:    id.DemoTenantOsloLogisticsID,
-		TmfApiCode:  "TMF621",
-		CallbackUrl: "http://127.0.0.1:19992/sub2",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		TmfApiCode:     "TMF621",
+		CallbackUrl:    "http://127.0.0.1:19992/sub2",
 	}, leadJWT))
 	if err != nil {
 		t.Fatalf("RegisterHubSubscription #2: %v", err)
@@ -921,6 +925,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 	// 5. K05: Incompatible explicit connector_binding_id AND ambiguous multiple matching bindings fail closed with CodeFailedPrecondition!
 	bergenPrefix := "openbao://tenants/" + id.DemoTenantBergenEnergyID + "/"
 	promCB, err := connClient.RegisterConnectorBinding(ctx, authReq(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey:    id.NewV7(),
 		TenantId:          id.DemoTenantBergenEnergyID,
 		ConnectorType:     "observability.prometheus-alertmanager",
 		Name:              "Bergen Prometheus",
@@ -933,6 +938,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("RegisterConnectorBinding(prometheus): %v", err)
 	}
 	argo1, err := connClient.RegisterConnectorBinding(ctx, authReq(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey:    id.NewV7(),
 		TenantId:          id.DemoTenantBergenEnergyID,
 		ConnectorType:     "gitops.argocd",
 		Name:              "Bergen ArgoCD #1",
@@ -944,6 +950,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("RegisterConnectorBinding(argocd #1): %v", err)
 	}
 	_, err = connClient.RegisterConnectorBinding(ctx, authReq(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey:    id.NewV7(),
 		TenantId:          id.DemoTenantBergenEnergyID,
 		ConnectorType:     "gitops.argocd",
 		Name:              "Bergen ArgoCD #2",

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"sort"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -209,14 +208,11 @@ func validateConnectorBindingConfig(tenantID string, cb *v1.ConnectorBinding) er
 }
 
 func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *connect.Request[v1.RegisterConnectorBindingRequest]) (*connect.Response[v1.RegisterConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.commandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey, PermManageConnectors)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageConnectors, true); err != nil {
-		return nil, err
-	}
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
 	if strings.EqualFold(strings.TrimSpace(req.Msg.ConnectorType), "cloud.kubernetes") && !s.State.Drivers.K8sConnectorEnabled {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("Kubernetes connector binding is disabled (OPENMSP_K8S_CONNECTOR_ENABLED=false)"))
 	}
@@ -245,10 +241,6 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 			return nil, connect.NewError(connect.CodeInvalidArgument, vErr)
 		}
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageConnectors, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
 			if uErr := s.State.PGStore.CreateConnectorBinding(ctx, sess, cb); uErr != nil {
 				return nil, uErr
 			}
@@ -287,11 +279,11 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 	})
 }
 
-func validateBindingChange(binding string, version int64, key string) error {
-	if version < 1 || strings.TrimSpace(key) == "" || !id.IsUUID(binding) {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("connector_binding_id, a positive expected_version and an idempotency_key are required"))
+func bindingChangeID(binding string, version int64) (string, error) {
+	if version < 1 {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("expected_version must be positive"))
 	}
-	return nil
+	return requiredUUID(binding, "connector_binding_id")
 }
 
 func (s *ControlPlaneServer) editConnectorBinding(cb *v1.ConnectorBinding, edit *v1.UpdateConnectorBindingRequest) error {
@@ -330,24 +322,18 @@ func (s *ControlPlaneServer) editConnectorBinding(cb *v1.ConnectorBinding, edit 
 }
 
 func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *connect.Request[v1.UpdateConnectorBindingRequest]) (*connect.Response[v1.UpdateConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.commandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey, PermManageConnectors)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageConnectors, true); err != nil {
-		return nil, err
-	}
-	if err := validateBindingChange(req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion, req.Msg.IdempotencyKey); err != nil {
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
+	bindingID, err := bindingChangeID(req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion)
+	if err != nil {
 		return nil, err
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceUpdateConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateConnectorBindingResponse, error) {
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageConnectors, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId)
+			cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, bindingID)
 			if gErr != nil {
 				return nil, gErr
 			}
@@ -375,7 +361,7 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 			return &v1.UpdateConnectorBindingResponse{Binding: cb, AuditSeal: seal}, nil
 		}
 		s.State.mu.Lock()
-		cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]
+		cb, ok := s.State.connectors[bindingID]
 		if !ok || cb.TenantId != tenantID {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
@@ -399,93 +385,77 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) GetConnectorBinding(ctx context.Context, req *connect.Request[v1.GetConnectorBindingRequest]) (*connect.Response[v1.GetConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	st, m := s.State, req.Msg
+	scope, err := st.tenantScope(ctx, req.Header(), m.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
+	key, err := requiredUUID(m.ConnectorBindingId, "connector_binding_id")
+	if err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
+	var item *v1.ConnectorBinding
+	if db := st.PGStore; db != nil {
+		item, err = db.GetConnectorBinding(ctx, scope.session, scope.tenant, key)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
-		cb, gErr := s.State.PGStore.GetConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId)
-		if gErr != nil {
-			return nil, mapStoreErrorToConnect(gErr)
-		}
-		if cb == nil {
+	} else {
+		st.mu.RLock()
+		defer st.mu.RUnlock()
+		current := st.connectors[key]
+		if current == nil || current.TenantId != scope.tenant {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
 		}
-		return connect.NewResponse(&v1.GetConnectorBindingResponse{Binding: cb}), nil
+		item = proto.CloneOf(current)
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]
-	if !ok || cb.TenantId != tenantID {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("connector binding not found"))
-	}
-	return connect.NewResponse(&v1.GetConnectorBindingResponse{Binding: proto.Clone(cb).(*v1.ConnectorBinding)}), nil
+	return connect.NewResponse(&v1.GetConnectorBindingResponse{Binding: item}), nil
 }
 
 func (s *ControlPlaneServer) ListConnectorBindings(ctx context.Context, req *connect.Request[v1.ListConnectorBindingsRequest]) (*connect.Response[v1.ListConnectorBindingsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	st, m := s.State, req.Msg
+	scope, err := st.tenantScope(ctx, req.Header(), m.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
-		return nil, err
+	w, err := eventWindow(m.Page)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	var out []*v1.ConnectorBinding
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		var lErr error
-		out, lErr = s.State.PGStore.ListConnectorBindings(ctx, sess, tenantID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
+	var items []*v1.ConnectorBinding
+	var total int64
+	if db := st.PGStore; db != nil {
+		items, total, err = db.ListConnectorBindings(ctx, scope.session, scope.tenant, w)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
 	} else {
-		s.State.mu.RLock()
-		for _, cb := range s.State.connectors {
-			if cb.TenantId == tenantID {
-				out = append(out, proto.Clone(cb).(*v1.ConnectorBinding))
+		st.mu.RLock()
+		for _, item := range st.connectors {
+			if item.TenantId == scope.tenant {
+				items = append(items, item)
 			}
 		}
-		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+		items, total = memoryEvents(items, w, (*v1.ConnectorBinding).GetCreatedAt)
+		st.mu.RUnlock()
 	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListConnectorBindingsResponse{Bindings: paged, Page: pageResp}), nil
+	items, page := eventPage(items, w, total, (*v1.ConnectorBinding).GetCreatedAt)
+	return connect.NewResponse(&v1.ListConnectorBindingsResponse{Bindings: items, Page: page}), nil
 }
 
 func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *connect.Request[v1.DeleteConnectorBindingRequest]) (*connect.Response[v1.DeleteConnectorBindingResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.commandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey, PermManageConnectors)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageConnectors, true); err != nil {
-		return nil, err
-	}
-	if err := validateBindingChange(req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion, req.Msg.IdempotencyKey); err != nil {
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
+	bindingID, err := bindingChangeID(req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion)
+	if err != nil {
 		return nil, err
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.ConnectorServiceDeleteConnectorBindingProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.DeleteConnectorBindingResponse, error) {
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageConnectors, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			records, dErr := s.State.PGStore.DeleteConnectorBinding(ctx, sess, tenantID, req.Msg.ConnectorBindingId, req.Msg.ExpectedVersion)
+			records, dErr := s.State.PGStore.DeleteConnectorBinding(ctx, sess, tenantID, bindingID, req.Msg.ExpectedVersion)
 			if dErr != nil {
 				return nil, dErr
 			}
@@ -494,13 +464,13 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 			}
 			if s.State.Authz != nil {
 				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
-					{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-					{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID},
+					{ResourceType: authz.TypeConnectorBinding, ResourceID: bindingID, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
+					{ResourceType: authz.TypeConnectorBinding, ResourceID: bindingID, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID},
 				}, true); err != nil {
 					return nil, err
 				}
 			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "connector.deleted", "openmsp://connector/"+bindingID, map[string]any{"id": bindingID, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
 			if aErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
@@ -508,7 +478,7 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 		}
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
-		cb, ok := s.State.connectors[req.Msg.ConnectorBindingId]
+		cb, ok := s.State.connectors[bindingID]
 		if !ok || cb.TenantId != tenantID || cb.Version != req.Msg.ExpectedVersion {
 			return nil, postgres.ErrVersionConflict
 		}
@@ -517,8 +487,8 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 		if err := s.State.syncServiceAnchors(ctx, tenantID, records); err != nil {
 			return nil, err
 		}
-		delete(s.State.connectors, req.Msg.ConnectorBindingId)
-		seal := s.State.appendAuditLocked(tenantID, caller, "connector.deleted", "openmsp://connector/"+req.Msg.ConnectorBindingId, map[string]any{"id": req.Msg.ConnectorBindingId, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
+		delete(s.State.connectors, bindingID)
+		seal := s.State.appendAuditLocked(tenantID, caller, "connector.deleted", "openmsp://connector/"+bindingID, map[string]any{"id": bindingID, "version": req.Msg.ExpectedVersion, "withdrawn_assertions": len(records)})
 		return &v1.DeleteConnectorBindingResponse{AuditSeal: seal}, nil
 	})
 }

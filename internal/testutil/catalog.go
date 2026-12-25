@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/id"
 )
 
 func PublishInventory(t *testing.T, srv *httptest.Server, token string) string {
@@ -29,7 +30,8 @@ func PublishInventory(t *testing.T, srv *httptest.Server, token string) string {
 func ConfigureNamespace(t *testing.T, client openmspv1connect.ConnectorServiceClient, tenant string) {
 	t.Helper()
 	_, err := client.RegisterConnectorBinding(t.Context(), connect.NewRequest(&v1.RegisterConnectorBindingRequest{
-		TenantId: tenant, ConnectorType: "cloud.kubernetes", Name: "Namespace orders", ExecutionPlane: "CONTROL_PLANE",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       tenant, ConnectorType: "cloud.kubernetes", Name: "Namespace orders", ExecutionPlane: "CONTROL_PLANE",
 		SecretRefUri: "openbao://tenants/" + tenant + "/orders",
 		ConfigPayloadJson: `{
 			"catalog_keys":["k8s.namespace.provision"], "api_server_url":"https://api.example.test",

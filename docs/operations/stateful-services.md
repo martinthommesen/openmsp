@@ -61,7 +61,9 @@ In **Integrations → Webhooks**, select the target tenant and API, then enter t
 
 Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
 
-API clients should send a stable `Idempotency-Key` on REST `POST /hub` and an `idempotency_key` on Connect registration, removal and replay requests. Use `ListWebhookDeliveries` with a subscription ID, an optional lowercase status (`pending`, `delivered`, `dead_letter`) and the previous response’s `next_page_token`. Each page returns up to 50 records by default, with a maximum of 500. New events appear on refresh. Restart from the newest page when changing filters or upgrading the client. Migration 024 adds an index over existing deliveries. Schedule the index build when dispatchers can tolerate a write pause.
+Send a stable `Idempotency-Key` on REST `POST /hub` to make retries safe. Connect registration, removal and replay require an `idempotency_key`. Use a fresh key for each action and retry an unconfirmed action with the same request and key. See [integration inventory](#integration-inventory) for subscription paging and the rollout sequence.
+
+Use `ListWebhookDeliveries` with a subscription ID, an optional lowercase status (`pending`, `delivered`, `dead_letter`) and the previous response’s `next_page_token`. Each page returns up to 50 records by default, with a maximum of 500. New events appear on refresh. Restart from the newest page when changing filters or upgrading the client. Migration 024 adds an index over existing deliveries. Schedule the index build when dispatchers can tolerate a write pause.
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.
 
@@ -282,9 +284,17 @@ A workflow history belongs to the worker generation that started it. The current
 
 Before shipping a workflow change, build the worker and run `node workers/worker-ts/scripts/replay-triage.mjs`. The replay covers an automatic remediation and a supervised action whose notification never arrived. Incompatible changes need a new queue and a cutover plan. A successful fresh start alone cannot establish replay safety.
 
+## Integration inventory
+
+Migration 055 builds creation-time indexes on `connector_bindings` and `tmf_hub_subscriptions`. Allow for blocked writes while the indexes build. Pause new remediation and registration work, drain in-flight binding lookups and deploy the control plane, worker and web client together. Restart lists from page one and discard saved offset tokens. A worker that reads a single page can miss a second matching binding.
+
+`ListConnectorBindings` and `ListHubSubscriptions` return the newest registrations first, with descending UUIDs breaking timestamp ties. Both default to 100 rows and cap each page at 500. Continue with `next_page_token` and keep the same tenant and TMF API filter. Use `include_total_count` when a count is needed. A count describes one read. Pages do not share a database snapshot. Refresh from the start for newer registrations.
+
+Automatic remediation checks every page before selecting a connector. If the worker reports `connector_bindings_unavailable`, check the connection to the control plane and confirm the binding inventory has stopped changing. Review the proposed operation again before resubmitting it.
+
 ## Connector bindings
 
-Deploy the client and control plane together. Register each binding under a unique name for its tenant and connector type. Control-plane credentials and inbound webhook keys must reference a secret at `openbao://tenants/<tenant-id>/<key>`. Use an edge credential on an edge binding, or select `in_cluster_service_account` for local Kubernetes and leave the credential and API URL empty.
+Register each binding under a unique name for its tenant and connector type. Supply a fresh `idempotency_key` and reuse it with the same payload if the reply is lost. Control-plane credentials and inbound webhook keys must reference a secret at `openbao://tenants/<tenant-id>/<key>`. Use an edge credential on an edge binding, or select `in_cluster_service_account` for local Kubernetes and leave the credential and API URL empty.
 
 To update or delete a binding, send the `expected_version` shown by the last read and a fresh `idempotency_key`. Retry a lost response with the same request and key. If the server returns `ABORTED`, refresh the binding and review the new version before deciding whether to act. Pausing stops new work and retains inventory. Drain submitted tasks before deletion. Deletion withdraws this binding’s nodes and links, including those of a paused binding. Shared items keep contributions from other sources. The command reports the withdrawal count in its audit entry and removes the binding’s authorization relationships. Before deletion, export any history that must retain the binding UUID. The assertion log keeps the connector type and clears the deleted binding reference. Retire its secret separately in the credential store.
 

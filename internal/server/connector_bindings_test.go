@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -49,7 +50,7 @@ func testBindingChanges(t *testing.T, state *State, tenant, actor string) {
 		t.Fatalf("register retry changed result: %v", err)
 	}
 	binding := reg.Msg.Binding
-	pause := &v1.UpdateConnectorBindingRequest{IdempotencyKey: "pause", TenantId: tenant, ConnectorBindingId: binding.Id, ExpectedVersion: binding.Version, Enabled: proto.Bool(false)}
+	pause := &v1.UpdateConnectorBindingRequest{IdempotencyKey: "pause", TenantId: tenant, ConnectorBindingId: strings.ToUpper(binding.Id), ExpectedVersion: binding.Version, Enabled: proto.Bool(false)}
 	updated, err := cp.UpdateConnectorBinding(ctx, v101AuthReq(pause, token))
 	if err != nil || updated.Msg.Binding.Version != binding.Version+1 || updated.Msg.Binding.Enabled {
 		t.Fatalf("pause: %v %v", updated, err)

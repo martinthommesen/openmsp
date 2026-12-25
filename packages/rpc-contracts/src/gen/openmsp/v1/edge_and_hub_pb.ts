@@ -293,6 +293,9 @@ export const GetConnectorBindingResponseSchema: GenMessage<GetConnectorBindingRe
   messageDesc(file_openmsp_v1_edge_and_hub, 6);
 
 /**
+ * Newest creation first, then descending ID. Continue with next_page_token
+ * under the same tenant. Pages default to 100 bindings and cap at 500.
+ *
  * @generated from message openmsp.v1.ListConnectorBindingsRequest
  */
 export type ListConnectorBindingsRequest = Message<"openmsp.v1.ListConnectorBindingsRequest"> & {
@@ -906,6 +909,10 @@ export const UnregisterHubSubscriptionResponseSchema: GenMessage<UnregisterHubSu
   messageDesc(file_openmsp_v1_edge_and_hub, 27);
 
 /**
+ * Newest registration first, then descending ID. Continue with next_page_token
+ * under the same tenant and optional case-insensitive TMF API code.
+ * Pages default to 100 subscriptions and cap at 500.
+ *
  * @generated from message openmsp.v1.ListHubSubscriptionsRequest
  */
 export type ListHubSubscriptionsRequest = Message<"openmsp.v1.ListHubSubscriptionsRequest"> & {
@@ -1542,8 +1549,9 @@ export const EdgeTaskResultStatusSchema: GenEnum<EdgeTaskResultStatus> = /*@__PU
   enumDesc(file_openmsp_v1_edge_and_hub, 0);
 
 /**
- * ConnectorService runs ONLY on the authenticated Control Plane port (8080) —
- * NEVER on the untrusted EdgeGateway port (8444)!
+ * ConnectorService runs on the authenticated control plane (8080).
+ * Register, update and delete require an idempotency key. Retry an
+ * unconfirmed command with the same key and unchanged request.
  *
  * @generated from service openmsp.v1.ConnectorService
  */
@@ -1636,7 +1644,9 @@ export const EdgeGatewayService: GenService<{
   serviceDesc(file_openmsp_v1_edge_and_hub, 1);
 
 /**
- * EventHubService manages TMF Open API v5 `/hub` webhook subscriptions & DLQs.
+ * EventHubService manages TMF Open API v5 /hub subscriptions and dead letters.
+ * Registration, removal and replay require an idempotency key. Retry an
+ * unconfirmed command with the same key and unchanged request.
  *
  * @generated from service openmsp.v1.EventHubService
  */

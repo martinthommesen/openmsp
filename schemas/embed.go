@@ -164,6 +164,9 @@ var PostgresTraceNotifications string
 //go:embed postgres/054_approval_deadlines.sql
 var PostgresApprovalDeadlines string
 
+//go:embed postgres/055_integration_history.sql
+var PostgresIntegrationHistory string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -238,5 +241,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "052_execution_history.sql", SQL: PostgresExecutionHistory},
 		{Version: "053_trace_notifications.sql", SQL: PostgresTraceNotifications},
 		{Version: "054_approval_deadlines.sql", SQL: PostgresApprovalDeadlines},
+		{Version: "055_integration_history.sql", SQL: PostgresIntegrationHistory},
 	}
 }

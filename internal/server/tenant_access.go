@@ -518,6 +518,14 @@ type tenantScope struct {
 	session postgres.SessionContext
 }
 
+func requiredUUID(raw, field string) (string, error) {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if !id.IsUUID(key) {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New(field+" must be a UUID"))
+	}
+	return key, nil
+}
+
 func (s *State) adminCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
 	return s.commandScope(ctx, h, tenant, key, PermManageTenantAdmin)
 }
@@ -544,6 +552,11 @@ func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, p
 	if err != nil {
 		return tenantScope{}, err
 	}
+	return s.tenantScopeForCaller(ctx, caller, h, tenant, permission, write)
+}
+
+func (s *State) tenantScopeForCaller(ctx context.Context, caller CallerPrincipal, h http.Header, tenant string, permission Permission, write bool) (tenantScope, error) {
+	var err error
 	tenant = s.ResolveTenantIDContext(ctx, tenant)
 	scope := tenantScope{tenant: tenant, caller: caller}
 	target := ""

@@ -6,8 +6,9 @@ import "google/protobuf/timestamp.proto";
 import "openmsp/v1/common.proto";
 import "openmsp/v1/topology.proto";
 
-// ConnectorService runs ONLY on the authenticated Control Plane port (8080) —
-// NEVER on the untrusted EdgeGateway port (8444)!
+// ConnectorService runs on the authenticated control plane (8080).
+// Register, update and delete require an idempotency key. Retry an
+// unconfirmed command with the same key and unchanged request.
 service ConnectorService {
   rpc RegisterConnectorBinding(RegisterConnectorBindingRequest) returns (RegisterConnectorBindingResponse);
   rpc UpdateConnectorBinding(UpdateConnectorBindingRequest) returns (UpdateConnectorBindingResponse);
@@ -27,7 +28,9 @@ service EdgeGatewayService {
   rpc StreamEdgeAssertions(stream StreamEdgeAssertionsRequest) returns (StreamEdgeAssertionsResponse);
 }
 
-// EventHubService manages TMF Open API v5 `/hub` webhook subscriptions & DLQs.
+// EventHubService manages TMF Open API v5 /hub subscriptions and dead letters.
+// Registration, removal and replay require an idempotency key. Retry an
+// unconfirmed command with the same key and unchanged request.
 service EventHubService {
   rpc RegisterHubSubscription(RegisterHubSubscriptionRequest) returns (RegisterHubSubscriptionResponse);
   rpc GetHubSubscription(GetHubSubscriptionRequest) returns (GetHubSubscriptionResponse);
@@ -106,6 +109,8 @@ message GetConnectorBindingResponse {
   ConnectorBinding binding = 1;
 }
 
+// Newest creation first, then descending ID. Continue with next_page_token
+// under the same tenant. Pages default to 100 bindings and cap at 500.
 message ListConnectorBindingsRequest {
   string tenant_id = 1;
   PageRequest page = 2;
@@ -252,6 +257,9 @@ message UnregisterHubSubscriptionResponse {
   AuditSeal audit_seal = 1;
 }
 
+// Newest registration first, then descending ID. Continue with next_page_token
+// under the same tenant and optional case-insensitive TMF API code.
+// Pages default to 100 subscriptions and cap at 500.
 message ListHubSubscriptionsRequest {
   string tenant_id = 1;
   string tmf_api_code = 2;

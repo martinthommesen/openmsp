@@ -268,6 +268,54 @@ export type RemediationBindingResolutionResult =
       readonly sourceConnectorBindingId: string
     }
 
+// A late page can overturn an apparent match. Keep only IDs and ranking
+// state, and discard the decision if the inventory changes during the scan.
+function scanBindings(
+  tenantId: string,
+  visit: (binding: ConnectorBinding) => void,
+) {
+  return Effect.gen(function* () {
+    const rpc = yield* OpenMspRpc
+    const cursors = new Set<string>()
+    const ids = new Set<string>()
+    let total: bigint | undefined
+    let pageToken = ""
+    for (;;) {
+      const result = yield* callRpc(
+        "ConnectorService.ListConnectorBindings",
+        (signal) =>
+          rpc.connector.listConnectorBindings(
+            {
+              tenantId,
+              page: { pageToken, pageSize: 500, includeTotalCount: true },
+            },
+            { signal },
+          ),
+      ).pipe(Effect.option)
+      if (Option.isNone(result)) return false
+      const { bindings, page } = result.value
+      if (!page) return false
+      total ??= page.totalCount
+      if (page.totalCount !== total) return false
+      for (const binding of bindings) {
+        if (!binding.id || binding.tenantId !== tenantId || ids.has(binding.id))
+          return false
+        ids.add(binding.id)
+        visit(binding)
+      }
+      pageToken = page.nextPageToken
+      if (!pageToken) return BigInt(ids.size) === total
+      if (
+        !bindings.length ||
+        BigInt(ids.size) >= total ||
+        cursors.has(pageToken)
+      )
+        return false
+      cursors.add(pageToken)
+    }
+  })
+}
+
 // The alarm source is provenance only. Each remediation must have its own
 // enabled binding for the tenant, tool and destination.
 export const resolveRemediationConnectorBinding = (params: {
@@ -282,7 +330,6 @@ export const resolveRemediationConnectorBinding = (params: {
   readonly k8sConnectorEnabled: boolean
 }): Effect.Effect<RemediationBindingResolutionResult, never, OpenMspRpc> =>
   Effect.gen(function* () {
-    const rpc = yield* OpenMspRpc
     const initialId = params.initialConnectorBindingId.trim()
     let sourceBindingId = (params.initialSourceConnectorBindingId ?? "").trim()
 
@@ -376,74 +423,48 @@ export const resolveRemediationConnectorBinding = (params: {
       }
     }
 
-    const listOpt = yield* callRpc(
-      "ConnectorService.ListConnectorBindings",
-      (signal) =>
-        rpc.connector.listConnectorBindings(
-          { tenantId: params.tenantId },
-          { signal },
-        ),
-    ).pipe(Effect.option)
-    if (Option.isNone(listOpt)) {
-      return {
-        ok: false as const,
-        reason: "connector_bindings_unavailable",
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    const candidates = listOpt.value.bindings.filter(
-      (b) =>
-        b.enabled &&
-        !b.connectorType.startsWith("observability.") &&
-        compatibleTypes.has(b.connectorType) &&
-        inScope(b),
-    )
-
-    if (candidates.length === 0) {
-      return {
-        ok: false as const,
-        reason: `no_remediation_connector_binding_for_tool:${params.proposedToolName}`,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    if (candidates.length === 1) {
-      return {
-        ok: true as const,
-        binding: candidates[0]!,
-        sourceConnectorBindingId: sourceBindingId,
-      }
-    }
-
-    const scored = candidates
-      .map((binding) => ({
+    let best: ConnectorBinding | undefined
+    let bestScore = -1
+    let tiedIds: string[] = []
+    const complete = yield* scanBindings(params.tenantId, (binding) => {
+      if (
+        !binding.enabled ||
+        !compatibleTypes.has(binding.connectorType) ||
+        !inScope(binding)
+      )
+        return
+      const score = scoreRemediationBindingCandidate(
         binding,
-        score: scoreRemediationBindingCandidate(
-          binding,
-          params.targetResourceUri,
-          params.toolInput,
-        ),
-      }))
-      .sort((a, b) => b.score - a.score)
-
-    const best = scored[0]!
-    const runnerUp = scored[1]!
-    if (best.score > runnerUp.score) {
+        params.targetResourceUri,
+        params.toolInput,
+      )
+      if (score > bestScore) {
+        best = binding
+        bestScore = score
+        tiedIds = [binding.id]
+      } else if (score === bestScore) {
+        tiedIds.push(binding.id)
+      }
+    })
+    if (!complete || !best) {
       return {
-        ok: true as const,
-        binding: best.binding,
+        ok: false as const,
+        reason: !complete
+          ? "connector_bindings_unavailable"
+          : `no_remediation_connector_binding_for_tool:${params.proposedToolName}`,
         sourceConnectorBindingId: sourceBindingId,
       }
     }
-
-    const tiedIds = scored
-      .filter((s) => s.score === best.score)
-      .map((s) => s.binding.id)
-      .sort()
+    if (tiedIds.length > 1) {
+      return {
+        ok: false as const,
+        reason: `ambiguous_remediation_connector_bindings:${tiedIds.sort().join(",")}`,
+        sourceConnectorBindingId: sourceBindingId,
+      }
+    }
     return {
-      ok: false as const,
-      reason: `ambiguous_remediation_connector_bindings:${tiedIds.join(",")}`,
+      ok: true as const,
+      binding: best,
       sourceConnectorBindingId: sourceBindingId,
     }
   })

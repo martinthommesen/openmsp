@@ -265,6 +265,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
             },
           }),
           listConnectorBindings: (req) => ({
+            page: { totalCount: 3n },
             bindings: [
               {
                 id: DEMO_IDS.connectorFjordBankProm,

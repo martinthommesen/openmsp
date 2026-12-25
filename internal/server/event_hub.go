@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,18 +31,15 @@ func isSupportedHubTMFAPICode(code string) bool {
 }
 
 func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *connect.Request[v1.RegisterHubSubscriptionRequest]) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	return s.registerHubSubscription(ctx, caller, req.Msg)
+	return s.registerHubSubscription(ctx, scope, req.Msg)
 }
 
-func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, caller CallerPrincipal, input *v1.RegisterHubSubscriptionRequest) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
-	tenantID := s.State.ResolveTenantIDContext(ctx, input.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
-		return nil, err
-	}
+func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, scope tenantScope, input *v1.RegisterHubSubscriptionRequest) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
 	tmfCode := strings.ToUpper(strings.TrimSpace(input.TmfApiCode))
 	if !isSupportedHubTMFAPICode(tmfCode) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported tmf_api_code %q; supported TMF v5 APIs are TMF621, TMF632, TMF633, TMF635, TMF638, TMF639, TMF641, TMF642, TMF655, TMF656, TMF669", input.TmfApiCode))
@@ -77,10 +73,6 @@ func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, caller
 		}
 		auditFields := map[string]any{"tmf_api": tmfCode, "callback_host": destination.Host}
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
 			stored, uErr := s.State.PGStore.UpsertHubSubscription(ctx, sess, sub, signingRef, createdSeq)
 			if uErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, uErr)
@@ -117,58 +109,54 @@ func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, caller
 }
 
 func (s *ControlPlaneServer) GetHubSubscription(ctx context.Context, req *connect.Request[v1.GetHubSubscriptionRequest]) (*connect.Response[v1.GetHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	st, m := s.State, req.Msg
+	scope, err := st.tenantScope(ctx, req.Header(), m.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
+	key, err := requiredUUID(m.SubscriptionId, "subscription_id")
+	if err != nil {
 		return nil, err
 	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
+	var item *v1.HubSubscription
+	if db := st.PGStore; db != nil {
+		item, err = db.GetHubSubscription(ctx, scope.session, scope.tenant, key)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
-		sub, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tenantID, req.Msg.SubscriptionId)
-		if gErr != nil {
-			return nil, mapStoreErrorToConnect(gErr)
+	} else {
+		st.mu.RLock()
+		defer st.mu.RUnlock()
+		current := st.hubSubscriptions[key]
+		if current == nil || current.TenantId != scope.tenant {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 		}
-		return connect.NewResponse(&v1.GetHubSubscriptionResponse{Subscription: sub}), nil
+		item = proto.CloneOf(current)
 	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	sub, ok := s.State.hubSubscriptions[req.Msg.SubscriptionId]
-	if !ok || sub.TenantId != tenantID {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
-	}
-	return connect.NewResponse(&v1.GetHubSubscriptionResponse{Subscription: proto.Clone(sub).(*v1.HubSubscription)}), nil
+	return connect.NewResponse(&v1.GetHubSubscriptionResponse{Subscription: item}), nil
 }
 
 func (s *ControlPlaneServer) UnregisterHubSubscription(ctx context.Context, req *connect.Request[v1.UnregisterHubSubscriptionRequest]) (*connect.Response[v1.UnregisterHubSubscriptionResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	return s.unregisterHubSubscription(ctx, caller, req.Msg)
+	return s.unregisterHubSubscription(ctx, scope, req.Msg)
 }
 
-func (s *ControlPlaneServer) unregisterHubSubscription(ctx context.Context, caller CallerPrincipal, input *v1.UnregisterHubSubscriptionRequest) (*connect.Response[v1.UnregisterHubSubscriptionResponse], error) {
-	tenantID := s.State.ResolveTenantIDContext(ctx, input.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
+func (s *ControlPlaneServer) unregisterHubSubscription(ctx context.Context, scope tenantScope, input *v1.UnregisterHubSubscriptionRequest) (*connect.Response[v1.UnregisterHubSubscriptionResponse], error) {
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
+	subscriptionID, err := requiredUUID(input.SubscriptionId, "subscription_id")
+	if err != nil {
 		return nil, err
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceUnregisterHubSubscriptionProcedure, input.IdempotencyKey, input, func(ctx context.Context) (*v1.UnregisterHubSubscriptionResponse, error) {
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			api, err := s.State.PGStore.DeleteHubSubscription(ctx, sess, tenantID, input.SubscriptionId)
+			api, err := s.State.PGStore.DeleteHubSubscription(ctx, sess, tenantID, subscriptionID)
 			if err != nil {
 				return nil, err
 			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "hub.unsubscribed", "openmsp://hub/"+input.SubscriptionId, map[string]any{"id": input.SubscriptionId, "tmf_api": api})
+			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "hub.unsubscribed", "openmsp://hub/"+subscriptionID, map[string]any{"id": subscriptionID, "tmf_api": api})
 			if aErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, aErr)
 			}
@@ -176,63 +164,61 @@ func (s *ControlPlaneServer) unregisterHubSubscription(ctx context.Context, call
 		}
 		s.State.mu.Lock()
 		defer s.State.mu.Unlock()
-		sub, ok := s.State.hubSubscriptions[input.SubscriptionId]
+		sub, ok := s.State.hubSubscriptions[subscriptionID]
 		if !ok || sub.TenantId != tenantID {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 		}
-		delete(s.State.hubSubscriptions, input.SubscriptionId)
-		delete(s.State.hubSecretRefs, input.SubscriptionId)
-		delete(s.State.webhookDeliveries, input.SubscriptionId)
-		s.State.memWebhookQueue = slices.DeleteFunc(s.State.memWebhookQueue, func(p *memQueuedWebhook) bool { return p.Record.SubscriptionId == input.SubscriptionId })
-		delete(s.State.hubSubCreatedSeq, input.SubscriptionId)
-		delete(s.State.hubSubLastDispatchedSeq, input.SubscriptionId)
-		seal := s.State.appendAuditLocked(tenantID, caller, "hub.unsubscribed", "openmsp://hub/"+input.SubscriptionId, map[string]any{"id": input.SubscriptionId, "tmf_api": sub.TmfApiCode})
+		delete(s.State.hubSubscriptions, subscriptionID)
+		delete(s.State.hubSecretRefs, subscriptionID)
+		delete(s.State.webhookDeliveries, subscriptionID)
+		s.State.memWebhookQueue = slices.DeleteFunc(s.State.memWebhookQueue, func(p *memQueuedWebhook) bool { return p.Record.SubscriptionId == subscriptionID })
+		delete(s.State.hubSubCreatedSeq, subscriptionID)
+		delete(s.State.hubSubLastDispatchedSeq, subscriptionID)
+		seal := s.State.appendAuditLocked(tenantID, caller, "hub.unsubscribed", "openmsp://hub/"+subscriptionID, map[string]any{"id": subscriptionID, "tmf_api": sub.TmfApiCode})
 		return &v1.UnregisterHubSubscriptionResponse{AuditSeal: seal}, nil
 	})
 }
 
 func (s *ControlPlaneServer) ListHubSubscriptions(ctx context.Context, req *connect.Request[v1.ListHubSubscriptionsRequest]) (*connect.Response[v1.ListHubSubscriptionsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	st, m := s.State, req.Msg
+	scope, err := st.tenantScope(ctx, req.Header(), m.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
-		return nil, err
+	code := strings.ToUpper(strings.TrimSpace(m.TmfApiCode))
+	if code != "" && !isSupportedHubTMFAPICode(code) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unsupported TMF API code"))
 	}
-	var out []*v1.HubSubscription
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		var lErr error
-		out, lErr = s.State.PGStore.ListHubSubscriptions(ctx, sess, tenantID, req.Msg.TmfApiCode)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
+	w, err := eventWindow(m.Page)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	var items []*v1.HubSubscription
+	var total int64
+	if db := st.PGStore; db != nil {
+		items, total, err = db.ListHubSubscriptions(ctx, scope.session, scope.tenant, code, w)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
 		}
 	} else {
-		s.State.mu.RLock()
-		for _, sub := range s.State.hubSubscriptions {
-			if sub.TenantId == tenantID && (req.Msg.TmfApiCode == "" || strings.EqualFold(sub.TmfApiCode, req.Msg.TmfApiCode)) {
-				out = append(out, proto.Clone(sub).(*v1.HubSubscription))
+		st.mu.RLock()
+		for _, item := range st.hubSubscriptions {
+			if item.TenantId == scope.tenant && (code == "" || item.TmfApiCode == code) {
+				items = append(items, item)
 			}
 		}
-		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+		items, total = memoryEvents(items, w, (*v1.HubSubscription).GetCreatedAt)
+		st.mu.RUnlock()
 	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListHubSubscriptionsResponse{Subscriptions: paged, Page: pageResp}), nil
+	items, page := eventPage(items, w, total, (*v1.HubSubscription).GetCreatedAt)
+	return connect.NewResponse(&v1.ListHubSubscriptionsResponse{Subscriptions: items, Page: page}), nil
 }
 
 func deliveryCursor(subscriptionID, status string, before int64) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(subscriptionID + ":" + status + ":" + strconv.FormatInt(before, 10)))
 }
 
-func deliveryWindow(req *v1.ListWebhookDeliveriesRequest) (postgres.DeliveryWindow, error) {
+func deliveryWindow(req *v1.ListWebhookDeliveriesRequest, subscriptionID string) (postgres.DeliveryWindow, error) {
 	page := req.Page
 	limit := page.GetPageSize()
 	if limit == 0 {
@@ -242,9 +228,6 @@ func deliveryWindow(req *v1.ListWebhookDeliveriesRequest) (postgres.DeliveryWind
 	if limit < 1 || page.GetOffset() != 0 {
 		return window, errors.New("use a positive page size and the returned page token for delivery history")
 	}
-	if !id.IsUUID(req.SubscriptionId) {
-		return window, errors.New("a valid subscription_id is required")
-	}
 	switch req.Status {
 	case "", "pending", "delivered", "dead_letter":
 	default:
@@ -252,7 +235,7 @@ func deliveryWindow(req *v1.ListWebhookDeliveriesRequest) (postgres.DeliveryWind
 	}
 	if token := page.GetPageToken(); token != "" {
 		buf, err := base64.RawURLEncoding.DecodeString(token)
-		tail, match := strings.CutPrefix(string(buf), req.SubscriptionId+":"+req.Status+":")
+		tail, match := strings.CutPrefix(string(buf), subscriptionID+":"+req.Status+":")
 		n, parseErr := strconv.ParseInt(tail, 10, 64)
 		if err != nil || !match || parseErr != nil || n <= 0 {
 			return window, errors.New("invalid page token for this subscription and status")
@@ -263,39 +246,36 @@ func deliveryWindow(req *v1.ListWebhookDeliveriesRequest) (postgres.DeliveryWind
 }
 
 func (s *ControlPlaneServer) ListWebhookDeliveries(ctx context.Context, req *connect.Request[v1.ListWebhookDeliveriesRequest]) (*connect.Response[v1.ListWebhookDeliveriesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermReadOperational, false)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, ExtractMinZedToken(req.Header())); err != nil {
+	tenantID, sess := scope.tenant, scope.session
+	subscriptionID, err := requiredUUID(req.Msg.SubscriptionId, "subscription_id")
+	if err != nil {
 		return nil, err
 	}
-	window, err := deliveryWindow(req.Msg)
+	window, err := deliveryWindow(req.Msg, subscriptionID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	page := &v1.PageResponse{}
 	var recs []*v1.WebhookDeliveryRecord
 	if db := s.State.PGStore; db != nil {
-		sess, err := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := db.GetHubSubscription(ctx, sess, tenantID, req.Msg.SubscriptionId); err != nil {
+		if _, err := db.GetHubSubscription(ctx, sess, tenantID, subscriptionID); err != nil {
 			return nil, mapStoreErrorToConnect(err)
 		}
-		recs, page.TotalCount, err = db.ListWebhookDeliveries(ctx, sess, tenantID, req.Msg.SubscriptionId, req.Msg.Status, window)
+		recs, page.TotalCount, err = db.ListWebhookDeliveries(ctx, sess, tenantID, subscriptionID, req.Msg.Status, window)
 		if err != nil {
 			return nil, mapStoreErrorToConnect(err)
 		}
 	} else {
 		s.State.mu.RLock()
 		defer s.State.mu.RUnlock()
-		if sub := s.State.hubSubscriptions[req.Msg.SubscriptionId]; sub == nil || sub.TenantId != tenantID {
+		if sub := s.State.hubSubscriptions[subscriptionID]; sub == nil || sub.TenantId != tenantID {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 		}
-		rows := s.State.webhookDeliveries[req.Msg.SubscriptionId]
+		rows := s.State.webhookDeliveries[subscriptionID]
 		for i := len(rows) - 1; i >= 0; i-- {
 			r := rows[i]
 			if r == nil || req.Msg.Status != "" && req.Msg.Status != r.Status {
@@ -314,46 +294,40 @@ func (s *ControlPlaneServer) ListWebhookDeliveries(ctx context.Context, req *con
 	}
 	if len(recs) == window.Limit {
 		recs = recs[:window.Limit-1]
-		page.NextPageToken = deliveryCursor(req.Msg.SubscriptionId, req.Msg.Status, recs[len(recs)-1].Id)
+		page.NextPageToken = deliveryCursor(subscriptionID, req.Msg.Status, recs[len(recs)-1].Id)
 	}
 	return connect.NewResponse(&v1.ListWebhookDeliveriesResponse{Deliveries: recs, Page: page}), nil
 }
 
 func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req *connect.Request[v1.ReplayDeadLetterDeliveriesRequest]) (*connect.Response[v1.ReplayDeadLetterDeliveriesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageTenantAdmin, true); err != nil {
+	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
+	subscriptionID, err := requiredUUID(req.Msg.SubscriptionId, "subscription_id")
+	if err != nil {
 		return nil, err
-	}
-	if !id.IsUUID(req.Msg.SubscriptionId) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a valid subscription_id is required"))
 	}
 	res, err := runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.EventHubServiceReplayDeadLetterDeliveriesProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.ReplayDeadLetterDeliveriesResponse, error) {
 		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageTenantAdmin, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if _, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tenantID, req.Msg.SubscriptionId); gErr != nil {
+			if _, gErr := s.State.PGStore.GetHubSubscription(ctx, sess, tenantID, subscriptionID); gErr != nil {
 				return nil, gErr
 			}
-			cnt, rErr := s.State.PGStore.ReplayDeadLetterDeliveries(ctx, sess, tenantID, req.Msg.SubscriptionId)
+			cnt, rErr := s.State.PGStore.ReplayDeadLetterDeliveries(ctx, sess, tenantID, subscriptionID)
 			if rErr != nil {
 				return nil, connect.NewError(connect.CodeInternal, rErr)
 			}
 			return &v1.ReplayDeadLetterDeliveriesResponse{RequeuedCount: cnt}, nil
 		}
 		s.State.mu.Lock()
-		sub, ok := s.State.hubSubscriptions[req.Msg.SubscriptionId]
+		sub, ok := s.State.hubSubscriptions[subscriptionID]
 		if !ok || sub.TenantId != tenantID {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("hub subscription not found"))
 		}
 		count := int32(0)
-		for _, rec := range s.State.webhookDeliveries[req.Msg.SubscriptionId] {
+		for _, rec := range s.State.webhookDeliveries[subscriptionID] {
 			if strings.EqualFold(rec.Status, "dead_letter") {
 				rec.Status = "pending"
 				rec.AttemptCount = 0
@@ -370,7 +344,7 @@ func (s *ControlPlaneServer) ReplayDeadLetterDeliveries(ctx context.Context, req
 	}
 	// A replay commits its queue changes and response first. Parallel HTTP
 	// completions must each acquire a separate database transaction.
-	if _, _, err := s.State.processPendingWebhooksScopedAt(ctx, tenantID, req.Msg.SubscriptionId, time.Now().UTC()); err != nil {
+	if _, _, err := s.State.processPendingWebhooksScopedAt(ctx, tenantID, subscriptionID, time.Now().UTC()); err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("deliveries requeued, retry with the same key: %w", err))
 	}
 	return res, nil

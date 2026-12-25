@@ -793,7 +793,12 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 		if tid == "" {
 			tid = caller.BoundTenantID
 		}
-		res, err := s.registerHubSubscription(ctx, caller, &v1.RegisterHubSubscriptionRequest{
+		scope, err := s.State.tenantScopeForCaller(ctx, caller, r.Header, tid, PermManageTenantAdmin, true)
+		if err != nil {
+			writeTMFConnectError(w, err)
+			return
+		}
+		res, err := s.registerHubSubscription(ctx, scope, &v1.RegisterHubSubscriptionRequest{
 			TenantId: tid, TmfApiCode: tmfCode, CallbackUrl: body.Callback, QueryFilter: body.Query, IdempotencyKey: extractTMFIdempotencyKey(r, ""),
 		})
 		if err != nil {
@@ -813,7 +818,7 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			return
 		}
 		ctx := r.Context()
-		subID := strings.TrimPrefix(r.URL.Path, hubPath+"/")
+		subID := strings.ToLower(strings.TrimPrefix(r.URL.Path, hubPath+"/"))
 		if !id.IsUUID(subID) {
 			writeTMFError(w, http.StatusNotFound, "404", "hub subscription not found")
 			return
@@ -846,7 +851,12 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath, api
 			writeTMFEntity(w, r, http.StatusOK, hubSubscriptionToTMF(basePath, hubPath, sub))
 			return
 		}
-		_, err := s.unregisterHubSubscription(ctx, caller, &v1.UnregisterHubSubscriptionRequest{
+		scope, err := s.State.tenantScopeForCaller(ctx, caller, r.Header, sub.TenantId, PermManageTenantAdmin, true)
+		if err != nil {
+			writeTMFConnectError(w, err)
+			return
+		}
+		_, err = s.unregisterHubSubscription(ctx, scope, &v1.UnregisterHubSubscriptionRequest{
 			TenantId: sub.TenantId, SubscriptionId: subID, IdempotencyKey: extractTMFIdempotencyKey(r, ""),
 		})
 		if err != nil {

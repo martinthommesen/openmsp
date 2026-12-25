@@ -1169,6 +1169,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	leadConnA := openmspv1connect.NewConnectorServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
 	// Cross-tenant OpenBao secret path traversal MUST be rejected by PostgreSQL CHECK constraint!
 	if _, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey: id.NewV7(),
 		TenantId:       id.DemoTenantOsloLogisticsID,
 		ConnectorType:  "gitops.argocd",
 		Name:           "Cross-Tenant Secret Steal Probe",
@@ -1178,6 +1179,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatal("expected PostgreSQL connector_bindings CHECK constraint to reject cross-tenant openbao:// secret_ref_uri")
 	}
 	argoBind, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey: id.NewV7(),
 		TenantId:       id.DemoTenantOsloLogisticsID,
 		ConnectorType:  "gitops.argocd",
 		Name:           "Oslo ArgoCD Staging GitOps",
@@ -1188,6 +1190,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("RegisterConnectorBinding(gitops.argocd) failed: err=%v res=%+v", err, argoBind)
 	}
 	otelBind, err := leadConnA.RegisterConnectorBinding(ctx, connect.NewRequest(&v1.RegisterConnectorBindingRequest{
+		IdempotencyKey: id.NewV7(),
 		TenantId:       id.DemoTenantOsloLogisticsID,
 		ConnectorType:  "observability.otel",
 		Name:           "Oslo OTel Discovery Collector",

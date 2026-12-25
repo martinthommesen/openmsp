@@ -102,7 +102,7 @@ func (s *ControlPlaneServer) orderBindings(ctx context.Context, sess postgres.Se
 		if err != nil {
 			return nil, err
 		}
-		return db.ListConnectorBindings(ctx, reader, tenant)
+		return db.EnabledConnectorBindings(ctx, reader, tenant)
 	}
 	// The caller holds the state lock while resolving the entire catalog.
 	return slices.Collect(maps.Values(s.State.connectors)), nil

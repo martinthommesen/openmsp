@@ -7,6 +7,8 @@ import {
   OpenMspRpc,
   makeClientsFromTransport,
   type ConnectorBinding,
+  type ListConnectorBindingsRequest,
+  type ListConnectorBindingsResponse,
 } from "@openmsp/rpc-contracts"
 import { Effect } from "effect"
 import { expect, it } from "vitest"
@@ -24,13 +26,24 @@ const binding = (id: string, cluster: string, namespace = "payments") =>
       namespaces: [namespace],
     }),
   })
+type List = (req: ListConnectorBindingsRequest) => {
+  bindings: ConnectorBinding[]
+  page?: Pick<
+    NonNullable<ListConnectorBindingsResponse["page"]>,
+    "totalCount" | "nextPageToken"
+  >
+}
+
 const resolve = (
-  bindings: ConnectorBinding[],
+  bindings: ConnectorBinding[] | List,
   initialBinding?: ConnectorBinding,
 ) => {
   const transport = createRouterTransport(({ service }) =>
     service(ConnectorService, {
-      listConnectorBindings: () => ({ bindings }),
+      listConnectorBindings:
+        typeof bindings === "function"
+          ? bindings
+          : () => ({ bindings, page: { totalCount: BigInt(bindings.length) } }),
     }),
   )
   return Effect.runPromise(
@@ -66,4 +79,68 @@ it("requires matching cluster and namespace even for single and explicitly pinne
   expect(await resolve([eligible, binding("east2", "blue")])).toMatchObject({
     ok: false,
   })
+})
+
+it("checks later pages for a matching binding and equally good competitors", async () => {
+  const scan = (cluster: string) => {
+    const seen: string[] = []
+    const list: List = ({ tenantId, page }) => {
+      expect(tenantId).toBe("tenant")
+      expect(page?.includeTotalCount).toBe(true)
+      expect(page?.pageSize).toBeGreaterThan(0)
+      expect(page?.pageSize).toBeLessThanOrEqual(500)
+      const token = page!.pageToken
+      seen.push(token)
+      return {
+        bindings: [token ? binding("a", "blue") : binding("z", cluster)],
+        page: { nextPageToken: token ? "" : "older", totalCount: 2n },
+      }
+    }
+    return resolve(list).then((result) => {
+      expect(seen).toEqual(["", "older"])
+      return result
+    })
+  }
+  expect(await scan("green")).toMatchObject({ ok: true, binding: { id: "a" } })
+  expect(await scan("blue")).toMatchObject({
+    ok: false,
+    reason: "ambiguous_remediation_connector_bindings:a,z",
+  })
+})
+
+it("never chooses from a partial, looping or inconsistent connector inventory", async () => {
+  const eligible = binding("eligible", "blue")
+  const other = binding("other", "green")
+  const first = {
+    bindings: [eligible],
+    page: { nextPageToken: "older", totalCount: 3n },
+  }
+  const incomplete: List[] = [
+    () => {
+      throw new Error("offline")
+    },
+    () => ({ bindings: [other] }),
+    () => ({
+      bindings: [other],
+      page: { nextPageToken: "older", totalCount: 3n },
+    }),
+    () => ({ bindings: [other], page: { nextPageToken: "", totalCount: 3n } }),
+    () => ({ bindings: [other], page: { nextPageToken: "", totalCount: 2n } }),
+    () => ({
+      bindings: [other, eligible],
+      page: { nextPageToken: "", totalCount: 3n },
+    }),
+  ]
+  for (const next of incomplete) {
+    let calls = 0
+    const result = await resolve((req) => {
+      if (++calls > 2) throw new Error("unbounded scan")
+      return req.page?.pageToken ? next(req) : first
+    })
+    expect(result).toMatchObject({
+      ok: false,
+      reason: "connector_bindings_unavailable",
+    })
+    expect(calls).toBe(2)
+  }
 })

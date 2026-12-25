@@ -110,7 +110,7 @@ func (s *ControlPlaneServer) findConnectorForToolLocked(tenantID, toolName, payl
 }
 
 func (s *ControlPlaneServer) findConnectorForToolPostgres(ctx context.Context, sess postgres.SessionContext, tenantID, toolName, payload string) (*v1.ConnectorBinding, error) {
-	cbs, err := s.State.PGStore.ListConnectorBindings(ctx, sess, tenantID)
+	cbs, err := s.State.PGStore.EnabledConnectorBindings(ctx, sess, tenantID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}

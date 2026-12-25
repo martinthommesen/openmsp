@@ -635,6 +635,8 @@ func (x *GetConnectorBindingResponse) GetBinding() *ConnectorBinding {
 	return nil
 }
 
+// Newest creation first, then descending ID. Continue with next_page_token
+// under the same tenant. Pages default to 100 bindings and cap at 500.
 type ListConnectorBindingsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
@@ -1956,6 +1958,9 @@ func (x *UnregisterHubSubscriptionResponse) GetAuditSeal() *AuditSeal {
 	return nil
 }
 
+// Newest registration first, then descending ID. Continue with next_page_token
+// under the same tenant and optional case-insensitive TMF API code.
+// Pages default to 100 subscriptions and cap at 500.
 type ListHubSubscriptionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`

@@ -775,72 +775,6 @@ func (s *Store) UpdateConnectorBinding(ctx context.Context, sess SessionContext,
 	return err
 }
 
-func (s *Store) GetConnectorBinding(ctx context.Context, sess SessionContext, tenantID, bindingID string) (*v1.ConnectorBinding, error) {
-	var cb v1.ConnectorBinding
-	var sqlPlane string
-	var createdAt, updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, connector_type, name, max_source_prio,
-			       execution_plane, COALESCE(edge_zone, ''), secret_ref_uri,
-			       COALESCE(inbound_hmac_ref, ''), config_payload::TEXT, enabled, version,
-			       created_at, updated_at
-			  FROM public.connector_bindings
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-		`, tenantID, bindingID).Scan(
-			&cb.Id, &cb.TenantId, &cb.ConnectorType, &cb.Name, &cb.MaxSourcePrio,
-			&sqlPlane, &cb.EdgeZone, &cb.SecretRefUri,
-			&cb.InboundHmacRef, &cb.ConfigPayloadJson, &cb.Enabled, &cb.Version,
-			&createdAt, &updatedAt,
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	cb.ExecutionPlane = FromSQLExecutionPlane(sqlPlane)
-	cb.CreatedAt = timestamppb.New(createdAt)
-	cb.UpdatedAt = timestamppb.New(updatedAt)
-	return &cb, nil
-}
-
-func (s *Store) ListConnectorBindings(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.ConnectorBinding, error) {
-	var out []*v1.ConnectorBinding
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, connector_type, name, max_source_prio,
-			       execution_plane, COALESCE(edge_zone, ''), secret_ref_uri,
-			       COALESCE(inbound_hmac_ref, ''), config_payload::TEXT, enabled, version,
-			       created_at, updated_at
-			  FROM public.connector_bindings
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY name ASC
-		`, strings.TrimSpace(tenantID))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var cb v1.ConnectorBinding
-			var sqlPlane string
-			var createdAt, updatedAt time.Time
-			if err := rows.Scan(
-				&cb.Id, &cb.TenantId, &cb.ConnectorType, &cb.Name, &cb.MaxSourcePrio,
-				&sqlPlane, &cb.EdgeZone, &cb.SecretRefUri,
-				&cb.InboundHmacRef, &cb.ConfigPayloadJson, &cb.Enabled, &cb.Version,
-				&createdAt, &updatedAt,
-			); err != nil {
-				return err
-			}
-			cb.ExecutionPlane = FromSQLExecutionPlane(sqlPlane)
-			cb.CreatedAt = timestamppb.New(createdAt)
-			cb.UpdatedAt = timestamppb.New(updatedAt)
-			out = append(out, &cb)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
 // UpsertHubSubscription records the last sequence already published at
 // registration. Updating a callback leaves its original cutoff intact.
 func (s *Store) UpsertHubSubscription(ctx context.Context, sess SessionContext, sub *v1.HubSubscription, hmacSecretRef string, createdSeq uint64) (*v1.HubSubscription, error) {
@@ -877,50 +811,6 @@ func (s *Store) GetHubSubscription(ctx context.Context, sess SessionContext, ten
 // administration rights in the caller's current session.
 func (s *Store) LookupAuthorizedHubSubscription(ctx context.Context, sess SessionContext, subID string) (*v1.HubSubscription, error) {
 	return s.lookupHubSubscription(ctx, sess, sess.AuthorizedTenantIDs, subID)
-}
-
-func (s *Store) lookupHubSubscription(ctx context.Context, sess SessionContext, tenants []string, subID string) (*v1.HubSubscription, error) {
-	var sub v1.HubSubscription
-	var createdAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, tmf_api_code, callback_url, query_filter, active, created_at
-			  FROM public.tmf_hub_subscriptions
-			 WHERE tenant_id = ANY($1::UUID[]) AND id = $2::UUID
-		`, tenants, subID).Scan(&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter, &sub.Active, &createdAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	sub.CreatedAt = timestamppb.New(createdAt)
-	return &sub, nil
-}
-
-func (s *Store) ListHubSubscriptions(ctx context.Context, sess SessionContext, tenantID, tmfAPICode string) ([]*v1.HubSubscription, error) {
-	var out []*v1.HubSubscription
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, tmf_api_code, callback_url, query_filter, active, created_at
-			  FROM public.tmf_hub_subscriptions
-			 WHERE tenant_id = $1::UUID AND ($2 = '' OR tmf_api_code = $2)
-			 ORDER BY created_at DESC
-		`, tenantID, strings.TrimSpace(tmfAPICode))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var sub v1.HubSubscription
-			var createdAt time.Time
-			if err := rows.Scan(&sub.Id, &sub.TenantId, &sub.TmfApiCode, &sub.CallbackUrl, &sub.QueryFilter, &sub.Active, &createdAt); err != nil {
-				return err
-			}
-			sub.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, &sub)
-		}
-		return rows.Err()
-	})
-	return out, err
 }
 
 func (s *Store) DeleteHubSubscription(ctx context.Context, sess SessionContext, tenantID, subID string) (string, error) {
