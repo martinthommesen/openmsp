@@ -79,7 +79,7 @@ func TestMonthlyUsageUsesDatedFacts(t *testing.T) {
 			t.Fatalf("fixture %s: %v", sql, err)
 		}
 	}
-	write(`INSERT INTO public.subject_encryption_keys (tenant_id,subject_pseudonym_id,created_at) VALUES ($1,$2,$3)`, tenant, actor.SubjectID, march)
+	write(`INSERT INTO public.subject_encryption_keys (tenant_id,subject_pseudonym_id,created_at,wrapped_dek_ciphertext) VALUES ($1,$2,$3,'fixture-key')`, tenant, actor.SubjectID, march)
 	write(`INSERT INTO public.scim_external_identities (tenant_id,internal_entity_id,resource_kind,scim_external_id,created_at,updated_at)
  VALUES ($1,$2,'User','member',$3,$3)`, tenant, actor.SubjectID, march)
 	write(`INSERT INTO public.work_items (tenant_id,id,kind,display_key,title,lifecycle_state,priority,requester_pseudonym_id,created_at)
@@ -164,4 +164,68 @@ func TestMemoryUsageUsesDatedFacts(t *testing.T) {
 		t.Fatalf("March drifted: %v -> %v", first, next)
 	}
 	checkAprilUsage(t, s.aggregateMemoryUsageMetricsLocked("tenant", "provider", "2026-04", april, may))
+}
+
+func TestRoleAssignmentsDoNotCreateBillableSeats(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{false: "memory", true: "postgres"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			st := c.cp.State
+			ctx := t.Context()
+			provider, _ := st.ProviderIDs()
+			end := time.Now().UTC().AddDate(0, 1, 0)
+			seats := func(boundary time.Time) int64 {
+				t.Helper()
+				start := boundary.AddDate(0, -1, 0)
+				if st.PGStore == nil {
+					st.mu.RLock()
+					defer st.mu.RUnlock()
+					return st.aggregateMemoryUsageMetricsLocked(c.tenant, provider, start.Format("2006-01"), start, boundary).ActiveSubjectSeats
+				}
+				totals, err := st.PGStore.AggregateTenantUsageMetrics(ctx, st.pagingSession(c.tenant), c.tenant, provider, start.Format("2006-01"), start, boundary)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return totals.ActiveSubjectSeats
+			}
+			do := c.scim(t).do
+			base := seats(end)
+			check := func(step string, at time.Time, want int64) {
+				t.Helper()
+				if n := seats(at) - base; n != want {
+					t.Errorf("%s: added %d seats, want %d", step, n, want)
+				}
+			}
+			person := id.NewV7()
+			grant := func(pid, relation string) {
+				t.Helper()
+				if _, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), EngagedSubjectId: pid, SpicedbRelation: relation}, c.token)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			grant(id.TemporalWorkerID, "active_agent")
+			check("worker grant", end, 0)
+			grant(person, "client_operator")
+			check("staff grant before enrollment", end, 0)
+			before := time.Now().UTC()
+			pid := do("POST", "/Users", fmt.Sprintf(`{"externalId":%q,"userName":"operator@example.test","active":true}`, person), 201)["id"].(string)
+			if pid != person {
+				t.Fatalf("directory and grant diverged: %v, want %v", pid, person)
+			}
+			check("before registration", before, 0)
+			check("registration", end, 1)
+			do("PATCH", "/Users/"+pid, `{"Operations":[{"op":"replace","path":"active","value":false}]}`, 200)
+			check("deactivation", end, 0)
+			do("PATCH", "/Users/"+pid, `{"Operations":[{"op":"replace","path":"active","value":true}]}`, 200)
+			check("reactivation", end, 1)
+			profile, err := c.cp.BatchResolveSubjects(ctx, v101AuthReq(&v1.BatchResolveSubjectsRequest{TenantId: c.tenant, SubjectPseudonymIds: []string{pid}}, c.token))
+			if err != nil || len(profile.Msg.Subjects) != 1 {
+				t.Fatalf("profile: %v %v", profile, err)
+			}
+			if _, err := c.cp.EraseSubjectPii(ctx, v101AuthReq(&v1.EraseSubjectPiiRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), ExpectedProfileVersion: profile.Msg.Subjects[0].ProfileVersion, SubjectPseudonymId: pid, GdprRequestReference: "CASE-46"}, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			check("erasure", end, 0)
+		})
+	}
 }

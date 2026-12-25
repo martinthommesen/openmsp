@@ -2,11 +2,8 @@ package postgres
 
 import (
 	"errors"
-	"os"
-	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/martinthommesen/openmsp/schemas"
 )
@@ -14,24 +11,10 @@ import (
 // Run the full directory upgrade against the original relationships. Private
 // temporary tables let these failure cases run concurrently with the API suite.
 func TestDirectoryMigration(t *testing.T) {
-	dsn := os.Getenv("OPENMSP_TEST_PG_ADMIN_DSN")
-	if dsn == "" {
-		t.Skip("OPENMSP_TEST_PG_ADMIN_DSN not set")
-	}
 	ctx := t.Context()
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := migrationTestConn(t)
 	defer conn.Close(ctx)
-	var upgrade string
-	for _, mig := range []string{schemas.PostgresDirectoryGroups, schemas.PostgresDirectoryAccess, schemas.PostgresRoleLabels} {
-		body, err := migrationBody(schemas.SQLMigration{SQL: mig})
-		if err != nil {
-			t.Fatal(err)
-		}
-		upgrade += strings.ReplaceAll(body, "public.", "pg_temp.") + "\n"
-	}
+	upgrade := tempTableUpgrade(t, schemas.PostgresDirectoryGroups, schemas.PostgresDirectoryAccess, schemas.PostgresRoleLabels)
 	for _, tc := range []struct{ name, setup, code string }{
 		{"provisioned", "", ""},
 		{"group missing", `UPDATE scim_group_role_mappings SET scim_group_key='absent'`, "23502"},

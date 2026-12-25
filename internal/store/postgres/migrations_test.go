@@ -99,7 +99,9 @@ func TestWorkloadAliasMigrationLeavesExternalNamesAndUnscopedTargetsIntact(t *te
 	}
 }
 
-func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *testing.T) {
+// Run upgrades on private tables so the API and migration suites can share a database.
+func migrationTestConn(t *testing.T) *pgx.Conn {
+	t.Helper()
 	dsn := os.Getenv("OPENMSP_TEST_PG_ADMIN_DSN")
 	if dsn == "" {
 		t.Skip("OPENMSP_TEST_PG_ADMIN_DSN not set")
@@ -109,14 +111,29 @@ func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(ctx)
-	// Run the upgrade against pre-migration rows without touching the shared schema.
-	body, err := migrationBody(schemas.SQLMigration{SQL: schemas.PostgresMaintenanceWindows})
-	if err != nil {
-		t.Fatal(err)
+	return conn
+}
+
+func tempTableUpgrade(t *testing.T, scripts ...string) string {
+	t.Helper()
+	var upgrade strings.Builder
+	for _, script := range scripts {
+		body, err := migrationBody(schemas.SQLMigration{SQL: script})
+		if err != nil {
+			t.Fatal(err)
+		}
+		upgrade.WriteString(strings.ReplaceAll(body, "public.", "pg_temp."))
+		upgrade.WriteByte('\n')
 	}
-	body = strings.ReplaceAll(body, "public.maintenance_windows", "pg_temp.maintenance_windows")
-	if _, err = conn.Exec(ctx, `
+	return upgrade.String()
+}
+
+func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	body := tempTableUpgrade(t, schemas.PostgresMaintenanceWindows)
+	if _, err := conn.Exec(ctx, `
         CREATE TEMP TABLE maintenance_windows(
           tenant_id uuid, title text, window_kind text, affected_sid_uris text[],
           starts_at timestamptz, ends_at timestamptz, ical_rrule text,
@@ -130,18 +147,18 @@ func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *tes
 		{"recurrences", `UPDATE pg_temp.maintenance_windows SET ical_rrule=NULL`},
 		{"explicit targets", `UPDATE pg_temp.maintenance_windows SET affected_sid_uris=ARRAY['sid:resource:db:pay']`},
 	} {
-		if _, err = conn.Exec(ctx, body); err == nil || !strings.Contains(err.Error(), tc.expect) {
+		if _, err := conn.Exec(ctx, body); err == nil || !strings.Contains(err.Error(), tc.expect) {
 			t.Fatalf("expected review of %s, got %v", tc.expect, err)
 		}
-		if _, err = conn.Exec(ctx, tc.review); err != nil {
+		if _, err := conn.Exec(ctx, tc.review); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = conn.Exec(ctx, body); err != nil {
+	if _, err := conn.Exec(ctx, body); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	if err = conn.QueryRow(ctx, `
+	if err := conn.QueryRow(ctx, `
          SELECT count(*) FROM pg_temp.maintenance_windows
           WHERE version=1 AND cancelled_at IS NULL AND title='Review scope'
             AND affected_sid_uris=ARRAY['sid:resource:db:pay']`).Scan(&n); err != nil || n != 1 {

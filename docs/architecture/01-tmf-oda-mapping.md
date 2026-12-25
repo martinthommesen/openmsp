@@ -44,7 +44,7 @@ All periods include the first instant of the month and exclude the first instant
 
 | Metric | What contributes |
 | --- | --- |
-| Active seats | One subject with an active encryption key at the end of the period. The last recorded directory status before the boundary must also be active if present. A SCIM deactivation or deletion ends eligibility. |
+| Active seats | One subject with an active, wrapped profile key at the end of the period. Granting a role to a pseudonym or worker before enrollment adds no seat. The first wrapped key starts eligibility. Key rotation preserves it. The last recorded directory status before the boundary must also be active if present. A SCIM deactivation or deletion ends eligibility. |
 | Work items | Items created in the period, grouped by kind. P1/P2 counts trouble tickets whose opening priority was 1 or 2. Later promotions leave this count unchanged. |
 | SLA | Timers completed in the period, including timers on older work. Compliance is the number met divided by the number completed, rounded down to basis points. An empty denominator stores 10000 and the UI reports no evaluated timers. Breach minutes use the sum of positive seconds over target on breached timers, rounded down once to whole minutes. |
 | Agent runs | Executions created in the period, grouped by effective tier. Only tiers 2 and 3 contribute to the autonomous count. |

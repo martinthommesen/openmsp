@@ -657,6 +657,29 @@ Migrations 021 and 022 change the signed statement format and the underlying cou
 
 A rollback requires the pre-migration backup and corresponding binaries. Preserve any new documents and reconcile activity since the backup first.
 
+### Correct pre-enrollment seat counts
+
+Before applying [migration 046](../../schemas/postgres/046_meter_registered_keys.sql), pause billing, enrollment and grant writes. Back up the database and export the revisions and digests of statements already issued. Use a migration account that can see all tenants. The upgrade locks the subject key table while it replaces the trigger and appends corrective seat events.
+
+A direct assignment can reserve a subject ID before registration. Previously, the reservation counted as a seat. The new trigger counts the subject from the first wrapped profile key, subject to directory status. For a still-unregistered active row, the migration appends an inactive event at the initial timestamp. The event with the higher ID takes precedence. No signed statements are rewritten.
+
+Verify that this check returns no rows. Then restart the writers and compare affected periods with the enrollment records. For a previously reserved subject who has since enrolled or been erased, the old history cannot always establish the first registration date. Reconcile those intervals separately before issuing any replacement revision.
+
+```sql
+WITH latest AS (
+    SELECT DISTINCT ON (tenant_id, subject_id) tenant_id, subject_id, active
+    FROM public.usage_seat_events
+    WHERE source = 'key'
+    ORDER BY tenant_id, subject_id, effective_at DESC, id DESC
+)
+SELECT k.tenant_id, count(*)
+FROM public.subject_encryption_keys AS k
+LEFT JOIN latest AS e ON e.tenant_id = k.tenant_id AND e.subject_id = k.subject_pseudonym_id
+WHERE COALESCE(e.active, false) <>
+      (k.key_state = 'active' AND COALESCE(k.wrapped_dek_ciphertext, '') <> '')
+GROUP BY k.tenant_id;
+```
+
 ## Browser cache deployment
 
 Roll out the control plane and web client together. Close existing tabs before switching versions and sign in again afterward. The browser key is scoped to the role and tenant binding. Checkpoints encrypted with the previous key are unusable and rebuild from the authoritative snapshot. This affects only browser caches. Save or submit drafts before closing the page.
