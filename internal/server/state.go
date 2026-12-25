@@ -1517,8 +1517,8 @@ func (s *State) ProviderIDs() (providerID, rootInfraTenantID string) {
 // ResolveTenantIDLocked resolves either a canonical tenant UUID or a tenant slug in memory mode.
 func (s *State) ResolveTenantIDLocked(idOrSlug string) string {
 	trimmed := strings.TrimSpace(idOrSlug)
-	if trimmed == "" {
-		return ""
+	if trimmed == "" || id.IsUUID(trimmed) {
+		return strings.ToLower(trimmed)
 	}
 	if _, ok := s.tenants[trimmed]; ok {
 		return trimmed
@@ -1564,8 +1564,8 @@ func (s *State) LookupTenantInternal(ctx context.Context, idOrSlug string) (*v1.
 
 func (s *State) ResolveTenantIDContext(ctx context.Context, idOrSlug string) string {
 	trimmed := strings.TrimSpace(idOrSlug)
-	if trimmed == "" {
-		return ""
+	if trimmed == "" || id.IsUUID(trimmed) {
+		return strings.ToLower(trimmed)
 	}
 	if t, ok, _ := s.LookupTenantInternal(ctx, trimmed); ok && t != nil {
 		return t.Id

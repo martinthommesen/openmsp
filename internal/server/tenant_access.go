@@ -538,7 +538,8 @@ func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, p
 		return tenantScope{}, err
 	}
 	if s.PGStore != nil {
-		scope.session, err = s.SessionForCallerContext(ctx, caller, permission, target, write, token)
+		// A single-tenant operation never needs grants on other tenants.
+		scope.session, err = s.sessionFromTenants(ctx, caller, map[string]bool{tenant: true}, target, write, token)
 	}
 	return scope, err
 }

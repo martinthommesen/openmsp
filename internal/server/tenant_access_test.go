@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -223,5 +224,33 @@ func TestWorkerAssignmentsSurviveTenantPolicyChanges(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPostgresSingleTenantScope(t *testing.T) {
+	c := commandClient(t, true)
+	st := c.cp.State
+	hdr := v101AuthReq(&v1.GetTenantRequest{}, c.token).Header()
+	for _, write := range []bool{false, true} {
+		scope, err := st.tenantScope(t.Context(), hdr, strings.ToUpper(c.tenant), PermReadOperational, write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := scope.session.AuthorizedTenantIDs
+		if len(ids) != 1 || ids[0] != c.tenant || scope.tenant != c.tenant {
+			t.Errorf("unexpected single-tenant scope: %v", scope)
+		}
+		expected := ""
+		if write {
+			expected = c.tenant
+		}
+		if got := scope.session.WriteTenantID; got != expected {
+			t.Errorf("write=%v: write tenant=%q want %q", write, got, expected)
+		}
+		_, root := st.ProviderIDs()
+		granted, err := st.AuthorizedTenantMapContext(t.Context(), scope.caller, PermReadOperational, true, "")
+		if err != nil || !granted[c.tenant] || !granted[root] || root == c.tenant {
+			t.Fatalf("expected multi-tenant operator: %v, %v", granted, err)
+		}
 	}
 }
