@@ -144,9 +144,10 @@ var (
 	DemoActorSystemID  = DeterministicV5("actor:system-correlator")
 	DemoActorAgentID   = DeterministicV5("actor:agent-triage-v1")
 
-	DemoTeamSrePaymentsID  = DeterministicV5("team:sre-payments")
-	DemoTeamPlatformK8sID  = DeterministicV5("team:platform-k8s")
-	DemoTeamSreSovereignID = DeterministicV5("team:sre-sovereign")
+	DemoTeamFjordPlatformID = DeterministicV5("team:fjordbank:platform-k8s")
+	DemoTeamSrePaymentsID   = DeterministicV5("team:sre-payments")
+	DemoTeamPlatformK8sID   = DeterministicV5("team:platform-k8s")
+	DemoTeamSreSovereignID  = DeterministicV5("team:sre-sovereign")
 
 	DemoBlueprintK8sNamespaceID   = DeterministicV5("blueprint:k8s.namespace.provision@v1")
 	DemoBlueprintArgoCdRollbackID = DeterministicV5("blueprint:gitops.argocd.rollback@v1")

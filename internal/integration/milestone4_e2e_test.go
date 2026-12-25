@@ -793,6 +793,9 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	if validOrder.Msg.WorkItem == nil || validOrder.Msg.WorkItem.BlueprintId != id.DemoBlueprintK8sNamespaceID {
 		t.Fatalf("expected created work item with canonical Blueprint UUID, got %+v", validOrder.Msg.WorkItem)
 	}
+	if got := validOrder.Msg.WorkItem.AssignedTeamId; got != id.DemoTeamFjordPlatformID {
+		t.Fatalf("production namespace routed to %q, want FjordBank platform team", got)
+	}
 
 	// Multi-Pod Live `StreamAgentTrace`: Create execution on Pod 1, tail live stream on Pod 2,
 	// append frames on Pod 1 -> PG 005 trigger -> WAL relay -> NATS JetStream -> Pod 2!

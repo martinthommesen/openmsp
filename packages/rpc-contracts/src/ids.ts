@@ -110,6 +110,7 @@ export const DEMO_IDS = {
   actorAgent: "d62207dc-e55d-5d67-9db3-04b8dbcc93c6",
 
   teamSrePayments: "008b8442-313f-585a-a903-fd1b78a55ce0",
+  teamFjordPlatform: "c8044666-bf2b-5283-b399-2d79c6e87207",
   teamPlatformK8s: "3cabcef2-eae9-5d1e-a384-496688238ae4",
   teamSreSovereign: "25fe82dd-97be-5388-9819-c655338e63a6",
 

@@ -2208,16 +2208,9 @@ func (s *State) seedReferenceEnvironment() error {
 		UpdatedAt:        tsNow,
 	}
 
-	fjordK8sTeamID := id.DeterministicV5("team:fjordbank:platform-k8s")
-	s.teams[tFjord] = []*v1.Team{
-		{Id: id.DemoTeamSrePaymentsID, TenantId: tFjord, Slug: "sre-payments", DisplayName: "Payments Reliability Squad", PagingWebhook: "https://alert.nordiccloud.no/hooks/payments", CreatedAt: tsNow},
-		{Id: fjordK8sTeamID, TenantId: tFjord, Slug: "platform-k8s", DisplayName: "Kubernetes Platform Engineering", PagingWebhook: "https://alert.nordiccloud.no/hooks/k8s", CreatedAt: tsNow},
-	}
-	s.teams[tOslo] = []*v1.Team{
-		{Id: id.DemoTeamPlatformK8sID, TenantId: tOslo, Slug: "platform-k8s", DisplayName: "Oslo Platform Kubernetes Squad", PagingWebhook: "https://alert.nordiccloud.no/hooks/oslo-k8s", CreatedAt: tsNow},
-	}
-	s.teams[tDefense] = []*v1.Team{
-		{Id: id.DemoTeamSreSovereignID, TenantId: tDefense, Slug: "sre-sovereign", DisplayName: "Sovereign Airgap Operations", PagingWebhook: "https://alert.nordiccloud.no/hooks/sovereign", CreatedAt: tsNow},
+	for _, team := range demo.Teams() {
+		team.CreatedAt = tsNow
+		s.teams[team.TenantId] = append(s.teams[team.TenantId], team)
 	}
 
 	s.subjects[tFjord] = map[string]*subjectVaultEntry{

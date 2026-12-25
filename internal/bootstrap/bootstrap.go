@@ -849,13 +849,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		}
 	}
 
-	// Seed Teams & Subjects
-	teams := []*v1.Team{
-		{Id: id.DemoTeamSrePaymentsID, TenantId: tFjord, Slug: "sre-payments", DisplayName: "Payments Reliability Squad"},
-		{Id: id.DemoTeamPlatformK8sID, TenantId: tOslo, Slug: "platform-k8s", DisplayName: "Oslo Platform Kubernetes Squad"},
-		{Id: id.DemoTeamSreSovereignID, TenantId: tDefense, Slug: "sre-sovereign", DisplayName: "Sovereign Airgap Operations"},
-	}
-	for _, tm := range teams {
+	for _, tm := range demo.Teams() {
 		sess := adminSess
 		sess.WriteTenantID = tm.TenantId
 		if err := store.UpsertTeam(ctx, sess, tm); err != nil {

@@ -70,6 +70,10 @@ Remove stale subjects left by prior reassignments. Check that a former assignee 
 - Priority ranges from P1 (highest) to P5. An omitted priority starts at P2 and can be set by the blueprint. Severity is independent and defaults to minor. `UpdateWorkItem` requires a positive `expected_version`. Reload after a version conflict and review the new values before submitting a new edit. Omit assignment fields to preserve them or send an empty string to clear them.
 - `UpsertSubUnit` identifies a sub-unit by tenant and slug. `DeleteSubUnit` requires an `idempotency_key`. Retry the same command with the same key if the reply is lost. Removing a team or sub-unit clears that assignment on every affected ticket, increments the ticket version and publishes the updated ticket.
 
+### Blueprint routing in demo installations
+
+The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.
+
 ## Blueprint publication and ticket recovery
 
 Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.
