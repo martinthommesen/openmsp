@@ -188,7 +188,7 @@ export function OperatorConsole({
     !!pinnedModifyApproval && decisions.pending(pinnedModifyApproval.id)
   const [amendError, setAmendError] = useState("")
 
-  const [traceId, setTraceId] = useState("")
+  const [traceOpen, setTraceOpen] = useState(false)
   const [bannerState, setBannerState] = useState<{
     readonly tone: "info" | "error"
     readonly message: string
@@ -483,7 +483,7 @@ export function OperatorConsole({
             tenantNameById={tenantNameById}
             slaNowMs={slaNowMs}
             syncState={syncStatus.status}
-            anyModalOpen={pinnedModifyApproval !== null || !!traceId}
+            anyModalOpen={pinnedModifyApproval !== null || traceOpen}
             selectWorkItem={selectWorkItem}
             setLiveStatus={setLiveStatus}
             onStartWork={ticketActions.start}
@@ -594,6 +594,8 @@ export function OperatorConsole({
                   key={
                     persona.actorId +
                     ":" +
+                    persona.role +
+                    ":" +
                     activeWorkItem.tenantId +
                     ":" +
                     activeWorkItem.id
@@ -603,8 +605,7 @@ export function OperatorConsole({
                   workItemId={activeWorkItem.id}
                   displayKey={activeWorkItem.displayKey}
                   ticketClosed={terminal}
-                  traceId={traceId}
-                  setTraceId={setTraceId}
+                  onOpenChange={setTraceOpen}
                 />
               )}
               {!ticketApprovals.length && (

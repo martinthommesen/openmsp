@@ -3020,6 +3020,9 @@ export const refreshCollectionsFromStream = async (): Promise<void> => {
   }
   if (usingDemoClients()) {
     await ensureDemoClientsLoaded()
+    // Demo commands can update other collections without a live delta stream.
+    if (getActiveRamCryptoKey())
+      await enqueueSync(fetchAuthoritativeBootstrapSnapshot)
     return
   }
 

@@ -119,6 +119,14 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
             },
           ],
         }),
+        getAgentExecution: async () => ({
+          execution: {
+            id: "run-1",
+            workItemId: "ticket-1",
+            tenantId: "tenant",
+            status: "RECONCILIATION_REQUIRED",
+          },
+        }),
         streamAgentTrace: stream,
       },
     } as never)
@@ -129,7 +137,6 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     document.body.appendChild(host)
     const root = createRoot(host)
     function Ticket({ id }: { id: string }) {
-      const [traceId, setTraceId] = React.useState("")
       return (
         <AgentActivity
           key={id}
@@ -138,8 +145,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
           workItemId={id}
           displayKey={id}
           ticketClosed={false}
-          traceId={traceId}
-          setTraceId={setTraceId}
+          onOpenChange={() => {}}
         />
       )
     }

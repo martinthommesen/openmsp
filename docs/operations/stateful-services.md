@@ -577,7 +577,11 @@ If a response is lost, the retry checks the Argo CD application's operation for 
 
 Drain the previous triage queue, including pending edge tasks, before migration 027. Stop writers while the migration validates execution statuses and builds the incident alarm index. Refresh clients to discard outstanding `ListAlarms` page tokens. The API returns 100 alarms by default and up to 500 per page. Follow `next_page_token` until empty and set `include_total_count` when a count is needed.
 
-In **Triage**, select the ticket and open **Agent activity & approvals → View trace**. The execution ID identifies a single attempt. Check the latest status before authorizing another change.
+In **Triage**, select the ticket and open **Agent activity & approvals → View trace**. The execution ID identifies a single attempt. Use **Run** and **Load earlier runs** to inspect older attempts. A new execution does not change the selected one. Choose **View latest run** to switch. Check the status and start time before authorizing another change.
+
+- Traces show up to 25 steps at a time. New steps update the count without moving your reading position. Use **Next steps** or **Latest steps** to reach the end. Expand a step’s data to inspect its recorded details.
+- **Retry trace** resumes after the last received step. If access changes, reopen the run after verifying your tenant and role.
+- **Cancel execution** targets the displayed execution ID. Confirm only after checking the ID. Cancellation expires pending approvals for that run and stops subsequent steps. Check the provider for operations already accepted.
 
 | Status | Operator action |
 | --- | --- |
@@ -586,7 +590,7 @@ In **Triage**, select the ticket and open **Agent activity & approvals → View 
 | Outcome unknown (`RECONCILIATION_REQUIRED`) | Check the provider or edge task, record what happened on the ticket and reconcile outstanding changes before retrying. The execution has stopped. |
 | Completed (`COMPLETED`) | For a verified incident, the server committed the ticket resolution, linked alarm clears and trace together. New failures after the commit open another incident. |
 
-A live edge success report is intermediate evidence for an incident. Standalone discovery tasks have no ticket to resolve. Cancelling an active execution stops subsequent steps. Check for changes already accepted by the provider.
+A live edge success report is intermediate evidence for an incident. Standalone discovery tasks have no ticket to resolve.
 
 If completion is unavailable, let Temporal retry the finalization activity with the same receipt key. It retries transient failures for up to 24 hours without resubmitting the provider request. If those retries are exhausted, check the ticket, execution trace and command receipt before resetting the workflow to the finalization task. For a control-plane write with no receipt in the trace, an operator with the appropriate tenant access can look up `operation_id` in `public.provider_operations` by `tenant_id` and `agent_execution_id`.
 

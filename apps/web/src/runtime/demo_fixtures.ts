@@ -19,6 +19,7 @@ import { demoTicketLinks } from "./demo_ticket_links"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { demoUsage } from "./demo_usage"
+import { demoExecutions } from "./demo_executions"
 import { validateAmendmentDraft } from "./approval_payload"
 import { computeBytesSha256Hex } from "./digest"
 import { clone, create } from "@bufbuild/protobuf"
@@ -61,7 +62,6 @@ import {
   SyncService,
   TenantStatus,
   TopologyService,
-  TracePhase,
   VisibilityTier,
   type WebhookDeliveryRecord,
   WorkItemKind,
@@ -529,7 +529,7 @@ export const createDemoFallbackClients = (
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
     },
   ]
-  let agentExecStatus = "AWAITING_HUMAN_APPROVAL"
+  const executions = demoExecutions(roleFor, localApprovals, demoCommand)
   const directory = demoDirectory(
     hooks.getCurrentPersona,
     (tenant) => activeOrganizations([tenant]).some((org) => org.id === tenant),
@@ -799,107 +799,7 @@ export const createDemoFallbackClients = (
     })
 
     service(IntelligenceService, {
-      listAgentExecutions: (req) => ({
-        executions:
-          req.tenantId === DEMO_IDS.tenantFjordBank &&
-          (!req.workItemId || req.workItemId === DEMO_IDS.workItemFjordBank1042)
-            ? [
-                {
-                  id: DEMO_IDS.agentExec701,
-                  tenantId: DEMO_IDS.tenantFjordBank,
-                  workItemId: DEMO_IDS.workItemFjordBank1042,
-                  temporalWorkflowId: "wf-triage-fb-inc-1042",
-                  effectiveTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-                  llmProviderModel: "ollama-eu-north/qwen2.5-coder:32b",
-                  status: agentExecStatus,
-                  rootCauseTokenizedMd:
-                    "ArgoCD commit a81f2c9 increased DB_POOL_MAX to 60 across 6 pods, exhausting cnpg/payments-pg-primary (max_connections=200).",
-                },
-              ]
-            : [],
-      }),
-      cancelAgentExecution: (req) => {
-        if (
-          req.tenantId !== DEMO_IDS.tenantFjordBank ||
-          req.agentExecutionId !== DEMO_IDS.agentExec701
-        ) {
-          throw new ConnectError("Execution not found", Code.NotFound)
-        }
-        if (agentExecStatus !== "AWAITING_HUMAN_APPROVAL") {
-          throw new ConnectError(
-            "Execution already finished",
-            Code.FailedPrecondition,
-          )
-        }
-        agentExecStatus = "CANCELLED"
-        return {
-          execution: {
-            id: req.agentExecutionId,
-            tenantId: req.tenantId,
-            workItemId: DEMO_IDS.workItemFjordBank1042,
-            temporalWorkflowId: "wf-triage-fb-inc-1042",
-            effectiveTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-            llmProviderModel: "ollama-eu-north/qwen2.5-coder:32b",
-            status: "CANCELLED",
-            rootCauseTokenizedMd: `Cancelled by operator: ${req.reason}`,
-          },
-          auditSeal: { entryHash: "ca9ce11ed000112233445566778899aa" },
-        }
-      },
-      streamAgentTrace: async function* (req) {
-        if (
-          req.tenantId !== DEMO_IDS.tenantFjordBank ||
-          req.agentExecutionId !== DEMO_IDS.agentExec701
-        ) {
-          throw new ConnectError("Execution not found", Code.NotFound)
-        }
-        const frames = [
-          {
-            stepIndex: 1n,
-            frameId: "frame-1",
-            phase: TracePhase.OBSERVE,
-            summary:
-              "Queried Prometheus MCP (prometheus.queryRange) & CloudNativePG active backend count (199/200 active).",
-          },
-          {
-            stepIndex: 2n,
-            frameId: "frame-2",
-            phase: TracePhase.GRAPH_CORRELATE,
-            summary:
-              "CypherGuard matched ChangeEvent sid:change:argocd:sync-a81f2c9 (1 hop, -7m) and Runbook CloudNativePG Connection Saturation.",
-          },
-          {
-            stepIndex: 3n,
-            frameId: "frame-3",
-            phase: TracePhase.OPA_GATE,
-            summary:
-              "OPA Rego v1 evaluated argocd.rollbackToRevision: REQUIRE_HUMAN_APPROVAL (tier_1_supervised, require_client_prod_cosign=true).",
-          },
-          {
-            stepIndex: 4n,
-            frameId: "frame-4",
-            phase: TracePhase.AWAITING_APPROVAL,
-            summary:
-              "Awaiting signatures from an MSP operator and the FjordBank production owner.",
-          },
-        ]
-        if (agentExecStatus !== "AWAITING_HUMAN_APPROVAL") {
-          const completed = agentExecStatus === "COMPLETED"
-          frames.push({
-            stepIndex: 5n,
-            frameId: "frame-5",
-            phase: completed ? TracePhase.COMPLETE : TracePhase.ERROR,
-            summary: completed
-              ? "Rollback verified after approval."
-              : agentExecStatus === "CANCELLED"
-                ? "Cancelled by the operator."
-                : "Approval rejected.",
-          })
-        }
-        for (const frame of frames) {
-          if (frame.stepIndex > req.sinceStepIndex) yield { frame }
-        }
-      },
+      ...executions.methods,
       listApprovalRequests: (req) => {
         const items = visibleApprovals().filter(
           (apr) =>
@@ -915,7 +815,7 @@ export const createDemoFallbackClients = (
         return { items, page: { totalCount: BigInt(items.length) } }
       },
       decideApprovalRequest: async (req) => {
-        const reviewer = hooks.getCurrentPersona().actorId
+        const reviewer = hooks.getCurrentPersona()
         const modifying = req.amendOnly || req.modifiedPayloadJson !== undefined
         let amendment: { canonical: string; digest: string } | undefined
         if (modifying) {
@@ -944,25 +844,36 @@ export const createDemoFallbackClients = (
             amendment = { canonical: parsed.canonical, digest }
           }
         }
-        if (hooks.getCurrentPersona().actorId !== reviewer)
+        const persona = hooks.getCurrentPersona()
+        if (
+          persona.actorId !== reviewer.actorId ||
+          persona.role !== reviewer.role ||
+          persona.boundTenantId !== reviewer.boundTenantId
+        )
           throw new ConnectError(
             "The reviewer changed. Reopen the proposal.",
             Code.FailedPrecondition,
           )
-        return demoCommand(req, () => {
-          const persona = hooks.getCurrentPersona()
-          const apr = visibleApprovals().find(
-            (a) =>
-              a.id === req.approvalRequestId && a.tenantId === req.tenantId,
+        const apr = visibleApprovals().find(
+          (a) => a.id === req.approvalRequestId && a.tenantId === req.tenantId,
+        )
+        const client =
+          persona.role === "client_approver" || persona.role === "client_admin"
+        if (!apr || (!client && !isMspRole(persona.role)))
+          throw new ConnectError(
+            "You cannot review this proposal.",
+            Code.PermissionDenied,
           )
-          const client =
-            persona.role === "client_approver" ||
-            persona.role === "client_admin"
-          if (!apr || (!client && !isMspRole(persona.role)))
-            throw new ConnectError(
-              "You cannot review this proposal.",
-              Code.PermissionDenied,
-            )
+        if (
+          modifying &&
+          (persona.role === "client_approver" ||
+            apr.subjectKind === "JIT_BREAK_GLASS")
+        )
+          throw new ConnectError(
+            "This request cannot be edited.",
+            Code.PermissionDenied,
+          )
+        return demoCommand(req, () => {
           if (
             apr.status !== "PENDING" ||
             !apr.expiresAt ||
@@ -990,14 +901,6 @@ export const createDemoFallbackClients = (
               Code.FailedPrecondition,
             )
           if (modifying) {
-            if (
-              persona.role === "client_approver" ||
-              apr.subjectKind === "JIT_BREAK_GLASS"
-            )
-              throw new ConnectError(
-                "This request cannot be edited.",
-                Code.PermissionDenied,
-              )
             if (!amendment)
               throw new ConnectError(
                 "Refresh the proposal.",
@@ -1031,8 +934,6 @@ export const createDemoFallbackClients = (
               apr.decisions.some(
                 (d) => d.approved && d.approverIsClientRole !== client,
               ))
-          if (satisfied) agentExecStatus = "COMPLETED"
-          if (!req.approved) agentExecStatus = "APPROVAL_REJECTED"
           const services = apr.quorum?.allProductionCfsUris ?? []
           const approval = clone(ApprovalRequestSummarySchema, apr)
           approval.version++
@@ -1053,7 +954,10 @@ export const createDemoFallbackClients = (
               satisfiedCfsUris: services,
             }),
           )
+          if (approval.status !== "PENDING")
+            approval.resolvedAt = timestampFromMs(Date.now())
           localApprovals.set(apr.id, approval)
+          executions.onDecision(approval)
           return {
             quorumFullySatisfied: satisfied,
             capabilityTokenJti: satisfied ? newUuidV7() : "",
