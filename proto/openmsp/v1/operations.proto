@@ -241,7 +241,8 @@ message IngestAlarmRequest {
   string probable_cause = 9;
   string specific_problem = 10;
   string affected_resource_uri = 11;
-  bytes raw_payload = 12; // Binary-safe against non-UTF-8 external webhook bytes
+  reserved 12;
+  reserved "raw_payload";
   string source_connector_binding_id = 13; // Observability connector that reported the alarm.
 }
 

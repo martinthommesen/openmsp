@@ -1038,7 +1038,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		IsRootCause:              true,
 		AffectedResourceUri:      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
 		WorkItemId:               id.DemoWorkItemFjordBank1042ID,
-	}, []byte(`{"alertname":"HighErrorRate5xx"}`), nil); err != nil {
+	}, nil); err != nil {
 		return Result{}, err
 	}
 

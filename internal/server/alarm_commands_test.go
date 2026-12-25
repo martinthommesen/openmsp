@@ -157,3 +157,105 @@ func TestAlarmCommands(t *testing.T) {
 		}
 	})
 }
+
+func TestAlarmOriginSeparatesEventsAndSurvivesRetirement(t *testing.T) {
+	forEachCommandStore(t, func(t *testing.T, c tenantClient) {
+		ctx := t.Context()
+		if c.cp.State.Graph == nil {
+			_, root := c.cp.State.ProviderIDs()
+			c.cp.State.Graph = graph.NewEngine(root)
+		}
+		register := func(name string) *v1.ConnectorBinding {
+			t.Helper()
+			res, err := c.cp.RegisterConnectorBinding(ctx, v101AuthReq(&v1.RegisterConnectorBindingRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Name: name,
+				ConnectorType: "observability.otel", ExecutionPlane: "CONTROL_PLANE", SecretRefUri: "openbao://tenants/" + c.tenant + "/metrics", ConfigPayloadJson: "{}"}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Msg.Binding
+		}
+		a, b := register("Main"), register("Standby")
+		send := func(source, key string, severity v1.SeverityLevel) (*v1.IngestAlarmResponse, error) {
+			req := &v1.IngestAlarmRequest{IdempotencyKey: key, TenantId: c.tenant, ExternalAlarmId: "42", DedupFingerprint: "alarm-42", SourceConnectorBindingId: source, SpecificProblem: "Replication stalled", PerceivedSeverity: severity, AffectedResourceUri: "sid:resource:server:standby"}
+			res, err := c.cp.IngestAlarm(ctx, v101AuthReq(req, c.token))
+			if err != nil {
+				return nil, err
+			}
+			return res.Msg, nil
+		}
+		critical := v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL
+		reports := map[string]*v1.IngestAlarmResponse{}
+		var incident string
+		for _, source := range []string{a.Id, b.Id, ""} {
+			first, err := send(source, "firing", critical)
+			if err != nil || first.Alarm.SourceConnectorBindingId != source || first.Deduplicated || first.Alarm.Version != 1 || first.CorrelatedWorkItemId == "" {
+				t.Fatalf("first report %q: %v %v", source, first, err)
+			}
+			if incident != "" && first.CorrelatedWorkItemId != incident {
+				t.Fatalf("duplicate incident: %v", first)
+			}
+			incident = first.CorrelatedWorkItemId
+			if again, err := send(strings.ToUpper(source), "firing", critical); err != nil || !proto.Equal(again, first) {
+				t.Fatalf("event replay %q: %v %v", source, again, err)
+			}
+			reports[source] = first
+		}
+		for _, change := range []*v1.IngestAlarmRequest{
+			{AffectedResourceUri: "sid:resource:server:other"},
+			{AffectedResourceUri: "sid:resource:server:standby", ConnectorBindingId: b.Id},
+		} {
+			change.TenantId, change.SourceConnectorBindingId = c.tenant, a.Id
+			change.DedupFingerprint, change.IdempotencyKey = "alarm-42", id.NewV7()
+			change.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
+			if _, err := c.cp.IngestAlarm(ctx, v101AuthReq(change, c.token)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("wrong target cleared an alarm: %v", err)
+			}
+		}
+		if _, err := send(id.NewV7(), "firing", critical); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("missing binding: %v", err)
+		}
+		if _, err := send(a.Id, "", critical); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("missing event ID: %v", err)
+		}
+		if _, err := send(a.Id, "unknown", v1.SeverityLevel(99)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("invalid severity: %v", err)
+		}
+		resolved, err := send(b.Id, "stable", v1.SeverityLevel_SEVERITY_LEVEL_CLEARED)
+		if err != nil || resolved.Alarm.Id != reports[b.Id].Alarm.Id || resolved.Alarm.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED || !resolved.Deduplicated {
+			t.Fatalf("recovery: %v %v", resolved, err)
+		}
+		pause, err := c.cp.UpdateConnectorBinding(ctx, v101AuthReq(&v1.UpdateConnectorBindingRequest{IdempotencyKey: "pause", TenantId: c.tenant, ConnectorBindingId: a.Id, ExpectedVersion: a.Version, Enabled: proto.Bool(false)}, c.token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := send(a.Id, "disabled", critical); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("disabled binding: %v", err)
+		}
+		if _, err := c.cp.DeleteConnectorBinding(ctx, v101AuthReq(&v1.DeleteConnectorBindingRequest{TenantId: c.tenant, ConnectorBindingId: a.Id, ExpectedVersion: pause.Msg.Binding.Version, IdempotencyKey: "retire"}, c.token)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := send(a.Id, "late", critical); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("late update after retirement: %v", err)
+		}
+		if again, err := send(a.Id, "firing", critical); err != nil || !proto.Equal(again, reports[a.Id]) {
+			t.Fatalf("retired source receipt: %v %v", again, err)
+		}
+		current, err := send("", "unbound", critical)
+		if err != nil || current.Alarm.Id != reports[""].Alarm.Id || current.Alarm.Version != 2 {
+			t.Fatalf("unbound update: %v %v", current, err)
+		}
+		rows, err := c.cp.ListAlarms(ctx, v101AuthReq(&v1.ListAlarmsRequest{TenantIds: []string{c.tenant}, WorkItemId: strings.ToUpper(incident)}, c.token))
+		if err != nil || len(rows.Msg.Alarms) != 3 {
+			t.Fatalf("alarm history: %v %v", rows, err)
+		}
+		found := false
+		for _, row := range rows.Msg.Alarms {
+			if proto.Equal(row, reports[a.Id].Alarm) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("earlier source lost: %v", rows.Msg)
+		}
+	})
+}

@@ -227,3 +227,42 @@ func TestRelationshipMigrationPreservesDistinctPairs(t *testing.T) {
 		t.Fatalf("backfill: %d, %d: %v", links, members, err)
 	}
 }
+
+func TestAlarmSourceMigrationKeepsRetiredAttribution(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	upgrade := strings.ReplaceAll(tempTableUpgrade(t, schemas.PostgresAlarmSources), "app.", "pg_temp.")
+	run := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject := func(sql, code string) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql); err == nil || !strings.Contains(err.Error(), code) {
+			t.Fatalf("want %s for %s, got %v", code, sql, err)
+		}
+	}
+	run(`CREATE TEMP TABLE connector_bindings(tenant_id int,id int,enabled boolean,primary key(tenant_id,id));
+         CREATE TEMP TABLE signals_alarms(tenant_id int NOT NULL,source_connector_binding_id int,dedup_fingerprint text,alarm_state text,
+           CONSTRAINT signals_alarms_source_binding FOREIGN KEY(tenant_id,source_connector_binding_id)
+            REFERENCES pg_temp.connector_bindings(tenant_id,id) ON DELETE SET NULL (source_connector_binding_id));
+         CREATE UNIQUE INDEX uidx_signals_alarms_active_dedup ON pg_temp.signals_alarms(tenant_id,dedup_fingerprint)
+           WHERE alarm_state IN ('raised','updated');
+         INSERT INTO pg_temp.connector_bindings VALUES(1,1,true),(1,2,true),(1,3,false),(2,4,true);
+         INSERT INTO pg_temp.signals_alarms VALUES(1,1,'low','raised');`)
+	run(upgrade)
+	run(`INSERT INTO pg_temp.signals_alarms VALUES(1,2,'low','updated'),(1,NULL,'low','raised'),(2,4,'low','raised');`)
+	reject(`INSERT INTO pg_temp.signals_alarms VALUES(1,NULL,'low','updated')`, "23505")
+	reject(`INSERT INTO pg_temp.signals_alarms VALUES(1,1,'low','raised')`, "23505")
+	reject(`INSERT INTO pg_temp.signals_alarms VALUES(1,3,'high','raised')`, "23503")
+	reject(`INSERT INTO pg_temp.signals_alarms VALUES(1,4,'high','raised')`, "23503")
+	reject(`UPDATE pg_temp.signals_alarms SET source_connector_binding_id=NULL WHERE source_connector_binding_id=1`, "23514")
+	run(`DELETE FROM pg_temp.connector_bindings WHERE id=1`)
+	reject(`UPDATE pg_temp.signals_alarms SET source_connector_binding_id=1 WHERE source_connector_binding_id=1`, "23503")
+	if tag, err := conn.Exec(ctx, `UPDATE pg_temp.signals_alarms SET alarm_state='cleared' WHERE source_connector_binding_id=1`); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("manual clear: %v %v", tag, err)
+	}
+}

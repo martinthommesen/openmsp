@@ -2088,6 +2088,7 @@ describe("@openmsp/connector-sdk", () => {
           alerts: [
             {
               fingerprint: "fp-k05",
+              startsAt: "2026-12-21T12:00:00Z",
               labels: { alertname: "High5xx", sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api" },
             },
           ],
@@ -2106,7 +2107,7 @@ describe("@openmsp/connector-sdk", () => {
       grafanaOtelConnector.normalizeInboundAlert!(
         DEMO_IDS.tenantFjordBank,
         "cb-grafana-1",
-        { state: "alerting", ruleId: "r1", title: "Burn" },
+        { state: "alerting", ruleId: "r1", evalTimestamp: "2026-12-21T12:00:00Z", title: "Burn" },
       ),
     )
     expect(graf.sourceConnectorBindingId).toBe("cb-grafana-1")
@@ -2116,6 +2117,7 @@ describe("@openmsp/connector-sdk", () => {
     const dd = await Effect.runPromise(
       datadogConnector.normalizeInboundAlert!(DEMO_IDS.tenantFjordBank, "cb-dd-1", {
         id: "m1",
+        eventId: "evt-failure",
         title: "Err",
         body: "Err",
         alertType: "error",

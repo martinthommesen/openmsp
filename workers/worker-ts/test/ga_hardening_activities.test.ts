@@ -358,6 +358,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
           alerts: [
             {
               fingerprint: "fp-k05",
+              startsAt: "2026-12-21T12:00:00Z",
               labels: {
                 alertname: "Checkout5xx",
                 severity: "critical",

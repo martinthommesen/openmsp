@@ -244,6 +244,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
         {
           state: "alerting",
           ruleId: "slo-burn-1",
+          evalTimestamp: "2026-12-21T12:00:00Z",
           title: "Fast Burn 14.4x",
           commonLabels: {
             severity: "major",
@@ -575,6 +576,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
             alerts: [
               {
                 fingerprint: "88120a",
+                startsAt: "2026-12-21T12:00:00Z",
                 labels: {
                   alertname: "HighErrorRate5xx",
                   severity: "critical",

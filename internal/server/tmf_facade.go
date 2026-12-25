@@ -490,13 +490,13 @@ func tmfSeverity(sev v1.SeverityLevel) string {
 
 func parseTMFSeverity(raw string) v1.SeverityLevel {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "critical", "p1":
+	case "critical", "p1", "page":
 		return v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL
-	case "major", "high", "p2":
+	case "major", "high", "error", "p2":
 		return v1.SeverityLevel_SEVERITY_LEVEL_MAJOR
 	case "minor", "medium", "p3":
 		return v1.SeverityLevel_SEVERITY_LEVEL_MINOR
-	case "cleared", "ok":
+	case "cleared", "ok", "resolved":
 		return v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	default:
 		return v1.SeverityLevel_SEVERITY_LEVEL_WARNING
@@ -980,94 +980,7 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 		writeTMFJSON(w, http.StatusOK, resp)
 	})
 
-	// CNCF CloudEvents v1.0 Signal Ingestion Endpoint (`/ingest/v1/cloudevents`)
-	mux.HandleFunc("/ingest/v1/cloudevents", func(w http.ResponseWriter, r *http.Request) {
-		caller, ok := s.authenticateTMF(w, r)
-		if !ok {
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeTMFError(w, http.StatusMethodNotAllowed, "405", "only POST is supported on /ingest/v1/cloudevents")
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
-		var ce struct {
-			SpecVersion string `json:"specversion"`
-			ID          string `json:"id"`
-			Source      string `json:"source"`
-			Type        string `json:"type"`
-			Subject     string `json:"subject"`
-			TenantID    string `json:"tenantid"`
-			Data        struct {
-				TenantID      string `json:"tenantId"`
-				Severity      string `json:"severity"`
-				Cleared       bool   `json:"cleared"`
-				ProbableCause string `json:"probableCause"`
-				Summary       string `json:"summary"`
-				SidURI        string `json:"sidUri"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&ce); err != nil || ce.SpecVersion != "1.0" || ce.ID == "" || ce.Source == "" {
-			writeTMFError(w, http.StatusBadRequest, "400", "valid CloudEvents v1.0 JSON envelope is required")
-			return
-		}
-		ctx := r.Context()
-		tid := strings.TrimSpace(ce.Data.TenantID)
-		if tid == "" {
-			tid = strings.TrimSpace(ce.TenantID)
-		}
-		if tid == "" {
-			tid = caller.BoundTenantID
-		}
-		tid = s.State.ResolveTenantIDContext(ctx, tid)
-		if err := s.State.CheckPermissionContext(ctx, caller, tid, PermManageWorkItemOps, false); err != nil {
-			writeTMFConnectError(w, err)
-			return
-		}
-		resURI := strings.TrimSpace(ce.Data.SidURI)
-		if resURI == "" {
-			resURI = strings.TrimSpace(ce.Subject)
-		}
-		if resURI == "" {
-			resURI = "cloudevents://" + ce.Source
-		}
-		state := v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED
-		sev := parseTMFSeverity(ce.Data.Severity)
-		if ce.Data.Cleared {
-			state = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
-			sev = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
-		}
-		cause := ce.Data.ProbableCause
-		if cause == "" {
-			cause = ce.Type
-		}
-		prob := ce.Data.Summary
-		if prob == "" {
-			prob = ce.Type + " from " + ce.Source
-		}
-
-		ingested, err := s.ingestAlarmContext(ctx, caller, &v1.IngestAlarmRequest{
-			IdempotencyKey:      fmt.Sprintf("ce-%d:%s%s", len(ce.Source), ce.Source, ce.ID),
-			TenantId:            tid,
-			ExternalAlarmId:     ce.ID,
-			DedupFingerprint:    fmt.Sprintf("ce-%s-%s", ce.Source, resURI),
-			AlarmType:           "EquipmentAlarm",
-			PerceivedSeverity:   sev,
-			AlarmState:          state,
-			ProbableCause:       cause,
-			SpecificProblem:     prob,
-			AffectedResourceUri: resURI,
-		})
-		if err != nil {
-			writeTMFConnectError(w, err)
-			return
-		}
-		writeTMFJSON(w, http.StatusAccepted, map[string]any{
-			"alarmId":              ingested.Msg.GetAlarm().GetId(),
-			"correlatedWorkItemId": ingested.Msg.GetCorrelatedWorkItemId(),
-			"deduplicated":         ingested.Msg.GetDeduplicated(),
-		})
-	})
+	mux.HandleFunc("/ingest/v1/cloudevents", s.ingestCloudEvent)
 
 	if !s.State.Config.TMFEnabled {
 		return

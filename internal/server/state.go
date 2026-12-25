@@ -391,7 +391,7 @@ type State struct {
 	knowledge           map[string]*v1.KnowledgeEntry
 	knowledgeEmbeddings map[string][]float32
 	alarms              map[string]*v1.Alarm
-	alarmDedup          map[string]string // "tenantID|dedupFingerprint" -> alarmID
+	alarmDedup          map[alarmKey]string
 	workItems           map[string]*v1.WorkItem
 	openingPriorities   map[string]int32
 	workItemPins        map[string]blueprint.Pins
@@ -900,7 +900,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		knowledge:           make(map[string]*v1.KnowledgeEntry),
 		knowledgeEmbeddings: make(map[string][]float32),
 		alarms:              make(map[string]*v1.Alarm),
-		alarmDedup:          make(map[string]string),
+		alarmDedup:          make(map[alarmKey]string),
 		workItems:           make(map[string]*v1.WorkItem),
 		workItemPins:        make(map[string]blueprint.Pins),
 		serviceOrders:       make(map[string]*serviceorder.Input),
@@ -2563,7 +2563,7 @@ func (s *State) seedReferenceEnvironment() error {
 		UpdatedAt:                tsNow,
 	}
 	s.alarms[alm1.Id] = alm1
-	s.alarmDedup[alm1.TenantId+"|"+alm1.DedupFingerprint] = alm1.Id
+	s.alarmDedup[alarmIdentity(alm1)] = alm1.Id
 
 	alm2 := &v1.Alarm{
 		Id:                       id.DemoAlarm9002ID,
@@ -2584,7 +2584,7 @@ func (s *State) seedReferenceEnvironment() error {
 		UpdatedAt:                tsNow,
 	}
 	s.alarms[alm2.Id] = alm2
-	s.alarmDedup[alm2.TenantId+"|"+alm2.DedupFingerprint] = alm2.Id
+	s.alarmDedup[alarmIdentity(alm2)] = alm2.Id
 
 	alm3 := &v1.Alarm{
 		Id:                  id.DemoAlarm9081ID,
@@ -2604,7 +2604,7 @@ func (s *State) seedReferenceEnvironment() error {
 		UpdatedAt:           tsNow,
 	}
 	s.alarms[alm3.Id] = alm3
-	s.alarmDedup[alm3.TenantId+"|"+alm3.DedupFingerprint] = alm3.Id
+	s.alarmDedup[alarmIdentity(alm3)] = alm3.Id
 
 	s.timelines[wi1.Id] = []*v1.TimelineEntry{
 		{

@@ -21,6 +21,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type alarmKey struct {
+	tenant, source, fingerprint string
+}
+
+func alarmIdentity(al *v1.Alarm) alarmKey {
+	return alarmKey{tenant: al.TenantId, source: al.SourceConnectorBindingId, fingerprint: al.DedupFingerprint}
+}
+
 func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Request[v1.IngestAlarmRequest]) (*connect.Response[v1.IngestAlarmResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -35,13 +43,45 @@ func (s *ControlPlaneServer) IngestAlarm(ctx context.Context, req *connect.Reque
 	return s.ingestAlarmContext(ctx, caller, msg)
 }
 
+// Vendors allocate event IDs independently in each configured account.
+func alarmIngestScope(source string) string {
+	method := openmspv1connect.OperationsServiceIngestAlarmProcedure
+	if source != "" {
+		return method + "/" + source
+	}
+	return method
+}
+
 func (s *ControlPlaneServer) ingestAlarmContext(ctx context.Context, caller CallerPrincipal, msg *v1.IngestAlarmRequest) (*connect.Response[v1.IngestAlarmResponse], error) {
 	for _, binding := range []string{msg.SourceConnectorBindingId, msg.ConnectorBindingId} {
 		if binding != "" && !id.IsUUID(binding) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid alarm connector binding ID"))
 		}
 	}
-	return runIdempotent(ctx, s.State, caller, msg.TenantId, openmspv1connect.OperationsServiceIngestAlarmProcedure, msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.IngestAlarmResponse, error) {
+	if strings.TrimSpace(msg.IdempotencyKey) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("an event idempotency key is required"))
+	}
+	if strings.TrimSpace(msg.ExternalAlarmId) == "" && strings.TrimSpace(msg.DedupFingerprint) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("provide an external alarm ID or fingerprint"))
+	}
+	msg.AffectedResourceUri = strings.TrimSpace(msg.AffectedResourceUri)
+	msg.DedupFingerprint = strings.TrimSpace(msg.DedupFingerprint)
+	if msg.DedupFingerprint == "" {
+		msg.DedupFingerprint = fmt.Sprintf("ext-%d:%s%s", len(msg.ExternalAlarmId), msg.ExternalAlarmId, msg.AffectedResourceUri)
+	}
+	// Leave room for the other components of both PostgreSQL unique indexes.
+	if len(msg.IdempotencyKey) > 2048 || len(msg.DedupFingerprint) > 2048 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("alarm key and fingerprint must each fit in 2048 bytes"))
+	}
+	if _, ok := v1.AlarmLifecycleState_name[int32(msg.AlarmState)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unknown alarm lifecycle state"))
+	}
+	if _, ok := v1.SeverityLevel_name[int32(msg.PerceivedSeverity)]; !ok {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unknown alarm severity"))
+	}
+	msg.ConnectorBindingId = strings.ToLower(msg.ConnectorBindingId)
+	msg.SourceConnectorBindingId = strings.ToLower(msg.SourceConnectorBindingId)
+	return runIdempotent(ctx, s.State, caller, msg.TenantId, alarmIngestScope(msg.SourceConnectorBindingId), msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.IngestAlarmResponse, error) {
 		current, previous, err := s.recordAlarm(ctx, caller, msg)
 		if err != nil {
 			return nil, err
@@ -97,11 +137,15 @@ func alarmFromRequest(msg *v1.IngestAlarmRequest, mws []*v1.MaintenanceWindow, n
 	}
 
 	al.Version = 1
-	al.DedupFingerprint = strings.TrimSpace(al.DedupFingerprint)
-	if al.DedupFingerprint == "" {
-		al.DedupFingerprint = al.ExternalAlarmId + "|" + al.AffectedResourceUri
+	al.AlarmType = firstNonEmptyString(strings.TrimSpace(al.AlarmType), "operationalViolation")
+	al.ProbableCause = firstNonEmptyString(strings.TrimSpace(al.ProbableCause), "unspecified")
+	if al.PerceivedSeverity == v1.SeverityLevel_SEVERITY_LEVEL_UNSPECIFIED {
+		al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_INDETERMINATE
 	}
-	if state == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
+	if al.PerceivedSeverity == v1.SeverityLevel_SEVERITY_LEVEL_CLEARED {
+		al.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
+	}
+	if al.AlarmState == v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED {
 		al.ClearedAt = tsNow
 		al.PerceivedSeverity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	}
@@ -126,7 +170,7 @@ func (s *ControlPlaneServer) recordAlarm(ctx context.Context, caller CallerPrinc
 		return nil, nil, err
 	}
 	al := alarmFromRequest(msg, mws, now)
-	return s.State.PGStore.IngestAlarm(ctx, sess, al, nil, func(ctx context.Context, al *v1.Alarm) (string, error) {
+	return s.State.PGStore.IngestAlarm(ctx, sess, al, func(ctx context.Context, al *v1.Alarm) (string, error) {
 		wi, _, err := s.createWorkItemContext(ctx, caller, incidentRequest(al), false)
 		if err != nil {
 			return "", err
@@ -136,10 +180,21 @@ func (s *ControlPlaneServer) recordAlarm(ctx context.Context, caller CallerPrinc
 }
 
 func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller CallerPrincipal, al *v1.Alarm) (*v1.Alarm, *v1.Alarm, error) {
-	key := al.TenantId + "|" + al.DedupFingerprint
+	for _, binding := range []string{al.SourceConnectorBindingId, al.ConnectorBindingId} {
+		if binding != "" {
+			cb := s.State.connectors[binding]
+			if cb == nil || cb.TenantId != al.TenantId || (binding == al.SourceConnectorBindingId && !cb.Enabled) {
+				return nil, nil, postgres.ErrAlarmBinding
+			}
+		}
+	}
+	key := alarmIdentity(al)
 	existing := s.State.alarms[s.State.alarmDedup[key]]
 	repeated := existing != nil && existing.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
 	if repeated {
+		if err := postgres.CheckAlarmTarget(existing, al); err != nil {
+			return nil, nil, err
+		}
 		prior := proto.Clone(existing).(*v1.Alarm)
 		prior.Version++
 		prior.AlarmState = v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_UPDATED
@@ -151,9 +206,6 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 		prior.PerceivedSeverity = al.PerceivedSeverity
 		prior.SpecificProblem = al.SpecificProblem
 		prior.SuppressedByMaintId = al.SuppressedByMaintId
-		if prior.SourceConnectorBindingId == "" {
-			prior.SourceConnectorBindingId = al.SourceConnectorBindingId
-		}
 		al = prior
 	}
 	shouldStartTriage := al.SuppressedByMaintId == "" && al.WorkItemId == "" && al.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED
@@ -225,7 +277,7 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 
 func alarmQuery(req *v1.ListAlarmsRequest) (postgres.AlarmQuery, error) {
 	w, err := eventWindow(req.Page)
-	q := postgres.AlarmQuery{WorkItemID: req.WorkItemId, ResourceURI: req.AffectedResourceUri, EventWindow: w}
+	q := postgres.AlarmQuery{WorkItemID: strings.ToLower(strings.TrimSpace(req.WorkItemId)), ResourceURI: strings.TrimSpace(req.AffectedResourceUri), EventWindow: w}
 	if err != nil {
 		return q, err
 	}
@@ -245,7 +297,7 @@ func alarmQuery(req *v1.ListAlarmsRequest) (postgres.AlarmQuery, error) {
 func (s *State) listAlarmsLocked(caller CallerPrincipal, q postgres.AlarmQuery) ([]*v1.Alarm, int64) {
 	var out []*v1.Alarm
 	for _, al := range s.alarms {
-		if !s.CanAccessTenantLocked(caller, al.TenantId) ||
+		if !s.tenantPermissionLocked(caller, al.TenantId, "read_operational") ||
 			(q.Tenants != nil && !slices.Contains(q.Tenants, al.TenantId)) ||
 			(q.States != nil && !slices.Contains(q.States, postgres.ToSQLAlarmState(al.AlarmState))) ||
 			(q.WorkItemID != "" && al.WorkItemId != q.WorkItemID) ||

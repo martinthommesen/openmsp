@@ -591,6 +591,25 @@ Use `ListApprovalRequests` with `for_jit_peer_review` to list only unexpired pee
 
 The approval `version` increases on each vote, amendment and resolution. A single vote that resolves a request advances it once. The stream envelope and approval carry the same version. Ignore delayed older records, including votes from before a payload edit. Use the payload digest for the reviewer’s decision so two different reviewers can vote on the same proposal.
 
+## Alarm ingestion and source cutover
+
+Stop alarm producers and drain in-flight deliveries before migration 049. Back up the database and reconcile active alarms with the monitoring accounts. Check especially for unbound records, deleted sources, repeated vendor fingerprints and earlier generated keys. A previous merge or a binding ID already erased on deletion cannot be reconstructed from an alarm row. Use the monitoring history to decide which conditions are still active.
+
+Pause writers during the index replacement. Apply migration 049 and update the API, workers, generated clients and connector SDK together. Old delivery keys and generated fingerprints have changed. Do not replay pre-cutover queues into the new API. Use [ClearAlarm](#alarm-acknowledgement-and-clearing) to clear superseded alarms with a recorded reason, then submit still-active conditions with new keys and their actual binding IDs. Recheck the linked tickets and pages before resuming delivery. Retiring a binding now keeps its historical origin. Use `ClearAlarm` for a remaining alarm after disabling the source.
+
+Send one `OperationsService.IngestAlarm` request per notification. Set a distinct `idempotency_key` per event and reuse it only for an identical retry by the same actor. Provide a stable `dedup_fingerprint` or supply `external_alarm_id` for grouping by that ID and resource. Keys and fingerprints each allow 2048 UTF-8 bytes. Keep the resource and any pinned remediation binding unchanged. The API accepts normalized fields only. Keep raw vendor payloads at the producer.
+
+| Producer | Delivery identity within a reporting binding |
+| --- | --- |
+| Alertmanager | `fingerprint`, effective status and `startsAt`. Call `normalizeInboundAlerts` for a batch. Supply a new start time on recurrence. |
+| Grafana | `ruleId`, state and `evalTimestamp` |
+| Datadog | Monitor `id` and unique `eventId` |
+| CloudEvents | `source` and `id` |
+
+An enabled reporting binding owns its own active fingerprints. Direct unbound notifications share a separate scope in each tenant. An identical retry returns its original receipt even after the source retires. To report a change, send a new event ID. A cleared severity or lifecycle closes the active alarm. A standalone recovery is recorded without opening an incident.
+
+For `POST /ingest/v1/cloudevents`, send one structured CloudEvents 1.0 JSON object with `source`, `id` and `type`. Use `tenantid` or `data.tenantId` unless the token is tenant-bound. If both fields are supplied they must identify the same tenant. The connector SDK requires the configured tenant ID. The active condition is identified by source, subject and `data.sidUri`, using `type` when both subject and SID are absent. Keep those identifiers stable for recovery and use a new event ID with `data.cleared` set to true or severity `ok`, `resolved` or `cleared`.
+
 ## Alarm acknowledgement and clearing
 
 Refresh the alarm before acting on it. Send `tenant_id`, `alarm_id`, its current `expected_version` and a fresh `idempotency_key`. `AcknowledgeAlarm` requires an explicit `acknowledged` value. Set it to true to claim the alarm or false to release it. An acknowledgement records the responder and time. It does not silence monitoring, acknowledge a page, or resolve a ticket. A second claim cannot replace the current responder.

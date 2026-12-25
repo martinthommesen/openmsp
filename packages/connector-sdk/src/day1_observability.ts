@@ -22,7 +22,8 @@ const sanitizeSidSegment = (raw: string): string =>
 const resolveValidatedSidUri = (
   candidate: string | undefined,
   fallbackSidUri: string,
-): string => (candidate && isValidSidUri(candidate) ? candidate : fallbackSidUri)
+): string =>
+  candidate && isValidSidUri(candidate) ? candidate : fallbackSidUri
 
 const leaseOptionalSecretMap = (ctx: ToolExecutionContext) =>
   Effect.gen(function* () {
@@ -36,13 +37,17 @@ const leaseOptionalSecretMap = (ctx: ToolExecutionContext) =>
       ctx.executionPlane,
       {
         connectorBindingId: ctx.connectorBindingId,
-        ...(ctx.agentExecutionId ? { agentExecutionId: ctx.agentExecutionId } : {}),
+        ...(ctx.agentExecutionId
+          ? { agentExecutionId: ctx.agentExecutionId }
+          : {}),
       },
     )
     return { ...Redacted.value(lease.value) }
   })
 
-const buildBearerHeaders = (secretMap: Readonly<Record<string, string>>): Record<string, string> => {
+const buildBearerHeaders = (
+  secretMap: Readonly<Record<string, string>>,
+): Record<string, string> => {
   const tok =
     secretMap["token"] ??
     secretMap["bearer_token"] ??
@@ -51,7 +56,13 @@ const buildBearerHeaders = (secretMap: Readonly<Record<string, string>>): Record
   return tok ? { Authorization: tok.includes(" ") ? tok : `Bearer ${tok}` } : {}
 }
 
-const mapSeverity = (
+const eventField = Schema.String.pipe(Schema.pattern(/\S/))
+
+// Count UTF-8 bytes to match the control plane's CloudEvents keys.
+const part = (value: string) => `${Buffer.byteLength(value)}:${value}`
+
+// For sources with a status field, severity labels cannot clear a firing alert.
+const activeSeverity = (
   raw: string | undefined,
   tags?: ReadonlyArray<string>,
 ): SeverityLevel => {
@@ -71,7 +82,7 @@ const mapSeverity = (
       }
     }
   }
-  switch ((raw ?? "").toLowerCase()) {
+  switch ((raw ?? "").trim().toLowerCase()) {
     case "critical":
     case "p1":
     case "page":
@@ -85,10 +96,6 @@ const mapSeverity = (
     case "medium":
     case "p3":
       return SeverityLevel.MINOR
-    case "cleared":
-    case "ok":
-    case "resolved":
-      return SeverityLevel.CLEARED
     default:
       return SeverityLevel.WARNING
   }
@@ -104,8 +111,8 @@ export const AlertmanagerWebhookSchema = Schema.Struct({
   alerts: Schema.Array(
     Schema.Struct({
       status: Schema.optional(Schema.Literal("firing", "resolved")),
-      fingerprint: Schema.String.pipe(Schema.minLength(1)),
-      startsAt: Schema.optional(Schema.String),
+      fingerprint: eventField,
+      startsAt: eventField,
       endsAt: Schema.optional(Schema.String),
       labels: Schema.Record({ key: Schema.String, value: Schema.String }),
       annotations: Schema.optional(
@@ -210,8 +217,11 @@ export const prometheusQueryRangeTool = defineMcpTool({
       const firstSeries = series[0]
       const metricName =
         firstSeries?.metric?.["__name__"] ??
-        (input.promql.includes("5xx") ? "http_requests_5xx_ratio" : "promql_series")
-      const samples = firstSeries?.values ?? (firstSeries?.value ? [firstSeries.value] : [])
+        (input.promql.includes("5xx")
+          ? "http_requests_5xx_ratio"
+          : "promql_series")
+      const samples =
+        firstSeries?.values ?? (firstSeries?.value ? [firstSeries.value] : [])
       const lastSampleRaw = samples[samples.length - 1]?.[1]
       const latestSampleValue =
         lastSampleRaw !== undefined && Number.isFinite(Number(lastSampleRaw))
@@ -257,23 +267,21 @@ const normalizeAlertmanagerBatch = (
       )
     }
 
-    const encodedRaw = new TextEncoder().encode(JSON.stringify(payload))
-
     return payload.alerts.map((item) => {
       const effectiveStatus = item.status ?? payload.status
       const isResolved = effectiveStatus === "resolved"
-      const transitionAnchor = isResolved
-        ? (item.endsAt ?? item.startsAt ?? "resolved")
-        : (item.startsAt ?? "firing")
       const ns = sanitizeSidSegment(item.labels["namespace"] ?? "default")
       const workload = sanitizeSidSegment(
         item.labels["deployment"] ?? item.labels["service"] ?? "unknown",
       )
       const fallbackUri = `sid:resource:prom:${sanitizeSidSegment(tenantId)}:${ns}/${workload}`
-      const resourceUri = resolveValidatedSidUri(item.labels["sid_uri"], fallbackUri)
+      const resourceUri = resolveValidatedSidUri(
+        item.labels["sid_uri"],
+        fallbackUri,
+      )
 
       return {
-        idempotencyKey: `prom-${item.fingerprint}-${effectiveStatus}-${transitionAnchor}`,
+        idempotencyKey: `prom-${part(item.fingerprint)}${effectiveStatus}-${part(item.startsAt)}`,
         tenantId,
         // Keep alert-source provenance separate (`K05`): never overload `connectorBindingId`
         // for downstream remediation tool routing.
@@ -285,7 +293,7 @@ const normalizeAlertmanagerBatch = (
         alarmType: "QualityOfServiceAlarm",
         perceivedSeverity: isResolved
           ? SeverityLevel.CLEARED
-          : mapSeverity(item.labels["severity"]),
+          : activeSeverity(item.labels["severity"]),
         alarmState: isResolved
           ? AlarmLifecycleState.CLEARED
           : AlarmLifecycleState.RAISED,
@@ -295,7 +303,6 @@ const normalizeAlertmanagerBatch = (
           item.annotations?.["description"] ??
           `Alert ${item.labels["alertname"] ?? item.fingerprint}`,
         affectedResourceUri: resourceUri,
-        rawPayload: encodedRaw,
       }
     })
   })
@@ -314,7 +321,18 @@ export const prometheusAlertmanagerConnector = defineConnector<
     normalizeAlertmanagerBatch(tenantId, connectorBindingId, payload),
   normalizeInboundAlert: (tenantId, connectorBindingId, payload) =>
     normalizeAlertmanagerBatch(tenantId, connectorBindingId, payload).pipe(
-      Effect.map((batch) => batch[0]!),
+      Effect.flatMap((batch) =>
+        batch.length === 1
+          ? Effect.succeed(batch[0]!)
+          : Effect.fail(
+              new ConnectorToolError({
+                connectorId: connectorBindingId,
+                toolName: "normalizeInboundAlert",
+                message: "Use normalizeInboundAlerts for a batch of alerts",
+                retryable: false,
+              }),
+            ),
+      ),
     ),
   mcpTools: [prometheusQueryRangeTool],
 })
@@ -325,9 +343,9 @@ export const prometheusAlertmanagerConnector = defineConnector<
 
 export const GrafanaOtelWebhookSchema = Schema.Struct({
   state: Schema.Literal("alerting", "ok"),
-  ruleId: Schema.String.pipe(Schema.minLength(1)),
+  ruleId: eventField,
   title: Schema.String.pipe(Schema.minLength(1)),
-  evalTimestamp: Schema.optional(Schema.String),
+  evalTimestamp: eventField,
   message: Schema.optional(Schema.String),
   commonLabels: Schema.optional(
     Schema.Record({ key: Schema.String, value: Schema.String }),
@@ -447,10 +465,9 @@ const normalizeGrafanaSingle = (
     )
 
     const fallbackUri = `sid:rfs:${sanitizeSidSegment(tenantId)}:unmapped-otel-service`
-    const anchor = payload.evalTimestamp ?? payload.state
 
     return {
-      idempotencyKey: `grafana-${payload.ruleId}-${payload.state}-${anchor}`,
+      idempotencyKey: `grafana-${part(payload.ruleId)}${payload.state}-${part(payload.evalTimestamp)}`,
       tenantId,
       connectorBindingId: "",
       sourceConnectorBindingId,
@@ -461,7 +478,7 @@ const normalizeGrafanaSingle = (
       perceivedSeverity:
         payload.state === "ok"
           ? SeverityLevel.CLEARED
-          : mapSeverity(payload.commonLabels?.["severity"] ?? "major"),
+          : activeSeverity(payload.commonLabels?.["severity"] ?? "major"),
       alarmState:
         payload.state === "ok"
           ? AlarmLifecycleState.CLEARED
@@ -472,7 +489,6 @@ const normalizeGrafanaSingle = (
         payload.commonLabels?.["sid_uri"],
         fallbackUri,
       ),
-      rawPayload: new TextEncoder().encode(JSON.stringify(payload)),
     }
   })
 
@@ -501,8 +517,8 @@ export const grafanaOtelConnector = defineConnector<
 // =============================================================================
 
 export const DatadogWebhookSchema = Schema.Struct({
-  id: Schema.String.pipe(Schema.minLength(1)),
-  eventId: Schema.optional(Schema.String),
+  id: eventField,
+  eventId: eventField,
   title: Schema.String.pipe(Schema.minLength(1)),
   body: Schema.String,
   alertType: Schema.Literal("error", "warning", "info", "success"),
@@ -510,7 +526,9 @@ export const DatadogWebhookSchema = Schema.Struct({
   tags: Schema.optional(Schema.Array(Schema.String)),
 })
 
-export type DatadogWebhookPayload = Schema.Schema.Type<typeof DatadogWebhookSchema>
+export type DatadogWebhookPayload = Schema.Schema.Type<
+  typeof DatadogWebhookSchema
+>
 
 export const datadogQueryMetricsTool = defineMcpTool({
   name: "datadog.queryMetrics",
@@ -555,15 +573,18 @@ export const datadogQueryMetricsTool = defineMcpTool({
       const secrets = yield* leaseOptionalSecretMap(ctx)
       const headers: Record<string, string> = {}
       if (secrets["dd_api_key"] ?? secrets["api_key"] ?? secrets["token"]) {
-        headers["DD-API-KEY"] =
-          (secrets["dd_api_key"] ?? secrets["api_key"] ?? secrets["token"])!
+        headers["DD-API-KEY"] = (secrets["dd_api_key"] ??
+          secrets["api_key"] ??
+          secrets["token"])!
       }
       if (secrets["dd_app_key"] ?? secrets["app_key"]) {
-        headers["DD-APPLICATION-KEY"] = (secrets["dd_app_key"] ?? secrets["app_key"])!
+        headers["DD-APPLICATION-KEY"] = (secrets["dd_app_key"] ??
+          secrets["app_key"])!
       }
 
       const toSec = Math.floor(Date.now() / 1000)
-      const fromSec = toSec - Math.max(60, Math.trunc(input.lookback_seconds ?? 300))
+      const fromSec =
+        toSec - Math.max(60, Math.trunc(input.lookback_seconds ?? 300))
       const base = resolvedEndpoint.replace(/\/+$/, "")
       const res = yield* safeConnectorFetch({
         url: `${base}/api/v1/query?from=${fromSec}&to=${toSec}&query=${encodeURIComponent(input.query)}`,
@@ -635,10 +656,9 @@ const normalizeDatadogSingle = (
     const candidateUri = sidTag ? sidTag.slice("sid_uri:".length) : undefined
     const fallbackUri = `sid:resource:datadog:${sanitizeSidSegment(tenantId)}:unmapped`
     const cleared = payload.alertTransition === "Recovered"
-    const eventSuffix = payload.eventId ?? payload.alertTransition
 
     return {
-      idempotencyKey: `dd-${payload.id}-${eventSuffix}`,
+      idempotencyKey: `dd-${part(payload.id)}${part(payload.eventId)}`,
       tenantId,
       connectorBindingId: "",
       sourceConnectorBindingId,
@@ -648,12 +668,13 @@ const normalizeDatadogSingle = (
       alarmType: "QualityOfServiceAlarm",
       perceivedSeverity: cleared
         ? SeverityLevel.CLEARED
-        : mapSeverity(payload.alertType, payload.tags),
-      alarmState: cleared ? AlarmLifecycleState.CLEARED : AlarmLifecycleState.RAISED,
+        : activeSeverity(payload.alertType, payload.tags),
+      alarmState: cleared
+        ? AlarmLifecycleState.CLEARED
+        : AlarmLifecycleState.RAISED,
       probableCause: "DatadogMonitorThreshold",
       specificProblem: payload.title,
       affectedResourceUri: resolveValidatedSidUri(candidateUri, fallbackUri),
-      rawPayload: new TextEncoder().encode(JSON.stringify(payload)),
     }
   })
 
@@ -666,7 +687,9 @@ export const datadogConnector = defineConnector<
   category: "observability",
   defaultMaxSourcePriority: 80,
   supportedPlanes: ["CONTROL_PLANE"],
-  configSchema: Schema.Struct({ site: Schema.String.pipe(Schema.minLength(1)) }),
+  configSchema: Schema.Struct({
+    site: Schema.String.pipe(Schema.minLength(1)),
+  }),
   normalizeInboundAlert: normalizeDatadogSingle,
   normalizeInboundAlerts: (tenantId, connectorBindingId, rawPayload) =>
     normalizeDatadogSingle(tenantId, connectorBindingId, rawPayload).pipe(
@@ -681,12 +704,14 @@ export const datadogConnector = defineConnector<
 
 export const CloudEventV1Schema = Schema.Struct({
   specversion: Schema.Literal("1.0"),
-  id: Schema.String.pipe(Schema.minLength(1)),
-  source: Schema.String.pipe(Schema.minLength(1)),
-  type: Schema.String.pipe(Schema.minLength(1)),
+  id: eventField,
+  source: eventField,
+  type: eventField,
+  tenantid: Schema.optional(Schema.String),
   subject: Schema.optional(Schema.String),
   data: Schema.optional(
     Schema.Struct({
+      tenantId: Schema.optional(Schema.String),
       severity: Schema.optional(Schema.String),
       cleared: Schema.optional(Schema.Boolean),
       probableCause: Schema.optional(Schema.String),
@@ -759,7 +784,9 @@ const normalizeCloudEventsSingle = (
   rawPayload: unknown,
 ): Effect.Effect<NormalizedInboundAlarm, ConnectorToolError> =>
   Effect.gen(function* () {
-    const payload = yield* Schema.decodeUnknown(CloudEventV1Schema)(rawPayload).pipe(
+    const payload = yield* Schema.decodeUnknown(CloudEventV1Schema)(
+      rawPayload,
+    ).pipe(
       Effect.mapError(
         (err) =>
           new ConnectorToolError({
@@ -771,30 +798,49 @@ const normalizeCloudEventsSingle = (
       ),
     )
 
-    const cleared = payload.data?.cleared === true
-    const fallbackUri = `sid:resource:cloudevents:${sanitizeSidSegment(tenantId)}:${sanitizeSidSegment(payload.subject ?? payload.source)}`
+    for (const declared of [payload.tenantid, payload.data?.tenantId]) {
+      if (declared?.trim() && declared.trim() !== tenantId) {
+        return yield* Effect.fail(
+          new ConnectorToolError({
+            connectorId: sourceConnectorBindingId,
+            toolName: "normalizeInboundAlert",
+            message: "The CloudEvent tenant must match the connector tenant",
+            retryable: false,
+          }),
+        )
+      }
+    }
+    const severity = payload.data?.severity?.trim().toLowerCase() ?? ""
+    const cleared =
+      payload.data?.cleared === true ||
+      ["cleared", "ok", "resolved"].includes(severity)
+    const subject = payload.subject?.trim() ?? ""
+    const sid = payload.data?.sidUri?.trim() ?? ""
+    const kind = sid || subject ? "" : payload.type
+    const origin = `ce-${part(payload.source)}`
+    const fingerprint = `${origin}${part(subject)}${part(sid)}${kind}`
+    const fallbackUri = `sid:resource:cloudevents:${sanitizeSidSegment(tenantId)}:${sanitizeSidSegment(fingerprint)}`
 
     return {
-      idempotencyKey: `ce-${payload.source}-${payload.id}`,
+      idempotencyKey: `${origin}${part(payload.id)}`,
       tenantId,
       connectorBindingId: "",
       sourceConnectorBindingId,
       sourceConnectorType: "observability.cloudevents",
       externalAlarmId: payload.id,
-      dedupFingerprint: `ce-${payload.source}-${payload.subject ?? payload.type}`,
+      dedupFingerprint: fingerprint,
       alarmType: "EquipmentAlarm",
       perceivedSeverity: cleared
         ? SeverityLevel.CLEARED
-        : mapSeverity(payload.data?.severity ?? "warning"),
-      alarmState: cleared ? AlarmLifecycleState.CLEARED : AlarmLifecycleState.RAISED,
-      probableCause: payload.data?.probableCause ?? payload.type,
+        : activeSeverity(severity),
+      alarmState: cleared
+        ? AlarmLifecycleState.CLEARED
+        : AlarmLifecycleState.RAISED,
+      probableCause: payload.data?.probableCause?.trim() || payload.type,
       specificProblem:
-        payload.data?.summary ?? `${payload.type} from ${payload.source}`,
-      affectedResourceUri: resolveValidatedSidUri(
-        payload.data?.sidUri ?? payload.subject,
-        fallbackUri,
-      ),
-      rawPayload: new TextEncoder().encode(JSON.stringify(payload)),
+        payload.data?.summary?.trim() ||
+        `${payload.type} from ${payload.source}`,
+      affectedResourceUri: resolveValidatedSidUri(sid || subject, fallbackUri),
     }
   })
 
@@ -815,4 +861,3 @@ export const cloudEventsConnector = defineConnector<
     ),
   mcpTools: [cloudEventsVerifyEndpointTool],
 })
-

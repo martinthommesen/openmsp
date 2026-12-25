@@ -783,7 +783,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 				PerceivedSeverity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL,
 				AlarmState:        v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
 				SpecificProblem:   "CPU spike", AffectedResourceUri: resURI,
-			}, []byte(`{"cpu":99}`), nil)
+			}, nil)
 			if uErr != nil {
 				alarmErrs[idx] = uErr
 				return

@@ -13,7 +13,6 @@ import (
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
-	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -59,9 +58,9 @@ func TestPostgresIngestAlarmCommitsLinkedEventOnce(t *testing.T) {
 	req := &v1.IngestAlarmRequest{TenantId: tenant, IdempotencyKey: "first", AlarmType: "availability", ExternalAlarmId: "first", DedupFingerprint: "availability", SourceConnectorBindingId: source, ConnectorBindingId: target, SpecificProblem: "Service unavailable", ProbableCause: "Unavailable", PerceivedSeverity: v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL, AffectedResourceUri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"}
 	for _, afterTicket := range []bool{false, true} {
 		fault := errors.New("interrupted correlation")
-		_, err := runIdempotent(ctx, state, caller, tenant, openmspv1connect.OperationsServiceIngestAlarmProcedure, req.IdempotencyKey, req, func(ctx context.Context) (*v1.Alarm, error) {
-			input := &v1.Alarm{TenantId: tenant, AlarmState: v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED, DedupFingerprint: req.DedupFingerprint, ExternalAlarmId: req.ExternalAlarmId, SpecificProblem: req.SpecificProblem, PerceivedSeverity: req.PerceivedSeverity, AffectedResourceUri: req.AffectedResourceUri}
-			al, _, err := state.PGStore.IngestAlarm(ctx, sess, input, nil, func(ctx context.Context, al *v1.Alarm) (string, error) {
+		_, err := runIdempotent(ctx, state, caller, tenant, alarmIngestScope(source), req.IdempotencyKey, req, func(ctx context.Context) (*v1.Alarm, error) {
+			input := &v1.Alarm{TenantId: tenant, SourceConnectorBindingId: source, AlarmState: v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED, DedupFingerprint: req.DedupFingerprint, ExternalAlarmId: req.ExternalAlarmId, SpecificProblem: req.SpecificProblem, PerceivedSeverity: req.PerceivedSeverity, AffectedResourceUri: req.AffectedResourceUri}
+			al, _, err := state.PGStore.IngestAlarm(ctx, sess, input, func(ctx context.Context, al *v1.Alarm) (string, error) {
 				if afterTicket {
 					if _, _, err := cp.createWorkItemContext(ctx, caller, incidentRequest(al), false); err != nil {
 						return "", err
@@ -172,6 +171,7 @@ func TestPostgresRepairActiveAlarmWithoutIncident(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
+		req.IdempotencyKey = id.NewV7()
 		res, err := cp.IngestAlarm(ctx, connect.NewRequest(req))
 		if err != nil || !res.Msg.Deduplicated || res.Msg.Alarm.Id != alarmID || res.Msg.CorrelatedWorkItemId == "" {
 			t.Fatalf("repair: %v %v", res, err)
