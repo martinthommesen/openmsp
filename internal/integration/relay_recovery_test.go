@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"testing"
 	"time"
 
@@ -18,40 +17,26 @@ import (
 )
 
 func TestLiveRelayRecoveryPreservesCommitOrder(t *testing.T) {
-	if testing.Short() {
-		t.Skip("requires PostgreSQL and JetStream")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker unavailable: %v", err)
-	}
+	requireDocker(t)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	tag := id.NewV7()
-	pg := startContainer(t, "openmsp-order-pg-"+tag, "5432", "pgvector/pgvector:pg17", []string{"POSTGRES_PASSWORD=test", "POSTGRES_DB=openmsp"}, []string{"postgres", "-c", "wal_level=logical"})
-	js := startContainer(t, "openmsp-order-js-"+tag, "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
+	pg, js := postgresService(), natsService()
+	startContainers(t, ctx, pg, js)
+	natsURL := "nats://" + js.hostPort
+	waitJetStream(t, ctx, natsURL)
 	dsn := func(user, pass string) string {
-		return fmt.Sprintf("postgres://%s:%s@%s/openmsp?sslmode=disable", user, pass, pg.HostPort)
+		return fmt.Sprintf("postgres://%s:%s@%s/openmsp?sslmode=disable", user, pass, pg.hostPort)
 	}
-	owner := dsn("postgres", "test")
-	var a *pgx.Conn
-	for {
-		var err error
-		a, err = pgx.Connect(ctx, owner)
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal(err)
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	owner := dsn("postgres", pgSuperPass)
+	waitPostgres(t, ctx, owner)
+	a, err := pgx.Connect(ctx, owner)
+	must(err)
 	defer a.Close(ctx)
 	const slot = "order_events"
 	must(postgres.ApplyMigrations(ctx, owner, "app", "relay", true, slot))
@@ -65,7 +50,7 @@ func TestLiveRelayRecoveryPreservesCommitOrder(t *testing.T) {
 	provider, tid := id.NewV7(), id.NewV7()
 	sess := postgres.SessionContext{ScopeMode: "platform_admin", ActorPseudonymID: id.NewV7(), ProviderID: provider, WriteTenantID: tid, AuthorizedTenantIDs: []string{tid}}
 	must(st.BootstrapProvider(ctx, sess, &v1.Provider{Id: provider, RootInfraTenantId: tid, Slug: "ordering", DisplayName: "Operations"}, &v1.Tenant{Id: tid, ProviderId: provider, Slug: "root", DisplayName: "Root", IsProviderRootInfra: true, Status: v1.TenantStatus_TENANT_STATUS_ACTIVE}, nil))
-	bus, err := streaming.ConnectNATSStreamBus(ctx, "nats://"+js.HostPort, "", "")
+	bus, err := streaming.ConnectNATSStreamBus(ctx, natsURL, "", "")
 	must(err)
 	defer bus.Close()
 	stream, err := bus.JS.Stream(ctx, "OPENMSP_WAL")

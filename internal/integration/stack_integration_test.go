@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -32,55 +30,10 @@ import (
 	"github.com/martinthommesen/openmsp/internal/streaming"
 	"github.com/martinthommesen/openmsp/internal/subject"
 	"github.com/martinthommesen/openmsp/schemas"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-type ephemeralContainer struct {
-	Name     string
-	HostPort string
-}
-
-func startContainer(t *testing.T, name, containerPort, image string, env []string, cmdArgs []string) ephemeralContainer {
-	t.Helper()
-	_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
-
-	args := []string{"run", "-d", "--name", name, "-p", "127.0.0.1::" + containerPort}
-	for _, e := range env {
-		args = append(args, "-e", e)
-	}
-	args = append(args, image)
-	args = append(args, cmdArgs...)
-
-	out, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker run %s (%s) failed: %v\n%s", name, image, err, string(out))
-	}
-	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
-	})
-
-	portOut, err := exec.Command("docker", "port", name, containerPort+"/tcp").CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker port %s failed: %v\n%s", name, err, string(portOut))
-	}
-	var hostAddr string
-	for _, line := range strings.Split(strings.TrimSpace(string(portOut)), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "127.0.0.1:") {
-			hostAddr = trimmed
-			break
-		}
-	}
-	if hostAddr == "" {
-		t.Fatalf("could not parse mapped 127.0.0.1 port for %s from %q", name, string(portOut))
-	}
-	return ephemeralContainer{Name: name, HostPort: hostAddr}
-}
 
 func bearerOptWithToken(t *testing.T, st *server.State, sub, role, boundTenantID string) (connect.ClientOption, string) {
 	t.Helper()
@@ -103,198 +56,11 @@ func bearerOpt(t *testing.T, st *server.State, sub, role, boundTenantID string) 
 }
 
 func TestLiveFiveServiceStackIntegration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live 5-service Docker container integration suite in -short mode")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker daemon unavailable: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	requireDocker(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 
-	runTag := id.NewV7()[:8]
-	const (
-		pgSuperPass  = "openmsp-pg-super-secret"
-		pgAppPass    = "openmsp-pg-app-secret"
-		pgWALPass    = "openmsp-pg-wal-secret"
-		baoRootToken = "openmsp-openbao-dev-root"
-		spicePSK     = "openmsp-spicedb-preshared-key-v2"
-		neo4jPass    = "openmsp-neo4j-secret"
-	)
-
-	var (
-		pgC, natsC, spiceC, baoC, neo0C, neo1C ephemeralContainer
-		bootWG                                 sync.WaitGroup
-	)
-
-	bootWG.Add(6)
-	go func() {
-		defer bootWG.Done()
-		pgC = startContainer(
-			t,
-			"openmsp-it-pg-"+runTag,
-			"5432",
-			"pgvector/pgvector:pg17",
-			[]string{
-				"POSTGRES_USER=postgres",
-				"POSTGRES_PASSWORD=" + pgSuperPass,
-				"POSTGRES_DB=openmsp",
-			},
-			[]string{"postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		natsC = startContainer(t, "openmsp-it-nats-"+runTag, "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
-	}()
-	go func() {
-		defer bootWG.Done()
-		spiceC = startContainer(
-			t,
-			"openmsp-it-spicedb-"+runTag,
-			"50051",
-			"authzed/spicedb:v1.39.1",
-			nil,
-			[]string{"serve", "--grpc-preshared-key=" + spicePSK, "--datastore-engine=memory"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		baoC = startContainer(
-			t,
-			"openmsp-it-openbao-"+runTag,
-			"8200",
-			"quay.io/openbao/openbao:2.1.0",
-			nil,
-			[]string{"server", "-dev", "-dev-root-token-id=" + baoRootToken, "-dev-listen-address=0.0.0.0:8200"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		neo0C = startContainer(
-			t,
-			"openmsp-it-neo4j0-"+runTag,
-			"7687",
-			"neo4j:5.26-community",
-			[]string{
-				"NEO4J_AUTH=neo4j/" + neo4jPass,
-				"NEO4J_server_memory_heap_initial__size=128m",
-				"NEO4J_server_memory_heap_max__size=256m",
-				"NEO4J_server_memory_pagecache_size=64m",
-			},
-			nil,
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		neo1C = startContainer(
-			t,
-			"openmsp-it-neo4j1-"+runTag,
-			"7687",
-			"neo4j:5.26-community",
-			[]string{
-				"NEO4J_AUTH=neo4j/" + neo4jPass,
-				"NEO4J_server_memory_heap_initial__size=128m",
-				"NEO4J_server_memory_heap_max__size=256m",
-				"NEO4J_server_memory_pagecache_size=64m",
-			},
-			nil,
-		)
-	}()
-	bootWG.Wait()
-
-	pgSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp?sslmode=disable", pgSuperPass, pgC.HostPort)
-	pgAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp?sslmode=disable", pgAppPass, pgC.HostPort)
-	pgReplDSN := fmt.Sprintf("postgres://openmsp_wal_replicator:%s@%s/openmsp?sslmode=disable&replication=database", pgWALPass, pgC.HostPort)
-	natsURL := "nats://" + natsC.HostPort
-	baoAddr := "http://" + baoC.HostPort
-	neo0URI := "bolt://" + neo0C.HostPort
-	neo1URI := "bolt://" + neo1C.HostPort
-
-	// Wait for all 6 real backing containers to accept protocol connections
-	waitReady := func(name string, timeout time.Duration, probe func() error) {
-		t.Helper()
-		deadline := time.Now().Add(timeout)
-		var lastErr error
-		for time.Now().Before(deadline) {
-			if err := probe(); err == nil {
-				return
-			} else {
-				lastErr = err
-			}
-			time.Sleep(400 * time.Millisecond)
-		}
-		t.Fatalf("%s did not become ready within %s: %v", name, timeout, lastErr)
-	}
-
-	waitReady("PostgreSQL 17 (wal_level=logical)", 45*time.Second, func() error {
-		c, err := pgx.Connect(ctx, pgSuperDSN)
-		if err != nil {
-			return err
-		}
-		defer c.Close(ctx)
-		var wl string
-		if err := c.QueryRow(ctx, "SHOW wal_level").Scan(&wl); err != nil {
-			return err
-		}
-		if wl != "logical" {
-			return fmt.Errorf("expected wal_level=logical, got %q", wl)
-		}
-		return nil
-	})
-	waitReady("NATS JetStream", 25*time.Second, func() error {
-		nc, err := nats.Connect(natsURL)
-		if err != nil {
-			return err
-		}
-		nc.Close()
-		return nil
-	})
-	waitReady("OpenBao 2.1.0", 30*time.Second, func() error {
-		resp, err := http.Get(baoAddr + "/v1/sys/health")
-		if err != nil {
-			return err
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("status %d", resp.StatusCode)
-		}
-		return nil
-	})
-	waitReady("SpiceDB 1.39.1", 30*time.Second, func() error {
-		cc, err := grpc.NewClient(spiceC.HostPort, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			return err
-		}
-		_ = cc.Close()
-		eng, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
-			Endpoint:     spiceC.HostPort,
-			PresharedKey: spicePSK,
-			Insecure:     true,
-		})
-		if err != nil {
-			return err
-		}
-		defer eng.Close()
-		_, _, err = eng.LookupAuthorizedTenants(ctx, authz.TypeUser, id.DemoActorAstridID, "view", authz.ConsistencyFullyConsistent, "", time.Now().UTC())
-		// Before schema is written, SpiceDB responds with FailedPrecondition/NotFound from gRPC server (proving gRPC endpoint is live!)
-		if err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused") {
-			return err
-		}
-		return nil
-	})
-	for idx, uri := range []string{neo0URI, neo1URI} {
-		u := uri
-		waitReady(fmt.Sprintf("Neo4j 5.26 pod-%d", idx), 75*time.Second, func() error {
-			drv, err := neo4j.NewDriverWithContext(u, neo4j.BasicAuth("neo4j", neo4jPass, ""))
-			if err != nil {
-				return err
-			}
-			defer drv.Close(ctx)
-			return drv.VerifyConnectivity(ctx)
-		})
-	}
+	services := startLiveStack(t, ctx, stackNeeds{replica: true})
 
 	// =========================================================================
 	// PHASE 1: Full 6-Stage `openmsp-bootstrap` & PostgreSQL 17 FORCE RLS Red-Team
@@ -305,18 +71,18 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		Profile:              "k3d-dev",
 		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
-		PostgresBootstrapDSN: pgSuperDSN,
-		PostgresAppDSN:       pgAppDSN,
+		PostgresBootstrapDSN: services.pgSuperDSN,
+		PostgresAppDSN:       services.pgAppDSN,
 		PostgresAppPassword:  pgAppPass,
 		PostgresWALPassword:  pgWALPass,
-		OpenBaoAddr:          baoAddr,
+		OpenBaoAddr:          services.baoAddr,
 		OpenBaoToken:         baoRootToken,
 		OpenBaoTransitMount:  "transit",
-		SpiceDBAddr:          spiceC.HostPort,
+		SpiceDBAddr:          services.spiceAddr,
 		SpiceDBPSK:           spicePSK,
 		SpiceDBInsecure:      true,
-		NATSURL:              natsURL,
-		Neo4jBoltURIs:        []string{neo0URI, neo1URI},
+		NATSURL:              services.natsURL,
+		Neo4jBoltURIs:        []string{services.neoURI, services.replicaURI},
 		Neo4jUsername:        "neo4j",
 		Neo4jPassword:        neo4jPass,
 	}
@@ -329,7 +95,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	baoKMS, err := kms.NewOpenBaoTransitProvider(kms.OpenBaoConfig{
-		Addr:         baoAddr,
+		Addr:         services.baoAddr,
 		Token:        baoRootToken,
 		TransitMount: "transit",
 	})
@@ -338,12 +104,12 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// 1A. Fail-closed NOBYPASSRLS enforcement: connecting `postgres.NewStore` as superuser MUST fail!
-	if badStore, sErr := postgres.NewStore(ctx, pgSuperDSN, baoKMS); sErr == nil {
+	if badStore, sErr := postgres.NewStore(ctx, services.pgSuperDSN, baoKMS); sErr == nil {
 		badStore.Close()
 		t.Fatal("expected postgres.NewStore to fail closed when connected as superuser/BYPASSRLS role!")
 	}
 
-	pgStore, err := postgres.NewStore(ctx, pgAppDSN, baoKMS)
+	pgStore, err := postgres.NewStore(ctx, services.pgAppDSN, baoKMS)
 	if err != nil {
 		t.Fatalf("postgres.NewStore(openmsp_app) failed: %v", err)
 	}
@@ -602,13 +368,13 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// =========================================================================
 	// PHASE 2: Real `pgoutput` Logical WAL -> NATS JetStream Relay & Leader Failover
 	// =========================================================================
-	bus1, err := streaming.ConnectNATSStreamBus(ctx, natsURL, "", "")
+	bus1, err := streaming.ConnectNATSStreamBus(ctx, services.natsURL, "", "")
 	if err != nil {
 		t.Fatalf("ConnectNATSStreamBus 1: %v", err)
 	}
 	defer bus1.Close()
 
-	bus2, err := streaming.ConnectNATSStreamBus(ctx, natsURL, "", "")
+	bus2, err := streaming.ConnectNATSStreamBus(ctx, services.natsURL, "", "")
 	if err != nil {
 		t.Fatalf("ConnectNATSStreamBus 2: %v", err)
 	}
@@ -616,7 +382,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	relay1, err := streaming.NewWALRelay(streaming.WALRelayConfig{
 		InstanceID:     "relay-leader-1",
-		ReplicationDSN: pgReplDSN,
+		ReplicationDSN: services.pgReplDSN,
 		SlotName:       relaySlot,
 		Bus:            bus1,
 		AppStore:       pgStore,
@@ -626,7 +392,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 	relay2, err := streaming.NewWALRelay(streaming.WALRelayConfig{
 		InstanceID:     "relay-standby-2",
-		ReplicationDSN: pgReplDSN,
+		ReplicationDSN: services.pgReplDSN,
 		SlotName:       relaySlot,
 		Bus:            bus2,
 		AppStore:       pgStore,
@@ -644,7 +410,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	go func() { _ = relay2.Run(relay2Ctx) }()
 
 	// Wait for `pgoutput` WAL relay to stream all initial bootstrapped + test WAL events and advance LSN!
-	waitReady("pgoutput WALRelay initial LSN flush", 20*time.Second, func() error {
+	waitReady(t, ctx, "pgoutput WALRelay initial LSN flush", 20*time.Second, func(ctx context.Context) error {
 		totalRelayed := relay1.RelayedCount() + relay2.RelayedCount()
 		if totalRelayed < 18 {
 			return fmt.Errorf("relayed=%d (waiting for >=18 seeded events)", totalRelayed)
@@ -667,7 +433,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		stopRelay2()
 	}
 
-	waitReady("NATS KV leader lease failover to standby WALRelay", 12*time.Second, func() error {
+	waitReady(t, ctx, "NATS KV leader lease failover to standby WALRelay", 12*time.Second, func(ctx context.Context) error {
 		e, gErr := bus1.LeaderKV.Get(ctx, streaming.WALRelayLeaderKey)
 		if gErr != nil {
 			return gErr
@@ -701,7 +467,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("CreateWorkItemAtomic post-failover: %v", err)
 	}
 
-	waitReady("post-failover pgoutput delta delivery on NATS JetStream", 15*time.Second, func() error {
+	waitReady(t, ctx, "post-failover pgoutput delta delivery on NATS JetStream", 15*time.Second, func(ctx context.Context) error {
 		page, fErr := bus1.FetchAuthorizedDeltas(ctx, seqBefore, 0, 64, map[string]bool{id.DemoTenantFjordBankID: true}, nil, nil)
 		if fErr != nil {
 			return fErr
@@ -729,17 +495,17 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		Authz:                  drivers.AuthzSpiceDB,
 		KMS:                    drivers.KMSOpenBao,
 		Graph:                  drivers.GraphNeo4j,
-		PostgresAppDSN:         pgAppDSN,
-		PostgresReplicationDSN: pgReplDSN,
+		PostgresAppDSN:         services.pgAppDSN,
+		PostgresReplicationDSN: services.pgReplDSN,
 		WALReplicationSlot:     relaySlot,
-		NATSURL:                natsURL,
-		SpiceDBAddr:            spiceC.HostPort,
+		NATSURL:                services.natsURL,
+		SpiceDBAddr:            services.spiceAddr,
 		SpiceDBPresharedKey:    spicePSK,
 		SpiceDBInsecure:        true,
-		OpenBaoAddr:            baoAddr,
+		OpenBaoAddr:            services.baoAddr,
 		OpenBaoToken:           baoRootToken,
 		OpenBaoTransitMount:    "transit",
-		Neo4jBoltURIs:          []string{neo0URI, neo1URI},
+		Neo4jBoltURIs:          []string{services.neoURI, services.replicaURI},
 		Neo4jUsername:          "neo4j",
 		Neo4jPassword:          neo4jPass,
 		Neo4jMaxReplicationLag: 5 * time.Second,
@@ -814,27 +580,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	edgeSrvB.StartTLS()
 	defer edgeSrvB.Close()
 
-	// Wait for BOTH Active (`neo4j_projector_0`) and Standby (`neo4j_projector_1`) Neo4j 5.26 pods
-	// to project all seeded `openmsp.*.graph_assertions` and record checkpoints in Postgres!
-	expectedGraphSeq, _, ok := cpStateA.StreamBus.GraphAssertionWatermark(ctx)
-	if !ok || expectedGraphSeq == 0 {
-		t.Fatalf("expected non-zero graph_assertions watermark in NATS JetStream, got seq=%d ok=%v", expectedGraphSeq, ok)
-	}
-	for ord, pod := range cpStateA.Neo4j.Pods {
-		p := pod
-		waitReady(fmt.Sprintf("Neo4j projector-%d catchup to seq %d", ord, expectedGraphSeq), 20*time.Second, func() error {
-			seq, _, wErr := p.Watermark(ctx)
-			if wErr != nil {
-				return wErr
-			}
-			if seq < expectedGraphSeq {
-				return fmt.Errorf("pod-%d at seq %d < %d", p.Ordinal, seq, expectedGraphSeq)
-			}
-			return nil
-		})
-	}
+	expectedGraphSeq := waitSeededGraph(t, ctx, cpStateA)
 
-	checkpointsReached := func(target uint64) error {
+	checkpointsReached := func(ctx context.Context, target uint64) error {
 		var count int
 		if err := pgStore.WithTx(ctx, postgres.SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT count(*) FROM public.graph_projector_checkpoints WHERE healthy AND last_jetstream_seq >= $1 AND store_epoch_id=$2`, int64(target), cpStateA.StoreEpochID()).Scan(&count)
@@ -846,7 +594,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		}
 		return nil
 	}
-	waitReady("initial graph checkpoints", 5*time.Second, func() error { return checkpointsReached(expectedGraphSeq) })
+	waitReady(t, ctx, "initial graph checkpoints", 5*time.Second, func(ctx context.Context) error { return checkpointsReached(ctx, expectedGraphSeq) })
 
 	// -------------------------------------------------------------------------
 	// 3A. Cross-Pod Sovereign Customer Lockbox `JIT_BREAK_GLASS` + Live
@@ -1321,9 +1069,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("VerifyAuditChain(Oslo before tamper) failed: err=%v msg=%+v", err, osloVerifyBefore)
 	}
 
-	tamperConn, err := pgx.Connect(ctx, pgSuperDSN)
+	tamperConn, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
-		t.Fatalf("connect pgSuperDSN for audit tamper test: %v", err)
+		t.Fatalf("connect services.pgSuperDSN for audit tamper test: %v", err)
 	}
 	var tamperSeq int64
 	var origAction string
@@ -1522,7 +1270,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// Wait for BOTH Neo4j pods to project the compacted Oslo assertions via pgoutput -> NATS JetStream!
-	waitReady("live WAL->JetStream->Neo4j projection of compacted Oslo assertions on both pods", 20*time.Second, func() error {
+	waitReady(t, ctx, "live WAL->JetStream->Neo4j projection of compacted Oslo assertions on both pods", 20*time.Second, func(ctx context.Context) error {
 		newGraphSeq, _, ok := cpStateA.StreamBus.GraphAssertionWatermark(ctx)
 		if !ok || newGraphSeq <= expectedGraphSeq {
 			return fmt.Errorf("waiting for WALRelay to publish compacted graph assertions (seq=%d <= %d)", newGraphSeq, expectedGraphSeq)
@@ -1533,7 +1281,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 				return fmt.Errorf("pod-%d seq=%d < %d (err=%v)", pod.Ordinal, s, newGraphSeq, wErr)
 			}
 		}
-		return checkpointsReached(newGraphSeq)
+		return checkpointsReached(ctx, newGraphSeq)
 	})
 
 	// Verify `GetServiceSubgraph` served from live Neo4j 5.26 returns the compacted 2-node, 1-edge subgraph!
@@ -1550,7 +1298,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// traversal and its database fallback with a caller who can see both.
 	operatorGraph := openmspv1connect.NewTopologyServiceClient(cpSrvA.Client(), cpSrvA.URL, astridLeadOpt)
 	checkSharedIDs := seedGraphCollision(t, ctx, operatorGraph)
-	waitReady("tenant-scoped paths on the active graph", 25*time.Second, checkSharedIDs)
+	waitReady(t, ctx, "tenant-scoped paths on the active graph", 25*time.Second, checkSharedIDs)
 
 	// Test Cross-Pod Stateless Capability JTI Single-Use Consumption (`Hardening-Q1`):
 	// Mint `ALLOW_AUTO` capability token on Pod A -> consume once on Pod A -> replay on Pod B MUST fail!
@@ -1612,7 +1360,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	stopWorkersB()
 	stoppedB = true
 
-	wipeDrv, err := neo4j.NewDriverWithContext(neo1URI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
+	wipeDrv, err := neo4j.NewDriverWithContext(services.replicaURI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
 	if err != nil {
 		t.Fatalf("connect neo4j-1 for PVC wipe simulation: %v", err)
 	}
@@ -1634,14 +1382,14 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// Stop primary `neo4j-0` BEFORE restarting Pod B background loops so ONLY cold-seeded `neo4j-1` can serve traffic!
-	if out, err := exec.Command("docker", "stop", "-t", "1", neo0C.Name).CombinedOutput(); err != nil {
-		t.Fatalf("docker stop neo4j-0 failed: %v (%s)", err, string(out))
+	if out, err := docker(ctx, "stop", "-t", "1", services.neo.id); err != nil {
+		t.Fatalf("docker stop neo4j-0 failed: %v (%s)", err, out)
 	}
 
 	stopWorkersB = cpStateB.StartBackgroundLoops(ctx, nil)
 	stoppedB = false
 
-	waitReady("cold-start bulk re-seed of wiped neo4j-1 from PostgreSQL graph_snapshots", 20*time.Second, func() error {
+	waitReady(t, ctx, "cold-start bulk re-seed of wiped neo4j-1 from PostgreSQL graph_snapshots", 20*time.Second, func(ctx context.Context) error {
 		seq, epoch, _, wErr := cpStateB.Neo4j.Pods[1].WatermarkWithEpoch(ctx)
 		if wErr != nil {
 			return wErr
@@ -1678,11 +1426,11 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// Now stop standby Neo4j pod-1 (`docker stop`) -> total Neo4j outage!
 	// Prove `GetBlastRadius` & `GetServiceSubgraph` stay online via PostgreSQL `graph_snapshots`
 	// (`HasStaleTopologyHop=true`), AND `EvaluateAgentAction` fails closed to `REQUIRE_HUMAN_APPROVAL`!
-	if out, err := exec.Command("docker", "stop", "-t", "1", neo1C.Name).CombinedOutput(); err != nil {
-		t.Fatalf("docker stop neo4j-1 failed: %v (%s)", err, string(out))
+	if out, err := docker(ctx, "stop", "-t", "1", services.replica.id); err != nil {
+		t.Fatalf("docker stop neo4j-1 failed: %v (%s)", err, out)
 	}
 
-	if err := checkSharedIDs(); err != nil {
+	if err := checkSharedIDs(ctx); err != nil {
 		t.Fatalf("PostgreSQL graph fallback: %v", err)
 	}
 
@@ -1726,9 +1474,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	// PHASE 6: `production-ha` Bootstrap Profile Seeding Verification
 	//          (Zero Demo Customer Tenants or Mock Incidents!)
 	// =========================================================================
-	superConn, err := pgx.Connect(ctx, pgSuperDSN)
+	superConn, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
-		t.Fatalf("connect pgSuperDSN for prod db creation: %v", err)
+		t.Fatalf("connect services.pgSuperDSN for prod db creation: %v", err)
 	}
 	_, err = superConn.Exec(ctx, `CREATE DATABASE openmsp_prod_clean`)
 	_ = superConn.Close(ctx)
@@ -1737,32 +1485,14 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// Restart neo4j-0 briefly so Stage 5 Neo4j constraint migration succeeds for `production-ha` bootstrap!
-	if out, err := exec.Command("docker", "start", neo0C.Name).CombinedOutput(); err != nil {
-		t.Fatalf("docker start neo4j-0 failed: %v (%s)", err, string(out))
+	if err := services.neo.start(ctx); err != nil {
+		t.Fatalf("restart Neo4j: %v", err)
 	}
-	neo0RestartedPortOut, err := exec.Command("docker", "port", neo0C.Name, "7687/tcp").CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker port neo4j-0 after restart: %v", err)
-	}
-	var neo0NewHost string
-	for _, line := range strings.Split(strings.TrimSpace(string(neo0RestartedPortOut)), "\n") {
-		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "127.0.0.1:") {
-			neo0NewHost = trimmed
-			break
-		}
-	}
-	neo0RestartURI := "bolt://" + neo0NewHost
-	waitReady("restarted Neo4j-0", 45*time.Second, func() error {
-		drv, dErr := neo4j.NewDriverWithContext(neo0RestartURI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
-		if dErr != nil {
-			return dErr
-		}
-		defer drv.Close(ctx)
-		return drv.VerifyConnectivity(ctx)
-	})
+	neo0RestartURI := "bolt://" + services.neo.hostPort
+	waitNeo4j(t, ctx, neo0RestartURI)
 
-	prodSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_prod_clean?sslmode=disable", pgSuperPass, pgC.HostPort)
-	prodAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp_prod_clean?sslmode=disable", pgAppPass, pgC.HostPort)
+	prodSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_prod_clean?sslmode=disable", pgSuperPass, services.pg.hostPort)
+	prodAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp_prod_clean?sslmode=disable", pgAppPass, services.pg.hostPort)
 	baseProdOpts := bootstrap.Options{
 		Profile:              "production-ha",
 		IAMMode:              "bundled-zitadel",
@@ -1770,13 +1500,13 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		PostgresAppDSN:       prodAppDSN,
 		PostgresAppPassword:  pgAppPass,
 		PostgresWALPassword:  pgWALPass,
-		OpenBaoAddr:          baoAddr,
+		OpenBaoAddr:          services.baoAddr,
 		OpenBaoToken:         baoRootToken,
 		OpenBaoTransitMount:  "transit",
-		SpiceDBAddr:          spiceC.HostPort,
+		SpiceDBAddr:          services.spiceAddr,
 		SpiceDBPSK:           spicePSK,
 		SpiceDBInsecure:      true,
-		NATSURL:              natsURL,
+		NATSURL:              services.natsURL,
 		NATSReplicas:         1, // single-node ephemeral NATS test container
 		Neo4jBoltURIs:        []string{neo0RestartURI},
 		Neo4jUsername:        "neo4j",
@@ -1816,7 +1546,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	// A profile reconciliation must follow the stored policy even if the initial
 	// administrator in the deployment configuration subsequently changes.
-	engine, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{Endpoint: spiceC.HostPort, PresharedKey: spicePSK, Insecure: true})
+	engine, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{Endpoint: services.spiceAddr, PresharedKey: spicePSK, Insecure: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1899,7 +1629,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		h := sha256.Sum256([]byte(s))
 		return hex.EncodeToString(h[:])
 	}
-	b23AdminConn, err := pgx.Connect(ctx, pgSuperDSN)
+	b23AdminConn, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
 		t.Fatalf("B23 connect super: %v", err)
 	}
@@ -1912,7 +1642,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	_ = b23AdminConn.Close(ctx)
 
 	// (A) Pre-006 multi-minor 1.0 + 1.1 -> fixed 006 -> 007
-	pre006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_pre006?sslmode=disable", pgSuperPass, pgC.HostPort)
+	pre006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_pre006?sslmode=disable", pgSuperPass, services.pg.hostPort)
 	preConn, err := pgx.Connect(ctx, pre006DSN)
 	if err != nil {
 		t.Fatalf("B23(A) connect: %v", err)
@@ -1997,7 +1727,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	}
 
 	// (B) Legacy v1.0.0 `006` checksum + 4-col unique constraint -> `007`
-	legacy006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_legacy006?sslmode=disable", pgSuperPass, pgC.HostPort)
+	legacy006DSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp_b23_legacy006?sslmode=disable", pgSuperPass, services.pg.hostPort)
 	legConn, err := pgx.Connect(ctx, legacy006DSN)
 	if err != nil {
 		t.Fatalf("B23(B) connect: %v", err)

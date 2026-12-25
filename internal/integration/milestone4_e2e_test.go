@@ -7,22 +7,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/audit"
@@ -33,10 +28,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/testutil"
-	"github.com/nats-io/nats.go"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 type m4BearerInterceptor struct {
@@ -62,162 +53,18 @@ func (i m4BearerInterceptor) WrapStreamingHandler(next connect.StreamingHandlerF
 	return next
 }
 
-func startSeaweedFSS3Container(t *testing.T, name, accessKey, secretKey string) ephemeralContainer {
-	t.Helper()
-	_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
-
-	tmpDir := t.TempDir()
-	s3CfgPath := filepath.Join(tmpDir, "s3.json")
-	s3CfgJSON := fmt.Sprintf(
-		`{"identities":[{"name":"openmsp-s3","credentials":[{"accessKey":%q,"secretKey":%q}],"actions":["Admin","Read","List","Tagging","Write"]}]}`,
-		accessKey,
-		secretKey,
-	)
-	if err := os.WriteFile(s3CfgPath, []byte(s3CfgJSON), 0o644); err != nil {
-		t.Fatalf("write s3.json: %v", err)
-	}
-
-	args := []string{
-		"run", "-d",
-		"--name", name,
-		"-p", "127.0.0.1::8333",
-		"-v", s3CfgPath + ":/etc/seaweedfs/s3.json:ro",
-		"chrislusf/seaweedfs:3.80",
-		"server", "-dir=/data", "-master.volumeSizeLimitMB=64", "-volume.max=64", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json",
-	}
-	out, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker run seaweedfs failed: %v\n%s", err, string(out))
-	}
-	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
-	})
-
-	portOut, err := exec.Command("docker", "port", name, "8333/tcp").CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker port %s failed: %v\n%s", name, err, string(portOut))
-	}
-	var hostAddr string
-	for _, line := range strings.Split(strings.TrimSpace(string(portOut)), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "127.0.0.1:") {
-			hostAddr = trimmed
-			break
-		}
-	}
-	if hostAddr == "" {
-		t.Fatalf("could not parse mapped 127.0.0.1 port for %s from %q", name, string(portOut))
-	}
-	return ephemeralContainer{Name: name, HostPort: hostAddr}
-}
-
 func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Milestone 4 SeaweedFS S3 WORM + Multi-Pod Trace E2E suite in -short mode")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker daemon unavailable: %v", err)
-	}
+	requireDocker(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 
 	rootDir := repoRootDir(t)
-	runTag := id.NewV7()[:8]
-	const (
-		pgSuperPass  = "openmsp-m4-pg-super"
-		pgAppPass    = "openmsp-m4-pg-app"
-		pgWALPass    = "openmsp-m4-pg-wal"
-		baoRootToken = "openmsp-m4-openbao-root"
-		spicePSK     = "openmsp-m4-spicedb-psk-v4"
-		neo4jPass    = "openmsp-m4-neo4j-secret"
-		s3AccessKey  = "openmsp-m4-s3-access"
-		s3SecretKey  = "openmsp-m4-s3-secret-key-01234567"
-	)
-
-	// =========================================================================
-	// 1. Boot All 6 Backing Containers in Parallel (PostgreSQL 17, NATS JetStream,
-	//    SpiceDB, OpenBao, Neo4j 5.26, and Apache-2.0 SeaweedFS 3.80 S3 + WORM!)
-	// =========================================================================
-	var (
-		pgC, natsC, spiceC, baoC, neoC, seaweedC ephemeralContainer
-		bootWG                                   sync.WaitGroup
-	)
-	bootWG.Add(6)
-	go func() {
-		defer bootWG.Done()
-		pgC = startContainer(
-			t,
-			"openmsp-m4-pg-"+runTag,
-			"5432",
-			"pgvector/pgvector:pg17",
-			[]string{
-				"POSTGRES_USER=postgres",
-				"POSTGRES_PASSWORD=" + pgSuperPass,
-				"POSTGRES_DB=openmsp",
-			},
-			[]string{"postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		natsC = startContainer(t, "openmsp-m4-nats-"+runTag, "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
-	}()
-	go func() {
-		defer bootWG.Done()
-		spiceC = startContainer(
-			t,
-			"openmsp-m4-spicedb-"+runTag,
-			"50051",
-			"authzed/spicedb:v1.39.1",
-			nil,
-			[]string{"serve", "--grpc-preshared-key=" + spicePSK, "--datastore-engine=memory"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		baoC = startContainer(
-			t,
-			"openmsp-m4-openbao-"+runTag,
-			"8200",
-			"quay.io/openbao/openbao:2.1.0",
-			nil,
-			[]string{"server", "-dev", "-dev-root-token-id=" + baoRootToken, "-dev-listen-address=0.0.0.0:8200"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		neoC = startContainer(
-			t,
-			"openmsp-m4-neo4j-"+runTag,
-			"7687",
-			"neo4j:5.26-community",
-			[]string{
-				"NEO4J_AUTH=neo4j/" + neo4jPass,
-				"NEO4J_server_memory_heap_initial__size=128m",
-				"NEO4J_server_memory_heap_max__size=256m",
-				"NEO4J_server_memory_pagecache_size=64m",
-			},
-			nil,
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		seaweedC = startSeaweedFSS3Container(t, "openmsp-m4-seaweed-"+runTag, s3AccessKey, s3SecretKey)
-	}()
-	bootWG.Wait()
-
-	pgSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp?sslmode=disable", pgSuperPass, pgC.HostPort)
-	pgAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp?sslmode=disable", pgAppPass, pgC.HostPort)
-	pgReplDSN := fmt.Sprintf("postgres://openmsp_wal_replicator:%s@%s/openmsp?sslmode=disable&replication=database", pgWALPass, pgC.HostPort)
-	natsURL := "nats://" + natsC.HostPort
-	baoAddr := "http://" + baoC.HostPort
-	neoURI := "bolt://" + neoC.HostPort
-	s3InternalEndpoint := "http://" + seaweedC.HostPort
+	services := startLiveStack(t, ctx, stackNeeds{seaweed: true})
 
 	// Split-Endpoint Public S3 Gateway (`s3.<domain>` equivalent): preserves incoming `Host` header
 	// so SigV4 signatures minted against `S3PublicEndpoint` validate cleanly at SeaweedFS!
-	seaweedTargetURL, err := url.Parse(s3InternalEndpoint)
+	seaweedTargetURL, err := url.Parse(services.s3Endpoint)
 	if err != nil {
 		t.Fatalf("parse seaweed internal URL: %v", err)
 	}
@@ -232,84 +79,12 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	defer publicS3Gateway.Close()
 	s3PublicEndpoint := publicS3Gateway.URL
 
-	if s3PublicEndpoint == s3InternalEndpoint {
-		t.Fatalf("expected distinct internal (%s) and public (%s) S3 endpoints", s3InternalEndpoint, s3PublicEndpoint)
+	if s3PublicEndpoint == services.s3Endpoint {
+		t.Fatalf("expected distinct internal (%s) and public (%s) S3 endpoints", services.s3Endpoint, s3PublicEndpoint)
 	}
-
-	waitReady := func(name string, timeout time.Duration, probe func() error) {
-		t.Helper()
-		deadline := time.Now().Add(timeout)
-		var lastErr error
-		for time.Now().Before(deadline) {
-			if err := probe(); err == nil {
-				return
-			} else {
-				lastErr = err
-			}
-			time.Sleep(350 * time.Millisecond)
-		}
-		t.Fatalf("%s did not become ready within %s: %v", name, timeout, lastErr)
-	}
-
-	waitReady("PostgreSQL 17", 45*time.Second, func() error {
-		c, cErr := pgx.Connect(ctx, pgSuperDSN)
-		if cErr != nil {
-			return cErr
-		}
-		defer c.Close(ctx)
-		return c.Ping(ctx)
-	})
-	waitReady("NATS JetStream", 25*time.Second, func() error {
-		nc, cErr := nats.Connect(natsURL)
-		if cErr != nil {
-			return cErr
-		}
-		nc.Close()
-		return nil
-	})
-	waitReady("OpenBao", 30*time.Second, func() error {
-		resp, cErr := http.Get(baoAddr + "/v1/sys/health")
-		if cErr != nil {
-			return cErr
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("status %d", resp.StatusCode)
-		}
-		return nil
-	})
-	waitReady("SpiceDB", 30*time.Second, func() error {
-		cc, cErr := grpc.NewClient(spiceC.HostPort, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if cErr != nil {
-			return cErr
-		}
-		_ = cc.Close()
-		eng, cErr := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
-			Endpoint:     spiceC.HostPort,
-			PresharedKey: spicePSK,
-			Insecure:     true,
-		})
-		if cErr != nil {
-			return cErr
-		}
-		defer eng.Close()
-		_, _, cErr = eng.LookupAuthorizedTenants(ctx, authz.TypeUser, id.DemoActorAstridID, "view", authz.ConsistencyFullyConsistent, "", time.Now().UTC())
-		if cErr != nil && strings.Contains(strings.ToLower(cErr.Error()), "connection refused") {
-			return cErr
-		}
-		return nil
-	})
-	waitReady("Neo4j 5.26", 75*time.Second, func() error {
-		drv, cErr := neo4j.NewDriverWithContext(neoURI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
-		if cErr != nil {
-			return cErr
-		}
-		defer drv.Close(ctx)
-		return drv.VerifyConnectivity(ctx)
-	})
 
 	directS3, err := storage.NewS3Client(storage.S3Config{
-		InternalEndpoint:  s3InternalEndpoint,
+		InternalEndpoint:  services.s3Endpoint,
 		PublicEndpoint:    s3PublicEndpoint,
 		Region:            "eu-north-1",
 		AccessKeyID:       s3AccessKey,
@@ -320,7 +95,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.NewS3Client: %v", err)
 	}
-	waitReady("SeaweedFS S3 3.80", 35*time.Second, func() error {
+	waitReady(t, ctx, "SeaweedFS S3 3.80", 35*time.Second, func(ctx context.Context) error {
 		return directS3.EnsureBuckets(ctx)
 	})
 
@@ -332,21 +107,21 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 		Profile:              "k3d-dev",
 		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
-		PostgresBootstrapDSN: pgSuperDSN,
-		PostgresAppDSN:       pgAppDSN,
+		PostgresBootstrapDSN: services.pgSuperDSN,
+		PostgresAppDSN:       services.pgAppDSN,
 		PostgresAppPassword:  pgAppPass,
 		PostgresWALPassword:  pgWALPass,
-		OpenBaoAddr:          baoAddr,
+		OpenBaoAddr:          services.baoAddr,
 		OpenBaoToken:         baoRootToken,
 		OpenBaoTransitMount:  "transit",
-		SpiceDBAddr:          spiceC.HostPort,
+		SpiceDBAddr:          services.spiceAddr,
 		SpiceDBPSK:           spicePSK,
 		SpiceDBInsecure:      true,
-		NATSURL:              natsURL,
-		Neo4jBoltURIs:        []string{neoURI},
+		NATSURL:              services.natsURL,
+		Neo4jBoltURIs:        []string{services.neoURI},
 		Neo4jUsername:        "neo4j",
 		Neo4jPassword:        neo4jPass,
-		S3InternalEndpoint:   s3InternalEndpoint,
+		S3InternalEndpoint:   services.s3Endpoint,
 		S3Region:             "eu-north-1",
 		S3AccessKey:          s3AccessKey,
 		S3SecretKey:          s3SecretKey,
@@ -366,22 +141,22 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 			Authz:                  drivers.AuthzSpiceDB,
 			KMS:                    drivers.KMSOpenBao,
 			Graph:                  drivers.GraphNeo4j,
-			PostgresAppDSN:         pgAppDSN,
-			PostgresReplicationDSN: pgReplDSN,
-			NATSURL:                natsURL,
-			SpiceDBAddr:            spiceC.HostPort,
+			PostgresAppDSN:         services.pgAppDSN,
+			PostgresReplicationDSN: services.pgReplDSN,
+			NATSURL:                services.natsURL,
+			SpiceDBAddr:            services.spiceAddr,
 			SpiceDBPresharedKey:    spicePSK,
 			SpiceDBInsecure:        true,
-			OpenBaoAddr:            baoAddr,
+			OpenBaoAddr:            services.baoAddr,
 			OpenBaoToken:           baoRootToken,
 			OpenBaoTransitMount:    "transit",
 			OpenBaoKVSecretMount:   "secret",
-			Neo4jBoltURIs:          []string{neoURI},
+			Neo4jBoltURIs:          []string{services.neoURI},
 			Neo4jUsername:          "neo4j",
 			Neo4jPassword:          neo4jPass,
 			Neo4jMaxReplicationLag: 5 * time.Second,
 			S3ObjectStoreDriver:    "s3",
-			S3InternalEndpoint:     s3InternalEndpoint,
+			S3InternalEndpoint:     services.s3Endpoint,
 			S3PublicEndpoint:       s3PublicEndpoint,
 			S3Region:               "eu-north-1",
 			S3AccessKey:            s3AccessKey,
@@ -802,7 +577,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	execRes, err := intelPod1.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
 		TenantId:           id.DemoTenantFjordBankID,
 		WorkItemId:         id.DemoWorkItemFjordBank1042ID,
-		TemporalWorkflowId: "wf-m4-multipod-trace-" + runTag,
+		TemporalWorkflowId: "wf-m4-multipod-trace-" + id.NewV7(),
 		TemporalRunId:      "run-m4-1",
 		LlmProviderModel:   "vllm/qwen2.5-coder:32b",
 	}))
@@ -830,7 +605,9 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 		t.Fatalf("expected client_it_staff StreamAgentTrace on Pod 2 to fail PermissionDenied, got %v", dErr)
 	}
 
-	traceStreamPod2, err := intelPod2.StreamAgentTrace(ctx, connect.NewRequest(&v1.StreamAgentTraceRequest{
+	traceCtx, cancelTrace := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelTrace()
+	traceStreamPod2, err := intelPod2.StreamAgentTrace(traceCtx, connect.NewRequest(&v1.StreamAgentTraceRequest{
 		TenantId:         id.DemoTenantFjordBankID,
 		AgentExecutionId: execID,
 	}))
@@ -838,33 +615,31 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 		t.Fatalf("StreamAgentTrace on Pod 2: %v", err)
 	}
 
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		_, _ = intelPod1.AppendAgentTraceFrames(ctx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
-			TenantId:         id.DemoTenantFjordBankID,
-			AgentExecutionId: execID,
-			Frames: []*v1.AgentTraceFrame{
-				{StepIndex: 1, Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Pod1 WAL Frame 1"},
-			},
+	defer traceStreamPod2.Close()
+	for step, frame := range []*v1.AgentTraceFrame{
+		{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Pod1 WAL Frame 1"},
+		{Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, Summary: "Pod1 WAL Frame 2 Complete"},
+	} {
+		index := int64(step + 1)
+		res, err := intelPod1.AppendAgentTraceFrames(traceCtx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
+			TenantId: id.DemoTenantFjordBankID, AgentExecutionId: execID, Frames: []*v1.AgentTraceFrame{frame},
 		}))
-		time.Sleep(150 * time.Millisecond)
-		_, _ = intelPod1.AppendAgentTraceFrames(ctx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
-			TenantId:         id.DemoTenantFjordBankID,
-			AgentExecutionId: execID,
-			Frames: []*v1.AgentTraceFrame{
-				{StepIndex: 2, Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, Summary: "Pod1 WAL Frame 2 Complete"},
-			},
-		}))
-	}()
+		if err != nil {
+			t.Fatalf("append frame %d on pod 1: %v", index, err)
+		}
+		if res.Msg.LatestStepIndex != index {
+			t.Fatalf("pod 1 committed step %d, want %d", res.Msg.LatestStepIndex, index)
+		}
+		if !traceStreamPod2.Receive() {
+			t.Fatalf("missing frame %d on pod 2: %v", index, traceStreamPod2.Err())
+		}
+		got := traceStreamPod2.Msg().GetFrame()
+		if got.GetStepIndex() != index || got.GetPhase() != frame.Phase || got.GetSummary() != frame.Summary {
+			t.Fatalf("unexpected frame at step %d: %v", index, got)
+		}
+	}
+	if traceStreamPod2.Receive() || traceStreamPod2.Err() != nil {
+		t.Fatalf("expected trace to end cleanly after the terminal frame: %v", traceStreamPod2.Err())
+	}
 
-	var pod2Frames []string
-	for traceStreamPod2.Receive() {
-		pod2Frames = append(pod2Frames, traceStreamPod2.Msg().GetFrame().GetSummary())
-	}
-	if err := traceStreamPod2.Err(); err != nil {
-		t.Fatalf("Pod 2 StreamAgentTrace error: %v", err)
-	}
-	if len(pod2Frames) != 2 || pod2Frames[0] != "Pod1 WAL Frame 1" || pod2Frames[1] != "Pod1 WAL Frame 2 Complete" {
-		t.Fatalf("expected Pod 2 to tail 2 live WAL->JetStream frames from Pod 1, got %v", pod2Frames)
-	}
 }

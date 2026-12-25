@@ -141,7 +141,7 @@ A null `order_item_id` identifies the ticket itself. Unresolved ticket rules blo
 
 With writers stopped, restore the verified `pinned_effective_schema` in a transaction, following the JSON fields in `internal/blueprint/pin.go`. Include both guard strings, even when empty. Match the blueprint ID, major and minor version and tenant override version columns, and the ticket's pinned override ID and version. Check the view again and verify an edit and transition on a restored copy before reopening traffic. Keep a record of the recovery. Where evidence is missing, retain the original record for inspection and create a replacement under current rules if needed.
 
-For the PostgreSQL tests install Docker, OpenSSL, Go, Node.js and pnpm. Run `pnpm install --frozen-lockfile` and `pnpm --filter "@openmsp/worker-ts..." build` before `scripts/test-postgres.sh -v`. The recovery test launches three Node.js processes and stops the first while a simulated Argo CD sync is in flight. It uses a disposable pgvector database and separate owner and application credentials.
+For the PostgreSQL tests install Docker, OpenSSL, Go, Node.js and pnpm. Run `pnpm install --frozen-lockfile` and `pnpm --filter "@openmsp/worker-ts..." build` before `scripts/test-postgres.sh -v`. The recovery test launches three Node.js processes and stops the first while a simulated Argo CD sync is in flight. The script runs the storage and server packages in sequence against one disposable pgvector database with separate owner and application credentials. This includes the PostgreSQL subtests shared with the in-memory command suite.
 
 ## Ticket files
 

@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -30,224 +28,18 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"github.com/nats-io/nats.go"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
-	temporalclient "go.temporal.io/sdk/client"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Milestone 5 (v1.0.0 GA) multi-container E2E suite in -short mode")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker daemon unavailable: %v", err)
-	}
+	requireDocker(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	rootDir := repoRootDir(t)
-	runTag := id.NewV7()[:8]
-	const (
-		pgSuperPass  = "openmsp-m5-pg-super"
-		pgAppPass    = "openmsp-m5-pg-app"
-		pgWALPass    = "openmsp-m5-pg-wal"
-		baoRootToken = "openmsp-m5-openbao-root"
-		spicePSK     = "openmsp-m5-spicedb-psk-v5"
-		neo4jPass    = "openmsp-m5-neo4j-secret"
-		s3AccessKey  = "openmsp-m5-s3-access"
-		s3SecretKey  = "openmsp-m5-s3-secret-key-01234567"
-	)
+	services := startLiveStack(t, ctx, stackNeeds{temporal: true, seaweed: true})
 
 	// =========================================================================
-	// 1. Boot All 7 Real Backing Containers in Parallel (PostgreSQL 17, NATS
-	//    JetStream, SpiceDB, OpenBao, Neo4j 5.26, SeaweedFS 3.80 S3 WORM & Temporal!)
-	// =========================================================================
-	var (
-		pgC, natsC, spiceC, baoC, neoC, seaweedC, temporalC ephemeralContainer
-		bootWG                                              sync.WaitGroup
-	)
-	bootWG.Add(7)
-	go func() {
-		defer bootWG.Done()
-		pgC = startContainer(
-			t,
-			"openmsp-m5-pg-"+runTag,
-			"5432",
-			"pgvector/pgvector:pg17",
-			[]string{
-				"POSTGRES_USER=postgres",
-				"POSTGRES_PASSWORD=" + pgSuperPass,
-				"POSTGRES_DB=openmsp",
-			},
-			[]string{"postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		natsC = startContainer(t, "openmsp-m5-nats-"+runTag, "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
-	}()
-	go func() {
-		defer bootWG.Done()
-		spiceC = startContainer(
-			t,
-			"openmsp-m5-spicedb-"+runTag,
-			"50051",
-			"authzed/spicedb:v1.39.1",
-			nil,
-			[]string{"serve", "--grpc-preshared-key=" + spicePSK, "--datastore-engine=memory"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		baoC = startContainer(
-			t,
-			"openmsp-m5-openbao-"+runTag,
-			"8200",
-			"quay.io/openbao/openbao:2.1.0",
-			nil,
-			[]string{"server", "-dev", "-dev-root-token-id=" + baoRootToken, "-dev-listen-address=0.0.0.0:8200"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		neoC = startContainer(
-			t,
-			"openmsp-m5-neo4j-"+runTag,
-			"7687",
-			"neo4j:5.26-community",
-			[]string{
-				"NEO4J_AUTH=neo4j/" + neo4jPass,
-				"NEO4J_server_memory_heap_initial__size=128m",
-				"NEO4J_server_memory_heap_max__size=256m",
-				"NEO4J_server_memory_pagecache_size=64m",
-			},
-			nil,
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		seaweedC = startSeaweedFSS3Container(t, "openmsp-m5-seaweed-"+runTag, s3AccessKey, s3SecretKey)
-	}()
-	go func() {
-		defer bootWG.Done()
-		temporalC = startContainerWithEntrypoint(
-			t,
-			"openmsp-m5-temporal-"+runTag,
-			"7233",
-			"temporal",
-			"temporalio/admin-tools:1.26.2",
-			nil,
-			[]string{"server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--headless"},
-		)
-	}()
-	bootWG.Wait()
-
-	pgSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp?sslmode=disable", pgSuperPass, pgC.HostPort)
-	pgAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp?sslmode=disable", pgAppPass, pgC.HostPort)
-	pgReplDSN := fmt.Sprintf("postgres://openmsp_wal_replicator:%s@%s/openmsp?sslmode=disable&replication=database", pgWALPass, pgC.HostPort)
-	natsURL := "nats://" + natsC.HostPort
-	baoAddr := "http://" + baoC.HostPort
-	neoURI := "bolt://" + neoC.HostPort
-	s3Endpoint := "http://" + seaweedC.HostPort
-
-	waitReady := func(name string, timeout time.Duration, probe func() error) {
-		t.Helper()
-		deadline := time.Now().Add(timeout)
-		var lastErr error
-		for time.Now().Before(deadline) {
-			if err := probe(); err == nil {
-				return
-			} else {
-				lastErr = err
-			}
-			time.Sleep(350 * time.Millisecond)
-		}
-		t.Fatalf("%s did not become ready within %s: %v", name, timeout, lastErr)
-	}
-
-	waitReady("PostgreSQL 17", 45*time.Second, func() error {
-		c, err := pgx.Connect(ctx, pgSuperDSN)
-		if err != nil {
-			return err
-		}
-		defer c.Close(ctx)
-		return c.Ping(ctx)
-	})
-	waitReady("NATS JetStream", 25*time.Second, func() error {
-		nc, err := nats.Connect(natsURL)
-		if err != nil {
-			return err
-		}
-		nc.Close()
-		return nil
-	})
-	waitReady("OpenBao", 30*time.Second, func() error {
-		resp, err := http.Get(baoAddr + "/v1/sys/health")
-		if err != nil {
-			return err
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("status %d", resp.StatusCode)
-		}
-		return nil
-	})
-	waitReady("SpiceDB", 30*time.Second, func() error {
-		cc, err := grpc.NewClient(spiceC.HostPort, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			return err
-		}
-		_ = cc.Close()
-		eng, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
-			Endpoint:     spiceC.HostPort,
-			PresharedKey: spicePSK,
-			Insecure:     true,
-		})
-		if err != nil {
-			return err
-		}
-		defer eng.Close()
-		_, _, err = eng.LookupAuthorizedTenants(ctx, authz.TypeUser, id.DemoActorAstridID, "view", authz.ConsistencyFullyConsistent, "", time.Now().UTC())
-		if err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused") {
-			return err
-		}
-		return nil
-	})
-	waitReady("Neo4j 5.26", 75*time.Second, func() error {
-		drv, err := neo4j.NewDriverWithContext(neoURI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
-		if err != nil {
-			return err
-		}
-		defer drv.Close(ctx)
-		return drv.VerifyConnectivity(ctx)
-	})
-	waitReady("SeaweedFS S3", 30*time.Second, func() error {
-		resp, err := http.Get(s3Endpoint + "/")
-		if err != nil {
-			return err
-		}
-		_ = resp.Body.Close()
-		return nil
-	})
-	var rawTemporalClient temporalclient.Client
-	waitReady("Temporal Server 1.26.2", 45*time.Second, func() error {
-		c, err := temporalclient.Dial(temporalclient.Options{
-			HostPort:  temporalC.HostPort,
-			Namespace: "default",
-		})
-		if err != nil {
-			return err
-		}
-		rawTemporalClient = c
-		return nil
-	})
-	defer rawTemporalClient.Close()
-
-	// =========================================================================
-	// 2. Mock Zitadel Management API v1 & Bootstrap Schemas 001..006 (v1.0.0)
+	// 2. Bootstrap against a mock Zitadel Management API
 	// =========================================================================
 	mockZitadel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -277,21 +69,21 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		Profile:               "k3d-dev",
 		SeedDemo:              true,
 		IAMMode:               "bundled-zitadel",
-		PostgresBootstrapDSN:  pgSuperDSN,
-		PostgresAppDSN:        pgAppDSN,
+		PostgresBootstrapDSN:  services.pgSuperDSN,
+		PostgresAppDSN:        services.pgAppDSN,
 		PostgresAppPassword:   pgAppPass,
 		PostgresWALPassword:   pgWALPass,
-		OpenBaoAddr:           baoAddr,
+		OpenBaoAddr:           services.baoAddr,
 		OpenBaoToken:          baoRootToken,
 		OpenBaoTransitMount:   "transit",
-		SpiceDBAddr:           spiceC.HostPort,
+		SpiceDBAddr:           services.spiceAddr,
 		SpiceDBPSK:            spicePSK,
 		SpiceDBInsecure:       true,
-		NATSURL:               natsURL,
-		Neo4jBoltURIs:         []string{neoURI},
+		NATSURL:               services.natsURL,
+		Neo4jBoltURIs:         []string{services.neoURI},
 		Neo4jUsername:         "neo4j",
 		Neo4jPassword:         neo4jPass,
-		S3InternalEndpoint:    s3Endpoint,
+		S3InternalEndpoint:    services.s3Endpoint,
 		S3Region:              "eu-north-1",
 		S3AccessKey:           s3AccessKey,
 		S3SecretKey:           s3SecretKey,
@@ -310,7 +102,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 
 	// Verify schema_version = '1.0.1' AND FORCE ROW LEVEL SECURITY under openmsp_app (`NOBYPASSRLS`)!
-	rlsConn, err := pgx.Connect(ctx, pgAppDSN)
+	rlsConn, err := pgx.Connect(ctx, services.pgAppDSN)
 	if err != nil {
 		t.Fatalf("connect openmsp_app: %v", err)
 	}
@@ -352,25 +144,25 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		Authz:                  drivers.AuthzSpiceDB,
 		KMS:                    drivers.KMSOpenBao,
 		Graph:                  drivers.GraphNeo4j,
-		PostgresAppDSN:         pgAppDSN,
-		PostgresReplicationDSN: pgReplDSN,
-		NATSURL:                natsURL,
-		SpiceDBAddr:            spiceC.HostPort,
+		PostgresAppDSN:         services.pgAppDSN,
+		PostgresReplicationDSN: services.pgReplDSN,
+		NATSURL:                services.natsURL,
+		SpiceDBAddr:            services.spiceAddr,
 		SpiceDBPresharedKey:    spicePSK,
 		SpiceDBInsecure:        true,
-		OpenBaoAddr:            baoAddr,
+		OpenBaoAddr:            services.baoAddr,
 		OpenBaoToken:           baoRootToken,
 		OpenBaoTransitMount:    "transit",
 		OpenBaoKVSecretMount:   "secret",
-		Neo4jBoltURIs:          []string{neoURI},
+		Neo4jBoltURIs:          []string{services.neoURI},
 		Neo4jUsername:          "neo4j",
 		Neo4jPassword:          neo4jPass,
 		Neo4jMaxReplicationLag: 5 * time.Second,
-		TemporalAddr:           temporalC.HostPort,
+		TemporalAddr:           services.temporalAddr,
 		TemporalNamespace:      "default",
 		S3ObjectStoreDriver:    "s3",
-		S3InternalEndpoint:     s3Endpoint,
-		S3PublicEndpoint:       s3Endpoint,
+		S3InternalEndpoint:     services.s3Endpoint,
+		S3PublicEndpoint:       services.s3Endpoint,
 		S3Region:               "eu-north-1",
 		S3AccessKey:            s3AccessKey,
 		S3SecretKey:            s3SecretKey,
@@ -420,59 +212,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("expected /auth/config to serve PostgreSQL-persisted oidc_web_client_id, got %s", string(authCfgRaw))
 	}
 
-	// Start real `@openmsp/worker-ts` over `:8443` SPIFFE mTLS 1.3
-	workerSpiffeDir := filepath.Join(t.TempDir(), "worker-spiffe")
-	_ = os.MkdirAll(workerSpiffeDir, 0o700)
-	wCertPEM, wKeyPEM, wCAPEM, err := cpState.SpiffeDev.IssueInternalWorkerClientPEM("openmsp", "openmsp-worker-ts")
-	if err != nil {
-		t.Fatalf("IssueInternalWorkerClientPEM: %v", err)
-	}
-	wCertFile := filepath.Join(workerSpiffeDir, "tls.crt")
-	wKeyFile := filepath.Join(workerSpiffeDir, "tls.key")
-	wCAFile := filepath.Join(workerSpiffeDir, "ca.crt")
-	_ = os.WriteFile(wCertFile, wCertPEM, 0o600)
-	_ = os.WriteFile(wKeyFile, wKeyPEM, 0o600)
-	_ = os.WriteFile(wCAFile, wCAPEM, 0o600)
-
-	workerCmd := exec.CommandContext(ctx, "node", filepath.Join(rootDir, "workers", "worker-ts", "dist", "index.js"))
-	workerCmd.Dir = filepath.Join(rootDir, "workers", "worker-ts")
-	workerCmd.Env = append(
-		os.Environ(),
-		"OPENMSP_PROFILE=production-ha",
-		"OPENMSP_CONTROL_PLANE_URL="+internalWorkerSrv.URL,
-		"OPENMSP_CONTROL_PLANE_INTERNAL_URL="+internalWorkerSrv.URL,
-		"OPENMSP_INTERNAL_TLS_CERT_FILE="+wCertFile,
-		"OPENMSP_INTERNAL_TLS_KEY_FILE="+wKeyFile,
-		"OPENMSP_INTERNAL_TLS_CA_FILE="+wCAFile,
-		"OPENMSP_TEMPORAL_ADDR="+temporalC.HostPort,
-		"OPENMSP_TEMPORAL_NAMESPACE=default",
-		"OPENMSP_WORKER_HEALTH_PORT=0",
-		"OPENMSP_ALLOW_LOOPBACK_FOR_LOCAL_TEST=true",
-		"OPENMSP_LLM_API_URL=http://127.0.0.1:9",
-		"OPENMSP_LLM_API_KEY=local-vllm-test-key",
-		"OPENMSP_LLM_PROVIDER_ID=local_vllm",
-		"OPENMSP_LLM_MODEL=qwen2.5-coder:32b",
-		"OPENMSP_LLM_REGION=eu-north-1",
-	)
-	var workerLogs syncLogBuffer
-	workerCmd.Stdout = &workerLogs
-	workerCmd.Stderr = &workerLogs
-	if err := workerCmd.Start(); err != nil {
-		t.Fatalf("start @openmsp/worker-ts failed: %v", err)
-	}
-	t.Cleanup(func() {
-		if workerCmd.Process != nil {
-			_ = workerCmd.Process.Kill()
-			_, _ = workerCmd.Process.Wait()
-		}
-	})
-
-	waitReady("@openmsp/worker-ts startup", 35*time.Second, func() error {
-		if strings.Contains(workerLogs.String(), "openmsp-worker-ts_started") {
-			return nil
-		}
-		return fmt.Errorf("awaiting openmsp-worker-ts_started log")
-	})
+	startWorker(t, ctx, cpState, internalWorkerSrv.URL, services.temporalAddr, "http://127.0.0.1:9")
 
 	astridOpt, astridTok := bearerOptWithToken(t, cpState, id.DemoActorAstridID, "msp_lead", "")
 	partyClient := openmspv1connect.NewPartyServiceClient(http.DefaultClient, cpSrv.URL, astridOpt)
@@ -690,7 +430,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 
 	// PostgreSQL commits the new step before the webhook attempt. Wait for
 	// both receipts, so two deliveries of the same step cannot pass the test.
-	waitReady("Temporal escalation and delivery to both responders", 20*time.Second, func() error {
+	waitReady(t, ctx, "Temporal escalation and delivery to both responders", 20*time.Second, func(ctx context.Context) error {
 		listed, lErr := opsClient.ListIncidentPages(ctx, connect.NewRequest(&v1.ListIncidentPagesRequest{
 			TenantId: id.DemoTenantFjordBankID,
 		}))
@@ -885,7 +625,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("B24 IngestAssertions(orig): %v", err)
 	}
 	// Backdate first_observed_at in PostgreSQL 17 `resource_presence_intervals` to `2026-01-10` so `2026-01` sees 1 resource.
-	b24SuperConn, err := pgx.Connect(ctx, pgSuperDSN)
+	b24SuperConn, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
 		t.Fatalf("B24 connect super: %v", err)
 	}
@@ -975,7 +715,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 
 	// GitOps Blueprint apply + immutable minor_version bump (0 -> 1 preserving v1.0 for B07/B23) + cross-major drift lock in PostgreSQL 17!
 	tmpYAML := filepath.Join(t.TempDir(), "live-gitops-bp.yaml")
-	_ = os.WriteFile(tmpYAML, []byte(`
+	writeFixture(t, tmpYAML, []byte(`
 key: k8s.pg_bouncer_pool
 major_version: 1
 minor_version: 0
@@ -992,7 +732,7 @@ json_schema:
       maximum: 2000
 cel_rules:
   transition_guard_expr: "true"
-`), 0o644)
+`))
 	spec, err := cli.LoadBlueprintManifest(ctx, tmpYAML)
 	if err != nil {
 		t.Fatalf("cli.LoadBlueprintManifest: %v", err)
@@ -1003,7 +743,7 @@ cel_rules:
 		t.Fatalf("ApplyBlueprint(gitops v1.0): %v", err)
 	}
 
-	_ = os.WriteFile(tmpYAML, []byte(`
+	writeFixture(t, tmpYAML, []byte(`
 key: k8s.pg_bouncer_pool
 major_version: 1
 minor_version: 1
@@ -1020,7 +760,7 @@ json_schema:
       maximum: 2000
 cel_rules:
   transition_guard_expr: "true"
-`), 0o644)
+`))
 	specV11, err := cli.LoadBlueprintManifest(ctx, tmpYAML)
 	if err != nil {
 		t.Fatalf("cli.LoadBlueprintManifest(v1.1): %v", err)

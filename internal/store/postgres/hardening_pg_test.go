@@ -310,7 +310,7 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	ctx := context.Background()
 
 	// 1. B10: Concurrent first-discovery on identical node must retain BOTH sources & higher-priority attributes!
-	uri := "sid:resource:rtr:" + id.NewV7()[:8]
+	uri := "sid:resource:rtr:" + id.NewV7()
 	marchTime := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
 	a1 := graph.Assertion{
 		TenantID: tid, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: uri,
@@ -341,7 +341,7 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	}
 
 	// 2. B16: Transactional AssertTopologyBatch rolls back entire batch when last item fails!
-	goodURI := "sid:resource:batch:" + id.NewV7()[:8]
+	goodURI := "sid:resource:batch:" + id.NewV7()
 	if _, err := st.AssertTopologyBatch(ctx, sess, []graph.Assertion{
 		{TenantID: tid, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: goodURI, SubjectSubtype: "Host", Now: marchTime},
 		{TenantID: tid, Kind: "invalid_kind", SubjectLayer: "resource", SubjectURI: goodURI},
@@ -542,7 +542,7 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 	}
 
 	// 3. B27 / K25 / K26 / K27: Policy archive/restrict, pinned steps, CAS advancement & notification outbox!
-	team := &v1.Team{TenantId: tid, Slug: "sre-oncall-" + id.NewV7()[:6], DisplayName: "SRE On-Call"}
+	team := &v1.Team{TenantId: tid, Slug: "sre-oncall-" + id.NewV7(), DisplayName: "SRE On-Call"}
 	if err := st.UpsertTeam(ctx, sess, team); err != nil {
 		t.Fatalf("UpsertTeam: %v", err)
 	}
@@ -571,7 +571,7 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		TeamId:                      team.Id,
 		CurrentStep:                 1,
 		CurrentResponderPseudonymId: actorID,
-		TemporalWorkflowId:          "wf-page-" + id.NewV7()[:8],
+		TemporalWorkflowId:          "wf-page-" + id.NewV7(),
 		Summary:                     "Router down",
 	}
 	if _, _, _, err := st.TriggerIncidentPageAtomicWithNotification(ctx, sess, pendingPage, reviewed, nil, nil, nil); !errors.Is(err, ErrVersionConflict) {
@@ -748,7 +748,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 
 	// 3. B03: Simultaneous duplicate alarms collapse to ONE alarm row, and eligible active incident
 	//    lookup ignores completed service orders!
-	resURI := "sid:resource:db:" + id.NewV7()[:8]
+	resURI := "sid:resource:db:" + id.NewV7()
 	completedOrder := &v1.WorkItem{
 		TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 		Title: "Old Completed Order", LifecycleState: "COMPLETED", Priority: 1,
@@ -770,7 +770,7 @@ func TestPG17HardeningSLAProjectionPausedStarvationAlarmDedupAttachmentDeleteAnd
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp := "fp-" + id.NewV7()[:8]
+	fp := "fp-" + id.NewV7()
 	var wg sync.WaitGroup
 	alarmIDs := make([]string, 4)
 	alarmErrs := make([]error, 4)

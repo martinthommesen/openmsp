@@ -1,16 +1,19 @@
 package integration
 
 import (
-	"connectrpc.com/connect"
 	"context"
 	"fmt"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"testing"
+	"github.com/martinthommesen/openmsp/internal/server"
 )
 
-func seedGraphCollision(t *testing.T, ctx context.Context, client openmspv1connect.TopologyServiceClient) func() error {
+func seedGraphCollision(t *testing.T, ctx context.Context, client openmspv1connect.TopologyServiceClient) func(ctx context.Context) error {
 	t.Helper()
 	const origin = "sid:resource:site:api"
 	const mid = "sid:resource:site:proxy"
@@ -39,7 +42,7 @@ func seedGraphCollision(t *testing.T, ctx context.Context, client openmspv1conne
 			t.Fatal(err)
 		}
 	}
-	return func() error {
+	return func(ctx context.Context) error {
 		for _, tenant := range tenants {
 			res, err := client.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{TargetTenantId: tenant, TargetSidUris: []string{alias}}))
 			if err != nil {
@@ -68,4 +71,45 @@ func seedGraphCollision(t *testing.T, ctx context.Context, client openmspv1conne
 		}
 		return nil
 	}
+}
+
+func waitSeededGraph(t *testing.T, ctx context.Context, state *server.State) uint64 {
+	t.Helper()
+	var target uint64
+	waitReady(t, ctx, "seeded graph", 35*time.Second, func(ctx context.Context) error {
+		seq, _, ok := state.StreamBus.GraphAssertionWatermark(ctx)
+		if !ok || seq == 0 {
+			return fmt.Errorf("no graph assertions published")
+		}
+		for _, pod := range state.Neo4j.Pods {
+			projected, epoch, _, err := pod.WatermarkWithEpoch(ctx)
+			if err != nil {
+				return err
+			}
+			if projected < seq || epoch != state.StoreEpochID() {
+				return fmt.Errorf("pod %d at %s/%d, want %s/%d", pod.Ordinal, epoch, projected, state.StoreEpochID(), seq)
+			}
+		}
+		target = seq
+		return nil
+	})
+	return target
+}
+
+// A watermark sampled immediately after a write can predate its WAL delivery.
+// Wait for the specific change that triage must correlate with this resource.
+func waitProjectedChange(t *testing.T, ctx context.Context, state *server.State, tenant, resource, change string) {
+	t.Helper()
+	waitReady(t, ctx, "project "+change, 25*time.Second, func(ctx context.Context) error {
+		changes, err := state.Neo4j.Pods[0].CorrelateRecentChanges(ctx, tenant, resource, map[string]bool{tenant: true}, time.Hour, 1, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		for _, c := range changes {
+			if c.ChangeTenantID == tenant && c.ChangeURI == change {
+				return nil
+			}
+		}
+		return fmt.Errorf("no matching change for %s", resource)
+	})
 }

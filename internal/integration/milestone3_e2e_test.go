@@ -6,13 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"google.golang.org/protobuf/proto"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
-	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/bootstrap"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
@@ -30,280 +25,18 @@ import (
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
-	"github.com/nats-io/nats.go"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	temporalclient "go.temporal.io/sdk/client"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
-type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func startContainerWithEntrypoint(
-	t *testing.T,
-	name, containerPort, entrypoint, image string,
-	env []string,
-	cmdArgs []string,
-) ephemeralContainer {
-	t.Helper()
-	_ = exec.Command("docker", "rm", "-f", name).Run()
-
-	args := []string{"run", "-d", "--name", name, "-p", "127.0.0.1::" + containerPort}
-	if entrypoint != "" {
-		args = append(args, "--entrypoint", entrypoint)
-	}
-	for _, e := range env {
-		args = append(args, "-e", e)
-	}
-	args = append(args, image)
-	args = append(args, cmdArgs...)
-
-	out, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker run %s (%s) failed: %v\n%s", name, image, err, string(out))
-	}
-	t.Cleanup(func() {
-		_ = exec.Command("docker", "rm", "-f", name).Run()
-	})
-
-	portOut, err := exec.Command("docker", "port", name, containerPort+"/tcp").CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker port %s failed: %v\n%s", name, err, string(portOut))
-	}
-	var hostAddr string
-	for _, line := range strings.Split(strings.TrimSpace(string(portOut)), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "127.0.0.1:") {
-			hostAddr = trimmed
-			break
-		}
-	}
-	if hostAddr == "" {
-		t.Fatalf("could not parse mapped 127.0.0.1 port for %s from %q", name, string(portOut))
-	}
-	return ephemeralContainer{Name: name, HostPort: hostAddr}
-}
-
-func repoRootDir(t *testing.T) string {
-	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("os.Getwd: %v", err)
-	}
-	return filepath.Clean(filepath.Join(wd, "..", ".."))
-}
-
 func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping live Milestone 3 multi-container + Temporal + Edge Worker E2E suite in -short mode")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker daemon unavailable: %v", err)
-	}
+	requireDocker(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	rootDir := repoRootDir(t)
-	runTag := id.NewV7()[:8]
-	const (
-		pgSuperPass  = "openmsp-m3-pg-super"
-		pgAppPass    = "openmsp-m3-pg-app"
-		pgWALPass    = "openmsp-m3-pg-wal"
-		baoRootToken = "openmsp-m3-openbao-root"
-		spicePSK     = "openmsp-m3-spicedb-psk-v3"
-		neo4jPass    = "openmsp-m3-neo4j-secret"
-	)
-
-	// =========================================================================
-	// 1. Boot All 6 Real Backing Containers in Parallel (PostgreSQL 17 + pgvector,
-	//    NATS JetStream, SpiceDB, OpenBao, Neo4j, and Temporal Server!)
-	// =========================================================================
-	var (
-		pgC, natsC, spiceC, baoC, neoC, temporalC ephemeralContainer
-		bootWG                                    sync.WaitGroup
-	)
-	bootWG.Add(6)
-	go func() {
-		defer bootWG.Done()
-		pgC = startContainer(
-			t,
-			"openmsp-m3-pg-"+runTag,
-			"5432",
-			"pgvector/pgvector:pg17",
-			[]string{
-				"POSTGRES_USER=postgres",
-				"POSTGRES_PASSWORD=" + pgSuperPass,
-				"POSTGRES_DB=openmsp",
-			},
-			[]string{"postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=8", "-c", "max_wal_senders=8"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		natsC = startContainer(t, "openmsp-m3-nats-"+runTag, "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
-	}()
-	go func() {
-		defer bootWG.Done()
-		spiceC = startContainer(
-			t,
-			"openmsp-m3-spicedb-"+runTag,
-			"50051",
-			"authzed/spicedb:v1.39.1",
-			nil,
-			[]string{"serve", "--grpc-preshared-key=" + spicePSK, "--datastore-engine=memory"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		baoC = startContainer(
-			t,
-			"openmsp-m3-openbao-"+runTag,
-			"8200",
-			"quay.io/openbao/openbao:2.1.0",
-			nil,
-			[]string{"server", "-dev", "-dev-root-token-id=" + baoRootToken, "-dev-listen-address=0.0.0.0:8200"},
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		neoC = startContainer(
-			t,
-			"openmsp-m3-neo4j-"+runTag,
-			"7687",
-			"neo4j:5.26-community",
-			[]string{
-				"NEO4J_AUTH=neo4j/" + neo4jPass,
-				"NEO4J_server_memory_heap_initial__size=128m",
-				"NEO4J_server_memory_heap_max__size=256m",
-				"NEO4J_server_memory_pagecache_size=64m",
-			},
-			nil,
-		)
-	}()
-	go func() {
-		defer bootWG.Done()
-		temporalC = startContainerWithEntrypoint(
-			t,
-			"openmsp-m3-temporal-"+runTag,
-			"7233",
-			"temporal",
-			"temporalio/admin-tools:1.26.2",
-			nil,
-			[]string{"server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--headless"},
-		)
-	}()
-	bootWG.Wait()
-
-	pgSuperDSN := fmt.Sprintf("postgres://postgres:%s@%s/openmsp?sslmode=disable", pgSuperPass, pgC.HostPort)
-	pgAppDSN := fmt.Sprintf("postgres://openmsp_app:%s@%s/openmsp?sslmode=disable", pgAppPass, pgC.HostPort)
-	pgReplDSN := fmt.Sprintf("postgres://openmsp_wal_replicator:%s@%s/openmsp?sslmode=disable&replication=database", pgWALPass, pgC.HostPort)
-	natsURL := "nats://" + natsC.HostPort
-	baoAddr := "http://" + baoC.HostPort
-	neoURI := "bolt://" + neoC.HostPort
-
-	waitReady := func(name string, timeout time.Duration, probe func() error) {
-		t.Helper()
-		deadline := time.Now().Add(timeout)
-		var lastErr error
-		for time.Now().Before(deadline) {
-			if err := probe(); err == nil {
-				return
-			} else {
-				lastErr = err
-			}
-			time.Sleep(350 * time.Millisecond)
-		}
-		t.Fatalf("%s did not become ready within %s: %v", name, timeout, lastErr)
-	}
-
-	waitReady("PostgreSQL 17", 45*time.Second, func() error {
-		c, err := pgx.Connect(ctx, pgSuperDSN)
-		if err != nil {
-			return err
-		}
-		defer c.Close(ctx)
-		return c.Ping(ctx)
-	})
-	waitReady("NATS JetStream", 25*time.Second, func() error {
-		nc, err := nats.Connect(natsURL)
-		if err != nil {
-			return err
-		}
-		nc.Close()
-		return nil
-	})
-	waitReady("OpenBao", 30*time.Second, func() error {
-		resp, err := http.Get(baoAddr + "/v1/sys/health")
-		if err != nil {
-			return err
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("status %d", resp.StatusCode)
-		}
-		return nil
-	})
-	waitReady("SpiceDB", 30*time.Second, func() error {
-		cc, err := grpc.NewClient(spiceC.HostPort, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			return err
-		}
-		_ = cc.Close()
-		eng, err := authz.NewSpiceDBEngine(authz.SpiceDBConfig{
-			Endpoint:     spiceC.HostPort,
-			PresharedKey: spicePSK,
-			Insecure:     true,
-		})
-		if err != nil {
-			return err
-		}
-		defer eng.Close()
-		_, _, err = eng.LookupAuthorizedTenants(ctx, authz.TypeUser, id.DemoActorAstridID, "view", authz.ConsistencyFullyConsistent, "", time.Now().UTC())
-		if err != nil && strings.Contains(strings.ToLower(err.Error()), "connection refused") {
-			return err
-		}
-		return nil
-	})
-	waitReady("Neo4j 5.26", 75*time.Second, func() error {
-		drv, err := neo4j.NewDriverWithContext(neoURI, neo4j.BasicAuth("neo4j", neo4jPass, ""))
-		if err != nil {
-			return err
-		}
-		defer drv.Close(ctx)
-		return drv.VerifyConnectivity(ctx)
-	})
-
-	var rawTemporalClient temporalclient.Client
-	waitReady("Temporal Server 1.26.2", 45*time.Second, func() error {
-		c, err := temporalclient.Dial(temporalclient.Options{
-			HostPort:  temporalC.HostPort,
-			Namespace: "default",
-		})
-		if err != nil {
-			return err
-		}
-		rawTemporalClient = c
-		return nil
-	})
-	defer rawTemporalClient.Close()
+	services := startLiveStack(t, ctx, stackNeeds{temporal: true})
 
 	// =========================================================================
 	// 2. Mock Upstream Servers: BAAI/bge-m3 1024d Embeddings, @effect/ai vLLM,
@@ -538,24 +271,24 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	defer mockWebhookSrv.Close()
 
 	// =========================================================================
-	// 3. Bootstrap Schema 001..007 & Start Go Control Plane (:8080 + :8444 mTLS 1.3)
+	// 3. Bootstrap the database and start the control plane
 	// =========================================================================
 	bootOpts := bootstrap.Options{
 		Profile:              "k3d-dev",
 		SeedDemo:             true,
 		IAMMode:              "bundled-zitadel",
-		PostgresBootstrapDSN: pgSuperDSN,
-		PostgresAppDSN:       pgAppDSN,
+		PostgresBootstrapDSN: services.pgSuperDSN,
+		PostgresAppDSN:       services.pgAppDSN,
 		PostgresAppPassword:  pgAppPass,
 		PostgresWALPassword:  pgWALPass,
-		OpenBaoAddr:          baoAddr,
+		OpenBaoAddr:          services.baoAddr,
 		OpenBaoToken:         baoRootToken,
 		OpenBaoTransitMount:  "transit",
-		SpiceDBAddr:          spiceC.HostPort,
+		SpiceDBAddr:          services.spiceAddr,
 		SpiceDBPSK:           spicePSK,
 		SpiceDBInsecure:      true,
-		NATSURL:              natsURL,
-		Neo4jBoltURIs:        []string{neoURI},
+		NATSURL:              services.natsURL,
+		Neo4jBoltURIs:        []string{services.neoURI},
 		Neo4jUsername:        "neo4j",
 		Neo4jPassword:        neo4jPass,
 	}
@@ -570,21 +303,21 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		Authz:                  drivers.AuthzSpiceDB,
 		KMS:                    drivers.KMSOpenBao,
 		Graph:                  drivers.GraphNeo4j,
-		PostgresAppDSN:         pgAppDSN,
-		PostgresReplicationDSN: pgReplDSN,
-		NATSURL:                natsURL,
-		SpiceDBAddr:            spiceC.HostPort,
+		PostgresAppDSN:         services.pgAppDSN,
+		PostgresReplicationDSN: services.pgReplDSN,
+		NATSURL:                services.natsURL,
+		SpiceDBAddr:            services.spiceAddr,
 		SpiceDBPresharedKey:    spicePSK,
 		SpiceDBInsecure:        true,
-		OpenBaoAddr:            baoAddr,
+		OpenBaoAddr:            services.baoAddr,
 		OpenBaoToken:           baoRootToken,
 		OpenBaoTransitMount:    "transit",
 		OpenBaoKVSecretMount:   "secret",
-		Neo4jBoltURIs:          []string{neoURI},
+		Neo4jBoltURIs:          []string{services.neoURI},
 		Neo4jUsername:          "neo4j",
 		Neo4jPassword:          neo4jPass,
 		Neo4jMaxReplicationLag: 5 * time.Second,
-		TemporalAddr:           temporalC.HostPort,
+		TemporalAddr:           services.temporalAddr,
 		TemporalNamespace:      "default",
 		EmbeddingEndpoint:      mockEmbedSrv.URL,
 	}
@@ -624,18 +357,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	edgeSrv.StartTLS()
 	defer edgeSrv.Close()
 
-	// Wait for Neo4j projector to catch up to seeded assertions
-	expectedGraphSeq, _, _ := cpState.StreamBus.GraphAssertionWatermark(ctx)
-	waitReady("Neo4j projector catchup", 20*time.Second, func() error {
-		seq, _, wErr := cpState.Neo4j.Pods[0].Watermark(ctx)
-		if wErr != nil {
-			return wErr
-		}
-		if seq < expectedGraphSeq {
-			return fmt.Errorf("seq %d < %d", seq, expectedGraphSeq)
-		}
-		return nil
-	})
+	waitSeededGraph(t, ctx, cpState)
 
 	// =========================================================================
 	// 4. Spawn Real `@openmsp/worker-ts` (over `:8443` SPIFFE mTLS 1.3!) and
@@ -665,128 +387,8 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatalf("C-01 VIOLATION! Expected 403 Forbidden when human msp_operator calls /internal/v1/*, got %d", humanInternalRes.StatusCode)
 	}
 
-	// Provision single-URI SAN SPIFFE SVID (`spiffe://openmsp.local/ns/openmsp/sa/openmsp-worker-ts`) for `@openmsp/worker-ts`
-	workerSpiffeDir := filepath.Join(t.TempDir(), "worker-spiffe")
-	if err := os.MkdirAll(workerSpiffeDir, 0o700); err != nil {
-		t.Fatalf("mkdir workerSpiffeDir: %v", err)
-	}
-	wCertPEM, wKeyPEM, wCAPEM, err := cpState.SpiffeDev.IssueInternalWorkerClientPEM("openmsp", "openmsp-worker-ts")
-	if err != nil {
-		t.Fatalf("IssueInternalWorkerClientPEM: %v", err)
-	}
-	wCertFile := filepath.Join(workerSpiffeDir, "tls.crt")
-	wKeyFile := filepath.Join(workerSpiffeDir, "tls.key")
-	wCAFile := filepath.Join(workerSpiffeDir, "ca.crt")
-	_ = os.WriteFile(wCertFile, wCertPEM, 0o600)
-	_ = os.WriteFile(wKeyFile, wKeyPEM, 0o600)
-	_ = os.WriteFile(wCAFile, wCAPEM, 0o600)
-
-	workerCmd := exec.CommandContext(ctx, "node", filepath.Join(rootDir, "workers", "worker-ts", "dist", "index.js"))
-	workerCmd.Dir = filepath.Join(rootDir, "workers", "worker-ts")
-	workerCmd.Env = append(
-		os.Environ(),
-		"OPENMSP_PROFILE=production-ha",
-		"OPENMSP_CONTROL_PLANE_URL="+internalWorkerSrv.URL,
-		"OPENMSP_CONTROL_PLANE_INTERNAL_URL="+internalWorkerSrv.URL,
-		"OPENMSP_INTERNAL_TLS_CERT_FILE="+wCertFile,
-		"OPENMSP_INTERNAL_TLS_KEY_FILE="+wKeyFile,
-		"OPENMSP_INTERNAL_TLS_CA_FILE="+wCAFile,
-		"OPENMSP_TEMPORAL_ADDR="+temporalC.HostPort,
-		"OPENMSP_TEMPORAL_NAMESPACE=default",
-		"OPENMSP_WORKER_HEALTH_PORT=0",
-		"OPENMSP_ALLOW_LOOPBACK_FOR_LOCAL_TEST=true",
-		"OPENMSP_LLM_API_URL="+mockVllmSrv.URL,
-		"OPENMSP_LLM_API_KEY=local-vllm-test-key",
-		"OPENMSP_LLM_PROVIDER_ID=local_vllm",
-		"OPENMSP_LLM_MODEL=qwen2.5-coder:32b",
-		"OPENMSP_LLM_REGION=eu-north-1",
-	)
-	var workerLogs syncLogBuffer
-	workerCmd.Stdout = &workerLogs
-	workerCmd.Stderr = &workerLogs
-	if err := workerCmd.Start(); err != nil {
-		t.Fatalf("start @openmsp/worker-ts failed: %v", err)
-	}
-	t.Cleanup(func() {
-		if workerCmd.Process != nil {
-			_ = workerCmd.Process.Kill()
-			_, _ = workerCmd.Process.Wait()
-		}
-	})
-
-	waitReady("@openmsp/worker-ts Temporal task-queue registration (:8443 SPIFFE mTLS + pre-bundled V8)", 35*time.Second, func() error {
-		logs := workerLogs.String()
-		if strings.Contains(logs, "openmsp-worker-ts_started") {
-			if !strings.Contains(logs, `"internalSpiffeMtlsEnabled":true`) || !strings.Contains(logs, `"prebundledWorkflowIsolate":true`) {
-				t.Fatalf("expected worker-ts to run with internalSpiffeMtlsEnabled=true and prebundledWorkflowIsolate=true, got logs: %s", logs)
-			}
-			return nil
-		}
-		return fmt.Errorf("waiting for worker-ts startup (logs so far: %s)", logs)
-	})
-
-	// Provision X.509 SPIFFE SVID PEMs & local projected secret directory for `@openmsp/edge-worker`
-	edgeTmpDir := t.TempDir()
-	spiffeDir := filepath.Join(edgeTmpDir, "spiffe")
-	projSecDir := filepath.Join(edgeTmpDir, "projected", "argocd-fjord-edge")
-	projMeshDir := filepath.Join(edgeTmpDir, "projected", "argocd-prod-mesh")
-	if err := os.MkdirAll(spiffeDir, 0o700); err != nil {
-		t.Fatalf("mkdir spiffeDir: %v", err)
-	}
-	if err := os.MkdirAll(projSecDir, 0o700); err != nil {
-		t.Fatalf("mkdir projSecDir: %v", err)
-	}
-	if err := os.MkdirAll(projMeshDir, 0o700); err != nil {
-		t.Fatalf("mkdir projMeshDir: %v", err)
-	}
-	certPEM, keyPEM, caPEM, err := cpState.SpiffeDev.IssueEdgeWorkerClientPEM(id.DemoTenantFjordBankID, "no-oslo-dc1")
-	if err != nil {
-		t.Fatalf("IssueEdgeWorkerClientPEM: %v", err)
-	}
-	certFile := filepath.Join(spiffeDir, "tls.crt")
-	keyFile := filepath.Join(spiffeDir, "tls.key")
-	caFile := filepath.Join(spiffeDir, "ca.crt")
-	_ = os.WriteFile(certFile, certPEM, 0o600)
-	_ = os.WriteFile(keyFile, keyPEM, 0o600)
-	_ = os.WriteFile(caFile, caPEM, 0o600)
-	_ = os.WriteFile(filepath.Join(projSecDir, "token"), []byte("fjord-vpc-projected-argo-secret\n"), 0o600)
-	_ = os.WriteFile(filepath.Join(projMeshDir, "token"), []byte("fjord-vpc-projected-argo-secret\n"), 0o600)
-
-	edgeCmd := exec.CommandContext(ctx, "node", filepath.Join(rootDir, "workers", "edge-worker", "dist", "index.js"))
-	edgeCmd.Dir = filepath.Join(rootDir, "workers", "edge-worker")
-	edgeCmd.Env = append(
-		os.Environ(),
-		"OPENMSP_PROFILE=production-ha",
-		"OPENMSP_EDGE_GATEWAY_URL="+edgeSrv.URL,
-		"OPENMSP_EDGE_TLS_CERT_FILE="+certFile,
-		"OPENMSP_EDGE_TLS_KEY_FILE="+keyFile,
-		"OPENMSP_EDGE_SPIFFE_CA_FILE="+caFile,
-		"OPENMSP_CAPABILITY_ED25519_PUBLIC_KEY="+cpState.Capabilities.Ed25519PublicKeyBase64URL(),
-		"OPENMSP_EDGE_SECRET_MOUNT_DIR="+filepath.Join(edgeTmpDir, "projected"),
-		"OPENMSP_EDGE_POLL_INTERVAL_MS=150",
-		"OPENMSP_EDGE_HEARTBEAT_INTERVAL_MS=300",
-		"OPENMSP_EDGE_HEALTH_PORT=0",
-		"OPENMSP_ALLOW_LOOPBACK_FOR_LOCAL_TEST=true",
-	)
-	var edgeLogs syncLogBuffer
-	edgeCmd.Stdout = &edgeLogs
-	edgeCmd.Stderr = &edgeLogs
-	if err := edgeCmd.Start(); err != nil {
-		t.Fatalf("start @openmsp/edge-worker failed: %v", err)
-	}
-	t.Cleanup(func() {
-		if edgeCmd.Process != nil {
-			_ = edgeCmd.Process.Kill()
-			_, _ = edgeCmd.Process.Wait()
-		}
-	})
-
-	waitReady("@openmsp/edge-worker SPIFFE mTLS 1.3 startup", 20*time.Second, func() error {
-		if strings.Contains(edgeLogs.String(), "openmsp-edge-worker_started") {
-			return nil
-		}
-		return fmt.Errorf("waiting for edge-worker startup (logs so far: %s)", edgeLogs.String())
-	})
+	workerLogs := startWorker(t, ctx, cpState, internalWorkerSrv.URL, services.temporalAddr, mockVllmSrv.URL)
+	edgeLogs := startEdgeWorker(t, ctx, cpState, edgeSrv.URL)
 
 	partyClient := openmspv1connect.NewPartyServiceClient(cpSrv.Client(), cpSrv.URL, astridOpt)
 	catClient := openmspv1connect.NewCatalogServiceClient(cpSrv.Client(), cpSrv.URL, astridOpt)
@@ -990,15 +592,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatalf("IngestAssertions(Bergen): %v", err)
 	}
 
-	// Wait for Neo4j projector to project Bergen's staging topology
-	bergenSeq, _, _ := cpState.StreamBus.GraphAssertionWatermark(ctx)
-	waitReady("Neo4j Bergen staging projection", 15*time.Second, func() error {
-		seq, _, wErr := cpState.Neo4j.Pods[0].Watermark(ctx)
-		if wErr != nil || seq < bergenSeq {
-			return fmt.Errorf("seq %d < %d (%v)", seq, bergenSeq, wErr)
-		}
-		return nil
-	})
+	waitProjectedChange(t, ctx, cpState, id.DemoTenantBergenEnergyID, "sid:resource:k8s:bergen:grid/deploy/grid-controller", "sid:change:bergen:argo-a81f2c9")
 
 	bergenWIRes, err := opsClient.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{
 		TenantId:           id.DemoTenantBergenEnergyID,
@@ -1035,7 +629,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatalf("DispatchNow(Bergen ALLOW_AUTO): %v", err)
 	}
 
-	waitReady("Bergen Tier-3 Autonomous Temporal Auto-Remediation -> RESOLVED", 35*time.Second, func() error {
+	waitReady(t, ctx, "Bergen Tier-3 Autonomous Temporal Auto-Remediation -> RESOLVED", 35*time.Second, func(ctx context.Context) error {
 		wi, gErr := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
 			TenantId:       id.DemoTenantBergenEnergyID,
 			IdOrDisplayKey: bergenWIID,
@@ -1169,15 +763,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("IngestAssertions(FjordBank): %v", err)
 	}
-
-	fjordSeq, _, _ := cpState.StreamBus.GraphAssertionWatermark(ctx)
-	waitReady("Neo4j FjordBank prod projection", 15*time.Second, func() error {
-		seq, _, wErr := cpState.Neo4j.Pods[0].Watermark(ctx)
-		if wErr != nil || seq < fjordSeq {
-			return fmt.Errorf("seq %d < %d (%v)", seq, fjordSeq, wErr)
-		}
-		return nil
-	})
+	waitProjectedChange(t, ctx, cpState, id.DemoTenantFjordBankID, "sid:resource:k8s:fjord:payments/deploy/payments-api", "sid:change:fjord:argo-a81f2c9")
 
 	// Ingest firing production TMF642 alarm -> triggers `wal_relay_events` + Temporal `SignalWithStartWorkflow`!
 	ingestedRes, err := opsClient.IngestAlarm(ctx, connect.NewRequest(&v1.IngestAlarmRequest{
@@ -1200,7 +786,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Wait for Temporal `incidentTriageWorkflow` to pause on Four-Eyes Quorum ApprovalRequest!
 	var pendingAprID, reviewedSHA string
-	waitReady("FjordBank Four-Eyes ApprovalRequest creation by Temporal worker", 35*time.Second, func() error {
+	waitReady(t, ctx, "FjordBank Four-Eyes ApprovalRequest creation by Temporal worker", 35*time.Second, func(ctx context.Context) error {
 		listRes, lErr := intelClient.ListApprovalRequests(ctx, connect.NewRequest(&v1.ListApprovalRequestsRequest{
 			TenantIds: []string{id.DemoTenantFjordBankID},
 			Status:    "PENDING",
@@ -1245,7 +831,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// Wait for live `@openmsp/edge-worker` over SPIFFE mTLS 1.3 `:8444` to execute `argocd.rollbackToRevision`
 	// with local projected secret + Ed25519 verification, call `CompleteEdgeTask` (`openmsp.edge.completed` signal),
 	// and Temporal `incidentTriageWorkflow` to resolve FjordBank's WorkItem!
-	waitReady("SPIFFE mTLS Edge Worker execution + Temporal signal completion -> RESOLVED", 35*time.Second, func() error {
+	waitReady(t, ctx, "SPIFFE mTLS Edge Worker execution + Temporal signal completion -> RESOLVED", 35*time.Second, func(ctx context.Context) error {
 		wi, gErr := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
 			TenantId:       id.DemoTenantFjordBankID,
 			IdOrDisplayKey: fjordWIID,
@@ -1271,7 +857,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	upstreamMu.Unlock()
 
 	// M3H-Q3 / C-07 Proof: Verify ZERO bearer capability tokens were persisted onto `wal_relay_events`!
-	walCheckConn, err := pgx.Connect(ctx, pgSuperDSN)
+	walCheckConn, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
 		t.Fatalf("pgx.Connect(wal_relay_events check): %v", err)
 	}
@@ -1292,8 +878,8 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Registration starts recurring edge discovery without a separate start request.
 	fjordDiscWfID := temporal.ConnectorDiscoveryWorkflowID(id.DemoTenantFjordBankID, fjordEdgeArgoID)
-	waitReady("registered EDGE_MTLS discovery", 35*time.Second, func() error {
-		desc, err := rawTemporalClient.DescribeWorkflowExecution(ctx, fjordDiscWfID, "")
+	waitReady(t, ctx, "registered EDGE_MTLS discovery", 35*time.Second, func(ctx context.Context) error {
+		desc, err := services.temporal.DescribeWorkflowExecution(ctx, fjordDiscWfID, "")
 		if err != nil {
 			return err
 		}
@@ -1320,7 +906,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	//          SpiceDB-Gated Remote Codec Server `/codec/decode`
 	// =========================================================================
 	var bergenEncryptedPayloads []*commonpb.Payload
-	histIter := rawTemporalClient.GetWorkflowHistory(ctx, bergenWfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	histIter := services.temporal.GetWorkflowHistory(ctx, bergenWfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for histIter.HasNext() {
 		ev, hErr := histIter.Next()
 		if hErr != nil {
@@ -1442,7 +1028,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	sagaOrderID := soRollbackRes.Msg.WorkItem.Id
 
 	var cancelledSagaWI *v1.WorkItem
-	waitReady("DAG Service Order partial-wave reverse-order Saga compensation -> CANCELLED", 35*time.Second, func() error {
+	waitReady(t, ctx, "DAG Service Order partial-wave reverse-order Saga compensation -> CANCELLED", 35*time.Second, func(ctx context.Context) error {
 		wi, gErr := opsClient.GetWorkItem(ctx, connect.NewRequest(&v1.GetWorkItemRequest{
 			TenantId:       id.DemoTenantOsloLogisticsID,
 			IdOrDisplayKey: sagaOrderID,
@@ -1464,7 +1050,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			t.Fatalf("%s was left %s", item.ItemCode, item.ItemState)
 		}
 	}
-	orderDB, err := pgx.Connect(ctx, pgSuperDSN)
+	orderDB, err := pgx.Connect(ctx, services.pgSuperDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1482,7 +1068,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// H-03 Proof: Verify failed child workflow's `Failure` message & stack_trace are encrypted (`Encoded failure`) in raw Temporal history!
 	failedChildWfID := fmt.Sprintf("wf-order-%s-%s-item-redis-sibling-fail", id.DemoTenantOsloLogisticsID, sagaOrderID)
 	sawEncryptedFailure := false
-	failHistIter := rawTemporalClient.GetWorkflowHistory(ctx, failedChildWfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	failHistIter := services.temporal.GetWorkflowHistory(ctx, failedChildWfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for failHistIter.HasNext() {
 		ev, fErr := failHistIter.Next()
 		if fErr != nil {
@@ -1563,7 +1149,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Wait for WAL relay to enqueue the TMF621 webhook delivery and exhaust 3 attempts into `dead_letter`
 	attemptCursor := time.Now().UTC()
-	waitReady("WAL relay -> webhook dead-letter transition", 15*time.Second, func() error {
+	waitReady(t, ctx, "WAL relay -> webhook dead-letter transition", 15*time.Second, func(ctx context.Context) error {
 		for i := 0; i < 4; i++ {
 			_, _, _ = cpState.ProcessPendingWebhooksAt(ctx, attemptCursor)
 			attemptCursor = attemptCursor.Add(5 * time.Minute)
@@ -1596,7 +1182,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		t.Fatalf("expected ReplayDeadLetterDeliveries to requeue >=1 dead-letter event, got err=%v res=%+v", err, rep)
 	}
 
-	waitReady("Replayed CloudEvents 1.0 webhook HMAC delivery", 10*time.Second, func() error {
+	waitReady(t, ctx, "Replayed CloudEvents 1.0 webhook HMAC delivery", 10*time.Second, func(ctx context.Context) error {
 		_, _, _ = cpState.ProcessPendingWebhooksAt(ctx, time.Now().UTC().Add(time.Hour))
 		upstreamMu.Lock()
 		defer upstreamMu.Unlock()

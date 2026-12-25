@@ -24,5 +24,9 @@ until docker exec "$container" pg_isready -q -h 127.0.0.1 -U postgres -d openmsp
   fi
   sleep 1
 done
-go test -count=1 -race -timeout 5m "$@" ./internal/store/postgres
-go test -count=1 -race -timeout 5m "$@" -run '^TestPostgres' ./internal/server
+
+# Both packages run migrations on this database. Keep them sequential and
+# include the server cases that exercise both memory and PostgreSQL.
+for package in ./internal/store/postgres ./internal/server; do
+  go test -count=1 -race -timeout 5m "$@" "$package"
+done

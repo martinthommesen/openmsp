@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
-	"os/exec"
 	"testing"
 	"time"
 
@@ -17,21 +16,19 @@ import (
 )
 
 func TestLiveSyncDrainsMixedCursorsBeforeWaiting(t *testing.T) {
-	if testing.Short() {
-		t.Skip("requires JetStream")
-	}
-	if err := exec.Command("docker", "info").Run(); err != nil {
-		t.Skipf("Docker unavailable: %v", err)
-	}
-	js := startContainer(t, "openmsp-sync-"+id.NewV7(), "4222", "nats:2.10.24-alpine", nil, []string{"-js"})
+	requireDocker(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
+	js := natsService()
+	startContainers(t, ctx, js)
+	natsURL := "nats://" + js.hostPort
+	waitJetStream(t, ctx, natsURL)
 	st, err := server.NewState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close(ctx)
-	st.StreamBus, err = streaming.ConnectNATSStreamBus(ctx, "nats://"+js.HostPort, "", "")
+	st.StreamBus, err = streaming.ConnectNATSStreamBus(ctx, natsURL, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
