@@ -223,8 +223,9 @@ export function useTicketActions(
             <strong>{review.ticket.title}</strong>
           </div>
           <p {...stylex.props(ui.description)}>
-            {workItemStateLabel(review.ticket.lifecycleState)} →{" "}
-            {workItemStateLabel(review.state)}
+            Change status from{" "}
+            {workItemStateLabel(review.ticket.lifecycleState)} to{" "}
+            {workItemStateLabel(review.state)}.
           </p>
           {finish ? (
             <p {...stylex.props(ui.description)}>
