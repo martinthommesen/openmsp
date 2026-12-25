@@ -1,7 +1,7 @@
 import { commandPayload } from "./json_compare"
 import { Code } from "@connectrpc/connect"
 import { RpcCallError, newUuidV7 } from "@openmsp/rpc-contracts"
-import { useLayoutEffect, useReducer, useRef } from "react"
+import { useLayoutEffect, useMemo, useReducer, useRef } from "react"
 
 type Attempt = {
   readonly payload: string
@@ -12,18 +12,22 @@ type Attempt = {
 // Keep an unresolved operation with its draft, outside the shared Query cache.
 // A lost reply can be retried with the same key until the draft changes.
 export function useCommandAttempts(owner: string) {
-  const attempts = useRef(new Map<string, Attempt>())
+  // A draft can finish async validation after its owner changed. Give each
+  // committed scope its own identity, including after switching A to B to A.
+  const attempts = useMemo(() => new Map<string, Attempt>(), [owner])
+  const active = useRef<typeof attempts | null>(null)
   const [, update] = useReducer((n: number) => n + 1, 0)
   useLayoutEffect(() => {
-    const slots = attempts.current
+    active.current = attempts
     return () => {
-      for (const attempt of slots.values()) attempt.controller?.abort()
-      slots.clear()
+      active.current = null
+      for (const attempt of attempts.values()) attempt.controller?.abort()
+      attempts.clear()
     }
-  }, [owner])
+  }, [attempts])
 
   function pending(slot: string) {
-    return !!attempts.current.get(slot)?.controller
+    return !!attempts.get(slot)?.controller
   }
 
   async function run<Request extends object, Result>(
@@ -34,7 +38,8 @@ export function useCommandAttempts(owner: string) {
       signal: AbortSignal,
     ) => Promise<Result>,
   ): Promise<Result | undefined> {
-    const previous = attempts.current.get(slot)
+    if (active.current !== attempts) return
+    const previous = attempts.get(slot)
     if (previous?.controller) return
     const payload = commandPayload(request)
     const controller = new AbortController()
@@ -43,7 +48,7 @@ export function useCommandAttempts(owner: string) {
       key: previous?.payload === payload ? previous.key : newUuidV7(),
       controller,
     }
-    attempts.current.set(slot, attempt)
+    attempts.set(slot, attempt)
     update()
     try {
       const result = await send(
@@ -51,7 +56,7 @@ export function useCommandAttempts(owner: string) {
         controller.signal,
       )
       if (controller.signal.aborted) return
-      attempts.current.delete(slot)
+      attempts.delete(slot)
       return result
     } catch (err) {
       if (controller.signal.aborted) return
@@ -71,7 +76,7 @@ export function useCommandAttempts(owner: string) {
           Code.Unimplemented,
         ].includes(err.code)
       )
-        attempts.current.delete(slot)
+        attempts.delete(slot)
       throw err
     } finally {
       if (!controller.signal.aborted) {
@@ -82,7 +87,7 @@ export function useCommandAttempts(owner: string) {
   }
 
   function cancel(slot: string) {
-    const attempt = attempts.current.get(slot)
+    const attempt = attempts.get(slot)
     if (!attempt?.controller) return
     attempt.controller.abort()
     attempt.controller = undefined
@@ -90,7 +95,7 @@ export function useCommandAttempts(owner: string) {
   }
 
   function isRetry(slot: string, request: object) {
-    const attempt = attempts.current.get(slot)
+    const attempt = attempts.get(slot)
     return (
       !!attempt &&
       !attempt.controller &&
