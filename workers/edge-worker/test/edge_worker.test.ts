@@ -819,18 +819,27 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const healthSrv = yield* acquireEdgeHealthServer(
+          const healthPort = yield* acquireEdgeHealthServer(
             0,
             () => ({ workerInstanceId: burstIds[0]! }),
             () => tracker.getSnapshot(),
           )
-          const healthPort = (healthSrv.address() as { port: number }).port
+          expect(healthPort).toBeGreaterThan(0)
 
           const checkProbe = async (p: "/livez" | "/readyz") => {
             const resp = await fetch(`http://127.0.0.1:${healthPort}${p}`)
             const json = (await resp.json()) as Record<string, unknown>
             return { status: resp.status, json }
           }
+
+          const starting = yield * Effect.promise(() => checkProbe("/readyz"))
+          expect(starting.status).toBe(503)
+          expect(starting.json["lastSuccessfulPollAt"]).toBeNull()
+          expect(
+            (yield * Effect.promise(() => checkProbe("/livez"))).status,
+          ).toBe(200)
+          tracker.recordPollError("gateway unavailable")
+          expect(tracker.getSnapshot().ready).toBe(false)
 
           // Idle poll -> { kind: "idle" } and /readyz === 200
           const idleRes = yield* pollAndExecuteSingleEdgeTask({

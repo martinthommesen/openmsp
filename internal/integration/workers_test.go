@@ -3,6 +3,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,14 +19,20 @@ import (
 )
 
 type syncLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	changed chan struct{}
 }
 
 func (b *syncLogBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	n, err := b.buf.Write(p)
+	select {
+	case b.changed <- struct{}{}:
+	default:
+	}
+	return n, err
 }
 
 func (b *syncLogBuffer) String() string {
@@ -68,7 +77,7 @@ func startWorker(t *testing.T, ctx context.Context, state *server.State, serverU
 		t.Fatal(err)
 	}
 	wCertFile, wKeyFile, wCAFile := workerCredentials(t, cert, key, ca)
-	logs := startNodeWorker(t, ctx, "worker-ts",
+	return startNodeWorker(t, ctx, "worker-ts",
 		"OPENMSP_PROFILE=production-ha",
 		"OPENMSP_CONTROL_PLANE_URL="+serverURL,
 		"OPENMSP_CONTROL_PLANE_INTERNAL_URL="+serverURL,
@@ -85,11 +94,6 @@ func startWorker(t *testing.T, ctx context.Context, state *server.State, serverU
 		"OPENMSP_LLM_MODEL=qwen2.5-coder:32b",
 		"OPENMSP_LLM_REGION=eu-north-1",
 	)
-	output := logs.String()
-	if !strings.Contains(output, `"internalSpiffeMtlsEnabled":true`) || !strings.Contains(output, `"prebundledWorkflowIsolate":true`) {
-		t.Fatalf("expected SPIFFE mTLS and a pre-bundled workflow isolate: %s", output)
-	}
-	return logs
 }
 
 func startEdgeWorker(t *testing.T, ctx context.Context, state *server.State, edgeURL string) *syncLogBuffer {
@@ -125,7 +129,7 @@ func startNodeWorker(t *testing.T, ctx context.Context, worker string, env ...st
 	cmd := exec.CommandContext(child, "node", "dist/index.js")
 	cmd.Dir = filepath.Join(repoRootDir(t), "workers", worker)
 	cmd.Env = append(cmd.Environ(), env...)
-	logs := new(syncLogBuffer)
+	logs := &syncLogBuffer{changed: make(chan struct{}, 1)}
 	cmd.Stdout, cmd.Stderr = logs, logs
 	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Start(); err != nil {
@@ -148,8 +152,24 @@ func startNodeWorker(t *testing.T, ctx context.Context, worker string, env ...st
 			t.Fatalf("starting %s: %v", worker, ctx.Err())
 		case <-deadline.C:
 			t.Fatalf("%s did not report startup: %s", worker, logs.String())
-		case <-time.After(100 * time.Millisecond):
-			if strings.Contains(logs.String(), started) {
+		case <-logs.changed:
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				var startup struct {
+					Msg     string `json:"msg"`
+					Port    uint16 `json:"healthPort"`
+					MTLS    bool   `json:"internalSpiffeMtlsEnabled"`
+					Bundled bool   `json:"prebundledWorkflowIsolate"`
+				}
+				if json.Unmarshal([]byte(line), &startup) != nil || startup.Msg != started {
+					continue
+				}
+				if startup.Port == 0 {
+					t.Fatalf("%s did not report its bound health port", worker)
+				}
+				if worker == "worker-ts" && (!startup.MTLS || !startup.Bundled) {
+					t.Fatalf("expected SPIFFE mTLS and a pre-bundled workflow isolate: %s", line)
+				}
+				waitHTTP(t, ctx, worker, fmt.Sprintf("http://127.0.0.1:%d/readyz", startup.Port), http.StatusOK)
 				return logs
 			}
 		}

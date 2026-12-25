@@ -8,7 +8,6 @@ import {
   watch,
 } from "node:fs"
 import { readFile, stat } from "node:fs/promises"
-import { createServer, type Server } from "node:http"
 import * as path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -18,6 +17,10 @@ import {
   makeControlPlaneSecretVaultLayer,
   makeScopedMemorySecretVaultLayer,
 } from "@openmsp/connector-sdk"
+import {
+  acquireProbeServer,
+  configuredHealthPort,
+} from "@openmsp/connector-sdk/health"
 import {
   TEMPORAL_WORKER_ID,
   type OpenMspClients,
@@ -600,61 +603,23 @@ export interface WorkerHealthState {
 
 export const acquireWorkerHealthServer = (
   port: number,
-  state?: WorkerHealthState,
+  state: WorkerHealthState,
 ) =>
-  Effect.acquireRelease(
-    Effect.async<Server, Error>((resume) => {
-      const server = createServer((req, res) => {
-        if (
-          req.method === "GET" &&
-          (req.url === "/livez" || req.url === "/readyz" || req.url === "/healthz")
-        ) {
-          const hasFatal = Boolean(state?.fatalError)
-          const isReadyEndpoint = req.url === "/readyz"
-          const healthy = hasFatal
-            ? false
-            : state
-              ? isReadyEndpoint
-                ? state.temporalReady
-                : true
-              : true
-          const body = JSON.stringify({
-            status: hasFatal ? "error" : healthy ? "ok" : "starting",
-            service: "openmsp-worker-ts",
-            connectorsReady: DAY1_CONNECTOR_REGISTRY.length,
-            ...(state
-              ? {
-                  temporalReady: state.temporalReady,
-                  temporalAddr: state.temporalAddr,
-                  ...(state.fatalError ? { fatalError: state.fatalError } : {}),
-                }
-              : {}),
-          })
-          res.writeHead(healthy ? 200 : 503, {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          })
-          res.end(body)
-          return
-        }
-        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" })
-        res.end(JSON.stringify({ error: "not_found" }))
-      })
-
-      server.once("error", (err) => {
-        resume(Effect.fail(err))
-      })
-      server.listen(port, "0.0.0.0", () => {
-        resume(Effect.succeed(server))
-      })
-    }),
-    (server) =>
-      Effect.async<void>((resume) => {
-        server.close(() => {
-          resume(Effect.void)
-        })
-      }),
-  )
+  acquireProbeServer(port, (probe) => {
+    const healthy =
+      !state.fatalError && (probe === "live" || state.temporalReady)
+    return {
+      healthy,
+      body: {
+        status: state.fatalError ? "error" : healthy ? "ok" : "starting",
+        service: "openmsp-worker-ts",
+        connectorsReady: DAY1_CONNECTOR_REGISTRY.length,
+        temporalReady: state.temporalReady,
+        temporalAddr: state.temporalAddr,
+        ...(state.fatalError ? { fatalError: state.fatalError } : {}),
+      },
+    }
+  })
 
 export interface StartTemporalWorkersParams {
   readonly temporalAddr: string
@@ -1033,18 +998,13 @@ export const startWorkerDaemon = Effect.scoped(
       process.env["OPENMSP_ALLOW_LOOPBACK_FOR_LOCAL_TEST"] === "true"
     const taskQueues = parseTaskQueuesEnv()
 
-    const rawPort = Number.parseInt(
-      process.env["OPENMSP_WORKER_HEALTH_PORT"] ?? "8081",
-      10,
-    )
-    const healthPort = Number.isFinite(rawPort) && rawPort >= 0 ? rawPort : 8081
-
+    const port = yield* configuredHealthPort("OPENMSP_WORKER_HEALTH_PORT", 8081)
     const healthState: WorkerHealthState = {
       temporalReady: !temporalEnabled,
       temporalAddr: temporalAddr || "disabled",
     }
 
-    yield* acquireWorkerHealthServer(healthPort, healthState)
+    const healthPort = yield* acquireWorkerHealthServer(port, healthState)
 
     const fatalDeferred = yield* Deferred.make<never, Error>()
     const getBearerToken = createCachedWorkerJwtResolver({

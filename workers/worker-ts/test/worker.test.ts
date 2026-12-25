@@ -852,22 +852,26 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const srv = yield* acquireWorkerHealthServer(0)
-          const addr = srv.address() as AddressInfo
-          const liveRes = yield* Effect.promise(() =>
-            fetch(`http://127.0.0.1:${addr.port}/livez`),
-          )
-          expect(liveRes.status).toBe(200)
-          const body = (yield* Effect.promise(() => liveRes.json())) as Record<
-            string,
-            unknown
-          >
-          expect(body["status"]).toBe("ok")
-
-          const readyRes = yield* Effect.promise(() =>
-            fetch(`http://127.0.0.1:${addr.port}/readyz`),
-          )
-          expect(readyRes.status).toBe(200)
+          const state = {
+            temporalReady: false,
+            temporalAddr: "temporal:7233",
+            fatalError: "",
+          }
+          const port = yield* acquireWorkerHealthServer(0, state)
+          expect(port).toBeGreaterThan(0)
+          const check = (path: string) =>
+            Effect.promise(async () => {
+              const response = await fetch(`http://127.0.0.1:${port}${path}`)
+              const { status } = (await response.json()) as { status: string }
+              return [response.status, status]
+            })
+          expect(yield* check("/livez")).toEqual([200, "ok"])
+          expect(yield* check("/readyz")).toEqual([503, "starting"])
+          state.temporalReady = true
+          expect(yield* check("/readyz?probe=1")).toEqual([200, "ok"])
+          state.fatalError = "worker stopped"
+          expect(yield* check("/livez")).toEqual([503, "error"])
+          expect(yield* check("/readyz")).toEqual([503, "error"])
         }),
       ),
     )

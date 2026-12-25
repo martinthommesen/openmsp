@@ -1,6 +1,5 @@
 import { createPrivateKey, X509Certificate } from "node:crypto"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { createServer, type Server } from "node:http"
 import * as https from "node:https"
 import * as path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -33,6 +32,10 @@ import {
   verifyKubernetesWorkloadReady,
   workloadExpectation,
 } from "@openmsp/connector-sdk"
+import {
+  acquireProbeServer,
+  configuredHealthPort,
+} from "@openmsp/connector-sdk/health"
 import {
   callRpc,
   type EdgeTaskEnvelope,
@@ -429,7 +432,10 @@ export class EdgeReadinessTracker {
   private consecutivePollErrors = 0
   private lastPollError: string | null = null
   private lastCompletionAckError: string | null = null
-  private readonly pendingCompletions = new Map<string, PendingCompletionReceipt>()
+  private readonly pendingCompletions = new Map<
+    string,
+    PendingCompletionReceipt
+  >()
 
   constructor(thresholds?: EdgeReadinessThresholds) {
     this.maxConsecutivePollErrors = Math.max(
@@ -468,7 +474,8 @@ export class EdgeReadinessTracker {
       cacheKey,
       req,
       error,
-      recordedAtMs: this.pendingCompletions.get(cacheKey)?.recordedAtMs ?? nowMs,
+      recordedAtMs:
+        this.pendingCompletions.get(cacheKey)?.recordedAtMs ?? nowMs,
     })
   }
 
@@ -488,53 +495,34 @@ export class EdgeReadinessTracker {
   }
 
   getSnapshot(nowMs: number = Date.now()): EdgeReadinessSnapshot {
+    const {
+      lastSuccessfulPollAt,
+      consecutivePollErrors,
+      lastPollError,
+      lastCompletionAckError,
+    } = this
     const unackedCompletionCount = this.pendingCompletions.size
-    if (this.consecutivePollErrors >= this.maxConsecutivePollErrors) {
-      return {
-        ready: false,
-        reason: `consecutive poll failures (${this.consecutivePollErrors} >= ${this.maxConsecutivePollErrors}): ${this.lastPollError ?? "unknown"}`,
-        lastSuccessfulPollAt: this.lastSuccessfulPollAt,
-        consecutivePollErrors: this.consecutivePollErrors,
-        lastPollError: this.lastPollError,
-        unackedCompletionCount,
-        lastCompletionAckError: this.lastCompletionAckError,
-      }
-    }
-    if (unackedCompletionCount >= this.maxUnackedCompletions) {
-      return {
-        ready: false,
-        reason: `unacknowledged completion receipts (${unackedCompletionCount} >= ${this.maxUnackedCompletions}): ${this.lastCompletionAckError ?? "pending ack"}`,
-        lastSuccessfulPollAt: this.lastSuccessfulPollAt,
-        consecutivePollErrors: this.consecutivePollErrors,
-        lastPollError: this.lastPollError,
-        unackedCompletionCount,
-        lastCompletionAckError: this.lastCompletionAckError,
-      }
-    }
-    if (
+    let reason: string | undefined
+    if (consecutivePollErrors >= this.maxConsecutivePollErrors) {
+      reason = `consecutive poll failures (${consecutivePollErrors} >= ${this.maxConsecutivePollErrors}): ${lastPollError ?? "unknown"}`
+    } else if (!this.canAcceptAnotherTask()) {
+      reason = `unacknowledged completion receipts (${unackedCompletionCount} >= ${this.maxUnackedCompletions}): ${lastCompletionAckError ?? "pending ack"}`
+    } else if (lastSuccessfulPollAt === null) {
+      reason = "waiting for the first successful gateway poll"
+    } else if (
       this.maxPollStalenessMs > 0 &&
-      this.lastSuccessfulPollAt !== null &&
-      nowMs - this.lastSuccessfulPollAt > this.maxPollStalenessMs
+      nowMs - lastSuccessfulPollAt > this.maxPollStalenessMs
     ) {
-      const ageMs = nowMs - this.lastSuccessfulPollAt
-      return {
-        ready: false,
-        reason: `last successful poll is stale (${ageMs}ms > ${this.maxPollStalenessMs}ms)`,
-        lastSuccessfulPollAt: this.lastSuccessfulPollAt,
-        consecutivePollErrors: this.consecutivePollErrors,
-        lastPollError: this.lastPollError,
-        unackedCompletionCount,
-        lastCompletionAckError: this.lastCompletionAckError,
-      }
+      reason = `last successful poll is stale (${nowMs - lastSuccessfulPollAt}ms > ${this.maxPollStalenessMs}ms)`
     }
     return {
-      ready: true,
-      reason: "ok",
-      lastSuccessfulPollAt: this.lastSuccessfulPollAt,
-      consecutivePollErrors: this.consecutivePollErrors,
-      lastPollError: this.lastPollError,
+      ready: reason === undefined,
+      reason: reason ?? "ok",
+      lastSuccessfulPollAt,
+      consecutivePollErrors,
+      lastPollError,
       unackedCompletionCount,
-      lastCompletionAckError: this.lastCompletionAckError,
+      lastCompletionAckError,
     }
   }
 }
@@ -1528,70 +1516,26 @@ export const streamEdgeAssertionsToGateway = (params: {
     })
   })
 
-/**
- * Serves `/livez` (process liveness independent of upstream connectivity) and `/readyz`
- * (HTTP 200 when healthy; HTTP 503 when `EdgeReadinessTracker` reports sustained poll
- * errors, unacknowledged completion receipts, or poll staleness, `K14`).
- */
+// The worker can retry a failed gateway poll without a Kubernetes restart.
 export const acquireEdgeHealthServer = (
   port: number,
-  getMeta?: () => Record<string, unknown>,
-  getReadiness?: () => EdgeReadinessSnapshot,
+  getMeta: () => Record<string, unknown>,
+  getReadiness: () => EdgeReadinessSnapshot,
 ) =>
-  Effect.acquireRelease(
-    Effect.async<Server, Error>((resume) => {
-      const srv = createServer((req, res) => {
-        const urlPath = (req.url ?? "/").split("?")[0] ?? "/"
-        if (req.method === "GET" && (urlPath === "/livez" || urlPath === "/healthz")) {
-          const meta = getMeta ? getMeta() : {}
-          res.writeHead(200, {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          })
-          res.end(
-            JSON.stringify({
-              status: "ok",
-              service: "openmsp-edge-worker",
-              connectorsReady: DAY1_CONNECTOR_REGISTRY.length,
-              ...meta,
-            }),
-          )
-          return
-        }
-        if (req.method === "GET" && urlPath === "/readyz") {
-          const meta = getMeta ? getMeta() : {}
-          const readiness = getReadiness ? getReadiness() : undefined
-          const isReady =
-            readiness !== undefined
-              ? readiness.ready
-              : meta["ready"] !== false
-          res.writeHead(isReady ? 200 : 503, {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          })
-          res.end(
-            JSON.stringify({
-              status: isReady ? "ok" : "not_ready",
-              ready: isReady,
-              service: "openmsp-edge-worker",
-              connectorsReady: DAY1_CONNECTOR_REGISTRY.length,
-              ...(readiness ?? {}),
-              ...meta,
-            }),
-          )
-          return
-        }
-        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" })
-        res.end(JSON.stringify({ error: "not_found" }))
-      })
-      srv.once("error", (err) => resume(Effect.fail(err)))
-      srv.listen(port, "0.0.0.0", () => resume(Effect.succeed(srv)))
-    }),
-    (srv) =>
-      Effect.async<void>((resume) => {
-        srv.close(() => resume(Effect.void))
-      }),
-  )
+  acquireProbeServer(port, (probe) => {
+    const readiness = probe === "ready" ? getReadiness() : undefined
+    const healthy = readiness?.ready ?? true
+    return {
+      healthy,
+      body: {
+        ...getMeta(),
+        ...readiness,
+        status: healthy ? "ok" : "not_ready",
+        service: "openmsp-edge-worker",
+        connectorsReady: DAY1_CONNECTOR_REGISTRY.length,
+      },
+    }
+  })
 
 export const parseStdioAllowlistFromJson = (
   rawJson: string | undefined,
@@ -1743,9 +1687,7 @@ export const startEdgeWorkerDaemon = Effect.scoped(
     )
     const allowLoopback =
       process.env["OPENMSP_ALLOW_LOOPBACK_FOR_LOCAL_TEST"] === "true"
-    const healthPort =
-      Number.parseInt(process.env["OPENMSP_EDGE_HEALTH_PORT"] ?? "8082", 10) ||
-      8082
+    const port = yield* configuredHealthPort("OPENMSP_EDGE_HEALTH_PORT", 8082)
 
     const stdioAllowlist = yield* Effect.try({
       try: () =>
@@ -1809,9 +1751,8 @@ export const startEdgeWorkerDaemon = Effect.scoped(
         : {}),
     })
 
-    // Read cached SPIFFE identity & readiness snapshot from RAM — zero disk I/O on `/livez` & `/readyz`!
-    yield* acquireEdgeHealthServer(
-      healthPort,
+    const healthPort = yield* acquireEdgeHealthServer(
+      port,
       () => {
         const cached = spiffeManager.getCurrentIdentity() ?? initial.identity
         return {

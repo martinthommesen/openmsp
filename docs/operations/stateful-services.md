@@ -257,6 +257,12 @@ Before upgrading, reconcile pending `shred_tenant` deliveries with retention obl
 
 Record the tenant UUID before offboarding. After shredding, a compliance auditor can still verify the chain, check Merkle proofs and read audit metadata for that UUID. The check uses the owning provider’s current `audit_hash_chain_metadata` permission. Keep the provider’s audit keys and anchor objects available. Tenant memberships and forensic payloads are unavailable. Do not restore deleted relationships to run verification.
 
+## Worker health checks
+
+The Temporal worker listens on `OPENMSP_WORKER_HEALTH_PORT` (default `8081`). The edge worker uses `OPENMSP_EDGE_HEALTH_PORT` (default `8082`). Set a decimal port from 1 to 65535 for deployment. A value of `0` requests an ephemeral port for local tests. Both workers report the bound port in the startup log under `healthPort` and reject invalid values at startup.
+
+Use `GET /livez` to decide when to restart a process and `GET /readyz` to check whether it can take work. The Temporal worker stays live during startup and fails both probes after a fatal error. The edge worker reports ready only after its first successful poll. A gateway outage can make it unready again while it continues retrying. Check its outstanding completion receipts before restarting it.
+
 ## Temporal worker cutover
 
 A workflow history belongs to the worker generation that started it. The current queues are the nonzero values of `TemporalTaskQueue` in `proto/openmsp/v1/common.proto`. Leave `workerTs.taskQueues` empty to poll all current queues. An explicit subset must contain only current queue names. The worker rejects incompatible values before connecting.
