@@ -31,6 +31,7 @@ Following Milestone 4 (`v0.5.0`), OpenMSP delivered its full multi-tenant kernel
   - **Typed Capability-Gated Tools:** `k8s.describeWorkload`, `k8s.getPodLogs` (bounded tail, marked `taintedUntrustedOutput: true`), `k8s.deletePod` (requires a live unhealthy member and verifies a new ready pod against the original controller and membership), `k8s.rolloutRestart`, `k8s.rolloutUndo`, and `k8s.scaleWorkload` (verifying `expected_resource_version` and enforcing `[0..max_allowed_replicas]` <= `64`).
 
 ### 3. Temporal-Orchestrated On-Call Rotations, Escalation Policies & `/on-call` Surface
+- [Rotation timing, responder eligibility and paging recovery](../operations/stateful-services.md#on-call-rotation-timing) apply to both the live roster and escalation steps.
 - Rotation schedules (`public.oncall_schedules`), time-boxed shift overrides (`public.oncall_overrides`), multi-step escalation policies (`public.escalation_policies`), and incident pages (`public.incident_pages`) enforce per-tenant `FORCE ROW LEVEL SECURITY`.
 - Multi-step escalations run on Temporal durable timers and signals (`onCallEscalationWorkflow`, signal `openmsp.oncall.ack` on workflow `wf-oncall-<tenant_id>-<page_id>`), auto-triggering on P1/P2 `TROUBLE_TICKET`s, critical `Alarm`s, and SLA breach warnings, and delivering HMAC-signed CloudEvents (`io.openmsp.oncall.page.triggered.v1`) to `Team.paging_webhook` plus 1-click acknowledgments on the dedicated **`/on-call`** StyleX workspace (9 routes total).
 

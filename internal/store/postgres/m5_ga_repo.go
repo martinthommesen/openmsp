@@ -56,40 +56,6 @@ func (s *Store) UpsertOnCallSchedule(ctx context.Context, sess SessionContext, s
 	return sched, nil
 }
 
-func (s *Store) ListOnCallSchedules(ctx context.Context, sess SessionContext, tenantID, teamID string) ([]*v1.OnCallSchedule, error) {
-	var out []*v1.OnCallSchedule
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, team_id::TEXT, name, iana_timezone,
-			       layers_json, version, updated_at
-			  FROM public.oncall_schedules
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			   AND ($2::TEXT = '' OR team_id = NULLIF($2::TEXT, '')::UUID)
-			 ORDER BY name ASC
-		`, strings.TrimSpace(tenantID), strings.TrimSpace(teamID))
-		if qErr != nil {
-			return qErr
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var sc v1.OnCallSchedule
-			var rawLayers []byte
-			var updatedAt time.Time
-			if sErr := rows.Scan(
-				&sc.Id, &sc.TenantId, &sc.TeamId, &sc.Name, &sc.IanaTimezone,
-				&rawLayers, &sc.Version, &updatedAt,
-			); sErr != nil {
-				return sErr
-			}
-			_ = json.Unmarshal(rawLayers, &sc.Layers)
-			sc.UpdatedAt = timestamppb.New(updatedAt)
-			out = append(out, &sc)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
 func (s *Store) DeleteOnCallSchedule(ctx context.Context, sess SessionContext, tenantID, scheduleID string) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `DELETE FROM public.oncall_schedules WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, scheduleID)
@@ -109,6 +75,10 @@ func (s *Store) InsertOnCallOverride(ctx context.Context, sess SessionContext, o
 	}
 	var createdAt time.Time
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var schedule string
+		if err := tx.QueryRow(ctx, `SELECT id FROM public.oncall_schedules WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, ov.TenantId, ov.ScheduleId).Scan(&schedule); err != nil {
+			return err
+		}
 		return tx.QueryRow(ctx, `
 			INSERT INTO public.oncall_overrides (
 				id, tenant_id, schedule_id, responder_pseudonym_id, reason,
@@ -127,42 +97,14 @@ func (s *Store) InsertOnCallOverride(ctx context.Context, sess SessionContext, o
 	return ov, nil
 }
 
-func (s *Store) ListOnCallOverrides(ctx context.Context, sess SessionContext, tenantID, scheduleID string) ([]*v1.OnCallOverride, error) {
-	var out []*v1.OnCallOverride
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, schedule_id::TEXT, responder_pseudonym_id::TEXT,
-			       reason, starts_at, ends_at, created_by_pseudonym::TEXT, created_at
-			  FROM public.oncall_overrides
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			   AND ($2::TEXT = '' OR schedule_id = NULLIF($2::TEXT, '')::UUID)
-			 ORDER BY starts_at DESC
-		`, strings.TrimSpace(tenantID), strings.TrimSpace(scheduleID))
-		if qErr != nil {
-			return qErr
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var ov v1.OnCallOverride
-			var startsAt, endsAt, createdAt time.Time
-			if sErr := rows.Scan(
-				&ov.Id, &ov.TenantId, &ov.ScheduleId, &ov.ResponderPseudonymId,
-				&ov.Reason, &startsAt, &endsAt, &ov.CreatedByPseudonymId, &createdAt,
-			); sErr != nil {
-				return sErr
-			}
-			ov.StartsAt = timestamppb.New(startsAt)
-			ov.EndsAt = timestamppb.New(endsAt)
-			ov.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, &ov)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
 func (s *Store) DeleteOnCallOverride(ctx context.Context, sess SessionContext, tenantID, overrideID string) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var schedule string
+		if err := tx.QueryRow(ctx, `SELECT s.id FROM public.oncall_schedules s
+ JOIN public.oncall_overrides o ON (s.tenant_id,s.id)=(o.tenant_id,o.schedule_id)
+ WHERE s.tenant_id=$1 AND o.id=$2 FOR UPDATE OF s`, tenantID, overrideID).Scan(&schedule); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM public.oncall_overrides WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, overrideID)
 		if err != nil {
 			return err

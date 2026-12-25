@@ -506,11 +506,22 @@ WHERE status <> 'shredded' AND autonomy_governance ? 'jit_approval_mode'
 
 Bootstrap enforces case-insensitive slug uniqueness and numeric review modes. Correct incompatible records before retrying. New direct SQL inserts with no governance object require supervision. Use `CreateTenant` for application defaults, identity setup and audit records. Refresh tenant versions before resuming writes.
 
+## On-call rotation timing
+
+Use tenant team and schedule UUIDs as filters. Omit a filter to list all matches. Every layer needs an ordered list of distinct responder UUIDs and a valid IANA time zone on the schedule. Omit `effective_from` to start at save time. The first person covers the activation instant. For a future start, supply the exact instant and verify it with `ResolveCurrentOnCall.at_time`. Before activation the layer contributes no responder.
+
+- A rotation of 24 hours or any whole number of days changes at the chosen local hour on the activation date plus that many calendar days. The default is weekly. A skipped hour moves forward by the clock change. A repeated hour uses its first occurrence. The next handoff returns to the configured hour.
+- Other intervals count elapsed hours. The handoff on the activation date sets the alignment. For example, a four-hour rotation aligned to 09:00 UTC that starts at 19:30 UTC changes at 21:00 UTC, then 01:00 UTC.
+- Current participants take precedence in layer order. Unfilled places use the next distinct available participant in rotation order. A temporary override includes its start and excludes its end. The newest active override wins, with the larger UUID breaking creation-time ties. The scheduled primary becomes backup if distinct. `shift_ends_at` is the earliest time to check coverage again, including a layer activation or an upcoming override that can take priority.
+- Disabling or erasing a responder removes them from current routing, including direct steps and team leads. Their position stays in the rotation so other shifts keep their dates. Roster lookups use current directory eligibility even when inspecting a different date. Check schedules after directory changes and replace departed staff. An unfilled step can still notify the team.
+
+Before rollout, review existing layer start times, sub-day rotations, handoffs during clock changes and steps without explicit schedule targets. Set valid schedule IDs and review any existing rotations that relied on an assumed start date. Stored start times stay in place.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.
 
-The API and background processor share a 30-second claim. Acknowledgement, resolution and moving to another step cancel superseded attempts. A request already on the wire can still reach the receiver. Receivers must deduplicate by the stable `Idempotency-Key` (also sent as `X-OpenMSP-Operation-Id`) and return a 2xx response for a previously accepted operation. This covers response loss and process failure after a send.
+The API and background processor share a 30-second claim. Acknowledgement, resolution and moving to another step cancel superseded attempts. A request already on the wire can still reach the receiver. Receivers must deduplicate by the stable `Idempotency-Key` (also sent as `X-OpenMSP-Operation-Id`) and return a 2xx response for a previously accepted operation. This covers response loss and process failure after a send. When a responder has been disabled or erased before an attempt, the signed team alert carries an empty `current_responder_pseudonym_id`. Deduplicate by operation ID even if that field has changed.
 
 After five failed deliveries the page shows `DELIVERY_FAILED`. Retries continue with a backoff capped at one minute, and a workflow callback can request an earlier attempt. Check receiver availability, signing credentials and the configured team URL. Queued messages stay bound to their original destination. If it has changed permanently, contact the responder independently, resolve the stale page and create a new page for the current destination.
 

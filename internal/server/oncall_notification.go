@@ -128,7 +128,6 @@ func buildPagingCloudEventEnvelope(ceType, operationID string, page *v1.Incident
 
 func (s *ControlPlaneServer) sendPagingWebhookSync(ctx context.Context, claim postgres.OnCallNotificationRecord, teamID, secretRefURI string) (int32, string, error) {
 	tenantID, webhookURL, operationID, bodyBytes := claim.TenantID, claim.WebhookURL, claim.OperationID, claim.PayloadJSON
-	now := time.Now().UTC()
 	signingSecret, sErr := s.deriveTeamPagingWebhookSecret(ctx, tenantID, teamID, secretRefURI)
 	if sErr != nil || signingSecret == "" {
 		if sErr != nil {
@@ -138,9 +137,6 @@ func (s *ControlPlaneServer) sendPagingWebhookSync(ctx context.Context, claim po
 	}
 	requireHTTPS := s.State.Config.Profile == "production-ha" && !s.State.AllowLoopbackWebhooksForTest
 	blockPrivate := !s.State.AllowLoopbackWebhooksForTest
-	nowUnix := now.UTC().Unix()
-	sig := ComputeWebhookHMACSignature256(signingSecret, nowUnix, bodyBytes)
-
 	dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	targetURL, client, pErr := resolveAndPinWebhookTransport(dCtx, webhookURL, requireHTTPS, blockPrivate)
@@ -150,6 +146,20 @@ func (s *ControlPlaneServer) sendPagingWebhookSync(ctx context.Context, claim po
 		}
 		return 0, "failed to pin paging webhook transport", nil
 	}
+	// A queued page still belongs to its team if the responder has since
+	// left. Send the team alert without directing anyone to the disabled user.
+	current, redact, err := s.State.onCallDeliveryState(dCtx, claim)
+	if err != nil || !current {
+		return 0, "claim superseded", err
+	}
+	if redact {
+		bodyBytes, err = withoutResponder(bodyBytes)
+		if err != nil {
+			return 0, "invalid paging event", err
+		}
+	}
+	nowUnix := time.Now().Unix()
+	sig := ComputeWebhookHMACSignature256(signingSecret, nowUnix, bodyBytes)
 	httpReq, rErr := http.NewRequestWithContext(dCtx, http.MethodPost, targetURL.String(), bytes.NewReader(bodyBytes))
 	if rErr != nil {
 		return 0, rErr.Error(), nil
@@ -159,11 +169,6 @@ func (s *ControlPlaneServer) sendPagingWebhookSync(ctx context.Context, claim po
 	httpReq.Header.Set("X-OpenMSP-Signature-256", sig)
 	httpReq.Header.Set("X-OpenMSP-Operation-Id", operationID)
 	httpReq.Header.Set("Idempotency-Key", operationID)
-	// Signing and DNS resolution may have raced a page transition.
-	current, err := s.State.claimCurrent(dCtx, claim)
-	if err != nil || !current {
-		return 0, "claim superseded", err
-	}
 	resp, doErr := client.Do(httpReq)
 	if doErr != nil {
 		return 0, doErr.Error(), nil
@@ -293,14 +298,39 @@ func (s *State) activeClaimLocked(claim postgres.OnCallNotificationRecord) *post
 	return nil
 }
 
-func (s *State) claimCurrent(ctx context.Context, claim postgres.OnCallNotificationRecord) (bool, error) {
+func (s *State) onCallDeliveryState(ctx context.Context, claim postgres.OnCallNotificationRecord) (current, redact bool, err error) {
 	if s.PGStore != nil {
-		return s.PGStore.OnCallClaimCurrent(ctx, s.pagingSession(claim.TenantID), claim)
+		return s.PGStore.OnCallDeliveryState(ctx, s.pagingSession(claim.TenantID), claim)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := s.activeClaimLocked(claim)
-	return n != nil && time.Now().Before(n.ClaimedUntil), nil
+	if n == nil || !time.Now().Before(n.ClaimedUntil) {
+		return false, false, nil
+	}
+	page := s.pageLocked(n.TenantID, n.PageID)
+	return true, s.checkGrantLocked(n.TenantID, page.CurrentResponderPseudonymId) != nil, nil
+}
+
+func withoutResponder(payload []byte) ([]byte, error) {
+	// Retain the immutable event id, operation id and original timestamp on retries.
+	var event, data map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(event["data"], &data); err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, errors.New("missing paging event data")
+	}
+	data["current_responder_pseudonym_id"] = json.RawMessage(`""`)
+	value, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	event["data"] = value
+	return json.Marshal(event)
 }
 
 func (s *State) finishNotification(ctx context.Context, claim postgres.OnCallNotificationRecord, code int32, reason string, at time.Time) (bool, error) {

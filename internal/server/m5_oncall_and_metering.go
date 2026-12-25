@@ -14,8 +14,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
-	"github.com/martinthommesen/openmsp/internal/authz"
+
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
@@ -26,209 +27,6 @@ import (
 // =============================================================================
 // 1. Durable On-Call Schedules, Time-Boxed Overrides & Rotation Resolution
 // =============================================================================
-
-func validateOnCallLayers(layers []*v1.OnCallRotationLayer, loc *time.Location) ([]*v1.OnCallRotationLayer, error) {
-	if len(layers) == 0 {
-		return nil, errors.New("at least one OnCallRotationLayer is required")
-	}
-	if loc == nil {
-		loc = time.UTC
-	}
-	out := make([]*v1.OnCallRotationLayer, 0, len(layers))
-	for idx, l := range layers {
-		if l == nil {
-			continue
-		}
-		cloned := proto.Clone(l).(*v1.OnCallRotationLayer)
-		if strings.TrimSpace(cloned.Name) == "" {
-			cloned.Name = fmt.Sprintf("Layer %d", idx+1)
-		}
-		if cloned.RotationIntervalHours == 0 {
-			cloned.RotationIntervalHours = 168 // weekly default
-		}
-		if cloned.RotationIntervalHours < 1 || cloned.RotationIntervalHours > 8760 {
-			return nil, fmt.Errorf("layer %q rotation_interval_hours must be between 1 and 8760", cloned.Name)
-		}
-		if cloned.HandoffHourLocal < 0 || cloned.HandoffHourLocal > 23 {
-			return nil, fmt.Errorf("layer %q handoff_hour_local must be between 0 and 23", cloned.Name)
-		}
-		cleanParticipants := make([]string, 0, len(cloned.ParticipantPseudonymIds))
-		for _, p := range cloned.ParticipantPseudonymIds {
-			trimmed := strings.TrimSpace(p)
-			if trimmed == "" {
-				continue
-			}
-			cleanParticipants = append(cleanParticipants, id.CanonicalOrV5("actor", trimmed))
-		}
-		if len(cleanParticipants) == 0 {
-			return nil, fmt.Errorf("layer %q must list at least one participant_pseudonym_id", cloned.Name)
-		}
-		cloned.ParticipantPseudonymIds = cleanParticipants
-		if cloned.EffectiveFrom == nil || !cloned.EffectiveFrom.IsValid() {
-			cloned.EffectiveFrom = timestamppb.New(time.Date(2026, 1, 5, int(cloned.HandoffHourLocal), 0, 0, 0, loc).UTC())
-		}
-		out = append(out, cloned)
-	}
-	if len(out) == 0 {
-		return nil, errors.New("at least one valid OnCallRotationLayer is required")
-	}
-	return out, nil
-}
-
-func resolveLayerResponderAt(layer *v1.OnCallRotationLayer, loc *time.Location, at time.Time) (primary string, next string, boundary time.Time, active bool) {
-	if layer == nil || len(layer.ParticipantPseudonymIds) == 0 {
-		return "", "", at.Add(24 * time.Hour), false
-	}
-	if loc == nil {
-		loc = time.UTC
-	}
-	// Clamp persisted interval to [1, 8760] hours so signed 64-bit time.Duration can never overflow (`M5-P0-09`).
-	clampedHours := max(int32(1), min(int32(8760), layer.RotationIntervalHours))
-	handoffHour := int(max(int32(0), min(int32(23), layer.HandoffHourLocal)))
-
-	alignedAnchor := time.Date(2026, 1, 5, handoffHour, 0, 0, 0, loc)
-	effectiveAt := alignedAnchor
-	if layer.EffectiveFrom != nil && layer.EffectiveFrom.IsValid() {
-		anchorLocal := layer.EffectiveFrom.AsTime().In(loc)
-		effectiveAt = anchorLocal
-		alignedAnchor = time.Date(
-			anchorLocal.Year(),
-			anchorLocal.Month(),
-			anchorLocal.Day(),
-			handoffHour,
-			0,
-			0,
-			0,
-			loc,
-		)
-	}
-	atLocal := at.In(loc)
-	// B26: `effective_from` is a strict activation time — skip future layers rather than returning a responder early!
-	if atLocal.Before(effectiveAt) {
-		return "", "", effectiveAt.UTC(), false
-	}
-
-	n := len(layer.ParticipantPseudonymIds)
-	if atLocal.Before(alignedAnchor) {
-		// Active after `effective_from` but before the first day's local handoff hour.
-		primary = layer.ParticipantPseudonymIds[0]
-		if n > 1 {
-			next = layer.ParticipantPseudonymIds[1]
-		}
-		return primary, next, alignedAnchor.UTC(), true
-	}
-
-	var slot int64
-	var shiftEnd time.Time
-	if clampedHours%24 == 0 {
-		// Step day-multiple rotations via local calendar dates (`AddDate`) so DST 23h/25h transitions
-		// never shift `HandoffHourLocal` by +/-1h (`M5-P1-10`).
-		daysPerShift := int64(clampedHours / 24)
-		anchorDayUTC := time.Date(alignedAnchor.Year(), alignedAnchor.Month(), alignedAnchor.Day(), 0, 0, 0, 0, time.UTC)
-		atDayUTC := time.Date(atLocal.Year(), atLocal.Month(), atLocal.Day(), 0, 0, 0, 0, time.UTC)
-		calDays := int64(atDayUTC.Sub(anchorDayUTC) / (24 * time.Hour))
-		todayHandoff := time.Date(atLocal.Year(), atLocal.Month(), atLocal.Day(), handoffHour, 0, 0, 0, loc)
-		if atLocal.Before(todayHandoff) && calDays > 0 {
-			calDays--
-		}
-		slot = calDays / daysPerShift
-		shiftEnd = alignedAnchor.AddDate(0, 0, int((slot+1)*daysPerShift)).UTC()
-	} else {
-		interval := time.Duration(clampedHours) * time.Hour
-		elapsed := atLocal.Sub(alignedAnchor)
-		slot = int64(elapsed / interval)
-		shiftEnd = alignedAnchor.Add(time.Duration(slot+1) * interval).UTC()
-	}
-
-	idx := int(((slot % int64(n)) + int64(n)) % int64(n))
-	primary = layer.ParticipantPseudonymIds[idx]
-	if n > 1 {
-		next = layer.ParticipantPseudonymIds[(idx+1)%n]
-	}
-	return primary, next, shiftEnd, true
-}
-
-func computeResolvedOnCall(sched *v1.OnCallSchedule, overrides []*v1.OnCallOverride, at time.Time) *v1.ResolvedOnCallResponder {
-	loc := time.UTC
-	if tz := strings.TrimSpace(sched.GetIanaTimezone()); tz != "" {
-		if parsed, err := time.LoadLocation(tz); err == nil && parsed != nil {
-			loc = parsed
-		}
-	}
-
-	var (
-		primary          string
-		primaryNext      string
-		secondary        string
-		shiftEnd         time.Time
-		earliestUpcoming time.Time
-	)
-
-	// B26: Evaluate ALL layers in order, skipping layers whose `effective_from` is still in the future.
-	for _, layer := range sched.GetLayers() {
-		p, nextP, boundary, active := resolveLayerResponderAt(layer, loc, at)
-		if !active {
-			if !boundary.IsZero() && boundary.After(at) && (earliestUpcoming.IsZero() || boundary.Before(earliestUpcoming)) {
-				earliestUpcoming = boundary
-			}
-			continue
-		}
-		if primary == "" && p != "" {
-			primary = p
-			primaryNext = nextP
-			shiftEnd = boundary
-		} else if secondary == "" && p != "" && p != primary {
-			secondary = p
-			if shiftEnd.IsZero() || (!boundary.IsZero() && boundary.Before(shiftEnd)) {
-				shiftEnd = boundary
-			}
-		} else if !boundary.IsZero() && (shiftEnd.IsZero() || boundary.Before(shiftEnd)) {
-			shiftEnd = boundary
-		}
-	}
-	if secondary == "" && primaryNext != "" && primaryNext != primary {
-		secondary = primaryNext
-	}
-	if !earliestUpcoming.IsZero() && (shiftEnd.IsZero() || earliestUpcoming.Before(shiftEnd)) {
-		shiftEnd = earliestUpcoming
-	}
-	if shiftEnd.IsZero() {
-		shiftEnd = at.Add(24 * time.Hour)
-	}
-
-	var winningOverride *v1.OnCallOverride
-	for _, ov := range overrides {
-		if ov == nil || ov.ScheduleId != sched.Id || ov.StartsAt == nil || ov.EndsAt == nil {
-			continue
-		}
-		st := ov.StartsAt.AsTime().UTC()
-		en := ov.EndsAt.AsTime().UTC()
-		if !at.Before(st) && at.Before(en) {
-			if winningOverride == nil || (ov.CreatedAt != nil && winningOverride.CreatedAt != nil && ov.CreatedAt.AsTime().After(winningOverride.CreatedAt.AsTime())) {
-				winningOverride = ov
-			}
-		}
-	}
-
-	res := &v1.ResolvedOnCallResponder{
-		ScheduleId:                    sched.Id,
-		ScheduleName:                  sched.Name,
-		TeamId:                        sched.TeamId,
-		PrimaryResponderPseudonymId:   primary,
-		SecondaryResponderPseudonymId: secondary,
-		ShiftEndsAt:                   timestamppb.New(shiftEnd),
-	}
-	if winningOverride != nil {
-		if primary != "" && primary != winningOverride.ResponderPseudonymId {
-			res.SecondaryResponderPseudonymId = primary
-		}
-		res.PrimaryResponderPseudonymId = winningOverride.ResponderPseudonymId
-		res.ActiveOverride = true
-		res.ActiveOverrideId = winningOverride.Id
-		res.ShiftEndsAt = winningOverride.EndsAt
-	}
-	return res
-}
 
 func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
@@ -250,11 +48,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 	if tz == "" {
 		tz = "UTC"
 	}
-	loc, tzErr := time.LoadLocation(tz)
-	if tzErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("invalid iana_timezone %q: %w", tz, tzErr))
-	}
-	layers, lErr := validateOnCallLayers(req.Msg.Layers, loc)
+	layers, lErr := oncall.ValidateLayers(tz, req.Msg.Layers, time.Now().UTC())
 	if lErr != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, lErr)
 	}
@@ -339,50 +133,6 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 	})
 }
 
-func (s *ControlPlaneServer) ListOnCallSchedules(ctx context.Context, req *connect.Request[v1.ListOnCallSchedulesRequest]) (*connect.Response[v1.ListOnCallSchedulesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		teamID := ""
-		if strings.TrimSpace(req.Msg.TeamId) != "" {
-			teamID = s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		}
-		list, lErr := s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, teamID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		return connect.NewResponse(&v1.ListOnCallSchedulesResponse{Schedules: list}), nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	teamFilter := ""
-	if strings.TrimSpace(req.Msg.TeamId) != "" {
-		teamFilter = s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-	}
-	var out []*v1.OnCallSchedule
-	for _, sc := range s.State.oncallSchedules[tenantID] {
-		if teamFilter != "" && sc.TeamId != teamFilter {
-			continue
-		}
-		out = append(out, proto.Clone(sc).(*v1.OnCallSchedule))
-	}
-	return connect.NewResponse(&v1.ListOnCallSchedulesResponse{Schedules: out}), nil
-}
-
 func (s *ControlPlaneServer) DeleteOnCallSchedule(ctx context.Context, req *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -447,8 +197,9 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(req.Msg.ResponderPseudonymId) == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("responder_pseudonym_id is required"))
+	responderID := strings.ToLower(strings.TrimSpace(req.Msg.ResponderPseudonymId))
+	if !id.IsUUID(responderID) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a valid responder_pseudonym_id is required"))
 	}
 	if req.Msg.StartsAt == nil || req.Msg.EndsAt == nil || !req.Msg.StartsAt.IsValid() || !req.Msg.EndsAt.IsValid() {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("starts_at and ends_at timestamps are required"))
@@ -459,7 +210,6 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	if req.Msg.EndsAt.AsTime().Sub(req.Msg.StartsAt.AsTime()) > 31*24*time.Hour {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("time-boxed on-call overrides cannot exceed 31 days"))
 	}
-	responderID := id.CanonicalOrV5("actor", strings.TrimSpace(req.Msg.ResponderPseudonymId))
 
 	return runIdempotent(ctx, s.State, caller, tenantID, "CreateOnCallOverride", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateOnCallOverrideResponse, error) {
 		ov := &v1.OnCallOverride{
@@ -530,43 +280,6 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	})
 }
 
-func (s *ControlPlaneServer) ListOnCallOverrides(ctx context.Context, req *connect.Request[v1.ListOnCallOverridesRequest]) (*connect.Response[v1.ListOnCallOverridesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return nil, err
-	}
-	schedID := strings.TrimSpace(req.Msg.ScheduleId)
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		list, lErr := s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, schedID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		return connect.NewResponse(&v1.ListOnCallOverridesResponse{Overrides: list}), nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	var out []*v1.OnCallOverride
-	for _, ov := range s.State.oncallOverrides[tenantID] {
-		if schedID != "" && ov.ScheduleId != schedID {
-			continue
-		}
-		out = append(out, proto.Clone(ov).(*v1.OnCallOverride))
-	}
-	return connect.NewResponse(&v1.ListOnCallOverridesResponse{Overrides: out}), nil
-}
-
 func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -618,72 +331,6 @@ func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *conn
 	return connect.NewResponse(&v1.DeleteOnCallOverrideResponse{AuditSeal: seal}), nil
 }
 
-func (s *ControlPlaneServer) ResolveCurrentOnCall(ctx context.Context, req *connect.Request[v1.ResolveCurrentOnCallRequest]) (*connect.Response[v1.ResolveCurrentOnCallResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return nil, err
-	}
-	at := time.Now().UTC()
-	if req.Msg.AtTime != nil && req.Msg.AtTime.IsValid() {
-		at = req.Msg.AtTime.AsTime().UTC()
-	}
-	schedFilter := strings.TrimSpace(req.Msg.ScheduleId)
-
-	var schedules []*v1.OnCallSchedule
-	var overrides []*v1.OnCallOverride
-
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		teamFilter := ""
-		if strings.TrimSpace(req.Msg.TeamId) != "" {
-			teamFilter = s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		}
-		schedules, err = s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, teamFilter)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		overrides, err = s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, schedFilter)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-	} else {
-		s.State.mu.RLock()
-		teamFilter := ""
-		if strings.TrimSpace(req.Msg.TeamId) != "" {
-			teamFilter = s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-		}
-		for _, sc := range s.State.oncallSchedules[tenantID] {
-			if teamFilter != "" && sc.TeamId != teamFilter {
-				continue
-			}
-			schedules = append(schedules, proto.Clone(sc).(*v1.OnCallSchedule))
-		}
-		for _, ov := range s.State.oncallOverrides[tenantID] {
-			overrides = append(overrides, proto.Clone(ov).(*v1.OnCallOverride))
-		}
-		s.State.mu.RUnlock()
-	}
-
-	var out []*v1.ResolvedOnCallResponder
-	for _, sc := range schedules {
-		if schedFilter != "" && sc.Id != schedFilter {
-			continue
-		}
-		out = append(out, computeResolvedOnCall(sc, overrides, at))
-	}
-	return connect.NewResponse(&v1.ResolveCurrentOnCallResponse{Responders: out}), nil
-}
-
 // =============================================================================
 // 2. Multi-Step Escalation Policies, Durable Temporal Paging & CloudEvents
 // =============================================================================
@@ -717,13 +364,9 @@ func validateEscalationSteps(steps []*v1.EscalationStep) ([]*v1.EscalationStep, 
 		default:
 			return nil, fmt.Errorf("escalation step %d has unsupported target_kind %q (expected schedule, team_lead, or subject)", cloned.StepNumber, st.TargetKind)
 		}
-		if kind == "subject" {
-			if strings.TrimSpace(cloned.TargetId) == "" {
-				return nil, fmt.Errorf("escalation step %d with target_kind \"subject\" requires non-empty target_id", cloned.StepNumber)
-			}
-			cloned.TargetId = id.CanonicalOrV5("actor", strings.TrimSpace(cloned.TargetId))
-		} else {
-			cloned.TargetId = strings.TrimSpace(cloned.TargetId)
+		cloned.TargetId = strings.ToLower(strings.TrimSpace(cloned.TargetId))
+		if (kind != "team_lead" || cloned.TargetId != "") && !id.IsUUID(cloned.TargetId) {
+			return nil, fmt.Errorf("escalation step %d with target_kind %q requires a valid target_id", cloned.StepNumber, kind)
 		}
 		out = append(out, cloned)
 	}
@@ -964,54 +607,6 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 	})
 }
 
-func (s *ControlPlaneServer) ListEscalationPolicies(ctx context.Context, req *connect.Request[v1.ListEscalationPoliciesRequest]) (*connect.Response[v1.ListEscalationPoliciesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		teamID := ""
-		if strings.TrimSpace(req.Msg.TeamId) != "" {
-			teamID = s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-		}
-		list, lErr := s.State.PGStore.ListEscalationPolicies(ctx, sess, tenantID, teamID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		return connect.NewResponse(&v1.ListEscalationPoliciesResponse{Policies: list}), nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	teamFilter := ""
-	if strings.TrimSpace(req.Msg.TeamId) != "" {
-		teamFilter = s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-	}
-	var out []*v1.EscalationPolicy
-	for _, p := range s.State.escalationPolicies[tenantID] {
-		// B27: Exclude soft-archived policies from active listing while keeping them available for historical pages.
-		if p == nil || p.ArchivedAt != nil {
-			continue
-		}
-		if teamFilter != "" && p.TeamId != teamFilter {
-			continue
-		}
-		out = append(out, proto.Clone(p).(*v1.EscalationPolicy))
-	}
-	return connect.NewResponse(&v1.ListEscalationPoliciesResponse{Policies: out}), nil
-}
-
 func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -1103,77 +698,6 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 	s.State.escalationPolicies[tenantID] = filtered
 	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_deleted", "openmsp://escalation_policy/"+polID, nil)
 	return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
-}
-
-func (s *ControlPlaneServer) resolveStepResponderInternal(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string, step *v1.EscalationStep, at time.Time) (string, error) {
-	if step == nil {
-		return "", errors.New("missing pinned escalation step")
-	}
-	teamLead := false
-	scheduleID := ""
-	switch strings.ToLower(strings.TrimSpace(step.TargetKind)) {
-	case "subject":
-		if strings.TrimSpace(step.TargetId) == "" {
-			return "", errors.New("missing escalation subject")
-		}
-		return id.CanonicalOrV5("actor", strings.TrimSpace(step.TargetId)), nil
-	case "team_lead":
-		teamLead = true
-		teamID = firstNonEmptyString(strings.TrimSpace(step.TargetId), teamID)
-		// Do not consult a global relation until tenant membership is proven.
-		team, err := s.pagingTeam(ctx, sess, tenantID, teamID)
-		if err != nil {
-			return "", err
-		}
-		if team == nil {
-			return "", errors.New("escalation team not found in tenant")
-		}
-		if s.State.Authz != nil {
-			leads, err := s.State.Authz.LookupRelationSubjects(ctx, authz.TypeTeam, teamID, "lead", authz.TypeUser)
-			if err != nil {
-				return "", err
-			}
-			if len(leads) > 0 {
-				return leads[0], nil
-			}
-		}
-	case "schedule":
-		scheduleID = step.TargetId
-	default:
-		return "", errors.New("unknown escalation target")
-	}
-
-	var schedules []*v1.OnCallSchedule
-	var overrides []*v1.OnCallOverride
-	if s.State.PGStore != nil {
-		var err error
-		schedules, err = s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, teamID)
-		if err != nil {
-			return "", err
-		}
-		overrides, err = s.State.PGStore.ListOnCallOverrides(ctx, sess, tenantID, scheduleID)
-		if err != nil {
-			return "", err
-		}
-	} else {
-		s.State.mu.RLock()
-		defer s.State.mu.RUnlock()
-		schedules = s.State.oncallSchedules[tenantID]
-		overrides = s.State.oncallOverrides[tenantID]
-	}
-	for _, sc := range schedules {
-		if sc.TeamId != teamID || scheduleID != "" && sc.Id != scheduleID {
-			continue
-		}
-		resolved := computeResolvedOnCall(sc, overrides, at)
-		if teamLead && resolved.SecondaryResponderPseudonymId != "" {
-			return resolved.SecondaryResponderPseudonymId, nil
-		}
-		if resolved.PrimaryResponderPseudonymId != "" {
-			return resolved.PrimaryResponderPseudonymId, nil
-		}
-	}
-	return "", nil
 }
 
 func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedTeamID string) []*v1.EscalationPolicy {

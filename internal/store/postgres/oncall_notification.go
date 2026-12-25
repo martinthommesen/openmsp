@@ -127,17 +127,19 @@ func (s *Store) ClaimOnCallNotification(ctx context.Context, sess SessionContext
 	return &n, nil
 }
 
-func (s *Store) OnCallClaimCurrent(ctx context.Context, sess SessionContext, claim OnCallNotificationRecord) (bool, error) {
-	var ok bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+// OnCallDeliveryState checks the claim and the responder's current directory state
+// in the same snapshot, immediately before delivering to the team's webhook.
+func (s *Store) OnCallDeliveryState(ctx context.Context, sess SessionContext, claim OnCallNotificationRecord) (current, redact bool, err error) {
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-            SELECT EXISTS (
-                SELECT 1 FROM public.oncall_notification_outbox n
-                JOIN public.incident_pages p ON `+currentNotification+`
-                WHERE n.tenant_id=$1 AND n.id=$2 AND n.claim_id=$3 AND n.claimed_until > clock_timestamp()
-            )`, claim.TenantID, claim.ID, claim.ClaimID).Scan(&ok)
+    SELECT count(*)>0, coalesce(bool_or(k.directory_disabled OR k.key_state<>'active'),false)
+    FROM public.oncall_notification_outbox n
+    JOIN public.incident_pages p ON `+currentNotification+`
+    LEFT JOIN public.subject_encryption_keys k ON k.tenant_id=p.tenant_id AND k.subject_pseudonym_id=p.current_responder_pseudonym_id
+    WHERE n.tenant_id=$1 AND n.id=$2 AND n.claim_id=$3 AND n.claimed_until > clock_timestamp()`,
+			claim.TenantID, claim.ID, claim.ClaimID).Scan(&current, &redact)
 	})
-	return ok, err
+	return
 }
 
 // Lock the page before its outbox row, matching the order on a page transition.
