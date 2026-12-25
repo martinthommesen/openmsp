@@ -25,7 +25,7 @@ func TestDirectoryMigration(t *testing.T) {
 	}
 	defer conn.Close(ctx)
 	var upgrade string
-	for _, mig := range []string{schemas.PostgresDirectoryGroups, schemas.PostgresDirectoryAccess} {
+	for _, mig := range []string{schemas.PostgresDirectoryGroups, schemas.PostgresDirectoryAccess, schemas.PostgresRoleLabels} {
 		body, err := migrationBody(schemas.SQLMigration{SQL: mig})
 		if err != nil {
 			t.Fatal(err)
@@ -60,9 +60,9 @@ func TestDirectoryMigration(t *testing.T) {
             CREATE TEMP TABLE scim_group_role_mappings(tenant_id int,scim_group_key text, spicedb_relation text);
             CREATE TEMP TABLE command_idempotency_ledger(status_code text,rpc_method text,response_bytes bytea,updated_at timestamptz);
             CREATE TEMP TABLE command_deliveries(payload jsonb);
-            CREATE TEMP TABLE subject_encryption_keys(tenant_id int, subject_pseudonym_id int);
+            CREATE TEMP TABLE subject_encryption_keys(tenant_id int, subject_pseudonym_id int,key_state text);
             CREATE TEMP TABLE usage_seat_events(tenant_id int,subject_id int,source text,active boolean,effective_at int,id int);
-            CREATE TEMP TABLE party_roles(tenant_id int,engaged_subject_id int,spicedb_relation text,status text);
+            CREATE TEMP TABLE party_roles(tenant_id int,engaged_subject_id int,spicedb_relation text,status text,role_name text);
             CREATE TEMP TABLE oncall_schedules(tenant_id int,team_id uuid,FOREIGN KEY(tenant_id,team_id) REFERENCES teams(tenant_id,id) ON DELETE CASCADE);
             CREATE TEMP TABLE escalation_policies(tenant_id int,team_id uuid,FOREIGN KEY(tenant_id,team_id) REFERENCES teams(tenant_id,id) ON DELETE CASCADE);
             CREATE TEMP TABLE incident_pages(tenant_id int,team_id uuid,FOREIGN KEY(tenant_id,team_id) REFERENCES teams(tenant_id,id) ON DELETE CASCADE);
@@ -71,10 +71,16 @@ func TestDirectoryMigration(t *testing.T) {
                        (2,'Group',gen_random_uuid(),'north','Reviewers');
             INSERT INTO teams SELECT tenant_id,internal_entity_id FROM scim_external_identities;
             INSERT INTO scim_group_role_mappings VALUES (1,' NORTH ','client_approver');
-            INSERT INTO subject_encryption_keys VALUES (1,2),(2,2);
+            INSERT INTO subject_encryption_keys VALUES (1,2,'shredded'),(2,2,'active'),(1,3,'active');
+            INSERT INTO party_roles VALUES
+                (1,2,'client_approver','revoked','Old name'),
+                (1,3,'client_requester','approved','Requester'),
+                (2,2,'client_approver','approved','Operator');
             INSERT INTO usage_seat_events VALUES (1,2,'directory',true,1,1),(1,2,'directory',false,1,2),(2,2,'directory',true,1,3);
             INSERT INTO command_idempotency_ledger(status_code,rpc_method,response_bytes)
-                VALUES ('COMPLETED','/openmsp.v1.PartyService/UpsertScimGroupRoleMapping','old');
+                VALUES ('COMPLETED','/openmsp.v1.PartyService/UpsertScimGroupRoleMapping','old'),
+                       ('COMPLETED','/openmsp.v1.PartyService/UpsertPartyRole','old role'),
+                       ('COMPLETED','/openmsp.v1.PartyService/RevokePartyRole','keep');
             `+tc.setup); err != nil {
 				t.Fatal(err)
 			}
@@ -91,8 +97,15 @@ func TestDirectoryMigration(t *testing.T) {
 			}
 			var ok bool
 			if err := tx.QueryRow(ctx, `SELECT
-               (SELECT bool_and(directory_disabled=(tenant_id=1)) FROM subject_encryption_keys)
-               AND (SELECT response_bytes IS NULL AND status_code='REDACTED' FROM command_idempotency_ledger)
+               (SELECT bool_and(directory_disabled=(tenant_id=1 AND subject_pseudonym_id=2)) FROM subject_encryption_keys)
+               AND (SELECT count(*)=3 AND bool_and(
+                 CASE WHEN rpc_method='/openmsp.v1.PartyService/RevokePartyRole'
+                    THEN status_code='COMPLETED' AND response_bytes='keep'
+                    ELSE response_bytes IS NULL AND status_code='REDACTED' END)
+                 FROM command_idempotency_ledger)
+               AND (SELECT count(*)=3 AND bool_and(role_name = CASE
+                    WHEN tenant_id=2 THEN 'Operator' WHEN engaged_subject_id=2 THEN '' ELSE 'Requester' END)
+                 FROM party_roles)
                AND (SELECT group_id=(SELECT internal_entity_id FROM scim_external_identities WHERE tenant_id=1 AND scim_external_id='north')
                     FROM scim_group_role_mappings)`).Scan(&ok); err != nil || !ok {
 				t.Fatalf("grant or disabled state misattributed: %v", err)

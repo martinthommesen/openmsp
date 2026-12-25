@@ -298,6 +298,8 @@ Use the returned SCIM User `id` for every member and the returned Group `id` for
 
 Team, party role and SCIM administration commands require an idempotency key. Send canonical UUIDs for subjects, teams, roles and mappings. Retry the same payload with the same key if the response is lost. A direct tenant grant has one approved row for each subject and relation. Revocation ends that grant. A later approval creates a fresh ID.
 
+For a new [direct assignment](../architecture/03-surfaces-and-sync.md#direct-access), send `create_only = true` to `UpsertPartyRole`. A concurrent grant for the same tenant, subject and relation returns `AlreadyExists` and preserves its label. An ordinary upsert can change that label. The response contains `party_role_id`, consistency metadata and the audit seal. Use `ListPartyRoles` to read current labels and status. Send the reviewed `party_role_id` to `RevokePartyRole`. A previous receipt does not prove that access is still active.
+
 The SCIM HTTP endpoints use the provider resource identity and check the current snapshot when committing an update. After a conflict or an uncertain response, read the current resource and reconcile with the provider. A delivery outage can produce HTTP 503 after a successful database commit. Check `command_deliveries` and service logs. Restore connectivity and let ordered recovery finish before issuing a conflicting change. PostgreSQL commits the directory, audit and pending changes together. The control plane sends up to 1,000 relationship changes per SpiceDB write. Larger batches finish removals before adding members. Keep the SpiceDB write limit at least 1,000.
 
 Disabling a user withdraws tenant user grants and memberships and queues temporary access revocation, cache rotation and stream notification. A SCIM user deletion also drops the directory link. Both leave the encrypted profile in place. A subject remains disabled for client access until the directory reprovisions or reactivates it. Restore required memberships and direct roles explicitly. An erased profile cannot be reactivated. Platform identities and machine assignments have separate lifecycles.
@@ -350,7 +352,24 @@ GROUP BY tenant_id, engaged_subject_id, spicedb_relation HAVING count(*) > 1;
 4. Apply both migrations and deploy the control plane and rebuilt clients together. Earlier mapping receipts keep the key reservation and discard the response. The last directory event seeds the disabled flag. A user deleted before event collection may have left no record. Reconcile those accounts with the identity provider.
 5. Compare the returned groups, role pairs and team memberships with the provider and SpiceDB before resuming traffic. Migration does not rewrite SpiceDB. Remove obsolete name-based grants and restore only confirmed relationships. Verify an allowed and a denied action for each affected tenant.
 
+#### Upgrade direct role receipts
+
+Pause directory writes and erasures, then back up the database under your data retention policy. Run [migration 045](../../schemas/postgres/045_role_labels.sql) with the migration owner and visibility across tenants. It empties labels for already shredded subjects, including revoked records. It retires all previous completed `UpsertPartyRole` response bytes and preserves the reservations until expiry. A retry of a retired receipt returns `FailedPrecondition`. Read the current assignments before deciding whether to issue a new command. Deploy the API, regenerated clients and web app together.
+
+Verify that this check returns no rows before resuming writes.
+
+```sql
+SELECT r.tenant_id, count(*)
+FROM public.party_roles AS r
+JOIN public.subject_encryption_keys AS s
+  ON s.tenant_id = r.tenant_id AND s.subject_pseudonym_id = r.engaged_subject_id
+WHERE s.key_state = 'shredded' AND r.role_name <> ''
+GROUP BY r.tenant_id;
+```
+
 ## Private command receipts
+
+See [direct role receipts](#upgrade-direct-role-receipts) for the separate role label cleanup in migration 045.
 
 Stop old control-plane writers and drain outstanding retries before deploying [migration 039](../../schemas/postgres/039_private_command_receipts.sql). Review completed receipts with a database role that can see all command rows. Do not print the response bytes.
 

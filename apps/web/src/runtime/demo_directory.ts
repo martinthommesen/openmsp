@@ -9,10 +9,11 @@ import {
   type PartyRole,
   type PartyService,
 } from "@openmsp/rpc-contracts"
-import { clientRole } from "./client_roles"
+import { clientRole, directRole, canAssignDirectRole } from "./client_roles"
+import { demoPage } from "./demo_pages"
 import type { DemoCommand } from "./demo_commands"
 import type { ActivePersona } from "./openmsp_data"
-import { isMspRole } from "./persona"
+import { isMspRole, isWorkspaceEligibleRole } from "./persona"
 
 export function demoDirectory(
   persona: () => ActivePersona,
@@ -71,7 +72,7 @@ export function demoDirectory(
       $typeName: "openmsp.v1.PartyRole",
       id: "23a9df4b-1b4c-5f0d-8e1a-610000000101",
       tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Astrid Lindqvist (Lead SRE)",
+      roleName: "Lead SRE",
       engagedSubjectId: DEMO_IDS.actorAstrid,
       spicedbRelation: "eligible_jit_operator",
       status: "approved",
@@ -80,7 +81,7 @@ export function demoDirectory(
       $typeName: "openmsp.v1.PartyRole",
       id: "23a9df4b-1b4c-5f0d-8e1a-610000000102",
       tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Erik Nygaard (Peer SRE)",
+      roleName: "Peer SRE",
       engagedSubjectId: DEMO_IDS.actorErik,
       spicedbRelation: "eligible_jit_operator",
       status: "approved",
@@ -89,7 +90,7 @@ export function demoDirectory(
       $typeName: "openmsp.v1.PartyRole",
       id: "23a9df4b-1b4c-5f0d-8e1a-610000000103",
       tenantId: DEMO_IDS.tenantFjordBank,
-      roleName: "Henrik Solberg (Client Prod Approver)",
+      roleName: "Production approver",
       engagedSubjectId: DEMO_IDS.actorHenrik,
       spicedbRelation: "client_approver",
       status: "approved",
@@ -98,7 +99,7 @@ export function demoDirectory(
       $typeName: "openmsp.v1.PartyRole",
       id: "23a9df4b-1b4c-5f0d-8e1a-610000000201",
       tenantId: DEMO_IDS.tenantOsloLogistics,
-      roleName: "Astrid Lindqvist (Lead SRE)",
+      roleName: "Lead SRE",
       engagedSubjectId: DEMO_IDS.actorAstrid,
       spicedbRelation: "eligible_jit_operator",
       status: "approved",
@@ -127,33 +128,28 @@ export function demoDirectory(
   }))
   const party = {
     listPartyRoles: (req) => {
-      if (!hasTenant(req.tenantId))
+      const { role } = persona()
+      if (
+        !hasTenant(req.tenantId) ||
+        (!isWorkspaceEligibleRole(role) && role !== "client_approver")
+      )
         throw new ConnectError("Tenant unavailable", Code.PermissionDenied)
-      return {
-        partyRoles: localPartyRoles.filter((r) => r.tenantId === req.tenantId),
-      }
+      const { rows, page } = demoPage(
+        localPartyRoles.filter((r) => r.tenantId === req.tenantId),
+        req.page,
+      )
+      return { partyRoles: rows, page }
     },
     upsertPartyRole: (req) => {
       authorized(req.tenantId, true)
       const user = req.engagedSubjectId.trim().toLowerCase()
       const relation = req.spicedbRelation.trim()
-      if (
-        !isUuid(user) ||
-        (!clientRole(relation) &&
-          relation !== "active_agent" &&
-          !["eligible_jit_operator", "msp_jit_peer_approver"].includes(
-            relation,
-          ))
-      )
+      if (!isUuid(user) || !directRole(relation))
         throw new ConnectError(
           "Select a valid subject and role",
           Code.InvalidArgument,
         )
-      if (
-        !isMspRole(persona().role) &&
-        !clientRole(relation) &&
-        relation !== "active_agent"
-      )
+      if (!canAssignDirectRole(persona().role, relation))
         throw new ConnectError("MSP access required", Code.PermissionDenied)
       return command(req, () => {
         if (erased(req.tenantId, user))
@@ -168,6 +164,11 @@ export function demoDirectory(
             r.spicedbRelation === relation &&
             r.status === "approved",
         )
+        if (req.createOnly && index >= 0)
+          throw new ConnectError(
+            "This subject already has the selected direct role",
+            Code.AlreadyExists,
+          )
         const pr: PartyRole = {
           $typeName: "openmsp.v1.PartyRole",
           id: localPartyRoles[index]?.id ?? newUuidV7(),
@@ -179,7 +180,7 @@ export function demoDirectory(
         }
         if (index >= 0) localPartyRoles[index] = pr
         else localPartyRoles.push(pr)
-        return { partyRole: pr, auditSeal: { entryHash: newUuidV7() } }
+        return { partyRoleId: pr.id, auditSeal: { entryHash: newUuidV7() } }
       })
     },
     revokePartyRole: (req) => {
@@ -333,10 +334,16 @@ export function demoDirectory(
             const row = localPartyRoles[i]!
             if (
               row.tenantId === req.tenantId &&
-              row.engagedSubjectId === person.subjectPseudonymId &&
-              row.spicedbRelation !== "active_agent"
+              row.engagedSubjectId === person.subjectPseudonymId
             )
-              localPartyRoles[i] = { ...row, status: "revoked" }
+              localPartyRoles[i] = {
+                ...row,
+                roleName: "",
+                status:
+                  row.spicedbRelation === "active_agent"
+                    ? row.status
+                    : "revoked",
+              }
           }
           person.isShredded = true
           person.displayName = "[GDPR-ERASED-SUBJECT]"

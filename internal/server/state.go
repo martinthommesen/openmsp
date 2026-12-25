@@ -2237,13 +2237,9 @@ func (s *State) seedReferenceEnvironment() error {
 		entry.Resolved.ProfileVersion = 1
 		entry.keyHistory.record(now, true)
 	}
-	s.partyRoles[tFjord] = []*v1.PartyRole{
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":astrid-sre"), TenantId: tFjord, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":henrik-approver"), TenantId: tFjord, RoleName: "Henrik Solberg (Client Prod Approver)", EngagedSubjectId: id.DemoActorHenrikID, SpicedbRelation: "client_approver", Status: "approved", CreatedAt: tsNow},
-	}
-	s.partyRoles[tOslo] = []*v1.PartyRole{
-		{Id: id.DeterministicV5("party-role:" + tOslo + ":astrid-sre"), TenantId: tOslo, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved", CreatedAt: tsNow},
+	for _, pr := range demo.PartyRoles() {
+		pr.CreatedAt = tsNow
+		s.partyRoles[pr.TenantId] = append(s.partyRoles[pr.TenantId], pr)
 	}
 
 	demoSchedID := id.DeterministicV5("oncall-schedule:" + tFjord + ":payments-24x7-primary")

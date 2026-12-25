@@ -36,7 +36,7 @@ func checkWorkerGrants(t *testing.T, ctx context.Context, operator openmspv1conn
 		if err != nil {
 			t.Fatal(err)
 		}
-		return role.Msg.PartyRole.Id
+		return role.Msg.PartyRoleId
 	}
 	revoke := func(c openmspv1connect.PartyServiceClient, roleID string) {
 		t.Helper()

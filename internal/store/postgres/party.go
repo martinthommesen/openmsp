@@ -15,6 +15,7 @@ import (
 )
 
 var (
+	ErrPartyRoleExists = errors.New("this subject already has the selected direct role")
 	ErrManagedTeam     = errors.New("this team is managed by the SCIM directory")
 	ErrTeamReferenced  = errors.New("the team is referenced by paging configuration or incident history")
 	ErrInactiveSubject = errors.New("cannot grant access to a disabled or erased subject")
@@ -181,7 +182,7 @@ func (s *Store) LockTeamMemberChange(ctx context.Context, sess SessionContext, t
 	})
 }
 
-func (s *Store) UpsertPartyRole(ctx context.Context, sess SessionContext, pr *v1.PartyRole) error {
+func (s *Store) UpsertPartyRole(ctx context.Context, sess SessionContext, pr *v1.PartyRole, createOnly bool) error {
 	if pr.Id == "" {
 		pr.Id = id.NewV7()
 	}
@@ -204,8 +205,11 @@ func (s *Store) UpsertPartyRole(ctx context.Context, sess SessionContext, pr *v1
             INSERT INTO public.party_roles (id,tenant_id,role_name,engaged_subject_id,spicedb_relation,status)
             VALUES ($1,$2,$3,$4,$5,'approved')
             ON CONFLICT (tenant_id,engaged_subject_id,spicedb_relation) WHERE status='approved'
-            DO UPDATE SET role_name=EXCLUDED.role_name
-            RETURNING id::text,status,created_at`, pr.Id, pr.TenantId, pr.RoleName, pr.EngagedSubjectId, pr.SpicedbRelation).Scan(&pr.Id, &pr.Status, &created); err != nil {
+            DO UPDATE SET role_name=EXCLUDED.role_name WHERE NOT $6::boolean
+            RETURNING id::text,status,created_at`, pr.Id, pr.TenantId, pr.RoleName, pr.EngagedSubjectId, pr.SpicedbRelation, createOnly).Scan(&pr.Id, &pr.Status, &created); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrPartyRoleExists
+			}
 			return err
 		}
 		pr.CreatedAt = timestamppb.New(created)
@@ -239,7 +243,7 @@ func (s *Store) ListPartyRoles(ctx context.Context, sess SessionContext, tenantI
 			SELECT id::TEXT, tenant_id::TEXT, role_name, engaged_subject_id::TEXT, spicedb_relation, status, created_at
 			  FROM public.party_roles
 			 WHERE tenant_id = $1::UUID
-			 ORDER BY created_at ASC
+			 ORDER BY created_at ASC, id ASC
 		`, tenantID)
 		if err != nil {
 			return err

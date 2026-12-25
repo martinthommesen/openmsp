@@ -1,3 +1,5 @@
+import { isMspRole, type OidcPersonaRole } from "./persona"
+
 // Ordered from everyday requests to tenant administration.
 export const clientRoles = [
   {
@@ -33,3 +35,38 @@ export const clientRoles = [
 export function clientRole(relation: string) {
   return clientRoles.find((role) => role.id === relation)
 }
+
+const operatorRoles = [
+  {
+    id: "eligible_jit_operator",
+    name: "JIT requester",
+    summary:
+      "Can request temporary MSP access. A separate approval is still required.",
+  },
+  {
+    id: "msp_jit_peer_approver",
+    name: "JIT peer approver",
+    summary:
+      "Can approve temporary access for another MSP operator under peer approval.",
+  },
+] as const
+
+export const directRoles = [
+  ...clientRoles,
+  ...operatorRoles,
+  {
+    id: "active_agent",
+    name: "Worker",
+    summary:
+      "Can operate for this tenant even when MSP staff must request temporary access.",
+  },
+] as const
+
+export function directRole(relation: string) {
+  return directRoles.find((role) => role.id === relation)
+}
+
+export const canAssignDirectRole = (role: OidcPersonaRole, relation: string) =>
+  isMspRole(role) ||
+  (role === "client_admin" &&
+    !operatorRoles.some((choice) => choice.id === relation))

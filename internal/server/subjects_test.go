@@ -140,3 +140,72 @@ func TestSubjectDirectoryFailureIsNotAnEmptyResult(t *testing.T) {
 		t.Fatalf("expected a generic directory error: %v", err)
 	}
 }
+
+func TestErasureRemovesRoleLabelsAndPreservesAssignmentHistory(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			profile, err := c.cp.UpsertSubject(ctx, v101AuthReq(&v1.UpsertSubjectRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Email: "person@example.test", ExternalIdpSubject: id.NewV7()}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid := profile.Msg.SubjectPseudonymId
+			grant := func(subject string) *v1.UpsertPartyRoleResponse {
+				t.Helper()
+				res, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), RoleName: "Personal label", EngagedSubjectId: subject, SpicedbRelation: "client_approver"}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res.Msg
+			}
+			previous := grant(pid).PartyRoleId
+			if _, err := c.cp.RevokePartyRole(ctx, v101AuthReq(&v1.RevokePartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), PartyRoleId: previous}, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			active := grant(pid)
+			encoded, err := proto.Marshal(active)
+			if err != nil || strings.Contains(string(encoded), "Personal label") {
+				t.Errorf("role receipt contains a personal label: %v", err)
+			}
+			other := grant(id.NewV7()).PartyRoleId
+			check := func(erased bool) {
+				t.Helper()
+				history, err := c.cp.ListPartyRoles(ctx, v101AuthReq(&v1.ListPartyRolesRequest{TenantId: c.tenant}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				byID := map[string]*v1.PartyRole{}
+				for _, role := range history.Msg.PartyRoles {
+					byID[role.Id] = role
+				}
+				if role := byID[other]; role == nil || role.Status != "approved" || role.RoleName != "Personal label" {
+					t.Errorf("unrelated assignment changed: %v", role)
+				}
+				for _, id := range []string{previous, active.PartyRoleId} {
+					status, label := "approved", "Personal label"
+					if erased || id == previous {
+						status = "revoked"
+					}
+					if erased {
+						label = ""
+					}
+					if role := byID[id]; role == nil || role.Status != status || role.RoleName != label {
+						t.Errorf("role after erased=%v: %v", erased, role)
+					}
+				}
+			}
+			erase := &v1.EraseSubjectPiiRequest{TenantId: c.tenant, SubjectPseudonymId: pid, GdprRequestReference: "CASE-45", IdempotencyKey: id.NewV7(), ExpectedProfileVersion: profile.Msg.ProfileVersion + 1}
+			if _, err := c.cp.EraseSubjectPii(ctx, v101AuthReq(erase, c.token)); connect.CodeOf(err) != connect.CodeAborted {
+				t.Fatal(err)
+			}
+			check(false)
+			erase.ExpectedProfileVersion = profile.Msg.ProfileVersion
+			erase.IdempotencyKey = id.NewV7()
+			if _, err := c.cp.EraseSubjectPii(ctx, v101AuthReq(erase, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			check(true)
+		})
+	}
+}

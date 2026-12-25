@@ -195,38 +195,19 @@ func TestSLACatalogConcurrentEditors(t *testing.T) {
 				t.Fatal(err)
 			}
 			policy := saved.Msg.SlaPolicy
-			type attempt struct {
-				policy *v1.SlaPolicy
-				err    error
-			}
-			results := make(chan attempt, 2)
-			start := make(chan struct{})
-			for _, tier := range []string{"platinum", "bronze"} {
-				go func() {
-					req := v101AuthReq(&v1.UpsertSlaPolicyRequest{SlaPolicyId: strings.ToUpper(policy.Id), ExpectedVersion: proto.Int64(policy.Version), ValidFrom: policy.ValidFrom, TenantId: c.tenant, IdempotencyKey: id.NewV7(), Name: policy.Name, TierCode: tier}, c.token)
-					<-start
-					out, err := c.cp.UpsertSlaPolicy(ctx, req)
-					if err != nil {
-						results <- attempt{err: err}
-						return
-					}
-					results <- attempt{policy: out.Msg.SlaPolicy}
-				}()
-			}
-			close(start)
-			a, b := <-results, <-results
-			if b.err == nil {
-				a, b = b, a
-			}
-			if a.err != nil || connect.CodeOf(b.err) != connect.CodeAborted {
-				t.Fatalf("expected one commit and one conflict, got %v, %v", a.err, b.err)
-			}
-			if a.policy.Id != policy.Id || a.policy.Version != 2 {
-				t.Fatalf("unexpected revision %+v", a.policy)
+			tiers := []string{"platinum", "bronze"}
+			savedEdit := singleCommit(t, len(tiers), connect.CodeAborted, func(i int) (*connect.Response[v1.UpsertSlaPolicyResponse], error) {
+				return c.cp.UpsertSlaPolicy(ctx, v101AuthReq(&v1.UpsertSlaPolicyRequest{
+					SlaPolicyId: strings.ToUpper(policy.Id), ExpectedVersion: proto.Int64(policy.Version), ValidFrom: policy.ValidFrom,
+					TenantId: c.tenant, IdempotencyKey: id.NewV7(), Name: policy.Name, TierCode: tiers[i]}, c.token))
+			})
+			winner := savedEdit.SlaPolicy
+			if winner.Id != policy.Id || winner.Version != 2 {
+				t.Fatalf("unexpected revision %+v", winner)
 			}
 			got, err := c.cp.GetSlaPolicy(ctx, v101AuthReq(&v1.GetSlaPolicyRequest{TenantId: c.tenant, SlaPolicyId: strings.ToUpper(policy.Id)}, c.token))
-			if err != nil || !proto.Equal(got.Msg.SlaPolicy, a.policy) {
-				t.Fatalf("stored winner = %v, %v, want %v", got, err, a.policy)
+			if err != nil || !proto.Equal(got.Msg.SlaPolicy, winner) {
+				t.Fatalf("stored winner = %v, %v, want %v", got, err, winner)
 			}
 		})
 	}

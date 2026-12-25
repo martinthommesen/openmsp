@@ -291,12 +291,17 @@ message UpsertPartyRoleRequest {
   string role_name = 3;
   string engaged_subject_id = 4;
   string spicedb_relation = 5;
+  // Reject a concurrent grant instead of overwriting its label.
+  bool create_only = 6;
 }
 
 message UpsertPartyRoleResponse {
-  PartyRole party_role = 1;
+  // Read current labels and status through ListPartyRoles.
+  reserved 1;
+  reserved "party_role";
   ConsistencyMetadata consistency = 2;
   AuditSeal audit_seal = 3;
+  string party_role_id = 4;
 }
 
 message ListPartyRolesRequest {

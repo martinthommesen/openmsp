@@ -881,16 +881,6 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}); err != nil {
 		return Result{}, err
 	}
-	for _, pr := range []*v1.PartyRole{
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":astrid-sre"), TenantId: tFjord, RoleName: "Astrid Lindqvist (Lead SRE)", EngagedSubjectId: id.DemoActorAstridID, SpicedbRelation: "eligible_jit_operator", Status: "approved"},
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":erik-sre"), TenantId: tFjord, RoleName: "Erik Nygaard (Peer SRE)", EngagedSubjectId: id.DemoActorErikID, SpicedbRelation: "eligible_jit_operator", Status: "approved"},
-		{Id: id.DeterministicV5("party-role:" + tFjord + ":henrik-approver"), TenantId: tFjord, RoleName: "Henrik Solberg (Client Prod Approver)", EngagedSubjectId: id.DemoActorHenrikID, SpicedbRelation: "client_approver", Status: "approved"},
-	} {
-		if err := store.UpsertPartyRole(ctx, fjordSess, pr); err != nil {
-			return Result{}, err
-		}
-	}
-
 	osloSess := adminSess
 	osloSess.WriteTenantID = tOslo
 	if _, err := store.RegisterSubject(ctx, osloSess, tOslo, subject.Registration{
@@ -899,15 +889,12 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 	}); err != nil {
 		return Result{}, err
 	}
-	if err := store.UpsertPartyRole(ctx, osloSess, &v1.PartyRole{
-		Id:               id.DeterministicV5("party-role:" + tOslo + ":astrid-sre"),
-		TenantId:         tOslo,
-		RoleName:         "Astrid Lindqvist (Lead SRE)",
-		EngagedSubjectId: id.DemoActorAstridID,
-		SpicedbRelation:  "eligible_jit_operator",
-		Status:           "approved",
-	}); err != nil {
-		return Result{}, err
+	for _, pr := range demo.PartyRoles() {
+		sess := adminSess
+		sess.WriteTenantID = pr.TenantId
+		if err := store.UpsertPartyRole(ctx, sess, pr, false); err != nil {
+			return Result{}, err
+		}
 	}
 
 	if err := store.UpsertSlaPolicy(ctx, fjordSess, &v1.SlaPolicy{

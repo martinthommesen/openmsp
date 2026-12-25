@@ -291,7 +291,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 		role := &v1.PartyRole{Id: id.NewV7(), TenantId: tenant, RoleName: strings.TrimSpace(m.RoleName), EngagedSubjectId: user, SpicedbRelation: rel, Status: "approved", CreatedAt: timestamppb.Now()}
 		idx := -1
 		if db := st.PGStore; db != nil {
-			if err := db.UpsertPartyRole(ctx, scope.session, role); err != nil {
+			if err := db.UpsertPartyRole(ctx, scope.session, role, m.CreateOnly); err != nil {
 				return nil, err
 			}
 		} else {
@@ -307,6 +307,9 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 				return r.EngagedSubjectId == user && r.SpicedbRelation == rel && r.Status == "approved"
 			})
 			if idx >= 0 {
+				if m.CreateOnly {
+					return nil, postgres.ErrPartyRoleExists
+				}
 				prev := st.partyRoles[tenant][idx]
 				role.Id, role.CreatedAt = prev.Id, prev.CreatedAt
 			}
@@ -323,7 +326,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 				st.partyRoles[tenant][idx] = saved
 			}
 		}
-		return &v1.UpsertPartyRoleResponse{PartyRole: role, AuditSeal: seal, Consistency: st.nextConsistency()}, nil
+		return &v1.UpsertPartyRoleResponse{PartyRoleId: role.Id, AuditSeal: seal, Consistency: st.nextConsistency()}, nil
 	})
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -102,19 +103,19 @@ func TestPartyRoleLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			role := g.Msg.PartyRole
-			if again, e := grant(); e != nil || !proto.Equal(role, again.Msg.PartyRole) || role.Status != "approved" || !c.canTriage(t, user) {
+			roleID := g.Msg.PartyRoleId
+			if again, e := grant(); e != nil || roleID == "" || again.Msg.PartyRoleId != roleID || !c.canTriage(t, user) {
 				t.Fatalf("duplicate: %v %v", again, e)
 			}
 			key := id.NewV7()
 			revoke := func(nonce string) (*connect.Response[v1.RevokePartyRoleResponse], error) {
-				return c.cp.RevokePartyRole(ctx, v101AuthReq(&v1.RevokePartyRoleRequest{TenantId: c.tenant, IdempotencyKey: nonce, PartyRoleId: role.Id}, c.token))
+				return c.cp.RevokePartyRole(ctx, v101AuthReq(&v1.RevokePartyRoleRequest{TenantId: c.tenant, IdempotencyKey: nonce, PartyRoleId: roleID}, c.token))
 			}
 			gone, err := revoke(key)
 			if err != nil || c.canTriage(t, user) {
 				t.Fatalf("revoke failed: %v", err)
 			}
-			if next, e := grant(); e != nil || next.Msg.PartyRole.Id == role.Id {
+			if next, e := grant(); e != nil || next.Msg.PartyRoleId == roleID {
 				t.Fatalf("grant reused ID: %v %v", next, e)
 			}
 			if replay, e := revoke(key); e != nil || !proto.Equal(gone.Msg, replay.Msg) {
@@ -194,6 +195,39 @@ func TestDirectoryAdminScope(t *testing.T) {
 			}
 			do("DELETE", "/Groups/"+team, "", 204)
 			list(false)
+		})
+	}
+}
+
+func TestConcurrentPartyGrants(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{false: "memory", true: "postgres"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			user := id.NewV7()
+			requests := []*v1.UpsertPartyRoleRequest{
+				{TenantId: c.tenant, IdempotencyKey: id.NewV7(), EngagedSubjectId: user, RoleName: "Primary", SpicedbRelation: "client_operator", CreateOnly: true},
+				{TenantId: c.tenant, IdempotencyKey: id.NewV7(), EngagedSubjectId: strings.ToUpper(user), RoleName: "Secondary", SpicedbRelation: "client_operator", CreateOnly: true},
+			}
+			send := func(i int) (*connect.Response[v1.UpsertPartyRoleResponse], error) {
+				return c.cp.UpsertPartyRole(ctx, v101AuthReq(proto.CloneOf(requests[i]), c.token))
+			}
+			result := singleCommit(t, len(requests), connect.CodeAlreadyExists, send)
+			listed, err := c.cp.ListPartyRoles(ctx, v101AuthReq(&v1.ListPartyRolesRequest{TenantId: c.tenant}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches := slices.DeleteFunc(listed.Msg.PartyRoles, func(r *v1.PartyRole) bool { return r.EngagedSubjectId != user })
+			if len(matches) != 1 || matches[0].Id != result.PartyRoleId || matches[0].Status != "approved" {
+				t.Fatalf("saved grants: %v, want only %v", matches, result.PartyRoleId)
+			}
+			i := slices.IndexFunc(requests, func(r *v1.UpsertPartyRoleRequest) bool { return r.RoleName == matches[0].RoleName })
+			if i < 0 {
+				t.Fatalf("unexpected role label: %v", matches[0])
+			}
+			if replay, err := send(i); err != nil || !proto.Equal(replay.Msg, result) {
+				t.Fatalf("stored label did not match the winning request: %v %v", replay, err)
+			}
 		})
 	}
 }

@@ -272,6 +272,11 @@ func (s *ControlPlaneServer) EraseSubjectPii(ctx context.Context, req *connect.R
 				s.State.retireAttachmentLocked(att)
 			}
 		}
+		for _, role := range s.State.partyRoles[tenantID] {
+			if role.EngagedSubjectId == subID {
+				role.RoleName = ""
+			}
+		}
 		if !entry.Resolved.IsShredded {
 			entry.keyHistory.record(now, false)
 			entry.Resolved = &v1.ResolvedSubject{SubjectPseudonymId: subID, ProfileVersion: entry.Resolved.ProfileVersion + 1, IsShredded: true, DisplayName: "[GDPR-ERASED-SUBJECT]"}

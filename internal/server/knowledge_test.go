@@ -158,35 +158,16 @@ func TestKnowledgeErasure(t *testing.T) {
 func TestPostgresKnowledgeLostEdit(t *testing.T) {
 	c := commandClient(t, true)
 	entry := c.createArticle(t, "Recover gateway", "Restore configuration")
-	const n = 6
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	statuses := make(chan error, n)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	for range n {
-		wg.Go(func() {
-			<-start
-			_, err := c.cp.UpsertKnowledgeEntry(ctx, v101AuthReq(&v1.UpsertKnowledgeEntryRequest{
-				TenantId: c.tenant, IdempotencyKey: id.NewV7(), KnowledgeEntryId: proto.String(entry.Id), ExpectedVersion: proto.Int64(entry.Version),
-				EntryKind: entry.EntryKind, Title: entry.Title, BodyMarkdown: "Writer " + id.NewV7(), Visibility: entry.Visibility,
-			}, c.token))
-			statuses <- err
-		})
-	}
-	close(start)
-	wg.Wait()
-	close(statuses)
-	saved := 0
-	for err := range statuses {
-		if err == nil {
-			saved++
-		} else if connect.CodeOf(err) != connect.CodeAborted {
-			t.Errorf("unexpected edit error: %v", err)
-		}
-	}
-	if got := c.getArticle(t, entry.Id); saved != 1 || got.Version != entry.Version+1 {
-		t.Fatalf("saved %d competing writers, version now %d", saved, got.Version)
+	winner := singleCommit(t, 6, connect.CodeAborted, func(_ int) (*connect.Response[v1.UpsertKnowledgeEntryResponse], error) {
+		return c.cp.UpsertKnowledgeEntry(ctx, v101AuthReq(&v1.UpsertKnowledgeEntryRequest{
+			TenantId: c.tenant, IdempotencyKey: id.NewV7(), KnowledgeEntryId: proto.String(entry.Id), ExpectedVersion: proto.Int64(entry.Version),
+			EntryKind: entry.EntryKind, Title: entry.Title, BodyMarkdown: "Writer " + id.NewV7(), Visibility: entry.Visibility,
+		}, c.token))
+	})
+	if got := c.getArticle(t, entry.Id); got.Version != entry.Version+1 || got.Id != winner.KnowledgeEntryId || got.Version != winner.Version {
+		t.Fatalf("persisted article %v, want winning revision %v", got, winner)
 	}
 }
 

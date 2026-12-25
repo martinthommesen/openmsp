@@ -310,6 +310,10 @@ func (s *Store) EraseSubjectPersonalData(ctx context.Context, sess SessionContex
 		if err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, `UPDATE public.party_roles SET role_name=''
+        WHERE tenant_id=$1 AND engaged_subject_id=$2 AND role_name<>''`, tenantID, subjectID); err != nil {
+			return err
+		}
 		s.KMS.EvictSubjectDEK(tenantID, subjectID)
 		return nil
 	})
