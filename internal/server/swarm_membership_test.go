@@ -1,12 +1,13 @@
 package server
 
 import (
-	"connectrpc.com/connect"
 	"errors"
+	"testing"
+
+	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
-	"testing"
 )
 
 func TestSwarmMembership(t *testing.T) {
@@ -163,6 +164,17 @@ func TestCrossTenantSwarmResolution(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		members := func() []*v1.SwarmChildSummary {
+			t.Helper()
+			res, err := c.cp.ListSwarmChildren(ctx, v101AuthReq(&v1.ListSwarmChildrenRequest{MasterTenantId: c.tenant, MasterWorkItemId: master.Id}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Msg.Children
+		}
+		if list := members(); len(list) != 1 || list[0].MembershipId != link.Msg.MembershipId || list[0].ChildTenantId != child.TenantId || list[0].ChildWorkItemId != child.Id {
+			t.Fatalf("cross-tenant members: %v", list)
+		}
 		send := func(key string) *v1.BroadcastSwarmUpdateResponse {
 			t.Helper()
 			res, err := c.cp.BroadcastSwarmUpdate(ctx, v101AuthReq(&v1.BroadcastSwarmUpdateRequest{IdempotencyKey: key, MasterTenantId: c.tenant, MasterWorkItemId: master.Id, SanitizedPublicMessageMd: "Service restored.", ResolveAllChildren: true}, c.token))
@@ -193,6 +205,16 @@ func TestCrossTenantSwarmResolution(t *testing.T) {
 		}
 		if count != 1 {
 			t.Fatalf("got %d resolutions: %v", count, timeline.Msg.Entries)
+		}
+		_, err = c.cp.DetachFromMajorIncidentSwarm(ctx, v101AuthReq(&v1.DetachFromMajorIncidentSwarmRequest{
+			IdempotencyKey: id.NewV7(), MembershipId: link.Msg.MembershipId, MasterTenantId: c.tenant, MasterWorkItemId: master.Id,
+			ChildTenantId: child.TenantId, ChildWorkItemId: child.Id,
+		}, c.token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if list := members(); len(list) != 0 {
+			t.Fatalf("detached member: %v", list)
 		}
 	})
 }

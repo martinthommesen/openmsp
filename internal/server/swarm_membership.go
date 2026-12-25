@@ -34,6 +34,9 @@ func (s *ControlPlaneServer) swarmCommand(ctx context.Context, h http.Header, ke
 		if err := s.State.CheckPermissionContext(ctx, scope.caller, childTenant, PermManageWorkItemOps, true); err != nil {
 			return swarmCommand{}, err
 		}
+		// Both tickets must be visible in the transaction. Membership writes
+		// stay bound to the master tenant.
+		scope.session.AuthorizedTenantIDs = []string{scope.tenant, childTenant}
 	}
 	m, err := s.ticketRef(ctx, scope, master)
 	if err != nil {
@@ -155,6 +158,14 @@ func (s *ControlPlaneServer) ListSwarmChildren(ctx context.Context, req *connect
 	master, err := s.ticketRef(ctx, scope, req.Msg.MasterWorkItemId)
 	if err != nil {
 		return nil, err
+	}
+	// A swarm may span tenants. Include only children in the operator's
+	// current read grants, just as broadcast uses its current write grants.
+	if s.State.PGStore != nil {
+		scope.session, err = s.State.SessionForCallerContext(ctx, scope.caller, PermReadOperational, "", false, ExtractMinZedToken(req.Header()))
+		if err != nil {
+			return nil, err
+		}
 	}
 	out, err := s.swarmChildren(ctx, scope, master.ID, PermReadOperational)
 	if err != nil {
