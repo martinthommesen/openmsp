@@ -28,6 +28,23 @@ Back up the database and use a dedicated session for bootstrap. Point the bootst
 
 Bootstrap checks that the ledger is an ordered prefix of the [embedded migrations](../../schemas/embed.go). If the ledger is missing, incomplete or from a newer release, stop writes and verify the target database and image. Restore a consistent backup if necessary. Never fill in missing checksums based on table names alone. Run the documented drains for each pending migration before restarting writers.
 
+### Provider selection and settings
+
+The control plane serves one provider. Set `bootstrapJob.initialProvider.id` to its UUID to pin both the Helm bootstrap job and the control plane. Outside Helm, set `OPENMSP_INITIAL_PROVIDER_ID` for bootstrap and `OPENMSP_PROVIDER_ID` for the control plane. An unpinned process requires exactly one provider with a configured root. Startup checks that the root is active, belongs to that provider and is marked as its infrastructure tenant. If multiple providers have roots, specify the intended provider instead of relying on creation order. A service pin does not isolate background workers or shared infrastructure. Use separate stacks for independent providers.
+
+Before upgrading, back up the database. Check provider and root identities with an authorized maintenance account.
+
+```sql
+SELECT p.id, p.slug, p.root_infra_tenant_id, t.status, t.is_provider_root_infra
+  FROM public.providers p
+  LEFT JOIN public.tenants t
+    ON t.id = p.root_infra_tenant_id AND t.provider_id = p.id;
+```
+
+If a previous installation used a non-UUID setting, or supplied an uppercase provider UUID and let bootstrap derive the root, set `bootstrapJob.initialProvider.id` and `rootTenantId` to the existing UUIDs from the query. A malformed ID now stops bootstrap. An omitted provider or root ID on a fresh production install uses a deterministic UUID. Existing IDs and grants are unchanged by [migration 051](../../schemas/postgres/051_provider_version.sql), which starts each provider at version 1.
+
+Upgrade clients together. Read `PartyService.GetProvider` before changing the display name. For `UpdateProvider`, copy `provider.id` into `provider_id` and `provider.version` into `expected_version`. Supply the new `display_name` and a fresh `idempotency_key`. Only an MSP lead with platform administration rights can rename a provider. The root tenant is immutable. A successful update increments the provider version and appends `provider.renamed` to the root audit ledger. Retry an uncertain response with exactly the same request. On a version conflict, reload the name and version before deciding whether to submit a new change.
+
 ## WAL relay cutover
 
 A database with existing relay events requires a coordinated cutover for migration 008. A fresh database needs no intervention.

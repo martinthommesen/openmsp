@@ -53,6 +53,10 @@ spec:
           env:
             - name: OPENMSP_PROFILE
               value: {{ .Values.global.profile | quote }}
+            {{- with .Values.bootstrapJob.initialProvider.id }}
+            - name: OPENMSP_PROVIDER_ID
+              value: {{ . | lower | quote }}
+            {{- end }}
             - name: OPENMSP_DOMAIN
               value: {{ .Values.global.domain | quote }}
             - name: OPENMSP_INTERNAL_WORKER_ADDR

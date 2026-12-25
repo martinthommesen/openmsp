@@ -81,6 +81,8 @@ bootstrapJob:
     postLogoutUris: ""
   # MANDATORY in `production-ha` when `bootstrapJob.enabled=true`
   initialProvider:
+    # A UUID here also pins the control plane to this provider. Leave empty
+    # only when exactly one provider has a root configured in the database.
     id: ""
     slug: ""
     name: ""

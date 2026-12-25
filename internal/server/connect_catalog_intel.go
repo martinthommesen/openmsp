@@ -48,32 +48,6 @@ func (s *ControlPlaneServer) validateBlueprintCEL(rules *v1.BlueprintCelRules) e
 	return nil
 }
 
-func (s *ControlPlaneServer) checkPublishProviderBlueprints(ctx context.Context, caller CallerPrincipal, provID string) error {
-	if caller.Role != "msp_lead" {
-		return connect.NewError(connect.CodePermissionDenied, errors.New("msp_lead role required to publish provider blueprints or release a GitOps lock"))
-	}
-	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
-		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
-			ResourceType: authz.TypeProviderOrg,
-			ResourceID:   provID,
-			Permission:   "publish_provider_blueprints",
-			SubjectType:  authz.TypeUser,
-			SubjectID:    caller.SubjectID,
-			Consistency:  authz.ConsistencyFullyConsistent,
-			Now:          time.Now().UTC(),
-		})
-		if cErr != nil {
-			return connect.NewError(connect.CodeUnavailable, cErr)
-		}
-		s.State.RecordZedToken(zed)
-		if !allowed {
-			return connect.NewError(connect.CodePermissionDenied, errors.New("provider_org#publish_provider_blueprints (msp_lead) required"))
-		}
-		return nil
-	}
-	return nil
-}
-
 func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Request[v1.ApplyBlueprintRequest]) (*connect.Response[v1.ApplyBlueprintResponse], error) {
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
@@ -125,7 +99,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 	}
 	requiresLead := ownerTenant == "" || len(req.Msg.ReleaseGitopsLocks) > 0
 	if requiresLead {
-		if err := s.checkPublishProviderBlueprints(ctx, caller, provID); err != nil {
+		if err := s.State.checkProviderPermission(ctx, caller, "publish_provider_blueprints"); err != nil {
 			return nil, err
 		}
 	}
@@ -214,7 +188,7 @@ func (s *ControlPlaneServer) ApplyBlueprint(ctx context.Context, req *connect.Re
 				return false, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("blueprint %q has a GitOps lock on v%d, apply through GitOps or ask an MSP lead to release the lock", key, maxLockedMajor))
 			}
 			if len(locks) == 0 && major > maxLockedMajor && !requiresLead {
-				if pErr := s.checkPublishProviderBlueprints(ctx, caller, provID); pErr != nil {
+				if pErr := s.State.checkProviderPermission(ctx, caller, "publish_provider_blueprints"); pErr != nil {
 					return false, pErr
 				}
 			}

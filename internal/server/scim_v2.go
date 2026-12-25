@@ -73,29 +73,12 @@ func (s *State) ResolveOIDCWebClientID(ctx context.Context) string {
 
 		resolved := ""
 		projectID := ""
-		if s.PGStore != nil {
-			qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			prov, err := s.PGStore.GetRootProvider(qCtx)
-			cancel()
-			if err == nil && prov != nil {
-				resolved = strings.TrimSpace(prov.OidcWebClientId)
-				projectID = strings.TrimSpace(prov.ZitadelProjectId)
-				s.mu.Lock()
-				if s.provider != nil {
-					s.provider.OidcWebClientId = resolved
-					if projectID != "" {
-						s.provider.ZitadelProjectId = projectID
-					}
-				}
-				s.mu.Unlock()
-			}
-		} else {
-			s.mu.RLock()
-			if s.provider != nil {
-				resolved = strings.TrimSpace(s.provider.OidcWebClientId)
-				projectID = strings.TrimSpace(s.provider.ZitadelProjectId)
-			}
-			s.mu.RUnlock()
+		qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		provider, err := s.ProviderMetadata(qCtx)
+		cancel()
+		if err == nil {
+			resolved = strings.TrimSpace(provider.OidcWebClientId)
+			projectID = strings.TrimSpace(provider.ZitadelProjectId)
 		}
 		if s.TokenAuth != nil {
 			s.TokenAuth.SetAdditionalAudiences(resolved, projectID)

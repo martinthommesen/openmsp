@@ -279,61 +279,6 @@ func nullableTime(t time.Time) any {
 // Providers, Tenants, SubUnits, Teams, PartyRoles & Subject Vault
 // =============================================================================
 
-func (s *Store) GetRootProvider(ctx context.Context) (*v1.Provider, error) {
-	sess := SessionContext{ScopeMode: "system_projector"}
-	var prov v1.Provider
-	var createdAt, updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			SELECT id::TEXT, slug, display_name, COALESCE(zitadel_instance_id, ''),
-			       COALESCE(root_infra_tenant_id::TEXT, ''),
-			       COALESCE(oidc_web_client_id, ''), COALESCE(zitadel_project_id, ''),
-			       created_at, updated_at
-			  FROM public.providers
-			 ORDER BY created_at ASC
-			 LIMIT 1
-		`).Scan(
-			&prov.Id, &prov.Slug, &prov.DisplayName, &prov.ZitadelInstanceId,
-			&prov.RootInfraTenantId, &prov.OidcWebClientId, &prov.ZitadelProjectId,
-			&createdAt, &updatedAt,
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	prov.CreatedAt = timestamppb.New(createdAt)
-	prov.UpdatedAt = timestamppb.New(updatedAt)
-	return &prov, nil
-}
-
-func (s *Store) UpdateProvider(ctx context.Context, sess SessionContext, providerID, displayName, rootInfraTenantID string) (*v1.Provider, error) {
-	var prov v1.Provider
-	var createdAt, updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			UPDATE public.providers
-			   SET display_name = CASE WHEN $2 <> '' THEN $2 ELSE display_name END,
-			       root_infra_tenant_id = COALESCE($3::UUID, root_infra_tenant_id),
-			       updated_at = now()
-			 WHERE id = $1::UUID
-			 RETURNING id::TEXT, slug, display_name, COALESCE(zitadel_instance_id, ''),
-			           COALESCE(root_infra_tenant_id::TEXT, ''),
-			           COALESCE(oidc_web_client_id, ''), COALESCE(zitadel_project_id, ''),
-			           created_at, updated_at
-		`, providerID, strings.TrimSpace(displayName), nullableUUID(rootInfraTenantID)).Scan(
-			&prov.Id, &prov.Slug, &prov.DisplayName, &prov.ZitadelInstanceId,
-			&prov.RootInfraTenantId, &prov.OidcWebClientId, &prov.ZitadelProjectId,
-			&createdAt, &updatedAt,
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	prov.CreatedAt = timestamppb.New(createdAt)
-	prov.UpdatedAt = timestamppb.New(updatedAt)
-	return &prov, nil
-}
-
 // BootstrapProvider applies the initial provider relationships while the root
 // policy is locked. The callback must be idempotent in case the commit fails.
 // A failed first write leaves the initial administrator eligible for retry.
@@ -353,15 +298,17 @@ func (s *Store) BootstrapProvider(ctx context.Context, sess SessionContext, prov
 		if err != nil {
 			return fmt.Errorf("ensure provider: %w", err)
 		}
-		if strings.TrimSpace(prov.OidcWebClientId) != "" || strings.TrimSpace(prov.ZitadelProjectId) != "" {
+		if strings.TrimSpace(prov.ZitadelInstanceId) != "" || strings.TrimSpace(prov.OidcWebClientId) != "" || strings.TrimSpace(prov.ZitadelProjectId) != "" {
 			if _, err := tx.Exec(ctx, `
 				UPDATE public.providers
-				   SET zitadel_instance_id = CASE WHEN COALESCE(zitadel_instance_id, '') = '' AND $2::TEXT IS NOT NULL THEN $2::TEXT ELSE zitadel_instance_id END,
+				   SET version=version+1, updated_at=now(),
+                       zitadel_instance_id = CASE WHEN COALESCE(zitadel_instance_id, '') = '' AND $2::TEXT IS NOT NULL THEN $2::TEXT ELSE zitadel_instance_id END,
 				       oidc_web_client_id  = CASE WHEN COALESCE(oidc_web_client_id, '') = ''  AND $3::TEXT IS NOT NULL THEN $3::TEXT ELSE oidc_web_client_id END,
 				       zitadel_project_id  = CASE WHEN COALESCE(zitadel_project_id, '') = ''  AND $4::TEXT IS NOT NULL THEN $4::TEXT ELSE zitadel_project_id END
 				 WHERE id = $1::UUID
 				   AND (
-				       (COALESCE(oidc_web_client_id, '') = '' AND $3::TEXT IS NOT NULL)
+				       (COALESCE(zitadel_instance_id, '') = '' AND $2::TEXT IS NOT NULL)
+                       OR (COALESCE(oidc_web_client_id, '') = '' AND $3::TEXT IS NOT NULL)
 				       OR (COALESCE(zitadel_project_id, '') = '' AND $4::TEXT IS NOT NULL)
 				   )
 			`, prov.Id, nullableString(prov.ZitadelInstanceId), nullableString(prov.OidcWebClientId), nullableString(prov.ZitadelProjectId)); err != nil {

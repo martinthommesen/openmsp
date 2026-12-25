@@ -56,6 +56,7 @@ message Provider {
   google.protobuf.Timestamp updated_at = 7;
   string oidc_web_client_id = 8;
   string zitadel_project_id = 9;
+  int64 version = 10;
 }
 
 message Tenant {
@@ -129,11 +130,15 @@ message GetProviderResponse {
 message UpdateProviderRequest {
   string provider_id = 1;
   string display_name = 2;
-  string root_infra_tenant_id = 3;
+  reserved 3;
+  reserved "root_infra_tenant_id";
+  string idempotency_key = 4;
+  int64 expected_version = 5;
 }
 
 message UpdateProviderResponse {
   Provider provider = 1;
+  AuditSeal audit_seal = 2;
 }
 
 message GetTenantRequest {

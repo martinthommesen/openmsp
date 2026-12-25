@@ -124,7 +124,59 @@ export function demoDirectory(
     tenantId: fjord,
     spicedbRelation: idx === 0 ? "client_approver" : "client_operator",
   }))
+  const createdAt = timestampFromMs(Date.now())
+  let provider = {
+    id: DEMO_IDS.providerNordicCloud,
+    slug: "nordiccloud-msp",
+    displayName: "NordicCloud Managed Operations",
+    rootInfraTenantId: DEMO_IDS.tenantSharedInfra,
+    oidcWebClientId: "openmsp-web",
+    zitadelProjectId: "zitadel-proj-openmsp-v1",
+    updatedAt: createdAt,
+    createdAt,
+    version: 1n,
+  }
   const party = {
+    getProvider: () => ({ provider }),
+    updateProvider: (req) => {
+      if (persona().role !== "msp_lead")
+        throw new ConnectError(
+          "Provider changes require an MSP lead",
+          Code.PermissionDenied,
+        )
+      const displayName = req.displayName.trim()
+      if (
+        req.providerId.trim().toLowerCase() !== provider.id ||
+        !displayName ||
+        displayName.includes("\0") ||
+        req.expectedVersion <= 0n
+      )
+        throw new ConnectError(
+          "Supply the current provider, a display name and a positive expected version",
+          Code.InvalidArgument,
+        )
+      return command(req, () => {
+        if (req.expectedVersion !== provider.version)
+          throw new ConnectError(
+            "Provider changed. Reload its current settings.",
+            Code.Aborted,
+          )
+        provider = {
+          ...provider,
+          displayName,
+          version: provider.version + 1n,
+          updatedAt: timestampFromMs(Date.now()),
+        }
+        return {
+          provider,
+          auditSeal: {
+            action: "provider.renamed",
+            tenantId: provider.rootInfraTenantId,
+            entryHash: newUuidV7(),
+          },
+        }
+      })
+    },
     listPartyRoles: (req) => {
       const { role } = persona()
       if (

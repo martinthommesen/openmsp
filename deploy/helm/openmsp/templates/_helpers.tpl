@@ -119,6 +119,12 @@ Single-source value helpers supporting canonical values.yaml paths plus shorthan
 Validate global.profile and mandatory production-ha secret & topology bindings strictly!
 */}}
 {{- define "openmsp.validateProfile" -}}
+{{- range $key := list "id" "rootTenantId" -}}
+{{- $value := index $.Values.bootstrapJob.initialProvider $key -}}
+{{- if and $value (not (regexMatch "(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" (toString $value))) -}}
+{{- fail (printf "bootstrapJob.initialProvider.%s must be a UUID" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.openbao.autoInit.enabled -}}
 {{- fail "openbao.autoInit.enabled is unsupported. Initialize pod 0 under operator custody, store the recovery shares and supply a scoped openbao-token before enabling bootstrap." -}}
 {{- end -}}

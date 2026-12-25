@@ -214,7 +214,7 @@ type StatementWindow struct {
 func (s *Store) ListTenantUsageStatements(ctx context.Context, sess SessionContext, w StatementWindow) ([]*v1.TenantUsageStatement, int64, error) {
 	var out []*v1.TenantUsageStatement
 	var total int64
-	err := s.WithTxOptions(ctx, sess, pageReadOptions(w.IncludeTotal), func(tx pgx.Tx) error {
+	err := s.WithTxOptions(ctx, sess, snapshotReadOptions(w.IncludeTotal), func(tx pgx.Tx) error {
 		const from = ` FROM public.tenant_usage_statements WHERE `
 		where := from + `tenant_id=ANY($1::uuid[])`
 		var scope any = sess.AuthorizedTenantIDs

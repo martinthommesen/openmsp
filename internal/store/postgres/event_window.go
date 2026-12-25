@@ -16,13 +16,13 @@ type EventWindow struct {
 }
 
 func (w EventWindow) readOptions() pgx.TxOptions {
-	return pageReadOptions(w.IncludeTotal)
+	return snapshotReadOptions(w.IncludeTotal)
 }
 
-// The optional count and the rows must see the same inserts.
-func pageReadOptions(includeTotal bool) pgx.TxOptions {
+// Related reads such as a count and its page must see the same writes.
+func snapshotReadOptions(multipleReads bool) pgx.TxOptions {
 	opts := pgx.TxOptions{AccessMode: pgx.ReadOnly}
-	if includeTotal {
+	if multipleReads {
 		opts.IsoLevel = pgx.RepeatableRead
 	}
 	return opts

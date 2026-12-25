@@ -50,6 +50,15 @@ if __name__ == "__main__":
                    profile=["global.profile=k3d-dev"])
     assert ("Service", "openmsp-seaweedfs") in smoke
     prod = render()
+    assert "OPENMSP_PROVIDER_ID" not in environment(prod, "openmsp-control-plane")
+    provider = "B72E932F-08D5-4415-8A1B-F775B4AAA8B3"
+    pinned = render("bootstrapJob.initialProvider.id=" + provider)
+    assert environment(pinned, "openmsp-control-plane")["OPENMSP_PROVIDER_ID"] == provider.lower()
+    _, template = job(pinned)
+    assert {"name": "OPENMSP_INITIAL_PROVIDER_ID", "value": provider} in template["spec"]["containers"][0]["env"]
+    for field in ("id", "rootTenantId"):
+        render(f"bootstrapJob.initialProvider.{field}=mistyped", reject=field + " must be a UUID")
+
     old_name, pod = job(prod)
     assert job(render()) == (old_name, pod)
     for setting in ["nats.externalUrl=tls://nats.example.test:4222", "objectStore.region=us-east-1",

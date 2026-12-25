@@ -569,16 +569,6 @@ export const createDemoFallbackClients = (
 
   const transport = createRouterTransport(({ service }) => {
     service(PartyService, {
-      getProvider: () => ({
-        provider: {
-          id: DEMO_IDS.providerNordicCloud,
-          slug: "nordiccloud-msp",
-          displayName: "NordicCloud Managed Operations",
-          rootInfraTenantId: DEMO_IDS.tenantSharedInfra,
-          oidcWebClientId: "openmsp-web",
-          zitadelProjectId: "zitadel-proj-openmsp-v1",
-        },
-      }),
       listAuthorizedTenants: () => {
         const persona = hooks.getCurrentPersona()
         const operator = isMspRole(persona.role)

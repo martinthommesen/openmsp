@@ -109,6 +109,7 @@ const (
 )
 
 type StateConfig struct {
+	ProviderID             string
 	Profile                string
 	Domain                 string
 	TMFEnabled             bool
@@ -232,6 +233,7 @@ func ConfigFromEnv() (StateConfig, error) {
 
 	return StateConfig{
 		Profile:                profile,
+		ProviderID:             strings.TrimSpace(os.Getenv("OPENMSP_PROVIDER_ID")),
 		Domain:                 domain,
 		TMFEnabled:             tmfEnabled,
 		TMFBasePath:            tmfBase,
@@ -483,6 +485,10 @@ func NewState(ctx context.Context) (*State, error) {
 }
 
 func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
+	cfg.ProviderID = strings.ToLower(strings.TrimSpace(cfg.ProviderID))
+	if cfg.ProviderID != "" && !id.IsUUID(cfg.ProviderID) {
+		return nil, errors.New("OPENMSP_PROVIDER_ID must be a UUID")
+	}
 	if cfg.Profile == "" {
 		cfg.Profile = "k3d-dev"
 	}
@@ -958,6 +964,10 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 			return nil, fmt.Errorf("hydrate control-plane bootstrap metadata from PostgreSQL: %w", err)
 		}
 	} else {
+		if cfg.ProviderID != "" && cfg.ProviderID != id.DemoProviderNordicCloudID {
+			s.Close(ctx)
+			return nil, errors.New("the in-memory profile uses the demo provider")
+		}
 		if err := s.seedReferenceEnvironment(); err != nil {
 			s.Close(ctx)
 			return nil, fmt.Errorf("seed reference environment: %w", err)
@@ -997,25 +1007,26 @@ func (s *State) StoreEpochID() string {
 	return ep
 }
 
-// hydrateFromPostgres loads ONLY immutable bootstrap identity (`store_epoch_id` & `provider`).
-// Mutable domain tables (`tenants`, `work_items`, `alarms`, `approvals`, `connectors`, `edge_tasks`, etc.)
-// are NEVER cached in local pod RAM when `PGStore != nil`, guaranteeing 100% stateless multi-replica parity!
+// Pin the store epoch and provider for this process before starting any projectors.
 func (s *State) hydrateFromPostgres(ctx context.Context) error {
-	if epoch, err := s.PGStore.GetStoreEpochID(ctx); err == nil && epoch != "" {
-		s.storeEpochID = epoch
-	}
-	prov, err := s.PGStore.GetRootProvider(ctx)
+	epoch, err := s.PGStore.GetStoreEpochID(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("load store epoch: %w", err)
 	}
+	if !id.IsUUID(epoch) {
+		return errors.New("missing store epoch")
+	}
+	prov, err := s.PGStore.LoadProvider(ctx, s.Config.ProviderID)
+	if err != nil {
+		return fmt.Errorf("load provider with active root tenant: %w", err)
+	}
+	s.storeEpochID = epoch
 	s.provider = prov
 	s.setProviderIDs(prov)
-	if s.TokenAuth != nil && prov != nil {
+	if s.TokenAuth != nil {
 		s.TokenAuth.SetAdditionalAudiences(prov.OidcWebClientId, prov.ZitadelProjectId)
 	}
-	if prov.RootInfraTenantId != "" {
-		s.Graph = graph.NewEngine(prov.RootInfraTenantId)
-	}
+	s.Graph = graph.NewEngine(prov.RootInfraTenantId)
 	return nil
 }
 
@@ -1485,15 +1496,8 @@ func (s *State) setProviderIDs(prov *v1.Provider) {
 
 func (s *State) ProviderMetadata(ctx context.Context) (*v1.Provider, error) {
 	if s.PGStore != nil {
-		prov, err := s.PGStore.GetRootProvider(ctx)
-		if err != nil {
-			return nil, err
-		}
-		s.mu.Lock()
-		s.provider = prov
-		s.mu.Unlock()
-		s.setProviderIDs(prov)
-		return proto.Clone(prov).(*v1.Provider), nil
+		providerID, _ := s.ProviderIDs()
+		return s.PGStore.LoadProvider(ctx, providerID)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2059,6 +2063,7 @@ func (s *State) seedReferenceEnvironment() error {
 	tDefense := id.DemoTenantNordicDefenseID
 
 	s.provider = &v1.Provider{
+		Version:           1,
 		Id:                id.DemoProviderNordicCloudID,
 		Slug:              "nordiccloud-msp",
 		DisplayName:       "NordicCloud Managed Operations",

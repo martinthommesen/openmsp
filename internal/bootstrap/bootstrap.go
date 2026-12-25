@@ -332,10 +332,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if isProd && opts.SeedDemo {
 		return Result{}, errors.New("bootstrap: --seed-demo / SeedDemo=true is forbidden in production-ha")
 	}
-	if isProd {
-		if err := validateProductionBootstrapIdentities(opts); err != nil {
-			return Result{}, err
-		}
+	if err := resolveBootstrapIdentities(&opts); err != nil {
+		return Result{}, err
 	}
 	// D21: Validate Zitadel OIDC auto-bootstrap config in preflight BEFORE running any DB migrations!
 	if zitadelAutoBootstrapEnabled(opts) {
@@ -473,19 +471,35 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	return res, nil
 }
 
-func validateProductionBootstrapIdentities(opts Options) error {
-	slug := strings.TrimSpace(opts.InitialProviderSlug)
-	name := strings.TrimSpace(opts.InitialProviderName)
-	admin := strings.TrimSpace(opts.InitialPlatformAdmin)
-	if slug == "" || name == "" || admin == "" {
-		return errors.New("bootstrap: OPENMSP_INITIAL_PROVIDER_SLUG, OPENMSP_INITIAL_PROVIDER_NAME, and OPENMSP_INITIAL_ADMIN_SUBJECT_ID are mandatory in production-ha")
+// Resolve the provider and root exactly once before opening any connection.
+// Omitted identifiers have deterministic defaults. A typo is never a new ID.
+func resolveBootstrapIdentities(opts *Options) error {
+	opts.InitialProviderID = strings.ToLower(strings.TrimSpace(opts.InitialProviderID))
+	opts.InitialRootTenantID = strings.ToLower(strings.TrimSpace(opts.InitialRootTenantID))
+	opts.InitialProviderSlug = strings.TrimSpace(opts.InitialProviderSlug)
+	opts.InitialProviderName = strings.TrimSpace(opts.InitialProviderName)
+	opts.InitialPlatformAdmin = strings.TrimSpace(opts.InitialPlatformAdmin)
+	if opts.InitialProviderID != "" && !id.IsUUID(opts.InitialProviderID) {
+		return errors.New("bootstrap: OPENMSP_INITIAL_PROVIDER_ID must be a UUID")
 	}
-	if slug == "nordiccloud-msp" ||
-		strings.TrimSpace(opts.InitialProviderID) == id.DemoProviderNordicCloudID ||
-		strings.TrimSpace(opts.InitialRootTenantID) == id.DemoTenantSharedInfraID ||
-		admin == id.DemoActorAstridID ||
-		strings.EqualFold(admin, "astrid") {
-		return errors.New("bootstrap: demo NordicCloud / Astrid identifiers are forbidden in production-ha")
+	if opts.InitialRootTenantID != "" && !id.IsUUID(opts.InitialRootTenantID) {
+		return errors.New("bootstrap: OPENMSP_INITIAL_ROOT_TENANT_ID must be a UUID")
+	}
+	if opts.Profile == "production-ha" {
+		if opts.InitialProviderSlug == "" || opts.InitialProviderName == "" || opts.InitialPlatformAdmin == "" {
+			return errors.New("bootstrap: OPENMSP_INITIAL_PROVIDER_SLUG, OPENMSP_INITIAL_PROVIDER_NAME, and OPENMSP_INITIAL_ADMIN_SUBJECT_ID are mandatory in production-ha")
+		}
+		opts.InitialProviderID = firstOrDefault(opts.InitialProviderID, id.DeterministicV5("provider:"+opts.InitialProviderSlug))
+		opts.InitialRootTenantID = firstOrDefault(opts.InitialRootTenantID, id.DeterministicV5("root_infra_tenant:"+opts.InitialProviderID))
+		if strings.EqualFold(opts.InitialProviderSlug, "nordiccloud-msp") || opts.InitialProviderID == id.DemoProviderNordicCloudID || opts.InitialRootTenantID == id.DemoTenantSharedInfraID || strings.EqualFold(opts.InitialPlatformAdmin, id.DemoActorAstridID) || strings.EqualFold(opts.InitialPlatformAdmin, "astrid") {
+			return errors.New("bootstrap: demo NordicCloud / Astrid identifiers are forbidden in production-ha")
+		}
+	} else {
+		opts.InitialProviderSlug = firstOrDefault(opts.InitialProviderSlug, "nordiccloud-msp")
+		opts.InitialProviderName = firstOrDefault(opts.InitialProviderName, "NordicCloud Managed Operations")
+		opts.InitialProviderID = firstOrDefault(opts.InitialProviderID, id.DemoProviderNordicCloudID)
+		opts.InitialRootTenantID = firstOrDefault(opts.InitialRootTenantID, id.DemoTenantSharedInfraID)
+		opts.InitialPlatformAdmin = firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID)
 	}
 	return nil
 }
@@ -621,32 +635,9 @@ func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admi
 func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Store, spice authz.Engine) (Result, error) {
 	isProd := opts.Profile == "production-ha"
 
-	var provID, provSlug, provName, rootTenantID, adminID string
-	if isProd {
-		provSlug = strings.TrimSpace(opts.InitialProviderSlug)
-		provName = strings.TrimSpace(opts.InitialProviderName)
-		provID = strings.TrimSpace(opts.InitialProviderID)
-		if !id.IsUUID(provID) {
-			provID = id.DeterministicV5("provider:" + provSlug)
-		}
-		rootTenantID = strings.TrimSpace(opts.InitialRootTenantID)
-		if !id.IsUUID(rootTenantID) {
-			rootTenantID = id.DeterministicV5("root_infra_tenant:" + provID)
-		}
-		adminID = id.CanonicalOrV5("actor", strings.TrimSpace(opts.InitialPlatformAdmin))
-	} else {
-		provSlug = firstOrDefault(opts.InitialProviderSlug, "nordiccloud-msp")
-		provName = firstOrDefault(opts.InitialProviderName, "NordicCloud Managed Operations")
-		provID = firstOrDefault(opts.InitialProviderID, id.DemoProviderNordicCloudID)
-		if !id.IsUUID(provID) {
-			provID = id.CanonicalOrV5("provider", provID)
-		}
-		rootTenantID = firstOrDefault(opts.InitialRootTenantID, id.DemoTenantSharedInfraID)
-		if !id.IsUUID(rootTenantID) {
-			rootTenantID = id.CanonicalOrV5("tenant", rootTenantID)
-		}
-		adminID = id.CanonicalOrV5("actor", firstOrDefault(opts.InitialPlatformAdmin, id.DemoActorAstridID))
-	}
+	provID, rootTenantID := opts.InitialProviderID, opts.InitialRootTenantID
+	provSlug, provName := opts.InitialProviderSlug, opts.InitialProviderName
+	adminID := id.CanonicalOrV5("actor", opts.InitialPlatformAdmin)
 
 	adminSess := postgres.SessionContext{
 		ProviderID:          provID,

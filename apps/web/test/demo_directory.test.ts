@@ -213,3 +213,38 @@ it("protects team routing, directory ownership and the reviewed destination in d
     code: Code.PermissionDenied,
   })
 })
+
+it("replays a reviewed provider change only for an authorized lead", async () => {
+  let persona = PERSONA_PRESETS[0]!
+  const { party } = createDemoFallbackClients({
+    getCurrentPersona: () => persona,
+  })
+  const before = (await party.getProvider({})).provider!
+  const data = {
+    providerId: before.id,
+    displayName: "   Acme Operators   ",
+    expectedVersion: before.version,
+    idempotencyKey: "provider-rename",
+  }
+  await expect(
+    party.updateProvider({ ...data, providerId: DEMO_IDS.tenantSharedInfra }),
+  ).rejects.toMatchObject({ code: Code.InvalidArgument })
+  await expect(
+    party.updateProvider({ ...data, displayName: "Name\0" }),
+  ).rejects.toMatchObject({ code: Code.InvalidArgument })
+  const next = await party.updateProvider(data)
+  expect(next.provider).toMatchObject({
+    displayName: "Acme Operators",
+    version: before.version + 1n,
+    rootInfraTenantId: before.rootInfraTenantId,
+  })
+  expect((await party.getProvider({})).provider).toEqual(next.provider)
+  expect(await party.updateProvider(data)).toEqual(next)
+  await expect(
+    party.updateProvider({ ...data, idempotencyKey: "stale" }),
+  ).rejects.toMatchObject({ code: Code.Aborted })
+  persona = PERSONA_PRESETS.find((p) => p.role === "msp_operator")!
+  await expect(party.updateProvider(data)).rejects.toMatchObject({
+    code: Code.PermissionDenied,
+  })
+})

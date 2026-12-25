@@ -5,13 +5,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/authz"
-	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/tenancy"
@@ -93,8 +91,8 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 	if err != nil {
 		return nil, err
 	}
-	if !caller.IsMSP() {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may create tenants"))
+	if err := s.State.checkProviderPermission(ctx, caller, "global_triage"); err != nil {
+		return nil, err
 	}
 	slug := strings.ToLower(strings.TrimSpace(req.Msg.Slug))
 	if slug == "" || id.IsUUID(slug) {
@@ -111,25 +109,6 @@ func (s *ControlPlaneServer) CreateTenant(ctx context.Context, req *connect.Requ
 	if err := validateTenantSettings(&req.Msg.DisplayName, &tier, req.Msg.AutonomyGovernance); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
-		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
-			ResourceType: authz.TypeProviderOrg,
-			ResourceID:   provID,
-			Permission:   "global_triage",
-			SubjectType:  authz.TypeUser,
-			SubjectID:    caller.SubjectID,
-			Consistency:  authz.ConsistencyFullyConsistent,
-			Now:          time.Now().UTC(),
-		})
-		if cErr != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, cErr)
-		}
-		s.State.RecordZedToken(zed)
-		if !allowed {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("SpiceDB denied tenant creation on provider_org"))
-		}
-	}
-
 	return runIdempotent(ctx, s.State, caller, rootInfraID, openmspv1connect.PartyServiceCreateTenantProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateTenantResponse, error) {
 		tenantID := id.NewV7()
 		now := timestamppb.Now()

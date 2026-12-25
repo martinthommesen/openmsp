@@ -13,8 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
-	"github.com/martinthommesen/openmsp/internal/authz"
-	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
@@ -183,85 +181,6 @@ func (s *ControlPlaneServer) withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// =============================================================================
-// 1. PartyServiceHandler
-// =============================================================================
-
-func (s *ControlPlaneServer) GetProvider(ctx context.Context, req *connect.Request[v1.GetProviderRequest]) (*connect.Response[v1.GetProviderResponse], error) {
-	if _, err := s.State.AuthenticateRequest(ctx, req.Header()); err != nil {
-		return nil, err
-	}
-	if _, err := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency); err != nil {
-		return nil, err
-	}
-	prov, err := s.State.ProviderMetadata(ctx)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	return connect.NewResponse(&v1.GetProviderResponse{
-		Provider: prov,
-	}), nil
-}
-
-func (s *ControlPlaneServer) UpdateProvider(ctx context.Context, req *connect.Request[v1.UpdateProviderRequest]) (*connect.Response[v1.UpdateProviderResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	if !caller.IsMSP() {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators may update provider settings"))
-	}
-	provID, rootInfraID := s.State.ProviderIDs()
-	if req.Msg.RootInfraTenantId != "" && req.Msg.RootInfraTenantId != rootInfraID {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("provider root_infra_tenant_id is immutable after bootstrap"))
-	}
-	if s.State.Drivers.Authz == drivers.AuthzSpiceDB && s.State.Authz != nil {
-		allowed, zed, cErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
-			ResourceType: authz.TypeProviderOrg,
-			ResourceID:   provID,
-			Permission:   "administer_platform",
-			SubjectType:  authz.TypeUser,
-			SubjectID:    caller.SubjectID,
-			Consistency:  authz.ConsistencyFullyConsistent,
-			Now:          time.Now().UTC(),
-		})
-		if cErr != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, cErr)
-		}
-		s.State.RecordZedToken(zed)
-		if !allowed {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("provider_org#administer_platform permission required"))
-		}
-	}
-	if s.State.PGStore != nil {
-		sess := postgres.SessionContext{
-			ScopeMode:           "platform_admin",
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{rootInfraID},
-		}
-		updated, uErr := s.State.PGStore.UpdateProvider(ctx, sess, provID, req.Msg.DisplayName, "")
-		if uErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, uErr)
-		}
-		s.State.mu.Lock()
-		s.State.provider = updated
-		s.State.mu.Unlock()
-		return connect.NewResponse(&v1.UpdateProviderResponse{
-			Provider: proto.Clone(updated).(*v1.Provider),
-		}), nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	if req.Msg.DisplayName != "" {
-		s.State.provider.DisplayName = req.Msg.DisplayName
-	}
-	s.State.provider.UpdatedAt = timestamppb.Now()
-	return connect.NewResponse(&v1.UpdateProviderResponse{
-		Provider: proto.Clone(s.State.provider).(*v1.Provider),
-	}), nil
 }
 
 func sidLayerToString(l v1.SidEntityLayer) string {
