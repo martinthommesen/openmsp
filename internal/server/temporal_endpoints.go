@@ -602,7 +602,7 @@ func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r 
 			writeTMFError(w, http.StatusForbidden, "403", "SpiceDB read_audit_ledger_full is required to use the Temporal Codec Server")
 			return
 		}
-		tenant, exists, canFull, _, authErr := s.canInspectAuditTenantContext(r.Context(), caller, tid, minZed)
+		tenant, access, authErr := s.State.tenantAuditAccess(r.Context(), caller, tid, minZed)
 		if authErr != nil {
 			code := http.StatusForbidden
 			if connect.CodeOf(authErr) == connect.CodeUnavailable {
@@ -611,7 +611,7 @@ func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r 
 			writeTMFError(w, code, fmt.Sprintf("%d", code), authErr.Error())
 			return
 		}
-		if !exists || tenant == nil {
+		if tenant == nil {
 			writeTMFError(w, http.StatusForbidden, "403", "SpiceDB read_audit_ledger_full is required to use the Temporal Codec Server")
 			return
 		}
@@ -623,7 +623,7 @@ func (s *ControlPlaneServer) handleTemporalRemoteCodec(w http.ResponseWriter, r 
 			writeTMFError(w, http.StatusForbidden, "403", "tenant is not active")
 			return
 		}
-		if !canFull {
+		if access != auditFull {
 			writeTMFError(w, http.StatusForbidden, "403", "SpiceDB read_audit_ledger_full (and active JIT elevation on restricted tenants) is required to use the Temporal Codec Server")
 			return
 		}

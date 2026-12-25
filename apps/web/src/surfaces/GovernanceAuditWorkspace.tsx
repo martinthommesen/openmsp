@@ -1,21 +1,10 @@
 import { isMspRole, canManageDirectory } from "../runtime/persona"
-import { type GetMerkleProofResponse } from "@openmsp/rpc-contracts"
-import {
-  Button,
-  InlineAlert,
-  LiveStatusRegion,
-  ResponsiveTableRegion,
-  SortableTh,
-  StatusBadge,
-  TabBar,
-  TabPanel,
-  VisuallyHidden,
-} from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
+import { InlineAlert, LiveStatusRegion, TabBar, TabPanel } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
-import React, { useEffect, useId, useMemo, useRef, useState } from "react"
+import React, { useId, useState } from "react"
 
+import { AuditHistory } from "../components/AuditHistory"
+import { useAuditSeal } from "../components/AuditBatches"
 import { ui } from "../components/workspace.styles"
 import {
   TabbedTenantWorkspace,
@@ -24,7 +13,7 @@ import {
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
-import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
+import { UsageStatements } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
@@ -33,34 +22,9 @@ import { ScimRoles } from "../components/ScimRoles"
 import { ScimTokens } from "../components/ScimTokens"
 import { SubjectPrivacy } from "../components/SubjectPrivacy"
 import { useShellContext } from "../router"
-import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 
 export type GovernanceTab =
   "audit" | "metering" | "access" | "scim" | "jit" | "gdpr"
-
-const AUDIT_PAGE_WINDOW = 100n
-const styles = stylex.create({
-  buttonRow: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "0.5rem",
-    flexWrap: "wrap",
-  },
-  rangeInputWrap: {
-    width: "7.5rem",
-  },
-  proofBox: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    padding: "0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-})
 
 export function GovernanceAuditWorkspace(props: {
   readonly initialTab?: GovernanceTab
@@ -76,29 +40,10 @@ export function GovernanceAuditWorkspace(props: {
 function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
   const { activeTab, setActiveTab } = props
   const { activeTenantId } = props.scope
-  const queryClient = useQueryClient()
+  const seal = useAuditSeal(activeTenantId)
   const { persona, authorizedTenants } = useShellContext()
 
   const tabPrefix = useId()
-  const ledgerCaptionId = useId()
-  const auditFromSeqId = useId()
-  const auditToSeqId = useId()
-
-  // W17: Explicit sequence range controls + Latest mode + tenant/range-keyed Merkle proof
-  const [auditRangeMode, setAuditRangeMode] = useState<"latest" | "range">(
-    "latest",
-  )
-  const [fromSeqInput, setFromSeqInput] = useState("1")
-  const [toSeqInput, setToSeqInput] = useState("100")
-  const [appliedFromSeq, setAppliedFromSeq] = useState<bigint>(1n)
-  const [appliedToSeq, setAppliedToSeq] = useState<bigint>(100n)
-  const [activeProofState, setActiveProofState] = useState<{
-    readonly tenantId: string
-    readonly rangeKey: string
-    readonly seq: bigint
-    readonly proof: GetMerkleProofResponse
-  } | null>(null)
-
   const statementDraft = useDraft()
   const [tokenDirty, setTokenDirty] = useState(false)
   const [directDirty, setDirectDirty] = useState(false)
@@ -114,31 +59,12 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
   const isMsp = isMspRole(persona.role)
   const manageDirectory = canManageDirectory(persona.role)
 
-  const auditRangeKey =
-    auditRangeMode === "latest"
-      ? "latest"
-      : `${String(appliedFromSeq)}..${String(appliedToSeq)}`
-
-  const activeTenantRef = useRef(activeTenantId)
-  const auditRangeKeyRef = useRef(auditRangeKey)
-  auditRangeKeyRef.current = auditRangeKey
-  const proofReqSeqRef = useRef(0)
-  useEffect(() => {
-    activeTenantRef.current = activeTenantId
-    return () => {
-      activeTenantRef.current = ""
-    }
-  }, [activeTenantId])
-
-  useEffect(() => {
-    setActiveProofState(null)
-    proofReqSeqRef.current += 1
-  }, [auditRangeKey, persona.actorId])
-
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(
       props.scope,
-      statementDraft.dirty ||
+      seal.pending ||
+        seal.retry ||
+        statementDraft.dirty ||
         tokenDirty ||
         directDirty ||
         roleDirty ||
@@ -147,75 +73,17 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
       "Governance",
     )
 
-  const latest = auditRangeMode === "latest"
-  const auditEntriesQuery = useQuery({
-    queryKey: [
-      "gov-audit-entries",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-      auditRangeKey,
-      Number(AUDIT_PAGE_WINDOW),
-    ],
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal }) =>
-      listAuditLedger(
-        {
-          tenantId: activeTenantId,
-          fromSeq: latest ? 0n : appliedFromSeq,
-          toSeq: latest ? 0n : appliedToSeq,
-          descending: latest,
-          pageSize: Number(AUDIT_PAGE_WINDOW),
-        },
-        signal,
-      ),
-  })
-
-  const anchorsQuery = useQuery({
-    queryKey: [
-      "gov-merkle-anchors",
-      persona.actorId,
-      persona.role,
-      activeTenantId,
-    ],
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "AuditService.ListMerkleAnchors",
-        (c, rpcSignal) =>
-          c.audit.listMerkleAnchors(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
-  const usage = useUsageHistory(activeTenantId)
-
-  const entries = useMemo(() => {
-    const page = auditEntriesQuery.data?.entries ?? []
-    return latest ? page.toReversed() : page
-  }, [auditEntriesQuery.data, latest])
-  const highestObservedSeq = auditEntriesQuery.data?.headSeq ?? 0n
-  const firstVisible = entries[0]?.seal?.tenantSeq ?? appliedFromSeq
-  const lastVisible = entries.at(-1)?.seal?.tenantSeq ?? 0n
-
-  const anchors = activeTenantId ? (anchorsQuery.data?.anchors ?? []) : []
   const availableTabs: ReadonlyArray<{
     readonly id: GovernanceTab
     readonly label: string
-    readonly count?: number
   }> = [
     {
       id: "audit",
-      label: "Audit & WORM Merkle Proofs",
-      count: anchors.length,
+      label: "Audit history",
     },
     {
       id: "metering",
       label: "Usage & SLA Metering (TMF635)",
-      count: usage.total,
     },
     ...(manageDirectory
       ? [
@@ -246,180 +114,6 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
   const safeActiveTab = availableTabs.some((t) => t.id === activeTab)
     ? activeTab
     : "audit"
-
-  const applyWindow = (from: bigint, to: bigint) => {
-    setAuditRangeMode("range")
-    setAppliedFromSeq(from)
-    setAppliedToSeq(to)
-    setFromSeqInput(String(from))
-    setToSeqInput(String(to))
-  }
-
-  const handleApplyAuditRange = (e: React.FormEvent) => {
-    e.preventDefault()
-    const max = 9223372036854775807n
-    const parse = (value: string) =>
-      /^\d{1,19}$/.test(value) ? BigInt(value) : -1n
-    const from = parse(fromSeqInput)
-    const to = toSeqInput ? parse(toSeqInput) : 0n
-    if (
-      from < 1n ||
-      from > max ||
-      to < 0n ||
-      to > max ||
-      (to !== 0n && to < from)
-    ) {
-      setBanner({
-        tone: "error",
-        message: "Enter a valid sequence range starting at 1 or higher.",
-      })
-      return
-    }
-    const end = from + AUDIT_PAGE_WINDOW - 1n
-    applyWindow(from, to > 0n && to < end ? to : end > max ? max : end)
-  }
-
-  const handleShiftAuditRange = (direction: "prev" | "next" | "latest") => {
-    if (direction === "latest") {
-      setAuditRangeMode("latest")
-      if (latest) void auditEntriesQuery.refetch()
-    } else if (direction === "prev") {
-      applyWindow(
-        firstVisible > AUDIT_PAGE_WINDOW
-          ? firstVisible - AUDIT_PAGE_WINDOW
-          : 1n,
-        firstVisible - 1n,
-      )
-    } else {
-      const end = lastVisible + AUDIT_PAGE_WINDOW
-      applyWindow(
-        lastVisible + 1n,
-        end > highestObservedSeq ? highestObservedSeq : end,
-      )
-    }
-  }
-
-  const handleVerifyChainAndWorm = async () => {
-    if (!activeTenantId) return
-    const reqTenant = activeTenantId
-    try {
-      const res = await runWithResilientRpc(
-        "AuditService.VerifyAuditChain",
-        (c, signal) =>
-          c.audit.verifyAuditChain({ tenantId: reqTenant }, { signal }),
-      )
-      if (activeTenantRef.current !== reqTenant) return
-      const allOk =
-        res.chainIntact && res.openbaoHmacsVerified && res.wormAnchorsVerified
-      setStatusMsg("Completed cryptographic audit & WORM Merkle verification")
-      setBanner({
-        tone: allOk ? "healthy" : "error",
-        message: `Audit Chain (${tenantNameById(reqTenant)}): chain_intact=${String(res.chainIntact)}, openbao_hmacs=${String(res.openbaoHmacsVerified)}, entries=${String(res.verifiedEntryCount)}, WORM Merkle anchors=${String(res.verifiedAnchorCount)} (worm_verified=${String(res.wormAnchorsVerified)}).`,
-      })
-    } catch (err) {
-      if (activeTenantRef.current !== reqTenant) return
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Audit verification failed",
-      })
-    }
-  }
-
-  const handleSealMerkleAnchor = async () => {
-    if (!activeTenantId) return
-    const reqTenant = activeTenantId
-    try {
-      const res = await runWithResilientRpc(
-        "AuditService.SealMerkleAnchor",
-        (c, signal) =>
-          c.audit.sealMerkleAnchor(
-            {
-              tenantId: reqTenant,
-              maxBatchEntries: 512,
-            },
-            { signal },
-          ),
-      )
-      if (activeTenantRef.current !== reqTenant) return
-      setStatusMsg("Sealed S3 Object Lock WORM Merkle anchor")
-      setBanner({
-        tone: "healthy",
-        message: res.noUnanchoredEntries
-          ? "All audit ledger entries are already sealed in S3 Object Lock WORM anchors."
-          : `Sealed RFC-6962 WORM Merkle root ${res.anchor?.merkleRootSha256.slice(0, 18) ?? ""} to ${res.anchor?.wormObjectUri ?? ""}.`,
-      })
-      await queryClient.invalidateQueries({
-        queryKey: ["gov-merkle-anchors"],
-      })
-      await queryClient.invalidateQueries({ queryKey: ["gov-audit-entries"] })
-    } catch (err) {
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to seal Merkle anchor",
-      })
-    }
-  }
-
-  // W17: Key proofs by (tenantId, rangeKey), clear prior proof on failure, discard late responses on switch.
-  const handleInspectProof = async (seq: bigint) => {
-    if (!activeTenantId) return
-    const reqTenant = activeTenantId
-    const reqRange = auditRangeKey
-    const reqSeq = ++proofReqSeqRef.current
-    try {
-      const res = await runWithResilientRpc(
-        "AuditService.GetMerkleProof",
-        (c, signal) =>
-          c.audit.getMerkleProof(
-            {
-              tenantId: reqTenant,
-              tenantSeq: seq,
-            },
-            { signal },
-          ),
-      )
-      if (
-        reqSeq !== proofReqSeqRef.current ||
-        activeTenantRef.current !== reqTenant ||
-        auditRangeKeyRef.current !== reqRange
-      ) {
-        return
-      }
-      setActiveProofState({
-        tenantId: reqTenant,
-        rangeKey: reqRange,
-        seq,
-        proof: res,
-      })
-      setStatusMsg(
-        `Loaded RFC-6962 inclusion proof for sequence ${String(seq)}`,
-      )
-    } catch (err) {
-      if (
-        reqSeq !== proofReqSeqRef.current ||
-        activeTenantRef.current !== reqTenant
-      ) {
-        return
-      }
-      setActiveProofState(null)
-      setBanner({
-        tone: "error",
-        message:
-          err instanceof Error
-            ? err.message
-            : "Sequence is not yet sealed in a WORM Merkle anchor; seal an anchor first.",
-      })
-    }
-  }
-
-  const visibleProof =
-    activeProofState &&
-    activeProofState.tenantId === activeTenantId &&
-    activeProofState.rangeKey === auditRangeKey
-      ? activeProofState.proof
-      : null
 
   const tenantNameById = (id: string) =>
     authorizedTenants.find((t) => t.id === id)?.displayName ??
@@ -468,243 +162,13 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
         />
 
         <TabPanel idPrefix={tabPrefix} tabId="audit" activeTab={safeActiveTab}>
-          <div {...stylex.props(ui.columns)}>
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Hash-Chained Audit Ledger ({entries.length}
-                  {highestObservedSeq > 0n
-                    ? `, head #${String(highestObservedSeq)}`
-                    : ""}
-                  )
-                </h2>
-                <div {...stylex.props(styles.buttonRow)}>
-                  <Button
-                    compact
-                    disabled={!activeTenantId}
-                    onClick={() => void handleVerifyChainAndWorm()}
-                  >
-                    Verify Chain &amp; WORM
-                  </Button>
-                  {isMsp ? (
-                    <Button
-                      compact
-                      variant="primary"
-                      disabled={!activeTenantId}
-                      onClick={() => void handleSealMerkleAnchor()}
-                    >
-                      Seal WORM Merkle Anchor
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-
-              <form
-                onSubmit={handleApplyAuditRange}
-                {...stylex.props(ui.fieldRow)}
-              >
-                <div {...stylex.props(styles.rangeInputWrap)}>
-                  <label htmlFor={auditFromSeqId} {...stylex.props(ui.label)}>
-                    <span>From Seq</span>
-                    <input
-                      id={auditFromSeqId}
-                      name="fromSeq"
-                      required
-                      type="number"
-                      min={1}
-                      value={fromSeqInput}
-                      onChange={(e) => setFromSeqInput(e.target.value)}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                </div>
-                <div {...stylex.props(styles.rangeInputWrap)}>
-                  <label htmlFor={auditToSeqId} {...stylex.props(ui.label)}>
-                    <span>To Seq</span>
-                    <input
-                      id={auditToSeqId}
-                      name="toSeq"
-                      type="number"
-                      min={0}
-                      placeholder="latest"
-                      value={toSeqInput}
-                      onChange={(e) => setToSeqInput(e.target.value)}
-                      {...stylex.props(ui.field, ui.full)}
-                    />
-                  </label>
-                </div>
-                <div {...stylex.props(styles.buttonRow)}>
-                  <Button type="submit" compact disabled={!activeTenantId}>
-                    Apply Range
-                  </Button>
-                  <Button
-                    compact
-                    variant={
-                      auditRangeMode === "latest" ? "primary" : "secondary"
-                    }
-                    disabled={!activeTenantId}
-                    onClick={() => handleShiftAuditRange("latest")}
-                  >
-                    Latest
-                  </Button>
-                  <Button
-                    compact
-                    disabled={
-                      !activeTenantId ||
-                      auditEntriesQuery.isPending ||
-                      firstVisible <= 1n
-                    }
-                    onClick={() => handleShiftAuditRange("prev")}
-                  >
-                    Previous 100
-                  </Button>
-                  <Button
-                    compact
-                    disabled={
-                      !activeTenantId ||
-                      auditEntriesQuery.isPending ||
-                      lastVisible === 0n ||
-                      lastVisible >= highestObservedSeq
-                    }
-                    onClick={() => handleShiftAuditRange("next")}
-                  >
-                    Next 100
-                  </Button>
-                </div>
-              </form>
-
-              {auditEntriesQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    auditEntriesQuery.error instanceof Error
-                      ? auditEntriesQuery.error.message
-                      : "Failed to load audit ledger entries."
-                  }
-                />
-              ) : null}
-
-              <ResponsiveTableRegion
-                ariaLabelledBy={ledgerCaptionId}
-                maxHeight="16rem"
-              >
-                <table {...stylex.props(ui.table)}>
-                  <VisuallyHidden as="caption" id={ledgerCaptionId}>
-                    Per-tenant OpenBao HMAC audit ledger entries
-                  </VisuallyHidden>
-                  <thead>
-                    <tr>
-                      <SortableTh label="Seq" sortDirection="none" />
-                      <SortableTh label="Action" sortDirection="none" />
-                      <SortableTh label="Entry Hash" sortDirection="none" />
-                      <SortableTh label="Proof" sortDirection="none" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {entries.map((entry) => {
-                      const seq = entry.seal?.tenantSeq ?? 0n
-                      return (
-                        <tr key={String(seq)} {...stylex.props(ui.tableRow)}>
-                          <td {...stylex.props(ui.cell)}>#{String(seq)}</td>
-                          <td {...stylex.props(ui.cell)}>
-                            {entry.seal?.action}
-                          </td>
-                          <td {...stylex.props(ui.cell, ui.mono)}>
-                            {(entry.seal?.entryHash ?? "").slice(0, 18)}...
-                          </td>
-                          <td {...stylex.props(ui.cell)}>
-                            <Button
-                              compact
-                              disabled={!activeTenantId}
-                              aria-label={`Inspect Proof for sequence ${String(seq)}`}
-                              onClick={() => void handleInspectProof(seq)}
-                            >
-                              Inspect Proof
-                            </Button>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </ResponsiveTableRegion>
-            </section>
-
-            <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  S3 Object Lock WORM Merkle Anchors ({anchors.length})
-                </h2>
-                <StatusBadge tone="healthy">RFC-6962 COMPLIANCE</StatusBadge>
-              </div>
-
-              {anchorsQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    anchorsQuery.error instanceof Error
-                      ? anchorsQuery.error.message
-                      : "Failed to load WORM Merkle anchors."
-                  }
-                />
-              ) : null}
-
-              {anchors.map((a) => (
-                <div key={String(a.id)} {...stylex.props(ui.listItem)}>
-                  <div {...stylex.props(ui.rowBetween)}>
-                    <strong>
-                      Anchor #{String(a.id)} (seq {String(a.fromSeq)}..
-                      {String(a.toSeq)})
-                    </strong>
-                    <StatusBadge tone="accent">WORM Locked</StatusBadge>
-                  </div>
-                  <div {...stylex.props(ui.mono)}>
-                    Root: {a.merkleRootSha256}
-                  </div>
-                  <div {...stylex.props(ui.mono)}>{a.wormObjectUri}</div>
-                </div>
-              ))}
-
-              {visibleProof ? (
-                <div {...stylex.props(styles.proofBox)}>
-                  <div {...stylex.props(ui.rowBetween)}>
-                    <strong>
-                      RFC-6962 Inclusion Proof (Seq #
-                      {String(visibleProof.tenantSeq)},{" "}
-                      {tenantNameById(activeTenantId)})
-                    </strong>
-                    <StatusBadge
-                      tone={
-                        visibleProof.proofVerified &&
-                        visibleProof.wormObjectVerified
-                          ? "healthy"
-                          : "critical"
-                      }
-                    >
-                      {visibleProof.proofVerified &&
-                      visibleProof.wormObjectVerified
-                        ? "Root + WORM Verified"
-                        : "Verification Mismatch"}
-                    </StatusBadge>
-                  </div>
-                  <div {...stylex.props(ui.mono)}>
-                    Leaf (0x00 || entry_hash): {visibleProof.leafHashSha256}
-                  </div>
-                  {visibleProof.proofPath.map((step, idx) => (
-                    <div key={idx} {...stylex.props(ui.mono)}>
-                      Level {idx + 1} (0x01,{" "}
-                      {step.siblingIsLeft ? "left sibling" : "right sibling"}):{" "}
-                      {step.siblingHashSha256}
-                    </div>
-                  ))}
-                  <div {...stylex.props(ui.mono)}>
-                    Transit Sig:{" "}
-                    {visibleProof.anchor?.openbaoTransitSig ?? "n/a"}
-                  </div>
-                </div>
-              ) : null}
-            </section>
-          </div>
+          {safeActiveTab === "audit" && activeTenantId && (
+            <AuditHistory
+              tenantId={activeTenantId}
+              tenantName={tenantNameById(activeTenantId)}
+              seal={seal}
+            />
+          )}
         </TabPanel>
 
         <TabPanel
@@ -713,7 +177,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
           activeTab={safeActiveTab}
         >
           <UsageStatements
-            history={usage}
+            active={safeActiveTab === "metering"}
             tenantId={activeTenantId}
             tenantName={tenantNameById(activeTenantId)}
             draft={statementDraft}

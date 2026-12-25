@@ -120,6 +120,14 @@ Each tab imports a non-extractable key with a 15-minute lease. Renewal starts on
 
 When renewal fails, the tab retries until the original deadline. A suspended page checks the deadline when it resumes. The **Workspace paused** screen replaces the workspace on expiry. The browser clears the in-memory key, rows and query results. Select **Retry connection** to obtain a new lease. You can continue if your sign-in is still valid. Save work promptly because a workspace reset can discard unsent drafts.
 
+### Audit history
+
+In **Governance & Audit**, choose a tenant and open **Audit history**. The ledger shows the latest 100 entries in sequence order. Its head is the newest sequence at the time of that read. Choose **Latest** to refresh it, **Previous 100** or **Next 100** to move from the displayed range, or **Find entries by sequence** to look up a particular interval. Enter the same sequence twice for one entry. The browser requests metadata only.
+
+Choose **Inspect** to check an entry against its sealed batch. A recent entry may still be waiting for its first seal. A proof identifies one entry. **Verify full ledger** checks the entire chain and all sealed batches, regardless of the displayed range. A failed check and an unavailable check have separate messages. Expand a sealed batch to see the Merkle root, bundle digest and object location.
+
+**Seal next batch** is available to MSP operators and leads. Review the tenant name and UUID before confirming. This permanently archives the oldest waiting entries, up to 512 for a new batch. A pending batch keeps its original range. After a lost reply, choose **Retry sealing** in the same tenant workspace to recover the result. Switching tenants or leaving the workspace discards the browser's retry key. Check the sealed batches before starting another request. The [operator guide](../operations/stateful-services.md#audit-history-and-manual-sealing) covers CLI recovery. Demo mode simulates the workflow without writing objects or verifying evidence.
+
 ### Temporary access
 
 The shell and portal share one tenant directory per actor, role and tenant binding. The primary list contains accessible tenants. A compliance auditor receives only names and IDs. Operators see eligible restricted tenants under **Request temporary access** in the header. Active grants appear with a temporary access label. The portal and workspace selectors only offer accessible tenants. When a selected organization disappears from the portal, choose another one to continue. Revoked organizations lose their local drafts.

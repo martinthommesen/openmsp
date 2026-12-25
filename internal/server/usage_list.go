@@ -34,11 +34,11 @@ func (s *ControlPlaneServer) usageSession(ctx context.Context, caller CallerPrin
 			return empty, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid usage tenant"))
 		}
 		if caller.Role == "compliance_auditor" {
-			t, exists, _, meta, err := s.canInspectAuditTenantContext(ctx, caller, tid, minZed)
+			t, access, err := s.State.tenantAuditAccess(ctx, caller, tid, minZed)
 			if err != nil {
 				return empty, err
 			}
-			if !exists || !meta || t.GetStatus() == v1.TenantStatus_TENANT_STATUS_SHREDDED {
+			if access == auditDenied || t.GetStatus() == v1.TenantStatus_TENANT_STATUS_SHREDDED {
 				return empty, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor is not authorized for tenant"))
 			}
 		} else if err := s.State.CheckPermissionContext(ctx, caller, tid, PermReadOperational, false, minZed); err != nil {

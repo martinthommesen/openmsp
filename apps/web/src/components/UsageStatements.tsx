@@ -98,7 +98,7 @@ const styles = stylex.create({
   csv: { whiteSpace: "pre-wrap", margin: 0 },
 })
 
-export function useUsageHistory(tenantId: string) {
+function useUsageHistory(tenantId: string, active: boolean) {
   const { persona } = useShellContext()
   const query = useInfiniteQuery({
     queryKey: [
@@ -108,7 +108,7 @@ export function useUsageHistory(tenantId: string) {
       persona.role,
       "history",
     ],
-    enabled: Boolean(tenantId),
+    enabled: active && Boolean(tenantId),
     initialPageParam: "",
     queryFn: ({ pageParam, signal }) =>
       listTenantUsageStatements(
@@ -134,19 +134,19 @@ export function useUsageHistory(tenantId: string) {
 type Draft = ReturnType<typeof useDraft>
 
 export function UsageStatements({
-  history,
+  active,
   tenantId,
   tenantName,
   draft,
 }: {
-  readonly history: ReturnType<typeof useUsageHistory>
+  readonly active: boolean
   readonly tenantId: string
   readonly tenantName: string
   readonly draft: Draft
 }) {
   const caption = useId()
   const { persona } = useShellContext()
-  const { query, statements, total } = history
+  const { query, statements, total } = useUsageHistory(tenantId, active)
   const historyId = useId()
   const detailsId = useId()
   const table = useRef<HTMLTableSectionElement>(null)

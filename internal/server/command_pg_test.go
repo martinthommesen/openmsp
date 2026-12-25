@@ -195,7 +195,7 @@ func TestPostgresSealRetryKeepsOriginalRangeAfterBackgroundRecovery(t *testing.T
 	if err != nil || replay.Msg.Anchor.Id != recovered.Id || replay.Msg.Anchor.ToSeq != 1 {
 		t.Fatalf("retry sealed a second range: %v %v", replay, err)
 	}
-	if list, err := st.PGStore.ListMerkleAnchors(ctx, sess, tenant); err != nil || len(list) != 1 {
+	if list, total, err := st.PGStore.ListMerkleAnchors(ctx, sess, tenant, postgres.AnchorWindow{Limit: 2, IncludeTotal: true}); err != nil || len(list) != 1 || total != 1 {
 		t.Fatalf("anchors after replay: %v %v", list, err)
 	}
 }

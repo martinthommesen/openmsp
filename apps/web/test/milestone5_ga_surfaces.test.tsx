@@ -118,9 +118,13 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       await router.navigate({ to: "/governance-audit" })
     })
     await waitFor(() => {
-      expect(host.textContent).toContain("S3 Object Lock WORM Merkle Anchors")
+      expect(host.textContent).toContain("Choose a target tenant to inspect audit history")
     })
     await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
+    await waitFor(() => {
+      expect(host.textContent).toContain("Sealed batches (1)")
+      expect(host.textContent).toContain("head #5")
+    })
 
     const meteringTab = await waitFor(() => {
       const tab = Array.from(host.querySelectorAll('[role="tab"]')).find((el) =>
@@ -2196,13 +2200,14 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             return { headSeq, entries }
           }
           return {
+            headSeq: 1n,
             entries: [
               {
                 seal: {
                   tenantId: TENANT_B,
-                  tenantSeq: 105n,
+                  tenantSeq: 1n,
                   action: "work_item.created",
-                  entryHash: "hash-b-105-abcdef1234567890",
+                  entryHash: "hash-b-1",
                 },
               },
             ],
@@ -2217,7 +2222,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             return {
               tenantSeq: req.tenantSeq,
               leafHashSha256: "leaf-tenant-a-stale",
-              entryHashSha256: "entry-tenant-a",
+              entryHashSha256: "hash-a-" + req.tenantSeq,
+              anchor: { tenantId: TENANT_A, id: 1n, fromSeq: 9906n, toSeq: 10005n, merkleRootSha256: "root-a", wormObjectUri: "s3://archive/a" },
               proofPath: [],
               proofVerified: true,
               wormObjectVerified: true,
@@ -2226,7 +2232,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           return {
             tenantSeq: req.tenantSeq,
             leafHashSha256: "leaf-tenant-b",
-            entryHashSha256: "entry-tenant-b",
+            entryHashSha256: "hash-b-1",
+            anchor: { tenantId: TENANT_B, id: 1n, fromSeq: 1n, toSeq: 1n, merkleRootSha256: "root-b", wormObjectUri: "s3://archive/b" },
             proofPath: [],
             proofVerified: true,
             wormObjectVerified: true,
@@ -2314,6 +2321,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       inspectBtn.click()
     })
+    await waitFor(() => expect(resolveDelayedProofA).toBeTypeOf("function"))
     await selectTargetTenant(host, TENANT_B)
     await act(async () => {
       resolveDelayedProofA?.(undefined)
@@ -2321,6 +2329,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await waitFor(() => {
       expect(host.textContent).toContain("Scoped: Beta Energy ASA")
     })
+    await waitFor(() => expect(proofs()[0]?.getAttribute("aria-label")).toBe("Inspect Proof for sequence 1"))
+    expect(host.querySelector("dialog[open]")).toBeNull()
     expect(host.textContent).not.toContain("leaf-tenant-a-stale")
 
     // Switch back to Tenant A and check Metering (W28, W29, W31)

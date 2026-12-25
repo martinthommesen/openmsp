@@ -132,6 +132,15 @@ func isInteractiveStdin() bool {
 	return (st.Mode() & os.ModeCharDevice) != 0
 }
 
+func commandKey(raw string) string {
+	if key := strings.TrimSpace(raw); key != "" {
+		return key
+	}
+	key := id.NewV7()
+	fmt.Fprintf(os.Stderr, "Retry this command with --idempotency-key %s if the response is lost.\n", key)
+	return key
+}
+
 func main() {
 	var (
 		serverURL         string
@@ -494,14 +503,6 @@ func main() {
 
 	var jitKey string
 	jitCmd.PersistentFlags().StringVar(&jitKey, "idempotency-key", "", "Use the same key and arguments to retry a timed-out request, decision or revocation")
-	commandKey := func() string {
-		if key := strings.TrimSpace(jitKey); key != "" {
-			return key
-		}
-		key := id.NewV7()
-		fmt.Fprintf(os.Stderr, "Retry this command with --idempotency-key %s if the response is lost.\n", key)
-		return key
-	}
 
 	var jitTenant, jitTicket, jitReason string
 	var jitDuration int32
@@ -515,7 +516,7 @@ func main() {
 			}
 			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.RequestJitElevation(cmd.Context(), connect.NewRequest(&v1.RequestJitElevationRequest{
-				IdempotencyKey:     commandKey(),
+				IdempotencyKey:     commandKey(jitKey),
 				TenantId:           jitTenant,
 				VerifiedWorkItemId: jitTicket,
 				DurationSeconds:    jitDuration,
@@ -586,7 +587,7 @@ func main() {
 				return errors.New("--reason is required for a temporary access decision")
 			}
 			res, err := ic.DecideApprovalRequest(cmd.Context(), connect.NewRequest(&v1.DecideApprovalRequestRequest{
-				IdempotencyKey:           commandKey(),
+				IdempotencyKey:           commandKey(jitKey),
 				TenantId:                 jitApproveTenant,
 				ApprovalRequestId:        jitApprovalID,
 				ExpectedPayloadJcsSha256: expectedSHA,
@@ -622,7 +623,7 @@ func main() {
 			}
 			c := openmspv1connect.NewPartyServiceClient(hc, serverURL, opt)
 			res, err := c.RevokeJitElevation(cmd.Context(), connect.NewRequest(&v1.RevokeJitElevationRequest{
-				IdempotencyKey: commandKey(),
+				IdempotencyKey: commandKey(jitKey),
 				TenantId:       jitRevokeTenant,
 			}))
 			if err != nil {
@@ -773,32 +774,43 @@ func main() {
 	}
 	auditVerifyCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug to verify")
 
+	var sealKey, sealTenant string
 	auditSealCmd := &cobra.Command{
 		Use:   "seal-anchor",
-		Short: "Seal unanchored audit_ledger entries into an OpenBao-signed RFC-6962 S3 Object Lock WORM Merkle anchor",
+		Short: "Seal one batch of audit entries in immutable storage",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			sealTenant = strings.TrimSpace(sealTenant)
+			if sealTenant == "" {
+				return errors.New("--tenant must be a tenant UUID or slug")
+			}
 			opt, err := clientOpts(cmd.Context())
 			if err != nil {
 				return err
 			}
 			c := openmspv1connect.NewAuditServiceClient(hc, serverURL, opt)
 			res, err := c.SealMerkleAnchor(cmd.Context(), connect.NewRequest(&v1.SealMerkleAnchorRequest{
-				TenantId: auditTenant,
+				IdempotencyKey: commandKey(sealKey),
+				TenantId:       sealTenant,
 			}))
 			if err != nil {
 				return err
 			}
-			if res.Msg.NoUnanchoredEntries || res.Msg.Anchor == nil {
-				fmt.Printf("Tenant %s: all audit_ledger entries are already anchored in WORM storage\n", auditTenant)
+			a := res.Msg.Anchor
+			if res.Msg.NoUnanchoredEntries && a == nil {
+				fmt.Printf("Tenant %s had no entries waiting to be sealed when this request ran.\n", sealTenant)
 				return nil
 			}
-			a := res.Msg.Anchor
-			fmt.Printf("Sealed WORM Merkle Anchor id=%d range=[%d..%d] root=%s uri=%s\n",
+			if res.Msg.NoUnanchoredEntries || a.GetId() <= 0 || a.TenantId == "" || a.FromSeq <= 0 || a.ToSeq < a.FromSeq || id.IsUUID(sealTenant) && !strings.EqualFold(a.TenantId, sealTenant) {
+				return errors.New("inconsistent seal receipt. Retry with the same idempotency key")
+			}
+			fmt.Printf("Tenant %s sealed batch %d, entries %d–%d, root=%s uri=%s\n", a.TenantId,
 				a.Id, a.FromSeq, a.ToSeq, a.MerkleRootSha256, a.WormObjectUri)
 			return nil
 		},
 	}
-	auditSealCmd.Flags().StringVar(&auditTenant, "tenant", id.DemoTenantFjordBankID, "Tenant UUID or slug to anchor")
+	auditSealCmd.Flags().StringVar(&sealKey, "idempotency-key", "", "Reuse this key and tenant to recover the original batch after a lost reply")
+	auditSealCmd.Flags().StringVar(&sealTenant, "tenant", "", "Tenant UUID or slug to anchor")
+	_ = auditSealCmd.MarkFlagRequired("tenant")
 
 	auditProofCmd := &cobra.Command{
 		Use:   "proof",

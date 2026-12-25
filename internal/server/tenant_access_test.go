@@ -34,6 +34,14 @@ func TestPostgresEmbeddedTenantAccess(t *testing.T) {
 			}
 		}
 	}
+	checkAudit := func(want bool) {
+		t.Helper()
+		org, access, err := st.tenantAuditAccess(ctx, lead, tenant, "")
+		if err != nil || org == nil || (access == auditFull) != want || !want && access != auditDenied {
+			t.Errorf("audit history access want %v: access=%v error=%v", want, access, err)
+		}
+	}
+	checkAudit(true)
 	check(lead, PermManageTenantAdmin, true)
 	check(lead, Permission(123), false)
 	check(CallerPrincipal{SubjectID: id.NewV7(), Role: "client_admin", BoundTenantID: root}, PermManageTenantAdmin, false)
@@ -48,6 +56,7 @@ func TestPostgresEmbeddedTenantAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(lead, PermReadOperational, false)
+	checkAudit(false)
 	check(CallerPrincipal{SubjectID: id.NewV7(), Role: "client_admin", BoundTenantID: tenant}, PermReadPortal, true)
 	grant := func(expiry time.Time) {
 		t.Helper()
@@ -57,13 +66,16 @@ func TestPostgresEmbeddedTenantAccess(t *testing.T) {
 	}
 	grant(time.Now().Add(-time.Minute))
 	check(lead, PermReadOperational, false)
+	checkAudit(false)
 	grant(time.Now().Add(time.Minute))
 	check(lead, PermReadOperational, true)
+	checkAudit(true)
 	check(CallerPrincipal{SubjectID: id.NewV7(), Role: "msp_operator"}, PermReadOperational, false)
 	if _, err = st.Authz.RevokeJITElevation(ctx, tenant, lead.SubjectID); err != nil {
 		t.Fatal(err)
 	}
 	check(lead, PermReadOperational, false)
+	checkAudit(false)
 	worker := CallerPrincipal{SubjectID: id.NewV7(), Role: "system_temporal_worker"}
 	check(worker, PermAgentExecution, false)
 	role := &v1.PartyRole{TenantId: tenant, RoleName: "Autonomous triage", SpicedbRelation: "active_agent", EngagedSubjectId: worker.SubjectID}

@@ -214,7 +214,8 @@ func TestMilestone4VerifiedAttachmentsXSSBlockOrphanReaperAndWORMMerkleProofs(t 
 
 	// 4. Seal WORM RFC-6962 Merkle Anchor over newly appended audit entries & verify inclusion proofs!
 	sealRes, err := auditClient.SealMerkleAnchor(ctx, connect.NewRequest(&v1.SealMerkleAnchorRequest{
-		TenantId: id.DemoTenantFjordBankID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
 	}))
 	if err != nil || sealRes.Msg.NoUnanchoredEntries || sealRes.Msg.Anchor == nil {
 		t.Fatalf("SealMerkleAnchor failed: err=%v res=%+v", err, sealRes)
@@ -475,7 +476,8 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 
 	// 3. Manual SealMerkleAnchor restricted to MSP; idempotency_key dedupes; ListWORMObjects catches tail truncation!
 	if _, err := auditClientIT.SealMerkleAnchor(ctx, connect.NewRequest(&v1.SealMerkleAnchorRequest{
-		TenantId: id.DemoTenantFjordBankID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
 	})); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("expected client_it_staff SealMerkleAnchor to fail PermissionDenied, got %v", err)
 	}

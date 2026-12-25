@@ -311,9 +311,12 @@ message ListAuditEntriesRequest {
   string tenant_id = 1;
   int64 from_seq = 2;
   int64 to_seq = 3;
-  // The default window is 100 entries. The server caps pages at 500.
+  // Pages default to 100 entries, capped at 500. Use next_page_token with
+  // the same tenant, bounds and direction. Request a total count explicitly.
   PageRequest page = 4;
   bool descending = 5;
+  // Skip loading and decrypting forensic payloads, including for full readers.
+  bool metadata_only = 6;
 }
 
 message ListAuditEntriesResponse {
@@ -323,10 +326,11 @@ message ListAuditEntriesResponse {
   int64 head_seq = 3;
 }
 
+// Verification covers the complete ledger and its sealed batches for a tenant.
 message VerifyAuditChainRequest {
+  reserved 2, 3;
+  reserved "from_seq", "to_seq";
   string tenant_id = 1;
-  int64 from_seq = 2;
-  int64 to_seq = 3;
 }
 
 message VerifyAuditChainResponse {
@@ -339,6 +343,8 @@ message VerifyAuditChainResponse {
   int64 corrupted_anchor_id = 7;
 }
 
+// Sealed batches, newest ending sequence first. Resume with the opaque
+// next_page_token or start at an offset. Request a total count explicitly.
 message ListMerkleAnchorsRequest {
   string tenant_id = 1;
   PageRequest page = 2;
@@ -350,6 +356,8 @@ message ListMerkleAnchorsResponse {
 }
 
 message SealMerkleAnchorRequest {
+  // Required. Retry the same request with the same key to resume the original
+  // batch or replay the original empty result, even after a new entry arrives.
   string idempotency_key = 1;
   string tenant_id = 2;
   int32 max_batch_entries = 3;

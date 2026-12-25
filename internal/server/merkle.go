@@ -548,22 +548,25 @@ func (s *ControlPlaneServer) SealMerkleAnchor(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
-	if !caller.IsMSP() && !caller.IsWorker() {
+	if !caller.IsMSP() {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("manual WORM Merkle anchor sealing is restricted to MSP operators"))
 	}
 	minZed := ExtractMinZedToken(req.Header())
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	tenant, exists, canFull, _, authErr := s.canInspectAuditTenantContext(ctx, caller, tenantID, minZed)
+	tenant, access, authErr := s.State.tenantAuditAccess(ctx, caller, tenantID, minZed)
 	if authErr != nil {
 		return nil, authErr
 	}
-	if !exists || tenant == nil {
+	if tenant == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
 	}
-	if !canFull {
+	if access != auditFull {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("active full audit or JIT elevation required to seal Merkle anchors on tenant"))
 	}
 
+	if strings.TrimSpace(req.Msg.IdempotencyKey) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("idempotency_key is required to seal an audit batch"))
+	}
 	return s.State.sealRequestedRange(ctx, caller, tenant.Id, req.Msg)
 }
 
@@ -610,42 +613,18 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	if req.Msg.TenantSeq <= 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_seq must be >= 1"))
 	}
-	tenantID, fErr := s.resolveAuditTargetTenantFenced(ctx, caller, req.Msg.TenantId)
-	if fErr != nil {
-		return nil, fErr
+	reader, err := s.auditReader(ctx, caller, req.Msg.TenantId, ExtractMinZedToken(req.Header()))
+	if err != nil {
+		return nil, err
 	}
-	minZed := ExtractMinZedToken(req.Header())
-	tenant, exists, canFull, canMeta, authErr := s.canInspectAuditTenantContext(ctx, caller, tenantID, minZed)
-	if authErr != nil {
-		return nil, authErr
-	}
-	if !exists || tenant == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("tenant not found"))
-	}
-	if !canFull && !canMeta {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("merkle proof access denied"))
-	}
-
 	var (
 		anchor *v1.MerkleAnchorView
 		entry  audit.Entry
-		sess   postgres.SessionContext
 	)
 
 	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		scope := postgres.MapRoleToScopeMode(caller.Role)
-		if canMeta && scope == "client_approver" {
-			scope = "compliance_auditor"
-		}
-		sess = postgres.SessionContext{
-			ScopeMode:           scope,
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenant.Id},
-		}
 		var gErr error
-		anchor, entry, gErr = s.State.PGStore.GetMerkleAnchorAndEntryForSeq(ctx, sess, tenant.Id, req.Msg.TenantSeq)
+		anchor, entry, gErr = s.State.PGStore.GetMerkleAnchorAndEntryForSeq(ctx, reader.session, reader.tenantID, req.Msg.TenantSeq)
 		if gErr != nil {
 			if errors.Is(gErr, pgx.ErrNoRows) {
 				return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("audit sequence %d has not been sealed into a WORM Merkle anchor yet", req.Msg.TenantSeq))
@@ -654,7 +633,7 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 		}
 	} else {
 		s.State.mu.RLock()
-		for _, a := range s.State.merkleAnchors[tenant.Id] {
+		for _, a := range s.State.merkleAnchors[reader.tenantID] {
 			if a.FromSeq <= req.Msg.TenantSeq && a.ToSeq >= req.Msg.TenantSeq {
 				anchor = proto.Clone(a).(*v1.MerkleAnchorView)
 				break
@@ -664,7 +643,7 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 		if anchor == nil {
 			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("audit sequence %d has not been sealed into a WORM Merkle anchor yet", req.Msg.TenantSeq))
 		}
-		entries := s.State.AuditLedger.List(tenant.Id, req.Msg.TenantSeq, req.Msg.TenantSeq)
+		entries := s.State.AuditLedger.List(reader.tenantID, req.Msg.TenantSeq, req.Msg.TenantSeq)
 		if len(entries) == 0 {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("audit entry not found"))
 		}
@@ -679,7 +658,7 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	if s.State.ObjectStore == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("object storage is not initialized"))
 	}
-	if _, ok := extractWORMMerkleKey(anchor.WormObjectUri, s.State.ObjectStore.AuditWORMBucket(), tenant.Id); !ok {
+	if _, ok := extractWORMMerkleKey(anchor.WormObjectUri, s.State.ObjectStore.AuditWORMBucket(), reader.tenantID); !ok {
 		return nil, connect.NewError(connect.CodeDataLoss, errors.New("recorded WORM object URI does not match tenant audit WORM prefix"))
 	}
 	rawBundle, _, wErr := s.State.ObjectStore.GetWORMObject(ctx, anchor.WormObjectUri)
@@ -689,10 +668,10 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 		}
 		return nil, connect.NewError(connect.CodeDataLoss, fmt.Errorf("fetch WORM Merkle bundle %s: %w", anchor.WormObjectUri, wErr))
 	}
-	bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, anchor.WormBundleSha256, tenant.Id, anchor.FromSeq, anchor.ToSeq, anchor.MerkleRootSha256)
+	bundle, pErr := audit.ParseAndValidateWORMBundle(rawBundle, anchor.WormBundleSha256, reader.tenantID, anchor.FromSeq, anchor.ToSeq, anchor.MerkleRootSha256)
 	wormOK := pErr == nil && strings.TrimSpace(bundle.OpenBaoTransitSig) == strings.TrimSpace(anchor.OpenbaoTransitSig)
 	if wormOK {
-		sigOK, err := s.State.verifyMerkleRootSignature(ctx, tenant.Id, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
+		sigOK, err := s.State.verifyMerkleRootSignature(ctx, reader.tenantID, bundle.FromSeq, bundle.ToSeq, bundle.MerkleRootSHA256, bundle.OpenBaoTransitSig)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("verify stored signature: %w", err))
 		}
@@ -705,12 +684,12 @@ func (s *ControlPlaneServer) GetMerkleProof(ctx context.Context, req *connect.Re
 	} else {
 		// Query under caller's own authorized `sess` (NEVER `system_projector`) so proof_verified vs worm_object_verified distinguishes DB vs WORM corruption.
 		if s.State.PGStore != nil {
-			leafHashes, err = s.State.PGStore.ListAuditEntryHashesInRange(ctx, sess, tenant.Id, anchor.FromSeq, anchor.ToSeq)
+			leafHashes, err = s.State.PGStore.ListAuditEntryHashesInRange(ctx, reader.session, reader.tenantID, anchor.FromSeq, anchor.ToSeq)
 			if err != nil {
 				return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("read audit proof entries: %w", err))
 			}
 		} else {
-			for _, e := range s.State.AuditLedger.List(tenant.Id, anchor.FromSeq, anchor.ToSeq) {
+			for _, e := range s.State.AuditLedger.List(reader.tenantID, anchor.FromSeq, anchor.ToSeq) {
 				leafHashes = append(leafHashes, e.EntryHash)
 			}
 		}

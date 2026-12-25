@@ -253,6 +253,14 @@ An MSP lead can retire a customer tenant. Provider root tenants cannot be retire
 
 Before upgrading, reconcile pending `shred_tenant` deliveries with retention obligations. Recovery rechecks holds before deleting any files or keys. Review SCIM data retained for previously shredded tenants separately under your deletion policy. Bootstrap provisions a key only on tenant creation. It will not replace a lost key or reseed an offboarding or shredded demo tenant. Disable demo seeding on a retained installation.
 
+### Audit history and manual sealing
+
+Upgrade the API, web app and CLI together. Drop saved page tokens for `ListAuditEntries` and `ListMerkleAnchors` and restart each list from its first page. The RPCs return up to 100 records by default and accept a maximum page size of 500. Set `include_total_count` for the current total. Use either `offset` or `page_token`. Keep the same tenant, sequence bounds and direction when resuming. Each page reads the current head. New records cannot displace the next entry in a descending traversal. Batches are ordered by ending sequence, newest first.
+
+`VerifyAuditChain` always covers the tenant's entire ledger and its sealed batches. Remove `from_seq` and `to_seq` from verification requests. To look up a particular entry, use `ListAuditEntries` with both bounds set to that sequence. Set `metadata_only` to skip forensic payloads, as the browser does. Use `GetMerkleProof` for inclusion in a sealed batch. Entries awaiting sealing have no proof yet.
+
+Manual sealing requires an MSP operator or lead with current full ledger access, including active temporary access on restricted tenants. Run `openmsp audit seal-anchor --tenant <tenant-uuid>`. Record the key printed before the request. If the reply is lost, repeat the same command as the same actor with `--idempotency-key <original-key>`. API callers must supply `idempotency_key` and keep the request unchanged on retry. A retry resumes the original batch even if the background job finished sealing it. An empty receipt describes the original request time. Use a fresh key for the next batch. The CLI requests the server default of 256 entries, the browser requests 512, and the server caps a new batch at 2,048 entries. An existing pending batch keeps its reserved range.
+
 ### Audit verification after offboarding
 
 Record the tenant UUID before offboarding. After shredding, a compliance auditor can still verify the chain, check Merkle proofs and read audit metadata for that UUID. The check uses the owning provider’s current `audit_hash_chain_metadata` permission. Keep the provider’s audit keys and anchor objects available. Tenant memberships and forensic payloads are unavailable. Do not restore deleted relationships to run verification.

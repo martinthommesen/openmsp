@@ -1275,17 +1275,28 @@ func (s *Store) VerifyAuditChainAndAnchorsSnapshot(ctx context.Context, sess Ses
 	return snap, nil
 }
 
-func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.MerkleAnchorView, error) {
+type AnchorWindow struct {
+	Before        int64
+	Offset, Limit int
+	IncludeTotal  bool
+}
+
+func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tenantID string, w AnchorWindow) ([]*v1.MerkleAnchorView, int64, error) {
 	var out []*v1.MerkleAnchorView
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	var total int64
+	err := s.WithTxOptions(ctx, sess, snapshotReadOptions(w.IncludeTotal), func(tx pgx.Tx) error {
+		const from = ` FROM public.audit_merkle_anchors
+                  WHERE tenant_id=$1::uuid AND upper(seal_status)='SEALED'`
+		if w.IncludeTotal {
+			if err := tx.QueryRow(ctx, `SELECT count(*)`+from, tenantID).Scan(&total); err != nil {
+				return err
+			}
+		}
 		rows, err := tx.Query(ctx, `
-			SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig,
-			       worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at
-			  FROM public.audit_merkle_anchors
-			 WHERE tenant_id = $1::UUID
-			   AND upper(seal_status) = 'SEALED'
-			 ORDER BY id DESC
-		`, tenantID)
+            SELECT id, tenant_id::TEXT, from_seq, to_seq, merkle_root_sha256, openbao_transit_sig,
+                   worm_object_uri, COALESCE(worm_bundle_sha256, ''), anchored_at`+from+`
+               AND ($2::bigint=0 OR to_seq<$2)
+             ORDER BY to_seq DESC OFFSET $3 LIMIT $4`, tenantID, w.Before, w.Offset, w.Limit)
 		if err != nil {
 			return err
 		}
@@ -1304,7 +1315,7 @@ func (s *Store) ListMerkleAnchors(ctx context.Context, sess SessionContext, tena
 		}
 		return rows.Err()
 	})
-	return out, err
+	return out, total, err
 }
 
 // PendingMerkleSealIntent represents a durable two-phase `PENDING_SEAL` anchor range persisted

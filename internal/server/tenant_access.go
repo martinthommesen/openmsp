@@ -344,6 +344,20 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 		return connect.NewError(connect.CodePermissionDenied, fmt.Errorf("tenant %q has been cryptographically shredded", tenantID))
 	}
 
+	return s.checkTenantGrant(ctx, caller, t, spicePerm, fullyConsistent, minZedTokens...)
+}
+
+// Call after resolving a live tenant and checking the caller's role and tenant binding.
+func (s *State) checkTenantGrant(ctx context.Context, caller CallerPrincipal, t *v1.Tenant, spicePerm string, fullyConsistent bool, minZedTokens ...string) error {
+	useSpice := s.Drivers.Authz == drivers.AuthzSpiceDB
+	if !useSpice && s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if !s.tenantPermissionLocked(caller, t.Id, spicePerm) {
+			return tenantAccessDenied(t.Id)
+		}
+		return nil
+	}
 	if ok, err := s.clientGrant(ctx, caller, spicePerm); err != nil {
 		return err
 	} else if !ok {

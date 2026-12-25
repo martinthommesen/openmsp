@@ -803,6 +803,7 @@ cel_rules:
 
 	// Seal S3 Object Lock WORM Merkle Anchor in SeaweedFS & verify intact audit chain!
 	if _, err := auditClient.SealMerkleAnchor(ctx, connect.NewRequest(&v1.SealMerkleAnchorRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		MaxBatchEntries: 512,
 	})); err != nil {

@@ -1490,7 +1490,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       { path: "/integrations", expectedText: "Connector Bindings" },
       {
         path: "/governance-audit",
-        expectedText: "S3 Object Lock WORM Merkle Anchors",
+        expectedText: "Audit history",
       },
       { path: "/portal", expectedText: "Service catalog" },
       { path: "/auth/callback", expectedText: "Sign-in failed" },

@@ -1274,6 +1274,7 @@ export const listAuditLedger = async (
       c.audit.listAuditEntries(
         {
           tenantId: params.tenantId,
+          metadataOnly: true,
           fromSeq: params.fromSeq ?? 0n,
           toSeq: params.toSeq ?? 0n,
           descending: params.descending ?? false,

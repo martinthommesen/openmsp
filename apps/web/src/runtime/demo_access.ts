@@ -126,7 +126,7 @@ export function demoAccess(persona: () => ActivePersona, command: DemoCommand) {
     if (tenant && accessible(tenant, actor)) return actor.role
   }
 
-  function usageScope(raw: string) {
+  function reportingScope(raw: string) {
     const tenant = findTenant(raw)
     const actor = persona()
     if (
@@ -251,5 +251,5 @@ export function demoAccess(persona: () => ActivePersona, command: DemoCommand) {
       },
     } satisfies Partial<ServiceImpl<typeof PartyService>>
   }
-  return { roleFor, activeOrganizations, usageScope, services }
+  return { roleFor, activeOrganizations, reportingScope, services }
 }

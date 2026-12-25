@@ -467,6 +467,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	// 5. S3 Object Lock WORM RFC-6962 Merkle Anchoring + Proof + CLI Verify
 	// =========================================================================
 	sealRes, err := auditPod1.SealMerkleAnchor(ctx, connect.NewRequest(&v1.SealMerkleAnchorRequest{
+		IdempotencyKey:  id.NewV7(),
 		TenantId:        id.DemoTenantFjordBankID,
 		MaxBatchEntries: 256,
 	}))

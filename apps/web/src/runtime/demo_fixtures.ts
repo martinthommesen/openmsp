@@ -1,3 +1,4 @@
+import { demoAudit } from "./demo_audit"
 import { demoAccess } from "./demo_access"
 import { bankingPolicyID, demoSla } from "./demo_sla"
 import { initialTeams, demoTeams } from "./demo_teams"
@@ -42,7 +43,6 @@ import {
   type MaintenanceWindow,
   MaintenanceWindowKind,
   makeClientsFromTransport,
-  type MerkleAnchorView,
   newUuidV7,
   type OpenMspClients,
   OperationsService,
@@ -334,28 +334,6 @@ export const createDemoFallbackClients = (
       lastHttpStatus: 503,
     },
   ]
-  const localAuditHashes = [
-    "3a1f9c02e4b8d1776c9a04e2b3f1d8c7a6b5e4d3c2b1a09f8e7d6c5b4a3f2e1d",
-    "7c4e8a91b2d3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
-    "9f0c81b3a12e7744c0b8f391a6d2e4185566778899aabbccddeeff0011223344",
-    "c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a",
-  ]
-  const localMerkleAnchors: Array<MerkleAnchorView> = [
-    {
-      $typeName: "openmsp.v1.MerkleAnchorView",
-      id: 1n,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      fromSeq: 1n,
-      toSeq: 4n,
-      merkleRootSha256:
-        "e4a8d91c72b6f03519c4e28a7b6d5f4e3c2b1a0987654321fedcba9876543210",
-      openbaoTransitSig:
-        "vault:v1:MEUCIQDfjordbankMerkleRootTransitSigBase64==",
-      wormObjectUri: `s3://openmsp-audit-worm/merkle-anchors/${DEMO_IDS.tenantFjordBank}/000000000001-000000000004.jcs.json`,
-      wormBundleSha256:
-        "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
-    },
-  ]
   const approvals = demoApprovals(
     hooks.getCurrentPersona,
     roleFor,
@@ -561,7 +539,7 @@ export const createDemoFallbackClients = (
         findVisibleTicket,
         demoCommand,
       ),
-      ...demoUsage(access.usageScope, demoCommand),
+      ...demoUsage(access.reportingScope, demoCommand),
     })
 
     service(IntelligenceService, {
@@ -755,109 +733,7 @@ export const createDemoFallbackClients = (
       },
     })
 
-    service(AuditService, {
-      listAuditEntries: (req) => {
-        const allEntries = localAuditHashes.map((h, i) => ({
-          seal: {
-            tenantId: req.tenantId || DEMO_IDS.tenantFjordBank,
-            tenantSeq: BigInt(i + 1),
-            prevHash: i === 0 ? "GENESIS" : localAuditHashes[i - 1]!,
-            entryHash: h,
-            openbaoTransitHmac: `vault:v1:hmac-sha256-${h.slice(0, 16)}`,
-            action:
-              i === 0
-                ? "tenant.bootstrap"
-                : i === 1
-                  ? "alarm.correlate"
-                  : i === 2
-                    ? "agent.opa_gate"
-                    : "approval.quorum_opened",
-            actorPseudonymId:
-              i < 2 ? DEMO_IDS.actorSystem : DEMO_IDS.actorAstrid,
-          },
-          spicedbZedToken: `zed-${100 + i}`,
-          opaDecisionId: `opa-dec-${200 + i}`,
-          decryptedForensicPayloadJson:
-            !roleFor(req.tenantId)
-              ? ""
-              : JSON.stringify({ seq: i + 1, verified: true }),
-        }))
-        const fromSeq = req.fromSeq > 0n ? req.fromSeq : 1n
-        const toSeq =
-          req.toSeq > 0n ? req.toSeq : BigInt(localAuditHashes.length)
-        const ranged = allEntries.filter(
-          (e) => e.seal.tenantSeq >= fromSeq && e.seal.tenantSeq <= toSeq,
-        )
-        if (req.descending) ranged.reverse()
-        const { rows, page } = demoPage(ranged, req.page, 100)
-        return { entries: rows, headSeq: BigInt(localAuditHashes.length), page }
-      },
-      listMerkleAnchors: (req) => ({
-        anchors: localMerkleAnchors.filter(
-          (a) => !req.tenantId || a.tenantId === req.tenantId,
-        ),
-      }),
-      sealMerkleAnchor: (req) => {
-        const nextHash =
-          "5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1908172635445362"
-        localAuditHashes.push(nextHash)
-        const toSeq = BigInt(localAuditHashes.length)
-        const anchor: MerkleAnchorView = {
-          $typeName: "openmsp.v1.MerkleAnchorView",
-          id: BigInt(localMerkleAnchors.length + 1),
-          tenantId: req.tenantId || DEMO_IDS.tenantFjordBank,
-          fromSeq: toSeq,
-          toSeq,
-          merkleRootSha256: nextHash,
-          openbaoTransitSig: "vault:v1:MEUCIQDsealedMerkleAnchorSigBase64==",
-          wormObjectUri: `s3://openmsp-audit-worm/merkle-anchors/${req.tenantId || DEMO_IDS.tenantFjordBank}/${String(toSeq).padStart(12, "0")}-${String(toSeq).padStart(12, "0")}.jcs.json`,
-          wormBundleSha256:
-            "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
-        }
-        localMerkleAnchors.push(anchor)
-        return {
-          anchor,
-          noUnanchoredEntries: false,
-        }
-      },
-      getMerkleProof: (req) => {
-        const seqNum = Number(req.tenantSeq || 1n)
-        const entryHash =
-          localAuditHashes[
-            Math.max(0, Math.min(localAuditHashes.length - 1, seqNum - 1))
-          ]!
-        const anchor = localMerkleAnchors[0]!
-        return {
-          anchor,
-          tenantSeq: req.tenantSeq || 1n,
-          entryHashSha256: entryHash,
-          leafHashSha256: `00${entryHash.slice(2)}`,
-          proofPath: [
-            {
-              siblingHashSha256:
-                "7c4e8a91b2d3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
-              siblingIsLeft: seqNum % 2 === 0,
-            },
-            {
-              siblingHashSha256:
-                "9f0c81b3a12e7744c0b8f391a6d2e4185566778899aabbccddeeff0011223344",
-              siblingIsLeft: false,
-            },
-          ],
-          proofVerified: true,
-          wormObjectVerified: true,
-        }
-      },
-      verifyAuditChain: () => ({
-        chainIntact: true,
-        openbaoHmacsVerified: true,
-        verifiedEntryCount: BigInt(localAuditHashes.length),
-        firstCorruptedSeq: 0n,
-        wormAnchorsVerified: true,
-        verifiedAnchorCount: BigInt(localMerkleAnchors.length),
-        corruptedAnchorId: 0n,
-      }),
-    })
+    service(AuditService, demoAudit(access.reportingScope, demoCommand))
   })
 
   return makeClientsFromTransport(transport)
