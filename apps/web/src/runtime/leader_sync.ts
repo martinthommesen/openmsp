@@ -17,7 +17,12 @@ export interface PortableCursorSnapshot {
 
 export interface PortableRowSnapshot {
   readonly collection: "work-items" | "alarms" | "approvals" | "cfs-health"
-  readonly kind: "upsert" | "delete" | "tombstone_scope" | "reset_required"
+  readonly kind:
+    | "upsert"
+    | "delete"
+    | "tombstone_scope"
+    | "ram_only_scope"
+    | "reset_required"
   readonly tenantId: string
   readonly entityId: string
   readonly ephemeralRamOnly: boolean

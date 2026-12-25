@@ -1816,10 +1816,7 @@ function withdrawTenant(tenantId: string) {
 async function enforceCachePolicy(withdrawn: string[], signal: AbortSignal) {
   const session = syncSession.signal
   for (const id of withdrawn) withdrawTenant(id)
-  activeTabSyncCoordinator?.broadcastProjectedRows(
-    withdrawn.map(scopeTombstone),
-    [],
-  )
+  broadcastCacheRestrictions(withdrawn)
   await deleteEnvelopes(session, (env) => !mayKeepEnvelope(env))
   signal.throwIfAborted()
 }
@@ -1829,9 +1826,12 @@ async function evictTenant(tenantId: string, signal: AbortSignal) {
   await deleteEnvelopes(signal, (env) => env.tenantId === tenantId)
 }
 
-function scopeTombstone(tenantId: string): PortableRowSnapshot {
+function scopeChange(
+  tenantId: string,
+  kind: "tombstone_scope" | "ram_only_scope",
+): PortableRowSnapshot {
   return {
-    kind: "tombstone_scope",
+    kind,
     collection: "work-items",
     tenantId,
     entityId: "",
@@ -1839,10 +1839,20 @@ function scopeTombstone(tenantId: string): PortableRowSnapshot {
   }
 }
 
+// A tab can learn about a stricter lease while the stream owner still has
+// a response in flight. Share restrictions without advancing any cursor.
+function broadcastCacheRestrictions(withdrawn: string[]) {
+  const changes = withdrawn.map((id) => scopeChange(id, "tombstone_scope"))
+  for (const id of ephemeralTenantIds) {
+    if (grantedTenants.has(id)) changes.push(scopeChange(id, "ram_only_scope"))
+  }
+  activeTabSyncCoordinator?.broadcastProjectedRows(changes, [])
+}
+
 export const purgeTenantScopeFromClient = (tenantId: string) =>
   enqueueSync(async (signal) => {
     activeTabSyncCoordinator?.broadcastProjectedRows(
-      [scopeTombstone(tenantId)],
+      [scopeChange(tenantId, "tombstone_scope")],
       [],
     )
     await evictTenant(tenantId, signal)
@@ -2215,7 +2225,7 @@ export const commitStreamBatchAtomically = (
     for (const tenantId of tombstonedTenants) {
       await evictTenant(tenantId, signal)
       signal.throwIfAborted()
-      projectedRows.push(scopeTombstone(tenantId))
+      projectedRows.push(scopeChange(tenantId, "tombstone_scope"))
     }
     for (const cursor of chunk.updatedCursors) {
       if (
@@ -2312,6 +2322,11 @@ function applyFollowerBatch(
       }
       if (revokedTenants.has(tenantId) || !grantedTenants.has(tenantId))
         continue
+      if (snap.kind === "ram_only_scope") {
+        await markRamOnly(tenantId, signal)
+        signal.throwIfAborted()
+        continue
+      }
       if (snap.ephemeralRamOnly) markTenantEphemeralInRam(tenantId)
       const seq = BigInt(snap.jetstreamSeq ?? 0)
       if (
@@ -2516,7 +2531,10 @@ async function fetchAndImportBrowserSessionKey(
     (id) => !lease.scopes.has(id),
   )
   installCacheLease(lease)
-  if (!previous && !renewed) return
+  if (!previous && !renewed) {
+    broadcastCacheRestrictions([])
+    return
+  }
 
   if (previous && previous.epoch !== lease.epoch) {
     wipeAllLocalCollections()

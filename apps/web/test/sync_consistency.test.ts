@@ -20,6 +20,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type {
   BroadcastChannelLike,
+  SyncBroadcastMessage,
   PortableCursorSnapshot,
 } from "../src/runtime/leader_sync"
 import {
@@ -317,6 +318,51 @@ describe("authoritative sync checkpoints", () => {
     expect(workItemsCollection.get("other")?.tenantId).toBe("new")
     expect(workItemsCollection.get("item")?.ephemeralRamOnly).toBe(true)
     expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
+  })
+
+  it("keeps an in-flight stream response out of storage after another tab receives a RAM-only lease", async () => {
+    const messages: SyncBroadcastMessage[] = []
+    let tab!: BroadcastChannelLike
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class implements BroadcastChannelLike {
+        onmessage: BroadcastChannelLike["onmessage"] = null
+        constructor() {
+          tab = this
+        }
+        postMessage(msg: SyncBroadcastMessage) {
+          if (msg.type === "TAB_DELTAS") messages.push(msg)
+        }
+        close() {}
+      },
+    )
+    try {
+      const { tenantScopes, snapshot } = fixture()
+      await boot()
+      tenantScopes[0]!.ephemeralRamOnly = true
+      tenantScopes.push({ tenantId: "new", ephemeralRamOnly: true })
+      snapshot.mockRejectedValueOnce(
+        new ConnectError("snapshot unavailable", Code.Internal),
+      )
+      await expect(
+        activateJitScope("new", new AbortController().signal),
+      ).rejects.toThrow()
+      const restrictions = messages.splice(0)
+
+      // Replay the broadcast in a tab that still has the earlier lease.
+      await purgeAllSessionStateOnUnauthorizedOrLogout()
+      setActiveRpcPersona(PERSONA_PRESETS[0]!)
+      fixture()
+      await boot()
+      expect(stored()).toHaveLength(1)
+      for (const data of restrictions) tab.onmessage!({ data })
+      await vi.waitFor(() => expect(stored()).toHaveLength(0))
+      await commit([delta(11n, 4n, "in flight")], 11n)
+      expect(workItemsCollection.get("item")?.title).toBe("in flight")
+      expect(inspectEncryptedEnvelopeMirror()).toHaveLength(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it("withdraws a tenant removed between the lease and its snapshot", async () => {
