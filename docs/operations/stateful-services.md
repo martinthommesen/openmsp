@@ -517,6 +517,23 @@ Use tenant team and schedule UUIDs as filters. Omit a filter to list all matches
 
 Before rollout, review existing layer start times, sub-day rotations, handoffs during clock changes and steps without explicit schedule targets. Set valid schedule IDs and review any existing rotations that relied on an assumed start date. Stored start times stay in place.
 
+## Editing rotations and paging policies
+
+Deploy the API, generated clients, web app and smoke scripts together. Refresh open tabs before editing. In **On-Call**, select a single tenant. Check the primary, backup and next coverage check under **Incident pages**. Use **Rotations & Overrides** for recurring coverage and short-term handoffs. In **Escalation Policies**, review each target and wait before saving.
+
+- Send a new `idempotency_key` for each command, including acknowledgement and deletion. Retry a lost reply with the identical key and request, including the original override times. A conflict requires a fresh read and a new decision.
+- Create with no `schedule_id` or `policy_id` and `expected_version` zero. Names are unique within each tenant's active rotations or policies. Edit or remove by ID with the version you reviewed. Team ownership cannot change during an edit.
+- Override creation and removal require `expected_schedule_version` and return the incremented `schedule_version`. Choose a positive interval up to 31 days with the end still in the future. Removing a current override restores the next eligible coverage immediately.
+- A policy can target its own team's rotation, a responder, or a team lead in the tenant. The first step starts immediately. Each later wait is 1 to 86,400 seconds. The final wait (default 300 seconds) precedes a repeat or exhaustion. Set zero to five additional cycles.
+- Manual pages require `expected_policy_version`. A page keeps its routing steps even after a policy edit. Review the destination before sending the summary. If the team has no paging webhook, the system records the page without sending an external notification.
+- Resolve triggered and acknowledged incidents before retiring their policy. Policies with page history are archived. Remove references in active policies and finish pages with pinned references before deleting a rotation or team. Remove all overrides before deleting a rotation.
+
+### Automatic paging
+
+For a ticket assigned to a team, only that team's active policies can match. An unassigned ticket or an alarm without a ticket can match across the tenant. The first eligible policy by case-sensitive name in Unicode code point order wins. No match means no automatic page.
+
+Trouble tickets use the policy's priority threshold. A threshold of 2 covers P1 and P2. Critical alarms count as P1 and major alarms as P2. Cleared or maintenance-suppressed alarms do not page. Zero disables priority and alarm paging. The separate SLA setting handles the 90% warning and breach. A linked ticket that has already reached a terminal state does not page. Triggered and acknowledged pages suppress duplicates for the same ticket and policy.
+
 ## Paging delivery and recovery
 
 The page, pinned policy, workflow start and initial notification commit together. The workflow waits for the matching notification receipt before starting the next delay. Each cycle ends with the policy's final timeout. Exhaustion has a distinct receipt even when it names the same responder and step. A team without a configured destination records `SKIPPED`.
@@ -524,6 +541,8 @@ The page, pinned policy, workflow start and initial notification commit together
 The API and background processor share a 30-second claim. Acknowledgement, resolution and moving to another step cancel superseded attempts. A request already on the wire can still reach the receiver. Receivers must deduplicate by the stable `Idempotency-Key` (also sent as `X-OpenMSP-Operation-Id`) and return a 2xx response for a previously accepted operation. This covers response loss and process failure after a send. When a responder has been disabled or erased before an attempt, the signed team alert carries an empty `current_responder_pseudonym_id`. Deduplicate by operation ID even if that field has changed.
 
 After five failed deliveries the page shows `DELIVERY_FAILED`. Retries continue with a backoff capped at one minute, and a workflow callback can request an earlier attempt. Check receiver availability, signing credentials and the configured team URL. Queued messages stay bound to their original destination. If it has changed permanently, contact the responder independently, resolve the stale page and create a new page for the current destination.
+
+After the last wait and any repeats, an unanswered page becomes `EXHAUSTED`. It can still be resolved. A delayed acknowledgement leaves it exhausted, even if another page has opened for the same ticket and policy.
 
 Before migration 017, drain running escalations as described in the worker cutover. Check any exhausted pages with unconfirmed delivery directly with the responder. The migration retains existing receipts and marks superseded pending operations cancelled. It cannot establish whether an unrecorded final notification was accepted.
 

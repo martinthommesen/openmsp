@@ -424,10 +424,11 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 
 	// 1. Create timezone-aware On-Call Schedule
 	schedRes, err := opsClient.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantFjordBankID,
-		TeamId:       teamID,
-		Name:         "FjordBank Core Banking 24x7",
-		IanaTimezone: "Europe/Oslo",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamID,
+		Name:           "FjordBank Core Banking 24x7",
+		IanaTimezone:   "Europe/Oslo",
 		Layers: []*v1.OnCallRotationLayer{
 			{
 				Name:                    "L1 Primary",
@@ -452,6 +453,7 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 	}
 
 	ovRes, err := opsClient.CreateOnCallOverride(ctx, connect.NewRequest(&v1.CreateOnCallOverrideRequest{
+		IdempotencyKey: id.NewV7(), ExpectedScheduleVersion: schedRes.Msg.Schedule.Version,
 		TenantId:             id.DemoTenantFjordBankID,
 		ScheduleId:           schedID,
 		ResponderPseudonymId: id.DemoActorErikID,
@@ -470,16 +472,20 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 	if err != nil || !ro2.Msg.Responders[0].ActiveOverride || ro2.Msg.Responders[0].PrimaryResponderPseudonymId != id.DemoActorErikID {
 		t.Fatalf("expected Erik on call via active override, got err=%v responders=%+v", err, ro2.Msg.GetResponders())
 	}
-	_, _ = opsClient.DeleteOnCallOverride(ctx, connect.NewRequest(&v1.DeleteOnCallOverrideRequest{
+	if _, err := opsClient.DeleteOnCallOverride(ctx, connect.NewRequest(&v1.DeleteOnCallOverrideRequest{
+		IdempotencyKey: id.NewV7(), ExpectedScheduleVersion: ovRes.Msg.ScheduleVersion,
 		TenantId:   id.DemoTenantFjordBankID,
 		OverrideId: ovRes.Msg.Override.Id,
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	// 2. Create EscalationPolicy with AutoTriggerMaxPriority=2 (auto-pages on P1/P2 incidents!)
 	polRes, err := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		TeamId:   teamID,
-		Name:     "Core Banking P1/P2 Policy",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamID,
+		Name:           "Core Banking P1/P2 Policy",
 		Steps: []*v1.EscalationStep{
 			{StepNumber: 1, DelaySeconds: 0, TargetKind: "schedule", TargetId: schedID},
 			{StepNumber: 2, DelaySeconds: 60, TargetKind: "team_lead", TargetId: teamID},
@@ -572,19 +578,21 @@ func TestOnCallRotationsOverridesAutoPagingAndEscalationStepAdvance(t *testing.T
 
 	// 5. Acknowledge & Resolve page
 	ackRes, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		PageId:   triggeredPage.Id,
-		Resolve:  false,
-		Note:     "Investigating SEPA clearing timeout",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		PageId:         triggeredPage.Id,
+		Resolve:        false,
+		Note:           "Investigating SEPA clearing timeout",
 	}))
 	if err != nil || ackRes.Msg.Page.Status != "ACKNOWLEDGED" {
 		t.Fatalf("AcknowledgeIncidentPage(ack): err=%v page=%+v", err, ackRes.Msg.GetPage())
 	}
 	resPage, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		PageId:   triggeredPage.Id,
-		Resolve:  true,
-		Note:     "Mitigated via pool resize",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		PageId:         triggeredPage.Id,
+		Resolve:        true,
+		Note:           "Mitigated via pool resize",
 	}))
 	if err != nil || resPage.Msg.Page.Status != "RESOLVED" {
 		t.Fatalf("AcknowledgeIncidentPage(resolve): err=%v page=%+v", err, resPage.Msg.GetPage())
@@ -882,10 +890,11 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// RotationIntervalHours > 8760 MUST fail closed (`M5-P0-09`)
 	_, overflowErr := opsLead.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantFjordBankID,
-		TeamId:       teamA.Msg.Team.Id,
-		Name:         "Overflow Schedule",
-		IanaTimezone: "Europe/Oslo",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamA.Msg.Team.Id,
+		Name:           "Overflow Schedule",
+		IanaTimezone:   "Europe/Oslo",
 		Layers: []*v1.OnCallRotationLayer{
 			{Name: "L1", ParticipantPseudonymIds: []string{id.DemoActorAstridID}, RotationIntervalHours: 999999999},
 		},
@@ -896,9 +905,10 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// Cross-tenant `team_lead` TargetId (Oslo Logistics team on FjordBank escalation policy) MUST fail closed (`M5-P1-08`)
 	_, idorPolErr := opsLead.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		TeamId:   teamA.Msg.Team.Id,
-		Name:     "Cross-Tenant IDOR Policy",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamA.Msg.Team.Id,
+		Name:           "Cross-Tenant IDOR Policy",
 		Steps: []*v1.EscalationStep{
 			{StepNumber: 1, DelaySeconds: 0, TargetKind: "team_lead", TargetId: id.DemoTeamPlatformK8sID},
 		},
@@ -927,6 +937,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 		t.Fatal(err)
 	}
 	polA, err := opsLead.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey:         id.NewV7(),
 		TenantId:               id.DemoTenantFjordBankID,
 		TeamId:                 teamA.Msg.Team.Id,
 		Name:                   "Policy Team A",
@@ -937,6 +948,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 		t.Fatalf("UpsertEscalationPolicy A: %v", err)
 	}
 	polB, err := opsLead.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey:         id.NewV7(),
 		TenantId:               id.DemoTenantFjordBankID,
 		TeamId:                 teamB.Msg.Team.Id,
 		Name:                   "Policy Team B",
@@ -1023,16 +1035,22 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 	}
 
 	// Trigger tenant-visible pages on Team A and Team B -> both deliver signed webhooks!
-	_, _ = opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+	if _, err := opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polA.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polA.Msg.Policy.Id,
 		Summary:            "Tenant-Visible Page",
-	}))
-	_, _ = opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polB.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polB.Msg.Policy.Id,
 		Summary:            "Tenant-Visible Page",
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	whMu.Lock()
 	sigA, sigB := sigMap["a"], sigMap["b"]
 	whMu.Unlock()
@@ -1240,9 +1258,10 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 
 	// 2. K27 duplicate step_number rejection & W25 cross-team schedule target rejection
 	if _, dupErr := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		TeamId:   teamAID,
-		Name:     "Dup Steps Policy",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamAID,
+		Name:           "Dup Steps Policy",
 		Steps: []*v1.EscalationStep{
 			{StepNumber: 1, DelaySeconds: 0, TargetKind: "subject", TargetId: id.DemoActorAstridID},
 			{StepNumber: 1, DelaySeconds: 60, TargetKind: "subject", TargetId: id.DemoActorErikID},
@@ -1251,19 +1270,21 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 		t.Fatalf("K27: expected CodeInvalidArgument on duplicate step_number, got %v", dupErr)
 	}
 	schedTeamB, err := opsClient.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantFjordBankID,
-		TeamId:       teamBID,
-		Name:         "Team B Rotation",
-		IanaTimezone: "UTC",
-		Layers:       []*v1.OnCallRotationLayer{{Name: "L1", ParticipantPseudonymIds: []string{id.DemoActorErikID}, RotationIntervalHours: 24, HandoffHourLocal: 9}},
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamBID,
+		Name:           "Team B Rotation",
+		IanaTimezone:   "UTC",
+		Layers:         []*v1.OnCallRotationLayer{{Name: "L1", ParticipantPseudonymIds: []string{id.DemoActorErikID}, RotationIntervalHours: 24, HandoffHourLocal: 9}},
 	}))
 	if err != nil {
 		t.Fatalf("UpsertOnCallSchedule(teamB): %v", err)
 	}
 	if _, crossTeamErr := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		TeamId:   teamAID,
-		Name:     "Cross Team Schedule Policy",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamAID,
+		Name:           "Cross Team Schedule Policy",
 		Steps: []*v1.EscalationStep{
 			{StepNumber: 1, DelaySeconds: 0, TargetKind: "schedule", TargetId: schedTeamB.Msg.Schedule.Id},
 		},
@@ -1292,10 +1313,11 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// Simulate pager returning 503 on trigger (`K25`, `W32`) + manual double-click idempotency (`W27`)!
 	pagerReturn503.Store(true)
 	trig1, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey:     "manual-page-w27-1",
-		TenantId:           id.DemoTenantFjordBankID,
-		EscalationPolicyId: polID,
-		Summary:            "Manual P1 Outage",
+		ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey:        "manual-page-w27-1",
+		TenantId:              id.DemoTenantFjordBankID,
+		EscalationPolicyId:    polID,
+		Summary:               "Manual P1 Outage",
 	}))
 	if err != nil {
 		t.Fatalf("TriggerIncidentPage(1): %v", err)
@@ -1307,10 +1329,11 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// Duplicate manual click with same IdempotencyKey MUST replay exact page with zero second webhook!
 	attemptsAfterFirst := pagerAttempts.Load()
 	trig2, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey:     "manual-page-w27-1",
-		TenantId:           id.DemoTenantFjordBankID,
-		EscalationPolicyId: polID,
-		Summary:            "Manual P1 Outage",
+		ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey:        "manual-page-w27-1",
+		TenantId:              id.DemoTenantFjordBankID,
+		EscalationPolicyId:    polID,
+		Summary:               "Manual P1 Outage",
 	}))
 	if err != nil || trig2.Msg.Page.Id != pageID || pagerAttempts.Load() != attemptsAfterFirst {
 		t.Fatalf("W27: expected idempotent replay of manual TriggerIncidentPage, got err=%v id1=%s id2=%s attempts=%d/%d",
@@ -1319,6 +1342,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 
 	// B27: Deleting a policy with an active TRIGGERED page MUST fail with CodeFailedPrecondition and keep the page intact!
 	if _, delActiveErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polID,
 	})); connect.CodeOf(delActiveErr) != connect.CodeFailedPrecondition {
@@ -1328,6 +1352,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// K27: Edit policy Step 2 to actorC AFTER page was triggered -> active page MUST STILL escalate to pinned Erik!
 	polIDCopy := polID
 	if _, editErr := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: &polIDCopy,
 		TeamId:   teamAID,
@@ -1517,6 +1542,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// B27: Deleting the policy now (only historical RESOLVED page references it) MUST soft-archive it,
 	//      remove it from active ListEscalationPolicies, retain historical pages, and reject new triggers!
 	if _, delHistErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version + 1,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polID,
 	})); delHistErr != nil {
@@ -1529,6 +1555,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 		}
 	}
 	if _, trigArchErr := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polID,
 		Summary:            "Should fail on archived policy",

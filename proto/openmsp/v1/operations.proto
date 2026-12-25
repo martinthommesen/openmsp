@@ -727,8 +727,10 @@ message BroadcastSwarmUpdateResponse {
 message OnCallRotationLayer {
   string name = 1;
   repeated string participant_pseudonym_ids = 2;
+  // Whole days follow the schedule time zone. Other intervals count elapsed hours.
   int32 rotation_interval_hours = 3;
   int32 handoff_hour_local = 4;
+  // Omit to activate on save. Position zero covers the activation instant.
   google.protobuf.Timestamp effective_from = 5;
 }
 
@@ -757,7 +759,7 @@ message OnCallOverride {
 
 message EscalationStep {
   int32 step_number = 1;
-  // Delay in seconds waited before dispatching this step.
+  // Zero on the first step, then 1 to 86400 seconds before each following step.
   int32 delay_seconds = 2;
   string target_kind = 3; // "schedule" | "team_lead" | "subject"
   string target_id = 4;
@@ -811,6 +813,8 @@ message UpsertOnCallScheduleRequest {
   string name = 5;
   string iana_timezone = 6;
   repeated OnCallRotationLayer layers = 7;
+  // Omit schedule_id and use zero to create. Editing requires the current version.
+  int64 expected_version = 8;
 }
 
 message UpsertOnCallScheduleResponse {
@@ -830,6 +834,8 @@ message ListOnCallSchedulesResponse {
 message DeleteOnCallScheduleRequest {
   string tenant_id = 1;
   string schedule_id = 2;
+  string idempotency_key = 3;
+  int64 expected_version = 4;
 }
 
 message DeleteOnCallScheduleResponse {
@@ -844,11 +850,13 @@ message CreateOnCallOverrideRequest {
   string reason = 5;
   google.protobuf.Timestamp starts_at = 6;
   google.protobuf.Timestamp ends_at = 7;
+  int64 expected_schedule_version = 8;
 }
 
 message CreateOnCallOverrideResponse {
   OnCallOverride override = 1;
   AuditSeal audit_seal = 2;
+  int64 schedule_version = 3;
 }
 
 message ListOnCallOverridesRequest {
@@ -863,10 +871,13 @@ message ListOnCallOverridesResponse {
 message DeleteOnCallOverrideRequest {
   string tenant_id = 1;
   string override_id = 2;
+  string idempotency_key = 3;
+  int64 expected_schedule_version = 4;
 }
 
 message DeleteOnCallOverrideResponse {
   AuditSeal audit_seal = 1;
+  int64 schedule_version = 2;
 }
 
 message ResolvedOnCallResponder {
@@ -877,6 +888,7 @@ message ResolvedOnCallResponder {
   string secondary_responder_pseudonym_id = 5;
   bool active_override = 6;
   string active_override_id = 7;
+  // Re-evaluate at the earliest layer or override boundary.
   google.protobuf.Timestamp shift_ends_at = 8;
 }
 
@@ -902,6 +914,8 @@ message UpsertEscalationPolicyRequest {
   int32 auto_trigger_max_priority = 8;
   bool trigger_on_sla_warning = 9;
   int32 final_step_timeout_seconds = 10;
+  // Omit policy_id and use zero to create. Editing requires the current version.
+  int64 expected_version = 11;
 }
 
 message UpsertEscalationPolicyResponse {
@@ -921,6 +935,8 @@ message ListEscalationPoliciesResponse {
 message DeleteEscalationPolicyRequest {
   string tenant_id = 1;
   string policy_id = 2;
+  string idempotency_key = 3;
+  int64 expected_version = 4;
 }
 
 message DeleteEscalationPolicyResponse {
@@ -935,6 +951,7 @@ message TriggerIncidentPageRequest {
   string alarm_id = 5;
   string summary = 6;
   string trigger_reason = 7;
+  int64 expected_policy_version = 8;
 }
 
 message TriggerIncidentPageResponse {

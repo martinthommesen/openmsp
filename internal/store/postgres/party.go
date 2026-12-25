@@ -120,6 +120,13 @@ func (s *Store) DeleteTeam(ctx context.Context, sess SessionContext, tenant, tea
 		if err := lockManualTeam(ctx, tx, tenant, team); err != nil {
 			return err
 		}
+		used, err := pagingReferences(ctx, tx, tenant, "team_lead", team)
+		if err != nil {
+			return err
+		}
+		if used {
+			return ErrTeamReferenced
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM public.teams WHERE tenant_id=$1 AND id=$2`, tenant, team)
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "23503" {

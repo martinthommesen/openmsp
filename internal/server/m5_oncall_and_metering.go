@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
-
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -23,698 +22,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-// =============================================================================
-// 1. Durable On-Call Schedules, Time-Boxed Overrides & Rotation Resolution
-// =============================================================================
-
-func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	name := strings.TrimSpace(req.Msg.Name)
-	if name == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("schedule name is required"))
-	}
-	tz := strings.TrimSpace(req.Msg.IanaTimezone)
-	if tz == "" {
-		tz = "UTC"
-	}
-	layers, lErr := oncall.ValidateLayers(tz, req.Msg.Layers, time.Now().UTC())
-	if lErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, lErr)
-	}
-
-	schedID := ""
-	if req.Msg.ScheduleId != nil && strings.TrimSpace(*req.Msg.ScheduleId) != "" {
-		schedID = strings.TrimSpace(*req.Msg.ScheduleId)
-	}
-	if schedID == "" || !id.IsUUID(schedID) {
-		schedID = id.DeterministicV5("oncall-schedule:" + tenantID + ":" + strings.ToLower(name))
-	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertOnCallSchedule", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertOnCallScheduleResponse, error) {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-			if teamID == "" || !id.IsUUID(teamID) {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-			}
-			sched, uErr := s.State.PGStore.UpsertOnCallSchedule(ctx, sess, &v1.OnCallSchedule{
-				Id:           schedID,
-				TenantId:     tenantID,
-				TeamId:       teamID,
-				Name:         name,
-				IanaTimezone: tz,
-				Layers:       layers,
-			})
-			if uErr != nil {
-				return nil, mapStoreErrorToConnect(uErr)
-			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
-				"name":     sched.Name,
-				"team_id":  sched.TeamId,
-				"timezone": sched.IanaTimezone,
-			})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-		if teamID == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-		}
-		existingIdx := -1
-		var ver int64 = 1
-		for idx, sc := range s.State.oncallSchedules[tenantID] {
-			if sc.Id == schedID {
-				existingIdx = idx
-				ver = sc.Version + 1
-				break
-			}
-		}
-		sched := &v1.OnCallSchedule{
-			Id:           schedID,
-			TenantId:     tenantID,
-			TeamId:       teamID,
-			Name:         name,
-			IanaTimezone: tz,
-			Layers:       layers,
-			Version:      ver,
-			UpdatedAt:    timestamppb.Now(),
-		}
-		// B32: Replace slice pointer under mutex rather than copying protobuf struct by value.
-		if existingIdx >= 0 {
-			s.State.oncallSchedules[tenantID][existingIdx] = proto.Clone(sched).(*v1.OnCallSchedule)
-		} else {
-			s.State.oncallSchedules[tenantID] = append(s.State.oncallSchedules[tenantID], proto.Clone(sched).(*v1.OnCallSchedule))
-		}
-		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sched.Id, map[string]any{
-			"name":     sched.Name,
-			"team_id":  sched.TeamId,
-			"timezone": sched.IanaTimezone,
-		})
-		return &v1.UpsertOnCallScheduleResponse{Schedule: sched, AuditSeal: seal}, nil
-	})
-}
-
-func (s *ControlPlaneServer) DeleteOnCallSchedule(ctx context.Context, req *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	schedID := strings.TrimSpace(req.Msg.ScheduleId)
-	if tenantID == "" || !id.IsUUID(schedID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and schedule_id are required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if dErr := s.State.PGStore.DeleteOnCallSchedule(ctx, sess, tenantID, schedID); dErr != nil {
-			if errors.Is(dErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
-			}
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.schedule_deleted", "openmsp://oncall_schedule/"+schedID, nil)
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteOnCallScheduleResponse{AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	cur := s.State.oncallSchedules[tenantID]
-	filtered := make([]*v1.OnCallSchedule, 0, len(cur))
-	found := false
-	for _, sc := range cur {
-		if sc.Id == schedID {
-			found = true
-			continue
-		}
-		filtered = append(filtered, sc)
-	}
-	if !found {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
-	}
-	s.State.oncallSchedules[tenantID] = filtered
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.schedule_deleted", "openmsp://oncall_schedule/"+schedID, nil)
-	return connect.NewResponse(&v1.DeleteOnCallScheduleResponse{AuditSeal: seal}), nil
-}
-
-func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	schedID := strings.TrimSpace(req.Msg.ScheduleId)
-	if tenantID == "" || !id.IsUUID(schedID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and schedule_id are required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	responderID := strings.ToLower(strings.TrimSpace(req.Msg.ResponderPseudonymId))
-	if !id.IsUUID(responderID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a valid responder_pseudonym_id is required"))
-	}
-	if req.Msg.StartsAt == nil || req.Msg.EndsAt == nil || !req.Msg.StartsAt.IsValid() || !req.Msg.EndsAt.IsValid() {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("starts_at and ends_at timestamps are required"))
-	}
-	if !req.Msg.EndsAt.AsTime().After(req.Msg.StartsAt.AsTime()) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("ends_at must be strictly after starts_at"))
-	}
-	if req.Msg.EndsAt.AsTime().Sub(req.Msg.StartsAt.AsTime()) > 31*24*time.Hour {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("time-boxed on-call overrides cannot exceed 31 days"))
-	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, "CreateOnCallOverride", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.CreateOnCallOverrideResponse, error) {
-		ov := &v1.OnCallOverride{
-			Id:                   id.NewV7(),
-			TenantId:             tenantID,
-			ScheduleId:           schedID,
-			ResponderPseudonymId: responderID,
-			Reason:               strings.TrimSpace(req.Msg.Reason),
-			StartsAt:             req.Msg.StartsAt,
-			EndsAt:               req.Msg.EndsAt,
-			CreatedByPseudonymId: caller.SubjectID,
-			CreatedAt:            timestamppb.Now(),
-		}
-
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			schedules, lErr := s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, "")
-			if lErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, lErr)
-			}
-			schedFound := false
-			for _, sc := range schedules {
-				if sc.Id == schedID {
-					schedFound = true
-					break
-				}
-			}
-			if !schedFound {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
-			}
-			stored, iErr := s.State.PGStore.InsertOnCallOverride(ctx, sess, ov)
-			if iErr != nil {
-				return nil, mapStoreErrorToConnect(iErr)
-			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+stored.Id, map[string]any{
-				"schedule_id": stored.ScheduleId,
-				"responder":   stored.ResponderPseudonymId,
-				"starts_at":   stored.StartsAt.AsTime().UTC().Format(time.RFC3339),
-				"ends_at":     stored.EndsAt.AsTime().UTC().Format(time.RFC3339),
-			})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.CreateOnCallOverrideResponse{Override: stored, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		schedExists := false
-		for _, sc := range s.State.oncallSchedules[tenantID] {
-			if sc.Id == schedID {
-				schedExists = true
-				break
-			}
-		}
-		if !schedExists {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("schedule not found"))
-		}
-		s.State.oncallOverrides[tenantID] = append(s.State.oncallOverrides[tenantID], proto.Clone(ov).(*v1.OnCallOverride))
-		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.override_created", "openmsp://oncall_override/"+ov.Id, map[string]any{
-			"schedule_id": ov.ScheduleId,
-			"responder":   ov.ResponderPseudonymId,
-		})
-		return &v1.CreateOnCallOverrideResponse{Override: ov, AuditSeal: seal}, nil
-	})
-}
-
-func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	ovID := strings.TrimSpace(req.Msg.OverrideId)
-	if tenantID == "" || !id.IsUUID(ovID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and override_id are required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if dErr := s.State.PGStore.DeleteOnCallOverride(ctx, sess, tenantID, ovID); dErr != nil {
-			if errors.Is(dErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("override not found"))
-			}
-			return nil, connect.NewError(connect.CodeInternal, dErr)
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.override_deleted", "openmsp://oncall_override/"+ovID, nil)
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteOnCallOverrideResponse{AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	cur := s.State.oncallOverrides[tenantID]
-	filtered := make([]*v1.OnCallOverride, 0, len(cur))
-	found := false
-	for _, ov := range cur {
-		if ov.Id == ovID {
-			found = true
-			continue
-		}
-		filtered = append(filtered, ov)
-	}
-	if !found {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("override not found"))
-	}
-	s.State.oncallOverrides[tenantID] = filtered
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.override_deleted", "openmsp://oncall_override/"+ovID, nil)
-	return connect.NewResponse(&v1.DeleteOnCallOverrideResponse{AuditSeal: seal}), nil
-}
-
-// =============================================================================
-// 2. Multi-Step Escalation Policies, Durable Temporal Paging & CloudEvents
-// =============================================================================
-
-const DefaultFinalStepTimeoutSeconds = int32(300)
-
-func validateEscalationSteps(steps []*v1.EscalationStep) ([]*v1.EscalationStep, error) {
-	if len(steps) == 0 {
-		return nil, errors.New("at least one EscalationStep is required")
-	}
-	out := make([]*v1.EscalationStep, 0, len(steps))
-	seenSteps := make(map[int32]bool, len(steps))
-	for idx, st := range steps {
-		if st == nil {
-			continue
-		}
-		cloned := proto.Clone(st).(*v1.EscalationStep)
-		if cloned.StepNumber <= 0 {
-			cloned.StepNumber = int32(idx + 1)
-		}
-		// K27: Reject duplicate step_number values so two intended recipients can never collide.
-		if seenSteps[cloned.StepNumber] {
-			return nil, fmt.Errorf("duplicate escalation step_number %d", cloned.StepNumber)
-		}
-		seenSteps[cloned.StepNumber] = true
-
-		kind := strings.ToLower(strings.TrimSpace(cloned.TargetKind))
-		switch kind {
-		case "schedule", "team_lead", "subject":
-			cloned.TargetKind = kind
-		default:
-			return nil, fmt.Errorf("escalation step %d has unsupported target_kind %q (expected schedule, team_lead, or subject)", cloned.StepNumber, st.TargetKind)
-		}
-		cloned.TargetId = strings.ToLower(strings.TrimSpace(cloned.TargetId))
-		if (kind != "team_lead" || cloned.TargetId != "") && !id.IsUUID(cloned.TargetId) {
-			return nil, fmt.Errorf("escalation step %d with target_kind %q requires a valid target_id", cloned.StepNumber, kind)
-		}
-		out = append(out, cloned)
-	}
-	if len(out) == 0 {
-		return nil, errors.New("at least one valid EscalationStep is required")
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].StepNumber < out[j].StepNumber
-	})
-	for idx, st := range out {
-		if st.DelaySeconds < 0 || st.DelaySeconds > 86400 {
-			return nil, fmt.Errorf("escalation step %d delay_seconds must be between 0 and 86400", st.StepNumber)
-		}
-		if idx > 0 && st.DelaySeconds < 1 {
-			return nil, fmt.Errorf("escalation step %d delay_seconds must be between 1 and 86400", st.StepNumber)
-		}
-	}
-	return out, nil
-}
-
-func (s *ControlPlaneServer) verifyEscalationStepTargetsPostgres(ctx context.Context, sess postgres.SessionContext, tenantID, defaultTeamID string, steps []*v1.EscalationStep) error {
-	schedules, err := s.State.PGStore.ListOnCallSchedules(ctx, sess, tenantID, "")
-	if err != nil {
-		return connect.NewError(connect.CodeInternal, err)
-	}
-	schedMap := make(map[string]*v1.OnCallSchedule, len(schedules))
-	for _, sc := range schedules {
-		if sc != nil {
-			schedMap[sc.Id] = sc
-		}
-	}
-	for _, st := range steps {
-		switch st.TargetKind {
-		case "schedule":
-			if st.TargetId != "" {
-				sc, ok := schedMap[st.TargetId]
-				if !ok {
-					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
-				}
-				// W25: Enforce that a policy step's schedule belongs to the policy's owning team.
-				if defaultTeamID != "" && sc.TeamId != "" && sc.TeamId != defaultTeamID {
-					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q belongs to team %q, not policy team %q", st.StepNumber, st.TargetId, sc.TeamId, defaultTeamID))
-				}
-			}
-		case "team_lead":
-			if st.TargetId == "" {
-				st.TargetId = defaultTeamID
-				continue
-			}
-			resolvedTeam := s.State.ResolveTeamIDContext(ctx, sess, tenantID, st.TargetId)
-			if resolvedTeam == "" || !id.IsUUID(resolvedTeam) {
-				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d team_lead target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
-			}
-			st.TargetId = resolvedTeam
-		}
-	}
-	return nil
-}
-
-func (s *ControlPlaneServer) verifyEscalationStepTargetsLocked(tenantID, defaultTeamID string, steps []*v1.EscalationStep) error {
-	schedMap := make(map[string]*v1.OnCallSchedule, len(s.State.oncallSchedules[tenantID]))
-	for _, sc := range s.State.oncallSchedules[tenantID] {
-		if sc != nil {
-			schedMap[sc.Id] = sc
-		}
-	}
-	for _, st := range steps {
-		switch st.TargetKind {
-		case "schedule":
-			if st.TargetId != "" {
-				sc, ok := schedMap[st.TargetId]
-				if !ok {
-					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
-				}
-				// W25: Enforce that a policy step's schedule belongs to the policy's owning team.
-				if defaultTeamID != "" && sc.TeamId != "" && sc.TeamId != defaultTeamID {
-					return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d schedule target_id %q belongs to team %q, not policy team %q", st.StepNumber, st.TargetId, sc.TeamId, defaultTeamID))
-				}
-			}
-		case "team_lead":
-			if st.TargetId == "" {
-				st.TargetId = defaultTeamID
-				continue
-			}
-			resolvedTeam := s.State.ResolveTeamIDLocked(tenantID, st.TargetId)
-			if resolvedTeam == "" {
-				return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("escalation step %d team_lead target_id %q does not belong to tenant", st.StepNumber, st.TargetId))
-			}
-			st.TargetId = resolvedTeam
-		}
-	}
-	return nil
-}
-
-func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	name := strings.TrimSpace(req.Msg.Name)
-	if name == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("escalation policy name is required"))
-	}
-	steps, stErr := validateEscalationSteps(req.Msg.Steps)
-	if stErr != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, stErr)
-	}
-	if req.Msg.RepeatCycles < 0 || req.Msg.RepeatCycles > 5 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("repeat_cycles must be between 0 and 5"))
-	}
-	if req.Msg.AutoTriggerMaxPriority < 0 || req.Msg.AutoTriggerMaxPriority > 5 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("auto_trigger_max_priority must be between 0 and 5"))
-	}
-	if req.Msg.FinalStepTimeoutSeconds < 0 || req.Msg.FinalStepTimeoutSeconds > 86400 {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("final_step_timeout_seconds must be between 0 and 86400"))
-	}
-	finalStepTimeout := req.Msg.FinalStepTimeoutSeconds
-	if finalStepTimeout == 0 {
-		finalStepTimeout = DefaultFinalStepTimeoutSeconds
-	}
-
-	explicitPolicyID := false
-	polID := ""
-	if req.Msg.PolicyId != nil && strings.TrimSpace(*req.Msg.PolicyId) != "" {
-		polID = strings.TrimSpace(*req.Msg.PolicyId)
-		explicitPolicyID = true
-	}
-	if polID == "" || !id.IsUUID(polID) {
-		polID = id.DeterministicV5("escalation-policy:" + tenantID + ":" + strings.ToLower(name))
-		explicitPolicyID = false
-	}
-
-	return runIdempotent(ctx, s.State, caller, tenantID, "UpsertEscalationPolicy", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpsertEscalationPolicyResponse, error) {
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-			if sErr != nil {
-				return nil, sErr
-			}
-			teamID := s.State.ResolveTeamIDContext(ctx, sess, tenantID, req.Msg.TeamId)
-			if teamID == "" || !id.IsUUID(teamID) {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-			}
-			if vErr := s.verifyEscalationStepTargetsPostgres(ctx, sess, tenantID, teamID, steps); vErr != nil {
-				return nil, vErr
-			}
-			effectivePolID := polID
-			if !explicitPolicyID {
-				// If a prior policy with this deterministic ID was soft-archived, allocate a fresh UUID so the active name can be recreated cleanly (`B27`).
-				if existing, gErr := s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, effectivePolID); gErr == nil && existing != nil && existing.ArchivedAt != nil {
-					effectivePolID = id.NewV7()
-				}
-			}
-			pol, uErr := s.State.PGStore.UpsertEscalationPolicy(ctx, sess, &v1.EscalationPolicy{
-				Id:                      effectivePolID,
-				TenantId:                tenantID,
-				TeamId:                  teamID,
-				Name:                    name,
-				Steps:                   steps,
-				RepeatCycles:            req.Msg.RepeatCycles,
-				AutoTriggerMaxPriority:  req.Msg.AutoTriggerMaxPriority,
-				TriggerOnSlaWarning:     req.Msg.TriggerOnSlaWarning,
-				FinalStepTimeoutSeconds: finalStepTimeout,
-			})
-			if uErr != nil {
-				return nil, mapStoreErrorToConnect(uErr)
-			}
-			seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
-				"name":                       pol.Name,
-				"team_id":                    pol.TeamId,
-				"steps":                      len(pol.Steps),
-				"final_step_timeout_seconds": pol.FinalStepTimeoutSeconds,
-			})
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			return &v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		teamID := s.State.ResolveTeamIDLocked(tenantID, req.Msg.TeamId)
-		if teamID == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid team_id is required"))
-		}
-		if vErr := s.verifyEscalationStepTargetsLocked(tenantID, teamID, steps); vErr != nil {
-			return nil, vErr
-		}
-		effectivePolID := polID
-		existingIdx := -1
-		var ver int64 = 1
-		for idx, p := range s.State.escalationPolicies[tenantID] {
-			if p.Id == effectivePolID {
-				if p.ArchivedAt != nil {
-					if explicitPolicyID {
-						return nil, connect.NewError(connect.CodeFailedPrecondition, postgres.ErrPolicyArchived)
-					}
-					effectivePolID = id.NewV7()
-					break
-				}
-				existingIdx = idx
-				ver = p.Version + 1
-				break
-			}
-		}
-		pol := &v1.EscalationPolicy{
-			Id:                      effectivePolID,
-			TenantId:                tenantID,
-			TeamId:                  teamID,
-			Name:                    name,
-			Steps:                   steps,
-			RepeatCycles:            req.Msg.RepeatCycles,
-			AutoTriggerMaxPriority:  req.Msg.AutoTriggerMaxPriority,
-			TriggerOnSlaWarning:     req.Msg.TriggerOnSlaWarning,
-			FinalStepTimeoutSeconds: finalStepTimeout,
-			Version:                 ver,
-			UpdatedAt:               timestamppb.Now(),
-		}
-		// B32: Replace slice pointer under mutex rather than copying protobuf struct by value.
-		if existingIdx >= 0 {
-			s.State.escalationPolicies[tenantID][existingIdx] = proto.Clone(pol).(*v1.EscalationPolicy)
-		} else {
-			s.State.escalationPolicies[tenantID] = append(s.State.escalationPolicies[tenantID], proto.Clone(pol).(*v1.EscalationPolicy))
-		}
-		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+pol.Id, map[string]any{
-			"name":                       pol.Name,
-			"team_id":                    pol.TeamId,
-			"steps":                      len(pol.Steps),
-			"final_step_timeout_seconds": pol.FinalStepTimeoutSeconds,
-		})
-		return &v1.UpsertEscalationPolicyResponse{Policy: pol, AuditSeal: seal}, nil
-	})
-}
-
-func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	polID := strings.TrimSpace(req.Msg.PolicyId)
-	if tenantID == "" || !id.IsUUID(polID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and policy_id are required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, tenantID, true)
-		if sErr != nil {
-			return nil, sErr
-		}
-		// B27: Never cascade-delete incident_pages! Hard-delete only when zero pages reference
-		// the policy; reject active pages with FailedPrecondition; soft-archive when only historical pages exist.
-		auditAction := "oncall.escalation_policy_deleted"
-		if dErr := s.State.PGStore.DeleteEscalationPolicy(ctx, sess, tenantID, polID); dErr != nil {
-			if errors.Is(dErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
-			}
-			if errors.Is(dErr, postgres.ErrPolicyReferencedByPages) {
-				if _, archErr := s.State.PGStore.ArchiveEscalationPolicy(ctx, sess, tenantID, polID, true); archErr != nil {
-					if errors.Is(archErr, postgres.ErrPolicyReferencedByPages) {
-						return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot delete or archive escalation policy while active incident pages reference it"))
-					}
-					return nil, mapStoreErrorToConnect(archErr)
-				}
-				auditAction = "oncall.escalation_policy_archived"
-			} else {
-				return nil, mapStoreErrorToConnect(dErr)
-			}
-		}
-		seal, aErr := s.State.AppendAuditContext(ctx, sess, tenantID, caller, auditAction, "openmsp://escalation_policy/"+polID, nil)
-		if aErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, aErr)
-		}
-		return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
-	}
-
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	cur := s.State.escalationPolicies[tenantID]
-	targetIdx := -1
-	for idx, p := range cur {
-		if p != nil && p.Id == polID {
-			targetIdx = idx
-			break
-		}
-	}
-	if targetIdx < 0 {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
-	}
-
-	var hasActivePages, hasHistoricalPages bool
-	for _, pg := range s.State.incidentPages[tenantID] {
-		if pg == nil || pg.EscalationPolicyId != polID {
-			continue
-		}
-		if pg.Status == "TRIGGERED" || pg.Status == "ACKNOWLEDGED" {
-			hasActivePages = true
-		} else {
-			hasHistoricalPages = true
-		}
-	}
-	if hasActivePages {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot delete or archive escalation policy while active incident pages reference it"))
-	}
-	if hasHistoricalPages {
-		archived := proto.Clone(cur[targetIdx]).(*v1.EscalationPolicy)
-		nowPB := timestamppb.Now()
-		if archived.ArchivedAt == nil {
-			archived.ArchivedAt = nowPB
-		}
-		archived.Version++
-		archived.UpdatedAt = nowPB
-		s.State.escalationPolicies[tenantID][targetIdx] = archived
-		seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_archived", "openmsp://escalation_policy/"+polID, nil)
-		return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
-	}
-
-	filtered := make([]*v1.EscalationPolicy, 0, len(cur)-1)
-	filtered = append(filtered, cur[:targetIdx]...)
-	filtered = append(filtered, cur[targetIdx+1:]...)
-	s.State.escalationPolicies[tenantID] = filtered
-	seal := s.State.appendAuditLocked(tenantID, caller, "oncall.escalation_policy_deleted", "openmsp://escalation_policy/"+polID, nil)
-	return connect.NewResponse(&v1.DeleteEscalationPolicyResponse{AuditSeal: seal}), nil
-}
-
-func selectMatchingEscalationPolicies(policies []*v1.EscalationPolicy, assignedTeamID string) []*v1.EscalationPolicy {
-	if strings.TrimSpace(assignedTeamID) == "" {
-		return policies
-	}
-	var teamMatched []*v1.EscalationPolicy
-	for _, p := range policies {
-		if p != nil && p.ArchivedAt == nil && p.TeamId == assignedTeamID {
-			teamMatched = append(teamMatched, p)
-		}
-	}
-	if len(teamMatched) > 0 {
-		return teamMatched
-	}
-	return nil
-}
 
 func cloneEscalationSteps(steps []*v1.EscalationStep) []*v1.EscalationStep {
 	if len(steps) == 0 {
@@ -855,6 +162,12 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		}
 	} else {
 		s.State.mu.Lock()
+		if !slices.ContainsFunc(s.State.escalationPolicies[tenantID], func(current *v1.EscalationPolicy) bool {
+			return current.Id == pol.Id && current.ArchivedAt == nil && current.Version == pol.Version
+		}) {
+			s.State.mu.Unlock()
+			return nil, nil, postgres.ErrVersionConflict
+		}
 		if page.WorkItemId != "" {
 			for _, ep := range s.State.incidentPages[tenantID] {
 				if ep.WorkItemId == page.WorkItemId && ep.EscalationPolicyId == pol.Id && (ep.Status == "TRIGGERED" || ep.Status == "ACKNOWLEDGED") {
@@ -888,33 +201,26 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 }
 
 func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	m, st := req.Msg, s.State
+	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	polID := strings.TrimSpace(req.Msg.EscalationPolicyId)
-	if tenantID == "" || !id.IsUUID(polID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and escalation_policy_id are required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
+	polID, err := reviewedOnCallID(&m.EscalationPolicyId, m.ExpectedPolicyVersion)
+	if err != nil {
 		return nil, err
 	}
-
+	tenantID, caller := scope.tenant, scope.caller
 	workItemID := strings.TrimSpace(req.Msg.WorkItemId)
 	alarmID := strings.TrimSpace(req.Msg.AlarmId)
 	pageVisibility := v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
 
-	var pol *v1.EscalationPolicy
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
+	if workItemID != "" && !id.IsUUID(workItemID) || alarmID != "" && !id.IsUUID(alarmID) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("work item and alarm IDs must be UUIDs"))
+	}
+	if st.PGStore != nil {
+		sess := scope.session
 		if workItemID != "" {
-			if !id.IsUUID(workItemID) {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("work_item_id must be a canonical UUID"))
-			}
 			wi, gErr := s.State.PGStore.GetWorkItem(ctx, sess, tenantID, workItemID)
 			if gErr != nil || wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found in tenant"))
@@ -922,21 +228,10 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 			pageVisibility = wi.Visibility
 		}
 		if alarmID != "" {
-			if !id.IsUUID(alarmID) {
-				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("alarm_id must be a canonical UUID"))
-			}
 			if al, aErr := s.State.PGStore.GetAlarm(ctx, sess, tenantID, alarmID); aErr != nil || al == nil {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found in tenant"))
 			}
 		}
-		fetched, pErr := s.State.PGStore.GetEscalationPolicy(ctx, sess, tenantID, polID)
-		if pErr != nil {
-			if errors.Is(pErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
-			}
-			return nil, mapStoreErrorToConnect(pErr)
-		}
-		pol = fetched
 	} else {
 		s.State.mu.RLock()
 		if workItemID != "" {
@@ -955,23 +250,37 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("alarm not found in tenant"))
 			}
 		}
-		for _, p := range s.State.escalationPolicies[tenantID] {
-			if p != nil && p.Id == polID {
-				pol = proto.Clone(p).(*v1.EscalationPolicy)
-				break
-			}
-		}
 		s.State.mu.RUnlock()
 	}
-	if pol == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("escalation policy not found"))
-	}
-	if pol.ArchivedAt != nil {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, postgres.ErrPolicyArchived)
-	}
-
-	// B01 + W27: Enforce durable command idempotency even when `work_item_id == ""` (manual page double-click!).
+	// Look up the reviewed policy inside the command. A retry of a committed
+	// trigger must still work after a subsequent policy edit or retirement.
 	resp, err := runIdempotent(ctx, s.State, caller, tenantID, "TriggerIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TriggerIncidentPageResponse, error) {
+		var pol *v1.EscalationPolicy
+		if st.PGStore != nil {
+			var err error
+			pol, err = st.PGStore.GetEscalationPolicy(ctx, scope.session, tenantID, polID)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			st.mu.RLock()
+			for _, p := range st.escalationPolicies[tenantID] {
+				if p.Id == polID {
+					pol = proto.CloneOf(p)
+					break
+				}
+			}
+			st.mu.RUnlock()
+		}
+		if pol == nil {
+			return nil, pgx.ErrNoRows
+		}
+		if pol.ArchivedAt != nil {
+			return nil, postgres.ErrPolicyArchived
+		}
+		if pol.Version != m.ExpectedPolicyVersion {
+			return nil, postgres.ErrVersionConflict
+		}
 		page, seal, tErr := s.triggerIncidentPageInternal(
 			ctx,
 			caller,
@@ -1012,19 +321,15 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.onCallCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	pageID := strings.TrimSpace(req.Msg.PageId)
-	if tenantID == "" || !id.IsUUID(pageID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and page_id are required"))
+	tenantID, caller := scope.tenant, scope.caller
+	pageID := strings.ToLower(strings.TrimSpace(req.Msg.PageId))
+	if !id.IsUUID(pageID) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a page UUID is required"))
 	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermManageWorkItemOps, true); err != nil {
-		return nil, err
-	}
-
 	return runIdempotent(ctx, s.State, caller, tenantID, "AcknowledgeIncidentPage", req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AcknowledgeIncidentPageResponse, error) {
 		note := strings.TrimSpace(req.Msg.Note)
 		action := "oncall.page_acknowledged"
@@ -1061,8 +366,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			if sErr != nil {
 				return nil, sErr
 			}
-			// W32: If the page is ALREADY RESOLVED, return it cleanly WITHOUT emitting a misleading
-			// active-ack Temporal signal or paging webhook!
+			// Return a terminal or already acknowledged page without sending another signal.
 			cur, gErr := s.State.PGStore.GetIncidentPage(ctx, sess, tenantID, pageID)
 			if gErr != nil {
 				if errors.Is(gErr, pgx.ErrNoRows) {
@@ -1073,7 +377,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			if !CanViewVisibility(caller, cur.Visibility) {
 				return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
 			}
-			if cur.Status == "RESOLVED" || (!req.Msg.Resolve && cur.Status == "ACKNOWLEDGED") {
+			if !oncall.CanRespond(cur.Status, req.Msg.Resolve) {
 				return &v1.AcknowledgeIncidentPageResponse{Page: cur}, nil
 			}
 
@@ -1108,15 +412,14 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 			}
 		} else {
 			s.State.mu.Lock()
-			var alreadyResolved *v1.IncidentPage
+			var unchanged *v1.IncidentPage
 			for _, pg := range s.State.incidentPages[tenantID] {
 				if pg.Id == pageID {
 					if !CanViewVisibility(caller, pg.Visibility) {
 						break
 					}
-					// W32: Already RESOLVED -> return unchanged without emitting active-ack signal!
-					if pg.Status == "RESOLVED" || (!req.Msg.Resolve && pg.Status == "ACKNOWLEDGED") {
-						alreadyResolved = proto.Clone(pg).(*v1.IncidentPage)
+					if !oncall.CanRespond(pg.Status, req.Msg.Resolve) {
+						unchanged = proto.Clone(pg).(*v1.IncidentPage)
 						break
 					}
 					if pg.AcknowledgedAt == nil {
@@ -1135,9 +438,9 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 					break
 				}
 			}
-			if alreadyResolved != nil {
+			if unchanged != nil {
 				s.State.mu.Unlock()
-				return &v1.AcknowledgeIncidentPageResponse{Page: alreadyResolved}, nil
+				return &v1.AcknowledgeIncidentPageResponse{Page: unchanged}, nil
 			}
 			if updated == nil {
 				s.State.mu.Unlock()

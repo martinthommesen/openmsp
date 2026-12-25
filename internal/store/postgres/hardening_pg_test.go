@@ -574,7 +574,7 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 		t.Fatalf("TriggerIncidentPageAtomicWithNotification: page=%+v dedup=%v err=%v", page, dedup, err)
 	}
 	// Hard delete must fail with ErrPolicyReferencedByPages (`B27`)!
-	if err := st.DeleteEscalationPolicy(ctx, sess, tid, pol.Id); !errors.Is(err, ErrPolicyReferencedByPages) {
+	if _, err := st.DeleteEscalationPolicy(ctx, sess, tid, pol.Id, pol.Version); !errors.Is(err, ErrPolicyReferencedByPages) {
 		t.Fatalf("B27 violated: expected ErrPolicyReferencedByPages, got %v", err)
 	}
 	// Forward step (0, 2) succeeds; duplicate (0, 2) returns Duplicate=true; stale (0, 1) returns ErrStaleEscalationStep (`K26`)!

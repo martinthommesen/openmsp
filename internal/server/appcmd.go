@@ -21,6 +21,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/subject"
@@ -77,6 +78,12 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
+	case errors.Is(err, oncall.ErrTarget):
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	case errors.Is(err, oncall.ErrNameTaken):
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, oncall.ErrScheduleInUse), errors.Is(err, oncall.ErrUnavailable):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, tenancy.ErrProtectedTenant), errors.Is(err, tenancy.ErrForensicHold), errors.Is(err, tenancy.ErrDirectoryClosed):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, subject.ErrIdentityConflict):

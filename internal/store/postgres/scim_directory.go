@@ -185,6 +185,14 @@ func (s *Store) DeleteSCIMGroup(ctx context.Context, sess SessionContext, rec sc
 		if tag.RowsAffected() != 1 {
 			return ErrVersionConflict
 		}
+		used, err := pagingReferences(ctx, tx, tenant, "team_lead", team)
+		if err != nil {
+			return err
+		}
+		if used {
+			retained = true
+			return nil
+		}
 		tag, err = tx.Exec(ctx, `DELETE FROM public.teams WHERE tenant_id=$1 AND id=$2
     AND NOT EXISTS(SELECT 1 FROM public.oncall_schedules WHERE tenant_id=$1 AND team_id=$2)
     AND NOT EXISTS(SELECT 1 FROM public.escalation_policies WHERE tenant_id=$1 AND team_id=$2)

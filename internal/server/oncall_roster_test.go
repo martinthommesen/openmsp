@@ -86,7 +86,8 @@ func TestOnCallDirectoryChanges(t *testing.T) {
 				t.Fatal(next)
 			}
 			override, err := c.cp.CreateOnCallOverride(ctx, v101AuthReq(&v1.CreateOnCallOverrideRequest{
-				IdempotencyKey: id.NewV7(), TenantId: c.tenant, ScheduleId: sc.Id, ResponderPseudonymId: subject, Reason: "Standby",
+				ExpectedScheduleVersion: sc.Version,
+				IdempotencyKey:          id.NewV7(), TenantId: c.tenant, ScheduleId: sc.Id, ResponderPseudonymId: subject, Reason: "Standby",
 				StartsAt: timestamppb.New(change), EndsAt: timestamppb.New(change.Add(time.Hour)),
 			}, c.token))
 			if err != nil {
@@ -103,7 +104,8 @@ func TestOnCallDirectoryChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := c.cp.TriggerIncidentPage(ctx, v101AuthReq(&v1.TriggerIncidentPageRequest{
-				IdempotencyKey: id.NewV7(), TenantId: c.tenant, EscalationPolicyId: policy.Msg.Policy.Id, Summary: "Failed switch",
+				ExpectedPolicyVersion: policy.Msg.Policy.Version,
+				IdempotencyKey:        id.NewV7(), TenantId: c.tenant, EscalationPolicyId: policy.Msg.Policy.Id, Summary: "Failed switch",
 			}, c.token))
 			if err != nil {
 				t.Fatal(err)

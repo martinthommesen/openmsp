@@ -1155,10 +1155,11 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	teamID := teamRes.Msg.Team.Id
 
 	futureSched, err := ops.UpsertOnCallSchedule(ctx, v101AuthReq(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantFjordBankID,
-		TeamId:       teamID,
-		Name:         "B26 Future Schedule",
-		IanaTimezone: "UTC",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamID,
+		Name:           "B26 Future Schedule",
+		IanaTimezone:   "UTC",
 		Layers: []*v1.OnCallRotationLayer{
 			{
 				Name:                    "Future Layer",
@@ -1189,6 +1190,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	// B25 / B27 / K25 / K26 / K27: Escalation policy + P3->P1 promotion + 503 advance + duplicate suppression + pinned target + delete archival!
 	actorC := id.NewV7()
 	polRes, err := ops.UpsertEscalationPolicy(ctx, v101AuthReq(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey:         id.NewV7(),
 		TenantId:               id.DemoTenantFjordBankID,
 		TeamId:                 teamID,
 		Name:                   "V101 P1 Policy",
@@ -1247,6 +1249,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 
 	// B27: Deleting policy with active page MUST fail closed and preserve active page!
 	if _, delErr := ops.DeleteEscalationPolicy(ctx, v101AuthReq(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polID,
 	}, leadJWT)); connect.CodeOf(delErr) != connect.CodeFailedPrecondition {
@@ -1256,6 +1259,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	// K27: Edit policy Step 2 -> actorC mid-incident; active page MUST preserve pinned target Erik!
 	polIDCopy := polID
 	if _, err := ops.UpsertEscalationPolicy(ctx, v101AuthReq(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId:               id.DemoTenantFjordBankID,
 		PolicyId:               &polIDCopy,
 		TeamId:                 teamID,
@@ -1362,6 +1366,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	}
 	orphanChildID := orphanChildWI.Msg.WorkItem.Id
 	orphanPageRes, err := ops.TriggerIncidentPage(ctx, v101AuthReq(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polID,
 		WorkItemId:         orphanChildID,
@@ -1399,15 +1404,17 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	// Resolve both active pages, then verify B27 DeleteEscalationPolicy soft-archives policy and preserves resolved pages!
 	for _, pid := range []string{pageID, orphanPageRes.Msg.Page.Id} {
 		if _, err := ops.AcknowledgeIncidentPage(ctx, v101AuthReq(&v1.AcknowledgeIncidentPageRequest{
-			TenantId: id.DemoTenantFjordBankID,
-			PageId:   pid,
-			Resolve:  true,
-			Note:     "Resolved",
+			IdempotencyKey: id.NewV7(),
+			TenantId:       id.DemoTenantFjordBankID,
+			PageId:         pid,
+			Resolve:        true,
+			Note:           "Resolved",
 		}, leadJWT)); err != nil {
 			t.Fatalf("AcknowledgeIncidentPage(resolve %s): %v", pid, err)
 		}
 	}
 	if _, err := ops.DeleteEscalationPolicy(ctx, v101AuthReq(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version + 1,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polID,
 	}, leadJWT)); err != nil {

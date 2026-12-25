@@ -23,7 +23,6 @@ import {
   DeltaKind,
   DEMO_IDS,
   type EntityDelta,
-  type EscalationStep,
   type ListWorkItemsResponse,
   makeClientsFromTransport,
   newUuidV7,
@@ -1245,77 +1244,6 @@ export const verifyUsageStatementSignature = (
         {
           tenantId: params.tenantId,
           statementId: params.statementId,
-        },
-        { signal: rpcSignal },
-      ),
-    signal ? { signal } : undefined,
-  )
-
-export const upsertEscalationPolicy = (
-  params: {
-    readonly idempotencyKey?: string
-    readonly tenantId: string
-    readonly policyId?: string
-    readonly teamId: string
-    readonly name: string
-    readonly steps: ReadonlyArray<{
-      readonly stepNumber: number
-      readonly delaySeconds: number
-      readonly targetKind: string
-      readonly targetId: string
-    }>
-    readonly repeatCycles: number
-    readonly autoTriggerMaxPriority: number
-    readonly triggerOnSlaWarning: boolean
-    readonly finalStepTimeoutSeconds?: number
-  },
-  signal?: AbortSignal,
-) =>
-  runWithResilientRpc(
-    "OperationsService.UpsertEscalationPolicy",
-    (c, rpcSignal) =>
-      c.operations.upsertEscalationPolicy(
-        {
-          idempotencyKey: params.idempotencyKey ?? newUuidV7(),
-          tenantId: params.tenantId,
-          ...(params.policyId ? { policyId: params.policyId } : {}),
-          teamId: params.teamId,
-          name: params.name,
-          steps: params.steps as Array<EscalationStep>,
-          repeatCycles: params.repeatCycles,
-          autoTriggerMaxPriority: params.autoTriggerMaxPriority,
-          triggerOnSlaWarning: params.triggerOnSlaWarning,
-          finalStepTimeoutSeconds: params.finalStepTimeoutSeconds ?? 300,
-        },
-        { signal: rpcSignal },
-      ),
-    signal ? { signal } : undefined,
-  )
-
-export const triggerIncidentPage = (
-  params: {
-    readonly idempotencyKey: string
-    readonly tenantId: string
-    readonly escalationPolicyId: string
-    readonly workItemId?: string
-    readonly alarmId?: string
-    readonly summary: string
-    readonly triggerReason?: string
-  },
-  signal?: AbortSignal,
-) =>
-  runWithResilientRpc(
-    "OperationsService.TriggerIncidentPage",
-    (c, rpcSignal) =>
-      c.operations.triggerIncidentPage(
-        {
-          idempotencyKey: params.idempotencyKey,
-          tenantId: params.tenantId,
-          escalationPolicyId: params.escalationPolicyId,
-          workItemId: params.workItemId ?? "",
-          alarmId: params.alarmId ?? "",
-          summary: params.summary,
-          triggerReason: params.triggerReason ?? "manual_operator_page",
         },
         { signal: rpcSignal },
       ),

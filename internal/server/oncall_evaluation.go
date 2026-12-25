@@ -104,12 +104,18 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 	summary, reason := "", ""
 	switch {
 	case d.Alarm != "":
+		if alarm.GetWorkItemId() != d.Ticket {
+			return nil
+		}
 		priority = alarmPagePriority(alarm)
 		if priority == 0 {
 			return nil
 		}
 		summary = fmt.Sprintf("[Alarm %s] %s (%s)", alarm.PerceivedSeverity.String(), alarm.SpecificProblem, alarm.AffectedResourceUri)
 		reason = "auto_critical_alarm"
+		if priority == 2 {
+			reason = "auto_major_alarm"
+		}
 	case d.SLA != nil:
 		ev := d.SLA
 		summary = fmt.Sprintf("[SLA %s] %s (%s %ds/%ds)", strings.ToUpper(ev.ThresholdKind), ev.DisplayKey, ev.MetricKind, ev.ActiveSecs, ev.TargetSecs)
@@ -136,17 +142,25 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		}
 		s.mu.RUnlock()
 	}
-	candidates := selectMatchingEscalationPolicies(policies, wi.GetAssignedTeamId())
-	if len(candidates) == 0 && (d.Alarm != "" || d.SLA != nil) {
-		candidates = policies
-	}
-	cp := &ControlPlaneServer{State: s}
-	for _, pol := range candidates {
+	// Automatic events select one policy. Apply the same name order on both
+	// stores, independent of SQL collation, insertion order and policy edits.
+	team := wi.GetAssignedTeamId()
+	var selected *v1.EscalationPolicy
+	for _, pol := range policies {
+		if pol == nil || pol.ArchivedAt != nil || team != "" && pol.TeamId != team {
+			continue
+		}
 		if d.SLA != nil && !pol.TriggerOnSlaWarning || d.SLA == nil && priority > pol.AutoTriggerMaxPriority {
 			continue
 		}
-		_, _, err := cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, pol, d.Ticket, d.Alarm, wi.GetVisibility(), summary, reason)
-		return err
+		if selected == nil || pol.Name < selected.Name {
+			selected = pol
+		}
 	}
-	return nil
+	if selected == nil {
+		return nil
+	}
+	cp := &ControlPlaneServer{State: s}
+	_, _, err := cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, selected, d.Ticket, d.Alarm, wi.GetVisibility(), summary, reason)
+	return err
 }

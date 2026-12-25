@@ -4,7 +4,7 @@ import {
   loadZonedClock,
   resolveWindow,
   upcomingRange,
-} from "../src/runtime/maintenance"
+} from "../src/runtime/zoned_time"
 
 describe("one-time maintenance intervals", () => {
   it.each(["2027-03-28T02:30", "2027-10-31T02:30"])(

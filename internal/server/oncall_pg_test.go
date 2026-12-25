@@ -66,7 +66,7 @@ func TestPostgresPagingClaimCancelledBeforeSend(t *testing.T) {
 		t.Fatalf("late status after resolution: %t %v", recorded, err)
 	}
 
-	req := &v1.TriggerIncidentPageRequest{IdempotencyKey: "cancel", TenantId: tenant, EscalationPolicyId: pol.Id}
+	req := &v1.TriggerIncidentPageRequest{ExpectedPolicyVersion: pol.Version, IdempotencyKey: "cancel", TenantId: tenant, EscalationPolicyId: pol.Id}
 	rollback := errors.New("abort page creation")
 	_, err = runIdempotent(ctx, s, actor, tenant, "test-trigger", req.IdempotencyKey, req, func(writeCtx context.Context) (*v1.TriggerIncidentPageResponse, error) {
 		if _, _, err := cp.triggerIncidentPageInternal(writeCtx, actor, tenant, pol, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual"); err != nil {

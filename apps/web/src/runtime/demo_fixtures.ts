@@ -1,3 +1,4 @@
+import { demoOnCall } from "./demo_oncall"
 import { demoDirectory } from "./demo_directory"
 import { demoKnowledge } from "./demo_knowledge"
 import { demoTopology } from "./demo_topology"
@@ -30,10 +31,8 @@ import {
   type ConnectorBinding,
   ConnectorService,
   DEMO_IDS,
-  type EscalationPolicy,
   EventHubService,
   type HubSubscription,
-  type IncidentPage,
   IntelligenceService,
   JitApprovalMode,
   JitGrantState,
@@ -42,8 +41,6 @@ import {
   makeClientsFromTransport,
   type MerkleAnchorView,
   newUuidV7,
-  type OnCallOverride,
-  type OnCallSchedule,
   type OpenMspClients,
   OperationsService,
   OrderItemAction,
@@ -627,89 +624,6 @@ export const createDemoFallbackClients = (
       pagingWebhookSecretRefUri: "",
     },
   ]
-  const defaultScheduleId = "23a9df4b-1b4c-5f0d-8e1a-800000000101"
-  const defaultPolicyId = "23a9df4b-1b4c-5f0d-8e1a-800000000201"
-  const localOnCallSchedules: Array<OnCallSchedule> = [
-    {
-      $typeName: "openmsp.v1.OnCallSchedule",
-      id: defaultScheduleId,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      teamId: DEMO_IDS.teamSrePayments,
-      name: "Payments SRE 24x7 Primary & Backup",
-      ianaTimezone: "Europe/Oslo",
-      layers: [
-        {
-          $typeName: "openmsp.v1.OnCallRotationLayer",
-          name: "L1 Primary Rotation",
-          participantPseudonymIds: [DEMO_IDS.actorAstrid, DEMO_IDS.actorErik],
-          rotationIntervalHours: 168,
-          handoffHourLocal: 9,
-        },
-        {
-          $typeName: "openmsp.v1.OnCallRotationLayer",
-          name: "L2 Secondary Backup",
-          participantPseudonymIds: [DEMO_IDS.actorErik, DEMO_IDS.actorAstrid],
-          rotationIntervalHours: 168,
-          handoffHourLocal: 9,
-        },
-      ],
-      version: 1n,
-    },
-  ]
-  const localOnCallOverrides: Array<OnCallOverride> = []
-  const localEscalationPolicies: Array<EscalationPolicy> = [
-    {
-      $typeName: "openmsp.v1.EscalationPolicy",
-      id: defaultPolicyId,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      teamId: DEMO_IDS.teamSrePayments,
-      name: "Payments Critical P1/P2 Escalation",
-      steps: [
-        {
-          $typeName: "openmsp.v1.EscalationStep",
-          stepNumber: 1,
-          delaySeconds: 0,
-          targetKind: "schedule",
-          targetId: defaultScheduleId,
-        },
-        {
-          $typeName: "openmsp.v1.EscalationStep",
-          stepNumber: 2,
-          delaySeconds: 300,
-          targetKind: "team_lead",
-          targetId: DEMO_IDS.teamSrePayments,
-        },
-      ],
-      repeatCycles: 2,
-      autoTriggerMaxPriority: 2,
-      triggerOnSlaWarning: true,
-      version: 1n,
-      finalStepTimeoutSeconds: 300,
-    },
-  ]
-  const localIncidentPages: Array<IncidentPage> = [
-    {
-      $typeName: "openmsp.v1.IncidentPage",
-      id: "23a9df4b-1b4c-5f0d-8e1a-800000000301",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      workItemId: DEMO_IDS.workItemFjordBank1042,
-      alarmId: DEMO_IDS.alarm9001,
-      escalationPolicyId: defaultPolicyId,
-      teamId: DEMO_IDS.teamSrePayments,
-      status: "TRIGGERED",
-      currentStep: 1,
-      currentResponderPseudonymId: DEMO_IDS.actorAstrid,
-      temporalWorkflowId: `wf-oncall-${DEMO_IDS.tenantFjordBank}-fb1042`,
-      summary: "FB-INC-1042: Checkout API HTTP 5xx Surge (38.4%)",
-      triggerReason: "priority_p1_incident",
-      acknowledgedByPseudonymId: "",
-      visibility: VisibilityTier.TENANT_INTERNAL,
-      currentCycle: 1,
-      deliveryStatus: "DELIVERED",
-      pinnedPolicyVersion: 1n,
-    },
-  ]
-  const pageIdempotencyLedger = new Map<string, IncidentPage>()
   const issuedStatements = new Map<string, TenantUsageStatement>()
   const statementDates = (period: string, generatedAt: Date) => {
     const start = new Date(period + "-01T00:00:00Z")
@@ -1095,240 +1009,7 @@ export const createDemoFallbackClients = (
         demoCommand,
         directory.erased,
       ),
-      listOnCallSchedules: (req) => ({
-        schedules: localOnCallSchedules.filter(
-          (s) =>
-            (!req.tenantId || s.tenantId === req.tenantId) &&
-            (!req.teamId || s.teamId === req.teamId),
-        ),
-      }),
-      upsertOnCallSchedule: (req) => {
-        const id = req.scheduleId ?? newUuidV7()
-        const idx = localOnCallSchedules.findIndex((s) => s.id === id)
-        const next: OnCallSchedule = {
-          $typeName: "openmsp.v1.OnCallSchedule",
-          id,
-          tenantId: req.tenantId,
-          teamId: req.teamId || DEMO_IDS.teamSrePayments,
-          name: req.name,
-          ianaTimezone: req.ianaTimezone || "Europe/Oslo",
-          layers: [...req.layers],
-          version: idx >= 0 ? localOnCallSchedules[idx]!.version + 1n : 1n,
-        }
-        if (idx >= 0) localOnCallSchedules[idx] = next
-        else localOnCallSchedules.push(next)
-        return {
-          schedule: next,
-          auditSeal: { entryHash: "a11ce09c411000112233445566778899" },
-        }
-      },
-      deleteOnCallSchedule: (req) => {
-        const idx = localOnCallSchedules.findIndex(
-          (s) => s.id === req.scheduleId,
-        )
-        if (idx >= 0) localOnCallSchedules.splice(idx, 1)
-        return {
-          auditSeal: { entryHash: "de109c411000112233445566778899aa" },
-        }
-      },
-      listOnCallOverrides: (req) => ({
-        overrides: localOnCallOverrides.filter(
-          (o) =>
-            (!req.tenantId || o.tenantId === req.tenantId) &&
-            (!req.scheduleId || o.scheduleId === req.scheduleId),
-        ),
-      }),
-      createOnCallOverride: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const ov: OnCallOverride = {
-          $typeName: "openmsp.v1.OnCallOverride",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          scheduleId: req.scheduleId,
-          responderPseudonymId: req.responderPseudonymId,
-          reason: req.reason,
-          startsAt: req.startsAt,
-          endsAt: req.endsAt,
-          createdByPseudonymId: persona.actorId,
-        }
-        localOnCallOverrides.unshift(ov)
-        return {
-          override: ov,
-          auditSeal: { entryHash: "07e881de09c411001122334455667788" },
-        }
-      },
-      deleteOnCallOverride: (req) => {
-        const idx = localOnCallOverrides.findIndex(
-          (o) => o.id === req.overrideId,
-        )
-        if (idx >= 0) localOnCallOverrides.splice(idx, 1)
-        return {
-          auditSeal: { entryHash: "de107e881de000112233445566778899" },
-        }
-      },
-      resolveCurrentOnCall: (req) => ({
-        responders: localOnCallSchedules
-          .filter(
-            (s) =>
-              (!req.tenantId || s.tenantId === req.tenantId) &&
-              (!req.scheduleId || s.id === req.scheduleId) &&
-              (!req.teamId || s.teamId === req.teamId),
-          )
-          .map((s) => {
-            const activeOv = localOnCallOverrides.find(
-              (o) => o.scheduleId === s.id,
-            )
-            const l1 =
-              s.layers[0]?.participantPseudonymIds[0] ?? DEMO_IDS.actorAstrid
-            const l2 =
-              s.layers[1]?.participantPseudonymIds[0] ??
-              s.layers[0]?.participantPseudonymIds[1] ??
-              DEMO_IDS.actorErik
-            return {
-              scheduleId: s.id,
-              scheduleName: s.name,
-              teamId: s.teamId,
-              primaryResponderPseudonymId: activeOv?.responderPseudonymId ?? l1,
-              secondaryResponderPseudonymId: l2,
-              activeOverride: Boolean(activeOv),
-              activeOverrideId: activeOv?.id ?? "",
-            }
-          }),
-      }),
-      listEscalationPolicies: (req) => ({
-        policies: localEscalationPolicies.filter(
-          (p) =>
-            !p.archivedAt &&
-            (!req.tenantId || p.tenantId === req.tenantId) &&
-            (!req.teamId || p.teamId === req.teamId),
-        ),
-      }),
-      upsertEscalationPolicy: (req) => {
-        const id = req.policyId ?? newUuidV7()
-        const idx = localEscalationPolicies.findIndex((p) => p.id === id)
-        const next: EscalationPolicy = {
-          $typeName: "openmsp.v1.EscalationPolicy",
-          id,
-          tenantId: req.tenantId,
-          teamId: req.teamId || DEMO_IDS.teamSrePayments,
-          name: req.name,
-          steps: [...req.steps],
-          repeatCycles: req.repeatCycles,
-          autoTriggerMaxPriority: req.autoTriggerMaxPriority,
-          triggerOnSlaWarning: req.triggerOnSlaWarning,
-          version: idx >= 0 ? localEscalationPolicies[idx]!.version + 1n : 1n,
-          finalStepTimeoutSeconds: req.finalStepTimeoutSeconds || 300,
-        }
-        if (idx >= 0) localEscalationPolicies[idx] = next
-        else localEscalationPolicies.push(next)
-        return {
-          policy: next,
-          auditSeal: { entryHash: "e5ca1a7e09c411001122334455667788" },
-        }
-      },
-      deleteEscalationPolicy: (req) => {
-        const idx = localEscalationPolicies.findIndex(
-          (p) => p.id === req.policyId,
-        )
-        if (idx >= 0) {
-          const hasReferencedPages = localIncidentPages.some(
-            (pg) => pg.escalationPolicyId === req.policyId,
-          )
-          if (hasReferencedPages) {
-            localEscalationPolicies[idx] = {
-              ...localEscalationPolicies[idx]!,
-              archivedAt: {
-                $typeName: "google.protobuf.Timestamp",
-                seconds: BigInt(Math.floor(Date.now() / 1000)),
-                nanos: 0,
-              },
-            }
-          } else {
-            localEscalationPolicies.splice(idx, 1)
-          }
-        }
-        return {
-          auditSeal: { entryHash: "de1e5ca1a7e000112233445566778899" },
-        }
-      },
-      listIncidentPages: (req) => ({
-        pages: localIncidentPages.filter(
-          (p) =>
-            (!req.tenantId || p.tenantId === req.tenantId) &&
-            (!req.statusFilter || p.status === req.statusFilter),
-        ),
-      }),
-      triggerIncidentPage: (req) => {
-        const dedupKey = req.idempotencyKey.trim()
-          ? `${req.tenantId}|${req.idempotencyKey.trim()}`
-          : ""
-        if (dedupKey) {
-          const existing = pageIdempotencyLedger.get(dedupKey)
-          if (existing) {
-            return {
-              page: existing,
-              auditSeal: { entryHash: "9a6e77166e8000112233445566778899" },
-            }
-          }
-        }
-        const policy =
-          localEscalationPolicies.find(
-            (p) => p.id === req.escalationPolicyId,
-          ) ?? localEscalationPolicies[0]
-        const pageId = newUuidV7()
-        const created: IncidentPage = {
-          $typeName: "openmsp.v1.IncidentPage",
-          id: pageId,
-          tenantId: req.tenantId,
-          workItemId: req.workItemId,
-          alarmId: req.alarmId,
-          escalationPolicyId: policy?.id ?? req.escalationPolicyId,
-          teamId: policy?.teamId ?? DEMO_IDS.teamSrePayments,
-          status: "TRIGGERED",
-          currentStep: 1,
-          currentResponderPseudonymId: DEMO_IDS.actorAstrid,
-          temporalWorkflowId: `wf-oncall-${req.tenantId}-${pageId.slice(0, 8)}`,
-          summary: req.summary,
-          triggerReason: req.triggerReason || "manual_operator_page",
-          acknowledgedByPseudonymId: "",
-          visibility: VisibilityTier.TENANT_INTERNAL,
-          currentCycle: 1,
-          deliveryStatus: "DELIVERED",
-          pinnedPolicyVersion: policy?.version ?? 1n,
-        }
-        localIncidentPages.unshift(created)
-        if (dedupKey) {
-          pageIdempotencyLedger.set(dedupKey, created)
-        }
-        return {
-          page: created,
-          auditSeal: { entryHash: "9a6e77166e8000112233445566778899" },
-        }
-      },
-      acknowledgeIncidentPage: (req) => {
-        const persona = hooks.getCurrentPersona()
-        const idx = localIncidentPages.findIndex((p) => p.id === req.pageId)
-        if (idx < 0) {
-          throw new ConnectError("Incident page not found", Code.NotFound)
-        }
-        const prev = localIncidentPages[idx]!
-        if (prev.status === "RESOLVED") {
-          return {
-            page: prev,
-            auditSeal: { entryHash: "ac409c4119a6e0112233445566778899" },
-          }
-        }
-        const updated: IncidentPage = {
-          ...prev,
-          status: req.resolve ? "RESOLVED" : "ACKNOWLEDGED",
-          acknowledgedByPseudonymId: persona.actorId,
-        }
-        localIncidentPages[idx] = updated
-        return {
-          page: updated,
-          auditSeal: { entryHash: "ac409c4119a6e0112233445566778899" },
-        }
-      },
+      ...demoOnCall(hooks.getCurrentPersona,localTeams,visibleCollections,demoCommand,directory.erased),
     })
 
     service(CatalogService, {

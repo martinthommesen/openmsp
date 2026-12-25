@@ -2063,7 +2063,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     }> = [
       {
         path: "/on-call",
-        expectedText: "Incident Pages & Durable Escalations",
+        expectedText: "Incident pages",
       },
       { path: "/topology", expectedText: "Blast Radius & Changes" },
       { path: "/knowledge", expectedText: "Choose a tenant to browse" },

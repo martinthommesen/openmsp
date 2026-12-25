@@ -2,6 +2,7 @@ package server
 
 import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/temporal"
 	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 )
@@ -9,7 +10,7 @@ import (
 func onCallDispatch(page *v1.IncidentPage, pol *v1.EscalationPolicy) dispatch.Envelope {
 	timeout := pol.FinalStepTimeoutSeconds
 	if timeout <= 0 {
-		timeout = DefaultFinalStepTimeoutSeconds
+		timeout = oncall.DefaultFinalStepTimeoutSeconds
 	}
 	wfSteps := make([]dispatch.OnCallStepSpec, 0, len(pol.Steps))
 	for idx, st := range pol.Steps {

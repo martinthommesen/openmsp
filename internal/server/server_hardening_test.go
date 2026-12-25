@@ -640,10 +640,11 @@ func TestServerHardening_OnCallPriorityPromotionAndHubValidation(t *testing.T) {
 
 	// B25: Create P3 ticket -> no on-call page; promote to P1 via UpdateWorkItem -> triggers incident page!
 	sched, err := oncallClient.UpsertOnCallSchedule(ctx, authReq(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantOsloLogisticsID,
-		TeamId:       id.DemoTeamPlatformK8sID,
-		Name:         "B25 Promo Schedule",
-		IanaTimezone: "UTC",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		TeamId:         id.DemoTeamPlatformK8sID,
+		Name:           "B25 Promo Schedule",
+		IanaTimezone:   "UTC",
 		Layers: []*v1.OnCallRotationLayer{
 			{
 				Name:                    "Primary",
@@ -658,6 +659,7 @@ func TestServerHardening_OnCallPriorityPromotionAndHubValidation(t *testing.T) {
 		t.Fatalf("UpsertOnCallSchedule: %v", err)
 	}
 	_, err = oncallClient.UpsertEscalationPolicy(ctx, authReq(&v1.UpsertEscalationPolicyRequest{
+		IdempotencyKey:         id.NewV7(),
 		TenantId:               id.DemoTenantOsloLogisticsID,
 		TeamId:                 id.DemoTeamPlatformK8sID,
 		Name:                   "B25 Promo Policy",

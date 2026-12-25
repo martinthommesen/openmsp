@@ -348,7 +348,7 @@ func (s *State) teamInUseLocked(tenant, team string) bool {
 }
 
 func (s *State) teamHasPagingLocked(tenant, team string) bool {
-	return slices.ContainsFunc(s.oncallSchedules[tenant], func(row *v1.OnCallSchedule) bool { return row.TeamId == team }) ||
+	return s.pagingReferencesLocked(tenant, "team_lead", team) || slices.ContainsFunc(s.oncallSchedules[tenant], func(row *v1.OnCallSchedule) bool { return row.TeamId == team }) ||
 		slices.ContainsFunc(s.escalationPolicies[tenant], func(row *v1.EscalationPolicy) bool { return row.TeamId == team }) ||
 		slices.ContainsFunc(s.incidentPages[tenant], func(row *v1.IncidentPage) bool { return row.TeamId == team })
 }

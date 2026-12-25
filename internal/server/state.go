@@ -2349,7 +2349,7 @@ func (s *State) seedReferenceEnvironment() error {
 			TeamId:   id.DemoTeamSrePaymentsID,
 			Name:     "Payments Multi-Step Escalation",
 			Steps: []*v1.EscalationStep{
-				{StepNumber: 1, DelaySeconds: 300, TargetKind: "schedule", TargetId: demoSchedID},
+				{StepNumber: 1, TargetKind: "schedule", TargetId: demoSchedID},
 				{StepNumber: 2, DelaySeconds: 600, TargetKind: "team_lead", TargetId: id.DemoTeamSrePaymentsID},
 			},
 			RepeatCycles:           1,

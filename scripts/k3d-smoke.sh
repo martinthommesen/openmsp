@@ -836,7 +836,7 @@ fi
 curl -fsS -X POST "http://127.0.0.1:${CP_PORT}/openmsp.v1.OperationsService/UpsertOnCallSchedule" \
   -H "Authorization: Bearer ${DEV_JWT}" \
   -H "Content-Type: application/json" \
-  -d "{\"tenantId\":\"${FJORD_ID}\",\"teamId\":\"${SMOKE_TEAM_ID}\",\"name\":\"Smoke Primary Rotation\",\"ianaTimezone\":\"Europe/Oslo\",\"layers\":[{\"name\":\"Primary\",\"rotationIntervalHours\":24,\"handoffHourLocal\":9,\"participantPseudonymIds\":[\"e416eb9b-6c54-598b-9f1a-4144b94a17be\"]}]}" \
+  -d "{\"tenantId\":\"${FJORD_ID}\",\"teamId\":\"${SMOKE_TEAM_ID}\",\"name\":\"Smoke Primary Rotation ${SCIM_RUN}\",\"idempotencyKey\":\"${SCIM_RUN}-rotation\",\"ianaTimezone\":\"Europe/Oslo\",\"layers\":[{\"name\":\"Primary\",\"rotationIntervalHours\":24,\"handoffHourLocal\":9,\"participantPseudonymIds\":[\"e416eb9b-6c54-598b-9f1a-4144b94a17be\"]}]}" \
   | jq -e '.schedule.teamId == "'"${SMOKE_TEAM_ID}"'"' >/dev/null
 
 # TMF621 TroubleTicket v5 & OpenBao-HMAC-signed TMF635 Usage Management v5

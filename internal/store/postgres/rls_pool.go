@@ -21,7 +21,7 @@ var (
 	// ErrIdempotencyInFlight indicates an identical idempotent command is still executing concurrently.
 	ErrIdempotencyInFlight = errors.New("postgres: idempotent command currently in flight")
 	// ErrPolicyReferencedByPages indicates an escalation policy cannot be hard-deleted because incident pages reference it.
-	ErrPolicyReferencedByPages = errors.New("postgres: escalation policy is referenced by incident pages; archive instead")
+	ErrPolicyReferencedByPages = errors.New("resolve open pages using this policy before retiring it")
 	// ErrPolicyArchived indicates an escalation policy has been soft-archived and cannot accept new active triggers.
 	ErrPolicyArchived = errors.New("postgres: escalation policy is archived")
 	// ErrStaleEscalationStep indicates an out-of-order or stale escalation `(cycle, step)` callback.

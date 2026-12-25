@@ -13,159 +13,13 @@ import (
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/oncall"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // =============================================================================
 // 2. Durable On-Call Schedules, Time-Boxed Overrides, Escalations & Pages
 // =============================================================================
-
-func (s *Store) UpsertOnCallSchedule(ctx context.Context, sess SessionContext, sched *v1.OnCallSchedule) (*v1.OnCallSchedule, error) {
-	if sched.Id == "" || !id.IsUUID(sched.Id) {
-		sched.Id = id.NewV7()
-	}
-	tz := strings.TrimSpace(sched.IanaTimezone)
-	if tz == "" {
-		tz = "UTC"
-	}
-	layersJSON, _ := json.Marshal(sched.Layers)
-	if len(layersJSON) == 0 || string(layersJSON) == "null" {
-		layersJSON = []byte("[]")
-	}
-	var updatedAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.oncall_schedules (
-				id, tenant_id, team_id, name, iana_timezone, layers_json, version
-			) VALUES ($1::UUID, $2::UUID, $3::UUID, $4, $5, $6::JSONB, 1)
-			ON CONFLICT (tenant_id, id) DO UPDATE
-			   SET team_id = EXCLUDED.team_id,
-			       name = EXCLUDED.name,
-			       iana_timezone = EXCLUDED.iana_timezone,
-			       layers_json = EXCLUDED.layers_json,
-			       version = public.oncall_schedules.version + 1,
-			       updated_at = now()
-			RETURNING id::TEXT, version, updated_at
-		`, sched.Id, sched.TenantId, sched.TeamId, strings.TrimSpace(sched.Name), tz, string(layersJSON)).Scan(&sched.Id, &sched.Version, &updatedAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	sched.IanaTimezone = tz
-	sched.UpdatedAt = timestamppb.New(updatedAt)
-	return sched, nil
-}
-
-func (s *Store) DeleteOnCallSchedule(ctx context.Context, sess SessionContext, tenantID, scheduleID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM public.oncall_schedules WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, scheduleID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return pgx.ErrNoRows
-		}
-		return nil
-	})
-}
-
-func (s *Store) InsertOnCallOverride(ctx context.Context, sess SessionContext, ov *v1.OnCallOverride) (*v1.OnCallOverride, error) {
-	if ov.Id == "" || !id.IsUUID(ov.Id) {
-		ov.Id = id.NewV7()
-	}
-	var createdAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var schedule string
-		if err := tx.QueryRow(ctx, `SELECT id FROM public.oncall_schedules WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, ov.TenantId, ov.ScheduleId).Scan(&schedule); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.oncall_overrides (
-				id, tenant_id, schedule_id, responder_pseudonym_id, reason,
-				starts_at, ends_at, created_by_pseudonym
-			) VALUES ($1::UUID, $2::UUID, $3::UUID, $4::UUID, $5, $6, $7, $8::UUID)
-			RETURNING created_at
-		`,
-			ov.Id, ov.TenantId, ov.ScheduleId, ov.ResponderPseudonymId, ov.Reason,
-			ov.StartsAt.AsTime().UTC(), ov.EndsAt.AsTime().UTC(), ov.CreatedByPseudonymId,
-		).Scan(&createdAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	ov.CreatedAt = timestamppb.New(createdAt)
-	return ov, nil
-}
-
-func (s *Store) DeleteOnCallOverride(ctx context.Context, sess SessionContext, tenantID, overrideID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var schedule string
-		if err := tx.QueryRow(ctx, `SELECT s.id FROM public.oncall_schedules s
- JOIN public.oncall_overrides o ON (s.tenant_id,s.id)=(o.tenant_id,o.schedule_id)
- WHERE s.tenant_id=$1 AND o.id=$2 FOR UPDATE OF s`, tenantID, overrideID).Scan(&schedule); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `DELETE FROM public.oncall_overrides WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, overrideID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return pgx.ErrNoRows
-		}
-		return nil
-	})
-}
-
-func (s *Store) UpsertEscalationPolicy(ctx context.Context, sess SessionContext, pol *v1.EscalationPolicy) (*v1.EscalationPolicy, error) {
-	if pol.Id == "" || !id.IsUUID(pol.Id) {
-		pol.Id = id.NewV7()
-	}
-	stepsJSON, _ := json.Marshal(pol.Steps)
-	if len(stepsJSON) == 0 || string(stepsJSON) == "null" {
-		stepsJSON = []byte("[]")
-	}
-	finalTimeout := pol.FinalStepTimeoutSeconds
-	if finalTimeout < 0 {
-		finalTimeout = 0
-	}
-	var updatedAt time.Time
-	var archivedAt *time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		qErr := tx.QueryRow(ctx, `
-			INSERT INTO public.escalation_policies (
-				id, tenant_id, team_id, name, steps_json, repeat_cycles,
-				auto_trigger_max_priority, trigger_on_sla_warning, final_step_timeout_seconds, version
-			) VALUES ($1::UUID, $2::UUID, $3::UUID, $4, $5::JSONB, $6, $7, $8, $9, 1)
-			ON CONFLICT (tenant_id, id) DO UPDATE
-			   SET team_id = EXCLUDED.team_id,
-			       name = EXCLUDED.name,
-			       steps_json = EXCLUDED.steps_json,
-			       repeat_cycles = EXCLUDED.repeat_cycles,
-			       auto_trigger_max_priority = EXCLUDED.auto_trigger_max_priority,
-			       trigger_on_sla_warning = EXCLUDED.trigger_on_sla_warning,
-			       final_step_timeout_seconds = EXCLUDED.final_step_timeout_seconds,
-			       version = public.escalation_policies.version + 1,
-			       updated_at = now()
-			 WHERE public.escalation_policies.archived_at IS NULL
-			RETURNING id::TEXT, version, final_step_timeout_seconds, archived_at, updated_at
-		`,
-			pol.Id, pol.TenantId, pol.TeamId, strings.TrimSpace(pol.Name),
-			string(stepsJSON), pol.RepeatCycles, pol.AutoTriggerMaxPriority, pol.TriggerOnSlaWarning, finalTimeout,
-		).Scan(&pol.Id, &pol.Version, &pol.FinalStepTimeoutSeconds, &archivedAt, &updatedAt)
-		if errors.Is(qErr, pgx.ErrNoRows) {
-			return ErrPolicyArchived
-		}
-		return qErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	if archivedAt != nil {
-		pol.ArchivedAt = timestamppb.New(*archivedAt)
-	}
-	pol.UpdatedAt = timestamppb.New(updatedAt)
-	return pol, nil
-}
 
 func scanEscalationPolicy(sc rowScanner) (*v1.EscalationPolicy, error) {
 	var pol v1.EscalationPolicy
@@ -218,11 +72,6 @@ func (s *Store) GetEscalationPolicy(ctx context.Context, sess SessionContext, te
 }
 
 func (s *Store) ListEscalationPolicies(ctx context.Context, sess SessionContext, tenantID, teamID string) ([]*v1.EscalationPolicy, error) {
-	return s.ListEscalationPoliciesWithArchived(ctx, sess, tenantID, teamID, false)
-}
-
-// ListEscalationPoliciesWithArchived lists active (or active+archived) escalation policies (`B27`).
-func (s *Store) ListEscalationPoliciesWithArchived(ctx context.Context, sess SessionContext, tenantID, teamID string, includeArchived bool) ([]*v1.EscalationPolicy, error) {
 	var out []*v1.EscalationPolicy
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		rows, qErr := tx.Query(ctx, `
@@ -230,9 +79,9 @@ func (s *Store) ListEscalationPoliciesWithArchived(ctx context.Context, sess Ses
 			  FROM public.escalation_policies
 			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
 			   AND ($2::TEXT = '' OR team_id = NULLIF($2::TEXT, '')::UUID)
-			   AND ($3::BOOLEAN OR archived_at IS NULL)
+			   AND archived_at IS NULL
 			 ORDER BY name ASC
-		`, strings.TrimSpace(tenantID), strings.TrimSpace(teamID), includeArchived)
+		`, strings.TrimSpace(tenantID), strings.TrimSpace(teamID))
 		if qErr != nil {
 			return qErr
 		}
@@ -247,96 +96,6 @@ func (s *Store) ListEscalationPoliciesWithArchived(ctx context.Context, sess Ses
 		return rows.Err()
 	})
 	return out, err
-}
-
-// ArchiveEscalationPolicy soft-retires an escalation policy (`archived_at = now()`) while
-// retaining historical `incident_pages`. When `blockIfActivePages` is true, returns
-// `ErrPolicyReferencedByPages` if any `TRIGGERED` or `ACKNOWLEDGED` page still uses it (`B27`).
-func (s *Store) ArchiveEscalationPolicy(ctx context.Context, sess SessionContext, tenantID, policyID string, blockIfActivePages bool) (*v1.EscalationPolicy, error) {
-	var out *v1.EscalationPolicy
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var existingID string
-		if qErr := tx.QueryRow(ctx, `
-			SELECT id::TEXT
-			  FROM public.escalation_policies
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			 FOR UPDATE
-		`, tenantID, policyID).Scan(&existingID); qErr != nil {
-			return qErr
-		}
-		if blockIfActivePages {
-			var hasActive bool
-			if cErr := tx.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1
-					  FROM public.incident_pages
-					 WHERE tenant_id = $1::UUID
-					   AND escalation_policy_id = $2::UUID
-					   AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
-				)
-			`, tenantID, policyID).Scan(&hasActive); cErr != nil {
-				return cErr
-			}
-			if hasActive {
-				return ErrPolicyReferencedByPages
-			}
-		}
-		pol, uErr := scanEscalationPolicy(tx.QueryRow(ctx, `
-			UPDATE public.escalation_policies
-			   SET archived_at = COALESCE(archived_at, now()),
-			       version = version + 1,
-			       updated_at = now()
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			 RETURNING `+escalationPolicySelectCols,
-			tenantID, policyID,
-		))
-		if uErr != nil {
-			return uErr
-		}
-		out = pol
-		return nil
-	})
-	return out, err
-}
-
-// DeleteEscalationPolicy deletes an escalation policy ONLY when zero active or historical
-// `incident_pages` reference it; otherwise returns `ErrPolicyReferencedByPages` (`B27`).
-func (s *Store) DeleteEscalationPolicy(ctx context.Context, sess SessionContext, tenantID, policyID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		var exists bool
-		if qErr := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM public.escalation_policies WHERE tenant_id = $1::UUID AND id = $2::UUID
-			)
-		`, tenantID, policyID).Scan(&exists); qErr != nil {
-			return qErr
-		}
-		if !exists {
-			return pgx.ErrNoRows
-		}
-		var referenced bool
-		if cErr := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				  FROM public.incident_pages
-				 WHERE tenant_id = $1::UUID
-				   AND escalation_policy_id = $2::UUID
-			)
-		`, tenantID, policyID).Scan(&referenced); cErr != nil {
-			return cErr
-		}
-		if referenced {
-			return ErrPolicyReferencedByPages
-		}
-		tag, err := tx.Exec(ctx, `DELETE FROM public.escalation_policies WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, policyID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return pgx.ErrNoRows
-		}
-		return nil
-	})
 }
 
 const incidentPageSelectCols = `
@@ -643,7 +402,7 @@ func (s *Store) AcknowledgeIncidentPageAtomic(
 			return pgx.ErrNoRows
 		}
 
-		if cur.Status == "RESOLVED" || (!resolve && cur.Status == "ACKNOWLEDGED") {
+		if !oncall.CanRespond(cur.Status, resolve) {
 			updated = cur
 			return nil
 		}

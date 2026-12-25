@@ -637,10 +637,11 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 
 	schedRes, err := opsClient.UpsertOnCallSchedule(ctx, connect.NewRequest(&v1.UpsertOnCallScheduleRequest{
-		TenantId:     id.DemoTenantFjordBankID,
-		TeamId:       teamID,
-		Name:         "Live Temporal Primary Schedule",
-		IanaTimezone: "Europe/Oslo",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamID,
+		Name:           "Live Temporal Primary Schedule",
+		IanaTimezone:   "Europe/Oslo",
 		Layers: []*v1.OnCallRotationLayer{
 			{
 				Name:                    "L1 Primary",
@@ -656,9 +657,10 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 
 	// Step 1 paged synchronously at t=0 (`DelaySeconds: 0`), Step 2 waits 2s (`K28`) before advancing!
 	polRes, err := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		TeamId:   teamID,
-		Name:     "Fast 2s Live Temporal Escalation",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		TeamId:         teamID,
+		Name:           "Fast 2s Live Temporal Escalation",
 		Steps: []*v1.EscalationStep{
 			{StepNumber: 1, DelaySeconds: 0, TargetKind: "schedule", TargetId: schedRes.Msg.Schedule.Id},
 			{StepNumber: 2, DelaySeconds: 2, TargetKind: "team_lead", TargetId: teamID},
@@ -671,6 +673,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 
 	trigRes, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polRes.Msg.Policy.Id,
 		Summary:            "Live Temporal Durable Escalation Verification",
@@ -709,6 +712,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 
 	// B27 (active): Deleting escalation policy while active TRIGGERED page exists MUST fail closed and keep page active!
 	if _, delActiveErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polRes.Msg.Policy.Id,
 	})); connect.CodeOf(delActiveErr) != connect.CodeFailedPrecondition {
@@ -717,10 +721,11 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 
 	// Acknowledge & resolve -> signals `openmsp.oncall.ack` to complete Temporal workflow!
 	ackRes, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		PageId:   pageID,
-		Resolve:  true,
-		Note:     "Resolved in live Temporal E2E",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		PageId:         pageID,
+		Resolve:        true,
+		Note:           "Resolved in live Temporal E2E",
 	}))
 	if err != nil || ackRes.Msg.Page.Status != "RESOLVED" {
 		t.Fatalf("AcknowledgeIncidentPage(resolve): err=%v page=%+v", err, ackRes.Msg.GetPage())
@@ -737,6 +742,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("B33 CreateWorkItem: %v", err)
 	}
 	b33PageRes, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
+		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polRes.Msg.Policy.Id,
 		WorkItemId:         b33WI.Msg.WorkItem.Id,
@@ -777,16 +783,18 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("B33 VIOLATION: failed child CAS closed active incident page %s!", b33PageRes.Msg.Page.Id)
 	}
 	if _, err := opsClient.AcknowledgeIncidentPage(ctx, connect.NewRequest(&v1.AcknowledgeIncidentPageRequest{
-		TenantId: id.DemoTenantFjordBankID,
-		PageId:   b33PageRes.Msg.Page.Id,
-		Resolve:  true,
-		Note:     "Cleanup after B33 check",
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantFjordBankID,
+		PageId:         b33PageRes.Msg.Page.Id,
+		Resolve:        true,
+		Note:           "Cleanup after B33 check",
 	})); err != nil {
 		t.Fatalf("B33 cleanup resolve page: %v", err)
 	}
 
 	// B27 (historical): Deleting policy once all pages are RESOLVED soft-archives it and preserves resolved pages!
 	if _, delHistErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
+		IdempotencyKey: id.NewV7(), ExpectedVersion: polRes.Msg.Policy.Version,
 		TenantId: id.DemoTenantFjordBankID,
 		PolicyId: polRes.Msg.Policy.Id,
 	})); delHistErr != nil {

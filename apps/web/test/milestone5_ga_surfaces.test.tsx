@@ -218,15 +218,16 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
 
     // W06: Unbound MSP operator starts in aggregate read-only mode until Target Tenant is chosen.
     await waitFor(() => {
-      expect(host.textContent).toContain("Incident Pages & Durable Escalations")
-      expect(host.textContent).toContain("Who Is On Call")
+      expect(host.textContent).toContain("Incident pages")
+      expect(host.textContent).toContain("Choose a target tenant")
       expect(host.textContent).toContain("Aggregate Read-Only")
     })
 
     await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
 
     await waitFor(() => {
-      expect(host.textContent).toContain("TRIGGERED")
+      expect(host.textContent).toContain("On call now")
+      expect(host.textContent).toContain("Triggered")
     })
 
     // Click 1-click Acknowledge on active page
@@ -238,7 +239,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       ackBtn?.click()
     })
     await waitFor(() => {
-      expect(host.textContent).toContain("ACKNOWLEDGED")
+      expect(host.textContent).toContain("Acknowledged")
     })
 
     // Navigate to /governance-audit and verify TMF635 Usage & SLA Metering + SCIM 2.0 tabs
@@ -1238,7 +1239,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       })
       service(OperationsService, {
         listEscalationPolicies: req => ({
-          policies: [{ tenantId: req.tenantId, id: "operations", name: "Operations" }],
+          policies: [{ tenantId: req.tenantId, id: "operations", name: "Operations", version: 1n }],
         }),
         triggerIncidentPage: req => { writes.push(req.tenantId); return {} },
       })
@@ -2479,7 +2480,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         targetId: string
       }>
     }> = []
-    const triggerCalls: Array<{ idempotencyKey: string; summary: string }> = []
+    const scheduleKeys: string[] = []
+    const policyKeys: string[] = []
+    const triggerCalls: Array<{ idempotencyKey: string; summary: string; version: bigint }> = []
     let releaseTriggerRpc: (() => void) | null = null
     let failNextTrigger = false
     let pageStatusOnAck = "RESOLVED"
@@ -2502,15 +2505,15 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             { id: TEAM_SALES, tenantId: TENANT_A, slug: "sales", displayName: "Sales" },
           ],
         }),
-        listPartyRoles: () => ({
+        listPartyRoles: (req) => req.page?.pageToken === "operators" ? ({
           partyRoles: [
             {
               id: "pr-1",
               tenantId: TENANT_A,
               engagedSubjectId: SUB_SRE_1,
               roleName: "Alice SRE",
-              spicedbRelation: "msp_operator",
-              status: "active",
+              spicedbRelation: "eligible_jit_operator",
+              status: "approved",
             },
             {
               id: "pr-2",
@@ -2518,7 +2521,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
               engagedSubjectId: SUB_SRE_2,
               roleName: "Bob SRE",
               spicedbRelation: "client_operator",
-              status: "active",
+              status: "approved",
             },
             {
               id: "pr-3",
@@ -2526,8 +2529,14 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
               engagedSubjectId: SUB_REQUESTER,
               roleName: "Maja Customer Requester",
               spicedbRelation: "client_requester",
-              status: "active",
+              status: "approved",
             },
+          ],
+        }) : ({
+          page: { nextPageToken: "operators" },
+          partyRoles: [
+            { id: "revoked", tenantId: TENANT_A, engagedSubjectId: SUB_SALES, spicedbRelation: "client_operator", status: "revoked" },
+            { id: "foreign", tenantId: TENANT_B, engagedSubjectId: SUB_REQUESTER, spicedbRelation: "client_operator", status: "approved" },
           ],
         }),
       })
@@ -2631,6 +2640,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           triggerCalls.push({
             idempotencyKey: req.idempotencyKey,
             summary: req.summary,
+            version: req.expectedPolicyVersion,
           })
           if (failNextTrigger) {
             throw new ConnectError("Gateway timeout", Code.DeadlineExceeded)
@@ -2676,6 +2686,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           },
         }),
         upsertOnCallSchedule: (req) => {
+          scheduleKeys.push(req.idempotencyKey)
+          if (scheduleKeys.length === 1) return {}
           createdSchedules.push({
             teamId: req.teamId,
             layers: req.layers.map((l) => ({
@@ -2696,6 +2708,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           }
         },
         upsertEscalationPolicy: (req) => {
+          policyKeys.push(req.idempotencyKey)
+          if (policyKeys.length === 1)
+            throw new ConnectError("No reply from policy service", Code.Unavailable)
           createdPolicies.push({
             teamId: req.teamId,
             finalStepTimeoutSeconds: req.finalStepTimeoutSeconds,
@@ -2797,6 +2812,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(host.textContent).toContain("Gateway timeout")
       expect(triggerForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false)
     })
+    expect(triggerCalls[0]?.version).toBe(1n)
     const firstAttemptKey = triggerCalls[0]!.idempotencyKey
     expect(firstAttemptKey.length).toBeGreaterThan(10)
 
@@ -2822,7 +2838,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       releaseTriggerRpc?.()
     })
     await waitFor(() => {
-      const liveRegion = host.querySelector('[role="status"][aria-live="polite"]')
+      const liveRegion = triggerForm.querySelector('[role="status"][aria-live="polite"]')
       expect(liveRegion?.textContent).toContain("delivery pending")
       expect(liveRegion?.textContent).not.toContain("delivery confirmed")
     })
@@ -2834,6 +2850,20 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       schedTab.click()
     })
+    const clickButton = async (label: string) => {
+      const button = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === label,
+      )
+      expect(button?.disabled).toBe(false)
+      await act(async () => { button!.click() })
+    }
+    const fill = async (label: string, value: string, type = "input") => {
+      const el = findLabeledControl<HTMLInputElement | HTMLSelectElement>(host, label, type)
+      await act(async () => { setControlValue(el, value) })
+    }
+    await clickButton("New rotation")
+    await fill("Rotation team", TEAM_OPS, "select")
+    await fill("Rotation name", "Primary weekend")
     const primarySelect = findLabeledControl<HTMLSelectElement>(
       host,
       "Eligible Primary Responder",
@@ -2867,7 +2897,9 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       moveBobUpBtn.click()
     })
+    expect(document.activeElement?.getAttribute("aria-label")).toContain("Bob SRE down in Primary")
     // Add independent Backup (only SUB_SRE_1)
+    await clickButton("Add backup layer")
     const backupSelect = findLabeledControl<HTMLSelectElement>(
       host,
       "Eligible Backup Responder",
@@ -2884,19 +2916,21 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
 
     await waitFor(() => {
-      expect(host.textContent).toContain("First Scheduled Handoff Preview")
+      expect(host.textContent).toContain("First scheduled handoff")
     })
     const saveSchedBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Save Rotation Schedule"),
+      b.textContent?.includes("Save rotation"),
     )
     await act(async () => {
       saveSchedBtn
         ?.closest("form")
         ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
-    await waitFor(() => {
-      expect(createdSchedules.length).toBe(1)
-    })
+    await waitFor(() => expect(host.textContent).toContain("The rotation could not be confirmed"))
+    await clickButton("Retry save")
+    await waitFor(() => expect(createdSchedules).toHaveLength(1))
+    expect(scheduleKeys[0]).toBeTruthy()
+    expect(scheduleKeys[1]).toBe(scheduleKeys[0])
     expect(createdSchedules[0]).toEqual({
       teamId: TEAM_OPS,
       layers: [
@@ -2912,33 +2946,37 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => {
       polTab.click()
     })
+    await clickButton("New policy")
+    await fill("Policy team", TEAM_OPS, "select")
+    await fill("Policy name", "Weekend incidents")
+    await clickButton("Add step")
     const step1SchedSelect = findLabeledControl<HTMLSelectElement>(
       host,
-      "Step 1 Team Schedule",
+      "Step 1 rotation",
       "select",
     )
     expect(Array.from(step1SchedSelect.options).map((o) => o.value)).not.toContain(
       SCHED_SALES,
     )
     const savePolBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Save Escalation Policy"),
+      b.textContent?.includes("Save policy"),
     ) as HTMLButtonElement
     expect(savePolBtn.disabled).toBe(true)
 
     // Explicitly switch Step 1 to team_lead, set Wait before dispatching step 2 & Final Step Timeout
     const step1KindSelect = findLabeledControl<HTMLSelectElement>(
       host,
-      "Step 1 Target Kind",
+      "Step 1 target",
       "select",
     )
     const step2DelayInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Wait before dispatching step 2 (Seconds)",
+      "Wait before step 2 (seconds)",
       "input",
     )
     const finalTimeoutInput = findLabeledControl<HTMLInputElement>(
       host,
-      "Final Step Wait Before Repeat or Exhaustion (Seconds)",
+      "Final wait (seconds)",
       "input",
     )
     await act(async () => {
@@ -2952,9 +2990,11 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         .closest("form")
         ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
-    await waitFor(() => {
-      expect(createdPolicies.length).toBe(1)
-    })
+    await waitFor(() => expect(host.textContent).toContain("No reply from policy service"))
+    await clickButton("Retry save")
+    await waitFor(() => expect(createdPolicies).toHaveLength(1))
+    expect(policyKeys[0]).toBeTruthy()
+    expect(policyKeys[1]).toBe(policyKeys[0])
     expect(createdPolicies[0]).toEqual({
       teamId: TEAM_OPS,
       finalStepTimeoutSeconds: 420,

@@ -1,5 +1,6 @@
 import { commandPayload } from "./json_compare"
-import { newUuidV7 } from "@openmsp/rpc-contracts"
+import { Code } from "@connectrpc/connect"
+import { RpcCallError, newUuidV7 } from "@openmsp/rpc-contracts"
 import { useLayoutEffect, useReducer, useRef } from "react"
 
 type Attempt = {
@@ -53,7 +54,25 @@ export function useCommandAttempts(owner: string) {
       attempts.current.delete(slot)
       return result
     } catch (err) {
-      if (!controller.signal.aborted) throw err
+      if (controller.signal.aborted) return
+      // A rejected command cannot have committed. Only an uncertain result
+      // should let a retry bypass freshness checks on the original draft.
+      if (
+        err instanceof RpcCallError &&
+        [
+          Code.Aborted,
+          Code.NotFound,
+          Code.InvalidArgument,
+          Code.OutOfRange,
+          Code.FailedPrecondition,
+          Code.AlreadyExists,
+          Code.PermissionDenied,
+          Code.Unauthenticated,
+          Code.Unimplemented,
+        ].includes(err.code)
+      )
+        attempts.current.delete(slot)
+      throw err
     } finally {
       if (!controller.signal.aborted) {
         attempt.controller = undefined
@@ -70,5 +89,14 @@ export function useCommandAttempts(owner: string) {
     update()
   }
 
-  return { pending, run, cancel }
+  function isRetry(slot: string, request: object) {
+    const attempt = attempts.current.get(slot)
+    return (
+      !!attempt &&
+      !attempt.controller &&
+      attempt.payload === commandPayload(request)
+    )
+  }
+
+  return { pending, run, cancel, isRetry }
 }
