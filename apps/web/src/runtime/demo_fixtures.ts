@@ -1,5 +1,6 @@
 import { bankingPolicyID, demoSla } from "./demo_sla"
 import { initialTeams, demoTeams } from "./demo_teams"
+import { demoAlarms } from "./demo_alarms"
 import { demoOnCall } from "./demo_oncall"
 import { demoDirectory } from "./demo_directory"
 import { demoKnowledge } from "./demo_knowledge"
@@ -25,7 +26,6 @@ import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AlarmAckState,
   AlarmLifecycleState,
-  AlarmSchema,
   ApprovalRequestSummarySchema,
   ApprovalDecisionRecordSchema,
   AuditService,
@@ -203,6 +203,8 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
     severity: SeverityLevel.CRITICAL,
     state: AlarmLifecycleState.RAISED,
     ackState: AlarmAckState.ACKNOWLEDGED,
+    ackActorPseudonymId: DEMO_IDS.actorAstrid,
+    sourceConnectorBindingId: DEMO_IDS.connectorFjordBankProm,
     probableCause: "ConnectionPoolExhausted",
     specificProblem:
       "HTTP 5xx error ratio 38.4% on deploy/checkout-api (threshold 2.0%)",
@@ -377,7 +379,7 @@ export const createDemoFallbackClients = (
     return {
       tenants,
       workItems,
-      alarms: requester ? [] : SEEDED_ALARMS.filter(permitted),
+      alarms: requester ? [] : [...localAlarms.rows.values()].filter(permitted),
       approvals: requester ? [] : SEEDED_APPROVALS.filter(permitted),
     }
   }
@@ -644,6 +646,13 @@ export const createDemoFallbackClients = (
     demoCommand,
     directory.erased,
   )
+  const localAlarms = demoAlarms(
+    SEEDED_ALARMS,
+    roleFor,
+    () => hooks.getCurrentPersona().actorId,
+    demoCommand,
+    onCall.resolve,
+  )
   const teamService = demoTeams(
     localTeams,
     roleFor,
@@ -791,6 +800,7 @@ export const createDemoFallbackClients = (
           req,
         ),
       ...timeline.operations,
+      ...localAlarms.operations,
       ...demoTicketLinks(
         roleFor,
         (tenant) => visibleCollections([tenant]).workItems,
@@ -844,6 +854,8 @@ export const createDemoFallbackClients = (
             version: existing.version + 1n,
           }
           timeline.transition(existing, req)
+          if (terminal)
+            onCall.resolve({tenantId: existing.tenantId, workItemId: existing.id})
           localWorkItems.set(updated.id, updated)
           return { workItem: toWorkItemProto(updated) }
         })
@@ -1547,21 +1559,7 @@ export const createDemoFallbackClients = (
         const persona = hooks.getCurrentPersona()
         const seeded = visibleCollections(req.tenantIds)
         const workItems = seeded.workItems.map(toWorkItemProto)
-        const alarms = seeded.alarms.map((al) =>
-          create(AlarmSchema, {
-            id: al.id,
-            tenantId: al.tenantId,
-            version: al.version,
-            alarmType: al.alarmType,
-            perceivedSeverity: al.severity,
-            alarmState: al.state,
-            ackState: al.ackState,
-            probableCause: al.probableCause,
-            specificProblem: al.specificProblem,
-            affectedResourceUri: al.affectedResourceUri,
-            workItemId: al.workItemId,
-          }),
-        )
+        const alarms = seeded.alarms
         const approvals = seeded.approvals.map((apr) =>
           localApprovals.get(apr.id)!,
         )
@@ -1571,7 +1569,10 @@ export const createDemoFallbackClients = (
             cfsUri: "sid:cfs:fjordbank:instant-payments",
             cfsName: "Vipps & SEPA Instant Checkout",
             healthState: "DEGRADED",
-            activeAlarmCount: 2,
+            activeAlarmCount: alarms.filter(
+              (al) => al.workItemId === DEMO_IDS.workItemFjordBank1042 &&
+                al.alarmState !== AlarmLifecycleState.CLEARED,
+            ).length,
             slaAtRisk: true,
           }),
         ].filter(

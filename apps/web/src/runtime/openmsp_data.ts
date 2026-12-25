@@ -187,6 +187,11 @@ export interface AlarmRow {
   readonly severity: SeverityLevel
   readonly state: AlarmLifecycleState
   readonly ackState: AlarmAckState
+  readonly ackActorPseudonymId?: string
+  readonly ackAtMs?: number | null
+  readonly clearedAtMs?: number | null
+  readonly sourceConnectorBindingId?: string
+  readonly suppressedByMaintId?: string
   readonly probableCause: string
   readonly specificProblem: string
   readonly affectedResourceUri: string
@@ -1333,6 +1338,11 @@ export const projectAlarmFromProto = (
   severity: al.perceivedSeverity,
   state: al.alarmState,
   ackState: al.ackState,
+  ackActorPseudonymId: al.ackActorPseudonymId,
+  ackAtMs: protoTimestampToMs(al.ackAt),
+  clearedAtMs: protoTimestampToMs(al.clearedAt),
+  sourceConnectorBindingId: al.sourceConnectorBindingId,
+  suppressedByMaintId: al.suppressedByMaintId,
   probableCause: al.probableCause,
   specificProblem: al.specificProblem,
   affectedResourceUri: al.affectedResourceUri,
@@ -1444,8 +1454,8 @@ function enqueueSync<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
   return next
 }
 
-async function projectMutation<T extends WorkItemRow | ApprovalRow>(
-  name: "work-items" | "approvals",
+async function projectMutation<T extends WorkItemRow | ApprovalRow | AlarmRow>(
+  name: "work-items" | "approvals" | "alarms",
   row: T,
 ): Promise<T | null> {
   return enqueueSync(async (signal) => {
@@ -1467,6 +1477,11 @@ export const projectWorkItemMutationResponse = (
   wi: WorkItem,
   opts?: { readonly ephemeralRamOnly?: boolean },
 ) => projectMutation("work-items", projectWorkItemFromProto(wi, opts))
+
+export const projectAlarmMutationResponse = (
+  alarm: Alarm,
+  opts?: { readonly ephemeralRamOnly?: boolean },
+) => projectMutation("alarms", projectAlarmFromProto(alarm, opts))
 
 export const projectApprovalMutationResponse = (
   apr: ApprovalRequestSummary,

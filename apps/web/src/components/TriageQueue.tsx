@@ -131,7 +131,7 @@ export function TriageQueue({
   syncState,
   selectWorkItem,
   setLiveStatus,
-  onAcknowledge,
+  onStartWork,
   onFocusQuorum,
   anyModalOpen,
 }: {
@@ -142,7 +142,7 @@ export function TriageQueue({
   readonly syncState: string
   readonly selectWorkItem: (id: string) => void
   readonly setLiveStatus: (message: string) => void
-  readonly onAcknowledge: (item: WorkItemRow) => void
+  readonly onStartWork: (item: WorkItemRow) => void
   readonly onFocusQuorum: () => void
   readonly anyModalOpen: boolean
 }) {
@@ -305,7 +305,7 @@ export function TriageQueue({
   }, [virtualRows, activeWorkItem?.id])
 
   const handleQueueKeyDown = (e: React.KeyboardEvent<HTMLTableElement>) => {
-    if (anyModalOpen || e.metaKey || e.ctrlKey || e.altKey) {
+    if (anyModalOpen || e.defaultPrevented || e.nativeEvent.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
       return
     }
     const targetEl = e.target as HTMLElement | null
@@ -359,7 +359,7 @@ export function TriageQueue({
       e.preventDefault()
       if (activeWorkItem.kind === WorkItemKind.SERVICE_ORDER)
         setLiveStatus("Fulfillment manages order status automatically.")
-      else onAcknowledge(activeWorkItem)
+      else onStartWork(activeWorkItem)
     }
   }
 

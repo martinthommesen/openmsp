@@ -1,6 +1,7 @@
 import { InlineMarkdown, inline } from "../components/InlineMarkdown"
 import { TicketTimeline } from "../components/TicketTimeline"
 import { timelineKey, useTicketNotes } from "../components/useTicketNotes"
+import { AlarmJump, TicketAlarms, useTicketAlarms } from "../components/TicketAlarms"
 import { TicketLinks } from "../components/TicketLinks"
 import { isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
 import { validateAmendmentDraft } from "../runtime/approval_payload"
@@ -40,7 +41,6 @@ import {
   type ApprovalRow,
   type WorkItemRow,
   workItemStateLabel,
-  alarmsCollection,
   approvalsCollection,
   isTerminalWorkItemState,
   projectWorkItemMutationResponse,
@@ -112,34 +112,6 @@ const styles = stylex.create({
     lineHeight:1.5,
     gap:"0.375rem 0.625rem",
     overflowWrap:"anywhere",
-  },
-  alarmList: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.5rem",
-    maxHeight: "17.5rem",
-    overflowY: "auto",
-  },
-  alarmItem: {
-    display: "flex",
-    flexDirection: "column",
-    gap: "0.25rem",
-    padding: "0.5rem 0.625rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
-  },
-  alarmMeta: {
-    display: "flex",
-    flexWrap: "wrap",
-    overflowWrap: "anywhere",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "0.5rem",
-    fontSize: "0.75rem",
-    color: tokens.textSecondary,
   },
 })
 
@@ -228,7 +200,6 @@ export function OperatorConsole({
   } | null>(null)
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
-  const { data: liveAlarms } = useLiveQuery(alarmsCollection)
   const { data: liveApprovals } = useLiveQuery(approvalsCollection)
 
   const tenantNameById = useMemo(() => {
@@ -354,9 +325,16 @@ export function OperatorConsole({
       !editable.expiresAtMs ||
       editable.expiresAtMs <= approvalNow)
 
-  const activeAlarms = (liveAlarms ?? []).filter(
-    (a) => a.workItemId === activeWorkItem?.id,
-  )
+  const ticketAlarms = useTicketAlarms(activeWorkItem)
+  const ticketScope = activeWorkItem && JSON.stringify([
+    persona.actorId,
+    persona.role,
+    activeWorkItem.tenantId,
+    activeWorkItem.id,
+  ])
+  const ticketTenant = activeWorkItem
+    ? tenantNameById.get(activeWorkItem.tenantId) ?? activeWorkItem.tenantId
+    : ""
 
   const transitioning =
     !!activeWorkItem && commands.pending("state:" + activeWorkItem.id)
@@ -536,10 +514,10 @@ export function OperatorConsole({
                   <KbdShortcut keys="J" /> / <KbdShortcut keys="K" /> Select
                 </span>
                 <span>
-                  <KbdShortcut keys="A" /> Acknowledge
+                  <KbdShortcut keys="A" /> Start work
                 </span>
                 <span>
-                  <KbdShortcut keys="S" /> Quorum
+                  <KbdShortcut keys="S" /> Approvals
                 </span>
               </div>
               {syncStatus.status === "SYNC_ERROR" ||
@@ -579,10 +557,10 @@ export function OperatorConsole({
             anyModalOpen={pinnedModifyApproval !== null || !!traceId}
             selectWorkItem={selectWorkItem}
             setLiveStatus={setLiveStatus}
-            onAcknowledge={(item) =>
+            onStartWork={(item) =>
               void handleTransitionState(
                 "IN_PROGRESS",
-                "Acknowledged via queue keyboard shortcut",
+                "Operator started work",
                 item,
               )
             }
@@ -592,7 +570,6 @@ export function OperatorConsole({
 
         {activeWorkItem ? (
           <div {...stylex.props(styles.threePaneGrid)}>
-            {/* Pane 1: 3-Tier Timeline, SLA Controls & Verified S3 Attachments */}
             <section {...stylex.props(ui.panel)}>
               <div {...stylex.props(ui.panelHeader)}>
                 <h2
@@ -621,10 +598,7 @@ export function OperatorConsole({
                   {activeWorkItem.title}
                 </strong>
                 <div {...stylex.props(ui.actions, styles.ticketContext)}>
-                  <span>
-                    {tenantNameById.get(activeWorkItem.tenantId) ??
-                      activeWorkItem.tenantId}
-                  </span>
+                  <span>{ticketTenant}</span>
                   <span>
                     {workItemStateLabel(activeWorkItem.lifecycleState)}
                   </span>
@@ -698,24 +672,7 @@ export function OperatorConsole({
                 )
               )}
 
-              {activeAlarms.length > 0 ? (
-                <div>
-                  <strong>Correlated Alarms ({activeAlarms.length})</strong>
-                  <div {...stylex.props(styles.alarmList)}>
-                    {activeAlarms.map((al) => (
-                      <div key={al.id} {...stylex.props(styles.alarmItem)}>
-                        <div {...stylex.props(styles.alarmMeta)}>
-                          <span>ALM-{al.id.slice(-6).toUpperCase()}</span>
-                          <SeverityBadge severity={al.severity} />
-                          <span>{al.probableCause}</span>
-                        </div>
-                        <span>{al.specificProblem}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
+              <AlarmJump data={ticketAlarms} />
               <TicketTimeline key={activeWorkItem.id} notes={notesFor(activeWorkItem)} />
               <WorkItemAttachmentsPanel
                 displayKey={activeWorkItem.displayKey}
@@ -726,16 +683,17 @@ export function OperatorConsole({
             </section>
 
             <div {...stylex.props(ui.formStack, ui.wrap)}>
+              <TicketAlarms
+                key={`alarms:${ticketScope}`}
+                ticket={activeWorkItem}
+                tenant={ticketTenant}
+                data={ticketAlarms}
+              />
               {isWorkspaceEligibleRole(persona.role) && (
                 <TicketLinks
-                  key={JSON.stringify([
-                    persona.actorId,
-                    persona.role,
-                    activeWorkItem.tenantId,
-                    activeWorkItem.id,
-                  ])}
+                  key={ticketScope}
                   ticket={activeWorkItem}
-                  tenant={tenantNameById.get(activeWorkItem.tenantId) ?? activeWorkItem.tenantId}
+                  tenant={ticketTenant}
                   items={scopeAuthorizedItems}
                 />
               )}

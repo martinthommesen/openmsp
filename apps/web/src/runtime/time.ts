@@ -35,3 +35,13 @@ const longSeconds = new Intl.NumberFormat(undefined, {
 })
 export const accessDuration = (seconds: number) =>
   seconds % 60 ? longSeconds.format(seconds) : longMinutes.format(seconds / 60)
+
+export const eventTime = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZoneName: "short",
+})

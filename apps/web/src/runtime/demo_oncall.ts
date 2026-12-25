@@ -634,5 +634,27 @@ export function demoOnCall(
       })
     },
   } satisfies Partial<ServiceImpl<typeof OperationsService>>
-  return { operations, usesTeam }
+  function resolve(
+    target: { tenantId: string } & (
+      { workItemId: string } | { alarmId: string }
+    ),
+  ) {
+    const now = timestampFromMs(Date.now())
+    for (const [index, page] of localIncidentPages.entries()) {
+      if (!current(page) || page.tenantId !== target.tenantId) continue
+      if (
+        "workItemId" in target
+          ? page.workItemId !== target.workItemId
+          : page.alarmId !== target.alarmId
+      )
+        continue
+      localIncidentPages[index] = {
+        ...page,
+        status: "RESOLVED",
+        resolvedAt: now,
+        updatedAt: now,
+      }
+    }
+  }
+  return { operations, usesTeam, resolve }
 }

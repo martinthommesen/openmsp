@@ -1,3 +1,4 @@
+import { eventTime } from "./time"
 import type { TimelineEntry } from "@openmsp/rpc-contracts"
 import type { OidcPersonaRole } from "./persona"
 import { canViewTier, type TicketScope } from "./visibility"
@@ -42,18 +43,9 @@ export async function timelineEvents(
   role: OidcPersonaRole,
 ) {
   const events = await orderedTimeline(rows, scope, role)
-  const formatter = new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-    timeZoneName: "short",
-  })
   return events.map(({ entry, at }) => ({
     entry,
     timestamp: at?.toString(),
-    when: at && formatter.format(at.epochMilliseconds),
+    when: at && eventTime.format(at.epochMilliseconds),
   }))
 }
