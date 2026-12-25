@@ -308,5 +308,22 @@ export function demoSla(
     ].filter((t) => t.seconds > 0)
     return { slaPolicyId: policy?.id ?? "", targets }
   }
-  return { catalog, assign }
+  function paused(tenant: string, policyId: string | undefined, state: string) {
+    const rules = policies.find(
+      (p) => p.tenantId === tenant && p.id === policyId,
+    )?.pauseOnStates
+    const held =
+      state === "HELD" ||
+      state === "PENDING" ||
+      state === "WAITING_CUSTOMER" ||
+      state.startsWith("AWAITING_")
+    if (!rules?.length) return held
+    const token = state.replaceAll("_", "")
+    return rules.some((value) => {
+      const rule = value.trim().toUpperCase().replace(/[_-]/g, "")
+      return rule === token || (held && (rule === "HELD" || rule === "PENDING"))
+    })
+  }
+
+  return { catalog, assign, paused }
 }

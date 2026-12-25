@@ -156,3 +156,69 @@ it("checks the current persona before returning a saved ticket", async () => {
       operations.createWorkItem({ ...ticket, ...patch }),
     ).rejects.toMatchObject({ code: Code.InvalidArgument })
 })
+
+it("only applies a reviewed, valid transition and pauses the targeted SLA", async () => {
+  const lead = PERSONA_PRESETS.find((p) => p.role === "msp_lead")!
+  const { operations } = createDemoFallbackClients({
+    getCurrentPersona: () => lead,
+  })
+  const tenantId = DEMO_IDS.tenantFjordBank
+  const { workItem } = await operations.createWorkItem({
+    ...ticket,
+    tenantId,
+    idempotencyKey: "start",
+  })
+  const req = {
+    tenantId,
+    workItemId: workItem!.id,
+    targetLifecycleState: "IN_PROGRESS",
+    idempotencyKey: "move",
+    expectedVersion: 1n,
+  }
+  for (const patch of [
+    { expectedVersion: 0n },
+    { expectedVersion: -1n },
+    { targetLifecycleState: "ABORTED" },
+    { targetLifecycleState: "" },
+    { targetLifecycleState: "UNKNOWN" },
+  ]) {
+    await expect(
+      operations.transitionWorkItem({ ...req, ...patch }),
+    ).rejects.toMatchObject({ code: Code.InvalidArgument })
+  }
+  const moved = await operations.transitionWorkItem(req)
+  expect(moved.workItem?.version).toBe(2n)
+  const timer = (item: typeof moved.workItem, metric: string) =>
+    item?.slaTimers.find((t) => t.metricKind === metric)
+  expect(timer(moved.workItem, "first_response")?.completedAt).toBeDefined()
+  expect(timer(moved.workItem, "resolution")?.clockRunning).toBe(true)
+  await expect(
+    operations.transitionWorkItem({ ...req, idempotencyKey: "stale" }),
+  ).rejects.toMatchObject({ code: Code.Aborted })
+  const status = (targetLifecycleState: string, expectedVersion: bigint) =>
+    operations.transitionWorkItem({
+      ...req,
+      targetLifecycleState,
+      expectedVersion,
+      idempotencyKey: targetLifecycleState,
+    })
+  const vendor = await status("WAITING_VENDOR", 2n)
+  expect(timer(vendor.workItem, "resolution")?.clockRunning).toBe(true)
+  const sign = await status("AWAITING_CLIENT_SIGN_OFF", 3n)
+  expect(timer(sign.workItem, "resolution")?.clockRunning).toBe(false)
+  expect(timer(sign.workItem, "resolution")?.completedAt).toBeUndefined()
+  const close = await status("RESOLVED", 4n)
+  expect(timer(close.workItem, "resolution")?.completedAt).toBeDefined()
+  expect(timer(close.workItem, "first_response")?.completedAt).toEqual(
+    timer(moved.workItem, "first_response")?.completedAt,
+  )
+  expect(await operations.transitionWorkItem(req)).toEqual(moved)
+  expect(
+    (
+      await operations.listTimelineEntries({
+        tenantId,
+        workItemId: workItem!.id,
+      })
+    ).entries,
+  ).toHaveLength(4)
+})

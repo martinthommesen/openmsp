@@ -18,8 +18,6 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"github.com/martinthommesen/openmsp/internal/temporal"
-	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -439,22 +437,6 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	}
 
 	const patchTransitionReason = "TMF Open API v5 PATCH state transition"
-	buildPageAckEnv := func(tenantID, pageID, wfID, reason string) dispatch.Envelope {
-		return dispatch.Envelope{
-			DispatchKind: "signal_oncall_ack",
-			TenantID:     tenantID,
-			WorkflowID:   wfID,
-			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
-				TenantID:            tenantID,
-				PageID:              pageID,
-				AcknowledgedBySubID: caller.SubjectID,
-				Resolved:            true,
-				Note:                reason,
-			},
-		}
-	}
-
 	// Persist combined field updates + optional state transition in ONE atomic version-guarded transaction (`B31`, `B02`).
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermManageWorkItemOps, wi.TenantId, true)
@@ -484,12 +466,9 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 
 		now := timestamppb.Now()
 		var (
-			tlEntry          *v1.TimelineEntry
-			autoResolveActor string
-			buildPageSig     func(pageID, wfID string) []byte
-			auditAction      = "work_item.updated"
-			auditDetail      = map[string]any{"version": wi.Version + 1, "source": "tmf_patch"}
-			autoResolveNote  string
+			tlEntry     *v1.TimelineEntry
+			auditAction = "work_item.updated"
+			auditDetail = map[string]any{"version": wi.Version + 1, "source": "tmf_patch"}
 		)
 		if hasTransition {
 			if gErr := s.evaluateWorkItemTransitionGuard(ctx, sess, candidate, targetLifecycle); gErr != nil {
@@ -507,28 +486,22 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				"fields_updated": hasFieldMut,
 				"source":         "tmf_patch",
 			}
-			if sla.IsTerminal(candidate.LifecycleState) {
-				autoResolveActor = caller.SubjectID
-				autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
-				buildPageSig = func(pageID, wfID string) []byte {
-					b, _ := json.Marshal(buildPageAckEnv(candidate.TenantId, pageID, wfID, autoResolveNote))
-					return b
-				}
-			}
 		} else {
 			candidate.UpdatedAt = now
 		}
 
 		auditIn := s.State.BuildAuditInput(candidate.TenantId, caller, auditAction, "openmsp://work_item/"+candidate.DisplayKey, auditDetail)
-		savedWI, _, _, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
-			WorkItem:                candidate,
-			ExpectedVersion:         wi.Version,
-			TimelineEntry:           tlEntry,
-			AutoResolvePagesActorID: autoResolveActor,
-			BuildPageSignalJSON:     buildPageSig,
-			EmitWAL:                 true,
-			AuditIn:                 &auditIn,
+		var savedWI *v1.WorkItem
+		op, uErr := s.State.PGStore.WithDeliveries(ctx, sess, func(ctx context.Context) error {
+			var err error
+			savedWI, _, err = s.saveWorkItemCAS(ctx, sess, caller, postgres.UpdateWorkItemCASInput{
+				WorkItem: candidate, ExpectedVersion: wi.Version, TimelineEntry: tlEntry, AuditIn: &auditIn,
+			})
+			return err
 		})
+		if uErr == nil {
+			uErr = s.State.completeCommand(ctx, op)
+		}
 		if uErr != nil {
 			writeTMFConnectError(w, mapStoreErrorToConnect(uErr))
 			return
@@ -608,19 +581,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 		}
 		if sla.IsTerminal(candidate.LifecycleState) {
 			autoResolveNote = "work_item_" + strings.ToLower(candidate.LifecycleState)
-			for _, pg := range s.State.incidentPages[candidate.TenantId] {
-				if pg == nil || (pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED") || pg.WorkItemId != candidate.Id {
-					continue
-				}
-				if pg.AcknowledgedAt == nil {
-					pg.AcknowledgedAt = now
-					pg.AcknowledgedByPseudonymId = caller.SubjectID
-				}
-				pg.Status = "RESOLVED"
-				pg.ResolvedAt = now
-				pg.UpdatedAt = now
-				resolvedPages = append(resolvedPages, proto.Clone(pg).(*v1.IncidentPage))
-			}
+			resolvedPages = s.State.resolvePagesLocked(caller, candidate.TenantId, candidate.Id, "")
 		}
 	} else {
 		candidate.Version++
@@ -633,14 +594,10 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 	savedWI := proto.Clone(candidate).(*v1.WorkItem)
 	s.State.mu.Unlock()
 
-	if len(resolvedPages) > 0 && s.State.Temporal != nil {
-		for _, pg := range resolvedPages {
-			if pg != nil && strings.TrimSpace(pg.TemporalWorkflowId) != "" {
-				_ = s.State.Temporal.DispatchNow(ctx, buildPageAckEnv(savedWI.TenantId, pg.Id, pg.TemporalWorkflowId, autoResolveNote))
-			}
-		}
+	if err := s.deliverResolutions(ctx, caller, resolvedPages, autoResolveNote); err != nil {
+		writeTMFConnectError(w, err)
+		return
 	}
-
 	writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, savedWI))
 }
 

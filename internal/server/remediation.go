@@ -20,6 +20,12 @@ import (
 // Both stores run transition guards before clearing any alarms. Only a worker
 // may finish an incident on behalf of its associated agent execution.
 func (s *ControlPlaneServer) guardTransition(ctx context.Context, sess postgres.SessionContext, caller CallerPrincipal, wi *v1.WorkItem, msg *v1.TransitionWorkItemRequest) (string, error) {
+	// Fulfillment and remediation advance a workflow under its own guards.
+	// An interactive change must name the revision the operator reviewed.
+	workflow := caller.IsWorker() && (msg.Remediation != nil || wi.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER)
+	if msg.ExpectedVersion < 0 || (msg.ExpectedVersion == 0 && !workflow) {
+		return "", invalidWorkItem("expected_version must be positive")
+	}
 	if msg.ExpectedVersion > 0 && msg.ExpectedVersion != wi.Version {
 		return "", connect.NewError(connect.CodeAborted, errors.New("work item version conflict"))
 	}

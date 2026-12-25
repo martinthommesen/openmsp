@@ -167,6 +167,9 @@ func TestBusinessCalendarSLAEscalationPauseHolidayAndAudit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			state.mu.RLock()
+			req.ExpectedVersion = state.workItems[wiID].Version
+			state.mu.RUnlock()
 			_, result = NewControlPlaneServer(state).TransitionWorkItem(t.Context(), v101AuthReq(req, token))
 		})
 		return result

@@ -103,6 +103,51 @@ const prefix = new Map([
   [WorkItemKind.CHANGE, "CHG"],
   [WorkItemKind.PROBLEM, "PRB"],
 ])
+
+const sharedStates = [
+  "IN_PROGRESS",
+  "WAITING_CUSTOMER",
+  "WAITING_VENDOR",
+  "WAITING_CHANGE",
+  "CLOSED",
+  "CANCELLED",
+]
+const incidentStates = new Set([
+  ...sharedStates,
+  "OPEN",
+  "HELD",
+  "PENDING",
+  "AWAITING_CLIENT_INFO",
+  "AWAITING_CLIENT_SIGN_OFF",
+  "RESOLVED",
+  "REJECTED",
+])
+const changeStates = new Set([
+  ...sharedStates,
+  "SCHEDULED",
+  "ABORTED",
+  "COMPLETED",
+])
+
+function transitionTarget(kind: WorkItemKind, raw: string) {
+  if (kind === WorkItemKind.SERVICE_ORDER)
+    throw new ConnectError(
+      "Fulfillment manages order status.",
+      Code.PermissionDenied,
+    )
+  const change = kind === WorkItemKind.CHANGE
+  const state = raw.trim().toUpperCase()
+  if (state === "OPEN" || state === "ACKNOWLEDGED")
+    return change ? "SCHEDULED" : "OPEN"
+  if (state === "RESOLVED" && change) return "COMPLETED"
+  if (!(change ? changeStates : incidentStates).has(state))
+    throw new ConnectError(
+      "Choose a status for this work item type.",
+      Code.InvalidArgument,
+    )
+  return state
+}
+
 interface TicketContext {
   persona: () => ActivePersona
   roleFor: (tenant: string) => OidcPersonaRole | undefined
@@ -110,7 +155,7 @@ interface TicketContext {
   teams: readonly Team[]
   visible: (tenants?: readonly string[]) => DemoWorkItem[]
   find: (tenant: string, id: string) => DemoWorkItem
-  assign: ReturnType<typeof demoSla>["assign"]
+  sla: Pick<ReturnType<typeof demoSla>, "assign" | "paused">
   resolve: (target: { tenantId: string; workItemId: string }) => void
   command: DemoCommand
 }
@@ -122,7 +167,7 @@ export function demoTickets({
   teams,
   visible,
   find,
-  assign,
+  sla,
   resolve,
   command,
 }: TicketContext) {
@@ -143,46 +188,62 @@ export function demoTickets({
           Code.PermissionDenied,
         )
       return command(req, () => {
-        if (
-          req.expectedVersion > 0n &&
-          existing.version !== req.expectedVersion
-        ) {
+        if (req.expectedVersion <= 0n)
+          throw new ConnectError(
+            "Review the current revision before changing status.",
+            Code.InvalidArgument,
+          )
+        if (existing.version !== req.expectedVersion) {
           throw new ConnectError(
             `Work item version conflict: expected ${req.expectedVersion}, current ${existing.version}`,
             Code.Aborted,
           )
         }
-        if (existing.kind === WorkItemKind.SERVICE_ORDER)
+        if (req.remediation)
           throw new ConnectError(
-            "Fulfillment manages order status.",
-            Code.FailedPrecondition,
+            "Only a worker can finish a remediation.",
+            Code.PermissionDenied,
           )
-        const lifecycleState = req.targetLifecycleState
+        const lifecycleState = transitionTarget(
+          existing.kind,
+          req.targetLifecycleState,
+        )
         const terminal = isTerminalWorkItemState(lifecycleState)
-        const paused =
-          lifecycleState.startsWith("AWAITING_") ||
-          lifecycleState.startsWith("WAITING_")
+        const paused = sla.paused(
+          existing.tenantId,
+          existing.slaPolicyId,
+          lifecycleState,
+        )
         const now = Date.now()
         const updated: DemoWorkItem = {
           ...existing,
+          assigneePseudonymId:
+            req.assigneePseudonymId ?? existing.assigneePseudonymId ?? "",
           lifecycleState,
           slaTimers: existing.slaTimers.map((t) => {
             if (t.completedMs !== null) return t
+            const completed =
+              terminal ||
+              (t.metric === "first_response" &&
+                lifecycleState === "IN_PROGRESS")
             const remaining = remainingSeconds(t, now)
             return {
               ...t,
               remainingSeconds: remaining,
-              completedMs: terminal ? now : null,
+              completedMs: completed ? now : null,
               breached: t.breached || remaining === 0,
               deadlineMs:
-                terminal || paused
+                completed || paused
                   ? null
                   : (t.deadlineMs ?? now + remaining * 1000),
             }
           }),
           version: existing.version + 1n,
         }
-        timeline.transition(existing, req)
+        timeline.transition(existing, {
+          ...req,
+          targetLifecycleState: lifecycleState,
+        })
         if (terminal)
           resolve({ tenantId: existing.tenantId, workItemId: existing.id })
         rows.set(updated.id, updated)
@@ -254,7 +315,7 @@ export function demoTickets({
             "Team not found in this organization.",
             Code.InvalidArgument,
           )
-        const { slaPolicyId, targets } = assign(
+        const { slaPolicyId, targets } = sla.assign(
           req.tenantId,
           req.slaPolicyId,
           kind,

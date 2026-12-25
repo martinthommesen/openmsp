@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -45,5 +47,24 @@ func onCallDispatch(page *v1.IncidentPage, pol *v1.EscalationPolicy) dispatch.En
 			AwaitInitialDelivery:    page.DeliveryStatus == "SAVED_QUEUED",
 			Steps:                   wfSteps,
 		},
+	}
+}
+
+func pageSignal(tenantID, pageID, wfID, actor, note string, resolved bool) dispatch.Envelope {
+	return dispatch.Envelope{
+		DispatchKind: "signal_oncall_ack",
+		TenantID:     tenantID,
+		WorkflowID:   wfID,
+		SignalName:   temporal.SignalOnCallAck,
+		OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
+			TenantID: tenantID, PageID: pageID, AcknowledgedBySubID: actor, Resolved: resolved, Note: note,
+		},
+	}
+}
+
+func resolutionSignal(tenant, actor, note string) func(pageID, wfID string) []byte {
+	return func(pageID, wfID string) []byte {
+		b, _ := json.Marshal(pageSignal(tenant, pageID, wfID, actor, note, true))
+		return b
 	}
 }

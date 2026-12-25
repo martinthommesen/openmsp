@@ -354,19 +354,7 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 		}
 
 		buildAckEnvelope := func(wfID string) dispatch.Envelope {
-			return dispatch.Envelope{
-				DispatchKind: "signal_oncall_ack",
-				TenantID:     tenantID,
-				WorkflowID:   wfID,
-				SignalName:   temporal.SignalOnCallAck,
-				OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
-					TenantID:            tenantID,
-					PageID:              pageID,
-					AcknowledgedBySubID: caller.SubjectID,
-					Resolved:            req.Msg.Resolve,
-					Note:                note,
-				},
-			}
+			return pageSignal(tenantID, pageID, wfID, caller.SubjectID, note, req.Msg.Resolve)
 		}
 
 		var updated *v1.IncidentPage
@@ -635,96 +623,6 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		"already_terminal": stopped || (result.AlreadyTerminal && !pending),
 		"duplicate":        result.Duplicate, "deduplicated": result.Duplicate,
 	})
-}
-
-func (s *ControlPlaneServer) autoResolveOnCallForTarget(
-	ctx context.Context,
-	caller CallerPrincipal,
-	tenantID string,
-	workItemID string,
-	alarmID string,
-	reason string,
-) error {
-	if s == nil || s.State == nil || tenantID == "" || (strings.TrimSpace(workItemID) == "" && strings.TrimSpace(alarmID) == "") {
-		return nil
-	}
-	buildSigEnv := func(pageID, wfID string) dispatch.Envelope {
-		return dispatch.Envelope{
-			DispatchKind: "signal_oncall_ack",
-			TenantID:     tenantID,
-			WorkflowID:   wfID,
-			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
-				TenantID:            tenantID,
-				PageID:              pageID,
-				AcknowledgedBySubID: caller.SubjectID,
-				Resolved:            true,
-				Note:                reason,
-			},
-		}
-	}
-
-	var resolvedPages []*v1.IncidentPage
-	var sess postgres.SessionContext
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		sess = postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ActorRole:           caller.Role,
-			ProviderID:          provID,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
-			WriteTenantID:       tenantID,
-		}
-		var err error
-		resolvedPages, err = s.State.PGStore.AutoResolveIncidentPagesForTarget(
-			ctx,
-			sess,
-			tenantID,
-			workItemID,
-			alarmID,
-			caller.SubjectID,
-			func(pageID, wfID string) []byte {
-				b, _ := json.Marshal(buildSigEnv(pageID, wfID))
-				return b
-			},
-		)
-		if err != nil {
-			return err
-		}
-	} else {
-		now := timestamppb.Now()
-		s.State.mu.Lock()
-		for _, pg := range s.State.incidentPages[tenantID] {
-			if pg.Status != "TRIGGERED" && pg.Status != "ACKNOWLEDGED" && pg.Status != "EXHAUSTED" {
-				continue
-			}
-			matched := (workItemID != "" && pg.WorkItemId == workItemID) || (alarmID != "" && pg.AlarmId == alarmID)
-			if !matched {
-				continue
-			}
-			if pg.AcknowledgedAt == nil {
-				pg.AcknowledgedAt = now
-				pg.AcknowledgedByPseudonymId = caller.SubjectID
-			}
-			pg.Status = "RESOLVED"
-			s.State.setPageNotificationLocked(pg, "", nil)
-			pg.ResolvedAt = now
-			pg.UpdatedAt = now
-			resolvedPages = append(resolvedPages, proto.Clone(pg).(*v1.IncidentPage))
-		}
-		s.State.mu.Unlock()
-	}
-
-	for _, pg := range resolvedPages {
-		if s.State.PGStore == nil && s.State.Temporal != nil && pg.TemporalWorkflowId != "" {
-			_ = s.State.Temporal.DispatchNow(ctx, buildSigEnv(pg.Id, pg.TemporalWorkflowId))
-		}
-		if err := s.queuePageStatus(ctx, sess, pg); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // ActiveOpenIncidentPagesCount returns the count of non-resolved (`TRIGGERED` or `ACKNOWLEDGED`)

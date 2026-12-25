@@ -395,6 +395,8 @@ message TransitionWorkItemRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string work_item_id = 3;
+  // Required positive revision for interactive changes. Only fulfillment
+  // and remediation workers may omit it under their workflow guards.
   int64 expected_version = 4;
   string target_lifecycle_state = 5;
   string status_change_reason = 6;

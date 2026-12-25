@@ -335,20 +335,16 @@ func (s *ControlPlaneServer) editWorkItem(ctx context.Context, caller CallerPrin
 	const action = "work_item.updated"
 	target := "openmsp://work_item/" + wi.DisplayKey
 	audit := map[string]any{"version": wi.Version + 1}
-	if db := st.PGStore; db != nil {
+	if st.PGStore != nil {
 		input := st.BuildAuditInput(tenantID, caller, action, target, audit)
-		updated, _, entry, err := db.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
-			WorkItem: wi, ExpectedVersion: m.ExpectedVersion, PrevVisibility: &oldVis, EmitWAL: true, AuditIn: &input,
+		updated, seal, err := s.saveWorkItemCAS(ctx, sess, caller, postgres.UpdateWorkItemCASInput{
+			WorkItem: wi, ExpectedVersion: m.ExpectedVersion, PrevVisibility: &oldVis, AuditIn: &input,
 		})
 		if err != nil {
-			return nil, nil, mapStoreErrorToConnect(err)
+			return nil, nil, err
 		}
 		if err := st.syncWorkItemGrants(ctx, before, updated); err != nil {
 			return nil, nil, err
-		}
-		var seal *v1.AuditSeal
-		if entry != nil {
-			seal = auditEntryToProto(*entry)
 		}
 		return updated, seal, nil
 	}

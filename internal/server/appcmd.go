@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,8 +25,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/subject"
-	"github.com/martinthommesen/openmsp/internal/temporal"
-	"github.com/martinthommesen/openmsp/internal/temporal/dispatch"
 	"github.com/martinthommesen/openmsp/internal/tenancy"
 	"google.golang.org/protobuf/proto"
 )
@@ -525,23 +522,4 @@ func (s *State) recordMemoryResourcePresenceLocked(tenantID, canonicalURI, resou
 		ResourceKind:    resourceKind,
 		FirstObservedAt: observedAt,
 	})
-}
-
-func buildOnCallResolveSignalJSON(tenantID, actorSubID, reason string) func(pageID, wfID string) []byte {
-	return func(pageID, wfID string) []byte {
-		b, _ := json.Marshal(dispatch.Envelope{
-			DispatchKind: "signal_oncall_ack",
-			TenantID:     tenantID,
-			WorkflowID:   wfID,
-			SignalName:   temporal.SignalOnCallAck,
-			OnCallAckSignal: &dispatch.OnCallAckSignalPayload{
-				TenantID:            tenantID,
-				PageID:              pageID,
-				AcknowledgedBySubID: actorSubID,
-				Resolved:            true,
-				Note:                reason,
-			},
-		})
-		return b
-	}
 }

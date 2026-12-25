@@ -735,7 +735,7 @@ export const createDemoFallbackClients = (
         teams: localTeams,
         visible: (tenants) => visibleCollections(tenants).workItems,
         find: findVisibleTicket,
-        assign: sla.assign,
+        sla,
         resolve: onCall.resolve,
         command: demoCommand,
       }),

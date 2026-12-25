@@ -3106,14 +3106,16 @@ func (x *IncidentRemediation) GetPullRequestUrl() string {
 }
 
 type TransitionWorkItemRequest struct {
-	state                protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey       string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId             string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	WorkItemId           string                 `protobuf:"bytes,3,opt,name=work_item_id,json=workItemId,proto3" json:"work_item_id,omitempty"`
-	ExpectedVersion      int64                  `protobuf:"varint,4,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
-	TargetLifecycleState string                 `protobuf:"bytes,5,opt,name=target_lifecycle_state,json=targetLifecycleState,proto3" json:"target_lifecycle_state,omitempty"`
-	StatusChangeReason   string                 `protobuf:"bytes,6,opt,name=status_change_reason,json=statusChangeReason,proto3" json:"status_change_reason,omitempty"`
-	AssigneePseudonymId  *string                `protobuf:"bytes,7,opt,name=assignee_pseudonym_id,json=assigneePseudonymId,proto3,oneof" json:"assignee_pseudonym_id,omitempty"`
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId       string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	WorkItemId     string                 `protobuf:"bytes,3,opt,name=work_item_id,json=workItemId,proto3" json:"work_item_id,omitempty"`
+	// Required positive revision for interactive changes. Only fulfillment
+	// and remediation workers may omit it under their workflow guards.
+	ExpectedVersion      int64   `protobuf:"varint,4,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	TargetLifecycleState string  `protobuf:"bytes,5,opt,name=target_lifecycle_state,json=targetLifecycleState,proto3" json:"target_lifecycle_state,omitempty"`
+	StatusChangeReason   string  `protobuf:"bytes,6,opt,name=status_change_reason,json=statusChangeReason,proto3" json:"status_change_reason,omitempty"`
+	AssigneePseudonymId  *string `protobuf:"bytes,7,opt,name=assignee_pseudonym_id,json=assigneePseudonymId,proto3,oneof" json:"assignee_pseudonym_id,omitempty"`
 	// A nonempty comment requires an explicit comment_visibility.
 	CommentMd         string               `protobuf:"bytes,8,opt,name=comment_md,json=commentMd,proto3" json:"comment_md,omitempty"`
 	CommentVisibility VisibilityTier       `protobuf:"varint,9,opt,name=comment_visibility,json=commentVisibility,proto3,enum=openmsp.v1.VisibilityTier" json:"comment_visibility,omitempty"`

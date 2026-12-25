@@ -120,9 +120,15 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 		AuthorPseudonymId: caller.SubjectID, AuthorKind: "human", CreatedAt: timestamppb.Now(),
 	}
 	if s.State.PGStore == nil {
-		updated, err := s.applyMemoryBroadcast(ctx, caller, master.Id, target.MembershipId, msg, entry)
-		if err == nil && updated && msg.ResolveAllChildren {
-			err = s.autoResolveOnCallForTarget(ctx, caller, tenant, ticket, "", "swarm_resolved")
+		s.State.mu.Lock()
+		updated, err := s.applyMemoryBroadcastLocked(ctx, caller, master.Id, target.MembershipId, msg, entry)
+		var pages []*v1.IncidentPage
+		if err == nil && updated && entry.ToLifecycleState != "" {
+			pages = s.State.resolvePagesLocked(caller, tenant, ticket, "")
+		}
+		s.State.mu.Unlock()
+		if err == nil {
+			err = s.deliverResolutions(ctx, caller, pages, resolutionReason(entry))
 		}
 		return updated, err
 	}
@@ -147,17 +153,13 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 	if applied, err := s.prepareSwarmResolution(ctx, sess, caller, child, entry); err != nil || !applied {
 		return false, err
 	}
-	_, _, _, err = s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
-		WorkItem: child, ExpectedVersion: version, TimelineEntry: entry, EmitWAL: true,
-		AutoResolvePagesActorID: caller.SubjectID,
-		BuildPageSignalJSON:     buildOnCallResolveSignalJSON(tenant, caller.SubjectID, "swarm_resolved"),
+	_, _, err = s.saveWorkItemCAS(ctx, sess, caller, postgres.UpdateWorkItemCASInput{
+		WorkItem: child, ExpectedVersion: version, TimelineEntry: entry,
 	})
 	return err == nil, err
 }
 
-func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, caller CallerPrincipal, masterID, membershipID string, msg *v1.BroadcastSwarmUpdateRequest, entry *v1.TimelineEntry) (bool, error) {
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
+func (s *ControlPlaneServer) applyMemoryBroadcastLocked(ctx context.Context, caller CallerPrincipal, masterID, membershipID string, msg *v1.BroadcastSwarmUpdateRequest, entry *v1.TimelineEntry) (bool, error) {
 	for _, link := range s.State.swarmChildren[masterID] {
 		if link.MembershipId != membershipID || link.ChildWorkItemId != entry.WorkItemId || link.ChildTenantId != entry.TenantId || !link.PropagateSanitizedUpdates {
 			continue
@@ -189,7 +191,7 @@ func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, sess po
 	if sla.IsTerminal(child.LifecycleState) {
 		return false, nil
 	}
-	target, err := s.guardTransition(ctx, sess, caller, child, &v1.TransitionWorkItemRequest{TargetLifecycleState: "RESOLVED"})
+	target, err := s.guardTransition(ctx, sess, caller, child, &v1.TransitionWorkItemRequest{ExpectedVersion: child.Version, TargetLifecycleState: "RESOLVED"})
 	if err != nil {
 		return false, err
 	}

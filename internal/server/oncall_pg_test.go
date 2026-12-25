@@ -146,3 +146,41 @@ func TestPostgresPromotionSurvivesPolicyLookupFailure(t *testing.T) {
 		t.Fatalf("expected one notification: tried=%d delivered=%d sends=%d error=%v", n, delivered, sent.Load(), err)
 	}
 }
+
+func TestPostgresTicketResolutionReplacesPendingNotification(t *testing.T) {
+	st, sess, actor := postgresCommandState(t)
+	cp := NewControlPlaneServer(st)
+	ctx := postgresWorkerContext(t, sess)
+	tenant := sess.WriteTenantID
+	var deliveries atomic.Int32
+	policy := postgresPager(t, st, sess, func(w http.ResponseWriter, _ *http.Request) {
+		deliveries.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	opened, err := cp.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{TenantId: tenant, Title: "Connection interrupted", Priority: 3}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := opened.Msg.WorkItem
+	res, err := cp.triggerIncidentPageInternal(ctx, actor, tenant, policy, 1, ticket.Id, "", ticket.Visibility, "Connection interrupted", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &v1.TransitionWorkItemRequest{TenantId: tenant, WorkItemId: ticket.Id, ExpectedVersion: ticket.Version, TargetLifecycleState: "CLOSED", IdempotencyKey: "close"}
+	for range 2 {
+		if _, err = cp.TransitionWorkItem(ctx, connect.NewRequest(req)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Now().UTC()
+	claim, err := st.claimNotification(ctx, tenant, "", at)
+	if err != nil || claim == nil || claim.OperationID != res.Page.Id+":RESOLVED" {
+		t.Fatalf("missing resolution notification: %v %v", claim, err)
+	}
+	if delivered, err := cp.deliverClaim(ctx, *claim, at); err != nil || !delivered || deliveries.Load() != 1 {
+		t.Fatalf("resolution: %t %v %d", delivered, err, deliveries.Load())
+	}
+	if n, err := st.claimNotification(ctx, tenant, "", at.Add(time.Hour)); err != nil || n != nil {
+		t.Fatalf("unexpected extra delivery: %v %v", n, err)
+	}
+}

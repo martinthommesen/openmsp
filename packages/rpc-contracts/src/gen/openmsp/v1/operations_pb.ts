@@ -1446,6 +1446,9 @@ export type TransitionWorkItemRequest = Message<"openmsp.v1.TransitionWorkItemRe
   workItemId: string;
 
   /**
+   * Required positive revision for interactive changes. Only fulfillment
+   * and remediation workers may omit it under their workflow guards.
+   *
    * @generated from field: int64 expected_version = 4;
    */
   expectedVersion: bigint;

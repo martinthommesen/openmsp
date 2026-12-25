@@ -836,16 +836,11 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				WorkItem:        wi,
 				ExpectedVersion: expectedVer,
 				TimelineEntry:   tle,
-				EmitWAL:         true,
 				AuditIn:         &auditIn,
 			}
-			if isAutoResolveOnCallLifecycleState(wi.LifecycleState) {
-				casIn.AutoResolvePagesActorID = caller.SubjectID
-				casIn.BuildPageSignalJSON = buildOnCallResolveSignalJSON(wi.TenantId, caller.SubjectID, "work_item_"+strings.ToLower(wi.LifecycleState))
-			}
-			updatedWI, _, sealed, uErr := s.State.PGStore.UpdateWorkItemCAS(ctx, sess, casIn)
-			if uErr != nil {
-				return nil, mapStoreErrorToConnect(uErr)
+			updatedWI, seal, err := s.saveWorkItemCAS(ctx, sess, caller, casIn)
+			if err != nil {
+				return nil, err
 			}
 			if r := req.Msg.Remediation; r != nil {
 				frame := incidentFrame(updatedWI, r, cleared)
@@ -862,10 +857,6 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				}
 			}
 
-			var seal *v1.AuditSeal
-			if sealed != nil {
-				seal = auditEntryToProto(*sealed)
-			}
 			return &v1.TransitionWorkItemResponse{ClearedAlarmIds: cleared,
 				WorkItem:    updatedWI,
 				Consistency: s.State.nextConsistency(),
@@ -930,7 +921,11 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			"to":     wi.LifecycleState,
 			"reason": reason,
 		})
-		clonedWI := proto.Clone(wi).(*v1.WorkItem)
+		var pages []*v1.IncidentPage
+		if sla.IsTerminal(wi.LifecycleState) {
+			pages = s.State.resolvePagesLocked(caller, tenantID, wi.Id, "")
+		}
+		clonedWI := proto.CloneOf(wi)
 		cons := s.State.nextConsistency()
 		s.State.mu.Unlock()
 		for _, alarmID := range cleared {
@@ -938,11 +933,10 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, err
 			}
 		}
-		if isAutoResolveOnCallLifecycleState(clonedWI.LifecycleState) {
-			if err := s.autoResolveOnCallForTarget(ctx, caller, clonedWI.TenantId, clonedWI.Id, "", "work_item_"+strings.ToLower(clonedWI.LifecycleState)); err != nil {
-				return nil, err
-			}
-		} else if wasTerminal && !sla.IsTerminal(clonedWI.LifecycleState) {
+		if err := s.deliverResolutions(ctx, caller, pages, resolutionReason(entry)); err != nil {
+			return nil, err
+		}
+		if wasTerminal && !sla.IsTerminal(clonedWI.LifecycleState) {
 			if err := s.autoTriggerOnCallForWorkItem(ctx, caller, clonedWI); err != nil {
 				return nil, err
 			}
@@ -953,15 +947,6 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			AuditSeal:   seal,
 		}, nil
 	})
-}
-
-func isAutoResolveOnCallLifecycleState(state string) bool {
-	switch strings.ToUpper(strings.TrimSpace(state)) {
-	case "RESOLVED", "CLOSED", "COMPLETED", "CANCELLED", "REJECTED":
-		return true
-	default:
-		return false
-	}
 }
 
 func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req *connect.Request[v1.TransitionServiceOrderItemRequest]) (*connect.Response[v1.TransitionServiceOrderItemResponse], error) {
@@ -983,54 +968,34 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		return nil, err
 	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionServiceOrderItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionServiceOrderItemResponse, error) {
-		if s.State.PGStore != nil {
-			wi := current
-			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": req.Msg.ItemCode, "state": canonicalItemState})
-			updatedWI, sealed, uErr := s.State.PGStore.TransitionServiceOrderItemCAS(
-				ctx, sess, wi.TenantId, wi.Id, req.Msg.ItemCode, canonicalItemState,
-				&auditIn,
-			)
-			if uErr != nil {
-				return nil, mapStoreErrorToConnect(uErr)
-			}
-			var target *v1.ServiceOrderItem
-			for _, item := range updatedWI.OrderItems {
-				if item.ItemCode == req.Msg.ItemCode {
-					target = item
-					break
-				}
-			}
-			if target == nil {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
-			}
-			var seal *v1.AuditSeal
-			if sealed != nil {
-				seal = auditEntryToProto(*sealed)
-			}
-			return &v1.TransitionServiceOrderItemResponse{
-				OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
-				ParentOrderLifecycleState: updatedWI.LifecycleState,
-				Consistency:               s.State.nextConsistency(),
-				AuditSeal:                 seal,
-			}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
-			return nil, err
-		}
-		wi := s.State.workItems[current.Id]
-		if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
-		}
-		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
+		result, err := s.transitionOrderItem(ctx, caller, sess, current, req.Msg.ItemCode, canonicalItemState)
 		if err != nil {
 			return nil, err
 		}
+		if sla.IsTerminal(result.ParentOrderLifecycleState) {
+			if err := s.autoResolveOnCallForTarget(ctx, caller, tenantID, current.Id, "", "work_item_"+strings.ToLower(result.ParentOrderLifecycleState)); err != nil {
+				return nil, err
+			}
+		}
+		return result, nil
+	})
+}
+
+func (s *ControlPlaneServer) transitionOrderItem(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, current *v1.WorkItem, itemCode, canonicalItemState string) (*v1.TransitionServiceOrderItemResponse, error) {
+	tenantID := current.TenantId
+	if s.State.PGStore != nil {
+		wi := current
+		auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": itemCode, "state": canonicalItemState})
+		updatedWI, sealed, uErr := s.State.PGStore.TransitionServiceOrderItemCAS(
+			ctx, sess, wi.TenantId, wi.Id, itemCode, canonicalItemState,
+			&auditIn,
+		)
+		if uErr != nil {
+			return nil, mapStoreErrorToConnect(uErr)
+		}
 		var target *v1.ServiceOrderItem
-		for _, item := range wi.OrderItems {
-			if item.ItemCode == req.Msg.ItemCode {
+		for _, item := range updatedWI.OrderItems {
+			if item.ItemCode == itemCode {
 				target = item
 				break
 			}
@@ -1038,25 +1003,59 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		if target == nil {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
 		}
-		parentState, parentReason, err := serviceorder.ItemTransition(wi.LifecycleState, wi.StatusChangeReason, canonicalItemState, s.State.orderJournals[target.Id])
-		if err != nil {
-			return nil, mapStoreErrorToConnect(err)
+		var seal *v1.AuditSeal
+		if sealed != nil {
+			seal = auditEntryToProto(*sealed)
 		}
-		target.ItemState = canonicalItemState
-		target.UpdatedAt = timestamppb.Now()
-		applyWorkItemStateTransitionTimers(wi, parentState, parentReason, nil, target.UpdatedAt, schedule)
-		if sla.IsTerminal(parentState) && wi.ResolvedAt == nil {
-			wi.ResolvedAt = target.UpdatedAt
-		}
-		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
-		seal := s.State.appendAuditLocked(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
 		return &v1.TransitionServiceOrderItemResponse{
 			OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
-			ParentOrderLifecycleState: wi.LifecycleState,
+			ParentOrderLifecycleState: updatedWI.LifecycleState,
 			Consistency:               s.State.nextConsistency(),
 			AuditSeal:                 seal,
 		}, nil
-	})
+	}
+
+	s.State.mu.Lock()
+	defer s.State.mu.Unlock()
+	if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
+		return nil, err
+	}
+	wi := s.State.workItems[current.Id]
+	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
+	}
+	schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
+	if err != nil {
+		return nil, err
+	}
+	var target *v1.ServiceOrderItem
+	for _, item := range wi.OrderItems {
+		if item.ItemCode == itemCode {
+			target = item
+			break
+		}
+	}
+	if target == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("order item_code not found"))
+	}
+	parentState, parentReason, err := serviceorder.ItemTransition(wi.LifecycleState, wi.StatusChangeReason, canonicalItemState, s.State.orderJournals[target.Id])
+	if err != nil {
+		return nil, mapStoreErrorToConnect(err)
+	}
+	target.ItemState = canonicalItemState
+	target.UpdatedAt = timestamppb.Now()
+	applyWorkItemStateTransitionTimers(wi, parentState, parentReason, nil, target.UpdatedAt, schedule)
+	if sla.IsTerminal(parentState) && wi.ResolvedAt == nil {
+		wi.ResolvedAt = target.UpdatedAt
+	}
+	s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+	seal := s.State.appendAuditLocked(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": target.ItemCode, "state": target.ItemState})
+	return &v1.TransitionServiceOrderItemResponse{
+		OrderItem:                 proto.Clone(target).(*v1.ServiceOrderItem),
+		ParentOrderLifecycleState: wi.LifecycleState,
+		Consistency:               s.State.nextConsistency(),
+		AuditSeal:                 seal,
+	}, nil
 }
 
 func (s *ControlPlaneServer) ListPortalServices(ctx context.Context, req *connect.Request[v1.ListPortalServicesRequest]) (*connect.Response[v1.ListPortalServicesResponse], error) {
