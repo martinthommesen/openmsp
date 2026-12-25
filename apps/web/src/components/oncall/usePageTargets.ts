@@ -1,10 +1,10 @@
 import { eq, useLiveQuery } from "@tanstack/react-db"
 import { useMemo } from "react"
+import { useTenantTickets } from "../../runtime/useTenantTickets"
 import { activeAlarm, alarmId } from "../../runtime/alarmActions"
 import type { PageTarget } from "../../runtime/incidentPages"
 import {
   alarmsCollection,
-  workItemsCollection,
   isTerminalWorkItemState,
 } from "../../runtime/openmsp_data"
 
@@ -17,13 +17,9 @@ export const targetKey = (t: PageTarget) =>
       : ""
 
 export function usePageTargets(tenantId: string) {
-  const tickets = useLiveQuery({
-    query: (q) =>
-      q
-        .from({ ticket: workItemsCollection })
-        .where(({ ticket }) => eq(ticket.tenantId, tenantId)),
-  })
+  const tickets = useTenantTickets(tenantId)
   const alarms = useLiveQuery({
+    queryKey: [alarmsCollection.id, "tenant", tenantId],
     query: (q) =>
       q
         .from({ alarm: alarmsCollection })

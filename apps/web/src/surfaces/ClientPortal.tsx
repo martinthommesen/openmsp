@@ -47,6 +47,7 @@ import { ui } from "../components/workspace.styles"
 import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { ApprovalInbox } from "../components/ApprovalInbox"
 import { confirmedCreation } from "../runtime/ticketActions"
+import { useTenantTickets } from "../runtime/useTenantTickets"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import {
@@ -56,7 +57,6 @@ import {
   personaCacheKey,
   projectWorkItemMutationResponse,
   runWithResilientRpc,
-  workItemsCollection,
 } from "../runtime/openmsp_data"
 
 const styles = stylex.create({
@@ -487,12 +487,7 @@ export function ClientPortal() {
     }
   }
 
-  const tickets = useLiveQuery({
-    query: (q) =>
-      q
-        .from({ item: workItemsCollection })
-        .where(({ item }) => eq(item.tenantId, effectiveTenantId)),
-  })
+  const tickets = useTenantTickets(effectiveTenantId)
   const { data: liveApprovals } = useLiveQuery({
     query: (q) =>
       q

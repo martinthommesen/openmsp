@@ -1,5 +1,6 @@
 import { type makeClientsFromTransport } from "@openmsp/rpc-contracts"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { DbProvider } from "@tanstack/react-db"
+import { QueryClientProvider } from "@tanstack/react-query"
 import {
   createMemoryHistory,
   createRouter,
@@ -8,6 +9,7 @@ import {
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { expect, vi } from "vitest"
+import { createWorkspaceClients } from "../src/runtime/workspaceClients"
 import { createOpenMspRouteTree } from "../src/router"
 import {
   bootstrapSyncEngine,
@@ -29,11 +31,7 @@ export async function selectTargetTenant(
   label: "Target Tenant" | "Organization" = "Target Tenant",
 ) {
   const select = await waitFor(() => {
-    const el = findLabeledControl<HTMLSelectElement>(
-      host,
-      label,
-      "select",
-    )
+    const el = findLabeledControl<HTMLSelectElement>(host, label, "select")
     expect(Array.from(el.options).some((o) => o.value === tenantId)).toBe(true)
     return el
   })
@@ -45,9 +43,7 @@ export async function selectTargetTenant(
 const mountedApps = new Set<() => Promise<void>>()
 
 export function createTestRoot(dispose?: () => void) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
+  const { queryClient, dbClient } = createWorkspaceClients()
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
@@ -57,17 +53,18 @@ export function createTestRoot(dispose?: () => void) {
       await act(async () => root.unmount())
     } finally {
       queryClient.clear()
+      await dbClient.cleanup()
       dispose?.()
       host.remove()
     }
   }
   mountedApps.add(unmount)
-  return { root, queryClient, host, unmount }
+  return { root, queryClient, dbClient, host, unmount }
 }
 
 export async function mountAppAt(initialPath: string) {
   const history = createMemoryHistory({ initialEntries: [initialPath] })
-  const { root, queryClient, host, unmount } = createTestRoot(() =>
+  const { root, queryClient, dbClient, host, unmount } = createTestRoot(() =>
     history.destroy(),
   )
   const router = createRouter({ routeTree: createOpenMspRouteTree(), history })
@@ -75,7 +72,9 @@ export async function mountAppAt(initialPath: string) {
     await router.load()
     root.render(
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <DbProvider client={dbClient}>
+          <RouterProvider router={router} />
+        </DbProvider>
       </QueryClientProvider>,
     )
   })

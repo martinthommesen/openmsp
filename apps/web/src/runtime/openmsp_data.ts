@@ -38,7 +38,6 @@ import {
 } from "@openmsp/rpc-contracts"
 import {
   createCollection,
-  DbClient,
   localOnlyCollectionOptions,
 } from "@tanstack/react-db"
 import { Effect } from "effect"
@@ -242,8 +241,6 @@ export interface CfsHealthRow {
   readonly lastSeq?: bigint
   readonly ephemeralRamOnly?: boolean
 }
-
-export const openMspDbClient = new DbClient()
 
 export const workItemsCollection = createCollection(
   localOnlyCollectionOptions({
