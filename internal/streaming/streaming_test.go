@@ -536,11 +536,13 @@ func TestWALRelayPGVersionParsingAndOutboxCatchUp(t *testing.T) {
 	}
 
 	publishedByID := make(map[string]RelayedWALEvent)
+	positions := make(map[string]uint64)
 	relay.publishEventFn = func(_ context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error) {
 		if _, dup := publishedByID[ev.EventID]; dup {
-			return &jetstream.PubAck{Duplicate: true}, nil
+			return &jetstream.PubAck{Duplicate: true, Sequence: positions[ev.EventID]}, nil
 		}
 		publishedByID[ev.EventID] = ev
+		positions[ev.EventID] = uint64(len(publishedByID))
 		return &jetstream.PubAck{Sequence: uint64(len(publishedByID))}, nil
 	}
 
@@ -812,7 +814,7 @@ func TestRelayRestartsAtTiedTimestampPageBoundaries(t *testing.T) {
 					TokenizedPayload: []byte("{}"),
 				}
 			}
-			sent := map[string]bool{}
+			sent := map[string]uint64{}
 			failed := false
 			interruption := errors.New("lost publisher")
 			relay := &WALRelay{
@@ -820,8 +822,8 @@ func TestRelayRestartsAtTiedTimestampPageBoundaries(t *testing.T) {
 					return rows[after:min(through, after+int64(limit))], nil
 				},
 				publishEventFn: func(_ context.Context, ev RelayedWALEvent) (*jetstream.PubAck, error) {
-					if sent[ev.EventID] {
-						return &jetstream.PubAck{Duplicate: true}, nil
+					if sent[ev.EventID] != 0 {
+						return &jetstream.PubAck{Duplicate: true, Sequence: sent[ev.EventID]}, nil
 					}
 					if !failed && len(sent)+1 == tc.failAt {
 						failed = true
@@ -830,7 +832,7 @@ func TestRelayRestartsAtTiedTimestampPageBoundaries(t *testing.T) {
 					if ev.EventID != rows[len(sent)].EventID {
 						t.Fatalf("delivery %d out of order", len(sent)+1)
 					}
-					sent[ev.EventID] = true
+					sent[ev.EventID] = uint64(len(sent) + 1)
 					return &jetstream.PubAck{Sequence: uint64(len(sent))}, nil
 				},
 			}

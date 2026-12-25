@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -479,6 +480,8 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		}
 		return fmt.Errorf("work_item %s not yet observed after seq %d", postFailoverWI.Id, seqBefore)
 	})
+
+	checkWebhookAfterRelayFailover(t, ctx, pgStore, adminFjordSess, bus1, seqBefore)
 
 	// Stop standalone test relays before starting full ControlPlaneServer (which runs its own WALRelay + Neo4jProjectors!)
 	stopRelay1()
@@ -1791,5 +1794,55 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	_ = legVerify.Close(ctx)
 	if legVer != "1.0.1" || !has5Col {
 		t.Fatalf("B23(B) unexpected post-upgrade state: schema_version=%q has5Col=%v", legVer, has5Col)
+	}
+}
+
+// Simulate the previous leader losing its connection immediately after
+// JetStream accepted a publication. Browser sync has no usage consumer.
+func checkWebhookAfterRelayFailover(t *testing.T, ctx context.Context, db *postgres.Store, session postgres.SessionContext, bus *streaming.NATSStreamBus, after uint64) {
+	t.Helper()
+	tenant := session.WriteTenantID
+	sub, err := db.UpsertHubSubscription(ctx, session, &v1.HubSubscription{
+		TenantId: tenant, TmfApiCode: "TMF635", CallbackUrl: "https://example.test/usage", Active: true,
+	}, "", after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := streaming.RelayedWALEvent{
+		EventID: id.NewV7(), TenantID: tenant, NATSSubject: "openmsp." + tenant + ".usage", Visibility: "tenant_internal",
+		EntityType: "usage_statement", EntityID: id.NewV7(), EntityVersion: 1, Operation: "upsert",
+		TokenizedPayload: []byte(`{"billing_period":"2026-03"}`), CEType: "io.openmsp.v1.metering.usage_statement.generated", CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	ack, err := bus.PublishWALEvent(ctx, event)
+	if err != nil || ack.Duplicate || ack.Sequence <= after {
+		t.Fatalf("original publication: %+v %v", ack, err)
+	}
+	// Leave exactly the pending row a replacement leader would encounter.
+	if err := db.WithTx(ctx, session, func(tx pgx.Tx) error {
+		_, err := postgres.EmitWALRelayEventTx(ctx, tx, postgres.WALEventInput{
+			EventID: event.EventID, TenantID: tenant, NATSSubject: event.NATSSubject, Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+			EntityType: event.EntityType, EntityID: event.EntityID, EntityVersion: event.EntityVersion, Operation: event.Operation,
+			PayloadJSON: event.TokenizedPayload, CEType: event.CEType,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, ctx, "duplicate broker receipt queued without a browser subscriber", 15*time.Second, func(ctx context.Context) error {
+		pending, err := db.PendingWALIDs(ctx, []string{event.EventID})
+		if err != nil {
+			return err
+		}
+		if pending[event.EventID] {
+			return fmt.Errorf("awaiting receipt for %s", event.EventID)
+		}
+		return nil
+	})
+	rows, _, err := db.ListWebhookDeliveries(ctx, session, tenant, sub.Id, "pending", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 2})
+	if err != nil || len(rows) != 1 || rows[0].JetstreamSeq != ack.Sequence {
+		t.Fatalf("expected one callback at original sequence %d: %v, %v", ack.Sequence, rows, err)
+	}
+	if _, err := db.DeleteHubSubscription(ctx, session, tenant, sub.Id); err != nil {
+		t.Fatal(err)
 	}
 }

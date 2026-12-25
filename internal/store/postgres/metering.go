@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/metering"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -184,7 +185,13 @@ func (s *Store) InsertTenantUsageStatementRevision(ctx context.Context, sess Ses
 		if tag.RowsAffected() != 1 {
 			return fmt.Errorf("%w: usage statement ID or revision already issued, regenerate the document", ErrVersionConflict)
 		}
-		return nil
+		_, err = EmitWALRelayEventTx(ctx, tx, WALEventInput{
+			TenantID: stmt.TenantId, NATSSubject: "openmsp." + stmt.TenantId + ".usage",
+			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, EntityType: "usage_statement",
+			EntityID: stmt.Id, EntityVersion: stmt.StatementRevision, Operation: "upsert",
+			PayloadJSON: MarshalProtoWALPayload(stmt), CEType: hub.UsageGenerated,
+		})
+		return err
 	})
 }
 

@@ -63,9 +63,17 @@ In **Integrations → Webhooks**, select the target tenant and API, then enter t
 
 Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
 
+The relay queues matching callbacks and releases the pending WAL row in the same PostgreSQL transaction after the JetStream acknowledgement. A retry with a duplicate broker receipt uses the original stream sequence. Callbacks use the stored event data even when the broker receives a pointer. If a queue write fails, the relay keeps the event pending. Check database health and relay errors before restarting a stalled dispatcher. Browser sync and open browser sessions have no role in delivery.
+
+Treat callbacks as at least once. Deduplicate by CloudEvents `source` and `id`, including on manual replay. A successful send followed by a lost HTTP response may lead to another attempt. Requests can arrive out of order.
+
 Send a stable `Idempotency-Key` on REST `POST /hub` to make retries safe. Connect registration, removal and replay require an `idempotency_key`. Use a fresh key for each action and retry an unconfirmed action with the same request and key. See [integration inventory](#integration-inventory) for subscription paging and the rollout sequence.
 
 Use `ListWebhookDeliveries` with a subscription ID, an optional lowercase status (`pending`, `delivered`, `dead_letter`) and the previous response’s `next_page_token`. Each page returns up to 50 records by default, with a maximum of 500. New events appear on refresh. Restart from the newest page when changing filters or upgrading the client. Migration 024 adds an index over existing deliveries. Schedule the index build when dispatchers can tolerate a write pause.
+
+### Switching to relay-owned webhook delivery
+
+Pause event producers and registration changes. Drain the running relay and dispatchers and keep a record of receiver progress. Stop all old control-plane replicas before bringing up the new ones. Resume producers and verify a fresh notification including its source, ID and payload at each receiver. Confirm that `wal_relay_pending` drains and `tmf_webhook_deliveries` advances. A callback missing from history cannot be replayed from a dead letter. Reconcile historical gaps, including usage and inventory, against the corresponding resource lists before resuming automation.
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.
 

@@ -8,9 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // Both the monitor and commands take the parent lock before reading timers.
@@ -82,7 +82,7 @@ const timerBatchSize = 64
 
 func claimTimerTickets(ctx context.Context, tx pgx.Tx, tenant string, running bool, after string) ([]*v1.WorkItem, error) {
 	rows, err := tx.Query(ctx, `
- SELECT w.id::text,w.display_key,w.lifecycle_state,w.visibility::text,w.version,coalesce(w.sla_policy_id::text,'')
+ SELECT w.id::text,w.display_key,w.kind::text,w.lifecycle_state,w.visibility::text,w.version,coalesce(w.sla_policy_id::text,'')
  FROM public.work_items w
  WHERE w.tenant_id=$1 AND ($2::uuid IS NULL OR w.id>$2)
  AND EXISTS (SELECT 1 FROM public.work_item_sla_timers t
@@ -100,10 +100,11 @@ func claimTimerTickets(ctx context.Context, tx pgx.Tx, tenant string, running bo
 	byID := make(map[string]*v1.WorkItem)
 	for rows.Next() {
 		wi := &v1.WorkItem{TenantId: tenant}
-		var lifecycle, visibility string
-		if err := rows.Scan(&wi.Id, &wi.DisplayKey, &lifecycle, &visibility, &wi.Version, &wi.SlaPolicyId); err != nil {
+		var kind, lifecycle, visibility string
+		if err := rows.Scan(&wi.Id, &wi.DisplayKey, &kind, &lifecycle, &visibility, &wi.Version, &wi.SlaPolicyId); err != nil {
 			return nil, err
 		}
+		wi.Kind = FromSQLWorkItemKind(kind)
 		wi.LifecycleState = FromSQLLifecycleState(lifecycle)
 		wi.Visibility = FromSQLVisibility(visibility)
 		tickets = append(tickets, wi)
@@ -191,21 +192,14 @@ func (s *Store) tickTicketTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, cl
 	// Emit the complete set. A first-response warning must not replace the
 	// resolution clock or lower the work item's version in the browser.
 	if step.Notify {
-		payload, err := protojson.Marshal(&v1.WorkItem{Id: wi.Id, TenantId: wi.TenantId, DisplayKey: wi.DisplayKey, SlaTimers: wi.SlaTimers})
+		events, payload, err := hub.TimerUpdates(wi, step)
 		if err != nil {
 			return nil, err
 		}
-		kinds := []string{}
-		for _, event := range step.Escalations {
-			kinds = append(kinds, event.ThresholdKind)
-		}
-		if len(kinds) == 0 {
-			kinds = append(kinds, "state_changed")
-		}
-		for _, kind := range kinds {
+		for _, eventType := range events {
 			if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
 				TenantID: wi.TenantId, NATSSubject: fmt.Sprintf("openmsp.%s.work_items", wi.TenantId), Visibility: wi.Visibility, EntityType: "work_item",
-				EntityID: wi.Id, EntityVersion: wi.Version, Operation: "state_change", PayloadJSON: payload, CEType: "io.openmsp.v1.sla." + kind,
+				EntityID: wi.Id, EntityVersion: wi.Version, Operation: "state_change", PayloadJSON: payload, CEType: eventType,
 			}); err != nil {
 				return nil, err
 			}

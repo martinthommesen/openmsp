@@ -264,7 +264,7 @@ func (r *WALRelay) publishSlotCommit(ctx context.Context, events []RelayedWALEve
 // Each delivery is retained until JetStream returns a durable receipt.
 // Record successful prefixes even when the next publish fails.
 func (r *WALRelay) publishBatch(ctx context.Context, events []RelayedWALEvent) (int, error) {
-	ids := make([]string, 0, len(events))
+	receipts := make([]postgres.WALReceipt, 0, len(events))
 	publish := r.publishEventFn
 	if publish == nil {
 		publish = r.cfg.Bus.PublishWALEvent
@@ -281,18 +281,18 @@ func (r *WALRelay) publishBatch(ctx context.Context, events []RelayedWALEvent) (
 			publishErr = fmt.Errorf("publish relay event %s: %w", ev.EventID, err)
 			break
 		}
-		if ack == nil {
+		if ack == nil || ack.Sequence == 0 {
 			publishErr = fmt.Errorf("missing JetStream receipt for %s", ev.EventID)
 			break
 		}
-		ids = append(ids, ev.EventID)
+		receipts = append(receipts, postgres.WALReceipt{EventID: ev.EventID, Sequence: ack.Sequence})
 		if !ack.Duplicate {
 			published++
 			r.relayedEvents.Add(1)
 		}
 	}
-	if len(ids) > 0 && r.cfg.AppStore != nil {
-		if err := r.cfg.AppStore.AcknowledgeWAL(ctx, ids); err != nil {
+	if len(receipts) > 0 && r.cfg.AppStore != nil {
+		if err := r.cfg.AppStore.AcknowledgeWAL(ctx, receipts); err != nil {
 			return published, errors.Join(publishErr, fmt.Errorf("acknowledge relay events: %w", err))
 		}
 	}

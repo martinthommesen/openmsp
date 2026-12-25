@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -247,7 +248,7 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 	}
 	s.State.alarms[al.Id] = al
 	s.State.alarmDedup[key] = al.Id
-	s.State.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+	s.State.emitAlarmLocked(al, hub.AlarmUpserted)
 	if shouldStartTriage && s.State.Temporal != nil {
 		_ = s.State.Temporal.DispatchNow(ctx, dispatch.Envelope{
 			DispatchKind: "incident_triage",

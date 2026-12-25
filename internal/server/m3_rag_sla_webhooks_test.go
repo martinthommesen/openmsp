@@ -22,7 +22,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/rag"
 	"github.com/martinthommesen/openmsp/internal/sla"
-	"github.com/martinthommesen/openmsp/internal/streaming"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -702,7 +701,7 @@ func TestSLABusinessCalendarDeadlineProjectionPausedPrefixAndTypedDelta(t *testi
 	}
 }
 
-func TestWebhookLosslessQueueCursorBoundaryAndTMFMapping(t *testing.T) {
+func TestWebhookMemoryCursorBoundary(t *testing.T) {
 	ctx := context.Background()
 	state, err := NewState(ctx)
 	if err != nil {
@@ -711,30 +710,6 @@ func TestWebhookLosslessQueueCursorBoundaryAndTMFMapping(t *testing.T) {
 	defer state.Close(ctx)
 	state.AllowLoopbackWebhooksForTest = true
 
-	// B21: Verify TMF API routing for TMF638, TMF639, TMF655, TMF656, TMF635 and removal of TMF651
-	cases := []struct {
-		subject string
-		ceType  string
-		payload string
-		want    string
-	}{
-		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"change"}`, "TMF655"},
-		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"problem"}`, "TMF656"},
-		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"service_order"}`, "TMF641"},
-		{"openmsp.t1.work_items", "io.openmsp.v1.work_item.upserted", `{"kind":"trouble_ticket"}`, "TMF621"},
-		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"customer_facing_service","SubjectURI":"sid:cfs:t1:payments"}`, "TMF638"},
-		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"resource_facing_service","SubjectURI":"sid:rfs:t1:gateway"}`, "TMF639"},
-		{"openmsp.t1.graph_assertions", "io.openmsp.v1.topology.assertion", `{"SubjectLayer":"resource","SubjectURI":"sid:resource:k8s:deploy/api"}`, "TMF639"},
-		{"openmsp.t1.usage", "io.openmsp.v1.metering.usage_statement.generated", `{"billing_period":"2026-03"}`, "TMF635"},
-		{"openmsp.t1.approvals", "io.openmsp.v1.approval.created", `{"id":"apr-1"}`, ""},
-	}
-	for _, tc := range cases {
-		if got := mapCollectionOrSubjectToTMFAPI(tc.subject, tc.ceType, []byte(tc.payload)); got != tc.want {
-			t.Fatalf("B21: mapCollectionOrSubjectToTMFAPI(%q, %q, %s) = %q, want %q", tc.subject, tc.ceType, tc.payload, got, tc.want)
-		}
-	}
-
-	// B13: With background reader paused, 513 eligible WAL webhook triggers MUST ALL be buffered (0 dropped!).
 	var deliveredCount atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deliveredCount.Add(1)
@@ -756,16 +731,12 @@ func TestWebhookLosslessQueueCursorBoundaryAndTMFMapping(t *testing.T) {
 	state.mu.Unlock()
 
 	for seq := uint64(1); seq <= 513; seq++ {
-		state.TriggerWebhookForWALEvent(seq, streaming.RelayedWALEvent{
-			TenantID:         id.DemoTenantOsloLogisticsID,
-			NATSSubject:      "openmsp." + id.DemoTenantOsloLogisticsID + ".graph_assertions",
-			Visibility:       "tenant_internal",
-			CEType:           "io.openmsp.v1.topology.assertion",
-			TokenizedPayload: []byte(`{"SubjectLayer":"customer_facing_service","SubjectURI":"sid:cfs:oslo:fleet"}`),
-		})
+		state.mu.Lock()
+		state.enqueueMemoryWebhookLocked(id.DemoTenantOsloLogisticsID, "TMF638", "io.openmsp.v1.topology.assertion", seq, []byte(`{"SubjectLayer":"customer_facing_service","SubjectURI":"sid:cfs:oslo:fleet"}`))
+		state.mu.Unlock()
 	}
-	if pending := state.PendingWebhookTriggerCount(); pending != 513 {
-		t.Fatalf("B13: expected all 513 triggers buffered while reader paused (zero drops), got %d", pending)
+	if pending := len(state.memWebhookQueue); pending != 13 {
+		t.Fatalf("expected only post-registration sequences queued, got %d", pending)
 	}
 
 	attempted, delivered, err := state.ProcessPendingWebhooksAt(ctx, time.Now().UTC())

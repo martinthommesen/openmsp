@@ -12,6 +12,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 
@@ -290,7 +291,7 @@ func emitWorkItemWALTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, prevVis 
 		EntityVersion:      wi.Version,
 		Operation:          "upsert",
 		PayloadJSON:        MarshalProtoWALPayload(wi),
-		CEType:             "io.openmsp.v1.work_item.upserted",
+		CEType:             hub.WorkItemUpserted,
 	}); err != nil {
 		return fmt.Errorf("emit wal_relay_event: %w", err)
 	}

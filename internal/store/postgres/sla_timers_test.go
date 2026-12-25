@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/audit"
 	"github.com/martinthommesen/openmsp/internal/sla"
@@ -51,6 +52,12 @@ func TestTickUsesTicketCalendarAndCannotBeUndoneByTicketEdit(t *testing.T) {
 
 	if events := tick(45 * time.Minute); len(events) != 1 || events[0].ThresholdKind != "warned_75" {
 		t.Errorf("expected a 75 percent warning, got %v", events)
+	}
+	var kind string
+	if err := st.WithTx(ctx, projector, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT coalesce(tokenized_payload->>'kind','') FROM public.wal_relay_events WHERE tenant_id=$1::uuid AND entity_id=$2 AND ce_type='io.openmsp.v1.sla.warned_75'`, tid, wi.Id).Scan(&kind)
+	}); err != nil || kind != wi.Kind.String() {
+		t.Errorf("missing SLA routing kind, got %q, want %v: %v", kind, wi.Kind, err)
 	}
 	if due := read().SlaTimers[0].ProjectedBreachAt.AsTime(); !due.Equal(friday.Add(time.Hour)) {
 		t.Errorf("an unassigned business calendar moved the deadline to %v", due)

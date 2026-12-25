@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/metering"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -303,7 +304,7 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 			return nil, connect.NewError(connect.CodeAborted, errors.New("usage statement changed during generation, retry the request"))
 		}
 		s.State.usageStatements[tenantID] = append([]*v1.TenantUsageStatement{proto.Clone(stmt).(*v1.TenantUsageStatement)}, s.State.usageStatements[tenantID]...)
-		s.State.TriggerWebhookForMemoryDeltaLocked(tenantID, v1.SyncCollection_SYNC_COLLECTION_UNSPECIFIED, 0, stmt)
+		s.State.enqueueMemoryWebhookLocked(tenantID, hub.Usage, hub.UsageGenerated, 0, postgres.MarshalProtoWALPayload(stmt))
 		res.AuditSeal = s.State.appendAuditLocked(tenantID, caller, action, uri, payload)
 		return res, nil
 	})

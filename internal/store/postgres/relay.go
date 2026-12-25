@@ -2,9 +2,13 @@ package postgres
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 )
 
 // WALRelayOutboxRow represents a committed row from `public.wal_relay_events` used during
@@ -139,12 +143,131 @@ func (s *Store) PendingWALIDs(ctx context.Context, ids []string) (map[string]boo
 	return pending, err
 }
 
-func (s *Store) AcknowledgeWAL(ctx context.Context, ids []string) error {
-	if len(ids) == 0 {
+// WALReceipt is the original JetStream position, including for a retried publish.
+type WALReceipt struct {
+	EventID  string
+	Sequence uint64
+}
+
+// AcknowledgeWAL hands ownership from the relay to the delivery queue. Only
+// pending events can produce callbacks. A failed handoff leaves them pending
+// so a new relay owner can retry with JetStream's original sequence.
+func (s *Store) AcknowledgeWAL(ctx context.Context, receipts []WALReceipt) error {
+	if len(receipts) == 0 {
 		return nil
 	}
+	ids := make([]string, len(receipts))
+	positions := make([]int64, len(receipts))
+	for i, r := range receipts {
+		if r.Sequence == 0 || r.Sequence > math.MaxInt64 {
+			return fmt.Errorf("invalid JetStream sequence %d for %s", r.Sequence, r.EventID)
+		}
+		ids[i], positions[i] = r.EventID, int64(r.Sequence)
+	}
 	return s.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.wal_relay_pending WHERE event_id=ANY($1::uuid[])`, ids)
-		return err
+		// Read routing metadata from the stored event even if the broker was
+		// sent a pointer. Only text filters need the full payload outside SQL.
+		rows, err := tx.Query(ctx, `
+   WITH released AS (
+    DELETE FROM public.wal_relay_pending p
+     USING unnest($1::uuid[],$2::bigint[]) AS r(event_id,seq)
+     WHERE p.event_id=r.event_id
+     RETURNING p.event_id,p.created_at,r.seq
+   )
+   SELECT r.event_id::text, r.created_at, r.seq, s.id::text, s.tmf_api_code,
+          e.entity_type, COALESCE(e.tokenized_payload->>'kind',''),
+          COALESCE(e.tokenized_payload->>'SubjectLayer',''),
+          s.query_filter, e.ce_type,
+          CASE WHEN s.query_filter<>'' THEN e.tokenized_payload END
+    FROM released r
+    JOIN public.wal_relay_events e USING (event_id,created_at)
+    JOIN public.tmf_hub_subscriptions s ON s.tenant_id=e.tenant_id
+    WHERE s.active AND s.created_seq<r.seq AND e.visibility<>'msp_internal'
+      AND e.entity_type IN ('work_item','alarm','graph_assertion','usage_statement')
+    ORDER BY s.id,r.seq
+    FOR UPDATE OF s
+  `, ids, positions)
+		if err != nil {
+			return err
+		}
+		var match hubCandidate
+		var batch hubBatch
+		_, err = pgx.ForEachRow(rows, []any{
+			&match.event, &match.created, &match.seq, &match.subscription, &match.api,
+			&match.entity, &match.kind, &match.layer, &match.filter, &match.eventType, &match.payload,
+		}, func() error {
+			if api := match.route(); api != "" && match.api == api {
+				batch.add(match)
+			}
+			return nil
+		})
+		if err != nil || len(batch.ids) == 0 {
+			return err
+		}
+		return batch.enqueue(ctx, tx)
 	})
+}
+
+type hubCandidate struct {
+	event                                                     string
+	created                                                   time.Time
+	seq                                                       int64
+	subscription, api, entity, kind, layer, filter, eventType string
+	payload                                                   []byte
+}
+
+func (c hubCandidate) route() string {
+	switch c.entity {
+	case "work_item":
+		return hub.WorkAPI(v1.WorkItemKind(v1.WorkItemKind_value[c.kind]))
+	case "graph_assertion":
+		return hub.TopologyAPI(c.layer)
+	case "alarm":
+		return hub.Alarm
+	case "usage_statement":
+		return hub.Usage
+	}
+	return ""
+}
+
+type hubBatch struct {
+	ids, subscriptions []string
+	created            []time.Time
+	sequences          []int64
+	matched            []bool
+}
+
+func (b *hubBatch) add(c hubCandidate) {
+	b.ids = append(b.ids, c.event)
+	b.created = append(b.created, c.created)
+	b.subscriptions = append(b.subscriptions, c.subscription)
+	b.sequences = append(b.sequences, c.seq)
+	b.matched = append(b.matched, hub.Matches(c.filter, c.eventType, c.payload))
+}
+
+// The per-subscription watermark records every considered event, even
+// when a text filter excludes it. Copy matching payloads inside PostgreSQL.
+func (b *hubBatch) enqueue(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `
+  WITH routes AS (
+    SELECT * FROM unnest($1::uuid[],$2::timestamptz[],$3::uuid[],$4::bigint[],$5::boolean[])
+      AS r(event_id,created_at,subscription_id,seq,matched)
+  ), advanced AS (
+    UPDATE public.tmf_hub_subscriptions s
+       SET last_dispatched_seq=greatest(s.last_dispatched_seq,a.seq)
+      FROM (SELECT subscription_id,max(seq) AS seq FROM routes GROUP BY subscription_id) a
+     WHERE s.id=a.subscription_id
+     RETURNING s.id,s.tenant_id
+  )
+  INSERT INTO public.tmf_webhook_deliveries
+    (tenant_id,subscription_id,jetstream_seq,ce_type,event_payload)
+  SELECT e.tenant_id,s.id,r.seq,e.ce_type,e.tokenized_payload
+    FROM routes r
+    JOIN public.wal_relay_events e USING (event_id,created_at)
+    JOIN advanced s ON s.id=r.subscription_id AND s.tenant_id=e.tenant_id
+   WHERE r.matched
+   ORDER BY r.seq,s.id
+  ON CONFLICT (tenant_id,subscription_id,jetstream_seq) WHERE jetstream_seq>0 DO NOTHING
+ `, b.ids, b.created, b.subscriptions, b.sequences, b.matched)
+	return err
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/graph"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 )
 
@@ -314,7 +315,7 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, record *graph.A
 		EntityVersion: assertionID,
 		Operation:     "upsert",
 		PayloadJSON:   walPayload,
-		CEType:        "io.openmsp.v1.topology.assertion",
+		CEType:        hub.TopologyAssertion,
 	})
 	return err
 }

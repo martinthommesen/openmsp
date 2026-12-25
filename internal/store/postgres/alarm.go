@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -86,7 +87,7 @@ func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Ala
 			}
 			dispatch = true
 		}
-		if err := emitAlarmTx(ctx, tx, stored, "upsert", "io.openmsp.v1.alarm.upserted"); err != nil {
+		if err := emitAlarmTx(ctx, tx, stored, "upsert", hub.AlarmUpserted); err != nil {
 			return err
 		}
 		if dispatch {
@@ -301,7 +302,7 @@ func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, al *v
 		if err != nil {
 			return err
 		}
-		return emitAlarmTx(ctx, tx, out, "state_change", "io.openmsp.v1.alarm.updated")
+		return emitAlarmTx(ctx, tx, out, "state_change", hub.AlarmUpdated)
 	})
 	return out, err
 }

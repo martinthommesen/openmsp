@@ -34,9 +34,7 @@ func TestDeliveryHistoryWhilePublishing(t *testing.T) {
 				}
 				tenant, actor = sess.WriteTenantID, principal.SubjectID
 				enqueue = func(n uint64) {
-					if added, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, tenant, "TMF621", "event", n, []byte("{}")); err != nil || added != 1 {
-						t.Fatalf("enqueue: %d %v", added, err)
-					}
+					publishWorkEvent(t, s.PGStore, sess, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, n)
 				}
 			} else {
 				s, err = NewState(ctx)
@@ -48,7 +46,7 @@ func TestDeliveryHistoryWhilePublishing(t *testing.T) {
 				enqueue = func(n uint64) {
 					s.mu.Lock()
 					defer s.mu.Unlock()
-					s.enqueueMemoryWebhookTriggerLocked(tenant, "TMF621", "event", n, []byte("{}"))
+					s.enqueueMemoryWebhookLocked(tenant, "TMF621", "event", n, []byte("{}"))
 				}
 			}
 			s.AllowLoopbackWebhooksForTest = true

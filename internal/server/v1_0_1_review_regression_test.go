@@ -930,18 +930,18 @@ func TestV101Regression_B11_B12_B13_B14_B18_StreamingRingWebhookAndSLA(t *testin
 		t.Fatalf("B12: expected typed SLA_TIMER_UPDATE delta with Warned_75Pct=true and nil WorkItem payload, got %+v", slaDeltas)
 	}
 
-	// B13: 513 webhook triggers with paused reader MUST ALL be buffered (zero drops!).
-	whState := &State{webhookEventCh: make(chan webhookTriggerEvent, 512)}
-	for i := 0; i < 513; i++ {
-		whState.TriggerWebhookForWALEvent(uint64(i+1), streaming.RelayedWALEvent{
-			TenantID:    id.DemoTenantOsloLogisticsID,
-			NATSSubject: "openmsp." + id.DemoTenantOsloLogisticsID + ".work_items",
-			EntityType:  "work_item",
-			EntityID:    workID,
-		})
+	// A paused dispatcher must retain bursts larger than 512 events.
+	sub := &v1.HubSubscription{Id: id.NewV7(), TenantId: id.DemoTenantOsloLogisticsID, TmfApiCode: "TMF621", Active: true}
+	whState := &State{
+		hubSubscriptions:        map[string]*v1.HubSubscription{sub.Id: sub},
+		hubSubLastDispatchedSeq: map[string]uint64{}, webhookDeliveries: map[string][]*v1.WebhookDeliveryRecord{},
 	}
-	if buffered := whState.PendingWebhookTriggerCount(); buffered != 513 {
-		t.Fatalf("B13: expected all 513 webhook triggers buffered without drop, got %d", buffered)
+	wi := &v1.WorkItem{TenantId: sub.TenantId, Id: workID, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET}
+	for i := range 513 {
+		whState.emitDeltaLocked(sub.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, workID, int64(i+1), v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+	}
+	if n := len(whState.memWebhookQueue); n != 513 {
+		t.Fatalf("expected all 513 deliveries queued while dispatcher stopped, got %d", n)
 	}
 
 	// B14: Circular event ring append on full 4096-entry ring MUST allocate < 64 KiB/op (not 2.18 MB/op!).

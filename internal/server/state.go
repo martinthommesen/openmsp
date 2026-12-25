@@ -31,6 +31,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"github.com/martinthommesen/openmsp/internal/graph"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/policy"
@@ -454,10 +455,6 @@ type State struct {
 	deltaWaitCh                   chan struct{}
 	deltaWaiters                  int
 	traceWaiters                  map[string]chan struct{}
-	webhookEventCh                chan webhookTriggerEvent
-	webhookQueueMu                sync.Mutex
-	webhookPendingQueue           []webhookTriggerEvent
-	webhookNotifyCh               chan struct{}
 	forceConsistentAuthzUntilNano atomic.Int64
 
 	oidcClientCacheMu  sync.Mutex
@@ -954,8 +951,6 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		relayedLog:              make([]relayedRingItem, MaxDeltaRingSize),
 		deltaWaitCh:             make(chan struct{}),
 		traceWaiters:            make(map[string]chan struct{}),
-		webhookEventCh:          make(chan webhookTriggerEvent, 512),
-		webhookNotifyCh:         make(chan struct{}, 1),
 	}
 	s.zedCounter.Store(100)
 	s.idCounter.Store(5000)
@@ -1145,7 +1140,6 @@ func (s *State) ingestRelayedWALEvent(seq uint64, ev streaming.RelayedWALEvent) 
 	}
 	s.notifyDeltaWaitersLocked()
 	s.mu.Unlock()
-	s.TriggerWebhookForWALEvent(seq, ev)
 }
 
 // StartBackgroundLoops launches the single-active NATS KV leader WALRelay, per-ordinal
@@ -1891,8 +1885,8 @@ func (s *State) emitDeltaLocked(tenantID string, coll v1.SyncCollection, entityI
 		s.minRetainedSeq = s.deltaLog[s.deltaHead].JetstreamSeq
 	}
 	s.notifyDeltaWaitersLocked()
-	if msg, ok := payload.(proto.Message); ok {
-		s.TriggerWebhookForMemoryDeltaLocked(tenantID, coll, seq, msg)
+	if wi, ok := payload.(*v1.WorkItem); ok && len(s.hubSubscriptions) > 0 {
+		s.enqueueWorkWebhookLocked(wi, hub.WorkItemUpserted, seq, postgres.MarshalProtoWALPayload(wi))
 	}
 	return seq
 }
@@ -2724,7 +2718,7 @@ func (s *State) seedReferenceEnvironment() error {
 	}
 	for _, al := range []*v1.Alarm{alm1, alm2, alm3} {
 		al.Version = 1
-		s.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		s.emitAlarmLocked(al, hub.AlarmUpserted)
 	}
 	s.emitApprovalLocked(apr1)
 

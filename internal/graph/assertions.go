@@ -50,9 +50,12 @@ type SourceContribution struct {
 
 type AppliedAssertion struct {
 	Assertion
-	ID      int64
-	Active  bool
-	Subtype string
+	// Projection is the merged snapshot to publish, kept separate from the
+	// source assertion that belongs in the history.
+	Projection *Assertion
+	ID         int64
+	Active     bool
+	Subtype    string
 }
 
 func (a Assertion) IsEdge() bool  { return a.Kind == "edge_upsert" || a.Kind == "edge_retire" }
@@ -267,6 +270,7 @@ func (e *Engine) applyCanonicalLocked(records []AppliedAssertion) {
 			sources = make(map[string]SourceContribution)
 		}
 		merged := a.Merge(sources, record.ID, cosign)
+		record.Projection = &merged
 		record.Active = !merged.Retires()
 		record.Subtype = merged.SubjectSubtype
 		e.storeSnapshotLocked(merged, sources)

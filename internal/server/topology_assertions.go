@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/authz"
 	"github.com/martinthommesen/openmsp/internal/graph"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
@@ -248,6 +250,15 @@ func (s *State) recordMemoryAssertionsLocked(applied []graph.AppliedAssertion) {
 		if !r.IsEdge() {
 			s.recordMemoryResourcePresenceLocked(r.TenantID, r.SubjectURI, r.Subtype, r.Now, !r.Active)
 		}
+		if code := hub.TopologyAPI(r.SubjectLayer); code != "" && r.Projection != nil && len(s.hubSubscriptions) > 0 {
+			raw, err := json.Marshal(r.Projection)
+			if err != nil {
+				slog.Error("cannot encode topology notification", "tenant", r.TenantID, "assertion_id", r.ID, "error", err)
+			} else {
+				s.enqueueMemoryWebhookLocked(r.TenantID, code, hub.TopologyAssertion, 0, raw)
+			}
+		}
+		r.Projection = nil
 		key := r.TenantID + "|" + r.SubjectURI
 		s.provenanceLog[key] = append(s.provenanceLog[key], r)
 	}

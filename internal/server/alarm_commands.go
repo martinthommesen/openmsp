@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	rpc "github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
@@ -193,7 +194,7 @@ func (st *State) commitAlarmChange(ctx context.Context, scope tenantScope, curre
 		al.Version++
 		al.UpdatedAt = now
 		st.alarms[al.Id] = proto.CloneOf(al)
-		st.emitDeltaLocked(al.TenantId, v1.SyncCollection_SYNC_COLLECTION_ALARMS, al.Id, al.Version, v1.DeltaKind_DELTA_KIND_UPSERT, al)
+		st.emitAlarmLocked(al, hub.AlarmUpdated)
 	}
 	return alarmResult{alarm: al, seal: seal}, nil
 }

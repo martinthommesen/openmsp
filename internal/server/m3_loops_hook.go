@@ -22,26 +22,16 @@ import (
 	"time"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"github.com/martinthommesen/openmsp/internal/streaming"
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
 	MaxWebhookDeliveryAttempts = 3
 )
-
-type webhookTriggerEvent struct {
-	TenantID     string
-	TMFAPICode   string
-	CEType       string
-	JetStreamSeq uint64
-	PayloadJSON  []byte
-}
 
 type memQueuedWebhook struct {
 	Record           *v1.WebhookDeliveryRecord
@@ -120,7 +110,14 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]sla.Escal
 		}
 		step := schedule.clock.Tick(wi, now)
 		if step.Notify {
-			s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
+			events, raw, err := hub.TimerUpdates(wi, step)
+			if err != nil {
+				scanErr = errors.Join(scanErr, err)
+			}
+			for _, event := range events {
+				seq := s.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi.SlaTimers)
+				s.enqueueWorkWebhookLocked(wi, event, seq, raw)
+			}
 		}
 		for _, event := range step.Escalations {
 			s.timelines[wi.Id] = append(s.timelines[wi.Id], &v1.TimelineEntry{
@@ -356,252 +353,6 @@ func ComputeWebhookHMACSignature256(secret string, timestampUnix int64, body []b
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func mapCollectionOrSubjectToTMFAPI(natsSubject, ceType string, payload []byte) string {
-	lowerSub := strings.ToLower(strings.TrimSpace(natsSubject))
-	lowerCE := strings.ToLower(strings.TrimSpace(ceType))
-	switch {
-	case strings.HasSuffix(lowerSub, ".alarms") || strings.Contains(lowerCE, "alarm"):
-		return "TMF642"
-	case strings.HasSuffix(lowerSub, ".work_items") || strings.Contains(lowerCE, "work_item") || strings.Contains(lowerCE, "sla."):
-		var doc map[string]any
-		if len(payload) > 0 && json.Unmarshal(payload, &doc) == nil {
-			if kindRaw, ok := doc["kind"].(string); ok {
-				switch strings.ToLower(strings.TrimSpace(kindRaw)) {
-				case "service_order", "work_item_kind_service_order":
-					return "TMF641"
-				case "change", "work_item_kind_change":
-					return "TMF655"
-				case "problem", "work_item_kind_problem":
-					return "TMF656"
-				case "trouble_ticket", "work_item_kind_trouble_ticket":
-					return "TMF621"
-				}
-			}
-		}
-		lowerBody := strings.ToLower(string(payload))
-		switch {
-		case strings.Contains(lowerBody, "service_order"):
-			return "TMF641"
-		case strings.Contains(lowerBody, "work_item_kind_change") || strings.Contains(lowerBody, `"kind":"change"`):
-			return "TMF655"
-		case strings.Contains(lowerBody, "work_item_kind_problem") || strings.Contains(lowerBody, `"kind":"problem"`):
-			return "TMF656"
-		default:
-			return "TMF621"
-		}
-	case strings.HasSuffix(lowerSub, ".graph_assertions") || strings.HasSuffix(lowerSub, ".graph") || strings.Contains(lowerCE, "topology") || strings.Contains(lowerCE, "graph_assertion"):
-		var doc map[string]any
-		if len(payload) > 0 && json.Unmarshal(payload, &doc) == nil {
-			var layer string
-			for _, k := range []string{"SubjectLayer", "subject_layer", "subjectLayer", "sid_layer", "sidLayer"} {
-				if v, ok := doc[k].(string); ok && strings.TrimSpace(v) != "" {
-					layer = strings.ToLower(strings.TrimSpace(v))
-					break
-				}
-			}
-			switch layer {
-			case "customer_facing_service", "sid_entity_layer_customer_facing_service", "cfs":
-				return "TMF638"
-			case "resource", "sid_entity_layer_resource", "resource_facing_service", "sid_entity_layer_resource_facing_service", "rfs":
-				return "TMF639"
-			}
-		}
-		lowerBody := strings.ToLower(string(payload))
-		if strings.Contains(lowerBody, "customer_facing_service") || strings.Contains(lowerBody, `"sid:cfs:`) {
-			return "TMF638"
-		}
-		if strings.Contains(lowerBody, "resource_facing_service") || strings.Contains(lowerBody, `"sid:rfs:`) || strings.Contains(lowerBody, `"sid:resource:`) || strings.Contains(lowerBody, `"subjectlayer":"resource"`) || strings.Contains(lowerBody, `"subject_layer":"resource"`) {
-			return "TMF639"
-		}
-		return ""
-	case strings.HasSuffix(lowerSub, ".usage") || strings.HasSuffix(lowerSub, ".metering") || strings.Contains(lowerCE, "usage"):
-		return "TMF635"
-	default:
-		// B21: Unimplemented TMF651 (approvals) is intentionally not emitted.
-		return ""
-	}
-}
-
-func isMSPInternalVisibilityString(vis string) bool {
-	v := strings.ToLower(strings.TrimSpace(vis))
-	return v == "msp_internal" || v == "visibility_tier_msp_internal"
-}
-
-// PendingWebhookTriggerCount returns the number of queued WAL webhook triggers awaiting
-// durable enqueueing into PostgreSQL or memory delivery queues (`B13`).
-func (s *State) PendingWebhookTriggerCount() int {
-	if s == nil {
-		return 0
-	}
-	s.webhookQueueMu.Lock()
-	n := len(s.webhookPendingQueue)
-	s.webhookQueueMu.Unlock()
-	if s.webhookEventCh != nil {
-		n += len(s.webhookEventCh)
-	}
-	return n
-}
-
-func (s *State) TriggerWebhookForWALEvent(seq uint64, ev streaming.RelayedWALEvent) {
-	if s == nil {
-		return
-	}
-	// M3H-Q5 (`C-10`): NEVER leak `msp_internal` operational items/notes onto customer `/hub` webhooks!
-	if isMSPInternalVisibilityString(ev.Visibility) {
-		return
-	}
-	tmfCode := mapCollectionOrSubjectToTMFAPI(ev.NATSSubject, ev.CEType, ev.TokenizedPayload)
-	if tmfCode == "" || ev.TenantID == "" {
-		return
-	}
-	trig := webhookTriggerEvent{
-		TenantID:     ev.TenantID,
-		TMFAPICode:   tmfCode,
-		CEType:       firstNonEmptyString(ev.CEType, "io.openmsp.v1.event"),
-		JetStreamSeq: seq,
-		PayloadJSON:  append([]byte(nil), ev.TokenizedPayload...),
-	}
-	// B13: Lossless queue append under mutex + non-blocking wake signal (NEVER drop on channel full!).
-	s.webhookQueueMu.Lock()
-	s.webhookPendingQueue = append(s.webhookPendingQueue, trig)
-	s.webhookQueueMu.Unlock()
-	if s.webhookNotifyCh != nil {
-		select {
-		case s.webhookNotifyCh <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (s *State) enqueueMemoryWebhookTriggerLocked(tenantID, tmfCode, ceType string, seq uint64, raw []byte) {
-	s.enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType, seq, raw, time.Now().UTC())
-}
-
-func (s *State) enqueueMemoryWebhookTriggerAtLocked(tenantID, tmfCode, ceType string, seq uint64, raw []byte, now time.Time) {
-	if tenantID == "" || tmfCode == "" {
-		return
-	}
-	if len(raw) == 0 {
-		raw = []byte("{}")
-	}
-	if s.hubSubLastDispatchedSeq == nil {
-		s.hubSubLastDispatchedSeq = make(map[string]uint64)
-	}
-	payloadLower := strings.ToLower(string(raw))
-	for _, sub := range s.hubSubscriptions {
-		if sub == nil || !sub.Active || sub.TenantId != tenantID {
-			continue
-		}
-		if !strings.EqualFold(sub.TmfApiCode, tmfCode) && sub.TmfApiCode != "*" && !strings.EqualFold(sub.TmfApiCode, "ALL") {
-			continue
-		}
-		// Sequence zero denotes a local delivery without a WAL position.
-		if seq > 0 && seq <= s.hubSubCreatedSeq[sub.Id] {
-			continue
-		}
-		if seq > 0 && seq > s.hubSubLastDispatchedSeq[sub.Id] {
-			s.hubSubLastDispatchedSeq[sub.Id] = seq
-		}
-		if !postgres.MatchesSimpleHubQueryFilter(sub.QueryFilter, ceType, payloadLower) {
-			continue
-		}
-		if seq > 0 {
-			dup := false
-			for _, existing := range s.webhookDeliveries[sub.Id] {
-				if existing.JetstreamSeq == seq {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-		}
-		nextID := int64(len(s.webhookDeliveries[sub.Id]) + 1)
-		rec := &v1.WebhookDeliveryRecord{
-			Id:             nextID,
-			SubscriptionId: sub.Id,
-			JetstreamSeq:   seq,
-			AttemptCount:   0,
-			Status:         "pending",
-			NextAttemptAt:  timestamppb.New(now),
-		}
-		s.webhookDeliveries[sub.Id] = append(s.webhookDeliveries[sub.Id], rec)
-		s.memWebhookQueue = append(s.memWebhookQueue, &memQueuedWebhook{
-			Record:           rec,
-			TenantID:         tenantID,
-			QueuedAt:         now,
-			CEType:           ceType,
-			EventPayloadJSON: append([]byte(nil), raw...),
-		})
-	}
-}
-
-func (s *State) TriggerWebhookForMemoryDeltaLocked(tenantID string, coll v1.SyncCollection, seq uint64, payload proto.Message) {
-	// M3H-Q5 (`C-10`): Drop `VISIBILITY_TIER_MSP_INTERNAL` payloads before outbound customer webhook fan-out!
-	if wi, ok := payload.(*v1.WorkItem); ok && wi.GetVisibility() == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
-		return
-	}
-	var tmfCode, ceType string
-	var raw []byte
-	if payload != nil {
-		raw, _ = protojson.Marshal(payload)
-	}
-	switch coll {
-	case v1.SyncCollection_SYNC_COLLECTION_ALARMS:
-		tmfCode = "TMF642"
-		ceType = "io.openmsp.v1.alarm.upserted"
-	case v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS:
-		tmfCode = "TMF621"
-		if wi, ok := payload.(*v1.WorkItem); ok {
-			switch wi.Kind {
-			case v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER:
-				tmfCode = "TMF641"
-			case v1.WorkItemKind_WORK_ITEM_KIND_CHANGE:
-				tmfCode = "TMF655"
-			case v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM:
-				tmfCode = "TMF656"
-			}
-		}
-		ceType = "io.openmsp.v1.work_item.upserted"
-	case v1.SyncCollection_SYNC_COLLECTION_CFS_HEALTH:
-		tmfCode = "TMF638"
-		ceType = "io.openmsp.v1.topology.cfs_health"
-	default:
-		switch p := payload.(type) {
-		case *v1.SidGraphNode:
-			switch p.SidLayer {
-			case v1.SidEntityLayer_SID_ENTITY_LAYER_CUSTOMER_FACING_SERVICE:
-				tmfCode = "TMF638"
-				ceType = "io.openmsp.v1.topology.assertion"
-			case v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE, v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE_FACING_SERVICE:
-				tmfCode = "TMF639"
-				ceType = "io.openmsp.v1.topology.assertion"
-			default:
-				return
-			}
-		case *v1.GraphAssertionInput:
-			switch p.SubjectLayer {
-			case v1.SidEntityLayer_SID_ENTITY_LAYER_CUSTOMER_FACING_SERVICE:
-				tmfCode = "TMF638"
-				ceType = "io.openmsp.v1.topology.assertion"
-			case v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE, v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE_FACING_SERVICE:
-				tmfCode = "TMF639"
-				ceType = "io.openmsp.v1.topology.assertion"
-			default:
-				return
-			}
-		case *v1.TenantUsageStatement:
-			tmfCode = "TMF635"
-			ceType = "io.openmsp.v1.metering.usage_statement.generated"
-		default:
-			// B21: Unimplemented TMF651 (approvals) is intentionally not emitted.
-			return
-		}
-	}
-	s.enqueueMemoryWebhookTriggerLocked(tenantID, tmfCode, ceType, seq, raw)
-}
-
 func (s *State) resolveWebhookHMACSecret(ctx context.Context, tenantID, secretRefURI string) (string, error) {
 	uri := strings.TrimSpace(secretRefURI)
 	if uri == "" {
@@ -698,104 +449,6 @@ func webhookBackoffDuration(attempt int32) time.Duration {
 	}
 }
 
-func (s *State) popPendingWebhookTriggers(maxBatch int) []webhookTriggerEvent {
-	if s == nil {
-		return nil
-	}
-	var batch []webhookTriggerEvent
-	s.webhookQueueMu.Lock()
-	if len(s.webhookPendingQueue) > 0 {
-		n := len(s.webhookPendingQueue)
-		if maxBatch > 0 && n > maxBatch {
-			n = maxBatch
-		}
-		batch = make([]webhookTriggerEvent, n)
-		copy(batch, s.webhookPendingQueue[:n])
-		remaining := len(s.webhookPendingQueue) - n
-		if remaining > 0 {
-			copy(s.webhookPendingQueue, s.webhookPendingQueue[n:])
-			s.webhookPendingQueue = s.webhookPendingQueue[:remaining]
-		} else {
-			s.webhookPendingQueue = nil
-		}
-	}
-	s.webhookQueueMu.Unlock()
-
-	if s.webhookEventCh != nil {
-		for maxBatch <= 0 || len(batch) < maxBatch {
-			select {
-			case trig := <-s.webhookEventCh:
-				batch = append(batch, trig)
-			default:
-				return batch
-			}
-		}
-	}
-	return batch
-}
-
-func (s *State) requeueWebhookTriggers(failed []webhookTriggerEvent) {
-	if s == nil || len(failed) == 0 {
-		return
-	}
-	s.webhookQueueMu.Lock()
-	s.webhookPendingQueue = append(failed, s.webhookPendingQueue...)
-	s.webhookQueueMu.Unlock()
-}
-
-func (s *State) enqueueSingleWebhookTriggerToPostgres(ctx context.Context, provID string, trig webhookTriggerEvent) (int, error) {
-	sess := postgres.SessionContext{
-		ScopeMode:           "system_projector",
-		ProviderID:          provID,
-		AuthorizedTenantIDs: []string{trig.TenantID},
-		WriteTenantID:       trig.TenantID,
-	}
-	return s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON)
-}
-
-// drainWebhookTriggerChannelToPostgres drains BOTH `s.webhookPendingQueue` and `s.webhookEventCh`
-// into PostgreSQL, requeuing any triggers whose DB insert fails so events are never dropped (`B13`).
-func (s *State) drainWebhookTriggerChannelToPostgres(ctx context.Context) {
-	_, _ = s.drainWebhookTriggerBatchToPostgres(ctx)
-}
-
-func (s *State) drainWebhookTriggerBatchToPostgres(ctx context.Context) (enqueuedCount int, hadError bool) {
-	if s == nil || s.PGStore == nil {
-		return 0, false
-	}
-	provID, _ := s.ProviderIDs()
-	batch := s.popPendingWebhookTriggers(0)
-	if len(batch) == 0 {
-		return 0, false
-	}
-	var failed []webhookTriggerEvent
-	for i, trig := range batch {
-		if ctx.Err() != nil {
-			failed = append(failed, batch[i:]...)
-			hadError = true
-			break
-		}
-		n, err := s.enqueueSingleWebhookTriggerToPostgres(ctx, provID, trig)
-		if err != nil {
-			failed = append(failed, trig)
-			hadError = true
-			continue
-		}
-		enqueuedCount += n
-	}
-	if len(failed) > 0 {
-		s.requeueWebhookTriggers(failed)
-	}
-	return enqueuedCount, hadError
-}
-
-func (s *State) drainPendingWebhookTriggersToMemoryLocked(now time.Time) {
-	batch := s.popPendingWebhookTriggers(0)
-	for _, trig := range batch {
-		s.enqueueMemoryWebhookTriggerAtLocked(trig.TenantID, trig.TMFAPICode, trig.CEType, trig.JetStreamSeq, trig.PayloadJSON, now)
-	}
-}
-
 // =============================================================================
 // 5. Background Ticker Loops (`State.StartBackgroundLoops`)
 // =============================================================================
@@ -824,49 +477,8 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 		}
 	}()
 
-	// 2a. Lossless WAL -> PostgreSQL `tmf_webhook_deliveries` Enqueue Loop (`M3H-Q5`, `B13`)
-	wakeDeliveryCh := make(chan struct{}, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		retryTicker := time.NewTicker(1 * time.Second)
-		defer retryTicker.Stop()
-		drainOnce := func() {
-			if s.PGStore == nil {
-				return
-			}
-			eCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			enq, hadErr := s.drainWebhookTriggerBatchToPostgres(eCtx)
-			cancel()
-			if hadErr && ctx.Err() == nil {
-				logger.Warn("tmf_webhook_enqueue transient error; failed triggers requeued", "pending", s.PendingWebhookTriggerCount())
-			}
-			if enq > 0 {
-				select {
-				case wakeDeliveryCh <- struct{}{}:
-				default:
-				}
-			}
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-s.webhookNotifyCh:
-				drainOnce()
-			case trig := <-s.webhookEventCh:
-				s.requeueWebhookTriggers([]webhookTriggerEvent{trig})
-				drainOnce()
-			case <-retryTicker.C:
-				if s.PendingWebhookTriggerCount() > 0 {
-					drainOnce()
-				}
-			}
-		}
-	}()
-
 	// Slow tenant callbacks must never spend the on-call worker's deadline.
-	startDelivery := func(name string, wake <-chan struct{}, dispatch func(context.Context, time.Time) (int, int, error)) {
+	startDelivery := func(name string, dispatch func(context.Context, time.Time) (int, int, error)) {
 		wg.Go(func() {
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
@@ -874,7 +486,6 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 				select {
 				case <-ctx.Done():
 					return
-				case <-wake:
 				case <-ticker.C:
 				}
 				tick, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -886,8 +497,8 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 			}
 		})
 	}
-	startDelivery("tmf_webhook_dispatcher", wakeDeliveryCh, s.ProcessPendingWebhooksAt)
-	startDelivery("oncall_outbox_dispatcher", nil, s.ProcessPendingOnCallNotificationsAt)
+	startDelivery("tmf_webhook_dispatcher", s.ProcessPendingWebhooksAt)
+	startDelivery("oncall_outbox_dispatcher", s.ProcessPendingOnCallNotificationsAt)
 
 	startExpiry := func(name string, sweep func(context.Context) error) {
 		wg.Go(func() {

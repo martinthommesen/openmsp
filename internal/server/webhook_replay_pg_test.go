@@ -45,10 +45,7 @@ func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
 	}
 	const total = 4
 	for seq := 1; seq <= total; seq++ {
-		n, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, tenant, "TMF621", "io.openmsp.ticket", uint64(seq), []byte("{}"))
-		if err != nil || n != 1 {
-			t.Fatalf("enqueue: %d, %v", n, err)
-		}
+		publishWorkEvent(t, s.PGStore, sess, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, uint64(seq))
 	}
 	if err := s.PGStore.WithTx(ctx, s.pagingSession(tenant), func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE public.tmf_webhook_deliveries SET status='dead_letter', attempt_count=3 WHERE tenant_id=$1::UUID`, tenant)
@@ -60,9 +57,7 @@ func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, tenant, "TMF641", "io.openmsp.order", 10, []byte("{}")); err != nil || n != 1 {
-		t.Fatalf("enqueue other subscription: %d, %v", n, err)
-	}
+	publishWorkEvent(t, s.PGStore, sess, v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, 10)
 	for range 2 {
 		res, err := cp.ReplayDeadLetterDeliveries(ctx, v101AuthReq(&v1.ReplayDeadLetterDeliveriesRequest{TenantId: tenant, SubscriptionId: sub.Id, IdempotencyKey: "replay"}, token))
 		if err != nil || res.Msg.RequeuedCount != total {
@@ -127,9 +122,7 @@ func TestWebhookTakeoverKeepsSuccessfulReceipt(t *testing.T) {
 				if _, err := s.PGStore.UpsertHubSubscription(ctx, sess, sub, "", 0); err != nil {
 					t.Fatal(err)
 				}
-				if n, err := s.PGStore.EnqueueMatchingHubWebhooks(ctx, sess, sub.TenantId, sub.TmfApiCode, "test", 0, nil); err != nil || n != 1 {
-					t.Fatalf("enqueue: %d, %v", n, err)
-				}
+				publishWorkEvent(t, s.PGStore, sess, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1)
 				records = func() []*v1.WebhookDeliveryRecord {
 					rows, _, err := s.PGStore.ListWebhookDeliveries(ctx, sess, sub.TenantId, sub.Id, "", postgres.DeliveryWindow{BeforeID: math.MaxInt64, Limit: 50})
 					if err != nil {
@@ -138,7 +131,7 @@ func TestWebhookTakeoverKeepsSuccessfulReceipt(t *testing.T) {
 					return rows
 				}
 			} else {
-				s.enqueueMemoryWebhookTriggerLocked(sub.TenantId, sub.TmfApiCode, "test", 0, nil)
+				s.enqueueMemoryWebhookLocked(sub.TenantId, sub.TmfApiCode, "test", 0, []byte("{}"))
 			}
 			s.AllowLoopbackWebhooksForTest = true
 			now := time.Now().UTC().Add(time.Second)

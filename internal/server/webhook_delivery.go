@@ -117,19 +117,12 @@ func (s *State) processPendingWebhooksScopedAt(ctx context.Context, tenant, subs
 	started := time.Now()
 	now = now.UTC()
 	tenants := []string{tenant}
-	if s.PGStore != nil {
-		if tenant == "" {
-			s.drainWebhookTriggerChannelToPostgres(ctx)
-			provider, _ := s.ProviderIDs()
-			tenants, err = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provider)
-			if err != nil {
-				return 0, 0, err
-			}
+	if s.PGStore != nil && tenant == "" {
+		provider, _ := s.ProviderIDs()
+		tenants, err = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provider)
+		if err != nil {
+			return 0, 0, err
 		}
-	} else if tenant == "" {
-		s.mu.Lock()
-		s.drainPendingWebhookTriggersToMemoryLocked(now)
-		s.mu.Unlock()
 	}
 	for _, tid := range tenants {
 		provider, _ := s.ProviderIDs()

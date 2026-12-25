@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -24,7 +25,7 @@ type tmfOpenAPISpecMeta struct {
 // Discovery, hub registrations and work item routes share the same metadata.
 var canonicalTMFv5Specs = []tmfOpenAPISpecMeta{
 	{
-		Code:          "TMF621",
+		Code:          hub.TroubleTicket,
 		WorkKind:      v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		EntityName:    "TroubleTicket",
 		Title:         "TMF621 Trouble Ticket Management v5",
@@ -46,26 +47,26 @@ var canonicalTMFv5Specs = []tmfOpenAPISpecMeta{
 		Aliases:  []string{"service-catalog", "service-catalog-management"},
 	},
 	{
-		Code:         "TMF635",
+		Code:         hub.Usage,
 		Title:        "TMF635 Usage Management v5",
 		ListPath:     "/usageManagement/v5/usage",
 		SupportsPost: true,
 		Aliases:      []string{"usage", "usage-management"},
 	},
 	{
-		Code:     "TMF638",
+		Code:     hub.Service,
 		Title:    "TMF638 Service Inventory v5",
 		ListPath: "/serviceInventory/v5/service",
 		Aliases:  []string{"service-inventory", "service-inventory-management"},
 	},
 	{
-		Code:     "TMF639",
+		Code:     hub.Resource,
 		Title:    "TMF639 Resource Inventory v5",
 		ListPath: "/resourceInventory/v5/resource",
 		Aliases:  []string{"resource-inventory", "resource-inventory-management"},
 	},
 	{
-		Code:         "TMF641",
+		Code:         hub.ServiceOrder,
 		WorkKind:     v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER,
 		EntityName:   "ServiceOrder",
 		Title:        "TMF641 Service Ordering v5",
@@ -74,13 +75,13 @@ var canonicalTMFv5Specs = []tmfOpenAPISpecMeta{
 		Aliases:      []string{"service-order", "service-ordering", "service-ordering-management"},
 	},
 	{
-		Code:     "TMF642",
+		Code:     hub.Alarm,
 		Title:    "TMF642 Alarm Management v5",
 		ListPath: "/alarmManagement/v5/alarm",
 		Aliases:  []string{"alarm", "alarm-management"},
 	},
 	{
-		Code:          "TMF655",
+		Code:          hub.Change,
 		WorkKind:      v1.WorkItemKind_WORK_ITEM_KIND_CHANGE,
 		EntityName:    "ChangeRequest",
 		Title:         "TMF655 Change Management v5",
@@ -90,7 +91,7 @@ var canonicalTMFv5Specs = []tmfOpenAPISpecMeta{
 		Aliases:       []string{"change", "change-management"},
 	},
 	{
-		Code:          "TMF656",
+		Code:          hub.Problem,
 		WorkKind:      v1.WorkItemKind_WORK_ITEM_KIND_PROBLEM,
 		EntityName:    "ServiceProblem",
 		Title:         "TMF656 Service Problem Management v5",
@@ -186,7 +187,7 @@ func (m tmfOpenAPISpecMeta) document(base string) map[string]any {
 		items["patch"] = patch
 	}
 	itemParams := []map[string]any{idParam}
-	if m.WorkKind != 0 || m.Code == "TMF635" || m.Code == "TMF638" || m.Code == "TMF639" || m.Code == "TMF642" {
+	if m.WorkKind != 0 || m.Code == hub.Usage || m.Code == hub.Service || m.Code == hub.Resource || m.Code == hub.Alarm {
 		description := "Select a single organization by tenant ID or slug."
 		if m.WorkKind != 0 {
 			description += " Required for display keys. Work item UUIDs are globally unique."
