@@ -22,6 +22,10 @@ When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mount
 | **`TMF656`** Service Problem | `/serviceProblemManagement/v5/serviceProblem` | `GET` (list/by-ID), `POST`, `PATCH` | `ServiceProblemCreateEvent`, `ServiceProblemStatusChangeEvent` | `POST`/`PATCH` (RFC 7396 & RFC 6902) route through the shared version-guarded command layer. |
 | **`TMF669`** Party Role | `/partyRoleManagement/v5/partyRole` | `GET` (list/by-ID) | Registered `/hub` | Synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can manage `OpenMSPPlatformAdmin`. |
 
+### Reading alarms
+
+`GET /tmf-api/alarmManagement/v5/alarm` requires current operational access. Each result includes `tenantId` and the link to its ticket when correlated. Supply one `tenantId` to restrict a list or an individual lookup. Filter the list by `state`, `perceivedSeverity` and `ackState`. The count in `X-Total-Count` reflects all matching rows. `X-Result-Count` covers only this page. Page with `offset` and `limit` (default 50, maximum 250). Results are newest first by time raised, then descending alarm ID. Restart at offset zero to pick up new arrivals. Use `fields` to select response fields.
+
 ### Tenant-scoped service and resource inventory
 
 TMF638 and TMF639 inventory links include `tenantId`. Follow the returned `href` to read the same service or resource, including when two organizations use the same SID URI. An unscoped lookup with multiple visible matches returns HTTP 409. Choose an organization from the list and retry with its `tenantId`. An explicit inaccessible tenant returns HTTP 404. Send a single URI path segment with percent encoding applied once. Aliases resolve within each tenant.

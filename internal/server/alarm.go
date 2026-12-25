@@ -301,6 +301,9 @@ func (s *State) listAlarmsLocked(caller CallerPrincipal, q postgres.AlarmQuery) 
 			(q.Tenants != nil && !slices.Contains(q.Tenants, al.TenantId)) ||
 			(q.States != nil && !slices.Contains(q.States, postgres.ToSQLAlarmState(al.AlarmState))) ||
 			(q.WorkItemID != "" && al.WorkItemId != q.WorkItemID) ||
+			(q.ID != "" && al.Id != q.ID) ||
+			(q.Severity != "" && postgres.ToSQLSeverity(al.PerceivedSeverity) != q.Severity) ||
+			(q.AckState != "" && postgres.ToSQLAlarmAckState(al.AckState) != q.AckState) ||
 			(q.ResourceURI != "" && al.AffectedResourceUri != q.ResourceURI) {
 			continue
 		}
@@ -313,9 +316,6 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
 	if err != nil {
 		return nil, err
-	}
-	if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("role cannot access operational TMF642 alarms"))
 	}
 	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
 	if cErr != nil {
@@ -333,23 +333,9 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 		q.Tenants = append(q.Tenants, resolved)
 	}
 
-	var total int64
-	var out []*v1.Alarm
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if len(sess.AuthorizedTenantIDs) > 0 {
-			out, total, err = s.State.PGStore.QueryAlarms(ctx, sess, q)
-			if err != nil {
-				return nil, mapStoreErrorToConnect(err)
-			}
-		}
-	} else {
-		s.State.mu.RLock()
-		out, total = s.State.listAlarmsLocked(caller, q)
-		s.State.mu.RUnlock()
+	out, total, err := s.State.readAlarms(ctx, caller, minZed, q)
+	if err != nil {
+		return nil, err
 	}
 	out, page := eventPage(out, q.EventWindow, total, (*v1.Alarm).GetRaisedAt)
 	return connect.NewResponse(&v1.ListAlarmsResponse{
@@ -357,4 +343,28 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 		Page:        page,
 		Consistency: s.State.currentConsistency(),
 	}), nil
+}
+
+func (s *State) readAlarms(ctx context.Context, caller CallerPrincipal, minZed string, q postgres.AlarmQuery) ([]*v1.Alarm, int64, error) {
+	if _, err := caller.permissionName(PermReadOperational); err != nil {
+		return nil, 0, err
+	}
+	if s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		out, total := s.listAlarmsLocked(caller, q)
+		return out, total, nil
+	}
+	sess, err := s.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(sess.AuthorizedTenantIDs) == 0 {
+		return nil, 0, nil
+	}
+	out, total, err := s.PGStore.QueryAlarms(ctx, sess, q)
+	if err != nil {
+		return nil, 0, mapStoreErrorToConnect(err)
+	}
+	return out, total, nil
 }

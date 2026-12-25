@@ -20,6 +20,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
@@ -325,17 +326,19 @@ func writeTMFList(w http.ResponseWriter, r *http.Request, all []map[string]any) 
 	if end > total {
 		end = total
 	}
-	page := filtered[start:end]
+	writeTMFPage(w, r, filtered[start:end], int64(total))
+}
 
+func writeTMFPage(w http.ResponseWriter, r *http.Request, page []map[string]any, total int64) {
 	projected := make([]map[string]any, 0, len(page))
 	for _, item := range page {
 		projected = append(projected, projectTMFFields(r, item))
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	w.Header().Set("X-Result-Count", strconv.Itoa(len(projected)))
-	if len(projected) < total {
+	if int64(len(projected)) < total {
 		w.WriteHeader(http.StatusPartialContent)
 	} else {
 		w.WriteHeader(http.StatusOK)
@@ -472,20 +475,10 @@ func tmfOrderState(lifecycle string) string {
 }
 
 func tmfSeverity(sev v1.SeverityLevel) string {
-	switch sev {
-	case v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL:
-		return "critical"
-	case v1.SeverityLevel_SEVERITY_LEVEL_MAJOR:
-		return "major"
-	case v1.SeverityLevel_SEVERITY_LEVEL_MINOR:
-		return "minor"
-	case v1.SeverityLevel_SEVERITY_LEVEL_WARNING:
-		return "warning"
-	case v1.SeverityLevel_SEVERITY_LEVEL_CLEARED:
-		return "cleared"
-	default:
+	if sev == v1.SeverityLevel_SEVERITY_LEVEL_UNSPECIFIED {
 		return "major"
 	}
+	return postgres.ToSQLSeverity(sev)
 }
 
 func parseTMFSeverity(raw string) v1.SeverityLevel {
@@ -496,6 +489,8 @@ func parseTMFSeverity(raw string) v1.SeverityLevel {
 		return v1.SeverityLevel_SEVERITY_LEVEL_MAJOR
 	case "minor", "medium", "p3":
 		return v1.SeverityLevel_SEVERITY_LEVEL_MINOR
+	case "indeterminate":
+		return v1.SeverityLevel_SEVERITY_LEVEL_INDETERMINATE
 	case "cleared", "ok", "resolved":
 		return v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	default:
@@ -568,38 +563,6 @@ func workItemToTMFTroubleTicket(basePath string, wi *v1.WorkItem) map[string]any
 		out["description"] = desc
 	}
 	return out
-}
-
-func alarmToTMF642(basePath string, al *v1.Alarm) map[string]any {
-	var correlated []map[string]any
-	if al.WorkItemId != "" {
-		correlated = []map[string]any{
-			{
-				"id":            al.WorkItemId,
-				"href":          basePath + "/troubleTicket/v5/troubleTicket/" + url.PathEscape(al.WorkItemId),
-				"@type":         "TroubleTicketRef",
-				"@referredType": "TroubleTicket",
-			},
-		}
-	}
-	stateStr := strings.ToLower(strings.TrimPrefix(al.AlarmState.String(), "ALARM_LIFECYCLE_STATE_"))
-	return map[string]any{
-		"id":                      al.Id,
-		"href":                    basePath + "/alarmManagement/v5/alarm/" + url.PathEscape(al.Id),
-		"alarmType":               tmfAlarmTypeCamel(al.AlarmType),
-		"perceivedSeverity":       tmfSeverity(al.PerceivedSeverity),
-		"state":                   stateStr,
-		"ackState":                strings.ToLower(strings.TrimPrefix(al.AckState.String(), "ALARM_ACK_STATE_")),
-		"probableCause":           al.ProbableCause,
-		"specificProblem":         al.SpecificProblem,
-		"isRootCause":             al.IsRootCause,
-		"alarmedObject":           map[string]any{"id": al.AffectedResourceUri, "@type": "AlarmedObjectRef"},
-		"correlatedTroubleTicket": correlated,
-		"alarmRaisedTime":         al.RaisedAt.AsTime().Format(time.RFC3339),
-		"@type":                   "Alarm",
-		"@baseType":               "Entity",
-		"@schemaLocation":         basePath + "/schema/v5/Alarm.schema.json",
-	}
 }
 
 func workItemToTMF641Order(basePath string, wi *v1.WorkItem) map[string]any {
@@ -1222,93 +1185,7 @@ func (s *ControlPlaneServer) mountTMFFacadeAndProbes(mux *http.ServeMux) {
 		}
 	})
 
-	// 2. TMF642 Alarm Management v5 (`PermReadOperational` — blocked for `client_requester` & `compliance_auditor`)
-	almBase := base + "/alarmManagement/v5/alarm"
-	mux.HandleFunc(almBase, func(w http.ResponseWriter, r *http.Request) {
-		caller, ok := s.authenticateTMF(w, r)
-		if !ok {
-			return
-		}
-		if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-			writeTMFError(w, http.StatusForbidden, "403", "role cannot access operational TMF642 alarms")
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
-			return
-		}
-		var tmf []map[string]any
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(r.Context(), caller, PermReadOperational, "", false, ExtractMinZedToken(r.Header))
-			if sErr != nil {
-				writeTMFConnectError(w, sErr)
-				return
-			}
-			if len(sess.AuthorizedTenantIDs) > 0 {
-				alarms, lErr := s.State.PGStore.ListAlarms(r.Context(), sess)
-				if lErr != nil {
-					writeTMFError(w, http.StatusInternalServerError, "500", lErr.Error())
-					return
-				}
-				for _, al := range alarms {
-					tmf = append(tmf, alarmToTMF642(base, al))
-				}
-			}
-		} else {
-			s.State.mu.RLock()
-			for _, al := range s.State.alarms {
-				if s.State.CanAccessTenantLocked(caller, al.TenantId) {
-					tmf = append(tmf, alarmToTMF642(base, al))
-				}
-			}
-			s.State.mu.RUnlock()
-		}
-		writeTMFList(w, r, tmf)
-	})
-
-	mux.HandleFunc(almBase+"/", func(w http.ResponseWriter, r *http.Request) {
-		caller, ok := s.authenticateTMF(w, r)
-		if !ok {
-			return
-		}
-		if caller.Role == "client_requester" || caller.Role == "compliance_auditor" {
-			writeTMFError(w, http.StatusForbidden, "403", "role cannot access operational TMF642 alarms")
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeTMFError(w, http.StatusMethodNotAllowed, "405", "method not allowed")
-			return
-		}
-		alarmID, _ := url.PathUnescape(strings.TrimPrefix(r.URL.Path, almBase+"/"))
-		if s.State.PGStore != nil {
-			sess, sErr := s.State.SessionForCallerContext(r.Context(), caller, PermReadOperational, "", false, ExtractMinZedToken(r.Header))
-			if sErr != nil {
-				writeTMFConnectError(w, sErr)
-				return
-			}
-			for _, tid := range sess.AuthorizedTenantIDs {
-				if al, gErr := s.State.PGStore.GetAlarm(r.Context(), sess, tid, alarmID); gErr == nil && al != nil {
-					writeTMFEntity(w, r, http.StatusOK, alarmToTMF642(base, al))
-					return
-				}
-			}
-			writeTMFError(w, http.StatusNotFound, "404", "alarm not found")
-			return
-		}
-		s.State.mu.RLock()
-		al, exists := s.State.alarms[alarmID]
-		allowed := exists && s.State.CanAccessTenantLocked(caller, al.TenantId)
-		var out map[string]any
-		if allowed {
-			out = alarmToTMF642(base, al)
-		}
-		s.State.mu.RUnlock()
-		if !allowed {
-			writeTMFError(w, http.StatusNotFound, "404", "alarm not found")
-			return
-		}
-		writeTMFEntity(w, r, http.StatusOK, out)
-	})
+	s.mountTMFAlarms(mux, base)
 
 	// 3. TMF641 Service Ordering v5 (`PermReadPortal` + `POST /serviceOrder` delegating to `CreateWorkItem`, `B21`)
 	ordBase := base + "/serviceOrdering/v5/serviceOrder"

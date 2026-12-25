@@ -187,15 +187,11 @@ func emitTriageTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm) error {
 }
 
 type AlarmQuery struct {
+	ID, Severity, AckState  string
 	Tenants                 []string
 	States                  []string
 	WorkItemID, ResourceURI string
 	EventWindow
-}
-
-func (s *Store) ListAlarms(ctx context.Context, sess SessionContext) ([]*v1.Alarm, error) {
-	alarms, _, err := s.QueryAlarms(ctx, sess, AlarmQuery{})
-	return alarms, err
 }
 
 func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQuery) ([]*v1.Alarm, int64, error) {
@@ -205,9 +201,12 @@ func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQue
       WHERE ($1::uuid[] IS NULL OR tenant_id=ANY($1))
         AND ($2::text[] IS NULL OR alarm_state=ANY($2))
         AND ($3::uuid IS NULL OR work_item_id=$3)
-        AND ($4::text='' OR affected_resource_uri=$4)`
+        AND ($4::text='' OR affected_resource_uri=$4)
+        AND ($5::uuid IS NULL OR id=$5)
+        AND ($6::text='' OR perceived_severity::text=$6)
+        AND ($7::text='' OR ack_state=$7)`
 	err := s.WithTxOptions(ctx, sess, q.readOptions(), func(tx pgx.Tx) error {
-		args := []any{q.Tenants, q.States, nullableString(q.WorkItemID), q.ResourceURI}
+		args := []any{q.Tenants, q.States, nullableString(q.WorkItemID), q.ResourceURI, nullableString(q.ID), q.Severity, q.AckState}
 		if q.IncludeTotal {
 			if err := tx.QueryRow(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {
 				return err
@@ -215,8 +214,8 @@ func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQue
 		}
 		args = append(args, q.Before, nullableString(q.BeforeID), q.Offset, q.Limit)
 		rows, err := tx.Query(ctx, "SELECT "+alarmSelectCols+where+`
-         AND ($5::timestamptz IS NULL OR (raised_at,signals_alarms.id)<($5,$6::uuid))
-         ORDER BY raised_at DESC,signals_alarms.id DESC OFFSET $7 LIMIT NULLIF($8::int,0)`, args...)
+         AND ($8::timestamptz IS NULL OR (raised_at,signals_alarms.id)<($8,$9::uuid))
+         ORDER BY raised_at DESC,signals_alarms.id DESC OFFSET $10 LIMIT NULLIF($11::int,0)`, args...)
 		if err != nil {
 			return err
 		}

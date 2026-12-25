@@ -92,6 +92,8 @@ const activeSeverity = (
     case "error":
     case "p2":
       return SeverityLevel.MAJOR
+    case "indeterminate":
+      return SeverityLevel.INDETERMINATE
     case "minor":
     case "medium":
     case "p3":
