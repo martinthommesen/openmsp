@@ -65,16 +65,12 @@ func (s *State) directoryEntries(ctx context.Context, caller CallerPrincipal, mi
 	var entries []directoryEntry
 	spice := s.Drivers.Authz == drivers.AuthzSpiceDB
 	if caller.Role == "compliance_auditor" {
-		var audit map[string]bool
-		if spice {
-			var err error
-			audit, err = s.lookupTenantPermission(ctx, caller, "read_audit_chain_metadata", true, minZed)
-			if err != nil {
-				return nil, err
-			}
+		audit, err := s.auditTenantSet(ctx, caller, minZed, tenants)
+		if err != nil {
+			return nil, err
 		}
 		for _, t := range tenants {
-			if !spice || audit[t.Id] {
+			if audit[t.Id] {
 				entries = append(entries, directoryEntry{tenant: &v1.Tenant{Id: t.Id, DisplayName: t.DisplayName}})
 			}
 		}
@@ -117,4 +113,25 @@ func (s *State) directoryEntries(ctx context.Context, caller CallerPrincipal, mi
 		}
 	}
 	return entries, nil
+}
+
+// Audit metadata access is independent of portal access. Intersect grants
+// with the live provider directory before exposing tenant names or usage.
+func (s *State) auditTenantSet(ctx context.Context, caller CallerPrincipal, minZed string, tenants []*v1.Tenant) (map[string]bool, error) {
+	spice := s.Drivers.Authz == drivers.AuthzSpiceDB
+	var granted map[string]bool
+	if spice {
+		var err error
+		granted, err = s.lookupTenantPermission(ctx, caller, "read_audit_chain_metadata", true, minZed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	allowed := make(map[string]bool, len(tenants))
+	for _, t := range tenants {
+		if !spice || granted[t.Id] {
+			allowed[t.Id] = true
+		}
+	}
+	return allowed, nil
 }

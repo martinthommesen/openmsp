@@ -424,7 +424,7 @@ func TestPG17HardeningGraphConcurrencyPresenceMeteringAndFleetMetrics(t *testing
 	if err := st.InsertTenantUsageStatementRevision(ctx, sess, second); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := st.GetTenantUsageStatementByID(ctx, sess, tid, second.Id)
+	stored, err := st.GetTenantUsageStatementByID(ctx, sess, second.Id)
 	if err != nil || !proto.Equal(second, stored) {
 		t.Fatalf("changed statement after insertion: %v, %v", stored, err)
 	}

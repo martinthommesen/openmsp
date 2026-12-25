@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { expect } from "vitest"
+import { expect, vi } from "vitest"
 import { createOpenMspRouteTree } from "../src/router"
 import {
   bootstrapSyncEngine,
@@ -17,6 +17,11 @@ import {
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
 import { findLabeledControl, setControlValue, waitFor } from "./dom"
+
+// jsdom supports focus but has no layout or scrolling. Keep the router
+// and heading scroll calls observable without replacing native focus.
+window.scrollTo = vi.fn()
+Element.prototype.scrollIntoView = vi.fn()
 
 export async function selectTargetTenant(host: HTMLElement, tenantId: string) {
   const select = await waitFor(() => {

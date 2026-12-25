@@ -18,7 +18,7 @@ import {
 import { demoTicketLinks } from "./demo_ticket_links"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
-import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
+import { demoUsage } from "./demo_usage"
 import { validateAmendmentDraft } from "./approval_payload"
 import { computeBytesSha256Hex } from "./digest"
 import { clone, create } from "@bufbuild/protobuf"
@@ -60,7 +60,6 @@ import {
   SeverityLevel,
   SyncService,
   TenantStatus,
-  type TenantUsageStatement,
   TopologyService,
   TracePhase,
   VisibilityTier,
@@ -530,82 +529,6 @@ export const createDemoFallbackClients = (
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
     },
   ]
-  const issuedStatements = new Map<string, TenantUsageStatement>()
-  const statementDates = (period: string, generatedAt: Date) => {
-    const start = new Date(period + "-01T00:00:00Z")
-    const end = new Date(start)
-    end.setUTCMonth(end.getUTCMonth() + 1)
-    return {
-      statementSchema: usageStatementSchema,
-      periodStart: timestampFromDate(start),
-      periodEnd: timestampFromDate(end),
-      generatedAt: timestampFromDate(generatedAt),
-    }
-  }
-  const localUsageStatements: Array<TenantUsageStatement> = [
-    {
-      $typeName: "openmsp.v1.TenantUsageStatement",
-      id: "23a9df4b-1b4c-5f0d-8e1a-900000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      providerId: DEMO_IDS.providerNordicCloud,
-      billingPeriod: "2026-12",
-      ...statementDates("2026-12", new Date("2027-01-01T00:00:00Z")),
-      activeSubjectSeats: 18n,
-      workItemsTotal: 24n,
-      troubleTicketsCount: 9n,
-      serviceOrdersCount: 11n,
-      changesCount: 3n,
-      problemsCount: 1n,
-      p1P2IncidentsCount: 2n,
-      slaEvaluatedCount: 22n,
-      slaMetCount: 22n,
-      slaBreachedCount: 0n,
-      slaComplianceBasisPoints: 10000,
-      slaBreachedMinutesTotal: 0n,
-      agentExecutionsTotal: 31n,
-      agentTier0Tier1Count: 14n,
-      agentTier2Tier3AutonomousCount: 17n,
-      llmPromptTokensTotal: 184200n,
-      llmCompletionTokensTotal: 42650n,
-      discoveredSidResourcesCount: 64n,
-      jcsStatementSha256:
-        "6f2a9c08e1d47b35a90c1234567890abcdef1234567890abcdef1234567890ab",
-      openbaoTransitHmac:
-        "vault:v1:hmac-sha256-openmsp-tmf635-fjordbank-2026-12-verified",
-      statementRevision: 1n,
-    },
-    {
-      $typeName: "openmsp.v1.TenantUsageStatement",
-      id: "23a9df4b-1b4c-5f0d-8e1a-900000000102",
-      tenantId: DEMO_IDS.tenantOsloLogistics,
-      providerId: DEMO_IDS.providerNordicCloud,
-      billingPeriod: "2026-12",
-      ...statementDates("2026-12", new Date("2027-01-01T00:00:00Z")),
-      activeSubjectSeats: 11n,
-      workItemsTotal: 15n,
-      troubleTicketsCount: 4n,
-      serviceOrdersCount: 9n,
-      changesCount: 2n,
-      problemsCount: 0n,
-      p1P2IncidentsCount: 1n,
-      slaEvaluatedCount: 14n,
-      slaMetCount: 14n,
-      slaBreachedCount: 0n,
-      slaComplianceBasisPoints: 10000,
-      slaBreachedMinutesTotal: 0n,
-      agentExecutionsTotal: 19n,
-      agentTier0Tier1Count: 5n,
-      agentTier2Tier3AutonomousCount: 14n,
-      llmPromptTokensTotal: 96400n,
-      llmCompletionTokensTotal: 21800n,
-      discoveredSidResourcesCount: 38n,
-      jcsStatementSha256:
-        "9c1b8e74a5d320f6b81e2345678901bcdefa2345678901bcdefa2345678901bc",
-      openbaoTransitHmac:
-        "vault:v1:hmac-sha256-openmsp-tmf635-oslologistics-2026-12-verified",
-      statementRevision: 1n,
-    },
-  ]
   let agentExecStatus = "AWAITING_HUMAN_APPROVAL"
   const directory = demoDirectory(
     hooks.getCurrentPersona,
@@ -760,8 +683,11 @@ export const createDemoFallbackClients = (
       ...demoCatalog(hooks.getCurrentPersona, hasGrant, demoCommand),
       ...sla.catalog,
       listMaintenanceWindows: (req) => {
-        const {rows, page} = demoPage(localMaintWindows.filter(w=>w.tenantId===req.tenantId), req.page)
-        return {windows:rows, page}
+        const { rows, page } = demoPage(
+          localMaintWindows.filter((w) => w.tenantId === req.tenantId),
+          req.page,
+        )
+        return { windows: rows, page }
       },
       upsertMaintenanceWindow: (req) => {
         const prior = req.maintenanceWindowId
@@ -867,122 +793,19 @@ export const createDemoFallbackClients = (
       },
       ...demoKnowledge(
         hooks.getCurrentPersona,
-        (tenantId) => activeOrganizations().some((tenant) => tenant.id === tenantId),
+        (tenantId) =>
+          activeOrganizations().some((tenant) => tenant.id === tenantId),
         findVisibleTicket,
         demoCommand,
       ),
-      generateTenantUsageStatement: (req) => {
-        const persona = hooks.getCurrentPersona()
-        if (!isMspRole(persona.role)) {
-          throw new ConnectError(
-            "TMF635 usage statement generation is restricted to MSP operators",
-            Code.PermissionDenied,
-          )
-        }
-        const period =
-          req.billingPeriod.trim() || new Date().toISOString().slice(0, 7)
-        if (!validBillingPeriod(period)) {
-          throw new ConnectError(
-            "billing_period must follow canonical YYYY-MM UTC calendar month format",
-            Code.InvalidArgument,
-          )
-        }
-        if (!req.idempotencyKey.trim())
-          throw new ConnectError(
-            "Usage statement issuance requires an idempotency key",
-            Code.InvalidArgument,
-          )
-        const issued = issuedStatements.get(req.idempotencyKey)
-        if (issued) {
-          if (
-            issued.tenantId !== req.tenantId ||
-            issued.billingPeriod !== period ||
-            (issued.statementRevision > 1n && !req.allowNewRevision)
-          ) {
-            throw new ConnectError(
-              "Statement request changed",
-              Code.AlreadyExists,
-            )
-          }
-          return {
-            statement: issued,
-            auditSeal: { entryHash: issued.jcsStatementSha256.slice(0, 32) },
-          }
-        }
-        const existingForPeriod = localUsageStatements.filter(
-          (s) => s.tenantId === req.tenantId && s.billingPeriod === period,
-        )
-        if (existingForPeriod.length > 0 && !req.allowNewRevision) {
-          throw new ConnectError(
-            `Statement for ${period} already exists; confirm allowNewRevision to append a new immutable revision`,
-            Code.AlreadyExists,
-          )
-        }
-        const nextRev =
-          existingForPeriod.reduce(
-            (max, s) => (s.statementRevision > max ? s.statementRevision : max),
-            0n,
-          ) + 1n
-        const stmt: TenantUsageStatement = {
-          $typeName: "openmsp.v1.TenantUsageStatement",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          providerId: DEMO_IDS.providerNordicCloud,
-          billingPeriod: period,
-          ...statementDates(period, new Date()),
-          activeSubjectSeats: 18n,
-          workItemsTotal: 25n,
-          troubleTicketsCount: 10n,
-          serviceOrdersCount: 11n,
-          changesCount: 3n,
-          problemsCount: 1n,
-          p1P2IncidentsCount: 2n,
-          slaEvaluatedCount: 23n,
-          slaMetCount: 23n,
-          slaBreachedCount: 0n,
-          slaComplianceBasisPoints: 10000,
-          slaBreachedMinutesTotal: 0n,
-          agentExecutionsTotal: 32n,
-          agentTier0Tier1Count: 14n,
-          agentTier2Tier3AutonomousCount: 18n,
-          llmPromptTokensTotal: 192400n,
-          llmCompletionTokensTotal: 45120n,
-          discoveredSidResourcesCount: 68n,
-          jcsStatementSha256: `7a3b1c09e2f58d46b01c2345678901bcdef0123456789abcdef0123456789${String(nextRev).padStart(3, "0")}`,
-          openbaoTransitHmac: `vault:v1:hmac-sha256-openmsp-tmf635-${period}-rev${nextRev}-verified`,
-          statementRevision: nextRev,
-        }
-        issuedStatements.set(req.idempotencyKey, stmt)
-        localUsageStatements.unshift(stmt)
-        localUsageStatements.sort((a, b) =>
-          b.billingPeriod.localeCompare(a.billingPeriod),
-        )
-        return {
-          statement: stmt,
-          auditSeal: { entryHash: stmt.jcsStatementSha256.slice(0, 32) },
-        }
-      },
-      listTenantUsageStatements: (req) => {
-        const filtered = localUsageStatements.filter(
-          (s) => !req.tenantId || s.tenantId === req.tenantId,
-        )
-        const { rows, page } = demoPage(filtered, req.page)
-        return { statements: rows, page }
-      },
-      verifyUsageStatementSignature: (req) => {
-        const stmt = localUsageStatements.find(
-          (s) => s.id === req.statementId && s.tenantId === req.tenantId,
-        )
-        if (!stmt) {
-          throw new ConnectError("Usage statement not found", Code.NotFound)
-        }
-        return {
-          signatureValid: true,
-          jcsDigestValid: true,
-          computedJcsSha256: stmt.jcsStatementSha256,
-          statement: stmt,
-        }
-      },
+      ...demoUsage((raw) => {
+        const key = raw.trim().toLowerCase()
+        const tenant = organizations.find((t) => t.id === key || t.slug === key)
+        if (!tenant) return
+        const role = hooks.getCurrentPersona().role
+        if (role === "compliance_auditor" || roleFor(tenant.id))
+          return { tenantId: tenant.id, role }
+      }, demoCommand),
     })
 
     service(IntelligenceService, {

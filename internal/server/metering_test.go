@@ -51,9 +51,13 @@ func TestPostgresConcurrentUsageStatements(t *testing.T) {
 	}
 	close(gate)
 	wg.Wait()
-	statements, err := s.PGStore.ListTenantUsageStatements(ctx, sess, tenant)
-	if err != nil || len(statements) != writers {
-		t.Fatalf("got %d revisions: %v", len(statements), err)
+	page, err := cp.ListTenantUsageStatements(ctx, v101AuthReq(&v1.ListTenantUsageStatementsRequest{TenantId: tenant}, token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := page.Msg.Statements
+	if len(statements) != writers {
+		t.Fatalf("got %d revisions", len(statements))
 	}
 	for i, stmt := range statements {
 		if stmt.StatementRevision != int64(writers-i) || stmt.StatementSchema != metering.StatementSchema {

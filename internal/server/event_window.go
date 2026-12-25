@@ -14,25 +14,33 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// An offset is only meaningful on the first page. Seek from the final
-// returned (time, ID) pair so newer events cannot move the next page.
+// Include one lookahead row to detect another page without counting it.
+func cursorBounds(page *v1.PageRequest) (offset, limit int, err error) {
+	if page.GetPageSize() < 0 || page.GetOffset() < 0 {
+		return 0, 0, errors.New("invalid page size or offset")
+	}
+	if page.GetPageToken() != "" && page.GetOffset() != 0 {
+		return 0, 0, errors.New("cannot combine page token and offset")
+	}
+	size := int(min(page.GetPageSize(), 500))
+	if size == 0 {
+		size = 100
+	}
+	return int(page.GetOffset()), size + 1, nil
+}
+
+// Seek from the final returned (time, ID) pair so newer events cannot move the next page.
 func eventWindow(page *v1.PageRequest) (postgres.EventWindow, error) {
-	w := postgres.EventWindow{
-		Offset:       int(page.GetOffset()),
-		Limit:        int(min(page.GetPageSize(), 500)) + 1,
-		IncludeTotal: page.GetIncludeTotalCount(),
+	offset, limit, err := cursorBounds(page)
+	if err != nil {
+		return postgres.EventWindow{}, err
 	}
-	if w.Limit < 1 || w.Offset < 0 {
-		return w, errors.New("invalid page size or offset")
-	}
-	if w.Limit == 1 {
-		w.Limit = 101
-	}
+	w := postgres.EventWindow{Offset: offset, Limit: limit, IncludeTotal: page.GetIncludeTotalCount()}
 	if token := page.GetPageToken(); token != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(token)
 		stamp, key, ok := strings.Cut(string(raw), "|")
 		before, tErr := time.Parse(time.RFC3339Nano, stamp)
-		if err != nil || !ok || tErr != nil || !id.IsUUID(key) || w.Offset != 0 {
+		if err != nil || !ok || tErr != nil || !id.IsUUID(key) {
 			return w, errors.New("invalid event page token")
 		}
 		w.Before, w.BeforeID = &before, strings.ToLower(key)

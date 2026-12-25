@@ -54,7 +54,7 @@ func TestPostgresRetainedAuditAfterTenantPurge(t *testing.T) {
 	if len(page.Msg.Entries) != 1 || page.Msg.Entries[0].Seal.EntryHash == "" || page.Msg.Entries[0].DecryptedForensicPayloadJson != "" {
 		t.Fatalf("expected retained metadata only: %v", page.Msg)
 	}
-	if _, err := cp.authorizeUsageStatementReadSession(ctx, auditor, tenant); connect.CodeOf(err) != connect.CodePermissionDenied {
+	if _, err := cp.ListTenantUsageStatements(ctx, v101AuthReq(&v1.ListTenantUsageStatementsRequest{TenantId: tenant}, token)); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("retained audit scope leaked into billing: %v", err)
 	}
 	if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Delete: relation}); err != nil {

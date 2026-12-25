@@ -188,45 +188,65 @@ func (s *Store) InsertTenantUsageStatementRevision(ctx context.Context, sess Ses
 	})
 }
 
-func (s *Store) GetTenantUsageStatementByID(ctx context.Context, sess SessionContext, tenantID, statementID string) (*v1.TenantUsageStatement, error) {
+// Usage reads always supply the current tenant set, even for the provider's
+// unscoped TMF endpoint. The session also applies the database's RLS policies.
+func (s *Store) GetTenantUsageStatementByID(ctx context.Context, sess SessionContext, statementID string) (*v1.TenantUsageStatement, error) {
 	var out *v1.TenantUsageStatement
 	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		st, sErr := scanTenantUsageStatement(tx.QueryRow(ctx, `
-			SELECT `+tenantUsageStatementSelectCols+`
-			  FROM public.tenant_usage_statements
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			   AND id = $2::UUID
-		`, strings.TrimSpace(tenantID), strings.TrimSpace(statementID)))
-		if sErr != nil {
-			return sErr
-		}
-		out = st
-		return nil
+		var err error
+		out, err = scanTenantUsageStatement(tx.QueryRow(ctx, `SELECT `+tenantUsageStatementSelectCols+`
+       FROM public.tenant_usage_statements
+       WHERE tenant_id=ANY($1::uuid[]) AND id=$2::uuid`, sess.AuthorizedTenantIDs, statementID))
+		return err
 	})
 	return out, err
 }
 
-func (s *Store) ListTenantUsageStatements(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.TenantUsageStatement, error) {
+// StatementWindow seeks through a single tenant's immutable revisions.
+// TMF JSON uses offsets across the authorized tenants. CSV requests every row.
+type StatementWindow struct {
+	BeforePeriod   string
+	BeforeRevision int64
+	Offset, Limit  int
+	IncludeTotal   bool
+}
+
+func (s *Store) ListTenantUsageStatements(ctx context.Context, sess SessionContext, w StatementWindow) ([]*v1.TenantUsageStatement, int64, error) {
 	var out []*v1.TenantUsageStatement
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			SELECT `+tenantUsageStatementSelectCols+`
-			  FROM public.tenant_usage_statements
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY period_start DESC, statement_revision DESC, generated_at DESC
-		`, strings.TrimSpace(tenantID))
-		if qErr != nil {
-			return qErr
+	var total int64
+	err := s.WithTxOptions(ctx, sess, pageReadOptions(w.IncludeTotal), func(tx pgx.Tx) error {
+		const from = ` FROM public.tenant_usage_statements WHERE `
+		where := from + `tenant_id=ANY($1::uuid[])`
+		var scope any = sess.AuthorizedTenantIDs
+		if len(sess.AuthorizedTenantIDs) == 1 {
+			where = from + `tenant_id=$1::uuid`
+			scope = sess.AuthorizedTenantIDs[0]
+		}
+		if w.IncludeTotal {
+			if err := tx.QueryRow(ctx, "SELECT count(*)"+where, scope).Scan(&total); err != nil {
+				return err
+			}
+		}
+		args := []any{scope, w.Offset, w.Limit}
+		if w.BeforePeriod != "" {
+			where += ` AND (billing_period, statement_revision) < ($4, $5)`
+			args = append(args, w.BeforePeriod, w.BeforeRevision)
+		}
+		rows, err := tx.Query(ctx, "SELECT "+tenantUsageStatementSelectCols+where+`
+       ORDER BY billing_period DESC, statement_revision DESC, tenant_id DESC
+       OFFSET $2 LIMIT NULLIF($3::int,0)`, args...)
+		if err != nil {
+			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			st, sErr := scanTenantUsageStatement(rows)
-			if sErr != nil {
-				return sErr
+			st, err := scanTenantUsageStatement(rows)
+			if err != nil {
+				return err
 			}
 			out = append(out, st)
 		}
 		return rows.Err()
 	})
-	return out, err
+	return out, total, err
 }

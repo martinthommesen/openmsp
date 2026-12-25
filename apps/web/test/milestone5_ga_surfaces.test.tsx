@@ -2093,6 +2093,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       }
     }
 
+    const usageTotals: boolean[] = []
     const statements51: Array<TenantUsageStatement> = Array.from(
       { length: 51 },
       (_, idx) => makeStatement(idx, 1n, `digest-${idx}`),
@@ -2185,6 +2186,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           }
           const offset = Number(req.page?.pageToken || "0")
           const size = req.page?.pageSize || 50
+          usageTotals.push(!!req.page?.includeTotalCount)
           const slice = statements51.slice(offset, offset + size)
           const nextPageToken =
             offset + size < statements51.length ? String(offset + size) : ""
@@ -2192,7 +2194,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
             statements: slice,
             page: {
               nextPageToken,
-              totalCount: BigInt(statements51.length),
+              totalCount: req.page?.includeTotalCount ? BigInt(statements51.length) : 0n,
             },
           }
         },
@@ -2299,16 +2301,21 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     expect(autoLabel?.nextElementSibling?.textContent?.trim()).toBe("2")
     expect(totalLabel?.nextElementSibling?.textContent?.trim()).toBe("17")
 
-    // W31: Load Older Statements paginates via nextPageToken to reach statement #51
+    expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements (50 of 51)")
+    // The last page replaces the trigger. Keyboard focus should move to the first new month.
     const loadOlderBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Load Older Statements"),
     )
     await act(async () => {
+      loadOlderBtn?.focus()
       loadOlderBtn?.click()
     })
     await waitFor(() => {
       expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements (51)")
     })
+
+    expect(usageTotals.slice(-2)).toEqual([true, false])
+    expect(document.activeElement?.textContent).toContain(statements51[50]!.billingPeriod)
 
     // W28: Verify rev 1 -> HMAC Verified; regenerate existing period (confirm allowNewRevision: true) -> badge cleared!
     const verifyRev1Btn = host.querySelector(
@@ -2359,6 +2366,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(
         host.querySelector('button[aria-label="Verify HMAC for 2026-11 rev 2"]'),
       ).not.toBeNull()
+    })
+
+    await waitFor(() => {
+      expect(document.activeElement?.textContent).toBe("Statement 2026-11 rev 2")
     })
 
     // W28: Failed verification clears badge and never shows HMAC Verified

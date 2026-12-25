@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
@@ -311,100 +309,6 @@ func (s *ControlPlaneServer) GenerateTenantUsageStatement(ctx context.Context, r
 	})
 }
 
-func (s *ControlPlaneServer) authorizeUsageStatementReadSession(ctx context.Context, caller CallerPrincipal, tenantID string) (postgres.SessionContext, error) {
-	if caller.Role == "compliance_auditor" {
-		tenant, exists, _, canMeta, err := s.canInspectAuditTenantContext(ctx, caller, tenantID, "")
-		if err != nil {
-			return postgres.SessionContext{}, err
-		}
-		if !exists || !canMeta || tenant.GetStatus() == v1.TenantStatus_TENANT_STATUS_SHREDDED {
-			return postgres.SessionContext{}, connect.NewError(connect.CodePermissionDenied, errors.New("compliance_auditor is not authorized for tenant"))
-		}
-		provID, _ := s.State.ProviderIDs()
-		return postgres.SessionContext{
-			ProviderID:          provID,
-			ScopeMode:           "compliance_auditor",
-			ActorRole:           caller.Role,
-			ActorPseudonymID:    caller.SubjectID,
-			AuthorizedTenantIDs: []string{tenantID},
-		}, nil
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return postgres.SessionContext{}, err
-	}
-	if s.State.PGStore != nil {
-		return s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-	}
-	return postgres.SessionContext{}, nil
-}
-
-func sortUsageStatementsNewestFirst(list []*v1.TenantUsageStatement) {
-	sort.Slice(list, func(i, j int) bool {
-		pi := list[i].GetPeriodStart().AsTime()
-		pj := list[j].GetPeriodStart().AsTime()
-		if !pi.Equal(pj) {
-			return pi.After(pj)
-		}
-		if list[i].StatementRevision != list[j].StatementRevision {
-			return list[i].StatementRevision > list[j].StatementRevision
-		}
-		gi := list[i].GetGeneratedAt().AsTime()
-		gj := list[j].GetGeneratedAt().AsTime()
-		if !gi.Equal(gj) {
-			return gi.After(gj)
-		}
-		return list[i].Id > list[j].Id
-	})
-}
-
-func (s *ControlPlaneServer) ListTenantUsageStatements(ctx context.Context, req *connect.Request[v1.ListTenantUsageStatementsRequest]) (*connect.Response[v1.ListTenantUsageStatementsResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	list, err := s.listUsageStatements(ctx, caller, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	paged, pageResp, pageErr := paginateSlice(list, req.Msg.Page)
-	if pageErr != nil {
-		return nil, pageErr
-	}
-	return connect.NewResponse(&v1.ListTenantUsageStatementsResponse{
-		Statements: paged,
-		Page:       pageResp,
-	}), nil
-}
-
-func (s *ControlPlaneServer) listUsageStatements(ctx context.Context, caller CallerPrincipal, tenantID string) ([]*v1.TenantUsageStatement, error) {
-	sess, pErr := s.authorizeUsageStatementReadSession(ctx, caller, tenantID)
-	if pErr != nil {
-		return nil, pErr
-	}
-	var list []*v1.TenantUsageStatement
-	if s.State.PGStore != nil {
-		var lErr error
-		list, lErr = s.State.PGStore.ListTenantUsageStatements(ctx, sess, tenantID)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, st := range s.State.usageStatements[tenantID] {
-			if st != nil {
-				list = append(list, proto.Clone(st).(*v1.TenantUsageStatement))
-			}
-		}
-		s.State.mu.RUnlock()
-		sortUsageStatementsNewestFirst(list)
-	}
-	return list, nil
-}
-
 func (s *ControlPlaneServer) verifyUsageStatementRecord(ctx context.Context, target *v1.TenantUsageStatement) (computedJCS string, digestValid bool, sigValid bool, err error) {
 	computedJCS, err = metering.Digest(target)
 	if err != nil {
@@ -426,56 +330,4 @@ func (s *ControlPlaneServer) verifyUsageStatementRecord(ctx context.Context, tar
 		sigValid = ok
 	}
 	return computedJCS, digestValid, sigValid, nil
-}
-
-func (s *ControlPlaneServer) VerifyUsageStatementSignature(ctx context.Context, req *connect.Request[v1.VerifyUsageStatementSignatureRequest]) (*connect.Response[v1.VerifyUsageStatementSignatureResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	stmtID := strings.TrimSpace(req.Msg.StatementId)
-	if tenantID == "" || !id.IsUUID(stmtID) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("valid tenant_id and statement_id are required"))
-	}
-	sess, pErr := s.authorizeUsageStatementReadSession(ctx, caller, tenantID)
-	if pErr != nil {
-		return nil, pErr
-	}
-
-	var target *v1.TenantUsageStatement
-	if s.State.PGStore != nil {
-		fetched, gErr := s.State.PGStore.GetTenantUsageStatementByID(ctx, sess, tenantID, stmtID)
-		if gErr != nil {
-			if errors.Is(gErr, pgx.ErrNoRows) {
-				return nil, connect.NewError(connect.CodeNotFound, errors.New("usage statement not found"))
-			}
-			return nil, mapStoreErrorToConnect(gErr)
-		}
-		target = fetched
-	} else {
-		s.State.mu.RLock()
-		for _, st := range s.State.usageStatements[tenantID] {
-			if st != nil && st.Id == stmtID {
-				target = proto.Clone(st).(*v1.TenantUsageStatement)
-				break
-			}
-		}
-		s.State.mu.RUnlock()
-	}
-	if target == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("usage statement not found"))
-	}
-
-	computedJCS, digestValid, sigValid, dErr := s.verifyUsageStatementRecord(ctx, target)
-	if dErr != nil {
-		return nil, mapStoreErrorToConnect(dErr)
-	}
-
-	return connect.NewResponse(&v1.VerifyUsageStatementSignatureResponse{
-		SignatureValid:    sigValid,
-		JcsDigestValid:    digestValid,
-		ComputedJcsSha256: computedJCS,
-		Statement:         target,
-	}), nil
 }

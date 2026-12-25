@@ -1211,6 +1211,7 @@ export const listTenantUsageStatements = (
     readonly tenantId: string
     readonly pageSize: number
     readonly pageToken?: string
+    readonly includeTotalCount?: boolean
   },
   signal?: AbortSignal,
 ) =>
@@ -1223,6 +1224,7 @@ export const listTenantUsageStatements = (
           page: {
             pageSize: params.pageSize,
             pageToken: params.pageToken ?? "",
+            includeTotalCount: params.includeTotalCount ?? false,
           },
         },
         { signal: rpcSignal },

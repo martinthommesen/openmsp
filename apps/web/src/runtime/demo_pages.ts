@@ -96,6 +96,44 @@ export function demoWorkItemPage(
   return { items: rows, page }
 }
 
+export function decodeCursor(token: string) {
+  try {
+    const decoded = atob(token.replaceAll("-", "+").replaceAll("_", "/"))
+    if (encodeCursor(decoded) === token) return decoded.split("|")
+  } catch {}
+  throw new ConnectError("Invalid page token", Code.InvalidArgument)
+}
+
+function encodeCursor(value: string) {
+  return btoa(value)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "")
+}
+
+export function demoCursorPage<T>(
+  candidates: readonly T[],
+  total: number,
+  page: PageRequest | undefined,
+  cursor: (row: T) => string | undefined,
+) {
+  const size = Math.min(page?.pageSize || 100, 500)
+  const offset = page?.offset ?? 0
+  if (size < 0 || offset < 0 || (page?.pageToken && offset))
+    throw new ConnectError("Invalid offset or page size", Code.InvalidArgument)
+  const rows = candidates.slice(offset, offset + size)
+  const last = rows.at(-1)
+  const next =
+    last && offset + size < candidates.length ? cursor(last) : undefined
+  return {
+    rows,
+    page: {
+      totalCount: page?.includeTotalCount ? BigInt(total) : 0n,
+      nextPageToken: next ? encodeCursor(next) : "",
+    },
+  }
+}
+
 // Use the last trigger time and ID even if the row no longer matches the
 // status filter when the next request arrives.
 export async function demoEventPage<T extends { id: string }>(
@@ -103,17 +141,11 @@ export async function demoEventPage<T extends { id: string }>(
   page: PageRequest | undefined,
   time: (entry: T) => Timestamp | undefined,
 ) {
-  const size = Math.min(page?.pageSize || 100, 500)
-  const offset = page?.offset ?? 0
-  if (size < 0 || offset < 0 || (page?.pageToken && offset))
-    throw new ConnectError("Invalid offset or page size", Code.InvalidArgument)
   let events = await orderedEvents(visible, time)
   if (page?.pageToken) {
     const clock = await loadZonedClock()
     try {
-      const [stamp, id, ...extra] = atob(
-        page.pageToken.replaceAll("-", "+").replaceAll("_", "/"),
-      ).split("|")
+      const [stamp, id, ...extra] = decodeCursor(page.pageToken)
       if (!stamp || !id || !isUuid(id) || extra.length) throw new Error()
       const instant = clock.Instant.from(stamp)
       events = events.filter(({ entry, at }) => {
@@ -124,19 +156,11 @@ export async function demoEventPage<T extends { id: string }>(
       throw new ConnectError("Invalid event page token", Code.InvalidArgument)
     }
   }
-  const selected = events.slice(offset, offset + size)
-  const last = selected.at(-1)
-  return {
-    rows: selected.map(({ entry }) => entry),
-    page: {
-      totalCount: page?.includeTotalCount ? BigInt(visible.length) : 0n,
-      nextPageToken:
-        last?.at && offset + size < events.length
-          ? btoa(last.at.toString() + "|" + last.entry.id)
-              .replaceAll("+", "-")
-              .replaceAll("/", "_")
-              .replace(/=+$/, "")
-          : "",
-    },
-  }
+  const result = demoCursorPage(
+    events,
+    visible.length,
+    page,
+    ({ entry, at }) => (at ? at.toString() + "|" + entry.id : undefined),
+  )
+  return { rows: result.rows.map(({ entry }) => entry), page: result.page }
 }

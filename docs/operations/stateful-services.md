@@ -758,6 +758,8 @@ Before migration 017, drain running escalations as described in the worker cutov
 
 ## Billing cutover
 
+Restart any in-progress `ListTenantUsageStatements` traversal at the first page after switching to revision cursors. Discard saved offset tokens. Clients that show the history total must set `page.includeTotalCount` on the first request. This pagination change leaves signed statements intact.
+
 Migrations 021 and 022 change the signed statement format and the underlying counters. Upgrade the API, web client and billing consumers together.
 
 1. Stop billing and drain writers before bootstrap. Back up PostgreSQL and retain the OpenBao key versions and original exported statements needed for reconciliation. Record counts per tenant and month, statement IDs, revisions, digests and HMACs from `public.tenant_usage_statements` under an authorized maintenance role.
