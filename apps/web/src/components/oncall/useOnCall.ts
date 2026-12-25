@@ -11,6 +11,7 @@ import { useShellContext } from "../../router"
 import { isWorkspaceEligibleRole } from "../../runtime/persona"
 import { runWithResilientRpc } from "../../runtime/openmsp_data"
 import { useCommandAttempts } from "../../runtime/useCommandAttempts"
+import { usePartyRoles } from "../../runtime/usePartyRoles"
 import { tenantRows } from "../../runtime/tenant_rows"
 import { loadZonedClock } from "../../runtime/zoned_time"
 
@@ -95,19 +96,7 @@ export function useOnCall(tenant: string) {
         return { rows: res.teams, page: res.page }
       }),
   )
-  const roleList = useRead(
-    scope,
-    tenant,
-    "PartyService.ListPartyRoles",
-    (c, signal) =>
-      tenantRows(tenant, async (page) => {
-        const res = await c.party.listPartyRoles(
-          { tenantId: tenant, page },
-          { signal },
-        )
-        return { rows: res.partyRoles, page: res.page }
-      }),
-  )
+  const roleList = usePartyRoles(persona, tenant)
   const scheduleList = useRead(
     scope,
     tenant,
@@ -221,7 +210,13 @@ export function useOnCall(tenant: string) {
     if (step?.targetKind === "subject") return people.label(step.targetId)
     return "Target unavailable"
   }
-  const refresh = () => client.invalidateQueries({ queryKey: scope })
+  const refresh = async () => {
+    if (!tenant) return
+    await Promise.all([
+      client.invalidateQueries({ queryKey: scope }),
+      roleList.refetch(),
+    ])
+  }
   const tenantName =
     authorizedTenants.find((t) => t.id === tenant)?.displayName || tenant
   const ready =

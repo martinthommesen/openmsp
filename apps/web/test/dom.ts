@@ -51,3 +51,26 @@ export function waitForText(
 ) {
   return waitFor(() => expect(host.textContent).toContain(expected), timeout)
 }
+
+export function findLabeledControl<T extends HTMLElement>(
+  host: HTMLElement,
+  labelText: string,
+  selector: string,
+): T {
+  const labels = Array.from(host.querySelectorAll("label"))
+  const match = labels.find((l) => l.textContent?.includes(labelText))
+  if (!match) {
+    throw new Error(`Label containing "${labelText}" not found`)
+  }
+  if (match.htmlFor) {
+    const byId = document.getElementById(match.htmlFor)
+    if (byId) return byId as T
+  }
+  const nested = match.querySelector(selector)
+  if (!nested) {
+    throw new Error(
+      `Control "${selector}" inside label "${labelText}" not found`,
+    )
+  }
+  return nested as T
+}

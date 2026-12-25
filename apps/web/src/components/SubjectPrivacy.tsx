@@ -14,6 +14,7 @@ import React, { useId, useLayoutEffect, useRef, useState } from "react"
 import { useShellContext } from "../router"
 import { articleScope } from "../runtime/knowledge"
 import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
+import { partyRolesKey } from "../runtime/usePartyRoles"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { ui } from "./workspace.styles"
 
@@ -371,6 +372,10 @@ function ErasureReview({
         return
       }
 
+      void client.resetQueries({
+        queryKey: partyRolesKey(persona, tenantId),
+        exact: true,
+      })
       const queryKey = articleScope(persona, tenantId)
       client.removeQueries({ queryKey, type: "inactive" })
       void client.invalidateQueries({ queryKey })

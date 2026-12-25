@@ -39,7 +39,7 @@
 
 ## 4. Operator navigation and queue
 
-The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
+The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. The active tab in Governance, Blueprints & SLA and Integrations stays selected when you change tenants. Drafts and review dialogs belong to the originating actor and tenant. Confirming a tenant switch discards unsaved edits. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
 
 Open `/triage` to start with the highest-priority ticket. P1 is highest. Unranked tickets sort last in either direction. Priority and severity appear separately. Sorting the queue or receiving a new incident keeps the selected ticket open while it still matches the filter.
 
@@ -97,6 +97,14 @@ Use **Edit proposal** to change the desired result. Keep the listed target resou
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
 
+### Direct access
+
+In **Governance & Audit**, choose **Direct access** and a tenant. MSP operators and tenant administrators can filter the approved assignments by role, label or exact or partial ID. A label can repeat. Check the full UUID before changing access. Group roles appear separately under **SCIM 2.0 Provisioning**.
+
+Choose a role and paste the subject UUID. Only MSP operators can grant JIT requester and peer approver roles. For a worker, paste its principal UUID or choose **Use OpenMSP worker** for the built-in Temporal service account. Changing between people and workers clears the ID and label. Keep personal data out of labels. Choose **Review assignment** to check the tenant, role and ID before committing.
+
+**Remove** withdraws one direct assignment. Other roles, group memberships and [automatic worker access](../operations/stateful-services.md#worker-assignments-and-tenant-policy) may still apply. Review checks the current assignment and pauses while offline. If a concurrent change replaces the grant, close the dialog and check the new record. If the result is uncertain, refresh the list before starting another request.
+
 ### Directory provisioning
 
 Select a tenant in **Governance & Audit** and open **SCIM 2.0 Provisioning**. MSP operators and tenant administrators can issue and revoke [SCIM tokens](../operations/stateful-services.md#scim-credentials). Choose a name and expiry. Copy the secret before leaving the dialog. Leaving the tab clears the one-time value and cancels any local wait. The server may still have completed issuance. Check **Token details** and revoke any credential you could not save. The browser caches metadata separately for each tenant, role and operator.
@@ -109,7 +117,7 @@ In **Governance & Audit**, MSP operators can choose a tenant and open **GDPR Sub
 
 The server checks the reviewed profile version under lock. A changed profile requires another lookup. If the reply is lost, **Retry same request** reuses the key and payload. If you leave the tab, check audit history and resolve the subject by UUID before submitting again. A forensic hold leaves the data in place. Review the case after expiry. No automatic erasure is scheduled.
 
-Erasure destroys the profile key, retires the person's tenant uploads and redacts references in tenant knowledge articles. It also withdraws tenant user grants and temporary access, removes any SCIM link and team memberships, and rotates the browser cache nonce. The pseudonym, historical seat counts and sealed audit records remain. [Operations](../operations/stateful-services.md#subject-profiles-and-scim) covers migration, older records and repair.
+Erasure destroys the profile key, retires the person's tenant uploads and redacts references in tenant knowledge articles. It clears the subject’s direct role labels, including previously revoked assignments. It also withdraws tenant user grants and temporary access, removes any SCIM link and team memberships, and rotates the browser cache nonce. The pseudonym, historical seat counts and sealed audit records remain. [Operations](../operations/stateful-services.md#subject-profiles-and-scim) covers migration, older records and repair.
 
 ### Knowledge articles
 

@@ -20,9 +20,9 @@ import { useId, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
 import {
-  TenantWorkspace,
+  TabbedTenantWorkspace,
   WorkspaceHeading,
-  type TenantScope,
+  type TenantTabProps,
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
@@ -43,13 +43,15 @@ const styles = stylex.create({
 
 export function IntegrationsWorkspace() {
   return (
-    <TenantWorkspace>
-      {(scope) => <IntegrationsEditor scope={scope} />}
-    </TenantWorkspace>
+    <TabbedTenantWorkspace<IntegrationsTab>
+      initialTab={"connectors"}
+      editor={IntegrationsEditor}
+    />
   )
 }
 
-function IntegrationsEditor(props: { readonly scope: TenantScope }) {
+function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
+  const { activeTab, setActiveTab } = props
   const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, authorizedTenants } = useShellContext()
@@ -60,7 +62,6 @@ function IntegrationsEditor(props: { readonly scope: TenantScope }) {
     isMspRole(persona.role) || persona.role === "client_admin"
 
   const tabPrefix = useId()
-  const [activeTab, setActiveTab] = useState<IntegrationsTab>("connectors")
   const [selection, select] = useState("")
   const [deleting, reviewDeletion] = useState<ConnectorBinding | null>(null)
   const [deleteError, setDeleteError] = useState("")

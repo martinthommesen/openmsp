@@ -1,5 +1,5 @@
 import type { ScimGroupOption } from "@openmsp/rpc-contracts"
-import { Button, InlineAlert, ModalDialog } from "@openmsp/ui"
+import { Button, InlineAlert } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { type FormEvent, useId, useLayoutEffect, useRef, useState } from "react"
@@ -8,6 +8,7 @@ import { useShellContext } from "../router"
 import { clientRole, clientRoles } from "../runtime/client_roles"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import { RoleReview, RoleCheckPaused } from "./RoleReview"
 import { directory } from "./directory.styles"
 import { ui } from "./workspace.styles"
 
@@ -91,7 +92,8 @@ export function ScimRoles({
     (row) => row.groupId === groupId && row.spicedbRelation === relation,
   )
   const unavailable = query.isError || assignments.length !== mappings.length
-  const ready = query.isSuccess && !query.isFetching && !busy && !unavailable
+  const ready =
+    query.isSuccess && query.fetchStatus === "idle" && !busy && !unavailable
   const reviewedGroup = review && byId.get(review.group.id)
   const reviewedPair =
     review &&
@@ -193,14 +195,16 @@ export function ScimRoles({
         </h2>
         <Button
           compact
-          disabled={busy || query.isFetching}
+          disabled={busy || query.fetchStatus !== "idle"}
           onClick={() => void query.refetch()}
         >
           {query.isFetching ? "Refreshing…" : "Refresh groups"}
         </Button>
       </div>
       {notice && <InlineAlert tone="healthy" message={notice} />}
-      {query.isPending ? (
+      {query.isPaused ? (
+        <RoleCheckPaused />
+      ) : query.isPending ? (
         <p role="status" {...stylex.props(ui.meta)}>
           Loading groups and roles…
         </p>
@@ -358,64 +362,35 @@ export function ScimRoles({
           )}
         </>
       )}
-      <ModalDialog
-        open={!!review}
-        title={removing ? "Remove group role?" : "Assign group role?"}
-        dismissDisabled={busy}
-        allowBackdropDismiss={false}
-        onClose={closeReview}
-      >
-        {review && (
-          <div {...stylex.props(ui.formStack, directory.wrap)}>
-            <div {...stylex.props(styles.details)}>
-              <strong>
-                {role?.name ?? review.relation} · {tenantName}
-              </strong>
-              <bdi>{groupLabel(review.group)}</bdi>
-              <code {...stylex.props(ui.mono)}>Group ID {review.group.id}</code>
-            </div>
-            <p {...stylex.props(ui.description)}>
-              {removing ? (
-                "Members lose this assignment. They keep access granted directly or through other groups."
-              ) : (
-                <>
-                  Current and future members will gain this role.{" "}
-                  {role?.summary}
-                </>
-              )}
-            </p>
-            {!busy && (changed || unavailable) ? (
-              <InlineAlert
-                tone="warning"
-                message="The group or its assignments changed or could not be verified. Close this dialog and review the current list."
-              />
-            ) : failed ? (
-              <InlineAlert
-                tone="error"
-                message="The change could not be confirmed. Retry this request or close the dialog and refresh groups."
-              />
-            ) : null}
-            <div {...stylex.props(ui.actions)}>
-              <Button disabled={busy} data-autofocus onClick={closeReview}>
-                Cancel
-              </Button>
-              <Button
-                variant={removing ? "danger" : "primary"}
-                disabled={!ready || !!changed}
-                onClick={() => void confirm(review)}
-              >
-                {busy
-                  ? "Saving…"
-                  : failed
-                    ? "Retry"
-                    : removing
-                      ? "Remove role"
-                      : "Assign role"}
-              </Button>
-            </div>
+      {review && (
+        <RoleReview
+          source="group"
+          removing={removing}
+          fetchStatus={query.fetchStatus}
+          busy={busy}
+          stale={!!changed || unavailable || !query.isSuccess}
+          failed={failed}
+          onClose={closeReview}
+          onConfirm={() => void confirm(review)}
+        >
+          <div {...stylex.props(styles.details)}>
+            <strong>
+              {role?.name ?? review.relation} · {tenantName}
+            </strong>
+            <bdi>{groupLabel(review.group)}</bdi>
+            <code {...stylex.props(ui.mono)}>Group ID {review.group.id}</code>
           </div>
-        )}
-      </ModalDialog>
+          <p {...stylex.props(ui.description)}>
+            {removing ? (
+              "Members lose this assignment. They keep access granted directly or through other groups."
+            ) : (
+              <>
+                Current and future members will gain this role. {role?.summary}
+              </>
+            )}
+          </p>
+        </RoleReview>
+      )}
     </section>
   )
 }

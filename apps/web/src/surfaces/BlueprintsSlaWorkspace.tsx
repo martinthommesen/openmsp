@@ -17,9 +17,9 @@ import { ui } from "../components/workspace.styles"
 import { MaintenanceSchedule } from "../components/MaintenanceSchedule"
 
 import {
-  TenantWorkspace,
+  TabbedTenantWorkspace,
   WorkspaceHeading,
-  type TenantScope,
+  type TenantTabProps,
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
@@ -29,13 +29,15 @@ import { useShellContext } from "../router"
 type StudioTab = "blueprints" | "calendars" | "sla" | "maintenance"
 export function BlueprintsSlaWorkspace() {
   return (
-    <TenantWorkspace>
-      {(scope) => <BlueprintsSlaEditor scope={scope} />}
-    </TenantWorkspace>
+    <TabbedTenantWorkspace<StudioTab>
+      initialTab={"blueprints"}
+      editor={BlueprintsSlaEditor}
+    />
   )
 }
 
-function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
+function BlueprintsSlaEditor(props: TenantTabProps<StudioTab>) {
+  const { activeTab, setActiveTab } = props
   const { activeTenantId } = props.scope
 
   const { persona, authorizedTenants } = useShellContext()
@@ -43,7 +45,6 @@ function BlueprintsSlaEditor(props: { readonly scope: TenantScope }) {
   const canManageTenantCatalog = isMsp || persona.role === "client_admin"
 
   const tabPrefix = useId()
-  const [activeTab, setActiveTab] = useState<StudioTab>("blueprints")
   const blueprintDraft = useDraft()
   const overrideDraft = useDraft()
   const calendarDraft = useDraft()

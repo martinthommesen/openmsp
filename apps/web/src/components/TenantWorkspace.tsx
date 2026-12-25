@@ -91,6 +91,35 @@ export function TenantWorkspace({ children }: WorkspaceProps) {
   )
 }
 
+export type TenantTabProps<Tab extends string> = {
+  readonly scope: TenantScope
+  readonly activeTab: Tab
+  readonly setActiveTab: (tab: Tab) => void
+}
+
+// Only navigation survives a tenant change. The editor and its drafts still
+// belong to the exact actor and target selected by TenantWorkspace.
+export function TabbedTenantWorkspace<Tab extends string>({
+  initialTab,
+  editor: Editor,
+}: {
+  readonly initialTab: Tab
+  readonly editor: React.ComponentType<TenantTabProps<Tab>>
+}) {
+  const [activeTab, setActiveTab] = useState(initialTab)
+  return (
+    <TenantWorkspace>
+      {(scope) => (
+        <Editor
+          scope={scope}
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+        />
+      )}
+    </TenantWorkspace>
+  )
+}
+
 function TargetSelection({ children }: WorkspaceProps) {
   const { persona, selectedTenantId, setSelectedTenantId, authorizedTenants } =
     useShellContext()

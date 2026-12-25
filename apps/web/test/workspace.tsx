@@ -1,0 +1,89 @@
+import { type makeClientsFromTransport } from "@openmsp/rpc-contracts"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import {
+  createMemoryHistory,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { expect } from "vitest"
+import { createOpenMspRouteTree } from "../src/router"
+import {
+  bootstrapSyncEngine,
+  enableTestDemoMode,
+  PERSONA_PRESETS,
+  setCustomRpcClientsForTests,
+  switchActivePersonaAndPurgeCaches,
+} from "../src/runtime/openmsp_data"
+import { findLabeledControl, setControlValue, waitFor } from "./dom"
+
+export async function selectTargetTenant(host: HTMLElement, tenantId: string) {
+  const select = await waitFor(() => {
+    const el = findLabeledControl<HTMLSelectElement>(
+      host,
+      "Target Tenant",
+      "select",
+    )
+    expect(Array.from(el.options).some((o) => o.value === tenantId)).toBe(true)
+    return el
+  })
+  await act(async () => {
+    setControlValue(select, tenantId)
+  })
+}
+
+const mountedApps = new Set<() => Promise<void>>()
+
+export async function mountAppAt(initialPath: string) {
+  const history = createMemoryHistory({ initialEntries: [initialPath] })
+  const router = createRouter({
+    routeTree: createOpenMspRouteTree(),
+    history,
+  })
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const unmount = async () => {
+    if (!mountedApps.delete(unmount)) return
+    await act(async () => {
+      root.unmount()
+    })
+    queryClient.clear()
+    history.destroy()
+    host.remove()
+  }
+  mountedApps.add(unmount)
+  await act(async () => {
+    await router.load()
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    )
+  })
+  return { host, router, queryClient, unmount }
+}
+
+export async function setupTestSessionWithClients(
+  clients: ReturnType<typeof makeClientsFromTransport> | null,
+) {
+  setCustomRpcClientsForTests(null)
+  await enableTestDemoMode(true)
+  await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
+  await bootstrapSyncEngine({ force: true })
+  if (clients) {
+    setCustomRpcClientsForTests(clients)
+  }
+}
+
+export async function cleanupTestSession() {
+  // A failed assertion must not leave a query observer or router mounted
+  // while the next test switches persona.
+  for (const unmount of mountedApps) await unmount()
+  setCustomRpcClientsForTests(null)
+  await enableTestDemoMode(false)
+}

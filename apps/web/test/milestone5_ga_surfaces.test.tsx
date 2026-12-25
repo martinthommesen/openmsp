@@ -28,111 +28,24 @@ import {
   TopologyService,
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import {
-  createMemoryHistory,
-  createRouter,
-  RouterProvider,
-} from "@tanstack/react-router"
-import React, { act } from "react"
-import { createRoot } from "react-dom/client"
+import { act } from "react"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { OPERATOR_PRIMARY_ROUTES } from "../src/components/OperatorShellHeader"
 import { createOpenMspRouteTree } from "../src/router"
 import {
-  bootstrapSyncEngine,
-  enableTestDemoMode,
   PERSONA_PRESETS,
   approvalsCollection,
   purgeTenantScopeFromClient,
-  setCustomRpcClientsForTests,
   switchActivePersonaAndPurgeCaches,
 } from "../src/runtime/openmsp_data"
-import { setControlValue, waitFor } from "./dom"
-
-function findLabeledControl<T extends HTMLElement>(
-  host: HTMLElement,
-  labelText: string,
-  selector: string,
-): T {
-  const labels = Array.from(host.querySelectorAll("label"))
-  const match = labels.find((l) => l.textContent?.includes(labelText))
-  if (!match) {
-    throw new Error(`Label containing "${labelText}" not found`)
-  }
-  if (match.htmlFor) {
-    const byId = document.getElementById(match.htmlFor)
-    if (byId) return byId as T
-  }
-  const nested = match.querySelector(selector)
-  if (!nested) {
-    throw new Error(`Control "${selector}" inside label "${labelText}" not found`)
-  }
-  return nested as T
-}
-
-async function selectTargetTenant(host: HTMLElement, tenantId: string) {
-  const select = await waitFor(() => {
-    const el = findLabeledControl<HTMLSelectElement>(
-      host,
-      "Target Tenant",
-      "select",
-    )
-    expect(Array.from(el.options).some((o) => o.value === tenantId)).toBe(true)
-    return el
-  })
-  await act(async () => {
-    setControlValue(select, tenantId)
-  })
-}
-
-const mountedApps = new Set<() => Promise<void>>()
-
-async function mountAppAt(initialPath: string) {
-  const history = createMemoryHistory({ initialEntries: [initialPath] })
-  const router = createRouter({
-    routeTree: createOpenMspRouteTree(),
-    history,
-  })
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
-  const host = document.createElement("div")
-  document.body.appendChild(host)
-  const root = createRoot(host)
-  const unmount = async () => {
-    if (!mountedApps.delete(unmount)) return
-    await act(async () => {
-      root.unmount()
-    })
-    queryClient.clear()
-    history.destroy()
-    host.remove()
-  }
-  mountedApps.add(unmount)
-  await act(async () => {
-    await router.load()
-    root.render(
-      <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>,
-    )
-  })
-  return { host, router, queryClient, unmount }
-}
-
-async function setupTestSessionWithClients(
-  clients: ReturnType<typeof makeClientsFromTransport> | null,
-) {
-  setCustomRpcClientsForTests(null)
-  await enableTestDemoMode(true)
-  await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-  await bootstrapSyncEngine({ force: true })
-  if (clients) {
-    setCustomRpcClientsForTests(clients)
-  }
-}
+import { findLabeledControl, setControlValue, waitFor } from "./dom"
+import {
+  cleanupTestSession,
+  mountAppAt,
+  selectTargetTenant,
+  setupTestSessionWithClients,
+} from "./workspace"
 
 const TENANT_A = "00000000-0000-5000-8000-000000000101"
 const TENANT_B = "00000000-0000-5000-8000-000000000102"
@@ -158,13 +71,7 @@ const FIXTURE_TENANTS = [
   },
 ]
 
-afterEach(async () => {
-  // A failed assertion must not leave a query observer or router mounted
-  // while the next test switches persona.
-  for (const unmount of mountedApps) await unmount()
-  setCustomRpcClientsForTests(null)
-  await enableTestDemoMode(false)
-})
+afterEach(cleanupTestSession)
 
 describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
   it("requires a tenant selection before acknowledging a demo page", async () => {

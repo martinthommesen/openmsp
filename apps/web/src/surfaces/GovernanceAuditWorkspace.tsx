@@ -18,9 +18,9 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
 import {
-  TenantWorkspace,
+  TabbedTenantWorkspace,
   WorkspaceHeading,
-  type TenantScope,
+  type TenantTabProps,
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
@@ -28,13 +28,15 @@ import { UsageStatements, useUsageHistory } from "../components/UsageStatements"
 import { PeerAccessRequests } from "../components/PeerAccessRequests"
 import { JitAccessForm } from "../components/JitAccessForm"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
+import { DirectRoles } from "../components/DirectRoles"
 import { ScimRoles } from "../components/ScimRoles"
 import { ScimTokens } from "../components/ScimTokens"
 import { SubjectPrivacy } from "../components/SubjectPrivacy"
 import { useShellContext } from "../router"
 import { listAuditLedger, runWithResilientRpc } from "../runtime/openmsp_data"
 
-export type GovernanceTab = "audit" | "metering" | "scim" | "jit" | "gdpr"
+export type GovernanceTab =
+  "audit" | "metering" | "access" | "scim" | "jit" | "gdpr"
 
 const AUDIT_PAGE_WINDOW = 100n
 const styles = stylex.create({
@@ -64,17 +66,15 @@ export function GovernanceAuditWorkspace(props: {
   readonly initialTab?: GovernanceTab
 }) {
   return (
-    <TenantWorkspace>
-      {(scope) => <GovernanceAuditEditor {...props} scope={scope} />}
-    </TenantWorkspace>
+    <TabbedTenantWorkspace<GovernanceTab>
+      initialTab={props.initialTab ?? "audit"}
+      editor={GovernanceAuditEditor}
+    />
   )
 }
 
-function GovernanceAuditEditor(
-  props: { readonly scope: TenantScope } & {
-    readonly initialTab?: GovernanceTab
-  },
-) {
+function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
+  const { activeTab, setActiveTab } = props
   const { activeTenantId } = props.scope
   const queryClient = useQueryClient()
   const { persona, authorizedTenants } = useShellContext()
@@ -83,9 +83,6 @@ function GovernanceAuditEditor(
   const ledgerCaptionId = useId()
   const auditFromSeqId = useId()
   const auditToSeqId = useId()
-  const [activeTab, setActiveTab] = useState<GovernanceTab>(
-    props.initialTab ?? "audit",
-  )
 
   // W17: Explicit sequence range controls + Latest mode + tenant/range-keyed Merkle proof
   const [auditRangeMode, setAuditRangeMode] = useState<"latest" | "range">(
@@ -104,6 +101,7 @@ function GovernanceAuditEditor(
 
   const statementDraft = useDraft()
   const [tokenDirty, setTokenDirty] = useState(false)
+  const [directDirty, setDirectDirty] = useState(false)
   const [roleDirty, setRoleDirty] = useState(false)
   const [jitDirty, setJitDirty] = useState(false)
   const [privacyDirty, setPrivacyDirty] = useState(false)
@@ -114,7 +112,7 @@ function GovernanceAuditEditor(
   } | null>(null)
 
   const isMsp = isMspRole(persona.role)
-  const canManageScim = isMsp || persona.role === "client_admin"
+  const canManageDirectory = isMsp || persona.role === "client_admin"
 
   const auditRangeKey =
     auditRangeMode === "latest"
@@ -142,6 +140,7 @@ function GovernanceAuditEditor(
       props.scope,
       statementDraft.dirty ||
         tokenDirty ||
+        directDirty ||
         roleDirty ||
         jitDirty ||
         privacyDirty,
@@ -218,8 +217,12 @@ function GovernanceAuditEditor(
       label: "Usage & SLA Metering (TMF635)",
       count: usage.total,
     },
-    ...(canManageScim
+    ...(canManageDirectory
       ? [
+          {
+            id: "access" as const,
+            label: "Direct access",
+          },
           {
             id: "scim" as const,
             label: "SCIM 2.0 Provisioning",
@@ -452,12 +455,12 @@ function GovernanceAuditEditor(
         {!activeTenantId && safeActiveTab !== "jit" ? (
           <InlineAlert
             tone="info"
-            message="Choose a target tenant to inspect audit history, billing statements, SCIM provisioning or GDPR records."
+            message="Choose a target tenant to inspect audit history, billing statements, direct access, SCIM provisioning or GDPR records."
           />
         ) : null}
 
         <TabBar<GovernanceTab>
-          ariaLabel="Governance, audit, metering, SCIM, and privacy sections"
+          ariaLabel="Governance, audit, metering, access, SCIM, and privacy sections"
           idPrefix={tabPrefix}
           activeTab={safeActiveTab}
           onSelectTab={setActiveTab}
@@ -717,7 +720,24 @@ function GovernanceAuditEditor(
           />
         </TabPanel>
 
-        {canManageScim ? (
+        {canManageDirectory && (
+          <TabPanel
+            idPrefix={tabPrefix}
+            tabId="access"
+            activeTab={safeActiveTab}
+          >
+            {activeTenantId && (safeActiveTab === "access" || directDirty) && (
+              <DirectRoles
+                key={activeTenantId}
+                tenantId={activeTenantId}
+                tenantName={tenantNameById(activeTenantId)}
+                onDirty={setDirectDirty}
+              />
+            )}
+          </TabPanel>
+        )}
+
+        {canManageDirectory ? (
           <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
             <div {...stylex.props(ui.columns)}>
               {safeActiveTab === "scim" && activeTenantId && (
