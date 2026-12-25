@@ -47,6 +47,14 @@ The `q` parameter filters the display key, summary or SID URI. The `item` parame
 
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A starts work on the selected ticket and S focuses the approval panel. Orders are managed by fulfillment. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
 
+### Change a ticket’s status
+
+Choose **Start work** or **Resume work** to move the selected ticket into progress. To wait for the customer, choose **Await customer**. On incidents and problems, select **Customer information** for a question or **Customer sign-off** for approval. The SLA policy determines whether the clock pauses.
+
+Choose **Resolve ticket** or **Complete change** to review the organization, ticket, and new status. Everyone with ticket access can read the reason. Leave it blank to use the displayed default. A terminal status stops the SLA timers and resolves outstanding on-call pages. Check alarms separately before clearing them.
+
+If another person changes the ticket during review, cancel and review the latest version. If confirmation is lost, **Retry change** sends the original details and revision. A retry cannot overwrite a newer edit.
+
 ### Ticket alarms
 
 On the selected ticket, **Alarms** shows the active signals, affected resources, reporting sources and acknowledgement state. On narrow screens, choose **View alarms** to move directly to the list. Expand **Cleared alarms** for earlier recoveries.
@@ -71,6 +79,10 @@ Under **Page a team**, choose an escalation policy and review the first responde
 Use **Related tickets** in Triage to see which incidents block, duplicate, cause or mitigate each other. Each phrase describes the selected ticket. For example, if you see **Is blocked by ITEM-2**, ITEM-2 is the blocker. Follow its key to open the timeline. Following a relationship clears the queue filter, keeps the tenant selection and adds a browser history entry. Use Back to restore the original filter and ticket.
 
 Choose **Link ticket**, pick a relationship, then search for another visible ticket in the same tenant by key, ID or title. The picker shows five results at a time. Enter the full key to bring an exact match to the top. Check the sentence above the confirmation button. **Remove** previews the specific link and keeps both tickets and their histories. Retry an unconfirmed change with the original details. For cross-tenant incident coordination, use the [swarm commands](../operations/stateful-services.md#related-tickets-and-major-incident-swarms).
+
+### Submit a request in the Client Portal
+
+Choose an organization, then **Open a ticket**. Enter a summary, add the impact and affected service if known, then choose **Create Support Ticket**. If submission fails, the form keeps the draft. Retry without changing the details to reuse the request key. Switching organizations cancels the pending browser request. The server might already have accepted it. Return to the same organization and check **Tickets and orders** before changing the draft.
 
 ### Ticket visibility and refresh
 

@@ -1,6 +1,7 @@
 import { InlineMarkdown, inline } from "../components/InlineMarkdown"
 import { TicketTimeline } from "../components/TicketTimeline"
-import { timelineKey, useTicketNotes } from "../components/useTicketNotes"
+import { useTicketActions } from "../components/TicketActions"
+import { useTicketNotes } from "../components/useTicketNotes"
 import { AlarmJump, TicketAlarms, useTicketAlarms } from "../components/TicketAlarms"
 import { TicketLinks } from "../components/TicketLinks"
 import { isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
@@ -20,7 +21,6 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { AgentActivity } from "../components/AgentActivity"
@@ -33,7 +33,6 @@ import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { useApprovalDecision } from "../runtime/useApprovalDecision"
-import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { ApprovalInbox } from "../components/ApprovalInbox"
 import { isAccessRequest, sameRevision, useApprovalClock, deadline } from "../runtime/approvals"
 import { useShellContext } from "../router"
@@ -43,8 +42,6 @@ import {
   workItemStateLabel,
   approvalsCollection,
   isTerminalWorkItemState,
-  projectWorkItemMutationResponse,
-  runWithResilientRpc,
   workItemsCollection,
 } from "../runtime/openmsp_data"
 
@@ -162,7 +159,6 @@ export function OperatorConsole({
   readonly search: QueueSearch
   readonly onSearchChange: (next: QueueSearch) => void
 }) {
-  const queryClient = useQueryClient()
   const {
     persona,
     selectedTenantId,
@@ -171,7 +167,6 @@ export function OperatorConsole({
     authorizedTenants: tenants,
   } = useShellContext()
 
-  const commands = useCommandAttempts(persona.actorId)
   const decisions = useApprovalDecision(persona.actorId)
   const headingId = useId()
 
@@ -336,72 +331,11 @@ export function OperatorConsole({
     ? tenantNameById.get(activeWorkItem.tenantId) ?? activeWorkItem.tenantId
     : ""
 
-  const transitioning =
-    !!activeWorkItem && commands.pending("state:" + activeWorkItem.id)
-  const handleTransitionState = async (
-    targetState: string,
-    reason: string,
-    target = activeWorkItem,
-  ) => {
-    if (
-      !target ||
-      target.kind === WorkItemKind.SERVICE_ORDER ||
-      isTerminalWorkItemState(target.lifecycleState) ||
-      target.lifecycleState === targetState
-    )
-      return
-    try {
-      const updated = await commands.run(
-        "state:" + target.id,
-        {
-          tenantId: target.tenantId,
-          workItemId: target.id,
-          expectedVersion: target.version,
-          targetLifecycleState: targetState,
-          statusChangeReason: reason,
-          commentMd: reason,
-          commentVisibility: VisibilityTier.TENANT_INTERNAL,
-        },
-        async (body, signal) => {
-          const res = await runWithResilientRpc(
-            "OperationsService.TransitionWorkItem",
-            (c, rpcSignal) =>
-              c.operations.transitionWorkItem(body, { signal: rpcSignal }),
-            signal,
-          )
-          if (
-            !res.workItem ||
-            res.workItem.id !== target.id ||
-            res.workItem.tenantId !== target.tenantId ||
-            res.workItem.version <= target.version ||
-            !res.workItem.lifecycleState
-          )
-            throw new Error(
-              "The ticket change could not be confirmed. Refresh and retry.",
-            )
-          await projectWorkItemMutationResponse(res.workItem, {
-            ephemeralRamOnly: target.ephemeralRamOnly,
-          })
-          return res.workItem
-        },
-      )
-      if (!updated) return
-      setLiveStatus(
-        target.displayKey +
-          " is now " +
-          workItemStateLabel(updated.lifecycleState),
-      )
-      await queryClient.invalidateQueries({
-        queryKey: timelineKey(persona, target),
-      })
-    } catch (err) {
-      setBannerState({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "State transition rejected",
-      })
-    }
-  }
+  const ticketActions = useTicketActions(
+    activeWorkItem,
+    ticketTenant,
+    ticketAlarms.active.length,
+  )
 
   const amendValidation = useMemo(
     () =>
@@ -457,11 +391,6 @@ export function OperatorConsole({
 
   const terminal =
     !!activeWorkItem && isTerminalWorkItemState(activeWorkItem.lifecycleState)
-  const needsCompletion = activeWorkItem?.kind === WorkItemKind.CHANGE
-  const waitState =
-    activeWorkItem?.kind === WorkItemKind.CHANGE
-      ? "WAITING_CUSTOMER"
-      : "AWAITING_CLIENT_SIGN_OFF"
 
   return (
     <div {...stylex.props(ui.page)}>
@@ -557,13 +486,7 @@ export function OperatorConsole({
             anyModalOpen={pinnedModifyApproval !== null || !!traceId}
             selectWorkItem={selectWorkItem}
             setLiveStatus={setLiveStatus}
-            onStartWork={(item) =>
-              void handleTransitionState(
-                "IN_PROGRESS",
-                "Operator started work",
-                item,
-              )
-            }
+            onStartWork={ticketActions.start}
             onFocusQuorum={() => quorumSectionRef.current?.focus()}
           />
         </section>
@@ -620,56 +543,7 @@ export function OperatorConsole({
                   expanded
                 />
               ) : (
-                persona.role !== "client_requester" &&
-                !terminal && (
-                  <div {...stylex.props(ui.actions)}>
-                    {activeWorkItem.lifecycleState !== waitState && (
-                      <Button
-                        compact
-                        disabled={transitioning}
-                        onClick={() =>
-                          void handleTransitionState(
-                            waitState,
-                            "Waiting for customer confirmation",
-                          )
-                        }
-                      >
-                        Await customer
-                      </Button>
-                    )}
-                    {activeWorkItem.lifecycleState !== "IN_PROGRESS" && (
-                      <Button
-                        compact
-                        disabled={transitioning}
-                        onClick={() =>
-                          void handleTransitionState(
-                            "IN_PROGRESS",
-                            "Operator started work",
-                          )
-                        }
-                      >
-                        {activeWorkItem.lifecycleState === waitState
-                          ? "Resume work"
-                          : "Start work"}
-                      </Button>
-                    )}
-                    <Button
-                      compact
-                      variant="primary"
-                      disabled={transitioning}
-                      onClick={() =>
-                        void handleTransitionState(
-                          needsCompletion ? "COMPLETED" : "RESOLVED",
-                          needsCompletion
-                            ? "Operator marked work complete"
-                            : "Operator marked the ticket resolved",
-                        )
-                      }
-                    >
-                      {needsCompletion ? "Mark complete" : "Mark Resolved"}
-                    </Button>
-                  </div>
-                )
+                ticketActions.controls
               )}
 
               <AlarmJump data={ticketAlarms} />

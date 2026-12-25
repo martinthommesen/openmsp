@@ -56,3 +56,50 @@ it("retires prepared commands on scope changes, even after returning to the same
   await returned.run("save", request, send)
   expect(send).toHaveBeenCalledTimes(1)
 })
+
+it("cancels just the departing draft and keeps its request key if the reply was lost", async () => {
+  let commands!: ReturnType<typeof useCommandAttempts>
+  function Form({ slot }: { slot: string }) {
+    const current = useCommandAttempts("owner")
+    const { cancel } = current
+    useLayoutEffect(() => {
+      commands = current
+    })
+    useLayoutEffect(() => () => cancel(slot), [cancel, slot])
+    return null
+  }
+  const root = createRoot(document.createElement("div"))
+  const render = (slot: string) =>
+    act(async () => {
+      root.render(<Form slot={slot} />)
+    })
+  await render("A")
+  let first!: Promise<unknown>,
+    original!: string,
+    signal!: AbortSignal,
+    finish!: (v: string) => void
+  const request = { tenantId: "A", title: "Print queue" }
+  await act(async () => {
+    first = commands.run("A", request, (body, s) => {
+      original = body.idempotencyKey
+      signal = s
+      return new Promise<string>((resolve) => {
+        finish = resolve
+      })
+    })
+  })
+  await render("A")
+  expect(signal.aborted).toBe(false)
+  await render("B")
+  expect(signal.aborted).toBe(true)
+  await render("A")
+  expect(commands.isRetry("A", request)).toBe(true)
+  let key: string | undefined
+  await act(async () => {
+    key = await commands.run("A", request, async (body) => body.idempotencyKey)
+  })
+  expect(key).toBe(original)
+  finish("late")
+  await expect(first).resolves.toBeUndefined()
+  await act(async () => root.unmount())
+})

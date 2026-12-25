@@ -1,7 +1,13 @@
 import { commandPayload } from "./json_compare"
 import { Code } from "@connectrpc/connect"
 import { RpcCallError, newUuidV7 } from "@openmsp/rpc-contracts"
-import { useLayoutEffect, useMemo, useReducer, useRef } from "react"
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+} from "react"
 
 type Attempt = {
   readonly payload: string
@@ -86,13 +92,16 @@ export function useCommandAttempts(owner: string) {
     }
   }
 
-  function cancel(slot: string) {
-    const attempt = attempts.get(slot)
-    if (!attempt?.controller) return
-    attempt.controller.abort()
-    attempt.controller = undefined
-    update()
-  }
+  const cancel = useCallback(
+    (slot: string) => {
+      const attempt = attempts.get(slot)
+      if (!attempt?.controller) return
+      attempt.controller.abort()
+      attempt.controller = undefined
+      update()
+    },
+    [attempts],
+  )
 
   function isRetry(slot: string, request: object) {
     const attempt = attempts.get(slot)

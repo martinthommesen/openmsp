@@ -978,7 +978,7 @@ const resolveApiBaseUrl = (): string => {
 
 export const API_BASE_URL = resolveApiBaseUrl()
 
-const personaCacheKey = (p: ActivePersona): string =>
+export const personaCacheKey = (p: ActivePersona): string =>
   `${p.actorId}|${p.role}|${p.boundTenantId ?? ""}`
 
 async function sessionBearer(

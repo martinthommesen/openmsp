@@ -19,7 +19,6 @@ import {
   Button,
   ClientPortalBrandScope,
   InlineAlert,
-  LiveStatusRegion,
   StatusBadge,
 } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -32,6 +31,7 @@ import React, {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react"
@@ -42,6 +42,7 @@ import { DynamicBlueprintForm } from "../components/DynamicBlueprintForm"
 import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
 import { ApprovalInbox } from "../components/ApprovalInbox"
+import { confirmedCreation } from "../runtime/ticketActions"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useShellContext } from "../router"
 import {
@@ -52,6 +53,7 @@ import {
   getControlPlaneAuthConfig,
   isTerminalWorkItemState,
   isWorkspaceEligibleRole,
+  personaCacheKey,
   projectWorkItemMutationResponse,
   reconcileRequesterWorkItems,
   listTenantUsageStatements,
@@ -220,6 +222,10 @@ const DEFAULT_PORTAL_DRAFT: PortalScopedDraft = {
   affectedService: "",
 }
 
+function focusReceipt(element: HTMLDivElement | null) {
+  if (document.activeElement === document.body) element?.focus()
+}
+
 export function ClientPortal() {
   const {
     persona,
@@ -229,7 +235,8 @@ export function ClientPortal() {
     selectedTenantId,
   } = useShellContext()
   const notesFor = useTicketNotes()
-  const submissions = useCommandAttempts(persona.actorId)
+  const submissions = useCommandAttempts(personaCacheKey(persona))
+  const { cancel } = submissions
   const authCfg = getControlPlaneAuthConfig()
 
   const orgSelectId = useId()
@@ -255,7 +262,7 @@ export function ClientPortal() {
     fields: Record<string, unknown>
   }>()
   const pendingIntent = useRef<AbortController | null>(null)
-  const activeScope = useRef("")
+  const [ticketError, setTicketError] = useState<string>()
   const [reading, setReading] = useState<string>()
   const [citedKnowledge, setCitedKnowledge] = useState<
     ReadonlyArray<KnowledgeEntrySummary>
@@ -273,7 +280,6 @@ export function ClientPortal() {
 
   const [intentFeedback, setIntentFeedback] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
-  const [statusMsg, setStatusMsg] = useState<string>("")
 
   const { data: liveWorkItems } = useLiveQuery(workItemsCollection)
   const { data: liveApprovals } = useLiveQuery(approvalsCollection)
@@ -314,6 +320,8 @@ export function ClientPortal() {
     })
   }, [directoryStatus, authorizedTenants, persona.actorId, persona.role])
 
+  const draft = useMemo(() => ({ key: draftScopeKey }), [draftScopeKey])
+  const activeScope = useRef<typeof draft | null>(null)
   const ticketSubmitting = submissions.pending(draftScopeKey)
   const currentDraft = draftsByScope[draftScopeKey] ?? DEFAULT_PORTAL_DRAFT
 
@@ -332,22 +340,23 @@ export function ClientPortal() {
   )
 
   useLayoutEffect(() => {
-    activeScope.current = draftScopeKey
+    activeScope.current = draft
+    setTicketError(undefined)
     setHistoryId(null)
     setSelectedWorkItemForFiles(null)
     setSuggestion(undefined)
     setSelection(undefined)
     setSubmittedOrder(undefined)
     setSearching(false)
-    setStatusMsg("")
     setCitedKnowledge([])
     setReading(undefined)
     setIntentFeedback(null)
     setFormError(null)
     return () => {
-      activeScope.current = ""
+      activeScope.current = null
+      cancel(draft.key)
     }
-  }, [draftScopeKey])
+  }, [draft, cancel])
 
   const cfsQuery = useQuery({
     queryKey: [...topologyScope(persona, effectiveTenantId), "portal-services"],
@@ -447,7 +456,9 @@ export function ClientPortal() {
   const orderRevision = revisionFor(selected)
   const catalogChanged = !!pinned && pinned.revision !== orderRevision
   const activeBlueprint = catalogChanged ? undefined : selected
-  const orderSubmitting = submissions.pending(pinned?.revision ?? orderRevision)
+  const orderSlot = pinned?.revision ?? orderRevision
+  const orderSubmitting = submissions.pending(orderSlot)
+  useLayoutEffect(() => () => cancel(orderSlot), [cancel, orderSlot])
   const choose = (entry: Blueprint) => {
     setSelection({
       scope: draftScopeKey,
@@ -545,6 +556,7 @@ export function ClientPortal() {
     request: Parameters<OpenMspClients["operations"]["createWorkItem"]>[0],
     slot: string,
   ) => {
+    if (activeScope.current !== draft) return
     const item = await submissions.run(slot, request, async (body, signal) => {
       const { workItem } = await runWithResilientRpc(
         "OperationsService.CreateWorkItem",
@@ -552,12 +564,14 @@ export function ClientPortal() {
           c.operations.createWorkItem(body, { signal: rpcSignal }),
         signal,
       )
-      if (!workItem?.id || workItem.tenantId !== request.tenantId)
+      signal.throwIfAborted()
+      const saved = confirmedCreation(request, workItem)
+      if (!saved)
         throw new Error("The server did not confirm creation. Please retry.")
-      await projectWorkItemMutationResponse(workItem)
-      return workItem
+      await projectWorkItemMutationResponse(saved)
+      return saved
     })
-    if (!item || activeScope.current !== draftScopeKey) return
+    if (!item || activeScope.current !== draft) return
     setSelectedWorkItemForFiles(item.id)
     return item
   }
@@ -614,10 +628,9 @@ export function ClientPortal() {
         setSuggestion(undefined)
         patchCurrentDraft({ relatedService: "" })
         setIntentFeedback(null)
-        setStatusMsg(`Submitted service order ${item.displayKey}`)
       }
     } catch (err) {
-      if (activeScope.current !== draftScopeKey) return
+      if (activeScope.current !== draft) return
       throw new Error(
         "Could not confirm the order. Your entries are saved in this form. " +
           (err instanceof Error ? err.message : "Try again."),
@@ -633,6 +646,7 @@ export function ClientPortal() {
     if (!trimmedTitle) return
 
     const capturedScope = draftScopeKey
+    setTicketError(undefined)
     const capturedDescription =
       currentDraft.supportDescription.trim() || trimmedTitle
     const impactedUris = affectedService ? [affectedService] : []
@@ -665,13 +679,11 @@ export function ClientPortal() {
       setIntentFeedback(
         `Opened Support Ticket ${item.displayKey}. You can attach diagnostic files below.`,
       )
-      setStatusMsg(`Opened support ticket ${item.displayKey}`)
     } catch (err) {
-      if (activeScope.current !== capturedScope) return
-      setFormError(
-        err instanceof Error
-          ? `Support ticket could not be submitted (${err.message}). Your draft has been preserved; retry when connectivity returns.`
-          : "Support ticket could not be submitted. Your draft has been preserved; retry when connectivity returns.",
+      if (activeScope.current !== draft) return
+      setTicketError(
+        "Could not confirm the ticket. Your draft is here. Retry without changing it to avoid opening a second ticket." +
+          (err instanceof Error ? ` ${err.message}` : ""),
       )
     }
   }
@@ -707,7 +719,6 @@ export function ClientPortal() {
       primaryColorHex={activeTenant?.whiteLabelConfig?.primaryColorHex}
     >
       <div {...stylex.props(styles.portalShell)}>
-        <LiveStatusRegion message={statusMsg} />
 
         <header {...stylex.props(styles.header)}>
           <div {...stylex.props(ui.brand)}>
@@ -778,11 +789,13 @@ export function ClientPortal() {
             </p>
           )}
           {intentFeedback ? (
-            <InlineAlert
-              tone="healthy"
-              message={intentFeedback}
-              onDismiss={() => setIntentFeedback(null)}
-            />
+            <div ref={focusReceipt} tabIndex={-1} {...stylex.props(ui.wrap)}>
+              <InlineAlert
+                tone="healthy"
+                message={intentFeedback}
+                onDismiss={() => setIntentFeedback(null)}
+              />
+            </div>
           ) : null}
 
           {formError ? (
@@ -1016,6 +1029,7 @@ export function ClientPortal() {
                     onClick={() => {
                       pendingIntent.current?.abort()
                       setFormError(null)
+                      setTicketError(undefined)
                       setShowSupportTicketComposer((prev) => !prev)
                     }}
                   >
@@ -1089,7 +1103,6 @@ export function ClientPortal() {
                               setIntentFeedback(
                                 `Marked “${cite.title}” as helpful. No ticket was opened.`,
                               )
-                              setStatusMsg("Resolved via knowledge article")
                             }}
                           >
                             This solved my issue
@@ -1120,6 +1133,7 @@ export function ClientPortal() {
                     method="post"
                     aria-label="Open a support ticket"
                     onSubmit={(e) => void handleCreateSupportTicket(e)}
+                    onChange={() => setTicketError(undefined)}
                     {...stylex.props(styles.intentStack)}
                   >
                     <label htmlFor={ticketTitleId} {...stylex.props(ui.label)}>
@@ -1130,6 +1144,8 @@ export function ClientPortal() {
                         name="title"
                         type="text"
                         required
+                        pattern=".*\S.*"
+                        title="Enter a brief summary of the issue."
                         value={currentDraft.supportTitle}
                         onChange={(e) =>
                           patchCurrentDraft({ supportTitle: e.target.value })
@@ -1163,18 +1179,21 @@ export function ClientPortal() {
                         patchCurrentDraft({ affectedService })
                       }
                     />
+                    {ticketError && (
+                      <InlineAlert
+                        tone="error"
+                        message={ticketError}
+                        onDismiss={() => setTicketError(undefined)}
+                      />
+                    )}
                     <div>
                       <Button
                         type="submit"
                         variant="primary"
-                        disabled={
-                          ticketSubmitting ||
-                          !effectiveTenantId ||
-                          !currentDraft.supportTitle.trim()
-                        }
+                        disabled={ticketSubmitting || !effectiveTenantId}
                       >
                         {ticketSubmitting
-                          ? "Submitting Support Ticket..."
+                          ? "Opening ticket…"
                           : "Create Support Ticket"}
                       </Button>
                     </div>
@@ -1255,7 +1274,7 @@ export function ClientPortal() {
                       </>
                     )}
                     {submittedOrder ? (
-                      <div {...stylex.props(ui.formStack)}>
+                      <div ref={focusReceipt} tabIndex={-1} {...stylex.props(ui.formStack)}>
                         <InlineAlert
                           tone="healthy"
                           message={`Order ${submittedOrder} was submitted. Check its progress in Tickets and orders.`}

@@ -1303,7 +1303,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               displayKey: "FB-INC-1042",
               title:
                 "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
-              lifecycleState: "COMPLETED",
+              kind: WorkItemKind.TROUBLE_TICKET,
+              lifecycleState: capturedTransitions.length === 1 ? "COMPLETED" : "RESOLVED",
               severity: SeverityLevel.CRITICAL,
               priority: 1,
               visibility: VisibilityTier.PUBLIC_REQUESTER,
@@ -1483,22 +1484,36 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       DEMO_IDS.approvalApr501,
     )
 
-    // W05: Clicking "Mark Resolved" sends expectedVersion and applies canonical server state "COMPLETED"!
-    const resolveBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Mark Resolved",
-    )!
-    await act(async () => {
-      resolveBtn.click()
-    })
+    // A mismatched receipt cannot dismiss the review or replace a live ticket.
+    const resolveButton = (label: string) =>
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === label,
+      )!
+    const ticket = () => workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)!
+    await act(async () => resolveButton("Resolve ticket…").click())
+    expect(capturedTransitions).toHaveLength(0)
+    const summary = host.querySelector<HTMLTextAreaElement>("dialog textarea")!
+    await act(async () => setControlValue(summary, "  Checkout recovered  "))
+    await act(async () => resolveButton("Resolve ticket").click())
+    await waitForText(host, "Could not confirm the change")
+    expect(ticket().version).toBe(2n)
     expect(capturedTransitions.length).toBe(1)
-    expect(capturedTransitions[0]?.["expectedVersion"]).toBe(2n)
+    expect(capturedTransitions[0]).toMatchObject({
+      expectedVersion: 2n,
+      statusChangeReason: "Checkout recovered",
+      targetLifecycleState: "RESOLVED",
+    })
+    expect(capturedTransitions[0]?.idempotencyKey).toBeTruthy()
+    expect(summary.value.trim()).toBe("Checkout recovered")
+    await act(async () => resolveButton("Retry change").click())
+    expect(capturedTransitions).toHaveLength(2)
+    expect(capturedTransitions[1]).toEqual(capturedTransitions[0])
     await act(async () => {
-      await vi.waitFor(() =>
-        expect(
-          workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)
-            ?.lifecycleState,
-        ).toBe("COMPLETED"),
-      )
+      await vi.waitFor(() => expect(ticket()).toMatchObject({
+        lifecycleState: "RESOLVED",
+        version: 3n,
+        visibility: VisibilityTier.PUBLIC_REQUESTER,
+      }))
     })
 
     // W07: Note draft on FB-INC-1042 does NOT leak onto OL-ORD-2018 when switching via W19 route navigation!
@@ -1535,7 +1550,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(noteArea.value).toBe("Newer diagnosis")
     expect(
       Array.from(host.querySelectorAll("button")).some(
-        (b) => b.textContent === "Mark Resolved",
+        (b) => b.textContent === "Resolve ticket…",
       ),
     ).toBe(false)
 
@@ -1557,7 +1572,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         new KeyboardEvent("keydown", { key: "a", bubbles: true }),
       )
     })
-    expect(capturedTransitions).toHaveLength(1)
+    expect(capturedTransitions).toHaveLength(2)
     expect(host.textContent).toContain("Fulfillment manages order status")
     const noteAreaAfterSwitch = host.querySelector<HTMLTextAreaElement>(
       'textarea[placeholder="Diagnostic finding or client update"]',
@@ -1910,7 +1925,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         .closest("form")!
         .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
-    await waitForText(host, "Your draft has been preserved")
+    await waitForText(host, "Could not confirm the ticket. Your draft is here.")
     expect(summaryInput.value).toBe("Gateway 503 during peak checkout")
     expect(host.textContent).not.toContain("ORD-")
 
