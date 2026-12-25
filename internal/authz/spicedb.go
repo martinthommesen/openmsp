@@ -398,38 +398,28 @@ func (s *SpiceDBEngine) LookupAuthorizedTenants(ctx context.Context, subjectType
 	return s.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
 }
 
-func (s *SpiceDBEngine) PurgeTeamRelationships(ctx context.Context, teamID string) (string, error) {
-	if strings.TrimSpace(teamID) == "" {
-		return "", nil
+func (s *SpiceDBEngine) PurgeDirectoryObject(ctx context.Context, kind, objectID string) (string, error) {
+	if err := validateDirectoryObject(kind, objectID); err != nil {
+		return "", err
+	}
+	// Match the subject types in schema.zed, including team#membership on
+	// watchers and assigned teams and unit managers reached through a sub-unit.
+	parents := []string{TypeWorkItem}
+	if kind == TypeTeam {
+		parents = append(parents, TypeTenantOrg, TypeTeam, TypeSubUnit, TypeCustomerFacingService, TypeProviderOrg)
+	}
+	filters := []*pb.RelationshipFilter{{ResourceType: kind, OptionalResourceId: objectID}}
+	for _, parent := range parents {
+		filters = append(filters, &pb.RelationshipFilter{ResourceType: parent, OptionalSubjectFilter: &pb.SubjectFilter{SubjectType: kind, OptionalSubjectId: objectID}})
 	}
 	var zed string
-	resp1, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
-		RelationshipFilter: &pb.RelationshipFilter{
-			ResourceType:       TypeTeam,
-			OptionalResourceId: teamID,
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("spicedb PurgeTeamRelationships(resource %s): %w", teamID, err)
-	}
-	if resp1.GetDeletedAt() != nil {
-		zed = s.recordZed(resp1.GetDeletedAt().GetToken())
-	}
-	for _, resType := range []string{TypeTenantOrg, TypeTeam} {
-		resp2, err2 := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{
-			RelationshipFilter: &pb.RelationshipFilter{
-				ResourceType: resType,
-				OptionalSubjectFilter: &pb.SubjectFilter{
-					SubjectType:       TypeTeam,
-					OptionalSubjectId: teamID,
-				},
-			},
-		})
-		if err2 != nil {
-			return "", fmt.Errorf("spicedb PurgeTeamRelationships(subject %s on %s): %w", teamID, resType, err2)
+	for _, filter := range filters {
+		resp, err := s.client.DeleteRelationships(ctx, &pb.DeleteRelationshipsRequest{RelationshipFilter: filter})
+		if err != nil {
+			return "", fmt.Errorf("remove %s relationships from %s: %w", kind, filter.ResourceType, err)
 		}
-		if resp2.GetDeletedAt() != nil {
-			zed = s.recordZed(resp2.GetDeletedAt().GetToken())
+		if resp.GetDeletedAt() != nil {
+			zed = s.recordZed(resp.GetDeletedAt().GetToken())
 		}
 	}
 	return zed, nil

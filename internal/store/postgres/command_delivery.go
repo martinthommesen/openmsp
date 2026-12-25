@@ -65,6 +65,50 @@ func queueDeliveryTx(ctx context.Context, tx pgx.Tx, opID, tenantID string, orde
 	return err
 }
 
+// An assignment edit revokes access to one ticket. A directory deletion
+// or membership removal can also affect watchers and nested groups that
+// have no SQL reference to the ticket. Withhold shared grants until those
+// changes finish. The requester still has access through ownership.
+type PendingAssignments struct {
+	Tickets   map[string]bool
+	Directory bool
+}
+
+func (s *Store) PendingAssignmentChanges(ctx context.Context, tenant, actor string) (PendingAssignments, error) {
+	var pending PendingAssignments
+	err := s.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT COALESCE(payload->>'ticket','')
+    FROM public.command_deliveries
+   WHERE tenant_id=$1 AND ordering_key=$1 AND (
+         payload->>'action' IN ('purge_team','purge_sub_unit') OR
+        (payload->>'action'='write_relationships' AND payload ? 'delete' AND
+          (payload ? 'ticket' OR payload->'delete' @> jsonb_build_array(jsonb_build_object(
+             'ResourceType','team','SubjectType','user','SubjectID',$2::text
+          ))))
+   )`, tenant, actor)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ticket string
+			if err := rows.Scan(&ticket); err != nil {
+				return err
+			}
+			if ticket == "" {
+				pending.Directory = true
+				continue
+			}
+			if pending.Tickets == nil {
+				pending.Tickets = make(map[string]bool)
+			}
+			pending.Tickets[ticket] = true
+		}
+		return rows.Err()
+	})
+	return pending, err
+}
+
 // DeliverCommand completes the requested operation in each required order. A caller
 // that loses its response can retry without reissuing the database mutation.
 func (s *Store) DeliverCommand(ctx context.Context, operationID string, deliver DeliveryHandler) error {

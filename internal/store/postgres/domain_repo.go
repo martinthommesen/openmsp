@@ -396,67 +396,6 @@ func (s *Store) HasExistingWorkItems(ctx context.Context, sess SessionContext) (
 	return exists, err
 }
 
-func (s *Store) UpsertSubUnit(ctx context.Context, sess SessionContext, su *v1.SubUnit) (*v1.SubUnit, error) {
-	if su.Id == "" || !id.IsUUID(su.Id) {
-		su.Id = id.NewV7()
-	}
-	kind := strings.TrimSpace(su.UnitKind)
-	if kind == "" {
-		kind = "department"
-	}
-	var createdAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.sub_units (id, tenant_id, slug, name, unit_kind)
-			VALUES ($1::UUID, $2::UUID, $3, $4, $5)
-			ON CONFLICT (tenant_id, slug) DO UPDATE
-			   SET name = EXCLUDED.name,
-			       unit_kind = EXCLUDED.unit_kind
-			RETURNING id::TEXT, created_at
-		`, su.Id, su.TenantId, su.Slug, su.Name, kind).Scan(&su.Id, &createdAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	su.UnitKind = kind
-	su.CreatedAt = timestamppb.New(createdAt)
-	return su, nil
-}
-
-func (s *Store) ListSubUnits(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.SubUnit, error) {
-	var out []*v1.SubUnit
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, slug, name, unit_kind, created_at
-			  FROM public.sub_units
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY slug ASC
-		`, strings.TrimSpace(tenantID))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var su v1.SubUnit
-			var createdAt time.Time
-			if err := rows.Scan(&su.Id, &su.TenantId, &su.Slug, &su.Name, &su.UnitKind, &createdAt); err != nil {
-				return err
-			}
-			su.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, &su)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) DeleteSubUnit(ctx context.Context, sess SessionContext, tenantID, subUnitID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `DELETE FROM public.sub_units WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, subUnitID)
-		return err
-	})
-}
-
 // =============================================================================
 // Blueprints, Layer-2 Overrides, Calendars, SLAs, Maintenance Windows
 // =============================================================================

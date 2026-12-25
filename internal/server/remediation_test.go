@@ -142,6 +142,19 @@ func exerciseIncidentResolution(t *testing.T, ctx context.Context, cp *ControlPl
 		if _, err := conn.Exec(ctx, `UPDATE agent_executions SET last_trace_step_index=last_trace_step_index+1 WHERE tenant_id=$1 AND id=$2`, tenant, exID); err != nil {
 			t.Fatal(err)
 		}
+	} else {
+		// Granting the new assignee can fail. Leave the alarms and execution
+		// untouched so that retrying the command completes the whole change.
+		req.AssigneePseudonymId = proto.String(id.NewV7())
+		authz := cp.State.Authz
+		cp.State.Authz = unavailableAuthz{authz}
+		_, err := transition()
+		cp.State.Authz = authz
+		if err == nil {
+			t.Fatal("expected the new assignment to fail")
+		}
+		execStatus("WAITING_CHANGE")
+		checkActive(n)
 	}
 	slices.Sort(ids)
 	res, err := transition()

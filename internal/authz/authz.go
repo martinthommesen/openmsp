@@ -89,8 +89,8 @@ type Engine interface {
 	// during cryptographic tenant offboarding/shredding.
 	PurgeTenantRelationships(ctx context.Context, tenantID string) (zedToken string, err error)
 
-	// PurgeTeamRelationships deletes all SpiceDB relationships targeting or referencing `team:<teamID>`.
-	PurgeTeamRelationships(ctx context.Context, teamID string) (zedToken string, err error)
+	// PurgeDirectoryObject removes an individual team or sub-unit as a resource and as a subject.
+	PurgeDirectoryObject(ctx context.Context, kind, objectID string) (zedToken string, err error)
 
 	// CheckPermission evaluates a Zanzibar permission check at the requested ConsistencyMode
 	// (`at_least_as_fresh` or `fully_consistent`), passing `now` into `jit_window_active` caveats.
@@ -563,15 +563,21 @@ func (e *EmbeddedEngine) LookupAuthorizedTenants(ctx context.Context, subjectTyp
 	return e.LookupAuthorizedResources(ctx, TypeTenantOrg, subjectType, subjectID, permission, mode, minZedToken, now)
 }
 
-func (e *EmbeddedEngine) PurgeTeamRelationships(_ context.Context, teamID string) (string, error) {
-	if strings.TrimSpace(teamID) == "" {
-		return "", nil
+func validateDirectoryObject(kind, objectID string) error {
+	if (kind != TypeTeam && kind != TypeSubUnit) || !id.IsUUID(objectID) {
+		return errors.New("expected a team or sub-unit ID")
+	}
+	return nil
+}
+
+func (e *EmbeddedEngine) PurgeDirectoryObject(_ context.Context, kind, objectID string) (string, error) {
+	if err := validateDirectoryObject(kind, objectID); err != nil {
+		return "", err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for k, t := range e.tuples {
-		if (t.ResourceType == TypeTeam && t.ResourceID == teamID) ||
-			(t.SubjectType == TypeTeam && t.SubjectID == teamID) {
+		if (t.ResourceType == kind && t.ResourceID == objectID) || (t.SubjectType == kind && t.SubjectID == objectID) {
 			delete(e.tuples, k)
 		}
 	}

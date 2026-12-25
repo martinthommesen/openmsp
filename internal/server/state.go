@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1573,44 +1574,6 @@ func (s *State) ResolveTenantIDContext(ctx context.Context, idOrSlug string) str
 	return trimmed
 }
 
-// ResolveTeamIDLocked resolves a team UUID or slug within a tenant in memory mode.
-func (s *State) ResolveTeamIDLocked(tenantID, teamIDOrSlug string) string {
-	trimmed := strings.TrimSpace(teamIDOrSlug)
-	if trimmed == "" {
-		return ""
-	}
-	slugCandidate := strings.TrimPrefix(trimmed, "team-")
-	for _, tm := range s.teams[tenantID] {
-		if tm.Id == trimmed || strings.EqualFold(tm.Slug, trimmed) || strings.EqualFold(tm.Slug, slugCandidate) {
-			return tm.Id
-		}
-	}
-	return ""
-}
-
-func (s *State) ResolveTeamIDContext(ctx context.Context, sess postgres.SessionContext, tenantID, teamIDOrSlug string) string {
-	trimmed := strings.TrimSpace(teamIDOrSlug)
-	if trimmed == "" {
-		return ""
-	}
-	if s.PGStore != nil {
-		teams, err := s.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
-		if err != nil {
-			return ""
-		}
-		slugCandidate := strings.TrimPrefix(trimmed, "team-")
-		for _, tm := range teams {
-			if tm.Id == trimmed || strings.EqualFold(tm.Slug, trimmed) || strings.EqualFold(tm.Slug, slugCandidate) {
-				return tm.Id
-			}
-		}
-		return ""
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.ResolveTeamIDLocked(tenantID, trimmed)
-}
-
 func (s *State) nextConsistency() *v1.ConsistencyMetadata {
 	zed := s.zedCounter.Add(1)
 	zedTok := s.CurrentZedToken()
@@ -1685,68 +1648,37 @@ func (s *State) sessionFromTenants(ctx context.Context, caller CallerPrincipal, 
 	sess := sessionFromAuthMap(caller, authMap, provID, writeTenantID)
 
 	if caller.Role == "client_requester" && s.Authz != nil {
+		// Read the delivery queue first. A fully consistent lookup then
+		// observes all revocations that left the queue before this read,
+		// including changes delivered by a different control plane replica.
+		var pending postgres.PendingAssignments
+		if s.PGStore != nil && authMap[caller.BoundTenantID] {
+			var err error
+			pending, err = s.PGStore.PendingAssignmentChanges(ctx, caller.BoundTenantID, caller.SubjectID)
+			if err != nil {
+				return postgres.SessionContext{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("check pending ticket assignments: %w", err))
+			}
+			if pending.Directory {
+				return sess, nil
+			}
+			fullyConsistent = true
+		}
 		mode, tok := s.authzConsistency(fullyConsistent, minZed)
 		wiIDs, zed, lErr := s.Authz.LookupAuthorizedResources(ctx, authz.TypeWorkItem, authz.TypeUser, caller.SubjectID, "view", mode, tok, time.Now().UTC())
 		if lErr != nil {
 			return postgres.SessionContext{}, connect.NewError(connect.CodeUnavailable, fmt.Errorf("load requester ticket visibility: %w", lErr))
 		}
 		s.RecordZedToken(zed)
+		if len(pending.Tickets) > 0 {
+			wiIDs = slices.DeleteFunc(wiIDs, func(id string) bool { return pending.Tickets[id] })
+		}
 		sess.RequesterVisibleWorkItemIDs = wiIDs
 	}
 	return sess, nil
 }
 
-// SyncWorkItemAuthzTuples keeps SpiceDB `work_item` relationships synchronized with PostgreSQL / memory mutations.
-func (s *State) SyncWorkItemAuthzTuples(ctx context.Context, wi *v1.WorkItem) error {
-	if s.Authz == nil || wi == nil || wi.Id == "" || wi.TenantId == "" {
-		return nil
-	}
-	rels := []authz.Relationship{
-		{ResourceType: authz.TypeWorkItem, ResourceID: wi.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: wi.TenantId},
-	}
-	if reqID := strings.TrimSpace(wi.RequesterPseudonymId); reqID != "" {
-		rels = append(rels, authz.Relationship{
-			ResourceType: authz.TypeWorkItem,
-			ResourceID:   wi.Id,
-			Relation:     "requester",
-			SubjectType:  authz.TypeUser,
-			SubjectID:    id.CanonicalOrV5("actor", reqID),
-		})
-	}
-	if suID := strings.TrimSpace(wi.SubUnitId); suID != "" && id.IsUUID(suID) {
-		rels = append(rels, authz.Relationship{
-			ResourceType: authz.TypeWorkItem,
-			ResourceID:   wi.Id,
-			Relation:     "sub_unit",
-			SubjectType:  authz.TypeSubUnit,
-			SubjectID:    suID,
-		})
-	}
-	if teamID := strings.TrimSpace(wi.AssignedTeamId); teamID != "" && id.IsUUID(teamID) {
-		rels = append(rels, authz.Relationship{
-			ResourceType:    authz.TypeWorkItem,
-			ResourceID:      wi.Id,
-			Relation:        "assigned_team",
-			SubjectType:     authz.TypeTeam,
-			SubjectID:       teamID,
-			SubjectRelation: "membership",
-		})
-	}
-	if assigneeID := strings.TrimSpace(wi.AssigneePseudonymId); assigneeID != "" {
-		rels = append(rels, authz.Relationship{
-			ResourceType: authz.TypeWorkItem,
-			ResourceID:   wi.Id,
-			Relation:     "assignee",
-			SubjectType:  authz.TypeUser,
-			SubjectID:    id.CanonicalOrV5("actor", assigneeID),
-		})
-	}
-	return s.updateRelationships(ctx, wi.TenantId, rels, false)
-}
-
-// CanCallerViewWorkItem enforces both vertical `VisibilityTier` boundaries AND `Hardening-Q6`
-// horizontal requester isolation (`client_requester` can ONLY read `PUBLIC_REQUESTER` work items
-// where they are the `requester_pseudonym_id` or hold an explicit SpiceDB `work_item#view` grant).
+// Requester access requires public visibility and either ownership or a
+// current relationship to the ticket in the same tenant.
 func (s *State) CanCallerViewWorkItem(ctx context.Context, caller CallerPrincipal, wi *v1.WorkItem) bool {
 	if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
 		return false

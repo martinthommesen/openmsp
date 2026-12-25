@@ -434,7 +434,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("B05 VIOLATION: deleting assigned team failed (expected PG15 column-scoped ON DELETE SET NULL): %v", err)
 	}
 	b05After, err := pgStore.GetWorkItem(ctx, b05Sess, id.DemoTenantFjordBankID, b05WI.Id)
-	if err != nil || b05After.AssignedTeamId != "" || b05After.TenantId != id.DemoTenantFjordBankID {
+	if err != nil || b05After.AssignedTeamId != "" || b05After.TenantId != id.DemoTenantFjordBankID || b05After.Version != 2 {
 		t.Fatalf("B05: expected ticket retained with cleared assigned_team_id after team delete, got %+v err=%v", b05After, err)
 	}
 
@@ -1817,6 +1817,49 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engine.Close()
+	t.Run("ticket relationships after team and sub-unit deletion", func(t *testing.T) {
+		tenant, team, unit, user := id.NewV7(), id.NewV7(), id.NewV7(), id.NewV7()
+		assigned, watching, managed, owned := id.NewV7(), id.NewV7(), id.NewV7(), id.NewV7()
+		member := authz.Relationship{ResourceType: authz.TypeTeam, ResourceID: team, Relation: "member", SubjectType: authz.TypeUser, SubjectID: user}
+		manager := authz.Relationship{ResourceType: authz.TypeSubUnit, ResourceID: unit, Relation: "unit_manager", SubjectType: authz.TypeUser, SubjectID: user}
+		grants := []authz.Relationship{member, manager,
+			{ResourceType: authz.TypeTenantOrg, ResourceID: tenant, Relation: "client_requester", SubjectType: authz.TypeUser, SubjectID: user},
+			{ResourceType: authz.TypeWorkItem, ResourceID: assigned, Relation: "assigned_team", SubjectType: authz.TypeTeam, SubjectID: team, SubjectRelation: "membership"},
+			{ResourceType: authz.TypeWorkItem, ResourceID: watching, Relation: "watcher", SubjectType: authz.TypeTeam, SubjectID: team, SubjectRelation: "membership"},
+			{ResourceType: authz.TypeWorkItem, ResourceID: managed, Relation: "sub_unit", SubjectType: authz.TypeSubUnit, SubjectID: unit},
+			{ResourceType: authz.TypeWorkItem, ResourceID: owned, Relation: "requester", SubjectType: authz.TypeUser, SubjectID: user},
+		}
+		tickets := []string{assigned, watching, managed, owned}
+		for _, ticket := range tickets {
+			grants = append(grants, authz.Relationship{ResourceType: authz.TypeWorkItem, ResourceID: ticket, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenant})
+		}
+		check := func(ticket string, want bool) {
+			t.Helper()
+			ok, _, err := engine.CheckPermission(ctx, authz.CheckRequest{ResourceType: authz.TypeWorkItem, ResourceID: ticket, Permission: "view", SubjectType: authz.TypeUser, SubjectID: user, Consistency: authz.ConsistencyFullyConsistent})
+			if err != nil || ok != want {
+				t.Errorf("ticket %s: want view=%t, got %t (%v)", ticket, want, ok, err)
+			}
+		}
+		if _, err := engine.WriteRelationships(ctx, authz.Changes{Touch: grants}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ticket := range tickets {
+			check(ticket, true)
+		}
+		if _, err := engine.PurgeDirectoryObject(ctx, authz.TypeTeam, team); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.PurgeDirectoryObject(ctx, authz.TypeSubUnit, unit); err != nil {
+			t.Fatal(err)
+		}
+		// A delayed membership touch must not resurrect an assignment to a deleted object.
+		if _, err := engine.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{member, manager}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ticket := range tickets {
+			check(ticket, ticket == owned)
+		}
+	})
 	rootCheck := authz.CheckRequest{ResourceType: authz.TypeTenantOrg, ResourceID: prodRes.RootInfraTenantID, Permission: "msp_operator", SubjectType: authz.TypeUser, SubjectID: validProdOpts.InitialPlatformAdmin, Consistency: authz.ConsistencyFullyConsistent}
 	if ok, _, err := engine.CheckPermission(ctx, rootCheck); err != nil || !ok {
 		t.Fatalf("initial root policy: allowed %v, error %v", ok, err)

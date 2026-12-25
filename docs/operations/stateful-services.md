@@ -52,6 +52,24 @@ Before migration 020, pause dispatchers and allow in-flight callbacks to finish.
 
 Expect at-least-once delivery. Deduplicate on CloudEvents `source` and `id`. The HTTP `Idempotency-Key` equals the event ID and stays stable across retries and manual replays. Verify each attempt with the delivery timestamp in its header. Event time records enqueue time. A dead-letter replay requeues the selected subscription and may send a first batch immediately. Check the delivery list for the final outcome.
 
+## Ticket assignments and access
+
+Before deploying, pause ticket and directory writers. [Drain authorization deliveries](#command-retries-and-external-delivery) and back up the relationships in SpiceDB. Compare each `work_item` with its row in `public.work_items`. Reconcile only these five relationships. An empty assignment has no relationship. Preserve independent grants such as `watcher`.
+
+| Relationship | Authoritative column | Subject |
+| --- | --- | --- |
+| `tenant` | `tenant_id` | Tenant organization |
+| `requester` | `requester_pseudonym_id` | User |
+| `sub_unit` | `sub_unit_id` | Sub-unit |
+| `assigned_team` | `assigned_team_id` | Team membership (`team:<id>#membership`) |
+| `assignee` | `assignee_pseudonym_id` | User |
+
+Remove stale subjects left by prior reassignments. Check that a former assignee without another grant can no longer read the ticket and that a watcher can still see it. Deploy the API and regenerated clients together and refresh open queues before resuming writes. Each assignment change now removes the previous grant and adds the new one together. While a removal awaits delivery, requesters may temporarily see fewer shared tickets. Direct ownership of a public ticket still applies.
+
+- `CreateWorkItem` accepts a tenant team ID or an unambiguous team slug. Setting a team or assignee explicitly requires permission to manage work items. A sub-unit ID must belong to the same tenant. An unresolved reference rejects the command.
+- Priority ranges from P1 (highest) to P5. An omitted priority starts at P2 and can be set by the blueprint. Severity is independent and defaults to minor. `UpdateWorkItem` requires a positive `expected_version`. Reload after a version conflict and review the new values before submitting a new edit. Omit assignment fields to preserve them or send an empty string to clear them.
+- `UpsertSubUnit` identifies a sub-unit by tenant and slug. `DeleteSubUnit` requires an `idempotency_key`. Retry the same command with the same key if the reply is lost. Removing a team or sub-unit clears that assignment on every affected ticket, increments the ticket version and publishes the updated ticket.
+
 ## Blueprint publication and ticket recovery
 
 Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.

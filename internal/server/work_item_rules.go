@@ -9,9 +9,91 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/blueprint"
+	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
+
+func invalidWorkItem(reason string) error {
+	return connect.NewError(connect.CodeInvalidArgument, errors.New(reason))
+}
+
+func validWorkPriority(priority int32) bool {
+	return priority >= 1 && priority <= 5
+}
+
+func validWorkSeverity(severity v1.SeverityLevel) bool {
+	_, known := v1.SeverityLevel_name[int32(severity)]
+	return known && severity != v1.SeverityLevel_SEVERITY_LEVEL_UNSPECIFIED
+}
+
+// The caller holds the state lock in memory. An empty reference explicitly
+// clears an assignment. A reference that failed to resolve must not clear it.
+func (s *State) workItemTeam(ctx context.Context, sess postgres.SessionContext, tenant, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", nil
+	}
+	var teams []*v1.Team
+	if s.PGStore == nil {
+		teams = s.teams[tenant]
+	} else {
+		var err error
+		teams, err = s.PGStore.ListTeamsByTenant(ctx, sess, tenant)
+		if err != nil {
+			return "", mapStoreErrorToConnect(err)
+		}
+	}
+	var match string
+	for _, tm := range teams {
+		if strings.EqualFold(tm.Id, ref) {
+			return tm.Id, nil
+		}
+		if strings.EqualFold(tm.Slug, ref) {
+			if match != "" && match != tm.Id {
+				return "", invalidWorkItem("ambiguous team slug, use the team ID")
+			}
+			match = tm.Id
+		}
+	}
+	if match == "" {
+		return "", invalidWorkItem("team not found in this tenant")
+	}
+	return match, nil
+}
+
+func (s *State) workItemUnit(ctx context.Context, sess postgres.SessionContext, tenant, raw string) (string, error) {
+	unit := strings.ToLower(strings.TrimSpace(raw))
+	if unit == "" {
+		return "", nil
+	}
+	if !id.IsUUID(unit) {
+		return "", invalidWorkItem("invalid sub-unit ID")
+	}
+	var units []*v1.SubUnit
+	if s.PGStore == nil {
+		units = s.subUnits[tenant]
+	} else {
+		var err error
+		units, err = s.PGStore.ListSubUnits(ctx, sess, tenant)
+		if err != nil {
+			return "", mapStoreErrorToConnect(err)
+		}
+	}
+	for _, u := range units {
+		if u.Id == unit {
+			return unit, nil
+		}
+	}
+	return "", invalidWorkItem("sub-unit not found in this tenant")
+}
+
+func workItemActor(ref string) string {
+	if ref = strings.TrimSpace(ref); ref != "" {
+		return id.CanonicalOrV5("actor", ref)
+	}
+	return ""
+}
 
 type creationRules struct {
 	pins       blueprint.Pins
@@ -22,9 +104,19 @@ type creationRules struct {
 
 func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess postgres.SessionContext, msg *v1.CreateWorkItemRequest) (creationRules, error) {
 	result := creationRules{pins: make(blueprint.Pins), priority: msg.Priority}
-	explicit := msg.Priority >= 1 && msg.Priority <= 5
+	if _, ok := v1.WorkItemKind_name[int32(msg.Kind)]; !ok || msg.Kind == v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
+		return result, invalidWorkItem("unknown work item kind")
+	}
+	if msg.Severity == v1.SeverityLevel_SEVERITY_LEVEL_UNSPECIFIED {
+		msg.Severity = v1.SeverityLevel_SEVERITY_LEVEL_MINOR
+	} else if !validWorkSeverity(msg.Severity) {
+		return result, invalidWorkItem("unknown severity")
+	}
+	explicit := msg.Priority != 0
 	if !explicit {
 		result.priority = 2
+	} else if !validWorkPriority(msg.Priority) {
+		return result, invalidWorkItem("priority must be between 1 and 5")
 	}
 	var catalog *creationCatalog
 	resolve := func(ref string) (*v1.Blueprint, blueprint.Pin, error) {
@@ -95,6 +187,9 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 	}
 	msg.BlueprintId = strings.TrimSpace(msg.BlueprintId)
 	if msg.BlueprintId == "" {
+		if _, err := blueprint.DecodeNormalizedFields(msg.CustomFieldsJson); err != nil {
+			return result, connect.NewError(connect.CodeInvalidArgument, err)
+		}
 		return result, nil
 	}
 	bp, pin, err := resolve(msg.BlueprintId)
@@ -113,16 +208,26 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 	}
 	env, _ := fields["environment"].(string)
 	ec := blueprint.EvalContext{Kind: msg.Kind.String(), Severity: msg.Severity.String(), Priority: int64(result.priority), Environment: env, Fields: fields}
-	if !explicit && pin.PriorityCalcExpr != "" && s.State.CEL != nil {
-		if prio, err := s.State.CEL.EvalPriorityCalc(pin.PriorityCalcExpr, ec); err == nil && prio >= 1 && prio <= 5 {
-			result.priority = prio
-			ec.Priority = int64(prio)
+	if !explicit && pin.PriorityCalcExpr != "" {
+		if s.State.CEL == nil {
+			return result, connect.NewError(connect.CodeUnavailable, errors.New("blueprint evaluator unavailable"))
 		}
+		prio, err := s.State.CEL.EvalPriorityCalc(pin.PriorityCalcExpr, ec)
+		if err != nil || !validWorkPriority(prio) {
+			return result, connect.NewError(connect.CodeFailedPrecondition, errors.New("blueprint could not calculate ticket priority"))
+		}
+		result.priority = prio
+		ec.Priority = int64(prio)
 	}
-	if strings.TrimSpace(msg.AssignedTeamId) == "" && pin.TeamRoutingExpr != "" && s.State.CEL != nil {
-		if team, err := s.State.CEL.EvalTeamRoute(pin.TeamRoutingExpr, ec); err == nil {
-			result.routedTeam = strings.TrimSpace(team)
+	if strings.TrimSpace(msg.AssignedTeamId) == "" && pin.TeamRoutingExpr != "" {
+		if s.State.CEL == nil {
+			return result, connect.NewError(connect.CodeUnavailable, errors.New("blueprint evaluator unavailable"))
 		}
+		team, err := s.State.CEL.EvalTeamRoute(pin.TeamRoutingExpr, ec)
+		if err != nil {
+			return result, connect.NewError(connect.CodeFailedPrecondition, errors.New("blueprint could not determine the assigned team"))
+		}
+		result.routedTeam = strings.TrimSpace(team)
 	}
 	return result, nil
 }

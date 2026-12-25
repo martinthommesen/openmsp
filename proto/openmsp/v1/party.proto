@@ -230,6 +230,7 @@ message ListSubUnitsResponse {
 message DeleteSubUnitRequest {
   string tenant_id = 1;
   string sub_unit_id = 2;
+  string idempotency_key = 3;
 }
 
 message DeleteSubUnitResponse {

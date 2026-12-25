@@ -30,6 +30,7 @@ type commandDelivery struct {
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 	MaxAllowedAt *time.Time `json:"max_allowed_at,omitempty"`
 	Team         string     `json:"team,omitempty"`
+	Unit         string     `json:"unit,omitempty"`
 	ObjectKey    string     `json:"object_key,omitempty"`
 }
 
@@ -164,7 +165,9 @@ func (s *State) applyDelivery(ctx context.Context, tenant string, d commandDeliv
 	case "revoke_tenant_jit":
 		zed, err = s.Authz.RevokeAllTenantJITElevations(ctx, tenant)
 	case "purge_team":
-		zed, err = s.Authz.PurgeTeamRelationships(ctx, d.Team)
+		zed, err = s.Authz.PurgeDirectoryObject(ctx, authz.TypeTeam, d.Team)
+	case "purge_sub_unit":
+		zed, err = s.Authz.PurgeDirectoryObject(ctx, authz.TypeSubUnit, d.Unit)
 	case "purge_tenant":
 		zed, err = s.Authz.PurgeTenantRelationships(ctx, tenant)
 	default:

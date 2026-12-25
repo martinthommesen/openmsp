@@ -82,7 +82,7 @@ func incidentFrame(wi *v1.WorkItem, r *v1.IncidentRemediation, ids []string) *v1
 	return &v1.AgentTraceFrame{Phase: phase, Summary: summary, TokenizedDetailJson: string(detail)}
 }
 
-func (s *State) remediateLocked(caller CallerPrincipal, wi *v1.WorkItem, target, reason string, r *v1.IncidentRemediation) ([]string, error) {
+func (s *State) remediationAlarmsLocked(wi *v1.WorkItem, target string, r *v1.IncidentRemediation) ([]string, error) {
 	ex := s.agentExecs[r.AgentExecutionId]
 	if ex == nil || ex.TenantId != wi.TenantId {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("agent execution not found"))
@@ -103,8 +103,5 @@ func (s *State) remediateLocked(caller CallerPrincipal, wi *v1.WorkItem, target,
 		}
 	}
 	slices.Sort(ids)
-	for _, alarmID := range ids {
-		s.clearAlarmLocked(caller, s.alarms[alarmID], reason)
-	}
 	return ids, nil
 }

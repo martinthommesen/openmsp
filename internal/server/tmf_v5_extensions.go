@@ -543,10 +543,6 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			writeTMFConnectError(w, mapStoreErrorToConnect(uErr))
 			return
 		}
-		if err := s.State.SyncWorkItemAuthzTuples(ctx, savedWI); err != nil {
-			writeTMFConnectError(w, mapStoreErrorToConnect(err))
-			return
-		}
 		writeTMFEntity(w, r, http.StatusOK, toTMF(basePath, savedWI))
 		return
 	}
@@ -654,7 +650,6 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 
 	s.State.workItems[candidate.Id] = candidate
 	s.State.emitDeltaLocked(candidate.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, candidate.Id, candidate.Version, v1.DeltaKind_DELTA_KIND_UPSERT, candidate)
-	s.State.SyncWorkItemAuthzTuples(ctx, candidate)
 	s.State.appendAuditLocked(candidate.TenantId, caller, auditAction, "openmsp://work_item/"+candidate.DisplayKey, auditDetail)
 	savedWI := proto.Clone(candidate).(*v1.WorkItem)
 	s.State.mu.Unlock()

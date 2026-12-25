@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -202,11 +203,7 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 		}
 		if st.PGStore == nil {
 			st.teams[tenant] = slices.DeleteFunc(st.teams[tenant], func(t *v1.Team) bool { return t.Id == team })
-			for _, item := range st.workItems {
-				if item.TenantId == tenant && item.AssignedTeamId == team {
-					item.AssignedTeamId = ""
-				}
-			}
+			st.clearAssignmentLocked(tenant, authz.TypeTeam, team)
 		}
 		return &v1.DeleteTeamResponse{AuditSeal: seal}, nil
 	})
@@ -374,5 +371,146 @@ func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.R
 		}
 		role.Status = "revoked"
 		return &v1.RevokePartyRoleResponse{AuditSeal: seal, Consistency: st.nextConsistency()}, nil
+	})
+}
+
+func (st *State) clearAssignmentLocked(tenant, kind, objectID string) {
+	now := timestamppb.Now()
+	for _, wi := range st.workItems {
+		if wi.TenantId != tenant {
+			continue
+		}
+		switch {
+		case kind == authz.TypeTeam && wi.AssignedTeamId == objectID:
+			wi.AssignedTeamId = ""
+		case kind == authz.TypeSubUnit && wi.SubUnitId == objectID:
+			wi.SubUnitId = ""
+		default:
+			continue
+		}
+		wi.Version++
+		wi.UpdatedAt = now
+		st.emitDeltaLocked(tenant, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
+	}
+}
+
+func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Request[v1.UpsertSubUnitRequest]) (*connect.Response[v1.UpsertSubUnitResponse], error) {
+	st, m := s.State, req.Msg
+	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	tenant := scope.tenant
+	unit := &v1.SubUnit{TenantId: tenant, Slug: strings.TrimSpace(m.Slug), Name: strings.TrimSpace(m.Name), UnitKind: firstNonEmptyString(m.UnitKind, "department")}
+	if unit.Slug == "" || unit.Name == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a sub-unit slug and name are required"))
+	}
+	switch unit.UnitKind {
+	case "department", "site", "subsidiary", "environment":
+	default:
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid sub-unit kind"))
+	}
+	return runIdempotent(ctx, st, scope.caller, tenant, openmspv1connect.PartyServiceUpsertSubUnitProcedure, m.IdempotencyKey, m, func(ctx context.Context) (*v1.UpsertSubUnitResponse, error) {
+		idx := -1
+		if db := st.PGStore; db != nil {
+			if _, err := db.UpsertSubUnit(ctx, scope.session, unit); err != nil {
+				return nil, err
+			}
+		} else {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if err := st.checkDirectoryLocked(tenant); err != nil {
+				return nil, err
+			}
+			idx = slices.IndexFunc(st.subUnits[tenant], func(row *v1.SubUnit) bool { return row.Slug == unit.Slug })
+			if idx < 0 {
+				unit.Id, unit.CreatedAt = st.nextID("su"), timestamppb.Now()
+			} else {
+				row := st.subUnits[tenant][idx]
+				unit.Id, unit.CreatedAt = row.Id, row.CreatedAt
+			}
+		}
+		if err := st.updateRelationships(ctx, tenant, []authz.Relationship{{ResourceType: authz.TypeSubUnit, ResourceID: unit.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenant}}, false); err != nil {
+			return nil, err
+		}
+		seal, err := st.AppendAuditContext(ctx, scope.session, tenant, scope.caller, "subunit.upserted", "openmsp://subunit/"+unit.Id, map[string]any{"slug": unit.Slug})
+		if err != nil {
+			return nil, err
+		}
+		if st.PGStore == nil {
+			row := proto.Clone(unit).(*v1.SubUnit)
+			if idx < 0 {
+				st.subUnits[tenant] = append(st.subUnits[tenant], row)
+			} else {
+				st.subUnits[tenant][idx] = row
+			}
+		}
+		return &v1.UpsertSubUnitResponse{SubUnit: unit, AuditSeal: seal}, nil
+	})
+}
+
+func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Request[v1.ListSubUnitsRequest]) (*connect.Response[v1.ListSubUnitsResponse], error) {
+	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermReadOperational, false)
+	if err != nil {
+		return nil, err
+	}
+	var rows []*v1.SubUnit
+	if db := s.State.PGStore; db != nil {
+		rows, err = db.ListSubUnits(ctx, scope.session, scope.tenant)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
+		}
+	} else {
+		s.State.mu.RLock()
+		rows = CloneSlice(s.State.subUnits[scope.tenant])
+		s.State.mu.RUnlock()
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Slug < rows[j].Slug })
+	}
+	page, info, err := paginateSlice(rows, req.Msg.Page)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.ListSubUnitsResponse{SubUnits: page, Page: info}), nil
+}
+
+func (s *ControlPlaneServer) DeleteSubUnit(ctx context.Context, req *connect.Request[v1.DeleteSubUnitRequest]) (*connect.Response[v1.DeleteSubUnitResponse], error) {
+	st, m := s.State, req.Msg
+	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	tenant, unit := scope.tenant, strings.ToLower(strings.TrimSpace(m.SubUnitId))
+	if !id.IsUUID(unit) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a valid sub-unit ID is required"))
+	}
+	return runIdempotent(ctx, st, scope.caller, tenant, openmspv1connect.PartyServiceDeleteSubUnitProcedure, m.IdempotencyKey, m, func(ctx context.Context) (*v1.DeleteSubUnitResponse, error) {
+		idx := -1
+		if db := st.PGStore; db != nil {
+			if err := db.DeleteSubUnit(ctx, scope.session, tenant, unit); err != nil {
+				return nil, err
+			}
+		} else {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if err := st.checkDirectoryLocked(tenant); err != nil {
+				return nil, err
+			}
+			idx = slices.IndexFunc(st.subUnits[tenant], func(row *v1.SubUnit) bool { return row.Id == unit })
+			if idx < 0 {
+				return nil, pgx.ErrNoRows
+			}
+		}
+		if err := st.submitDelivery(ctx, tenant, commandDelivery{Action: "purge_sub_unit", Unit: unit}); err != nil {
+			return nil, err
+		}
+		seal, err := st.AppendAuditContext(ctx, scope.session, tenant, scope.caller, "subunit.deleted", "openmsp://subunit/"+unit, map[string]any{"deleted": unit})
+		if err != nil {
+			return nil, err
+		}
+		if st.PGStore == nil {
+			st.subUnits[tenant] = slices.Delete(st.subUnits[tenant], idx, idx+1)
+			st.clearAssignmentLocked(tenant, authz.TypeSubUnit, unit)
+		}
+		return &v1.DeleteSubUnitResponse{AuditSeal: seal}, nil
 	})
 }

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -126,6 +127,9 @@ func (s *Store) DeleteTeam(ctx context.Context, sess SessionContext, tenant, tea
 		}
 		if used {
 			return ErrTeamReferenced
+		}
+		if err := clearAssignmentTx(ctx, tx, sess, tenant, "assigned_team_id", team); err != nil {
+			return err
 		}
 		tag, err := tx.Exec(ctx, `DELETE FROM public.teams WHERE tenant_id=$1 AND id=$2`, tenant, team)
 		var pg *pgconn.PgError
@@ -312,4 +316,124 @@ func (s *Store) ClientGrants(ctx context.Context, sess SessionContext, tenant, a
 		return err
 	})
 	return
+}
+
+func (s *Store) UpsertSubUnit(ctx context.Context, sess SessionContext, su *v1.SubUnit) (*v1.SubUnit, error) {
+	if su.Id == "" || !id.IsUUID(su.Id) {
+		su.Id = id.NewV7()
+	}
+	kind := strings.TrimSpace(su.UnitKind)
+	if kind == "" {
+		kind = "department"
+	}
+	var createdAt time.Time
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, su.TenantId); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO public.sub_units (id, tenant_id, slug, name, unit_kind)
+			VALUES ($1::UUID, $2::UUID, $3, $4, $5)
+			ON CONFLICT (tenant_id, slug) DO UPDATE
+			   SET name = EXCLUDED.name,
+			       unit_kind = EXCLUDED.unit_kind
+			RETURNING id::TEXT, created_at
+		`, su.Id, su.TenantId, su.Slug, su.Name, kind).Scan(&su.Id, &createdAt)
+	})
+	if err != nil {
+		return nil, err
+	}
+	su.UnitKind = kind
+	su.CreatedAt = timestamppb.New(createdAt)
+	return su, nil
+}
+
+func (s *Store) ListSubUnits(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.SubUnit, error) {
+	var out []*v1.SubUnit
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::TEXT, tenant_id::TEXT, slug, name, unit_kind, created_at
+			  FROM public.sub_units
+			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
+			 ORDER BY slug ASC
+		`, strings.TrimSpace(tenantID))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var su v1.SubUnit
+			var createdAt time.Time
+			if err := rows.Scan(&su.Id, &su.TenantId, &su.Slug, &su.Name, &su.UnitKind, &createdAt); err != nil {
+				return err
+			}
+			su.CreatedAt = timestamppb.New(createdAt)
+			out = append(out, &su)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) DeleteSubUnit(ctx context.Context, sess SessionContext, tenant, unit string) error {
+	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		if err := lockDirectoryWriter(ctx, tx, tenant); err != nil {
+			return err
+		}
+		var found bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM public.sub_units WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, unit).Scan(&found); err != nil {
+			return err
+		}
+		if err := clearAssignmentTx(ctx, tx, sess, tenant, "sub_unit_id", unit); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM public.sub_units WHERE tenant_id=$1 AND id=$2`, tenant, unit)
+		if err == nil && tag.RowsAffected() != 1 {
+			return pgx.ErrNoRows
+		}
+		return err
+	})
+}
+
+// The caller has locked the parent under its own RLS policy. Clear every
+// reference, including staff-only tickets, before deleting it. A plain FK
+// cascade would silently change assignments without updating versions,
+// informing subscribers or preventing an edit based on the previous row.
+func clearAssignmentTx(ctx context.Context, tx pgx.Tx, sess SessionContext, tenant, column, entity string) error {
+	if sess.WriteTenantID != tenant || !slices.Contains(sess.AuthorizedTenantIDs, tenant) {
+		return pgx.ErrNoRows
+	}
+	scope := SessionContext{ScopeMode: "system_projector", ProviderID: sess.ProviderID, AuthorizedTenantIDs: []string{tenant}, WriteTenantID: tenant}
+	if err := applySession(ctx, tx, scope); err != nil {
+		return err
+	}
+	field := pgx.Identifier{column}.Sanitize()
+	const batch = 100
+	for {
+		rows, err := tx.Query(ctx, `WITH affected AS (
+   SELECT id FROM public.work_items WHERE tenant_id=$1 AND `+field+`=$2
+    ORDER BY id LIMIT $3 FOR UPDATE
+  ) UPDATE public.work_items SET `+field+`=NULL, version=version+1, updated_at=now()
+    WHERE tenant_id=$1 AND id IN (SELECT id FROM affected)
+    RETURNING `+workItemSelectCols, tenant, entity, batch)
+		if err != nil {
+			return err
+		}
+		items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*v1.WorkItem, error) { return scanWorkItemBaseRow(row.Scan) })
+		if err != nil {
+			return err
+		}
+		if err := hydrateWorkItemChildrenTx(ctx, tx, items); err != nil {
+			return err
+		}
+		for _, wi := range items {
+			if err := emitWorkItemWALTx(ctx, tx, wi, nil); err != nil {
+				return err
+			}
+		}
+		if len(items) < batch {
+			break
+		}
+	}
+	return applySession(ctx, tx, sess)
 }

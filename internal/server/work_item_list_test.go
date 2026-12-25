@@ -48,7 +48,7 @@ func TestWorkItemListing(t *testing.T) {
 				} else {
 					st.workItems[wi.Id] = wi
 				}
-				if err := st.SyncWorkItemAuthzTuples(ctx, wi); err != nil {
+				if err := st.syncWorkItemGrants(ctx, nil, wi); err != nil {
 					t.Fatal(err)
 				}
 				return wi.Id
