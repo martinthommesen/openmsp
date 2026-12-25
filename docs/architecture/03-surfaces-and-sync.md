@@ -80,6 +80,8 @@ A requester sees public tickets they own or can view through a work item grant i
 
 Visibility and filters apply before pagination. Results sort by priority, tenant ID, display key and item ID. Use the returned page token with the same filters. Each page includes the full matching count, even when the offset is beyond the last item. PostgreSQL reads the page, total and child rows in one transaction. Separate page requests can observe intervening changes.
 
+Use the same idempotency key and unchanged details to retry a ticket creation, edit or status change. A successful retry returns the original revision. Open the ticket or refresh the list for its latest state. If access to the ticket or the recorded revision has changed, the API can return `NOT_FOUND`. Check access before submitting a new request.
+
 ### Ticket updates
 
 Select a ticket in Triage or choose **History** beside a ticket in the Client Portal. **Ticket updates** shows the five newest visible entries, including status changes, their reasons and notes. Times use your device's time zone. Open **Earlier updates** for the next 25 entries. Choose **Load earlier updates** to continue. Use **Refresh** to check for new replies.

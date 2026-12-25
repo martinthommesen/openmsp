@@ -183,13 +183,8 @@ func TestPageAndAlarmClearRace(t *testing.T) {
 func TestPageReceiptsCheckCurrentVisibility(t *testing.T) {
 	forEachCommandStore(t, func(t *testing.T, c tenantClient) {
 		ctx := t.Context()
-		user := c.scim(t).do("POST", "/Users", `{"userName":"pager@tenant.example","externalId":"pager"}`, 201)["id"].(string)
-		_, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), RoleName: "Support", EngagedSubjectId: user, SpicedbRelation: "client_operator"}, c.token))
-		if err != nil {
-			t.Fatal(err)
-		}
+		user, staff := c.clientIdentity(t, "client_it_staff", "client_operator")
 		_, msp := bearerOption(t, c.cp.State, user, "msp_lead", "")
-		_, staff := bearerOption(t, c.cp.State, user, "client_it_staff", c.tenant)
 		ticket := c.ticket(t, "Infrastructure", v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL)
 		req := c.manualPager(t)(ticket.Id, "")
 		triggered, err := c.cp.TriggerIncidentPage(ctx, v101AuthReq(req, msp))
@@ -256,12 +251,7 @@ func TestIncidentPageHistory(t *testing.T) {
 		}
 		hidden := c.ticket(t, "Provider only", v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL)
 		send(hidden.Id)
-		user := c.scim(t).do("POST", "/Users", `{"userName":"desk@tenant.example","externalId":"desk"}`, 201)["id"].(string)
-		_, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), RoleName: "Support", EngagedSubjectId: user, SpicedbRelation: "client_operator"}, c.token))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, c.token = bearerOption(t, c.cp.State, user, "client_it_staff", c.tenant)
+		_, c.token = c.clientIdentity(t, "client_it_staff", "client_operator")
 		if vis := list("", "TRIGGERED"); len(vis.Pages) != 1 || vis.Pages[0].WorkItemId == hidden.Id || vis.Page.GetTotalCount() != 2 {
 			t.Fatalf("visibility applied after pagination: %v", vis)
 		}

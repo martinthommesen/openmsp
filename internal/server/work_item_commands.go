@@ -365,3 +365,34 @@ func (s *ControlPlaneServer) editWorkItem(ctx context.Context, caller CallerPrin
 	seal := st.appendAuditLocked(tenantID, caller, action, target, audit)
 	return proto.Clone(wi).(*v1.WorkItem), seal, nil
 }
+
+// A receipt returns the original revision. A caller must still be able to
+// read both that revision and the ticket as it exists today.
+func runWorkItemCommand[Req interface {
+	proto.Message
+	GetIdempotencyKey() string
+}, T any, P interface {
+	*T
+	proto.Message
+	GetWorkItem() *v1.WorkItem
+}](ctx context.Context, s *ControlPlaneServer, caller CallerPrincipal, tenantID, procedure string, req Req, current *v1.WorkItem, apply func(context.Context) (P, error)) (*connect.Response[T], error) {
+	applied := false
+	res, err := runIdempotent(ctx, s.State, caller, tenantID, procedure, req.GetIdempotencyKey(), req, func(ctx context.Context) (P, error) {
+		applied = true
+		return apply(ctx)
+	})
+	if err != nil || applied {
+		return res, err
+	}
+	saved := P(res.Msg).GetWorkItem()
+	if saved == nil || saved.TenantId != tenantID || (current != nil && current.Id != saved.Id) || !s.State.CanCallerViewWorkItem(ctx, caller, saved) {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
+	}
+	// Create has no ticket ID to authorize until the ledger returns it.
+	if current == nil {
+		if _, _, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, saved.Id, PermCreateTicketOrOrder, true, ""); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}

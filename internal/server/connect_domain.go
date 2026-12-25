@@ -622,7 +622,7 @@ func (s *ControlPlaneServer) CreateWorkItem(ctx context.Context, req *connect.Re
 		msgCopy.Kind = v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET
 	}
 
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceCreateWorkItemProcedure, msgCopy.IdempotencyKey, msgCopy, func(ctx context.Context) (*v1.CreateWorkItemResponse, error) {
+	return runWorkItemCommand(ctx, s, caller, tenantID, openmspv1connect.OperationsServiceCreateWorkItemProcedure, msgCopy, nil, func(ctx context.Context) (*v1.CreateWorkItemResponse, error) {
 		wi, seal, cErr := s.createWorkItemContext(ctx, caller, msgCopy, true)
 		if cErr != nil {
 			return nil, cErr
@@ -728,7 +728,7 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	if err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateWorkItemResponse, error) {
+	return runWorkItemCommand(ctx, s, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg, current, func(ctx context.Context) (*v1.UpdateWorkItemResponse, error) {
 		wi, seal, err := s.editWorkItem(ctx, caller, sess, current, req.Msg)
 		if err != nil {
 			return nil, err
@@ -795,7 +795,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	if err != nil {
 		return nil, err
 	}
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionWorkItemResponse, error) {
+	return runWorkItemCommand(ctx, s, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg, current, func(ctx context.Context) (*v1.TransitionWorkItemResponse, error) {
 		if s.State.PGStore != nil {
 			wi := current
 			expectedVer := wi.Version
