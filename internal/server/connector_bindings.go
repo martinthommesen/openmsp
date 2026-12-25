@@ -255,7 +255,7 @@ func (s *ControlPlaneServer) RegisterConnectorBinding(ctx context.Context, req *
 			if s.State.Authz != nil {
 				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID},
 				}, false); err != nil {
 					return nil, err
 				}
@@ -359,7 +359,7 @@ func (s *ControlPlaneServer) UpdateConnectorBinding(ctx context.Context, req *co
 			}
 			if s.State.Authz != nil {
 				agentRel := []authz.Relationship{
-					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+					{ResourceType: authz.TypeConnectorBinding, ResourceID: cb.Id, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID},
 				}
 				if err := s.State.updateRelationships(ctx, tenantID, agentRel, !cb.Enabled); err != nil {
 					return nil, err
@@ -495,7 +495,7 @@ func (s *ControlPlaneServer) DeleteConnectorBinding(ctx context.Context, req *co
 			if s.State.Authz != nil {
 				if err := s.State.updateRelationships(ctx, tenantID, []authz.Relationship{
 					{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tenantID},
-					{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+					{ResourceType: authz.TypeConnectorBinding, ResourceID: req.Msg.ConnectorBindingId, Relation: "authorized_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID},
 				}, true); err != nil {
 					return nil, err
 				}

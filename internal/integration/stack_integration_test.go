@@ -556,7 +556,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		TenantId:                id.DemoTenantFjordBankID,
 		SubjectKind:             "AGENT_MCP_ACTION",
 		WorkItemId:              id.DemoWorkItemFjordBank1042ID,
-		RequesterPseudonymId:    id.DemoActorAgentID,
+		RequesterPseudonymId:    id.TemporalWorkerID,
 		McpToolName:             "argocd.rollbackToRevision",
 		TargetResourceUris:      []string{"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"},
 		CurrentPayloadJson:      `{"revision":"v1"}`,
@@ -571,7 +571,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if _, err := pgStore.CreateApprovalRequest(ctx, adminFjordSess, aprSummary, nil); err != nil {
 		t.Fatalf("CreateApprovalRequest: %v", err)
 	}
-	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.DemoActorAgentID, initialSHA, false, true, nil, "Initial v1 approval", nil, nil); err != nil {
+	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, adminFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorAstridID, id.TemporalWorkerID, initialSHA, false, true, nil, "Initial v1 approval", nil, nil); err != nil {
 		t.Fatalf("CastApprovalDecision initial: %v", err)
 	}
 	// Anti-spoofing guard (`003_milestone2_hardening.sql`): Astrid's session CANNOT spoof Erik as `last_modifier_pseudonym_id`!
@@ -595,7 +595,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if remainingVotes != 0 {
 		t.Fatalf("expected trg_reset_decisions_on_payload_mod to reset prior votes to 0, got %d", remainingVotes)
 	}
-	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.DemoActorAgentID, modSHA, false, true, nil, "Self-approving my own edit", nil, nil); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
+	if _, _, _, err := pgStore.CastApprovalDecisionAtomic(ctx, erikFjordSess, id.DemoTenantFjordBankID, aprID, id.DemoActorErikID, id.TemporalWorkerID, modSHA, false, true, nil, "Self-approving my own edit", nil, nil); err == nil || !strings.Contains(err.Error(), "four-eyes violation") {
 		t.Fatalf("expected trg_enforce_four_eyes_modifier to reject modifier self-approval, got err=%v", err)
 	}
 
@@ -1186,7 +1186,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	fbHTTPClient := &http.Client{
 		Transport: &http.Transport{TLSClientConfig: fbTLS, ForceAttemptHTTP2: true},
 	}
-	fbAgentOpt := bearerOpt(t, cpStateA, id.DemoActorAgentID, "agent_worker", id.DemoTenantFjordBankID)
+	fbAgentOpt := bearerOpt(t, cpStateA, id.TemporalWorkerID, "agent_worker", id.DemoTenantFjordBankID)
 	fbIntelA := openmspv1connect.NewIntelligenceServiceClient(cpSrvA.Client(), cpSrvA.URL, fbAgentOpt)
 	fbExec, err := fbIntelA.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
 		IdempotencyKey:        "idem-fjord-edge-exec",
@@ -1554,7 +1554,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 
 	// Test Cross-Pod Stateless Capability JTI Single-Use Consumption (`Hardening-Q1`):
 	// Mint `ALLOW_AUTO` capability token on Pod A -> consume once on Pod A -> replay on Pod B MUST fail!
-	osloAgentOpt := bearerOpt(t, cpStateA, id.DemoActorAgentID, "agent_worker", id.DemoTenantOsloLogisticsID)
+	osloAgentOpt := bearerOpt(t, cpStateA, id.TemporalWorkerID, "agent_worker", id.DemoTenantOsloLogisticsID)
 	osloIntelA := openmspv1connect.NewIntelligenceServiceClient(cpSrvA.Client(), cpSrvA.URL, osloAgentOpt)
 	osloIntelB := openmspv1connect.NewIntelligenceServiceClient(cpSrvB.Client(), cpSrvB.URL, osloAgentOpt)
 
@@ -1717,6 +1717,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if evalOutage.Msg.Outcome != v1.PolicyOutcome_POLICY_OUTCOME_REQUIRE_HUMAN_APPROVAL {
 		t.Fatalf("M2-Q5 FAIL-CLOSED VIOLATION! Expected REQUIRE_HUMAN_APPROVAL during total Neo4j outage, got %s (%v)", evalOutage.Msg.Outcome.String(), evalOutage.Msg.DenyReasons)
 	}
+
+	t.Run("worker assignments and provider automation are independent", func(t *testing.T) {
+		checkWorkerGrants(t, ctx, leadPartyA, cpSrvA, cpStateB)
+	})
 
 	// =========================================================================
 	// PHASE 6: `production-ha` Bootstrap Profile Seeding Verification

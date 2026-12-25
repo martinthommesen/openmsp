@@ -13,7 +13,7 @@ func TestProviderOperationsThroughConnect(t *testing.T) {
 	st, _, server, lead, _ := v101StartMemServer(t)
 	ctx := t.Context()
 	tenant := id.DemoTenantFjordBankID
-	opt, _ := bearerOption(t, st, id.DemoActorAgentID, "agent_worker", tenant)
+	opt, _ := bearerOption(t, st, id.TemporalWorkerID, "agent_worker", tenant)
 	client := openmspv1connect.NewIntelligenceServiceClient(server.Client(), server.URL, opt)
 	create, err := client.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{TenantId: tenant, TemporalWorkflowId: "workflow", TemporalRunId: "run"}))
 	if err != nil {

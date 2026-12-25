@@ -89,17 +89,23 @@ const (
 	requireActiveAgent
 )
 
-func embeddedTenantRequirement(caller CallerPrincipal, t *v1.Tenant) tenantRequirement {
+func (s *State) tenantRequirement(caller CallerPrincipal, t *v1.Tenant) tenantRequirement {
 	if t == nil || t.Status == v1.TenantStatus_TENANT_STATUS_SHREDDED || !caller.inTenantScope(t.Id) {
 		return denyTenant
 	}
-	if t.GetAutonomyGovernance().GetRequireJitForMsp() {
-		if caller.IsMSP() {
-			return requireJIT
+	restricted := t.GetAutonomyGovernance().GetRequireJitForMsp()
+	if caller.IsWorker() {
+		if t.Status != v1.TenantStatus_TENANT_STATUS_ACTIVE {
+			return denyTenant
 		}
-		if caller.Role == "system_temporal_worker" {
+		// In SpiceDB only the built-in worker receives automatic access.
+		// Development tokens can stand in for workers on unrestricted tenants.
+		if restricted || s.Drivers.Authz == drivers.AuthzSpiceDB && caller.SubjectID != id.TemporalWorkerID {
 			return requireActiveAgent
 		}
+	}
+	if restricted && caller.IsMSP() {
+		return requireJIT
 	}
 	return allowTenant
 }
@@ -167,7 +173,7 @@ func (s *State) CanAccessTenantLocked(caller CallerPrincipal, tenantID string) b
 }
 
 func (s *State) tenantPermissionLocked(caller CallerPrincipal, tenantID, permission string) bool {
-	switch embeddedTenantRequirement(caller, s.tenants[tenantID]) {
+	switch s.tenantRequirement(caller, s.tenants[tenantID]) {
 	case allowTenant:
 		return s.clientGrantLocked(caller, tenantID, permission)
 	case requireJIT:
@@ -265,11 +271,16 @@ func (s *State) tenantDirectory(ctx context.Context) ([]*v1.Tenant, error) {
 
 // Resolve just the missing evidence for restricted tenants in one batch.
 // A caller can require a JIT grant or an agent assignment, never both.
-func (s *State) embeddedPostgresAccess(ctx context.Context, caller CallerPrincipal, tenants []*v1.Tenant) (map[string]bool, error) {
+func (s *State) storedTenantAccess(ctx context.Context, caller CallerPrincipal, permission string, tenants []*v1.Tenant) (map[string]bool, error) {
+	if s.PGStore == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.authorizedTenantMapLocked(caller, permission), nil
+	}
 	allowed := make(map[string]bool)
 	var restricted []string
 	for _, t := range tenants {
-		switch embeddedTenantRequirement(caller, t) {
+		switch s.tenantRequirement(caller, t) {
 		case allowTenant:
 			allowed[t.Id] = true
 		case requireJIT, requireActiveAgent:
@@ -335,15 +346,19 @@ func (s *State) CheckPermissionContext(ctx context.Context, caller CallerPrincip
 	} else if !ok {
 		return tenantAccessDenied(t.Id)
 	}
-	if !useSpice {
-		allowed, err := s.embeddedPostgresAccess(ctx, caller, []*v1.Tenant{t})
+	// A changed policy or assignment takes effect in storage before its
+	// relationship delivery. A stale graph grant cannot extend worker access.
+	if !useSpice || caller.IsWorker() {
+		allowed, err := s.storedTenantAccess(ctx, caller, spicePerm, []*v1.Tenant{t})
 		if err != nil {
 			return err
 		}
 		if !allowed[t.Id] {
 			return tenantAccessDenied(t.Id)
 		}
-		return nil
+		if !useSpice {
+			return nil
+		}
 	}
 	if s.Authz == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
@@ -395,20 +410,22 @@ func (s *State) authorizedTenantSet(ctx context.Context, caller CallerPrincipal,
 	}
 
 	if s.Drivers.Authz != drivers.AuthzSpiceDB {
-		if s.PGStore != nil {
-			return s.embeddedPostgresAccess(ctx, caller, tenants)
-		}
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.authorizedTenantMapLocked(caller, permission), nil
+		return s.storedTenantAccess(ctx, caller, permission, tenants)
 	}
 	granted, err := s.lookupTenantPermission(ctx, caller, permission, fullyConsistent, minZed)
 	if err != nil {
 		return nil, err
 	}
+	var current map[string]bool
+	if caller.IsWorker() {
+		current, err = s.storedTenantAccess(ctx, caller, permission, tenants)
+		if err != nil {
+			return nil, err
+		}
+	}
 	allowed := make(map[string]bool, len(granted))
 	for _, t := range tenants {
-		if caller.inTenantScope(t.Id) && granted[t.Id] {
+		if caller.inTenantScope(t.Id) && granted[t.Id] && (current == nil || current[t.Id]) {
 			allowed[t.Id] = true
 		}
 	}

@@ -47,6 +47,13 @@ type Relationship struct {
 	JITVerifiedWorkItem string
 }
 
+// ProviderWorker is managed by the global tenant access policy. Tenant
+// administrators may also assign the same principal explicitly as an
+// active_agent. Each writer must remove only its own relationship.
+func ProviderWorker(tenant string) Relationship {
+	return Relationship{ResourceType: TypeTenantOrg, ResourceID: tenant, Relation: "provider_agent", SubjectType: TypeAgentPrincipal, SubjectID: id.TemporalWorkerID}
+}
+
 // Changes contains disjoint sets of relationships to apply in one write.
 type Changes struct {
 	Delete []Relationship `json:"delete,omitempty"`
@@ -331,7 +338,8 @@ func ClientAllows(permission string, has func(string) bool) bool {
 
 func (e *EmbeddedEngine) checkTenantPermLocked(tenantID, perm, subType, subID string, now time.Time) bool {
 	activeAgent := func() bool {
-		return subType == TypeAgentPrincipal && e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "active_agent", subType, subID, now)
+		return subType == TypeAgentPrincipal && (e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "active_agent", subType, subID, now) ||
+			e.hasDirectOrTeamLocked(TypeTenantOrg, tenantID, "provider_agent", subType, subID, now))
 	}
 	mspOp := func() bool {
 		if subType != TypeUser {

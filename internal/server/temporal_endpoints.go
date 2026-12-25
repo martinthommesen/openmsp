@@ -77,7 +77,7 @@ func (w *InternalWorkerServer) Handler() http.Handler {
 			return
 		}
 		ctx := WithInternalWorkerCaller(r.Context(), CallerPrincipal{
-			SubjectID: id.DemoActorAgentID,
+			SubjectID: id.TemporalWorkerID,
 			Role:      "system_temporal_worker",
 		})
 		mux.ServeHTTP(rw, r.WithContext(ctx))

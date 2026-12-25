@@ -61,7 +61,10 @@ definition tenant_org {
     relation client_approver: user | team#membership
     relation client_operator: user | team#membership
     relation client_requester: user | team#membership
+    // A policy change and a party role revocation have independent owners.
+    relation provider_agent: agent_principal
     relation active_agent: agent_principal
+    permission execute_as_tenant_agent = provider_agent + active_agent
 
     // JIT Break-Glass request & two distinct dual-control approval modes:
     //   1. `approve_jit_msp_peer` (24/7 NOC peer shift-lead 4-eyes)
@@ -83,7 +86,7 @@ definition tenant_org {
 
     // Operational data-plane read boundary (excludes `client_requester` and `compliance_auditor`!)
     permission read_operational =
-        msp_operator + client_it_staff + client_approver + active_agent
+        msp_operator + client_it_staff + client_approver + execute_as_tenant_agent
 
     // Master tenant membership gate intersected across all child resources!
     permission access_client_portal =
@@ -93,7 +96,7 @@ definition tenant_org {
     permission view_tenant_directory_entry =
         access_client_portal + request_jit_elevation + provider->global_triage + provider->audit_hash_chain_metadata
 
-    permission triage_operations = msp_operator + client_it_staff + active_agent
+    permission triage_operations = msp_operator + client_it_staff + execute_as_tenant_agent
 
     permission approve_tier2_remediation =
         msp_operator + client_admin + client_approver
@@ -109,8 +112,6 @@ definition tenant_org {
     permission read_audit_ledger_full = msp_operator + client_admin
     permission read_audit_chain_metadata =
         read_audit_ledger_full + client_it_staff + client_approver + provider->audit_hash_chain_metadata
-
-    permission execute_as_tenant_agent = active_agent
 }
 
 /** Optional Department, Subsidiary, or Site inside a Client Organization. */

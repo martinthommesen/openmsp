@@ -6,6 +6,8 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"google.golang.org/protobuf/proto"
 )
@@ -131,5 +133,95 @@ func TestTenantDirectoryCountsDistinctTargetsAndRedactsAuditRows(t *testing.T) {
 		if !ids[row.Id] || row.DisplayName == "" || !proto.Equal(row, &v1.Tenant{Id: row.Id, DisplayName: row.DisplayName}) {
 			t.Errorf("unexpected audit metadata: %v", row)
 		}
+	}
+}
+
+func TestWorkerAssignmentsSurviveTenantPolicyChanges(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			created, err := c.cp.CreateTenant(ctx, v101AuthReq(&v1.CreateTenantRequest{IdempotencyKey: id.NewV7(), Slug: "managed-" + id.NewV7(), DisplayName: "Managed"}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			org := created.Msg.Tenant
+			st := c.cp.State
+			check := func(operation string, want bool) {
+				t.Helper()
+				for _, role := range []string{"system_temporal_worker", "agent_worker"} {
+					worker := CallerPrincipal{Role: role, SubjectID: id.TemporalWorkerID, BoundTenantID: org.Id}
+					err := st.CheckPermissionContext(ctx, worker, org.Id, PermAgentExecution, true)
+					list, lerr := st.AuthorizedTenantMapContext(ctx, worker, PermAgentExecution, true, "")
+					if (err == nil) != want || (err != nil && connect.CodeOf(err) != connect.CodePermissionDenied) || lerr != nil || list[org.Id] != want {
+						t.Errorf("%s, %s: direct %v, list %v %v, want %t", operation, role, err, list, lerr, want)
+					}
+				}
+				if pg && org.Status == v1.TenantStatus_TENANT_STATUS_ACTIVE {
+					got, _, err := st.Authz.CheckPermission(ctx, authz.CheckRequest{ResourceType: authz.TypeTenantOrg, ResourceID: org.Id, Permission: "execute_as_tenant_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID})
+					if got != want || err != nil {
+						t.Errorf("%s: graph permission %t, want %t: %v", operation, got, want, err)
+					}
+				}
+			}
+			check("create", true)
+			status := func(status v1.TenantStatus) {
+				t.Helper()
+				res, err := c.cp.UpdateTenant(ctx, v101AuthReq(&v1.UpdateTenantRequest{TenantId: org.Id, ExpectedVersion: org.Version, IdempotencyKey: id.NewV7(), Status: status.Enum()}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				org = res.Msg.Tenant
+			}
+			status(v1.TenantStatus_TENANT_STATUS_SUSPENDED)
+			check("suspend", false)
+			status(v1.TenantStatus_TENANT_STATUS_ACTIVE)
+			check("resume", true)
+			grant := func() string {
+				t.Helper()
+				role, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{IdempotencyKey: id.NewV7(), TenantId: org.Id, EngagedSubjectId: id.TemporalWorkerID, SpicedbRelation: "active_agent", RoleName: "Approved automation"}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return role.Msg.PartyRole.Id
+			}
+			revoke := func(key, token string) {
+				t.Helper()
+				if _, err := c.cp.RevokePartyRole(ctx, v101AuthReq(&v1.RevokePartyRoleRequest{IdempotencyKey: id.NewV7(), TenantId: org.Id, PartyRoleId: key}, token)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revoke(grant(), c.token)
+			check("revoke role while globally available", true)
+			key := grant()
+			admin := id.NewV7()
+			if _, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{IdempotencyKey: id.NewV7(), TenantId: org.Id, EngagedSubjectId: admin, SpicedbRelation: "client_admin", RoleName: "Owner"}, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			_, token := bearerOption(t, st, admin, "client_admin", org.Id)
+			policy := proto.CloneOf(org.AutonomyGovernance)
+			policy.RequireJitForMsp = true
+			if _, err := c.cp.UpdateTenant(ctx, v101AuthReq(&v1.UpdateTenantRequest{IdempotencyKey: id.NewV7(), TenantId: org.Id, ExpectedVersion: org.Version, AutonomyGovernance: policy}, token)); err != nil {
+				t.Fatal(err)
+			}
+			check("require JIT with existing assignment", true)
+			revoke(key, token)
+			check("remove final grant", false)
+			if pg {
+				// A committed revocation can still be awaiting SpiceDB delivery.
+				st.Drivers.Authz = drivers.AuthzSpiceDB
+				stale := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: org.Id, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.TemporalWorkerID}
+				if _, err := st.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{stale}}); err != nil {
+					t.Fatal(err)
+				}
+				worker := CallerPrincipal{Role: "system_temporal_worker", SubjectID: id.TemporalWorkerID}
+				if err := st.CheckPermissionContext(ctx, worker, org.Id, PermAgentExecution, true); connect.CodeOf(err) != connect.CodePermissionDenied {
+					t.Errorf("stale grant: %v", err)
+				}
+				if list, err := st.AuthorizedTenantMapContext(ctx, worker, PermReadOperational, true, ""); err != nil || list[org.Id] {
+					t.Errorf("stale directory: %v %v", list, err)
+				}
+			}
+		})
 	}
 }

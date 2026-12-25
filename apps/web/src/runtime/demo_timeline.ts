@@ -3,6 +3,7 @@ import { timestampFromMs, timestampNow } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
 import {
   DEMO_IDS,
+  TEMPORAL_WORKER_ID,
   type OperationsService,
   newUuidV7,
   TimelineEntrySchema,
@@ -54,7 +55,7 @@ export function demoTimeline(
       workItemId: DEMO_IDS.workItemFjordBank1042,
       entryType: "AGENT_DIAGNOSTIC",
       visibility: VisibilityTier.TENANT_INTERNAL,
-      authorPseudonymId: DEMO_IDS.actorAgent,
+      authorPseudonymId: TEMPORAL_WORKER_ID,
       authorKind: "ai_agent",
       bodyTokenizedMd:
         "**Root-cause match (0.96 confidence):** ArgoCD sync `a81f2c9` modified `deploy/checkout-api` 7m ago. Proposed `argocd.rollbackToRevision` to `7f3d901`.",

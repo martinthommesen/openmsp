@@ -37,7 +37,7 @@ func validateTenantSettings(name *string, tier *v1.AutonomyTier, gov *v1.Autonom
 func globalTenantAccess(t *v1.Tenant) []authz.Relationship {
 	return []authz.Relationship{
 		{ResourceType: authz.TypeTenantOrg, ResourceID: t.Id, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: t.ProviderId},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: t.Id, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+		authz.ProviderWorker(t.Id),
 	}
 }
 

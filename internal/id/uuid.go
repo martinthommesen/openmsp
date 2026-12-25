@@ -123,6 +123,10 @@ func CanonicalOrV5(ns, s string) string {
 	return DeterministicV5(ns + ":" + trimmed)
 }
 
+// TemporalWorkerID is the principal for the control plane's authenticated
+// worker service account and its tenant and connector assignments.
+var TemporalWorkerID = DeterministicV5("actor:agent-triage-v1")
+
 // =============================================================================
 // Canonical Deterministic UUIDv5 Demo & Bootstrap Fixture Constants
 // =============================================================================
@@ -142,7 +146,6 @@ var (
 	DemoActorMajaID    = DeterministicV5("actor:maja-berg")
 	DemoActorAuditorID = DeterministicV5("actor:ingrid-auditor")
 	DemoActorSystemID  = DeterministicV5("actor:system-correlator")
-	DemoActorAgentID   = DeterministicV5("actor:agent-triage-v1")
 
 	DemoTeamFjordPlatformID = DeterministicV5("team:fjordbank:platform-k8s")
 	DemoTeamSrePaymentsID   = DeterministicV5("team:sre-payments")

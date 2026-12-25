@@ -68,7 +68,7 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 	_, osloAdminJWT := bearerOption(t, state, id.DemoActorHenrikID, "client_admin", id.DemoTenantOsloLogisticsID)
 	_, auditorJWT := bearerOption(t, state, id.DemoActorAuditorID, "compliance_auditor", "")
 	_, osloWorkerJWT := bearerOption(t, state, id.CanonicalOrV5("actor", "worker-oslo"), "agent_worker", id.DemoTenantOsloLogisticsID)
-	_, sysWorkerJWT := bearerOption(t, state, id.DemoActorAgentID, "system_temporal_worker", "")
+	_, sysWorkerJWT := bearerOption(t, state, id.TemporalWorkerID, "system_temporal_worker", "")
 
 	rawDEK := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, rawDEK); err != nil {
@@ -129,10 +129,8 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 		t.Fatalf("expected 400 for non-32-byte DEK, got %d", resp.StatusCode)
 	}
 
-	// 2b. Dedicated :8443 SPIFFE mTLS 1.3 verification:
-	// - Edge worker SVID (`spiffe://<domain>/tenant/<tid>/zone/<zone>`) MUST be rejected 401 on :8443!
-	// - Internal worker SVID (`spiffe://<domain>/ns/openmsp/sa/openmsp-worker-ts`) MUST succeed without any Bearer JWT,
-	//   even on JIT-restricted sovereign tenant `nordic-defense` (because `nordic-defense` has `active_agent` in SpiceDB)!
+	// Only the internal worker SVID may use the dedicated listener.
+	// JIT-restricted tenants also require an explicit agent assignment.
 	edgeTLS, err := state.SpiffeDev.IssueEdgeWorkerClientTLS(id.DemoTenantOsloLogisticsID, "edge-oslo-1")
 	if err != nil {
 		t.Fatalf("IssueEdgeWorkerClientTLS: %v", err)
@@ -190,7 +188,7 @@ func TestTemporalDEKEndpointLeastPrivilegeAndRemoteCodecAuthzAndShredding(t *tes
 	if _, pErr := defensePartyClient.UpsertPartyRole(ctx, connect.NewRequest(&v1.UpsertPartyRoleRequest{
 		IdempotencyKey:   "optin-defense-agent",
 		TenantId:         id.DemoTenantNordicDefenseID,
-		EngagedSubjectId: id.DemoActorAgentID,
+		EngagedSubjectId: id.TemporalWorkerID,
 		RoleName:         "AUTONOMOUS_TRIAGE_AGENT",
 		SpicedbRelation:  "active_agent",
 	})); pErr != nil {

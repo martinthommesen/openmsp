@@ -283,11 +283,24 @@ func TestPostgresShredRetainsAttachmentReferencesUntilCommit(t *testing.T) {
 	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); err != nil {
 		t.Fatal(err)
 	}
+	mem, _, _, _, _ := v101StartMemServer(t)
+	state.Config, state.TokenAuth = mem.Config, mem.TokenAuth
+	_, token := bearerOption(t, state, id.NewV7(), "msp_lead", "")
+	human := v101AuthReq(proto.CloneOf(request.Msg), token)
+	human.Msg.IdempotencyKey = "operator-upload"
+	if _, err := cp.CreateAttachmentUploadUrl(t.Context(), human); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.BeginTenantOffboarding(ctx, sess, tenant, 1, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("renewed a grant during offboarding: %v", err)
+	// Workers lose tenant access at the start of offboarding. An operator
+	// retaining access must also be unable to renew an existing upload.
+	if _, err := cp.CreateAttachmentUploadUrl(ctx, request); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("worker renewal during offboarding: %v", err)
+	}
+	if _, err := cp.CreateAttachmentUploadUrl(t.Context(), human); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("operator renewal during offboarding: %v", err)
 	}
 	db.KMS = unavailableTenantShred{state.KMS}
 	if err := db.CompleteTenantShred(ctx, sess, tenant, state.purgeTenantAttachments); err == nil {

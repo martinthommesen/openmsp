@@ -601,7 +601,7 @@ func reconcileRoot(ctx context.Context, spice authz.Engine, provider, root, admi
 	parent := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: root, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provider}
 	global := parent
 	global.Relation = "provider_global_access_enabled"
-	agent := authz.Relationship{ResourceType: authz.TypeTenantOrg, ResourceID: root, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID}
+	agent := authz.ProviderWorker(root)
 	rels := []authz.Relationship{parent}
 	var remove []authz.Relationship
 	if initial {
@@ -1045,7 +1045,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		return Result{}, err
 	}
 
-	// Seed SpiceDB Relationships (Notice Nordic Defense has NO `provider_global_access_enabled` and NO `active_agent`!)
+	// Nordic Defense requires explicit access for both operators and workers.
 	defenseAdminID := id.DeterministicV5("actor:defense-ciso")
 	cfsPaymentsObj := authz.SafeObjectID("cfs:"+tFjord, "sid:cfs:fjordbank:instant-payments")
 	seedRels := []authz.Relationship{
@@ -1055,7 +1055,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "client_approver", SubjectType: authz.TypeUser, SubjectID: id.DemoActorHenrikID},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: tFjord, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+		authz.ProviderWorker(tFjord),
 
 		{ResourceType: authz.TypeCustomerFacingService, ResourceID: cfsPaymentsObj, Relation: "tenant", SubjectType: authz.TypeTenantOrg, SubjectID: tFjord},
 		{ResourceType: authz.TypeCustomerFacingService, ResourceID: cfsPaymentsObj, Relation: "service_owner", SubjectType: authz.TypeUser, SubjectID: id.DemoActorHenrikID},
@@ -1063,13 +1063,13 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "client_requester", SubjectType: authz.TypeUser, SubjectID: id.DemoActorMajaID},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: tOslo, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+		authz.ProviderWorker(tOslo),
 
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "provider_global_access_enabled", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
-		{ResourceType: authz.TypeTenantOrg, ResourceID: tBergen, Relation: "active_agent", SubjectType: authz.TypeAgentPrincipal, SubjectID: id.DemoActorAgentID},
+		authz.ProviderWorker(tBergen),
 
-		// Nordic Defense: Customer Lockbox / JIT-only (NO provider_global_access_enabled, NO active_agent!)
+		// Nordic Defense uses customer lockbox approval.
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "provider", SubjectType: authz.TypeProviderOrg, SubjectID: provID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorAstridID},
 		{ResourceType: authz.TypeTenantOrg, ResourceID: tDefense, Relation: "eligible_jit_operator", SubjectType: authz.TypeUser, SubjectID: id.DemoActorErikID},
@@ -1099,7 +1099,7 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 				ResourceID:   cb.Id,
 				Relation:     "authorized_agent",
 				SubjectType:  authz.TypeAgentPrincipal,
-				SubjectID:    id.DemoActorAgentID,
+				SubjectID:    id.TemporalWorkerID,
 			})
 		}
 	}

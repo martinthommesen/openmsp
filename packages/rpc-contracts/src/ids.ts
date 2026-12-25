@@ -88,6 +88,9 @@ export const newInstanceId = (prefix = "edge"): string => {
  */
 export const newDefaultEdgeWorkerId = (): string => newInstanceId("edge")
 
+// Principal of the internal Temporal worker service account (id.TemporalWorkerID).
+export const TEMPORAL_WORKER_ID = "d62207dc-e55d-5d67-9db3-04b8dbcc93c6"
+
 /**
  * Deterministic RFC 9562 UUIDv5 seed constants derived under `OPENMSP_NAMESPACE_UUID`.
  * Every value matches `internal/id/uuid.go` 1:1.
@@ -107,7 +110,6 @@ export const DEMO_IDS = {
   actorMaja: "c27ec844-413e-5626-8bb8-7f98850d169a",
   actorAuditor: "c3063ede-ce20-5386-9580-c08a5fd5f8c9",
   actorSystem: "321489f5-b7d9-53c8-93ed-7c39cc443c23",
-  actorAgent: "d62207dc-e55d-5d67-9db3-04b8dbcc93c6",
 
   teamSrePayments: "008b8442-313f-585a-a903-fd1b78a55ce0",
   teamFjordPlatform: "c8044666-bf2b-5283-b399-2d79c6e87207",

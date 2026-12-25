@@ -182,6 +182,24 @@ GROUP BY tenant_id ORDER BY oldest DESC;
 
 Check the first failed request for each affected tenant. Related authorization requests for that tenant wait for it to protect grant and revoke ordering. Page evaluations use independent ordering keys so a stalled provider operation cannot suppress a page. Restore the affected provider and let recovery acknowledge the request. Do not delete queued rows to unblock a tenant. Confirm that an offboarding tenant reaches `shredded` before treating key destruction as complete.
 
+### Worker assignments and tenant policy
+
+A worker can use the operational APIs only for an active tenant within its identity scope. The configured Temporal service account uses principal `d62207dc-e55d-5d67-9db3-04b8dbcc93c6`. Two independent SpiceDB relationships can authorize that principal.
+
+- The tenant's global provider policy manages `tenant_org#provider_agent`. Customer tenants with global access enabled receive the built-in worker. Requiring JIT removes this automatic grant.
+- An approved `active_agent` party role manages `tenant_org#active_agent`. This is an explicit assignment, including on restricted tenants. Removing an assignment leaves the policy grant in effect. Removing the policy grant leaves an approved assignment intact. A temporary human elevation cannot authorize a worker.
+
+Before deploying this schema to an existing installation, pause worker traffic, tenant settings and directory writes. Drain relationship deliveries, back up SpiceDB and list approved worker roles as a migration administrator with visibility across tenants.
+
+```sql
+SELECT tenant_id, engaged_subject_id
+FROM public.party_roles
+WHERE spicedb_relation = 'active_agent' AND status = 'approved'
+ORDER BY tenant_id, engaged_subject_id;
+```
+
+Apply [the SpiceDB schema](../../schemas/spicedb/schema.zed). Check each old `active_agent` tuple against those rows and the tenant's global access policy. Preserve or restore every approved assignment. Materialize automatic grants separately under `provider_agent` for eligible customers. Check the root tenant's configured automation explicitly. A fresh production root receives no automatic worker at bootstrap. Resolve any unexplained grants with the tenant owner before removing old policy-only tuples. Update the API and worker together. Check `read_operational`, `triage_operations` and `execute_as_tenant_agent` for the expected principal on both restricted and unrestricted tenants before resuming writes.
+
 ### Tenant settings and retirement
 
 `UpdateTenant` requires the current `expected_version` from `GetTenant`. A conflicting edit returns `ABORTED`. Reload and reconcile the changes before sending a fresh command. Only MSP operators can bind a Zitadel organization or change status between active and suspended. Supplying an empty `zitadel_org_id` clears the binding. Omission preserves it. Slugs are unique within each provider regardless of case. A Zitadel organization can belong to only one tenant.
@@ -522,7 +540,7 @@ The server checks current policy, impact and required reviewers on edits and aff
 
 Deploy the generated PartyService bindings, CLI and browser with the control plane. In `ListAuthorizedTenants`, `tenants` preserves the configured governance policy throughout a grant. `jit_targets` carries the tenant ID, display name, maximum duration and active grant status. An inactive target is requestable. Only active targets also appear in `tenants`. Page counts refer to distinct tenants across the two lists.
 
-In development with embedded authorization, the PostgreSQL scope follows the same tenant restrictions as memory mode. An MSP operator needs a current grant for a restricted tenant. A system worker needs an approved `active_agent` assignment there. Embedded grants are process-local. Multi-pod deployments use SpiceDB.
+In development with embedded authorization, the PostgreSQL scope follows the same tenant restrictions as memory mode. An MSP operator needs a current grant for a restricted tenant. Both system and tenant-bound workers need an approved `active_agent` assignment there. Embedded grants are process-local. Multi-pod deployments use SpiceDB.
 
 An active ticket key, ticket ID or active alarm ID can support temporary access. An alarm may be unlinked. The control plane locks the tenant policy and evidence when it creates the request and checks them again when a peer or customer approves it. If the reference has closed, the alarm link has changed, the requester has lost eligibility, or the policy no longer permits the proposed grant, reject the outdated proposal. Request access again with current evidence.
 

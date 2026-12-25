@@ -19,7 +19,7 @@ import {
   makeScopedMemorySecretVaultLayer,
 } from "@openmsp/connector-sdk"
 import {
-  DEMO_IDS,
+  TEMPORAL_WORKER_ID,
   type OpenMspClients,
   OpenMspRpc,
 } from "@openmsp/rpc-contracts"
@@ -939,7 +939,7 @@ export const createCachedWorkerJwtResolver = (options?: {
         headers: { "Content-Type": "application/json" },
         signal: AbortSignal.timeout(5_000),
         body: JSON.stringify({
-          actor_id: DEMO_IDS.actorAgent,
+          actor_id: TEMPORAL_WORKER_ID,
           role: "system_temporal_worker",
           tenant_id: "",
         }),

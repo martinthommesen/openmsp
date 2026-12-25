@@ -144,7 +144,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	}
 
 	// 4. Verify Tier-1 Supervised + Modify & Re-Validate strict Four-Eyes OPA re-evaluation + real Edge dispatch
-	agentOpt, _ := bearerOption(t, state, id.DemoActorAgentID, "agent_worker", id.DemoTenantFjordBankID)
+	agentOpt, _ := bearerOption(t, state, id.TemporalWorkerID, "agent_worker", id.DemoTenantFjordBankID)
 	agentIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, agentOpt)
 
 	evalRes, err := agentIntel.EvaluateAgentAction(ctx, connect.NewRequest(&v1.EvaluateAgentActionRequest{
