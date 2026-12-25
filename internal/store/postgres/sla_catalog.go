@@ -105,7 +105,7 @@ func (s *Store) UpsertSlaPolicy(ctx context.Context, sess SessionContext, pol *v
 		return err
 	}
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		args := []any{pol.Id, pol.TenantId, nullableUUID(pol.CalendarId), pol.Name, pol.TierCode, pol.ValidFrom.AsTime(), timerTime(pol.ValidUntil), targets, pol.PauseOnStates, pol.BreachRoutingSpecJson}
+		args := []any{pol.Id, pol.TenantId, nullableUUID(pol.CalendarId), pol.Name, pol.TierCode, pol.ValidFrom.AsTime(), nullableTimestamp(pol.ValidUntil), targets, pol.PauseOnStates, pol.BreachRoutingSpecJson}
 		if pol.Version == 0 {
 			return tx.QueryRow(ctx, `
                 INSERT INTO public.sla_policies(id,tenant_id,calendar_id,name,tier_code,valid_from,valid_until,

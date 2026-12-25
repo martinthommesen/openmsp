@@ -591,6 +591,14 @@ Use `ListApprovalRequests` with `for_jit_peer_review` to list only unexpired pee
 
 The approval `version` increases on each vote, amendment and resolution. A single vote that resolves a request advances it once. The stream envelope and approval carry the same version. Ignore delayed older records, including votes from before a payload edit. Use the payload digest for the reviewer’s decision so two different reviewers can vote on the same proposal.
 
+## Alarm acknowledgement and clearing
+
+Refresh the alarm before acting on it. Send `tenant_id`, `alarm_id`, its current `expected_version` and a fresh `idempotency_key`. `AcknowledgeAlarm` requires an explicit `acknowledged` value. Set it to true to claim the alarm or false to release it. An acknowledgement records the responder and time. It does not silence monitoring, acknowledge a page, or resolve a ticket. A second claim cannot replace the current responder.
+
+Use `ClearAlarm` with a nonempty `clear_reason` after confirming recovery. Clearing stops the alarm and resolves its outstanding pages. The linked ticket stays open for review. A cleared alarm cannot be changed. If the fault recurs, it gets a new alarm ID.
+
+After an uncertain response, retry the same request and key. On `ABORTED`, reload and review the new revision. A receipt describes the revision committed by that request, which may no longer be the latest. Upgrade generated clients with the API and reload open views before sending alarm changes.
+
 ## Maintenance and alarm cutover
 
 Before migration 032, stop writers, drain the relay, and back up the database. Use an authorized maintenance session to check for schedules that need an operator decision.

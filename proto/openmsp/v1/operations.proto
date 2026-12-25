@@ -283,7 +283,9 @@ message AcknowledgeAlarmRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string alarm_id = 3;
-  bool acknowledged = 4;
+  // Required. False releases the current acknowledgement.
+  optional bool acknowledged = 4;
+  int64 expected_version = 5;
 }
 
 message AcknowledgeAlarmResponse {
@@ -296,6 +298,7 @@ message ClearAlarmRequest {
   string tenant_id = 2;
   string alarm_id = 3;
   string clear_reason = 4;
+  int64 expected_version = 5;
 }
 
 message ClearAlarmResponse {

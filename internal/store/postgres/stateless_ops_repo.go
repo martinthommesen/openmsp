@@ -271,8 +271,8 @@ func upsertWorkItemCoreTx(
 			)
 		`,
 			id.NewV7(), wi.TenantId, wiID, metric, timer.TargetDurationSecs,
-			timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, timerTime(timer.PausedAt),
-			timerTime(timer.ProjectedBreachAt), timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, timerTime(timer.CompletedAt),
+			timer.AccumulatedActiveSecs, timer.ClockRunning, lastResumed, nullableTimestamp(timer.PausedAt),
+			nullableTimestamp(timer.ProjectedBreachAt), timer.Warned_75Pct, timer.Warned_90Pct, timer.Breached, nullableTimestamp(timer.CompletedAt),
 		); err != nil {
 			return fmt.Errorf("insert work_item_sla_timer %s: %w", metric, err)
 		}
@@ -829,128 +829,6 @@ func (s *Store) GetWorkItem(ctx context.Context, sess SessionContext, tenantID, 
 		return nil
 	})
 	return out, err
-}
-
-// =============================================================================
-// TMF642 Alarms (`signals_alarms`)
-// =============================================================================
-
-func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
-	var (
-		al                       v1.Alarm
-		sevStr, stateStr, ackStr string
-		ackAt, clearedAt         *time.Time
-		raisedAt, updatedAt      time.Time
-	)
-	if err := scan(
-		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.SourceConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
-		&al.AlarmType, &sevStr, &stateStr, &ackStr, &al.AckActorPseudonymId, &ackAt,
-		&al.ProbableCause, &al.SpecificProblem, &al.IsRootCause, &al.CorrelatedAlarmIds,
-		&al.AffectedResourceUri, &al.ProposedRepair, &al.SuppressedByMaintId, &al.WorkItemId,
-		&raisedAt, &clearedAt, &updatedAt, &al.Version,
-	); err != nil {
-		return nil, err
-	}
-	al.PerceivedSeverity = FromSQLSeverity(sevStr)
-	al.AlarmState = FromSQLAlarmState(stateStr)
-	al.AckState = FromSQLAlarmAckState(ackStr)
-	al.RaisedAt = timestamppb.New(raisedAt)
-	al.UpdatedAt = timestamppb.New(updatedAt)
-	if ackAt != nil {
-		al.AckAt = timestamppb.New(*ackAt)
-	}
-	if clearedAt != nil {
-		al.ClearedAt = timestamppb.New(*clearedAt)
-	}
-	return &al, nil
-}
-
-const alarmSelectCols = `
-	id::TEXT, tenant_id::TEXT, COALESCE(connector_binding_id::TEXT, ''), COALESCE(source_connector_binding_id::text,''), external_alarm_id, dedup_fingerprint,
-	alarm_type, perceived_severity::TEXT, alarm_state, ack_state, COALESCE(ack_actor_pseudonym::TEXT, ''), ack_at,
-	probable_cause, specific_problem, is_root_cause,
-	ARRAY(SELECT u::TEXT FROM unnest(correlated_alarm_ids) AS u),
-	affected_resource_uri, COALESCE(proposed_repair, ''), COALESCE(suppressed_by_maint::TEXT, ''), COALESCE(work_item_id::TEXT, ''),
-	raised_at, cleared_at, updated_at,version
-`
-
-func (s *Store) GetAlarm(ctx context.Context, sess SessionContext, tenantID, alarmID string) (*v1.Alarm, error) {
-	var out *v1.Alarm
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, alarmID)
-		var sErr error
-		out, sErr = scanAlarmRow(row.Scan)
-		return sErr
-	})
-	return out, err
-}
-
-func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, tenantID, alarmID string, ack *bool, actorID string, clear bool, auditIn *AuditAppendInput) (*v1.Alarm, *audit.Entry, error) {
-	preAudit, err := s.preparePreSealedAudit(ctx, auditIn)
-	if err != nil {
-		return nil, nil, err
-	}
-	if actorID != "" && !id.IsUUID(actorID) {
-		actorID = id.CanonicalOrV5("actor", actorID)
-	}
-	var out *v1.Alarm
-	var sealed *audit.Entry
-	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		if ack != nil {
-			ackStr := "unacknowledged"
-			var ackActor any
-			var ackTime any
-			if *ack {
-				ackStr = "acknowledged"
-				ackActor = nullableUUID(actorID)
-				ackTime = time.Now().UTC()
-			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE public.signals_alarms
-				   SET version=version+1, ack_state = $3, ack_actor_pseudonym = $4, ack_at = $5, updated_at = clock_timestamp()
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, alarmID, ackStr, ackActor, ackTime); err != nil {
-				return err
-			}
-		}
-		if clear {
-			if _, err := tx.Exec(ctx, `
-				UPDATE public.signals_alarms
-				   SET version=version+1, alarm_state = 'cleared', perceived_severity = 'cleared', cleared_at = clock_timestamp(), updated_at = clock_timestamp()
-				 WHERE tenant_id = $1::UUID AND id = $2::UUID
-			`, tenantID, alarmID); err != nil {
-				return err
-			}
-		}
-		row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, alarmID)
-		var sErr error
-		out, sErr = scanAlarmRow(row.Scan)
-		if sErr != nil {
-			return sErr
-		}
-		if _, wErr := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-			TenantID:      out.TenantId,
-			NATSSubject:   fmt.Sprintf("openmsp.%s.alarms", out.TenantId),
-			Visibility:    v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
-			EntityType:    "alarm",
-			EntityID:      out.Id,
-			EntityVersion: out.Version,
-			Operation:     "state_change",
-			PayloadJSON:   MarshalProtoWALPayload(out),
-			CEType:        "io.openmsp.v1.alarm.updated",
-		}); wErr != nil {
-			return wErr
-		}
-		if preAudit != nil {
-			e, aErr := s.commitChainBoundAuditTx(ctx, tx, preAudit)
-			if aErr != nil {
-				return aErr
-			}
-			sealed = &e
-		}
-		return nil
-	})
-	return out, sealed, err
 }
 
 // =============================================================================

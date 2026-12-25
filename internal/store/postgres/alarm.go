@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -67,11 +69,7 @@ func (s *Store) IngestAlarm(ctx context.Context, sess SessionContext, al *v1.Ala
 			}
 			dispatch = true
 		}
-		if _, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
-			TenantID: stored.TenantId, NATSSubject: fmt.Sprintf("openmsp.%s.alarms", stored.TenantId),
-			Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, EntityType: "alarm", EntityID: stored.Id,
-			EntityVersion: stored.Version, Operation: "upsert", PayloadJSON: MarshalProtoWALPayload(stored), CEType: "io.openmsp.v1.alarm.upserted",
-		}); err != nil {
+		if err := emitAlarmTx(ctx, tx, stored, "upsert", "io.openmsp.v1.alarm.upserted"); err != nil {
 			return err
 		}
 		if dispatch {
@@ -219,4 +217,87 @@ func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQue
 		return rows.Err()
 	})
 	return out, total, err
+}
+
+func scanAlarmRow(scan func(dest ...any) error) (*v1.Alarm, error) {
+	var (
+		al                       v1.Alarm
+		sevStr, stateStr, ackStr string
+		ackAt, clearedAt         *time.Time
+		raisedAt, updatedAt      time.Time
+	)
+	if err := scan(
+		&al.Id, &al.TenantId, &al.ConnectorBindingId, &al.SourceConnectorBindingId, &al.ExternalAlarmId, &al.DedupFingerprint,
+		&al.AlarmType, &sevStr, &stateStr, &ackStr, &al.AckActorPseudonymId, &ackAt,
+		&al.ProbableCause, &al.SpecificProblem, &al.IsRootCause, &al.CorrelatedAlarmIds,
+		&al.AffectedResourceUri, &al.ProposedRepair, &al.SuppressedByMaintId, &al.WorkItemId,
+		&raisedAt, &clearedAt, &updatedAt, &al.Version,
+	); err != nil {
+		return nil, err
+	}
+	al.PerceivedSeverity = FromSQLSeverity(sevStr)
+	al.AlarmState = FromSQLAlarmState(stateStr)
+	al.AckState = FromSQLAlarmAckState(ackStr)
+	al.RaisedAt = timestamppb.New(raisedAt)
+	al.UpdatedAt = timestamppb.New(updatedAt)
+	if ackAt != nil {
+		al.AckAt = timestamppb.New(*ackAt)
+	}
+	if clearedAt != nil {
+		al.ClearedAt = timestamppb.New(*clearedAt)
+	}
+	return &al, nil
+}
+
+const alarmSelectCols = `
+	id::TEXT, tenant_id::TEXT, COALESCE(connector_binding_id::TEXT, ''), COALESCE(source_connector_binding_id::text,''), external_alarm_id, dedup_fingerprint,
+	alarm_type, perceived_severity::TEXT, alarm_state, ack_state, COALESCE(ack_actor_pseudonym::TEXT, ''), ack_at,
+	probable_cause, specific_problem, is_root_cause,
+	ARRAY(SELECT u::TEXT FROM unnest(correlated_alarm_ids) AS u),
+	affected_resource_uri, COALESCE(proposed_repair, ''), COALESCE(suppressed_by_maint::TEXT, ''), COALESCE(work_item_id::TEXT, ''),
+	raised_at, cleared_at, updated_at,version
+`
+
+func (s *Store) GetAlarm(ctx context.Context, sess SessionContext, tenantID, alarmID string) (*v1.Alarm, error) {
+	var out *v1.Alarm
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms WHERE tenant_id = $1::UUID AND id = $2::UUID`, tenantID, alarmID)
+		var sErr error
+		out, sErr = scanAlarmRow(row.Scan)
+		return sErr
+	})
+	return out, err
+}
+
+// UpdateAlarmState publishes only the revision committed by this command.
+// The caller records the audit and any page resolutions in the same transaction.
+func (s *Store) UpdateAlarmState(ctx context.Context, sess SessionContext, al *v1.Alarm) (*v1.Alarm, error) {
+	var out *v1.Alarm
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanAlarmRow(tx.QueryRow(ctx, `
+            UPDATE public.signals_alarms
+               SET alarm_state=$4, perceived_severity=$5, cleared_at=$6, ack_state=$7,
+                   ack_actor_pseudonym=$8, ack_at=$9, version=version+1, updated_at=clock_timestamp()
+             WHERE tenant_id=$1 AND id=$2 AND version=$3 AND alarm_state IN ('raised','updated')
+             RETURNING `+alarmSelectCols, al.TenantId, al.Id, al.Version, ToSQLAlarmState(al.AlarmState), ToSQLSeverity(al.PerceivedSeverity),
+			nullableTimestamp(al.ClearedAt), ToSQLAlarmAckState(al.AckState), nullableUUID(al.AckActorPseudonymId), nullableTimestamp(al.AckAt)).Scan)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrVersionConflict
+		}
+		if err != nil {
+			return err
+		}
+		return emitAlarmTx(ctx, tx, out, "state_change", "io.openmsp.v1.alarm.updated")
+	})
+	return out, err
+}
+
+func emitAlarmTx(ctx context.Context, tx pgx.Tx, al *v1.Alarm, operation, event string) error {
+	_, err := EmitWALRelayEventTx(ctx, tx, WALEventInput{
+		TenantID: al.TenantId, NATSSubject: fmt.Sprintf("openmsp.%s.alarms", al.TenantId),
+		Visibility: v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, EntityType: "alarm", EntityID: al.Id,
+		EntityVersion: al.Version, Operation: operation, PayloadJSON: MarshalProtoWALPayload(al), CEType: event,
+	})
+	return err
 }

@@ -228,7 +228,7 @@ func TestPostgresMaintenanceReleasePagesOnce(t *testing.T) {
 
 	for i, want := range []bool{true, false} {
 		ack, err := cp.AcknowledgeAlarm(t.Context(), v101AuthReq(&v1.AcknowledgeAlarmRequest{
-			IdempotencyKey: id.NewV7(), TenantId: tenant, AlarmId: alarm.Alarm.Id, Acknowledged: want,
+			IdempotencyKey: id.NewV7(), TenantId: tenant, AlarmId: alarm.Alarm.Id, Acknowledged: &want, ExpectedVersion: int64(3 + i),
 		}, lead))
 		if err != nil {
 			t.Fatal(err)

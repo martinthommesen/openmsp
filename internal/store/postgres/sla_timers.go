@@ -11,7 +11,6 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // Both the monitor and commands take the parent lock before reading timers.
@@ -30,20 +29,13 @@ func ticketClockTx(ctx context.Context, tx pgx.Tx, tenant, policy string) (sla.C
 	return sla.NewClock(pol, cal)
 }
 
-func timerTime(t *timestamppb.Timestamp) any {
-	if t == nil {
-		return nil
-	}
-	return t.AsTime()
-}
-
 func saveTimerTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, t *v1.SlaTimerSnapshot) error {
 	tag, err := tx.Exec(ctx, `
  UPDATE public.work_item_sla_timers
  SET accumulated_active_secs=$4, clock_running=$5, last_resumed_at=$6, paused_at=$7, projected_breach_at=$8,
      warned_75_pct=$9,warned_90_pct=$10,breached=$11,completed_at=$12
  WHERE tenant_id=$1 AND work_item_id=$2 AND metric_kind=$3 AND completed_at IS NULL
- `, wi.TenantId, wi.Id, t.MetricKind, t.AccumulatedActiveSecs, t.ClockRunning, timerTime(t.LastResumedAt), timerTime(t.PausedAt), timerTime(t.ProjectedBreachAt), t.Warned_75Pct, t.Warned_90Pct, t.Breached, timerTime(t.CompletedAt))
+ `, wi.TenantId, wi.Id, t.MetricKind, t.AccumulatedActiveSecs, t.ClockRunning, nullableTimestamp(t.LastResumedAt), nullableTimestamp(t.PausedAt), nullableTimestamp(t.ProjectedBreachAt), t.Warned_75Pct, t.Warned_90Pct, t.Breached, nullableTimestamp(t.CompletedAt))
 	if err != nil {
 		return err
 	}

@@ -33,11 +33,11 @@ func lockActiveExecution(ctx context.Context, tx pgx.Tx, tenantID, workItemID, e
 // correlation and execution cancellation. Read membership in a separate
 // statement so a link committed while we waited on the ticket is visible.
 // All writes, including the receipt and final trace, share this transaction.
-func (s *Store) LockIncidentForRemediation(ctx context.Context, sess SessionContext, ticket *v1.WorkItem, execID string, resolving bool) ([]string, error) {
+func (s *Store) LockIncidentForRemediation(ctx context.Context, sess SessionContext, ticket *v1.WorkItem, execID string, resolving bool) ([]*v1.Alarm, error) {
 	if c, ok := ctx.Value(commandKey{}).(*commandTx); !ok || c.store != s || c.delivering {
 		return nil, errors.New("incident resolution requires a command transaction")
 	}
-	var ids []string
+	var active []*v1.Alarm
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var version int64
 		err := tx.QueryRow(ctx, `SELECT version FROM public.work_items
@@ -51,14 +51,14 @@ func (s *Store) LockIncidentForRemediation(ctx context.Context, sess SessionCont
 		if err := lockActiveExecution(ctx, tx, ticket.TenantId, ticket.Id, execID); err != nil || !resolving {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id::text FROM public.signals_alarms
+		rows, err := tx.Query(ctx, `SELECT `+alarmSelectCols+` FROM public.signals_alarms
       WHERE tenant_id=$1 AND work_item_id=$2 AND alarm_state IN ('raised','updated')
       ORDER BY id FOR UPDATE`, ticket.TenantId, ticket.Id)
 		if err != nil {
 			return err
 		}
-		ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		active, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (*v1.Alarm, error) { return scanAlarmRow(row.Scan) })
 		return err
 	})
-	return ids, err
+	return active, err
 }

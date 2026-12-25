@@ -261,6 +261,13 @@ func (s *Store) FetchWALRelayEventPayload(ctx context.Context, eventID string, c
 	return raw, err
 }
 
+func nullableTimestamp(t *timestamppb.Timestamp) any {
+	if t == nil {
+		return nil
+	}
+	return t.AsTime()
+}
+
 func nullableTime(t time.Time) any {
 	if t.IsZero() {
 		return nil
