@@ -168,9 +168,26 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 	if err := serviceorder.Normalize(msg); err != nil {
 		return result, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	msg.BlueprintId = strings.TrimSpace(msg.BlueprintId)
+	// Choose the default before storage can reorder the lines by item code.
+	if msg.BlueprintId == "" && len(msg.OrderItems) > 0 {
+		msg.BlueprintId = msg.OrderItems[0].BlueprintId
+	}
+	if msg.BlueprintId == "" {
+		if _, err := blueprint.DecodeNormalizedFields(msg.CustomFieldsJson); err != nil {
+			return result, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return result, nil
+	}
+	root, pin, err := resolve(msg.BlueprintId)
+	if err != nil {
+		return result, err
+	}
+	msg.BlueprintId = root.Id
+	payload := strings.TrimSpace(msg.CustomFieldsJson)
+
 	var bindings []*v1.ConnectorBinding
 	if len(msg.OrderItems) > 0 {
-		var err error
 		bindings, err = s.orderBindings(ctx, sess, msg.TenantId)
 		if err != nil {
 			return result, mapStoreErrorToConnect(err)
@@ -178,12 +195,12 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 		result.plans = make(serviceorder.Plans, len(msg.OrderItems))
 	}
 	for i, item := range msg.OrderItems {
-		bp, pin, err := resolve(item.BlueprintId)
+		bp, linePin, err := resolve(item.BlueprintId)
 		if err != nil {
 			return result, err
 		}
 		item.BlueprintId = bp.Id
-		values, err := blueprint.ValidatePayloadAgainstBlueprint(pin.JSONSchema, pin.OverridePatchJSON, firstNonEmptyString(strings.TrimSpace(item.ServiceCharacteristicsJson), "{}"))
+		values, err := blueprint.ValidatePayloadAgainstBlueprint(linePin.JSONSchema, linePin.OverridePatchJSON, item.ServiceCharacteristicsJson)
 		if err != nil {
 			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", i, bp.Key, err))
 		}
@@ -195,26 +212,16 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("order_items[%d] (%s): %w", i, bp.Key, err))
 		}
 		result.plans[item.ItemCode] = plan
-		if i == 0 {
+		if fields == nil && bp.Id == root.Id && (payload == "" || payload == strings.TrimSpace(item.ServiceCharacteristicsJson)) {
+			// Transitions must see the same fields that routed the order.
+			msg.CustomFieldsJson = item.ServiceCharacteristicsJson
 			fields = values
 		}
 	}
-	msg.BlueprintId = strings.TrimSpace(msg.BlueprintId)
-	if msg.BlueprintId == "" {
-		if _, err := blueprint.DecodeNormalizedFields(msg.CustomFieldsJson); err != nil {
-			return result, connect.NewError(connect.CodeInvalidArgument, err)
-		}
-		return result, nil
-	}
-	bp, pin, err := resolve(msg.BlueprintId)
-	if err != nil {
-		return result, err
-	}
-	msg.BlueprintId = bp.Id
-	if payload := strings.TrimSpace(msg.CustomFieldsJson); payload != "" || (len(msg.OrderItems) == 0 && bp.Kind != v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW) {
+	if fields == nil && (payload != "" || root.Kind != v1.BlueprintKind_BLUEPRINT_KIND_RUNBOOK_WORKFLOW) {
 		fields, err = blueprint.ValidatePayloadAgainstBlueprint(pin.JSONSchema, pin.OverridePatchJSON, firstNonEmptyString(payload, "{}"))
 		if err != nil {
-			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", bp.Key, err))
+			return result, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("blueprint %s: %w", root.Key, err))
 		}
 	}
 	if fields == nil {

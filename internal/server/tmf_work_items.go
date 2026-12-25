@@ -133,8 +133,8 @@ func (s *ControlPlaneServer) createTMFWorkItem(w http.ResponseWriter, r *http.Re
 		return
 	}
 	writeTMFEntity(w, r, 201, spec.workItem(base, created.Msg.WorkItem))
-
 }
+
 func (spec tmfOpenAPISpecMeta) workItem(base string, wi *v1.WorkItem) map[string]any {
 	out := map[string]any{
 		"id": wi.Id, "href": base + spec.ListPath + "/" + url.PathEscape(wi.Id),
@@ -142,6 +142,7 @@ func (spec tmfOpenAPISpecMeta) workItem(base string, wi *v1.WorkItem) map[string
 		"@type": spec.EntityName, "@baseType": "Entity",
 		"@schemaLocation": base + "/schema/v5/" + spec.EntityName + ".schema.json",
 	}
+	out["priority"] = strconv.Itoa(int(wi.Priority))
 	created := wi.CreatedAt.AsTime().Format(time.RFC3339)
 	if spec.WorkKind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
 		out["state"] = tmfOrderState(wi.LifecycleState)
@@ -152,7 +153,6 @@ func (spec tmfOpenAPISpecMeta) workItem(base string, wi *v1.WorkItem) map[string
 	}
 	out["name"] = wi.Title
 	out["status"] = tmfTicketStatus(wi.LifecycleState)
-	out["priority"] = strconv.Itoa(int(wi.Priority))
 	out["statusChangeDate"] = wi.UpdatedAt.AsTime().Format(time.RFC3339)
 	if desc := scrubTMFTokenizedPIIString(wi.DescriptionTokenizedMd); desc != "" {
 		out["description"] = desc
@@ -259,7 +259,7 @@ func parseTMFPriority(value any) (int32, error) {
 }
 
 func (body *tmfWorkCreate) request(kind v1.WorkItemKind) (*v1.CreateWorkItemRequest, error) {
-	msg := &v1.CreateWorkItemRequest{Kind: kind, Title: strings.TrimSpace(body.Name), DescriptionMd: body.Description, Priority: 2}
+	msg := &v1.CreateWorkItemRequest{Kind: kind, Title: strings.TrimSpace(body.Name), DescriptionMd: body.Description}
 	change := kind == v1.WorkItemKind_WORK_ITEM_KIND_CHANGE
 	order := kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER
 	if change {

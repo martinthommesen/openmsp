@@ -2364,27 +2364,30 @@ func (x *ClearAlarmResponse) GetAuditSeal() *AuditSeal {
 }
 
 type CreateWorkItemRequest struct {
-	state                protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey       string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId             string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	SubUnitId            string                 `protobuf:"bytes,3,opt,name=sub_unit_id,json=subUnitId,proto3" json:"sub_unit_id,omitempty"`
-	Kind                 WorkItemKind           `protobuf:"varint,4,opt,name=kind,proto3,enum=openmsp.v1.WorkItemKind" json:"kind,omitempty"`
-	Title                string                 `protobuf:"bytes,5,opt,name=title,proto3" json:"title,omitempty"`
-	DescriptionMd        string                 `protobuf:"bytes,6,opt,name=description_md,json=descriptionMd,proto3" json:"description_md,omitempty"`
-	Severity             SeverityLevel          `protobuf:"varint,7,opt,name=severity,proto3,enum=openmsp.v1.SeverityLevel" json:"severity,omitempty"`
-	Priority             int32                  `protobuf:"varint,8,opt,name=priority,proto3" json:"priority,omitempty"`
-	Visibility           VisibilityTier         `protobuf:"varint,9,opt,name=visibility,proto3,enum=openmsp.v1.VisibilityTier" json:"visibility,omitempty"`
-	RequesterPseudonymId *string                `protobuf:"bytes,10,opt,name=requester_pseudonym_id,json=requesterPseudonymId,proto3,oneof" json:"requester_pseudonym_id,omitempty"` // Supports service-desk on-behalf-of & email intake
-	AssignedTeamId       string                 `protobuf:"bytes,11,opt,name=assigned_team_id,json=assignedTeamId,proto3" json:"assigned_team_id,omitempty"`
-	AssigneePseudonymId  string                 `protobuf:"bytes,12,opt,name=assignee_pseudonym_id,json=assigneePseudonymId,proto3" json:"assignee_pseudonym_id,omitempty"`
-	PrimaryResourceUri   string                 `protobuf:"bytes,13,opt,name=primary_resource_uri,json=primaryResourceUri,proto3" json:"primary_resource_uri,omitempty"`
-	ImpactedCfsUris      []string               `protobuf:"bytes,14,rep,name=impacted_cfs_uris,json=impactedCfsUris,proto3" json:"impacted_cfs_uris,omitempty"`
-	BlueprintId          string                 `protobuf:"bytes,15,opt,name=blueprint_id,json=blueprintId,proto3" json:"blueprint_id,omitempty"`
-	SlaPolicyId          string                 `protobuf:"bytes,16,opt,name=sla_policy_id,json=slaPolicyId,proto3" json:"sla_policy_id,omitempty"`
-	CustomFieldsJson     string                 `protobuf:"bytes,17,opt,name=custom_fields_json,json=customFieldsJson,proto3" json:"custom_fields_json,omitempty"`
-	OrderItems           []*ServiceOrderItem    `protobuf:"bytes,18,rep,name=order_items,json=orderItems,proto3" json:"order_items,omitempty"`
-	PlannedStartAt       *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=planned_start_at,json=plannedStartAt,proto3" json:"planned_start_at,omitempty"`
-	PlannedEndAt         *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=planned_end_at,json=plannedEndAt,proto3" json:"planned_end_at,omitempty"`
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId       string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	SubUnitId      string                 `protobuf:"bytes,3,opt,name=sub_unit_id,json=subUnitId,proto3" json:"sub_unit_id,omitempty"`
+	Kind           WorkItemKind           `protobuf:"varint,4,opt,name=kind,proto3,enum=openmsp.v1.WorkItemKind" json:"kind,omitempty"`
+	Title          string                 `protobuf:"bytes,5,opt,name=title,proto3" json:"title,omitempty"`
+	DescriptionMd  string                 `protobuf:"bytes,6,opt,name=description_md,json=descriptionMd,proto3" json:"description_md,omitempty"`
+	Severity       SeverityLevel          `protobuf:"varint,7,opt,name=severity,proto3,enum=openmsp.v1.SeverityLevel" json:"severity,omitempty"`
+	// Set 1 through 5 to override the blueprint rule. Zero uses the rule or defaults to 2.
+	Priority             int32          `protobuf:"varint,8,opt,name=priority,proto3" json:"priority,omitempty"`
+	Visibility           VisibilityTier `protobuf:"varint,9,opt,name=visibility,proto3,enum=openmsp.v1.VisibilityTier" json:"visibility,omitempty"`
+	RequesterPseudonymId *string        `protobuf:"bytes,10,opt,name=requester_pseudonym_id,json=requesterPseudonymId,proto3,oneof" json:"requester_pseudonym_id,omitempty"` // Supports service-desk on-behalf-of & email intake
+	AssignedTeamId       string         `protobuf:"bytes,11,opt,name=assigned_team_id,json=assignedTeamId,proto3" json:"assigned_team_id,omitempty"`
+	AssigneePseudonymId  string         `protobuf:"bytes,12,opt,name=assignee_pseudonym_id,json=assigneePseudonymId,proto3" json:"assignee_pseudonym_id,omitempty"`
+	PrimaryResourceUri   string         `protobuf:"bytes,13,opt,name=primary_resource_uri,json=primaryResourceUri,proto3" json:"primary_resource_uri,omitempty"`
+	ImpactedCfsUris      []string       `protobuf:"bytes,14,rep,name=impacted_cfs_uris,json=impactedCfsUris,proto3" json:"impacted_cfs_uris,omitempty"`
+	// ID or key for order-wide rules. Defaults to the first submitted line on a service order.
+	BlueprintId string `protobuf:"bytes,15,opt,name=blueprint_id,json=blueprintId,proto3" json:"blueprint_id,omitempty"`
+	SlaPolicyId string `protobuf:"bytes,16,opt,name=sla_policy_id,json=slaPolicyId,proto3" json:"sla_policy_id,omitempty"`
+	// If omitted on an order, inherit characteristics from the first matching blueprint line.
+	CustomFieldsJson string                 `protobuf:"bytes,17,opt,name=custom_fields_json,json=customFieldsJson,proto3" json:"custom_fields_json,omitempty"`
+	OrderItems       []*ServiceOrderItem    `protobuf:"bytes,18,rep,name=order_items,json=orderItems,proto3" json:"order_items,omitempty"`
+	PlannedStartAt   *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=planned_start_at,json=plannedStartAt,proto3" json:"planned_start_at,omitempty"`
+	PlannedEndAt     *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=planned_end_at,json=plannedEndAt,proto3" json:"planned_end_at,omitempty"`
 	// Change requests only. Types are standard, normal and emergency.
 	ChangeType string `protobuf:"bytes,21,opt,name=change_type,json=changeType,proto3" json:"change_type,omitempty"`
 	// Change requests only. Levels are low, medium, high and critical.

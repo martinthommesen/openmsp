@@ -839,7 +839,7 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 		"externalId": "erp-order-901",
 		"category": "Managed Kubernetes",
 		"description": "Provision FjordBank Staging Namespace",
-		"priority": "2",
+		"priority": "4",
 		"relatedParty": [{"id": "` + id.DemoTenantFjordBankID + `", "role": "customer"}],
 		"serviceOrderItem": [
 			{
@@ -876,7 +876,7 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 		t.Fatalf("decode TMF641 response: %v", err)
 	}
 	orderID, _ := ordDoc["id"].(string)
-	if orderID == "" || ordDoc["@type"] != "ServiceOrder" || ordDoc["description"] != "Provision FjordBank Staging Namespace" {
+	if orderID == "" || ordDoc["@type"] != "ServiceOrder" || ordDoc["priority"] != "4" || ordDoc["description"] != "Provision FjordBank Staging Namespace" {
 		t.Fatalf("unexpected TMF641 ServiceOrder payload: %+v", ordDoc)
 	}
 	rawItems, _ := ordDoc["serviceOrderItem"].([]any)
@@ -902,6 +902,10 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 	}
 	if gotWI.Msg.WorkItem.Kind != v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER || len(gotWI.Msg.WorkItem.OrderItems) != 2 {
 		t.Fatalf("expected WORK_ITEM_KIND_SERVICE_ORDER with 2 items, got kind=%v items=%d", gotWI.Msg.WorkItem.Kind, len(gotWI.Msg.WorkItem.OrderItems))
+	}
+	wi := gotWI.Msg.WorkItem
+	if wi.Priority != 4 || wi.BlueprintId != wi.OrderItems[0].BlueprintId || wi.CustomFieldsJson != wi.OrderItems[0].ServiceCharacteristicsJson {
+		t.Fatalf("order lost priority or primary offering: %d, %q, %q", wi.Priority, wi.BlueprintId, wi.CustomFieldsJson)
 	}
 	if gotWI.Msg.WorkItem.OrderItems[1].OrderAction != v1.OrderItemAction_ORDER_ITEM_ACTION_MODIFY ||
 		len(gotWI.Msg.WorkItem.OrderItems[1].ReliesOnItemCodes) != 1 || gotWI.Msg.WorkItem.OrderItems[1].ReliesOnItemCodes[0] != "item-a" {

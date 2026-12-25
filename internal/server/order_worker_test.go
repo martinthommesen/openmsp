@@ -182,6 +182,10 @@ func TestPostgresOrderWorkerNamespace(t *testing.T) {
 	if bp == nil {
 		t.Fatal("missing namespace offering")
 	}
+	team := &v1.Team{Id: id.NewV7(), TenantId: tenant, Slug: "sre-payments", DisplayName: "Staging"}
+	if err := w.st.PGStore.UpsertTeam(t.Context(), w.session, team); err != nil {
+		t.Fatal(err)
+	}
 	bp.Id = id.NewV7()
 	if err := w.st.PGStore.UpsertBlueprint(t.Context(), w.session, bp); err != nil {
 		t.Fatal(err)
@@ -292,6 +296,9 @@ func TestPostgresOrderWorkerNamespace(t *testing.T) {
 	}
 	w.authorize(t, cb)
 	order := createOrder(t, NewControlPlaneServer(w.st), postgresWorkerContext(t, w.session), tenant, bp.Id, "", `{"namespace_slug":"warehouse","environment":"staging","cpu_quota_cores":8,"cost_center":"CC-44"}`, v1.OrderItemAction_ORDER_ITEM_ACTION_ADD)
+	if order.AssignedTeamId != team.Id {
+		t.Fatalf("staging route assigned to %q, want %q", order.AssignedTeamId, team.Id)
+	}
 	result := w.attempt(t, order, id.NewV7(), false, true, serviceorder.Fulfilled)
 	node, ok, err := w.st.PGStore.GetGraphNode(t.Context(), w.session, tenant, order.OrderItems[0].TargetCfsUri)
 	if err != nil || !ok {

@@ -1072,6 +1072,8 @@ export type CreateWorkItemRequest = Message<"openmsp.v1.CreateWorkItemRequest"> 
   severity: SeverityLevel;
 
   /**
+   * Set 1 through 5 to override the blueprint rule. Zero uses the rule or defaults to 2.
+   *
    * @generated from field: int32 priority = 8;
    */
   priority: number;
@@ -1109,6 +1111,8 @@ export type CreateWorkItemRequest = Message<"openmsp.v1.CreateWorkItemRequest"> 
   impactedCfsUris: string[];
 
   /**
+   * ID or key for order-wide rules. Defaults to the first submitted line on a service order.
+   *
    * @generated from field: string blueprint_id = 15;
    */
   blueprintId: string;
@@ -1119,6 +1123,8 @@ export type CreateWorkItemRequest = Message<"openmsp.v1.CreateWorkItemRequest"> 
   slaPolicyId: string;
 
   /**
+   * If omitted on an order, inherit characteristics from the first matching blueprint line.
+   *
    * @generated from field: string custom_fields_json = 17;
    */
   customFieldsJson: string;

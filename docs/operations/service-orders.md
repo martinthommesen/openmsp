@@ -19,6 +19,12 @@ An order can make real changes in a tenant’s account. Test new offerings with 
 
 The control plane accepts a current [effective offering](../architecture/02-extensibility-and-connectors.md#1-blueprint-revisions-and-tenant-overrides) ID or key, validates each line against the tenant’s effective schema and pins the exact revision, override, provisioner and binding version. It rejects unknown dependencies, cycles, duplicate item codes and repeated explicit targets. A missing target for an add gets a unique service URI. Other actions require a target. Only operators can request modifications or deletions. A managed change must match the existing service’s owner, offering and binding version. Changing a binding can prevent later changes and rollback. Drain orders and plan the transfer of existing resources before replacing credentials or editing the binding.
 
+### Order priority and routing
+
+The first line in the submitted order supplies the default blueprint for ticket priority, team routing and transition guards. To choose another, send `blueprint_id` on `CreateWorkItem` or `blueprintId` on TMF641. Use the current ID or key. The order takes its fields from the first line with that resolved blueprint. Changing the display order of saved lines has no effect. Each line still uses its own fulfillment rules.
+
+On Connect you can supply `custom_fields_json` for the order itself. Those fields must satisfy the order blueprint, including when you choose a separate blueprint with no matching line. Explicit priority and team selections take precedence over their respective rules. Confirm that every possible team slug exists in the ordering tenant before enabling an offering.
+
 ## Enter and verify order parameters
 
 Use the values from the reservation or provider. For a list of IDs, separate the numbers with commas. In mixed choices `1` sends a number and `"1"` sends text. **No** sends `false`. **Not specified** omits an optional choice. Correct any highlighted field before submitting.
@@ -26,6 +32,8 @@ Use the values from the reservation or provider. For a list of IDs, separate the
 The [blueprint field contract](../architecture/02-extensibility-and-connectors.md#blueprint-field-contract) allows signed 64-bit IDs. Make sure the receiving provider can read those JSON numbers without rounding. Each characteristics object must fit in 64 KiB. If the portal loses the response, check **Tickets and orders** first. To retry the same request, leave the fields unchanged.
 
 ### Upgrading an existing installation
+
+Check open orders against the original submission and finish outstanding fulfillment on the previous version. Existing orders keep their recorded rules and fields. A missing order blueprint or field set cannot be reconstructed reliably from the current catalog or the order in which the database returns lines.
 
 Before cutover, check published schemas and active tenant overrides against the field contract. Correct drafts and publish replacements for incompatible revisions. Check each affected tenant’s effective offering. In particular, review null constraints, case-sensitive keywords, large numeric defaults and email fields that include display names. Pause new orders, drain in-flight requests and compare any disputed IDs with provider receipts before retrying or reversing an order. Deploy the kernel, web client, SDK consumers and workers together. This validation change requires no database migration.
 

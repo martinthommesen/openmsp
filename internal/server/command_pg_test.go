@@ -14,6 +14,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/attachment"
 	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/kms"
 	"github.com/martinthommesen/openmsp/internal/storage"
@@ -61,7 +62,11 @@ func postgresCommandState(t *testing.T) (*State, postgres.SessionContext, Caller
 	if err := db.EnsureTenantIfMissing(ctx, sess, &v1.Tenant{Id: tenant, ProviderId: prov, Slug: "test-" + tenant, DisplayName: "Test tenant", Status: v1.TenantStatus_TENANT_STATUS_ACTIVE, Version: 1}); err != nil {
 		t.Fatal(err)
 	}
-	state := &State{PGStore: db, KMS: keyring, Authz: authz.NewEmbeddedEngine(), ObjectStore: storage.NewMemoryObjectStore("", 0)}
+	cel, err := blueprint.NewEvaluator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &State{PGStore: db, KMS: keyring, CEL: cel, Authz: authz.NewEmbeddedEngine(), ObjectStore: storage.NewMemoryObjectStore("", 0)}
 	state.setProviderIDs(provider)
 	return state, sess, actor
 }

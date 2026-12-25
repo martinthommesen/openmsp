@@ -18,7 +18,7 @@ func TestCatalogRevisions(t *testing.T) {
 func TestPostgresCatalogRevisions(t *testing.T) {
 	st, sess, actor := postgresCommandState(t)
 	mem, _, _, _, _ := v101StartMemServer(t)
-	st.Config, st.TokenAuth, st.CEL = mem.Config, mem.TokenAuth, mem.CEL
+	st.Config, st.TokenAuth = mem.Config, mem.TokenAuth
 	_, token := bearerOption(t, st, actor.SubjectID, actor.Role, "")
 	exerciseCatalog(t, st, NewControlPlaneServer(st), sess.WriteTenantID, token)
 }

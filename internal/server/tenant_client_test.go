@@ -22,7 +22,7 @@ func commandClient(t *testing.T, pg bool) tenantClient {
 	actor := id.DemoActorAstridID
 	if pg {
 		st, sess, auth := postgresCommandState(t)
-		st.Config, st.TokenAuth, st.CEL = mem.Config, mem.TokenAuth, mem.CEL
+		st.Config, st.TokenAuth = mem.Config, mem.TokenAuth
 		tenant, actor = sess.WriteTenantID, auth.SubjectID
 		cp = NewControlPlaneServer(st)
 	}

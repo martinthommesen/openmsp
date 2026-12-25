@@ -315,6 +315,7 @@ message CreateWorkItemRequest {
   string title = 5;
   string description_md = 6;
   SeverityLevel severity = 7;
+  // Set 1 through 5 to override the blueprint rule. Zero uses the rule or defaults to 2.
   int32 priority = 8;
   VisibilityTier visibility = 9;
   optional string requester_pseudonym_id = 10; // Supports service-desk on-behalf-of & email intake
@@ -322,8 +323,10 @@ message CreateWorkItemRequest {
   string assignee_pseudonym_id = 12;
   string primary_resource_uri = 13;
   repeated string impacted_cfs_uris = 14;
+  // ID or key for order-wide rules. Defaults to the first submitted line on a service order.
   string blueprint_id = 15;
   string sla_policy_id = 16;
+  // If omitted on an order, inherit characteristics from the first matching blueprint line.
   string custom_fields_json = 17;
   repeated ServiceOrderItem order_items = 18;
   google.protobuf.Timestamp planned_start_at = 19;
