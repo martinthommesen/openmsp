@@ -102,12 +102,12 @@ func (s *ControlPlaneServer) mountInventory(mux *http.ServeMux, base, layer stri
 			writeTMFConnectError(w, err)
 			return
 		}
-		if ids, explicit := r.URL.Query()["tenantId"]; explicit {
-			if len(ids) != 1 || strings.TrimSpace(ids[0]) == "" {
-				writeTMFError(w, http.StatusBadRequest, "400", "supply one tenantId")
-				return
-			}
-			tid := s.State.ResolveTenantIDContext(ctx, ids[0])
+		selected, ok := tmfTenantQuery(w, r)
+		if !ok {
+			return
+		}
+		if selected != "" {
+			tid := s.State.ResolveTenantIDContext(ctx, selected)
 			if !slices.Contains(sess.AuthorizedTenantIDs, tid) {
 				writeTMFError(w, http.StatusNotFound, "404", "inventory not found")
 				return

@@ -27,6 +27,23 @@ type alarmEvent struct {
 	} `json:"data"`
 }
 
+func cloudEventSeverity(raw string) v1.SeverityLevel {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical", "p1", "page":
+		return v1.SeverityLevel_SEVERITY_LEVEL_CRITICAL
+	case "major", "high", "error", "p2":
+		return v1.SeverityLevel_SEVERITY_LEVEL_MAJOR
+	case "minor", "medium", "p3":
+		return v1.SeverityLevel_SEVERITY_LEVEL_MINOR
+	case "indeterminate":
+		return v1.SeverityLevel_SEVERITY_LEVEL_INDETERMINATE
+	case "cleared", "ok", "resolved":
+		return v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
+	default:
+		return v1.SeverityLevel_SEVERITY_LEVEL_WARNING
+	}
+}
+
 // CloudEvents identifies a *delivery* by source and ID. The underlying
 // condition recurs across deliveries. Use UTF-8 byte lengths here and in the
 // connector SDK so punctuation in a component never changes the grouping.
@@ -38,7 +55,7 @@ func (ce alarmEvent) request(tenant string) *v1.IngestAlarmRequest {
 		kind = ce.Type
 		resource = "cloudevents://" + ce.Source + "#" + kind
 	}
-	severity := parseTMFSeverity(ce.Data.Severity)
+	severity := cloudEventSeverity(ce.Data.Severity)
 	if ce.Data.Cleared {
 		severity = v1.SeverityLevel_SEVERITY_LEVEL_CLEARED
 	}

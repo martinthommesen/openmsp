@@ -18,6 +18,27 @@ func invalidWorkItem(reason string) error {
 	return connect.NewError(connect.CodeInvalidArgument, errors.New(reason))
 }
 
+// The database constrains these fields on every work item. Validate before
+// side effects so memory and PostgreSQL reject the same requests.
+func normalizeChangeFields(kind v1.WorkItemKind, changeType, riskLevel string) (string, string, error) {
+	changeType = strings.ToLower(strings.TrimSpace(changeType))
+	riskLevel = strings.ToLower(strings.TrimSpace(riskLevel))
+	if kind != v1.WorkItemKind_WORK_ITEM_KIND_CHANGE && (changeType != "" || riskLevel != "") {
+		return "", "", invalidWorkItem("change_type and risk_level require a change request")
+	}
+	switch changeType {
+	case "", "standard", "normal", "emergency":
+	default:
+		return "", "", invalidWorkItem("change_type must be standard, normal or emergency")
+	}
+	switch riskLevel {
+	case "", "low", "medium", "high", "critical":
+	default:
+		return "", "", invalidWorkItem("risk_level must be low, medium, high or critical")
+	}
+	return changeType, riskLevel, nil
+}
+
 func validWorkPriority(priority int32) bool {
 	return priority >= 1 && priority <= 5
 }
@@ -95,6 +116,11 @@ func (s *ControlPlaneServer) validateWorkItemCreation(ctx context.Context, sess 
 	if _, ok := v1.WorkItemKind_name[int32(msg.Kind)]; !ok || msg.Kind == v1.WorkItemKind_WORK_ITEM_KIND_UNSPECIFIED {
 		return result, invalidWorkItem("unknown work item kind")
 	}
+	change, risk, changeErr := normalizeChangeFields(msg.Kind, msg.ChangeType, msg.RiskLevel)
+	if changeErr != nil {
+		return result, changeErr
+	}
+	msg.ChangeType, msg.RiskLevel = change, risk
 	if msg.Severity == v1.SeverityLevel_SEVERITY_LEVEL_UNSPECIFIED {
 		msg.Severity = v1.SeverityLevel_SEVERITY_LEVEL_MINOR
 	} else if !validWorkSeverity(msg.Severity) {

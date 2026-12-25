@@ -503,6 +503,11 @@ func (s *ControlPlaneServer) findWorkItemLocked(tenantID, idOrKey string) *v1.Wo
 }
 
 func (s *ControlPlaneServer) loadAuthorizedWorkItemContext(ctx context.Context, caller CallerPrincipal, tenantID, idOrKey string, perm Permission, fullyConsistent bool, minZed string) (*v1.WorkItem, postgres.SessionContext, error) {
+	// Human-readable counters restart for each tenant. An unscoped first
+	// match could select a different ticket depending on query or map order.
+	if tenantID == "" && !id.IsUUID(strings.TrimSpace(idOrKey)) {
+		return nil, postgres.SessionContext{}, invalidWorkItem("supply a tenant for a display key, or use the work item UUID")
+	}
 	if fullyConsistent || tenantID != "" {
 		if err := s.State.CheckPermissionContext(ctx, caller, tenantID, perm, fullyConsistent, minZed); err != nil {
 			return nil, postgres.SessionContext{}, err

@@ -2,6 +2,7 @@ import { create } from "@bufbuild/protobuf"
 import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
 import {
+  isUuid,
   newUuidV7,
   type OperationsService,
   OrderItemAction,
@@ -46,6 +47,8 @@ export function resolutionTimer(
 }
 
 export type DemoWorkItem = WorkItemRow & {
+  readonly changeType?: string
+  readonly riskLevel?: string
   readonly requesterPseudonymId: string
   readonly assigneePseudonymId?: string
   readonly slaPolicyId?: string
@@ -62,6 +65,8 @@ export const toWorkItemProto = (row: DemoWorkItem) =>
     lifecycleState: row.lifecycleState,
     severity: row.severity,
     priority: row.priority,
+    changeType: row.changeType ?? "",
+    riskLevel: row.riskLevel ?? "",
     visibility: row.visibility,
     assignedTeamId: row.assignedTeamId,
     requesterPseudonymId: row.requesterPseudonymId,
@@ -177,9 +182,20 @@ export function demoTickets({
   let nextTicket = 3000
   const timeline = demoTimeline(persona, find, command)
   return {
-    getWorkItem: (req) => ({
-      workItem: toWorkItemProto(find(req.tenantId, req.idOrDisplayKey)),
-    }),
+    getWorkItem(req) {
+      const tenantId = req.tenantId.trim().toLowerCase()
+      const key = req.idOrDisplayKey.trim()
+      if (!tenantId && !isUuid(key))
+        throw new ConnectError(
+          "Select an organization for a display key or use the work item UUID.",
+          Code.InvalidArgument,
+        )
+      return {
+        workItem: toWorkItemProto(
+          find(tenantId, isUuid(key) ? key.toLowerCase() : key),
+        ),
+      }
+    },
     listWorkItems: (req) =>
       demoWorkItemPage(visible(req.tenantIds).map(toWorkItemProto), req),
     ...timeline.operations,
@@ -301,6 +317,29 @@ export function demoTickets({
             "Unknown work item kind.",
             Code.InvalidArgument,
           )
+        const changeType = req.changeType.trim().toLowerCase()
+        const riskLevel = req.riskLevel.trim().toLowerCase()
+        if (kind !== WorkItemKind.CHANGE && (changeType || riskLevel))
+          throw new ConnectError(
+            "Change type and risk level apply only to changes.",
+            Code.InvalidArgument,
+          )
+        if (
+          changeType &&
+          !["standard", "normal", "emergency"].includes(changeType)
+        )
+          throw new ConnectError(
+            "Choose standard, normal or emergency.",
+            Code.InvalidArgument,
+          )
+        if (
+          riskLevel &&
+          !["low", "medium", "high", "critical"].includes(riskLevel)
+        )
+          throw new ConnectError(
+            "Choose low, medium, high or critical risk.",
+            Code.InvalidArgument,
+          )
         const priority = req.priority || 2
         if (priority < 1 || priority > 5)
           throw new ConnectError(
@@ -339,6 +378,8 @@ export function demoTickets({
           displayKey,
           tenantId: req.tenantId,
           kind,
+          changeType,
+          riskLevel,
           title: req.title,
           descriptionMd: req.descriptionMd,
           lifecycleState: kind === WorkItemKind.CHANGE ? "SCHEDULED" : "OPEN",

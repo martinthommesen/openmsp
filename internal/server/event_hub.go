@@ -22,12 +22,9 @@ import (
 )
 
 func isSupportedHubTMFAPICode(code string) bool {
-	switch strings.ToUpper(strings.TrimSpace(code)) {
-	case "TMF621", "TMF632", "TMF633", "TMF635", "TMF638", "TMF639", "TMF641", "TMF642", "TMF655", "TMF656", "TMF669":
-		return true
-	default:
-		return false
-	}
+	code = strings.ToLower(strings.TrimSpace(code))
+	spec, ok := allowedOpenAPISpecs[code]
+	return ok && strings.EqualFold(code, spec.Code)
 }
 
 func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *connect.Request[v1.RegisterHubSubscriptionRequest]) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
@@ -42,7 +39,7 @@ func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, scope 
 	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
 	tmfCode := strings.ToUpper(strings.TrimSpace(input.TmfApiCode))
 	if !isSupportedHubTMFAPICode(tmfCode) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported tmf_api_code %q; supported TMF v5 APIs are TMF621, TMF632, TMF633, TMF635, TMF638, TMF639, TMF641, TMF642, TMF655, TMF656, TMF669", input.TmfApiCode))
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported tmf_api_code %q", input.TmfApiCode))
 	}
 	signingRef := strings.TrimSpace(input.HmacSecretRefUri)
 	if signingRef != "" && !validTenantSecretRef(tenantID, signingRef) {

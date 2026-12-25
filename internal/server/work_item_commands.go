@@ -250,6 +250,22 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 		return invalidWorkItem("unknown severity")
 	}
 	var err error
+	if m.ChangeType != nil || m.RiskLevel != nil {
+		change, risk := wi.ChangeType, wi.RiskLevel
+		if m.ChangeType != nil {
+			change = *m.ChangeType
+			if strings.TrimSpace(change) == "" {
+				return invalidWorkItem("change_type cannot be empty")
+			}
+		}
+		if m.RiskLevel != nil {
+			risk = *m.RiskLevel
+		}
+		wi.ChangeType, wi.RiskLevel, err = normalizeChangeFields(wi.Kind, change, risk)
+		if err != nil {
+			return err
+		}
+	}
 	if m.SubUnitId != nil {
 		wi.SubUnitId, err = s.State.workItemUnit(ctx, sess, wi.TenantId, *m.SubUnitId)
 		if err != nil {
@@ -300,12 +316,6 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 	}
 	if m.ActualEndAt != nil {
 		wi.ActualEndAt = m.ActualEndAt
-	}
-	if m.ChangeType != nil {
-		wi.ChangeType = strings.TrimSpace(*m.ChangeType)
-	}
-	if m.RiskLevel != nil {
-		wi.RiskLevel = strings.TrimSpace(*m.RiskLevel)
 	}
 	if m.UpdateImpactedCfsUris {
 		wi.ImpactedCfsUris = append([]string(nil), m.ReplaceImpactedCfsUris...)

@@ -103,7 +103,7 @@ func TestDeliveryHistoryWhilePublishing(t *testing.T) {
 				t.Errorf("mismatched signing key: %v", err)
 			}
 			mux := http.NewServeMux()
-			cp.mountHubEndpoints(mux, "/tmf-api", "ticket/v5", "TMF621")
+			cp.mountHubEndpoints(mux, "/tmf-api", tmfOpenAPISpecMeta{ListPath: "/ticket/v5/troubleTicket", Code: "TMF621"})
 			const path = "/tmf-api/ticket/v5/hub"
 			request := func(method, suffix string, want int) string {
 				t.Helper()

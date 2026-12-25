@@ -2,9 +2,7 @@ package server
 
 import (
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -136,7 +134,6 @@ func (s *ControlPlaneServer) mountTMFUsage(mux *http.ServeMux, base string) {
 		ctx := r.Context()
 		switch r.Method {
 		case http.MethodPost:
-			r.Body = http.MaxBytesReader(w, r.Body, maxTMFBodyBytes)
 			var body *struct {
 				IdempotencyKey   string `json:"idempotencyKey"`
 				AllowNewRevision bool   `json:"allowNewRevision"`
@@ -146,8 +143,7 @@ func (s *ControlPlaneServer) mountTMFUsage(mux *http.ServeMux, base string) {
 					ID string `json:"id"`
 				} `json:"relatedParty"`
 			}
-			dec := json.NewDecoder(r.Body)
-			if err := dec.Decode(&body); err != nil || body == nil || dec.Decode(new(any)) != io.EOF {
+			if !decodeTMFBody(w, r, &body) || body == nil {
 				writeTMFError(w, http.StatusBadRequest, "400", "expected a single usage statement request object")
 				return
 			}
@@ -198,13 +194,12 @@ func (s *ControlPlaneServer) mountTMFUsage(mux *http.ServeMux, base string) {
 
 func (s *ControlPlaneServer) readTMFUsage(w http.ResponseWriter, r *http.Request, base string, caller CallerPrincipal, statement string) {
 	ctx := r.Context()
-	tid := firstNonEmptyString(r.Header.Get("X-OpenMSP-Tenant-Id"), caller.BoundTenantID)
-	if raw, provided := r.URL.Query()["tenantId"]; provided {
-		if len(raw) != 1 || strings.TrimSpace(raw[0]) == "" {
-			writeTMFError(w, http.StatusBadRequest, "400", "specify one usage tenant")
-			return
-		}
-		tid = strings.TrimSpace(raw[0])
+	tid, ok := tmfTenantQuery(w, r)
+	if !ok {
+		return
+	}
+	if tid == "" {
+		tid = firstNonEmptyString(r.Header.Get("X-OpenMSP-Tenant-Id"), caller.BoundTenantID)
 	}
 	sess, err := s.usageSession(ctx, caller, tid, r.Header)
 	if err != nil {

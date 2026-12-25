@@ -237,3 +237,35 @@ it("only applies a reviewed, valid transition and pauses the targeted SLA", asyn
     ).entries,
   ).toHaveLength(4)
 })
+
+it("requires an organization for local keys and retains valid change attributes", async () => {
+  const operator = PERSONA_PRESETS.find((p) => p.role === "msp_lead")!
+  const { operations } = createDemoFallbackClients({
+    getCurrentPersona: () => operator,
+  })
+  const change = {
+    ...ticket,
+    kind: WorkItemKind.CHANGE,
+    changeType: " Normal ",
+    riskLevel: "HIGH",
+  }
+  for (const invalid of [
+    { ...ticket, riskLevel: "medium" },
+    { ...change, riskLevel: "severe" },
+    { ...change, changeType: "minor" },
+  ])
+    await expect(operations.createWorkItem(invalid)).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+  const { workItem } = await operations.createWorkItem(change)
+  expect(workItem).toMatchObject({ riskLevel: "high", changeType: "normal" })
+  const idOrDisplayKey = workItem!.displayKey
+  await expect(
+    operations.getWorkItem({ idOrDisplayKey }),
+  ).rejects.toMatchObject({ code: Code.InvalidArgument })
+  for (const request of [
+    { tenantId, idOrDisplayKey },
+    { idOrDisplayKey: workItem!.id },
+  ])
+    expect((await operations.getWorkItem(request)).workItem).toEqual(workItem)
+})

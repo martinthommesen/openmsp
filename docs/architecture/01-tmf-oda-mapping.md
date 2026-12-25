@@ -6,21 +6,44 @@ OpenMSP models its core domain ontology on **TM Forum SID** while using fast typ
 
 ## 1. Delivered TMF Open API v5 Surface & Supported Operations
 
-When `controlPlane.tmfFacade.enabled=true` (default), the Go control plane mounts **11 implemented TMF Open API v5 resources**, their OpenAPI 3.0.3 discovery documents at `/openapi/tmf/TMF6xx-v5.0.0.oas.yaml` (plus lowercase aliases `/openapi/tmf/tmf6xx.yaml`), and per-API `/hub` CloudEvents webhook subscription endpoints. Unimplemented TMF specifications (`TMF634` Resource Catalog and `TMF651` Agreement Management) are intentionally omitted from both the OpenAPI registry and the ODA Canvas `Component` CRD.
+When `controlPlane.tmfFacade.enabled=true` (the default), the control plane serves 11 resource families. Download the same OpenAPI 3.0.3 description in YAML (`/openapi/tmf/TMF621-v5.0.0.oas.yaml`) or JSON (`/openapi/tmf/TMF621-v5.0.0.oas.json`) from the running server. Substitute the specification code from the table. TMF634 and TMF651 are absent from discovery and the ODA Canvas component.
 
-| TMF Spec | Base Path (`/tmf-api/...`) | Supported HTTP Methods | Event Hub (`/hub`) & Sources | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **`TMF621`** Trouble Ticket | `/troubleTicket/v5/troubleTicket` | `GET` (list/by-ID), `POST`, `PATCH` | `TroubleTicketCreateEvent`, `TroubleTicketStatusChangeEvent` | Delegates writes to the unified Go command layer; `PATCH` supports RFC 7396 Merge-Patch & RFC 6902 JSON-Patch in one version-guarded transaction. |
-| **`TMF632`** Party Management | `/partyManagement/v5/organization`, `/individual` | `GET` (list/by-ID) | Registered `/hub` | Supports O(1) blind-index email lookup (`?contactMedium.emailAddress=...`) via `email_hmac_sha256` without unwrapping Subject DEKs. |
-| **`TMF633`** Service Catalog | `/serviceCatalogManagement/v5/serviceSpecification` | `GET` (list/by-ID) | Registered `/hub` | Serves published tenant-visible Layer-1/Layer-2 blueprints. |
-| **`TMF635`** Usage Management | `/usageManagement/v5/usage` | `GET` (list/by-ID), `POST` | `UsageCreateEvent`, `UsageStateChangeEvent` | Issue [monthly usage statements](#monthly-usage-statements) with an idempotency key. Read signed revisions as JSON or CSV. |
-| **`TMF638`** Service Inventory | `/serviceInventory/v5/service` | `GET` (list/by-ID) | `ServiceCreateEvent`, `ServiceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` (synchronous read-your-writes after `TopologyService.IngestAssertions` or `TMF641` fulfillment). Direct `POST`/`PATCH` on `/service` is not exposed; mutations flow through connectors, topology assertions, or `ServiceOrder` provisioners, which fan out graph-change webhook events to `/hub`. |
-| **`TMF639`** Resource Inventory | `/resourceInventory/v5/resource` | `GET` (list/by-ID) | `ResourceCreateEvent`, `ResourceAttributeValueChangeEvent` | **Projection-backed discovery** reading directly from PostgreSQL `graph_snapshots` with graph-change webhook fan-out on `/resourceInventory/v5/hub`. Direct `POST`/`PATCH` on `/resource` is not exposed. |
-| **`TMF641`** Service Ordering | `/serviceOrdering/v5/serviceOrder` | `GET` (list/by-ID), `POST` | `ServiceOrderCreateEvent`, `ServiceOrderStateChangeEvent` | `POST /tmf-api/serviceOrdering/v5/serviceOrder` creates a multi-item `ServiceOrder` (`1..N` `service_order_items` with `add`/`modify`/`delete`/`noChange` DAG actions) orchestrated by Temporal provisioners. |
-| **`TMF642`** Alarm Management | `/alarmManagement/v5/alarm` | `GET` (list/by-ID) | `io.openmsp.v1.alarm.upserted`, `io.openmsp.v1.alarm.updated` | Use [CloudEvents or `OperationsService.IngestAlarm`](../operations/stateful-services.md#alarm-ingestion-and-source-cutover) for notifications and [versioned RPCs](../operations/stateful-services.md#alarm-acknowledgement-and-clearing) for acknowledgement and clearing. Read the payload to determine the resulting lifecycle and acknowledgement state. |
-| **`TMF655`** Change Management | `/changeManagement/v5/changeRequest` | `GET` (list/by-ID), `POST`, `PATCH` | `ChangeRequestCreateEvent`, `ChangeRequestStatusChangeEvent` | Backed by work-item change records and GitOps/ArgoCD change correlation. |
-| **`TMF656`** Service Problem | `/serviceProblemManagement/v5/serviceProblem` | `GET` (list/by-ID), `POST`, `PATCH` | `ServiceProblemCreateEvent`, `ServiceProblemStatusChangeEvent` | `POST`/`PATCH` (RFC 7396 & RFC 6902) route through the shared version-guarded command layer. |
-| **`TMF669`** Party Role | `/partyRoleManagement/v5/partyRole` | `GET` (list/by-ID) | Registered `/hub` | Synchronized 1:1 with SpiceDB relationships so the ODA Canvas Security Controller (`secon`) can manage `OpenMSPPlatformAdmin`. |
+Each resource supports list and item `GET` requests. Use the returned `href` for an individual resource. Subscription registration is available on the API’s sibling `/hub` path. See the [webhook operations guide](../operations/stateful-services.md#webhook-registration-boundary) for delivery, replay and removal.
+
+| API | Resource under the default `/tmf-api` base | Additional methods | Scope |
+| --- | --- | --- | --- |
+| TMF621 Trouble Ticket | `/troubleTicket/v5/troubleTicket` | POST, PATCH | Requesters see their own tickets and shared tickets. |
+| TMF632 Party Management | `/partyManagement/v5/organization` | | Organizations visible to the caller. |
+| TMF633 Service Catalog | `/serviceCatalogManagement/v5/serviceSpecification` | | Published service blueprints. |
+| TMF635 Usage Management | `/usageManagement/v5/usage` | POST | [Issue and read signed monthly statements](#monthly-usage-statements). |
+| TMF638 Service Inventory | `/serviceInventory/v5/service` | | Active customer-facing services. |
+| TMF639 Resource Inventory | `/resourceInventory/v5/resource` | | Active resources. |
+| TMF641 Service Ordering | `/serviceOrdering/v5/serviceOrder` | POST | [Fulfill service order items and dependencies](../operations/service-orders.md). |
+| TMF642 Alarm Management | `/alarmManagement/v5/alarm` | | [Read alarms and linked tickets](#reading-alarms). |
+| TMF655 Change Management | `/changeManagement/v5/changeRequest` | POST, PATCH | Change requests, including type, risk and scheduling. |
+| TMF656 Service Problem | `/serviceProblemManagement/v5/serviceProblem` | POST, PATCH | Service problems with severity and priority. |
+| TMF669 Party Role | `/partyRoleManagement/v5/partyRole` | | Tenant role assignments visible to the caller. |
+
+### Addressing and editing work items
+
+Trouble tickets, service orders, change requests and service problems share the work item store. A display key such as `INC-1` may exist in several organizations. Supply a single `tenantId` (UUID or slug) with a display key, including on `PATCH`. The same parameter restricts a list. On `GetWorkItem` supply `tenant_id` with a display key. A UUID can identify the work item without a tenant. An explicit selection must match the record.
+
+`POST` accepts one JSON object. Supply the organization in `tenantId` or as a customer in `relatedParty`. An account bound to one organization can omit both. A priority from 1 through 5 may be a JSON integer or a string. A change defaults to priority 3, type `standard` and risk `low`. Other work items default to priority 2. The service order endpoint also requires a valid set of order items. Give each service characteristic a distinct name within its item.
+
+For tickets, changes and problems, use `application/merge-patch+json` for a field map or `application/json-patch+json` for an ordered sequence of `test`, `add`, `replace` and `remove` operations on top-level fields. Use `test` first to check a value from the last read. A failed test returns 409. Operations that require an existing field return 422 if it is absent. An invalid request leaves the stored version unchanged. One successful combined edit and transition produces one revision.
+
+```http
+PATCH /tmf-api/troubleTicket/v5/troubleTicket/INC-1?tenantId=customer-a HTTP/1.1
+Content-Type: application/json-patch+json
+
+[
+  {"op":"test","path":"/status","value":"acknowledged"},
+  {"op":"replace","path":"/priority","value":"1"},
+  {"op":"replace","path":"/status","value":"inProgress"}
+]
+```
+
+All three kinds accept `name`, `description`, `priority` and `status`. Trouble tickets and service problems accept `severity` (`critical`, `major`, `minor`, `warning`, `indeterminate` or `cleared`). Changes accept `changeType` (`standard`, `normal` or `emergency`) and `riskLevel` (`low`, `medium`, `high` or `critical`). Remove an optional description or risk level with `remove` or a merge-patch `null`. Service order state is managed by fulfillment.
 
 ### Reading alarms
 

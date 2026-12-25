@@ -81,7 +81,7 @@ func TestTMFUsageAuditorScope(t *testing.T) {
 	forEachCommandStore(t, func(t *testing.T, c tenantClient) {
 		ctx := t.Context()
 		mux := http.NewServeMux()
-		c.cp.mountTMFv5ExtendedAPIs(mux, "/tmf-api")
+		c.cp.mountTMFUsage(mux, "/tmf-api")
 		const base = "/tmf-api/usageManagement/v5/usage"
 		get := func(token, path string, status int) *httptest.ResponseRecorder {
 			t.Helper()

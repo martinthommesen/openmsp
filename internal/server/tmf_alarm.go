@@ -49,12 +49,12 @@ func (s *ControlPlaneServer) mountTMFAlarms(mux *http.ServeMux, base string) {
 			q.Offset, q.Limit = parseTMFPagination(r)
 			q.IncludeTotal = true
 		}
-		if raw, provided := r.URL.Query()["tenantId"]; provided {
-			if len(raw) != 1 {
-				writeTMFError(w, http.StatusBadRequest, "400", "specify one alarm tenant")
-				return
-			}
-			tenant := s.State.ResolveTenantIDContext(ctx, raw[0])
+		selected, ok := tmfTenantQuery(w, r)
+		if !ok {
+			return
+		}
+		if selected != "" {
+			tenant := s.State.ResolveTenantIDContext(ctx, selected)
 			if !id.IsUUID(tenant) {
 				writeTMFError(w, http.StatusBadRequest, "400", "invalid alarm tenant")
 				return

@@ -1139,11 +1139,15 @@ export type CreateWorkItemRequest = Message<"openmsp.v1.CreateWorkItemRequest"> 
   plannedEndAt?: Timestamp;
 
   /**
+   * Change requests only. Types are standard, normal and emergency.
+   *
    * @generated from field: string change_type = 21;
    */
   changeType: string;
 
   /**
+   * Change requests only. Levels are low, medium, high and critical.
+   *
    * @generated from field: string risk_level = 22;
    */
   riskLevel: string;
@@ -1188,6 +1192,9 @@ export const CreateWorkItemResponseSchema: GenMessage<CreateWorkItemResponse> = 
  */
 export type GetWorkItemRequest = Message<"openmsp.v1.GetWorkItemRequest"> & {
   /**
+   * Required with a display key. Counters restart for each tenant.
+   * A work item UUID is globally unique and may be read without a tenant.
+   *
    * @generated from field: string tenant_id = 1;
    */
   tenantId: string;
@@ -1342,11 +1349,15 @@ export type UpdateWorkItemRequest = Message<"openmsp.v1.UpdateWorkItemRequest"> 
   actualEndAt?: Timestamp;
 
   /**
+   * Change requests only. Use the values in CreateWorkItemRequest.
+   *
    * @generated from field: optional string change_type = 22;
    */
   changeType?: string;
 
   /**
+   * Change requests only. An explicit empty string clears the risk level.
+   *
    * @generated from field: optional string risk_level = 23;
    */
   riskLevel?: string;

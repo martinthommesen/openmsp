@@ -91,6 +91,12 @@ Remove stale subjects left by prior reassignments. Check that a former assignee 
 - Priority ranges from P1 (highest) to P5. An omitted priority starts at P2 and can be set by the blueprint. Severity is independent and defaults to minor. `UpdateWorkItem` requires a positive `expected_version`. Reload after a version conflict and review the new values before submitting a new edit. Omit assignment fields to preserve them or send an empty string to clear them.
 - `UpsertSubUnit` identifies a sub-unit by tenant and slug. `DeleteSubUnit` requires an `idempotency_key`. Retry the same command with the same key if the reply is lost. Removing a team or sub-unit clears that assignment on every affected ticket, increments the ticket version and publishes the updated ticket.
 
+### Work item API cutover
+
+Update Connect, web and TMF clients with the control plane. Supply a tenant with every display key (`tenant_id` in Connect, `tenantId` in TMF). The same key can refer to a different record in each organization. Prefer the UUID or the returned resource link when storing a reference.
+
+Send one JSON document per request. For TMF tickets, changes and problems, patch `status`. Only service orders expose `state`, which fulfillment controls. Use `standard`, `normal` or `emergency` for change type and `low`, `medium`, `high` or `critical` for risk. Check client mappings and existing custom values before editing. See the [work item fields and patch example](../architecture/01-tmf-oda-mapping.md#addressing-and-editing-work-items). Refresh generated clients from the server’s OpenAPI descriptions.
+
 ### Ticket comments and state changes
 
 Deploy the API, regenerated clients and web app together. `AppendTimelineEntry` writes a comment. The service assigns the author, entry type and timestamp. Replace any client-specified `entry_type` with the appropriate domain command for status changes, approvals, diagnostics or swarm updates. Supply `tenant_id`, `work_item_id`, a nonblank `body_md`, an explicit `visibility` and an `idempotency_key`. Retry a lost reply with the original key and request. An email message ID can appear only once per tenant.

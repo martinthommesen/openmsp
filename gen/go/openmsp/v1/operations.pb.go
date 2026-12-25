@@ -2385,10 +2385,12 @@ type CreateWorkItemRequest struct {
 	OrderItems           []*ServiceOrderItem    `protobuf:"bytes,18,rep,name=order_items,json=orderItems,proto3" json:"order_items,omitempty"`
 	PlannedStartAt       *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=planned_start_at,json=plannedStartAt,proto3" json:"planned_start_at,omitempty"`
 	PlannedEndAt         *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=planned_end_at,json=plannedEndAt,proto3" json:"planned_end_at,omitempty"`
-	ChangeType           string                 `protobuf:"bytes,21,opt,name=change_type,json=changeType,proto3" json:"change_type,omitempty"`
-	RiskLevel            string                 `protobuf:"bytes,22,opt,name=risk_level,json=riskLevel,proto3" json:"risk_level,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Change requests only. Types are standard, normal and emergency.
+	ChangeType string `protobuf:"bytes,21,opt,name=change_type,json=changeType,proto3" json:"change_type,omitempty"`
+	// Change requests only. Levels are low, medium, high and critical.
+	RiskLevel     string `protobuf:"bytes,22,opt,name=risk_level,json=riskLevel,proto3" json:"risk_level,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateWorkItemRequest) Reset() {
@@ -2636,10 +2638,12 @@ func (x *CreateWorkItemResponse) GetAuditSeal() *AuditSeal {
 }
 
 type GetWorkItemRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	TenantId       string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	IdOrDisplayKey string                 `protobuf:"bytes,2,opt,name=id_or_display_key,json=idOrDisplayKey,proto3" json:"id_or_display_key,omitempty"`
-	Consistency    *ReadConsistency       `protobuf:"bytes,3,opt,name=consistency,proto3" json:"consistency,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required with a display key. Counters restart for each tenant.
+	// A work item UUID is globally unique and may be read without a tenant.
+	TenantId       string           `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	IdOrDisplayKey string           `protobuf:"bytes,2,opt,name=id_or_display_key,json=idOrDisplayKey,proto3" json:"id_or_display_key,omitempty"`
+	Consistency    *ReadConsistency `protobuf:"bytes,3,opt,name=consistency,proto3" json:"consistency,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2770,10 +2774,12 @@ type UpdateWorkItemRequest struct {
 	PlannedEndAt           *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=planned_end_at,json=plannedEndAt,proto3,oneof" json:"planned_end_at,omitempty"`
 	ActualStartAt          *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=actual_start_at,json=actualStartAt,proto3,oneof" json:"actual_start_at,omitempty"`
 	ActualEndAt            *timestamppb.Timestamp `protobuf:"bytes,21,opt,name=actual_end_at,json=actualEndAt,proto3,oneof" json:"actual_end_at,omitempty"`
-	ChangeType             *string                `protobuf:"bytes,22,opt,name=change_type,json=changeType,proto3,oneof" json:"change_type,omitempty"`
-	RiskLevel              *string                `protobuf:"bytes,23,opt,name=risk_level,json=riskLevel,proto3,oneof" json:"risk_level,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Change requests only. Use the values in CreateWorkItemRequest.
+	ChangeType *string `protobuf:"bytes,22,opt,name=change_type,json=changeType,proto3,oneof" json:"change_type,omitempty"`
+	// Change requests only. An explicit empty string clears the risk level.
+	RiskLevel     *string `protobuf:"bytes,23,opt,name=risk_level,json=riskLevel,proto3,oneof" json:"risk_level,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpdateWorkItemRequest) Reset() {
