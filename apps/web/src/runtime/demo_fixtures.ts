@@ -21,7 +21,8 @@ import { demoTicketLinks } from "./demo_ticket_links"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { demoUsage } from "./demo_usage"
-import { demoApprovals, paymentsBinding } from "./demo_approvals"
+import { demoApprovals } from "./demo_approvals"
+import { demoIntegrations } from "./demo_integrations"
 import { create } from "@bufbuild/protobuf"
 import {
   timestampFromMs,
@@ -34,11 +35,9 @@ import {
   AuditService,
   CatalogService,
   CfsHealthSummarySchema,
-  type ConnectorBinding,
   ConnectorService,
   DEMO_IDS,
   EventHubService,
-  type HubSubscription,
   IntelligenceService,
   type MaintenanceWindow,
   MaintenanceWindowKind,
@@ -54,7 +53,6 @@ import {
   SyncService,
   TopologyService,
   VisibilityTier,
-  type WebhookDeliveryRecord,
   WorkItemKind,
 } from "@openmsp/rpc-contracts"
 
@@ -246,104 +244,11 @@ export const createDemoFallbackClients = (
     },
   ]
   const sla = demoSla(roleFor, id => [...localWorkItems.values()].some(w=>w.slaPolicyId===id), demoCommand)
-  function bindingIndex(req: {
-    tenantId: string
-    connectorBindingId: string
-    expectedVersion: bigint
-  }) {
-    const idx = localConnectors.findIndex(
-      (b) => b.id === req.connectorBindingId && b.tenantId === req.tenantId,
-    )
-    if (idx < 0)
-      throw new ConnectError("Connector binding not found", Code.NotFound)
-    if (localConnectors[idx]!.version !== req.expectedVersion)
-      throw new ConnectError("Connector binding changed", Code.Aborted)
-    return idx
-  }
-  function requireSubscription(req: {
-    tenantId: string
-    subscriptionId: string
-  }) {
-    const idx = localHubSubs.findIndex(
-      (s) => s.id === req.subscriptionId && s.tenantId === req.tenantId,
-    )
-    if (idx < 0) throw new ConnectError("Subscription not found", Code.NotFound)
-    return idx
-  }
-
-  const localConnectors: Array<ConnectorBinding> = [
-    {
-      $typeName: "openmsp.v1.ConnectorBinding",
-      id: paymentsBinding,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      connectorType: "gitops.argocd",
-      name: "FjordBank Prod Payments Edge ArgoCD",
-      maxSourcePrio: 90,
-      executionPlane: "EDGE_MTLS",
-      edgeZone: "no-oslo-vpc-prod",
-      secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd-token`,
-      inboundHmacRef: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/argocd-hmac`,
-      configPayloadJson: '{"server":"https://argocd.internal.fjordbank.no"}',
-      enabled: true,
-      version: 1n,
-    },
-    {
-      $typeName: "openmsp.v1.ConnectorBinding",
-      id: "23a9df4b-1b4c-5f0d-8e1a-500000000102",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      connectorType: "observability.prometheus-alertmanager",
-      name: "FjordBank Control Plane Alertmanager",
-      maxSourcePrio: 80,
-      executionPlane: "CONTROL_PLANE",
-      edgeZone: "",
-      secretRefUri: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/prom-bearer`,
-      inboundHmacRef: `openbao://tenants/${DEMO_IDS.tenantFjordBank}/prom-hmac`,
-      configPayloadJson: '{"scrape_interval":"15s"}',
-      enabled: true,
-      version: 1n,
-    },
-  ]
-  const localHubSubs: Array<HubSubscription> = [
-    {
-      $typeName: "openmsp.v1.HubSubscription",
-      id: "23a9df4b-1b4c-5f0d-8e1a-600000000101",
-      tenantId: DEMO_IDS.tenantFjordBank,
-      tmfApiCode: "TMF621",
-      callbackUrl: "https://siem.fjordbank.no/webhooks/tmf621",
-      queryFilter: "eventType=TroubleTicketStateChangeEvent",
-      active: true,
-    },
-  ]
-  const localDeliveries: Array<WebhookDeliveryRecord> = [
-    {
-      $typeName: "openmsp.v1.WebhookDeliveryRecord",
-      id: 101n,
-      subscriptionId: "23a9df4b-1b4c-5f0d-8e1a-600000000101",
-      jetstreamSeq: 18n,
-      attemptCount: 1,
-      status: "delivered",
-      lastHttpStatus: 200,
-    },
-    {
-      $typeName: "openmsp.v1.WebhookDeliveryRecord",
-      id: 102n,
-      subscriptionId: "23a9df4b-1b4c-5f0d-8e1a-600000000101",
-      jetstreamSeq: 19n,
-      attemptCount: 5,
-      status: "dead_letter",
-      lastHttpStatus: 503,
-    },
-  ]
+  const integrations = demoIntegrations(roleFor, demoCommand)
   const approvals = demoApprovals(
     hooks.getCurrentPersona,
     roleFor,
-    (apr) => localConnectors.some(
-      (b) =>
-        b.tenantId === apr.tenantId &&
-        b.id === apr.connectorBindingId &&
-        b.enabled &&
-        b.version === apr.connectorBindingVersion,
-    ),
+    integrations.hasCurrentBinding,
     demoCommand,
   )
   const directory = demoDirectory(
@@ -549,124 +454,8 @@ export const createDemoFallbackClients = (
       }),
     })
 
-    service(ConnectorService, {
-      listConnectorBindings: (req) => ({
-        bindings: localConnectors.filter((b) => b.tenantId === req.tenantId),
-      }),
-      registerConnectorBinding: (req) =>
-        demoCommand(req, () => {
-          if (
-            localConnectors.some(
-              (b) =>
-                b.tenantId === req.tenantId &&
-                b.connectorType === req.connectorType &&
-                b.name === req.name,
-            )
-          )
-            throw new ConnectError(
-              "Choose a different name for this connector type.",
-              Code.AlreadyExists,
-            )
-          const created: ConnectorBinding = {
-            $typeName: "openmsp.v1.ConnectorBinding",
-            id: newUuidV7(),
-            tenantId: req.tenantId,
-            connectorType: req.connectorType,
-            name: req.name,
-            maxSourcePrio: req.executionPlane === "EDGE_MTLS" ? 90 : 80,
-            executionPlane: req.executionPlane || "EDGE_MTLS",
-            edgeZone: req.edgeZone,
-            secretRefUri: req.secretRefUri,
-            inboundHmacRef: req.inboundHmacRef,
-            configPayloadJson: req.configPayloadJson || "{}",
-            enabled: true,
-            version: 1n,
-          }
-          localConnectors.push(created)
-          return { binding: created }
-        }),
-      updateConnectorBinding: (req) =>
-        demoCommand(req, () => {
-          const idx = bindingIndex(req)
-          const prev = localConnectors[idx]!
-          const updated: ConnectorBinding = {
-            ...prev,
-            secretRefUri: req.secretRefUri ?? prev.secretRefUri,
-            inboundHmacRef: req.inboundHmacRef ?? prev.inboundHmacRef,
-            configPayloadJson: req.configPayloadJson ?? prev.configPayloadJson,
-            enabled: req.enabled ?? prev.enabled,
-            version: prev.version + 1n,
-          }
-          localConnectors[idx] = updated
-          return { binding: updated }
-        }),
-      deleteConnectorBinding: (req) =>
-        demoCommand(req, () => {
-          localConnectors.splice(bindingIndex(req), 1)
-          return {}
-        }),
-    })
-
-    service(EventHubService, {
-      listHubSubscriptions: (req) => ({
-        subscriptions: localHubSubs.filter((s) => s.tenantId === req.tenantId),
-      }),
-      registerHubSubscription: (req) =>
-        demoCommand(req, () => {
-          const created: HubSubscription = {
-            $typeName: "openmsp.v1.HubSubscription",
-            id: newUuidV7(),
-            tenantId: req.tenantId,
-            tmfApiCode: req.tmfApiCode || "TMF621",
-            callbackUrl: req.callbackUrl,
-            queryFilter: req.queryFilter,
-            active: true,
-          }
-          localHubSubs.push(created)
-          return { subscription: created }
-        }),
-      unregisterHubSubscription: (req) => {
-        localHubSubs.splice(requireSubscription(req), 1)
-        for (let i = localDeliveries.length - 1; i >= 0; i--) {
-          if (localDeliveries[i]?.subscriptionId === req.subscriptionId)
-            localDeliveries.splice(i, 1)
-        }
-        return {}
-      },
-      listWebhookDeliveries: (req) => {
-        requireSubscription(req)
-        return {
-          deliveries: localDeliveries
-            .filter(
-              (d) =>
-                d.subscriptionId === req.subscriptionId &&
-                (!req.status || d.status === req.status),
-            )
-            .reverse(),
-        }
-      },
-      replayDeadLetterDeliveries: (req) =>
-        demoCommand(req, () => {
-          requireSubscription(req)
-          let count = 0
-          for (let i = 0; i < localDeliveries.length; i++) {
-            const d = localDeliveries[i]!
-            if (
-              d.status === "dead_letter" &&
-              d.subscriptionId === req.subscriptionId
-            ) {
-              localDeliveries[i] = {
-                ...d,
-                status: "pending",
-                attemptCount: 0,
-                lastHttpStatus: 0,
-              }
-              count++
-            }
-          }
-          return { requeuedCount: count }
-        }),
-    })
+    service(ConnectorService, integrations.connector)
+    service(EventHubService, integrations.hub)
 
     service(SyncService, {
       issueBrowserCacheSessionKey: () => ({

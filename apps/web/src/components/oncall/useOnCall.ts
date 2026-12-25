@@ -10,7 +10,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useMemo, useRef } from "react"
 import { useShellContext } from "../../router"
 import {
-  canManageDirectory,
+  canAdministerTenant,
   isWorkspaceEligibleRole,
 } from "../../runtime/persona"
 import { runWithResilientRpc } from "../../runtime/openmsp_data"
@@ -220,7 +220,7 @@ export function useOnCall(tenant: string) {
     tenant,
     tenantName,
     canManage,
-    canManageTeams: canManageDirectory(persona.role),
+    canManageTeams: canAdministerTenant(persona.role),
     commands,
     refresh,
     teams,

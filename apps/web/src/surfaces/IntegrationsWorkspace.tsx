@@ -1,5 +1,9 @@
 import type { ConnectorBinding } from "@openmsp/rpc-contracts"
-import { ConnectorForm, SubscriptionForm } from "../components/IntegrationForms"
+import {
+  ConnectorForm,
+  SubscriptionForm,
+  useRegistrationDraft,
+} from "../components/IntegrationForms"
 import { WebhookDeliveries } from "../components/WebhookDeliveries"
 import { readScope } from "../runtime/integration_config"
 import { invalidateEffectiveCatalog } from "../runtime/catalog"
@@ -13,10 +17,15 @@ import {
   TabBar,
   TabPanel,
 } from "@openmsp/ui"
-import { tokens } from "@openmsp/ui/tokens.stylex"
+import {
+  InventoryHeader,
+  inventoryStyles,
+  LoadMore,
+  useIntegrationInventory,
+} from "../components/IntegrationInventory"
 import * as stylex from "@stylexjs/stylex"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useId, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { useId, useRef, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
 import {
@@ -24,23 +33,14 @@ import {
   WorkspaceHeading,
   type TenantTabProps,
   useTenantSwitch,
-  useDraft,
 } from "../components/TenantWorkspace"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { useShellContext } from "../router"
-import { isMspRole } from "../runtime/persona"
+import { canAdministerTenant } from "../runtime/persona"
 import { topologyScope } from "../runtime/topology"
 import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 
 type IntegrationsTab = "connectors" | "webhooks"
-const styles = stylex.create({
-  emptyText: {
-    margin: 0,
-    fontSize: "0.8125rem",
-    color: tokens.textSecondary,
-  },
-})
-
 export function IntegrationsWorkspace() {
   return (
     <TabbedTenantWorkspace<IntegrationsTab>
@@ -58,17 +58,21 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
   const tenantName =
     authorizedTenants.find((t) => t.id === activeTenantId)?.displayName ||
     activeTenantId
-  const canManageIntegrations =
-    isMspRole(persona.role) || persona.role === "client_admin"
+  const canManageIntegrations = canAdministerTenant(persona.role)
 
   const tabPrefix = useId()
-  const [selection, select] = useState("")
+  const [selection, select] = useState<string | null>(null)
+  const connectorHeading = useRef<HTMLHeadingElement>(null)
+  const subscriptionHeading = useRef<HTMLHeadingElement>(null)
+  const list = useRef<HTMLOListElement>(null)
+  const connectorRegistration = useId()
+  const webhookRegistration = useId()
   const [deleting, reviewDeletion] = useState<ConnectorBinding | null>(null)
   const [deleteError, setDeleteError] = useState("")
   const commands = useCommandAttempts(activeTenantId)
   const deletingNow = !!deleting && commands.pending(deleting.id)
-  const connectorDraft = useDraft()
-  const webhookDraft = useDraft()
+  const connectorDraft = useRegistrationDraft()
+  const webhookDraft = useRegistrationDraft()
   const [statusMsg, setStatusMsg] = useState("")
   const [banner, setBanner] = useState<{
     readonly tone: "info" | "warning" | "error" | "healthy"
@@ -82,53 +86,23 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
       "Integration",
     )
 
-  const owner = [persona.actorId, persona.role, activeTenantId]
-  const bindingsKey = ["integrations-connectors", ...owner]
-  const subscriptionsKey = ["integrations-hub-subs", ...owner]
+  const { connectors, subscriptions } = useIntegrationInventory(
+    activeTenantId,
+    activeTab,
+  )
   const refreshBindings = async () => {
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: bindingsKey }),
+      connectors.reload(),
       invalidateEffectiveCatalog(queryClient),
     ])
   }
-  const connectorsQuery = useQuery({
-    queryKey: bindingsKey,
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "ConnectorService.ListConnectorBindings",
-        (c, rpcSignal) =>
-          c.connector.listConnectorBindings(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
-  const hubSubsQuery = useQuery({
-    queryKey: subscriptionsKey,
-    enabled: Boolean(activeTenantId),
-    queryFn: ({ signal: querySignal }) =>
-      runWithResilientRpc(
-        "EventHubService.ListHubSubscriptions",
-        (c, rpcSignal) =>
-          c.eventHub.listHubSubscriptions(
-            { tenantId: activeTenantId },
-            { signal: rpcSignal },
-          ),
-        querySignal,
-      ),
-  })
-
-  const bindings =
-    connectorsQuery.data?.bindings.filter(
-      (binding) => binding.tenantId === activeTenantId,
-    ) ?? []
-  const subscriptions =
-    hubSubsQuery.data?.subscriptions.filter(
-      (subscription) => subscription.tenantId === activeTenantId,
-    ) ?? []
+  const soleSubscription =
+    !subscriptions.query.hasNextPage && subscriptions.items.length === 1
+      ? subscriptions.items[0]!.id
+      : ""
+  const currentBinding =
+    deleting && connectors.items.find((b) => b.id === deleting.id)
+  const changed = deleting && currentBinding?.version !== deleting.version
 
   async function change(
     binding: ConnectorBinding,
@@ -138,6 +112,7 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
       !activeTenantId ||
       !canManageIntegrations ||
       binding.tenantId !== activeTenantId ||
+      connectors.stale ||
       commands.pending(binding.id)
     )
       return
@@ -150,15 +125,28 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
     }
     try {
       if (action === "delete") {
-        const result = await commands.run(binding.id, target, (body, signal) =>
-          runWithResilientRpc(
-            "ConnectorService.DeleteConnectorBinding",
-            (c, rpcSignal) =>
-              c.connector.deleteConnectorBinding(body, { signal: rpcSignal }),
-            signal,
-          ),
+        const result = await commands.run(
+          binding.id,
+          target,
+          async (body, signal) => {
+            const { auditSeal } = await runWithResilientRpc(
+              "ConnectorService.DeleteConnectorBinding",
+              (c, s) => c.connector.deleteConnectorBinding(body, { signal: s }),
+              signal,
+            )
+            if (
+              auditSeal?.tenantId !== activeTenantId ||
+              auditSeal.action !== "connector.deleted" ||
+              auditSeal.targetUri !== "openmsp://connector/" + binding.id
+            )
+              throw new Error(
+                "Deletion was not confirmed. Retry with the same binding or refresh the list.",
+              )
+            return auditSeal
+          },
         )
         if (!result) return
+        connectorDraft.removed(binding.id)
         reviewDeletion(null)
       } else {
         const result = await commands.run(
@@ -175,7 +163,7 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
               !next ||
               next.id !== binding.id ||
               next.tenantId !== activeTenantId ||
-              next.version <= binding.version ||
+              next.version !== binding.version + 1n ||
               next.enabled !== body.enabled
             )
               throw new Error(
@@ -203,6 +191,8 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
             queryKey: topologyScope(persona, activeTenantId),
           }),
       ])
+      if (action === "delete" && document.activeElement === document.body)
+        connectorHeading.current?.focus()
     } catch (err) {
       if (isStaleReview(err)) {
         reviewDeletion(null)
@@ -265,12 +255,10 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
             {
               id: "connectors",
               label: "Connectors",
-              count: bindings.length,
             },
             {
               id: "webhooks",
               label: "Webhooks",
-              count: subscriptions.length,
             },
           ]}
         />
@@ -278,123 +266,110 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
         <TabPanel idPrefix={tabPrefix} tabId="connectors" activeTab={activeTab}>
           <div {...stylex.props(ui.columns)}>
             <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  Connector Bindings ({bindings.length})
-                </h2>
-              </div>
-
-              {connectorsQuery.isError ? (
-                <div {...stylex.props(ui.formStack)}>
-                  <InlineAlert
-                    tone="error"
-                    message={
-                      connectorsQuery.error instanceof Error
-                        ? connectorsQuery.error.message
-                        : "Failed to load connector bindings."
-                    }
-                  />
-                  <div>
-                    <Button
-                      compact
-                      onClick={() => void connectorsQuery.refetch()}
+              <InventoryHeader
+                title="Connector Bindings"
+                noun="connectors"
+                inventory={connectors}
+                headingRef={connectorHeading}
+                tenantId={activeTenantId}
+                registrationId={
+                  canManageIntegrations ? connectorRegistration : undefined
+                }
+              />
+              {connectors.items.length > 0 && (
+                <ol
+                  ref={list}
+                  role="list"
+                  aria-label="Connector bindings"
+                  {...stylex.props(inventoryStyles.list)}
+                >
+                  {connectors.items.map((b) => (
+                    <li
+                      key={b.id}
+                      tabIndex={-1}
+                      {...stylex.props(inventoryStyles.row)}
                     >
-                      Retry Connectors
-                    </Button>
-                  </div>
-                </div>
-              ) : null}
-
-              {!activeTenantId ? (
-                <p {...stylex.props(styles.emptyText)}>
-                  Select a Target Tenant to inspect connector bindings.
-                </p>
-              ) : connectorsQuery.isLoading ? (
-                <p {...stylex.props(styles.emptyText)}>
-                  Loading connector bindings...
-                </p>
-              ) : bindings.length === 0 && !connectorsQuery.isError ? (
-                <p {...stylex.props(styles.emptyText)}>
-                  No connector bindings registered for this tenant.
-                </p>
-              ) : null}
-
-              {bindings.map((b) => (
-                <div key={b.id} {...stylex.props(ui.listItem)}>
-                  <div {...stylex.props(ui.rowBetween)}>
-                    <strong>{b.name}</strong>
-                    <div {...stylex.props(ui.buttonRow)}>
-                      <StatusBadge
-                        tone={
-                          b.executionPlane === "EDGE_MTLS"
-                            ? "accent"
-                            : "neutral"
-                        }
-                      >
-                        {b.executionPlane}
-                      </StatusBadge>
-                      <StatusBadge tone={b.enabled ? "healthy" : "warning"}>
-                        {b.enabled ? "Active" : "Paused"}
-                      </StatusBadge>
-                    </div>
-                  </div>
-                  <div {...stylex.props(ui.mono)}>
-                    {b.connectorType} · v{String(b.version)}
-                  </div>
-                  {b.edgeZone && (
-                    <div {...stylex.props(ui.meta)}>
-                      Edge zone · {b.edgeZone}
-                    </div>
-                  )}
-                  {b.connectorType === "cloud.kubernetes" && (
-                    <ClusterScope binding={b} />
-                  )}
-                  <div {...stylex.props(ui.meta)}>
-                    {b.secretRefUri
-                      ? "Secret reference set"
-                      : b.connectorType === "cloud.kubernetes"
-                        ? "Local service account"
-                        : "No secret reference"}
-                    {b.inboundHmacRef ? " · Inbound signing key set" : ""}
-                  </div>
-                  {canManageIntegrations ? (
-                    <div {...stylex.props(ui.buttonRow)}>
-                      <Button
-                        compact
-                        disabled={
-                          commands.pending(b.id) || connectorsQuery.isError
-                        }
-                        aria-label={`${b.enabled ? "Pause Connector" : "Enable Connector"} ${b.name}`}
-                        onClick={() => void change(b, "toggle")}
-                      >
-                        {b.enabled ? "Pause Connector" : "Enable Connector"}
-                      </Button>
-                      <Button
-                        compact
-                        variant="danger"
-                        disabled={
-                          commands.pending(b.id) || connectorsQuery.isError
-                        }
-                        aria-label={`Delete Binding ${b.name}`}
-                        onClick={() => {
-                          setDeleteError("")
-                          reviewDeletion(b)
-                        }}
-                      >
-                        Delete Binding
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              ))}
+                      <div {...stylex.props(ui.rowBetween)}>
+                        <h3 {...stylex.props(inventoryStyles.name)}>
+                          {b.name}
+                        </h3>
+                        <div {...stylex.props(ui.buttonRow)}>
+                          <StatusBadge tone={b.enabled ? "healthy" : "warning"}>
+                            {b.enabled ? "Active" : "Paused"}
+                          </StatusBadge>
+                        </div>
+                      </div>
+                      <div {...stylex.props(ui.mono)}>
+                        {b.connectorType} · v{String(b.version)}
+                      </div>
+                      <div {...stylex.props(ui.meta)}>
+                        {b.executionPlane === "EDGE_MTLS"
+                          ? "Edge worker · " + b.edgeZone
+                          : "Control plane"}
+                      </div>
+                      {b.connectorType === "cloud.kubernetes" && (
+                        <ClusterScope binding={b} />
+                      )}
+                      <div {...stylex.props(ui.meta)}>
+                        {b.secretRefUri
+                          ? "Secret reference set"
+                          : b.connectorType === "cloud.kubernetes"
+                            ? "Local service account"
+                            : "No secret reference"}
+                        {b.inboundHmacRef ? " · Inbound signing key set" : ""}
+                      </div>
+                      {canManageIntegrations ? (
+                        <div {...stylex.props(ui.buttonRow)}>
+                          <Button
+                            compact
+                            disabled={
+                              commands.pending(b.id) || connectors.stale
+                            }
+                            aria-label={`${b.enabled ? "Pause Connector" : "Enable Connector"} ${b.name}`}
+                            onClick={() => void change(b, "toggle")}
+                          >
+                            {b.enabled ? "Pause Connector" : "Enable Connector"}
+                          </Button>
+                          <Button
+                            compact
+                            disabled={
+                              commands.pending(b.id) || connectors.stale
+                            }
+                            aria-label={`Delete Binding ${b.name}`}
+                            onClick={() => {
+                              setDeleteError("")
+                              reviewDeletion(b)
+                            }}
+                          >
+                            Delete Binding
+                          </Button>
+                        </div>
+                      ) : null}
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <LoadMore
+                query={connectors.query}
+                count={connectors.items.length}
+                noun="connectors"
+                active={activeTab === "connectors"}
+                focus={(index) =>
+                  list.current?.querySelectorAll("li")[index]?.focus()
+                }
+              />
             </section>
 
             {canManageIntegrations && (
               <ConnectorForm
+                headingId={connectorRegistration}
                 tenantId={activeTenantId}
                 draft={connectorDraft}
                 announce={setStatusMsg}
-                saved={refreshBindings}
+                saved={async () => {
+                  setBanner(null)
+                  await refreshBindings()
+                }}
               />
             )}
           </div>
@@ -403,57 +378,51 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
         <TabPanel idPrefix={tabPrefix} tabId="webhooks" activeTab={activeTab}>
           <div {...stylex.props(ui.columns)}>
             <section {...stylex.props(ui.panel)}>
-              <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
-                  TMF688 subscriptions ({subscriptions.length})
-                </h2>
-              </div>
-              {hubSubsQuery.isError ? (
-                <>
-                  <InlineAlert
-                    tone="error"
-                    message="Could not refresh webhook subscriptions."
-                  />
-                  <Button compact onClick={() => void hubSubsQuery.refetch()}>
-                    Retry subscriptions
-                  </Button>
-                </>
-              ) : !activeTenantId ? (
-                <p {...stylex.props(ui.meta)}>
-                  Choose a tenant to see webhook subscriptions.
-                </p>
-              ) : hubSubsQuery.isLoading ? (
-                <p {...stylex.props(ui.meta)}>Loading subscriptions…</p>
-              ) : subscriptions.length === 0 ? (
-                <p {...stylex.props(ui.meta)}>
-                  No webhook subscriptions registered for this tenant.
-                </p>
-              ) : (
+              <InventoryHeader
+                title="Webhook subscriptions"
+                noun="subscriptions"
+                inventory={subscriptions}
+                headingRef={subscriptionHeading}
+                tenantId={activeTenantId}
+                registrationId={
+                  canManageIntegrations ? webhookRegistration : undefined
+                }
+              />
+              {subscriptions.items.length > 0 && (
                 <WebhookDeliveries
                   tenantId={activeTenantId}
                   tenantName={tenantName}
                   active={activeTab === "webhooks"}
                   canManage={canManageIntegrations}
-                  subscriptions={subscriptions}
-                  selection={
-                    selection ||
-                    (subscriptions.length === 1 ? subscriptions[0]!.id : "")
-                  }
+                  inventory={subscriptions}
+                  selection={selection ?? soleSubscription}
                   onSelect={select}
+                  onRemove={async (id) => {
+                    webhookDraft.removed(id)
+                    select("")
+                    setBanner({
+                      tone: "healthy",
+                      message:
+                        "Subscription removed. Its delivery history was deleted.",
+                    })
+                    await subscriptions.reload()
+                    if (document.activeElement === document.body)
+                      subscriptionHeading.current?.focus()
+                  }}
                   announce={setStatusMsg}
                 />
               )}
             </section>
             {canManageIntegrations && (
               <SubscriptionForm
+                headingId={webhookRegistration}
                 tenantId={activeTenantId}
                 draft={webhookDraft}
                 announce={setStatusMsg}
                 saved={async (id) => {
+                  setBanner(null)
                   select(id)
-                  await queryClient.invalidateQueries({
-                    queryKey: subscriptionsKey,
-                  })
+                  await subscriptions.reload()
                 }}
               />
             )}
@@ -483,6 +452,12 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
               {deleting.connectorType} · v{String(deleting.version)} ·{" "}
               {deleting.id}
             </div>
+            {(connectors.query.isRefetchError || changed) && (
+              <InlineAlert
+                tone="warning"
+                message="Close this dialog and refresh the binding before deleting it."
+              />
+            )}
             {deleteError && <InlineAlert tone="error" message={deleteError} />}
             <div {...stylex.props(ui.buttonRow)}>
               <Button
@@ -494,7 +469,7 @@ function IntegrationsEditor(props: TenantTabProps<IntegrationsTab>) {
               </Button>
               <Button
                 variant="danger"
-                disabled={deletingNow}
+                disabled={deletingNow || !!changed || connectors.stale}
                 onClick={() => void change(deleting, "delete")}
               >
                 {deletingNow ? "Deleting…" : "Confirm deletion"}

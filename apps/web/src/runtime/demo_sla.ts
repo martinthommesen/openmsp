@@ -11,7 +11,7 @@ import {
 import type { DemoCommand } from "./demo_commands"
 import { demoPage } from "./demo_pages"
 import type { ActivePersona } from "./openmsp_data"
-import { isMspRole } from "./persona"
+import { canAdministerTenant } from "./persona"
 import { readHolidays, readHours } from "./business_hours"
 import { kinds, readTargets, targetDraft } from "./sla_targets"
 
@@ -134,7 +134,7 @@ export function demoSla(
     if (
       !role ||
       role === "client_requester" ||
-      (write && !isMspRole(role) && role !== "client_admin")
+      (write && !canAdministerTenant(role))
     )
       throw new ConnectError(
         "No access to this tenant's schedule.",

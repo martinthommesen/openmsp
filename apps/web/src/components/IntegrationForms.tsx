@@ -4,18 +4,45 @@ import { useId, useState } from "react"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import {
   callbackError,
+  bindingSecretError,
+  hubApis,
   readScope,
   secretError,
   type ExecutionPlane,
 } from "../runtime/integration_config"
+import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
-import type { useDraft } from "./TenantWorkspace"
+import { useDraft } from "./TenantWorkspace"
 import { ValidatedField } from "./ValidatedField"
 import { ui } from "./workspace.styles"
 
+export function useRegistrationDraft() {
+  const draft = useDraft()
+  const [receipt, setReceipt] = useState<{
+    id: string
+    message: string
+  } | null>(null)
+  return {
+    dirty: draft.dirty,
+    confirmation: receipt?.message,
+    edit() {
+      draft.edit()
+      setReceipt(null)
+    },
+    confirm(id: string, message: string) {
+      draft.saved()
+      setReceipt({ id, message })
+    },
+    removed(id: string) {
+      setReceipt((current) => (current?.id === id ? null : current))
+    },
+  }
+}
+
 type FormProps = {
+  headingId: string
   tenantId: string
-  draft: ReturnType<typeof useDraft>
+  draft: ReturnType<typeof useRegistrationDraft>
   announce: (message: string) => void
   saved: (id: string) => Promise<void>
 }
@@ -23,6 +50,17 @@ type FormProps = {
 const styles = stylex.create({
   fields: { margin: 0, padding: 0, borderWidth: 0, minInlineSize: 0 },
 })
+
+function sameConfig(stored: string, sent: string) {
+  try {
+    return (
+      canonicalizeJsonForCompare(JSON.parse(stored)) ===
+      canonicalizeJsonForCompare(JSON.parse(sent))
+    )
+  } catch {
+    return false
+  }
+}
 
 const edgePreset = {
   name: "Edge Kubernetes",
@@ -87,27 +125,31 @@ const connectorPresets = {
   },
 }
 
-export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
+export function ConnectorForm({
+  headingId,
+  tenantId,
+  draft,
+  announce,
+  saved,
+}: FormProps) {
   const planeId = useId()
   const [input, setInput] = useState(edgePreset)
   const [error, setError] = useState("")
-  const [savedName, setSavedName] = useState("")
   const [revision, reset] = useState(0)
   const commands = useCommandAttempts(tenantId)
   const pending = commands.pending("register")
   const edge = input.plane === "EDGE_MTLS"
   const kube = input.type.trim() === "cloud.kubernetes"
   const config = readScope(input.type, input.plane, input.config)
-  const secretProblem =
-    config.local && input.secret.trim()
-      ? "Leave the secret blank when using the local service account."
-      : !edge || input.secret.trim().startsWith("openbao://")
-        ? secretError(tenantId, input.secret)
-        : undefined
+  const secretProblem = bindingSecretError(
+    tenantId,
+    input.plane,
+    input.secret,
+    !!config.local,
+  )
   function edit() {
     draft.edit()
     setError("")
-    setSavedName("")
   }
   function preset(next: typeof edgePreset) {
     edit()
@@ -130,7 +172,6 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
     const form = e.currentTarget
     if (!tenantId || pending || !form.reportValidity()) return
     setError("")
-    setSavedName("")
     try {
       const binding = await commands.run(
         "register",
@@ -151,7 +192,19 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
               c.connector.registerConnectorBinding(body, { signal: rpcSignal }),
             signal,
           )
-          if (!binding?.id || binding.tenantId !== tenantId)
+          if (
+            !binding?.id ||
+            binding.tenantId !== tenantId ||
+            !binding.enabled ||
+            binding.version !== 1n ||
+            binding.name !== body.name ||
+            binding.connectorType !== body.connectorType ||
+            binding.executionPlane !== body.executionPlane ||
+            binding.edgeZone !== body.edgeZone ||
+            binding.secretRefUri !== body.secretRefUri ||
+            binding.inboundHmacRef !== body.inboundHmacRef ||
+            !sameConfig(binding.configPayloadJson, body.configPayloadJson)
+          )
             throw new Error(
               "The server did not confirm this tenant’s binding. Retry with the same settings.",
             )
@@ -160,8 +213,7 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
       )
       if (!binding) return
       form.reset()
-      draft.saved()
-      setSavedName(binding.name)
+      draft.confirm(binding.id, "Registered " + binding.name + ".")
       setInput(edgePreset)
       reset((n) => n + 1)
       announce("Registered " + binding.name)
@@ -177,7 +229,9 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
   return (
     <section {...stylex.props(ui.panel)}>
       <div {...stylex.props(ui.panelHeader)}>
-        <h2 {...stylex.props(ui.heading)}>Register a connector</h2>
+        <h2 id={headingId} tabIndex={-1} {...stylex.props(ui.heading)}>
+          Register a connector
+        </h2>
       </div>
       <div {...stylex.props(ui.buttonRow)}>
         {Object.entries(connectorPresets).map(([label, settings]) => (
@@ -274,11 +328,8 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
           />
         </fieldset>
         {error && <InlineAlert tone="error" message={error} />}
-        {savedName && (
-          <InlineAlert
-            tone="healthy"
-            message={"Registered " + savedName + "."}
-          />
+        {draft.confirmation && !pending && !error && (
+          <InlineAlert tone="healthy" message={draft.confirmation} />
         )}
         <div>
           <Button
@@ -294,23 +345,10 @@ export function ConnectorForm({ tenantId, draft, announce, saved }: FormProps) {
   )
 }
 
-const apis = [
-  ["TMF621", "Trouble Ticket"],
-  ["TMF632", "Party"],
-  ["TMF633", "Service Catalog"],
-  ["TMF635", "Usage"],
-  ["TMF638", "Service Inventory"],
-  ["TMF639", "Resource Inventory"],
-  ["TMF641", "Service Ordering"],
-  ["TMF642", "Alarm"],
-  ["TMF655", "Change"],
-  ["TMF656", "Service Problem"],
-  ["TMF669", "Party Role"],
-] as const
-
 const emptySubscription = { api: "TMF621", url: "", filter: "", secret: "" }
 
 export function SubscriptionForm({
+  headingId,
   tenantId,
   draft,
   announce,
@@ -319,13 +357,11 @@ export function SubscriptionForm({
   const apiId = useId()
   const [input, setInput] = useState(emptySubscription)
   const [error, setError] = useState("")
-  const [savedId, setSavedId] = useState("")
   const commands = useCommandAttempts(tenantId)
   const pending = commands.pending("subscribe")
   function edit() {
     draft.edit()
     setError("")
-    setSavedId("")
   }
   async function register(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -349,7 +385,14 @@ export function SubscriptionForm({
               c.eventHub.registerHubSubscription(body, { signal: rpcSignal }),
             signal,
           )
-          if (!subscription?.id || subscription.tenantId !== tenantId)
+          if (
+            !subscription?.id ||
+            subscription.tenantId !== tenantId ||
+            !subscription.active ||
+            subscription.tmfApiCode !== body.tmfApiCode ||
+            subscription.callbackUrl !== body.callbackUrl ||
+            subscription.queryFilter !== body.queryFilter
+          )
             throw new Error(
               "The server did not confirm this tenant’s subscription. Retry with the same settings.",
             )
@@ -358,8 +401,7 @@ export function SubscriptionForm({
       )
       if (!subscription) return
       form.reset()
-      draft.saved()
-      setSavedId(subscription.id)
+      draft.confirm(subscription.id, "Webhook registered.")
       setInput(emptySubscription)
       announce("Registered webhook for " + subscription.tmfApiCode)
       await saved(subscription.id)
@@ -374,7 +416,9 @@ export function SubscriptionForm({
   return (
     <section {...stylex.props(ui.panel)}>
       <div {...stylex.props(ui.panelHeader)}>
-        <h2 {...stylex.props(ui.heading)}>Register a webhook</h2>
+        <h2 id={headingId} tabIndex={-1} {...stylex.props(ui.heading)}>
+          Register a webhook
+        </h2>
       </div>
       <form
         onChange={edit}
@@ -395,7 +439,7 @@ export function SubscriptionForm({
               onChange={(e) => setInput({ ...input, api: e.target.value })}
               {...stylex.props(ui.field, ui.full)}
             >
-              {apis.map(([code, name]) => (
+              {hubApis.map(([code, name]) => (
                 <option value={code} key={code}>
                   {code} {name}
                 </option>
@@ -435,8 +479,8 @@ export function SubscriptionForm({
           />
         </fieldset>
         {error && <InlineAlert tone="error" message={error} />}
-        {savedId && (
-          <InlineAlert tone="healthy" message="Webhook registered." />
+        {draft.confirmation && !pending && !error && (
+          <InlineAlert tone="healthy" message={draft.confirmation} />
         )}
         <div>
           <Button

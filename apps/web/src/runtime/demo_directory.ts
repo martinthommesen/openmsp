@@ -13,7 +13,7 @@ import { clientRole, directRole, canAssignDirectRole } from "./client_roles"
 import { demoPage } from "./demo_pages"
 import type { DemoCommand } from "./demo_commands"
 import type { ActivePersona } from "./openmsp_data"
-import { canManageDirectory, isWorkspaceEligibleRole } from "./persona"
+import { canAdministerTenant, isWorkspaceEligibleRole } from "./persona"
 
 export function demoDirectory(
   persona: () => ActivePersona,
@@ -47,7 +47,7 @@ export function demoDirectory(
     const { role } = persona()
     if (
       !hasTenant(tenant) ||
-      (!canManageDirectory(role) && (write || role !== "client_it_staff"))
+      (!canAdministerTenant(role) && (write || role !== "client_it_staff"))
     )
       throw new ConnectError("Directory access required", Code.PermissionDenied)
     return profiles.filter((p) => p.tenantId === tenant)

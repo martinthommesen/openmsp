@@ -18,7 +18,6 @@ import type { DemoCommand } from "./demo_commands"
 import { demoExecutions } from "./demo_executions"
 import { demoEventPage } from "./demo_pages"
 
-export const paymentsBinding = "23a9df4b-1b4c-5f0d-8e1a-500000000101"
 const payload =
   '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
 
@@ -35,7 +34,7 @@ export function demoProposal() {
     workItemId: DEMO_IDS.workItemFjordBank1042,
     agentExecutionId: DEMO_IDS.agentExec701,
     mcpToolName: "argocd.rollbackToRevision",
-    connectorBindingId: paymentsBinding,
+    connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
     connectorBindingVersion: 1n,
     expectedTargetPreconditionRevision: "a81f2c9",
     targetResourceUris: [

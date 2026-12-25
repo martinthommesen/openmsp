@@ -3,20 +3,31 @@ import type { HubSubscription } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, ModalDialog, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query"
-import { useId, useState } from "react"
+import { useId, useRef, useState } from "react"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
+import {
+  LoadMore,
+  inventoryStyles,
+  type useIntegrationInventory,
+} from "./IntegrationInventory"
 import { ui } from "./workspace.styles"
 
 function destination(sub: HubSubscription) {
-  return sub.callbackUrl.split(/[?#]/)[0]
+  try {
+    const { origin, pathname } = new URL(sub.callbackUrl)
+    return origin + pathname
+  } catch {
+    return "Invalid destination"
+  }
 }
 
 type Props = {
   tenantId: string
   tenantName: string
-  subscriptions: HubSubscription[]
+  inventory: ReturnType<typeof useIntegrationInventory>["subscriptions"]
+  onRemove: (id: string) => Promise<void>
   canManage: boolean
   active: boolean
   selection: string
@@ -27,7 +38,8 @@ type Props = {
 export function WebhookDeliveries({
   tenantId,
   tenantName,
-  subscriptions,
+  inventory,
+  onRemove,
   canManage,
   active,
   selection,
@@ -37,15 +49,29 @@ export function WebhookDeliveries({
   const { persona } = useShellContext()
   const client = useQueryClient()
   const selectId = useId()
+  const subscriptions = inventory.items
+  const selector = useRef<HTMLSelectElement>(null)
+  const list = useRef<HTMLOListElement>(null)
   const selected = subscriptions.find((sub) => sub.id === selection)
   const commands = useCommandAttempts(tenantId)
-  const [review, setReview] = useState<HubSubscription | null>(null)
+  const [review, setReview] = useState<{
+    sub: HubSubscription
+    action: "remove" | "replay"
+  } | null>(null)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState<{ id: string; text: string } | null>(
     null,
   )
   const message = notice?.id === selected?.id ? notice?.text : ""
-  const replaying = !!review && commands.pending(review.id)
+  const busy = !!review && commands.pending(review.action + ":" + review.sub.id)
+  const removing = review?.action === "remove"
+  const current =
+    review &&
+    review.sub.id === selected?.id &&
+    review.sub.tmfApiCode === selected.tmfApiCode &&
+    review.sub.callbackUrl === selected.callbackUrl &&
+    review.sub.queryFilter === selected.queryFilter &&
+    review.sub.active === selected.active
   const queryKey = [
     "integrations-deliveries",
     persona.actorId,
@@ -56,10 +82,13 @@ export function WebhookDeliveries({
   const history = useInfiniteQuery({
     queryKey,
     enabled: !!selected && active,
+    gcTime: 0,
+    staleTime: 0,
+    refetchOnWindowFocus: "always",
     initialPageParam: "",
     queryFn: async ({ pageParam, signal }) => {
       if (!selected) throw new Error("Select a subscription first.")
-      return runWithResilientRpc(
+      const response = await runWithResilientRpc(
         "EventHubService.ListWebhookDeliveries",
         (c, rpcSignal) =>
           c.eventHub.listWebhookDeliveries(
@@ -72,29 +101,72 @@ export function WebhookDeliveries({
           ),
         signal,
       )
+      if (
+        response.deliveries.some((item) => item.subscriptionId !== selected.id)
+      )
+        throw new Error("Delivery history did not match the subscription.")
+      return response
     },
     getNextPageParam: (page) => page.page?.nextPageToken || undefined,
   })
-  const deliveries = (history.data?.pages ?? [])
-    .flatMap((page) => page.deliveries)
-    .filter((item) => item.subscriptionId === selected?.id)
-  const canReplay = selected?.active && canManage && !history.isError
-  async function replay() {
-    if (!review || review.id !== selected?.id || !canReplay || replaying) return
+  const deliveries = history.data?.pages.flatMap((p) => p.deliveries) ?? []
+  const canReplay =
+    selected?.active &&
+    canManage &&
+    !history.isLoading &&
+    !history.isRefetching &&
+    !history.isLoadingError &&
+    !history.isRefetchError &&
+    !inventory.stale
+  const canConfirm =
+    current && canManage && !busy && !inventory.stale && (removing || canReplay)
+  function open(sub: HubSubscription, action: "remove" | "replay") {
+    setReview({ sub, action })
     setError("")
+    setNotice(null)
+  }
+  async function confirm() {
+    if (!review || !canConfirm) return
+    setError("")
+    const slot = review.action + ":" + review.sub.id
+    const target = { tenantId, subscriptionId: review.sub.id }
     try {
-      const result = await commands.run(
-        review.id,
-        { tenantId, subscriptionId: review.id },
-        (body, signal) =>
-          runWithResilientRpc(
-            "EventHubService.ReplayDeadLetterDeliveries",
-            (c, rpcSignal) =>
-              c.eventHub.replayDeadLetterDeliveries(body, {
-                signal: rpcSignal,
-              }),
-            signal,
-          ),
+      if (removing) {
+        const result = await commands.run(
+          slot,
+          target,
+          async (body, signal) => {
+            const { auditSeal } = await runWithResilientRpc(
+              "EventHubService.UnregisterHubSubscription",
+              (c, s) =>
+                c.eventHub.unregisterHubSubscription(body, { signal: s }),
+              signal,
+            )
+            if (
+              auditSeal?.tenantId !== tenantId ||
+              auditSeal.action !== "hub.unsubscribed" ||
+              auditSeal.targetUri !== "openmsp://hub/" + target.subscriptionId
+            )
+              throw new Error(
+                "Removal was not confirmed. Retry with this subscription or refresh the list.",
+              )
+            return auditSeal
+          },
+        )
+        if (!result) return
+        setReview(null)
+        await onRemove(target.subscriptionId)
+        return
+      }
+      const result = await commands.run(slot, target, (body, signal) =>
+        runWithResilientRpc(
+          "EventHubService.ReplayDeadLetterDeliveries",
+          (c, rpcSignal) =>
+            c.eventHub.replayDeadLetterDeliveries(body, {
+              signal: rpcSignal,
+            }),
+          signal,
+        ),
       )
       if (!result) return
       setReview(null)
@@ -105,13 +177,13 @@ export function WebhookDeliveries({
             result.requeuedCount +
             (result.requeuedCount === 1 ? " delivery." : " deliveries.")
       announce(text)
-      setNotice({ id: review.id, text })
+      setNotice({ id: review.sub.id, text })
       await client.invalidateQueries({ queryKey })
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : "Replay failed. Retry for this subscription.",
+          : "Request failed. Retry for this subscription.",
       )
     }
   }
@@ -120,35 +192,68 @@ export function WebhookDeliveries({
       <label htmlFor={selectId} {...stylex.props(ui.label)}>
         Subscription
         <select
+          ref={selector}
           id={selectId}
           {...stylex.props(ui.field, ui.full)}
-          disabled={replaying}
+          disabled={busy}
           value={selected?.id ?? ""}
           onChange={(e) => {
             onSelect(e.target.value)
             setNotice(null)
           }}
         >
-          {(!selected || subscriptions.length > 1) && (
+          {(!selected ||
+            subscriptions.length > 1 ||
+            inventory.query.hasNextPage) && (
             <option value="">Choose a subscription</option>
           )}
           {subscriptions.map((sub) => (
             <option key={sub.id} value={sub.id}>
-              {sub.tmfApiCode} · {destination(sub)} · {sub.id.slice(-8)}
+              {sub.tmfApiCode} · {sub.id.slice(-8)} · {destination(sub)}
             </option>
           ))}
         </select>
       </label>
+      <LoadMore
+        query={inventory.query}
+        count={subscriptions.length}
+        active={active}
+        noun="subscriptions"
+        focus={() => selector.current?.focus()}
+      />
+      {selection && !selected && (
+        <InlineAlert
+          tone="warning"
+          message={
+            inventory.query.hasNextPage
+              ? "The selected subscription is outside these results. Load more subscriptions or choose another."
+              : "The selected subscription is no longer listed. Choose another."
+          }
+        />
+      )}
       {selected && (
         <>
-          <div {...stylex.props(ui.listItem)}>
+          <div {...stylex.props(ui.formStack, ui.wrap)}>
             <div {...stylex.props(ui.rowBetween)}>
-              <strong>{selected.tmfApiCode}</strong>
-              <StatusBadge tone={selected.active ? "healthy" : "neutral"}>
-                {selected.active ? "Active" : "Paused"}
-              </StatusBadge>
+              <div {...stylex.props(ui.buttonRow)}>
+                <strong>{selected.tmfApiCode}</strong>
+                <StatusBadge tone={selected.active ? "healthy" : "neutral"}>
+                  {selected.active ? "Active" : "Paused"}
+                </StatusBadge>
+              </div>
+              {canManage && (
+                <Button
+                  compact
+                  disabled={inventory.stale || busy}
+                  onClick={() => open(selected, "remove")}
+                >
+                  Unsubscribe
+                </Button>
+              )}
             </div>
-            <div {...stylex.props(ui.mono)}>{destination(selected)}</div>
+            <div {...stylex.props(ui.mono, ui.wrap)}>
+              {destination(selected)}
+            </div>
             <p {...stylex.props(ui.meta)}>
               {selected.queryFilter
                 ? "Filter · " + selected.queryFilter
@@ -160,20 +265,18 @@ export function WebhookDeliveries({
             <div {...stylex.props(ui.buttonRow)}>
               <Button
                 compact
-                disabled={history.isFetching || replaying}
+                disabled={history.isFetching || busy}
                 onClick={() => void history.refetch()}
               >
-                {history.isError ? "Retry" : "Refresh"}
+                {history.isLoadingError || history.isRefetchError
+                  ? "Retry"
+                  : "Refresh"}
               </Button>
               {canManage && (
                 <Button
                   compact
-                  disabled={!canReplay || replaying || history.isLoading}
-                  onClick={() => {
-                    setReview(selected)
-                    setError("")
-                    setNotice(null)
-                  }}
+                  disabled={!canReplay || busy}
+                  onClick={() => open(selected, "replay")}
                 >
                   Replay Dead Letters
                 </Button>
@@ -181,7 +284,7 @@ export function WebhookDeliveries({
             </div>
           </div>
           {message && <InlineAlert tone="healthy" message={message} />}
-          {history.isError ? (
+          {history.isLoadingError || history.isRefetchError ? (
             <InlineAlert
               tone="error"
               message="Could not refresh deliveries. Retry to see the latest status."
@@ -193,89 +296,139 @@ export function WebhookDeliveries({
               No deliveries yet for this subscription.
             </p>
           ) : null}
-          {deliveries.map((d) => (
-            <div key={String(d.id)} {...stylex.props(ui.listItem)}>
-              <div {...stylex.props(ui.rowBetween)}>
-                <strong>Delivery #{String(d.id)}</strong>
-                <StatusBadge
-                  tone={
-                    d.status === "delivered"
-                      ? "healthy"
-                      : d.status === "dead_letter"
-                        ? "critical"
-                        : "warning"
-                  }
-                >
-                  {d.status === "delivered"
-                    ? "Delivered"
-                    : d.status === "dead_letter"
-                      ? "Dead letter"
-                      : d.status === "pending"
-                        ? "Pending"
-                        : d.status || "Unknown"}
-                </StatusBadge>
-              </div>
-              <p {...stylex.props(ui.meta)}>
-                Sequence {String(d.jetstreamSeq)} · {d.attemptCount}{" "}
-                {d.attemptCount === 1 ? "attempt" : "attempts"}
-                {d.lastHttpStatus
-                  ? " · HTTP " + d.lastHttpStatus
-                  : d.attemptCount > 0 && d.status !== "delivered"
-                    ? " · No HTTP response"
-                    : ""}
-              </p>
-              {d.status === "pending" && d.nextAttemptAt && (
-                <p {...stylex.props(ui.meta)}>
-                  Next attempt {timestampDate(d.nextAttemptAt).toLocaleString()}
-                </p>
-              )}
-            </div>
-          ))}
-          {history.hasNextPage && (
-            <Button
-              compact
-              disabled={history.isFetching}
-              onClick={() => void history.fetchNextPage()}
+          {deliveries.length > 0 && (
+            <ol
+              ref={list}
+              role="list"
+              aria-label="Webhook deliveries"
+              {...stylex.props(inventoryStyles.list)}
             >
-              {history.isFetchingNextPage ? "Loading…" : "Load more deliveries"}
-            </Button>
+              {deliveries.map((d) => (
+                <li
+                  tabIndex={-1}
+                  key={String(d.id)}
+                  {...stylex.props(inventoryStyles.row)}
+                >
+                  <div {...stylex.props(ui.rowBetween)}>
+                    <strong>Delivery #{String(d.id)}</strong>
+                    <StatusBadge
+                      tone={
+                        d.status === "delivered"
+                          ? "healthy"
+                          : d.status === "dead_letter"
+                            ? "critical"
+                            : "warning"
+                      }
+                    >
+                      {d.status === "delivered"
+                        ? "Delivered"
+                        : d.status === "dead_letter"
+                          ? "Dead letter"
+                          : d.status === "pending"
+                            ? "Pending"
+                            : d.status || "Unknown"}
+                    </StatusBadge>
+                  </div>
+                  <p {...stylex.props(ui.meta)}>
+                    Sequence {String(d.jetstreamSeq)} · {d.attemptCount}{" "}
+                    {d.attemptCount === 1 ? "attempt" : "attempts"}
+                    {d.lastHttpStatus
+                      ? " · HTTP " + d.lastHttpStatus
+                      : d.attemptCount > 0 && d.status !== "delivered"
+                        ? " · No HTTP response"
+                        : ""}
+                  </p>
+                  {d.status === "pending" && d.nextAttemptAt && (
+                    <p {...stylex.props(ui.meta)}>
+                      Next attempt{" "}
+                      {timestampDate(d.nextAttemptAt).toLocaleString()}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ol>
           )}
+          <LoadMore
+            query={history}
+            count={deliveries.length}
+            active={active}
+            noun="deliveries"
+            focus={(index) =>
+              list.current?.querySelectorAll("li")[index]?.focus()
+            }
+          />
         </>
       )}
       <ModalDialog
         open={!!review}
         onClose={() => {
-          if (!replaying) setReview(null)
+          if (!busy) setReview(null)
         }}
-        title="Replay dead letters?"
+        title={
+          removing ? "Remove webhook subscription?" : "Replay dead letters?"
+        }
         allowBackdropDismiss={false}
       >
         {review && (
-          <div {...stylex.props(ui.formStack)}>
-            <p>
-              Requeue all failed {review.tmfApiCode} deliveries marked as dead
-              letters for <strong>{tenantName}</strong> on this subscription,
-              including earlier pages. Delivery can start immediately.
-            </p>
-            <div {...stylex.props(ui.mono)}>{destination(review)}</div>
-            <p {...stylex.props(ui.meta)}>Subscription {review.id}</p>
+          <div {...stylex.props(ui.formStack, ui.wrap)}>
+            {removing ? (
+              <p>
+                Stop sending {review.sub.tmfApiCode} events for{" "}
+                <strong>{tenantName}</strong> to this receiver? This deletes the
+                subscription, queued deliveries and delivery history. Requests
+                already sent may still arrive.
+              </p>
+            ) : (
+              <p>
+                Requeue all failed {review.sub.tmfApiCode} deliveries marked as
+                dead letters for <strong>{tenantName}</strong> on this
+                subscription, including earlier pages. Delivery can start
+                immediately.
+              </p>
+            )}
+            <div {...stylex.props(ui.mono, ui.wrap)}>
+              {destination(review.sub)}
+            </div>
+            <p {...stylex.props(ui.meta)}>Subscription {review.sub.id}</p>
+            {review.sub.queryFilter && (
+              <p {...stylex.props(ui.meta)}>
+                Filter · {review.sub.queryFilter}
+              </p>
+            )}
             {error && <InlineAlert tone="error" message={error} />}
-            {selected?.id !== review.id && (
+            {!current && (
               <InlineAlert
                 tone="warning"
-                message="This subscription is no longer available."
+                message="This subscription changed or is no longer available."
+              />
+            )}
+            {(inventory.query.isRefetchError ||
+              (!removing && history.isRefetchError)) && (
+              <InlineAlert
+                tone="warning"
+                message="Close this dialog and refresh the subscription before continuing."
               />
             )}
             <div {...stylex.props(ui.buttonRow)}>
-              <Button disabled={replaying} onClick={() => setReview(null)}>
+              <Button
+                data-autofocus
+                disabled={busy}
+                onClick={() => setReview(null)}
+              >
                 Cancel
               </Button>
               <Button
-                variant="primary"
-                disabled={!canReplay || replaying || selected?.id !== review.id}
-                onClick={() => void replay()}
+                variant={removing ? "danger" : "primary"}
+                disabled={!canConfirm}
+                onClick={() => void confirm()}
               >
-                {replaying ? "Requeuing…" : "Confirm replay"}
+                {removing
+                  ? busy
+                    ? "Removing…"
+                    : "Confirm removal"
+                  : busy
+                    ? "Requeuing…"
+                    : "Confirm replay"}
               </Button>
             </div>
           </div>

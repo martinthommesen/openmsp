@@ -59,6 +59,8 @@ Each pending event holds a reference to its payload until JetStream acknowledges
 
 In **Integrations → Webhooks**, select the target tenant and API, then enter the receiver’s HTTPS address. A blank event filter subscribes to all events for that API. Leave the signing reference empty only when the receiver accepts unsigned deliveries. Select a subscription to inspect delivery attempts. **Replay Dead Letters** can immediately resend every dead letter for the selected subscription, including those outside the visible page. Check the tenant and destination before confirming.
 
+**Unsubscribe** permanently removes the subscription, queued deliveries and delivery history. Export any records you need first. Review the tenant, API, subscription ID, filter and receiver before selecting **Confirm removal**. Requests already sent can still arrive. Registering again starts a new subscription with a new cutoff and does not restore earlier events.
+
 Registration stores the last sequence already published to `OPENMSP_WAL`. Only greater sequences are eligible for delivery. If the broker is unavailable, retry registration when it recovers.
 
 Send a stable `Idempotency-Key` on REST `POST /hub` to make retries safe. Connect registration, removal and replay require an `idempotency_key`. Use a fresh key for each action and retry an unconfirmed action with the same request and key. See [integration inventory](#integration-inventory) for subscription paging and the rollout sequence.

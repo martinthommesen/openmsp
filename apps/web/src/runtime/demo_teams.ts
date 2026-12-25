@@ -10,7 +10,7 @@ import {
 import type { DemoCommand } from "./demo_commands"
 import { demoPage } from "./demo_pages"
 import {
-  canManageDirectory,
+  canAdministerTenant,
   isWorkspaceEligibleRole,
   type OidcPersonaRole,
 } from "./persona"
@@ -105,10 +105,10 @@ export function demoTeams(
     if (
       !role ||
       !isWorkspaceEligibleRole(role) ||
-      (write && !canManageDirectory(role))
+      (write && !canAdministerTenant(role))
     )
       throw new ConnectError("Team access required.", Code.PermissionDenied)
-    return canManageDirectory(role)
+    return canAdministerTenant(role)
   }
   function reviewed(tenant: string, id: string, version: bigint) {
     const key = id.trim().toLowerCase()

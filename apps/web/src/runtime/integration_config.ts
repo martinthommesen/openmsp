@@ -6,6 +6,20 @@ import {
 
 export type ExecutionPlane = "EDGE_MTLS" | "CONTROL_PLANE"
 
+export const hubApis = [
+  ["TMF621", "Trouble Ticket"],
+  ["TMF632", "Party"],
+  ["TMF633", "Service Catalog"],
+  ["TMF635", "Usage"],
+  ["TMF638", "Service Inventory"],
+  ["TMF639", "Resource Inventory"],
+  ["TMF641", "Service Ordering"],
+  ["TMF642", "Alarm"],
+  ["TMF655", "Change"],
+  ["TMF656", "Service Problem"],
+  ["TMF669", "Party Role"],
+] as const
+
 export function secretError(tenantId: string, ref: string) {
   const value = ref.trim()
   if (!value) return
@@ -22,6 +36,47 @@ export function secretError(tenantId: string, ref: string) {
   ) {
     return "Use a secret reference under " + prefix + " with a valid key path."
   }
+}
+
+export function bindingSecretError(
+  tenantId: string,
+  plane: ExecutionPlane,
+  raw: string,
+  local: boolean,
+) {
+  const ref = raw.trim()
+  if (!ref) return
+  if (local)
+    return "Leave the secret blank when using the local service account."
+  if (plane === "CONTROL_PLANE" || ref.startsWith("openbao://"))
+    return secretError(tenantId, ref)
+  const parts = ref.split("://")
+  const [scheme, path] = parts
+  const segments = path?.split("/") ?? []
+  if (
+    parts.length !== 2 ||
+    ref.includes("..") ||
+    segments.some((p) => p === "." || !/^[a-zA-Z0-9._-]+$/.test(p))
+  )
+    return "Use an edge secret reference with a valid key path."
+  if (scheme === "edge-secret")
+    return segments.length === 1
+      ? undefined
+      : "Use one local secret name after edge-secret://."
+  if (scheme !== "k8s-secret" && scheme !== "edge-openbao")
+    return "Use edge-secret://, k8s-secret://, edge-openbao:// or this tenant’s OpenBao reference."
+  const index =
+    scheme === "edge-openbao" &&
+    (segments[0] === "kv" || segments[0] === "tenants")
+      ? 1
+      : 0
+  if (
+    !tenantId ||
+    segments.length < index + 2 ||
+    (segments[index] !== tenantId &&
+      segments[index] !== tenantId.replace(/^tenant-/, ""))
+  )
+    return "Include the target tenant and key in the edge secret reference."
 }
 
 export function callbackError(raw: string) {

@@ -120,6 +120,14 @@ Each tab imports a non-extractable key with a 15-minute lease. Renewal starts on
 
 When renewal fails, the tab retries until the original deadline. A suspended page checks the deadline when it resumes. The **Workspace paused** screen replaces the workspace on expiry. The browser clears the in-memory key, rows and query results. Select **Retry connection** to obtain a new lease. You can continue if your sign-in is still valid. Save work promptly because a workspace reset can discard unsent drafts.
 
+### Integrations
+
+Choose a target tenant to view **Connectors** or **Webhooks**. The active tab loads 20 registrations at a time, newest first. **Load more connectors** moves keyboard focus to the first added row. **Load more subscriptions** expands the subscription picker and returns focus to it. Narrow screens include **Go to registration** so a long inventory does not block access to the form.
+
+The client fetches the delivery queue only for the selected subscription. It selects a sole result automatically only when the whole list fits on one page. Inspect the destination and ID before replaying deliveries or removing a subscription. The receiver address omits query parameters. Unsubscribing also deletes pending deliveries and past attempts. See [webhook registration](../operations/stateful-services.md#webhook-registration-boundary) for recovery and delivery semantics.
+
+If loading another page fails, retry that page without losing the rows already loaded. If a refresh fails, refresh the saved list before acting on it. Each write has its own request key. Keep the same tenant and unchanged draft or confirmation open to retry an unconfirmed action. Switching tenant clears selections and pending confirmations. See [integration inventory](../operations/stateful-services.md#integration-inventory) for client, worker and kernel rollout.
+
 ### Audit history
 
 In **Governance & Audit**, choose a tenant and open **Audit history**. The ledger shows the latest 100 entries in sequence order. Its head is the newest sequence at the time of that read. Choose **Latest** to refresh it, **Previous 100** or **Next 100** to move from the displayed range, or **Find entries by sequence** to look up a particular interval. Enter the same sequence twice for one entry. The browser requests metadata only.

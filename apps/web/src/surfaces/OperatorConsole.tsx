@@ -4,7 +4,7 @@ import { useTicketActions } from "../components/TicketActions"
 import { useTicketNotes } from "../components/useTicketNotes"
 import { AlarmJump, TicketAlarms, useTicketAlarms } from "../components/TicketAlarms"
 import { TicketLinks } from "../components/TicketLinks"
-import { isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
+import { canAdministerTenant, isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
 import { validateAmendmentDraft } from "../runtime/approval_payload"
 import {
   WorkItemKind,
@@ -308,7 +308,7 @@ export function OperatorConsole({
     (apr) => apr.status !== "PENDING" || isAccessRequest(apr),
   )
   const approvalNow = useApprovalClock(proposals)
-  const canEdit = isMspRole(persona.role) || persona.role === "client_admin"
+  const canEdit = canAdministerTenant(persona.role)
   const editable =
     pinnedModifyApproval &&
     canEdit &&

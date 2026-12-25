@@ -1,4 +1,4 @@
-import { isMspRole, canManageDirectory } from "../runtime/persona"
+import { isMspRole, canAdministerTenant } from "../runtime/persona"
 import { InlineAlert, LiveStatusRegion, TabBar, TabPanel } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import React, { useId, useState } from "react"
@@ -57,7 +57,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
   } | null>(null)
 
   const isMsp = isMspRole(persona.role)
-  const manageDirectory = canManageDirectory(persona.role)
+  const manageDirectory = canAdministerTenant(persona.role)
 
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(

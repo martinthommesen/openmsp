@@ -14,11 +14,11 @@ export type OidcPersonaRole = (typeof roles)[number]
 export const isMspRole = (role: OidcPersonaRole) =>
   role === "msp_operator" || role === "msp_lead"
 
-export const canManageDirectory = (role: OidcPersonaRole) =>
+export const canAdministerTenant = (role: OidcPersonaRole) =>
   isMspRole(role) || role === "client_admin"
 
 export const isWorkspaceEligibleRole = (role: OidcPersonaRole) =>
-  canManageDirectory(role) || role === "client_it_staff"
+  canAdministerTenant(role) || role === "client_it_staff"
 
 export const isPortalOnlyRole = (role: OidcPersonaRole) =>
   role === "client_requester" || role === "client_approver"

@@ -8,7 +8,7 @@ import {
 import type { demoAccess } from "./demo_access"
 import type { DemoCommand } from "./demo_commands"
 import { decodeCursor, demoCursorPage } from "./demo_pages"
-import { canManageDirectory, isMspRole } from "./persona"
+import { canAdministerTenant, isMspRole } from "./persona"
 
 const actions = [
   "tenant.bootstrap",
@@ -123,7 +123,7 @@ export function demoAudit(
             index < 2 ? DEMO_IDS.actorSystem : DEMO_IDS.actorAstrid,
         },
         decryptedForensicPayloadJson:
-          !req.metadataOnly && canManageDirectory(role)
+          !req.metadataOnly && canAdministerTenant(role)
             ? JSON.stringify({ sample: true, sequence: index + 1 })
             : "",
       }))
