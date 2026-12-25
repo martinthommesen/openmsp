@@ -1,3 +1,4 @@
+import { canViewTier } from "../runtime/visibility"
 import {
   VisibilityTier,
   type KnowledgeEntry,
@@ -9,7 +10,7 @@ import { useId, useState } from "react"
 
 import { ui } from "../components/workspace.styles"
 import { useShellContext } from "../router"
-import { articleKinds, audiences, canReadArticle } from "../runtime/knowledge"
+import { articleKinds, audiences } from "../runtime/knowledge"
 import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 
@@ -262,7 +263,7 @@ export function ArticleCommand({
                     >
                       {[...audiences]
                         .filter(([value]) =>
-                          canReadArticle(persona.role, value),
+                          canViewTier(persona.role, value),
                         )
                         .map(([value, label]) => (
                           <option key={value} value={value}>

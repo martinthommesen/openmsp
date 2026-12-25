@@ -497,17 +497,7 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 				return
 			}
 			fromState := setWorkItemState(candidate, targetLifecycle, patchTransitionReason, nil, now)
-			tlEntry = &v1.TimelineEntry{
-				TenantId:           candidate.TenantId,
-				WorkItemId:         candidate.Id,
-				EntryType:          "state_transition",
-				Visibility:         v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-				AuthorPseudonymId:  caller.SubjectID,
-				AuthorKind:         caller.Role,
-				FromLifecycleState: fromState,
-				ToLifecycleState:   candidate.LifecycleState,
-				StatusChangeReason: patchTransitionReason,
-			}
+			tlEntry = transitionEntry(caller, candidate, fromState, v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, "")
 			auditAction = "work_item.transitioned"
 			auditDetail = map[string]any{
 				"from":           fromState,
@@ -605,19 +595,8 @@ func (s *ControlPlaneServer) handleTMFWorkItemPatch(
 			return
 		}
 		fromState := applyWorkItemStateTransitionTimers(candidate, targetLifecycle, patchTransitionReason, nil, now, schedule)
-		s.State.timelines[candidate.Id] = append(s.State.timelines[candidate.Id], &v1.TimelineEntry{
-			Id:                 s.State.nextID("tle"),
-			TenantId:           candidate.TenantId,
-			WorkItemId:         candidate.Id,
-			EntryType:          "STATE_TRANSITION",
-			Visibility:         v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
-			AuthorPseudonymId:  caller.SubjectID,
-			AuthorKind:         caller.Role,
-			FromLifecycleState: fromState,
-			ToLifecycleState:   candidate.LifecycleState,
-			StatusChangeReason: patchTransitionReason,
-			CreatedAt:          now,
-		})
+		entry := transitionEntry(caller, candidate, fromState, v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER, "")
+		s.State.timelines[candidate.Id] = append(s.State.timelines[candidate.Id], entry)
 		auditAction = "work_item.transitioned"
 		auditDetail = map[string]any{
 			"from":           fromState,

@@ -139,7 +139,7 @@ func (d *approvalDispatch) grant(ctx context.Context, s *State, c *approvalChoic
 			EntryType:         "APPROVAL_EVENT",
 			Visibility:        v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
 			AuthorPseudonymId: c.caller.SubjectID,
-			AuthorKind:        c.caller.Role,
+			AuthorKind:        c.caller.timelineAuthorKind(),
 			BodyTokenizedMd:   fmt.Sprintf("Reviewers approved %s. Remediation is queued.", apr.McpToolName),
 			CreatedAt:         timestamppb.New(now),
 		}

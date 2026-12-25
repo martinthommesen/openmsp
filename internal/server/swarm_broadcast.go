@@ -150,7 +150,7 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 	sess.WriteTenantID = tenant
 	entry.BodyTokenizedMd = s.State.TokenizeTextContext(ctx, sess, tenant, msg.SanitizedPublicMessageMd)
 	if !msg.ResolveAllChildren {
-		_, _, err := s.State.PGStore.AppendTimelineEntry(ctx, sess, entry, nil)
+		err := s.State.PGStore.AppendTimelineEntry(ctx, sess, entry)
 		return err == nil, err
 	}
 	child, err := s.State.PGStore.GetWorkItem(ctx, sess, tenant, ticket)

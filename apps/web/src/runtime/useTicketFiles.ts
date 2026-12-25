@@ -1,3 +1,4 @@
+import { canViewTier, ticketAudiences, type TicketContext } from "./visibility"
 import { Code } from "@connectrpc/connect"
 import {
   type Attachment,
@@ -9,7 +10,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import {
   MAX_BROWSER_ATTACHMENT_BYTES,
-  type TicketScope,
   type UploadStage,
   storageUrl,
   uploadVerifiedWorkItemAttachment,
@@ -17,7 +17,6 @@ import {
   verifiedTicketFile,
 } from "./attachments"
 import {
-  type ActivePersona,
   runWithResilientRpc,
   sessionSignal,
   usingDemoClients,
@@ -26,23 +25,12 @@ import { protoTimestampToMs } from "./time"
 import { useCommandAttempts } from "./useCommandAttempts"
 import { useDeadlineClock } from "./useDeadlineClock"
 
-export interface TicketFilesProps extends TicketScope {
-  readonly displayKey: string
-  readonly persona: ActivePersona
-}
-
 export const ticketFilesKey = ({
   tenantId,
   workItemId,
   persona,
-}: TicketFilesProps) =>
+}: TicketContext) =>
   ["attachments", persona.actorId, persona.role, tenantId, workItemId] as const
-
-export const audiences = new Map([
-  [VisibilityTier.MSP_INTERNAL, "MSP staff only"],
-  [VisibilityTier.TENANT_INTERNAL, "IT, approvers and MSP staff"],
-  [VisibilityTier.PUBLIC_REQUESTER, "Everyone with ticket access"],
-])
 
 interface Draft {
   readonly file: File
@@ -79,7 +67,7 @@ function uploadError(err: unknown) {
     : "The upload was interrupted. Check your connection and retry."
 }
 
-export function useTicketFiles(props: TicketFilesProps) {
+export function useTicketFiles(props: TicketContext) {
   const { tenantId, workItemId } = props
   const queryKey = ticketFilesKey(props)
   const queryClient = useQueryClient()
@@ -107,7 +95,9 @@ export function useTicketFiles(props: TicketFilesProps) {
       )
       if (
         !data.attachments.every(
-          (a) => verifiedTicketFile(a, props) && audiences.has(a.visibility),
+          (a) =>
+            verifiedTicketFile(a, props) &&
+            canViewTier(props.persona.role, a.visibility),
         )
       ) {
         throw new Error("Unexpected file list for this ticket.")
@@ -118,8 +108,10 @@ export function useTicketFiles(props: TicketFilesProps) {
 
   const data = query.isError ? undefined : query.data
   const files = data?.attachments ?? []
-  const allowed = Array.from(audiences.keys()).filter((t) =>
-    data?.uploadVisibilities?.includes(t),
+  const allowed = Array.from(ticketAudiences.keys()).filter(
+    (t) =>
+      canViewTier(props.persona.role, t) &&
+      data?.uploadVisibilities?.includes(t),
   )
   const limit = Math.min(
     MAX_BROWSER_ATTACHMENT_BYTES,

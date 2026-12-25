@@ -6,7 +6,9 @@ import { demoTopology } from "./demo_topology"
 import { createDemoCommand } from "./demo_commands"
 import { demoAttachments } from "./demo_attachments"
 import { demoPage, demoWorkItemPage } from "./demo_pages"
-import { isMspRole } from "./persona"
+import { demoTimeline } from "./demo_timeline"
+import { canViewTier } from "./visibility"
+import { isMspRole,isWorkspaceEligibleRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { validateAmendmentDraft } from "./approval_payload"
@@ -367,14 +369,8 @@ export const createDemoFallbackClients = (
     const requester = persona.role === "client_requester"
     const workItems = Array.from(localWorkItems.values()).filter((wi) => {
       if (!permitted(wi)) return false
-      if (requester)
-        return (
-          wi.visibility === VisibilityTier.PUBLIC_REQUESTER &&
-          wi.requesterPseudonymId === persona.actorId
-        )
-      return (
-        isMspRole(persona.role) || wi.visibility !== VisibilityTier.MSP_INTERNAL
-      )
+      return canViewTier(persona.role,wi.visibility) &&
+        (!requester || wi.requesterPseudonymId===persona.actorId)
     })
     return {
       tenants,
@@ -440,6 +436,7 @@ export const createDemoFallbackClients = (
     },
   ]
   const demoCommand = createDemoCommand(hooks.getCurrentPersona)
+  const timeline = demoTimeline(hooks.getCurrentPersona,findVisibleTicket,demoCommand)
   const roleFor = (tenantId: string) =>
     activeOrganizations().some((tenant) => tenant.id === tenantId)
       ? hooks.getCurrentPersona().role : undefined
@@ -800,115 +797,58 @@ export const createDemoFallbackClients = (
           visibleCollections(req.tenantIds).workItems.map(toWorkItemProto),
           req,
         ),
-      listTimelineEntries: (req) => {
-        const persona = hooks.getCurrentPersona()
-        return {
-          entries:
-            req.workItemId === DEMO_IDS.workItemFjordBank1042
-              ? [
-                  {
-                    id: "23a9df4b-1b4c-5f0d-8e1a-100000000101",
-                    tenantId: DEMO_IDS.tenantFjordBank,
-                    workItemId: DEMO_IDS.workItemFjordBank1042,
-                    entryType: "ALARM_CORRELATED",
-                    visibility: VisibilityTier.PUBLIC_REQUESTER,
-                    authorPseudonymId: DEMO_IDS.actorSystem,
-                    authorKind: "system",
-                    bodyTokenizedMd:
-                      "Correlated 2 alarms (`HighErrorRate5xx`, `VippsFastBurnSLO`) impacting **Vipps & SEPA Instant Checkout** (Platinum 24x7).",
-                  },
-                  ...(isMspRole(persona.role)
-                    ? [
-                        {
-                          id: "23a9df4b-1b4c-5f0d-8e1a-100000000102",
-                          tenantId: DEMO_IDS.tenantFjordBank,
-                          workItemId: DEMO_IDS.workItemFjordBank1042,
-                          entryType: "INTERNAL_SRE_NOTE",
-                          visibility: VisibilityTier.MSP_INTERNAL,
-                          authorPseudonymId: DEMO_IDS.actorAstrid,
-                          authorKind: "msp_operator",
-                          bodyTokenizedMd:
-                            "**MSP internal check:** Shared EU-North Envoy Gateway is healthy at `0.01%` error rate; fault is isolated to FjordBank `cnpg/payments-pg-primary` saturation.",
-                        },
-                      ]
-                    : []),
-                  ...(persona.role !== "client_requester"
-                    ? [
-                        {
-                          id: "23a9df4b-1b4c-5f0d-8e1a-100000000103",
-                          tenantId: DEMO_IDS.tenantFjordBank,
-                          workItemId: DEMO_IDS.workItemFjordBank1042,
-                          entryType: "AGENT_PROPOSAL",
-                          visibility: VisibilityTier.TENANT_INTERNAL,
-                          authorPseudonymId: DEMO_IDS.actorAgent,
-                          authorKind: "agent",
-                          bodyTokenizedMd:
-                            "**Root-cause match (0.96 confidence):** ArgoCD sync `a81f2c9` modified `deploy/checkout-api` 7m ago. Proposed `argocd.rollbackToRevision` to `7f3d901`.",
-                        },
-                      ]
-                    : []),
-                ]
-              : [],
-        }
-      },
-      appendTimelineEntry: (req) => {
-        const persona = hooks.getCurrentPersona()
-        return {
-          entry: {
-            id: newUuidV7(),
-            tenantId: req.tenantId,
-            workItemId: req.workItemId,
-            entryType: req.entryType,
-            visibility: req.visibility,
-            authorPseudonymId: persona.actorId,
-            authorKind: persona.role,
-            bodyTokenizedMd: req.bodyMd,
-          },
-        }
-      },
+      ...timeline.operations,
       transitionWorkItem: (req) => {
         const existing = findVisibleTicket(req.tenantId, req.workItemId)
-        if (
-          req.expectedVersion > 0n &&
-          existing.version !== req.expectedVersion
-        ) {
+        if (!isWorkspaceEligibleRole(hooks.getCurrentPersona().role))
           throw new ConnectError(
-            `Work item version conflict: expected ${req.expectedVersion}, current ${existing.version}`,
-            Code.Aborted,
+            "Only operators can change ticket status.",
+            Code.PermissionDenied,
           )
-        }
-        if (existing.kind === WorkItemKind.SERVICE_ORDER)
-          throw new ConnectError(
-            "Fulfillment manages order status.",
-            Code.FailedPrecondition,
-          )
-        const lifecycleState = req.targetLifecycleState
-        const terminal = isTerminalWorkItemState(lifecycleState)
-        const paused =
-          lifecycleState.startsWith("AWAITING_") ||
-          lifecycleState.startsWith("WAITING_")
-        const now = Date.now()
-        const updated: DemoWorkItem = {
-          ...existing,
-          lifecycleState,
-          slaTimers: existing.slaTimers.map((t) => {
-            if (t.completedMs !== null) return t
-            const remaining = remainingSeconds(t, now)
-            return {
-              ...t,
-              remainingSeconds: remaining,
-              completedMs: terminal ? now : null,
-              breached: t.breached || remaining === 0,
-              deadlineMs:
-                terminal || paused
-                  ? null
-                  : (t.deadlineMs ?? now + remaining * 1000),
-            }
-          }),
-          version: existing.version + 1n,
-        }
-        localWorkItems.set(updated.id, updated)
-        return { workItem: toWorkItemProto(updated) }
+        return demoCommand(req, () => {
+          if (
+            req.expectedVersion > 0n &&
+            existing.version !== req.expectedVersion
+          ) {
+            throw new ConnectError(
+              `Work item version conflict: expected ${req.expectedVersion}, current ${existing.version}`,
+              Code.Aborted,
+            )
+          }
+          if (existing.kind === WorkItemKind.SERVICE_ORDER)
+            throw new ConnectError(
+              "Fulfillment manages order status.",
+              Code.FailedPrecondition,
+            )
+          const lifecycleState = req.targetLifecycleState
+          const terminal = isTerminalWorkItemState(lifecycleState)
+          const paused =
+            lifecycleState.startsWith("AWAITING_") ||
+            lifecycleState.startsWith("WAITING_")
+          const now = Date.now()
+          const updated: DemoWorkItem = {
+            ...existing,
+            lifecycleState,
+            slaTimers: existing.slaTimers.map((t) => {
+              if (t.completedMs !== null) return t
+              const remaining = remainingSeconds(t, now)
+              return {
+                ...t,
+                remainingSeconds: remaining,
+                completedMs: terminal ? now : null,
+                breached: t.breached || remaining === 0,
+                deadlineMs:
+                  terminal || paused
+                    ? null
+                    : (t.deadlineMs ?? now + remaining * 1000),
+              }
+            }),
+            version: existing.version + 1n,
+          }
+          timeline.transition(existing, req)
+          localWorkItems.set(updated.id, updated)
+          return { workItem: toWorkItemProto(updated) }
+        })
       },
       createWorkItem: (req) => {
         const actor = hooks.getCurrentPersona()
@@ -930,7 +870,10 @@ export const createDemoFallbackClients = (
         const id = newUuidV7()
         const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${nextTicket++}`
         const { slaPolicyId, targets } = sla.assign(
-          req.tenantId, req.slaPolicyId, req.kind, req.priority || 3,
+          req.tenantId,
+          req.slaPolicyId,
+          req.kind,
+          req.priority || 3,
         )
         const created: DemoWorkItem = {
           id,
@@ -973,7 +916,13 @@ export const createDemoFallbackClients = (
         demoCommand,
         directory.erased,
       ),
-      ...demoOnCall(hooks.getCurrentPersona,localTeams,visibleCollections,demoCommand,directory.erased),
+      ...demoOnCall(
+        hooks.getCurrentPersona,
+        localTeams,
+        visibleCollections,
+        demoCommand,
+        directory.erased,
+      ),
     })
 
     service(CatalogService, {

@@ -1,3 +1,4 @@
+import { ticketAudiences, type TicketContext } from "../runtime/visibility"
 import { type Attachment, type VisibilityTier } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, ModalDialog, ProgressBar } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -8,9 +9,7 @@ import {
   attachmentAccept,
 } from "../runtime/attachments"
 import {
-  audiences,
   ticketFilesKey,
-  type TicketFilesProps,
   useTicketFiles,
 } from "../runtime/useTicketFiles"
 import { ui } from "./workspace.styles"
@@ -100,11 +99,11 @@ const styles = stylex.create({
   },
 })
 
-export function WorkItemAttachmentsPanel(props: TicketFilesProps) {
+export function WorkItemAttachmentsPanel(props: TicketContext) {
   return <TicketFiles key={JSON.stringify(ticketFilesKey(props))} {...props} />
 }
 
-function TicketFiles(props: TicketFilesProps) {
+function TicketFiles(props: TicketContext) {
   const state = useTicketFiles(props)
   const { files, draft, query, stage, demo, pending } = state
   const [deleteId, setDeleteId] = useState("")
@@ -200,7 +199,7 @@ function TicketFiles(props: TicketFilesProps) {
                   </strong>
                   <div {...stylex.props(ui.meta)}>
                     {formatAttachmentByteSize(file.byteSize)} ·{" "}
-                    {audiences.get(file.visibility)}
+                    {ticketAudiences.get(file.visibility)}
                   </div>
                 </div>
                 <div {...stylex.props(ui.actions)}>
@@ -308,14 +307,14 @@ function TicketFiles(props: TicketFilesProps) {
                     )}
                     {state.allowed.map((tier) => (
                       <option key={tier} value={tier}>
-                        {audiences.get(tier)}
+                        {ticketAudiences.get(tier)}
                       </option>
                     ))}
                   </select>
                 </label>
               ) : review ? (
                 <p {...stylex.props(ui.meta)}>
-                  {audiences.get(draft.visibility)} can see this file.
+                  {ticketAudiences.get(draft.visibility)} can see this file.
                 </p>
               ) : (
                 <p role="alert" {...stylex.props(ui.error)}>

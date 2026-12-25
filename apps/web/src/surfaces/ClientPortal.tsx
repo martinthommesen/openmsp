@@ -1,3 +1,5 @@
+import { TicketTimeline } from "../components/TicketTimeline"
+import { useTicketNotes } from "../components/useTicketNotes"
 import { ArticleReader, ArticleResult } from "../components/KnowledgeArticle"
 import { isVisibleArticle } from "../runtime/knowledge"
 import { topologyScope } from "../runtime/topology"
@@ -226,6 +228,7 @@ export function ClientPortal() {
     refreshDirectory,
     selectedTenantId,
   } = useShellContext()
+  const notesFor = useTicketNotes()
   const submissions = useCommandAttempts(persona.actorId)
   const authCfg = getControlPlaneAuthConfig()
 
@@ -259,6 +262,7 @@ export function ClientPortal() {
   >([])
   const [showSupportTicketComposer, setShowSupportTicketComposer] =
     useState(false)
+  const [historyId, setHistoryId] = useState<string | null>(null)
   const [selectedWorkItemForFiles, setSelectedWorkItemForFiles] = useState<
     string | null
   >(null)
@@ -329,6 +333,7 @@ export function ClientPortal() {
 
   useLayoutEffect(() => {
     activeScope.current = draftScopeKey
+    setHistoryId(null)
     setSelectedWorkItemForFiles(null)
     setSuggestion(undefined)
     setSelection(undefined)
@@ -894,12 +899,13 @@ export function ClientPortal() {
 
                 {clientVisibleItems.map((wi) => {
                   const isSelected = selectedWorkItemForFiles === wi.id
+                  const historyOpen = historyId === wi.id
                   return (
                     <div
                       key={wi.id}
                       {...stylex.props(
                         styles.cfsRow,
-                        isSelected && styles.cfsRowSelected,
+                        (isSelected || historyOpen) && styles.cfsRowSelected,
                       )}
                     >
                       <div>
@@ -920,6 +926,14 @@ export function ClientPortal() {
                         </StatusBadge>
                         <Button
                           compact
+                          aria-expanded={historyOpen}
+                          aria-label={`History for ${wi.displayKey}`}
+                          onClick={() => setHistoryId(historyOpen ? null : wi.id)}
+                        >
+                          History
+                        </Button>
+                        <Button
+                          compact
                           aria-expanded={isSelected}
                           aria-label={`Files for ${wi.displayKey}`}
                           onClick={() =>
@@ -931,6 +945,7 @@ export function ClientPortal() {
                           Files
                         </Button>
                       </div>
+                      {historyOpen && <TicketTimeline key={wi.id} notes={notesFor(wi)} />}
                       {isSelected && (
                         <WorkItemAttachmentsPanel
                           tenantId={wi.tenantId}

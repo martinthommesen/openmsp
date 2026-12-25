@@ -1,3 +1,4 @@
+import type { TicketScope } from "./visibility"
 import formats from "../../../../schemas/attachments/formats.json"
 import {
   type Attachment,
@@ -79,11 +80,6 @@ export function storageUrl(raw: string) {
     )
   }
   return url.href
-}
-
-export interface TicketScope {
-  readonly tenantId: string
-  readonly workItemId: string
 }
 
 export function verifiedTicketFile(

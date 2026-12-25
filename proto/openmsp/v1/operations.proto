@@ -391,6 +391,7 @@ message TransitionWorkItemRequest {
   string target_lifecycle_state = 5;
   string status_change_reason = 6;
   optional string assignee_pseudonym_id = 7;
+  // A nonempty comment requires an explicit comment_visibility.
   string comment_md = 8;
   VisibilityTier comment_visibility = 9;
   IncidentRemediation remediation = 10;
@@ -523,7 +524,9 @@ message AppendTimelineEntryRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string work_item_id = 3;
-  string entry_type = 4;
+  reserved 4;
+  reserved "entry_type";
+  // Manual posts are comments. Choose an explicit audience before posting.
   VisibilityTier visibility = 5;
   string body_md = 6;
   string email_message_id = 7;

@@ -1355,6 +1355,8 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
               id: newUuidV7(),
               tenantId: req["tenantId"],
               workItemId: req["workItemId"],
+              visibility: req["visibility"],
+              entryType: "COMMENT",
             },
           }
         },

@@ -1,3 +1,4 @@
+import { canViewTier, ticketAudiences } from "./visibility"
 import {
   type Attachment,
   AttachmentUploadStatus,
@@ -39,13 +40,10 @@ export function demoAttachments(
     ],
   ])
 
-  function audiences() {
-    const { role } = persona()
-    const tiers = [VisibilityTier.PUBLIC_REQUESTER]
-    if (role !== "client_requester") tiers.push(VisibilityTier.TENANT_INTERNAL)
-    if (isMspRole(role)) tiers.push(VisibilityTier.MSP_INTERNAL)
-    return tiers
-  }
+  const audiences = () =>
+    [...ticketAudiences.keys()].filter((tier) =>
+      canViewTier(persona().role, tier),
+    )
   function canDelete(file: Attachment) {
     const { actorId, role } = persona()
     return (
@@ -75,7 +73,8 @@ export function demoAttachments(
           verifiedTicketFile(file, {
             tenantId: item.tenantId,
             workItemId: item.id,
-          }) && uploadVisibilities.includes(file.visibility),
+          }) &&
+          uploadVisibilities.includes(file.visibility),
       )
       return {
         attachments,

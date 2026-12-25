@@ -70,6 +70,12 @@ Remove stale subjects left by prior reassignments. Check that a former assignee 
 - Priority ranges from P1 (highest) to P5. An omitted priority starts at P2 and can be set by the blueprint. Severity is independent and defaults to minor. `UpdateWorkItem` requires a positive `expected_version`. Reload after a version conflict and review the new values before submitting a new edit. Omit assignment fields to preserve them or send an empty string to clear them.
 - `UpsertSubUnit` identifies a sub-unit by tenant and slug. `DeleteSubUnit` requires an `idempotency_key`. Retry the same command with the same key if the reply is lost. Removing a team or sub-unit clears that assignment on every affected ticket, increments the ticket version and publishes the updated ticket.
 
+### Ticket comments and state changes
+
+Deploy the API, regenerated clients and web app together. `AppendTimelineEntry` writes a comment. The service assigns the author, entry type and timestamp. Replace any client-specified `entry_type` with the appropriate domain command for status changes, approvals, diagnostics or swarm updates. Supply `tenant_id`, `work_item_id`, a nonblank `body_md`, an explicit `visibility` and an `idempotency_key`. Retry a lost reply with the original key and request. An email message ID can appear only once per tenant.
+
+`TransitionWorkItem` requires `comment_visibility` with a comment. Omit both fields for a state update visible to everyone with ticket access. **The status and `status_change_reason` are ticket fields.** Anyone who can read the ticket can see them even if the accompanying comment is private. Use the comment for restricted details. Check existing ticket reasons and earlier history for private information before reopening customer access. Text processing on new writes does not redact historical records, audit evidence or old command receipts.
+
 ### Blueprint routing in demo installations
 
 The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.

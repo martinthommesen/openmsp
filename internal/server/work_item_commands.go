@@ -312,23 +312,16 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 	return nil
 }
 
-func (s *ControlPlaneServer) editWorkItem(ctx context.Context, caller CallerPrincipal, tenantID string, m *v1.UpdateWorkItemRequest) (*v1.WorkItem, *v1.AuditSeal, error) {
+func (s *ControlPlaneServer) editWorkItem(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, wi *v1.WorkItem, m *v1.UpdateWorkItemRequest) (*v1.WorkItem, *v1.AuditSeal, error) {
 	st := s.State
-	var sess postgres.SessionContext
-	var wi *v1.WorkItem
-	if st.PGStore != nil {
-		var err error
-		wi, sess, err = s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, m.WorkItemId, PermManageWorkItemOps, true, "")
-		if err != nil {
-			return nil, nil, err
-		}
-	} else {
+	tenantID := wi.TenantId
+	if st.PGStore == nil {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		if err := st.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
 			return nil, nil, err
 		}
-		current := s.findWorkItemLocked(tenantID, m.WorkItemId)
+		current := st.workItems[wi.Id]
 		if current == nil || !CanViewVisibility(caller, current.Visibility) {
 			return nil, nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
 		}

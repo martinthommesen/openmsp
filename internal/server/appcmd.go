@@ -81,7 +81,7 @@ func mapStoreErrorToConnect(err error) error {
 	switch {
 	case errors.Is(err, sla.ErrInvalid), errors.Is(err, sla.ErrCalendarNotFound), errors.Is(err, oncall.ErrTarget):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, sla.ErrNameTaken), errors.Is(err, oncall.ErrNameTaken):
+	case errors.Is(err, postgres.ErrTimelineDuplicate), errors.Is(err, sla.ErrNameTaken), errors.Is(err, oncall.ErrNameTaken):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, sla.ErrReferenced), errors.Is(err, oncall.ErrScheduleInUse), errors.Is(err, oncall.ErrUnavailable):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

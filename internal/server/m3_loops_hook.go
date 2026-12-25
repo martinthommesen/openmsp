@@ -127,7 +127,7 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]sla.Escal
 				Id:                s.nextID("tle"),
 				TenantId:          wi.TenantId,
 				WorkItemId:        wi.Id,
-				EntryType:         "state_transition",
+				EntryType:         "STATE_TRANSITION",
 				Visibility:        v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
 				AuthorPseudonymId: sysActor,
 				AuthorKind:        "system",

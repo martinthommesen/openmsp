@@ -1,3 +1,4 @@
+import { canViewTier } from "./visibility"
 import { create } from "@bufbuild/protobuf"
 import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
@@ -11,7 +12,7 @@ import {
   type KnowledgeEntry,
 } from "@openmsp/rpc-contracts"
 import type { DemoCommand } from "./demo_commands"
-import { articleKinds, canReadArticle, isVisibleArticle } from "./knowledge"
+import { articleKinds, isVisibleArticle } from "./knowledge"
 import type { ActivePersona } from "./openmsp_data"
 import { isMspRole, isWorkspaceEligibleRole } from "./persona"
 
@@ -165,7 +166,7 @@ export function demoKnowledge(
     upsertKnowledgeEntry(req) {
       const role = roleFor(req.tenantId, true)
       const visibility = req.visibility || VisibilityTier.TENANT_INTERNAL
-      if (!canReadArticle(role, visibility))
+      if (!canViewTier(role, visibility))
         throw new ConnectError(
           "Select another audience.",
           Code.PermissionDenied,

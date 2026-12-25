@@ -800,7 +800,7 @@ func (s *ControlPlaneServer) findWorkItemLocked(tenantID, idOrKey string) *v1.Wo
 }
 
 func (s *ControlPlaneServer) loadAuthorizedWorkItemContext(ctx context.Context, caller CallerPrincipal, tenantID, idOrKey string, perm Permission, fullyConsistent bool, minZed string) (*v1.WorkItem, postgres.SessionContext, error) {
-	if tenantID != "" {
+	if fullyConsistent || tenantID != "" {
 		if err := s.State.CheckPermissionContext(ctx, caller, tenantID, perm, fullyConsistent, minZed); err != nil {
 			return nil, postgres.SessionContext{}, err
 		}
@@ -869,8 +869,12 @@ func (s *ControlPlaneServer) UpdateWorkItem(ctx context.Context, req *connect.Re
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
+	current, sess, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
+	if err != nil {
+		return nil, err
+	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceUpdateWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.UpdateWorkItemResponse, error) {
-		wi, seal, err := s.editWorkItem(ctx, caller, tenantID, req.Msg)
+		wi, seal, err := s.editWorkItem(ctx, caller, sess, current, req.Msg)
 		if err != nil {
 			return nil, err
 		}
@@ -926,19 +930,25 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 	if err != nil {
 		return nil, err
 	}
+	vis, err := timelineAudience(caller, req.Msg.CommentVisibility, req.Msg.CommentMd)
+	if err != nil {
+		return nil, err
+	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
+	current, sess, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
+	if err != nil {
+		return nil, err
+	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionWorkItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionWorkItemResponse, error) {
 		if s.State.PGStore != nil {
-			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermManageWorkItemOps, true, "")
-			if lErr != nil {
-				return nil, lErr
-			}
+			wi := current
 			expectedVer := wi.Version
 			canonicalTarget, err := s.guardTransition(ctx, sess, caller, wi, req.Msg)
 			if err != nil {
 				return nil, err
 			}
+			reason := s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.StatusChangeReason)
 			var cleared []string
 			if r := req.Msg.Remediation; r != nil {
 				cleared, err = s.State.PGStore.LockIncidentForRemediation(ctx, sess, wi, r.AgentExecutionId, canonicalTarget == "RESOLVED")
@@ -946,7 +956,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 					return nil, err
 				}
 				for _, alarmID := range cleared {
-					if _, err := s.clearAlarmPostgres(ctx, caller, sess, tenantID, alarmID, req.Msg.StatusChangeReason); err != nil {
+					if _, err := s.clearAlarmPostgres(ctx, caller, sess, tenantID, alarmID, reason); err != nil {
 						return nil, err
 					}
 				}
@@ -954,29 +964,14 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			now := timestamppb.Now()
 			wasTerminal := sla.IsTerminal(wi.LifecycleState)
 			before := workItemGrants(wi)
-			fromState := setWorkItemState(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now)
+			fromState := setWorkItemState(wi, canonicalTarget, reason, req.Msg.AssigneePseudonymId, now)
 			wi.Version = expectedVer // UpdateWorkItemCAS checks expectedVer and sets version = expectedVer + 1
-			vis := req.Msg.CommentVisibility
-			if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
-				vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
-			}
 			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
 				"from":   fromState,
 				"to":     wi.LifecycleState,
-				"reason": req.Msg.StatusChangeReason,
+				"reason": reason,
 			})
-			tle := &v1.TimelineEntry{
-				TenantId:           wi.TenantId,
-				WorkItemId:         wi.Id,
-				EntryType:          "state_transition",
-				Visibility:         vis,
-				AuthorPseudonymId:  caller.SubjectID,
-				AuthorKind:         caller.Role,
-				FromLifecycleState: fromState,
-				ToLifecycleState:   wi.LifecycleState,
-				StatusChangeReason: req.Msg.StatusChangeReason,
-				BodyTokenizedMd:    s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.CommentMd),
-			}
+			tle := transitionEntry(caller, wi, fromState, vis, s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.CommentMd))
 			casIn := postgres.UpdateWorkItemCASInput{
 				WorkItem:        wi,
 				ExpectedVersion: expectedVer,
@@ -1023,7 +1018,7 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 			s.State.mu.Unlock()
 			return nil, err
 		}
-		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
+		wi := s.State.workItems[current.Id]
 		if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
 			s.State.mu.Unlock()
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
@@ -1048,9 +1043,10 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 				return nil, err
 			}
 		}
+		reason := s.State.tokenizeTextLocked(wi.TenantId, req.Msg.StatusChangeReason)
 		before := workItemGrants(wi)
 		wi = proto.Clone(wi).(*v1.WorkItem)
-		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, req.Msg.StatusChangeReason, req.Msg.AssigneePseudonymId, now, schedule)
+		fromState := applyWorkItemStateTransitionTimers(wi, canonicalTarget, reason, req.Msg.AssigneePseudonymId, now, schedule)
 		if err := s.State.syncWorkItemGrants(ctx, before, wi); err != nil {
 			s.State.mu.Unlock()
 			return nil, err
@@ -1058,33 +1054,17 @@ func (s *ControlPlaneServer) TransitionWorkItem(ctx context.Context, req *connec
 		s.State.workItems[wi.Id] = wi
 		if r := req.Msg.Remediation; r != nil {
 			for _, alarmID := range cleared {
-				s.State.clearAlarmLocked(caller, s.State.alarms[alarmID], req.Msg.StatusChangeReason)
+				s.State.clearAlarmLocked(caller, s.State.alarms[alarmID], reason)
 			}
 			s.State.appendAgentFramesLocked(s.State.agentExecs[r.AgentExecutionId], incidentFrame(wi, r, cleared))
 		}
-		vis := req.Msg.CommentVisibility
-		if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED || !CanWriteVisibility(caller, vis) {
-			vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
-		}
-		s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], &v1.TimelineEntry{
-			Id:                 s.State.nextID("tle"),
-			TenantId:           wi.TenantId,
-			WorkItemId:         wi.Id,
-			EntryType:          "STATE_TRANSITION",
-			Visibility:         vis,
-			AuthorPseudonymId:  caller.SubjectID,
-			AuthorKind:         caller.Role,
-			FromLifecycleState: fromState,
-			ToLifecycleState:   wi.LifecycleState,
-			StatusChangeReason: req.Msg.StatusChangeReason,
-			BodyTokenizedMd:    s.State.tokenizeTextLocked(wi.TenantId, req.Msg.CommentMd),
-			CreatedAt:          now,
-		})
+		entry := transitionEntry(caller, wi, fromState, vis, s.State.tokenizeTextLocked(wi.TenantId, req.Msg.CommentMd))
+		s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], entry)
 		s.State.emitDeltaLocked(wi.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, wi.Id, wi.Version, v1.DeltaKind_DELTA_KIND_UPSERT, wi)
 		seal := s.State.appendAuditLocked(wi.TenantId, caller, "work_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{
 			"from":   fromState,
 			"to":     wi.LifecycleState,
-			"reason": req.Msg.StatusChangeReason,
+			"reason": reason,
 		})
 		clonedWI := proto.Clone(wi).(*v1.WorkItem)
 		cons := s.State.nextConsistency()
@@ -1134,12 +1114,13 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 	}
 	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
 
+	current, sess, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.OrderWorkItemId, PermManageWorkItemOps, true, "")
+	if err != nil {
+		return nil, err
+	}
 	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceTransitionServiceOrderItemProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.TransitionServiceOrderItemResponse, error) {
 		if s.State.PGStore != nil {
-			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.OrderWorkItemId, PermManageWorkItemOps, true, "")
-			if lErr != nil {
-				return nil, lErr
-			}
+			wi := current
 			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "service_order_item.transitioned", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"item_code": req.Msg.ItemCode, "state": canonicalItemState})
 			updatedWI, sealed, uErr := s.State.PGStore.TransitionServiceOrderItemCAS(
 				ctx, sess, wi.TenantId, wi.Id, req.Msg.ItemCode, canonicalItemState,
@@ -1175,8 +1156,8 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 		if err := s.State.CheckPermissionLocked(caller, tenantID, PermManageWorkItemOps); err != nil {
 			return nil, err
 		}
-		wi := s.findWorkItemLocked(tenantID, req.Msg.OrderWorkItemId)
-		if wi == nil {
+		wi := s.State.workItems[current.Id]
+		if wi == nil || !CanViewVisibility(caller, wi.Visibility) {
 			return nil, connect.NewError(connect.CodeNotFound, errors.New("service order not found"))
 		}
 		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, wi)
@@ -1212,137 +1193,6 @@ func (s *ControlPlaneServer) TransitionServiceOrderItem(ctx context.Context, req
 			AuditSeal:                 seal,
 		}, nil
 	})
-}
-
-func (s *ControlPlaneServer) AppendTimelineEntry(ctx context.Context, req *connect.Request[v1.AppendTimelineEntryRequest]) (*connect.Response[v1.AppendTimelineEntryResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	vis := req.Msg.Visibility
-	if vis == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED {
-		vis = v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER
-	}
-	if !CanWriteVisibility(caller, vis) {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("caller role cannot write timeline entries at requested visibility tier"))
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-
-	return runIdempotent(ctx, s.State, caller, tenantID, openmspv1connect.OperationsServiceAppendTimelineEntryProcedure, req.Msg.IdempotencyKey, req.Msg, func(ctx context.Context) (*v1.AppendTimelineEntryResponse, error) {
-		if s.State.PGStore != nil {
-			wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermCreateTicketOrOrder, true, "")
-			if lErr != nil {
-				return nil, lErr
-			}
-			sess.WriteTenantID = wi.TenantId
-			entryType := req.Msg.EntryType
-			if caller.Role == "client_requester" {
-				entryType = "comment"
-			}
-			entry := &v1.TimelineEntry{
-				TenantId:             wi.TenantId,
-				WorkItemId:           wi.Id,
-				EntryType:            entryType,
-				Visibility:           vis,
-				AuthorPseudonymId:    caller.SubjectID,
-				AuthorKind:           caller.Role,
-				BodyTokenizedMd:      s.State.TokenizeTextContext(ctx, sess, wi.TenantId, req.Msg.BodyMd),
-				EmailMessageId:       req.Msg.EmailMessageId,
-				EmailInReplyTo:       req.Msg.EmailInReplyTo,
-				ExternalChatThreadId: req.Msg.ExternalChatThreadId,
-			}
-			auditIn := s.State.BuildAuditInput(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"visibility": vis.String()})
-			stored, sealed, aErr := s.State.PGStore.AppendTimelineEntry(ctx, sess, entry, &auditIn)
-			if aErr != nil {
-				return nil, connect.NewError(connect.CodeInternal, aErr)
-			}
-			var seal *v1.AuditSeal
-			if sealed != nil {
-				seal = auditEntryToProto(*sealed)
-			}
-			return &v1.AppendTimelineEntryResponse{
-				Entry:       stored,
-				Consistency: s.State.nextConsistency(),
-				AuditSeal:   seal,
-			}, nil
-		}
-
-		s.State.mu.Lock()
-		defer s.State.mu.Unlock()
-		if err := s.State.CheckPermissionLocked(caller, tenantID, PermCreateTicketOrOrder); err != nil {
-			return nil, err
-		}
-		wi := s.findWorkItemLocked(tenantID, req.Msg.WorkItemId)
-		if wi == nil || !s.State.CanCallerViewWorkItem(ctx, caller, wi) {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("work item not found"))
-		}
-		entry := &v1.TimelineEntry{
-			Id:                   s.State.nextID("tle"),
-			TenantId:             wi.TenantId,
-			WorkItemId:           wi.Id,
-			EntryType:            req.Msg.EntryType,
-			Visibility:           vis,
-			AuthorPseudonymId:    caller.SubjectID,
-			AuthorKind:           caller.Role,
-			BodyTokenizedMd:      s.State.tokenizeTextLocked(wi.TenantId, req.Msg.BodyMd),
-			EmailMessageId:       req.Msg.EmailMessageId,
-			EmailInReplyTo:       req.Msg.EmailInReplyTo,
-			ExternalChatThreadId: req.Msg.ExternalChatThreadId,
-			CreatedAt:            timestamppb.Now(),
-		}
-		s.State.timelines[wi.Id] = append(s.State.timelines[wi.Id], entry)
-		seal := s.State.appendAuditLocked(wi.TenantId, caller, "timeline.appended", "openmsp://work_item/"+wi.DisplayKey, map[string]any{"entry_id": entry.Id, "visibility": vis.String()})
-		return &v1.AppendTimelineEntryResponse{
-			Entry:       proto.Clone(entry).(*v1.TimelineEntry),
-			Consistency: s.State.nextConsistency(),
-			AuditSeal:   seal,
-		}, nil
-	})
-}
-
-func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *connect.Request[v1.ListTimelineEntriesRequest]) (*connect.Response[v1.ListTimelineEntriesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	wi, sess, lErr := s.loadAuthorizedWorkItemContext(ctx, caller, tenantID, req.Msg.WorkItemId, PermReadPortal, false, minZed)
-	if lErr != nil {
-		return nil, lErr
-	}
-	var out []*v1.TimelineEntry
-	if s.State.PGStore != nil {
-		entries, eErr := s.State.PGStore.ListTimelineEntries(ctx, sess, wi.TenantId, wi.Id)
-		if eErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, eErr)
-		}
-		for _, e := range entries {
-			if CanViewVisibility(caller, e.Visibility) {
-				out = append(out, e)
-			}
-		}
-	} else {
-		s.State.mu.RLock()
-		for _, e := range s.State.timelines[wi.Id] {
-			if !CanViewVisibility(caller, e.Visibility) {
-				continue
-			}
-			out = append(out, proto.Clone(e).(*v1.TimelineEntry))
-		}
-		s.State.mu.RUnlock()
-	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListTimelineEntriesResponse{
-		Entries: paged,
-		Page:    pageResp,
-	}), nil
 }
 
 func (s *ControlPlaneServer) LinkWorkItems(ctx context.Context, req *connect.Request[v1.LinkWorkItemsRequest]) (*connect.Response[v1.LinkWorkItemsResponse], error) {

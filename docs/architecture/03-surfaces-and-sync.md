@@ -55,6 +55,14 @@ A requester sees public tickets they own or can view through a work item grant i
 
 Visibility and filters apply before pagination. Results sort by priority, tenant ID, display key and item ID. Use the returned page token with the same filters. Each page includes the full matching count, even when the offset is beyond the last item. PostgreSQL reads the page, total and child rows in one transaction. Separate page requests can observe intervening changes.
 
+### Ticket updates
+
+Select a ticket in Triage or choose **History** beside a ticket in the Client Portal. **Ticket updates** shows the five newest visible entries, including status changes, their reasons and notes. Times use your device's time zone. Open **Earlier updates** for older entries. Use **Refresh** to check for new replies.
+
+Check **Who can read this note** before posting. In Triage, the default includes the tenant's IT staff, admins, approvers and MSP staff with ticket access. Select **Everyone with ticket access** to respond to the requester. **MSP staff only** keeps an internal note out of customer views. A requester can only post to everyone with ticket access.
+
+Drafts stay in memory for the current workspace, person, role, tenant and ticket. Reloading discards drafts. If confirmation fails, retry the unchanged draft to reuse the same request key. A reply to an earlier post leaves any newer draft in place.
+
 ### Sign-in and sign-out
 
 Sign in with your organization's account. OpenMSP uses OIDC authorization code flow with PKCE. It preserves the local return path and search filters through the redirect. Only the short-lived handshake goes into session storage. Access and refresh tokens stay in memory.

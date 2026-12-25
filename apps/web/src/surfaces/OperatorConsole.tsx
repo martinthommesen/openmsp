@@ -1,3 +1,6 @@
+import { InlineMarkdown, inline } from "../components/InlineMarkdown"
+import { TicketTimeline } from "../components/TicketTimeline"
+import { timelineKey, useTicketNotes } from "../components/useTicketNotes"
 import { isMspRole } from "../runtime/persona"
 import { validateAmendmentDraft } from "../runtime/approval_payload"
 import {
@@ -15,7 +18,7 @@ import {
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useLiveQuery } from "@tanstack/react-db"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { AgentActivity } from "../components/AgentActivity"
@@ -43,31 +46,6 @@ import {
   runWithResilientRpc,
   workItemsCollection,
 } from "../runtime/openmsp_data"
-
-function renderInlineMarkdown(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
-  return parts.map((segment, idx) => {
-    if (
-      segment.startsWith("**") &&
-      segment.endsWith("**") &&
-      segment.length > 4
-    ) {
-      return <strong key={idx}>{segment.slice(2, -2)}</strong>
-    }
-    if (
-      segment.startsWith("`") &&
-      segment.endsWith("`") &&
-      segment.length > 2
-    ) {
-      return (
-        <code key={idx} {...stylex.props(styles.inlineCode)}>
-          {segment.slice(1, -1)}
-        </code>
-      )
-    }
-    return <React.Fragment key={idx}>{segment}</React.Fragment>
-  })
-}
 
 const styles = stylex.create({
   queueSection: {
@@ -103,14 +81,6 @@ const styles = stylex.create({
     minInlineSize: 0,
     flex: "1 1 13rem",
   },
-  inlineCode: {
-    fontFamily: tokens.fontMono,
-    fontSize: "0.75rem",
-    paddingInline: "0.25rem",
-    paddingBlock: "0.0625rem",
-    borderRadius: "0.1875rem",
-    backgroundColor: tokens.bgSubtle,
-  },
   threePaneGrid: {
     display: "grid",
     gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 20.625rem), 1fr))",
@@ -142,14 +112,14 @@ const styles = stylex.create({
     gap:"0.375rem 0.625rem",
     overflowWrap:"anywhere",
   },
-  timelineList: {
+  alarmList: {
     display: "flex",
     flexDirection: "column",
     gap: "0.5rem",
     maxHeight: "17.5rem",
     overflowY: "auto",
   },
-  timelineCard: {
+  alarmItem: {
     display: "flex",
     flexDirection: "column",
     gap: "0.25rem",
@@ -160,7 +130,7 @@ const styles = stylex.create({
     borderColor: tokens.borderDefault,
     backgroundColor: tokens.bgCanvas,
   },
-  timelineMeta: {
+  alarmMeta: {
     display: "flex",
     flexWrap: "wrap",
     overflowWrap: "anywhere",
@@ -171,12 +141,6 @@ const styles = stylex.create({
     color: tokens.textSecondary,
   },
 })
-
-const visibilityLabel = (v: VisibilityTier) => {
-  if (v === VisibilityTier.MSP_INTERNAL) return "MSP Internal"
-  if (v === VisibilityTier.TENANT_INTERNAL) return "Tenant IT"
-  return "Public Requester"
-}
 
 export type QueueSearch = { q?: string; item?: string }
 
@@ -235,8 +199,7 @@ export function OperatorConsole({
   const headingId = useId()
 
   const searchInputId = useId()
-  const noteVisSelectId = useId()
-  const noteTextareaId = useId()
+  const notesFor = useTicketNotes()
   const modifyPayloadId = useId()
   const modifyPayloadErrId = useId()
 
@@ -254,13 +217,6 @@ export function OperatorConsole({
   const [amendError, setAmendError] = useState("")
 
   const [traceId, setTraceId] = useState("")
-  const [noteDraftsByKey, setNoteDraftsByKey] = useState<
-    Record<string, string>
-  >({})
-  const [noteVisByKey, setNoteVisByKey] = useState<
-    Record<string, VisibilityTier>
-  >({})
-
   const [bannerState, setBannerState] = useState<{
     readonly tone: "info" | "error"
     readonly message: string
@@ -359,55 +315,6 @@ export function OperatorConsole({
     })
   }
 
-  const defaultNoteVisibility =
-    persona.role === "client_requester"
-      ? VisibilityTier.PUBLIC_REQUESTER
-      : VisibilityTier.TENANT_INTERNAL
-
-  const activeNoteDraftKey = activeWorkItem
-    ? `${persona.actorId}|${activeWorkItem.tenantId}|${activeWorkItem.id}`
-    : ""
-  const activeNoteBody = activeNoteDraftKey
-    ? (noteDraftsByKey[activeNoteDraftKey] ?? "")
-    : ""
-  const activeNoteVisibility = (() => {
-    const stored = activeNoteDraftKey
-      ? noteVisByKey[activeNoteDraftKey]
-      : undefined
-    const candidate = stored ?? defaultNoteVisibility
-    if (persona.role === "client_requester") {
-      return VisibilityTier.PUBLIC_REQUESTER
-    }
-    if (!isMspRole(persona.role) && candidate === VisibilityTier.MSP_INTERNAL) {
-      return VisibilityTier.TENANT_INTERNAL
-    }
-    return candidate
-  })()
-
-  const timelineQuery = useQuery({
-    queryKey: [
-      "timeline",
-      persona.actorId,
-      persona.role,
-      activeWorkItem?.tenantId,
-      activeWorkItem?.id,
-    ],
-    enabled: Boolean(activeWorkItem),
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "OperationsService.ListTimelineEntries",
-        (c, rpcSignal) =>
-          c.operations.listTimelineEntries(
-            {
-              tenantId: activeWorkItem!.tenantId,
-              workItemId: activeWorkItem!.id,
-            },
-            { signal: rpcSignal },
-          ),
-        { signal },
-      ),
-  })
-
   const ticketApprovals = useMemo(
     () =>
       (liveApprovals ?? [])
@@ -448,8 +355,6 @@ export function OperatorConsole({
 
   const transitioning =
     !!activeWorkItem && commands.pending("state:" + activeWorkItem.id)
-  const posting = commands.pending("note:" + activeNoteDraftKey)
-
   const handleTransitionState = async (
     targetState: string,
     reason: string,
@@ -504,83 +409,13 @@ export function OperatorConsole({
           workItemStateLabel(updated.lifecycleState),
       )
       await queryClient.invalidateQueries({
-        queryKey: [
-          "timeline",
-          persona.actorId,
-          persona.role,
-          target.tenantId,
-          target.id,
-        ],
+        queryKey: timelineKey(persona, target),
       })
     } catch (err) {
       setBannerState({
         tone: "error",
         message:
           err instanceof Error ? err.message : "State transition rejected",
-      })
-    }
-  }
-
-  const handleAppendNote = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeWorkItem || !activeNoteDraftKey) return
-    const trimmedBody = activeNoteBody.trim()
-    if (!trimmedBody) return
-
-    const capturedItem = activeWorkItem
-    const capturedDraftKey = activeNoteDraftKey
-    const capturedVisibility = activeNoteVisibility
-
-    try {
-      const entry = await commands.run(
-        "note:" + capturedDraftKey,
-        {
-          tenantId: capturedItem.tenantId,
-          workItemId: capturedItem.id,
-          entryType: "OPERATOR_NOTE",
-          visibility: capturedVisibility,
-          bodyMd: trimmedBody,
-        },
-        async (body, signal) => {
-          const res = await runWithResilientRpc(
-            "OperationsService.AppendTimelineEntry",
-            (c, rpcSignal) =>
-              c.operations.appendTimelineEntry(body, { signal: rpcSignal }),
-            signal,
-          )
-          if (
-            !res.entry?.id ||
-            res.entry.workItemId !== capturedItem.id ||
-            res.entry.tenantId !== capturedItem.tenantId
-          )
-            throw new Error(
-              "The note could not be confirmed. Retry the unchanged draft.",
-            )
-          return res.entry
-        },
-      )
-      if (!entry) return
-      setNoteDraftsByKey((prev) => {
-        if (prev[capturedDraftKey] !== activeNoteBody) return prev
-        const next = { ...prev }
-        delete next[capturedDraftKey]
-        return next
-      })
-      setLiveStatus(`Posted timeline note to ${capturedItem.displayKey}`)
-      await queryClient.invalidateQueries({
-        queryKey: [
-          "timeline",
-          persona.actorId,
-          persona.role,
-          capturedItem.tenantId,
-          capturedItem.id,
-        ],
-      })
-    } catch (err) {
-      setBannerState({
-        tone: "error",
-        message:
-          err instanceof Error ? err.message : "Failed to post timeline note",
       })
     }
   }
@@ -790,7 +625,7 @@ export function OperatorConsole({
               </div>
               {activeWorkItem.descriptionMd.trim() && (
                 <p {...stylex.props(ui.description)}>
-                  {renderInlineMarkdown(activeWorkItem.descriptionMd)}
+                  <InlineMarkdown text={activeWorkItem.descriptionMd} />
                 </p>
               )}
               {activeWorkItem.kind === WorkItemKind.SERVICE_ORDER ? (
@@ -855,10 +690,10 @@ export function OperatorConsole({
               {activeAlarms.length > 0 ? (
                 <div>
                   <strong>Correlated Alarms ({activeAlarms.length})</strong>
-                  <div {...stylex.props(styles.timelineList)}>
+                  <div {...stylex.props(styles.alarmList)}>
                     {activeAlarms.map((al) => (
-                      <div key={al.id} {...stylex.props(styles.timelineCard)}>
-                        <div {...stylex.props(styles.timelineMeta)}>
+                      <div key={al.id} {...stylex.props(styles.alarmItem)}>
+                        <div {...stylex.props(styles.alarmMeta)}>
                           <span>ALM-{al.id.slice(-6).toUpperCase()}</span>
                           <SeverityBadge severity={al.severity} />
                           <span>{al.probableCause}</span>
@@ -870,107 +705,7 @@ export function OperatorConsole({
                 </div>
               ) : null}
 
-              {timelineQuery.isError ? (
-                <InlineAlert
-                  tone="error"
-                  message={
-                    timelineQuery.error instanceof Error
-                      ? timelineQuery.error.message
-                      : "Failed to load timeline entries."
-                  }
-                />
-              ) : null}
-
-              <div {...stylex.props(styles.timelineList)}>
-                {(timelineQuery.data?.entries ?? []).map((entry) => (
-                  <div key={entry.id} {...stylex.props(styles.timelineCard)}>
-                    <div {...stylex.props(styles.timelineMeta)}>
-                      <strong>{entry.authorPseudonymId}</strong>
-                      <StatusBadge
-                        tone={
-                          entry.visibility === VisibilityTier.MSP_INTERNAL
-                            ? "warning"
-                            : "neutral"
-                        }
-                      >
-                        {visibilityLabel(entry.visibility)}
-                      </StatusBadge>
-                    </div>
-                    <div>{renderInlineMarkdown(entry.bodyTokenizedMd)}</div>
-                  </div>
-                ))}
-              </div>
-
-              <form
-                onSubmit={(e) => void handleAppendNote(e)}
-                {...stylex.props(ui.formStack)}
-              >
-                <div {...stylex.props(styles.sectionBar)}>
-                  <div {...stylex.props(ui.control)}>
-                    <label
-                      htmlFor={noteVisSelectId}
-                      {...stylex.props(ui.controlLabel)}
-                    >
-                      Visibility
-                    </label>
-                    <select
-                      id={noteVisSelectId}
-                      value={activeNoteVisibility}
-                      onChange={(e) => {
-                        const nextVis = Number(e.target.value) as VisibilityTier
-                        if (activeNoteDraftKey) {
-                          setNoteVisByKey((prev) => ({
-                            ...prev,
-                            [activeNoteDraftKey]: nextVis,
-                          }))
-                        }
-                      }}
-                      {...stylex.props(ui.field)}
-                    >
-                      {isMspRole(persona.role) ? (
-                        <option value={VisibilityTier.MSP_INTERNAL}>
-                          MSP Internal Only
-                        </option>
-                      ) : null}
-                      {persona.role !== "client_requester" ? (
-                        <option value={VisibilityTier.TENANT_INTERNAL}>
-                          Tenant IT Staff
-                        </option>
-                      ) : null}
-                      <option value={VisibilityTier.PUBLIC_REQUESTER}>
-                        Public Requester
-                      </option>
-                    </select>
-                  </div>
-                  <Button
-                    type="submit"
-                    compact
-                    variant="primary"
-                    disabled={posting || !activeNoteBody.trim()}
-                  >
-                    {posting ? "Posting…" : "Post Note"}
-                  </Button>
-                </div>
-                <label htmlFor={noteTextareaId} {...stylex.props(ui.label)}>
-                  <span>Note</span>
-                  <textarea
-                    id={noteTextareaId}
-                    placeholder="Diagnostic finding or client update"
-                    value={activeNoteBody}
-                    onChange={(e) => {
-                      const nextText = e.target.value
-                      if (activeNoteDraftKey) {
-                        setNoteDraftsByKey((prev) => ({
-                          ...prev,
-                          [activeNoteDraftKey]: nextText,
-                        }))
-                      }
-                    }}
-                    {...stylex.props(ui.field, ui.textarea)}
-                  />
-                </label>
-              </form>
-
+              <TicketTimeline key={activeWorkItem.id} notes={notesFor(activeWorkItem)} />
               <WorkItemAttachmentsPanel
                 displayKey={activeWorkItem.displayKey}
                 tenantId={activeWorkItem.tenantId}
@@ -1090,11 +825,11 @@ export function OperatorConsole({
               · {pinnedModifyApproval.mcpToolName}
               <br />
               Proposal{" "}
-              <code {...stylex.props(styles.inlineCode)}>
+              <code {...stylex.props(inline.inlineCode)}>
                 {pinnedModifyApproval.id}
               </code>{" "}
               (revision{" "}
-              <code {...stylex.props(styles.inlineCode)}>
+              <code {...stylex.props(inline.inlineCode)}>
                 {pinnedModifyApproval.currentPayloadJcsSha256.slice(0, 16)}...
               </code>
               ). Saving clears all votes. Another reviewer must approve the
