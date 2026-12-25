@@ -3,13 +3,13 @@ package server
 import (
 	"context"
 	"errors"
-	"sort"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/authz"
+	"github.com/martinthommesen/openmsp/internal/drivers"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,12 +51,9 @@ func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *conn
 		requested[s.State.ResolveTenantIDContext(ctx, tid)] = true
 	}
 	inScope := func(tid string) bool { return len(requested) == 0 || requested[tid] }
-	offset, size, _, err := parsePageRequest(req.Msg.Page)
+	window, err := eventWindow(req.Msg.Page)
 	if err != nil {
-		return nil, err
-	}
-	if size == 0 {
-		size = 100
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	status := strings.ToUpper(strings.TrimSpace(req.Msg.Status))
 	if peerReview {
@@ -65,82 +62,78 @@ func (s *ControlPlaneServer) ListApprovalRequests(ctx context.Context, req *conn
 		}
 		status = "PENDING"
 	}
-	now := time.Now().UTC()
-	result := &v1.ListApprovalRequestsResponse{Page: &v1.PageResponse{}}
-	if s.State.PGStore != nil {
-		var q postgres.ApprovalList
-		q.Status, q.Offset, q.Limit = status, offset, size
-		combined := map[string]bool{}
+	var read, peers map[string]bool
+	if !peerReview {
+		read, err = s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if caller.IsMSP() && s.State.usesPeerRelations() {
+		peers, err = s.State.lookupTenantPermission(ctx, caller, "approve_jit_msp_peer", true, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var out []*v1.ApprovalRequestSummary
+	var total int64
+	if db := s.State.PGStore; db != nil {
+		q := postgres.ApprovalList{Status: status, Window: window}
 		if peerReview {
 			q.ReviewActor = caller.SubjectID
-		} else {
-			read, err := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
-			if err != nil {
-				return nil, err
-			}
-			for tid, ok := range read {
-				if ok && inScope(tid) {
-					combined[tid] = true
-					q.Operational = append(q.Operational, tid)
-				}
+		}
+		combined := map[string]bool{}
+		for tid, ok := range read {
+			if ok && inScope(tid) {
+				combined[tid] = true
+				q.Operational = append(q.Operational, tid)
 			}
 		}
-		if caller.IsMSP() {
-			if s.State.Authz == nil {
-				return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
-			}
-			ids, zed, err := s.State.Authz.LookupAuthorizedTenants(ctx, authz.TypeUser, caller.SubjectID, "approve_jit_msp_peer", authz.ConsistencyFullyConsistent, "", now)
-			if err != nil {
-				return nil, connect.NewError(connect.CodeUnavailable, err)
-			}
-			s.State.RecordZedToken(zed)
-			for _, tid := range ids {
-				if !combined[tid] && inScope(tid) {
-					combined[tid] = true
-					q.PeerOnly = append(q.PeerOnly, tid)
-				}
+		for tid, ok := range peers {
+			if ok && inScope(tid) && !combined[tid] {
+				combined[tid] = true
+				q.PeerOnly = append(q.PeerOnly, tid)
 			}
 		}
 		if len(combined) > 0 {
 			provider, _ := s.State.ProviderIDs()
 			sess := sessionFromAuthMap(caller, combined, provider, "")
-			result.Items, result.Page.TotalCount, err = s.State.PGStore.ListApprovalRequests(ctx, sess, q)
+			out, total, err = db.ListApprovalRequests(ctx, sess, q)
 			if err != nil {
 				return nil, mapStoreErrorToConnect(err)
 			}
 		}
 	} else {
-		var out []*v1.ApprovalRequestSummary
+		now := time.Now().UTC()
 		s.State.mu.RLock()
 		for _, apr := range s.State.approvals {
-			if !inScope(apr.TenantId) || (status != "" && apr.Status != status) || (status == "PENDING" && apr.ExpiresAt != nil && !now.Before(apr.ExpiresAt.AsTime())) {
+			if !inScope(apr.TenantId) || (status != "" && apr.Status != status) {
 				continue
 			}
-			if peerReview && (!peerJIT(apr) || apr.RequesterPseudonymId == caller.SubjectID) {
+			if status == "PENDING" && (apr.ExpiresAt == nil || !now.Before(apr.ExpiresAt.AsTime())) {
 				continue
 			}
-			if s.State.CanAccessTenantLocked(caller, apr.TenantId) || (caller.IsMSP() && peerJIT(apr) && s.State.tenants[apr.TenantId].GetStatus() == v1.TenantStatus_TENANT_STATUS_ACTIVE) {
-				out = append(out, proto.Clone(apr).(*v1.ApprovalRequestSummary))
+			if peerReview && apr.RequesterPseudonymId == caller.SubjectID {
+				continue
+			}
+			peer := caller.IsMSP() && peerJIT(apr) &&
+				(!s.State.usesPeerRelations() || peers[apr.TenantId]) &&
+				s.State.tenants[apr.TenantId].GetStatus() == v1.TenantStatus_TENANT_STATUS_ACTIVE
+			if read[apr.TenantId] || peer {
+				out = append(out, apr)
 			}
 		}
+		out, total = memoryEvents(out, window, (*v1.ApprovalRequestSummary).GetCreatedAt)
 		s.State.mu.RUnlock()
-		sort.Slice(out, func(i, j int) bool {
-			left, right := out[i].GetCreatedAt().AsTime(), out[j].GetCreatedAt().AsTime()
-			if left.Equal(right) {
-				return out[i].Id > out[j].Id
-			}
-			return left.After(right)
-		})
-		result.Page.TotalCount = int64(len(out))
-		if offset < len(out) {
-			result.Items = out[offset:min(offset+size, len(out))]
-		}
 	}
-	if next := offset + len(result.Items); int64(next) < result.Page.TotalCount {
-		result.Page.NextPageToken = encodePageToken(next)
-	}
-	result.Consistency = s.State.currentConsistency()
-	return connect.NewResponse(result), nil
+	out, page := eventPage(out, window, total, (*v1.ApprovalRequestSummary).GetCreatedAt)
+	return connect.NewResponse(&v1.ListApprovalRequestsResponse{Items: out, Page: page, Consistency: s.State.currentConsistency()}), nil
+}
+
+// Only the in-memory development role model has no separate peer assignments.
+func (s *State) usesPeerRelations() bool {
+	return s.PGStore != nil || s.Drivers.Authz == drivers.AuthzSpiceDB
 }
 
 func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connect.Request[v1.GetApprovalRequestRequest]) (*connect.Response[v1.GetApprovalRequestResponse], error) {
@@ -155,66 +148,76 @@ func (s *ControlPlaneServer) GetApprovalRequest(ctx context.Context, req *connec
 	if cErr != nil {
 		return nil, cErr
 	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-
-	if s.State.PGStore != nil {
-		provID, _ := s.State.ProviderIDs()
-		apr, gErr := s.State.PGStore.GetApprovalRequest(ctx, postgres.SessionContext{
-			ScopeMode:           "system_projector",
-			ProviderID:          provID,
-			AuthorizedTenantIDs: []string{tenantID},
-		}, tenantID, req.Msg.ApprovalRequestId)
-		if gErr != nil {
-			return nil, mapStoreErrorToConnect(gErr)
-		}
-		if apr == nil {
-			return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
-		}
-		allowPeer := false
-		if caller.IsMSP() && peerJIT(apr) {
-			if s.State.Authz == nil {
-				return nil, connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
-			}
-			tenant, found, err := s.State.LookupTenantInternal(ctx, tenantID)
-			if err != nil {
-				return nil, connect.NewError(connect.CodeUnavailable, err)
-			}
-			if found && tenant.Status == v1.TenantStatus_TENANT_STATUS_ACTIVE {
-				ok, zed, checkErr := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
-					ResourceType: authz.TypeTenantOrg,
-					ResourceID:   tenantID,
-					Permission:   "approve_jit_msp_peer",
-					SubjectType:  authz.TypeUser,
-					SubjectID:    caller.SubjectID,
-					Consistency:  authz.ConsistencyFullyConsistent,
-					MinZedToken:  minZed,
-					Now:          time.Now().UTC(),
-				})
-				if checkErr != nil {
-					return nil, connect.NewError(connect.CodeUnavailable, checkErr)
-				}
-				s.State.RecordZedToken(zed)
-				allowPeer = ok
-			}
-		}
-		if !allowPeer {
-			if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-				return nil, err
-			}
-		}
-		return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: apr}), nil
+	apr, err := s.State.approvalByID(ctx, req.Msg.TenantId, req.Msg.ApprovalRequestId)
+	if err != nil {
+		return nil, err
 	}
+	if err := s.State.checkApprovalAccess(ctx, caller, apr, false, minZed); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: apr}), nil
+}
 
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	apr, ok := s.State.approvals[req.Msg.ApprovalRequestId]
-	if !ok || apr.TenantId != tenantID {
+// The subject selects the required permission. Peer reviewers can inspect an
+// access proposal without a grant to read any other tenant data.
+func (s *State) approvalByID(ctx context.Context, tenant, key string) (*v1.ApprovalRequestSummary, error) {
+	tenant, err := requiredUUID(s.ResolveTenantIDContext(ctx, tenant), "tenant_id")
+	if err != nil {
+		return nil, err
+	}
+	key, err = requiredUUID(key, "approval_request_id")
+	if err != nil {
+		return nil, err
+	}
+	if db := s.PGStore; db != nil {
+		prov, _ := s.ProviderIDs()
+		apr, err := db.GetApprovalRequest(ctx, postgres.SessionContext{
+			ScopeMode: "system_projector", ProviderID: prov, AuthorizedTenantIDs: []string{tenant},
+		}, tenant, key)
+		if err != nil {
+			return nil, mapStoreErrorToConnect(err)
+		}
+		return apr, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	apr := s.approvals[key]
+	if apr.GetTenantId() != tenant {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
 	}
-	canSee := s.State.CanAccessTenantLocked(caller, apr.TenantId) ||
-		(caller.IsMSP() && peerJIT(apr) && s.State.tenants[apr.TenantId].GetStatus() == v1.TenantStatus_TENANT_STATUS_ACTIVE)
-	if !canSee {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not authorized to inspect approval request"))
+	return proto.CloneOf(apr), nil
+}
+
+func (s *State) checkApprovalAccess(ctx context.Context, caller CallerPrincipal, apr *v1.ApprovalRequestSummary, decide bool, minZed string) error {
+	if caller.IsMSP() && peerJIT(apr) {
+		tenant, found, err := s.LookupTenantInternal(ctx, apr.TenantId)
+		if err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
+		if !found || tenant.Status != v1.TenantStatus_TENANT_STATUS_ACTIVE {
+			return tenantAccessDenied(apr.TenantId)
+		}
+		if !s.usesPeerRelations() {
+			return nil
+		}
+		if s.Authz == nil {
+			return connect.NewError(connect.CodeUnavailable, errors.New("authorization service unavailable"))
+		}
+		ok, zed, err := s.Authz.CheckPermission(ctx, authz.CheckRequest{
+			ResourceType: authz.TypeTenantOrg, ResourceID: apr.TenantId,
+			Permission: "approve_jit_msp_peer", SubjectType: authz.TypeUser, SubjectID: caller.SubjectID,
+			Consistency: authz.ConsistencyFullyConsistent, Now: time.Now().UTC(),
+		})
+		if err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
+		s.RecordZedToken(zed)
+		if ok {
+			return nil
+		}
+		if decide {
+			return connect.NewError(connect.CodePermissionDenied, errors.New("peer review permission is required"))
+		}
 	}
-	return connect.NewResponse(&v1.GetApprovalRequestResponse{Approval: proto.Clone(apr).(*v1.ApprovalRequestSummary)}), nil
+	return s.CheckPermissionContext(ctx, caller, apr.TenantId, PermReadOperational, decide, minZed)
 }

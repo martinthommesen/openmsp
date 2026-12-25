@@ -2297,10 +2297,11 @@ func (x *GetApprovalRequestResponse) GetApproval() *ApprovalRequestSummary {
 }
 
 type DecideApprovalRequestRequest struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey    string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId          string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	ApprovalRequestId string                 `protobuf:"bytes,3,opt,name=approval_request_id,json=approvalRequestId,proto3" json:"approval_request_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required on every decision and edit. Retry only the identical command.
+	IdempotencyKey    string `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId          string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	ApprovalRequestId string `protobuf:"bytes,3,opt,name=approval_request_id,json=approvalRequestId,proto3" json:"approval_request_id,omitempty"`
 	// Required for approvals, rejections and amendments. Copy it from the reviewed proposal.
 	ExpectedPayloadJcsSha256 string  `protobuf:"bytes,4,opt,name=expected_payload_jcs_sha256,json=expectedPayloadJcsSha256,proto3" json:"expected_payload_jcs_sha256,omitempty"`
 	Approved                 bool    `protobuf:"varint,5,opt,name=approved,proto3" json:"approved,omitempty"`

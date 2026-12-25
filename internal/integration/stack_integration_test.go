@@ -686,6 +686,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("inspect lockbox request: %v", err)
 	}
 	lockboxDec, err := cisoIntelB.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		ApprovalRequestId:        jitPending.Msg.PendingApprovalRequestId,
 		ExpectedPayloadJcsSha256: proposal.Msg.Approval.CurrentPayloadJcsSha256,
 		TenantId:                 id.DemoTenantNordicDefenseID,

@@ -1538,6 +1538,7 @@ func TestV101Regression_B29_B30_B31_W01_K12_K29_SCIM_TMFPatch_Approvals_Schemas(
 	votesBefore := len(apr.Decisions)
 	blank := "   "
 	if _, blankErr := intel.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 apr.TenantId,
 		ApprovalRequestId:        apr.Id,
 		ExpectedPayloadJcsSha256: apr.CurrentPayloadJcsSha256,

@@ -328,7 +328,7 @@ func ClientAllows(permission string, has func(string) bool) bool {
 		return has("client_requester") || ClientAllows("read_operational", has)
 	case "approve_tier2_remediation", "approve_client_only_remediation":
 		return has("client_admin") || has("client_approver")
-	case "manage_layer2_blueprint_overrides", "manage_connectors", "read_audit_ledger_full":
+	case "client_admin", "manage_layer2_blueprint_overrides", "manage_connectors", "read_audit_ledger_full":
 		return has("client_admin")
 	case "approve_jit_msp_peer", "approve_jit_customer_lockbox":
 		return has("client_admin") || has("client_lockbox_approver")

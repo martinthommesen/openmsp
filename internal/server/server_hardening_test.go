@@ -417,6 +417,7 @@ func TestServerHardening_ApprovalAmendOnlyTraceDedupK8sGateAndGitOpsConflict(t *
 
 	blank := "   "
 	_, blankErr := intelClient.DecideApprovalRequest(ctx, authReq(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 apr.TenantId,
 		ApprovalRequestId:        apr.Id,
 		ExpectedPayloadJcsSha256: apr.CurrentPayloadJcsSha256,
@@ -429,6 +430,7 @@ func TestServerHardening_ApprovalAmendOnlyTraceDedupK8sGateAndGitOpsConflict(t *
 	}
 	unchanged := apr.CurrentPayloadJson
 	_, sameErr := intelClient.DecideApprovalRequest(ctx, authReq(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 apr.TenantId,
 		ApprovalRequestId:        apr.Id,
 		ExpectedPayloadJcsSha256: apr.CurrentPayloadJcsSha256,

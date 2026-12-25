@@ -805,6 +805,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 
 	// Vote 1: MSP Lead Astrid approves
 	vote1, err := intelClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		ApprovalRequestId:        pendingAprID,
 		ExpectedPayloadJcsSha256: reviewedSHA,
 		TenantId:                 id.DemoTenantFjordBankID,
@@ -818,6 +819,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 	// Vote 2: FjordBank Client Admin Henrik co-signs -> satisfies Four-Eyes Quorum, mints dual-signed Ed25519
 	// capability token, enqueues AEAD-sealed EdgeTask for `no-oslo-edge-1`, and signals `openmsp.approval.decided`!
 	vote2, err := henrikIntelClient.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		ApprovalRequestId:        pendingAprID,
 		ExpectedPayloadJcsSha256: reviewedSHA,
 		TenantId:                 id.DemoTenantFjordBankID,

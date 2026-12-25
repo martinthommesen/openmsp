@@ -33,9 +33,11 @@ func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	isEligibleClient bool,
 	now time.Time,
 ) ([]string, error) {
-	// The in-memory role model has no peer relation graph. A persistent
-	// deployment must also verify peer membership for cross-tenant reviews.
-	if s.State.Drivers.Authz != drivers.AuthzSpiceDB && (s.State.PGStore == nil || !peerJIT(apr)) {
+	// Peer review is authorized separately because it has no operational grant.
+	if peerJIT(apr) {
+		return nil, nil
+	}
+	if s.State.Drivers.Authz != drivers.AuthzSpiceDB {
 		return append([]string(nil), apr.GetQuorum().GetAllProductionCfsUris()...), nil
 	}
 	if s.State.Authz == nil {
@@ -44,10 +46,7 @@ func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	provID, _ := s.State.ProviderIDs()
 
 	if apr.SubjectKind == "JIT_BREAK_GLASS" {
-		perm := "approve_jit_msp_peer"
-		if apr.GetQuorum().GetRequireClientProdCosign() {
-			perm = "approve_jit_customer_lockbox"
-		}
+		const perm = "approve_jit_customer_lockbox"
 		allowed, zed, err := s.State.Authz.CheckPermission(ctx, authz.CheckRequest{
 			ResourceType: authz.TypeTenantOrg,
 			ResourceID:   tenantID,
@@ -139,11 +138,13 @@ func (s *ControlPlaneServer) authorizeSpiceDBApprovalVote(
 	return satisfied, nil
 }
 
-// parseApprovalAmendment enforces W01: amend requests (`amend_only=true` or non-nil
-// `modified_payload_json`) MUST carry a non-blank, valid JSON payload whose canonical JCS
-// digest differs from the current revision and MUST NEVER fall through to record a vote.
+func amending(msg *v1.DecideApprovalRequestRequest) bool {
+	return msg.AmendOnly || msg.ModifiedPayloadJson != nil
+}
+
+// An invalid amendment must never fall through to a vote.
 func parseApprovalAmendment(msg *v1.DecideApprovalRequestRequest, currentJCS string) (isAmend bool, canonicalNew []byte, newJCS string, err error) {
-	if !msg.AmendOnly && msg.ModifiedPayloadJson == nil {
+	if !amending(msg) {
 		return false, nil, "", nil
 	}
 	if msg.ModifiedPayloadJson == nil || strings.TrimSpace(*msg.ModifiedPayloadJson) == "" {
@@ -181,10 +182,21 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 	if strings.TrimSpace(msg.ExpectedPayloadJcsSha256) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected_payload_jcs_sha256 from the reviewed proposal is required"))
 	}
-	tenant := s.State.ResolveTenantIDContext(ctx, msg.TenantId)
-	return runIdempotent(ctx, s.State, caller, tenant, openmspv1connect.IntelligenceServiceDecideApprovalRequestProcedure, msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.DecideApprovalRequestResponse, error) {
-		choice, err := s.prepareApprovalChoice(ctx, caller, tenant, msg)
-		if err != nil {
+	if strings.TrimSpace(msg.IdempotencyKey) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("an idempotency key is required"))
+	}
+	apr, err := s.State.approvalByID(ctx, msg.TenantId, msg.ApprovalRequestId)
+	if err != nil {
+		return nil, err
+	}
+	// A receipt contains the reviewed proposal. Reauthorize both the read
+	// and the requested operation even when the original vote already closed it.
+	choice, err := s.authorizeApproval(ctx, caller, apr, msg)
+	if err != nil {
+		return nil, err
+	}
+	return runIdempotent(ctx, s.State, caller, apr.TenantId, openmspv1connect.IntelligenceServiceDecideApprovalRequestProcedure, msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.DecideApprovalRequestResponse, error) {
+		if err := s.prepareApprovalChoice(ctx, choice); err != nil {
 			return nil, err
 		}
 		if s.State.PGStore != nil {
@@ -194,47 +206,8 @@ func (s *ControlPlaneServer) DecideApprovalRequest(ctx context.Context, req *con
 	})
 }
 
-func (s *ControlPlaneServer) approvalForDecision(ctx context.Context, sess postgres.SessionContext, approvalID string) (*v1.ApprovalRequestSummary, error) {
-	if db := s.State.PGStore; db != nil {
-		apr, err := db.GetApprovalRequest(ctx, sess, sess.WriteTenantID, approvalID)
-		if err != nil {
-			return nil, mapStoreErrorToConnect(err)
-		}
-		return apr, nil
-	}
-	s.State.mu.Lock()
-	defer s.State.mu.Unlock()
-	apr := s.State.approvals[approvalID]
-	if apr == nil || apr.TenantId != sess.WriteTenantID {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
-	}
-	now := time.Now().UTC()
-	if apr.Status == "PENDING" && apr.ExpiresAt != nil && !now.Before(apr.ExpiresAt.AsTime()) {
-		apr.Status = "EXPIRED"
-		apr.ResolvedAt = timestamppb.New(now)
-		s.State.emitApprovalLocked(apr)
-	}
-	return proto.Clone(apr).(*v1.ApprovalRequestSummary), nil
-}
-
-func (s *ControlPlaneServer) prepareApprovalChoice(ctx context.Context, caller CallerPrincipal, tenant string, msg *v1.DecideApprovalRequestRequest) (*approvalChoice, error) {
-	prov, _ := s.State.ProviderIDs()
-	sysSess := postgres.SessionContext{
-		ScopeMode: "system_projector", ProviderID: prov,
-		AuthorizedTenantIDs: []string{tenant}, WriteTenantID: tenant,
-	}
-	apr, err := s.approvalForDecision(ctx, sysSess, msg.ApprovalRequestId)
-	if err != nil {
-		return nil, err
-	}
-	if apr == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("approval request not found"))
-	}
-	if !caller.IsMSP() || !peerJIT(apr) {
-		if err := s.State.CheckPermissionContext(ctx, caller, tenant, PermReadOperational, true); err != nil {
-			return nil, err
-		}
-	}
+func (s *ControlPlaneServer) authorizeApproval(ctx context.Context, caller CallerPrincipal, apr *v1.ApprovalRequestSummary, msg *v1.DecideApprovalRequestRequest) (*approvalChoice, error) {
+	tenant := apr.TenantId
 	shared := apr.GetQuorum().GetFallbackSpicedbRelation() == "provider_org#approve_shared_infra_escalation"
 	client := caller.CanApproveClientQuorum() && caller.BoundTenantID == tenant
 	if !caller.CanApproveMSPQuorum(shared) && !client {
@@ -243,56 +216,83 @@ func (s *ControlPlaneServer) prepareApprovalChoice(ctx context.Context, caller C
 	if apr.SubjectKind == "JIT_BREAK_GLASS" && apr.GetQuorum().GetRequireClientProdCosign() != client {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("temporary access requires the designated approver role"))
 	}
+	if amending(msg) && !caller.IsMSP() && caller.Role != "client_admin" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or client administrators may edit proposals"))
+	}
+	if err := s.State.checkApprovalAccess(ctx, caller, apr, true, ""); err != nil {
+		return nil, err
+	}
+	if client {
+		perm := "approve_client_only_remediation"
+		if apr.SubjectKind == "JIT_BREAK_GLASS" {
+			perm = "approve_jit_customer_lockbox"
+		} else if amending(msg) {
+			perm = "client_admin"
+		}
+		granted, err := s.State.clientGrant(ctx, caller, perm)
+		if err != nil {
+			return nil, err
+		}
+		if !granted {
+			return nil, tenantAccessDenied(tenant)
+		}
+	}
+	services, err := s.authorizeSpiceDBApprovalVote(ctx, caller, tenant, apr, shared, client, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return &approvalChoice{caller: caller, request: msg, proposal: apr, client: client, services: services}, nil
+}
+
+func (s *ControlPlaneServer) prepareApprovalChoice(ctx context.Context, choice *approvalChoice) error {
+	caller, msg, apr := choice.caller, choice.request, choice.proposal
 	now := time.Now().UTC()
 	if apr.Status != "PENDING" {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("approval request is already %s", apr.Status))
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("approval request is already %s", apr.Status))
 	}
 	if apr.ExpiresAt == nil || !now.Before(apr.ExpiresAt.AsTime()) {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("approval request has expired"))
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval request has expired"))
 	}
 	if msg.ExpectedPayloadJcsSha256 != apr.CurrentPayloadJcsSha256 {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the proposal changed, review the current payload"))
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("the proposal changed, review the current payload"))
 	}
-	services, err := s.authorizeSpiceDBApprovalVote(ctx, caller, tenant, apr, shared, client, now)
-	if err != nil {
-		return nil, err
-	}
-	choice := &approvalChoice{caller: caller, request: msg, proposal: apr, client: client, services: services}
 	amend, canonicalNew, newJCS, err := parseApprovalAmendment(msg, apr.CurrentPayloadJcsSha256)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if amend {
 		if apr.SubjectKind != "AGENT_MCP_ACTION" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("only proposed tool actions can be edited"))
-		}
-		if !caller.IsMSP() && caller.Role != "client_admin" {
-			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only MSP operators or client administrators may edit proposals"))
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("only proposed tool actions can be edited"))
 		}
 		choice.edit = &execution.Amendment{Payload: string(canonicalNew), Digest: newJCS}
 	} else if err := validateIndependentVote(apr, caller.SubjectID); err != nil {
-		return nil, err
+		return err
 	}
 	if apr.SubjectKind == "JIT_BREAK_GLASS" {
-		return choice, nil
+		return nil
 	}
 	if apr.SubjectKind != "AGENT_MCP_ACTION" || apr.AgentExecutionId == "" {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("approval requires a linked agent action"))
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("approval requires a linked agent action"))
 	}
-	ex, err := s.State.currentExecution(ctx, sysSess, apr.AgentExecutionId)
+	provider, _ := s.State.ProviderIDs()
+	sess := postgres.SessionContext{
+		ScopeMode: "system_projector", ProviderID: provider,
+		AuthorizedTenantIDs: []string{apr.TenantId}, WriteTenantID: apr.TenantId,
+	}
+	ex, err := s.State.currentExecution(ctx, sess, apr.AgentExecutionId)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	choice.execution = ex
 	if ex.WorkItemId != apr.WorkItemId {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("work item does not match the agent execution"))
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("work item does not match the agent execution"))
 	}
 	if amend || msg.Approved {
 		if err := s.reassessApproval(ctx, choice, now); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return choice, nil
+	return nil
 }
 
 func validateIndependentVote(apr *v1.ApprovalRequestSummary, subject string) error {

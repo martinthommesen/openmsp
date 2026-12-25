@@ -180,6 +180,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	// Attempting to modify payload to a protected resource URI (`sid:resource:k8s:statefulset/core-ledger-pg`) MUST be rejected by OPA re-evaluation!
 	protectedMod := `{"target_sid_uri":"sid:resource:k8s:statefulset/core-ledger-pg","target_revision":"7f3d901"}`
 	if _, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: jcsHash,
@@ -193,6 +194,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	// Valid modification by Astrid updates JCS hash, resets votes, and prevents Astrid from self-voting on her own edit!
 	validMod := `{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901"}`
 	modRes, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: jcsHash,
@@ -210,6 +212,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 
 	// Astrid attempting to approve her own edit MUST fail Four-Eyes check!
 	if _, err := mspIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,
@@ -223,6 +226,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	mspPeerOpt, _ := bearerOption(t, state, id.DemoActorErikID, "msp_lead", "")
 	mspPeerIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, mspPeerOpt)
 	vote1, err := mspPeerIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,
@@ -236,6 +240,7 @@ func TestControlPlaneZeroTrustAuthRBACQuorumAndTMFFacade(t *testing.T) {
 	clientApproverOpt, _ := bearerOption(t, state, id.DemoActorHenrikID, "client_approver", id.DemoTenantFjordBankID)
 	clientApproverIntel := openmspv1connect.NewIntelligenceServiceClient(cpSrv.Client(), cpSrv.URL, clientApproverOpt)
 	vote2, err := clientApproverIntel.DecideApprovalRequest(ctx, connect.NewRequest(&v1.DecideApprovalRequestRequest{
+		IdempotencyKey:           id.NewV7(),
 		TenantId:                 id.DemoTenantFjordBankID,
 		ApprovalRequestId:        aprID,
 		ExpectedPayloadJcsSha256: newJCS,

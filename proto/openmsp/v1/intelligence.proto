@@ -296,6 +296,7 @@ message GetApprovalRequestResponse {
 }
 
 message DecideApprovalRequestRequest {
+  // Required on every decision and edit. Retry only the identical command.
   string idempotency_key = 1;
   string tenant_id = 2;
   string approval_request_id = 3;

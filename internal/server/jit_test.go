@@ -142,7 +142,7 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 	}
 	peerPage := func(actor, cursor string) *v1.ListApprovalRequestsResponse {
 		page, err := cp.ListApprovalRequests(ctx, v101AuthReq(&v1.ListApprovalRequestsRequest{
-			TenantIds: []string{tenant}, ForJitPeerReview: true, Page: &v1.PageRequest{PageSize: 1, PageToken: cursor},
+			TenantIds: []string{tenant}, ForJitPeerReview: true, Page: &v1.PageRequest{PageSize: 1, PageToken: cursor, IncludeTotalCount: true},
 		}, actor))
 		if err != nil {
 			t.Fatal(err)
@@ -153,17 +153,34 @@ func exerciseJIT(t *testing.T, cp *ControlPlaneServer, tenant, ticketRef, operat
 	if newest.Page.GetTotalCount() != 2 || len(newest.Items) != 1 || newest.Items[0].Id != long.Id || newest.Page.NextPageToken == "" {
 		t.Fatalf("peer page: %v", newest)
 	}
-	if older := peerPage(lead, newest.Page.NextPageToken); len(older.Items) != 1 || older.Items[0].Id != short.Id || older.Page.NextPageToken != "" {
+	extra, err := request(ticketRef, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if older := peerPage(lead, newest.Page.NextPageToken); older.Page.TotalCount != 3 || len(older.Items) != 1 || older.Items[0].Id != short.Id || older.Page.NextPageToken != "" {
 		t.Fatalf("next peer page: %v", older)
+	}
+	if err := decide(extra, false); err != nil {
+		t.Fatal(err)
+	}
+	after := peerPage(lead, newest.Page.NextPageToken)
+	if after.Page.TotalCount != 2 || len(after.Items) != 1 || after.Items[0].Id != short.Id {
+		t.Fatalf("changed page after decision: %v", after)
 	}
 	if own := peerPage(operator, ""); len(own.Items) != 0 || own.Page.TotalCount != 0 {
 		t.Fatalf("own proposal in peer queue: %v", own)
 	}
 	assertAccess(0, false)
 	if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
-		TenantId: tenant, ApprovalRequestId: short.Id, Approved: true,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       tenant, ApprovalRequestId: short.Id, Approved: true,
 	}, lead)); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("decision without reviewed revision: %v", err)
+	}
+	if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
+		TenantId: tenant, ApprovalRequestId: short.Id, ExpectedPayloadJcsSha256: short.CurrentPayloadJcsSha256, Approved: true,
+	}, lead)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("decision without retry key: %v", err)
 	}
 	if err := decide(short, true); err != nil {
 		t.Fatal(err)

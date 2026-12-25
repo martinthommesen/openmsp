@@ -189,24 +189,25 @@ func checkActionReview(t *testing.T, cp *ControlPlaneServer, ex *v1.AgentExecuti
 	if reviewed.ConnectorBindingId == "" || reviewed.ConnectorBindingId != eval.Msg.ConnectorBindingId || reviewed.ConnectorBindingVersion != 1 || eval.Msg.ConnectorBindingVersion != 1 || eval.Msg.ExpectedTargetPreconditionRevision != "before" {
 		t.Fatalf("proposal lost evaluated revisions: %v", reviewed)
 	}
-	edit := func(body string) (*connect.Response[v1.DecideApprovalRequestResponse], error) {
-		return cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
+	edit := func(body string) *v1.DecideApprovalRequestRequest {
+		return &v1.DecideApprovalRequestRequest{
 			IdempotencyKey: id.NewV7(), TenantId: ex.TenantId, ApprovalRequestId: reviewed.Id,
 			ExpectedPayloadJcsSha256: reviewed.CurrentPayloadJcsSha256,
 			AmendOnly:                true, ModifiedPayloadJson: &body, DecisionReason: "adjust revision",
-		}, lead))
+		}
 	}
 	for _, invalid := range []string{
 		strings.Replace(body, "checkout-api", "other-api", 1),
 		strings.Replace(body, `"expected_current_revision":"before",`, "", 1),
 		strings.Replace(body, "before", "after", 1),
 	} {
-		if _, err := edit(invalid); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(edit(invalid), lead)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("edited scope %s: %v", invalid, err)
 		}
 	}
 	next := strings.Replace(body, "7f3d901", "abc1234", 1)
-	amended, err := edit(next)
+	req := edit(next)
+	amended, err := cp.DecideApprovalRequest(ctx, v101AuthReq(req, lead))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +218,50 @@ func checkActionReview(t *testing.T, cp *ControlPlaneServer, ex *v1.AgentExecuti
 		got.LastModifierPseudonymId == "" || !proto.Equal(got.Quorum, reviewed.Quorum) {
 		t.Fatalf("edited proposal: %v", got)
 	}
+	t.Run("receipt", func(t *testing.T) {
+		_, viewer := bearerOption(t, cp.State, id.DemoActorAstridID, "client_requester", ex.TenantId)
+		if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(req, viewer)); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Errorf("receipt after reviewer access changed: %v", err)
+		}
+		_, approver := bearerOption(t, cp.State, id.DemoActorAstridID, "client_approver", ex.TenantId)
+		if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(req, approver)); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Errorf("amendment receipt without edit permission: %v", err)
+		}
+		again, err := cp.DecideApprovalRequest(ctx, v101AuthReq(req, lead))
+		if err != nil || !proto.Equal(again.Msg, amended.Msg) {
+			t.Errorf("authorized retry changed result: %v", err)
+		}
+	})
+	t.Run("managed reviewer", func(t *testing.T) {
+		client := tenantClient{cp: cp, tenant: ex.TenantId, token: lead}
+		_, portal := client.clientIdentity(t, "client_approver", "client_requester")
+		if _, err := cp.GetApprovalRequest(ctx, v101AuthReq(&v1.GetApprovalRequestRequest{TenantId: ex.TenantId, ApprovalRequestId: got.Id}, portal)); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Errorf("requester read with stale approver claim: %v", err)
+		}
+		resp, err := cp.ListApprovalRequests(ctx, v101AuthReq(&v1.ListApprovalRequestsRequest{TenantIds: []string{ex.TenantId}}, portal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(resp.Msg.Items); n != 0 {
+			t.Errorf("requester queue with stale approver claim returned %d items", n)
+		}
+		actor, stale := client.clientIdentity(t, "client_approver", "client_operator")
+		_, oldAdmin := bearerOption(t, cp.State, actor, "client_admin", ex.TenantId)
+		denied := edit(strings.Replace(next, "abc1234", "feed123", 1))
+		denied.ExpectedPayloadJcsSha256 = got.CurrentPayloadJcsSha256
+		if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(denied, oldAdmin)); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Errorf("operator amendment with stale admin claim: %v", err)
+		}
+
+		if _, err := cp.GetApprovalRequest(ctx, v101AuthReq(&v1.GetApprovalRequestRequest{TenantId: ex.TenantId, ApprovalRequestId: got.Id}, stale)); err != nil {
+			t.Fatalf("operator read: %v", err)
+		}
+		if _, err := cp.DecideApprovalRequest(ctx, v101AuthReq(&v1.DecideApprovalRequestRequest{
+			IdempotencyKey: id.NewV7(), TenantId: ex.TenantId, ApprovalRequestId: got.Id, ExpectedPayloadJcsSha256: got.CurrentPayloadJcsSha256,
+		}, stale)); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Errorf("operator decision with stale approver claim: %v", err)
+		}
+	})
 	return got
 }
 

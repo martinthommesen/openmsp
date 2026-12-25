@@ -231,13 +231,14 @@ type ApprovalList struct {
 	Operational, PeerOnly []string
 	ReviewActor           string
 	Status                string
-	Offset, Limit         int
+	Window                EventWindow
 }
 
 func (s *Store) ListApprovalRequests(ctx context.Context, sess SessionContext, q ApprovalList) ([]*v1.ApprovalRequestSummary, int64, error) {
 	var items []*v1.ApprovalRequestSummary
 	var total int64
-	err := s.WithTxOptions(ctx, sess, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+	w := q.Window
+	err := s.WithTxOptions(ctx, sess, w.readOptions(), func(tx pgx.Tx) error {
 		const filter = ` FROM public.approval_requests
 			WHERE ($1::text='' OR status=$1)
 				AND ($1<>'pending' OR expires_at > now())
@@ -246,20 +247,20 @@ func (s *Store) ListApprovalRequests(ctx context.Context, sess SessionContext, q
                         AND EXISTS (SELECT FROM public.tenants t WHERE t.id=approval_requests.tenant_id AND t.status='active')))
 				AND ($4::uuid IS NULL OR requester_pseudonym_id<>$4)`
 		args := []any{strings.ToLower(q.Status), q.Operational, q.PeerOnly, nullableUUID(q.ReviewActor)}
-		query := `SELECT ` + approvalSelectCols + filter + ` ORDER BY created_at DESC,id DESC`
-		if q.Limit > 0 {
+		if w.IncludeTotal && w.Limit > 0 {
 			if err := tx.QueryRow(ctx, `SELECT count(*)`+filter, args...).Scan(&total); err != nil {
 				return err
 			}
-			query += ` LIMIT $5 OFFSET $6`
-			args = append(args, q.Limit, q.Offset)
 		}
-		rows, err := tx.Query(ctx, query, args...)
+		args = append(args, w.Before, nullableString(w.BeforeID), w.Offset, w.Limit)
+		rows, err := tx.Query(ctx, `SELECT `+approvalSelectCols+filter+`
+            AND ($5::timestamptz IS NULL OR (created_at,id)<($5,$6::uuid))
+            ORDER BY created_at DESC,id DESC OFFSET $7 LIMIT NULLIF($8::int,0)`, args...)
 		if err != nil {
 			return err
 		}
 		items, err = readApprovals(rows)
-		if q.Limit == 0 {
+		if w.Limit == 0 {
 			total = int64(len(items))
 		}
 		return err

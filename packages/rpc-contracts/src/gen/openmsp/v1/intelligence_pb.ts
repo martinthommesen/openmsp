@@ -1086,6 +1086,8 @@ export const GetApprovalRequestResponseSchema: GenMessage<GetApprovalRequestResp
  */
 export type DecideApprovalRequestRequest = Message<"openmsp.v1.DecideApprovalRequestRequest"> & {
   /**
+   * Required on every decision and edit. Retry only the identical command.
+   *
    * @generated from field: string idempotency_key = 1;
    */
   idempotencyKey: string;
