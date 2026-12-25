@@ -44,10 +44,9 @@ func (s *State) prepareApprovalDispatch(ctx context.Context, c *approvalChoice, 
 	if ex == nil || ex.TemporalWorkflowId == "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the execution has no workflow to notify"))
 	}
-	d := &approvalDispatch{frame: &v1.AgentTraceFrame{
-		FrameId:   "decision:" + apr.Id,
-		Timestamp: timestamppb.New(now),
-	}}
+	// The approval receipt deduplicates this command. A worker's frame ID
+	// must never suppress the decision or its change to execution status.
+	d := &approvalDispatch{frame: &v1.AgentTraceFrame{Timestamp: timestamppb.New(now)}}
 	if apr.Status == "APPROVED" {
 		if err := d.grant(ctx, s, c, apr, now); err != nil {
 			return nil, err
@@ -227,7 +226,7 @@ func (d *approvalDispatch) commitLocked(ctx context.Context, s *State, apr *v1.A
 	if apr.Status == "REJECTED" {
 		ex.CompletedAt = apr.ResolvedAt
 	}
-	s.notifyTraceUpdatedLocked()
+	s.notifyTraceUpdatedLocked(ex.Id)
 	if d.entry != nil {
 		s.timelines[apr.WorkItemId] = append(s.timelines[apr.WorkItemId], d.entry)
 	}

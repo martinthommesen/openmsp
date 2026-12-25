@@ -555,6 +555,16 @@ A tenant, Temporal workflow ID and run ID identify one execution. Retrying that 
 
 Stop dispatch and drain active runs before applying migration 025. It replaces the workflow uniqueness constraint under an exclusive lock. Restart the control plane and workers together. Existing rows retain the last recorded run ID. Earlier runs that shared an execution cannot be separated reliably from that trace. Preserve Temporal history for those investigations.
 
+### Paging and streaming runs
+
+Pause execution and trace writers and let the WAL relay drain before applying migrations 052 and 053. Plan for a write lock while PostgreSQL builds the two history indexes and replaces trace triggers. Deploy the control planes together and refresh clients to discard outstanding `ListAgentExecutions` tokens. Existing frames and run IDs are preserved. The internal `openmsp.<tenant_id>.agent_traces` subject now carries one notification per execution update. Consumers that need the summary or details must read `StreamAgentTrace`.
+
+- Send an `idempotency_key` on both `CreateAgentExecution` and `CancelAgentExecution`. Reuse a key only for an identical retry. A supplied `work_item_id` must be a ticket or order UUID in the same tenant. Omit it for standalone discovery.
+- Limit history to a ticket with `work_item_id`. Results are ordered by creation time, then execution ID, newest first. The default page size is 100 and the maximum is 500. Follow `page.next_page_token` without an offset for older runs. Request `include_total_count` only when needed.
+- Each frame in `AppendAgentTraceFrames` needs a stable `frame_id` and an explicit phase. Supply valid JSON for optional details. Retry the same frame with the same ID. The server assigns the step number and receipt time. It validates the whole batch before applying changes.
+- Resume `StreamAgentTrace` with the last received `since_step_index`. The server sends later steps in order. With `X-OpenMSP-Stream-Mode: catchup_once`, it stops at the last step committed when the stream opened. Otherwise it follows an active run until completion, cancellation, or loss of access. Reopen from the last step for any diagnostics logged after the run finished.
+- Check `GetAgentExecution` for the current outcome. A completed step can leave the execution awaiting deployment. A cancellation can end a stream without adding another step.
+
 ### Control-plane remediation receipts
 
 Deploy migration 026 with the control plane and workers after draining earlier submissions. A previous worker’s local receipts cannot be recovered after shutdown. Review outstanding changes at their original providers before resuming dispatch.

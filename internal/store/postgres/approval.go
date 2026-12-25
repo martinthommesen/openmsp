@@ -475,3 +475,55 @@ func (s *Store) GetActionApprovalDecision(ctx context.Context, sess SessionConte
 	})
 	return result, err
 }
+
+func StoreApprovalSealedCapabilityTx(ctx context.Context, tx pgx.Tx, tenantID, approvalID, sealedToken, dispatchedEdgeTaskID string) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE public.approval_requests
+		   SET sealed_capability_token = $3,
+		       dispatched_edge_task_id = $4
+		 WHERE tenant_id = $1::UUID AND id = $2::UUID
+	`, tenantID, approvalID, nullableString(sealedToken), nullableString(dispatchedEdgeTaskID))
+	return err
+}
+
+func (s *Store) GetSealedApprovalCapability(ctx context.Context, sess SessionContext, tenantID, approvalID string) (agentExecID, sealedToken, status string, err error) {
+	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COALESCE(agent_execution_id::TEXT, ''), COALESCE(sealed_capability_token, ''), status
+			  FROM public.approval_requests
+			 WHERE tenant_id = $1::UUID AND id = $2::UUID
+		`, tenantID, approvalID).Scan(&agentExecID, &sealedToken, &status)
+	})
+	return agentExecID, sealedToken, status, err
+}
+
+func ConsumeCapabilityJTIIdempotentTx(ctx context.Context, tx pgx.Tx, tenantID, jti, agentExecID string, expiresAt time.Time, allowSameExecRetry bool) (bool, error) {
+	execUUID := strings.TrimSpace(agentExecID)
+	if execUUID != "" && !id.IsUUID(execUUID) {
+		execUUID = ""
+	}
+	var existingExec string
+	err := tx.QueryRow(ctx, `
+		INSERT INTO public.consumed_capability_tokens (tenant_id, jti, agent_execution_id, expires_at)
+		VALUES ($1::UUID, $2, $3, $4)
+		ON CONFLICT (tenant_id, jti) DO NOTHING
+		RETURNING COALESCE(agent_execution_id::TEXT, '')
+	`, tenantID, jti, nullableUUID(execUUID), expiresAt).Scan(&existingExec)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	if !allowSameExecRetry || execUUID == "" {
+		return false, nil
+	}
+	if qErr := tx.QueryRow(ctx, `
+		SELECT COALESCE(agent_execution_id::TEXT, '')
+		  FROM public.consumed_capability_tokens
+		 WHERE tenant_id = $1::UUID AND jti = $2
+	`, tenantID, jti).Scan(&existingExec); qErr != nil {
+		return false, nil
+	}
+	return existingExec != "" && existingExec == execUUID, nil
+}

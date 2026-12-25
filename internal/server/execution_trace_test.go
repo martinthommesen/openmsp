@@ -36,7 +36,7 @@ func TestTraceAppendDoesNotReplayStatus(t *testing.T) {
 	if pending := send(1, wait); pending.Status != "WAITING_CHANGE" || pending.CompletedAt != nil {
 		t.Fatalf("pending status: %v", pending)
 	}
-	if running := send(2, &v1.AgentTraceFrame{FrameId: "active", TokenizedDetailJson: `{"executionStatus":"RUNNING"}`}, wait); running.Status != "RUNNING" {
+	if running := send(2, &v1.AgentTraceFrame{FrameId: "active", Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, TokenizedDetailJson: `{"executionStatus":"RUNNING"}`}, wait); running.Status != "RUNNING" {
 		t.Fatalf("duplicate reverted progress: %v", running)
 	}
 	done := send(3, &v1.AgentTraceFrame{FrameId: "done", Phase: v1.TracePhase_TRACE_PHASE_COMPLETE}, wait)

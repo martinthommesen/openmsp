@@ -44,7 +44,7 @@ func exerciseIncidentResolution(t *testing.T, ctx context.Context, cp *ControlPl
 	ticket := first.WorkItemId
 	newExecution := func(workItem string) string {
 		t.Helper()
-		res, err := cp.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{TenantId: tenant, WorkItemId: workItem, TemporalWorkflowId: id.NewV7()}))
+		res, err := cp.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{IdempotencyKey: id.NewV7(), TenantId: tenant, WorkItemId: workItem, TemporalWorkflowId: id.NewV7()}))
 		if err != nil {
 			t.Fatal(err)
 		}

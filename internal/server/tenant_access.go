@@ -28,15 +28,18 @@ func (caller CallerPrincipal) permissionName(perm Permission) (string, error) {
 	if !caller.IsClientRole() && !caller.IsWorker() && !caller.IsMSP() {
 		return denied("cannot access tenant operations")
 	}
+	if caller.IsClientRole() && (perm == PermReadAgentExecution || perm == PermCancelAgentExecution) {
+		return denied("cannot access internal agent executions")
+	}
 	switch perm {
 	case PermReadPortal, PermCreateTicketOrOrder:
 		return "access_client_portal", nil
-	case PermReadOperational:
+	case PermReadOperational, PermReadAgentExecution:
 		if caller.Role == "client_requester" {
 			return denied("cannot access operational telemetry, topology, alarms, or delta streams")
 		}
 		return "read_operational", nil
-	case PermManageWorkItemOps:
+	case PermManageWorkItemOps, PermCancelAgentExecution:
 		if caller.Role == "client_requester" || caller.Role == "client_approver" {
 			return denied("cannot execute operator state transitions, topology assertions, or alarm mutations")
 		}
@@ -534,12 +537,13 @@ func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, p
 		target = tenant
 	}
 	token := ExtractMinZedToken(h)
-	if err := s.CheckPermissionContext(ctx, caller, tenant, permission, write, token); err != nil {
+	consistent := write || permission == PermReadAgentExecution
+	if err := s.CheckPermissionContext(ctx, caller, tenant, permission, consistent, token); err != nil {
 		return tenantScope{}, err
 	}
 	if s.PGStore != nil {
 		// A single-tenant operation never needs grants on other tenants.
-		scope.session, err = s.sessionFromTenants(ctx, caller, map[string]bool{tenant: true}, target, write, token)
+		scope.session, err = s.sessionFromTenants(ctx, caller, map[string]bool{tenant: true}, target, consistent, token)
 	}
 	return scope, err
 }

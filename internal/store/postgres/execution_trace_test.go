@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/execution"
 	"google.golang.org/protobuf/proto"
@@ -39,7 +41,8 @@ func TestExecutionReplayPreservesCommittedOutcome(t *testing.T) {
 	if replay := appendFrames(2, wait); !proto.Equal(replay, done) {
 		t.Fatalf("execution changed on replay: %v -> %v", done, replay)
 	}
-	frames, err := st.ListAgentTraceFrames(ctx, sess, tenant, ex.Id, 0)
+	batch, err := st.ReadAgentTrace(ctx, sess, tenant, ex.Id, 0)
+	frames := batch.Frames
 	if err != nil || len(frames) != 2 || frames[0].StepIndex != 1 || frames[1].StepIndex != 2 {
 		t.Fatalf("stored frames: %v %v", frames, err)
 	}
@@ -81,5 +84,44 @@ func TestExecutionIdentityFollowsTemporalRun(t *testing.T) {
 	}
 	if n, err := st.AppendAgentTraceFramesAtomic(ctx, sess, tenant, second.Id, []*v1.AgentTraceFrame{{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, FrameId: "done"}}); err != nil || n != 1 {
 		t.Fatalf("second trace: step %d, error %v", n, err)
+	}
+}
+
+// One committed batch emits one wakeup. Payloads stay in the trace table.
+func TestExecutionTraceNotifications(t *testing.T) {
+	st, _, tenant, _, sess := openHardeningTestStore(t)
+	ctx := t.Context()
+	ex, err := st.CreateOrGetAgentExecution(ctx, sess, &v1.AgentExecution{TenantId: tenant, Status: "RUNNING", EffectiveTier: v1.AutonomyTier_AUTONOMY_TIER_1_SUPERVISED})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := []*v1.AgentTraceFrame{
+		{FrameId: "a", Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Seen in trace"},
+		{FrameId: "b", Phase: v1.TracePhase_TRACE_PHASE_GRAPH_CORRELATE, TokenizedDetailJson: `{"diagnostic":"ticket"}`},
+	}
+	for range 2 {
+		if n, err := st.AppendAgentTraceFramesAtomic(ctx, sess, tenant, ex.Id, frames); err != nil || n != 2 {
+			t.Fatalf("append: %d %v", n, err)
+		}
+	}
+	if _, _, err := st.CancelAgentExecutionAtomic(ctx, sess, tenant, ex.Id, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = st.WithTx(ctx, SessionContext{ScopeMode: "system_projector"}, func(tx pgx.Tx) error {
+		var all, created, updated int
+		if err := tx.QueryRow(ctx, `SELECT count(*),
+            count(*) FILTER (WHERE tokenized_payload='{"last_step_index":0}'::jsonb),
+            count(*) FILTER (WHERE tokenized_payload='{"last_step_index":2}'::jsonb)
+            FROM public.wal_relay_events
+            WHERE tenant_id=$1 AND entity_id=$2 AND nats_subject=$3`, tenant, ex.Id, "openmsp."+tenant+".agent_traces").Scan(&all, &created, &updated); err != nil {
+			return err
+		}
+		if all != 3 || created != 1 || updated != 2 {
+			t.Errorf("notifications %d total, %d new, %d after append or cancel", all, created, updated)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

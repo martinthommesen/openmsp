@@ -103,7 +103,7 @@ func exerciseOrder(t *testing.T, cp *ControlPlaneServer, sess postgres.SessionCo
 		if reverse {
 			child += ":compensate"
 		}
-		exec, err := cp.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{TenantId: tenant, WorkItemId: order.Id, TemporalWorkflowId: child, TemporalRunId: id.NewV7()}))
+		exec, err := cp.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{IdempotencyKey: id.NewV7(), TenantId: tenant, WorkItemId: order.Id, TemporalWorkflowId: child, TemporalRunId: id.NewV7()}))
 		if err != nil {
 			t.Fatal(err)
 		}

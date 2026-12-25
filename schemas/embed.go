@@ -155,6 +155,12 @@ var PostgresAlarmPages string
 //go:embed postgres/051_provider_version.sql
 var PostgresProviderVersion string
 
+//go:embed postgres/052_execution_history.sql
+var PostgresExecutionHistory string
+
+//go:embed postgres/053_trace_notifications.sql
+var PostgresTraceNotifications string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -226,5 +232,7 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "049_alarm_sources.sql", SQL: PostgresAlarmSources},
 		{Version: "050_alarm_pages.sql", SQL: PostgresAlarmPages},
 		{Version: "051_provider_version.sql", SQL: PostgresProviderVersion},
+		{Version: "052_execution_history.sql", SQL: PostgresExecutionHistory},
+		{Version: "053_trace_notifications.sql", SQL: PostgresTraceNotifications},
 	}
 }

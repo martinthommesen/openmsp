@@ -333,14 +333,15 @@ func (x *AgentExecution) GetCompletedAt() *timestamppb.Timestamp {
 }
 
 type CreateAgentExecutionRequest struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey        string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId              string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	WorkItemId            string                 `protobuf:"bytes,3,opt,name=work_item_id,json=workItemId,proto3" json:"work_item_id,omitempty"`
-	TemporalWorkflowId    string                 `protobuf:"bytes,4,opt,name=temporal_workflow_id,json=temporalWorkflowId,proto3" json:"temporal_workflow_id,omitempty"`
-	TemporalRunId         string                 `protobuf:"bytes,5,opt,name=temporal_run_id,json=temporalRunId,proto3" json:"temporal_run_id,omitempty"`
-	TaintedUntrustedInput bool                   `protobuf:"varint,6,opt,name=tainted_untrusted_input,json=taintedUntrustedInput,proto3" json:"tainted_untrusted_input,omitempty"`
-	LlmProviderModel      string                 `protobuf:"bytes,7,opt,name=llm_provider_model,json=llmProviderModel,proto3" json:"llm_provider_model,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required. Reuse the key only to retry the identical command.
+	IdempotencyKey        string `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId              string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	WorkItemId            string `protobuf:"bytes,3,opt,name=work_item_id,json=workItemId,proto3" json:"work_item_id,omitempty"`
+	TemporalWorkflowId    string `protobuf:"bytes,4,opt,name=temporal_workflow_id,json=temporalWorkflowId,proto3" json:"temporal_workflow_id,omitempty"`
+	TemporalRunId         string `protobuf:"bytes,5,opt,name=temporal_run_id,json=temporalRunId,proto3" json:"temporal_run_id,omitempty"`
+	TaintedUntrustedInput bool   `protobuf:"varint,6,opt,name=tainted_untrusted_input,json=taintedUntrustedInput,proto3" json:"tainted_untrusted_input,omitempty"`
+	LlmProviderModel      string `protobuf:"bytes,7,opt,name=llm_provider_model,json=llmProviderModel,proto3" json:"llm_provider_model,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -564,6 +565,8 @@ func (x *GetAgentExecutionResponse) GetExecution() *AgentExecution {
 	return nil
 }
 
+// Newest first by creation time and ID. Follow page.next_page_token for
+// earlier runs. A new execution cannot shift rows onto the next page.
 type ListAgentExecutionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
@@ -677,11 +680,12 @@ func (x *ListAgentExecutionsResponse) GetPage() *PageResponse {
 }
 
 type CancelAgentExecutionRequest struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey   string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId         string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	AgentExecutionId string                 `protobuf:"bytes,3,opt,name=agent_execution_id,json=agentExecutionId,proto3" json:"agent_execution_id,omitempty"`
-	Reason           string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Required. Reuse the key only to retry the identical command.
+	IdempotencyKey   string `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId         string `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	AgentExecutionId string `protobuf:"bytes,3,opt,name=agent_execution_id,json=agentExecutionId,proto3" json:"agent_execution_id,omitempty"`
+	Reason           string `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2486,15 +2490,18 @@ func (x *DecideApprovalRequestResponse) GetQueuedEdgeTaskId() string {
 }
 
 type AgentTraceFrame struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	StepIndex           int64                  `protobuf:"varint,1,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The server assigns each committed frame a step and receipt timestamp.
+	StepIndex int64 `protobuf:"varint,1,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
+	// Required on append. A step can finish while the execution remains active.
 	Phase               TracePhase             `protobuf:"varint,2,opt,name=phase,proto3,enum=openmsp.v1.TracePhase" json:"phase,omitempty"`
 	Summary             string                 `protobuf:"bytes,3,opt,name=summary,proto3" json:"summary,omitempty"`
 	TokenizedDetailJson string                 `protobuf:"bytes,4,opt,name=tokenized_detail_json,json=tokenizedDetailJson,proto3" json:"tokenized_detail_json,omitempty"`
 	Timestamp           *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	FrameId             string                 `protobuf:"bytes,6,opt,name=frame_id,json=frameId,proto3" json:"frame_id,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Required on append. Stable across retries and unique within this execution.
+	FrameId       string `protobuf:"bytes,6,opt,name=frame_id,json=frameId,proto3" json:"frame_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AgentTraceFrame) Reset() {
@@ -2677,9 +2684,10 @@ type StreamAgentTraceRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	TenantId         string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	AgentExecutionId string                 `protobuf:"bytes,2,opt,name=agent_execution_id,json=agentExecutionId,proto3" json:"agent_execution_id,omitempty"`
-	SinceStepIndex   int64                  `protobuf:"varint,3,opt,name=since_step_index,json=sinceStepIndex,proto3" json:"since_step_index,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Exclusive. Use zero for the full trace or the last received step to resume.
+	SinceStepIndex int64 `protobuf:"varint,3,opt,name=since_step_index,json=sinceStepIndex,proto3" json:"since_step_index,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StreamAgentTraceRequest) Reset() {

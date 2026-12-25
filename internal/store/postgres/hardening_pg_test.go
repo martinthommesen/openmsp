@@ -485,7 +485,8 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("duplicate frame_id retry failed: %v", err)
 	}
-	frames, err := st.ListAgentTraceFrames(ctx, sess, tid, ex.Id, 0)
+	batch, err := st.ReadAgentTrace(ctx, sess, tid, ex.Id, 0)
+	frames := batch.Frames
 	if err != nil || len(frames) != 8 {
 		t.Fatalf("B17 violated: expected 8 unique trace frames, got %d err=%v", len(frames), err)
 	}

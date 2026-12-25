@@ -18,7 +18,7 @@ Transitioning OpenMSP from control-plane contract verification (Milestone 2) to 
 ## Decision
 
 1. **Transactional WAL/JetStream Temporal Dispatcher + Deterministic Workflow Signals (`M3-Q2`)**:
-   - Atomically persist `'start_workflow'` (`IngestAlarm`, `CreateWorkItem` for `service_order`) and `'signal_workflow'` (`DecideApprovalRequest`, `CompleteEdgeTask`, `CancelAgentExecution`) events into `wal_relay_events` inside the PostgreSQL transaction, relayed at-least-once via NATS JetStream with deterministic `WorkflowID`s (`SignalWithStartWorkflow` / `SignalWorkflow`), paired with an immediate inline fast-path kick for sub-10ms happy-path latency.
+   - Write dispatch events to `wal_relay_events` in the PostgreSQL transaction that changed the domain state. The relay delivers them at least once via NATS JetStream. The dispatcher starts workflows under deterministic IDs, signals approval and edge outcomes, and sends cancellation to the specific workflow and run recorded on the execution. An execution can finish without emitting a final trace frame.
    - Use deterministic Temporal Workflow Signals (`openmsp.approval.decided`, `openmsp.edge.completed`) rather than raw Activity `TaskToken`s for human quorum and Edge resumes.
 2. **Per-Payload `AES-256-GCM` DEK Envelope `PayloadCodec` & SpiceDB-Gated Remote Codec Server (`M3-Q3`)**:
    - Encrypt every Temporal `Payload` (`encoding: binary/openmsp-encrypted-v1`) with a fresh 256-bit `AES-256-GCM` DEK whose 32-byte key is wrapped under `tenant-kek-<tenant_id>` using domain-separated AAD `temporal:payload:v1|<tenant_id>`.

@@ -100,6 +100,8 @@ export const AgentExecutionSchema: GenMessage<AgentExecution> = /*@__PURE__*/
  */
 export type CreateAgentExecutionRequest = Message<"openmsp.v1.CreateAgentExecutionRequest"> & {
   /**
+   * Required. Reuse the key only to retry the identical command.
+   *
    * @generated from field: string idempotency_key = 1;
    */
   idempotencyKey: string;
@@ -199,6 +201,9 @@ export const GetAgentExecutionResponseSchema: GenMessage<GetAgentExecutionRespon
   messageDesc(file_openmsp_v1_intelligence, 4);
 
 /**
+ * Newest first by creation time and ID. Follow page.next_page_token for
+ * earlier runs. A new execution cannot shift rows onto the next page.
+ *
  * @generated from message openmsp.v1.ListAgentExecutionsRequest
  */
 export type ListAgentExecutionsRequest = Message<"openmsp.v1.ListAgentExecutionsRequest"> & {
@@ -252,6 +257,8 @@ export const ListAgentExecutionsResponseSchema: GenMessage<ListAgentExecutionsRe
  */
 export type CancelAgentExecutionRequest = Message<"openmsp.v1.CancelAgentExecutionRequest"> & {
   /**
+   * Required. Reuse the key only to retry the identical command.
+   *
    * @generated from field: string idempotency_key = 1;
    */
   idempotencyKey: string;
@@ -1180,11 +1187,15 @@ export const DecideApprovalRequestResponseSchema: GenMessage<DecideApprovalReque
  */
 export type AgentTraceFrame = Message<"openmsp.v1.AgentTraceFrame"> & {
   /**
+   * The server assigns each committed frame a step and receipt timestamp.
+   *
    * @generated from field: int64 step_index = 1;
    */
   stepIndex: bigint;
 
   /**
+   * Required on append. A step can finish while the execution remains active.
+   *
    * @generated from field: openmsp.v1.TracePhase phase = 2;
    */
   phase: TracePhase;
@@ -1205,6 +1216,8 @@ export type AgentTraceFrame = Message<"openmsp.v1.AgentTraceFrame"> & {
   timestamp?: Timestamp;
 
   /**
+   * Required on append. Stable across retries and unique within this execution.
+   *
    * @generated from field: string frame_id = 6;
    */
   frameId: string;
@@ -1276,6 +1289,8 @@ export type StreamAgentTraceRequest = Message<"openmsp.v1.StreamAgentTraceReques
   agentExecutionId: string;
 
   /**
+   * Exclusive. Use zero for the full trace or the last received step to resume.
+   *
    * @generated from field: int64 since_step_index = 3;
    */
   sinceStepIndex: bigint;

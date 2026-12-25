@@ -98,7 +98,8 @@ func (w orderWorker) attempt(t *testing.T, order *v1.WorkItem, run string, rever
 		t.Fatalf("wanted %s, got %s: %.450s", expected, journal.Phase, output)
 	}
 	if finish {
-		frames, err := w.st.PGStore.ListAgentTraceFrames(ctx, w.session, order.TenantId, out.AgentExecutionID, 0)
+		batch, err := w.st.PGStore.ReadAgentTrace(ctx, w.session, order.TenantId, out.AgentExecutionID, 0)
+		frames := batch.Frames
 		if err != nil || len(frames) != 1 {
 			t.Fatalf("expected 1 terminal trace, got %d %v", len(frames), err)
 		}

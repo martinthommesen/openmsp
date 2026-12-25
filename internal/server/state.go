@@ -106,6 +106,8 @@ const (
 	PermManageTenantAdmin
 	PermManageConnectors
 	PermAgentExecution
+	PermReadAgentExecution
+	PermCancelAgentExecution
 )
 
 type StateConfig struct {
@@ -451,7 +453,7 @@ type State struct {
 	minRelayedSeq                 uint64
 	deltaWaitCh                   chan struct{}
 	deltaWaiters                  int
-	traceWaitCh                   chan struct{}
+	traceWaiters                  map[string]chan struct{}
 	webhookEventCh                chan webhookTriggerEvent
 	webhookQueueMu                sync.Mutex
 	webhookPendingQueue           []webhookTriggerEvent
@@ -951,7 +953,7 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 		deltaLog:                make([]*v1.EntityDelta, MaxDeltaRingSize),
 		relayedLog:              make([]relayedRingItem, MaxDeltaRingSize),
 		deltaWaitCh:             make(chan struct{}),
-		traceWaitCh:             make(chan struct{}),
+		traceWaiters:            make(map[string]chan struct{}),
 		webhookEventCh:          make(chan webhookTriggerEvent, 512),
 		webhookNotifyCh:         make(chan struct{}, 1),
 	}

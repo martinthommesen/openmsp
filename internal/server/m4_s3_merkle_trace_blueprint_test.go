@@ -267,8 +267,9 @@ func TestMilestone4VerifiedAttachmentsXSSBlockOrphanReaperAndWORMMerkleProofs(t 
 		t.Fatalf("expected Layer-2 CEL priority_calc_expr to compute Priority=1 for production, got %d", validOrder.Msg.WorkItem.Priority)
 	}
 
-	// 6. Live `StreamAgentTrace` tailing delivers dynamically appended frames until terminal phase!
+	// 6. Live `StreamAgentTrace` delivers newly committed frames until the execution ends.
 	execRes, err := intelClient.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		WorkItemId:         id.DemoWorkItemFjordBank1042ID,
 		TemporalWorkflowId: "wf-live-trace-test-1",
@@ -288,35 +289,25 @@ func TestMilestone4VerifiedAttachmentsXSSBlockOrphanReaperAndWORMMerkleProofs(t 
 		t.Fatalf("StreamAgentTrace: %v", err)
 	}
 
-	go func() {
-		time.Sleep(40 * time.Millisecond)
-		_, _ = intelClient.AppendAgentTraceFrames(ctx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
-			TenantId:         id.DemoTenantFjordBankID,
-			AgentExecutionId: execID,
-			Frames: []*v1.AgentTraceFrame{
-				{StepIndex: 1, Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Live frame 1"},
-			},
+	defer stream.Close()
+	for index, frame := range []*v1.AgentTraceFrame{
+		{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, FrameId: "step-1", Summary: "Live frame 1"},
+		{Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, FrameId: "step-2", Summary: "Live frame 2 complete"},
+	} {
+		appended, err := intelClient.AppendAgentTraceFrames(ctx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
+			TenantId: id.DemoTenantFjordBankID, AgentExecutionId: execID, Frames: []*v1.AgentTraceFrame{frame},
 		}))
-		time.Sleep(40 * time.Millisecond)
-		_, _ = intelClient.AppendAgentTraceFrames(ctx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
-			TenantId:         id.DemoTenantFjordBankID,
-			AgentExecutionId: execID,
-			Frames: []*v1.AgentTraceFrame{
-				{StepIndex: 2, Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, Summary: "Live frame 2 complete"},
-			},
-		}))
-	}()
+		if err != nil || appended.Msg.LatestStepIndex != int64(index+1) {
+			t.Fatalf("append step %d: %v %v", index+1, appended, err)
+		}
+		if !stream.Receive() || stream.Msg().GetFrame().GetSummary() != frame.Summary {
+			t.Fatalf("missing step %d: %v", index+1, stream.Err())
+		}
+	}
+	if stream.Receive() || stream.Err() != nil {
+		t.Fatalf("unexpected stream end: %v", stream.Err())
+	}
 
-	var received []string
-	for stream.Receive() {
-		received = append(received, stream.Msg().GetFrame().GetSummary())
-	}
-	if err := stream.Err(); err != nil {
-		t.Fatalf("StreamAgentTrace stream error: %v", err)
-	}
-	if len(received) != 2 || received[0] != "Live frame 1" || received[1] != "Live frame 2 complete" {
-		t.Fatalf("expected 2 live streamed frames, got %v", received)
-	}
 }
 
 func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *testing.T) {
@@ -448,6 +439,7 @@ func TestMilestone4HardeningAuthZMerkleTailTraceBlueprintsAndCacheKeyLogout(t *t
 
 	// 2. Agent Execution & Trace RPCs MUST block client_* principals (msp_internal telemetry!)
 	execRes, err := intelAstrid.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		WorkItemId:         id.DemoWorkItemFjordBank1042ID,
 		TemporalWorkflowId: "wf-trace-fence-1",

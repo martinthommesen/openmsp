@@ -353,6 +353,7 @@ func TestServerHardening_ApprovalAmendOnlyTraceDedupK8sGateAndGitOpsConflict(t *
 
 	// Create an AgentExecution + pending approval request
 	execRes, err := intelClient.CreateAgentExecution(ctx, authReq(&v1.CreateAgentExecutionRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		WorkItemId:         id.DemoWorkItemFjordBank1042ID,
 		TemporalWorkflowId: "wf-hardening-w01",
@@ -739,15 +740,17 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 
 	// 1. B01: CancelAgentExecution idempotency replay & conflicting payload -> CodeAlreadyExists
 	ex1, err := intelClient.CreateAgentExecution(ctx, authReq(&v1.CreateAgentExecutionRequest{
-		TenantId:   id.DemoTenantOsloLogisticsID,
-		WorkItemId: id.DemoWorkItemOsloOrder2018ID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		WorkItemId:     id.DemoWorkItemOsloOrder2018ID,
 	}, opJWT))
 	if err != nil {
 		t.Fatalf("CreateAgentExecution #1: %v", err)
 	}
 	ex2, err := intelClient.CreateAgentExecution(ctx, authReq(&v1.CreateAgentExecutionRequest{
-		TenantId:   id.DemoTenantOsloLogisticsID,
-		WorkItemId: id.DemoWorkItemOsloOrder2018ID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantOsloLogisticsID,
+		WorkItemId:     id.DemoWorkItemOsloOrder2018ID,
 	}, opJWT))
 	if err != nil {
 		t.Fatalf("CreateAgentExecution #2: %v", err)
@@ -951,8 +954,9 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("RegisterConnectorBinding(argocd #2): %v", err)
 	}
 	bergenExec, err := intelClient.CreateAgentExecution(ctx, authReq(&v1.CreateAgentExecutionRequest{
-		TenantId:   id.DemoTenantBergenEnergyID,
-		WorkItemId: id.DemoWorkItemBergen3009ID,
+		IdempotencyKey: id.NewV7(),
+		TenantId:       id.DemoTenantBergenEnergyID,
+		WorkItemId:     id.DemoWorkItemBergen3009ID,
 	}, opJWT))
 	if err != nil {
 		t.Fatalf("CreateAgentExecution(bergen): %v", err)

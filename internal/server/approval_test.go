@@ -60,6 +60,9 @@ func TestPostgresAgentActionReview(t *testing.T) {
 	}
 	cp := NewControlPlaneServer(st)
 	reviewed := checkActionReview(t, cp, ex, lead)
+	// A worker retry key cannot suppress a decision made by the control plane.
+	c := tenantClient{cp: cp, tenant: tenant.Id, token: lead}
+	c.recordFrames(t, ex.Id, &v1.AgentTraceFrame{FrameId: "decision:" + reviewed.Id, Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Awaiting decision"})
 	_, peer := bearerOption(t, st, id.NewV7(), "msp_lead", "")
 	msg := &v1.DecideApprovalRequestRequest{
 		IdempotencyKey:           id.NewV7(),
@@ -79,6 +82,14 @@ func TestPostgresAgentActionReview(t *testing.T) {
 			t.Fatalf("unexpected approval response: %v", res.Msg)
 		}
 		jti = res.Msg.CapabilityTokenJti
+	}
+	run, err := st.PGStore.GetAgentExecution(ctx, sess, tenant.Id, ex.Id)
+	if err != nil || run.GetStatus() != "APPROVED_READY_FOR_WORKER" {
+		t.Fatalf("execution after approval: %s %v", run.GetStatus(), err)
+	}
+	trace, err := st.PGStore.ReadAgentTrace(ctx, sess, tenant.Id, ex.Id, 0)
+	if err != nil || len(trace.Frames) != 2 || trace.Frames[1].Phase != v1.TracePhase_TRACE_PHASE_OPA_GATE {
+		t.Fatalf("expected exactly one worker step and one decision: %v %v", trace, err)
 	}
 	execID, sealed, status, err := st.PGStore.GetSealedApprovalCapability(ctx, sess, tenant.Id, reviewed.Id)
 	if err != nil || execID != ex.Id || status != "approved" || sealed == "" {

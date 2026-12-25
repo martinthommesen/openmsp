@@ -67,6 +67,7 @@ message AgentExecution {
 }
 
 message CreateAgentExecutionRequest {
+  // Required. Reuse the key only to retry the identical command.
   string idempotency_key = 1;
   string tenant_id = 2;
   string work_item_id = 3;
@@ -89,6 +90,8 @@ message GetAgentExecutionResponse {
   AgentExecution execution = 1;
 }
 
+// Newest first by creation time and ID. Follow page.next_page_token for
+// earlier runs. A new execution cannot shift rows onto the next page.
 message ListAgentExecutionsRequest {
   string tenant_id = 1;
   string work_item_id = 2;
@@ -101,6 +104,7 @@ message ListAgentExecutionsResponse {
 }
 
 message CancelAgentExecutionRequest {
+  // Required. Reuse the key only to retry the identical command.
   string idempotency_key = 1;
   string tenant_id = 2;
   string agent_execution_id = 3;
@@ -314,11 +318,14 @@ message DecideApprovalRequestResponse {
 }
 
 message AgentTraceFrame {
+  // The server assigns each committed frame a step and receipt timestamp.
   int64 step_index = 1;
+  // Required on append. A step can finish while the execution remains active.
   TracePhase phase = 2;
   string summary = 3;
   string tokenized_detail_json = 4;
   google.protobuf.Timestamp timestamp = 5;
+  // Required on append. Stable across retries and unique within this execution.
   string frame_id = 6;
 }
 
@@ -335,6 +342,7 @@ message AppendAgentTraceFramesResponse {
 message StreamAgentTraceRequest {
   string tenant_id = 1;
   string agent_execution_id = 2;
+  // Exclusive. Use zero for the full trace or the last received step to resume.
   int64 since_step_index = 3;
 }
 

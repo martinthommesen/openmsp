@@ -145,7 +145,8 @@ func TestPostgresWorkerLostAfterSync(t *testing.T) {
 	if posts.Load() != 1 || reads.Load() != 2 {
 		t.Fatalf("expected precondition, one sync and reconciliation, got GET=%d POST=%d", reads.Load(), posts.Load())
 	}
-	frames, err := st.PGStore.ListAgentTraceFrames(ctx, admin, tenant, ex.Id, 0)
+	batch, err := st.PGStore.ReadAgentTrace(ctx, admin, tenant, ex.Id, 0)
+	frames := batch.Frames
 	if err != nil || len(frames) != 1 {
 		t.Fatalf("trace %d %v", len(frames), err)
 	}

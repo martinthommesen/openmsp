@@ -28,6 +28,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/server"
 	"github.com/martinthommesen/openmsp/internal/storage"
 	"github.com/martinthommesen/openmsp/internal/testutil"
+	"google.golang.org/protobuf/proto"
 )
 
 type m4BearerInterceptor struct {
@@ -573,8 +574,9 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	}
 
 	// Multi-Pod Live `StreamAgentTrace`: Create execution on Pod 1, tail live stream on Pod 2,
-	// append frames on Pod 1 -> PG 005 trigger -> WAL relay -> NATS JetStream -> Pod 2!
+	// A stream on the second replica must match the committed history on the first.
 	execRes, err := intelPod1.CreateAgentExecution(ctx, connect.NewRequest(&v1.CreateAgentExecutionRequest{
+		IdempotencyKey:     id.NewV7(),
 		TenantId:           id.DemoTenantFjordBankID,
 		WorkItemId:         id.DemoWorkItemFjordBank1042ID,
 		TemporalWorkflowId: "wf-m4-multipod-trace-" + id.NewV7(),
@@ -616,9 +618,11 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	}
 
 	defer traceStreamPod2.Close()
+	var live []*v1.AgentTraceFrame
 	for step, frame := range []*v1.AgentTraceFrame{
-		{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, Summary: "Pod1 WAL Frame 1"},
-		{Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, Summary: "Pod1 WAL Frame 2 Complete"},
+		{Phase: v1.TracePhase_TRACE_PHASE_OBSERVE, FrameId: "step-1", Summary: "Pod1 WAL Frame 1"},
+		{Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, FrameId: "step-2", Summary: "Proposal sent", TokenizedDetailJson: `{"executionStatus":"WAITING_CHANGE"}`},
+		{Phase: v1.TracePhase_TRACE_PHASE_COMPLETE, FrameId: "step-3", Summary: "Deployment verified"},
 	} {
 		index := int64(step + 1)
 		res, err := intelPod1.AppendAgentTraceFrames(traceCtx, connect.NewRequest(&v1.AppendAgentTraceFramesRequest{
@@ -634,6 +638,7 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 			t.Fatalf("missing frame %d on pod 2: %v", index, traceStreamPod2.Err())
 		}
 		got := traceStreamPod2.Msg().GetFrame()
+		live = append(live, got)
 		if got.GetStepIndex() != index || got.GetPhase() != frame.Phase || got.GetSummary() != frame.Summary {
 			t.Fatalf("unexpected frame at step %d: %v", index, got)
 		}
@@ -641,5 +646,20 @@ func TestLiveMilestone4SeaweedFSS3WORMMultiPodTraceAndBlueprints(t *testing.T) {
 	if traceStreamPod2.Receive() || traceStreamPod2.Err() != nil {
 		t.Fatalf("expected trace to end cleanly after the terminal frame: %v", traceStreamPod2.Err())
 	}
-
+	replay, err := intelPod1.StreamAgentTrace(traceCtx, connect.NewRequest(&v1.StreamAgentTraceRequest{TenantId: id.DemoTenantFjordBankID, AgentExecutionId: execID, SinceStepIndex: 1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Close()
+	for _, expected := range live[1:] {
+		if !replay.Receive() {
+			t.Fatalf("missing replayed step %d: %v", expected.StepIndex, replay.Err())
+		}
+		if actual := replay.Msg().GetFrame(); !proto.Equal(actual, expected) {
+			t.Fatalf("live and replayed frames differ: %v vs %v", expected, actual)
+		}
+	}
+	if replay.Receive() || replay.Err() != nil {
+		t.Fatalf("unexpected replay result: %v", replay.Err())
+	}
 }
