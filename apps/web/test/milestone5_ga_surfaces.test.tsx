@@ -151,7 +151,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     })
   })
 
-  it("reviews group access and issues, hides and revokes a one-time SCIM credential", async () => {
+  async function openProvisioning() {
     await setupTestSessionWithClients(null)
     const { host } = await mountAppAt("/governance-audit")
     await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
@@ -167,6 +167,11 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(host.textContent).toContain("FjordBank-Prod-Approvers")
     })
 
+    return { host, prompt: () => host.querySelector("dialog[open]") }
+  }
+
+  it("reviews group access before assigning and removing a directory role", async () => {
+    const { host, prompt } = await openProvisioning()
     const groupSelect = findLabeledControl<HTMLSelectElement>(
       host,
       "Directory group",
@@ -205,7 +210,6 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => setControlValue(relationSelect, "client_requester"))
     await waitFor(() => expect(review.disabled).toBe(false))
     await act(async () => review.click())
-    const prompt = () => host.querySelector("dialog[open]")
     expect(prompt()?.textContent).toContain("Assign group role?")
     expect(prompt()?.textContent).toContain(platform.value)
     expect(prompt()?.textContent).toContain("Current and future members")
@@ -229,7 +233,10 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await act(async () => roleButton("Remove role").click())
     await waitFor(() => expect(removeRequester()).toBeNull())
     expect(host.textContent).toContain("Removed Requester from FjordBank-IT-Platform")
+  })
 
+  it("issues, hides and revokes a one-time SCIM credential", async () => {
+    const { host, prompt } = await openProvisioning()
     const issueBtn = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent === "Issue token",
     )!

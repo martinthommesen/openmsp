@@ -492,12 +492,11 @@ export function OperatorConsole({
         </section>
 
         {activeWorkItem ? (
-          <div {...stylex.props(styles.threePaneGrid)}>
+          <div key={ticketScope} {...stylex.props(styles.threePaneGrid)}>
             <section {...stylex.props(ui.panel)}>
               <div {...stylex.props(ui.panelHeader)}>
                 <h2
                   id={`ticket-${activeWorkItem.id}`}
-                  key={activeWorkItem.id}
                   ref={focusLinkedTicket}
                   tabIndex={-1}
                   {...stylex.props(ui.heading)}
@@ -537,17 +536,13 @@ export function OperatorConsole({
                 </p>
               )}
               {activeWorkItem.kind === WorkItemKind.SERVICE_ORDER ? (
-                <OrderProgress
-                  key={activeWorkItem.id}
-                  order={activeWorkItem}
-                  expanded
-                />
+                <OrderProgress order={activeWorkItem} expanded />
               ) : (
                 ticketActions.controls
               )}
 
               <AlarmJump data={ticketAlarms} />
-              <TicketTimeline key={activeWorkItem.id} notes={notesFor(activeWorkItem)} />
+              <TicketTimeline notes={notesFor(activeWorkItem)} />
               <WorkItemAttachmentsPanel
                 displayKey={activeWorkItem.displayKey}
                 tenantId={activeWorkItem.tenantId}
@@ -558,14 +553,12 @@ export function OperatorConsole({
 
             <div {...stylex.props(ui.formStack, ui.wrap)}>
               <TicketAlarms
-                key={`alarms:${ticketScope}`}
                 ticket={activeWorkItem}
                 tenant={ticketTenant}
                 data={ticketAlarms}
               />
               {isWorkspaceEligibleRole(persona.role) && (
                 <TicketLinks
-                  key={ticketScope}
                   ticket={activeWorkItem}
                   tenant={ticketTenant}
                   items={scopeAuthorizedItems}
@@ -591,15 +584,6 @@ export function OperatorConsole({
               </div>
               {isMspRole(persona.role) && (
                 <AgentActivity
-                  key={
-                    persona.actorId +
-                    ":" +
-                    persona.role +
-                    ":" +
-                    activeWorkItem.tenantId +
-                    ":" +
-                    activeWorkItem.id
-                  }
                   persona={persona}
                   tenantId={activeWorkItem.tenantId}
                   workItemId={activeWorkItem.id}
@@ -614,7 +598,6 @@ export function OperatorConsole({
                 </p>
               )}
               <ApprovalInbox
-                key={activeWorkItem.id}
                 requests={proposals}
                 canReview={canEdit}
                 onResult={(message) =>

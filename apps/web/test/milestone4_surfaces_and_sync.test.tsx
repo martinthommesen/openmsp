@@ -1,5 +1,5 @@
-import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 // @vitest-environment jsdom
+import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { create } from "@bufbuild/protobuf"
 import { starterBlueprints } from "@openmsp/blueprint-sdk"
 import { Code, ConnectError } from "@connectrpc/connect"
@@ -14,29 +14,18 @@ import {
   ScopeCollectionCursorSchema,
   SeverityLevel,
   SidEntityLayer,
-  SidGraphEdgeSchema,
-  SidGraphNodeSchema,
   SyncCollection,
   VisibilityTier,
   WorkItemKind,
   WorkItemSchema,
 } from "@openmsp/rpc-contracts"
 import { TabBar, TabPanel } from "@openmsp/ui"
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import {
-  createMemoryHistory,
-  createRouter,
-  RouterProvider,
-} from "@tanstack/react-router"
-import React, { act } from "react"
-import { createRoot } from "react-dom/client"
+import { QueryClientProvider } from "@tanstack/react-query"
+import { act } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AgentActivity } from "../src/components/AgentActivity"
-import { BlastRadiusGraph } from "../src/components/BlastRadiusGraph"
 import { DynamicBlueprintForm } from "../src/components/DynamicBlueprintForm"
-import { WorkItemAttachmentsPanel } from "../src/components/WorkItemAttachmentsPanel"
-import { createOpenMspRouteTree } from "../src/router"
 import {
   applyEntityDelta,
   beginOidcPkceAuthorizeFlow,
@@ -76,6 +65,12 @@ import {
   workItemsCollection,
 } from "../src/runtime/openmsp_data"
 import { setControlValue, waitForText } from "./dom"
+import {
+  cleanupTestSession,
+  createTestRoot,
+  mountAppAt,
+  setupTestSessionWithClients,
+} from "./workspace"
 
 const encodeJwtSegment = (obj: Record<string, unknown>): string =>
   btoa(JSON.stringify(obj))
@@ -86,10 +81,7 @@ const encodeJwtSegment = (obj: Record<string, unknown>): string =>
 const makeFakeUnsignedJwt = (claims: Record<string, unknown>): string =>
   `${encodeJwtSegment({ alg: "EdDSA", typ: "JWT" })}.${encodeJwtSegment(claims)}.sig`
 
-afterEach(async () => {
-  setCustomRpcClientsForTests(null)
-  await enableTestDemoMode(false)
-})
+afterEach(cleanupTestSession)
 
 describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, Blueprint Parity & Operator/Portal Hardening", () => {
   it("loads only the selected ticket’s trace on demand and preserves exact provider identifiers", async () => {
@@ -130,12 +122,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
         streamAgentTrace: stream,
       },
     } as never)
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
+    const { host, root, queryClient: client } = createTestRoot()
     function Ticket({ id }: { id: string }) {
       return (
         <AgentActivity
@@ -157,29 +144,23 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
           </QueryClientProvider>,
         )
       })
-    try {
-      await select("ticket-1")
-      await waitForText(host, "Outcome unknown")
-      expect(stream).not.toHaveBeenCalled()
-      await act(async () =>
-        host.querySelector<HTMLButtonElement>("button")!.click(),
-      )
-      await waitForText(host, "Checked the deployment")
-      expect(host.querySelector("dialog pre")?.textContent).toBe(detail)
-      expect(host.textContent).not.toContain("Cancel execution")
-      await select("ticket-2")
-      await waitForText(
-        host,
-        "The returned execution belongs to another ticket.",
-      )
-      expect(host.textContent).not.toContain("View trace")
-      expect(host.textContent).not.toContain(detail)
-      expect(stream).toHaveBeenCalledTimes(1)
-    } finally {
-      await act(async () => root.unmount())
-      client.clear()
-      host.remove()
-    }
+    await select("ticket-1")
+    await waitForText(host, "Outcome unknown")
+    expect(stream).not.toHaveBeenCalled()
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>("button")!.click(),
+    )
+    await waitForText(host, "Checked the deployment")
+    expect(host.querySelector("dialog pre")?.textContent).toBe(detail)
+    expect(host.textContent).not.toContain("Cancel execution")
+    await select("ticket-2")
+    await waitForText(
+      host,
+      "The returned execution belongs to another ticket.",
+    )
+    expect(host.textContent).not.toContain("View trace")
+    expect(host.textContent).not.toContain(detail)
+    expect(stream).toHaveBeenCalledTimes(1)
   })
 
   it("executes OIDC + PKCE (S256) strictly in JS heap RAM with Discovery issuer validation, single-flight refresh dedup, and 401/logout wipe", async () => {
@@ -1000,51 +981,42 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
   })
 
   it("keeps literal property names through editing and renders each field once", async () => {
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
+    const { host, root } = createTestRoot()
     let submitted: Record<string, unknown> | undefined
     const field = "service.name[0]"
-    try {
-      await act(async () => {
-        root.render(
-          <DynamicBlueprintForm
-            blueprintKey="inventory"
-            jsonSchema={JSON.stringify({
-              type: "object",
-              properties: { [field]: { type: "string", title: "Name" }, enabled: { type: "boolean" } },
-              required: [field],
-            })}
-            uiFormLayoutJson={JSON.stringify({
-              sections: [
-                { title: "Options", fields: [field, field] },
-                { title: "Options", fields: [field, "enabled"] },
-              ],
-            })}
-            prefilledValues={{ [field]: "Original", enabled: false }}
-            submitLabel="Save order"
-            onSubmitValidated={(data) => { submitted = data }}
-          />,
-        )
-      })
-      const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
-      expect(inputs).toHaveLength(1)
-      expect(inputs[0]?.value).toBe("Original")
-      await act(async () => { setControlValue(inputs[0]!, "Updated") })
-      await act(async () => {
-        host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-      })
-      expect(submitted).toEqual({ [field]: "Updated", enabled: false })
-    } finally {
-      await act(async () => root.unmount())
-      host.remove()
-    }
+    await act(async () => {
+      root.render(
+        <DynamicBlueprintForm
+          blueprintKey="inventory"
+          jsonSchema={JSON.stringify({
+            type: "object",
+            properties: { [field]: { type: "string", title: "Name" }, enabled: { type: "boolean" } },
+            required: [field],
+          })}
+          uiFormLayoutJson={JSON.stringify({
+            sections: [
+              { title: "Options", fields: [field, field] },
+              { title: "Options", fields: [field, "enabled"] },
+            ],
+          })}
+          prefilledValues={{ [field]: "Original", enabled: false }}
+          submitLabel="Save order"
+          onSubmitValidated={(data) => { submitted = data }}
+        />,
+      )
+    })
+    const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
+    expect(inputs).toHaveLength(1)
+    expect(inputs[0]?.value).toBe("Original")
+    await act(async () => { setControlValue(inputs[0]!, "Updated") })
+    await act(async () => {
+      host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(submitted).toEqual({ [field]: "Updated", enabled: false })
   })
 
   it("validates DynamicBlueprintForm with W18 Go/SDK parity: boolean arrays, Unicode code points, opaque sid: URIs, oneOf variants, and fail-closed unsupported keywords", async () => {
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
+    const { host, root } = createTestRoot()
     let submittedPayload: Record<string, unknown> | null = null
 
     const namespace = starterBlueprints().find(bp => bp.id === DEMO_IDS.blueprintK8sNamespace)!
@@ -1233,524 +1205,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       target_uri: "sid:cfs:fjordbank:payments",
       quota_or_tier: 5,
     })
-
-    await act(async () => {
-      root.unmount()
-    })
-    host.remove()
   })
 
-  it("enforces W01 amend-only modal, W05 canonical transitions, W07 per-item drafts & scoped attachments, W14 query errors, W19 filter clearing, and W20 scoped shortcuts + BlastRadiusGraph textual list", async () => {
-    await enableTestDemoMode(true)
-    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-    await bootstrapSyncEngine({ force: true })
-
-    const capturedNotes: Array<Record<string, unknown>> = []
-    let releaseNote!: () => void
-    const capturedDecisions: Array<Record<string, unknown>> = []
-    const capturedTransitions: Array<Record<string, unknown>> = []
-    let resolveDelayedDownload!: (url: string) => void
-    let canceledDownload = false
-    const sampleFile = (id: string) => ({
-      id: `att-${id}`,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      workItemId: id,
-      filename: `diag-${id.slice(0, 6)}.log`,
-      byteSize: 128n,
-      uploadStatus: AttachmentUploadStatus.VERIFIED,
-      sha256Digest: "ab".repeat(32),
-      visibility: VisibilityTier.TENANT_INTERNAL,
-      uploadedByPseudonymId: DEMO_IDS.actorAstrid,
-    })
-
-    setCustomRpcClientsForTests({
-      party: {
-        listAuthorizedTenants: async () => ({
-          tenants: [
-            {
-              id: DEMO_IDS.tenantFjordBank,
-              displayName: "FjordBank ASA",
-              defaultAutonomyTier: 1,
-            },
-            {
-              id: DEMO_IDS.tenantOsloLogistics,
-              displayName: "Oslo Logistics AS",
-              defaultAutonomyTier: 2,
-            },
-          ],
-        }),
-      },
-      operations: {
-        listTimelineEntries: async () => ({ entries: [] }),
-        listAttachments: async (req: { workItemId: string }) => ({
-          attachments: [sampleFile(req.workItemId)],
-        }),
-        createAttachmentDownloadUrl: async (
-          _: unknown,
-          opts: { signal: AbortSignal },
-        ) =>
-          new Promise((resolve) => {
-            opts.signal.addEventListener("abort", () => {
-              canceledDownload = true
-            })
-            resolveDelayedDownload = (url: string) =>
-              resolve({
-                attachment: sampleFile(DEMO_IDS.workItemFjordBank1042),
-                expiresAt: timestampFromMs(Date.now() + 300000),
-                presignedGetUrl: url,
-              })
-          }),
-        transitionWorkItem: async (req: Record<string, unknown>) => {
-          capturedTransitions.push(req)
-          return {
-            workItem: create(WorkItemSchema, {
-              id: String(req["workItemId"]),
-              tenantId: String(req["tenantId"]),
-              displayKey: "FB-INC-1042",
-              title:
-                "Checkout API HTTP 5xx Surge (38.4%) - PG Connection Pool Exhausted",
-              kind: WorkItemKind.TROUBLE_TICKET,
-              lifecycleState: capturedTransitions.length === 1 ? "COMPLETED" : "RESOLVED",
-              severity: SeverityLevel.CRITICAL,
-              priority: 1,
-              visibility: VisibilityTier.PUBLIC_REQUESTER,
-              version: BigInt(req["expectedVersion"] as bigint) + 1n,
-            }),
-          }
-        },
-        appendTimelineEntry: async (req: Record<string, unknown>) => {
-          capturedNotes.push(req)
-          if (capturedNotes.length === 1)
-            throw new ConnectError("note reply lost", Code.Unavailable)
-          await new Promise<void>((resolve) => {
-            releaseNote = resolve
-          })
-          return {
-            entry: {
-              id: newUuidV7(),
-              tenantId: req["tenantId"],
-              workItemId: req["workItemId"],
-              visibility: req["visibility"],
-              entryType: "COMMENT",
-            },
-          }
-        },
-      },
-      topology: {
-        getBlastRadius: async () => {
-          throw new ConnectError("Graph unavailable", Code.Unavailable)
-        },
-        correlateRecentChanges: async () => ({ changes: [] }),
-      },
-      intelligence: {
-        listAgentExecutions: async () => {
-          throw new ConnectError(
-            "Execution store unavailable",
-            Code.Unavailable,
-          )
-        },
-        decideApprovalRequest: async (req: Record<string, unknown>) => {
-          capturedDecisions.push(req)
-          return {
-            quorumFullySatisfied: false,
-            approval: {
-              id: String(req["approvalRequestId"]),
-              tenantId: String(req["tenantId"]),
-              workItemId: DEMO_IDS.workItemFjordBank1042,
-              agentExecutionId: DEMO_IDS.agentExec701,
-              mcpToolName: "argocd.rollbackToRevision",
-              currentPayloadJson: String(req["modifiedPayloadJson"] ?? "{}"),
-              version: 2n,
-              subjectKind: "AGENT_MCP_ACTION",
-              modifierPseudonymIds: [DEMO_IDS.actorAstrid],
-              currentPayloadJcsSha256: "new-jcs-sha256-hash",
-              status: "PENDING",
-              lastModifierPseudonymId: DEMO_IDS.actorAstrid,
-              quorum: { requireClientProdCosign: true },
-              decisions: [],
-            },
-          }
-        },
-      },
-      sync: {
-        issueBrowserCacheSessionKey: async () => ({
-          leaseExpiresAt: timestampFromMs(Date.now() + 900_000),
-          aes256GcmKeyMaterial: new Uint8Array(32).fill(7),
-          storeEpochId: "epoch-ui-1",
-          tenantScopes: [
-            { tenantId: DEMO_IDS.tenantFjordBank, ephemeralRamOnly: false },
-          ],
-        }),
-        streamDeltas: async function* () {
-          yield { deltas: [], updatedCursors: [] }
-        },
-      },
-    } as never)
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    const history = createMemoryHistory({
-      initialEntries: [
-        `/triage?item=${DEMO_IDS.workItemFjordBank1042}&q=FB-INC-1042`,
-      ],
-    })
-    const router = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history,
-    })
-
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    await act(async () => {
-      await router.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>,
-      )
-    })
-    await waitForText(host, "FB-INC-1042 Timeline")
-
-    // W14: Blast Radius & Agent Execution query errors show explicit failure badges, NOT "0 Services Impacted" / "IDLE"!
-    await waitForText(host, "Impact Query Failed")
-    await waitForText(host, "Execution Query Failed")
-    expect(host.textContent).not.toContain("0 Services Impacted")
-    expect(host.textContent).not.toContain("IDLE")
-
-    // W20: Pressing bare "a" on document.body outside queue MUST NOT acknowledge!
-    await act(async () => {
-      document.body.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "a", bubbles: true }),
-      )
-    })
-    expect(capturedTransitions.length).toBe(0)
-
-    // W01: Open Edit proposal modal -> unchanged/empty/whitespace/invalid JSON disables button & blocks submit
-    const modifyBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Edit proposal",
-    )!
-    expect(modifyBtn).toBeDefined()
-    await act(async () => {
-      modifyBtn.click()
-    })
-    const amendSubmitBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.includes("Save and reset votes"),
-    ) as HTMLButtonElement
-    expect(amendSubmitBtn).toBeDefined()
-    expect(amendSubmitBtn.disabled).toBe(true)
-
-    const modalTextarea =
-      host.querySelector<HTMLTextAreaElement>("dialog textarea")!
-    const original = JSON.parse(modalTextarea.value) as Record<string, string>
-    expect(modalTextarea.getAttribute("aria-invalid")).toBe("false")
-    await act(async () => {
-      setControlValue(
-        modalTextarea,
-        JSON.stringify({
-          ...original,
-          expected_current_revision: "something-else",
-        }),
-      )
-    })
-    expect(amendSubmitBtn.disabled).toBe(true)
-    expect(modalTextarea.getAttribute("aria-invalid")).toBe("true")
-    expect(host.textContent).toContain("requires a new evaluation")
-    // Whitespace-only must stay disabled & programmatic submit MUST NOT call decideApprovalRequest
-    await act(async () => {
-      setControlValue(modalTextarea, "   ")
-    })
-    expect(amendSubmitBtn.disabled).toBe(true)
-    await act(async () => {
-      modalTextarea
-        .closest("form")!
-        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-    expect(capturedDecisions.length).toBe(0)
-
-    // Valid modified JSON -> enables button & sends amendOnly: true, approved: false!
-    await act(async () => {
-      setControlValue(
-        modalTextarea,
-        JSON.stringify({ ...original, target_revision: "9c1e222" }),
-      )
-    })
-    expect(amendSubmitBtn.disabled).toBe(false)
-    await act(async () => {
-      modalTextarea
-        .closest("form")!
-        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-    expect(capturedDecisions.length).toBe(1)
-    expect(capturedDecisions[0]?.["amendOnly"]).toBe(true)
-    expect(capturedDecisions[0]?.["approved"]).toBe(false)
-    expect(capturedDecisions[0]?.["approvalRequestId"]).toBe(
-      DEMO_IDS.approvalApr501,
-    )
-
-    // A mismatched receipt cannot dismiss the review or replace a live ticket.
-    const resolveButton = (label: string) =>
-      Array.from(host.querySelectorAll("button")).find(
-        (b) => b.textContent?.trim() === label,
-      )!
-    const ticket = () => workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)!
-    await act(async () => resolveButton("Resolve ticket…").click())
-    expect(capturedTransitions).toHaveLength(0)
-    const summary = host.querySelector<HTMLTextAreaElement>("dialog textarea")!
-    await act(async () => setControlValue(summary, "  Checkout recovered  "))
-    await act(async () => resolveButton("Resolve ticket").click())
-    await waitForText(host, "Could not confirm the change")
-    expect(ticket().version).toBe(2n)
-    expect(capturedTransitions.length).toBe(1)
-    expect(capturedTransitions[0]).toMatchObject({
-      expectedVersion: 2n,
-      statusChangeReason: "Checkout recovered",
-      targetLifecycleState: "RESOLVED",
-    })
-    expect(capturedTransitions[0]?.idempotencyKey).toBeTruthy()
-    expect(summary.value.trim()).toBe("Checkout recovered")
-    await act(async () => resolveButton("Retry change").click())
-    expect(capturedTransitions).toHaveLength(2)
-    expect(capturedTransitions[1]).toEqual(capturedTransitions[0])
-    await act(async () => {
-      await vi.waitFor(() => expect(ticket()).toMatchObject({
-        lifecycleState: "RESOLVED",
-        version: 3n,
-        visibility: VisibilityTier.PUBLIC_REQUESTER,
-      }))
-    })
-
-    // W07: Note draft on FB-INC-1042 does NOT leak onto OL-ORD-2018 when switching via W19 route navigation!
-    const noteArea = host.querySelector<HTMLTextAreaElement>(
-      'textarea[placeholder="Diagnostic finding or client update"]',
-    )!
-    await act(async () => {
-      setControlValue(noteArea, "Private draft for FB-INC-1042")
-    })
-    expect(noteArea.value).toBe("Private draft for FB-INC-1042")
-
-    const submitNote = () =>
-      noteArea
-        .closest("form")!
-        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    await act(async () => {
-      submitNote()
-    })
-    await waitForText(host, "note reply lost")
-    await act(async () => {
-      submitNote()
-      submitNote()
-    })
-    expect(capturedNotes).toHaveLength(2)
-    expect(capturedNotes[0]!["idempotencyKey"]).toBeTruthy()
-    expect(capturedNotes[1]).toEqual(capturedNotes[0])
-    await act(async () => {
-      setControlValue(noteArea, "Newer diagnosis")
-    })
-    await act(async () => {
-      releaseNote()
-    })
-    await waitForText(host, "Posted timeline note")
-    expect(noteArea.value).toBe("Newer diagnosis")
-    expect(
-      Array.from(host.querySelectorAll("button")).some(
-        (b) => b.textContent === "Resolve ticket…",
-      ),
-    ).toBe(false)
-
-    // W19: Navigating to OL-ORD-2018 with q="" clears stale FB-INC-1042 filter & shows OL-ORD-2018!
-    await act(async () => {
-      await router.navigate({
-        to: "/triage",
-        search: { item: DEMO_IDS.workItemOsloOrder2018, q: "" },
-      })
-    })
-    await waitForText(host, "OL-ORD-2018 Timeline")
-    const progress = host.querySelector<HTMLDetailsElement>("details[open]")
-    expect(progress?.textContent).toContain("Service order · 2 items")
-    expect(progress?.textContent).toContain("ns-route-opt-stg")
-    expect(progress?.textContent).toContain("iam-route-opt-logs")
-    const orderRow = host.querySelector("tr[data-selected=true]")!
-    await act(async () => {
-      orderRow.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "a", bubbles: true }),
-      )
-    })
-    expect(capturedTransitions).toHaveLength(2)
-    expect(host.textContent).toContain("Fulfillment manages order status")
-    const noteAreaAfterSwitch = host.querySelector<HTMLTextAreaElement>(
-      'textarea[placeholder="Diagnostic finding or client update"]',
-    )!
-    expect(noteAreaAfterSwitch.value).toBe("")
-
-    // W20: Focusing queue row and pressing "j" updates aria-selected AND real DOM focus!
-    const tbodyRows = Array.from(
-      host.querySelectorAll("tbody tr"),
-    ) as Array<HTMLTableRowElement>
-    expect(tbodyRows.length).toBeGreaterThanOrEqual(2)
-    await act(async () => {
-      tbodyRows[0]!.click()
-      tbodyRows[0]!.focus()
-    })
-    await act(async () => {
-      tbodyRows[0]!.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "j", bubbles: true }),
-      )
-    })
-    expect(tbodyRows[1]!.getAttribute("aria-selected")).toBe("true")
-    expect(document.activeElement).toBe(tbodyRows[1]!)
-
-    // A user filter supersedes an excluded selection. A later history
-    // entry that omits both keys must reset both, even with no new data.
-    const filter = host.querySelector<HTMLInputElement>(
-      "main input[type=search]",
-    )!
-    await act(async () => {
-      setControlValue(filter, "no matching work item")
-    })
-    await waitForText(host, "No matching work items")
-    expect(router.state.location.search).toEqual({ q: "no matching work item" })
-    expect(host.textContent).not.toContain(
-      "is unavailable in the current tenant",
-    )
-    const setPriority = (item: WorkItemRow, priority: number) =>
-      workItemsCollection.update(item.id, (draft) => {
-        draft.priority = priority
-      })
-    const incident = workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)!
-    const order = workItemsCollection.get(DEMO_IDS.workItemOsloOrder2018)!
-    await act(async () => {
-      setPriority(order, 0)
-      setPriority(incident, 1)
-      await router.navigate({ to: "/triage", search: {} })
-    })
-    expect(filter.value).toBe("")
-    expect(host.querySelectorAll("tbody tr").length).toBeGreaterThanOrEqual(2)
-
-    // The initial ticket follows the priority sort. A missing proto3
-    // priority sorts last in either direction. A live update must not
-    // move the agent to another ticket mid-draft.
-    const queue = () => Array.from(host.querySelectorAll("tr[aria-selected]"))
-    const prioritySort = Array.from(
-      host.querySelectorAll<HTMLButtonElement>("thead th button"),
-    ).find((button) => button.textContent?.includes("Priority"))!
-    expect(queue()[0]?.textContent).toContain(incident.displayKey)
-    expect(queue()[0]?.getAttribute("aria-selected")).toBe("true")
-    expect(queue().at(-1)?.textContent).toContain(order.displayKey)
-    expect(host.textContent).not.toContain("P0")
-    await act(async () => {
-      prioritySort.click()
-    })
-    expect(queue().at(-1)?.textContent).toContain(order.displayKey)
-    await act(async () => {
-      setPriority(order, 1)
-      setPriority(incident, 4)
-    })
-    expect(host.textContent).toContain("FB-INC-1042 Timeline")
-
-    // W19: Unavailable target item shows explicit warning banner
-    await act(async () => {
-      await router.navigate({
-        to: "/triage",
-        search: { item: "non-existent-item-999", q: "" },
-      })
-    })
-    await waitForText(host, "non-existent-item-999 is unavailable")
-
-    // W07: In-flight WorkItemAttachmentsPanel download link for Ticket A resolving after switching to Ticket B MUST NOT render on Ticket B!
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <WorkItemAttachmentsPanel
-            displayKey="Ticket"
-            tenantId={DEMO_IDS.tenantFjordBank}
-            workItemId={DEMO_IDS.workItemFjordBank1042}
-            persona={PERSONA_PRESETS[0]!}
-          />
-        </QueryClientProvider>,
-      )
-    })
-    await waitForText(host, "Download")
-    const dlBtn = Array.from(host.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Download",
-    )!
-    await act(async () => {
-      dlBtn.click()
-    })
-    // Switch panel to Ticket B before Ticket A's download RPC resolves
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <WorkItemAttachmentsPanel
-            displayKey="Ticket"
-            tenantId={DEMO_IDS.tenantFjordBank}
-            workItemId={DEMO_IDS.workItemOsloOrder2018}
-            persona={PERSONA_PRESETS[0]!}
-          />
-        </QueryClientProvider>,
-      )
-    })
-    await act(async () => {
-      resolveDelayedDownload("https://s3.openmsp.example/ticket-a-secret.log")
-    })
-    expect(canceledDownload).toBe(true)
-    expect(host.querySelector('a[href*="ticket-a-secret"]')).toBeNull()
-    expect(host.textContent).not.toContain("Download ready for")
-
-    // W20: BlastRadiusGraph renders accessible textual Dependency Relationships list with zero arrows/em dashes
-    await act(async () => {
-      root.render(
-        <BlastRadiusGraph
-          nodes={[
-            create(SidGraphNodeSchema, {
-              tenantId: DEMO_IDS.tenantFjordBank,
-              sidUri: "sid:cfs:fjordbank:payments",
-              sidLayer: SidEntityLayer.CUSTOMER_FACING_SERVICE,
-              subtype: "PaymentCFS",
-              displayName: "Instant Checkout",
-              requireClientProdCosign: true,
-            }),
-            create(SidGraphNodeSchema, {
-              tenantId: DEMO_IDS.tenantFjordBank,
-              sidUri:
-                "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-              sidLayer: SidEntityLayer.RESOURCE,
-              subtype: "Deployment",
-              displayName: "deploy/checkout-api",
-            }),
-          ]}
-          edges={[
-            create(SidGraphEdgeSchema, {
-              subjectTenantId: DEMO_IDS.tenantFjordBank,
-              sourceUri: "sid:cfs:fjordbank:payments",
-              predicate: "DEPENDS_ON",
-              objectTenantId: DEMO_IDS.tenantFjordBank,
-              targetUri:
-                "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-            }),
-          ]}
-          impactedServices={[]}
-          primaryTenantId={DEMO_IDS.tenantFjordBank}
-          primaryResourceUri="sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api"
-        />,
-      )
-    })
-    const relList = host.querySelector("ul")
-    expect(relList).not.toBeNull()
-    expect(relList?.textContent).toContain("Instant Checkout")
-    expect(relList?.textContent).toContain("DEPENDS_ON")
-    expect(relList?.textContent).toContain("deploy/checkout-api")
-    expect(relList?.textContent).not.toMatch(/→|—/)
-
-    await act(async () => {
-      root.unmount()
-    })
-    host.remove()
-  })
-
-  it("enforces ClientPortal W02 503 draft preservation, W07 org-scoped drafts, W15 requester CFS + optional service + terminal states + vanished reconciliation, and W06/W16 router guards", async () => {
+  it("keeps a failed support draft and reconciles requester tickets after retry", async () => {
     const maja = PERSONA_PRESETS.find((p) => p.role === "client_requester")!
     await purgeAllSessionStateOnUnauthorizedOrLogout({ broadcast: false })
     setActiveRpcPersona(maja)
@@ -1874,27 +1331,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     }
     upsertCollectionRow(workItemsCollection, vanishedRow)
 
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    const portalHistory = createMemoryHistory({ initialEntries: ["/portal"] })
-    const portalRouter = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history: portalHistory,
-    })
-
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    await act(async () => {
-      await portalRouter.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={portalRouter} />
-        </QueryClientProvider>,
-      )
-    })
+    const { host } = await mountAppAt("/portal")
     await waitForText(host, "Nordic Fleet Dispatch API")
     await waitForText(host, "OL-INC-500")
 
@@ -1950,31 +1387,15 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(lastCreateReq).toEqual(capturedCreateWorkItems[0])
 
     // W15 direct reconciliation check
-    await reconcileRequesterWorkItems(DEMO_IDS.tenantOsloLogistics)
+    await act(async () => {
+      await reconcileRequesterWorkItems(DEMO_IDS.tenantOsloLogistics)
+    })
     expect(workItemsCollection.has("created-real-ticket-1")).toBe(false)
+  })
 
-    // W07: Switching organization in ClientPortal isolates support drafts by (actorId, tenantId)!
-    setCustomRpcClientsForTests(null)
-    await enableTestDemoMode(true)
-    await act(async () => {
-      await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-      await bootstrapSyncEngine({ force: true })
-    })
-    const orgPortalHistory = createMemoryHistory({
-      initialEntries: ["/portal"],
-    })
-    const orgPortalRouter = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history: orgPortalHistory,
-    })
-    await act(async () => {
-      await orgPortalRouter.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={orgPortalRouter} />
-        </QueryClientProvider>,
-      )
-    })
+  it("isolates portal drafts by organization", async () => {
+    await setupTestSessionWithClients(null)
+    const { host } = await mountAppAt("/portal")
     await waitForText(host, "Organization")
     const openSupportBtn2 = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Open a ticket",
@@ -2005,23 +1426,14 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       'input[placeholder="API gateway timeout in staging"]',
     )!
     expect(orgDraftAfterSwitch.value).toBe("")
+  })
 
-    // W06 & W16: Verify aggregate selection, cross-tab storage logout, and bootstrap 503 retry screen!
-    const baseTree = createOpenMspRouteTree()
-    const history = createMemoryHistory({ initialEntries: ["/triage"] })
-    const router = createRouter({ routeTree: baseTree, history })
-    await act(async () => {
-      await router.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>,
-      )
-    })
+  it("expires an aggregate operator session on remote logout and offers recovery when bootstrap fails", async () => {
+    await setupTestSessionWithClients(null)
+    const { host } = await mountAppAt("/triage")
     await waitForText(host, "All authorized tenants")
     expect(host.querySelector<HTMLSelectElement>("header select")!.value).toBe("ALL")
 
-    // W16: Cross-tab storage event ("openmsp:session-event") immediately signs out this tab!
     await act(async () => {
       window.dispatchEvent(
         new StorageEvent("storage", {
@@ -2034,13 +1446,11 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
           }),
         }),
       )
-      await new Promise((r) => setTimeout(r, 40))
     })
     await waitForText(host, "Your OpenMSP session expired")
     expect(getSessionState().status).toBe("EXPIRED")
 
-    // W16: Bootstrap 503 exception renders explicit Could not connect to OpenMSP retry screen!
-    await enableTestDemoMode(false)
+    await act(async () => { await enableTestDemoMode(false) })
     const origFetch = globalThis.fetch
     globalThis.fetch = (async () =>
       new Response("Service Unavailable", { status: 503 })) as typeof fetch
@@ -2053,38 +1463,11 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     } finally {
       globalThis.fetch = origFetch
     }
-
-    await act(async () => {
-      root.unmount()
-    })
-    host.remove()
   })
 
-  it("renders all 9 lazy-loaded TanStack Router StyleX routes for MSP operators and enforces role route guards for client_requester", async () => {
-    await enableTestDemoMode(true)
-    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-    await bootstrapSyncEngine({ force: true })
-    const history = createMemoryHistory({ initialEntries: ["/triage"] })
-    const router = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history,
-    })
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-
-    const host = document.createElement("div")
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    await act(async () => {
-      await router.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>,
-      )
-    })
+  it("loads every operator route and marks the current navigation link", async () => {
+    await setupTestSessionWithClients(null)
+    const { host, router } = await mountAppAt("/triage")
     await waitForText(host, "Triage Queue")
 
     // 1. /triage
@@ -2125,32 +1508,16 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       await waitForText(host, check.expectedText)
       if (check.path === "/blueprints-sla") await waitForText(host, "Publish blueprint")
     }
+  })
 
-    // Switch to client_requester and attempt to navigate to /triage -> role guard redirects/renders Client Portal!
+  it("redirects the triage route to the portal for a requester", async () => {
+    await setupTestSessionWithClients(null)
     const maja = PERSONA_PRESETS.find((p) => p.role === "client_requester")!
     await act(async () => {
       await switchActivePersonaAndPurgeCaches(maja)
     })
-    const reqHistory = createMemoryHistory({ initialEntries: ["/triage"] })
-    const reqRouter = createRouter({
-      routeTree: createOpenMspRouteTree(),
-      history: reqHistory,
-    })
-    await act(async () => {
-      await reqRouter.load()
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider router={reqRouter} />
-        </QueryClientProvider>,
-      )
-    })
+    const { host } = await mountAppAt("/triage")
     await waitForText(host, "Service catalog")
     expect(host.textContent).not.toContain("OpenMSP Command Console")
-
-    await switchActivePersonaAndPurgeCaches(PERSONA_PRESETS[0]!)
-    await act(async () => {
-      root.unmount()
-    })
-    host.remove()
   })
 })

@@ -40,12 +40,7 @@ export async function selectTargetTenant(host: HTMLElement, tenantId: string) {
 
 const mountedApps = new Set<() => Promise<void>>()
 
-export async function mountAppAt(initialPath: string) {
-  const history = createMemoryHistory({ initialEntries: [initialPath] })
-  const router = createRouter({
-    routeTree: createOpenMspRouteTree(),
-    history,
-  })
+export function createTestRoot(dispose?: () => void) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -54,14 +49,24 @@ export async function mountAppAt(initialPath: string) {
   const root = createRoot(host)
   const unmount = async () => {
     if (!mountedApps.delete(unmount)) return
-    await act(async () => {
-      root.unmount()
-    })
-    queryClient.clear()
-    history.destroy()
-    host.remove()
+    try {
+      await act(async () => root.unmount())
+    } finally {
+      queryClient.clear()
+      dispose?.()
+      host.remove()
+    }
   }
   mountedApps.add(unmount)
+  return { root, queryClient, host, unmount }
+}
+
+export async function mountAppAt(initialPath: string) {
+  const history = createMemoryHistory({ initialEntries: [initialPath] })
+  const { root, queryClient, host, unmount } = createTestRoot(() =>
+    history.destroy(),
+  )
+  const router = createRouter({ routeTree: createOpenMspRouteTree(), history })
   await act(async () => {
     await router.load()
     root.render(
